@@ -186,6 +186,105 @@ class DaCeCodeGenerator:
         """
         pass
 
+    def generate_type_definitions(self, sdfg: SDFG, global_stream: CodeIOStream) -> None:
+        """
+        Defines the structs that an SDFG and its nested SDFGs use, each after the types it depends on.
+
+        :param sdfg: The top-level SDFG.
+        :param global_stream: The stream to write the definitions to.
+        """
+        types: list[dtypes.typeclass] = []
+        defined_elsewhere: set[str] = set()
+        for nsdfg in sdfg.all_sdfgs_recursive():
+            types.extend(nsdfg.extra_dtypes)
+            types.extend(desc.dtype for desc in nsdfg.arrays.values() if desc is not None)
+            types.extend(dtype for dtype in nsdfg.symbols.values() if isinstance(dtype, dtypes.callback))
+            defined_elsewhere.update(nsdfg.defs_to_skip)
+
+        # Collect the structs by name, as the same struct may appear both as an opaque type and with its fields
+        structs: dict[str, dtypes.struct] = {}
+
+        def _collect(dtype: dtypes.typeclass | None) -> None:
+            if isinstance(dtype, (dtypes.pointer, dtypes.fixedlenarray)):
+                _collect(dtype.base_type)
+            elif isinstance(dtype, dtypes.callback):
+                for arg in (*dtype.input_types, *dtype.return_types):
+                    if arg is not None:
+                        _collect(arg.dtype)
+            elif isinstance(dtype, dtypes.struct) and dtype.name not in defined_elsewhere:
+                if dtype.name in structs and (dtype.opaque or not structs[dtype.name].opaque):
+                    return
+                structs[dtype.name] = dtype
+                for field in dtype.fields.values():
+                    _collect(field)
+
+        for dtype in types:
+            _collect(dtype)
+
+        if not structs:
+            return
+
+        declared: set[str] = set()
+        defined: set[str] = set()
+        in_progress: set[str] = set()
+
+        def _contained_struct(dtype: dtypes.typeclass) -> str | None:
+            """Returns the name of the struct that has to be complete in order to define a field of the given type."""
+            while isinstance(dtype, dtypes.fixedlenarray):
+                dtype = dtype.base_type
+            return dtype.name if isinstance(dtype, dtypes.struct) and dtype.name in structs else None
+
+        def _contains_struct_in_progress(name: str) -> bool:
+            if name in in_progress:
+                return True
+            contained = (_contained_struct(field) for field in structs[name].fields.values())
+            return any(_contains_struct_in_progress(field) for field in contained if field is not None)
+
+        def _declare(name: str) -> None:
+            if name not in defined and name not in declared:
+                declared.add(name)
+                global_stream.write(structs[name].emit_declaration(), sdfg)
+
+        def _define_referenced(dtype: dtypes.typeclass | None) -> None:
+            if isinstance(dtype, (dtypes.pointer, dtypes.fixedlenarray)):
+                _define_referenced(dtype.base_type)
+            elif isinstance(dtype, dtypes.callback):
+                for arg in (*dtype.input_types, *dtype.return_types):
+                    if arg is not None:
+                        _define_referenced(arg.dtype)
+            elif isinstance(dtype, dtypes.struct) and dtype.name in structs:
+                if _contains_struct_in_progress(dtype.name):
+                    _declare(dtype.name)
+                else:
+                    _define(dtype.name)
+
+        def _define(name: str) -> None:
+            if name in defined:
+                return
+            struct = structs[name]
+            if struct.opaque:
+                _declare(name)
+                return
+            if name in in_progress:
+                raise ValueError(f'Struct "{name}" contains itself. Use a pointer to an opaque struct instead.')
+            in_progress.add(name)
+            for field in struct.fields.values():
+                contained = _contained_struct(field)
+                if contained is None:
+                    _define_referenced(field)
+                    continue
+                if structs[contained].opaque:
+                    raise ValueError(f'Struct "{name}" contains the opaque struct "{contained}", whose size is unknown')
+                _define(contained)
+            in_progress.remove(name)
+            defined.add(name)
+            global_stream.write(struct.emit_definition(), sdfg)
+
+        global_stream.write("", sdfg)
+        for name in structs:
+            _define(name)
+        global_stream.write("", sdfg)
+
     def generate_constants(self, sdfg: SDFG, callsite_stream: CodeIOStream):
         # Write constants
         for cstname, (csttype, cstval) in sdfg.constants_prop.items():
@@ -230,34 +329,7 @@ class DaCeCodeGenerator:
 
         #########################################################
         # Custom types
-        datatypes = set()
-        # Types of this SDFG
-        for _, arrname, arr in sdfg.arrays_recursive():
-            if arr is not None:
-                datatypes.add(arr.dtype)
-
-        emitted = set()
-
-        def _emit_definitions(dtype: dtypes.typeclass, wrote_something: bool) -> bool:
-            if isinstance(dtype, dtypes.pointer):
-                wrote_something = _emit_definitions(dtype._typeclass, wrote_something)
-            elif isinstance(dtype, dtypes.struct):
-                for field in dtype.fields.values():
-                    wrote_something = _emit_definitions(field, wrote_something)
-                if not wrote_something:
-                    global_stream.write("", sdfg)
-                if dtype not in emitted:
-                    global_stream.write(dtype.emit_definition(), sdfg)
-                    wrote_something = True
-                    emitted.add(dtype)
-            return wrote_something
-
-        # Emit unique definitions
-        wrote_something = False
-        for typ in datatypes:
-            wrote_something = _emit_definitions(typ, wrote_something)
-        if wrote_something:
-            global_stream.write("", sdfg)
+        self.generate_type_definitions(sdfg, global_stream)
 
         #########################################################
         # Write constants

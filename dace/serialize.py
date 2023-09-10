@@ -65,6 +65,7 @@ _DACE_SERIALIZE_TYPES = {
     "opaque": dace.dtypes.opaque,
     "pointer": dace.dtypes.pointer,
     "vector": dace.dtypes.vector,
+    "fixedlenarray": dace.dtypes.fixedlenarray,
     "callback": dace.dtypes.callback,
     "struct": dace.dtypes.struct,
     "ndarray": NumpySerializer,

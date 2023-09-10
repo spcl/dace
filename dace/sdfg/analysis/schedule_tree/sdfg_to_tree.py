@@ -833,6 +833,8 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
         stree.constants.update(constants)
         for name, callback in nsdfg.callback_mapping.items():
             stree.callback_mapping.setdefault(name, callback)
+        stree.extra_dtypes.extend(dtype for dtype in nsdfg.extra_dtypes if dtype not in stree.extra_dtypes)
+        stree.defs_to_skip.extend(name for name in nsdfg.defs_to_skip if name not in stree.defs_to_skip)
 
         # Code blocks of all SDFGs are merged per code generation target, without duplicates
         for merged, code in (

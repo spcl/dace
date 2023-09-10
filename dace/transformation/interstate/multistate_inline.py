@@ -163,6 +163,8 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
 
         # Callbacks and other types
         sdfg._callback_mapping.update(nsdfg.callback_mapping)
+        sdfg.extra_dtypes.extend(dtype for dtype in nsdfg.extra_dtypes if dtype not in sdfg.extra_dtypes)
+        sdfg.defs_to_skip.extend(name for name in nsdfg.defs_to_skip if name not in sdfg.defs_to_skip)
 
         # Environments
         for nstate in nsdfg.states():

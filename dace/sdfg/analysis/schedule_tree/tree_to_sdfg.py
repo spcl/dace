@@ -1448,6 +1448,8 @@ def from_schedule_tree(
         result._arrays[key] = copy.deepcopy(container)
     result.constants_prop = copy.deepcopy(stree.constants)
     result.callback_mapping = copy.deepcopy(stree.callback_mapping)
+    result.extra_dtypes = copy.deepcopy(stree.extra_dtypes)
+    result.defs_to_skip = copy.deepcopy(stree.defs_to_skip)
     result.symbols = copy.deepcopy(stree.symbols)
     for code, tree_code in (
         (result.global_code, stree.global_code),

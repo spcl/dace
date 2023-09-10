@@ -671,6 +671,17 @@ class SDFG(ControlFlowRegion):
         "(for when the same callback is used with a different signature)",
     )
 
+    extra_dtypes = ListProperty(
+        dtypes.typeclass,
+        category="Code Generation",
+        desc="Types to define in the generated code in addition to those of the data containers",
+    )
+    defs_to_skip = ListProperty(
+        str,
+        category="Code Generation",
+        desc="Names of types that are not defined in the generated code, e.g., because a header defines them",
+    )
+
     using_explicit_control_flow = Property(
         dtype=bool, default=False, category="(Debug)", desc="Whether the SDFG contains explicit control flow constructs"
     )
@@ -726,6 +737,8 @@ class SDFG(ControlFlowRegion):
         self.orig_sdfg = None
         self.transformation_hist = []
         self.callback_mapping = {}
+        self.extra_dtypes = []
+        self.defs_to_skip = []
         # Counter to make it easy to create temp transients
         self._temp_transients = 0
 
