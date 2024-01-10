@@ -524,6 +524,13 @@ class Array(Data):
     pool = Property(
         dtype=bool, default=False, category="Memory", desc="Hint to the allocator that using a memory pool is preferred"
     )
+    byval = Property(
+        dtype=bool,
+        default=False,
+        category="Memory",
+        desc="If this array is a member of a structure, store its elements in the structure instead of a pointer to them. "
+        "Requires a constant size.",
+    )
 
     def __init__(
         self,
@@ -543,6 +550,7 @@ class Array(Data):
         start_offset=None,
         optional=None,
         pool=False,
+        byval=False,
     ):
 
         super().__init__(dtype, shape, transient, storage, location, lifetime, debuginfo)
@@ -557,6 +565,7 @@ class Array(Data):
         if optional is None and self.transient:
             self.optional = False
         self.pool = pool
+        self.byval = byval
 
         if strides is not None:
             self.strides = cp.copy(strides)
@@ -600,6 +609,7 @@ class Array(Data):
             self.start_offset,
             self.optional,
             self.pool,
+            self.byval,
         )
 
     def to_json(self):
@@ -862,11 +872,16 @@ class ContainerArray(Array):
         start_offset=None,
         optional=None,
         pool=False,
+        byval=False,
     ):
 
         self.stype = stype
         if stype:
-            if isinstance(stype, Structure):
+            if isinstance(stype, Array) and stype.byval:
+                raise ValueError(
+                    "The arrays in a container array cannot be stored by value. Use an array with more dimensions instead"
+                )
+            if isinstance(stype, (Structure, Scalar)):
                 dtype = stype.dtype
             else:
                 dtype = dtypes.pointer(stype.dtype)
@@ -889,6 +904,7 @@ class ContainerArray(Array):
             start_offset,
             optional,
             pool,
+            byval,
         )
 
     @classmethod
@@ -1116,6 +1132,19 @@ class Structure(Data):
         to_json=_arrays_to_json,
     )
     name = Property(dtype=str, category="General", desc="Structure type name")
+    packed = Property(dtype=bool, default=False, category="Memory", desc="Whether there is no padding between members")
+    byval = Property(
+        dtype=bool,
+        default=False,
+        category="Memory",
+        desc="Whether the structure is stored by value, rather than as a pointer to the structure",
+    )
+    opaque = Property(
+        dtype=bool,
+        default=False,
+        category="General",
+        desc="Whether only the name of the structure type is known. Such structures can only be used through pointers.",
+    )
 
     def __init__(
         self,
@@ -1126,8 +1155,16 @@ class Structure(Data):
         location: dict[str, str] = None,
         lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Automatic,
         debuginfo: dtypes.DebugInfo = None,
+        packed: bool = False,
+        byval: bool = False,
+        opaque: bool = False,
     ):
+        if opaque and (members or byval):
+            raise ValueError(f'The opaque structure "{name}" cannot have members or be stored by value')
 
+        self.packed = packed
+        self.byval = byval
+        self.opaque = opaque
         self.members = OrderedDict(members)
         for k, v in self.members.items():
             if isinstance(v, dtypes.typeclass):
@@ -1141,10 +1178,15 @@ class Structure(Data):
         for k, v in self.members.items():
             if isinstance(v, Structure):
                 symbols |= v.free_symbols
-                fields_and_types[k] = (v.dtype, str(v.total_size))
+                fields_and_types[k] = v.dtype if v.byval else (v.dtype, str(v.total_size))
             elif isinstance(v, Array):
                 symbols |= v.free_symbols
-                fields_and_types[k] = (dtypes.pointer(v.dtype), str(_prod(v.shape)))
+                if v.byval:
+                    if symbolic.issymbolic(v.total_size):
+                        raise ValueError(f'Member "{k}" cannot be stored by value, its size {v.total_size} is symbolic')
+                    fields_and_types[k] = dtypes.fixedlenarray(v.dtype, int(v.total_size))
+                else:
+                    fields_and_types[k] = (dtypes.pointer(v.dtype), str(_prod(v.shape)))
             elif isinstance(v, Scalar):
                 symbols |= v.free_symbols
                 fields_and_types[k] = v.dtype
@@ -1168,8 +1210,11 @@ class Structure(Data):
         #     else:
         #         fields_and_types[str(s)] = dtypes.int32
 
-        dtype = dtypes.pointer(dtypes.struct(name, **fields_and_types))
-        dtype.base_type.__descriptor__ = self
+        struct_type = dtypes.struct(name, **fields_and_types)
+        struct_type.packed = packed
+        struct_type.opaque = opaque
+        struct_type.__descriptor__ = self
+        dtype = struct_type if byval else dtypes.pointer(struct_type)
         shape = (1,)
         super().__init__(dtype, shape, transient, storage, location, lifetime, debuginfo)
 
@@ -1276,6 +1321,8 @@ class Structure(Data):
             return False
         if self.members.keys() != other.members.keys():
             return False
+        if (self.packed, self.byval, self.opaque) != (other.packed, other.byval, other.opaque):
+            return False
         # Convert the mapping once rather than in every member
         replacements = symbolic.symbol_replacements(symbol_mapping)
         return all(v.is_equivalent(other.members[k], replacements) for k, v in self.members.items())
@@ -1289,7 +1336,16 @@ class Structure(Data):
 
     def clone(self):
         return Structure(
-            self.members, self.name, self.transient, self.storage, self.location, self.lifetime, self.debuginfo
+            self.members,
+            self.name,
+            self.transient,
+            self.storage,
+            self.location,
+            self.lifetime,
+            self.debuginfo,
+            self.packed,
+            self.byval,
+            self.opaque,
         )
 
     # NOTE: Like scalars?
@@ -1308,12 +1364,16 @@ class Structure(Data):
         # Import here to avoid circular import
         from dace.data.ctypes_interop import make_ctypes_argument
 
-        struct_type: dtypes.struct = self.dtype.base_type
+        struct_type: dtypes.struct = self.dtype if self.byval else self.dtype.base_type
         struct_ctype = struct_type.as_ctypes()
 
         def _make_arg(arg: Any, expected_type: Data, name: str) -> Any:
             if isinstance(expected_type, Structure):
-                return ctypes.pointer(expected_type.make_argument_from_object(arg))
+                struct_argument = expected_type.make_argument_from_object(arg)
+                return struct_argument if expected_type.byval else ctypes.pointer(struct_argument)
+            if isinstance(expected_type, Array) and expected_type.byval:
+                elements = np.ascontiguousarray(arg, dtype=expected_type.dtype.as_numpy_dtype())
+                return expected_type.dtype.as_ctypes().__mul__(expected_type.total_size).from_buffer_copy(elements)
             return make_ctypes_argument(arg, expected_type, name)
 
         args = {
@@ -1380,6 +1440,8 @@ class View:
                 location=viewed_container.location,
                 lifetime=dtypes.AllocationLifetime.Automatic,
                 debuginfo=debuginfo,
+                packed=viewed_container.packed,
+                opaque=viewed_container.opaque,
             )
         elif isinstance(viewed_container, ContainerArray):
             result = ContainerView(
@@ -1455,8 +1517,12 @@ class Reference:
             result.__class__ = ContainerArrayReference
         elif isinstance(viewed_container, Structure):
             result.__class__ = StructureReference
+            if result.byval:  # References are pointers
+                result.byval = False
+                result.dtype = dtypes.pointer(result.dtype)
         elif isinstance(viewed_container, Array):
             result.__class__ = ArrayReference
+            result.byval = False
         elif isinstance(viewed_container, Scalar):
             result = ArrayReference(
                 dtype=viewed_container.dtype,
@@ -1563,6 +1629,7 @@ class ContainerView(ContainerArray, View):
         start_offset=None,
         optional=None,
         pool=False,
+        byval=False,
     ):
         shape = [1] if shape is None else shape
         super().__init__(
@@ -1582,6 +1649,7 @@ class ContainerView(ContainerArray, View):
             start_offset,
             optional,
             pool,
+            byval,
         )
 
     def validate(self):

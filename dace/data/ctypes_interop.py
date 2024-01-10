@@ -133,13 +133,17 @@ def make_ctypes_argument(
     elif result is None and isinstance(argtype, Array):
         result = ctypes.c_void_p(0)
 
+    # Structures that are passed by value
+    if isinstance(argtype, Structure) and argtype.byval and isinstance(result, ctypes._Pointer):
+        result = result.contents
+
     # Retain only the element datatype for upcoming checks and casts
     actype = argtype.dtype.as_ctypes()
 
     try:
         if dtypes.is_array(result):  # `c_void_p` is subclass of `ctypes._SimpleCData`.
             result = ctypes.c_void_p(dtypes.array_interface_ptr(result, argtype.storage))
-        elif not isinstance(result, (ctypes._SimpleCData, ctypes._Pointer)):
+        elif not isinstance(result, (ctypes._SimpleCData, ctypes._Pointer, actype)):
             result = actype(result)
         else:
             pass
