@@ -550,46 +550,12 @@ def nest_state_subgraph(
     return nested_sdfg
 
 
-def state_fission(
-    subgraph: graph.SubgraphView,
-    label: str | None = None,
-    allow_isolated_nodes: bool = True,
-) -> SDFGState:
-    """Splits the state into two connected states such that `subgraph` is located in the first/top state.
-
-    The function will create a new state before the state in which `subgraph` is located in, this
-    new state is also returned. Then the function will then distribute the dataflow onto these two
-    states. In general it will move the dataflow defined by `subgraph`, together with all its
-    dependencies into the first/top state and the rest will be in the second state (which is the
-    current state).
-    Beside the dependencies of `subgraph` the function might also move nodes located downstream of
-    `subgraph` into the first state. The first reason is that the "cut" at that location is not
-    possible, i.e. there must be a non view AccessNode to transmit data from the first to the
-    second state. Another reason is that the function maintains the number of "writing nodes", i.e
-    AccessNodes with incoming connections, this behaviour is analogous to `isolate_nested_sdfg()`.
-    Another reason why more nodes are moved to the first state are scopes. It is only possible to
-    split a state at the top scope, not as an example, within a Map. Thus if a node inside `subgraph`
-    if not at the global scope the function will include its containing state. Thus if you only
-    pass a Tasklet, with a Map, as `subgraph` then the function will add the surrounding Map
-    to the first state as well.
-
-    Note, the split might result in a state where nodes become isolated inside a state. By default
-    the function allows this to happen in either state. However, it will cause a validation error.
-    By  setting `allow_isolated_nodes` to `False` the function will remove all isolated nodes in
-    both states.
+def nodes_before_state_fission(subgraph: graph.SubgraphView) -> tuple[set[nodes.Node], set[nodes.Node]]:
+    """
+    Finds the nodes that ``state_fission`` would put into the first state, without changing the state.
 
     :param subgraph: The graph that describes the split location.
-    :param label: The label to use for the new state.
-    :param allow_isolated_nodes: If `True`, the default, then the function might create isolated
-        nodes. If it is `False` all isolated nodes will be removed after the split in both states.
-
-    :return: The newly created state that is located before the one containing `subgraph`.
-
-    :note: Currently scopes are not handled, if for example `subgraph` only contains a Tasklet from
-        inside a Map, then the function will add all dependencies, i.e. the MapEntry, but will
-        most likely fail to pick up the MapExit.
-
-    :todo: Handle partial Map scopes.
+    :return: A tuple of the nodes that would only be in the first state, and the access nodes that would be in both.
     """
     state: SDFGState = subgraph.graph
     sdfg: SDFG = state.sdfg
@@ -680,6 +646,54 @@ def state_fission(
     assert all(all(iedge.src in first_nodes for iedge in state.in_edges(bnode)) for bnode in boundary_nodes)
     assert boundary_nodes.isdisjoint(pure_first_nodes)
     assert boundary_nodes.union(pure_first_nodes) == first_nodes
+
+    return pure_first_nodes, boundary_nodes
+
+
+def state_fission(
+    subgraph: graph.SubgraphView,
+    label: str | None = None,
+    allow_isolated_nodes: bool = True,
+) -> SDFGState:
+    """Splits the state into two connected states such that `subgraph` is located in the first/top state.
+
+    The function will create a new state before the state in which `subgraph` is located in, this
+    new state is also returned. Then the function will then distribute the dataflow onto these two
+    states. In general it will move the dataflow defined by `subgraph`, together with all its
+    dependencies into the first/top state and the rest will be in the second state (which is the
+    current state).
+    Beside the dependencies of `subgraph` the function might also move nodes located downstream of
+    `subgraph` into the first state. The first reason is that the "cut" at that location is not
+    possible, i.e. there must be a non view AccessNode to transmit data from the first to the
+    second state. Another reason is that the function maintains the number of "writing nodes", i.e
+    AccessNodes with incoming connections, this behaviour is analogous to `isolate_nested_sdfg()`.
+    Another reason why more nodes are moved to the first state are scopes. It is only possible to
+    split a state at the top scope, not as an example, within a Map. Thus if a node inside `subgraph`
+    if not at the global scope the function will include its containing state. Thus if you only
+    pass a Tasklet, with a Map, as `subgraph` then the function will add the surrounding Map
+    to the first state as well.
+
+    Note, the split might result in a state where nodes become isolated inside a state. By default
+    the function allows this to happen in either state. However, it will cause a validation error.
+    By  setting `allow_isolated_nodes` to `False` the function will remove all isolated nodes in
+    both states.
+
+    :param subgraph: The graph that describes the split location.
+    :param label: The label to use for the new state.
+    :param allow_isolated_nodes: If `True`, the default, then the function might create isolated
+        nodes. If it is `False` all isolated nodes will be removed after the split in both states.
+
+    :return: The newly created state that is located before the one containing `subgraph`.
+
+    :note: Currently scopes are not handled, if for example `subgraph` only contains a Tasklet from
+        inside a Map, then the function will add all dependencies, i.e. the MapEntry, but will
+        most likely fail to pick up the MapExit.
+
+    :todo: Handle partial Map scopes.
+    """
+    state: SDFGState = subgraph.graph
+    pure_first_nodes, boundary_nodes = nodes_before_state_fission(subgraph)
+    first_nodes = pure_first_nodes | boundary_nodes
 
     if len(first_nodes) == 1:
         warnings.warn(
