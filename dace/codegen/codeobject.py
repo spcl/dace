@@ -9,7 +9,11 @@ from dace.properties import DictProperty, Property, SetProperty, make_properties
 @make_properties
 class CodeObject:
     name = Property(dtype=str, category="Code Generation", desc="Filename to use")
-    code = Property(dtype=str, category="Code Generation", desc="The code attached to this object")
+    code = Property(
+        dtype=object,
+        category="Code Generation",
+        desc="The code attached to this object, as a string or as bytes (e.g., the contents of an object file)",
+    )
     language = Property(
         dtype=str, category="Code Generation", desc="Language used for this code (same " + "as its file extension)"
     )
@@ -64,7 +68,9 @@ class CodeObject:
         #   overwrite the source map, thus it was moved to `generate_program_folder()`.
 
     @property
-    def clean_code(self):
+    def clean_code(self) -> str | bytes:
+        if isinstance(self.code, bytes):
+            return self.code
         return re.sub(r"[ \t]*////__(DACE:|CODEGEN;)[^\n]*", "", self.code)
 
     def create_source_map(self, sdfg: "dace.SDFG") -> None:

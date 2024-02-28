@@ -66,6 +66,7 @@ LAUNCHER_RANK_VARS = (
 )
 
 if TYPE_CHECKING:
+    from dace.codegen.codeobject import CodeObject
     from dace.codegen.compiled_sdfg import CompiledSDFG
     from dace.codegen.instrumentation.data.data_report import InstrumentedDataReport
     from dace.codegen.instrumentation.report import InstrumentationReport
@@ -2784,7 +2785,13 @@ class SDFG(ControlFlowRegion):
         dll = cs.ReloadableDLL(binary_filename)
         return dll.is_loaded()
 
-    def compile(self, output_file=None, validate=True, return_program_handle=True) -> "CompiledSDFG":
+    def compile(
+        self,
+        output_file=None,
+        validate=True,
+        return_program_handle=True,
+        additional_code_obj: "list[CodeObject] | None" = None,
+    ) -> "CompiledSDFG":
         """Compiles a runnable binary from this SDFG.
 
         :param output_file: If not None, copies the output library file to
@@ -2792,6 +2799,7 @@ class SDFG(ControlFlowRegion):
         :param validate: If True, validates the SDFG prior to generating
                          code.
         :param return_program_handle: If False, does not load the generated library.
+        :param additional_code_obj: If not None, also compiles (or links, for object files) these code objects.
         :return: A callable CompiledSDFG object, or None if ``return_program_handle=False``.
         """
 
@@ -2857,6 +2865,9 @@ class SDFG(ControlFlowRegion):
                 self.save(fpath, compress=True)
                 print(f"Failing SDFG saved for inspection in {os.path.abspath(fpath)}")
                 raise
+
+            if additional_code_obj is not None:
+                program_objects.extend(additional_code_obj)
 
             # Generate the program folder and write the source files
             program_folder = compiler.generate_program_folder(
