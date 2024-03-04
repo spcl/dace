@@ -261,6 +261,11 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
             for node in block.nodes():
                 if isinstance(node, nodes.CodeNode) and not isinstance(node, (nodes.NestedSDFG, nodes.LibraryNode)):
                     taken.update(node.in_connectors, node.out_connectors)
+        # Global variables keep their names
+        for name in nsdfg_node.unconnected_global_variables() & nsdfg.arrays.keys():
+            transients[name] = name
+            if name not in sdfg.arrays:
+                sdfg.add_datadesc(name, nsdfg.arrays[name])
         for nstate in nsdfg.states():
             for node in nstate.nodes():
                 if isinstance(node, nodes.AccessNode):

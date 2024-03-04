@@ -1146,6 +1146,21 @@ def get_all_view_edges(state: SDFGState, view: nd.AccessNode) -> list[gr.MultiCo
     return result
 
 
+def is_global_variable(sdfg: SDFG, name: str) -> bool:
+    """
+    Returns whether a data container is a global variable of the generated code, i.e., has the ``Global`` lifetime.
+    This excludes the arguments of nested SDFGs, which may be copies of descriptors of global variables.
+
+    :param sdfg: The SDFG that contains the data container.
+    :param name: The name of the data container.
+    """
+    name = name.split(".")[0]  # Members of structures have the lifetime of the structure
+    if sdfg.arrays[name].lifetime is not dtypes.AllocationLifetime.Global:
+        return False
+    node = sdfg.parent_nsdfg_node
+    return node is None or (name not in node.in_connectors and name not in node.out_connectors)
+
+
 def get_view_edge(state: SDFGState, view: nd.AccessNode) -> gr.MultiConnectorEdge[mm.Memlet]:
     """
     Given a view access node, returns the
@@ -1483,7 +1498,7 @@ def _transients_in_scope(sdfg, outer_scope, scope_dict, include_nested):
     while scopes:
         scope = scopes.pop()
         for node in scope_dict[scope]:
-            if isinstance(node, nd.AccessNode) and sdfg.arrays[node.data].transient:
+            if isinstance(node, nd.AccessNode) and sdfg.arrays[node.data].is_private:
                 transients.add(node.data)
             if isinstance(node, nd.EntryNode) and node is not scope and include_nested:
                 # "Recurse" into nested scopes

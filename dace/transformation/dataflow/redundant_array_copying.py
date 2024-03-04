@@ -31,7 +31,7 @@ class RedundantArrayCopyingIn(pm.SingleStateTransformation):
             return False
 
         # Make sure that the removal candidates are transient
-        if not (in_array.desc(sdfg).transient and med_array.desc(sdfg).transient):
+        if not (in_array.desc(sdfg).is_private and med_array.desc(sdfg).is_private):
             return False
 
         # Make sure that both arrays are using the same storage location
@@ -90,12 +90,12 @@ class RedundantArrayCopying(pm.SingleStateTransformation):
             return False
 
         # Make sure that the removal candidate is a transient variable
-        if not permissive and not out_array.desc(sdfg).transient:
+        if not permissive and not out_array.desc(sdfg).is_private:
             return False
 
         # Make sure that the middle access node is not transient. We do this to ensure that everything copied from
         # B -> A is either copied in from A, or uninitialized memory.
-        if not permissive and not med_array.desc(sdfg).transient:
+        if not permissive and not med_array.desc(sdfg).is_private:
             return False
 
         # Make sure that both arrays are using the same storage location
@@ -147,7 +147,7 @@ class RedundantArrayCopying(pm.SingleStateTransformation):
                 med_out_edges += 1
 
         # Finally, med_array node
-        if med_array.desc(sdfg).transient and med_edges == med_out_edges:
+        if med_array.desc(sdfg).is_private and med_edges == med_out_edges:
             for e in graph.edges_between(in_array, med_array):
                 graph.remove_edge(e)
             graph.remove_node(med_array)

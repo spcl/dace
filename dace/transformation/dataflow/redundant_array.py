@@ -292,8 +292,8 @@ class RedundantArray(pm.SingleStateTransformation):
         if graph.in_degree(in_array) == 0:
             return False
 
-        # Make sure that the candidate is a transient variable
-        if not in_desc.transient:
+        # Make sure that the candidate is a transient variable that nothing else can access
+        if not in_desc.is_private:
             return False
 
         # Skip structure views
@@ -847,8 +847,8 @@ class RedundantSecondArray(pm.SingleStateTransformation):
         if graph.in_degree(out_array) != 1:
             return False
 
-        # Make sure that the candidate is a transient variable
-        if not out_desc.transient:
+        # Make sure that the candidate is a transient variable that nothing else can access
+        if not out_desc.is_private:
             return False
 
         # Skip structure views

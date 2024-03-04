@@ -249,6 +249,120 @@ def validate_control_flow_region(
     _no_writes_to_scalars_or_arrays_on_interstate_edges(sdfg)
 
 
+def validate_global_variables(sdfg: "dace.sdfg.SDFG") -> dict[str, tuple["dace.sdfg.SDFG", "dace.data.Data"]]:
+    """
+    Verifies and collects the data containers with ``Global`` lifetime in an SDFG and its nested SDFGs.
+
+    A global variable has a constant size and is stored in host memory. As its name is used as-is in the generated code,
+    the name refers to the same variable everywhere: all its containers have to agree, and nothing else may have the
+    name, except for arguments of nested SDFGs to which the variable is passed.
+
+    :param sdfg: The top-level SDFG.
+    :return: A dictionary that maps the names of global variables to the first SDFG that uses them and the descriptor.
+    :raises InvalidSDFGError: If a global variable is invalid.
+    """
+    # Avoid import loops
+    from dace import data as dt
+    from dace.sdfg import utils as sdutil
+
+    def is_stored_by_value(desc: dt.Data) -> bool:
+        """Whether structures, and all of their members, are stored by value."""
+        if not isinstance(desc, dt.Structure):
+            return True
+        return desc.byval and all(
+            isinstance(member, dt.Scalar)
+            or (isinstance(member, (dt.Array, dt.Structure)) and member.byval and is_stored_by_value(member))
+            for member in desc.members.values()
+        )
+
+    result: dict[str, tuple[dace.sdfg.SDFG, dt.Data]] = {}
+    if not any(desc.lifetime is dtypes.AllocationLifetime.Global for _, _, desc in sdfg.arrays_recursive()):
+        return result
+
+    all_sdfgs = list(sdfg.all_sdfgs_recursive())
+    for nsdfg in all_sdfgs:
+        for name, desc in nsdfg.arrays.items():
+            if not sdutil.is_global_variable(nsdfg, name):
+                continue
+            supported = isinstance(desc, (dt.Array, dt.Scalar, dt.Structure))
+            if not supported or isinstance(desc, (dt.View, dt.Reference)) or not is_stored_by_value(desc):
+                raise InvalidSDFGError(
+                    f'Global container "{name}" is a {type(desc).__name__}. Only arrays, scalars, and structures that '
+                    "are stored by value, including their members, can be global variables",
+                    nsdfg,
+                    None,
+                )
+            if isinstance(desc, dt.Array) and symbolic.issymbolic(desc.total_size, sdfg.constants):
+                raise InvalidSDFGError(
+                    f'Global container "{name}" has the symbolic size {desc.total_size}, but the size of a global '
+                    "variable must be constant. Use the Persistent lifetime to keep data between calls",
+                    nsdfg,
+                    None,
+                )
+            if isinstance(desc, dt.Array) and desc.start_offset != 0:
+                raise InvalidSDFGError(f'Global container "{name}" cannot have a start offset', nsdfg, None)
+            if desc.storage not in (
+                dtypes.StorageType.Default,
+                dtypes.StorageType.CPU_Heap,
+                dtypes.StorageType.Register,
+            ):
+                raise InvalidSDFGError(
+                    f'Global container "{name}" has the storage {desc.storage}, but global variables are always in '
+                    "host memory. Use the Persistent lifetime to keep data in other types of memory between calls",
+                    nsdfg,
+                    None,
+                )
+            if name not in result:
+                result[name] = (nsdfg, desc)
+                continue
+
+            first_sdfg, first = result[name]
+            if first.transient != desc.transient:
+                difference = "only one of them defines the variable (is transient)"
+            elif (
+                type(first) is not type(desc)
+                or first.dtype != desc.dtype
+                or first.total_size != desc.total_size
+                or first.alignment != desc.alignment
+                or not first.is_equivalent(desc)
+            ):
+                difference = f"their descriptors differ: {first} and {desc}"
+            else:
+                continue
+            raise InvalidSDFGError(
+                f'The global container "{name}" is defined differently in the SDFGs "{first_sdfg.name}" and '
+                f'"{nsdfg.name}": {difference}',
+                nsdfg,
+                None,
+            )
+
+    for nsdfg in all_sdfgs:
+        for name, (first_sdfg, _) in result.items():
+            if name in nsdfg.arrays:
+                if sdutil.is_global_variable(nsdfg, name):
+                    continue
+                node = nsdfg.parent_nsdfg_node
+                if node is not None and (name in node.in_connectors or name in node.out_connectors):
+                    if all(edge.data.data == name for edge in nsdfg.parent.edges_by_connector(node, name)):
+                        continue
+                    kind = "an argument that receives other data"
+                else:
+                    kind = "another container"
+            elif name in nsdfg.symbols:
+                kind = "a symbol"
+            elif name in nsdfg.constants_prop:
+                kind = "a constant"
+            else:
+                continue
+            raise InvalidSDFGError(
+                f'"{name}" is a global container in the SDFG "{first_sdfg.name}", but is {kind} in the SDFG '
+                f'"{nsdfg.name}". The names of global variables must be unique',
+                nsdfg,
+                None,
+            )
+    return result
+
+
 def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context: bool):
     """Verifies the correctness of an SDFG by applying multiple tests.
 
@@ -264,6 +378,7 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
     """
     # Avoid import loop
     from dace import data as dt
+    from dace.sdfg import utils as sdutil
     from dace.sdfg.scope import is_devicelevel_gpu
     from dace.sdfg.state import ConditionalBlock
 
@@ -415,7 +530,11 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
                     sdfg,
                     None,
                 )
-            if desc.lifetime.outlives_call and desc.storage == dtypes.StorageType.Register:
+            if (
+                desc.lifetime.outlives_call
+                and desc.lifetime is not dtypes.AllocationLifetime.Global
+                and desc.storage == dtypes.StorageType.Register
+            ):
                 raise InvalidSDFGError(
                     f"Array {name} cannot be both persistent/external and use Register as "
                     "storage type. Please use a different storage location.",
@@ -423,8 +542,19 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
                     None,
                 )
 
+        if sdfg.parent_sdfg is None:
+            validate_global_variables(sdfg)
+
         # Check if SDFG is located within a GPU kernel
         context["in_gpu"] = is_devicelevel_gpu(sdfg, None, None)
+        if context["in_gpu"]:
+            for name in sdfg.arrays:
+                if sdutil.is_global_variable(sdfg, name):
+                    raise InvalidSDFGError(
+                        f'The global variable "{name}" is in host memory and cannot be accessed in a GPU kernel',
+                        sdfg,
+                        None,
+                    )
 
         initialized_transients = {"__pystate"}
         initialized_transients.update(sdfg.constants_prop.keys())
@@ -750,8 +880,9 @@ def validate_state(
                     arr.transient
                     and state.in_degree(node) == 0
                     and state.out_degree(node) > 0
-                    # Streams do not need to be initialized
+                    # Streams and global variables do not need to be initialized
                     and not isinstance(arr, dt.Stream)
+                    and not sdutil.is_global_variable(sdfg, node.data)
                 ):
                     if node.setzero == False:
                         warnings.warn(f'WARNING: Use of uninitialized transient "{node.data}" in state "{state.label}"')
@@ -768,6 +899,7 @@ def validate_state(
                     not arr.transient
                     and node_data not in nsdfg_node.in_connectors
                     and node_data not in nsdfg_node.out_connectors
+                    and not sdutil.is_global_variable(sdfg, node_data)
                 ):
                     raise InvalidSDFGNodeError(
                         f'Data descriptor "{node_data}" is not transient and used in a nested SDFG, '

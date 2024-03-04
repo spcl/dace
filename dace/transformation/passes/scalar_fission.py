@@ -53,7 +53,7 @@ class ScalarFission(ppl.Pass):
                 continue
 
             # Don't rename anything that's not transient, as it may be used externally.
-            if not desc.transient:
+            if not desc.is_private:
                 continue
 
             # Versioning gives each access ONE name, so an access in two scopes (a read after a

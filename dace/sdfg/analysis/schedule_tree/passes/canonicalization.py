@@ -300,7 +300,7 @@ def remove_dead_assignments(stree: tn.ScheduleTreeScope) -> int:
             if isinstance(node, tn.AssignNode):
                 return assigned[0] not in in_descriptors
             desc = containers.get(assigned[0], None)
-            return desc is not None and desc.transient and desc.total_size == 1
+            return desc is not None and desc.is_private and desc.total_size == 1
 
         count = 0
         for scope in [n for n in stree.preorder_traversal() if isinstance(n, tn.ScheduleTreeScope)]:

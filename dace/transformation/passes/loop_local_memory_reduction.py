@@ -428,7 +428,7 @@ class LoopLocalMemoryReduction(ppl.Pass):
 
     def _apply_for_array(self, array_name: str, sdfg: sd.SDFG, loop: LoopRegion, changing_syms: set[str]) -> bool:
         # Must be transient (otherwise it's observable)
-        if not sdfg.arrays[array_name].transient:
+        if not sdfg.arrays[array_name].is_private:
             return
 
         # Views and References are not supported

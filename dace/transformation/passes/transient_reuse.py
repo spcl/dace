@@ -39,7 +39,7 @@ class TransientReuse(ppl.Pass):
         arrays = {}
         for a in sdfg.arrays:
             memory_before += sdfg.arrays[a].total_size_in_bytes
-            if sdfg.arrays[a].transient:
+            if sdfg.arrays[a].is_private:
                 arrays[a] = 0
 
         # only consider transients appearing in one single state

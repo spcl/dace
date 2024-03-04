@@ -1720,7 +1720,7 @@ class SDFG(ControlFlowRegion):
         The arguments follow the following order:
         <sorted data arguments>, <sorted scalar arguments>.
         Data arguments are all the non-transient data containers in the
-        SDFG; and scalar arguments are all the non-transient scalar data
+        SDFG, except for global variables; and scalar arguments are all the non-transient scalar data
         containers and free symbols (see ``SDFG.free_symbols``). This structure
         will create a sorted list of pointers followed by a sorted list of PoDs
         and structs.
@@ -1728,17 +1728,16 @@ class SDFG(ControlFlowRegion):
         :return: An ordered dictionary of (name, data descriptor type) of all
                  the arguments, sorted as defined here.
         """
-        # Start with data descriptors
+        from dace.sdfg.utils import is_global_variable  # Avoid import loop
+
+        # Start with data descriptors. Global variables are accessed directly
+        arguments = {k: v for k, v in self.arrays.items() if not v.transient and not is_global_variable(self, k)}
         if scalars_only:
             data_args = {}
         else:
-            data_args = {k: v for k, v in self.arrays.items() if not v.transient and not isinstance(v, dt.Scalar)}
+            data_args = {k: v for k, v in arguments.items() if not isinstance(v, dt.Scalar)}
 
-        scalar_args = {
-            k: v
-            for k, v in self.arrays.items()
-            if not v.transient and isinstance(v, dt.Scalar) and not k.startswith("__dace")
-        }
+        scalar_args = {k: v for k, v in arguments.items() if isinstance(v, dt.Scalar) and not k.startswith("__dace")}
 
         # Add global free symbols used in the generated code to scalar arguments
         free_symbols = free_symbols if free_symbols is not None else self.used_symbols(all_symbols=False)

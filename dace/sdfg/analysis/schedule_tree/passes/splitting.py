@@ -334,7 +334,7 @@ def _local_renames(a: tn.MapScope, b: tn.MapScope, index: AccessIndex) -> dict[s
             return None
     for y, x in renames.items():
         if x in renames or not all(
-            n in containers and containers[n].transient and not index.used_outside(s, n) for n, s in ((x, a), (y, b))
+            n in containers and containers[n].is_private and not index.used_outside(s, n) for n, s in ((x, a), (y, b))
         ):
             return None
     return renames if len(set(renames.values())) == len(renames) else None

@@ -232,7 +232,7 @@ class PromoteScalarOutputsToArrays(ppl.Pass):
     def needs_promotion(self, sdfg: SDFG, name: str) -> bool:
         """Whether ``name`` is a scalar its target cannot use as-is."""
         desc = sdfg.arrays[name]
-        if not isinstance(desc, data.Scalar):
+        if not isinstance(desc, data.Scalar) or desc.lifetime is dtypes.AllocationLifetime.Global:
             return False
         if not self.gpu:
             return not desc.transient and descriptor_is_written(sdfg, name)

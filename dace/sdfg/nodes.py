@@ -841,9 +841,26 @@ class NestedSDFG(CodeNode):
 
         return ret
 
+    def unconnected_global_variables(self) -> set[str]:
+        """
+        Returns the names of the global variables that are used in the nested SDFG (and in SDFGs nested in it) without
+        being passed to this node.
+        """
+        connectors = self.in_connectors.keys() | self.out_connectors.keys()
+        result: set[str] = set()
+        for nsdfg, name, desc in self.sdfg.arrays_recursive():
+            if desc.lifetime is dtypes.AllocationLifetime.Global and name not in connectors:
+                node = nsdfg.parent_nsdfg_node
+                if name not in node.in_connectors and name not in node.out_connectors:
+                    result.add(name)
+        return result
+
     def has_side_effects(self, sdfg) -> bool:
-        """True if any nested node has side effects. ``sdfg`` unused: inner ones apply."""
-        return any(
+        """
+        True if any nested node has side effects, or if a nested SDFG uses global variables that are not passed to it,
+        as the edges of this node do not show such dependencies. ``sdfg`` unused: inner ones apply.
+        """
+        return bool(self.unconnected_global_variables()) or any(
             isinstance(node, CodeNode) and not isinstance(node, NestedSDFG) and node.has_side_effects(parent.sdfg)
             for node, parent in self.sdfg.all_nodes_recursive()
         )
@@ -965,7 +982,11 @@ class NestedSDFG(CodeNode):
                     )
 
             for dname, desc in self.sdfg.arrays.items():
-                if not desc.transient and dname not in connectors:
+                if (
+                    not desc.transient
+                    and dname not in connectors
+                    and desc.lifetime is not dtypes.AllocationLifetime.Global
+                ):
                     raise NameError(f'Data descriptor "{dname}" not found in nested SDFG connectors')
                 if dname in connectors and desc.transient:
                     raise NameError(f'"{dname}" is a connector but its corresponding array is transient')

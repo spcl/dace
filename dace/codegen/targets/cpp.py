@@ -278,6 +278,10 @@ def ptr(name: str, desc: data.Data, sdfg: SDFG = None, framecode: "DaCeCodeGener
             return f"__state->{name}"
         return name
 
+    # The names of global variables are used as they are, inside and outside the generated code
+    if desc.lifetime is dtypes.AllocationLifetime.Global:
+        return name
+
     # Special case: If memory is persistent and defined in this SDFG, add state
     # struct to name
     if desc.transient and desc.lifetime.outlives_call:

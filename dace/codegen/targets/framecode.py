@@ -31,6 +31,7 @@ from dace.sdfg.state import (
     SymbolResolver,
 )
 from dace.sdfg.type_inference import infer_expr_type
+from dace.sdfg.validation import validate_global_variables
 from dace.transformation.passes.analysis import FindReferenceSources, loop_analysis
 
 
@@ -901,6 +902,8 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             last_state_instance, last_node_instance = access_instances[sdfg.cfg_id].get(name, [(None, None)])[-1]
 
             # Cases
+            if top_lifetime is dtypes.AllocationLifetime.Global:
+                continue  # Defined outside of functions, see ``define_global_variables``
             if top_lifetime.outlives_call:
                 # Persistent memory is allocated in initialization code and
                 # exists in the library state structure
@@ -913,21 +916,6 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
 
                 if top_storage != dtypes.StorageType.CPU_ThreadLocal:  # If thread-local, skip struct entry
                     self.statestruct.append(definition)
-
-                self.to_allocate[top_sdfg].append((sdfg, first_state_instance, first_node_instance, True, True, True))
-                self.where_allocated[(sdfg, name)] = top_sdfg
-                continue
-            elif top_lifetime is dtypes.AllocationLifetime.Global:
-                # Global memory is allocated in the beginning of the program
-                # exists in the library state structure (to be passed along
-                # to the right SDFG)
-
-                # If unused, skip
-                if first_node_instance is None:
-                    continue
-
-                definition = desc.as_arg(name=f"__{sdfg.cfg_id}_{name}") + ";"
-                self.statestruct.append(definition)
 
                 self.to_allocate[top_sdfg].append((sdfg, first_state_instance, first_node_instance, True, True, True))
                 self.where_allocated[(sdfg, name)] = top_sdfg
@@ -1207,6 +1195,53 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             else:
                 self.where_allocated[(sdfg, name)] = cursdfg
 
+    def define_global_variables(self, sdfg: SDFG, global_stream: CodeIOStream) -> None:
+        """
+        Defines the transients with ``Global`` lifetime of an SDFG and its nested SDFGs as global variables, and declares
+        the other containers with this lifetime, which are defined outside of the generated code.
+
+        :param sdfg: The top-level SDFG.
+        :param global_stream: The stream to write the variables to.
+        """
+        # Also called if validation is turned off, as names that clash lead to wrong results rather than errors
+        for name, (_, desc) in validate_global_variables(sdfg).items():
+            if isinstance(desc, data.Array):
+                dtype = dtypes.pointer(desc.dtype)
+                defined_type = disp.DefinedType.Pointer
+                size = f"[{sym2cpp(desc.total_size)}]"
+            else:
+                dtype = desc.dtype
+                defined_type = (
+                    disp.DefinedType.Pointer if isinstance(dtype, dtypes.pointer) else disp.DefinedType.Scalar
+                )
+                size = ""
+            declaration = desc.dtype.as_arg(f"{name}{size}")
+            if desc.transient:
+                alignment = f" DACE_ALIGN({desc.alignment or 64})" if size and desc.alignment >= 0 else ""
+                global_stream.write(f"{declaration}{alignment};", sdfg)
+            else:
+                global_stream.write(f"extern {declaration};", sdfg)
+            self.dispatcher.defined_vars.add_global(name, defined_type, dtype)
+            self._define_members(name, desc)
+
+    def _define_members(self, name: str, desc: data.Data) -> None:
+        """Registers the members of a global variable that is a structure, including members of nested structures."""
+        from dace.codegen.targets.cpp import member_access  # Avoid import loop
+
+        if not isinstance(desc, data.Structure):
+            return
+        for member, member_desc in desc.members.items():
+            expression = member_access(name, desc, member)
+            if isinstance(member_desc, data.Array):
+                self.dispatcher.defined_vars.add_global(
+                    expression, disp.DefinedType.Pointer, dtypes.pointer(member_desc.dtype)
+                )
+            else:
+                is_pointer = isinstance(member_desc.dtype, dtypes.pointer)
+                defined_type = disp.DefinedType.Pointer if is_pointer else disp.DefinedType.Scalar
+                self.dispatcher.defined_vars.add_global(expression, defined_type, member_desc.dtype)
+                self._define_members(expression, member_desc)
+
     def allocate_arrays_in_scope(
         self,
         sdfg: SDFG,
@@ -1317,6 +1352,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         for instr in self._dispatcher.instrumentation.values():
             if instr is not None:
                 instr.on_sdfg_begin(sdfg, callsite_stream, global_stream, self)
+
+        if is_top_level:
+            self.define_global_variables(sdfg, global_stream)
 
         # Allocate outer-level transients
         self.allocate_arrays_in_scope(sdfg, sdfg, sdfg, global_stream, callsite_stream)

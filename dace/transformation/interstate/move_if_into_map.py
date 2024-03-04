@@ -253,7 +253,7 @@ def private_to_guard(match: GuardMatch) -> bool:
     enclosing = match.enclosing
     body_reads, body_writes = match.branch_state.read_and_write_sets()
     outside_reads, outside_syms = outside_guard(match)
-    if any(not enclosing.arrays[n].transient for n in match.locals):
+    if any(not enclosing.arrays[n].is_private for n in match.locals):
         return False
     # ``declare_guard_names`` drops the parent's value of an assigned symbol, which the guard may read
     if match.assigned & enclosing.parent_nsdfg_node.symbol_mapping.keys():

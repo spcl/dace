@@ -224,7 +224,9 @@ def set_default_schedule_and_storage_types(
         # Take care of remaining scalars without access nodes
         for aname, desc in scope.arrays.items():
             # If not transient in a nested SDFG, take storage from parent, regardless of current type
-            if not desc.transient and scope.parent_sdfg is not None:
+            if sdutil.is_global_variable(scope, aname):
+                desc.storage = _global_variable_storage(desc)
+            elif not desc.transient and scope.parent_sdfg is not None:
                 desc.storage = get_storage_from_parent(aname, scope)
             elif (desc.transient or scope.parent_sdfg is None) and desc.storage == dtypes.StorageType.Default:
                 # Indeterminate storage type, set to register
@@ -397,6 +399,11 @@ def _set_default_schedule_in_scope(
     return nested_scopes
 
 
+def _global_variable_storage(desc: data.Data) -> dtypes.StorageType:
+    """Returns the storage of a global variable, which does not depend on where it is used."""
+    return dtypes.StorageType.CPU_Heap if desc.storage == dtypes.StorageType.Default else desc.storage
+
+
 def _set_default_storage_in_scope(
     state: SDFGState,
     parent_node: nodes.Node | None,
@@ -431,8 +438,10 @@ def _set_default_storage_in_scope(
         if not isinstance(node, nodes.AccessNode):
             continue
         desc = node.desc(sdfg)
+        if sdutil.is_global_variable(sdfg, node.data):
+            desc.storage = _global_variable_storage(desc)
         # If not transient in a nested SDFG, take storage from parent, regardless of current type
-        if not desc.transient and sdfg.parent is not None:
+        elif not desc.transient and sdfg.parent is not None:
             desc.storage = get_storage_from_parent(node.data, sdfg)
         elif desc.storage == dtypes.StorageType.Default:
             if isinstance(desc, data.View):
@@ -454,8 +463,10 @@ def _set_default_storage_in_scope(
     for edge in scope_subgraph.edges():
         if not edge.data.is_empty():
             desc = sdfg.arrays[edge.data.data]
+            if sdutil.is_global_variable(sdfg, edge.data.data):
+                desc.storage = _global_variable_storage(desc)
             # If not transient in a nested SDFG, take storage from parent, regardless of current type
-            if not desc.transient and sdfg.parent is not None:
+            elif not desc.transient and sdfg.parent is not None:
                 desc.storage = get_storage_from_parent(edge.data.data, sdfg)
             elif desc.storage == dtypes.StorageType.Default:
                 desc.storage = child_storage

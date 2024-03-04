@@ -211,7 +211,10 @@ class AllocationLifetime(ExtensibleAttributeEnum):
 
     State = Scope(levels_up=-1)  #: Alias of ``Scope(levels_up=-1)``
     SDFG = Region(levels_up=-1)  #: Alias of ``Region(levels_up=-1)``
-    Global = auto()  #: Allocated throughout the entire program (outer SDFG)
+    #: A global variable of the generated code. Transients are defined in the generated code (and are zero at first), and
+    #: other containers refer to a variable that is defined elsewhere. All containers with the same name are the same
+    #: variable, which keeps its contents between calls, and is shared between all instances of a program.
+    Global = auto()
     Persistent = auto()  #: Allocated throughout multiple invocations (init/exit)
     External = auto()  #: Allocated and managed outside the generated code
 
@@ -246,12 +249,12 @@ class AllocationLifetime(ExtensibleAttributeEnum):
     @property
     def outlives_sdfg(self) -> bool:
         """Whether data exists before and after the SDFG that contains it runs (``Global``, ``Persistent``, ``External``)."""
-        return self is AllocationLifetime.Global or self.outlives_call
+        return self.outlives_call
 
     @property
     def outlives_call(self) -> bool:
-        """Whether data keeps its contents between calls of the compiled program (``Persistent``, ``External``)."""
-        return self is AllocationLifetime.Persistent or self is AllocationLifetime.External
+        """Whether data keeps its contents between calls of the program (``Global``, ``Persistent``, ``External``)."""
+        return self in (AllocationLifetime.Global, AllocationLifetime.Persistent, AllocationLifetime.External)
 
 
 @undefined_safe_enum

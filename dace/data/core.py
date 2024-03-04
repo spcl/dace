@@ -139,6 +139,14 @@ class Data:
     def toplevel(self):
         return not self.lifetime.is_automatic
 
+    @property
+    def is_private(self) -> bool:
+        """
+        Whether only the SDFG that contains this data can access it. This is true for transients, except for global
+        variables. Transformations may only remove, rename, or change the layout of private data.
+        """
+        return self.transient and self.lifetime is not dtypes.AllocationLifetime.Global
+
     def is_equivalent(self, other: "Data", symbol_mapping: SymbolMapping | None = None) -> bool:
         """
         Check for equivalence (shape and type) of two data descriptors.

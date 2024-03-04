@@ -161,7 +161,7 @@ def convert_diamonds_to_selects(
         for name in chain_written:
             desc = containers[name]
             outside = index.reads.get(name, 0) > inside[0].get(name, 0) + inside[1].get(name, 0)
-            if not desc.transient or outside:
+            if not desc.is_private or outside:
                 live.add(name)
         selected = [e for e in dict.fromkeys(written[0]) if e[0] in live]
         if sorted(selected) != sorted(e for e in dict.fromkeys(written[1]) if e[0] in live):

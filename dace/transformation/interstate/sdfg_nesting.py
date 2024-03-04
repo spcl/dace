@@ -195,6 +195,11 @@ class InlineSDFG(transformation.SingleStateTransformation):
         if len(nested_sdfg.sdfg.nodes()) != 1 or not isinstance(nested_sdfg.sdfg.nodes()[0], SDFGState):
             return False
 
+        # Within one state, nothing would order the accesses to global variables that are not passed to the nested SDFG.
+        # ``InlineMultistateSDFG`` moves such nested SDFGs to their own state.
+        if nested_sdfg.unconnected_global_variables():
+            return False
+
         # Ensure every connector has one incoming/outgoing edge and that it
         # is not empty
         in_connectors = set()
@@ -1018,7 +1023,7 @@ class InlineTransients(transformation.SingleStateTransformation):
             conn = e.src_conn if e.src is nsdfg else e.dst_conn
             desc = sdfg.arrays[e.data.data]
             # Needs to be transient
-            if not desc.transient:
+            if not desc.is_private:
                 continue
             # Needs to be allocated in "Automatic" or "Persistent" lifetime
             if not (desc.lifetime.is_automatic or desc.lifetime.outlives_call):

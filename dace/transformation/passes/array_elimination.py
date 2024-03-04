@@ -97,7 +97,7 @@ class ArrayElimination(ppl.Pass):
 
         # If node is completely removed from graph, erase data descriptor
         for aname, desc in list(sdfg.arrays.items()):
-            if not desc.transient:
+            if not desc.is_private:
                 continue
             if isinstance(desc, data.Structure) and len(desc.members) > 0:
                 continue

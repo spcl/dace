@@ -41,7 +41,7 @@ class BufferTiling(transformation.SingleStateTransformation):
                 return False
 
             # Check that buffers are transient.
-            if not sdfg.arrays[buf.data].transient:
+            if not sdfg.arrays[buf.data].is_private:
                 return False
 
             # Check that buffers have exactly 1 input and 1 output edge.

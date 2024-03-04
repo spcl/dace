@@ -534,7 +534,7 @@ def make_transients_persistent(
                 ):
                     continue
                 # Only convert arrays and scalars that are not registers
-                if not desc.transient or type(desc) not in {dt.Array, dt.Scalar}:
+                if not desc.is_private or type(desc) not in {dt.Array, dt.Scalar}:
                     not_persistent.add(dnode.data)
                     continue
                 if desc.storage == dtypes.StorageType.Register:

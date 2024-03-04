@@ -171,7 +171,7 @@ def nest_sdfg_subgraph(sdfg: SDFG, subgraph: SubgraphView, start: SDFGState | No
         used_elsewhere = names_used_in(sdfg)
 
         # Transients used nowhere else move into the nested SDFG; the other containers become its connectors
-        local_data = {n for n in read_set | write_set if sdfg.arrays[n].transient and n not in used_elsewhere}
+        local_data = {n for n in read_set | write_set if sdfg.arrays[n].is_private and n not in used_elsewhere}
         read_set = OrderedSet(sorted(read_set - local_data))
         write_set = OrderedSet(sorted(write_set - local_data))
         for name in read_set | write_set:
@@ -359,7 +359,7 @@ def nest_state_subgraph(
     subgraph_transients = set()
     for dname in data_in_subgraph:
         datadesc = sdfg.arrays[dname]
-        if datadesc.transient and dname not in other_nodes:
+        if datadesc.is_private and dname not in other_nodes:
             subgraph_transients.add(dname)
 
     # Collect data used in access nodes within subgraph (will be referenced in

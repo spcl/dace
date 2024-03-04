@@ -70,7 +70,7 @@ def opaque_scalar_names(sdfg: SDFG) -> set[str]:
             if isinstance(desc, dt.Scalar):
                 opaque.add(n.data)
     if sdfg.parent_sdfg is not None:
-        opaque |= {name for name, desc in sdfg.arrays.items() if isinstance(desc, dt.Scalar) and not desc.transient}
+        opaque |= {name for name, desc in sdfg.arrays.items() if isinstance(desc, dt.Scalar) and not desc.is_private}
     return opaque
 
 

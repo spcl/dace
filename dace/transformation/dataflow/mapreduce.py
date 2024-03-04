@@ -65,7 +65,7 @@ class MapReduceFusion(pm.SingleStateTransformation):
 
         # `shared_transients()` below only ever reports transients, so a non-transient `in_array`
         # passes every remaining check and silently loses the producer this fusion deletes.
-        if not sdfg.arrays[in_array.data].transient:
+        if not sdfg.arrays[in_array.data].is_private:
             return False
 
         # The init state below cannot write a View: the edge binding it to the viewed data lives in

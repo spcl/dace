@@ -206,7 +206,7 @@ class PredicateToIntegerArray(ppl.Pass):
         candidates = {
             name
             for name, desc in sdfg.arrays.items()
-            if desc.transient and desc.dtype == dtypes.bool_ and type(desc) is data.Array
+            if desc.is_private and desc.dtype == dtypes.bool_ and type(desc) is data.Array
         }
         # Per array: (tasklet, connector, is output) of every access
         accesses: dict[str, list[tuple[nodes.Tasklet, str, bool]]] = {name: [] for name in candidates}

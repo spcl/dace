@@ -40,7 +40,7 @@ class OTFMapFusion(transformation.SingleStateTransformation):
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         # General conditions
-        if not sdfg.arrays[self.array.data].transient:
+        if not sdfg.arrays[self.array.data].is_private:
             return False
         # Stream elements are pushed and popped in order, not indexed, so they cannot be recomputed on the fly
         if isinstance(sdfg.arrays[self.array.data], dt.Stream):
@@ -54,7 +54,7 @@ class OTFMapFusion(transformation.SingleStateTransformation):
         first_map_entry = graph.entry_node(self.first_map_exit)
         subgraph = graph.scope_subgraph(first_map_entry, include_entry=True, include_exit=True)
         for dnode in subgraph.data_nodes():
-            if not sdfg.arrays[dnode.data].transient:
+            if not sdfg.arrays[dnode.data].is_private:
                 return False
 
         # Condition: Equations solvable (dims(first map) <= dims(second map))
