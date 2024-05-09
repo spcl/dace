@@ -2,6 +2,7 @@
 """Tests the use of Reference data descriptors."""
 
 import json
+import re
 import tempfile
 
 import networkx as nx
@@ -9,7 +10,9 @@ import numpy as np
 import pytest
 
 import dace
+from dace.properties import CodeBlock
 from dace.sdfg import validation
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.helpers import modified_symbols_between
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.analysis import ControlFlowBlockReachability, FindReferenceSources, StateReachability
@@ -801,6 +804,165 @@ def test_ref2view_reconnection():
     assert np.allclose(B, ref)
 
 
+def _add_reference_set(state: dace.SDFGState, source: dace.nodes.AccessNode, name: str, memlet: str):
+    reference = state.add_access(name)
+    reference.add_in_connector("set")
+    state.add_edge(source, None, reference, "set", dace.Memlet(memlet))
+    return reference
+
+
+def test_consecutive_reference_sets():
+    """A tasklet sets a reference, from which another reference is set in the same state."""
+    sdfg = dace.SDFG("consecutive_reference_sets")
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_array("B", [20], dace.float64)
+    sdfg.add_reference("ref1", [10], dace.float64)
+    sdfg.add_reference("ref2", [5], dace.float64)
+    state = sdfg.add_state()
+    tasklet = state.add_tasklet("set_reference", {"b"}, {"r1"}, "r1 = b + 5")
+    ref1 = state.add_access("ref1")
+    ref1.add_in_connector("set")
+    state.add_edge(state.add_read("B"), None, tasklet, "b", dace.Memlet("B[0:20]"))
+    state.add_edge(tasklet, "r1", ref1, "set", dace.Memlet("ref1[0:10]"))
+    ref2 = _add_reference_set(state, ref1, "ref2", "ref1[1:6]")
+    state.add_edge(ref2, None, state.add_write("A"), None, dace.Memlet(data="ref2", subset="1", other_subset="7"))
+    A, B = np.random.rand(20), np.random.rand(20)
+    sdfg(A=A, B=B)
+    assert A[7] == B[7]
+
+
+@pytest.mark.parametrize("set_by_tasklet", (False, True))
+@pytest.mark.parametrize("num_views", (1, 2))
+def test_view_of_reference_in_the_same_state(set_by_tasklet, num_views):
+    """The view has to use the address to which the reference is set, and not the one from the start of the state."""
+    sdfg = dace.SDFG(f"view_of_reference_{set_by_tasklet}_{num_views}")
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_array("B", [5], dace.float64)
+    sdfg.add_reference("ref", [4, 5], dace.float64)
+    state = sdfg.add_state()
+    if set_by_tasklet:
+        tasklet = state.add_tasklet("set_reference", {"a"}, {"r"}, "r = a")
+        ref = state.add_access("ref")
+        ref.add_in_connector("set")
+        state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[0:20]"))
+        state.add_edge(tasklet, "r", ref, "set", dace.Memlet("ref[0:4, 0:5]"))
+    else:
+        ref = _add_reference_set(state, state.add_read("A"), "ref", "A[0:20]")
+    viewed = ref
+    for i in range(num_views):
+        sdfg.add_view(f"view{i}", [20], dace.float64)
+        view = state.add_access(f"view{i}")
+        memlet = dace.Memlet("ref[0:4, 0:5]" if i == 0 else f"view{i - 1}[0:20]")
+        state.add_edge(viewed, None, view, "views", memlet)
+        viewed = view
+    memlet = dace.Memlet(data=viewed.data, subset="5:10", other_subset="0:5")
+    state.add_edge(viewed, None, state.add_write("B"), None, memlet)
+    A, B = np.random.rand(20), np.zeros(5)
+    sdfg(A=A, B=B)
+    assert np.array_equal(B, A[5:10])
+
+
+@pytest.mark.parametrize("through", ("reference", "view", "tasklet"))
+def test_referenced_data_stays_allocated(through):
+    """A transient is only accessed in the first state, but a reference to it is used in another one."""
+    sdfg = dace.SDFG(f"referenced_data_stays_allocated_{through}")
+    N = dace.symbol("N")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_transient("tmp", [N], dace.float64, storage=dace.StorageType.CPU_Heap)
+    sdfg.add_reference("ref", [N], dace.float64)
+    first = sdfg.add_state()
+    second = sdfg.add_state_after(first)
+    tmp = first.add_access("tmp")
+    first.add_nedge(first.add_read("A"), tmp, dace.Memlet("A[0:N]"))
+    if through == "reference":
+        sdfg.add_reference("other", [N], dace.float64)
+        source = _add_reference_set(first, tmp, "other", "tmp[0:N]")
+        _add_reference_set(first, source, "ref", "other[0:N]")
+    elif through == "view":
+        sdfg.add_view("view", [N], dace.float64)
+        source = first.add_access("view")
+        first.add_edge(tmp, None, source, "views", dace.Memlet("tmp[0:N]"))
+        _add_reference_set(first, source, "ref", "view[0:N]")
+    else:
+        tasklet = first.add_tasklet("set_reference", {"a": dace.pointer(dace.float64)}, {"r"}, "r = a")
+        ref = first.add_access("ref")
+        ref.add_in_connector("set")
+        first.add_edge(tmp, None, tasklet, "a", dace.Memlet("tmp[0:N]"))
+        first.add_edge(tasklet, "r", ref, "set", dace.Memlet("ref[0:N]"))
+    second.add_nedge(second.add_read("ref"), second.add_write("B"), dace.Memlet("ref[0:N]"))
+
+    code = sdfg.generate_code()[0].clean_code
+    assert [match.start() for match in re.finditer(r"\bref\b", code)][-1] < code.index("delete_array(tmp")
+    A, B = np.random.rand(1000), np.zeros(1000)
+    sdfg(A=A, B=B, N=1000)
+    assert np.array_equal(A, B)
+
+
+def test_data_referenced_in_branch_stays_allocated():
+    """The referenced transient is only accessed in one branch, and the reference is used after the branches."""
+    sdfg = dace.SDFG("data_referenced_in_branch")
+    N = dace.symbol("N")
+    sdfg.add_symbol("c", dace.int32)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_transient("tmp", [N], dace.float64, storage=dace.StorageType.CPU_Heap)
+    sdfg.add_reference("ref", [N], dace.float64)
+    conditional = ConditionalBlock("conditional")
+    sdfg.add_node(conditional, is_start_block=True)
+    copied = ControlFlowRegion("copied", sdfg)
+    direct = ControlFlowRegion("direct", sdfg)
+    conditional.add_branch(CodeBlock("c > 0"), copied)
+    conditional.add_branch(None, direct)
+    state = copied.add_state(is_start_block=True)
+    tmp = state.add_access("tmp")
+    state.add_mapped_tasklet(
+        "increment",
+        {"i": "0:N"},
+        {"x": dace.Memlet("A[i]")},
+        "y = x + 1",
+        {"y": dace.Memlet("tmp[i]")},
+        output_nodes={"tmp": tmp},
+        external_edges=True,
+    )
+    _add_reference_set(state, tmp, "ref", "tmp[0:N]")
+    state = direct.add_state(is_start_block=True)
+    _add_reference_set(state, state.add_read("A"), "ref", "A[0:N]")
+    end = sdfg.add_state_after(conditional)
+    end.add_nedge(end.add_read("ref"), end.add_write("B"), dace.Memlet("ref[0:N]"))
+
+    code = sdfg.generate_code()[0].clean_code
+    assert [match.start() for match in re.finditer(r"\bref\b", code)][-1] < code.index("delete_array(tmp")
+    for c in (0, 1):
+        A, B = np.random.rand(1000), np.zeros(1000)
+        sdfg(A=A, B=B, N=1000, c=c)
+        assert np.array_equal(A + c, B)
+
+
+@pytest.mark.parametrize("byval", (False, True))
+def test_set_reference_in_structure(byval):
+    """A member of a structure is a reference that points to other data."""
+    members = dict(values=dace.data.Reference.view(dace.float64[20]), factor=dace.float64)
+    sdfg = dace.SDFG(f"set_reference_in_structure_{byval}")
+    structure = dace.data.Structure(members, name=f"WithReference{byval:d}", transient=True, byval=byval)
+    sdfg.add_datadesc("s", structure)
+    sdfg.add_array("B", [20], dace.float64)
+    sdfg.add_transient("tmp", [20], dace.float64, storage=dace.StorageType.CPU_Heap)
+    first = sdfg.add_state()
+    second = sdfg.add_state_after(first)
+    tmp = first.add_access("tmp")
+    tasklet, entry, exit = first.add_mapped_tasklet(
+        "init", {"i": "0:20"}, {}, "y = i", {"y": dace.Memlet("tmp[i]")}, output_nodes={"tmp": tmp}, external_edges=True
+    )
+    _add_reference_set(first, tmp, "s.values", "tmp[0:20]")
+    second.add_nedge(second.add_read("s.values"), second.add_write("B"), dace.Memlet("s.values[0:20]"))
+    code = sdfg.generate_code()[0].clean_code
+    assert ("s.values = " if byval else "s->values = ") in code
+    B = np.zeros(20)
+    sdfg(B=B)
+    assert np.array_equal(B, np.arange(20))
+
+
 if __name__ == "__main__":
     test_frontend_reference()
     test_type_annotation_reference()
@@ -832,3 +994,12 @@ if __name__ == "__main__":
     test_ref2view_refset_in_scope(True, True)
     test_ref2view_reconnection()
     test_modified_symbols_between_control_flow_blocks()
+    test_consecutive_reference_sets()
+    for set_by_tasklet in (False, True):
+        for num_views in (1, 2):
+            test_view_of_reference_in_the_same_state(set_by_tasklet, num_views)
+    for through in ("reference", "view", "tasklet"):
+        test_referenced_data_stays_allocated(through)
+    test_data_referenced_in_branch_stays_allocated()
+    test_set_reference_in_structure(False)
+    test_set_reference_in_structure(True)

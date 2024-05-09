@@ -388,11 +388,39 @@ class CPUCodeGen(TargetCodeGenerator):
         # Check if reference is already declared
         declared = self._dispatcher.declared_arrays.has(ptrname)
 
+        ctypedef = dtypes.pointer(nodedesc.dtype)
         if not declared:
             declaration_stream.write(f"{nodedesc.dtype.ctype} *{ptrname};", cfg, state_id, node)
-            ctypedef = dtypes.pointer(nodedesc.dtype)
             self._dispatcher.declared_arrays.add(ptrname, DefinedType.Pointer, ctypedef)
+        if not declared or "." in name:  # Members are declared in their structure
             self._dispatcher.defined_vars.add(ptrname, DefinedType.Pointer, ctypedef)
+
+    def _update_views(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: SDFGState,
+        state_id: int,
+        node: nodes.AccessNode,
+        stream: CodeIOStream,
+    ) -> None:
+        """
+        Points the views of a reference to its new target. Views are otherwise set at the beginning of their scope, which
+        is before references are set in the same scope.
+        """
+        scope = dfg.entry_node(node)
+        for edge in dfg.out_edges(node):
+            view = edge.dst
+            if (
+                isinstance(view, nodes.AccessNode)
+                and isinstance(view.desc(sdfg), data.View)
+                and sdutils.get_view_edge(dfg, view) is edge
+                and dfg.entry_node(view) is scope
+                # A view that is declared later will also be set later
+                and self._dispatcher.declared_arrays.has(self.ptr(view.data, view.desc(sdfg), sdfg))
+            ):
+                self.allocate_view(sdfg, cfg, dfg, state_id, view, stream, stream, stream)
+                self._update_views(sdfg, cfg, dfg, state_id, view, stream)
 
     def declare_array(
         self,
@@ -911,6 +939,7 @@ class CPUCodeGen(TargetCodeGenerator):
                     state_id,
                     [src_node, dst_node],
                 )
+                self._update_views(sdfg, cfg, dfg, state_id, dst_node, stream)
                 return
 
             # The count of a non-blocking pop is written by the pop itself (see ``_stream_try_pop``)
@@ -1349,6 +1378,8 @@ class CPUCodeGen(TargetCodeGenerator):
 
                     # Write out
                     result.write(write_expr, cfg, state_id, node)
+                    if is_refset:
+                        self._update_views(sdfg, cfg, dfg, state_id, dst_node, result)
 
             # Dispatch array-to-array outgoing copies here
             elif isinstance(node, nodes.AccessNode):

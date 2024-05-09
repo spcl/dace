@@ -31,7 +31,7 @@ from dace.sdfg.state import (
     SymbolResolver,
 )
 from dace.sdfg.type_inference import infer_expr_type
-from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis import FindReferenceSources, loop_analysis
 
 
 def _get_or_eval_sdfg_first_arg(func, sdfg):
@@ -804,6 +804,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         access_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.AccessNode]]]] = {}
         code_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.Node]]]] = {}
         dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] = {}
+        reference_targets = _find_reference_targets(top_sdfg)
         for sdfg in top_sdfg.all_sdfgs_recursive():
             # A structure is allocated together with its members, so using a member is a use of the structure
             shared_transients[sdfg.cfg_id] = {
@@ -819,6 +820,14 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             # A use with no access node of its own is stood in for by an access node that is in no state; a view's
             # pointer comes from its viewed edge, so a view is never stood in for
             standin_names = {n for n in array_names if not isinstance(sdfg.arrays[n], data.View)}
+            # Using a reference is a use of all containers it may point to, which must still be allocated
+            targets = reference_targets.get(sdfg.cfg_id, {})
+
+            def _add_targets(name: str, state: SDFGState, node: nodes.Node) -> None:
+                for target in targets.get(name, ()):
+                    instances[target].append((state, nodes.AccessNode(target)))
+                    code_uses[target].append((state, node))
+
             # Iterate topologically to get state-order
             for state in cfg_analysis.blockorder_topological_sort(sdfg, ignore_nonstate_blocks=True):
                 for node in state.data_nodes():
@@ -827,6 +836,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                             instances[node.root_data].append((state, nodes.AccessNode(node.root_data)))
                     elif node.data in array_names:
                         instances[node.data].append((state, node))
+                    _add_targets(node.data, state, node)
 
                 # A code node may name a container in its code alone (no connector, memlet or access node)
                 for node in state.nodes():
@@ -835,6 +845,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                     for used in sorted({name.split(".")[0] for name in node.free_symbols & standin_names}):
                         instances[used].append((state, nodes.AccessNode(used)))
                         code_uses[used].append((state, node))
+                        _add_targets(used, state, node)
 
                 # Look in the surrounding edges for usage
                 edge_fsyms: set[str] = set()
@@ -842,6 +853,8 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                     edge_fsyms |= e.data.free_symbols
                 for edge_array in sorted({name.split(".")[0] for name in edge_fsyms & standin_names}):
                     instances[edge_array].append((state, nodes.AccessNode(edge_array)))
+                    for target in targets.get(edge_array, ()):
+                        instances[target].append((state, nodes.AccessNode(target)))
             #############################################
 
             access_instances[sdfg.cfg_id] = instances
@@ -949,7 +962,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         cf_syms |= self.free_symbols(isedge.data)
                     for cfg in sdfg.all_control_flow_regions():
                         cf_syms |= cfg.used_symbols(all_symbols=True, with_contents=False)
-                    control_flow_symbols[sdfg.cfg_id] = {str(sym).split(".")[0] for sym in cf_syms}
+                    names = {str(sym).split(".")[0] for sym in cf_syms}
+                    targets = reference_targets.get(sdfg.cfg_id, {})
+                    control_flow_symbols[sdfg.cfg_id] = names.union(*(targets.get(name, ()) for name in names))
                     accesses: dict[str, dict[SDFGState, list[nodes.AccessNode]]] = collections.defaultdict(dict)
                     for state in sdfg.states():
                         for node in state.nodes():
@@ -1547,6 +1562,40 @@ def in_cycle(state: SDFGState) -> bool:
             return True
         block = region
     return False
+
+
+def _find_reference_targets(top_sdfg: SDFG) -> dict[int, dict[str, list[str]]]:
+    """
+    Finds the containers that references may point to, directly or through views, other references, and code nodes.
+
+    :param top_sdfg: The SDFG to search, including its nested SDFGs.
+    :return: For each SDFG (by CFG ID), a dictionary that maps references to names of containers in the same SDFG.
+    """
+    if not any(isinstance(desc, data.Reference) for _, _, desc in top_sdfg.arrays_recursive(include_nested_data=True)):
+        return {}
+    sources_pass = FindReferenceSources()
+    sources_pass.trace_through_code = True
+    sources_of_sdfg = sources_pass.apply_pass(top_sdfg, {})
+    result: dict[int, dict[str, list[str]]] = {}
+    for sdfg in top_sdfg.all_sdfgs_recursive():
+        cfg_id = sdfg.cfg_id
+        sources = sources_of_sdfg[cfg_id]
+        direct = {
+            name: {source.data for source in memlets if isinstance(source, dace.Memlet) and source.data is not None}
+            for name, memlets in sources.items()
+        }
+        result[cfg_id] = {}
+        for name in direct:
+            reachable: set[str] = set()
+            queue = [name]
+            while queue:
+                for target in direct.get(queue.pop(), set()) - reachable:
+                    reachable.add(target)
+                    queue.append(target)
+            # The members of a structure are allocated with it
+            roots = {target.split(".")[0] for target in reachable} - {name}
+            result[cfg_id][name] = sorted(root for root in roots if root in sdfg.arrays)
+    return result
 
 
 def in_unstructured_loop(states: list[SDFGState], sizes: set[str]) -> bool:

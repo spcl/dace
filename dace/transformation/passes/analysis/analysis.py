@@ -1109,6 +1109,10 @@ class FindReferenceSources(ppl.Pass):
         for sdfg in top_sdfg.all_sdfgs_recursive():
             result: dict[str, OrderedSet[Memlet]] = defaultdict(OrderedSet)
             reference_descs = OrderedSet(k for k, v in sdfg.arrays.items() if isinstance(v, dt.Reference))
+            for name, desc in sdfg.arrays.items():
+                if isinstance(desc, dt.Structure):  # References in structures
+                    members = (f"{name}.{member}" for member in sorted(desc.keys()))
+                    reference_descs.update(m for m in members if isinstance(sdfg.arrays[m], dt.Reference))
             for state in sdfg.states():
                 code_sources: dict[str, OrderedSet[nd.CodeNode]] = defaultdict(OrderedSet)
                 for anode in state.data_nodes():

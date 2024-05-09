@@ -46,9 +46,11 @@ class ReferenceToView(ppl.Pass):
         if not reference_sources:
             return None
 
-        # Filter out multi-source references and tasklet-set references
+        # Filter out multi-source references, tasklet-set references, and members of structures, whose layout must not change
         candidates = {
-            k for k, v in reference_sources.items() if len(v) == 1 and not isinstance(next(iter(v)), nodes.CodeNode)
+            k
+            for k, v in reference_sources.items()
+            if len(v) == 1 and not isinstance(next(iter(v)), nodes.CodeNode) and "." not in k
         }
 
         refsets = self.find_refsets(candidates, access_states)
