@@ -767,7 +767,7 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
                     freesyms |= codesyms
                     continue
 
-            if isinstance(n, nd.NestedSDFG):
+            if isinstance(n, (nd.NestedSDFG, nd.MapEntry)):
                 freesyms |= n.used_symbols(all_symbols)
             else:
                 freesyms |= n.free_symbols
@@ -1941,6 +1941,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         location: dict = None,
         side_effects: bool | None = None,
         debuginfo: dtypes.DebugInfo | None = None,
+        ignored_symbols: set[str] | None = None,
     ):
         """Adds a tasklet to the SDFG state."""
         debuginfo = _get_debug_info(debuginfo or self._default_lineinfo)
@@ -1966,6 +1967,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             location=location,
             side_effects=side_effects,
             debuginfo=debuginfo,
+            ignored_symbols=ignored_symbols,
         )
         self.add_node(tasklet)
         return tasklet

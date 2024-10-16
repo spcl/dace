@@ -318,6 +318,26 @@ def test_transient_in_different_state():
     assert not applied
 
 
+def test_fusion_keeps_ignored_symbols():
+    sdfg = dace.SDFG("fusion_keeps_ignored_symbols")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("B", [1], dace.float64)
+    sdfg.add_scalar("tmp", dace.float64, transient=True)
+    state = sdfg.add_state()
+    first = state.add_tasklet("first", {"x"}, {"y"}, "y = x * M_PI;", dace.Language.CPP)
+    second = state.add_tasklet("second", {"x"}, {"y"}, "y = x + M_E;", dace.Language.CPP)
+    first.ignored_symbols = {"M_PI"}
+    second.ignored_symbols = {"M_E"}
+    tmp = state.add_access("tmp")
+    state.add_edge(state.add_read("A"), None, first, "x", dace.Memlet("A[0]"))
+    state.add_edge(first, "y", tmp, None, dace.Memlet("tmp[0]"))
+    state.add_edge(tmp, None, second, "x", dace.Memlet("tmp[0]"))
+    state.add_edge(second, "y", state.add_write("B"), None, dace.Memlet("B[0]"))
+    assert sdfg.apply_transformations(TaskletFusion) == 1
+    (tasklet,) = (node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet))
+    assert tasklet.ignored_symbols == {"M_PI", "M_E"}
+
+
 if __name__ == "__main__":
     test_basic()
     test_same_name()

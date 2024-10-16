@@ -1115,10 +1115,22 @@ class MapEntry(EntryNode):
     def __str__(self):
         return str(self.map)
 
+    def used_symbols(self, all_symbols: bool) -> set[str]:
+        """
+        Returns the symbols that this node uses.
+
+        :param all_symbols: If False, only returns symbols that are needed as arguments (only used in generated code).
+        """
+        symbols = self._map.range.free_symbols
+        if not all_symbols and self._map.schedule == dtypes.ScheduleType.CPU_Persistent:
+            # Every thread runs the scope once, regardless of the range. Only the sign of the steps is tested
+            symbols = {str(s) for _, _, step in self._map.range for s in pystr_to_symbolic(step).free_symbols}
+        dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
+        return {k for k in symbols if k not in dyn_inputs}
+
     @property
     def free_symbols(self) -> set[str]:
-        dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
-        return {k for k in self._map.range.free_symbols if k not in dyn_inputs}
+        return self.used_symbols(all_symbols=True)
 
     def new_symbols(self, sdfg, state, symbols) -> dict[str, dtypes.typeclass]:
         result = {}

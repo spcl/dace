@@ -967,6 +967,43 @@ def test_promoted_indirection_keeps_write_conflict_resolution():
     assert np.array_equal(A, [2, 2, 2, 2])
 
 
+@pytest.mark.parametrize("in_map", (False, True))
+@pytest.mark.parametrize("dtype", (dace.float64, dace.float32))
+def test_symbol_indirection_leaves_no_trivial_tasklet(in_map, dtype):
+    """If only a copy of an element is left, a memlet replaces the tasklet, unless it converts the type."""
+    sdfg = dace.SDFG(f"trivial_indirection_{in_map}_{dtype.to_string()}")
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_array("B", [20], dtype)
+    sdfg.add_transient("tmp", [1], dtype)
+    state = sdfg.add_state()
+    copy = state.add_tasklet("copy", {"a"}, {"b"}, "b = a[i]")
+    add = state.add_tasklet("add", {"value"}, {"result"}, "result = value + 1")
+    tmp = state.add_access("tmp")
+    state.add_edge(copy, "b", tmp, None, dace.Memlet("tmp[0]"))
+    state.add_edge(tmp, None, add, "value", dace.Memlet("tmp[0]"))
+    if in_map:
+        entry, exit_node = state.add_map("elements", {"i": "0:20"})
+        state.add_memlet_path(state.add_read("A"), entry, copy, dst_conn="a", memlet=dace.Memlet("A[0:20]"))
+        state.add_memlet_path(add, exit_node, state.add_write("B"), src_conn="result", memlet=dace.Memlet("B[i]"))
+    else:
+        sdfg.add_symbol("i", dace.int64)
+        state.add_edge(state.add_read("A"), None, copy, "a", dace.Memlet("A[0:20]"))
+        state.add_edge(add, "result", state.add_write("B"), None, dace.Memlet("B[i]"))
+
+    scalar_to_symbol.remove_symbol_indirection(sdfg)
+    sdfg.validate()
+    assert (copy in state.nodes()) == (dtype != dace.float64)
+
+    A = np.random.rand(20)
+    B = np.zeros([20], dtype.type)
+    if in_map:
+        sdfg(A=A, B=B)
+        assert np.allclose(B, A.astype(dtype.type) + 1)
+    else:
+        sdfg(A=A, B=B, i=3)
+        assert np.allclose(B[3], A[3].astype(dtype.type) + 1)
+
+
 def test_promoted_scalar_renames_symbolic_uses_in_nested_sdfg():
     """A promoted scalar that a nested SDFG takes as data, and passes by name (in the symbol mapping of an SDFG nested
     further) as a symbol: the mapping refers to the promoted symbol."""

@@ -3,6 +3,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
 
+import networkx as nx
 from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, data, properties
@@ -80,6 +81,7 @@ class ArrayElimination(ppl.Pass):
             # Merge source and sink access nodes
             removed_nodes = self.merge_access_nodes(state, access_nodes, lambda n: state.in_degree(n) == 0)
             removed_nodes |= self.merge_access_nodes(state, access_nodes, lambda n: state.out_degree(n) == 0)
+            removed_nodes |= self.merge_dependent_access_nodes(sdfg, state, access_nodes)
 
             # Remove redundant views
             removed_nodes |= self.remove_redundant_views(sdfg, state, access_nodes)
@@ -191,6 +193,43 @@ class ArrayElimination(ppl.Pass):
                     removed_nodes.add(node)
         for data_container in access_nodes:
             access_nodes[data_container] = [n for n in access_nodes[data_container] if n not in removed_nodes]
+        return removed_nodes
+
+    def merge_dependent_access_nodes(
+        self, sdfg: SDFG, state: SDFGState, access_nodes: dict[str, list[nodes.AccessNode]]
+    ) -> set[nodes.AccessNode]:
+        """
+        Merges access nodes of the same data that are connected by an empty memlet, which only orders them.
+        """
+        removed_nodes: set[nodes.AccessNode] = set()
+        for name, nodeset in access_nodes.items():
+            if len(nodeset) < 2:
+                continue
+            desc = sdfg.arrays[name.split(".")[0]]
+            # For streams, views, and references, the order of accesses to separate nodes matters
+            if type(desc) not in (data.Array, data.Scalar, data.Structure):
+                continue
+            for node in list(nodeset):
+                for dependency in state.in_edges(node):
+                    first_node = dependency.src
+                    if not dependency.data.is_empty() or not isinstance(first_node, nodes.AccessNode):
+                        continue
+                    if first_node.data != name or first_node.setzero != node.setzero:
+                        continue
+                    # Another path between the nodes would become a cycle
+                    successors = [e.dst for e in state.out_edges(first_node) if e is not dependency]
+                    if any(nx.has_path(state.nx, successor, node) for successor in successors):
+                        continue
+
+                    state.remove_edge(dependency)
+                    for edge in state.in_edges(node):
+                        state.add_edge(edge.src, edge.src_conn, first_node, edge.dst_conn, edge.data)
+                    for edge in state.out_edges(node):
+                        state.add_edge(first_node, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
+                    state.remove_node(node)
+                    removed_nodes.add(node)
+                    nodeset.remove(node)
+                    break
         return removed_nodes
 
     def remove_redundant_views(self, sdfg: SDFG, state: SDFGState, access_nodes: dict[str, list[nodes.AccessNode]]):
