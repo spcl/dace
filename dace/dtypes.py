@@ -1046,10 +1046,13 @@ class callback(typeclass):
             self.input_types.append(arg)
         self.bytes = int64.bytes
         self.type = self
-        self.ctype = self
 
     def to_string(self) -> str:
         return "callback"
+
+    @property
+    def ctype(self) -> str:
+        return self.as_arg("").strip()
 
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""

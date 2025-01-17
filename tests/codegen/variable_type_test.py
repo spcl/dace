@@ -73,6 +73,14 @@ def test_type_names_are_rejected():
         variables.add_global("a", DefinedType.Pointer, "double*")
 
 
+def test_callback_type_name():
+    callback = dtypes.callback(dace.float64, dace.float64, dace.int32)
+    assert callback.ctype == "double (*)(double, int)"
+    assert callback == dtypes.callback(dace.float64, dace.float64, dace.int32)
+    assert callback != dtypes.callback(dace.float64, dace.float64)
+    assert callback != dace.float64 and dace.float64 != callback
+
+
 def _nested_read_of_pointers() -> dace.SDFG:
     """A nested SDFG that reads the first element behind every pointer of an array of pointers."""
     nested = dace.SDFG("read_pointers")
@@ -160,6 +168,7 @@ if __name__ == "__main__":
     test_argument_types()
     test_read_only_belongs_to_the_variable()
     test_type_names_are_rejected()
+    test_callback_type_name()
     test_read_only_array_of_pointers()
     test_code_generation_does_not_change_types()
     test_qualifiers_are_not_repeated_in_kernels()
