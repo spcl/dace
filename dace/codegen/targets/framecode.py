@@ -668,12 +668,12 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             if not member.startswith("__state->"):
                 continue
             try:
-                defined_type, ctype = self._dispatcher.defined_vars.get(member, is_global=True)
+                defined_type, dtype = self._dispatcher.defined_vars.get(member, is_global=True)
             except KeyError:  # Not allocated by the CPU code generator
                 continue
             local = "__p" + member[len("__state->") :]
-            callsite_stream.write(f"{ctype} const {local} = {member};", sdfg)
-            self._dispatcher.defined_vars.add_global(local, defined_type, ctype)
+            callsite_stream.write(f"{dtype.ctype} const {local} = {member};", sdfg)
+            self._dispatcher.defined_vars.add_global(local, defined_type, dtype)
             pointers[(sdfg, name)] = local
         return pointers
 
@@ -777,7 +777,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         for sdfg, name, desc in top_sdfg.arrays_recursive(include_nested_data=True):
             if isinstance(desc, data.DistributedDescriptor):
                 self._dispatcher.defined_vars.add_global(
-                    f"__state->{name}", disp.DefinedType.Scalar, desc.state_field_dtype.ctype
+                    f"__state->{name}", disp.DefinedType.Scalar, desc.state_field_dtype
                 )
                 self.where_allocated[(sdfg, name)] = top_sdfg
                 continue
@@ -1238,9 +1238,11 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         # Define constants as top-level-allocated
         for cname, (ctype, _) in sdfg.constants_prop.items():
             if isinstance(ctype, data.Array):
-                self.dispatcher.defined_vars.add(cname, disp.DefinedType.Pointer, ctype.dtype.ctype)
+                self.dispatcher.defined_vars.add(
+                    cname, disp.DefinedType.Pointer, dtypes.pointer(ctype.dtype), read_only=True
+                )
             else:
-                self.dispatcher.defined_vars.add(cname, disp.DefinedType.Scalar, ctype.dtype.ctype)
+                self.dispatcher.defined_vars.add(cname, disp.DefinedType.Scalar, ctype.dtype, read_only=True)
 
         # Allocate inter-state variables
         global_symbols = copy.deepcopy(sdfg.symbols)

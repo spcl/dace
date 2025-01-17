@@ -22,7 +22,7 @@ from dace import data, dtypes, subsets, symbolic
 from dace import memlet as mmlt
 from dace.codegen import common, cppunparse
 from dace.codegen.common import codeblock_to_cpp, find_incoming_edges, sym2cpp
-from dace.codegen.dispatcher import DefinedType
+from dace.codegen.dispatcher import DefinedType, VariableType
 from dace.codegen.prettycode import CodeIOStream
 from dace.config import Config
 from dace.frontend.python import astutils
@@ -305,75 +305,59 @@ def emit_memlet_reference(
     is_write: bool = None,
     use_offset: bool = False,
     const_read_only_array: bool = False,
-) -> tuple[str, str, str]:
+) -> tuple[VariableType, str, str]:
     """
-    Returns a tuple of three strings with a definition of a reference to an
-    existing memlet. Used in nested SDFG arguments.
+    Defines a reference to an existing memlet. Used in nested SDFG arguments and views.
 
-    :return: A tuple of the form (type, name, value).
+    :return: A tuple of the form (type, name, value), where the value is a C++ expression.
     """
     desc = sdfg.arrays[memlet.data]
-    typedef = conntype.ctype
+    dtype = conntype
     offset = cpp_offset_expr(desc, memlet.subset) if use_offset else "0"
     offset_expr = "[" + offset + "]"
     is_scalar = not isinstance(conntype, dtypes.pointer)
     ptrname = codegen.ptr(memlet.data, desc, sdfg, subset=memlet.subset, ancestor=ancestor, is_write=is_write)
-    ref = ""
+    reference = False
 
     # Get defined type (pointer, stream etc.) and change the type definition
     # accordingly.
-    defined_types = None
-    try:
-        if (
-            isinstance(desc, data.Array)
-            and not isinstance(desc, data.View)
-            and any(
-                str(s) not in dispatcher.frame.symbols_and_constants(sdfg) for s in dispatcher.frame.free_symbols(desc)
-            )
-        ):
-            defined_types = dispatcher.declared_arrays.get(ptrname, ancestor)
-    except KeyError:
-        pass
-    if not defined_types:
-        defined_types = dispatcher.defined_vars.get(ptrname, ancestor)
-    defined_type, defined_ctype = defined_types
+    definitions = dispatcher.defined_vars
+    if (
+        isinstance(desc, data.Array)
+        and not isinstance(desc, data.View)
+        and any(str(s) not in dispatcher.frame.symbols_and_constants(sdfg) for s in dispatcher.frame.free_symbols(desc))
+        and dispatcher.declared_arrays.has(ptrname, ancestor)
+    ):
+        definitions = dispatcher.declared_arrays
+    defined_type, defined_dtype = definitions.get(ptrname, ancestor)
+    # Data that cannot be written through the original variable cannot be written through the reference either
+    read_only = definitions.is_read_only(ptrname, ancestor)
 
     datadef = ptrname
-
-    def make_const(expr: str) -> str:
-        # check whether const has already been added before
-        if not expr.startswith("const "):
-            return "const " + expr
-        else:
-            return expr
+    expr_dtype = desc.dtype  # The type of the referenced expression
 
     if defined_type == DefinedType.Pointer:
-        if not is_scalar and desc.dtype == conntype.base_type:
-            # Cast potential consts
-            typedef = defined_ctype
-
+        expr_dtype = defined_dtype.base_type
         if is_scalar:
             defined_type = DefinedType.Scalar
-            if is_write is False:
-                typedef = make_const(typedef)
-            ref = "&"
+            read_only = read_only or is_write is False
+            reference = True
         # constexpr arrays
         elif memlet.data in dispatcher.frame.symbols_and_constants(sdfg):
-            ref = "*"
-            typedef = make_const(typedef)
+            read_only = True
         elif is_write is False and const_read_only_array:
             # ``is_write`` is a direction at one node, not "never written in the callee".
-            typedef = make_const(typedef)
+            read_only = True
     elif defined_type == DefinedType.Scalar:
-        typedef = defined_ctype if is_scalar else (defined_ctype + "*")
+        dtype = defined_dtype if is_scalar else dtypes.pointer(defined_dtype)
         if is_write is False and not isinstance(desc, data.Structure):
-            typedef = make_const(typedef)
-        ref = "&" if is_scalar else ""
+            read_only = True
+        reference = is_scalar
         defined_type = DefinedType.Scalar if is_scalar else DefinedType.Pointer
         offset_expr = ""
     elif defined_type in (DefinedType.Stream, DefinedType.Object):
-        typedef = defined_ctype
-        ref = "&"
+        dtype = defined_dtype
+        reference = True
         offset_expr = ""
         if not is_scalar:
             conntype = conntype.base_type
@@ -381,24 +365,23 @@ def emit_memlet_reference(
     elif defined_type == DefinedType.StreamArray:
         # Stream array to stream (reference)
         if use_offset and memlet.subset.num_elements() == 1:
-            ref = "&"
-            typedef = defined_ctype
+            reference = True
+            dtype = defined_dtype
             is_scalar = True  # Avoid "&" in expression below
             conntype = conntype.base_type  # Avoid vector-esque casts
             defined_type = DefinedType.Stream
         else:
             # Stream array to stream array (pointer)
-            ref = ""
-            typedef = defined_ctype
+            dtype = defined_dtype
             defined_type = DefinedType.StreamArray
     else:
         raise TypeError(f'Unsupported memlet type "{defined_type.name}"')
 
     # Cast as necessary
-    expr = codegen.make_ptr_vector_cast(datadef + offset_expr, desc.dtype, conntype, is_scalar, defined_type)
+    expr = codegen.make_ptr_vector_cast(datadef + offset_expr, expr_dtype, conntype, is_scalar, defined_type)
 
     # Register defined variable
-    dispatcher.defined_vars.add(pointer_name, defined_type, typedef, allow_shadowing=True)
+    dispatcher.defined_vars.add(pointer_name, defined_type, dtype, allow_shadowing=True, read_only=read_only)
 
     # NOTE: A dot separating names indicates nested data and structures, and structures are
     # implemented as pointers, so it becomes an arrow. Only a dot BETWEEN NAMES qualifies: `expr`
@@ -406,7 +389,7 @@ def emit_memlet_reference(
     # `&A[(0.5 * j)]` -> `&A[(0->5 * j)]`, which does not compile.
     expr = re.sub(r"\.(?=[A-Za-z_])", "->", expr)
 
-    return (typedef + ref, pointer_name, expr)
+    return VariableType(dtype, read_only, reference), pointer_name, expr
 
 
 def reshape_strides(subset, strides, original_strides, copy_shape):
@@ -613,17 +596,24 @@ def cpp_array_expr(
 
 def make_ptr_vector_cast(dst_expr, dst_dtype, src_dtype, is_scalar, defined_type):
     """
-    If there is a type mismatch, cast pointer type. Used mostly in vector types.
+    Converts an expression to another type, by taking its address if a pointer to it is requested, or by casting the
+    pointer otherwise. Casts are used mostly in vector types.
+
+    :param dst_expr: The C++ expression to convert, which must have an address.
+    :param dst_dtype: The type of ``dst_expr``.
+    :param src_dtype: The requested type.
+    :param is_scalar: True if a value is requested, False if a pointer is.
+    :param defined_type: How the data in ``dst_expr`` is defined.
+    :return: The converted C++ expression.
     """
-    if src_dtype != dst_dtype:
-        if is_scalar:
-            dst_expr = f"*({src_dtype.ctype} *)(&{dst_expr})"
-        elif src_dtype.base_type != dst_dtype:
-            dst_expr = f"({src_dtype.ctype})(&{dst_expr})"
-        elif defined_type == DefinedType.Pointer:
-            dst_expr = "&" + dst_expr
-    elif not is_scalar:
-        dst_expr = "&" + dst_expr
+    if src_dtype == dst_dtype:
+        return dst_expr
+    if is_scalar:
+        return f"*({dtypes.pointer(src_dtype).ctype})(&{dst_expr})"
+    if src_dtype.base_type != dst_dtype:
+        return f"({src_dtype.ctype})(&{dst_expr})"
+    if defined_type == DefinedType.Pointer:
+        return f"&{dst_expr}"
     return dst_expr
 
 
@@ -1293,7 +1283,7 @@ class DaCeKeywordRemover(ExtNodeTransformer):
                             target = ptrname
                         newnode = ast.Name(id=f"{target}.push({cppunparse.cppunparse(value, expr_semicolon=False)});")
                     else:
-                        var_type, ctypedef = self.codegen._dispatcher.defined_vars.get(ptrname)
+                        var_type, _ = self.codegen._dispatcher.defined_vars.get(ptrname)
                         if var_type == DefinedType.Scalar:
                             newnode = ast.Name(id=f"{ptrname} = {cppunparse.cppunparse(value, expr_semicolon=False)};")
                         elif isinstance(desc, data.View):
