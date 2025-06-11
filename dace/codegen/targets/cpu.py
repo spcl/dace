@@ -57,6 +57,13 @@ def register_array_on_stack(sdfg: SDFG, nodedesc: data.Data, arrsize, lifetime, 
     return int(arrsize) * nodedesc.dtype.bytes <= Config.get("compiler", "max_stack_array_size")
 
 
+def _alignment_in_bytes(desc: data.Data) -> int | None:
+    """Alignment with which a container is allocated on the CPU, or None if it has no requirements beyond its type."""
+    if desc.alignment < 0:
+        return None
+    return desc.alignment or 64
+
+
 def _use_aligned_operator_new(desc: data.Data) -> bool:
     """Whether heap arrays are allocated with aligned ``operator new``.
 
@@ -66,9 +73,7 @@ def _use_aligned_operator_new(desc: data.Data) -> bool:
     try:
         if int(Config.get("compiler", "cpp_standard")) < 17:
             return False  # Aligned `new` not supported by the standard.
-        if desc.alignment >= 0:
-            return True  # Alignment requested either default (0) or concrete value
-        return False
+        return _alignment_in_bytes(desc) is not None
     except ValueError:
         return False
 
@@ -603,7 +608,7 @@ class CPUCodeGen(TargetCodeGenerator):
                 declaration_stream.write(f"{nodedesc.dtype.ctype} *{name};\n", cfg, state_id, node)
             allocation = f"new {nodedesc.dtype.ctype} [{cpp.sym2cpp(arrsize)}]"
             if _use_aligned_operator_new(nodedesc):
-                align_value = 64 if nodedesc.alignment == 0 else nodedesc.alignment
+                align_value = _alignment_in_bytes(nodedesc)
                 allocation = f"dace::aligned_new_array<{nodedesc.dtype.ctype}>({cpp.sym2cpp(arrsize)}, {align_value})"
             allocation_stream.write(f"{alloc_name} = {allocation};\n", cfg, state_id, node)
             define_var(name, DefinedType.Pointer, ctypedef)
@@ -624,7 +629,10 @@ class CPUCodeGen(TargetCodeGenerator):
             # must be positive, while a symbolic extent may evaluate to zero.
             variable_length_array = symbolic.issymbolic(arrsize, sdfg.constants)
             bound = cpp.sym2cpp(symbolic.sympy.Max(1, arrsize) if variable_length_array else arrsize)
-            alignment = "" if variable_length_array else "  DACE_ALIGN(64)"
+            align_value = _alignment_in_bytes(nodedesc)
+            alignment = ""
+            if align_value is not None and not variable_length_array:
+                alignment = f"  DACE_ALIGN({align_value})"
             if node.setzero and not variable_length_array:
                 declaration_stream.write(
                     f"{nodedesc.dtype.ctype} {name}[{bound}]{alignment} = {{0}};\n",
@@ -661,7 +669,7 @@ class CPUCodeGen(TargetCodeGenerator):
             # Allocate in each OpenMP thread
             allocation = f"new {nodedesc.dtype.ctype} [{cpp.sym2cpp(arrsize)}]"
             if _use_aligned_operator_new(nodedesc):
-                align_value = 64 if nodedesc.alignment == 0 else nodedesc.alignment
+                align_value = _alignment_in_bytes(nodedesc)
                 allocation = f"dace::aligned_new_array<{nodedesc.dtype.ctype}>({cpp.sym2cpp(arrsize)}, {align_value})"
 
             allocation_stream.write(
@@ -734,7 +742,7 @@ class CPUCodeGen(TargetCodeGenerator):
         ):
             if isinstance(nodedesc, data.Array):
                 if _use_aligned_operator_new(nodedesc):
-                    align_value = 64 if nodedesc.alignment == 0 else nodedesc.alignment
+                    align_value = _alignment_in_bytes(nodedesc)
                     callsite_stream.write(
                         f"dace::aligned_delete_array({alloc_name}, {align_value});\n", cfg, state_id, node
                     )
@@ -746,7 +754,7 @@ class CPUCodeGen(TargetCodeGenerator):
             # Deallocate in each OpenMP thread
             if isinstance(nodedesc, data.Array):
                 if _use_aligned_operator_new(nodedesc):
-                    align_value = 64 if nodedesc.alignment == 0 else nodedesc.alignment
+                    align_value = _alignment_in_bytes(nodedesc)
                     delete_stmt = f"dace::aligned_delete_array({alloc_name}, {align_value});"
                 else:
                     delete_stmt = f"delete[] {alloc_name};"
