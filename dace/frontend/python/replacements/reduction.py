@@ -22,6 +22,8 @@ from typing import Any
 from collections.abc import Callable
 
 import numpy as np
+from dace.frontend.python.nested_call import NestedCall
+from dace.frontend.python.replacements.utils import ProgramVisitor, normalize_axes
 
 
 def _reduction_expression(
@@ -329,8 +331,9 @@ def _argminmax(
     result_type: dtypes.typeclass = dtypes.int32,
     return_both: bool = False,
 ):
-    from dace.frontend.python.replacements.array_manipulation import flat  # Avoid import loop
     from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
+
+    from dace.frontend.python.replacements.array_manipulation import flat  # Avoid import loop
 
     nest = NestedCall(pv, sdfg, state)
 
@@ -447,3 +450,81 @@ def _ndarray_argmin(
         state.add_nedge(r, w, Memlet.from_array(newarr, sdfg.arrays[newarr]))
         newarr = out
     return newarr
+
+
+# -------------------------------------------------------------------- #
+#  Descriptor inference for reductions (schedule-tree frontend)          #
+# -------------------------------------------------------------------- #
+
+from dace.frontend.python.replacements.type_inference import (
+    _get_desc,
+    _method_reduction_descriptor,
+    _reduction_descriptor,
+)
+
+from dace.frontend.common.op_repository import infers_descriptor, infers_method_descriptor
+
+
+def _infer_basic_reduction(input_descs, arr, axis=None, **_kw):
+    return _reduction_descriptor(input_descs, arr, axis)
+
+
+for _name in (
+    "numpy.sum",
+    "numpy.prod",
+    "numpy.max",
+    "numpy.amax",
+    "numpy.min",
+    "numpy.amin",
+    "numpy.any",
+    "numpy.all",
+):
+    infers_descriptor(_name)(_infer_basic_reduction)
+
+
+@infers_descriptor("numpy.mean")
+def _infer_mean(input_descs, arr, axis=None, **_kw):
+    desc = _get_desc(input_descs, arr)
+    if desc is None:
+        return None
+    out_dtype = desc.dtype
+    if out_dtype.type in (
+        int,
+        np.int32,
+        np.int64,
+        np.int16,
+        np.int8,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        bool,
+        np.bool_,
+    ):
+        out_dtype = dtypes.float64
+    return _reduction_descriptor(input_descs, arr, axis, dtype_override=out_dtype)
+
+
+@infers_descriptor("numpy.argmax")
+@infers_descriptor("numpy.argmin")
+def _infer_argminmax(input_descs, arr, axis=None, **_kw):
+    return _reduction_descriptor(input_descs, arr, axis, dtype_override=dtypes.int64)
+
+
+# Method inference for .max(), .min(), .argmax(), .argmin()
+def _infer_method_basic_reduction(self_desc, axis=None, **_kw):
+    return _method_reduction_descriptor(self_desc, axis)
+
+
+for _cls in ("Array", "View", "Scalar"):
+    for _method in ("max", "min"):
+        infers_method_descriptor(_cls, _method)(_infer_method_basic_reduction)
+
+
+def _infer_method_argminmax(self_desc, axis=None, **_kw):
+    return _method_reduction_descriptor(self_desc, axis, dtype_override=dtypes.int64)
+
+
+for _cls in ("Array", "View", "Scalar"):
+    for _method in ("argmax", "argmin"):
+        infers_method_descriptor(_cls, _method)(_infer_method_argminmax)
