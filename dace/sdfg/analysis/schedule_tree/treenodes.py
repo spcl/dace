@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-from collections.abc import Iterable, Iterator, Mapping
+import copy
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
@@ -8,10 +9,11 @@ import sympy
 from dace import data, dtypes, nodes, subsets, symbolic
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg.memlet_utils import MemletSet
-from dace.sdfg.propagation import propagate_subset
-from dace.sdfg.sdfg import SDFG, InterstateEdge, memlets_in_ast
-from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState
+from dace.sdfg.state import LoopRegion, SDFGState
+from dace.symbolic import symbol
+
+from dace import data, dtypes, nodes, subsets
+from dace.sdfg import InterstateEdge
 
 if TYPE_CHECKING:
     from dace import SDFG
@@ -22,6 +24,82 @@ INDENTATION = "  "
 
 class UnsupportedScopeException(Exception):
     pass
+
+
+def _format_frontend_range(start: str, stop: str, step: str) -> str:
+    if step == "1":
+        return f"{start}:{stop}"
+    return f"{start}:{stop}:{step}"
+
+
+@dataclass(frozen=True)
+class FrontendLoop:
+    """
+    Lightweight loop metadata used by frontends that construct schedule trees
+    without first materializing an SDFG control-flow region.
+    """
+
+    loop_condition: CodeBlock
+    init_statement: CodeBlock | None = None
+    update_statement: CodeBlock | None = None
+    loop_variable: str | None = None
+    inverted: bool = False
+    update_before_condition: bool = False
+
+
+@dataclass(frozen=True)
+class FrontendMap:
+    """
+    Lightweight map metadata used by frontends that construct schedule trees
+    without first materializing SDFG map nodes.
+    """
+
+    params: Sequence[str]
+    ranges: Sequence[tuple[str, str, str]]
+    schedule: str | None = None
+
+
+@dataclass(frozen=True)
+class FrontendConsume:
+    """
+    Lightweight consume-scope metadata used by frontend-produced schedule
+    trees.
+    """
+
+    pe_index: str
+    num_pes: str
+    condition: CodeBlock | None = None
+
+
+@dataclass(frozen=True)
+class FrontendTasklet:
+    """
+    Lightweight tasklet metadata used by frontend-produced schedule trees.
+    """
+
+    name: str
+    code: CodeBlock = field(default_factory=lambda: CodeBlock(""))
+
+
+@dataclass(frozen=True)
+class FrontendLibrary:
+    """
+    Lightweight library call metadata used by frontend-produced schedule trees.
+    """
+
+    name: str
+    properties: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class FrontendFunctionCall:
+    """
+    Lightweight function-call metadata used by frontend-produced schedule trees
+    to represent a call to another ``@dace.program``.
+    """
+
+    callee_name: str
+    arguments: dict[str, str] = field(default_factory=dict)  # callee_param -> caller_expression
 
 
 @dataclass
@@ -389,6 +467,41 @@ class ScheduleTreeRoot(ScheduleTreeScope):
 
 
 @dataclass
+class ScheduleTreeRoot(ScheduleTreeScope):
+    """
+    A root of an SDFG schedule tree. This is a schedule tree scope with additional information on
+    the available descriptors, symbol types, and constants of the tree, aka the descriptor repository.
+    """
+
+    name: str
+    containers: dict[str, data.Data]
+    symbols: dict[str, dtypes.typeclass]
+    constants: dict[str, tuple[data.Data, Any]]
+    callback_mapping: dict[str, str]
+    arg_names: list[str]
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        children: list[ScheduleTreeNode],
+        containers: dict[str, data.Data] | None = None,
+        symbols: dict[str, dtypes.typeclass] | None = None,
+        constants: dict[str, tuple[data.Data, Any]] | None = None,
+        callback_mapping: dict[str, str] | None = None,
+        arg_names: list[str] | None = None,
+    ) -> None:
+        super().__init__(children=children)
+
+        self.name = name
+        self.containers = containers if containers is not None else dict()
+        self.symbols = symbols if symbols is not None else dict()
+        self.constants = constants if constants is not None else dict()
+        self.callback_mapping = callback_mapping if callback_mapping is not None else dict()
+        self.arg_names = arg_names if arg_names is not None else list()
+
+
+@dataclass
 class ControlFlowScope(ScheduleTreeScope):
     def __init__(self, *, children: list[ScheduleTreeNode], parent: ScheduleTreeScope | None = None) -> None:
         super().__init__(children=children, parent=parent)
@@ -417,8 +530,23 @@ class NamedRegionScope(ControlFlowScope):
 
 
 @dataclass
+class FunctionCallScope(ControlFlowScope):
+    """
+    Represents a call to another ``@dace.program`` whose schedule tree body
+    is inlined as children of this scope.
+    """
+
+    call: FrontendFunctionCall = field(default_factory=lambda: FrontendFunctionCall(""))
+
+    def as_string(self, indent: int = 0):
+        args = ", ".join(f"{k}={v}" for k, v in self.call.arguments.items())
+        result = indent * INDENTATION + f"call {self.call.callee_name}({args}):\n"
+        return result + super().as_string(indent)
+
+
+@dataclass
 class DataflowScope(ScheduleTreeScope):
-    node: nodes.EntryNode
+    node: nodes.EntryNode | FrontendMap | FrontendConsume
     state: SDFGState | None = None
 
     def __init__(
@@ -457,25 +585,14 @@ class GBlock(ControlFlowScope):
 
 @dataclass
 class StateLabel(ScheduleTreeNode):
-    """
-    A label that can be the target of a ``GotoNode``.
-    """
-
-    state: ControlFlowBlock | str  #: The labeled control flow block, or the name of a label without a block
-
-    @property
-    def name(self) -> str:
-        """The name of the label, which is used as the target of gotos."""
-        return self.state if isinstance(self.state, str) else self.state.label
+    state: SDFGState | str
 
     def as_string(self, indent: int = 0):
-        return indent * INDENTATION + f"label {self.name}:"
-
-    def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        return MemletSet()
-
-    def output_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        return MemletSet()
+        if isinstance(self.state, str):
+            name = self.state
+        else:
+            name = self.state.name
+        return indent * INDENTATION + f"label {name}:"
 
 
 @dataclass
@@ -501,7 +618,7 @@ class AssignNode(ScheduleTreeNode):
 
     name: str
     value: CodeBlock
-    edge: InterstateEdge
+    edge: InterstateEdge | None = None
 
     def as_string(self, indent: int = 0):
         return indent * INDENTATION + f"assign {self.name} = {self.value.as_string}"
@@ -523,12 +640,58 @@ class AssignNode(ScheduleTreeNode):
 
 
 @dataclass
+class StatementNode(ScheduleTreeNode):
+    """
+    Opaque statement node used by source frontends when a statement has not yet
+    been lowered into a more structured dataflow node.
+    """
+
+    code: CodeBlock
+
+    def as_string(self, indent: int = 0):
+        return indent * INDENTATION + f"stmt {self.code.as_string}"
+
+
+@dataclass
+class PythonCallbackNode(ScheduleTreeNode):
+    """
+    Python code that cannot be represented in the dataflow model and must be
+    executed via native Python callback at runtime. Distinct from StatementNode
+    in that it explicitly marks code as never lowerable.
+    """
+
+    code: CodeBlock
+    reason: str
+    input_names: list[str] = field(default_factory=list)
+    output_names: list[str] = field(default_factory=list)
+
+    def as_string(self, indent: int = 0):
+        return indent * INDENTATION + f'python_callback "{self.reason}" {{ {self.code.as_string} }}'
+
+
+@dataclass
+class ReturnNode(ScheduleTreeNode):
+    """
+    Explicit return node used by source frontends before lowering returns to a
+    backend-specific representation.
+    """
+
+    values: list[CodeBlock] = field(default_factory=list)
+
+    def as_string(self, indent: int = 0):
+        if not self.values:
+            return indent * INDENTATION + "return"
+        joined = ", ".join(value.as_string for value in self.values)
+        return indent * INDENTATION + f"return {joined}"
+
+
+@dataclass
 class LoopScope(ControlFlowScope):
     """
     General loop scope (representing a loop region).
     """
 
-    loop: LoopRegion
+    loop: LoopRegion | FrontendLoop
 
     def __init__(
         self, *, loop: LoopRegion, children: list[ScheduleTreeNode], parent: ScheduleTreeScope | None = None
@@ -840,8 +1003,13 @@ class MapScope(DataflowScope):
         super().__init__(node=node, state=state, children=children, parent=parent)
 
     def as_string(self, indent: int = 0):
-        rangestr = ", ".join(subsets.Range.dim_to_string(d) for d in self.node.map.range)
-        result = indent * INDENTATION + f"map {', '.join(self.node.map.params)} in [{rangestr}]:\n"
+        if isinstance(self.node, FrontendMap):
+            rangestr = ", ".join(_format_frontend_range(start, stop, step) for start, stop, step in self.node.ranges)
+            params = ", ".join(self.node.params)
+        else:
+            rangestr = ", ".join(subsets.Range.dim_to_string(d) for d in self.node.map.range)
+            params = ", ".join(self.node.map.params)
+        result = indent * INDENTATION + f"map {params} in [{rangestr}]:\n"
         return result + super().as_string(indent)
 
     def input_memlets(
@@ -884,12 +1052,16 @@ class ConsumeScope(DataflowScope):
         super().__init__(node=node, state=state, children=children, parent=parent)
 
     def as_string(self, indent: int = 0):
-        node: nodes.ConsumeEntry = self.node
-        # The condition is a stop condition; without one, consumption ends at quiescence
-        cond = "quiescence" if node.consume.condition is None else node.consume.condition.as_string
-        result = (
-            indent * INDENTATION + f"consume (PE {node.consume.pe_index} out of {node.consume.num_pes}) until {cond}:\n"
-        )
+        if isinstance(self.node, FrontendConsume):
+            cond = "stream not empty" if self.node.condition is None else self.node.condition.as_string
+            pe_index = self.node.pe_index
+            num_pes = self.node.num_pes
+        else:
+            node: nodes.ConsumeEntry = self.node
+            cond = "stream not empty" if node.consume.condition is None else node.consume.condition.as_string
+            pe_index = node.consume.pe_index
+            num_pes = node.consume.num_pes
+        result = indent * INDENTATION + f"consume (PE {pe_index} out of {num_pes}) while {cond}:\n"
         return result + super().as_string(indent)
 
     def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
@@ -903,7 +1075,7 @@ def _accesses_stream(memlets: Iterable[Memlet], root: ScheduleTreeRoot) -> bool:
 
 @dataclass
 class TaskletNode(ScheduleTreeNode):
-    node: nodes.Tasklet
+    node: nodes.Tasklet | FrontendTasklet
     in_memlets: dict[str, Memlet]
     out_memlets: dict[str, Memlet]
 
@@ -943,29 +1115,9 @@ class TaskletNode(ScheduleTreeNode):
 
 @dataclass
 class LibraryCall(ScheduleTreeNode):
-    node: nodes.LibraryNode
-    in_memlets: dict[str, Memlet] | MemletSet
-    out_memlets: dict[str, Memlet] | MemletSet
-
-    @property
-    def underlying_node(self) -> nodes.LibraryNode:
-        return self.node
-
-    @property
-    def own_input_memlets(self) -> list[Memlet]:
-        return list(self.in_memlets) if isinstance(self.in_memlets, set) else list(self.in_memlets.values())
-
-    @property
-    def own_output_memlets(self) -> list[Memlet]:
-        return list(self.out_memlets) if isinstance(self.out_memlets, set) else list(self.out_memlets.values())
-
-    def has_side_effects(self, root: ScheduleTreeRoot | None = None) -> bool:
-        root = root if root is not None else self.get_root()
-        return (
-            not self.out_memlets
-            or self.node.has_side_effects(root)
-            or _accesses_stream(self.own_input_memlets + self.own_output_memlets, root)
-        )
+    node: nodes.LibraryNode | FrontendLibrary
+    in_memlets: dict[str, Memlet] | set[Memlet]
+    out_memlets: dict[str, Memlet] | set[Memlet]
 
     def as_string(self, indent: int = 0):
         if isinstance(self.in_memlets, set):
@@ -976,14 +1128,20 @@ class LibraryCall(ScheduleTreeNode):
             out_memlets = ", ".join(f"{v}" for v in self.out_memlets)
         else:
             out_memlets = ", ".join(f"{v}" for v in self.out_memlets.values())
-        libname = type(self.node).__name__
-        # Get the properties of the library node without its superclasses
-        own_properties = ", ".join(
-            f"{k}={getattr(self.node, k)}"
-            for k, v in self.node.__properties__.items()
-            if v.owner not in {nodes.Node, nodes.CodeNode, nodes.LibraryNode}
-        )
-        return indent * INDENTATION + f"{out_memlets} = library {libname}[{own_properties}]({in_memlets})"
+        if isinstance(self.node, FrontendLibrary):
+            libname = self.node.name
+            own_properties = ", ".join(f"{k}={v}" for k, v in self.node.properties.items())
+        else:
+            libname = type(self.node).__name__
+            own_properties = ", ".join(
+                f"{k}={getattr(self.node, k)}"
+                for k, v in self.node.__properties__.items()
+                if v.owner not in {nodes.Node, nodes.CodeNode, nodes.LibraryNode}
+            )
+        call = f"library {libname}[{own_properties}]({in_memlets})"
+        if not out_memlets:
+            return indent * INDENTATION + call
+        return indent * INDENTATION + f"{out_memlets} = {call}"
 
     def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
         if isinstance(self.in_memlets, set):
@@ -1141,6 +1299,18 @@ class StateBoundaryNode(ScheduleTreeNode):
 
     def output_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
         return MemletSet()
+
+
+def clone_descriptor_with_shape(descriptor: data.Data, shape: Sequence[Any]) -> data.Data:
+    """
+    Clone a data descriptor and update its shape if supported.
+    """
+    result = copy.deepcopy(descriptor)
+    if hasattr(result, "set_shape"):
+        result.set_shape(list(shape))
+    elif hasattr(result, "shape"):
+        result.shape = list(shape)
+    return result
 
 
 # Classes based on Python's AST NodeVisitor/NodeTransformer for schedule tree nodes
