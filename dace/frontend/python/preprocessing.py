@@ -14,13 +14,13 @@ from typing import Any, NamedTuple
 import numpy
 import sympy
 from dace.config import Config
+from dace.frontend.python.common import DaceSyntaxError, SDFGClosure, SDFGConvertible, StringLiteral
 
 import dace
 from dace import data, dtypes, symbolic, utils
 from dace.attr_enum import ExtensibleAttributeEnum
 from dace.config import Config
 from dace.frontend.python import astutils
-from dace.frontend.python.common import DaceSyntaxError, SDFGClosure, SDFGConvertible, StringLiteral
 from dace.sdfg import SDFG
 
 
@@ -445,10 +445,17 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
     """Resolves global constants and lambda expressions if not
     already defined in the given scope."""
 
-    def __init__(self, globals: dict[str, Any], resolve_functions: bool = False, default_args: set[str] = None):
+    def __init__(
+        self,
+        globals: dict[str, Any],
+        resolve_functions: bool = False,
+        default_args: set[str] = None,
+        preserve_object_attributes: bool = False,
+    ):
         self._globals = globals
         self.resolve_functions = resolve_functions
         self.default_args = default_args or set()
+        self.preserve_object_attributes = preserve_object_attributes
         self.current_scope = set()
         self.toplevel_function = True
         self.do_not_detect_callables = False
@@ -467,6 +474,9 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
         )
 
     def _should_preserve_attribute_access(self, node: ast.Attribute) -> bool:
+        if not self.preserve_object_attributes:
+            return False
+
         try:
             base_value = astutils.evalnode(node.value, self.globals)
         except Exception:
@@ -2457,6 +2467,7 @@ def preprocess_dace_program(
     parent_closure: SDFGClosure | None = None,
     default_args: set[str] | None = None,
     normalize_generic_for_loops: bool = False,
+    preserve_object_attributes: bool = False,
     disallowed_stmts: set[str] | None = None,
 ) -> tuple[PreprocessedAST, SDFGClosure]:
     """
@@ -2498,6 +2509,9 @@ def preprocess_dace_program(
     # Guard the availability check only, so a genuine error inside the visitor still surfaces.
     if mpi4py_is_usable():
         src_ast = MPIResolver(global_vars).visit(src_ast)
+    except (ImportError, ModuleNotFoundError, RuntimeError):
+        pass
+    src_ast = ModuloConverter().visit(src_ast)
 
     if normalize_generic_for_loops:
         global_vars["__dace_iterator_init"] = __dace_iterator_init
@@ -2505,13 +2519,10 @@ def preprocess_dace_program(
 
     # Resolve constants to their values (if they are not already defined in this scope)
     # and symbols to their names
-    local_names = argtypes.keys() - (default_args or ())
-    # A lambda can close over a local assigned later. A global with the same
-    # spelling is shadowed throughout the function, even before the assignment.
-    if f.__code__.co_cellvars:
-        local_names.update(set(f.__code__.co_cellvars) - inspect.signature(f).parameters.keys())
-    resolved = {k: v for k, v in global_vars.items() if k not in local_names and k != "_"}
-    closure_resolver = GlobalResolver(resolved, resolve_functions, default_args=default_args)
+    resolved = {k: v for k, v in global_vars.items() if k not in (argtypes.keys() - default_args) and k != "_"}
+    closure_resolver = GlobalResolver(
+        resolved, resolve_functions, default_args=default_args, preserve_object_attributes=preserve_object_attributes
+    )
 
     # Append element to call stack and handle max recursion depth
     if parent_closure is not None:

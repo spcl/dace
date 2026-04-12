@@ -21,28 +21,28 @@ import dace
 from dace import data, dtypes, subsets, symbolic, utils
 from dace import sdfg as sd
 from dace.config import Config
+from dace.memlet import Memlet
+from dace.properties import CodeBlock, LambdaProperty
+from dace.sdfg.replace import replace_datadesc_names
+from dace.sdfg.type_inference import infer_expr_type
+from dace.utils import until
+
+import dace
+from dace import data, dtypes, subsets, symbolic
+from dace import sdfg as sd
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, nested_call, preprocessing, replacements
 from dace.frontend.python.astutils import ExtNodeTransformer, ExtNodeVisitor, rname
 from dace.frontend.python.common import (
+    DaceSyntaxError,
     SDFGClosure,
     SDFGConvertible,
     StringLiteral,
     inverse_dict_lookup,
 )
 from dace.frontend.python.memlet_parser import DaceSyntaxError, MemletExpr, ParseMemlet, inner_eval_ast, parse_memlet
-from dace.memlet import Memlet
-from dace.properties import CodeBlock, LambdaProperty
-from dace.sdfg import SDFG, SDFGState, dealias, nodes
-from dace.sdfg.propagation import (
-    align_memlet,
-    propagate_memlet,
-    propagate_memlets_map_scope,
-    propagate_memlets_nested_sdfg,
-    propagate_states,
-    propagate_subset,
-)
-from dace.sdfg.replace import replace_datadesc_names
+from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg.propagation import align_memlet, propagate_memlet, propagate_states, propagate_subset
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -53,9 +53,7 @@ from dace.sdfg.state import (
     LoopRegion,
     NamedRegion,
 )
-from dace.sdfg.type_inference import infer_iteration_symbol_type
 from dace.symbolic import inequal_symbols, pystr_to_symbolic
-from dace.utils import until
 
 numpy_version = numpy.lib.NumpyVersion(numpy.__version__)
 
@@ -1344,6 +1342,8 @@ class ProgramVisitor(ExtNodeVisitor):
             from mpi4py import MPI
 
             result.update({k: v for k, v in self.globals.items() if isinstance(v, MPI.Comm)})
+        except (ImportError, ModuleNotFoundError, RuntimeError):
+            pass
 
         return result
 

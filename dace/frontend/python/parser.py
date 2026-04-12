@@ -1044,6 +1044,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             resolve_functions=self.resolve_functions,
             default_args=unspecified_default_args.keys(),
             normalize_generic_for_loops=True,
+            preserve_object_attributes=True,
             disallowed_stmts=set(),
         )
 
