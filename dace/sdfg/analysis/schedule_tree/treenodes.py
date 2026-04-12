@@ -1258,9 +1258,10 @@ class RefSetNode(ScheduleTreeNode):
     """
 
     target: str
-    memlet: Memlet
+    memlet: Memlet | None
     src_desc: data.Data | nodes.CodeNode
     ref_desc: data.Data
+    source_expr: str | None = None
 
     @property
     def own_input_memlets(self) -> list[Memlet]:
@@ -1273,6 +1274,8 @@ class RefSetNode(ScheduleTreeNode):
     def as_string(self, indent: int = 0):
         if isinstance(self.src_desc, nodes.CodeNode):
             return indent * INDENTATION + f"{self.target} = refset from {type(self.src_desc).__name__.lower()}"
+        if self.source_expr is not None:
+            return indent * INDENTATION + f"{self.target} = refset to {self.source_expr}"
         return indent * INDENTATION + f"{self.target} = refset to {self.memlet}"
 
     def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
