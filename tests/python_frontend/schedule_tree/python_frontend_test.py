@@ -4,9 +4,9 @@ import ast
 
 import numpy as np
 import pytest
+from dace.frontend.python.common import DaceSyntaxError
 
 import dace
-from dace.frontend.python.common import DaceSyntaxError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
