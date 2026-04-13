@@ -9,16 +9,14 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-from dace.data.pydata import PythonList, PythonTuple
-from dace.frontend.python.schedule_tree.lambda_support import extract_lambda_ast, inline_lambda_call
-from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
-from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.type_inference import infer_expr_type
 
 from dace import data, dtypes, symbolic
+from dace.data.pydata import PythonList, PythonTuple
 from dace.frontend.python import astutils, memlet_parser, preprocessing
+from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.schedule_tree import (
     ExpressionPlanningContext,
     GenericExpressionSupportLibrary,
@@ -28,6 +26,9 @@ from dace.frontend.python.schedule_tree import (
     _Binding,
     resolve_function_calls,
 )
+from dace.frontend.python.schedule_tree.lambda_support import extract_lambda_ast, inline_lambda_call
+from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
+from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 _INTERNAL_ITERATOR_HELPERS = {
@@ -309,6 +310,7 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
         seed_bindings: dict[str, _Binding] | None = None,
     ) -> None:
         self.name = name
+        self.filename = parsed_ast.filename
         self.parsed_ast = parsed_ast
         self.argtypes = {k: _clone_descriptor(v) for k, v in argtypes.items()}
         self.globals = copy.copy(parsed_ast.program_globals)
@@ -583,7 +585,12 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
         visit_TryStar = visit_Try
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        self._wrap_as_callback(node, "class definition")
+        raise DaceSyntaxError(
+            self,
+            node,
+            "Nested class definitions are unsupported in @dace.program schedule-tree lowering because they cannot "
+            "be outlined safely from compiled code",
+        )
 
     def visit_Import(self, node: ast.Import) -> None:
         self._wrap_as_callback(node, "import")
