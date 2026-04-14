@@ -165,9 +165,10 @@ def _inline_callee(
     """
     arguments = scope.call.arguments  # callee_param -> caller_expr
     callee_arg_names = set(callee_tree.arg_names)
+    captured_names = set(getattr(scope, "_captured_names", set()))
 
     # 1. Build rename map: callee name -> caller name.
-    rename_map = _build_rename_map(arguments, callee_tree, caller_root, callee_arg_names)
+    rename_map = _build_rename_map(arguments, callee_tree, caller_root, callee_arg_names, captured_names)
 
     # 2. Deep-copy callee body.
     body = copy.deepcopy(callee_tree.children)
@@ -211,6 +212,7 @@ def _build_rename_map(
     callee_tree: tn.ScheduleTreeRoot,
     caller_root: tn.ScheduleTreeRoot,
     callee_arg_names: set[str],
+    captured_names: set[str],
 ) -> dict[str, str]:
     """
     Build ``{callee_name: caller_name}`` for every container in the
@@ -225,6 +227,11 @@ def _build_rename_map(
     # Map callee parameters to caller arguments.
     for callee_param, caller_expr in arguments.items():
         rename[callee_param] = caller_expr
+
+    # Explicit global/nonlocal captures must keep the caller-visible name.
+    for captured_name in captured_names:
+        rename[captured_name] = captured_name
+        occupied.add(captured_name)
 
     # Handle callee-internal transients (everything not in arg_names).
     for cname in callee_tree.containers:
@@ -329,6 +336,10 @@ class _ContainerRenamer(tn.ScheduleNodeTransformer):
 
     def visit_AssignNode(self, node: tn.AssignNode):
         node.name = self._rename(node.name)
+        node.value = self._rename_code_block(node.value)
+        return node
+
+    def visit_ReassignExternalNode(self, node: tn.ReassignExternalNode):
         node.value = self._rename_code_block(node.value)
         return node
 
