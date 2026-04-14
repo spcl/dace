@@ -1064,6 +1064,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             normalize_generic_for_loops=True,
             preserve_object_attributes=True,
             disallowed_stmts=set(),
+            preserve_raises=True,
         )
 
         self.closure_arg_mapping = {k: v for k, (_, _, v, _) in closure.closure_arrays.items()}

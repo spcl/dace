@@ -165,9 +165,10 @@ class ConditionalCodeResolver(ast.NodeTransformer):
     Replaces if conditions by their bodies if can be evaluated at compile time.
     """
 
-    def __init__(self, globals: dict[str, Any]):
+    def __init__(self, globals: dict[str, Any], preserve_raises: bool = False):
         super().__init__()
         self.globals_and_locals = copy.copy(globals)
+        self.preserve_raises = preserve_raises
 
     def visit_Name(self, node: ast.Name):
         if isinstance(node.ctx, ast.Store):
@@ -207,6 +208,11 @@ class ConditionalCodeResolver(ast.NodeTransformer):
     def visit_IfExp(self, node: ast.IfExp) -> Any:
         return self.visit_If(node)
 
+    def visit_Raise(self, node: ast.Raise) -> Any:
+        if self.preserve_raises:
+            return self.generic_visit(node)
+        return node
+
 
 class _FindBreakContinueStmts(ast.NodeVisitor):
     """
@@ -242,7 +248,14 @@ class _FindBreakContinueStmts(ast.NodeVisitor):
 class DeadCodeEliminator(ast.NodeTransformer):
     """Removes any code within scope after return/break/continue/raise."""
 
+    def __init__(self, preserve_raises: bool = False):
+        super().__init__()
+        self.preserve_raises = preserve_raises
+
     def generic_visit(self, node: ast.AST):
+        terminators = (ast.Return, ast.Break, ast.Continue)
+        if not self.preserve_raises:
+            terminators = terminators + (ast.Raise,)
         for field, old_value in ast.iter_fields(node):
             if isinstance(old_value, list):
                 # Scope fields
@@ -257,7 +270,7 @@ class DeadCodeEliminator(ast.NodeTransformer):
                         elif not isinstance(value, ast.AST):
                             new_values.extend(value)
                             continue
-                        elif scope_field and isinstance(value, (ast.Return, ast.Break, ast.Continue, ast.Raise)):
+                        elif scope_field and isinstance(value, terminators):
                             # Any AST node after this one is unreachable and
                             # not parsed by this transformer
                             new_values.append(value)
@@ -485,11 +498,13 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
         resolve_functions: bool = False,
         default_args: set[str] = None,
         preserve_object_attributes: bool = False,
+        preserve_raises: bool = False,
     ):
         self._globals = globals
         self.resolve_functions = resolve_functions
         self.default_args = default_args or set()
         self.preserve_object_attributes = preserve_object_attributes
+        self.preserve_raises = preserve_raises
         self.current_scope = set()
         self.toplevel_function = True
         self.do_not_detect_callables = False
@@ -1047,6 +1062,8 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
         return None
 
     def visit_Raise(self, node: ast.Raise) -> Any:
+        if self.preserve_raises:
+            return self.generic_visit(node)
         warnings.warn(f"Runtime exception at line {node.lineno} is not supported and will be skipped.")
         return None
 
@@ -2542,6 +2559,7 @@ def preprocess_dace_program(
     normalize_generic_for_loops: bool = False,
     preserve_object_attributes: bool = False,
     disallowed_stmts: set[str] | None = None,
+    preserve_raises: bool = False,
 ) -> tuple[PreprocessedAST, SDFGClosure]:
     """
     Preprocesses a ``@dace.program`` and all its nested functions, returning
@@ -2562,6 +2580,9 @@ def preprocess_dace_program(
     :param parent_closure: If not None, represents the closure of the parent of
                            the currently processed function.
     :param default_args: If not None, defines a list of unspecified default arguments.
+    :param preserve_raises: If True, keep ``raise`` statements in the
+                            preprocessed AST for downstream frontends to
+                            handle explicitly.
     :return: A 2-tuple of the AST and its reduced (used) closure.
     """
     src_ast, src_file, src_line, src = astutils.function_to_ast(f)
@@ -2594,7 +2615,11 @@ def preprocess_dace_program(
     # and symbols to their names
     resolved = {k: v for k, v in global_vars.items() if k not in (argtypes.keys() - default_args) and k != "_"}
     closure_resolver = GlobalResolver(
-        resolved, resolve_functions, default_args=default_args, preserve_object_attributes=preserve_object_attributes
+        resolved,
+        resolve_functions,
+        default_args=default_args,
+        preserve_object_attributes=preserve_object_attributes,
+        preserve_raises=preserve_raises,
     )
 
     # Append element to call stack and handle max recursion depth
@@ -2655,10 +2680,10 @@ def preprocess_dace_program(
                 src_ast = IteratorForLoopNormalizer(resolved, argtypes, closure_resolver).visit(src_ast)
             src_ast = ExpressionInliner(resolved, src_file, closure_resolver).visit(src_ast)
             src_ast = ContextManagerInliner(resolved, src_file, closure_resolver).visit(src_ast)
-            src_ast = ConditionalCodeResolver(resolved).visit(src_ast)
+            src_ast = ConditionalCodeResolver(resolved, preserve_raises=preserve_raises).visit(src_ast)
             if normalize_generic_for_loops:
                 src_ast = NamedExprDesugarer().visit(src_ast)
-            src_ast = DeadCodeEliminator().visit(src_ast)
+            src_ast = DeadCodeEliminator(preserve_raises=preserve_raises).visit(src_ast)
         except Exception:
             if Config.get_bool("frontend", "verbose_errors"):
                 print(f"VERBOSE: Failed to preprocess (pass #{pass_num}) the following program:")
