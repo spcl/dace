@@ -12,8 +12,10 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 
 import sympy
+from dace.config import Config
 
 from dace import data, dtypes, hooks, symbolic
+from dace.data import Data, create_datadescriptor
 from dace.frontend.python import cached_program, newast, preprocessing, schedule_tree_frontend
 from dace.frontend.python import common as pycommon
 from dace.sdfg import SDFG
@@ -1065,6 +1067,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             preserve_object_attributes=True,
             disallowed_stmts=set(),
             preserve_raises=True,
+            preserve_fstrings=True,
         )
 
         self.closure_arg_mapping = {k: v for k, (_, _, v, _) in closure.closure_arrays.items()}
