@@ -13,15 +13,6 @@ from typing import Any
 from dace.config import Config
 from dace.data.pydata import PythonList, PythonTuple
 from dace.frontend.python.common import DaceSyntaxError
-from dace.frontend.python.schedule_tree import (
-    ExpressionPlanningContext,
-    GenericExpressionSupportLibrary,
-    NumpyLoweringContext,
-    NumpySupportLibrary,
-    ScheduleTreeTypeInference,
-    _Binding,
-    resolve_function_calls,
-)
 from dace.frontend.python.schedule_tree.lambda_support import extract_lambda_ast, inline_lambda_call
 from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
 from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
@@ -31,6 +22,15 @@ from dace.sdfg.type_inference import infer_expr_type
 
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils, memlet_parser, preprocessing
+from dace.frontend.python.schedule_tree import (
+    ExpressionPlanningContext,
+    GenericExpressionSupportLibrary,
+    NumpyLoweringContext,
+    NumpySupportLibrary,
+    ScheduleTreeTypeInference,
+    _Binding,
+    resolve_function_calls,
+)
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 _INTERNAL_ITERATOR_HELPERS = {
@@ -2025,6 +2025,8 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
             return False
         if getattr(value, "_schedule_tree_inline_callable", False):
             return True
+        if hasattr(value, "__schedule_tree__"):
+            return True
         from dace import SDFG
 
         return hasattr(value, "__sdfg__") and not isinstance(value, SDFG)
@@ -2032,15 +2034,29 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
     def _callable_signature(self, callee: Any) -> inspect.Signature:
         if hasattr(callee, "signature"):
             return callee.signature
-        return inspect.signature(callee.f)
+        if hasattr(callee, "__schedule_tree_signature__"):
+            arg_names, _ = callee.__schedule_tree_signature__()
+        elif hasattr(callee, "__sdfg_signature__"):
+            arg_names, _ = callee.__sdfg_signature__()
+        elif hasattr(callee, "f"):
+            return inspect.signature(callee.f)
+        else:
+            return inspect.signature(callee)
+
+        return inspect.Signature(
+            [inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD) for name in arg_names]
+        )
 
     def _callable_name(self, callee: Any) -> str:
         function_name = getattr(getattr(callee, "f", None), "__name__", None)
         if isinstance(function_name, str) and function_name:
             return function_name
+        function_name = getattr(callee, "__name__", None)
+        if isinstance(function_name, str) and function_name:
+            return function_name
         if hasattr(callee, "name") and isinstance(callee.name, str):
             return callee.name
-        return "<anonymous>"
+        return type(callee).__name__
 
     def _extract_argument_mapping(self, call_node: ast.Call) -> dict[str, str]:
         """Build ``{callee_param: caller_expression}`` from a call AST node."""
@@ -2241,6 +2257,8 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
             return None
         if getattr(value, "_schedule_tree_inline_callable", False):
             return value
+        if hasattr(value, "__schedule_tree__"):
+            return None
         if not callable(value):
             return None
         from dace import SDFG
