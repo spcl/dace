@@ -1082,6 +1082,7 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
             preserve_raises=True,
             preserve_fstrings=True,
             preserve_uninlinable_context_managers=True,
+            preserve_call_expansions=True,
         )
 
         self.closure_arg_mapping = {k: v for k, (_, _, v, _) in closure.closure_arrays.items()}
