@@ -17,7 +17,6 @@ from dace.sdfg import InterstateEdge
 
 if TYPE_CHECKING:
     from dace import SDFG
-    from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import StateBoundaryBehavior
 
 INDENTATION = "  "
 
@@ -542,6 +541,26 @@ class FunctionCallScope(ControlFlowScope):
         args = ", ".join(f"{k}={v}" for k, v in self.call.arguments.items())
         result = indent * INDENTATION + f"call {self.call.callee_name}({args}):\n"
         return result + super().as_string(indent)
+
+
+@dataclass
+class SDFGCallNode(ScheduleTreeNode):
+    """
+    Represents a call to an SDFG-valued callee that remains explicit in the
+    schedule tree instead of being inlined structurally.
+    """
+
+    sdfg: "SDFG"
+    call: FrontendFunctionCall = field(default_factory=lambda: FrontendFunctionCall(""))
+    return_targets: list[str] = field(default_factory=list)
+
+    def as_string(self, indent: int = 0):
+        args = ", ".join(f"{k}={v}" for k, v in self.call.arguments.items())
+        call = f"sdfg_call {self.call.callee_name}({args})"
+        if not self.return_targets:
+            return indent * INDENTATION + call
+        targets = ", ".join(self.return_targets)
+        return indent * INDENTATION + f"{targets} = {call}"
 
 
 @dataclass
