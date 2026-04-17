@@ -17,13 +17,13 @@ from typing import TYPE_CHECKING, Any
 import numpy
 import sympy
 from dace.config import Config
+from dace.frontend.python.common import DaceSyntaxError, SDFGClosure, SDFGConvertible, StringLiteral
 
 import dace
 from dace import data, dtypes, symbolic, utils
 from dace.attr_enum import ExtensibleAttributeEnum
 from dace.config import Config
 from dace.frontend.python import astutils
-from dace.frontend.python.common import DaceSyntaxError, SDFGClosure, SDFGConvertible, StringLiteral
 from dace.sdfg import SDFG
 
 if TYPE_CHECKING:
@@ -1190,7 +1190,14 @@ class ContextManagerInliner(ast.NodeTransformer, astutils.ASTHelperMixin):
     a return statement, or top-level break/continue statements.
     """
 
-    def __init__(self, globals: dict[str, Any], filename: str, closure_resolver: GlobalResolver) -> None:
+    def __init__(
+        self,
+        globals: dict[str, Any],
+        filename: str,
+        closure_resolver: GlobalResolver,
+        *,
+        preserve_uninlinable_context_managers: bool = False,
+    ) -> None:
         super().__init__()
         self.with_statements: list[ast.With] = []
         self.context_managers: dict[ast.With, list[tuple[str, Any]]] = {}
@@ -1198,6 +1205,7 @@ class ContextManagerInliner(ast.NodeTransformer, astutils.ASTHelperMixin):
         self.filename = filename
         self.resolver = closure_resolver
         self.names: set[str] = set()
+        self.preserve_uninlinable_context_managers = preserve_uninlinable_context_managers
 
     def _visit_node_with_body(self, node):
         node = self.generic_visit_filtered(node, {"body"})
@@ -1299,7 +1307,13 @@ class ContextManagerInliner(ast.NodeTransformer, astutils.ASTHelperMixin):
         ifnode = ast.copy_location(ifnode, node)
 
         # Make enter calls
-        entries = self._add_entries(node)
+        try:
+            entries = self._add_entries(node)
+        except ValueError:
+            if self.preserve_uninlinable_context_managers:
+                self.with_statements.pop()
+                return node
+            raise
         ifnode.body = entries
 
         # Visit body
@@ -2656,6 +2670,7 @@ def preprocess_dace_program(
     disallowed_stmts: set[str] | None = None,
     preserve_raises: bool = False,
     preserve_fstrings: bool = False,
+    preserve_uninlinable_context_managers: bool = False,
 ) -> tuple[PreprocessedAST, SDFGClosure]:
     """
     Preprocesses a ``@dace.program`` and all its nested functions, returning
@@ -2682,6 +2697,11 @@ def preprocess_dace_program(
     :param preserve_fstrings: If True, keep non-constant f-string AST nodes
                               in the preprocessed AST for downstream
                               frontends to handle explicitly.
+    :param preserve_uninlinable_context_managers: If True, leave ``with`` /
+                              ``async with`` statements in the AST when the
+                              context manager cannot be created at compile
+                              time, so downstream frontends can decide how to
+                              handle them.
     :return: A 2-tuple of the AST and its reduced (used) closure.
     """
     src_ast, src_file, src_line, src = astutils.function_to_ast(f)
@@ -2780,7 +2800,12 @@ def preprocess_dace_program(
             if normalize_generic_for_loops:
                 src_ast = IteratorForLoopNormalizer(resolved, argtypes, closure_resolver).visit(src_ast)
             src_ast = ExpressionInliner(resolved, src_file, closure_resolver).visit(src_ast)
-            src_ast = ContextManagerInliner(resolved, src_file, closure_resolver).visit(src_ast)
+            src_ast = ContextManagerInliner(
+                resolved,
+                src_file,
+                closure_resolver,
+                preserve_uninlinable_context_managers=preserve_uninlinable_context_managers,
+            ).visit(src_ast)
             src_ast = ConditionalCodeResolver(resolved, preserve_raises=preserve_raises).visit(src_ast)
             if normalize_generic_for_loops:
                 src_ast = NamedExprDesugarer().visit(src_ast)
