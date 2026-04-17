@@ -12,12 +12,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, get_args, get_origin
 
+from dace.data.pydata import PythonList, PythonTuple
 from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
 from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 from dace.sdfg.type_inference import infer_expr_type
 
 from dace import data, dtypes, symbolic
-from dace.data.pydata import PythonList, PythonTuple
 from dace.frontend.python import astutils, memlet_parser
 
 
@@ -807,6 +807,9 @@ class ScheduleTreeTypeInference(ast.NodeVisitor):
             descriptor = _clone_descriptor(value)
             descriptor.transient = True
             return descriptor
+        dtype = _normalize_dtype(value)
+        if dtype is not None:
+            return data.Scalar(dtype, transient=True)
         return None
 
     def _parse_shape(self, node: ast.AST) -> list[Any]:
