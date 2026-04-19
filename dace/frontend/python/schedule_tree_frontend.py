@@ -388,6 +388,8 @@ def build_schedule_tree(
             parsed_ast.preprocessed_ast,
             filename=parsed_ast.filename,
             global_vars=parsed_ast.program_globals,
+            known_descriptors=argtypes,
+            seed_bindings=seed_bindings,
             callable_bindings=callable_bindings,
         ),
         parsed_ast.program_globals,
