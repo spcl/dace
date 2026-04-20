@@ -10,14 +10,14 @@ from typing import Any
 
 import numpy as np
 from dace.frontend.python.replacements.utils import broadcast_to, broadcast_together
-from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.type_inference import infer_expr_type
 
 from dace import data, dtypes, subsets, symbolic
-from dace.data.pydata import PythonList, PythonTuple
+from dace.data.pydata import PythonDict, PythonList, PythonTuple
 from dace.frontend.python import astutils, memlet_parser
+from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 from dace.frontend.python.schedule_tree.type_inference import _Binding
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -1423,7 +1423,9 @@ def _index_descriptor(index_name: str, context: NumpyLoweringContext) -> data.Da
 
 
 def _is_numpy_arraylike(descriptor: data.Data) -> bool:
-    return not isinstance(descriptor, (data.Scalar, PythonList, PythonTuple)) and hasattr(descriptor, "shape")
+    return not isinstance(descriptor, (data.Scalar, PythonDict, PythonList, PythonTuple)) and hasattr(
+        descriptor, "shape"
+    )
 
 
 def _frontend_range_tuple(dim: tuple[Any, Any, Any]) -> tuple[str, str, str]:
