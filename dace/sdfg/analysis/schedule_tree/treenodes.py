@@ -698,6 +698,9 @@ class PythonCallbackNode(ScheduleTreeNode):
     reason: str
     input_names: list[str] = field(default_factory=list)
     output_names: list[str] = field(default_factory=list)
+    outlined_function_name: str | None = None
+    outlined_function_code: CodeBlock | None = None
+    outlined_call_code: CodeBlock | None = None
 
     def as_string(self, indent: int = 0):
         return indent * INDENTATION + f'python_callback "{self.reason}" {{ {self.code.as_string} }}'
