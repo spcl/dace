@@ -11,14 +11,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from dace.config import Config
-from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg.type_inference import infer_expr_type
-
-from dace import data, dtypes, subsets, symbolic
 from dace.data.pydata import PythonDict, PythonList, PythonTuple
-from dace.frontend.python import astutils, memlet_parser, preprocessing
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.schedule_tree import (
     AttributeRewriter,
@@ -49,12 +42,19 @@ from dace.frontend.python.schedule_tree.dict_support import (
 )
 from dace.frontend.python.schedule_tree.lambda_support import LambdaResolver
 from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
+from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 from dace.frontend.python.schedule_tree.structure_support import (
     descriptor_from_structure,
     member_descriptor,
     structure_member_path,
 )
 from dace.frontend.python.schedule_tree.type_inference import _infer_static_subscript_descriptor
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
+from dace.sdfg.type_inference import infer_expr_type
+
+from dace import data, dtypes, subsets, symbolic
+from dace.frontend.python import astutils, memlet_parser, preprocessing
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 _INTERNAL_ITERATOR_HELPERS = {
@@ -2268,6 +2268,7 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
             resolve_data_access=self._resolve_data_access,
             collect_input_memlets=self._collect_input_memlets,
             resolve_output_target=self._resolve_output_target,
+            resolve_callable_name=self._resolved_callable_name,
         )
 
     def _infer_plannable_expression_descriptor(self, node: ast.AST) -> data.Data | None:
