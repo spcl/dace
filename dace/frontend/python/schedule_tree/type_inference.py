@@ -13,22 +13,23 @@ from dataclasses import dataclass
 from typing import Any, get_args, get_origin
 
 import numpy as np
-from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
-from dace.sdfg.type_inference import infer_expr_type
-
-from dace import data, dtypes, subsets, symbolic
 from dace.data.pydata import PythonList, PythonTuple
-from dace.frontend.python import astutils, memlet_parser
+from dace.frontend.python.schedule_tree.array_literal_support import infer_array_literal_descriptor
 from dace.frontend.python.schedule_tree.dict_support import (
     infer_dict_literal_descriptor,
     infer_dict_subscript_descriptor,
 )
 from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
+from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 from dace.frontend.python.schedule_tree.structure_support import (
     bind_target_structure,
     descriptor_from_structure,
     member_descriptor,
 )
+from dace.sdfg.type_inference import infer_expr_type
+
+from dace import data, dtypes, subsets, symbolic
+from dace.frontend.python import astutils, memlet_parser
 
 
 @dataclass
@@ -833,6 +834,13 @@ class ScheduleTreeTypeInference(ast.NodeVisitor):
     def _infer_descriptor(self, node: ast.AST) -> data.Data | None:
         if isinstance(node, ast.Dict):
             return infer_dict_literal_descriptor(node, self._infer_descriptor, self._infer_scalar_descriptor)
+
+        if isinstance(node, ast.Call):
+            inferred = infer_array_literal_descriptor(
+                node, self._infer_descriptor, self._infer_scalar_descriptor, self._evaluation_context
+            )
+            if inferred is not None:
+                return inferred
 
         if isinstance(node, ast.Attribute):
             binding = self._resolve_binding(node)
