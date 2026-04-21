@@ -28,18 +28,8 @@ from dace.frontend.python.schedule_tree import (
     desugar_schedule_tree_expansions,
     resolve_function_calls,
 )
-from dace.frontend.python.schedule_tree.array_literal_support import (
-    ArrayLiteralContext,
-    ArrayLiteralSupportLibrary,
-    infer_array_literal_descriptor,
-)
-from dace.frontend.python.schedule_tree.dict_support import (
-    StaticDictBinding,
-    infer_dict_assignment_binding,
-    infer_dict_literal_binding,
-    infer_dict_literal_descriptor,
-    infer_dict_subscript_descriptor,
-)
+from dace.frontend.python.schedule_tree.array_literal_support import ArrayLiteralContext, ArrayLiteralSupportLibrary
+from dace.frontend.python.schedule_tree.dict_support import DictSupportContext, DictSupportLibrary, StaticDictBinding
 from dace.frontend.python.schedule_tree.lambda_support import LambdaResolver
 from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
 from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
@@ -477,6 +467,7 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
         self._global_lambda_cache: dict[str, ast.Lambda | None] = {}
         self.expression_support = GenericExpressionSupportLibrary()
         self.array_literal_support = ArrayLiteralSupportLibrary()
+        self.dict_support = DictSupportLibrary()
         self.numpy_support = NumpySupportLibrary()
         self.attribute_rewriter = AttributeRewriter(self._evaluation_context)
         self.lambda_resolver = LambdaResolver(
@@ -1160,14 +1151,8 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
         if binding is None or binding.descriptor is None:
             return
         dict_binding = binding.structure if isinstance(binding.structure, StaticDictBinding) else None
-        updated = infer_dict_assignment_binding(
-            binding.descriptor,
-            dict_binding,
-            target.slice,
-            value,
-            lambda node: self._infer_descriptor(node, target.value.id),
-            self._infer_scalar_descriptor,
-            self._evaluation_context,
+        updated = self.dict_support.infer_assignment_binding(
+            self._dict_support_context(target.value.id), binding.descriptor, dict_binding, target.slice, value
         )
         if updated is None:
             return
@@ -1268,12 +1253,7 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
                 kind = "callback"
             structure = None
             if isinstance(inferred_descriptor, PythonDict) and isinstance(value, ast.Dict):
-                structure = infer_dict_literal_binding(
-                    value,
-                    lambda node: self._infer_descriptor(node, name),
-                    self._infer_scalar_descriptor,
-                    self._evaluation_context,
-                )
+                structure = self.dict_support.infer_literal_binding(self._dict_support_context(name), value)
             self._store_binding(name, inferred_descriptor, kind=kind, structure=structure)
         else:
             scalar_descriptor = self._infer_scalar_descriptor(value, annotated_descriptor)
@@ -1613,18 +1593,10 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
 
     def _infer_descriptor(self, node: ast.AST, target_name: str) -> data.Data | None:
         if isinstance(node, ast.Dict):
-            return infer_dict_literal_descriptor(
-                node, lambda value: self._infer_descriptor(value, target_name), self._infer_scalar_descriptor
-            )
+            return self.dict_support.infer_literal_descriptor(self._dict_support_context(target_name), node)
 
         if isinstance(node, ast.Call):
-            inferred = infer_array_literal_descriptor(
-                node,
-                lambda value: self._infer_descriptor(value, target_name),
-                self._infer_scalar_descriptor,
-                self._evaluation_context,
-                callable_name_resolver=self._resolved_callable_name,
-            )
+            inferred = self.array_literal_support.infer_expression_descriptor(self._array_literal_context(), node)
             if inferred is not None:
                 return inferred
 
@@ -1659,8 +1631,8 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
                     binding = self.bindings.get(node.value.id)
                     if binding is not None and isinstance(binding.structure, StaticDictBinding):
                         dict_binding = binding.structure
-                dict_descriptor = infer_dict_subscript_descriptor(
-                    base_descriptor, node.slice, self._evaluation_context, dict_binding
+                dict_descriptor = self.dict_support.infer_subscript_descriptor(
+                    self._dict_support_context(target_name), base_descriptor, node.slice, dict_binding
                 )
                 if dict_descriptor is not None:
                     return dict_descriptor
@@ -2259,6 +2231,13 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
             resolve_callable_name=self._resolved_callable_name,
             tasklet_name=self._tasklet_name,
             array_constructor_name=self._array_constructor_name,
+        )
+
+    def _dict_support_context(self, target_name: str = "__probe") -> DictSupportContext:
+        return DictSupportContext(
+            infer_descriptor=lambda node: self._infer_descriptor(node, target_name),
+            infer_scalar_descriptor=self._infer_scalar_descriptor,
+            evaluation_context=self._evaluation_context,
         )
 
     def _expression_planning_context(self) -> ExpressionPlanningContext:
