@@ -3,16 +3,23 @@
 import ast
 import copy
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 
-from dace import data
+from dace import data, dtypes
+from dace.data.creation import create_datadescriptor
 from dace.data.pydata import PythonDict, merge_python_dict_component_descriptors
 
 DescriptorInference = Callable[[ast.AST], data.Data | None]
 ScalarDescriptorInference = Callable[[ast.AST, data.Data | None], data.Data | None]
 EvaluationContextFactory = Callable[[], dict[str, Any]]
+
+
+@dataclass
+class StaticDictBinding:
+    entries: dict[Any, data.Data]
 
 
 def infer_dict_literal_descriptor(
@@ -32,14 +39,135 @@ def infer_dict_literal_descriptor(
     )
 
 
+def infer_dict_literal_binding(
+    node: ast.Dict,
+    infer_descriptor: DescriptorInference,
+    infer_scalar_descriptor: ScalarDescriptorInference,
+    evaluation_context: EvaluationContextFactory,
+) -> StaticDictBinding | None:
+    entries: dict[Any, data.Data] = {}
+    for key, value in zip(node.keys, node.values):
+        if key is None:
+            return None
+        key_value = try_resolve_static_value(key, evaluation_context())
+        if key_value is UNRESOLVED:
+            return None
+        try:
+            hash(key_value)
+        except Exception:
+            return None
+        entries[key_value] = _infer_value_descriptor(value, infer_descriptor, infer_scalar_descriptor)
+    return StaticDictBinding(entries=entries)
+
+
 def infer_dict_subscript_descriptor(
-    descriptor: data.Data, slice_node: ast.AST, evaluation_context: EvaluationContextFactory
+    descriptor: data.Data,
+    slice_node: ast.AST,
+    evaluation_context: EvaluationContextFactory,
+    binding: StaticDictBinding | None = None,
 ) -> data.Data | None:
     if not isinstance(descriptor, PythonDict):
         return None
     key_value = try_resolve_static_value(slice_node, evaluation_context())
     if key_value is UNRESOLVED:
         return None
+    if binding is not None:
+        entry = binding.entries.get(key_value)
+        if entry is None:
+            return None
+        result = copy.deepcopy(entry)
+        result.transient = True
+        return result
     result = copy.deepcopy(descriptor.value_type)
     result.transient = True
     return result
+
+
+def infer_dict_assignment_binding(
+    descriptor: data.Data,
+    binding: StaticDictBinding | None,
+    slice_node: ast.AST,
+    value_node: ast.AST,
+    infer_descriptor: DescriptorInference,
+    infer_scalar_descriptor: ScalarDescriptorInference,
+    evaluation_context: EvaluationContextFactory,
+) -> tuple[PythonDict, StaticDictBinding | None] | None:
+    if not isinstance(descriptor, PythonDict):
+        return None
+
+    key_descriptor = _descriptor_from_key(slice_node, infer_descriptor, infer_scalar_descriptor, evaluation_context)
+    if key_descriptor is None:
+        return None
+
+    value_descriptor = _infer_value_descriptor(value_node, infer_descriptor, infer_scalar_descriptor)
+    updated_descriptor = PythonDict(
+        merge_python_dict_component_descriptors((descriptor.key_type, key_descriptor), transient=True),
+        merge_python_dict_component_descriptors((descriptor.value_type, value_descriptor), transient=True),
+        transient=True,
+    )
+
+    key_value = try_resolve_static_value(slice_node, evaluation_context())
+    if key_value is UNRESOLVED or binding is None:
+        return (updated_descriptor, None if key_value is UNRESOLVED else binding)
+
+    if key_value not in binding.entries:
+        return (updated_descriptor, None)
+
+    updated_binding = copy.deepcopy(binding)
+    updated_binding.entries[key_value] = copy.deepcopy(value_descriptor)
+    updated_binding.entries[key_value].transient = True
+    return (updated_descriptor, updated_binding)
+
+
+def infer_dict_assignment_descriptor(
+    descriptor: data.Data,
+    slice_node: ast.AST,
+    value_node: ast.AST,
+    infer_descriptor: DescriptorInference,
+    infer_scalar_descriptor: ScalarDescriptorInference,
+    evaluation_context: EvaluationContextFactory,
+) -> PythonDict | None:
+    updated = infer_dict_assignment_binding(
+        descriptor, None, slice_node, value_node, infer_descriptor, infer_scalar_descriptor, evaluation_context
+    )
+    return None if updated is None else updated[0]
+
+
+def _infer_value_descriptor(
+    value_node: ast.AST, infer_descriptor: DescriptorInference, infer_scalar_descriptor: ScalarDescriptorInference
+) -> data.Data:
+    descriptor = infer_descriptor(value_node) or infer_scalar_descriptor(value_node, None)
+    if descriptor is None:
+        return data.Scalar(dtypes.pyobject(), transient=True)
+    descriptor = copy.deepcopy(descriptor)
+    descriptor.transient = True
+    return descriptor
+
+
+def _descriptor_from_key(
+    slice_node: ast.AST,
+    infer_descriptor: DescriptorInference,
+    infer_scalar_descriptor: ScalarDescriptorInference,
+    evaluation_context: EvaluationContextFactory,
+) -> data.Data | None:
+    descriptor = _descriptor_from_static_key(slice_node, evaluation_context)
+    if descriptor is not None:
+        return descriptor
+    descriptor = infer_descriptor(slice_node) or infer_scalar_descriptor(slice_node, None)
+    if descriptor is None:
+        return None
+    descriptor = copy.deepcopy(descriptor)
+    descriptor.transient = True
+    return descriptor
+
+
+def _descriptor_from_static_key(slice_node: ast.AST, evaluation_context: EvaluationContextFactory) -> data.Data | None:
+    key_value = try_resolve_static_value(slice_node, evaluation_context())
+    if key_value is UNRESOLVED:
+        return None
+    try:
+        descriptor = copy.deepcopy(create_datadescriptor(key_value))
+    except Exception:
+        return None
+    descriptor.transient = True
+    return descriptor
