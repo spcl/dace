@@ -13,6 +13,21 @@ from typing import Any
 from dace.config import Config
 from dace.data.pydata import PythonDict, PythonList, PythonTuple
 from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.schedule_tree import (
+    AttributeRewriter,
+    CallableArgumentSpecializer,
+    CallableResolver,
+    CallbackHandler,
+    ExpressionPlanningContext,
+    GenericExpressionSupportLibrary,
+    NumpyLoweringContext,
+    NumpySupportLibrary,
+    ScheduleTreeTypeInference,
+    _Binding,
+    callback_reason,
+    desugar_schedule_tree_expansions,
+    resolve_function_calls,
+)
 from dace.frontend.python.schedule_tree.array_literal_support import (
     ArrayLiteralContext,
     ArrayLiteralSupportLibrary,
@@ -30,28 +45,13 @@ from dace.frontend.python.schedule_tree.structure_support import (
     member_descriptor,
     structure_member_path,
 )
+from dace.frontend.python.schedule_tree.type_inference import _infer_static_subscript_descriptor
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.type_inference import infer_expr_type
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils, memlet_parser, preprocessing
-from dace.frontend.python.schedule_tree import (
-    AttributeRewriter,
-    CallableArgumentSpecializer,
-    CallableResolver,
-    CallbackHandler,
-    ExpressionPlanningContext,
-    GenericExpressionSupportLibrary,
-    NumpyLoweringContext,
-    NumpySupportLibrary,
-    ScheduleTreeTypeInference,
-    _Binding,
-    callback_reason,
-    desugar_schedule_tree_expansions,
-    resolve_function_calls,
-)
-from dace.frontend.python.schedule_tree.type_inference import _infer_static_subscript_descriptor
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 _INTERNAL_ITERATOR_HELPERS = {
@@ -1728,9 +1728,17 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
         for arg in call_node.args:
             access = self._resolve_data_access(arg)
             if access is not None:
-                name, _, desc, _ = access
-                input_descs[name] = desc
-                args.append(name)
+                name, memlet, desc, view_desc = access
+                is_scalar_memlet = _is_singleton_scalar_memlet(memlet)
+                if is_scalar_memlet:
+                    base_descriptor = view_desc or desc
+                    resolved_desc = data.Scalar(base_descriptor.dtype, transient=True)
+                    key = _unparse(arg)
+                else:
+                    resolved_desc = _clone_descriptor(view_desc or desc)
+                    key = name
+                input_descs[key] = resolved_desc
+                args.append(key)
             else:
                 val = try_resolve_static_value(arg, self._evaluation_context())
                 args.append(val if val is not UNRESOLVED else _unparse(arg))
@@ -2191,6 +2199,9 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
             resolve_output_target=self._resolve_output_target,
             tasklet_name=self._tasklet_name,
             fresh_symbol=self._fresh_symbol,
+            fresh_name=self._fresh_transient_name,
+            append_node=self._append_node,
+            register_binding=self._register_binding,
         )
 
     def _array_literal_context(self) -> ArrayLiteralContext:
