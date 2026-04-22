@@ -14,13 +14,13 @@ frontend. They intentionally distinguish between:
 
 import copy
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import fields, is_dataclass
+from dataclasses import is_dataclass
 from typing import Any
 
-from dace.data.core import Array, Data, Scalar, Structure
 from dace.properties import NestedDataClassProperty, make_properties
 
 from dace import dtypes
+from dace.data.core import Array, Data, Scalar, Structure, infer_structured_class_members
 
 
 def _clone_descriptor(descriptor: Data) -> Data:
@@ -269,18 +269,13 @@ class PythonClass(Structure):
 
         return ret
 
-    @staticmethod
-    def from_dataclass(cls: type[Any], **overrides) -> "PythonClass":
-        if not is_dataclass(cls):
-            raise TypeError(f"{cls} is not a dataclass")
+    @classmethod
+    def from_dataclass(cls, dataclass_type: type[Any], **overrides) -> "PythonClass":
+        if not is_dataclass(dataclass_type):
+            raise TypeError(f"{dataclass_type} is not a dataclass")
+        return cls.from_class(dataclass_type, **overrides)
 
-        from dace.data.creation import create_datadescriptor  # Avoid import cycle
-
-        members = {}
-        for field in fields(cls):
-            if is_dataclass(field.type):
-                members[field.name] = Structure.from_dataclass(field.type)
-                continue
-            members[field.name] = create_datadescriptor(field.type)
-        members.update(overrides)
-        return PythonClass(members, name=cls.__name__)
+    @classmethod
+    def from_class(cls, class_type: type[Any], **overrides) -> "PythonClass":
+        members = infer_structured_class_members(class_type, **overrides)
+        return cls(members, name=class_type.__name__)
