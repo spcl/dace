@@ -13,6 +13,18 @@ from typing import Any
 from dace.config import Config
 from dace.data.pydata import PythonDict, PythonList, PythonTuple
 from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.schedule_tree.array_literal_support import ArrayLiteralContext, ArrayLiteralSupportLibrary
+from dace.frontend.python.schedule_tree.dict_support import DictSupportContext, DictSupportLibrary, StaticDictBinding
+from dace.frontend.python.schedule_tree.lambda_support import LambdaResolver
+from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
+from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
+from dace.frontend.python.schedule_tree.structure_support import descriptor_from_structure, resolve_member_access
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
+from dace.sdfg.type_inference import infer_expr_type
+
+from dace import data, dtypes, subsets, symbolic
+from dace.frontend.python import astutils, memlet_parser, preprocessing
 from dace.frontend.python.schedule_tree import (
     AttributeRewriter,
     CallableArgumentSpecializer,
@@ -28,19 +40,7 @@ from dace.frontend.python.schedule_tree import (
     desugar_schedule_tree_expansions,
     resolve_function_calls,
 )
-from dace.frontend.python.schedule_tree.array_literal_support import ArrayLiteralContext, ArrayLiteralSupportLibrary
-from dace.frontend.python.schedule_tree.dict_support import DictSupportContext, DictSupportLibrary, StaticDictBinding
-from dace.frontend.python.schedule_tree.lambda_support import LambdaResolver
-from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
-from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
-from dace.frontend.python.schedule_tree.structure_support import descriptor_from_structure, resolve_member_access
 from dace.frontend.python.schedule_tree.type_inference import _infer_static_subscript_descriptor
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg.type_inference import infer_expr_type
-
-from dace import data, dtypes, subsets, symbolic
-from dace.frontend.python import astutils, memlet_parser, preprocessing
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 _INTERNAL_ITERATOR_HELPERS = {
@@ -1075,7 +1075,7 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
             self.bindings[name] = _clone_binding(binding)
             if binding.descriptor is not None:
                 self.root.containers[name] = _clone_descriptor(binding.descriptor)
-                self.globals[name] = _clone_descriptor(binding.descriptor)
+                self.globals.setdefault(name, _clone_descriptor(binding.descriptor))
 
     def _external_scope_kind(self, name: str) -> str | None:
         if name in self._declared_nonlocal_names:
@@ -1906,6 +1906,16 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
         self._register_binding(name, descriptor, kind=kind)
         target = ast.Name(id=name, ctx=ast.Store())
 
+        if isinstance(value, ast.Call) and self.callable_resolver.is_dace_program_call(value):
+            self._materialize_call_args(value)
+            self._emit_function_call(value, return_targets=[name])
+            return ast.Name(id=name, ctx=ast.Load())
+
+        if isinstance(value, ast.Call) and self.callable_resolver.is_sdfg_call(value):
+            self._materialize_call_args(value)
+            if self._emit_sdfg_call(value, return_targets=[name]):
+                return ast.Name(id=name, ctx=ast.Load())
+
         if isinstance(value, ast.Call) and _is_pyobject_scalar_descriptor(descriptor):
             self.callback_handler.emit_assignment(name, value, "pyobject call", descriptor)
             return ast.Name(id=name, ctx=ast.Load())
@@ -2254,6 +2264,11 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
             collect_input_memlets=self._collect_input_memlets,
             resolve_output_target=self._resolve_output_target,
             resolve_callable_name=self._resolved_callable_name,
+            should_materialize_call=lambda node: (
+                self.callable_resolver.is_dace_program_call(node)
+                or self.callable_resolver.is_sdfg_call(node)
+                or self._should_lower_as_library_call(node)
+            ),
         )
 
     def _infer_plannable_expression_descriptor(self, node: ast.AST) -> data.Data | None:
