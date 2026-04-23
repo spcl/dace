@@ -27,6 +27,7 @@ from dace.frontend.python.schedule_tree import (
     _Binding,
     callback_reason,
     desugar_schedule_tree_expansions,
+    promote_dynamic_scope_copies,
     resolve_function_calls,
 )
 from dace.frontend.python.schedule_tree.array_literal_support import ArrayLiteralContext, ArrayLiteralSupportLibrary
@@ -417,6 +418,7 @@ def build_schedule_tree(
         external_globals=external_globals,
     )
     root = builder.build()
+    promote_dynamic_scope_copies(root)
     if inline_calls:
         resolve_function_calls(root)
     return root
