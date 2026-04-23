@@ -132,7 +132,7 @@ def _normalize_dtype(dtype: Any) -> dtypes.typeclass | None:
         return dtypes.string
     try:
         return dtypes.typeclass(dtype)
-    except TypeError:
+    except (KeyError, TypeError, ValueError):
         return None
 
 
