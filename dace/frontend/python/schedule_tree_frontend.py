@@ -12,7 +12,18 @@ from collections.abc import Sequence
 from typing import Any
 
 from dace.config import Config
+from dace.frontend.python.schedule_tree.array_literal_support import ArrayLiteralContext, ArrayLiteralSupportLibrary
+from dace.frontend.python.schedule_tree.dict_support import DictSupportContext, DictSupportLibrary, StaticDictBinding
+from dace.frontend.python.schedule_tree.lambda_support import LambdaResolver
+from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
+from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
+from dace.sdfg.type_inference import infer_expr_type
+
+from dace import data, dtypes, subsets, symbolic
 from dace.data.pydata import PythonClass, PythonDict, PythonList, PythonTuple
+from dace.frontend.python import astutils, memlet_parser, preprocessing
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.schedule_tree import (
     AttributeRewriter,
@@ -30,11 +41,6 @@ from dace.frontend.python.schedule_tree import (
     promote_dynamic_scope_copies,
     resolve_function_calls,
 )
-from dace.frontend.python.schedule_tree.array_literal_support import ArrayLiteralContext, ArrayLiteralSupportLibrary
-from dace.frontend.python.schedule_tree.dict_support import DictSupportContext, DictSupportLibrary, StaticDictBinding
-from dace.frontend.python.schedule_tree.lambda_support import LambdaResolver
-from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
-from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 from dace.frontend.python.schedule_tree.structure_support import (
     descriptor_from_structure,
     direct_class_annotation_type,
@@ -43,12 +49,6 @@ from dace.frontend.python.schedule_tree.structure_support import (
     resolve_member_access,
 )
 from dace.frontend.python.schedule_tree.type_inference import _infer_static_subscript_descriptor
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg.type_inference import infer_expr_type
-
-from dace import data, dtypes, subsets, symbolic
-from dace.frontend.python import astutils, memlet_parser, preprocessing
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 _INTERNAL_ITERATOR_HELPERS = {
@@ -2478,12 +2478,15 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
         self._store_binding(name, descriptor, kind=_binding_kind_for_descriptor(descriptor))
         self.globals[name] = value
 
-        if callable(value):
+        if callable(value) and self.lambda_resolver.resolve_global_lambda_node(value) is None:
             self.callable_bindings[name] = value
 
         self.lambda_resolver.bind_value(name, value)
 
     def _update_callable_binding(self, name: str, value: ast.AST) -> None:
+        if self.lambda_resolver.resolve_known_lambda_node(value) is not None:
+            self.callable_bindings.pop(name, None)
+            return
         resolved = self.callable_resolver.resolve_known_callable(value)
         if resolved is None:
             self.callable_bindings.pop(name, None)
