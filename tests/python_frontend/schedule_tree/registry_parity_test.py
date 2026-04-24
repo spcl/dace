@@ -9,7 +9,7 @@ import dace.frontend.python.replacements as replacements_pkg
 from dace import dtypes
 from dace.frontend.common import op_repository as oprepo
 
-_KNOWN_OPTIONAL_DEPENDENCIES = {"torch"}
+_KNOWN_OPTIONAL_DEPENDENCIES = {"torch", "onnx"}
 _REPLACEMENTS_IMPORTED = False
 
 
