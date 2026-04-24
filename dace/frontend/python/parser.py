@@ -13,9 +13,9 @@ from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 
 import sympy
 from dace.config import Config
+from dace.data import Data, create_datadescriptor
 
 from dace import data, dtypes, hooks, symbolic
-from dace.data import Data, create_datadescriptor
 from dace.frontend.python import cached_program, newast, preprocessing, schedule_tree_frontend
 from dace.frontend.python import common as pycommon
 from dace.sdfg import SDFG
@@ -536,7 +536,6 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
     def _create_sdfg_args(self, sdfg: SDFG, args: tuple[Any], kwargs: dict[str, Any]) -> dict[str, Any]:
         # Start with default arguments, then add other arguments
         result = {**self.default_args}
-        annotated_argtypes, _, _, _ = self._get_type_annotations(args, kwargs)
         # Reconstruct keyword arguments
         result.update({aname: arg for aname, arg in zip(self.argnames, args) if aname not in self.constant_args})
         result.update(kwargs)
@@ -550,12 +549,7 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
         # Update arguments with symbols in data shapes
         result.update(
             infer_symbols_from_datadescriptor(
-                sdfg,
-                {
-                    k: annotated_argtypes[k] if k in annotated_argtypes else create_datadescriptor(v)
-                    for k, v in result.items()
-                    if k not in self.constant_args
-                },
+                sdfg, {k: create_datadescriptor(v) for k, v in result.items() if k not in self.constant_args}
             )
         )
         return result
