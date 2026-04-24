@@ -13,12 +13,13 @@ import copy
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from dace.cli.progress import optional_progressbar
+from dace.data.pydata import PythonClass
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.utils import find_new_name
 
 from dace import data
-from dace.data.pydata import PythonClass
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 # -------------------------------------------------------------------- #
@@ -130,7 +131,8 @@ def _build_callee_trees(scopes: list[tn.FunctionCallScope]) -> dict[int, tn.Sche
     results: dict[int, tn.ScheduleTreeRoot] = {}
     with ThreadPoolExecutor() as pool:
         futures = {pool.submit(_parse_callee, scope): key for key, scope in unique.items()}
-        for future in as_completed(futures):
+        completed = optional_progressbar(as_completed(futures), title="Parsing nested DaCe functions", n=len(futures))
+        for future in completed:
             results[futures[future]] = future.result()
     return results
 
