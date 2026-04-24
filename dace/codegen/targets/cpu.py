@@ -2,7 +2,7 @@
 import functools
 import itertools
 import warnings
-from collections.abc import Collection
+from collections.abc import Sequence
 from copy import deepcopy
 from typing import TYPE_CHECKING, Optional
 

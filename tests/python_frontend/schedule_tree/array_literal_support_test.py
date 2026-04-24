@@ -2,6 +2,8 @@
 
 import ast
 
+import pytest
+
 import dace
 from dace import data
 from dace.frontend.python.schedule_tree.array_literal_support import infer_array_literal_descriptor
@@ -41,3 +43,7 @@ def test_infer_numpy_array_literal_descriptor_respects_dtype_and_ndmin():
     assert isinstance(descriptor, data.Array)
     assert descriptor.dtype == dace.float32
     assert tuple(descriptor.shape) == (1, 2)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__])
