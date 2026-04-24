@@ -4,7 +4,6 @@ import pytest
 
 torch = pytest.importorskip("torch", reason="PyTorch not installed. Please install with: pip install dace[ml]")
 
-
 from dace.data.ml import ParameterArray
 
 from dace.frontend.common import op_repository as oprepo

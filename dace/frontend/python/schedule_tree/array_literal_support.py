@@ -7,13 +7,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 
 from dace import data, dtypes
 from dace.frontend.python import astutils
 from dace.frontend.python.replacements.array_creation_dace import infer_array_creation_descriptor
+from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 DescriptorInferer = Callable[[ast.AST], data.Data | None]

@@ -6,6 +6,7 @@ Contains operator replacements (e.g., NumPy Mathematical Functions) for supporte
 import warnings
 from collections.abc import Sequence
 from numbers import Number
+from typing import Any
 
 import numpy as np
 import sympy as sp
