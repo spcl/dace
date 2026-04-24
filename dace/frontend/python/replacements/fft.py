@@ -194,139 +194,43 @@ def add_fft1d_node(
     pv: ProgramVisitor,
     sdfg: SDFG,
     state: SDFGState,
-    a: str,
-    n,
-    axis: int,
-    norm: StringLiteral,
-    inverse: bool,
-    half_spectrum: bool,
-) -> str:
-    return add_fft_node(
-        pv, sdfg, state, a, [axis], None if n is None else [scalar_argument(n)], norm, inverse, half_spectrum
-    )
+    a,
+    n=None,
+    axis=-1,
+    norm: StringLiteral = StringLiteral("backward"),
+):
+    return _fft_core(pv, sdfg, state, a, n, axis, norm, True)
 
 
-@oprepo.replaces("numpy.fft.fft")
-def numpy_fft(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, n=None, axis=-1, norm=BACKWARD):
-    return add_fft1d_node(pv, sdfg, state, a, n, axis, norm, inverse=False, half_spectrum=False)
+# -------------------------------------------------------------------- #
+#  Descriptor inference for FFT (schedule-tree frontend)               #
+# -------------------------------------------------------------------- #
+
+from dace import data
+from dace.frontend.common.op_repository import infers_descriptor
+from dace.frontend.python.replacements.type_inference import _get_desc
 
 
-@oprepo.replaces("numpy.fft.ifft")
-def numpy_ifft(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, n=None, axis=-1, norm=BACKWARD):
-    return add_fft1d_node(pv, sdfg, state, a, n, axis, norm, inverse=True, half_spectrum=False)
+def _infer_fft_descriptor(input_descs, a, n=None, axis=-1, is_inverse=False, **_kw):
+    desc = _get_desc(input_descs, a)
+    if desc is None or not isinstance(desc, data.Data):
+        return None
+    if axis not in (0, -1) or n is not None:
+        return None
+    if is_inverse and desc.dtype not in (dtypes.complex64, dtypes.complex128):
+        return None
+
+    out_dtype = _real_to_complex(desc.dtype)
+    if isinstance(desc, data.Scalar):
+        return data.Scalar(out_dtype, transient=True)
+    return data.Array(out_dtype, list(desc.shape), transient=True)
 
 
-@oprepo.replaces("numpy.fft.rfft")
-def numpy_rfft(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, n=None, axis=-1, norm=BACKWARD):
-    return add_fft1d_node(pv, sdfg, state, a, n, axis, norm, inverse=False, half_spectrum=True)
+@infers_descriptor("numpy.fft.fft")
+def _infer_fft(input_descs, a, n=None, axis=-1, norm=StringLiteral("backward"), **_kw):
+    return _infer_fft_descriptor(input_descs, a, n=n, axis=axis, is_inverse=False)
 
 
-@oprepo.replaces("numpy.fft.irfft")
-def numpy_irfft(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, n=None, axis=-1, norm=BACKWARD):
-    return add_fft1d_node(pv, sdfg, state, a, n, axis, norm, inverse=True, half_spectrum=True)
-
-
-@oprepo.replaces("numpy.fft.fftn")
-def numpy_fftn(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, s=None, axes=None, norm=BACKWARD):
-    return add_fftn_node(pv, sdfg, state, a, s, axes, norm, inverse=False, half_spectrum=False)
-
-
-@oprepo.replaces("numpy.fft.ifftn")
-def numpy_ifftn(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, s=None, axes=None, norm=BACKWARD):
-    return add_fftn_node(pv, sdfg, state, a, s, axes, norm, inverse=True, half_spectrum=False)
-
-
-@oprepo.replaces("numpy.fft.rfftn")
-def numpy_rfftn(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, s=None, axes=None, norm=BACKWARD):
-    return add_fftn_node(pv, sdfg, state, a, s, axes, norm, inverse=False, half_spectrum=True)
-
-
-@oprepo.replaces("numpy.fft.irfftn")
-def numpy_irfftn(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, s=None, axes=None, norm=BACKWARD):
-    return add_fftn_node(pv, sdfg, state, a, s, axes, norm, inverse=True, half_spectrum=True)
-
-
-@oprepo.replaces("numpy.fft.fft2")
-def numpy_fft2(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, s=None, axes=(-2, -1), norm=BACKWARD):
-    return add_fftn_node(pv, sdfg, state, a, s, axes, norm, inverse=False, half_spectrum=False)
-
-
-@oprepo.replaces("numpy.fft.ifft2")
-def numpy_ifft2(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, s=None, axes=(-2, -1), norm=BACKWARD):
-    return add_fftn_node(pv, sdfg, state, a, s, axes, norm, inverse=True, half_spectrum=False)
-
-
-@oprepo.replaces("numpy.fft.rfft2")
-def numpy_rfft2(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, s=None, axes=(-2, -1), norm=BACKWARD):
-    return add_fftn_node(pv, sdfg, state, a, s, axes, norm, inverse=False, half_spectrum=True)
-
-
-@oprepo.replaces("numpy.fft.irfft2")
-def numpy_irfft2(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, s=None, axes=(-2, -1), norm=BACKWARD):
-    return add_fftn_node(pv, sdfg, state, a, s, axes, norm, inverse=True, half_spectrum=True)
-
-
-def add_fftshift(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, x: str, axes, inverse: bool) -> str:
-    """``numpy.fft.fftshift`` (``ifftshift``): rolls each axis by half its extent, rounded down (up).
-
-    :param x: The input array.
-    :param axes: The rolled axes, ``None`` for all.
-    :param inverse: Whether to add ``ifftshift``.
-    :return: The name of the output array.
-    """
-    desc = sdfg.arrays[x]
-    axes = list(range(len(desc.shape))) if axes is None else as_list(axes)
-    halves = [sp.floor(desc.shape[axis] / 2) for axis in axes]
-    return numpy_roll(pv, sdfg, state, x, [-half if inverse else half for half in halves], axes)
-
-
-@oprepo.replaces("numpy.fft.fftshift")
-def numpy_fftshift(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, x: str, axes=None):
-    return add_fftshift(pv, sdfg, state, x, axes, inverse=False)
-
-
-@oprepo.replaces("numpy.fft.ifftshift")
-def numpy_ifftshift(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, x: str, axes=None):
-    return add_fftshift(pv, sdfg, state, x, axes, inverse=True)
-
-
-def add_fft_frequencies(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, n, d, half_spectrum: bool) -> str:
-    """``numpy.fft.fftfreq`` (``rfftfreq``): the sample frequencies of an ``n``-point transform.
-
-    :param n: The transform length.
-    :param d: The sample spacing.
-    :param half_spectrum: Only the non-negative frequencies (``rfftfreq``).
-    :return: The name of the output array.
-    """
-    if isinstance(d, str):
-        raise NotImplementedError("numpy.fft.fftfreq with a spacing computed at runtime")
-    n = symbolic.pystr_to_symbolic(scalar_argument(n))
-    count = sp.floor(n / 2) + 1 if half_spectrum else n
-    name = pv.add_temp_transient([count], dtypes.float64)[0]
-    length = symbolic.symstr(n)
-    # numpy's order: the non-negative frequencies, then the negative ones, each half its own map
-    spacing = f"({float(d)!r} * float64({length}))"
-    halves = [("0", symbolic.symstr(count), "__i")]
-    if not half_spectrum:
-        middle = symbolic.symstr(symbolic.int_floor(n + 1, 2))
-        halves = [("0", middle, "__i"), (middle, length, f"__i - {length}")]
-    for start, stop, index in halves:
-        state.add_mapped_tasklet(
-            "frequencies",
-            {"__i": f"{start}:{stop}"},
-            {},
-            f"o = float64({index}) / {spacing}",
-            {"o": Memlet(data=name, subset="__i")},
-            external_edges=True,
-        )
-    return name
-
-
-@oprepo.replaces("numpy.fft.fftfreq")
-def numpy_fftfreq(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, n, d=1.0):
-    return add_fft_frequencies(pv, sdfg, state, n, d, half_spectrum=False)
-
-
-@oprepo.replaces("numpy.fft.rfftfreq")
-def numpy_rfftfreq(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, n, d=1.0):
-    return add_fft_frequencies(pv, sdfg, state, n, d, half_spectrum=True)
+@infers_descriptor("numpy.fft.ifft")
+def _infer_ifft(input_descs, a, n=None, axis=-1, norm=StringLiteral("backward"), **_kw):
+    return _infer_fft_descriptor(input_descs, a, n=n, axis=axis, is_inverse=True)

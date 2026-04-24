@@ -3,6 +3,10 @@ import itertools
 import warnings
 
 import numpy as np
+from dace.libraries.blas.blas_helpers import check_access, dtype_to_cudadatatype, to_blastype, to_cublas_computetype
+from dace.libraries.blas.nodes.matmul import _get_codegen_gemm_opts, _get_matmul_operands
+from dace.symbolic import equal, equal_valued, symstr
+from dace.transformation.transformation import ExpandTransformation
 
 import dace.library
 import dace.sdfg.nodes
@@ -10,27 +14,8 @@ from dace import SDFG, SDFGState, dtypes, properties
 from dace import data as dt
 from dace import memlet as mm
 from dace.frontend.common import op_repository as oprepo
-from dace.libraries import hip_dialect
-from dace.libraries.blas import environments
-from dace.libraries.blas.blas_helpers import (
-    blas_prefix,
-    check_access,
-    dtype_to_cudadatatype,
-    matrix_view,
-    packed_unit_extent,
-    reject_overlapping_output,
-    stepped_strides,
-    to_blastype,
-    to_cublas_computetype,
-)
-from dace.libraries.blas.nodes.matmul import (
-    _get_codegen_gemm_opts,
-    _get_matmul_operands,
-    _matrix_operand,
-    _matrix_subset_size,
-)
-from dace.symbolic import equal, equal_valued, symstr
-from dace.transformation.transformation import ExpandTransformation
+
+from .. import environments
 
 
 def _is_complex(dtype):
@@ -691,3 +676,9 @@ def gemm_libnode(
         state.add_edge(C_in, None, libnode, "_c", mm.Memlet(C))
 
     return []
+
+
+@oprepo.infers_descriptor("dace.libraries.blas.gemm")
+@oprepo.infers_descriptor("dace.libraries.blas.Gemm")
+def _infer_gemm_libnode(input_descs, A, B, C, alpha, beta, trans_a=False, trans_b=False, **_kw):
+    return ()
