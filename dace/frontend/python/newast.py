@@ -21,18 +21,6 @@ import dace
 from dace import data, dtypes, subsets, symbolic, utils
 from dace import sdfg as sd
 from dace.config import Config
-from dace.frontend.common import op_repository as oprepo
-from dace.frontend.python.astutils import ExtNodeTransformer, ExtNodeVisitor, rname
-from dace.frontend.python.common import (
-    DaceSyntaxError,
-    ListLiteral,
-    SDFGClosure,
-    SDFGConvertible,
-    StringLiteral,
-    TupleLiteral,
-    inverse_dict_lookup,
-)
-from dace.frontend.python.memlet_parser import DaceSyntaxError, MemletExpr, ParseMemlet, inner_eval_ast, parse_memlet
 from dace.memlet import Memlet
 from dace.properties import CodeBlock, LambdaProperty
 from dace.sdfg.propagation import align_memlet, propagate_memlet, propagate_states, propagate_subset
@@ -48,14 +36,26 @@ from dace.sdfg.state import (
     NamedRegion,
 )
 from dace.sdfg.type_inference import infer_expr_type
-from dace.symbolic import inequal_symbols, pystr_to_symbolic
 from dace.utils import until
 
 import dace
 from dace import data, dtypes, subsets, symbolic
 from dace import sdfg as sd
+from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, nested_call, preprocessing, replacements
+from dace.frontend.python.astutils import ExtNodeTransformer, ExtNodeVisitor, rname
+from dace.frontend.python.common import (
+    DaceSyntaxError,
+    ListLiteral,
+    SDFGClosure,
+    SDFGConvertible,
+    StringLiteral,
+    TupleLiteral,
+    inverse_dict_lookup,
+)
+from dace.frontend.python.memlet_parser import DaceSyntaxError, MemletExpr, ParseMemlet, inner_eval_ast, parse_memlet
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.symbolic import inequal_symbols, pystr_to_symbolic
 
 numpy_version = numpy.lib.NumpyVersion(numpy.__version__)
 
@@ -3619,6 +3619,13 @@ class ProgramVisitor(ExtNodeVisitor):
             true_name = None
             true_array = None
 
+            if isinstance(target, ast.Attribute) and name in defined_vars:
+                root_name = defined_vars[name]
+                root_desc = defined_arrays.get(root_name)
+                if isinstance(root_desc, data.PythonClass):
+                    self._emit_pythonclass_attribute_assignment(node, root_name, ".".join(tokens), result)
+                    continue
+
             if name in defined_vars:
                 # Handle complex object assignment (e.g., A.flat[:])
                 if isinstance(target, ast.Subscript):  # In case of nested subscripts, find the root AST node
@@ -4207,7 +4214,6 @@ class ProgramVisitor(ExtNodeVisitor):
     def _parse_sdfg_call(self, funcname: str, func: SDFG | SDFGConvertible, node: ast.Call):
         # Avoid import loops
         from dace.frontend.python.common import SDFGConvertible
-
         from dace.frontend.python.parser import DaceProgram
 
         if func is None:
@@ -4909,6 +4915,94 @@ class ProgramVisitor(ExtNodeVisitor):
             return [dtypes.pyobject()]
         else:
             return return_names
+
+    def _emit_pythonclass_attribute_assignment(
+        self, node: ast.AST, object_name: str, attribute_name: str, value: Any
+    ) -> None:
+        if not attribute_name:
+            raise DaceSyntaxError(self, node, "Expected a PythonClass attribute assignment target")
+        value_name = None
+        value_desc = None
+        member_desc = None
+
+        if isinstance(value, str) and value in self.sdfg.arrays:
+            value_name = value
+            value_desc = self.sdfg.arrays[value]
+            if isinstance(value_desc, data.Array):
+                member_desc = data.Reference.view(value_desc)
+            elif isinstance(value_desc, data.Scalar):
+                member_desc = data.Scalar(value_desc.dtype)
+        elif value in self.sdfg.symbols or symbolic.issymbolic(value):
+            code_value = str(value)
+            symdtype = symbolic.symtype(value) if symbolic.issymbolic(value) else self.sdfg.symbols[value]
+            member_desc = data.Scalar(symdtype)
+        elif isinstance(value, tuple(dtypes.dtype_to_typeclass().keys())):
+            code_value = repr(value.item() if hasattr(value, "item") else value)
+            member_desc = data.create_datadescriptor(value.item() if hasattr(value, "item") else value)
+        else:
+            raise DaceSyntaxError(
+                self, node, f'Unsupported PythonClass assignment value "{value}". Please assign a scalar or symbol.'
+            )
+
+        state = self._add_state(f"pythonclass_attr_{node.lineno}")
+        self.last_block.set_default_lineinfo(self.current_lineinfo)
+
+        self._ensure_pythonclass_member(object_name, attribute_name, member_desc)
+
+        if isinstance(value_desc, data.Array):
+            ref_name = f"{object_name}.{attribute_name}"
+            value_read = state.add_read(value_name, debuginfo=self.current_lineinfo)
+            ref_write = state.add_write(ref_name, debuginfo=self.current_lineinfo)
+            ref_edge = state.add_edge(value_read, None, ref_write, "set", Memlet.from_array(value_name, value_desc))
+            ref_edge.data = align_memlet(state, ref_edge, dst=False)
+            return
+
+        if value_desc is not None:
+            field_name = f"{object_name}.{attribute_name}"
+            value_read = state.add_read(value_name, debuginfo=self.current_lineinfo)
+            field_write = state.add_write(field_name, debuginfo=self.current_lineinfo)
+            field_edge = state.add_edge(value_read, None, field_write, None, Memlet.from_array(value_name, value_desc))
+            field_edge.data = align_memlet(state, field_edge, dst=False)
+            return
+
+        field_name = f"{object_name}.{attribute_name}"
+        value_tasklet = state.add_tasklet(
+            f"pythonclass_attr_{node.lineno}",
+            {},
+            {"__out"},
+            f"__out = {code_value}",
+            language=dtypes.Language.Python,
+            side_effects=False,
+            debuginfo=self.current_lineinfo,
+        )
+        value_tasklet.add_out_connector("__out", member_desc.dtype, force=True)
+
+        field_write = state.add_write(field_name, debuginfo=self.current_lineinfo)
+        field_edge = state.add_edge(
+            value_tasklet, "__out", field_write, None, Memlet.from_array(field_name, member_desc)
+        )
+        field_edge.data = align_memlet(state, field_edge, dst=False)
+
+    def _ensure_pythonclass_member(self, object_name: str, attribute_name: str, member_value_desc: data.Data) -> None:
+        root_desc = self.sdfg.arrays[object_name]
+        if not isinstance(root_desc, data.PythonClass):
+            raise DaceSyntaxError(self, None, f'Expected PythonClass root for "{object_name}"')
+
+        member_desc = root_desc
+        tokens = attribute_name.split(".")
+        for token in tokens[:-1]:
+            if token not in member_desc.members:
+                raise DaceSyntaxError(self, None, f'Unknown PythonClass attribute path "{attribute_name}"')
+            member_desc = member_desc.members[token]
+            if isinstance(member_desc, data.ContainerArray):
+                member_desc = member_desc.stype
+            if not isinstance(member_desc, data.Structure):
+                raise DaceSyntaxError(self, None, f'Cannot create nested PythonClass field under "{token}"')
+
+        leaf_name = tokens[-1]
+        if leaf_name not in member_desc.members:
+            member_desc.members[leaf_name] = copy.deepcopy(member_value_desc)
+            member_desc.members[leaf_name].transient = False
 
     def _connect_pystate(
         self,
