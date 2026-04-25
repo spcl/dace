@@ -21,6 +21,8 @@ import dace
 from dace import data, dtypes, subsets, symbolic, utils
 from dace import sdfg as sd
 from dace.config import Config
+from dace.frontend.python.astutils import ExtNodeTransformer, ExtNodeVisitor, rname
+from dace.frontend.python.memlet_parser import DaceSyntaxError, MemletExpr, ParseMemlet, inner_eval_ast, parse_memlet
 from dace.memlet import Memlet
 from dace.properties import CodeBlock, LambdaProperty
 from dace.sdfg.propagation import align_memlet, propagate_memlet, propagate_states, propagate_subset
@@ -36,6 +38,7 @@ from dace.sdfg.state import (
     NamedRegion,
 )
 from dace.sdfg.type_inference import infer_expr_type
+from dace.symbolic import inequal_symbols, pystr_to_symbolic
 from dace.utils import until
 
 import dace
@@ -43,19 +46,14 @@ from dace import data, dtypes, subsets, symbolic
 from dace import sdfg as sd
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, nested_call, preprocessing, replacements
-from dace.frontend.python.astutils import ExtNodeTransformer, ExtNodeVisitor, rname
 from dace.frontend.python.common import (
     DaceSyntaxError,
-    ListLiteral,
     SDFGClosure,
     SDFGConvertible,
     StringLiteral,
-    TupleLiteral,
     inverse_dict_lookup,
 )
-from dace.frontend.python.memlet_parser import DaceSyntaxError, MemletExpr, ParseMemlet, inner_eval_ast, parse_memlet
 from dace.sdfg import SDFG, SDFGState, nodes
-from dace.symbolic import inequal_symbols, pystr_to_symbolic
 
 numpy_version = numpy.lib.NumpyVersion(numpy.__version__)
 
@@ -5508,11 +5506,6 @@ class ProgramVisitor(ExtNodeVisitor):
 
     def _gettype(self, opnode: ast.AST) -> list[tuple[str, str]]:
         """Returns an operand and its type as a 2-tuple of strings."""
-        if isinstance(opnode, ast.List):
-            return [(ListLiteral(tuple(self.visit(opnode))), ListLiteral)]
-        if isinstance(opnode, ast.Tuple):
-            return [(TupleLiteral(tuple(self.visit(opnode))), TupleLiteral)]
-
         if isinstance(opnode, ast.AST):
             operands = self.visit(opnode)
         else:
