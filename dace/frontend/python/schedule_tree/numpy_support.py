@@ -9,8 +9,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from dace.data.pydata import PythonDict, PythonList, PythonTuple
-from dace.frontend.python.replacements.array_creation import arange_promoted_symbol_name
 from dace.frontend.python.replacements.utils import broadcast_to, broadcast_together
 from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 from dace.memlet import Memlet
@@ -18,7 +16,9 @@ from dace.properties import CodeBlock
 from dace.sdfg.type_inference import infer_expr_type
 
 from dace import data, dtypes, subsets, symbolic
+from dace.data.pydata import PythonDict, PythonList, PythonTuple
 from dace.frontend.python import astutils, memlet_parser
+from dace.frontend.python.replacements.array_creation import arange_promoted_symbol_name
 from dace.frontend.python.schedule_tree.type_inference import _Binding
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -523,6 +523,9 @@ class _ElementwiseExpressionAnalyzer:
         try:
             result_dtype = infer_expr_type(_unparse(typing_value), scalar_types)
         except Exception:
+            result_dtype = None
+
+        if result_dtype is None:
             result_dtype = self.accesses[0].descriptor.dtype
 
         return _ExpressionAnalysis(
@@ -1552,4 +1555,4 @@ def _clone_descriptor(descriptor: data.Data) -> data.Data:
 
 
 def _unparse(node: ast.AST) -> str:
-    return astutils.unparse(copy.deepcopy(node))
+    return astutils.unparse(node)
