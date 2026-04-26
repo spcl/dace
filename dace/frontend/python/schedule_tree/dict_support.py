@@ -6,11 +6,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
-
 from dace import data, dtypes
 from dace.data.creation import create_datadescriptor
 from dace.data.pydata import PythonDict, merge_python_dict_component_descriptors
+from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 
 DescriptorInference = Callable[[ast.AST], data.Data | None]
 ScalarDescriptorInference = Callable[[ast.AST, data.Data | None], data.Data | None]
@@ -224,7 +223,7 @@ def _descriptor_from_static_key(slice_node: ast.AST, evaluation_context: Evaluat
     if key_value is UNRESOLVED:
         return None
     try:
-        descriptor = copy.deepcopy(create_datadescriptor(key_value))
+        descriptor = create_datadescriptor(key_value)
     except Exception:
         return None
     descriptor.transient = True

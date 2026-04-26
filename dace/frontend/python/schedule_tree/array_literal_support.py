@@ -7,13 +7,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 
 from dace import data, dtypes
 from dace.frontend.python import astutils
 from dace.frontend.python.replacements.array_creation_dace import infer_array_creation_descriptor
-from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 DescriptorInferer = Callable[[ast.AST], data.Data | None]
@@ -248,7 +248,7 @@ def _is_array_constructor_call(
 def _rewrite_with_connectors(
     node: ast.AST, resolve_data_access: DataAccessResolver
 ) -> tuple[ast.AST, dict[str, Memlet]]:
-    rewritten = copy.deepcopy(node)
+    rewritten = astutils.copy_tree(node)
     input_memlets: dict[str, Memlet] = {}
     connector_names: dict[tuple[str, str, str], str] = {}
 
