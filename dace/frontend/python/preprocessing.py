@@ -17,16 +17,11 @@ from typing import TYPE_CHECKING, Any
 import numpy
 import sympy
 from dace.config import Config
+from dace.frontend.python.common import DaceSyntaxError, SDFGClosure, SDFGConvertible, StringLiteral
 
 import dace
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
-from dace.frontend.python.common import (
-    DaceSyntaxError,
-    SDFGClosure,
-    SDFGConvertible,
-    StringLiteral,
-)
 from dace.sdfg import SDFG
 
 if TYPE_CHECKING:
@@ -59,6 +54,7 @@ class PreprocessedAST:
     src: str
     preprocessed_ast: ast.AST
     program_globals: dict[str, Any]
+    resolved_arg_annotations: dict[str, Any] | None = None
 
 
 TypeAlias = getattr(ast, "TypeAlias", type(None))
