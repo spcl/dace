@@ -14,7 +14,6 @@ from typing import Any, get_args, get_origin
 
 import numpy as np
 from dace.data.pydata import PythonClass, PythonDict, PythonList, PythonTuple
-from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.schedule_tree.array_literal_support import infer_array_literal_descriptor
 from dace.frontend.python.schedule_tree.dict_support import DictSupportContext, DictSupportLibrary, StaticDictBinding
 from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
@@ -30,6 +29,7 @@ from dace.frontend.python.schedule_tree.structure_support import (
 from dace.sdfg.type_inference import infer_expr_type
 
 from dace import data, dtypes, subsets, symbolic
+from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, memlet_parser
 
 
@@ -1254,12 +1254,14 @@ class ScheduleTreeTypeInference(ast.NodeVisitor):
             return None
         # Resolve the object (e.g. ``a`` in ``a.sum()``)
         obj_binding = self._resolve_binding(node.func.value)
-        if obj_binding is None or obj_binding.descriptor is None:
-            return None
-        obj_desc = obj_binding.descriptor
-        classname = type(obj_desc).__name__  # 'Array', 'View', 'Scalar'
+        if obj_binding is not None and obj_binding.descriptor is not None:
+            obj_desc = obj_binding.descriptor
+        else:
+            obj_desc = try_resolve_static_value(node.func.value, self._evaluation_context())
+            if obj_desc is UNRESOLVED:
+                return None
         method_name = node.func.attr
-        infer_fn = oprepo.Replacements.get_method_descriptor_inference(classname, method_name)
+        infer_fn = oprepo.Replacements.get_method_descriptor_inference(type(obj_desc), method_name)
         if infer_fn is None:
             return None
         # Resolve the remaining arguments (skip 'self')
