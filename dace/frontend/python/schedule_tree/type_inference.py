@@ -13,16 +13,11 @@ from dataclasses import dataclass
 from typing import Any, get_args, get_origin
 
 import numpy as np
+from dace.data.pydata import PythonClass, PythonDict, PythonList, PythonTuple
 from dace.frontend.python.schedule_tree.array_literal_support import infer_array_literal_descriptor
 from dace.frontend.python.schedule_tree.dict_support import DictSupportContext, DictSupportLibrary, StaticDictBinding
 from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
 from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
-from dace.sdfg.type_inference import infer_expr_type
-
-from dace import data, dtypes, subsets, symbolic
-from dace.data.pydata import PythonClass, PythonDict, PythonList, PythonTuple
-from dace.frontend.common import op_repository as oprepo
-from dace.frontend.python import astutils, memlet_parser
 from dace.frontend.python.schedule_tree.structure_support import (
     bind_target_structure,
     descriptor_from_structure,
@@ -31,6 +26,11 @@ from dace.frontend.python.schedule_tree.structure_support import (
     nested_direct_class_owner,
     python_class_requirement_for_member_assignment,
 )
+from dace.sdfg.type_inference import infer_expr_type
+
+from dace import data, dtypes, subsets, symbolic
+from dace.frontend.common import op_repository as oprepo
+from dace.frontend.python import astutils, memlet_parser
 
 
 @dataclass
@@ -1261,7 +1261,7 @@ class ScheduleTreeTypeInference(ast.NodeVisitor):
             if obj_desc is UNRESOLVED:
                 return None
         method_name = node.func.attr
-        infer_fn = oprepo.Replacements.get_method_descriptor_inference(obj_desc, method_name)
+        infer_fn = oprepo.Replacements.get_method_descriptor_inference(type(obj_desc), method_name)
         if infer_fn is None:
             return None
         # Resolve the remaining arguments (skip 'self')
