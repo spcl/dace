@@ -12,8 +12,10 @@ from collections.abc import Sequence
 from numbers import Integral, Number
 from typing import Any
 
+import dace.frontend.python.memlet_parser as mem_parser
 import numpy as np
 import sympy as sp
+from dace.frontend.python.nested_call import NestedCall
 from dace.frontend.python.replacements.utils import (
     ProgramVisitor,
     Shape,
@@ -25,11 +27,9 @@ from dace.frontend.python.replacements.utils import (
     sym_type,
 )
 
-import dace.frontend.python.memlet_parser as mem_parser
 from dace import SDFG, InterstateEdge, Memlet, SDFGState, data, dtypes, nodes, symbolic
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils
-from dace.frontend.python.nested_call import NestedCall
 
 numpy_version = np.lib.NumpyVersion(np.__version__)
 
@@ -2220,8 +2220,9 @@ def _ndarray_any(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwa
 #  Descriptor inference for method reductions (schedule-tree frontend)   #
 # -------------------------------------------------------------------- #
 
-from dace.frontend.common.op_repository import infers_descriptor, infers_method_descriptor, infers_ufunc_descriptor
 from dace.frontend.python.replacements.type_inference import _method_reduction_descriptor
+
+from dace.frontend.common.op_repository import infers_descriptor, infers_method_descriptor, infers_ufunc_descriptor
 
 
 def _clone_inferred_output(output):
@@ -2245,6 +2246,13 @@ def _resolve_inference_output(input_descs: dict[str, data.Data], output):
 def _resolve_inference_operand(input_descs: dict[str, data.Data], arg):
     if isinstance(arg, str) and arg in input_descs:
         return input_descs[arg]
+    if isinstance(arg, (list, tuple, np.ndarray)) or dtypes.is_array(arg) or hasattr(arg, "__array__"):
+        try:
+            descriptor = data.create_datadescriptor(arg)
+        except Exception:
+            descriptor = None
+        if descriptor is not None:
+            return descriptor
     return arg
 
 

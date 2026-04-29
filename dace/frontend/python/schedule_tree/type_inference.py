@@ -13,7 +13,12 @@ from dataclasses import dataclass
 from typing import Any, get_args, get_origin
 
 import numpy as np
+from dace.sdfg.type_inference import infer_expr_type
+
+from dace import data, dtypes, subsets, symbolic
 from dace.data.pydata import PythonClass, PythonDict, PythonList, PythonTuple
+from dace.frontend.common import op_repository as oprepo
+from dace.frontend.python import astutils, memlet_parser
 from dace.frontend.python.schedule_tree.array_literal_support import infer_array_literal_descriptor
 from dace.frontend.python.schedule_tree.dict_support import DictSupportContext, DictSupportLibrary, StaticDictBinding
 from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
@@ -26,11 +31,6 @@ from dace.frontend.python.schedule_tree.structure_support import (
     nested_direct_class_owner,
     python_class_requirement_for_member_assignment,
 )
-from dace.sdfg.type_inference import infer_expr_type
-
-from dace import data, dtypes, subsets, symbolic
-from dace.frontend.common import op_repository as oprepo
-from dace.frontend.python import astutils, memlet_parser
 
 
 @dataclass
@@ -400,13 +400,20 @@ def _should_fallback_to_pyobject_scalar(node: ast.AST, value: Any = UNRESOLVED) 
 class ScheduleTreeTypeInference(ast.NodeVisitor):
     """Conservative binding inference for the direct schedule-tree frontend."""
 
-    def __init__(self, globals_env: dict[str, Any], argtypes: dict[str, data.Data]) -> None:
+    def __init__(
+        self,
+        globals_env: dict[str, Any],
+        argtypes: dict[str, data.Data],
+        seed_bindings: dict[str, _Binding] | None = None,
+    ) -> None:
         self.globals = copy.copy(globals_env)
         self.dict_support = DictSupportLibrary()
         self.bindings: dict[str, _Binding] = {
             name: _Binding(descriptor=_clone_descriptor(descriptor), kind="container")
             for name, descriptor in argtypes.items()
         }
+        for name, binding in (seed_bindings or {}).items():
+            self.bindings[name] = _clone_binding(binding)
         self.results: dict[str, _Binding] = {}
         self.annotated_class_types: dict[str, type[Any]] = {}
 
@@ -629,8 +636,25 @@ class ScheduleTreeTypeInference(ast.NodeVisitor):
         return None
 
     def _resolve_binding(self, value: ast.AST) -> _Binding | None:
-        if isinstance(value, ast.Name) and value.id in self.bindings:
-            return _clone_binding(self.bindings[value.id])
+        if isinstance(value, ast.Name):
+            if value.id in self.bindings:
+                return _clone_binding(self.bindings[value.id])
+
+            external_value = self.globals.get(value.id, UNRESOLVED)
+            if external_value is not UNRESOLVED:
+                if symbolic.issymbolic(external_value):
+                    return None
+                try:
+                    descriptor = _clone_descriptor(data.create_datadescriptor(external_value))
+                except Exception:
+                    descriptor = None
+                if descriptor is not None:
+                    descriptor.transient = False
+                    kind = "scalar" if isinstance(descriptor, data.Scalar) else "container"
+                    structure = descriptor if isinstance(descriptor, data.Scalar) else None
+                    binding = _Binding(descriptor=descriptor, kind=kind, structure=structure)
+                    self.bindings[value.id] = _clone_binding(binding)
+                    return binding
 
         if isinstance(value, ast.Attribute):
             base_binding = self._resolve_binding(value.value)
@@ -1084,7 +1108,11 @@ class ScheduleTreeTypeInference(ast.NodeVisitor):
 
         if isinstance(node, ast.Call):
             inferred = infer_array_literal_descriptor(
-                node, self._infer_descriptor, self._infer_scalar_descriptor, self._evaluation_context
+                node,
+                self._infer_descriptor,
+                self._infer_scalar_descriptor,
+                self._evaluation_context,
+                callable_name_resolver=self._resolved_callable_name,
             )
             if inferred is not None:
                 return inferred

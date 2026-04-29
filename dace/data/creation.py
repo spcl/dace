@@ -17,9 +17,8 @@ try:
 except (ModuleNotFoundError, ImportError):
     ArrayLike = Any
 
-from dace.data.core import Array, Data, Scalar, Structure
-
 from dace import dtypes, symbolic
+from dace.data.core import Array, Data, Scalar, Structure
 
 
 def create_datadescriptor(obj, no_custom_desc=False):
@@ -99,6 +98,11 @@ def create_datadescriptor(obj, no_custom_desc=False):
             strides=(tuple(s // itemsize for s in interface["strides"]) if interface["strides"] else None),
             storage=storage,
         )
+    elif not isinstance(obj, type) and hasattr(obj, "__array__"):
+        try:
+            return create_datadescriptor(np.asarray(obj), no_custom_desc=True)
+        except Exception:
+            pass
     elif isinstance(obj, dict):
         from dace.data.pydata import infer_python_dict_descriptor_from_value
 

@@ -13,8 +13,6 @@ from typing import Any
 
 from dace.config import Config
 from dace.data.pydata import PythonClass, PythonDict, PythonList, PythonTuple
-from dace.frontend.common import op_repository as oprepo
-from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.schedule_tree.array_literal_support import ArrayLiteralContext, ArrayLiteralSupportLibrary
 from dace.frontend.python.schedule_tree.dict_support import DictSupportContext, DictSupportLibrary, StaticDictBinding
 from dace.frontend.python.schedule_tree.lambda_support import LambdaResolver
@@ -33,7 +31,9 @@ from dace.properties import CodeBlock
 from dace.sdfg.type_inference import infer_expr_type
 
 from dace import data, dtypes, subsets, symbolic
+from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, memlet_parser, preprocessing
+from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.schedule_tree import (
     AttributeRewriter,
     CallableArgumentSpecializer,
@@ -538,7 +538,11 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
         self._initialize_root_scope()
         self._initialize_seed_bindings()
         self._initialize_direct_class_annotations()
-        self.inferred_bindings = ScheduleTreeTypeInference(self.globals, self.argtypes).infer(self._program_node())
+        type_inference_globals = copy.copy(self.external_globals)
+        type_inference_globals.update(self.globals)
+        self.inferred_bindings = ScheduleTreeTypeInference(
+            type_inference_globals, self.argtypes, seed_bindings=self.seed_bindings
+        ).infer(self._program_node())
         for name, binding in self.inferred_bindings.items():
             if binding.descriptor is not None:
                 self.root.containers.setdefault(name, _clone_descriptor(binding.descriptor))
@@ -1696,11 +1700,24 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
         return f"{_unparse(target)} = {self._format_runtime_expression(value)}"
 
     def _resolve_data_access(self, node: ast.AST) -> tuple[str, Memlet, data.Data, data.Data | None] | None:
-        if isinstance(node, ast.Name) and node.id in self.bindings and self.bindings[node.id].descriptor is not None:
-            descriptor = _clone_descriptor(self.bindings[node.id].descriptor)
-            if isinstance(descriptor, PythonDict):
-                return None
-            return (node.id, Memlet.from_array(node.id, descriptor), descriptor, _clone_descriptor(descriptor))
+        if isinstance(node, ast.Name):
+            if node.id not in self.bindings:
+                external_value = self._resolve_external_scope_value(node.id)
+                if external_value is not UNRESOLVED:
+                    if symbolic.issymbolic(external_value):
+                        return None
+                    try:
+                        descriptor = _binding_to_descriptor(external_value)
+                    except Exception:
+                        descriptor = None
+                    if descriptor is not None:
+                        self._store_binding(node.id, descriptor, kind=_binding_kind_for_descriptor(descriptor))
+
+            if node.id in self.bindings and self.bindings[node.id].descriptor is not None:
+                descriptor = _clone_descriptor(self.bindings[node.id].descriptor)
+                if isinstance(descriptor, PythonDict):
+                    return None
+                return (node.id, Memlet.from_array(node.id, descriptor), descriptor, _clone_descriptor(descriptor))
 
         if isinstance(node, ast.Attribute):
             owner_access = self._resolve_data_access(node.value)
@@ -1968,7 +1985,7 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
         value = try_resolve_static_value(node, self._evaluation_context())
         if value is not UNRESOLVED:
             try:
-                descriptor = _clone_descriptor(data.create_datadescriptor(value))
+                descriptor = data.create_datadescriptor(value)
                 descriptor.transient = True
                 return descriptor
             except Exception:
@@ -2690,7 +2707,8 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
         return type(existing) is type(source)
 
     def _evaluation_context(self) -> dict[str, Any]:
-        context = copy.copy(self.globals)
+        context = copy.copy(self.external_globals)
+        context.update(self.globals)
         context.update(
             {name: binding.descriptor for name, binding in self.bindings.items() if binding.descriptor is not None}
         )
