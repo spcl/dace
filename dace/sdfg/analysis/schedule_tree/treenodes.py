@@ -9,10 +9,12 @@ import sympy
 from dace import data, dtypes, nodes, subsets, symbolic
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
+from dace.sdfg.memlet_utils import MemletSet
+from dace.sdfg.propagation import propagate_subset
+from dace.sdfg.sdfg import SDFG, InterstateEdge, memlets_in_ast
 from dace.sdfg.state import LoopRegion, SDFGState
-from dace.symbolic import symbol
 
-from dace import data, dtypes, nodes, subsets
+from dace import data, dtypes, nodes, subsets, symbolic
 from dace.sdfg import InterstateEdge
 
 if TYPE_CHECKING:
@@ -367,10 +369,10 @@ class ScheduleTreeScope(ScheduleTreeNode):
 @dataclass
 class ScheduleTreeRoot(ScheduleTreeScope):
     """
-    The root of a schedule tree. This is a `ScheduleTreeScope` with additional information on
+    The root of a schedule tree. This is a ``ScheduleTreeScope`` with additional information on
     the available descriptors, symbol types, and constants of the tree, aka the descriptor repository.
 
-    Each schedule tree has only one `ScheduleTreeRoot`. The `ScheduleTreeRoot` is the only `ScheduleTreeScope`
+    Each schedule tree has only one ``ScheduleTreeRoot``. The ``ScheduleTreeRoot`` is the only ``ScheduleTreeScope``
     without a parent (because it is the root node of the tree).
     """
 
@@ -463,41 +465,6 @@ class ScheduleTreeRoot(ScheduleTreeScope):
 
     def get_root(self) -> "ScheduleTreeRoot":
         return self
-
-
-@dataclass
-class ScheduleTreeRoot(ScheduleTreeScope):
-    """
-    A root of an SDFG schedule tree. This is a schedule tree scope with additional information on
-    the available descriptors, symbol types, and constants of the tree, aka the descriptor repository.
-    """
-
-    name: str
-    containers: dict[str, data.Data]
-    symbols: dict[str, dtypes.typeclass]
-    constants: dict[str, tuple[data.Data, Any]]
-    callback_mapping: dict[str, str]
-    arg_names: list[str]
-
-    def __init__(
-        self,
-        *,
-        name: str,
-        children: list[ScheduleTreeNode],
-        containers: dict[str, data.Data] | None = None,
-        symbols: dict[str, dtypes.typeclass] | None = None,
-        constants: dict[str, tuple[data.Data, Any]] | None = None,
-        callback_mapping: dict[str, str] | None = None,
-        arg_names: list[str] | None = None,
-    ) -> None:
-        super().__init__(children=children)
-
-        self.name = name
-        self.containers = containers if containers is not None else dict()
-        self.symbols = symbols if symbols is not None else dict()
-        self.constants = constants if constants is not None else dict()
-        self.callback_mapping = callback_mapping if callback_mapping is not None else dict()
-        self.arg_names = arg_names if arg_names is not None else list()
 
 
 @dataclass
