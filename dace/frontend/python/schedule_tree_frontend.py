@@ -13,26 +13,7 @@ from typing import Any
 
 from dace.config import Config
 from dace.data.pydata import PythonClass, PythonDict, PythonList, PythonTuple
-from dace.frontend.python.schedule_tree.array_literal_support import ArrayLiteralContext, ArrayLiteralSupportLibrary
-from dace.frontend.python.schedule_tree.dict_support import DictSupportContext, DictSupportLibrary, StaticDictBinding
-from dace.frontend.python.schedule_tree.lambda_support import LambdaResolver
-from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
-from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
-from dace.frontend.python.schedule_tree.structure_support import (
-    descriptor_from_structure,
-    direct_class_annotation_type,
-    ensure_nested_member_descriptor,
-    nested_direct_class_owner,
-    python_class_requirement_for_member_assignment,
-    resolve_member_access,
-)
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg.type_inference import infer_expr_type
-
-from dace import data, dtypes, subsets, symbolic
 from dace.frontend.common import op_repository as oprepo
-from dace.frontend.python import astutils, memlet_parser, preprocessing
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.schedule_tree import (
     AttributeRewriter,
@@ -52,11 +33,30 @@ from dace.frontend.python.schedule_tree import (
     promote_dynamic_scope_copies,
     resolve_function_calls,
 )
+from dace.frontend.python.schedule_tree.array_literal_support import ArrayLiteralContext, ArrayLiteralSupportLibrary
+from dace.frontend.python.schedule_tree.dict_support import DictSupportContext, DictSupportLibrary, StaticDictBinding
+from dace.frontend.python.schedule_tree.lambda_support import LambdaResolver
+from dace.frontend.python.schedule_tree.match_support import UnsupportedMatchPatternError, lower_match_to_statements
+from dace.frontend.python.schedule_tree.static_evaluation import UNRESOLVED, try_resolve_static_value
+from dace.frontend.python.schedule_tree.structure_support import (
+    descriptor_from_structure,
+    direct_class_annotation_type,
+    ensure_nested_member_descriptor,
+    nested_direct_class_owner,
+    python_class_requirement_for_member_assignment,
+    resolve_member_access,
+)
 from dace.frontend.python.schedule_tree.type_inference import (
     _binding_from_inference_result,
     _infer_static_subscript_descriptor,
     _resolve_ufunc_inference_target,
 )
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
+from dace.sdfg.type_inference import infer_expr_type
+
+from dace import data, dtypes, subsets, symbolic
+from dace.frontend.python import astutils, memlet_parser, preprocessing
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 _INTERNAL_ITERATOR_HELPERS = {
@@ -741,7 +741,7 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
         if iterator_kind == "dace.map":
             map_scope = tn.MapScope(node=tn.FrontendMap(params=loop_indices, ranges=iterator_ranges), children=[])
             for index_name in loop_indices:
-                map_scope.symbols[index_name] = symbolic.symbol(index_name, dtypes.int64)
+                self._register_symbol(index_name)
             self._append_node(map_scope)
             self._visit_body(map_scope, node.body)
         elif iterator_kind == "range":
@@ -757,7 +757,7 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
                 ),
                 children=[],
             )
-            loop_scope.symbols[index_name] = symbolic.symbol(index_name, dtypes.int64)
+            self._register_symbol(index_name)
             self._append_node(loop_scope)
             self._visit_body(loop_scope, node.body)
         else:
@@ -1662,12 +1662,7 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
         if member_descriptor is None:
             return
 
-        for descriptor in (
-            binding.descriptor,
-            self.root.containers.get(root_name),
-            self.globals.get(root_name),
-            self.scope_stack[-1].containers.get(root_name) if self.scope_stack else None,
-        ):
+        for descriptor in (binding.descriptor, self.root.containers.get(root_name), self.globals.get(root_name)):
             if isinstance(descriptor, data.Data):
                 ensure_nested_member_descriptor(descriptor, member_names, member_descriptor)
 
@@ -2349,12 +2344,20 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
         if cloned is None:
             return
         self.root.containers[name] = _clone_descriptor(cloned)
-        if self.scope_stack[-1] is not self.root:
-            self.scope_stack[-1].containers[name] = _clone_descriptor(cloned)
         self.globals[name] = cloned
         for free_symbol in cloned.free_symbols:
             self.root.symbols[free_symbol.name] = free_symbol
             self.globals[free_symbol.name] = free_symbol
+
+    def _register_symbol(self, name: str, dtype: dtypes.typeclass = dtypes.int64) -> symbolic.symbol:
+        existing = self.root.symbols.get(name)
+        if isinstance(existing, symbolic.symbol):
+            return existing
+
+        symbol_value = symbolic.symbol(name, dtype)
+        self.root.symbols[name] = symbol_value
+        self.globals[name] = symbol_value
+        return symbol_value
 
     def _clone_constants(self, constants: dict[str, tuple[data.Data, Any]] | None) -> dict[str, tuple[data.Data, Any]]:
         if not constants:
@@ -2713,8 +2716,6 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
             {name: binding.descriptor for name, binding in self.bindings.items() if binding.descriptor is not None}
         )
         context.update(self.root.symbols)
-        for scope in self.scope_stack:
-            context.update(scope.symbols)
         return context
 
     def _numpy_lowering_context(self) -> NumpyLoweringContext:
@@ -2724,6 +2725,7 @@ class PythonScheduleTreeBuilder(ast.NodeVisitor):
             resolve_output_target=self._resolve_output_target,
             tasklet_name=self._tasklet_name,
             fresh_symbol=self._fresh_symbol,
+            register_symbol=self._register_symbol,
             fresh_name=self._fresh_transient_name,
             append_node=self._append_node,
             register_binding=self._register_binding,
