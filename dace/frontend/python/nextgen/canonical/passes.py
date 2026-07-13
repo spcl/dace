@@ -21,8 +21,9 @@ Pass order matters and is fixed by :func:`default_passes`:
 import ast
 import copy
 
-from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
+
+from dace.frontend.python.nextgen.canonical import cpa
 
 _TERMINAL_STMTS = (ast.Break, ast.Continue, ast.Pass)
 
@@ -311,6 +312,12 @@ class ANFTransform(_BodyTransformer):
                 if keyword.arg is None:
                     raise _ShortCircuitHazard
                 keyword.value = self._flatten(keyword.value, hoisted, level="atom")
+            return expr if level == "flat" else self._hoist(expr, hoisted)
+        if isinstance(expr, (ast.List, ast.Tuple)) and isinstance(getattr(expr, "ctx", ast.Load()), ast.Load):
+            # Sequence literals: flatten elements to atoms; the literal itself
+            # is a compile-time value, so it may stay in assignment position
+            # ('flat') and is hoisted to a named temporary elsewhere.
+            expr.elts = [self._flatten(element, hoisted, level="atom") for element in expr.elts]
             return expr if level == "flat" else self._hoist(expr, hoisted)
         if cpa.is_atom(expr):
             return expr

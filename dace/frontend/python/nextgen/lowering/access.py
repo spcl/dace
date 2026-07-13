@@ -8,10 +8,11 @@ import ast
 import copy
 from dataclasses import dataclass
 
-from dace import data, subsets, symbolic
-from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
+
+from dace import data, subsets, symbolic
+from dace.frontend.python import astutils
 
 
 @dataclass
@@ -25,6 +26,11 @@ class DataAccess:
     @property
     def is_scalar_access(self) -> bool:
         return self.subset.num_elements() == 1
+
+
+def nondegenerate_shape(subset: subsets.Range) -> list:
+    """The shape of a subset with size-1 dimensions squeezed out."""
+    return [s for s in subset.size() if s != 1]
 
 
 def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
