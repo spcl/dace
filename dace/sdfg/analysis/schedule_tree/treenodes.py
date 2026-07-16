@@ -11,11 +11,11 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.memlet_utils import MemletSet
 from dace.sdfg.propagation import propagate_subset
-from dace.sdfg.sdfg import SDFG, InterstateEdge, memlets_in_ast
 from dace.sdfg.state import LoopRegion, SDFGState
 
 from dace import data, dtypes, nodes, subsets, symbolic
 from dace.sdfg import InterstateEdge
+from dace.sdfg.sdfg import SDFG, InterstateEdge, memlets_in_ast
 
 if TYPE_CHECKING:
     from dace import SDFG
@@ -659,6 +659,9 @@ class PythonCallbackNode(ScheduleTreeNode):
     Python code that cannot be represented in the dataflow model and must be
     executed via native Python callback at runtime. Distinct from StatementNode
     in that it explicitly marks code as never lowerable.
+
+    The node is a side-effect fence: transformations must not reorder memory
+    accesses or other callbacks across it.
     """
 
     code: CodeBlock
