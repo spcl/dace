@@ -24,15 +24,15 @@ a planned optimization pass, not a correctness requirement.
 
 import ast
 
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.mechanisms import static_values
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.memlet import Memlet
 
 from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import dispatch
 from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access
+from dace.frontend.python.nextgen.lowering.mechanisms import static_values
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.inference import Inferred
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -92,7 +92,7 @@ def _lower_name_assign(
             _lower_view_binding(target, access, state)
             return
 
-    target_access = _prepare_name_target(target, inferred, state, statement)
+    target_access = prepare_name_target(target, inferred, state, statement)
     dispatch.lower_computation(target_access, value, statement, state)
 
 
@@ -157,7 +157,7 @@ def _lower_view_binding(target: ast.Name, access: DataAccess, state: LoweringSta
     )
 
 
-def _prepare_name_target(
+def prepare_name_target(
     target: ast.Name, inferred: Inferred, state: LoweringState, statement: ast.Assign
 ) -> DataAccess:
     """
