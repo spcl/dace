@@ -7,6 +7,7 @@ import copy
 
 import numpy as np
 import pytest
+from dace.properties import CodeBlock
 
 import dace
 from dace import data
@@ -17,18 +18,10 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutils
 from dace.sdfg.analysis.schedule_tree import tree_to_sdfg as t2s
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.state import (
-    BreakBlock,
-    ConditionalBlock,
-    ContinueBlock,
-    LoopRegion,
-    ReturnBlock,
-    SDFGState,
-    UnstructuredControlFlow,
-)
+from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 
 
-def test_state_boundaries_none() -> None:
+def test_state_boundaries_none():
     # Manually create a schedule tree
     stree = tn.ScheduleTreeRoot(
         name="tester",
