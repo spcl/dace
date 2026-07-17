@@ -19,11 +19,11 @@ The callback contract:
 import ast
 import copy
 
+from dace.frontend.python.nextgen.common import FrontendError
 from dace.properties import CodeBlock
 
 from dace import data, dtypes
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
-from dace.frontend.python.nextgen.common import FrontendError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -184,9 +184,27 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
     from dace.frontend.python.nextgen.semantics.inference import is_literal_constant
 
     class _Restorer(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call) -> ast.expr:
+            # Detected callables in callee position carry the *full call
+            # expression* as their qualified name; restore only the callee.
+            restored = self._restore_constant(node.func)
+            if restored is not None:
+                if isinstance(restored, ast.Call):
+                    restored = restored.func
+                node.func = ast.copy_location(restored, node.func)
+            return self.generic_visit(node)
+
         def visit_Constant(self, node: ast.Constant) -> ast.expr:
-            if is_literal_constant(node.value):
+            restored = self._restore_constant(node)
+            if restored is None:
                 return node
+            return ast.copy_location(restored, node)
+
+        def _restore_constant(self, node: ast.expr) -> ast.expr | None:
+            """The source expression of an embedded resolved object, or None
+            for plain literals and non-constant expressions."""
+            if not isinstance(node, ast.Constant) or is_literal_constant(node.value):
+                return None
             qualname = getattr(node, "qualname", None)
             if qualname is None:
                 raise FrontendError(
@@ -194,7 +212,7 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
                     state.context.filename,
                     node,
                 )
-            return ast.copy_location(ast.parse(qualname, mode="eval").body, node)
+            return ast.parse(qualname, mode="eval").body
 
         def visit_OpaqueStmt(self, node: OpaqueStmt) -> ast.stmt:
             return self.visit(node.original)
