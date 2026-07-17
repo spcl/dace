@@ -12,6 +12,7 @@ for frontend-produced and SDFG-derived schedule trees.
 import ast
 
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.properties import CodeBlock
 from dace.sdfg.state import LoopRegion
@@ -20,7 +21,6 @@ from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.lowering.access import resolve_symbol_names
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -211,7 +211,15 @@ def _parse_map_ranges(iterator: ast.Subscript, state: LoweringState) -> list[tup
 def _bound(node, default, state: LoweringState):
     if node is None:
         return default
-    return symbolic.pystr_to_symbolic(astutils.unparse(resolve_symbol_names(node, state)))
+    expression = astutils.unparse(resolve_symbol_names(node, state))
+    try:
+        return symbolic.pystr_to_symbolic(expression)
+    except Exception:
+        # Not symbolizable (e.g. references a value only the interpreter
+        # knows); the loop falls back to a callback.
+        raise UnsupportedFeatureError(
+            f'Cannot parse loop bound "{expression}" symbolically', state.context.filename, node
+        )
 
 
 def _index_dtype(bounds: list[ast.expr], state: LoweringState) -> dtypes.typeclass:
