@@ -23,16 +23,17 @@ a planned optimization pass, not a correctness requirement.
 """
 
 import ast
+import copy
 
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.memlet import Memlet
 
 from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import dispatch
 from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import static_values
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.inference import Inferred
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -41,6 +42,12 @@ from dace.sdfg.analysis.schedule_tree import treenodes as tn
 def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
     target = statement.targets[0]
     value = statement.value
+
+    # Declared-type hint from a desugared annotated assignment: pre-bind the
+    # target container so every lowering path (including callbacks whose
+    # results inference cannot see) types it.
+    if isinstance(target, ast.Name):
+        apply_annotation_hint(target.id, statement, state)
 
     if isinstance(value, ast.Call):
         from dace.frontend.python.nextgen.lowering.rules import calls
@@ -155,6 +162,47 @@ def _lower_view_binding(target: ast.Name, access: DataAccess, state: LoweringSta
             view_desc=view_descriptor,
         )
     )
+
+
+def apply_annotation_hint(target_name: str, statement: ast.stmt, state: LoweringState) -> None:
+    """
+    Pre-register an annotated assignment target (``y: dace.float64 = ...``)
+    with its declared descriptor. Applies only to names with no container
+    binding yet; unresolvable annotations are ignored (inference decides).
+    """
+    descriptor = annotation_descriptor(getattr(statement, "annotation", None), state)
+    if descriptor is None:
+        return
+    binding = state.context.resolve(target_name)
+    if binding is not None and binding.kind == "container":
+        return
+    container = state.context.add_container(target_name, descriptor)
+    state.context.bind(target_name, container)
+
+
+def annotation_descriptor(annotation: ast.expr | None, state: LoweringState) -> data.Data | None:
+    """The data descriptor a type annotation declares, or None if the
+    annotation is absent or does not resolve to a typed descriptor."""
+    if annotation is None:
+        return None
+    if isinstance(annotation, ast.Constant):
+        value = annotation.value
+    else:
+        try:
+            value = astutils.evalnode(annotation, state.context.globals)
+        except Exception:
+            return None
+    try:
+        descriptor = data.create_datadescriptor(value)
+    except Exception:
+        return None
+    if not isinstance(descriptor, data.Data) or descriptor.dtype is None or descriptor.dtype.type is None:
+        return None
+    if isinstance(descriptor.dtype, dtypes.pyobject):
+        return None
+    descriptor = copy.deepcopy(descriptor)
+    descriptor.transient = True
+    return descriptor
 
 
 def prepare_name_target(
