@@ -102,6 +102,9 @@ class ExplicitTasklet(ast.stmt):
     :param statements: The raw tasklet body statements.
     :param language: Optional language name (e.g. ``'Python'``, ``'CPP'``).
     :param side_effects: Optional explicit side-effect flag.
+    :param code_global: Global-scope code emitted alongside the tasklet.
+    :param code_init: Initialization code emitted alongside the tasklet.
+    :param code_exit: Finalization code emitted alongside the tasklet.
     """
 
     _fields = ()
@@ -112,6 +115,9 @@ class ExplicitTasklet(ast.stmt):
         statements: list[ast.stmt],
         language: str | None = None,
         side_effects: bool | None = None,
+        code_global: str = "",
+        code_init: str = "",
+        code_exit: str = "",
         location: ast.AST | None = None,
     ):
         super().__init__()
@@ -119,6 +125,9 @@ class ExplicitTasklet(ast.stmt):
         self.statements = statements
         self.language = language
         self.side_effects = side_effects
+        self.code_global = code_global
+        self.code_init = code_init
+        self.code_exit = code_exit
         if location is not None:
             ast.copy_location(self, location)
 
