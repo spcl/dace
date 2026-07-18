@@ -20,11 +20,11 @@ import ast
 import builtins
 import copy
 
+from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.properties import CodeBlock
 
 from dace import data, dtypes
-from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -254,6 +254,7 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
       synthesized equivalent with-block when no original exists.
     """
     from dace.frontend.python.nextgen.canonical.cpa import ExplicitTasklet, OpaqueStmt
+
     from dace.frontend.python.nextgen.semantics.inference import is_literal_constant
 
     class _Restorer(ast.NodeTransformer):
@@ -306,5 +307,11 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
                 body=[self.visit(child) for child in node.statements],
             )
             return ast.copy_location(with_block, node)
+
+        def visit_ExplicitConsume(self, node) -> ast.stmt:
+            # Consume markers always carry their original decorated
+            # FunctionDef (the desugar deep-copies it before transforming the
+            # body).
+            return self.visit(node.original)
 
     return ast.fix_missing_locations(_Restorer().visit(copy.deepcopy(statement)))

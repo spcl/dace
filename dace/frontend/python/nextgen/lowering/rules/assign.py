@@ -31,15 +31,15 @@ a planned optimization pass, not a correctness requirement.
 import ast
 import copy
 
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.memlet import Memlet
 
 from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import dispatch
 from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import static_values
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.inference import Inferred
 from dace.frontend.python.schedule_tree import structure_support
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -402,6 +402,9 @@ def _result_descriptor(inferred: Inferred, state: LoweringState, statement: ast.
         return state.inference.sequence_descriptor(inferred.value)
     if inferred.is_data:
         descriptor = inferred.descriptor
+        if isinstance(descriptor, data.Stream):
+            # Streams keep their full descriptor (buffer size etc.)
+            return copy.deepcopy(descriptor)
         if isinstance(descriptor, data.Array):
             return data.Array(descriptor.dtype, list(descriptor.shape))
         return data.Scalar(descriptor.dtype)

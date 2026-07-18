@@ -33,6 +33,8 @@ CREATION_CALLS = frozenset(
         "numpy.empty_like",
         "numpy.copy",
         "numpy.arange",
+        "dace.define_stream",
+        "dace.define_streamarray",
     }
 )
 
@@ -48,8 +50,8 @@ def lower_creation(
                                      dispatch seam converts this to a callback).
     """
     function = qualname.split(".", 1)[1]
-    if function in ("empty", "empty_like"):
-        return  # Allocation only, contents are undefined
+    if function in ("empty", "empty_like", "define_stream", "define_streamarray"):
+        return  # Allocation only, contents are undefined (streams start empty)
     if function in ("zeros", "zeros_like"):
         _emit_fill(target, ast.Constant(value=0), statement, state)
         return
