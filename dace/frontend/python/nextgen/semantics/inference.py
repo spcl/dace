@@ -22,12 +22,12 @@ from typing import Any
 import numpy
 from dace.frontend.python.memlet_parser import MemletExpr, ParseMemlet
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.semantics.context import ProgramContext
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.semantics import values
+from dace.frontend.python.nextgen.semantics.context import ProgramContext
 
 #: Comparison and boolean operators always produce booleans.
 _BOOLEAN_OPS = (ast.Compare, ast.BoolOp)
@@ -465,6 +465,21 @@ class InferenceService:
         if not base.is_data:
             raise UnsupportedFeatureError("Subscript of a non-container value", self.context.filename, node)
         expr = self.parse_access(node)
+        # Deferred import: avoids an import cycle (lowering.access ->
+        # lowering.registry -> semantics.inference). See the soundness-guard
+        # docstring on data_dependent_container_names for why this check
+        # cannot rely on subset.free_symbols alone. Only array reads reject
+        # here: scalar containers in subsets are handled scope-sensitively by
+        # resolve_access (inference has no emitter context).
+        from dace.frontend.python.nextgen.lowering.access import data_dependent_container_names
+
+        _, array_reads = data_dependent_container_names(expr.subset, self.context)
+        if array_reads:
+            raise UnsupportedFeatureError(
+                f"Data-dependent subscript index (reads {', '.join(sorted(array_reads))}) is not supported here",
+                self.context.filename,
+                node,
+            )
         try:
             shape = [s for s in expr.subset.size() if s != 1]
             if not shape:
