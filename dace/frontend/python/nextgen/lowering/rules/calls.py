@@ -14,13 +14,13 @@ import ast
 import copy
 from typing import Any
 
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.memlet import Memlet
 
 from dace import data, subsets
 from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -154,6 +154,10 @@ def _prepare_callee(
         provided[keyword.arg] = keyword.value
 
     callee_globals = dict(callee.global_vars)
+    # Bound methods: "self" is resolved through the closure, not an argument
+    # (mirrors parse_program's bound-method handling in nextgen/__init__.py)
+    if callee.methodobj is not None and callee.objname is not None:
+        callee_globals[callee.objname] = callee.methodobj
     injected_defaults = set()
     argtypes: dict[str, data.Data] = {}
     parameter_bindings: dict[str, str] = {}
