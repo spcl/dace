@@ -21,8 +21,9 @@ Pass order matters and is fixed by :func:`default_passes`:
 import ast
 import copy
 
-from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.cpa import CANONICAL_LEAVES, ExplicitConsume, ExplicitTasklet, OpaqueStmt
+
+from dace.frontend.python.nextgen.canonical import cpa
 
 _TERMINAL_STMTS = (ast.Break, ast.Continue, ast.Pass)
 
@@ -112,8 +113,8 @@ class RecognizeExplicitDataflow(_BodyTransformer):
     indirect (data-dependent) tasklet input/output memlets all lower to
     schedule-tree nodes; WCR-with-indirection, intrinsic-code-with-
     indirection, and nested indirection fall back to interpreter callbacks.
-    ``ConsumeScope`` SDFG lowering (tree_to_sdfg) is not implemented yet —
-    consume programs build correct trees but cannot convert to SDFGs.
+    Consume scopes lower all the way to executable SDFGs (state boundaries
+    *between* consume-scope children are the one unimplemented corner).
     """
 
     name = "recognize-explicit-dataflow"
