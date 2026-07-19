@@ -13,6 +13,7 @@ from collections.abc import Callable
 
 from dace.frontend.python.nextgen.common import CanonicalViolationError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
+
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
 from dace.frontend.python.nextgen.semantics.inference import InferenceService
 
@@ -29,6 +30,9 @@ class LoweringState:
         self.context = context
         self.emitter = emitter
         self.inference = InferenceService(context)
+        #: Optional progress feedback (dace.cli.progress.OptionalProgressBar),
+        #: ticked once per lowered statement when set.
+        self.progress = None
 
     def lower_body(self, body) -> None:
         """Lower a list of canonical statements into the current scope."""
@@ -69,6 +73,8 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
             state.context.filename,
             statement,
         )
+    if state.progress is not None:
+        state.progress.next()
     mark = state.emitter.checkpoint()
     saved_bindings = state.context.snapshot()
     try:
