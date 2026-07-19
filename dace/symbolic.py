@@ -720,9 +720,9 @@ def symtype(expr):
         return stypes[0]
     else:
         raise TypeError(
-            'Cannot infer symbolic type from expression "{}" with symbols [{}]'.format(
-                str(expr), ", ".join([str(s) + ": " + str(s.dtype) for s in symlist(expr)])
-            )
+            'Cannot infer symbolic type from expression "%s"'
+            " with symbols [%s]"
+            % (str(expr), ", ".join([str(s) + ": " + str(s.dtype) for s in symlist(expr).values()]))
         )
 
 
