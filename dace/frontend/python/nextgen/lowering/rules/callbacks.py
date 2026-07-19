@@ -20,11 +20,11 @@ import ast
 import builtins
 import copy
 
-from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.properties import CodeBlock
 
 from dace import data, dtypes
+from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -149,8 +149,7 @@ def _outline(
     can connect it directly; the node's ``code`` field keeps the source-level
     statement text.
     """
-    # Reuses the staged frontend's outliner, which is builder-independent.
-    from dace.frontend.python.schedule_tree.callback_support import CallbackOutliner
+    from dace.frontend.python.nextgen.lowering.outliner import CallbackOutliner
 
     function_code, call_code = CallbackOutliner.outline(
         renamed, callback_name=function_name, input_names=input_names, output_names=output_names
@@ -254,7 +253,6 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
       synthesized equivalent with-block when no original exists.
     """
     from dace.frontend.python.nextgen.canonical.cpa import ExplicitTasklet, OpaqueStmt
-
     from dace.frontend.python.nextgen.semantics.inference import is_literal_constant
 
     class _Restorer(ast.NodeTransformer):

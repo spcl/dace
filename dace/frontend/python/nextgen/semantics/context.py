@@ -14,12 +14,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from dace import data, dtypes, symbolic
 from dace.frontend.python.nextgen.common import FrontendError
 from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
-from dace.frontend.python.schedule_tree import structure_support
 from dace.sdfg.sdfg import NestedDict
+
+from dace import data, dtypes, symbolic
+from dace.frontend.python.nextgen.semantics import structures as structure_support
 
 
 @dataclass
