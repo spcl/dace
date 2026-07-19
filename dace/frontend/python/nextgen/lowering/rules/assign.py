@@ -32,14 +32,14 @@ import ast
 import copy
 
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access
-from dace.frontend.python.nextgen.lowering.mechanisms import static_values
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.memlet import Memlet
 
 from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.lowering import dispatch
+from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access
+from dace.frontend.python.nextgen.lowering.mechanisms import static_values
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.inference import Inferred
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -67,7 +67,7 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
     try:
         inferred = state.inference.infer(value)
     except UnsupportedFeatureError as reason:
-        dispatch.fallback_to_callback(statement, state, str(reason))
+        dispatch.fallback_to_callback(statement, state, reason)
         return
     if inferred.kind == "static":
         if isinstance(target, ast.Name) and _reference_binding(target.id, state) is None:
@@ -85,7 +85,10 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
         _lower_subscript_assign(target, value, statement, state)
     else:
         raise UnsupportedFeatureError(
-            f"Unsupported assignment target: {astutils.unparse(target)}", state.context.filename, statement
+            f"Unsupported assignment target: {astutils.unparse(target)}",
+            state.context.filename,
+            statement,
+            category="assign-target",
         )
 
 
@@ -163,13 +166,17 @@ def _lower_member_assign(
     access = resolve_access(target, state)
     if access is None:
         raise UnsupportedFeatureError(
-            f'Assignment to unsupported attribute "{label}"', state.context.filename, statement
+            f'Assignment to unsupported attribute "{label}"',
+            state.context.filename,
+            statement,
+            category="structure-member",
         )
     if not isinstance(access.descriptor, data.Reference):
         raise UnsupportedFeatureError(
             f'Cannot rebind non-reference structure member "{label}" (write into a subset instead)',
             state.context.filename,
             statement,
+            category="structure-member",
         )
     _lower_reference_set(label, (access.container, access.descriptor), value, inferred, statement, state)
 
@@ -180,11 +187,14 @@ def _lower_subscript_assign(
     try:
         target_access = resolve_access(target, state)
     except UnsupportedFeatureError as reason:
-        dispatch.fallback_to_callback(statement, state, str(reason))
+        dispatch.fallback_to_callback(statement, state, reason)
         return
     if target_access is None:
         raise UnsupportedFeatureError(
-            f'Assignment to unknown container "{astutils.unparse(target)}"', state.context.filename, statement
+            f'Assignment to unknown container "{astutils.unparse(target)}"',
+            state.context.filename,
+            statement,
+            category="undefined-name",
         )
 
     # Subset-to-subset copy
@@ -289,7 +299,10 @@ def _lower_reference_set(
             descriptor = _result_descriptor(inferred, state, statement)
             if not isinstance(descriptor, data.Array):
                 raise UnsupportedFeatureError(
-                    f'Cannot set reference "{label}" to a scalar value', state.context.filename, statement
+                    f'Cannot set reference "{label}" to a scalar value',
+                    state.context.filename,
+                    statement,
+                    category="reference-set",
                 )
             value_container = state.context.add_container(hint, descriptor)
             value_access = DataAccess(value_container, subsets.Range.from_array(descriptor), descriptor)
@@ -300,11 +313,15 @@ def _lower_reference_set(
                 f'Cannot set reference "{label}" to non-data value "{astutils.unparse(value)}"',
                 state.context.filename,
                 statement,
+                category="reference-set",
             )
 
     if access.is_scalar_access:
         raise UnsupportedFeatureError(
-            f'Cannot set reference "{label}" to a scalar element', state.context.filename, statement
+            f'Cannot set reference "{label}" to a scalar element',
+            state.context.filename,
+            statement,
+            category="reference-set",
         )
     if list(nondegenerate_shape(access.subset)) != [s for s in reference_descriptor.shape if s != 1]:
         raise UnsupportedFeatureError(
@@ -312,6 +329,7 @@ def _lower_reference_set(
             f"to source of shape {tuple(nondegenerate_shape(access.subset))}",
             state.context.filename,
             statement,
+            category="reference-set",
         )
 
     state.emitter.emit(

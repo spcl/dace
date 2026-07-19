@@ -13,7 +13,6 @@ from collections.abc import Callable
 
 from dace.frontend.python.nextgen.common import CanonicalViolationError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
-
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
 from dace.frontend.python.nextgen.semantics.inference import InferenceService
 
@@ -84,4 +83,6 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
 
         state.emitter.rollback(mark)
         state.context.restore(saved_bindings)
-        dispatch.fallback_to_callback(statement, state, str(reason))
+        # An error reaching this net without a raise-site category has the
+        # highest bug suspicion: no rule anticipated it.
+        dispatch.fallback_to_callback(statement, state, reason, category="safety-net")

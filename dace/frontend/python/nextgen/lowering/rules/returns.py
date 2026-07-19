@@ -18,12 +18,12 @@ rule strips a trailing one (a tail return falls off the scope end).
 import ast
 
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.memlet import Memlet
 
 from dace import data, subsets
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.lowering.access import resolve_access
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -79,7 +79,10 @@ def _materialize_return_value(return_name: str, value: ast.expr, statement: ast.
     dtype = inferred.dtype
     if dtype is None:
         raise UnsupportedFeatureError(
-            f"Cannot determine return value type: {astutils.unparse(value)}", state.context.filename, statement
+            f"Cannot determine return value type: {astutils.unparse(value)}",
+            state.context.filename,
+            statement,
+            category="type-inference",
         )
     if return_name not in state.context.containers:
         return_name = state.context.add_container(return_name, data.Array(dtype, [1]), transient=transient)

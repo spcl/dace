@@ -8,11 +8,10 @@ import ast
 import copy
 from dataclasses import dataclass
 
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.registry import LoweringState
-
 from dace import data, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.registry import LoweringState
 
 
 @dataclass
@@ -105,7 +104,10 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
             subset = subsets.Range.from_indices(subset)
         if expr.arrdims:
             raise UnsupportedFeatureError(
-                "Advanced (array-valued) indexing is not supported yet", state.context.filename, node
+                "Advanced (array-valued) indexing is not supported yet",
+                state.context.filename,
+                node,
+                category="data-dependent-subscript",
             )
         scalar_reads, array_reads = data_dependent_container_names(subset, state.context)
         if array_reads:
@@ -115,6 +117,7 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
                 f"Data-dependent subscript index (reads {', '.join(sorted(array_reads))}) is not supported here",
                 state.context.filename,
                 node,
+                category="data-dependent-subscript",
             )
         if scalar_reads and state.emitter.in_dataflow_scope:
             # Scalar containers in subsets are legitimate at control-flow
@@ -125,6 +128,7 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
                 f"Subscript index reads scalar container(s) {', '.join(sorted(scalar_reads))} inside a dataflow scope",
                 state.context.filename,
                 node,
+                category="data-dependent-subscript",
             )
         kept = None if expr.new_axes else _kept_dimensions(node.slice, len(subset.ranges))
         return DataAccess(base_container, subset, base_descriptor, kept_dims=kept)
@@ -264,7 +268,8 @@ def indexed_subset(access: DataAccess, params: list[str], result_shape: list) ->
     if len(nondegenerate) > len(params):
         raise UnsupportedFeatureError(
             "Operand has more nondegenerate dimensions than the broadcast result "
-            f"({len(nondegenerate)} > {len(params)})"
+            f"({len(nondegenerate)} > {len(params)})",
+            category="broadcast",
         )
     # Right-align operand dims against result dims. When the operand carries
     # more raw dimensions than the result (integer-indexed dimensions kept as

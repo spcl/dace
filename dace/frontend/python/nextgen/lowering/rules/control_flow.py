@@ -11,20 +11,20 @@ for frontend-produced and SDFG-derived schedule trees.
 
 import ast
 
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
-from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg.state import LoopRegion
 
 from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.canonical import cpa
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
+from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.state import LoopRegion
 
 
 @rule(ast.If)
@@ -47,7 +47,7 @@ def lower_if(statement: ast.If, state: LoweringState) -> None:
     except UnsupportedFeatureError as reason:
         state.emitter.rollback(mark)
         state.context.restore(before)
-        dispatch.fallback_to_callback(statement, state, str(reason))
+        dispatch.fallback_to_callback(statement, state, reason)
 
 
 def _lower_if_chain(
@@ -131,13 +131,13 @@ def _lower_loop_with_stability_check(statement: ast.stmt, emit_loop, state: Lowe
     except UnsupportedFeatureError as reason:
         state.emitter.rollback(mark)
         state.context.restore(before)
-        dispatch.fallback_to_callback(statement, state, str(reason))
+        dispatch.fallback_to_callback(statement, state, reason)
         return
     reason = _loop_instability(before, state)
     if reason is not None:
         state.emitter.rollback(mark)
         state.context.restore(before)
-        dispatch.fallback_to_callback(statement, state, reason)
+        dispatch.fallback_to_callback(statement, state, reason, category="loop-stability")
 
 
 def _loop_instability(before: BindingSnapshot, state: LoweringState) -> str | None:
@@ -183,7 +183,10 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
     ranges = _parse_map_ranges(statement.iter, state, dynamic_inputs)
     if len(params) != len(ranges):
         raise UnsupportedFeatureError(
-            "Number of dace.map indices does not match number of ranges", state.context.filename, statement
+            "Number of dace.map indices does not match number of ranges",
+            state.context.filename,
+            statement,
+            category="explicit-map",
         )
     for param in params:
         state.context.bind_symbol(param)
@@ -212,13 +215,15 @@ def _parse_map_ranges(
     ranges = []
     for dimension in dimensions:
         if not isinstance(dimension, ast.Slice):
-            raise UnsupportedFeatureError("dace.map dimensions must be slices", state.context.filename, iterator)
+            raise UnsupportedFeatureError(
+                "dace.map dimensions must be slices", state.context.filename, iterator, category="explicit-map"
+            )
         start = _bound(dimension.lower, 0, state, dynamic_inputs)
         stop = _bound(dimension.upper, None, state, dynamic_inputs)
         step = _bound(dimension.step, 1, state, dynamic_inputs)
         if stop is None:
             raise UnsupportedFeatureError(
-                "dace.map dimensions require an upper bound", state.context.filename, iterator
+                "dace.map dimensions require an upper bound", state.context.filename, iterator, category="explicit-map"
             )
         ranges.append((start, stop - 1, step))
     return ranges
@@ -251,7 +256,10 @@ def _bound(node, default, state: LoweringState, dynamic_inputs: list[tn.DynScope
         # Not symbolizable (e.g. references a value only the interpreter
         # knows); the loop falls back to a callback.
         raise UnsupportedFeatureError(
-            f'Cannot parse loop bound "{expression}" symbolically', state.context.filename, node
+            f'Cannot parse loop bound "{expression}" symbolically',
+            state.context.filename,
+            node,
+            category="dynamic-bound",
         )
 
 
@@ -275,6 +283,7 @@ def _dynamic_bound(
             f"element (got subset {access.subset} of {access.descriptor})",
             state.context.filename,
             node,
+            category="dynamic-bound",
         )
     symbol_name = state.context.fresh_name("__dyn")
     # A repository-only symbol: registered directly in the symbol table (which
