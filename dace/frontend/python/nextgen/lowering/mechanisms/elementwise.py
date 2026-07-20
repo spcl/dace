@@ -13,6 +13,7 @@ import ast
 import re
 
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.memlet import Memlet
 
 from dace import subsets, symbolic
@@ -23,7 +24,6 @@ from dace.frontend.python.nextgen.lowering.access import (
     resolve_access,
     substitute_data_operands,
 )
-from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.inference import broadcast_shapes
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -63,13 +63,19 @@ def iteration_shape(
     return target_shape
 
 
-def emit_computation(target: DataAccess, value: ast.expr, statement: ast.stmt, state: LoweringState) -> None:
+def emit_computation(
+    target: DataAccess, value: ast.expr, statement: ast.stmt, state: LoweringState, wcr: str | None = None
+) -> None:
     """
     Emit a tasklet (scalar result) or map-with-tasklet (array result) that
     computes a canonical flat expression into the target access.
+
+    :param wcr: Conflict-resolution lambda applied to the write, for
+                accumulations inside a dataflow scope (see
+                ``rules/assign.py::accumulation_wcr``).
     """
     code, operands = substitute_data_operands(value, state)
-    emit_elementwise(target, code, operands, statement, state)
+    emit_elementwise(target, code, operands, statement, state, wcr=wcr)
 
 
 def emit_ufunc(
@@ -131,12 +137,16 @@ def emit_elementwise(
     operands: list[tuple[str, DataAccess]],
     statement: ast.stmt,
     state: LoweringState,
+    wcr: str | None = None,
 ) -> None:
     """
     Emit a tasklet (scalar result) or map-with-tasklet (array result) that
     computes ``expression`` — scalar code over the given (connector, access)
     operands — into the target access. Map parameters ``__i0..__iN`` are in
     scope inside the expression for array results.
+
+    :param wcr: Conflict-resolution lambda applied to the write memlet, for
+                accumulations inside a dataflow scope.
     """
     code = expression
     line = getattr(statement, "lineno", 0)
@@ -148,7 +158,7 @@ def emit_elementwise(
             f"assign_{line}", {connector for connector, _ in operands}, {"__out"}, f"__out = {code}"
         )
         in_memlets = {connector: Memlet(data=access.container, subset=access.subset) for connector, access in operands}
-        out_memlets = {"__out": Memlet(data=target.container, subset=target.subset)}
+        out_memlets = {"__out": Memlet(data=target.container, subset=target.subset, wcr=wcr)}
         state.emitter.emit(tn.TaskletNode(node=tasklet, in_memlets=in_memlets, out_memlets=out_memlets))
         return
 
@@ -164,7 +174,7 @@ def emit_elementwise(
             in_memlets[connector] = Memlet(data=access.container, subset=access.subset)
         else:
             in_memlets[connector] = Memlet(data=access.container, subset=indexed_subset(access, params, result_shape))
-    out_memlets = {"__out": Memlet(data=target.container, subset=target_indexed_subset(target.subset, params))}
+    out_memlets = {"__out": Memlet(data=target.container, subset=target_indexed_subset(target.subset, params), wcr=wcr)}
 
     with state.emitter.scope(tn.MapScope(node=map_node, children=[])):
         state.emitter.emit(tn.TaskletNode(node=tasklet, in_memlets=in_memlets, out_memlets=out_memlets))
