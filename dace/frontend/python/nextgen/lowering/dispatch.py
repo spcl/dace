@@ -49,13 +49,13 @@ import copy
 
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, statement_io_sets
 from dace.frontend.python.nextgen.common import SUPPORTED_DATA_ATTRIBUTES, UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import creation, elementwise, reduction, static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.memlet import Memlet
 
 from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
-from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Full-reduction calls by registry-qualified name, mapped to their WCR ufunc.
@@ -816,10 +816,17 @@ def _replacement_arguments(call: ast.Call, state: LoweringState) -> tuple[list, 
         if value.kind in ("constant", "symbolic"):
             return True, value.value
         if value.kind == "static":
-            try:
-                elements = state.inference.sequence_constants(value.value)
-            except UnsupportedFeatureError:
-                return False, None
+            # A static sequence's elements may themselves be data containers
+            # (e.g. the ``(A, B)`` in ``numpy.concatenate((A, B))``): resolve
+            # each element the same way as a top-level argument, so a
+            # container name is recorded in ``data_arguments`` instead of
+            # being rejected outright.
+            elements = []
+            for element in value.value.elements:
+                ok, element_value = convert(element)
+                if not ok:
+                    return False, None
+                elements.append(element_value)
             return True, tuple(elements) if value.value.kind == "tuple" else elements
         return False, None  # Data-valued compound expressions need a name
 
