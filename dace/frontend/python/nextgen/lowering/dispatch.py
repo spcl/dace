@@ -47,15 +47,15 @@ cause. The taxonomy in use:
 import ast
 import copy
 
+from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, statement_io_sets
 from dace.frontend.python.nextgen.common import SUPPORTED_DATA_ATTRIBUTES, UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.mechanisms import creation, elementwise, reduction, static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.memlet import Memlet
 
 from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
-from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, statement_io_sets
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access
-from dace.frontend.python.nextgen.lowering.mechanisms import creation, elementwise, reduction, static_values
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Full-reduction calls by registry-qualified name, mapped to their WCR ufunc.
@@ -594,19 +594,19 @@ def _lower_registry_call(
         return False
 
     # NumPy universal functions, direct (numpy.add(...)) or through one of
-    # their reduce/accumulate/outer methods (numpy.add.reduce(...)). A direct
-    # call with no method lowers through the lightweight elementwise
-    # mechanism (a single tasklet expression); reduce/accumulate/outer need
-    # real reduction/scan/broadcast dataflow, which the elementwise mechanism
-    # cannot express, so they defer to the actual registry ufunc
-    # implementation through the same deferred-expansion mechanism used for
-    # other replacements below.
+    # their reduce/accumulate/outer methods (numpy.add.reduce(...)). A plain
+    # elementwise call with no keywords lowers through the lightweight
+    # elementwise mechanism (a single tasklet expression); everything that
+    # mechanism cannot express -- reduce/accumulate/outer (which need real
+    # reduction/scan/broadcast dataflow) or any keyword argument (out=/
+    # where=/axis=/keepdims=/initial=, which the elementwise mechanism has no
+    # way to honor) -- defers to the actual registry ufunc implementation
+    # through the same deferred-expansion mechanism used for other
+    # replacements below.
     ufunc_form = state.inference.resolve_ufunc_call(call)
     if ufunc_form is not None:
         ufunc, ufunc_method = ufunc_form
-        if ufunc_method is None:
-            if call.keywords:
-                return False  # out=/where=/dtype= change semantics; run in the interpreter
+        if ufunc_method is None and not call.keywords:
             target_access = _call_target_access(target, inferred, statement, state)
             elementwise.emit_ufunc(target_access, ufunc.__name__, call.args, statement, state)
             return True
