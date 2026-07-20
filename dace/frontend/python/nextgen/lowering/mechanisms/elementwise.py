@@ -12,10 +12,10 @@ registry entries all converge here.
 import ast
 import re
 
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.memlet import Memlet
 
 from dace import subsets, symbolic
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indexed_subset,
@@ -49,6 +49,8 @@ def iteration_shape(
     target_shape = nondegenerate_shape(target.subset)
     operand_shape: tuple = ()
     for _, access in operands:
+        if access.indirect:
+            continue  # Full-array pointer connectors do not participate in broadcasting
         operand_shape = broadcast_shapes(operand_shape, tuple(nondegenerate_shape(access.subset)))
     if len(operand_shape) > len(target_shape):
         raise UnsupportedFeatureError(
@@ -158,7 +160,7 @@ def emit_elementwise(
 
     in_memlets = {}
     for connector, access in operands:
-        if access.is_scalar_access:
+        if access.indirect or access.is_scalar_access:
             in_memlets[connector] = Memlet(data=access.container, subset=access.subset)
         else:
             in_memlets[connector] = Memlet(data=access.container, subset=indexed_subset(access, params, result_shape))
