@@ -12,11 +12,10 @@ registry entries all converge here.
 import ast
 import re
 
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.memlet import Memlet
 
 from dace import subsets, symbolic
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indexed_subset,
@@ -24,6 +23,7 @@ from dace.frontend.python.nextgen.lowering.access import (
     resolve_access,
     substitute_data_operands,
 )
+from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.inference import broadcast_shapes
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -72,7 +72,7 @@ def emit_computation(
 
     :param wcr: Conflict-resolution lambda applied to the write, for
                 accumulations inside a dataflow scope (see
-                ``rules/assign.py::accumulation_wcr``).
+                ``mechanisms/conflict.py::accumulation_wcr``).
     """
     code, operands = substitute_data_operands(value, state)
     emit_elementwise(target, code, operands, statement, state, wcr=wcr)
