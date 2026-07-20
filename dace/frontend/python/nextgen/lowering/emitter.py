@@ -21,6 +21,7 @@ FRONTEND_LEGAL_NODES: frozenset[type[tn.ScheduleTreeNode]] = frozenset(
     {
         tn.TaskletNode,
         tn.LibraryCall,
+        tn.ReplacementCallNode,
         tn.CopyNode,
         tn.ViewNode,
         tn.RefSetNode,
