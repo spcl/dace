@@ -47,15 +47,15 @@ cause. The taxonomy in use:
 import ast
 import copy
 
-from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, statement_io_sets
 from dace.frontend.python.nextgen.common import SUPPORTED_DATA_ATTRIBUTES, UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.mechanisms import creation, elementwise, reduction, static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.memlet import Memlet
 
 from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, statement_io_sets
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access
+from dace.frontend.python.nextgen.lowering.mechanisms import creation, elementwise, reduction, static_values
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Full-reduction calls by registry-qualified name, mapped to their WCR ufunc.
@@ -302,11 +302,17 @@ def _reshape_operands(call: ast.Call, qualname: str) -> tuple[ast.expr | None, l
     as-is (not flattened) — ANF hoists a literal shape tuple to a name bound
     to a static sequence, so :func:`_reshape_shape` resolves through
     inference rather than requiring an inline ``ast.Tuple``/``ast.List``.
+
+    The ``numpy.reshape`` form is checked first: its ``call.func`` is also an
+    ``ast.Attribute`` ending in ``.reshape`` (``Attribute(value=Name('numpy'),
+    attr='reshape')``), so checking the method form first would misparse it as
+    ``<numpy module>.reshape(A, s)`` — the module as the base array and
+    ``(A, s)`` as the shape arguments.
     """
-    if isinstance(call.func, ast.Attribute) and call.func.attr == "reshape" and not call.keywords:
-        return call.func.value, call.args
     if qualname == "numpy.reshape" and not call.keywords and call.args:
         return call.args[0], call.args[1:]
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "reshape" and not call.keywords:
+        return call.func.value, call.args
     return None, []
 
 
