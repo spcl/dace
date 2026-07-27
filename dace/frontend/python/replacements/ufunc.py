@@ -2220,7 +2220,7 @@ def _ndarray_any(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwa
 #  Descriptor inference for method reductions (schedule-tree frontend)   #
 # -------------------------------------------------------------------- #
 
-from dace.frontend.python.replacements.type_inference import _method_reduction_descriptor
+from dace.frontend.python.replacements.type_inference import _method_reduction_descriptor, scalar_operand_descriptor
 
 from dace.frontend.common.op_repository import infers_descriptor, infers_method_descriptor, infers_ufunc_descriptor
 
@@ -2395,6 +2395,8 @@ def _infer_ufunc_reduce_descriptor(
     input_descs: dict[str, data.Data], ufunc_name: str, arr, axis=0, dtype=None, out=None, keepdims=False, **_kwargs
 ):
     desc = _resolve_inference_operand(input_descs, arr)
+    if not isinstance(desc, data.Data):
+        desc = scalar_operand_descriptor(arr)
     if not isinstance(desc, data.Data):
         return None
 
