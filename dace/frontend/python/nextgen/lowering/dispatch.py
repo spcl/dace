@@ -48,14 +48,14 @@ import ast
 import copy
 
 from dace.frontend.python.nextgen.common import SUPPORTED_DATA_ATTRIBUTES, UnsupportedFeatureError, normalize_qualname
+from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.memlet import Memlet
 
 from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, statement_io_sets
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access
-from dace.frontend.python.nextgen.lowering.mechanisms import creation, elementwise, reduction, static_values
-from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.frontend.python.nextgen.lowering.mechanisms import creation, elementwise, reduction, static_values, streams
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Full-reduction calls by registry-qualified name, mapped to their WCR ufunc.
@@ -660,6 +660,11 @@ def _lower_registry_call(
             target_access = _call_target_access(target, inferred, statement, state)
             reduction.emit_reduction(target_access, reduction_ufunc, source, statement, state, axis=axis)
             return True
+
+    # Stream pushes inside a dataflow scope, which the deferred replacement
+    # expansion below cannot reach (it adds state machinery).
+    if streams.lower_stream_push(call, statement, state):
+        return True
 
     # Deferred replacement expansion: the descriptor inference typed the call,
     # so vetted registry functions emit a ReplacementCallNode that
