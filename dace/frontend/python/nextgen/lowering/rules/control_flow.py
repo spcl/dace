@@ -12,6 +12,9 @@ for frontend-produced and SDFG-derived schedule trees.
 import ast
 from typing import Any
 
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
+from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.state import LoopRegion
@@ -19,11 +22,9 @@ from dace.sdfg.state import LoopRegion
 from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.canonical import cpa
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
+from dace.frontend.python.nextgen.lowering.mechanisms import static_values
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
-from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -290,6 +291,9 @@ def _bound(node, default, state: LoweringState, dynamic_inputs: list[tn.DynScope
     """
     if node is None:
         return default
+    # ``A.shape[0]`` as a bound is a compile-time value, not a data read: fold
+    # it before anything resolves ``A.shape`` as the container ``A``.
+    node = static_values.fold_descriptor_properties(node, state)
     if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
         # May raise UnsupportedFeatureError (e.g. a data-dependent index
         # inside the bound itself), falling the whole loop back to a callback.
