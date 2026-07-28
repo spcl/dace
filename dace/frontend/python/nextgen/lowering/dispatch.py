@@ -49,16 +49,16 @@ import copy
 import numbers
 from typing import Any
 
-from dace.frontend.python.nextgen.common import SUPPORTED_DATA_ATTRIBUTES, UnsupportedFeatureError, normalize_qualname
-from dace.frontend.python.nextgen.lowering.registry import LoweringState
-from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.memlet import Memlet
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, statement_io_sets
+from dace.frontend.python.nextgen.common import SUPPORTED_DATA_ATTRIBUTES, UnsupportedFeatureError, normalize_qualname
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import creation, elementwise, reduction, static_values, streams
+from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Full-reduction calls by registry-qualified name, mapped to their WCR ufunc.
@@ -560,9 +560,8 @@ def _run_attribute_trial(function, container: str, state: LoweringState) -> data
     than a separate inference call) so the emitted container's shape is
     guaranteed consistent with what expansion will actually produce.
     """
-    from dace.sdfg.sdfg import SDFG
-
     from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import ReplacementVisitorShim
+    from dace.sdfg.sdfg import SDFG
 
     scratch = SDFG("__attribute_viability")
     descriptor = copy.deepcopy(state.context.containers[container])
@@ -759,8 +758,12 @@ def _lower_registry_call(
     # form CREATION_CALLS is keyed on).
     creation_name = qualname
     if creation_name in creation.CREATION_CALLS:
+        # Keywords this mechanism can honor: either they only affect the
+        # descriptor (which inference derived, and the caller already
+        # allocated from) or the contents this mechanism writes. Anything else
+        # would be silently ignored, so it falls back instead.
         if any(
-            keyword.arg not in ("dtype", "fill_value", "shape", "storage", "lifetime", "buffer_size")
+            keyword.arg not in ("dtype", "fill_value", "shape", "strides", "storage", "lifetime", "buffer_size")
             for keyword in call.keywords
         ):
             return False
@@ -1206,9 +1209,8 @@ def _replacement_trial_scratch(data_arguments: set, state: LoweringState):
     just the data arguments a replacement call touches, on which the
     replacement can be trial-run without mutating the real program.
     """
-    from dace.sdfg.sdfg import SDFG
-
     from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import ReplacementVisitorShim
+    from dace.sdfg.sdfg import SDFG
 
     scratch = SDFG("__replacement_viability")
     for data_name in data_arguments:

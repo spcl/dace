@@ -32,12 +32,6 @@ import ast
 import copy
 
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.access import (
-    DataAccess,
-    lower_indirect_write,
-    nondegenerate_shape,
-    resolve_access,
-)
 from dace.frontend.python.nextgen.lowering.mechanisms import conflict, static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.memlet import Memlet
@@ -45,6 +39,12 @@ from dace.memlet import Memlet
 from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.lowering import dispatch
+from dace.frontend.python.nextgen.lowering.access import (
+    DataAccess,
+    lower_indirect_write,
+    nondegenerate_shape,
+    resolve_access,
+)
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.inference import Inferred
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -722,8 +722,17 @@ def _result_descriptor(inferred: Inferred, state: LoweringState, statement: ast.
             # Streams keep their full descriptor (buffer size etc.)
             return copy.deepcopy(descriptor)
         if isinstance(descriptor, data.Array):
+            # A fresh array of the same shape, dropping any VIEW-ness of the
+            # source (the result is its own storage) but keeping the layout:
+            # ``dace.ndarray(..., strides=(1, 2))`` means those strides, and
+            # rebuilding a default-layout array here would silently ignore
+            # them while the call still looks lowered.
             return data.Array(
-                descriptor.dtype, list(descriptor.shape), storage=descriptor.storage, lifetime=descriptor.lifetime
+                descriptor.dtype,
+                list(descriptor.shape),
+                strides=list(descriptor.strides),
+                storage=descriptor.storage,
+                lifetime=descriptor.lifetime,
             )
         return data.Scalar(descriptor.dtype, storage=descriptor.storage, lifetime=descriptor.lifetime)
     dtype = state.inference.dtype_of(inferred)
