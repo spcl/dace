@@ -12,6 +12,7 @@ any other opaque statement.
 
 import ast
 import copy
+import types
 from typing import Any
 
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
@@ -446,11 +447,7 @@ def _parse_callee(
     from dace.frontend.python.nextgen.canonical.passes import default_passes
     from dace.frontend.python.nextgen.lowering import parse_cache
 
-    modules = {
-        key: value.__name__
-        for key, value in callee_globals.items()
-        if hasattr(value, "__name__") and type(value).__name__ == "module"
-    }
+    modules = {key: value.__name__ for key, value in callee_globals.items() if isinstance(value, types.ModuleType)}
     modules["builtins"] = ""
     parsed_ast, closure = preprocessing.preprocess_dace_program(
         callee.f,

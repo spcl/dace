@@ -11,6 +11,8 @@ for frontend-produced and SDFG-derived schedule trees.
 
 import ast
 
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -19,10 +21,8 @@ from dace.sdfg.state import LoopRegion
 from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils, iterators
 from dace.frontend.python.nextgen.canonical import cpa
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
 from dace.frontend.python.nextgen.lowering.mechanisms import static_values
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -102,7 +102,7 @@ def lower_while(statement: ast.While, state: LoweringState) -> None:
 
 @rule(ast.For)
 def lower_for(statement: ast.For, state: LoweringState) -> None:
-    if cpa.is_range_iterator(statement.iter):
+    if cpa.is_range_iterator(statement.iter, state.context.globals):
         _lower_loop_with_stability_check(statement, lambda s: _lower_range_loop(statement, s), state)
     elif cpa.is_dace_map_iterator(statement.iter, state.context.globals):
         _lower_loop_with_stability_check(statement, lambda s: _lower_map_loop(statement, s), state)
