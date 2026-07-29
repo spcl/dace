@@ -51,6 +51,7 @@ from typing import Any
 
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, statement_io_sets
 from dace.frontend.python.nextgen.common import SUPPORTED_DATA_ATTRIBUTES, UnsupportedFeatureError, normalize_qualname
+from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import creation, elementwise, reduction, static_values, streams
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
@@ -58,7 +59,6 @@ from dace.memlet import Memlet
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
-from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Full-reduction calls by registry-qualified name, mapped to their WCR ufunc.
@@ -236,7 +236,6 @@ def _lower_registry_operator(target: DataAccess, value: ast.expr, statement: ast
         cannot be — the caller turns that into a callback, correct if slow.
     """
     from dace.frontend.common import op_repository as oprepo  # Deferred: registry population
-
     from dace.frontend.python.nextgen.semantics.inference import operator_lookup_arguments, registry_operator_operands
 
     if not isinstance(value, (ast.BinOp, ast.UnaryOp)):
@@ -1523,8 +1522,14 @@ def _lower_replacement_call(
         # ``visit_ReplacementCallNode`` never dereferences it as a copy
         # destination for a genuinely zero-output replacement (its result is
         # ``None``/``[]``).
+        #
+        # Keyword values count: a library-node replacement takes ALL of its
+        # operands by keyword (``donnx.ONNXGather(data=inp, output=out,
+        # axis=1)``), so restricting the search to positional arguments left
+        # those calls with no stand-in and dropped them to a callback.
+        operands = list(arguments) + list(keywords.values())
         target_container = receiver or next(
-            (value for value in arguments if isinstance(value, str) and value in data_arguments), None
+            (value for value in operands if isinstance(value, str) and value in data_arguments), None
         )
         if target_container is None:
             return False
@@ -1651,6 +1656,14 @@ def _replacement_trial_scratch(data_arguments: set, state: LoweringState):
     for data_name in data_arguments:
         descriptor = copy.deepcopy(state.context.containers[data_name])
         descriptor.transient = False
+        if isinstance(descriptor, data.DistributedDescriptor) and not descriptor.name:
+            # A DECLARED communicator (the MPI replacements' inference types the
+            # name a grid-creating call binds; the grid itself is installed when
+            # that call's own expansion runs). By the time THIS replacement runs
+            # for real, the declaration has been replaced by the installed
+            # descriptor, so the scratch has to show it installed too -- a
+            # sub-grid of an unnamed parent does not even validate.
+            descriptor.name = data_name
         scratch.add_datadesc(data_name, descriptor)
     scratch_state = scratch.add_state()
     shim = ReplacementVisitorShim(scratch, scratch_state, "__viability_target")

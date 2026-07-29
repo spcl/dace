@@ -32,12 +32,6 @@ import ast
 import copy
 
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.access import (
-    DataAccess,
-    lower_indirect_write,
-    nondegenerate_shape,
-    resolve_access,
-)
 from dace.frontend.python.nextgen.lowering.mechanisms import conflict, static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.memlet import Memlet
@@ -45,6 +39,12 @@ from dace.memlet import Memlet
 from dace import data, dtypes, subsets
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.lowering import dispatch
+from dace.frontend.python.nextgen.lowering.access import (
+    DataAccess,
+    lower_indirect_write,
+    nondegenerate_shape,
+    resolve_access,
+)
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.inference import Inferred
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -778,6 +778,14 @@ def _result_descriptor(inferred: Inferred, state: LoweringState, statement: ast.
         descriptor = inferred.descriptor
         if isinstance(descriptor, data.Stream):
             # Streams keep their full descriptor (buffer size etc.)
+            return copy.deepcopy(descriptor)
+        if not isinstance(descriptor, (data.Array, data.Scalar)):
+            # Not storage this can re-allocate: a communicator
+            # (``ProcessGrid``, from ``MPI.COMM_WORLD.Create_cart``), a
+            # structure, ... -- the descriptor IS the value, and reducing it to
+            # a scalar of its dtype loses the type that later method calls on
+            # the name resolve through (``pgrid.Bcast(A)`` is registered on
+            # ``ProcessGrid``, not on a scalar).
             return copy.deepcopy(descriptor)
         if isinstance(descriptor, data.Array):
             # A fresh array of the same shape, dropping any VIEW-ness of the
