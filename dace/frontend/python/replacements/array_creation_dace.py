@@ -4,6 +4,7 @@ Contains definitions of new data containers (arrays, locals, streams) as per DaC
 array creation functions for NumPy that reuse the same functionality.
 """
 
+from collections.abc import Mapping
 from copy import deepcopy as dcpy
 from numbers import Integral
 from typing import Any
@@ -81,9 +82,31 @@ def infer_array_creation_descriptor(
 
 
 def infer_dynamic_literal_descriptor(
-    obj: Any, sdfg: SDFG, *, dtype: dtypes.typeclass = None, ndmin: int = 0
+    obj: Any,
+    arrays: Mapping[str, data.Data],
+    symbols: Mapping[str, Any] | None = None,
+    *,
+    dtype: dtypes.typeclass = None,
+    ndmin: int = 0,
 ) -> data.Array | None:
-    shape_dtype = _infer_dynamic_literal_shape_dtype(obj, sdfg)
+    """
+    The descriptor of an array literal whose ELEMENTS are runtime values
+    (``numpy.array([A[0], B[i]])``), whose shape and dtype therefore come from
+    the elements' own descriptors rather than from evaluating the literal.
+
+    :param arrays: Data descriptors by container name. Data operands reach
+        both the replacement (from an SDFG) and the descriptor-inference hook
+        (from the caller's input descriptors) as container NAMES, so this is
+        the only lookup either needs.
+    :param symbols: Symbol types by name, when available.
+    """
+    if dtype is not None and not isinstance(dtype, dtypes.typeclass):
+        # The caller may pass a NumPy type (``numpy.array(..., dtype=np.float64)``)
+        try:
+            dtype = dtypes.typeclass(dtype)
+        except TypeError:
+            return None
+    shape_dtype = _infer_dynamic_literal_shape_dtype(obj, arrays, symbols or {})
     if shape_dtype is None:
         return None
 
@@ -158,12 +181,14 @@ def _is_entire_literal_constant(obj: Any) -> bool:
     return isinstance(obj, (np.generic, bool, int, float, complex))
 
 
-def _infer_dynamic_literal_shape_dtype(obj: Any, sdfg: SDFG) -> tuple[tuple[int, ...], dtypes.typeclass] | None:
+def _infer_dynamic_literal_shape_dtype(
+    obj: Any, arrays: Mapping[str, data.Data], symbols: Mapping[str, Any]
+) -> tuple[tuple[int, ...], dtypes.typeclass] | None:
     if isinstance(obj, (list, tuple)):
         child_shapes: list[tuple[int, ...]] = []
         child_dtype: dtypes.typeclass | None = None
         for element in obj:
-            shape_dtype = _infer_dynamic_literal_shape_dtype(element, sdfg)
+            shape_dtype = _infer_dynamic_literal_shape_dtype(element, arrays, symbols)
             if shape_dtype is None:
                 return None
             element_shape, element_dtype = shape_dtype
@@ -178,13 +203,15 @@ def _infer_dynamic_literal_shape_dtype(obj: Any, sdfg: SDFG) -> tuple[tuple[int,
             return None
         return ((len(obj),) + first_shape, child_dtype)
 
-    dtype = _dynamic_literal_scalar_dtype(obj, sdfg)
+    dtype = _dynamic_literal_scalar_dtype(obj, arrays, symbols)
     if dtype is None:
         return None
     return (tuple(), dtype)
 
 
-def _dynamic_literal_scalar_dtype(obj: Any, sdfg: SDFG) -> dtypes.typeclass | None:
+def _dynamic_literal_scalar_dtype(
+    obj: Any, arrays: Mapping[str, data.Data], symbols: Mapping[str, Any]
+) -> dtypes.typeclass | None:
     if isinstance(obj, np.generic):
         return dtypes.typeclass(obj.dtype.type)
     if isinstance(obj, bool):
@@ -194,15 +221,15 @@ def _dynamic_literal_scalar_dtype(obj: Any, sdfg: SDFG) -> dtypes.typeclass | No
     if symbolic.issymbolic(obj):
         return sym_type(obj)
     if isinstance(obj, str):
-        if obj in sdfg.arrays:
-            desc = sdfg.arrays[obj]
+        if obj in arrays:
+            desc = arrays[obj]
             if isinstance(desc, data.Scalar):
                 return desc.dtype
             if isinstance(desc, data.Array) and tuple(desc.shape) == (1,):
                 return desc.dtype
             return None
-        if obj in sdfg.symbols:
-            return sdfg.symbols[obj]
+        if obj in symbols:
+            return symbols[obj]
         try:
             parsed = symbolic.pystr_to_symbolic(obj)
         except Exception:
@@ -336,9 +363,17 @@ def _infer_literal_array_descriptor(
     # otherwise ``numpy.array(A)`` types as an array of the string "A".
     if isinstance(obj, str) and obj in input_descs:
         obj = input_descs[obj]
-    return infer_array_creation_descriptor(
+    descriptor = infer_array_creation_descriptor(
         obj, dtype=dtype, copy=copy, order=order, subok=subok, ndmin=ndmin, like=like
     )
+    if descriptor is None and like is None:
+        # A literal whose ELEMENTS are runtime values (``numpy.array([A[0],
+        # B[i]])``) cannot be evaluated to get its shape and dtype; they come
+        # from the element descriptors instead, exactly as the implementation
+        # derives them from the SDFG (``populate_dynamic_literal_array`` then
+        # fills the container one element at a time).
+        descriptor = infer_dynamic_literal_descriptor(obj, input_descs, dtype=dtype, ndmin=ndmin)
+    return descriptor
 
 
 @oprepo.replaces("dace.define_local")
@@ -466,7 +501,7 @@ def _define_literal_ex(
         )
         dynamic_literal = desc is None
         if dynamic_literal:
-            desc = infer_dynamic_literal_descriptor(obj, sdfg, dtype=dtype, ndmin=ndmin)
+            desc = infer_dynamic_literal_descriptor(obj, sdfg.arrays, sdfg.symbols, dtype=dtype, ndmin=ndmin)
             if desc is None:
                 raise DaceSyntaxError(pv, None, "Could not infer numpy.array descriptor from literal input")
         else:
