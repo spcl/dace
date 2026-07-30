@@ -13,19 +13,20 @@ from dace.frontend.python import astutils
 from dace.frontend.python.astutils import negate_expr
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg import dealias
+from dace.sdfg.replace import replace_datadesc_names
+from dace.transformation.helpers import unsqueeze_memlet
+
+import dace
+from dace import data, subsets, symbolic
+from dace.frontend.python.astutils import negate_expr
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.memlet_utils import MemletReplacer
-from dace.sdfg.propagation import align_memlet
 from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import (
-    BreakBlock,
     ConditionalBlock,
-    ContinueBlock,
     ControlFlowBlock,
     ControlFlowRegion,
     FunctionCallRegion,
@@ -636,8 +637,13 @@ def _block_schedule_tree(block: ControlFlowBlock) -> list[tn.ScheduleTreeNode]:
                 else:
                     pivot = None
 
-        # Function call regions derive from named regions, but are flattened like any other region
+        # NOTE: FunctionCallRegion derives from NamedRegion but is not one --
+        # it keeps flattening here, as it did before named regions were
+        # represented at all.
         if isinstance(block, NamedRegion) and not isinstance(block, FunctionCallRegion):
+            # A labeled grouping: keep the label, which is the whole point of
+            # the region -- flattening it here would lose it on every
+            # round-trip through the schedule tree.
             return [tn.NamedRegionScope(label=block.label, children=children)]
 
         if isinstance(block, LoopRegion):
