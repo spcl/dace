@@ -62,7 +62,6 @@ from numbers import Number
 from typing import Any
 
 import numpy
-from dace.frontend.python.nextgen.lowering.mechanisms.conflict import WCR_OPERATORS
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 
@@ -70,6 +69,7 @@ from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python.memlet_parser import MemletExpr
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess
+from dace.frontend.python.nextgen.lowering.mechanisms.conflict import WCR_OPERATORS
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.sdfg import InterstateEdge, nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -829,7 +829,13 @@ def _index_descriptor(name: str, context) -> data.Data | None:
     binding = context.resolve(name)
     if binding is not None and binding.kind == "container":
         return context.containers.get(binding.container)
-    return context.containers.get(name)
+    if name in context.containers:
+        return context.containers[name]
+    # An array-valued index EXPRESSION inference gave a name to for typing
+    # (``ProgramContext.index_expression_types``). It has a shape and a dtype
+    # but no storage, which is all the shape rules here need; the emitting
+    # paths only ever see the real container lowering materializes for it.
+    return context.index_expression_types.get(name)
 
 
 def _index_container(index: Any, dimension: int, container: str, context, inference, node: ast.expr) -> str:
