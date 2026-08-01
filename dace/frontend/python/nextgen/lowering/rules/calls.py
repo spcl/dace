@@ -15,17 +15,17 @@ import copy
 import types
 from typing import Any
 
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg.sdfg import InterstateEdge
 from dace.utils import prod
 
 from dace import data, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.sdfg import InterstateEdge
 
 
 def lower_call_assign(statement: ast.Assign, state: LoweringState) -> None:
@@ -242,39 +242,12 @@ def _prepare_callee(
         parameter_bindings[reference_name] = container
 
     # Lowering mutates the body (early-return restructuring, annotation
-    # hints), so every call site works on its own copy — but objects embedded
-    # by preprocessing (resolved dace programs, SDFGs, arbitrary constants)
-    # must keep their IDENTITY across copies: resolution, convertibility
-    # checks, and the cache key itself are identity-based, and deep-copying a
-    # DaceProgram would clone its entire global namespace.
-    memo: dict[int, Any] = {}
-    _seed_embedded_objects(parse.canonical_body, memo)
-    body = copy.deepcopy(parse.canonical_body, memo)
+    # hints), so every call site works on its own copy — a reduced one, which
+    # keeps the IDENTITY of the objects preprocessing embedded (resolved dace
+    # programs, SDFGs, arbitrary constants): resolution, convertibility checks
+    # and the parse-cache key itself are identity-based on them.
+    body = astutils.copy_tree(parse.canonical_body)
     return body, parameter_bindings, parse.program_globals, argument_labels, pending_views, pending_symbols
-
-
-def _seed_embedded_objects(statements: list[ast.stmt], memo: dict[int, Any]) -> None:
-    """Pre-map every non-literal ``ast.Constant`` value (an object embedded by
-    preprocessing) to itself in a deepcopy memo, so copies share the object.
-    Canonical leaf markers hide their contents from ``ast.walk``
-    (``_fields = ()``), so their statement payloads walk explicitly."""
-    from dace.frontend.python.nextgen.canonical import cpa
-    from dace.frontend.python.nextgen.semantics.inference import is_literal_constant
-
-    for statement in statements:
-        for node in ast.walk(statement):
-            if isinstance(node, ast.Constant) and not is_literal_constant(node.value):
-                memo[id(node.value)] = node.value
-            if isinstance(node, cpa.OpaqueStmt):
-                _seed_embedded_objects(node.originals, memo)
-            elif isinstance(node, cpa.ExplicitTasklet):
-                _seed_embedded_objects(node.statements, memo)
-                if node.original is not None:
-                    _seed_embedded_objects([node.original], memo)
-            elif isinstance(node, cpa.ExplicitConsume):
-                _seed_embedded_objects(node.statements, memo)
-                if node.original is not None:
-                    _seed_embedded_objects([node.original], memo)
 
 
 def _declared_parameter_descriptor(callee: Any, parameter: str) -> data.Data | None:
@@ -554,11 +527,10 @@ def _parse_callee(
     lowering state — it touches no context, emitter, or inference objects —
     so results are cacheable (and, later, parallelizable).
     """
-    from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
-
     from dace.frontend.python import preprocessing  # Deferred to keep rule import light
     from dace.frontend.python.nextgen.canonical.passes import default_passes
     from dace.frontend.python.nextgen.lowering import parse_cache
+    from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
 
     modules = {key: value.__name__ for key, value in callee_globals.items() if isinstance(value, types.ModuleType)}
     modules["builtins"] = ""

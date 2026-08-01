@@ -21,15 +21,15 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import numpy
+from dace.frontend.python.memlet_parser import MemletExpr, ParseMemlet
+from dace.frontend.python.nextgen.common import SUPPORTED_DATA_ATTRIBUTES, UnsupportedFeatureError, normalize_qualname
+from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, reverse_normalized, substitute_slots
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
-from dace.frontend.python.memlet_parser import MemletExpr, ParseMemlet
-from dace.frontend.python.nextgen.common import SUPPORTED_DATA_ATTRIBUTES, UnsupportedFeatureError, normalize_qualname
 from dace.frontend.python.nextgen.semantics import values
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
-from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, reverse_normalized, substitute_slots
 
 #: Comparison and boolean operators always produce booleans.
 _BOOLEAN_OPS = (ast.Compare, ast.BoolOp)
@@ -67,8 +67,9 @@ def _attribute_value(descriptor: data.Data, attr_name: str) -> Any:
     frontend change.
     """
     from dace.frontend.common import op_repository as oprepo  # Deferred: registry population
-    from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import ReplacementVisitorShim
     from dace.sdfg.sdfg import SDFG
+
+    from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import ReplacementVisitorShim
 
     function = oprepo.Replacements.get_attribute(type(descriptor), attr_name)
     if function is None:
@@ -831,7 +832,7 @@ class InferenceService:
                     return name_node
                 return ast.Name(id=list(replacements[name_node.id]), ctx=ast.Load())
 
-        restored = copy.deepcopy(node)
+        restored = astutils.copy_tree(node)
         restored.slice = _Substituter().visit(restored.slice)
         return ast.copy_location(restored, node)
 
@@ -879,7 +880,7 @@ class InferenceService:
             def visit_Name(self, name_node: ast.Name) -> ast.AST:
                 if name_node.id not in replacements:
                     return name_node
-                return copy.deepcopy(replacements[name_node.id])
+                return astutils.copy_tree(replacements[name_node.id])
 
             def visit_Constant(self, constant_node: ast.Constant) -> ast.AST:
                 # Preprocessing embeds a resolved compile-time argument as a
@@ -896,7 +897,7 @@ class InferenceService:
                     return tuple_node.elts[0]
                 return tuple_node
 
-        restored = copy.deepcopy(node)
+        restored = astutils.copy_tree(node)
         restored.slice = _SliceSubstituter().visit(restored.slice)
         return ast.fix_missing_locations(ast.copy_location(restored, node))
 

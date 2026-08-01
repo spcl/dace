@@ -28,10 +28,7 @@ Pass order matters and is fixed by :func:`default_passes`:
 """
 
 import ast
-import copy
 
-from dace.frontend.python import astutils, iterators
-from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.cpa import (
     CANONICAL_LEAVES,
     ExplicitConsume,
@@ -39,6 +36,9 @@ from dace.frontend.python.nextgen.canonical.cpa import (
     NamedRegionStmt,
     OpaqueStmt,
 )
+
+from dace.frontend.python import astutils, iterators
+from dace.frontend.python.nextgen.canonical import cpa
 
 _TERMINAL_STMTS = (ast.Break, ast.Continue, ast.Pass)
 
@@ -313,7 +313,7 @@ class RecognizeExplicitDataflow(_BodyTransformer):
         if not isinstance(decorator, ast.Call) or len(decorator.args) < 2 or len(function.args.args) != 2:
             return function
         element, pe_index = (argument.arg for argument in function.args.args)
-        original = copy.deepcopy(function)
+        original = astutils.copy_tree(function)
         body = self._transform_body(function.body) if scope_body else function.body
         return ExplicitConsume(
             label=function.name,
@@ -434,12 +434,12 @@ class DesugarStatements(_BodyTransformer):
             statements: list[ast.stmt] = [
                 _located(ast.Assign(targets=[first], value=statement.value), statement),
             ]
-            source = copy.deepcopy(first)
+            source = astutils.copy_tree(first)
             for node in ast.walk(source):
                 if hasattr(node, "ctx"):
                     node.ctx = ast.Load()
             for target in rest:
-                statements.append(_located(ast.Assign(targets=[target], value=copy.deepcopy(source)), statement))
+                statements.append(_located(ast.Assign(targets=[target], value=astutils.copy_tree(source)), statement))
             return self._transform_body(statements)
         if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
             unpacked = self._desugar_tuple_swap(statement)
@@ -448,7 +448,7 @@ class DesugarStatements(_BodyTransformer):
             if unpacked is not None:
                 return self._transform_body(unpacked)
         if isinstance(statement, ast.AugAssign):
-            read_target = copy.deepcopy(statement.target)
+            read_target = astutils.copy_tree(statement.target)
             for node in ast.walk(read_target):
                 if hasattr(node, "ctx"):
                     node.ctx = ast.Load()
@@ -546,7 +546,7 @@ class DesugarStatements(_BodyTransformer):
         for index, element in enumerate(target.elts):
             item = _located(
                 ast.Subscript(
-                    value=_located(copy.deepcopy(source), statement),
+                    value=_located(astutils.copy_tree(source), statement),
                     slice=_located(ast.Constant(value=index), statement),
                     ctx=ast.Load(),
                 ),
@@ -681,7 +681,7 @@ def _reference_key(expression: ast.AST) -> str | None:
     """
     if not isinstance(expression, (ast.Name, ast.Subscript, ast.Attribute)):
         return None
-    clone = copy.deepcopy(expression)
+    clone = astutils.copy_tree(expression)
     for node in ast.walk(clone):
         if hasattr(node, "ctx"):
             node.ctx = ast.Load()
@@ -776,9 +776,9 @@ _ANF_REWRITTEN_FIELDS = {
 
 
 def _expression_snapshot(statement: ast.stmt) -> list[tuple[str, ast.AST]]:
-    """Deep-copy the expression fields ANF is about to rewrite in place."""
+    """Copy the expression fields ANF is about to rewrite in place."""
     return [
-        (field, copy.deepcopy(getattr(statement, field)))
+        (field, astutils.copy_tree(getattr(statement, field)))
         for field in _ANF_REWRITTEN_FIELDS.get(type(statement), ())
         if getattr(statement, field, None) is not None
     ]

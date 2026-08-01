@@ -31,11 +31,12 @@ NumPy's own rules, as implemented here (each verified against NumPy):
 """
 
 import ast
-import copy
 import enum
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+from dace.frontend.python import astutils
 
 
 class AxisKind(enum.Enum):
@@ -238,7 +239,7 @@ def substitute_slots(node: ast.Subscript, replacements: dict[int, ast.expr]) -> 
     """
     if not replacements:
         return node
-    rewritten = copy.deepcopy(node)
+    rewritten = astutils.copy_tree(node)
     slots = index_slots(rewritten.slice)
     for position, replacement in replacements.items():
         slots[position] = replacement
