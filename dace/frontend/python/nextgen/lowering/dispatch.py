@@ -53,12 +53,6 @@ from typing import Any, Optional
 import numpy
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, statement_io_sets
 from dace.frontend.python.nextgen.common import SUPPORTED_DATA_ATTRIBUTES, UnsupportedFeatureError, normalize_qualname
-from dace.frontend.python.nextgen.lowering.access import (
-    DataAccess,
-    nondegenerate_shape,
-    resolve_access,
-    scalar_read_expression,
-)
 from dace.frontend.python.nextgen.lowering.mechanisms import creation, elementwise, reduction, static_values, streams
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, index_slots, substitute_slots
@@ -69,6 +63,12 @@ from dace.sdfg.sdfg import InterstateEdge
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.lowering.access import (
+    DataAccess,
+    nondegenerate_shape,
+    resolve_access,
+    scalar_read_expression,
+)
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Full-reduction calls by registry-qualified name, mapped to their WCR ufunc.
@@ -274,6 +274,7 @@ def _lower_registry_operator(target: DataAccess, value: ast.expr, statement: ast
         cannot be — the caller turns that into a callback, correct if slow.
     """
     from dace.frontend.common import op_repository as oprepo  # Deferred: registry population
+
     from dace.frontend.python.nextgen.semantics.inference import operator_lookup_arguments, registry_operator_operands
 
     if not isinstance(value, (ast.BinOp, ast.UnaryOp)):
@@ -1479,6 +1480,10 @@ def _promote_scalar_arguments(call: ast.Call, state: LoweringState) -> Optional[
         if symbol_name is None:
             symbol_name = state.context.fresh_name(f"__sym_{name.lstrip('_')}_")
             state.context.symbols[symbol_name] = symbolic.symbol(symbol_name, access.descriptor.dtype)
+            # Its value is read out of a container while the program runs, so a
+            # container sized by it cannot cross the program boundary -- see
+            # ``rules.returns._reject_deferred_size``.
+            state.context.deferred_symbols.add(symbol_name)
             state.emitter.emit(
                 tn.AssignNode(
                     name=symbol_name, value=CodeBlock(read), edge=InterstateEdge(assignments={symbol_name: read})
@@ -1500,6 +1505,7 @@ def _promote_scalar_arguments(call: ast.Call, state: LoweringState) -> Optional[
         state.index_symbols.pop(read, None)
         state.context.symbols.pop(symbol_name, None)
         state.context.symbol_aliases.pop(symbol_name, None)
+        state.context.deferred_symbols.discard(symbol_name)
     return None
 
 

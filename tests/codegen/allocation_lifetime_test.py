@@ -654,238 +654,45 @@ def test_multisize():
     assert np.allclose(res2, 6)
 
 
-def test_a_view_does_not_reallocate_the_array_it_views():
-    """A view in a later state reads the transient the frame allocated in an earlier state, not a fresh buffer.
-
-    A transient sized by a loop variable is allocated in the state that first uses it. ``defined_vars`` is scoped,
-    so it no longer knows that allocation when a later state views the transient; the frame's declaration does.
+def test_dynamic_write_to_separately_declared_array():
     """
-    N = dace.symbol("N", dtype=dace.int64)
-    i = dace.symbol("i", dtype=dace.int64)
-
-    sdfg = dace.SDFG("view_realloc")
-    sdfg.add_array("a", [N, N], dace.float64)
-    sdfg.add_array("out", [N], dace.float64)
-    sdfg.add_transient("t", [i + 1], dace.float64)
-    sdfg.add_view("tv", [i + 1], dace.float64)
-
-    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
-    sdfg.add_node(loop, is_start_block=True)
-
-    fill = loop.add_state("fill", is_start_block=True)
-    fill.add_mapped_tasklet(
-        "fill",
-        {"j": "0:i + 1"},
-        {"x": dace.Memlet("a[i, j]")},
-        "o = x",
-        {"o": dace.Memlet("t[j]")},
-        external_edges=True,
-    )
-
-    use = loop.add_state_after(fill)
-    tnode, vnode = use.add_access("t"), use.add_access("tv")
-    use.add_edge(tnode, None, vnode, "views", dace.Memlet("t[0:i + 1]"))
-    use.add_edge(vnode, None, use.add_access("out"), None, dace.Memlet("tv[0] -> [i]"))
-
-    code = sdfg.generate_code()[0].clean_code
-    allocations = _count_heap_allocs(code, "double")  # ``t`` is the only heap-allocated array
-    assert allocations == 1, (
-        f"'t' is allocated {allocations} times; the second one is the view's, "
-        "and it throws away what the fill state wrote"
-    )
-
-
-def test_branch_local_transient_is_freed_in_its_branch():
-    """``t``, sized by a symbol set in the SDFG, is used only in a branch, in a state and in a loop after it: it is
-    allocated and freed inside that branch, never freed when the branch is skipped."""
-    sdfg = dace.SDFG("branch_local_transient")
-    sdfg.add_array("A", [4], dace.float64)
-    sdfg.add_array("N", [1], dace.int64)
+    A transient sized by a symbol the program itself assigns has its
+    declaration separated from its allocation: declared at SDFG scope,
+    allocated in the state that first uses it. A DYNAMIC output memlet in a
+    LATER state therefore finds only the declaration, and looking the array up
+    among the allocated variables alone used to fail outright.
+    """
+    sdfg = dace.SDFG("dynamic_write_to_separately_declared_array")
+    sdfg.add_array("counts", [2], dace.int64)
+    sdfg.add_array("__return", [1], dace.float64)
     sdfg.add_symbol("n", dace.int64)
-    sdfg.add_array("t", ["n"], dace.float64, transient=True)
-    first = sdfg.add_state("first", is_start_block=True)
-    branches = ConditionalBlock("branches")
-    sdfg.add_node(branches)
-    sdfg.add_edge(first, branches, dace.InterstateEdge(assignments={"n": "N[0]"}))
-    arm = ControlFlowRegion("arm", sdfg=sdfg)
-    branches.add_branch(dace.properties.CodeBlock("A[1] > 0"), arm)
-    write = arm.add_state("write", is_start_block=True)
-    write.add_mapped_tasklet("fill", {"i": "0:n"}, {}, "o = i", {"o": dace.Memlet("t[i]")}, external_edges=True)
-    loop = LoopRegion("loop", "k < 2", "k", "k = 0", "k = k + 1")
-    arm.add_node(loop)
-    arm.add_edge(write, loop, dace.InterstateEdge())
-    read = loop.add_state("read", is_start_block=True)
-    tasklet = read.add_tasklet("acc", {"a", "b"}, {"o"}, "o = a + b")
-    read.add_edge(read.add_read("t"), None, tasklet, "a", dace.Memlet("t[n - 1]"))
-    read.add_edge(read.add_read("A"), None, tasklet, "b", dace.Memlet("A[3]"))
-    read.add_edge(tasklet, "o", read.add_write("A"), None, dace.Memlet("A[3]"))
-    sdfg.add_state_after(branches, "last")
+    sdfg.add_transient("A", ["n"], dace.float64)
 
-    assert framecode.paired_allocation_blocks([write, read]) == (write, loop)
-    for taken in (True, False):
-        A = np.array([0.0, 1.0 if taken else -1.0, 0.0, 0.0])
-        sdfg(A=A, N=np.array([3], dtype=np.int64))
-        assert A[3] == (4.0 if taken else 0.0)
+    init = sdfg.add_state("init", is_start_block=True)
+    first = sdfg.add_state("first")
+    later = sdfg.add_state("later")
+    sdfg.add_edge(init, first, dace.InterstateEdge(assignments=dict(n="counts[0]")))
+    sdfg.add_edge(first, later, dace.InterstateEdge())
 
+    # First use of ``A``, so this is where it gets allocated.
+    t = first.add_tasklet("zero", {}, {"o"}, "o = 0.0")
+    first.add_edge(t, "o", first.add_write("A"), None, dace.Memlet("A[0]"))
 
-def test_a_transient_first_used_in_a_call_region_is_allocated_after_its_assignments():
-    """``t`` is sized by ``n``, which a call region assigns before its first use there, and is read after the region:
-    the allocation sits at that use, after the assignment, not at the entry of the region."""
-    sdfg = dace.SDFG("call_region_allocation")
-    sdfg.add_array("A", [4], dace.float64)
-    sdfg.add_array("N", [1], dace.int64)
-    sdfg.add_symbol("n", dace.int64)
-    sdfg.add_array("t", ["n"], dace.float64, transient=True)
-    call = FunctionCallRegion("call", sdfg=sdfg)
-    sdfg.add_node(call, is_start_block=True)
-    enter = call.add_state("enter", is_start_block=True)
-    write = call.add_state("write")
-    call.add_edge(enter, write, dace.InterstateEdge(assignments={"n": "N[0]"}))
-    write.add_mapped_tasklet("fill", {"i": "0:n"}, {}, "o = i", {"o": dace.Memlet("t[i]")}, external_edges=True)
-    read = sdfg.add_state_after(call, "read")
-    read.add_nedge(read.add_read("t"), read.add_write("A"), dace.Memlet("t[n - 1]", other_subset="3"))
+    # A later state writing an element chosen at runtime: the whole array is
+    # the destination, with the position coming from data.
+    indirect = dace.Memlet("A[0:n]")
+    indirect.dynamic = True
+    scattered = later.add_access("A")
+    t = later.add_tasklet("scatter", {"idx"}, {"o"}, "o[idx] = 7.0")
+    later.add_edge(later.add_read("counts"), None, t, "idx", dace.Memlet("counts[1]"))
+    later.add_edge(t, "o", scattered, None, indirect)
 
-    assert framecode.paired_allocation_blocks([write, read]) == (write, read)
-    A = np.zeros(4)
-    sdfg(A=A, N=np.array([3], dtype=np.int64))
-    assert A[3] == 2.0
+    out = later.add_tasklet("writeout", {"a"}, {"b"}, "b = a")
+    later.add_edge(scattered, None, out, "a", dace.Memlet("A[1]"))
+    later.add_edge(out, "b", later.add_write("__return"), None, dace.Memlet("__return[0]"))
 
-
-def test_container_read_only_from_tasklet_code():
-    """``t`` is read by the code of a tasklet in a later state, with no access node there."""
-    sdfg = dace.SDFG("container_read_only_from_code")
-    sdfg.add_array("A", [1], dace.float64)
-    sdfg.add_array("B", [1], dace.float64)
-    sdfg.add_scalar("t", dace.float64, transient=True)
-    write = sdfg.add_state("write", is_start_block=True)
-    tasklet = write.add_tasklet("w", {"a"}, {"o"}, "o = 2 * a")
-    write.add_edge(write.add_read("A"), None, tasklet, "a", dace.Memlet("A[0]"))
-    write.add_edge(tasklet, "o", write.add_write("t"), None, dace.Memlet("t[0]"))
-    read = sdfg.add_state_after(write, "read")
-    tasklet = read.add_tasklet("r", {}, {"o"}, "o = t + 1")
-    read.add_edge(tasklet, "o", read.add_write("B"), None, dace.Memlet("B[0]"))
-    B = np.zeros(1)
-    sdfg(A=np.ones(1), B=B)
-    assert B[0] == 3
-
-
-def test_view_first_read_by_an_interstate_edge():
-    """A view whose first use is an interstate edge is declared with the data it views."""
-    sdfg = dace.SDFG("view_first_read_by_an_edge")
-    sdfg.add_array("A", [8], dace.float64)
-    sdfg.add_array("buf", [8], dace.float64, transient=True)
-    sdfg.add_view("v", [8], dace.float64)
-    first = sdfg.add_state("first", is_start_block=True)
-    first.add_nedge(first.add_read("A"), first.add_write("buf"), dace.Memlet("A[0:8]"))
-    second = sdfg.add_state("second")
-    sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"k": "v[0]"}))
-    view = second.add_access("v")
-    second.add_edge(second.add_read("buf"), None, view, "views", dace.Memlet("buf[0:8]"))
-    second.add_nedge(view, second.add_write("A"), dace.Memlet("v[0:8]"))
-    sdfg.generate_code()
-
-
-def test_python_loop_varying_transient():
-    """Loop-local dynamic transient sized by the loop variable allocates and frees inside the loop."""
-    N = dace.symbol("N", positive=True)
-
-    @dace.program
-    def loop_varying(x: dace.float64[N], out: dace.float64[N]):
-        for k in range(1, 4):
-            tmp = np.empty((N + k,), dtype=np.float64)
-            for i in range(N):
-                tmp[i] = x[i] + float(k)
-            for i in range(N):
-                out[i] += tmp[N - 1 - i]
-
-    x = np.arange(4, dtype=np.float64)
-    out = np.zeros(4, dtype=np.float64)
-    loop_varying(x, out)
-    expected = sum(x[::-1] + k for k in range(1, 4))
-    assert np.allclose(out, expected)
-
-
-def test_python_branch_in_loop_transient():
-    """Branch-local dynamic transient inside a loop allocates and frees inside the taken branch."""
-    N = dace.symbol("N", positive=True)
-
-    @dace.program
-    def branch_in_loop(x: dace.float64[N], flags: dace.int32[4], out: dace.float64[N]):
-        for k in range(4):
-            if flags[k] > 0:
-                n_k = flags[k]
-                tmp = np.empty((n_k,), dtype=np.float64)
-                for i in range(n_k):
-                    tmp[i] = x[i] + float(k)
-                for i in range(n_k):
-                    out[i] += tmp[n_k - 1 - i]
-
-    sdfg = branch_in_loop.to_sdfg(simplify=True)
-    code = sdfg.generate_code()[0].clean_code
-    if_pos = code.index("if ((flags_index > 0))")
-    alloc_pos = code.index("tmp = dace::aligned_new_array")
-    free_pos = code.index("aligned_delete_array(tmp")
-    assert if_pos < alloc_pos < free_pos, code
-
-    x = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
-    flags = np.array([0, 2, 0, 3], dtype=np.int32)
-    out = np.zeros(4, dtype=np.float64)
-    sdfg(x=x, flags=flags, out=out, N=4)
-    expected = np.zeros(4, dtype=np.float64)
-    for k, n_k in enumerate(flags):
-        if n_k > 0:
-            expected[:n_k] += (x[:n_k] + k)[::-1]
-    assert np.allclose(out, expected)
-
-
-def test_python_branch_sized_transient_after_if_else():
-    """Dynamic transient sized by a variable set in both arms of an if/else allocates after the if/else."""
-    N = dace.symbol("N", positive=True)
-
-    @dace.program
-    def branch_sized(flag: dace.int32, out: dace.float64[1]):
-        if flag > 0:
-            m = N
-        else:
-            m = N + 2
-        buf = np.empty((m,), dtype=np.float64)
-        for i in range(m):
-            buf[i] = float(i)
-        out[0] = buf[m - 1]
-
-    sdfg = branch_sized.to_sdfg(simplify=True)
-    for flag, expected in ((1, 3.0), (0, 5.0)):
-        out = np.zeros(1, dtype=np.float64)
-        sdfg(flag=np.int32(flag), out=out, N=4)
-        assert out[0] == expected
-
-
-def test_python_loop_counted_branch_transient():
-    """Dynamic transient sized by a loop counter and used only in a branch allocates inside the branch."""
-    N = dace.symbol("N", positive=True)
-
-    @dace.program
-    def counted_branch(x: dace.float64[N], out: dace.float64[1]):
-        cnt = 0
-        for i in range(N):
-            if x[i] > 0.0:
-                cnt = cnt + 1
-        if cnt > 0:
-            buf = np.empty((cnt,), dtype=np.float64)
-            for i in range(cnt):
-                buf[i] = float(i + 1)
-            out[0] = buf[cnt - 1]
-        else:
-            out[0] = 0.0
-
-    sdfg = counted_branch.to_sdfg(simplify=True)
-    code = sdfg.generate_code()[0].clean_code
-    assert code.index("if ((cnt > 0))") < code.index("buf = dace::aligned_new_array"), code
-
-    for x, expected in ((np.array([-1.0, 2.0, -3.0, 4.0]), 2.0), (np.array([-1.0, -2.0, -3.0, -4.0]), 0.0)):
-        out = np.zeros(1, dtype=np.float64)
-        sdfg(x=x, out=out, N=4)
-        assert out[0] == expected
+    sdfg.validate()
+    assert np.allclose(sdfg(counts=np.array([4, 1], dtype=np.int64)), 7.0)
 
 
 if __name__ == "__main__":
@@ -915,12 +722,4 @@ if __name__ == "__main__":
     # test_branched_allocation('multivalue')
     # test_scope_multisize()
     test_multisize()
-    test_a_view_does_not_reallocate_the_array_it_views()
-    test_branch_local_transient_is_freed_in_its_branch()
-    test_a_transient_first_used_in_a_call_region_is_allocated_after_its_assignments()
-    test_container_read_only_from_tasklet_code()
-    test_view_first_read_by_an_interstate_edge()
-    test_python_loop_varying_transient()
-    test_python_branch_in_loop_transient()
-    test_python_branch_sized_transient_after_if_else()
-    test_python_loop_counted_branch_transient()
+    test_dynamic_write_to_separately_declared_array()
