@@ -12,7 +12,6 @@ for frontend-produced and SDFG-derived schedule trees.
 import ast
 
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.mechanisms import static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.memlet import Memlet
@@ -23,6 +22,7 @@ from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils, iterators
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
+from dace.frontend.python.nextgen.lowering.mechanisms import static_values
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -332,9 +332,12 @@ def _parse_map_ranges(
     ranges = []
     for dimension in dimensions:
         if not isinstance(dimension, ast.Slice):
-            raise UnsupportedFeatureError(
-                "dace.map dimensions must be slices", state.context.filename, location, category="explicit-map"
-            )
+            # A non-slice dimension (``dace.map[10]``) is an index, which the
+            # classic frontend reads as the single-iteration range ``10:10:1``
+            # (see ``newast.ProgramVisitor._parse_index_as_range``).
+            index = _bound(dimension, None, state, dynamic_inputs)
+            ranges.append((index, index, 1))
+            continue
         start = _bound(dimension.lower, 0, state, dynamic_inputs)
         stop = _bound(dimension.upper, None, state, dynamic_inputs)
         step = _bound(dimension.step, 1, state, dynamic_inputs)
@@ -364,6 +367,14 @@ def _bound(node, default, state: LoweringState, dynamic_inputs: list[tn.DynScope
     # it before anything resolves ``A.shape`` as the container ``A``.
     node = static_values.fold_descriptor_properties(node, state)
     if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        # An ANF temporary that HOLDS a compile-time value (``__anf0 =
+        # ceiling(N / 32)``) is a symbolic bound, not a data-dependent one:
+        # its materialized scalar is an artifact of hoisting the expression
+        # out of the header, and reading it back at runtime would turn a
+        # static range into a dynamic one.
+        inferred = state.inference.infer(node)
+        if inferred.kind == "symbolic":
+            return inferred.value
         # May raise UnsupportedFeatureError (e.g. a data-dependent index
         # inside the bound itself), falling the whole loop back to a callback.
         access = resolve_access(node, state)

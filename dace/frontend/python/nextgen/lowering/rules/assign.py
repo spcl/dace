@@ -34,15 +34,13 @@ import numbers
 from typing import Any
 
 import numpy
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.mechanisms import conflict, static_values
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.sdfg import InterstateEdge
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import dispatch
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
@@ -51,6 +49,8 @@ from dace.frontend.python.nextgen.lowering.access import (
     resolve_access,
     scalar_read_expression,
 )
+from dace.frontend.python.nextgen.lowering.mechanisms import conflict, static_values
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.inference import Inferred
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -86,6 +86,14 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
     value = statement.value = dispatch.materialize_boolean_gathers(value, statement, state)
 
     if isinstance(value, ast.Call):
+        # A symbolic intrinsic (``ceiling(N / 32)``) is a compile-time value,
+        # not dataflow: nothing implements it at runtime, so it binds as the
+        # value it denotes and never becomes a container.
+        if isinstance(target, ast.Name):
+            intrinsic = state.inference.symbolic_intrinsic_value(value)
+            if intrinsic is not None:
+                state.context.bind_constant(target.id, intrinsic)
+                return
         from dace.frontend.python.nextgen.lowering.rules import calls
 
         calls.lower_call_assign(statement, state)
@@ -374,6 +382,10 @@ def _lower_name_assign(
     # Pure-symbolic values of ANF temporaries stay visible to inference (e.g.
     # as computed shape arguments) alongside the materialized scalar. ANF
     # temps are single-assignment, so the recorded value cannot go stale.
+    # A temporary that is NOT symbolic here but turns out to sit in a
+    # symbol-side position is promoted at the consuming call instead
+    # (``dispatch._promote_scalar_arguments``), which covers a run-time value
+    # as well as a compile-time one.
     if inferred.kind == "symbolic" and target.id.startswith("__anf"):
         state.context.symbolic_scalar_values[target_access.container] = inferred.value
     dispatch.lower_computation(target_access, value, statement, state)
@@ -623,8 +635,16 @@ def _lower_advanced_index_write(
         # forms match the read forms.
         target = dispatch.materialize_array_indices(target, state)
         expr = state.inference.parse_access(target)
-        if not expr.arrdims:
-            return False
+    except UnsupportedFeatureError:
+        # Still only a PROBE: a target this parser cannot express
+        # (``B[i, A.indices[idx]] = ...``, whose index reads a structure
+        # member) is not an advanced-index write. Committing the statement to
+        # a callback here would pre-empt the ordinary subscript path, which
+        # re-resolves the same target and lowers it as indirection.
+        return False
+    if not expr.arrdims:
+        return False
+    try:
         # An accumulation reaches lowering desugared into ``t = <t read> op v``;
         # both write paths re-apply the operator themselves, so strip the
         # self-read down to the accumulated operand first.
