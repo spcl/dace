@@ -43,9 +43,18 @@ from dace.properties import (
 from dace.sdfg import nodes as nd
 from dace.sdfg.graph import SubgraphView, generate_element_id
 from dace.sdfg.replace import replace_properties_dict
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.type_inference import infer_expr_type
 from dace.sdfg.validation import InvalidSDFGError, validate_sdfg
+
+import dace
+from dace import data as dt
+from dace import dtypes, hooks, symbolic
+from dace import memlet as mm
+from dace import subsets as sbs
+from dace.dtypes import validate_name
+from dace.frontend.python import astutils
+from dace.sdfg import nodes as nd
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 
 # NOTE: In shapes, we try to convert strings to integers. In ranks, a string should be interpreted as data (scalar).
 ShapeType = Sequence[Integral | str | symbolic.symbol | symbolic.SymExpr | symbolic.sympy.Basic]
@@ -726,6 +735,7 @@ class SDFG(ControlFlowRegion):
         self.orig_sdfg = None
         self.transformation_hist = []
         self.callback_mapping = {}
+        self._callback_objects: dict[str, Any] = {}
         # Counter to make it easy to create temp transients
         self._temp_transients = 0
 
@@ -755,9 +765,14 @@ class SDFG(ControlFlowRegion):
                 "_cfg_list",
                 "_transformation_hist",
                 "guid",
+                "_callback_objects",
             ):
                 continue
             setattr(result, k, copy.deepcopy(v, memo))
+        # Callbacks are live Python objects (functions, bound methods, modules):
+        # they are shared with the copy, not duplicated -- some are not even
+        # deep-copyable, and a copied SDFG calls the same Python code.
+        result._callback_objects = dict(self._callback_objects)
         # Copy edges and nodes
         result._edges = copy.deepcopy(self._edges, memo)
         result._nodes = copy.deepcopy(self._nodes, memo)
@@ -788,6 +803,30 @@ class SDFG(ControlFlowRegion):
         :note: ``sdfg_id`` is deprecated, please use ``cfg_id`` instead.
         """
         return self.cfg_id
+
+    @property
+    def callback_objects(self) -> dict[str, Any]:
+        """
+        Live Python objects implementing this SDFG's callbacks, keyed by
+        callback symbol name (the same names as in ``callback_mapping``).
+
+        Each entry is the default value of the corresponding call argument, so
+        an SDFG whose callbacks were *synthesized* by a frontend -- rather than
+        detected in the calling program's closure, where the caller supplies
+        them -- is directly callable. An argument passed explicitly at call time
+        still takes precedence.
+
+        :note: These are runtime objects and deliberately not a serialized
+               property: an SDFG read back from a file has none, and its
+               callback arguments must be passed by the caller.
+        """
+        if not hasattr(self, "_callback_objects"):  # An SDFG restored without running __init__
+            self._callback_objects: dict[str, Any] = {}
+        return self._callback_objects
+
+    @callback_objects.setter
+    def callback_objects(self, value: dict[str, Any]) -> None:
+        self._callback_objects = dict(value)
 
     def compute_debuginfo_files(self) -> list[str]:
         """

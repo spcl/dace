@@ -382,10 +382,12 @@ class ScheduleTreeRoot(ScheduleTreeScope):
     constants: dict[str, tuple[data.Data, Any]]
     callback_mapping: dict[str, str]
     arg_names: list[str]
-    zero_initialized: set[str]  #: Containers whose memory is zeroed when allocated
-    global_code: dict[str, CodeBlock]  #: Code generated in a global scope, per target
-    init_code: dict[str, CodeBlock]  #: Code generated in the initialization function, per target
-    exit_code: dict[str, CodeBlock]  #: Code generated in the finalization function, per target
+    #: Live Python objects implementing the tree's callbacks, keyed by callback
+    #: symbol name. Populated by :meth:`materialize_callbacks` for callbacks the
+    #: tree carries the source of, or by a frontend for callbacks whose callable
+    #: comes from the program's closure. Not serializable: these are runtime
+    #: objects, and a tree read back from disk has to materialize them again.
+    callback_objects: dict[str, Any]
 
     def __init__(
         self,
@@ -397,10 +399,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         constants: dict[str, tuple[data.Data, Any]] | None = None,
         callback_mapping: dict[str, str] | None = None,
         arg_names: list[str] | None = None,
-        zero_initialized: set[str] | None = None,
-        global_code: dict[str, CodeBlock] | None = None,
-        init_code: dict[str, CodeBlock] | None = None,
-        exit_code: dict[str, CodeBlock] | None = None,
+        callback_objects: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(children=children, parent=None)
 
@@ -410,16 +409,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         self.constants = constants if constants is not None else dict()
         self.callback_mapping = callback_mapping if callback_mapping is not None else dict()
         self.arg_names = arg_names if arg_names is not None else list()
-        self.zero_initialized = zero_initialized if zero_initialized is not None else set()
-        self.global_code = global_code if global_code is not None else dict()
-        self.init_code = init_code if init_code is not None else dict()
-        self.exit_code = exit_code if exit_code is not None else dict()
-
-    @property
-    def arrays(self) -> dict[str, data.Data]:
-        """The data containers of the tree, under the name they have in an SDFG. This allows node methods that look up
-        descriptors and symbols in an SDFG (e.g., ``has_side_effects``) to be called with a schedule tree root."""
-        return self.containers
+        self.callback_objects = callback_objects if callback_objects is not None else dict()
 
     def as_sdfg(
         self,
@@ -462,6 +452,41 @@ class ScheduleTreeRoot(ScheduleTreeScope):
             sdfg.simplify(validate=validate, validate_all=validate_all, verbose=verbose, skip=skip)
 
         return sdfg
+
+    def materialize_callbacks(self, force: bool = False) -> dict[str, Any]:
+        """
+        Build the Python callables of this tree's :class:`PythonCallbackNode`\\ s
+        from their outlined scaffolding and record them in
+        :attr:`callback_objects`, ready to be passed as call arguments of the
+        converted SDFG (``SDFG.callback_objects`` does exactly that).
+
+        A callback node carries its own source; the namespace it executes in is
+        the tree's constant repository, which holds every free global the
+        callback code references. Callbacks that already have an object are
+        left alone unless ``force`` is given, so a callable supplied by a
+        frontend (the original function it detected, rather than a synthesized
+        wrapper) always wins.
+
+        :param force: If True, re-materialize callbacks that already have an
+                      object.
+        :return: The tree's callback objects, keyed by callback symbol name.
+        """
+        namespace = {name: value for name, (_, value) in self.constants.items()}
+        for node in self.preorder_traversal():
+            if not isinstance(node, PythonCallbackNode):
+                continue
+            name = node.outlined_function_name
+            if name is None or node.outlined_function_code is None:
+                continue
+            if name in self.callback_objects and not force:
+                continue
+            # Each callback gets its own globals mapping: the outlined runs are
+            # independent, and they chain through their I/O containers, not
+            # through a shared namespace.
+            environment = dict(namespace)
+            exec(node.outlined_function_code.as_string, environment)
+            self.callback_objects[name] = environment[name]
+        return self.callback_objects
 
     def get_root(self) -> "ScheduleTreeRoot":
         return self

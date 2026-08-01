@@ -20,11 +20,11 @@ import ast
 import builtins
 import copy
 
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.properties import CodeBlock
 
 from dace import data, dtypes
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -207,12 +207,19 @@ def _register_free_globals(statements: list, bound: set, state: LoweringState) -
                 or hasattr(builtins, name)
             ):
                 continue
-            if name not in state.context.globals:
+            if name in state.context.globals:
+                value = state.context.globals[name]
+            elif name in state.context.callback_callables:
+                # A callback preprocessing detected: the call was rewritten to
+                # a sanitized name that is a global of no scope, so the
+                # callable only exists in the closure it came from.
+                value = state.context.callback_callables[name]
+            else:
                 continue
             # Always opaque: these constants exist only for the callback
             # execution namespace and never reach generated code (typed
             # constants of supported code go through closure_constants).
-            state.context.constants[name] = (data.Scalar(dtypes.pyobject()), state.context.globals[name])
+            state.context.constants[name] = (data.Scalar(dtypes.pyobject()), value)
 
 
 def _constant_reference(value: object, state: LoweringState) -> str:
