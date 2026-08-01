@@ -8,11 +8,6 @@ import ast
 import copy
 from dataclasses import dataclass
 
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-
-from dace import data, dtypes, subsets, symbolic
-from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import (
@@ -23,9 +18,14 @@ from dace.frontend.python.nextgen.semantics.indexing import (
     reverse_normalized,
     whole_container_plan,
 )
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
+from dace.sdfg.sdfg import InterstateEdge
+
+from dace import data, dtypes, subsets, symbolic
+from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.sdfg import InterstateEdge
 
 
 @dataclass
@@ -367,9 +367,16 @@ def _index_symbol(read: ast.expr, node: ast.AST, state: LoweringState) -> str:
 
 def scalar_read_expression(access: DataAccess) -> str | None:
     """A single-element access rendered for an interstate assignment
-    (``bounds[0]``), or None if the access is not one element."""
+    (``bounds[0]``), or None if the access is not one element.
+
+    A :class:`~dace.data.Scalar` is named on its own: it generates as a value,
+    not as a pointer, so subscripting it does not compile (the same
+    array-versus-scalar distinction the classic frontend draws when it defines
+    a symbol from a container -- see ``newast.ProgramVisitor.
+    _parse_sdfg_call``).
+    """
     if isinstance(access.descriptor, data.Scalar):
-        return f"{access.container}[0]"
+        return access.container
     try:
         if data._prod(access.subset.size()) != 1:
             return None
