@@ -23,7 +23,12 @@ from typing import Any, Optional
 
 import numpy
 from dace.frontend.python.memlet_parser import MemletExpr, ParseMemlet
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError, normalize_qualname, supported_data_attribute
+from dace.frontend.python.nextgen.common import (
+    UnsupportedFeatureError,
+    normalize_qualname,
+    registry_argument_value,
+    supported_data_attribute,
+)
 from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, reverse_normalized, substitute_slots
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 
@@ -659,7 +664,7 @@ class InferenceService:
                 input_descs[name] = inferred.descriptor
                 return True, name
             if inferred.kind in ("constant", "symbolic"):
-                return True, inferred.value
+                return True, registry_argument_value(inferred.value)
             if inferred.kind == "static":
                 # A static sequence's elements may themselves be data
                 # containers (e.g. the ``(A, B)`` in ``numpy.concatenate((A,
