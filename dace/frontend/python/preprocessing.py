@@ -17,11 +17,11 @@ from typing import TYPE_CHECKING, Any
 import numpy
 import sympy
 from dace.config import Config
-from dace.frontend.python.common import DaceSyntaxError, SDFGClosure, SDFGConvertible, StringLiteral
 
 import dace
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.common import DaceSyntaxError, SDFGClosure, SDFGConvertible, StringLiteral
 from dace.sdfg import SDFG
 
 if TYPE_CHECKING:
@@ -1067,10 +1067,6 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
     def visit_Call(self, node: ast.Call) -> Any:
         from dace.frontend.python.interface import in_program, inline, is_always_inline  # Avoid import loop
 
-        for arg in [*node.args, *(kw.value for kw in node.keywords)]:
-            if isinstance(arg, (ast.Name, ast.Attribute)):
-                arg.is_call_argument = True
-
         if hasattr(node.func, "value") and isinstance(node.func.value, SDFGConvertible):
             # Skip already-parsed calls
             return self.generic_visit(node)
@@ -1088,7 +1084,7 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                 return node
 
             always_inline = is_always_inline(global_func)
-            if self.resolve_functions or always_inline or is_value_type(global_func):
+            if self.resolve_functions or always_inline:
                 global_val = astutils.evalnode(node, self.globals)
             else:
                 global_val = node
