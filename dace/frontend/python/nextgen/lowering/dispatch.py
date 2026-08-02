@@ -58,6 +58,12 @@ from dace.frontend.python.nextgen.common import (
     registry_argument_value,
     supported_data_attribute,
 )
+from dace.frontend.python.nextgen.lowering.access import (
+    DataAccess,
+    nondegenerate_shape,
+    resolve_access,
+    scalar_read_expression,
+)
 from dace.frontend.python.nextgen.lowering.mechanisms import creation, elementwise, reduction, static_values, streams
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, index_slots, substitute_slots
@@ -68,12 +74,6 @@ from dace.sdfg.sdfg import InterstateEdge
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
-from dace.frontend.python.nextgen.lowering.access import (
-    DataAccess,
-    nondegenerate_shape,
-    resolve_access,
-    scalar_read_expression,
-)
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Full-reduction calls by registry-qualified name, mapped to their WCR ufunc.
@@ -2033,6 +2033,7 @@ def _lower_replacement_call(
     ):
         return False
     written: DataAccess | None = target_access
+    copy_out = False
     if target_access is None and target is None:
         # No frontend-declared target container to write into (a bare
         # statement): the schedule tree still requires a registered
@@ -2066,6 +2067,7 @@ def _lower_replacement_call(
             data_arguments=data_arguments,
             receiver=receiver,
             receiver_object=receiver_object,
+            target_preexisting=_writes_a_preexisting_target(target, copy_out),
         )
     )
     _apply_self_descriptor_side_effect(name, receiver, receiver_object, arguments, keywords, state)
@@ -2148,6 +2150,23 @@ def _fills_subset(descriptor: data.Data | None, subset: subsets.Range) -> bool:
         return True
     result_shape = [size for size in getattr(descriptor, "shape", ()) if size != 1]
     return [str(size) for size in result_shape] == [str(size) for size in nondegenerate_shape(subset)]
+
+
+def _writes_a_preexisting_target(target: ast.expr | None, copy_out: bool) -> bool:
+    """
+    Whether a replacement call writes its result into a container the program
+    already had, rather than into one introduced to hold the result.
+
+    A subscript or member target (``out[:] = stream.pop()``) names storage
+    that existed before the statement; a bare name (``r = stream.pop()``)
+    binds the result itself, so the container is the call's own. A result
+    routed through a temporary (``copy_out``) never writes the target
+    directly at all.
+
+    See :attr:`~dace.sdfg.analysis.schedule_tree.treenodes.ReplacementCallNode.target_preexisting`,
+    which carries this to the expansion.
+    """
+    return not copy_out and isinstance(target, (ast.Subscript, ast.Attribute))
 
 
 def _replacement_write_target(access: DataAccess, inferred, state: LoweringState) -> tuple[str, bool]:
@@ -2471,6 +2490,7 @@ def _lower_ufunc_replacement_call(
             data_arguments=data_arguments,
             ufunc_name=ufunc_name,
             ufunc_method=ufunc_method,
+            target_preexisting=_writes_a_preexisting_target(target, copy_out),
         )
     )
     if copy_out:
