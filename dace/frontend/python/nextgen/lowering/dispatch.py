@@ -51,13 +51,6 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import numpy
-from dace.frontend.python.nextgen.semantics.values import StaticSequence
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg.sdfg import InterstateEdge
-
-from dace import data, dtypes, subsets, symbolic
-from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, statement_io_sets
 from dace.frontend.python.nextgen.common import (
     UnsupportedFeatureError,
@@ -65,15 +58,22 @@ from dace.frontend.python.nextgen.common import (
     registry_argument_value,
     supported_data_attribute,
 )
+from dace.frontend.python.nextgen.lowering.mechanisms import creation, elementwise, reduction, static_values, streams
+from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, index_slots, substitute_slots
+from dace.frontend.python.nextgen.semantics.values import StaticSequence
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
+from dace.sdfg.sdfg import InterstateEdge
+
+from dace import data, dtypes, subsets, symbolic
+from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     nondegenerate_shape,
     resolve_access,
     scalar_read_expression,
 )
-from dace.frontend.python.nextgen.lowering.mechanisms import creation, elementwise, reduction, static_values, streams
-from dace.frontend.python.nextgen.lowering.registry import LoweringState
-from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, index_slots, substitute_slots
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Full-reduction calls by registry-qualified name, mapped to their WCR ufunc.
@@ -279,6 +279,7 @@ def _lower_registry_operator(target: DataAccess, value: ast.expr, statement: ast
         cannot be — the caller turns that into a callback, correct if slow.
     """
     from dace.frontend.common import op_repository as oprepo  # Deferred: registry population
+
     from dace.frontend.python.nextgen.semantics.inference import operator_lookup_arguments, registry_operator_operands
 
     if not isinstance(value, (ast.BinOp, ast.UnaryOp)):
@@ -333,7 +334,7 @@ def _lower_registry_operator(target: DataAccess, value: ast.expr, statement: ast
         )
     )
     if copy_out:
-        _emit_replacement_copy_out(target_container, target, state)
+        _emit_replacement_copy_out(target_container, target, statement, state)
     return True
 
 
@@ -2085,7 +2086,7 @@ def _lower_replacement_call(
             order=len(state.context.replacement_handles),
         )
     if written is not None and copy_out:
-        _emit_replacement_copy_out(target_container, written, state)
+        _emit_replacement_copy_out(target_container, written, statement, state)
     return True
 
 
@@ -2129,34 +2130,73 @@ def _apply_self_descriptor_side_effect(
         state.context.retype_container(receiver, updated)
 
 
+def _fills_subset(descriptor: data.Data | None, subset: subsets.Range) -> bool:
+    """
+    Whether a replacement's RESULT descriptor covers a write subset
+    elementwise — that is, whether an expansion filling the whole result
+    container performs exactly the write the statement asked for.
+
+    A result of a *different* shape is a broadcast (``a[:] = numpy.mean(b)``
+    fills ten elements from one), which no expansion can perform: it is handed
+    a container name and nothing else, so it writes element 0 and leaves the
+    rest of the target untouched.
+
+    An unknown descriptor answers True, leaving such a call on whatever path
+    it took before this check existed.
+    """
+    if descriptor is None:
+        return True
+    result_shape = [size for size in getattr(descriptor, "shape", ()) if size != 1]
+    return [str(size) for size in result_shape] == [str(size) for size in nondegenerate_shape(subset)]
+
+
 def _replacement_write_target(access: DataAccess, inferred, state: LoweringState) -> tuple[str, bool]:
     """
     The container a deferred replacement expansion should write into.
 
     ``ReplacementCallNode.target`` names a whole container — it carries no
-    subset — so a write into part of one (``out[i] = numpy.mean(...)`` inside a
-    map) has to go through a temporary that is copied into the target subset
-    afterwards. Without this the expansion writes the container's element 0 and
-    every map iteration silently overwrites the same element.
+    subset, and no shape of its own — so anything but a write that fills the
+    target container exactly has to go through a temporary that is copied into
+    the target subset afterwards: a write into PART of one (``out[i] =
+    numpy.mean(...)`` inside a map), or one that BROADCASTS a smaller result
+    across it (``out[:] = numpy.mean(...)``). Without this the expansion
+    writes the container's element 0 — silently overwritten by every map
+    iteration in the first case, and leaving the rest of the target at its
+    previous value in the second.
 
     :return: (container to expand into, whether a copy-out is needed).
     """
     descriptor = state.context.containers.get(access.container)
-    if descriptor is not None and str(access.subset) == str(subsets.Range.from_array(descriptor)):
+    if (
+        descriptor is not None
+        and str(access.subset) == str(subsets.Range.from_array(descriptor))
+        and _fills_subset(inferred.descriptor, access.subset)
+    ):
         return access.container, False
     result_descriptor = copy.deepcopy(inferred.descriptor)
     result_descriptor.transient = True
     return state.context.add_container("__replacement", result_descriptor), True
 
 
-def _emit_replacement_copy_out(source: str, target: DataAccess, state: LoweringState) -> None:
-    """Copy a replacement's whole-container result into the target subset it
-    was declared to write (see :func:`_replacement_write_target`)."""
+def _emit_replacement_copy_out(source: str, target: DataAccess, statement: ast.stmt, state: LoweringState) -> None:
+    """
+    Write a replacement's whole-container result into the target subset it was
+    declared to write (see :func:`_replacement_write_target`).
+
+    A result that fills the subset elementwise is a plain memlet copy. One that
+    does not is a broadcast, which a memlet cannot express (its two subsets
+    would cover different element counts), so it takes the elementwise
+    mechanism's map instead — the same lowering an ordinary ``a[:] = scalar``
+    assignment gets.
+    """
     descriptor = state.context.containers[source]
+    access = DataAccess(source, subsets.Range.from_array(descriptor), descriptor)
+    if not _fills_subset(descriptor, target.subset):
+        elementwise.emit_elementwise(target, "__in", [("__in", access)], statement, state)
+        return
     state.emitter.emit(
         tn.CopyNode(
-            target=target.container,
-            memlet=Memlet(data=source, subset=subsets.Range.from_array(descriptor), other_subset=target.subset),
+            target=target.container, memlet=Memlet(data=source, subset=access.subset, other_subset=target.subset)
         )
     )
 
@@ -2417,11 +2457,15 @@ def _lower_ufunc_replacement_call(
         return False
     if target_access is None:
         target_access = _call_target_access(target, inferred, statement, state)
+    # Same subset/broadcast routing as the free-function path
+    # (:func:`_lower_replacement_call`): the node's target is a bare container
+    # name, so a partial or broadcasting write expands into a temporary first.
+    target_container, copy_out = _replacement_write_target(target_access, inferred, state)
     display_name = f"numpy.{ufunc_name}" + (f".{ufunc_method}" if ufunc_method else "")
     state.emitter.emit(
         tn.ReplacementCallNode(
             qualname=display_name,
-            target=target_access.container,
+            target=target_container,
             arguments=arguments,
             keyword_arguments=keywords,
             data_arguments=data_arguments,
@@ -2429,6 +2473,8 @@ def _lower_ufunc_replacement_call(
             ufunc_method=ufunc_method,
         )
     )
+    if copy_out:
+        _emit_replacement_copy_out(target_container, target_access, statement, state)
     return True
 
 
