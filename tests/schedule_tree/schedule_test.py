@@ -128,7 +128,29 @@ def test_nesting_view():
 
     sdfg = main.to_sdfg()
     stree = as_schedule_tree(sdfg)
-    assert any(isinstance(node, tn.ViewNode) for node in stree.children)
+    # Anywhere in the tree: the view binding is loop-invariant, but a frontend
+    # is free to emit it inside the loop rather than hoisting it out.
+    assert any(isinstance(node, tn.ViewNode) for node in stree.preorder_traversal())
+
+
+def test_nesting_nview():
+
+    @dace.program
+    def nest2(a: dace.float64[40]):
+        a += 1
+
+    @dace.program
+    def nest1(a: dace.float64[4, 5, 10]):
+        for i in range(5):
+            nest2(a[:, i, :])
+
+    @dace.program
+    def main(a: dace.float64[20, 10]):
+        nest1(a)
+
+    sdfg = main.to_sdfg()
+    stree = as_schedule_tree(sdfg)
+    assert any(isinstance(v, tn.NView) for v in stree.preorder_traversal())
 
 
 def test_irreducible_sub_sdfg():

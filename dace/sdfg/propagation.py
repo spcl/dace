@@ -1052,6 +1052,12 @@ def _collect_state_border_memlet_candidates(state: "SDFGState", border_memlets) 
     memlets are left unpropagated so that the caller can later apply the
     appropriate control-flow semantics.
 
+    A viewing edge (the ``views`` connector) whose memlet describes the *other*
+    end of the aliasing -- the view's source rather than the view itself -- is
+    skipped. It carries no data movement of its own, and counting it would put
+    two containers under one connector, where a rank difference between them
+    makes the subsequent union fail.
+
     :param state: The state whose access-node edges should be inspected.
     :param border_memlets: A candidate memlet mapping, typically created with
                            ``_make_border_memlets(..., as_lists=True)``, which
@@ -1064,97 +1070,11 @@ def _collect_state_border_memlet_candidates(state: "SDFGState", border_memlets) 
                 continue
 
             edges = state.out_edges(node) if direction == "in" else state.in_edges(node)
-            for edge in edges:
-                border_memlets[direction][node.label].extend(_candidates_through_view(state, edge, direction))
-
-
-def _candidates_through_view(state: "SDFGState", edge, direction: str) -> list[Memlet]:
-    """
-    Resolves a border candidate that reaches its container through a view.
-
-    A ``views`` edge spans the whole window the view covers, so it reports more than the accesses
-    behind it do. Look through the view and express each of them in the container's coordinates.
-
-    :param state: The state the edge belongs to.
-    :param edge: The edge adjacent to the container's access node.
-    :param direction: ``'in'`` for a border input, ``'out'`` for a border output.
-    :return: The memlets to use as border candidates for this edge.
-    """
-    # We import late to avoid cyclic imports here.
-    from dace.sdfg import utils as sdutil  # Avoid import loop: dace.sdfg.utils imports this module
-
-    if direction == "in":
-        container, view_node, is_binding = edge.src, edge.dst, edge.dst_conn == "views"
-    else:
-        container, view_node, is_binding = edge.dst, edge.src, edge.src_conn == "views"
-    if not is_binding or not isinstance(view_node, nodes.AccessNode):
-        return [edge.data]
-    view_desc = view_node.desc(state.sdfg)
-    if not isinstance(view_desc, data.View):
-        return [edge.data]
-
-    container_desc = state.sdfg.arrays[container.data]
-    subset = edge.data.subset if edge.data.data == container.data else edge.data.other_subset
-    if subset is None:
-        subset = subsets.Range.from_array(container_desc)
-    # A view that reshapes or permutes has no dimension mapping to the container
-    mapping = sdutil.map_view_to_array(view_desc, container_desc, subset)
-    if mapping is None:
-        return [edge.data]
-
-    inner_edges = state.out_edges(view_node) if direction == "in" else state.in_edges(view_node)
-    result: list[Memlet] = []
-    for inner in inner_edges:
-        if inner.data.is_empty() or inner.data.data != view_node.data:
-            return [edge.data]
-        candidate = copy.deepcopy(inner.data)
-        candidate.data = container.data
-        candidate.subset = sdutil.compose_view_subset(mapping[0], subset, inner.data.subset)
-        result.append(candidate)
-    return result or [edge.data]
-
-
-def _collect_region_meta_read_candidates(region, candidates) -> None:
-    """
-    Collect reads performed by a control-flow region itself as border input candidates.
-
-    This includes reads on the region's interstate edges (conditions and assignments) as
-    well as meta-code reads such as loop or branch conditions.
-
-    :param region: The control-flow region whose meta reads should be collected.
-    :param candidates: A candidate memlet mapping, typically created with
-                       ``_make_border_memlets(..., as_lists=True)``, which is updated in place.
-    :note: ``candidates`` mapping is updated in-place.
-    """
-    arrays = region.sdfg.arrays
-    memlets = []
-    for edge in region.edges():
-        memlets.extend(edge.data.get_read_memlets(arrays))
-    memlets.extend(region.get_meta_read_memlets())
-    for memlet in memlets:
-        if memlet.data in candidates["in"]:
-            candidates["in"][memlet.data].append(memlet)
-
-
-def _merge_meta_read_candidates(region, border_memlets, arrays) -> None:
-    """
-    Merge a region's own meta reads (interstate edges, conditions) into border input memlets.
-
-    :param region: The control-flow region whose meta reads should be merged.
-    :param border_memlets: The accumulated border memlet mapping to update in place.
-    :param arrays: The array descriptor mapping of the containing SDFG.
-    :note: ``border_memlets`` mapping is updated in-place.
-    """
-    candidates = _make_border_memlets(border_memlets, as_lists=True)
-    _collect_region_meta_read_candidates(region, candidates)
-    for connector in border_memlets["in"]:
-        propagated = _propagate_border_memlet_candidates(candidates, arrays, "in", connector)
-        if propagated is None:
-            continue
-        array_name = propagated.data if propagated.data is not None else connector
-        border_memlets["in"][connector] = _merge_border_memlet(
-            border_memlets["in"][connector], propagated, arrays[array_name]
-        )
+            border_memlets[direction][node.label].extend(
+                edge.data
+                for edge in edges
+                if not ((edge.src_conn == "views" or edge.dst_conn == "views") and edge.data.data != node.label)
+            )
 
 
 def _append_border_memlet_candidates(border_memlets, propagated_memlets) -> None:
