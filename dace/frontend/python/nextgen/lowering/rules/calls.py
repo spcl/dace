@@ -15,17 +15,18 @@ import copy
 import types
 from typing import Any
 
+from dace.frontend.python.common import closure_constant_descriptor
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
+from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
+from dace.sdfg.sdfg import InterstateEdge
 from dace.utils import prod
 
 from dace import data, subsets, symbolic
 from dace.frontend.python import astutils
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
-from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.sdfg import InterstateEdge
 
 
 def lower_call_assign(statement: ast.Assign, state: LoweringState) -> None:
@@ -230,11 +231,9 @@ def _prepare_callee(
         state.emitter.root.callback_mapping.setdefault(callback_name, original)
         state.context.callback_callables.setdefault(callback_name, function)
     for constant_name, value in closure.closure_constants.items():
-        try:
-            descriptor = data.create_datadescriptor(value)
-        except (TypeError, ValueError):
-            continue
-        state.context.constants.setdefault(constant_name, (descriptor, value))
+        descriptor = closure_constant_descriptor(value)
+        if descriptor is not None:
+            state.context.constants.setdefault(constant_name, (descriptor, value))
     # External arrays the callee references bind inside its inline scope,
     # deduplicated by qualified name across the whole program
     for reference_name, (qualified_name, descriptor, _, _) in closure.closure_arrays.items():
@@ -584,10 +583,11 @@ def _parse_callee(
     lowering state — it touches no context, emitter, or inference objects —
     so results are cacheable (and, later, parallelizable).
     """
+    from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
+
     from dace.frontend.python import preprocessing  # Deferred to keep rule import light
     from dace.frontend.python.nextgen.canonical.passes import default_passes
     from dace.frontend.python.nextgen.lowering import parse_cache
-    from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
 
     modules = {key: value.__name__ for key, value in callee_globals.items() if isinstance(value, types.ModuleType)}
     modules["builtins"] = ""
