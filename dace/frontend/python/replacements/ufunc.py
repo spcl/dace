@@ -3,18 +3,10 @@
 Contains replacements for NumPy ufuncs.
 """
 
-import ast
-import copy
-import functools
-import itertools
-import warnings
-from collections.abc import Sequence
-from numbers import Integral, Number
-from typing import Any
-
-import dace.frontend.python.memlet_parser as mem_parser
-import numpy as np
-import sympy as sp
+import dace  # noqa
+from dace.frontend.common import op_repository as oprepo
+from dace.frontend.python import astutils
+from dace.frontend.python.common import InvalidOperandTypes
 from dace.frontend.python.nested_call import NestedCall
 from dace.frontend.python.replacements.utils import (
     ProgramVisitor,
@@ -2220,9 +2212,8 @@ def _ndarray_any(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwa
 #  Descriptor inference for method reductions (schedule-tree frontend)   #
 # -------------------------------------------------------------------- #
 
-from dace.frontend.python.replacements.type_inference import _method_reduction_descriptor, scalar_operand_descriptor
-
 from dace.frontend.common.op_repository import infers_descriptor, infers_method_descriptor, infers_ufunc_descriptor
+from dace.frontend.python.replacements.type_inference import _method_reduction_descriptor, scalar_operand_descriptor
 
 
 def _clone_inferred_output(output):
@@ -2367,8 +2358,28 @@ def _infer_ufunc_descriptor(input_descs: dict[str, data.Data], ufunc_name: str, 
     if out_shape is None:
         return None
 
+    np_function = getattr(np, ufunc_name, None)
+    if np_function is None:
+        return None
     try:
-        sample_result = getattr(np, ufunc_name)(*sample_args)
+        sample_result = np_function(*sample_args)
+    except TypeError as error:
+        # NumPy is the oracle for the result type here, so its own refusal of
+        # these operand types (``numpy.fabs`` of a complex array) is a verdict
+        # on the program, not a shortfall of this inference. Reporting the
+        # call untyped would send it to a Python callback, where the same
+        # error is raised at run time across the C callback boundary -- it
+        # cannot propagate there, and the program continues with an unwritten
+        # result.
+        #
+        # Only for a real ufunc: called with the right number of NumPy scalars
+        # it can raise ``TypeError`` for nothing but the operand types, while
+        # an ordinary function (``numpy.clip``, not a ufunc in NumPy 2) may
+        # also be rejecting the call's shape, which is this inference's
+        # shortfall and not the program's.
+        if not isinstance(np_function, np.ufunc):
+            return None
+        raise InvalidOperandTypes(str(error)) from error
     except Exception:
         return None
 

@@ -51,18 +51,12 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import numpy
-from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, statement_io_sets
+from dace.frontend.python.common import InvalidOperandTypes
 from dace.frontend.python.nextgen.common import (
     UnsupportedFeatureError,
     normalize_qualname,
     registry_argument_value,
     supported_data_attribute,
-)
-from dace.frontend.python.nextgen.lowering.access import (
-    DataAccess,
-    nondegenerate_shape,
-    resolve_access,
-    scalar_read_expression,
 )
 from dace.frontend.python.nextgen.lowering.mechanisms import creation, elementwise, reduction, static_values, streams
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
@@ -74,6 +68,13 @@ from dace.sdfg.sdfg import InterstateEdge
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, statement_io_sets
+from dace.frontend.python.nextgen.lowering.access import (
+    DataAccess,
+    nondegenerate_shape,
+    resolve_access,
+    scalar_read_expression,
+)
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Full-reduction calls by registry-qualified name, mapped to their WCR ufunc.
@@ -2393,6 +2394,13 @@ def _expansion_viable(
     differentiates everything parsed up to its call site — and the scratch
     holds only the containers this one call names, so the trial would report
     a failure the real expansion never has.
+
+    :class:`InvalidOperandTypes` is exempt in the other direction: it says the
+    operand types are wrong for the operation *anywhere*, so no fallback can
+    succeed either. Reporting non-viability would hand the call to a Python
+    callback, which raises the very same error at run time -- across the C
+    callback boundary, where an exception cannot propagate and the program
+    proceeds with an unwritten result instead.
     """
     from dace.frontend.common import op_repository as oprepo  # Deferred: registry population needs replacements
 
@@ -2404,6 +2412,8 @@ def _expansion_viable(
     )
     try:
         result = function(shim, scratch, scratch_state, *arguments, **keywords)
+    except InvalidOperandTypes:
+        raise  # The program is wrong, not merely unrepresentable here (see below)
     except Exception:
         return False
     result = _unwrap_nested_call(result)
@@ -2519,6 +2529,8 @@ def _ufunc_expansion_viable(
     scratch, scratch_state, shim = _replacement_trial_scratch(data_arguments, state)
     try:
         result = function(shim, None, scratch, scratch_state, ufunc_name, list(arguments), dict(keywords))
+    except InvalidOperandTypes:
+        raise  # See :func:`_expansion_viable`
     except Exception:
         return False
     result = _unwrap_nested_call(result)

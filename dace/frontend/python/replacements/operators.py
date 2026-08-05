@@ -29,7 +29,7 @@ from dace import SDFG, Memlet, SDFGState, data, dtypes, subsets, symbolic
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.common.op_repository import infers_operator_descriptor
 from dace.frontend.python import astutils
-from dace.frontend.python.common import ListLiteral, StringLiteral, TupleLiteral
+from dace.frontend.python.common import InvalidOperandTypes, ListLiteral, StringLiteral, TupleLiteral
 
 numpy_version = np.lib.NumpyVersion(np.__version__)
 
@@ -259,7 +259,7 @@ def _result_type(
             operator in ("Fabs", "Cbrt", "Angles", "SignBit", "Spacing", "Modf", "Floor", "Ceil", "Trunc")
             and coarse_types[0] == 3
         ):
-            raise TypeError(f"ufunc '{operator}' not supported for complex input")
+            raise InvalidOperandTypes(f"ufunc '{operator}' not supported for complex input")
         elif operator in ("Ceil", "Floor", "Trunc") and coarse_types[0] < 2 and numpy_version < "2.1.0":
             restype = dtypes.float64
             casting[0] = cast_str(restype)
@@ -272,7 +272,7 @@ def _result_type(
             casting[0] = cast_str(restype)
         elif operator in ("Frexp"):
             if coarse_types[0] == 3:
-                raise TypeError(f"ufunc '{operator}' not supported for complex input")
+                raise InvalidOperandTypes(f"ufunc '{operator}' not supported for complex input")
             restype = [None, dtypes.int32]
             if coarse_types[0] < 2:
                 restype[0] = dtypes.float64
@@ -280,7 +280,7 @@ def _result_type(
             else:
                 restype[0] = datatypes[0]
         elif _is_op_bitwise(operator) and coarse_types[0] > 1:
-            raise TypeError(f"unsupported operand type for {operator}: '{datatypes[0]}'")
+            raise InvalidOperandTypes(f"unsupported operand type for {operator}: '{datatypes[0]}'")
         elif _is_op_boolean(operator):
             restype = dtypes.bool_
             if operator == "SignBit" and coarse_types[0] < 2:
@@ -339,7 +339,7 @@ def _result_type(
                 else:
                     restype = dtypes.complex128
             elif operator in ("Heaviside", "Arctan2", "Hypot") and max(type1, type2) == 3:
-                raise TypeError(f"ufunc '{operator}' not supported for complex input")
+                raise InvalidOperandTypes(f"ufunc '{operator}' not supported for complex input")
             elif operator in ("Heaviside", "Arctan2", "Hypot") and max(type1, type2) < 2:
                 restype = dtypes.float64
             # All other arithmetic operators and cases of the above operators
@@ -361,7 +361,7 @@ def _result_type(
 
             # Only integers may be arguments of bitwise and shifting operations
             if max(type1, type2) > 1:
-                raise TypeError(f"unsupported operand type(s) for {operator}: '{dtype1}' and '{dtype2}'")
+                raise InvalidOperandTypes(f"unsupported operand type(s) for {operator}: '{dtype1}' and '{dtype2}'")
             restype = np_result_type(dtypes_for_result)
             if dtype1 != restype:
                 left_cast = cast_str(restype)
@@ -373,7 +373,7 @@ def _result_type(
 
         elif operator in ("Gcd", "Lcm"):
             if max(type1, type2) > 1:
-                raise TypeError(f"unsupported operand type(s) for {operator}: '{dtype1}' and '{dtype2}'")
+                raise InvalidOperandTypes(f"unsupported operand type(s) for {operator}: '{dtype1}' and '{dtype2}'")
             restype = np_result_type(dtypes_for_result)
             if dtype1 != restype:
                 left_cast = cast_str(restype)
@@ -382,7 +382,7 @@ def _result_type(
 
         elif operator and operator in ("CopySign", "NextAfter"):
             if max(type1, type2) > 2:
-                raise TypeError(f"unsupported operand type(s) for {operator}: '{dtype1}' and '{dtype2}'")
+                raise InvalidOperandTypes(f"unsupported operand type(s) for {operator}: '{dtype1}' and '{dtype2}'")
             if max(type1, type2) < 2:
                 restype = dtypes.float64
             else:
@@ -394,7 +394,7 @@ def _result_type(
 
         elif operator and operator in ("Ldexp"):
             if max(type1, type2) > 2 or type2 > 1:
-                raise TypeError(f"unsupported operand type(s) for {operator}: '{dtype1}' and '{dtype2}'")
+                raise InvalidOperandTypes(f"unsupported operand type(s) for {operator}: '{dtype1}' and '{dtype2}'")
             if type1 < 2:
                 restype = dtypes.float64
                 left_cast = cast_str(restype)

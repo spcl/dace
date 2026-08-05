@@ -34,7 +34,14 @@ import numbers
 from typing import Any
 
 import numpy
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
+from dace.sdfg.sdfg import InterstateEdge
+
+from dace import data, dtypes, subsets, symbolic
+from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering import dispatch
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     lower_indirect_write,
@@ -44,13 +51,6 @@ from dace.frontend.python.nextgen.lowering.access import (
 )
 from dace.frontend.python.nextgen.lowering.mechanisms import conflict, static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg.sdfg import InterstateEdge
-
-from dace import data, dtypes, subsets, symbolic
-from dace.frontend.python import astutils
-from dace.frontend.python.nextgen.lowering import dispatch
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.inference import Inferred
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -921,6 +921,17 @@ def prepare_name_target(
             # the name to a fresh scalar of the literal's own type instead left
             # the branches of an if/elif/else disagreeing on both the container
             # and its dtype, and the whole chain fell back.
+            return DataAccess(binding.container, subsets.Range.from_array(existing), existing)
+
+    if binding is not None and binding.kind == "container" and getattr(statement, "augmented_op", None) is not None:
+        existing = state.context.containers[binding.container]
+        if _writable_as(existing, result_descriptor):
+            # An augmented assignment READS its target in the same statement,
+            # so the name cannot be rebound: the read resolves to whichever
+            # container the name ends up bound to, and a fresh one holds
+            # nothing. Python and NumPy define the form as an in-place update
+            # anyway -- ``B **= A`` on an int64 ``B`` stays int64 however the
+            # right-hand side promotes -- so the value converts on the way in.
             return DataAccess(binding.container, subsets.Range.from_array(existing), existing)
 
     container_name = state.context.add_container(target.id, result_descriptor)
