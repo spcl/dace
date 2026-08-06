@@ -14,13 +14,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from dace.frontend.python.nextgen.semantics.values import StaticSequence
-
-from dace import data, dtypes, symbolic
 from dace.frontend.python.nextgen.common import FrontendError
 from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
-from dace.frontend.python.nextgen.semantics import structures as structure_support
+from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.sdfg import NestedDict
+
+from dace import data, dtypes, symbolic
+from dace.frontend.python.nextgen.semantics import structures as structure_support
 
 
 @dataclass
@@ -113,6 +113,16 @@ class ProgramContext:
         #: them; they are not program globals under that name, and no other
         #: stage can recover the callable from the name alone.
         self.callback_callables: dict[str, Any] = {}
+
+        #: Containers holding the result of a CALL whose return type could not
+        #: be inferred and which no annotation declared. They are ``pyobject``
+        #: like any other opaque value, but unlike a dict literal or a binding
+        #: the join merge gave up on, the user can fix them -- by annotating
+        #: the binding or hinting the callee's return type -- so a use that
+        #: needs a real type is reported against them rather than deferred to
+        #: the interpreter. See
+        #: :mod:`~dace.frontend.python.nextgen.lowering.mechanisms.opaque_values`.
+        self.untyped_call_results: set[str] = set()
 
         #: Source-name binding table.
         self.bindings: dict[str, Binding] = {}
