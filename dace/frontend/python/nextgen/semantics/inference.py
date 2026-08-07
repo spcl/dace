@@ -22,6 +22,9 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import numpy
+
+from dace import data, dtypes, symbolic
+from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError, InvalidProgram
 from dace.frontend.python.memlet_parser import MemletExpr, ParseMemlet
 from dace.frontend.python.nextgen.common import (
@@ -30,13 +33,10 @@ from dace.frontend.python.nextgen.common import (
     registry_argument_value,
     supported_data_attribute,
 )
-from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, reverse_normalized, substitute_slots
-from dace.frontend.python.nextgen.semantics.values import StaticSequence
-
-from dace import data, dtypes, symbolic
-from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.semantics import values
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
+from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, reverse_normalized, substitute_slots
+from dace.frontend.python.nextgen.semantics.values import StaticSequence
 
 #: Comparison and boolean operators always produce booleans.
 _BOOLEAN_OPS = (ast.Compare, ast.BoolOp)
@@ -74,9 +74,8 @@ def _attribute_value(descriptor: data.Data, attr_name: str) -> Any:
     frontend change.
     """
     from dace.frontend.common import op_repository as oprepo  # Deferred: registry population
-    from dace.sdfg.sdfg import SDFG
-
     from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import ReplacementVisitorShim
+    from dace.sdfg.sdfg import SDFG
 
     function = oprepo.Replacements.get_attribute(type(descriptor), attr_name)
     if function is None:
@@ -909,6 +908,14 @@ class InferenceService:
             # to report one instead of refusing it.
             return ParseMemlet(self._shim, defined, node, partial_boolean_index=True), index_types
         except UnsupportedFeatureError:
+            raise
+        except InvalidProgram:
+            # A deliberate refusal, not a parse that happened to fail. Turning
+            # it into "unsupported" sends the access to a Python callback,
+            # which computes a DIFFERENT answer -- the whole reason the access
+            # was refused -- and reports nothing. Note this is narrower than
+            # DaceSyntaxError: the shared memlet parser raises that for
+            # spellings ("A.flat", "A.T") the caller does go on to handle.
             raise
         except Exception as error:
             raise UnsupportedFeatureError(

@@ -5,9 +5,8 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
-from dace.sdfg.sdfg import SDFG
-
 from dace import data
+from dace.sdfg.sdfg import SDFG
 
 if TYPE_CHECKING:
     from dace.sdfg.analysis.schedule_tree.treenodes import ScheduleTreeRoot
@@ -57,6 +56,22 @@ class InvalidOperandTypes(InvalidProgram, TypeError):
     The operand types of an operation are invalid, and no other spelling of the
     call could make them valid -- NumPy rejects the same call (``np.fabs`` of a
     complex array, ``&`` between floats).
+    """
+
+
+class InvalidSubscript(InvalidProgram, DaceSyntaxError):
+    """
+    A subscript that cannot be lowered correctly however it is spelled -- a
+    negative-step slice whose element count is not a compile-time value, whose
+    reversed indices there is consequently no way to form.
+
+    Both a :class:`DaceSyntaxError` (what a caller catching frontend refusals
+    already expects) and an :class:`InvalidProgram` (so the access-resolution
+    seam re-raises it instead of downgrading it to "unsupported", which would
+    send the subscript to a Python callback that computes a DIFFERENT answer).
+    The shared memlet parser raises plain ``DaceSyntaxError`` for spellings the
+    frontend does go on to handle another way, so the marker -- not the class
+    alone -- is what distinguishes a deliberate refusal.
     """
 
 
