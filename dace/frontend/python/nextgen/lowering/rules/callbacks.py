@@ -23,13 +23,13 @@ import warnings
 from collections.abc import Sequence
 
 from dace.config import Config
-from dace.frontend.python.common import DaceSyntaxError
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.properties import CodeBlock
 
 from dace import data, dtypes
 from dace.frontend.python import astutils
+from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -250,7 +250,11 @@ def _sequence_expression(sequence) -> ast.expr | None:
     """The list/tuple display a compile-time sequence denotes, or None if its
     elements are not expressions this can rebuild."""
     elements = getattr(sequence, "elements", None)
-    if not elements:
+    # An EMPTY sequence is still a sequence: ``c = []`` denotes ``[]``, and
+    # rebuilding it is what makes ``len(c)`` work in the interpreter. Treating
+    # it as "nothing to expand" left the name undefined in the callback, which
+    # then raised NameError where nothing could see it.
+    if elements is None:
         return None
     rebuilt = []
     for element in elements:
