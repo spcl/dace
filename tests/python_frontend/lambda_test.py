@@ -30,7 +30,6 @@ def test_inline_lambda_tasklet():
     assert np.allclose(A, B + C)
 
 
-@pytest.mark.skip("Syntax is not yet supported")
 def test_inline_lambda_scalar():
 
     @dace.program
@@ -46,7 +45,6 @@ def test_inline_lambda_scalar():
     assert np.allclose(A, B + C)
 
 
-@pytest.mark.skip("Syntax is not yet supported")
 def test_inline_lambda_array():
 
     @dace.program
@@ -61,7 +59,6 @@ def test_inline_lambda_array():
     assert np.allclose(A, B + C)
 
 
-@pytest.mark.skip("Syntax is not yet supported")
 def test_lambda_global():
     f = lambda a, b: a + b
 
@@ -220,8 +217,8 @@ def test_reduction_rejects_nested_sdfg(as_sdfg):
 
 if __name__ == "__main__":
     test_inline_lambda_tasklet()
-    # test_inline_lambda_scalar()
-    # test_inline_lambda_array()
-    # test_lambda_global()
+    test_inline_lambda_scalar()
+    test_inline_lambda_array()
+    test_lambda_global()
     # test_lambda_call_jit()
     # test_lambda_nested_call()
