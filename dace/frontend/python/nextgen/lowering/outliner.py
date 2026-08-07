@@ -66,11 +66,23 @@ class CallbackOutliner:
 
     @staticmethod
     def outline(
-        body: CallbackBody, *, callback_name: str, input_names: Sequence[str], output_names: Sequence[str]
+        body: CallbackBody,
+        *,
+        callback_name: str,
+        input_names: Sequence[str],
+        output_names: Sequence[str],
+        symbol_names: Sequence[str] = (),
     ) -> tuple[CodeBlock, CodeBlock]:
-        """Build outlined function and call-site scaffolding for ``body``."""
+        """
+        Build outlined function and call-site scaffolding for ``body``.
+
+        :param symbol_names: Symbols the body reads. They become trailing
+                             parameters, passed by value, since a symbol has no
+                             container to connect.
+        """
         input_names = list(input_names)
         output_names = list(output_names)
+        parameters = input_names + [name for name in symbol_names if name not in input_names]
         function_body = CallbackOutliner._body_nodes(body)
         if output_names:
             returned = ast.Name(id=output_names[0], ctx=ast.Load())
@@ -82,7 +94,7 @@ class CallbackOutliner:
             name=callback_name,
             args=ast.arguments(
                 posonlyargs=[],
-                args=[ast.arg(arg=name) for name in input_names],
+                args=[ast.arg(arg=name) for name in parameters],
                 vararg=None,
                 kwonlyargs=[],
                 kw_defaults=[],
@@ -96,7 +108,7 @@ class CallbackOutliner:
 
         call_expr = ast.Call(
             func=ast.Name(id=callback_name, ctx=ast.Load()),
-            args=[ast.Name(id=name, ctx=ast.Load()) for name in input_names],
+            args=[ast.Name(id=name, ctx=ast.Load()) for name in parameters],
             keywords=[],
         )
         if not output_names:

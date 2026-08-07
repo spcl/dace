@@ -746,6 +746,11 @@ class PythonCallbackNode(ScheduleTreeNode):
     reason: str
     input_names: list[str] = field(default_factory=list)
     output_names: list[str] = field(default_factory=list)
+    #: Symbols the body reads. A symbol has no container to connect, so its
+    #: VALUE is passed to the callback as an extra scalar argument -- without
+    #: which a body that reads, say, a surrounding loop's variable raises
+    #: ``NameError`` inside the interpreter, where it cannot propagate.
+    symbol_names: list[str] = field(default_factory=list)
     outlined_function_name: str | None = None
     outlined_function_code: CodeBlock | None = None
     outlined_call_code: CodeBlock | None = None
