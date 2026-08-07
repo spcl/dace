@@ -31,8 +31,6 @@ import ast
 import builtins
 import operator
 
-from dace.frontend.python import astutils, iterators
-from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.cpa import (
     CANONICAL_LEAVES,
     ExplicitConsume,
@@ -40,6 +38,9 @@ from dace.frontend.python.nextgen.canonical.cpa import (
     NamedRegionStmt,
     OpaqueStmt,
 )
+
+from dace.frontend.python import astutils, iterators
+from dace.frontend.python.nextgen.canonical import cpa
 
 _TERMINAL_STMTS = (ast.Break, ast.Continue, ast.Pass)
 
@@ -431,9 +432,9 @@ class InlineLambdas(_BodyTransformer):
         _drop_unused_bindings(tree, definitions)
         return tree
 
-    def _collect(self, tree: ast.FunctionDef) -> Dict[str, ast.Lambda]:
+    def _collect(self, tree: ast.FunctionDef) -> dict[str, ast.Lambda]:
         """Names bound exactly once, to an inlinable lambda."""
-        assignment_counts: Dict[str, int] = {}
+        assignment_counts: dict[str, int] = {}
         for node in ast.walk(tree):
             if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.NamedExpr)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -446,7 +447,7 @@ class InlineLambdas(_BodyTransformer):
                     if isinstance(name, ast.Name):
                         assignment_counts[name.id] = assignment_counts.get(name.id, 0) + 1
 
-        definitions: Dict[str, ast.Lambda] = {}
+        definitions: dict[str, ast.Lambda] = {}
         for node in ast.walk(tree):
             if not (
                 isinstance(node, ast.Assign)
@@ -474,7 +475,7 @@ def _is_inlinable_lambda(node: ast.Lambda) -> bool:
     )
 
 
-def _drop_unused_bindings(tree: ast.FunctionDef, definitions: Dict[str, ast.Lambda]) -> None:
+def _drop_unused_bindings(tree: ast.FunctionDef, definitions: dict[str, ast.Lambda]) -> None:
     """Remove ``name = lambda ...`` statements whose name nothing reads now."""
     still_read = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
     removable = {name for name in definitions if name not in still_read}
@@ -498,7 +499,7 @@ def _drop_unused_bindings(tree: ast.FunctionDef, definitions: Dict[str, ast.Lamb
 class _LambdaSubstituter(ast.NodeTransformer):
     """Beta-reduce calls to the collected lambdas, innermost first."""
 
-    def __init__(self, definitions: Dict[str, ast.Lambda]) -> None:
+    def __init__(self, definitions: dict[str, ast.Lambda]) -> None:
         self.definitions = definitions
 
     def visit_Call(self, node: ast.Call) -> ast.expr:
@@ -516,7 +517,7 @@ class _LambdaSubstituter(ast.NodeTransformer):
         return ast.copy_location(substituted, node)
 
 
-def _substitute_parameters(body: ast.expr, bindings: Dict[str, ast.expr]) -> ast.expr:
+def _substitute_parameters(body: ast.expr, bindings: dict[str, ast.expr]) -> ast.expr:
     """Replace a lambda's parameter reads with the call's argument expressions."""
 
     class _Substituter(ast.NodeTransformer):
