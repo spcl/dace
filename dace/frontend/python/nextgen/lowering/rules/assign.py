@@ -35,13 +35,16 @@ import numbers
 from typing import Any
 
 import numpy
+from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.mechanisms import conflict, static_values
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
+from dace.sdfg.sdfg import InterstateEdge
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
-from dace.frontend.python.common import DaceSyntaxError
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import dispatch
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
@@ -50,12 +53,9 @@ from dace.frontend.python.nextgen.lowering.access import (
     resolve_access,
     scalar_read_expression,
 )
-from dace.frontend.python.nextgen.lowering.mechanisms import conflict, static_values
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.inference import Inferred, is_none_literal
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.sdfg import InterstateEdge
 
 
 def _aliasing_required(statement: ast.stmt) -> bool:
@@ -717,6 +717,7 @@ def _lower_subscript_assign(
         ):
             # A plain memlet copy cannot reverse a traversal, so a reversed
             # access on either side falls through to the elementwise map.
+            source_access = _buffer_overlapping_source(source_access, target_access, state)
             state.emitter.emit(
                 tn.CopyNode(
                     target=target_access.container,
@@ -728,6 +729,46 @@ def _lower_subscript_assign(
             return
 
     dispatch.lower_computation(target_access, value, statement, state)
+
+
+def _buffer_overlapping_source(source: DataAccess, target: DataAccess, state: LoweringState) -> DataAccess:
+    """
+    Read the source of a copy into a temporary first, when it is a subset of
+    the same container the copy writes and the two ranges may overlap.
+
+    ``q[3 + j, 4 + i, 0:3] = q[3 - i + 1, 4 + j, 1:4]`` reads and writes ``q``
+    over ranges that share elements, and NumPy evaluates the whole right-hand
+    side before assigning any of it. A memlet copy has no such ordering, so
+    element 2 could be read after element 1's write has already replaced it.
+    Staging the read makes the ordering explicit.
+
+    Only a copy that may overlap is buffered: a subset the copy provably does
+    not write (``q[..., 0:3] = q[..., 3:6]``) is copied directly, since a
+    temporary there costs a round trip through memory for nothing. Overlap is
+    decided conservatively, because the ranges are usually symbolic -- anything
+    :func:`~dace.subsets.intersects` cannot rule out is treated as overlapping.
+
+    :param source: The access the copy reads.
+    :param target: The access the copy writes.
+    :param state: The lowering state to emit the staging copy into.
+    :return: The access to read from: ``source`` itself, or the temporary.
+    """
+    if source.container != target.container:
+        return source
+    if subsets.intersects(source.subset, target.subset) is False:
+        return source
+    staged_descriptor = data.Array(source.descriptor.dtype, nondegenerate_shape(source.subset) or [1])
+    staged_descriptor.transient = True
+    staged = state.context.add_container("__selfcopy", staged_descriptor)
+    state.emitter.emit(
+        tn.CopyNode(
+            target=staged,
+            memlet=Memlet(
+                data=source.container, subset=source.subset, other_subset=subsets.Range.from_array(staged_descriptor)
+            ),
+        )
+    )
+    return DataAccess(staged, subsets.Range.from_array(staged_descriptor), staged_descriptor)
 
 
 def _lower_advanced_index_write(
