@@ -13,10 +13,6 @@ import ast
 import numbers
 
 import numpy
-from dace.frontend.python.common import DaceSyntaxError
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.mechanisms import opaque_values, static_values
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -24,8 +20,12 @@ from dace.sdfg.state import LoopRegion
 
 from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils, iterators
+from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical import cpa
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
+from dace.frontend.python.nextgen.lowering.mechanisms import opaque_values, static_values
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -244,7 +244,16 @@ def _loop_instability(before: BindingSnapshot, state: LoweringState, owned_names
 
 def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
     source_name = statement.target.id
-    start, stop, step = (astutils.unparse(resolve_symbol_names(argument, state)) for argument in statement.iter.args)
+    # Canonicalization hoists a compound range argument (``range(2 * N)`` becomes
+    # ``__anf0 = 2 * N; range(__anf0)``), so fold such temporaries back to their
+    # symbolic value before the bound is unparsed -- otherwise the loop condition
+    # names a container, and every analysis that reads the bound (work/depth,
+    # scalar promotion) sees an opaque free symbol instead of ``2 * N``. A bound
+    # the program computes at run time does not fold and keeps its data read.
+    start, stop, step = (
+        astutils.unparse(resolve_symbol_names(_fold_symbolic_temporaries(argument, state), state))
+        for argument in statement.iter.args
+    )
     comparator = "<"
     try:
         if (symbolic.pystr_to_symbolic(step) < 0) == True:
