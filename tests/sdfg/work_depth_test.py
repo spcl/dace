@@ -18,15 +18,14 @@ from dace.sdfg.performance_evaluation.work_depth import (
     get_tasklet_work_depth,
     parse_assumptions,
 )
-from dace.sdfg.state import LoopRegion
+from pytest import raises
+
+import dace as dc
+from dace import symbolic
+from dace.frontend.python.parser import DaceProgram
 from dace.sdfg.utils import inline_control_flow_regions
-from dace.symbolic import SymbolicType, pystr_to_symbolic, simplify
 from dace.transformation.dataflow import MapExpansion
 from dace.transformation.interstate import NestSDFG
-
-N = dace.symbol("N")
-M = dace.symbol("M")
-K = dace.symbol("K")
 
 
 @dace.program
@@ -250,12 +249,15 @@ work_depth_test_cases: dict[str, tuple[DaceProgram, tuple[SymbolicType, Symbolic
 }
 
 
-def assert_symbolically_equal(res: sp.Expr, correct: sp.Expr) -> None:
-    """Assert that an analysis result is exactly the expected value, whatever shape sympy left it in."""
-    # sympy.simplify is not idempotent on logs of composite integers (log(456)/log(2) and
-    # 3 + log(57)/log(2) map to each other), so the shape of a result depends on how many times the
-    # traversal simplified it, which in turn depends on the SDFG's state count. Compare values.
-    assert res.expand() == correct.expand() or simplify(res - correct) == 0
+def _canonical_exec_counts(pair):
+    """
+    Renumber ``num_execs_*`` symbols by order of name, so two results that differ
+    only in which state produced each unbounded-loop counter compare equal. Two
+    different counters still map to two different symbols.
+    """
+    names = sorted({s.name for expr in pair for s in sp.sympify(expr).free_symbols if s.name.startswith("num_execs_")})
+    reps = {sp.Symbol(name): sp.Symbol(f"__exec{index}") for index, name in enumerate(names)}
+    return tuple(sp.sympify(expr).subs(reps) for expr in pair)
 
 
 @pytest.mark.parametrize("test_name", list(work_depth_test_cases.keys()))
@@ -275,9 +277,20 @@ def test_work_depth(test_name):
 
     analyze_sdfg(sdfg, w_d_map, get_tasklet_work_depth, [], False)
     res = w_d_map[get_uuid(sdfg)]
-    correct = (pystr_to_symbolic(correct[0]), pystr_to_symbolic(correct[1]))
-    assert_symbolically_equal(res[0], correct[0])
-    assert_symbolically_equal(res[1], correct[1])
+    # substitue each symbol without assumptions.
+    # We do this since sp.Symbol('N') == Sp.Symbol('N', positive=True) --> False.
+    reps = {s: sp.Symbol(s.name) for s in (res[0].free_symbols | res[1].free_symbols)}
+    res = (res[0].subs(reps), res[1].subs(reps))
+    reps = {s: sp.Symbol(s.name) for s in (sp.sympify(correct[0]).free_symbols | sp.sympify(correct[1]).free_symbols)}
+    correct = (sp.sympify(correct[0]).subs(reps), sp.sympify(correct[1]).subs(reps))
+    # An unbounded loop contributes an opaque "number of executions" symbol whose
+    # numeric suffix indexes the state that produced it. That index depends on how
+    # many states the frontend emitted, not on the work/depth analysis, so compare
+    # modulo the numbering -- distinct unknowns stay distinct.
+    res = _canonical_exec_counts(res)
+    correct = _canonical_exec_counts(correct)
+    # check result
+    assert correct == res
 
 
 # (sdfg, expected_avg_par)
