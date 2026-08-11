@@ -15,18 +15,18 @@ import copy
 import types
 from typing import Any
 
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.utils import prod
-
-from dace import data, subsets, symbolic
-from dace.frontend.python import astutils
 from dace.frontend.python.common import closure_constant_descriptor, interpreter_callable
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
-from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg.sdfg import InterstateEdge
+from dace.utils import prod
+
+from dace import data, subsets, symbolic
+from dace.frontend.python import astutils
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
 def lower_call_assign(statement: ast.Assign, state: LoweringState) -> None:
@@ -144,7 +144,15 @@ def lower_nested_call(
     # call scope, so the callee body (and the shapes of anything it allocates)
     # can use them (see ``_map_symbol_keywords``).
     for symbol_name, source_container in pending_symbols:
-        assignment = f"{source_container}[0]"
+        # A Scalar generates as a value rather than a pointer, so subscripting
+        # it does not compile -- the same array-versus-scalar distinction
+        # ``access.scalar_read_expression`` draws, and that the classic frontend
+        # draws in ``newast.ProgramVisitor._parse_sdfg_call``.
+        source_descriptor = state.context.containers.get(source_container)
+        if isinstance(source_descriptor, data.Scalar):
+            assignment = source_container
+        else:
+            assignment = f"{source_container}[0]"
         state.emitter.emit(
             tn.AssignNode(
                 name=symbol_name,
@@ -611,10 +619,11 @@ def _parse_callee(
     lowering state — it touches no context, emitter, or inference objects —
     so results are cacheable (and, later, parallelizable).
     """
+    from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
+
     from dace.frontend.python import preprocessing  # Deferred to keep rule import light
     from dace.frontend.python.nextgen.canonical.passes import default_passes
     from dace.frontend.python.nextgen.lowering import parse_cache
-    from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
 
     modules = {key: value.__name__ for key, value in callee_globals.items() if isinstance(value, types.ModuleType)}
     modules["builtins"] = ""
