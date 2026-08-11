@@ -14,17 +14,6 @@ from dace.frontend.python.astutils import negate_expr
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.replace import replace_datadesc_names
-from dace.transformation.helpers import unsqueeze_memlet
-
-import dace
-from dace import data, subsets, symbolic
-from dace.frontend.python.astutils import negate_expr
-from dace.sdfg import graph as gr
-from dace.sdfg import nodes as nd
-from dace.sdfg import utils as sdutil
-from dace.sdfg.analysis.schedule_tree import passes as stpasses
-from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import (
     ConditionalBlock,
     ControlFlowBlock,
@@ -36,7 +25,18 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
+from dace.transformation.helpers import unsqueeze_memlet
 from dace.transformation.passes.analysis import StateReachability
+
+import dace
+from dace import data, subsets, symbolic
+from dace.frontend.python.astutils import negate_expr
+from dace.sdfg import graph as gr
+from dace.sdfg import nodes as nd
+from dace.sdfg import utils as sdutil
+from dace.sdfg.analysis.schedule_tree import passes as stpasses
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.sdfg import SDFG, InterstateEdge
 
 NODE_TO_SCOPE_TYPE = {
     dace.nodes.MapEntry: tn.MapScope,
@@ -370,8 +370,16 @@ def _prepare_schedule_tree_edges(
 
         # Part of a memlet path - only consider innermost memlets
         mtree = state.memlet_tree(edge)
-        all_edges = set(mtree)
-        leaves = set(mtree.leaves())
+        all_edges = set(e for e in mtree)
+        # ``leaves()`` descends from the node it is called on, and
+        # ``memlet_tree`` returns the tree positioned AT the queried edge --
+        # while iterating it yields the WHOLE tree. Taking the leaves from the
+        # queried edge alone therefore put every sibling leaf into
+        # ``edges_to_ignore``, and those edges never got a node. Two dynamic
+        # map ranges fed from one map-entry connector (``A_row[i]`` and
+        # ``A_row[i + 1]`` through ``OUT_A_row``) lost one of the two copies,
+        # leaving a range bound nothing defined. Start from the root.
+        leaves = set(mtree.root().leaves())
         edges_to_ignore.update(all_edges - leaves)
 
         # For every tree leaf, create a copy/view/reference set node as necessary
