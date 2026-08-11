@@ -12,20 +12,20 @@ registry entries all converge here.
 import ast
 import re
 
+from dace.frontend.python.common import InvalidProgram
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.replacements.utils import sym_type
 from dace.memlet import Memlet
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
-from dace.frontend.python.common import InvalidProgram
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indexed_subset,
     resolve_access,
     substitute_data_operands,
 )
-from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.inference import broadcast_shapes
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -320,7 +320,8 @@ def emit_elementwise(
 
     # Array result: elementwise map over the dimensions that actually iterate
     map_range = subsets.Range([(0, size - 1, 1) for _, size in iterating])
-    map_node = nodes.MapEntry(nodes.Map(f"map_{line}", [param for param, _ in iterating], map_range))
+    map_label = state.context.fresh_map_label(line)
+    map_node = nodes.MapEntry(nodes.Map(map_label, [param for param, _ in iterating], map_range))
     if _is_thread_local(target, state):
         # A thread-local destination is a DIFFERENT array in every thread, so a
         # parallel map leaves each one holding only the slice of the result its

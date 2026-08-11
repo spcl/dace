@@ -13,6 +13,9 @@ import ast
 import numbers
 
 import numpy
+from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -20,12 +23,9 @@ from dace.sdfg.state import LoopRegion
 
 from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils, iterators
-from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical import cpa
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
 from dace.frontend.python.nextgen.lowering.mechanisms import opaque_values, static_values
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -311,7 +311,7 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
     # places them right before the map.
     for dynamic_input in dynamic_inputs:
         state.emitter.emit(dynamic_input)
-    map_ = nodes.Map(f"map_{statement.lineno}", params, subsets.Range(ranges))
+    map_ = nodes.Map(state.context.fresh_map_label(statement.lineno), params, subsets.Range(ranges))
     if schedule is not None:
         map_.schedule = schedule
     map_node = nodes.MapEntry(map_)
