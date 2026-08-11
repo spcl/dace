@@ -2050,6 +2050,7 @@ def _lower_replacement_call(
         return False
     written: DataAccess | None = target_access
     copy_out = False
+    target_is_standin = False
     if target_access is None and target is None:
         # No frontend-declared target container to write into (a bare
         # statement): the schedule tree still requires a registered
@@ -2070,6 +2071,7 @@ def _lower_replacement_call(
         )
         if target_container is None:
             return False
+        target_is_standin = True
     else:
         if written is None:
             written = _call_target_access(target, inferred, statement, state)
@@ -2084,6 +2086,7 @@ def _lower_replacement_call(
             receiver=receiver,
             receiver_object=receiver_object,
             target_preexisting=_writes_a_preexisting_target(target, copy_out),
+            target_is_standin=target_is_standin,
         )
     )
     _apply_self_descriptor_side_effect(name, receiver, receiver_object, arguments, keywords, state)
