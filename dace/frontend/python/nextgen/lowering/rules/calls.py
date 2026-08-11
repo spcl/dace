@@ -15,18 +15,18 @@ import copy
 import types
 from typing import Any
 
-from dace.frontend.python.common import closure_constant_descriptor, interpreter_callable
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
-from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg.sdfg import InterstateEdge
 from dace.utils import prod
 
 from dace import data, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.common import closure_constant_descriptor, interpreter_callable
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
+from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.sdfg.sdfg import InterstateEdge
 
 
 def lower_call_assign(statement: ast.Assign, state: LoweringState) -> None:
@@ -91,7 +91,7 @@ def lower_nested_call(
                 category="inline-fallback:no-sdfg",
             )
             return
-        _lower_sdfg_call(target, call, sdfg, statement, state)
+        _lower_sdfg_call(target, call, sdfg, statement, state, callee)
         return
 
     if callee.f in state.context.inline_stack:
@@ -611,11 +611,10 @@ def _parse_callee(
     lowering state — it touches no context, emitter, or inference objects —
     so results are cacheable (and, later, parallelizable).
     """
-    from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
-
     from dace.frontend.python import preprocessing  # Deferred to keep rule import light
     from dace.frontend.python.nextgen.canonical.passes import default_passes
     from dace.frontend.python.nextgen.lowering import parse_cache
+    from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
 
     modules = {key: value.__name__ for key, value in callee_globals.items() if isinstance(value, types.ModuleType)}
     modules["builtins"] = ""
@@ -834,20 +833,31 @@ def _convertible_to_sdfg(callee: Any, call: ast.Call, state: LoweringState) -> A
     """
     from dace.sdfg import SDFG
 
+    if not hasattr(callee, "__sdfg__"):
+        return None
+
+    # Failing to resolve the arguments means this call site cannot describe the
+    # callee, not that the callee is broken: stay silent and let the caller fall
+    # back to a callback.
     try:
-        arguments = [_sdfg_call_argument(argument, state) for argument in call.args]
+        arguments = [_sdfg_convertible_argument(argument, state) for argument in call.args]
         keywords = {
-            keyword.arg: _sdfg_call_argument(keyword.value, state)
+            keyword.arg: _sdfg_convertible_argument(keyword.value, state)
             for keyword in call.keywords
             if keyword.arg is not None
         }
-        sdfg = callee.__sdfg__(*arguments, **keywords)
     except Exception:
         return None
+
+    # An error raised by ``__sdfg__`` itself is the user's, and propagates the
+    # way the classic frontend propagates it (see ``newast.py``'s handling of
+    # ``raise_nested_parsing_errors``). Swallowing it here would silently
+    # downgrade the call to a Python callback and hide the real failure.
+    sdfg = callee.__sdfg__(*arguments, **keywords)
     return sdfg if isinstance(sdfg, SDFG) else None
 
 
-def _sdfg_call_argument(argument: ast.expr, state: LoweringState) -> Any:
+def _sdfg_convertible_argument(argument: ast.expr, state: LoweringState) -> Any:
     """The data descriptor (data arguments) or compile-time value
     (constant/symbolic arguments) an SDFG-convertible's ``__sdfg__`` sees."""
     inferred = state.inference.infer(argument)
@@ -878,8 +888,38 @@ def _sdfg_call_argument(argument: ast.expr, state: LoweringState) -> str:
     return astutils.unparse(argument)
 
 
+def _sdfg_positional_parameters(callee: Any, sdfg: Any) -> tuple[list[str | None], set[str]]:
+    """
+    The parameter names an SDFG callee's positional arguments bind to, in call
+    order, together with the names that are compile-time constants.
+
+    An SDFG-convertible may declare constant parameters through
+    ``__sdfg_signature__``. Those are baked into the SDFG it returns and so do
+    not appear in ``arg_names``, yet they still occupy a position in the call.
+    Zipping ``arg_names`` against the call's arguments directly would shift
+    every later argument left by one -- binding a data argument to the name of
+    a constant one, which then reaches
+    :meth:`~dace.sdfg.analysis.schedule_tree.tree_to_sdfg.ScheduleTreeToSDFG.
+    visit_SDFGCallNode` as a symbolic argument and is added as a symbol of an
+    SDFG that already holds a data descriptor under that name.
+
+    Constant positions are returned as ``None`` so that alignment is preserved.
+    """
+    constants: set[str] = set()
+    signature = getattr(callee, "__sdfg_signature__", None)
+    if signature is not None:
+        try:
+            names, constant_names = signature()
+        except Exception:
+            names, constant_names = None, None
+        if names is not None:
+            constants = set(constant_names or ())
+            return [None if name in constants else name for name in names], constants
+    return list(getattr(sdfg, "arg_names", None) or []), constants
+
+
 def _lower_sdfg_call(
-    target: ast.expr | None, call: ast.Call, sdfg: Any, statement: ast.stmt, state: LoweringState
+    target: ast.expr | None, call: ast.Call, sdfg: Any, statement: ast.stmt, state: LoweringState, callee: Any = None
 ) -> None:
     """
     Emit an explicit :class:`SDFGCallNode` for an SDFG-valued callee. The SDFG
@@ -889,11 +929,13 @@ def _lower_sdfg_call(
     from dace.frontend.python.nextgen.lowering.dispatch import fallback_to_callback
 
     arguments: dict[str, str] = {}
-    argument_names = list(getattr(sdfg, "arg_names", None) or [])
+    argument_names, constant_names = _sdfg_positional_parameters(callee, sdfg)
     for name, argument in zip(argument_names, call.args):
+        if name is None:  # A compile-time argument, already baked into the SDFG
+            continue
         arguments[name] = _sdfg_call_argument(argument, state)
     for keyword in call.keywords:
-        if keyword.arg is not None:
+        if keyword.arg is not None and keyword.arg not in constant_names:
             arguments[keyword.arg] = _sdfg_call_argument(keyword.value, state)
 
     return_targets: list[str] = []
