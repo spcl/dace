@@ -169,17 +169,19 @@ def _min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, in
 @oprepo.replaces_method("Array", "max")
 @oprepo.replaces_method("Scalar", "max")
 @oprepo.replaces_method("View", "max")
-def _ndarray_max(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwargs: dict[str, Any] = None) -> str:
-    kwargs = kwargs or dict(axis=None)
-    return implement_ufunc_reduce(pv, None, sdfg, state, "maximum", [arr], kwargs)[0]
+def _ndarray_max(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, axis=None, **kwargs) -> str:
+    from dace.frontend.python.replacements.ufunc import implement_ufunc_reduce  # Avoid import loop
+
+    return implement_ufunc_reduce(pv, None, sdfg, state, "maximum", [arr], dict(axis=axis, **kwargs))[0]
 
 
 @oprepo.replaces_method("Array", "min")
 @oprepo.replaces_method("Scalar", "min")
 @oprepo.replaces_method("View", "min")
-def _ndarray_min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, kwargs: dict[str, Any] = None) -> str:
-    kwargs = kwargs or dict(axis=None)
-    return implement_ufunc_reduce(pv, None, sdfg, state, "minimum", [arr], kwargs)[0]
+def _ndarray_min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, axis=None, **kwargs) -> str:
+    from dace.frontend.python.replacements.ufunc import implement_ufunc_reduce  # Avoid import loop
+
+    return implement_ufunc_reduce(pv, None, sdfg, state, "minimum", [arr], dict(axis=axis, **kwargs))[0]
 
 
 def _minmax2(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, b: str, ismin=True):
@@ -286,9 +288,8 @@ def _argminmax(
     result_type: dtypes.typeclass = dtypes.int32,
     return_both: bool = False,
 ):
-    from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
-
     from dace.frontend.python.replacements.array_manipulation import flat  # Avoid import loop
+    from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
 
     nest = NestedCall(pv, sdfg, state)
 
@@ -411,13 +412,12 @@ def _ndarray_argmin(
 #  Descriptor inference for reductions (schedule-tree frontend)          #
 # -------------------------------------------------------------------- #
 
+from dace.frontend.common.op_repository import infers_descriptor, infers_method_descriptor
 from dace.frontend.python.replacements.type_inference import (
     _get_desc,
     _method_reduction_descriptor,
     _reduction_descriptor,
 )
-
-from dace.frontend.common.op_repository import infers_descriptor, infers_method_descriptor
 
 
 def _infer_basic_reduction(input_descs, arr, axis=None, **_kw):
