@@ -16,7 +16,6 @@ import inspect
 import types
 from typing import Any
 
-from dace.frontend.python.common import closure_constant_descriptor, interpreter_callable
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
@@ -27,6 +26,7 @@ from dace.utils import prod
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.common import closure_constant_descriptor, interpreter_callable
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -181,7 +181,7 @@ def lower_nested_call(
         call=tn.FrontendFunctionCall(callee_name=callee.name, arguments=argument_labels), children=[]
     )
     with state.context.inline_scope(
-        callee.f, parameter_bindings, callee_globals, return_prefix, _annotated_return_dtype(callee)
+        callee.f, parameter_bindings, callee_globals, return_prefix, _annotated_return_dtype(callee), callee_body
     ) as return_names:
         with state.emitter.scope(scope):
             state.lower_body(callee_body)
