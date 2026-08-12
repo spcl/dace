@@ -4,12 +4,12 @@ import uuid
 
 import numpy as np
 import pytest
+from dace.library import change_default
+from dace.sdfg.state import FunctionCallRegion, NamedRegion
 
 import dace
 from dace import nodes as dace_nodes
 from dace.libraries import blas
-from dace.library import change_default
-from dace.sdfg.state import FunctionCallRegion, NamedRegion
 from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG, StateFusion
 
 W = dace.symbol("W")
@@ -365,7 +365,7 @@ def test_multistate_inline():
 
 def test_multistate_inline_samename():
 
-    @dace.program
+    @dace.program(inline=False)
     def nested(A: dace.float64[20]):
         for i in range(5):
             A[i + 1] += A[i]
