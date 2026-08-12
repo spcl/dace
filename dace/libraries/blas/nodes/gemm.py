@@ -25,6 +25,13 @@ def _is_complex(dtype):
         return dtype in [np.complex64, np.complex128]
 
 
+def _as_typeclass(dtype) -> dtypes.typeclass:
+    # Callers pass either a typeclass (as taken off a data descriptor) or a numpy scalar type.
+    if isinstance(dtype, dtypes.typeclass):
+        return dtype
+    return dace.dtype_to_typeclass(dtype)
+
+
 def _cast_to_dtype_str(value, dtype: dace.dtypes.typeclass) -> str:
     if _is_complex(dtype) and _is_complex(type(value)):
         raise ValueError("Cannot use complex beta with non-complex array")
@@ -32,9 +39,9 @@ def _cast_to_dtype_str(value, dtype: dace.dtypes.typeclass) -> str:
     if _is_complex(dtype):
         cast_value = complex(value)
 
-        return f"dace.{dace.dtype_to_typeclass(dtype).to_string()}({cast_value.real}, {cast_value.imag})"
+        return f"dace.{_as_typeclass(dtype).to_string()}({cast_value.real}, {cast_value.imag})"
     else:
-        return f"dace.{dace.dtype_to_typeclass(dtype).to_string()}({value})"
+        return f"dace.{_as_typeclass(dtype).to_string()}({value})"
 
 
 def _operand_window(edge, desc, shape, strides):
