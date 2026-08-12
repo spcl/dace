@@ -14,13 +14,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from dace.frontend.python.nextgen.common import FrontendError
 from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.sdfg import NestedDict
 
 from dace import data, dtypes, symbolic
 from dace.frontend.python.nextgen import provenance
+from dace.frontend.python.nextgen.common import FrontendError
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 
 
@@ -171,6 +171,12 @@ class ProgramContext:
         #: Prefix applied to materialized return containers (empty at top level,
         #: set by :meth:`inline_scope` while lowering an inlined callee).
         self.return_prefix: str = ""
+
+        #: Element type declared by the callee's ``-> dtype`` return annotation,
+        #: while lowering an inlined callee that has one (None otherwise). The
+        #: top-level program's annotation arrives through ``argtypes`` instead,
+        #: as a pre-registered ``__return`` container.
+        self.return_dtype: dtypes.typeclass | None = None
 
         #: Stack of function objects currently being inlined (recursion detection).
         self.inline_stack: list[Any] = []
@@ -446,7 +452,12 @@ class ProgramContext:
 
     @contextmanager
     def inline_scope(
-        self, function: Any, parameter_bindings: dict[str, str], callee_globals: dict[str, Any], return_prefix: str
+        self,
+        function: Any,
+        parameter_bindings: dict[str, str],
+        callee_globals: dict[str, Any],
+        return_prefix: str,
+        return_dtype: dtypes.typeclass | None = None,
     ) -> Iterator[list[str]]:
         """
         Establish a fresh binding scope for lowering an inlined callee into
@@ -460,6 +471,8 @@ class ProgramContext:
                                    repository container names.
         :param callee_globals: The callee's resolved global variables.
         :param return_prefix: Prefix for materialized callee return containers.
+        :param return_dtype: Element type declared by the callee's return
+                             annotation, if it has one.
         :yield: The callee's ``return_names`` list, populated as return
                 statements are lowered (read it before the scope exits).
         """
@@ -471,6 +484,7 @@ class ProgramContext:
             self.return_prefix,
             self.return_names,
             self.expression_sources,
+            self.return_dtype,
         )
         self.inline_stack.append(function)
         # A callee was canonicalized by its own pipeline run, whose temporary
@@ -486,6 +500,7 @@ class ProgramContext:
         self.globals = callee_globals
         self.return_prefix = return_prefix
         self.return_names = []
+        self.return_dtype = return_dtype
         try:
             yield self.return_names
         finally:
@@ -498,6 +513,7 @@ class ProgramContext:
                 self.return_prefix,
                 self.return_names,
                 self.expression_sources,
+                self.return_dtype,
             ) = saved
 
     def resolve(self, source_name: str) -> Binding | None:
