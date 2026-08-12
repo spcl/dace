@@ -51,12 +51,6 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import numpy
-from dace.frontend.python.nextgen.semantics.values import StaticSequence
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-
-from dace import data, dtypes, subsets, symbolic
-from dace.frontend.python import astutils
 from dace.frontend.python.common import InvalidProgram
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, statement_io_sets
 from dace.frontend.python.nextgen.common import (
@@ -80,8 +74,14 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
 )
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, index_slots, substitute_slots
-from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from dace.frontend.python.nextgen.semantics.values import StaticSequence
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg.sdfg import InterstateEdge
+
+from dace import data, dtypes, subsets, symbolic
+from dace.frontend.python import astutils
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Builtin functions over SCALAR operands that are elementwise ufuncs, mapped
 #: to the ufunc implementing them, with the argument count that form takes.
@@ -1341,8 +1341,9 @@ def _run_attribute_trial(function, container: str, state: LoweringState) -> data
     than a separate inference call) so the emitted container's shape is
     guaranteed consistent with what expansion will actually produce.
     """
-    from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import ReplacementVisitorShim
     from dace.sdfg.sdfg import SDFG
+
+    from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import ReplacementVisitorShim
 
     scratch = SDFG("__attribute_viability")
     descriptor = copy.deepcopy(state.context.containers[container])
@@ -2243,8 +2244,9 @@ def _replacement_trial_scratch(data_arguments: set, state: LoweringState, global
     just the data arguments a replacement call touches, on which the
     replacement can be trial-run without mutating the real program.
     """
-    from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import ReplacementVisitorShim
     from dace.sdfg.sdfg import SDFG
+
+    from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import ReplacementVisitorShim
 
     producers = _handle_producers(data_arguments, state)
     scratch = SDFG("__replacement_viability")
@@ -2658,10 +2660,12 @@ def _fallback_return(statement: ast.Return, state: LoweringState, reason: str) -
         return
 
     prefix = state.context.return_prefix
-    values = statement.value.elts if isinstance(statement.value, ast.Tuple) else [statement.value]
+    # Tuple-ness follows the returned expression's syntax, as in ``rules.returns``
+    is_tuple = isinstance(statement.value, (ast.Tuple, ast.List))
+    values = statement.value.elts if is_tuple else [statement.value]
     names: list[str] = []
     for index, value in enumerate(values):
-        base_name = "__return" if len(values) == 1 else f"__return_{index}"
+        base_name = f"__return_{index}" if is_tuple else "__return"
         target_name = f"{prefix}{base_name}"
         assign = ast.copy_location(
             ast.Assign(targets=[ast.Name(id=target_name, ctx=ast.Store())], value=value), statement
