@@ -28,8 +28,8 @@ keyword arguments and land on the emitted :class:`~dace.sdfg.nodes.Tasklet`'s
 
 import ast
 import copy
+from collections.abc import Iterator
 
-from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.memlet_parser import parse_memlet
 from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
@@ -38,6 +38,7 @@ from dace.properties import CodeBlock
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical.cpa import ExplicitConsume, ExplicitTasklet
 from dace.frontend.python.nextgen.lowering.access import (
     indirect_index_reads,
@@ -417,6 +418,24 @@ def _reject_symbol_memlet_target(target: ast.expr, state: LoweringState, stateme
         raise DaceSyntaxError(None, statement, "Symbolic variables cannot be used as memlet targets")
 
 
+def _stored_names(target: ast.expr) -> Iterator[ast.Name]:
+    """
+    The names an assignment target actually stores into.
+
+    Not every name under a target is one: ``b[i] = ...`` stores into ``b`` and
+    READS ``i``. Walking the whole target reported the index too, so an
+    explicit tasklet writing an element of an array connector at the map
+    parameter was rejected for "storing into" that parameter.
+    """
+    if isinstance(target, ast.Name):
+        yield target
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for element in target.elts:
+            yield from _stored_names(element)
+    elif isinstance(target, (ast.Subscript, ast.Attribute, ast.Starred)):
+        yield from _stored_names(target.value)
+
+
 def _validate_tasklet_body(
     code_statements: list[ast.stmt], in_memlets: dict[str, Memlet], out_memlets: dict[str, Memlet], state: LoweringState
 ) -> None:
@@ -448,8 +467,8 @@ def _validate_tasklet_body(
             elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
                 targets = [node.target]
             for target in targets:
-                for name in ast.walk(target):
-                    if not isinstance(name, ast.Name) or name.id in connectors:
+                for name in _stored_names(target):
+                    if name.id in connectors:
                         continue
                     if _names_a_symbol(name.id, state):
                         raise DaceSyntaxError(
