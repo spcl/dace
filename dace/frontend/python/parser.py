@@ -14,15 +14,16 @@ from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 
 import sympy
 from dace.config import Config
-from dace.data import Data, create_datadescriptor
 
 from dace import data, dtypes, hooks, symbolic
+from dace.data import Data, create_datadescriptor
 from dace.frontend.python import cached_program, newast, preprocessing
 from dace.frontend.python import common as pycommon
 from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutils
 
 if TYPE_CHECKING:
+    from dace.codegen.compiled_sdfg import CompiledSDFG
     from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 try:
@@ -1264,8 +1265,9 @@ class DaceProgram(pycommon.SDFGConvertible, pycommon.ScheduleTreeConvertible):
             if descriptor is not None:
                 constants[name] = (descriptor, value)
 
+        identities = pycommon.closure_array_identities(closure)
         closure_arrays = {
-            name: (qualname, desc)
+            name: (qualname, desc, identities.get(name))
             for name, (qualname, desc, _, _) in closure.closure_arrays.items()
             if name not in removed_args
         }

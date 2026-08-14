@@ -52,7 +52,7 @@ def build_schedule_tree(
     callback_mapping: dict[str, str] | None = None,
     callbacks: dict[str, Any] | None = None,
     arg_names: Sequence[str] | None = None,
-    closure_arrays: dict[str, tuple[str, data.Data]] | None = None,
+    closure_arrays: dict[str, tuple[str, data.Data, int | None]] | None = None,
     debug: bool = False,
 ) -> tn.ScheduleTreeRoot:
     """
@@ -73,7 +73,8 @@ def build_schedule_tree(
     :param arg_names: Ordered argument names.
     :param closure_arrays: External arrays referenced by the program, as a
                            mapping from the preprocessed reference name to
-                           (source qualified name, descriptor). Registered as
+                           (source qualified name, descriptor, identity of the
+                           resolved array object or None). Registered as
                            non-transient containers.
     :param debug: If True, runs extra verification between pipeline passes.
     :return: A verified :class:`ScheduleTreeRoot`.
@@ -91,8 +92,8 @@ def build_schedule_tree(
     context.callback_callables.update(
         {name: interpreter_callable(function) for name, function in (callbacks or {}).items()}
     )
-    for reference_name, (qualified_name, descriptor) in (closure_arrays or {}).items():
-        container = context.register_closure_array(reference_name, qualified_name, descriptor)
+    for reference_name, (qualified_name, descriptor, identity) in (closure_arrays or {}).items():
+        container = context.register_closure_array(reference_name, qualified_name, descriptor, identity)
         context.bind(reference_name, container)
 
     # Stage 2.5: speculatively pre-parse nested @dace.program callees in
