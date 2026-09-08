@@ -14,13 +14,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from dace.frontend.python.nextgen.common import FrontendError
 from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.sdfg import NestedDict
 
 from dace import data, dtypes, symbolic
 from dace.frontend.python.nextgen import provenance
+from dace.frontend.python.nextgen.canonical import cpa
+from dace.frontend.python.nextgen.common import FrontendError
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 
 
@@ -81,6 +82,34 @@ def _settle_optional(descriptor: data.Data) -> None:
         descriptor.optional = False
 
 
+def _memlet_connections(tasklet: cpa.ExplicitTasklet) -> tuple[set[str], set[str]]:
+    """
+    The containers an explicit tasklet reads and writes.
+
+    A tasklet's body is opaque to :func:`ast.iter_fields` (``_fields`` is empty,
+    so canonicalization cannot rewrite tasklet code), and its memlet statements
+    put both sides in load context -- so a walk of the canonical AST sees
+    neither the read in ``local << A[i]`` nor, worse, the WRITE in
+    ``local >> B[i]``.
+
+    :param tasklet: The canonical tasklet node.
+    :return: The names read, and the names written.
+    """
+    read: set[str] = set()
+    written: set[str] = set()
+    for statement in tasklet.statements:
+        for node in ast.walk(statement):
+            if not isinstance(node, ast.BinOp) or not isinstance(node.op, (ast.LShift, ast.RShift)):
+                continue
+            target = node.right
+            while isinstance(target, (ast.Subscript, ast.Attribute, ast.Call)):
+                target = target.func if isinstance(target, ast.Call) else target.value
+            if not isinstance(target, ast.Name):
+                continue
+            (read if isinstance(node.op, ast.LShift) else written).add(target.id)
+    return read, written
+
+
 def foldable_scalar_names(body: list[ast.stmt]) -> set[str]:
     """
     The source-level names of a canonical body whose compile-time value may be
@@ -119,6 +148,16 @@ def foldable_scalar_names(body: list[ast.stmt]) -> set[str]:
 
     def visit(statements: list[ast.stmt], block: tuple[int, ...]) -> None:
         for statement in statements:
+            if isinstance(statement, cpa.ExplicitTasklet):
+                tasklet_read, tasklet_written = _memlet_connections(statement)
+                for name in tasklet_read:
+                    read_blocks.setdefault(name, []).append(block)
+                # A tasklet's write is not an assignment we can reason about --
+                # it is the second one for a name the program also assigns, and
+                # the sole one for a name it does not. Either way the value is
+                # not the one an assignment recorded.
+                reassigned.update(tasklet_written)
+                continue
             for _, value in ast.iter_fields(statement):
                 if isinstance(value, list) and any(isinstance(item, ast.stmt) for item in value):
                     visit([item for item in value if isinstance(item, ast.stmt)], block + (id(statement),))
