@@ -15,6 +15,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sysconfig
 import tempfile
 import uuid
 import warnings
@@ -351,6 +352,22 @@ def publish_cmake_configure(build_folder: str, key: str) -> None:
         shutil.rmtree(staging, ignore_errors=True)
 
 
+def _python_include_flags() -> list[str]:
+    """The include flags CMake contributes through ``Python::Python``.
+
+    ``dace/dace.h`` pulls in ``pyinterop.h``, which includes ``Python.h``, so the
+    precompiled header does not build at all without them -- and a header that
+    does not exist is silently skipped, which is how a missing include path shows
+    up: as a build that never gets faster. They also have to be ON the header's
+    command line rather than merely reachable, since a precompiled header is
+    honored only when its flags match the translation unit's.
+
+    :return: ``-isystem <dir>`` for the interpreter's include directory.
+    """
+    include = sysconfig.get_config_var("INCLUDEPY") or sysconfig.get_paths().get("include")
+    return ["-isystem", include] if include and os.path.isdir(include) else []
+
+
 def prepare_precompiled_header(targets) -> str | None:
     """Precompile ``<dace/dace.h>`` once per (runtime, compiler, flags), returning its dir or ``None``.
 
@@ -371,6 +388,7 @@ def prepare_precompiled_header(targets) -> str | None:
         [f"-std=c++{Config.get('compiler', 'cpp_standard')}", "-fPIC", "-fopenmp"]
         + shlex.split(compiler_family.cpu_args() or "")
         + build_type_flags()
+        + _python_include_flags()
     )
     if any(t in ("cuda", "experimental_cuda") for t in targets):
         flags.append("-DWITH_CUDA")
