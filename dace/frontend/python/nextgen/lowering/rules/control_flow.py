@@ -15,6 +15,7 @@ import numbers
 import numpy
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.mechanisms import opaque_values, static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.memlet import Memlet
@@ -24,8 +25,12 @@ from dace.sdfg.state import LoopRegion
 from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils, iterators
 from dace.frontend.python.nextgen.canonical import cpa
-from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
-from dace.frontend.python.nextgen.lowering.mechanisms import opaque_values, static_values
+from dace.frontend.python.nextgen.lowering.access import (
+    DataAccess,
+    resolve_access,
+    resolve_condition_names,
+    resolve_symbol_names,
+)
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -74,14 +79,14 @@ def _lower_if_chain(
         state.context.restore(before)
 
     opaque_values.reject_opaque_condition(statement.test, statement, state)
-    condition = CodeBlock(astutils.unparse(resolve_symbol_names(statement.test, state)))
+    condition = CodeBlock(astutils.unparse(resolve_condition_names(statement.test, state)))
     _lower_branch(tn.IfScope(condition=condition, children=[]), statement.body)
 
     orelse = statement.orelse
     while len(orelse) == 1 and isinstance(orelse[0], ast.If):
         elif_statement = orelse[0]
         opaque_values.reject_opaque_condition(elif_statement.test, elif_statement, state)
-        condition = CodeBlock(astutils.unparse(resolve_symbol_names(elif_statement.test, state)))
+        condition = CodeBlock(astutils.unparse(resolve_condition_names(elif_statement.test, state)))
         _lower_branch(tn.ElifScope(condition=condition, children=[]), elif_statement.body)
         orelse = elif_statement.orelse
 
@@ -98,7 +103,7 @@ def lower_while(statement: ast.While, state: LoweringState) -> None:
 
     def _emit(state: LoweringState) -> None:
         opaque_values.reject_opaque_condition(statement.test, statement, state)
-        condition = astutils.unparse(resolve_symbol_names(statement.test, state))
+        condition = astutils.unparse(resolve_condition_names(statement.test, state))
         loop = LoopRegion(f"while_{statement.lineno}", condition_expr=condition)
         with state.emitter.scope(tn.WhileScope(loop=loop, children=[])):
             state.lower_body(statement.body)
