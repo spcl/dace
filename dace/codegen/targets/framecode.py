@@ -12,7 +12,9 @@ from dace.codegen.common import codeblock_to_cpp, sym2cpp
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator
 from dace.memlet import Memlet
+from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.sdfg.type_inference import infer_expr_type
+from dace.transformation.passes.analysis import FindReferenceSources, StateReachability, loop_analysis
 
 import dace
 from dace import config, data, dtypes, symbolic
@@ -25,8 +27,6 @@ from dace.codegen.target import TargetCodeGenerator
 from dace.sdfg import SDFG, SDFGState, nodes, utils
 from dace.sdfg import scope as sdscope
 from dace.sdfg.analysis import cfg as cfg_analysis
-from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.analysis import FindReferenceSources, StateReachability, loop_analysis
 
 
 def _get_or_eval_sdfg_first_arg(func, sdfg):
@@ -35,26 +35,25 @@ def _get_or_eval_sdfg_first_arg(func, sdfg):
     return func
 
 
-def constant_as_stored(desc: data.Array, value: Any) -> np.ndarray:
-    """The elements of constant ``value`` in the order ``desc`` lays them out in memory.
-
-    ``value`` holds the elements by index, and the code reads element ``i`` at ``sum(i * strides)``: a Fortran-ordered
-    constant written in index order reads its transpose. A value that is not of the descriptor's shape, or a
-    descriptor with symbolic strides, is written in index order.
+def _interstate_assigned_symbols(sdfg: SDFG) -> set[str]:
     """
-    value = np.asarray(value)
-    try:
-        shape = tuple(int(extent) for extent in desc.shape)
-        strides = tuple(int(stride) for stride in desc.strides)
-        size = int(desc.total_size)
-    except TypeError:
-        return value
-    if value.shape != shape or not value.size:
-        return value
-    offsets = sum(index * stride for index, stride in zip(np.indices(shape), strides))
-    stored = np.zeros(max(size, int(offsets.max()) + 1), dtype=value.dtype)
-    stored[offsets] = value
-    return stored
+    The symbols ``sdfg`` gives a value to itself, on one of its own interstate
+    edges or as a loop variable, rather than receiving one at entry.
+
+    Such a symbol holds nothing where the SDFG's transients are allocated, so a
+    transient whose shape depends on it cannot be allocated at SDFG scope.
+
+    :param sdfg: The SDFG to inspect. Nested SDFGs are not descended into --
+                 each has its own symbol scope.
+    :return: The set of symbol names assigned inside ``sdfg``.
+    """
+    assigned = set()
+    for edge in sdfg.all_interstate_edges():
+        assigned |= set(edge.data.assignments.keys())
+    for cfg in sdfg.all_control_flow_regions():
+        if isinstance(cfg, LoopRegion) and cfg.loop_variable:
+            assigned.add(cfg.loop_variable)
+    return assigned
 
 
 class DaCeCodeGenerator:
@@ -103,11 +102,14 @@ class DaCeCodeGenerator:
                 # A symbol of the parent reaches the nested SDFG only through the symbol mapping, as a same-named one
                 # of the nested SDFG is its own, which the nested SDFG may assign itself.
                 parent_constants = self._symbols_and_constants[nsdfg.parent_sdfg.cfg_id]
-                result |= {
-                    inner
-                    for inner, outer in nested.symbol_mapping.items()
-                    if {str(sym) for sym in symbolic.pystr_to_symbolic(outer).free_symbols} <= parent_constants
-                }
+                # A symbol this nested SDFG assigns on an interstate edge of
+                # its own shadows whatever the parent holds under that name,
+                # and only takes its value once the state machine reaches that
+                # edge. Inheriting the parent's entry for it would make a
+                # transient whose shape depends on it look allocatable at this
+                # SDFG's entry -- emitting the ``new[]`` above the assignment,
+                # against a symbol not yet declared there.
+                result |= parent_constants - _interstate_assigned_symbols(nsdfg)
 
                 # check for constant inputs
                 for edge in state.in_edges(nested):
