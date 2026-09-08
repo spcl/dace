@@ -16,6 +16,7 @@ import inspect
 import types
 from typing import Any
 
+import sympy
 from dace.frontend.python.common import closure_array_identities, closure_constant_descriptor, interpreter_callable
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
@@ -554,11 +555,14 @@ def _collect_shape_symbols(
     with a ``(k,)`` operand types as a mismatch, and the whole statement —
     then the whole enclosing loop — degrades to a callback).
 
-    Only a dimension written as a BARE symbol is unified; a compound one
-    (``M + 1``) would need real equation solving. Symbols are keyed by the
-    name they have in the CALLEE's namespace, which is what its parse
-    resolves; a symbol two parameters pin to different sizes is marked
-    :data:`_CONFLICTING` and left free.
+    A dimension written as a BARE symbol is read off directly. A compound one
+    (``bin_edges: dace.float64[bins + 1]`` bound to an ``(npt + 1,)`` array) is
+    solved for, but only when it leaves exactly one callee symbol unknown --
+    with two there is no single answer, and guessing one would size the
+    callee's allocations by it. Symbols are keyed by the name they have in the
+    CALLEE's namespace, which is what its parse resolves; a symbol two
+    parameters pin to different sizes is marked :data:`_CONFLICTING` and left
+    free.
     """
     if declared is None or not isinstance(declared, data.Array) or not isinstance(actual, data.Array):
         return
@@ -569,14 +573,45 @@ def _collect_shape_symbols(
         if isinstance(value, symbolic.symbol):
             callee_names.setdefault(value.name, []).append(name)
     for declared_size, actual_size in zip(declared.shape, actual.shape):
-        if not isinstance(declared_size, symbolic.symbol):
-            continue
-        for name in callee_names.get(declared_size.name, ()):
-            existing = collected.get(name)
-            if existing is not None and existing != actual_size:
-                collected[name] = _CONFLICTING
-            elif existing is None:
-                collected[name] = actual_size
+        for symbol_name, value in _pinned_by_dimension(declared_size, actual_size):
+            for name in callee_names.get(symbol_name, ()):
+                existing = collected.get(name)
+                if existing is not None and existing != value:
+                    collected[name] = _CONFLICTING
+                elif existing is None:
+                    collected[name] = value
+
+
+def _pinned_by_dimension(declared_size: Any, actual_size: Any) -> list[tuple[str, Any]]:
+    """
+    The callee symbol one declared dimension pins down, and to what.
+
+    A bare symbol is the size itself. Anything else is an equation in the
+    callee's symbols, solved only when exactly one of them is left: ``bins + 1``
+    against ``npt + 1`` gives ``bins = npt``, while ``rows * cols`` against
+    ``100`` has no single answer, and picking one would size every allocation
+    the callee makes from it.
+
+    :param declared_size: The dimension as the callee's signature writes it.
+    :param actual_size: The dimension of the argument actually passed.
+    :return: A list of (callee symbol name, value) pairs, empty when the
+             dimension pins nothing down.
+    """
+    if isinstance(declared_size, symbolic.symbol):
+        return [(declared_size.name, actual_size)]
+    if not symbolic.issymbolic(declared_size):
+        return []
+    unknowns = list(declared_size.free_symbols)
+    if len(unknowns) != 1:
+        return []
+    unknown = unknowns[0]
+    try:
+        solutions = sympy.solve(sympy.Eq(declared_size, actual_size), unknown)
+    except Exception:
+        return []
+    if len(solutions) != 1 or unknown in solutions[0].free_symbols:
+        return []
+    return [(unknown.name, solutions[0])]
 
 
 def _names_callee_symbol(callee: Any, name: str) -> bool:
