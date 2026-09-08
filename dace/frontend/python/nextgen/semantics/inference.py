@@ -30,13 +30,13 @@ from dace.frontend.python.nextgen.common import (
     registry_argument_value,
     supported_data_attribute,
 )
-from dace.frontend.python.nextgen.semantics.context import ProgramContext
 from dace.frontend.python.nextgen.semantics.indexing import array_index_slots, reverse_normalized, substitute_slots
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.semantics import values
+from dace.frontend.python.nextgen.semantics.context import ProgramContext
 
 #: Comparison and boolean operators always produce booleans.
 _BOOLEAN_OPS = (ast.Compare, ast.BoolOp)
@@ -56,6 +56,22 @@ DESCRIPTOR_PROPERTIES: dict[str, Any] = {
     "shape": lambda descriptor: tuple(descriptor.shape) if isinstance(descriptor, data.Array) else None,
     "ndim": lambda descriptor: len(descriptor.shape) if isinstance(descriptor, data.Array) else None,
 }
+
+
+#: The storages a computed temporary may inherit from its operands.
+#:
+#: A result outlives the scope that computes it, so it needs storage that does
+#: too. The per-thread and per-scope kinds (``CPU_ThreadLocal``, ``GPU_Shared``,
+#: registers) do not: inheriting one put ``b + 1`` where only the producing
+#: thread could see it, and the read after the map got uninitialized memory.
+INHERITABLE_STORAGE = frozenset(
+    {
+        dtypes.StorageType.CPU_Heap,
+        dtypes.StorageType.CPU_Pinned,
+        dtypes.StorageType.GPU_Global,
+        dtypes.StorageType.Snitch_L2,
+    }
+)
 
 
 def _with_operand_storage(result: "Inferred", data_operands: list["Inferred"]) -> "Inferred":
@@ -82,7 +98,7 @@ def _with_operand_storage(result: "Inferred", data_operands: list["Inferred"]) -
         return result
     for operand in data_operands:
         storage = getattr(operand.descriptor, "storage", dtypes.StorageType.Default)
-        if storage != dtypes.StorageType.Default:
+        if storage in INHERITABLE_STORAGE:
             descriptor.storage = storage
             break
     return result
