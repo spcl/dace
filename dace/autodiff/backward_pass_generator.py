@@ -8,10 +8,8 @@ import sympy as sp
 import dace
 import dace.transformation.transformation as xf
 from dace import data as dt
-from dace import dtypes
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg import SDFG, SDFGState, dealias, nodes
+from dace import dtypes, subsets
+from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import state as dstate
 from dace.sdfg import utils as dace_utils
 from dace.sdfg.state import LoopRegion
@@ -707,13 +705,20 @@ class BackwardPassGenerator:
             map_exit_memlet = copy.deepcopy(memlet)
             map_exit_memlet.data = backward_node.data
 
-            # Create the tasklet to zero out only the section in the memlet
-            # First, Get the range that the zeroout map should iterate over
-            # TODO: We are looking at writes in the forward pass,
-            # We should take the dst_subset of the memlet
-            # Are there cases where dst_subset is None?
+            # Create the tasklet to zero out only the section in the memlet.
+            # First, get the range that the zeroout map should iterate over: the
+            # subset the forward pass WRITES. `Memlet.dst_subset` cannot say which
+            # side that is until the memlet has been initialized against its edge,
+            # which nothing here guarantees -- an SDFG that was never simplified
+            # reaches this with the flag unset, and `dst_subset` is then None. The
+            # data name decides it just as well, and is what the copy below uses.
+            written_subset = memlet.subset if memlet.data == forward_node.data else memlet.other_subset
+            if written_subset is None:
+                # A copy edge that names only its SOURCE (``b_0[0] -> b``) leaves the
+                # destination side implicit, which means the whole array.
+                written_subset = subsets.Range.from_array(array_desc)
             ranges = []
-            for iteration in map_exit_memlet.dst_subset:
+            for iteration in written_subset:
                 if isinstance(iteration, tuple):
                     # The end of the range is inclusive in the loop
                     # We add 1 to get the upper bound for the map
@@ -754,15 +759,14 @@ class BackwardPassGenerator:
             # Create a copy of new memlet that will keep its other subset
             # We want to copy the elements to their same indices in the new tmp array
             # Create a new memlet that copies what memlet is writing to to the tmp
-            new_memlet_subset = memlet.subset if memlet.data == forward_node.data else memlet.other_subset
             original_to_tmp_memlet = dace.Memlet(
                 data=backward_node.data,
-                subset=copy.deepcopy(new_memlet_subset),
-                other_subset=copy.deepcopy(new_memlet_subset),
+                subset=copy.deepcopy(written_subset),
+                other_subset=copy.deepcopy(written_subset),
             )
 
             # Remove the src_subset of the new memlet and replace the memlet in the edge
-            map_exit_memlet.subset = copy.deepcopy(new_memlet_subset)
+            map_exit_memlet.subset = copy.deepcopy(written_subset)
             map_exit_memlet.other_subset = None
             edge.data = map_exit_memlet
 
