@@ -11,6 +11,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from dace.config import Config
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
+from dace.sdfg.sdfg import InterstateEdge
+
+from dace import data, dtypes, subsets, symbolic
+from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
@@ -22,12 +28,6 @@ from dace.frontend.python.nextgen.semantics.indexing import (
     reverse_normalized,
     whole_container_plan,
 )
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg.sdfg import InterstateEdge
-
-from dace import data, dtypes, subsets, symbolic
-from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -356,7 +356,7 @@ def promote_index_reads(
     for element in elements:
         if isinstance(element, ast.Slice):
             sources.extend(bound for bound in (element.lower, element.upper, element.step) if bound is not None)
-        elif ranged:
+        elif ranged or _invariant_scalar_index(element, state):
             sources.append(element)
 
     replacements: dict[str, str] = {}
@@ -370,6 +370,39 @@ def promote_index_reads(
     promoted = astutils.copy_tree(node)
     promoted.slice = substitute_index_reads(promoted.slice, replacements)
     return ast.fix_missing_locations(ast.copy_location(promoted, node))
+
+
+def _invariant_scalar_index(element: ast.expr, state: LoweringState) -> bool:
+    """
+    Whether an element index is a scalar PARAMETER the program never writes.
+
+    ``A[i, j, l] = A[i, j, k] + A[i, j, l]`` with a scalar argument ``l`` is an
+    element-only subscript, which normally lowers as indirection: the index goes
+    into a tasklet connector and the array is read WHOLE, because the position
+    is not known to the memlet. That whole-array read hides the access pattern
+    from every analysis downstream -- ``LoopToMap`` cannot prove the iterations
+    independent and refuses the loop.
+
+    Such an argument holds one value for the entire run, so defining a symbol
+    from it once costs a single interstate assignment and makes the subset
+    exact. Only a bare name, only a scalar, and only one the body never assigns
+    (``ProgramContext.assigned_source_names``, an over-approximation): an index
+    the program computes really is data-dependent and belongs in indirection.
+
+    :param element: One element position of a subscript's index.
+    :param state: The lowering state to resolve the name in.
+    :return: True if the index should be promoted to a symbol.
+    """
+    if not isinstance(element, ast.Name) or element.id in state.context.assigned_source_names:
+        return False
+    binding = state.context.bindings.get(element.id)
+    if binding is None or binding.kind != "container" or binding.container is None:
+        return False
+    descriptor = state.context.containers.get(binding.container)
+    if not isinstance(descriptor, data.Scalar) or descriptor.transient:
+        return False
+    dtype = descriptor.dtype
+    return isinstance(dtype, dtypes.typeclass) and dtype in dtypes.INTEGER_TYPES
 
 
 def _index_symbol(read: ast.expr, node: ast.AST, state: LoweringState) -> str:
@@ -610,6 +643,12 @@ def indirect_index_reads(array_expression: ast.expr, state: LoweringState) -> li
     reads: list[ast.expr] = []
     seen: set = set()
     for element in elements:
+        # A scalar parameter the program never writes belongs on the symbol side
+        # for the same reason a range bound does: it is one value for the whole
+        # run, so ``promote_index_reads`` can make the subset exact instead of
+        # hiding the position behind an indirection connector.
+        if _invariant_scalar_index(element, state):
+            continue
         for read in scalar_data_reads(element, state):
             key = astutils.unparse(read)
             if key not in seen:

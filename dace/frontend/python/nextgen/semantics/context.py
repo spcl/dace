@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from dace.frontend.python.nextgen.common import FrontendError
 from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.sdfg import NestedDict
@@ -21,7 +22,6 @@ from dace.sdfg.sdfg import NestedDict
 from dace import data, dtypes, symbolic
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.canonical import cpa
-from dace.frontend.python.nextgen.common import FrontendError
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 
 
@@ -108,6 +108,39 @@ def _memlet_connections(tasklet: cpa.ExplicitTasklet) -> tuple[set[str], set[str
                 continue
             (read if isinstance(node.op, ast.LShift) else written).add(target.id)
     return read, written
+
+
+def assigned_source_names(body: list[ast.stmt]) -> set[str]:
+    """
+    Every source-level name a canonical body can write.
+
+    Used to tell an INVARIANT scalar from one the program updates. A parameter
+    the body never assigns holds one value for the whole run, which is what lets
+    a subscript over it become a symbol instead of an indirection.
+
+    Deliberately over-approximates: a name written anywhere, on any path, in any
+    nested block, counts. Both store contexts and an explicit tasklet's
+    ``connector >> container`` outputs are collected, the latter because a
+    tasklet's body is opaque to :func:`ast.iter_fields`.
+
+    :param body: The canonical statements to analyze.
+    :return: The names that may be written.
+    """
+    written: set[str] = set()
+
+    def visit(statements: list[ast.stmt]) -> None:
+        for statement in statements:
+            if isinstance(statement, cpa.ExplicitTasklet):
+                written.update(_memlet_connections(statement)[1])
+                continue
+            for node in ast.walk(statement):
+                if isinstance(node, cpa.ExplicitTasklet):
+                    written.update(_memlet_connections(node)[1])
+                elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                    written.add(node.id)
+
+    visit(body)
+    return written
 
 
 def foldable_scalar_names(body: list[ast.stmt]) -> set[str]:
@@ -313,6 +346,9 @@ class ProgramContext:
         #: are written exactly once and used immediately) and for the source
         #: names :func:`foldable_scalar_names` clears.
         self.symbolic_scalar_values: dict[str, Any] = {}
+        #: Source names the program may write (``assigned_source_names``); a scalar
+        #: parameter outside this set holds one value for the whole run.
+        self.assigned_source_names: set[str] = set()
 
         #: Source-level names whose compile-time value may be recorded in
         #: :attr:`symbolic_scalar_values`, for the body currently being lowered
