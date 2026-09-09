@@ -11,12 +11,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from dace.config import Config
-from dace.memlet import Memlet
-from dace.properties import CodeBlock
-from dace.sdfg.sdfg import InterstateEdge
-
-from dace import data, dtypes, subsets, symbolic
-from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
@@ -28,6 +22,12 @@ from dace.frontend.python.nextgen.semantics.indexing import (
     reverse_normalized,
     whole_container_plan,
 )
+from dace.memlet import Memlet
+from dace.properties import CodeBlock
+from dace.sdfg.sdfg import InterstateEdge
+
+from dace import data, dtypes, subsets, symbolic
+from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -394,6 +394,10 @@ def _invariant_scalar_index(element: ast.expr, state: LoweringState) -> bool:
     :return: True if the index should be promoted to a symbol.
     """
     if not isinstance(element, ast.Name) or element.id in state.context.assigned_source_names:
+        return False
+    if Config.get_bool("frontend", "runtime_negative_indices"):
+        # A subset cannot wrap a negative index; ``wrap_negative_indices`` does that
+        # on the indirection path, so leave the index there while wraparound is on.
         return False
     binding = state.context.bindings.get(element.id)
     if binding is None or binding.kind != "container" or binding.container is None:
