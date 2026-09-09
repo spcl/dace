@@ -12,7 +12,6 @@ registry entries all converge here.
 import ast
 import re
 
-from dace.frontend.python.common import InvalidProgram
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.replacements.utils import sym_type
@@ -20,6 +19,7 @@ from dace.memlet import Memlet
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.common import InvalidProgram
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indexed_subset,
@@ -273,6 +273,48 @@ def emit_cast(
     emit_elementwise(target, f"{function}({inferred.value})", [], statement, state)
 
 
+def _staged_scalar(access: DataAccess, statement: ast.stmt, state: LoweringState) -> DataAccess:
+    """
+    Read a loop-invariant single element of an ARRAY into a scalar first.
+
+    ``a + b @ b + c[0]`` reads one element of ``c`` on every iteration of the
+    elementwise map. Routing the array itself through the map entry to do that
+    makes ``c`` one of the arrays the map touches, and schedule inference reads
+    the map's schedule off the storage of those arrays -- so a host array beside
+    device ones left the map with two answers and no way to choose
+    ("Cannot determine default schedule ... {CPU_Multicore, GPU_Device}").
+
+    The value is what the expression wants, and a scalar is how DaCe spells a
+    value: inference skips scalars for exactly this reason. This is also what
+    the classic frontend does, which is why it never hits the ambiguity.
+
+    Only an ARRAY needs it -- a scalar container already is one -- and only a
+    subset with no map parameter in it, which a single-element access has by
+    construction here.
+
+    :param access: The operand access.
+    :param statement: The source statement, for the label.
+    :param state: The active lowering state.
+    :return: The access to read the operand through.
+    """
+    if access.indirect or not access.is_scalar_access:
+        return access
+    if not isinstance(access.descriptor, data.Array) or isinstance(access.descriptor, data.View):
+        return access
+    staged = state.context.add_container(
+        f"__val_{access.container.lstrip('_')}",
+        data.Scalar(access.descriptor.dtype, storage=access.descriptor.storage),
+        transient=True,
+    )
+    state.emitter.emit(
+        tn.CopyNode(
+            target=staged,
+            memlet=Memlet(data=access.container, subset=access.subset, other_subset=subsets.Range([(0, 0, 1)])),
+        )
+    )
+    return DataAccess(container=staged, subset=subsets.Range([(0, 0, 1)]), descriptor=state.context.containers[staged])
+
+
 def emit_elementwise(
     target: DataAccess,
     expression: str,
@@ -313,6 +355,7 @@ def emit_elementwise(
         return
 
     # Array result: elementwise map over the dimensions that actually iterate
+    operands = [(connector, _staged_scalar(access, statement, state)) for connector, access in operands]
     map_range = subsets.Range([(0, size - 1, 1) for _, size in iterating])
     map_label = state.context.fresh_map_label(line)
     map_node = nodes.MapEntry(nodes.Map(map_label, [param for param, _ in iterating], map_range))
