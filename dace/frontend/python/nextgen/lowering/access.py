@@ -372,41 +372,56 @@ def promote_index_reads(
     return ast.fix_missing_locations(ast.copy_location(promoted, node))
 
 
+def _invariant_scalar_read(read: ast.expr, state: LoweringState) -> bool:
+    """Whether one data read in an index position is an integer scalar that holds a single value."""
+    if not isinstance(read, ast.Name):
+        return False
+    if read.id in state.context.assigned_source_names:
+        # Assigned somewhere, so invariant only if it is assigned EXACTLY once
+        # with every read inside the assigning block -- what
+        # ``foldable_scalar_names`` establishes. ``N = d[0]`` then holds one
+        # value for every index that reads it, exactly like a parameter does.
+        if read.id not in state.context.foldable_scalar_names:
+            return False
+    binding = state.context.bindings.get(read.id)
+    if binding is None or binding.kind != "container" or binding.container is None:
+        return False
+    descriptor = state.context.containers.get(binding.container)
+    if not isinstance(descriptor, data.Scalar):
+        return False
+    dtype = descriptor.dtype
+    return isinstance(dtype, dtypes.typeclass) and dtype in dtypes.INTEGER_TYPES
+
+
 def _invariant_scalar_index(element: ast.expr, state: LoweringState) -> bool:
     """
-    Whether an element index is a scalar PARAMETER the program never writes.
+    Whether an element index reads only scalars that hold a single value for the
+    whole run -- a parameter the program never assigns, or a name it assigns once
+    before every use.
 
     ``A[i, j, l] = A[i, j, k] + A[i, j, l]`` with a scalar argument ``l`` is an
     element-only subscript, which normally lowers as indirection: the index goes
-    into a tasklet connector and the array is read WHOLE, because the position
-    is not known to the memlet. That whole-array read hides the access pattern
-    from every analysis downstream -- ``LoopToMap`` cannot prove the iterations
+    into a tasklet connector and the array is read WHOLE, because the position is
+    not known to the memlet. That whole-array read hides the access pattern from
+    every analysis downstream -- ``LoopToMap`` cannot prove the iterations
     independent and refuses the loop.
 
-    Such an argument holds one value for the entire run, so defining a symbol
-    from it once costs a single interstate assignment and makes the subset
-    exact. Only a bare name, only a scalar, and only one the body never assigns
-    (``ProgramContext.assigned_source_names``, an over-approximation): an index
-    the program computes really is data-dependent and belongs in indirection.
+    Such a scalar costs a single interstate assignment to define a symbol from,
+    which makes the subset exact; that is what the classic frontend does. The
+    index may be compound (``a[i - 1 + N]``) as long as EVERY data read in it
+    qualifies -- one that does not really is data-dependent and belongs in
+    indirection.
 
     :param element: One element position of a subscript's index.
-    :param state: The lowering state to resolve the name in.
+    :param state: The lowering state to resolve names in.
     :return: True if the index should be promoted to a symbol.
     """
-    if not isinstance(element, ast.Name) or element.id in state.context.assigned_source_names:
-        return False
     if Config.get_bool("frontend", "runtime_negative_indices"):
         # A subset cannot wrap a negative index; ``wrap_negative_indices`` does that
         # on the indirection path, so leave the index there while wraparound is on.
         return False
-    binding = state.context.bindings.get(element.id)
-    if binding is None or binding.kind != "container" or binding.container is None:
-        return False
-    descriptor = state.context.containers.get(binding.container)
-    if not isinstance(descriptor, data.Scalar) or descriptor.transient:
-        return False
-    dtype = descriptor.dtype
-    return isinstance(dtype, dtypes.typeclass) and dtype in dtypes.INTEGER_TYPES
+    reads = scalar_data_reads(element, state)
+    return bool(reads) and all(_invariant_scalar_read(read, state) for read in reads)
 
 
 def _index_symbol(read: ast.expr, node: ast.AST, state: LoweringState) -> str:
