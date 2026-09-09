@@ -15,7 +15,6 @@ import numbers
 import numpy
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.mechanisms import opaque_values, static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.memlet import Memlet
@@ -31,6 +30,7 @@ from dace.frontend.python.nextgen.lowering.access import (
     resolve_condition_names,
     resolve_symbol_names,
 )
+from dace.frontend.python.nextgen.lowering.mechanisms import opaque_values, static_values
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -489,7 +489,10 @@ def _fold_symbolic_temporaries(node: ast.expr, state: LoweringState) -> ast.expr
                 if not isinstance(value, numbers.Integral) or isinstance(value, (bool, numpy.bool_)):
                     return name_node
             try:
-                return ast.parse(str(value), mode="eval").body
+                # ``symstr``, not ``str``: sympy prints ``S1 // 2`` as its own
+                # ``__int_floor(S1, 2)``, which is not Python surface syntax and
+                # reaches the generated loop header verbatim.
+                return ast.parse(symbolic.symstr(value), mode="eval").body
             except SyntaxError:
                 # A value with no Python surface syntax: leave the name for the
                 # ordinary paths to resolve or reject.

@@ -556,7 +556,7 @@ def wrap_negative_indices(index_node: ast.expr, extents: Sequence[Any]) -> ast.e
 def _wrap_one_index(element: ast.expr, extent: Any) -> ast.expr:
     """One axis of :func:`wrap_negative_indices`, left alone if its extent will not parse."""
     try:
-        size = ast.parse(str(extent), mode="eval").body
+        size = ast.parse(symbolic.symstr(extent), mode="eval").body
     except SyntaxError:
         return element
     wrapped = ast.IfExp(

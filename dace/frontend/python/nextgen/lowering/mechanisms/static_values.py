@@ -12,14 +12,14 @@ import ast
 from numbers import Number
 
 import numpy
+from dace.frontend.python.nextgen.semantics.values import StaticSequence
 
-from dace import data, dtypes, subsets
+from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics import values
-from dace.frontend.python.nextgen.semantics.values import StaticSequence
 
 
 def materialize(sequence: StaticSequence, state: LoweringState, name_hint: str = "__const") -> DataAccess:
@@ -91,7 +91,9 @@ def fold_descriptor_properties(value: ast.expr, state: LoweringState) -> ast.exp
             return None
         if inferred.kind == "symbolic":
             try:
-                replacement = ast.parse(str(inferred.value), mode="eval").body
+                # ``symstr`` spells the value in Python surface syntax; ``str`` would
+                # emit sympy's own ``__int_floor(a, b)`` for an ``a // b``.
+                replacement = ast.parse(symbolic.symstr(inferred.value), mode="eval").body
             except SyntaxError:
                 return None
         elif inferred.kind == "constant" and isinstance(inferred.value, Number):
