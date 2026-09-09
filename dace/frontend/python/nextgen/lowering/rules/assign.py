@@ -35,7 +35,9 @@ import numbers
 from typing import Any
 
 import numpy
+from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.mechanisms import conflict, static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -43,7 +45,6 @@ from dace.sdfg.sdfg import InterstateEdge
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
-from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.lowering import dispatch
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
@@ -53,7 +54,6 @@ from dace.frontend.python.nextgen.lowering.access import (
     resolve_access,
     scalar_read_expression,
 )
-from dace.frontend.python.nextgen.lowering.mechanisms import conflict, static_values
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.inference import Inferred, is_none_literal
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -454,7 +454,14 @@ def _lower_name_assign(
     # a size the program computes, but for a static one it would needlessly turn
     # a shape the caller can evaluate into one it cannot. A temporary whose
     # value is neither is promoted at the consuming call instead.
-    if target.id.startswith("__anf") or target.id in state.context.foldable_scalar_names:
+    # ``__unpack`` temporaries are single-assignment by construction, exactly like
+    # ``__anf`` ones: canonicalization mints one per element of a tuple assignment
+    # and never writes it again, so a value recorded from one cannot go stale.
+    if (
+        target.id.startswith("__anf")
+        or target.id.startswith("__unpack")
+        or target.id in state.context.foldable_scalar_names
+    ):
         value_of_temporary = _compile_time_scalar_value(inferred)
         if value_of_temporary is not None:
             state.context.symbolic_scalar_values[target_access.container] = value_of_temporary

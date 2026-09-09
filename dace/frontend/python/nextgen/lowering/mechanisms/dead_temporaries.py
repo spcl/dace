@@ -40,14 +40,25 @@ def drop_unread_symbolic_temporaries(root: tn.ScheduleTreeRoot, symbolic_values:
     if not candidates:
         return
 
-    read = _read_names(root, candidates)
-    for name in candidates - read:
-        writers = _sole_writers(root, name)
-        if writers is None:
-            continue
-        for scope, node in writers:
-            scope.children.remove(node)
-        del root.containers[name]
+    # To a fixed point: one temporary is often read only by the materialization of
+    # the next (``__unpack2`` holds the 1 that ``stride`` copies out of), so the
+    # first pass sees it as read and the second, once that copy is gone, does not.
+    # Stopping after one pass left a write to a container nothing else mentioned,
+    # which code generation emitted where the container was not even in scope.
+    while candidates:
+        read = _read_names(root, candidates)
+        removed = set()
+        for name in candidates - read:
+            writers = _sole_writers(root, name)
+            if writers is None:
+                continue
+            for scope, node in writers:
+                scope.children.remove(node)
+            del root.containers[name]
+            removed.add(name)
+        if not removed:
+            return
+        candidates -= removed
 
 
 def _read_names(root: tn.ScheduleTreeRoot, candidates: set[str]) -> set[str]:
