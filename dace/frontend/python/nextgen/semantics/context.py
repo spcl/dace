@@ -143,6 +143,33 @@ def assigned_source_names(body: list[ast.stmt]) -> set[str]:
     return written
 
 
+def data_sourced_scalar_names(body: list[ast.stmt]) -> set[str]:
+    """
+    Source-level names assigned straight from an element of a container.
+
+    ``N = d[0]`` reads a number only the run knows, so an index over ``N`` has
+    nothing better to become than a symbol defined from that read. ``l = i + k``
+    is arithmetic over other scalars, which the scalar-promotion and
+    constant-propagation passes fold into the subset that uses it -- defining a
+    symbol from it first would freeze the chain half-way.
+
+    Only a direct subscript counts, and only at statement level: anything else
+    is an expression whose parts those passes can still see through.
+
+    :param body: The canonical statements to analyze.
+    :return: The names assigned directly from a subscript.
+    """
+    sourced: set[str] = set()
+    for statement in body:
+        for node in ast.walk(statement):
+            if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Subscript):
+                continue
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    sourced.add(target.id)
+    return sourced
+
+
 def foldable_scalar_names(body: list[ast.stmt]) -> set[str]:
     """
     The source-level names of a canonical body whose compile-time value may be
@@ -349,6 +376,9 @@ class ProgramContext:
         #: Source names the program may write (``assigned_source_names``); a scalar
         #: parameter outside this set holds one value for the whole run.
         self.assigned_source_names: set[str] = set()
+        #: Source names assigned straight from a container element
+        #: (``data_sourced_scalar_names``); an index over one has nothing to fold.
+        self.data_sourced_scalar_names: set[str] = set()
 
         #: Source-level names whose compile-time value may be recorded in
         #: :attr:`symbolic_scalar_values`, for the body currently being lowered

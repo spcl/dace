@@ -30,7 +30,12 @@ from dace.frontend.python.nextgen.lowering.mechanisms.thread_local import serial
 from dace.frontend.python.nextgen.lowering.parse_cache import warm_nested_parses
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
-from dace.frontend.python.nextgen.semantics.context import ProgramContext, assigned_source_names, foldable_scalar_names
+from dace.frontend.python.nextgen.semantics.context import (
+    ProgramContext,
+    assigned_source_names,
+    data_sourced_scalar_names,
+    foldable_scalar_names,
+)
 from dace.frontend.python.nextgen.verify import verify_tree
 
 # Importing the rule modules registers all lowering rules.
@@ -91,6 +96,7 @@ def build_schedule_tree(
     context = ProgramContext(name, parsed_ast.filename, argtypes, parsed_ast.program_globals, constants or {})
     context.foldable_scalar_names = foldable_scalar_names(program.body)
     context.assigned_source_names = assigned_source_names(program.body)
+    context.data_sourced_scalar_names = data_sourced_scalar_names(program.body)
     context.callback_callables.update(
         {name: interpreter_callable(function) for name, function in (callbacks or {}).items()}
     )

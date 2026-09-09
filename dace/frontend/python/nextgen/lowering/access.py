@@ -379,9 +379,15 @@ def _invariant_scalar_read(read: ast.expr, state: LoweringState) -> bool:
     if read.id in state.context.assigned_source_names:
         # Assigned somewhere, so invariant only if it is assigned EXACTLY once
         # with every read inside the assigning block -- what
-        # ``foldable_scalar_names`` establishes. ``N = d[0]`` then holds one
-        # value for every index that reads it, exactly like a parameter does.
+        # ``foldable_scalar_names`` establishes -- and only if the value comes
+        # straight from a container element. ``N = d[0]`` then holds one value
+        # for every index that reads it, exactly like a parameter does, and has
+        # nothing better to become. ``l = i + k`` is arithmetic the promotion
+        # and constant-propagation passes fold into the subset themselves, and
+        # defining a symbol from it first freezes that chain half-way.
         if read.id not in state.context.foldable_scalar_names:
+            return False
+        if read.id not in state.context.data_sourced_scalar_names:
             return False
     binding = state.context.bindings.get(read.id)
     if binding is None or binding.kind != "container" or binding.container is None:
