@@ -280,8 +280,24 @@ def _prepare_callee(
     for callback_name, (original, function, _) in closure.callbacks.items():
         callable_object = interpreter_callable(function)
         existing = state.context.callback_callables.get(callback_name)
-        if existing is not None and existing is not callable_object:
-            renamed = data.find_new_name(callback_name, state.context.callback_callables)
+        # Compared by EQUALITY, not identity: a bound method is built fresh on
+        # every attribute access, so ``ctx.__enter__`` registered from two
+        # closures is two objects standing for one callable, and identity would
+        # rename the second -- leaving the outlined callback body calling a name
+        # the program's closure does not carry. A plain function compares by
+        # identity anyway, so a real clash is still caught.
+        if existing is not None and existing != callable_object:
+            # The callable may already be registered under a DIFFERENT name: the
+            # program's own closure resolves a nested callee's callbacks too, and
+            # its de-duplication suffix is the name the compiled SDFG is called
+            # with. Reuse that name rather than minting a second one only this
+            # parse knows -- an SDFG loaded from a build folder is handed the
+            # closure's names, and a callback body calling any other one cannot
+            # be rebuilt.
+            reused = next(
+                (name for name, value in state.context.callback_callables.items() if value == callable_object), None
+            )
+            renamed = reused or data.find_new_name(callback_name, state.context.callback_callables)
             callback_renames[callback_name] = renamed
             callback_name = renamed
         state.emitter.root.callback_mapping.setdefault(callback_name, original)
