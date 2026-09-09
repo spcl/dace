@@ -13,17 +13,15 @@ import ast
 import numbers
 
 import numpy
-from dace.frontend.python.common import DaceSyntaxError
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
-from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.state import LoopRegion
 
-from dace import dtypes, subsets, symbolic
+from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils, iterators
+from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical import cpa
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     resolve_access,
@@ -31,7 +29,9 @@ from dace.frontend.python.nextgen.lowering.access import (
     resolve_symbol_names,
 )
 from dace.frontend.python.nextgen.lowering.mechanisms import opaque_values, static_values
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
+from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -79,7 +79,13 @@ def _lower_if_chain(
         state.context.restore(before)
 
     opaque_values.reject_opaque_condition(statement.test, statement, state)
-    condition = CodeBlock(astutils.unparse(resolve_condition_names(_fold_none_identity(statement.test, state), state)))
+    condition = CodeBlock(
+        astutils.unparse(
+            resolve_condition_names(
+                _fold_process_grid_validity(_fold_none_identity(statement.test, state), state), state
+            )
+        )
+    )
     _lower_branch(tn.IfScope(condition=condition, children=[]), statement.body)
 
     orelse = statement.orelse
@@ -87,7 +93,11 @@ def _lower_if_chain(
         elif_statement = orelse[0]
         opaque_values.reject_opaque_condition(elif_statement.test, elif_statement, state)
         condition = CodeBlock(
-            astutils.unparse(resolve_condition_names(_fold_none_identity(elif_statement.test, state), state))
+            astutils.unparse(
+                resolve_condition_names(
+                    _fold_process_grid_validity(_fold_none_identity(elif_statement.test, state), state), state
+                )
+            )
         )
         _lower_branch(tn.ElifScope(condition=condition, children=[]), elif_statement.body)
         orelse = elif_statement.orelse
@@ -98,6 +108,49 @@ def _lower_if_chain(
         branch_scopes.append(None)
         branch_ends.append(before)
     return branch_scopes, branch_ends
+
+
+def _is_process_grid(node: ast.expr, state: LoweringState) -> bool:
+    """Whether a name is bound to a process-grid handle."""
+    if not isinstance(node, ast.Name):
+        return False
+    binding = state.context.bindings.get(node.id)
+    if binding is None or binding.kind != "container" or binding.container is None:
+        return False
+    return isinstance(state.context.containers.get(binding.container), data.ProcessGrid)
+
+
+def _fold_process_grid_validity(node: ast.expr, state: LoweringState) -> ast.expr:
+    """
+    Settle ``pgrid != MPI.COMM_NULL`` for a process grid the program created.
+
+    ``Create_cart`` hands back a HANDLE to a process-grid descriptor, not data:
+    a rank the grid left out has no value to read back, and the descriptor's
+    shape is the grid's, not a subset to index -- so treating the comparison as
+    a data read subscripts the handle and prints ``MPI.COMM_NULL`` straight into
+    the generated C++.
+
+    The question it asks -- "is this grid valid on this rank" -- is answered in
+    the generated code instead: every MPI node guards itself with
+    ``{pgrid}_valid``, so the branch is entered unconditionally and does nothing
+    on a rank outside the grid.
+
+    :param node: The condition expression, in canonical form.
+    :param state: The lowering state to resolve names with.
+    :return: A copy of the expression with such comparisons folded.
+    """
+
+    class _Folder(ast.NodeTransformer):
+        def visit_Compare(self, compare_node: ast.Compare) -> ast.AST:
+            if len(compare_node.ops) != 1 or not isinstance(compare_node.ops[0], (ast.Eq, ast.NotEq)):
+                return self.generic_visit(compare_node)
+            operands = (compare_node.left, compare_node.comparators[0])
+            names_null = any(isinstance(operand, ast.Attribute) and operand.attr == "COMM_NULL" for operand in operands)
+            if not names_null or not any(_is_process_grid(operand, state) for operand in operands):
+                return self.generic_visit(compare_node)
+            return ast.copy_location(ast.Constant(value=isinstance(compare_node.ops[0], ast.NotEq)), compare_node)
+
+    return ast.fix_missing_locations(_Folder().visit(astutils.copy_tree(node)))
 
 
 def _fold_none_identity(node: ast.expr, state: LoweringState) -> ast.expr:
@@ -140,7 +193,11 @@ def lower_while(statement: ast.While, state: LoweringState) -> None:
 
     def _emit(state: LoweringState) -> None:
         opaque_values.reject_opaque_condition(statement.test, statement, state)
-        condition = astutils.unparse(resolve_condition_names(_fold_none_identity(statement.test, state), state))
+        condition = astutils.unparse(
+            resolve_condition_names(
+                _fold_process_grid_validity(_fold_none_identity(statement.test, state), state), state
+            )
+        )
         loop = LoopRegion(f"while_{statement.lineno}", condition_expr=condition)
         with state.emitter.scope(tn.WhileScope(loop=loop, children=[])):
             state.lower_body(statement.body)
