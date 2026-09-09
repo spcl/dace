@@ -905,7 +905,9 @@ class CPPUnparser:
                         self.write(f", {power})")
                     self.write(")")
                     return
-                elif power is not None and float(power) == 0.5 or float(power) == -0.5:  # Square root
+                # The parentheses matter: without them the `or` arm runs float(None)
+                # for every non-constant exponent.
+                elif power is not None and float(power) in (0.5, -0.5):  # Square root
                     if float(power) == -0.5:
                         # rsqrt
                         self.write("reciprocal(")
