@@ -22,7 +22,6 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import numpy
-from dace.frontend.python.common import DaceSyntaxError, InvalidProgram
 from dace.frontend.python.memlet_parser import MemletExpr, ParseMemlet
 from dace.frontend.python.nextgen.common import (
     UnsupportedFeatureError,
@@ -35,6 +34,7 @@ from dace.frontend.python.nextgen.semantics.values import StaticSequence
 
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.common import DaceSyntaxError, InvalidProgram
 from dace.frontend.python.nextgen.semantics import values
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
 
@@ -56,7 +56,6 @@ DESCRIPTOR_PROPERTIES: dict[str, Any] = {
     "shape": lambda descriptor: tuple(descriptor.shape) if isinstance(descriptor, data.Array) else None,
     "ndim": lambda descriptor: len(descriptor.shape) if isinstance(descriptor, data.Array) else None,
 }
-
 
 #: The storages a computed temporary may inherit from its operands.
 #:
@@ -119,9 +118,9 @@ def _attribute_value(descriptor: data.Data, attr_name: str) -> Any:
     whatever inference reports), so registering a new such attribute needs no
     frontend change.
     """
-    from dace.frontend.common import op_repository as oprepo  # Deferred: registry population
     from dace.sdfg.sdfg import SDFG
 
+    from dace.frontend.common import op_repository as oprepo  # Deferred: registry population
     from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import ReplacementVisitorShim
 
     function = oprepo.Replacements.get_attribute(type(descriptor), attr_name)
@@ -221,6 +220,31 @@ class Inferred:
         if self.kind == "constant" and isinstance(self.value, tuple(dtypes.dtype_to_typeclass().keys())):
             return dtypes.dtype_to_typeclass(type(self.value))
         return None
+
+
+def _symbolic_number(value: Any) -> Any | None:
+    """
+    The Python number a symbolic expression already is, or None while it still
+    holds symbols.
+
+    Integers are reported as integers, so an index expression that folds to a
+    whole number keeps the integer type the symbol side expects; only a value
+    that is genuinely fractional becomes a float.
+    """
+    if isinstance(value, (bool, numpy.bool_)):
+        return None
+    if isinstance(value, (int, float, complex)):
+        return value
+    if getattr(value, "free_symbols", None):
+        return None
+    try:
+        if value.is_Integer:
+            return int(value)
+        if value.is_Float or value.is_Rational:
+            return float(value)
+    except AttributeError:
+        return None
+    return None
 
 
 class _LocationShim:
@@ -1534,6 +1558,14 @@ class InferenceService:
             candidate = registered if registered is not None else free_symbol
             found.append(getattr(candidate, "dtype", symbolic.DEFAULT_SYMBOL_TYPE))
         if not found:
+            # No symbols left: the expression IS a number, and the type to give
+            # it is that number's. ``DEFAULT_SYMBOL_TYPE`` answers for the symbol
+            # side, where everything is an integer -- returning it here typed the
+            # temporary holding ``1.0 - momentum`` as an int scalar, and 0.5
+            # truncated to 0 on the way in.
+            number = _symbolic_number(expression)
+            if number is not None:
+                return dtypes.dtype_to_typeclass(type(number))
             return symbolic.DEFAULT_SYMBOL_TYPE
         return dtypes.result_type_of(found[0], *found[1:]) if len(found) > 1 else found[0]
 
