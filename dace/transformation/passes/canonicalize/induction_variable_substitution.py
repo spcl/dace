@@ -73,24 +73,30 @@ class InductionVariableSubstitution(ppl.Pass):
         count = 0
         for _round in range(1000):
             progressed = False
-            # ``SDFG.free_symbols`` re-derives itself from the whole graph on EVERY access
-            sdfg_free_symbols = sdfg.free_symbols
+            # ``SDFG.free_symbols`` re-derives itself from the whole graph on EVERY access: once per SDFG and round.
+            free_symbols_of: dict[int, set[str]] = {}
             for node, _parent in list(sdfg.all_nodes_recursive()):
                 if not isinstance(node, LoopRegion):
                     continue
                 # An early exit makes the trip count data-dependent.
                 if loop_analysis.loop_jumps(node):
                     continue
+                # The SDFG that declares the loop's symbols: a loop in a nested SDFG (QE ylmr2's ``lm``, qvan_init's
+                # ``ijh``) counts with symbols the root SDFG does not have.
+                owner = node.sdfg
+                if id(owner) not in free_symbols_of:
+                    free_symbols_of[id(owner)] = owner.free_symbols
+                owner_free_symbols = free_symbols_of[id(owner)]
                 # Whole-loop collapse, use-site expansion, edge IV, derived symbol, branch hoist, unrolled counter.
                 region = node.parent_graph
                 # Spelled out, not a tuple of functions: each name is looked up when the round runs.
                 if (
-                    _try_substitute(region, node, sdfg, sdfg_free_symbols)
-                    or try_substitute_use_site_iv(region, node, sdfg, sdfg_free_symbols)
-                    or _try_substitute_iedge_iv(region, node, sdfg, sdfg_free_symbols)
-                    or _try_substitute_derived_symbol(region, node, sdfg, sdfg_free_symbols)
-                    or _hoist_branch_uniform_iv(region, node, sdfg, sdfg_free_symbols)
-                    or sink_chained_rewrite(region, node, sdfg, sdfg_free_symbols)
+                    _try_substitute(region, node, owner, owner_free_symbols)
+                    or try_substitute_use_site_iv(region, node, owner, owner_free_symbols)
+                    or _try_substitute_iedge_iv(region, node, owner, owner_free_symbols)
+                    or _try_substitute_derived_symbol(region, node, owner, owner_free_symbols)
+                    or _hoist_branch_uniform_iv(region, node, owner, owner_free_symbols)
+                    or sink_chained_rewrite(region, node, owner, owner_free_symbols)
                 ):
                     count += 1
                     progressed = True
@@ -962,11 +968,10 @@ def iedge_iv(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> tuple
             diff = symbolic.simplify(rhs_expr - as_expr(lhs_sym))
         except Exception:
             continue  # a comparison or another non-arithmetic right-hand side
-        # A numeric literal is always admissible
+        # A numeric literal is always admissible; a step over the loop variable is summed (see stepped_total).
         if not as_basic(diff).is_number:
-            if not as_basic(diff).free_symbols or not step_is_loop_invariant(
-                as_basic(diff).free_symbols, loop, sdfg, sdfg_free_symbols
-            ):
+            names = {str(name) for name in as_basic(diff).free_symbols} - {loop.loop_variable}
+            if not step_is_loop_invariant(names, loop, sdfg, sdfg_free_symbols):
                 continue
         if lhs == loop.loop_variable:
             continue
@@ -979,6 +984,33 @@ def iedge_iv(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> tuple
             return None  # >1 IV pattern; defer to a future multi-IV extension
         iv_candidate = (e, lhs, diff)
     return iv_candidate
+
+
+def stepped_total(
+    step: Any, loop: LoopRegion, start: symbolic.SymbolicType, stride: symbolic.SymbolicType, trips: Any
+) -> Any | None:
+    """What ``trips`` iterations add with ``sym := sym + step``: ``trips * step`` for a loop-invariant step, the closed
+    sum for a step polynomial in the loop variable (QE ylmr2's ``lm := lm + 2*l + 1``), ``None`` for any other."""
+    itervar = symbolic.pystr_to_symbolic(loop.loop_variable)
+    if itervar not in as_basic(step).free_symbols:
+        return trips * step
+    if not as_basic(stride).is_number or not as_basic(start).is_number or start < 0 or stride <= 0:
+        return None  # ``Max(0, l)`` folds to ``l`` only over a provably nonnegative range
+    trip = sympy.Dummy("trip", integer=True, nonnegative=True)
+    term = sympy.simplify(as_basic(step).subs(itervar, start + trip * stride))
+    if not term.is_polynomial(trip):
+        return None
+    total = sympy.summation(term, (trip, 0, as_basic(trips) - 1))
+    if total.has(sympy.Sum) or trip in total.free_symbols:
+        return None
+    # An integer sum with rational coefficients (``i*(i - 1)/2``): one exact division of its integer numerator, not a
+    # floor per term.
+    numerator, denominator = sympy.fraction(sympy.together(sympy.expand(total)))
+    if denominator == 1:
+        return numerator
+    if not denominator.is_Integer:
+        return None
+    return symbolic.int_floor(sympy.expand(numerator), denominator)
 
 
 def iedge_body_offset(loop: LoopRegion, iv_edge: Any, sym_name: str, norm_iter: Any) -> Any | None:
@@ -1050,7 +1082,11 @@ def _try_substitute_iedge_iv(
         return False
 
     # 3. Closed form: with the increment stripped, ``sym`` is ``sym_init``.
-    post_iedge_expr = symbolic.simplify(as_expr(sym_sym) + body_offset * step)
+    seen = stepped_total(step, loop, start, stride, body_offset)
+    total = stepped_total(step, loop, start, stride, trip_count(loop, start, end, stride, sdfg))
+    if seen is None or total is None:
+        return False
+    post_iedge_expr = symbolic.simplify(as_expr(sym_sym) + seen)
 
     # 4. Clear the IV iedge first so the substitution does not rewrite it onto itself.
     iv_edge.data.assignments = {}
@@ -1059,7 +1095,7 @@ def _try_substitute_iedge_iv(
 
     # 5. Materialize ``sym + trip_count * step`` for later readers (and the next outer iteration) on
     #    the iedge into a spliced ``iv_post`` state; existing exit edges are rerouted from it.
-    post_loop_expr = symbolic.simplify(as_expr(sym_sym) + trip_count(loop, start, end, stride, sdfg) * step)
+    post_loop_expr = symbolic.simplify(as_expr(sym_sym) + total)
     post_loop_value = symbolic.symstr(post_loop_expr)
 
     # Two-level counter (s126): if the lone unconditional exit edge only assigns ``sym``, compose into it instead

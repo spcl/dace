@@ -323,7 +323,7 @@ def _build_iedge_iv_loop(label, step_rhs, at_bottom, extra_body_iv=None):
     sdfg.add_symbol("k", dace.int64)
     sdfg.add_symbol("g", dace.float64)
     for s in set(symbolic.pystr_to_symbolic(step_rhs).free_symbols) - {symbolic.pystr_to_symbolic("k")}:
-        if str(s) not in sdfg.symbols and str(s) != "N":
+        if str(s) not in sdfg.symbols and str(s) not in ("N", "i"):
             sdfg.add_symbol(str(s), dace.int64)
     if extra_body_iv is not None and extra_body_iv[0] not in sdfg.symbols:
         sdfg.add_symbol(extra_body_iv[0], dace.int64)
@@ -397,14 +397,18 @@ def test_iedge_iv_bottom_literal_step():
     assert symbolic.simplify(got - symbolic.pystr_to_symbolic("k + 3*i")) == 0
 
 
-def test_iedge_iv_refuses_loop_variant_step():
-    """``k := k + m`` where ``m`` is itself reassigned in the body (``m := m+1``)
-    is NOT loop-invariant -- no closed form, so the substitution is refused."""
+def test_iedge_iv_whose_step_is_another_counter_is_summed():
+    """``k := k + m`` where ``m`` is itself a counter (``m := m+1``, after ``k``'s update): once ``m`` is closed to
+    ``m + i``, ``k``'s step is linear in ``i`` and sums to ``k + i*m + i*(i - 1)/2``, exact for odd ``i`` too."""
     sdfg, loop = _build_iedge_iv_loop("iv_variant", "k + m", at_bottom=True, extra_body_iv=("m", "m + 1"))
     sdfg.validate()
-    res = InductionVariableSubstitution().apply_pass(sdfg, {})
-    # The IV ``k`` must not be substituted (its step ``m`` varies); gather stays ``a[k]``.
-    assert _gather_rhs(loop) == "a[k]", f"loop-variant step must be refused, gather={_gather_rhs(loop)}"
+    InductionVariableSubstitution().apply_pass(sdfg, {})
+    sdfg.validate()
+    got = symbolic.pystr_to_symbolic(_gather_rhs(loop).split("[", 1)[1].rsplit("]", 1)[0])
+    i, k, m = (symbolic.pystr_to_symbolic(name) for name in ("i", "k", "m"))
+    for trip in range(7):
+        expected = 5 + trip * 3 + trip * (trip - 1) // 2
+        assert int(got.subs({i: trip, k: 5, m: 3})) == expected, f"gather index {got} at i={trip}"
 
 
 # Between-blocks IV: the increment sits between content blocks (neither the empty
@@ -721,6 +725,34 @@ def test_a_derived_symbol_of_a_loop_that_does_not_run_keeps_its_entry_value():
         assert out[0] == expected
 
 
+# Reproducer: QE ylmr2 / qvan_init counters in a nested SDFG kept their loops sequential
+def test_iedge_iv_inside_a_nested_sdfg_is_substituted():
+    """The counter ``k`` is a symbol of the nested SDFG only: the pass must judge it against that SDFG, not the
+    root, or the loop keeps its ``k := k + 3`` recurrence."""
+    inner, loop = _build_iedge_iv_loop("iv_nested", "k + 3", at_bottom=True)
+    outer = dace.SDFG("iv_nested_outer")
+    outer.add_array("a", [N], dace.float64)
+    state = outer.add_state("call", is_start_block=True)
+    nested = state.add_nested_sdfg(inner, {"a"}, set(), symbol_mapping={"N": "N"})
+    state.add_edge(state.add_read("a"), None, nested, "a", dace.Memlet("a[0:N]"))
+    outer.validate()
+    assert InductionVariableSubstitution().apply_pass(outer, {}) == 1
+    outer.validate()
+    got = symbolic.pystr_to_symbolic(_gather_rhs(loop).split("[", 1)[1].rsplit("]", 1)[0])
+    assert symbolic.simplify(got - symbolic.pystr_to_symbolic("k + 3*i")) == 0
+
+
+# Reproducer: QE ylmr2 ``lm := lm + 2*l + 1`` (its inner m loop already closed) kept the l loop sequential
+def test_iedge_iv_with_a_step_linear_in_the_loop_variable_is_summed():
+    """``k := k + 2*i + 1`` adds the odd numbers: the gather before the update reads ``a[k + i**2]``."""
+    sdfg, loop = _build_iedge_iv_loop("iv_odd", "k + 2*i + 1", at_bottom=True)
+    sdfg.validate()
+    assert InductionVariableSubstitution().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    got = symbolic.pystr_to_symbolic(_gather_rhs(loop).split("[", 1)[1].rsplit("]", 1)[0])
+    assert symbolic.simplify(got - symbolic.pystr_to_symbolic("k + i**2")) == 0
+
+
 if __name__ == "__main__":
     test_arithmetic_iv_scalar_slot_collapses_to_closed_form()
     test_geometric_iv_scalar_slot_collapses_to_closed_form()
@@ -733,7 +765,7 @@ if __name__ == "__main__":
     test_iedge_iv_bottom_symbolic_step()
     test_iedge_iv_top_symbolic_step()
     test_iedge_iv_bottom_literal_step()
-    test_iedge_iv_refuses_loop_variant_step()
+    test_iedge_iv_whose_step_is_another_counter_is_summed()
     test_array_load_not_inlined_as_iv_program()
     test_array_load_not_inlined_as_iv_handbuilt()
     test_a_counter_of_a_loop_that_does_not_run_keeps_its_entry_value()
