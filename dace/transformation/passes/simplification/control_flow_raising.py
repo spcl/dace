@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import ast
 import warnings
@@ -212,12 +212,13 @@ class ControlFlowRaising(ppl.Pass):
                                         branch.add_edge(e.src, branch.add_state(branch_name + "_end"), e.data)
                                 else:
                                     branch.add_edge(e.src, e.dst, e.data)
-                        graph.remove_nodes_from(branch_nodes)
+                        graph.remove_nodes_and_edges_from(branch_nodes)
 
                     # Connect to the end of the branch / what happens after.
                     if (dummy_exit is None or merge_block is not dummy_exit) and merge_block is not None:
                         graph.add_edge(conditional, merge_block, InterstateEdge())
             if dummy_exit is not None:
+                region.isolate_node(dummy_exit)
                 region.remove_node(dummy_exit)
 
         n_cond_regions_post = len([x for x in sdfg.all_control_flow_blocks() if isinstance(x, ConditionalBlock)])
@@ -281,8 +282,7 @@ class ControlFlowRaising(ppl.Pass):
                     for oedge in cfg.out_edges(region_exit):
                         if oedge.dst not in unstructured_nodes:
                             cfg.add_edge(unstructured_region, oedge.dst, oedge.data)
-                for node in unstructured_nodes:
-                    cfg.remove_node(node)
+                cfg.remove_nodes_and_edges_from(unstructured_nodes)
 
                 lifted += 1
 

@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 
 # DaCe imports
@@ -151,12 +151,14 @@ def _prune_descendants_recomputation_nsdfg(
 
         # Remove the state from the nested_sdfg
         parent = state.parent_graph
+        parent.isolate_node(state)
         parent.remove_node(state)
 
     # Cleanup empty LoopRegions if any
     for node in nsdfg.sdfg.all_nodes_recursive():
         if isinstance(node, LoopRegion) and len(node.nodes()) == 0:
             parent = node.parent_graph
+            parent.isolate_node(node)
             parent.remove_node(node)
 
     # 2
@@ -179,6 +181,7 @@ def _prune_descendants_recomputation_nsdfg(
 
         for node in descendant_nodes:
             if node is not target_an:
+                forward_state.isolate_node(node)
                 forward_state.remove_node(node)
 
 

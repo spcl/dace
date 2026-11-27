@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains classes and functions that implement the map-reduce-fusion
 transformation."""
 
@@ -123,7 +123,7 @@ class MapReduceFusion(pm.SingleStateTransformation):
         array_edge = graph.out_edges(reduce_node)[0]
 
         # Delete relevant edges and nodes
-        graph.remove_nodes_from(nodes_to_remove)
+        graph.remove_nodes_and_edges_from(nodes_to_remove)
 
         # Delete relevant data descriptors
         for node in set(nodes_to_remove):

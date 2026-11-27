@@ -332,6 +332,7 @@ class OTFMapFusion(transformation.SingleStateTransformation):
 
         # Check if first_map is still consumed by some node
         if graph.out_degree(intermediate_access_node) == 0:
+            graph.isolate_node(intermediate_access_node)
             graph.remove_node(intermediate_access_node)
 
             subgraph = graph.scope_subgraph(first_map_entry, include_entry=True, include_exit=True)
@@ -339,7 +340,7 @@ class OTFMapFusion(transformation.SingleStateTransformation):
                 first_map_entry,
                 first_map_exit,
             }
-            graph.remove_nodes_from(obsolete_nodes)
+            graph.remove_nodes_and_edges_from(obsolete_nodes)
 
     def _copy_first_map_contents(
         self, sdfg: SDFG, graph: SDFGState, first_map_entry: nodes.MapEntry, first_map_exit: nodes.MapExit

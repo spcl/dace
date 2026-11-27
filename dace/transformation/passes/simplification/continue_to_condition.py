@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 from typing import Any
 
@@ -66,7 +66,9 @@ class ContinueToCondition(ppl.Pass):
         pg: ConditionalBlock = cb.parent_graph.parent_graph
         outer_cfg = pg.parent_graph
         if len(outer_cfg.successors(pg)) == 0:
-            outer_cfg.add_state_after(pg)  # Replacement
+            replacement = outer_cfg.add_state_after(pg)
+            sdutil.change_edge_dest(outer_cfg, pg, replacement)
+            outer_cfg.isolate_node(pg)
             outer_cfg.remove_node(pg)
             return
 
@@ -97,8 +99,7 @@ class ContinueToCondition(ppl.Pass):
                 )
             to_remove.append(node)
 
-        for node in to_remove:
-            outer_cfg.remove_node(node)
+        outer_cfg.remove_nodes_and_edges_from(to_remove)
 
         # Fix sdfg parents
         sdutil.set_nested_sdfg_parent_references(sdfg)

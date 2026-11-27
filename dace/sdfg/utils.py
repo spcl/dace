@@ -611,7 +611,7 @@ def merge_maps(
     change_edge_src(graph, outer_map_exit, merged_exit)
 
     # Clean-up
-    graph.remove_nodes_from([outer_map_entry, outer_map_exit, inner_map_entry, inner_map_exit])
+    graph.remove_nodes_and_edges_from([outer_map_entry, outer_map_exit, inner_map_entry, inner_map_exit])
 
     return merged_entry, merged_exit
 
@@ -2079,6 +2079,7 @@ def postdominators(
 
     # If a new sink was added for post-dominator computation, remove it
     if len(sink_nodes) > 1:
+        cfg.isolate_node(sink)
         cfg.remove_node(sink)
 
     return retval
@@ -2466,6 +2467,7 @@ def get_control_flow_block_dominators(
                         changed = True
 
         for cf, v in added_sinks.items():
+            cf.isolate_node(v)
             cf.remove_node(v)
 
         if all_dom is not None:
@@ -2524,6 +2526,7 @@ def get_control_flow_block_dominators(
                         changed = True
 
         for cf, v in added_sinks.items():
+            cf.isolate_node(v)
             cf.remove_node(v)
 
         if all_postdom is not None:

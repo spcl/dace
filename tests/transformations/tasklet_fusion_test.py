@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
 import pytest
 
@@ -318,6 +318,76 @@ def test_transient_in_different_state():
     assert not applied
 
 
+def test_external_empty_inputs_survive_fusion():
+    sdfg = dace.SDFG("tasklet_fusion_external_empty_inputs")
+    sdfg.add_array("A", (1,), datatype)
+    sdfg.add_array("B", (1,), datatype)
+    sdfg.add_array("tmp", (1,), datatype, transient=True)
+    sdfg.add_array("ordering", (3,), datatype)
+    state = sdfg.add_state(is_start_block=True)
+    a = state.add_read("A")
+    b = state.add_write("B")
+    tmp = state.add_access("tmp")
+    ordering = state.add_write("ordering")
+    t1 = state.add_tasklet("first", {"a": datatype}, {"tmp": datatype}, "tmp = a + 1")
+    t2 = state.add_tasklet("second", {"value": datatype}, {"b": datatype}, "b = value * 2")
+    state.add_edge(a, None, t1, "a", dace.Memlet("A[0]"))
+    state.add_edge(t1, "tmp", tmp, None, dace.Memlet("tmp[0]"))
+    state.add_edge(tmp, None, t2, "value", dace.Memlet("tmp[0]"))
+    state.add_edge(t2, "b", b, None, dace.Memlet("B[0]"))
+    dependencies = []
+    for i, target in enumerate((t1, t2, t2)):
+        dependency = state.add_tasklet(f"order{i}", {}, {"out": datatype}, f"out = {i}")
+        dependencies.append(dependency)
+        state.add_edge(dependency, "out", ordering, None, dace.Memlet(f"ordering[{i}]"))
+        state.add_edge(dependency, None, target, None, dace.Memlet())
+
+    with pytest.warns(FutureWarning, match="use a Token"):
+        assert sdfg.apply_transformations(TaskletFusion) == 1
+
+    fused = next(
+        node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet) and node.label == "first_fused_second"
+    )
+    assert len([node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet)]) == 4
+    assert tmp not in state.nodes()
+    assert "value" not in fused.in_connectors
+    empty_inputs = [edge for edge in state.in_edges(fused) if edge.data.is_empty()]
+    assert [edge.src for edge in empty_inputs] == dependencies
+    assert all(edge.dst_conn is None for edge in empty_inputs)
+    A = np.array([2], dtype=np_datatype)
+    B = np.empty(1, dtype=np_datatype)
+    ordering_values = np.empty(3, dtype=np_datatype)
+    with pytest.warns(FutureWarning, match="use a Token"):
+        sdfg(A=A, B=B, ordering=ordering_values)
+    assert np.allclose(B, [6])
+    assert np.allclose(ordering_values, [0, 1, 2])
+
+
+def test_additional_intermediate_producer_prevents_fusion():
+    sdfg = dace.SDFG("tasklet_fusion_additional_producer")
+    sdfg.add_array("B", (1,), datatype)
+    sdfg.add_array("tmp", (1,), datatype, transient=True)
+    state = sdfg.add_state(is_start_block=True)
+    b = state.add_write("B")
+    tmp = state.add_access("tmp")
+    producers = [state.add_tasklet(f"producer{i}", {}, {"out": datatype}, f"out = {i + 1}") for i in range(2)]
+    consumer = state.add_tasklet("consumer", {"value": datatype}, {"b": datatype}, "b = value * 2")
+    for producer in producers:
+        state.add_edge(producer, "out", tmp, None, dace.Memlet("tmp[0]"))
+    state.add_edge(producers[0], None, producers[1], None, dace.Memlet())
+    state.add_edge(tmp, None, consumer, "value", dace.Memlet("tmp[0]"))
+    state.add_edge(consumer, "b", b, None, dace.Memlet("B[0]"))
+
+    assert sdfg.apply_transformations(TaskletFusion) == 0
+    assert state.in_degree(tmp) == 2
+    assert producers[1] in state.nodes()
+    assert consumer in state.nodes()
+    B = np.empty(1, dtype=np_datatype)
+    with pytest.warns(FutureWarning, match="use a Token"):
+        sdfg(B=B)
+    assert np.allclose(B, [4])
+
+
 if __name__ == "__main__":
     test_basic()
     test_same_name()
@@ -329,3 +399,5 @@ if __name__ == "__main__":
     test_none_connector()
     test_intermediate_transients()
     test_transient_in_different_state()
+    test_external_empty_inputs_survive_fusion()
+    test_additional_intermediate_producer_prevents_fusion()

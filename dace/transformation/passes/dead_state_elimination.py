@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import collections
 
@@ -58,8 +58,8 @@ class DeadStateElimination(ppl.Pass):
             dead_blocks, dead_edges, annotated = self.find_dead_control_flow(cfg, set_unconditional_edges=True)
             for e in dead_edges:
                 cfg.remove_edge(e)
+            cfg.remove_nodes_and_edges_from(dead_blocks)
             for block in dead_blocks:
-                cfg.remove_node(block)
                 if isinstance(block, ControlFlowRegion):
                     removed_regions.add(block)
 
@@ -85,6 +85,7 @@ class DeadStateElimination(ppl.Pass):
                                 for oe in cfg.out_edges(node):
                                     cfg.add_edge(branch, oe.dst, oe.data)
                                 result.add(node)
+                                cfg.isolate_node(node)
                                 cfg.remove_node(node)
                     else:
                         result.add(node)
@@ -92,6 +93,7 @@ class DeadStateElimination(ppl.Pass):
                         replacement_pre = cfg.add_state_before(node, node.label + "_pre", is_start_block=is_start)
                         replacement_post = cfg.add_state_after(node, node.label + "_post")
                         cfg.add_edge(replacement_pre, replacement_post, InterstateEdge())
+                        cfg.isolate_node(node)
                         cfg.remove_node(node)
 
         if not annotated:

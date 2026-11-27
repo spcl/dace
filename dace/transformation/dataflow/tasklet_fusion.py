@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains classes that fuse Tasklets"""
 
 import ast
@@ -101,7 +101,7 @@ class TaskletFusion(pm.SingleStateTransformation):
             return False
 
         # Neither the first Tasklet nor the AccessNode may be used anywhere else.
-        if graph.out_degree(t1) != 1 or graph.out_degree(data) != 1:
+        if graph.out_degree(t1) != 1 or graph.in_degree(data) != 1 or graph.out_degree(data) != 1:
             return False
         access_node_count = sum(1 for s in sdfg.nodes() for n in s.data_nodes() if n.data == data.data)
         access_node_count += sum(1 for e in sdfg.edges() if data.data in e.data.free_symbols)
@@ -232,6 +232,12 @@ class TaskletFusion(pm.SingleStateTransformation):
             graph.add_edge(in_edge.src, in_edge.src_conn, new_tasklet, in_edge.dst_conn, in_edge.data)
 
         for in_edge in graph.in_edges(t2):
+            if in_edge is t2_in_edge:
+                continue
+            if in_edge.data.is_empty():
+                graph.add_edge(in_edge.src, in_edge.src_conn, new_tasklet, in_edge.dst_conn, in_edge.data)
+                continue
+
             # Only connect if there is no edge connected to that connector yet.
             if len(list(graph.in_edges_by_connector(new_tasklet, in_edge.dst_conn))) == 0:
                 graph.add_edge(in_edge.src, in_edge.src_conn, new_tasklet, in_edge.dst_conn, in_edge.data)
@@ -241,9 +247,12 @@ class TaskletFusion(pm.SingleStateTransformation):
         for out_edge in graph.out_edges(t2):
             graph.add_edge(new_tasklet, out_edge.src_conn, out_edge.dst, out_edge.dst_conn, out_edge.data)
 
+        graph.isolate_node(t1)
         graph.remove_node(t1)
+        graph.isolate_node(data)
         graph.remove_node(data)
 
+        graph.isolate_node(t2)
         graph.remove_node(t2)
 
 

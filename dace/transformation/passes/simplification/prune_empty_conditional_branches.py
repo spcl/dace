@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 from dace import properties
 from dace.frontend.python import astutils
@@ -64,6 +64,7 @@ class PruneEmptyConditionalBranches(ppl.ControlFlowRegionPass):
             replacement_node_before = region.parent_graph.add_state_before(region)
             replacement_node_after = region.parent_graph.add_state_after(region)
             region.parent_graph.add_edge(replacement_node_before, replacement_node_after, InterstateEdge())
+            region.parent_graph.isolate_node(region)
             region.parent_graph.remove_node(region)
 
         if removed_branches > 0:

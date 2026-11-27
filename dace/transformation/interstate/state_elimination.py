@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """State elimination transformations"""
 
 import networkx as nx
@@ -54,6 +54,7 @@ class EndStateElimination(transformation.MultiStateTransformation):
         # Handle orphan symbols (due to the deletion the incoming edge)
         edge = graph.in_edges(state)[0]
         sym_assign = edge.data.assignments.keys()
+        graph.isolate_node(state)
         graph.remove_node(state)
         # Remove orphan symbols
         for sym in sym_assign:
@@ -112,6 +113,7 @@ class StartStateElimination(transformation.MultiStateTransformation):
         edge = graph.out_edges(state)[0]
         for k, v in edge.data.assignments.items():
             node.symbol_mapping[k] = v
+        graph.isolate_node(state)
         graph.remove_node(state)
 
 
@@ -487,6 +489,7 @@ class HoistState(transformation.SingleStateTransformation):
         isedge.data.condition = nisedge.data.condition
 
         # Clean nested SDFG
+        nsdfg.sdfg.isolate_node(source_state)
         nsdfg.sdfg.remove_node(source_state)
 
         # Set new starting state

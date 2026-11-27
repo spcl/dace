@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import ast
 from collections import defaultdict
@@ -186,7 +186,8 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                             state.remove_memlet_path(leaf)
 
                     # Remove the node itself as necessary
-                    state.remove_node(node)
+                    if node in state.nodes():
+                        state.remove_node_and_edges(node)
                 except KeyError:  # Node already removed
                     continue
 

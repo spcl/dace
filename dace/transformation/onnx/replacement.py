@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """General class for pattern replacement transformations."""
 
 import abc
@@ -165,7 +165,7 @@ class ReplacementTransformation(transformation.SingleStateTransformation, abc.AB
 
         # Remove subgraph nodes that are not connected from outside
         sgview = gr.SubgraphView(state, subgraph)
-        state.remove_nodes_from(
+        state.remove_nodes_and_edges_from(
             [n for n in subgraph if isinstance(n, nodes.CodeNode) or state.degree(n) == sgview.degree(n)]
         )
         # Remove orphan nodes

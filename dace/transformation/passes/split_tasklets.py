@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import copy
 
@@ -152,6 +152,7 @@ class SplitTasklets(ppl.Pass):
             tasklet_in_degree = state.in_degree(tasklet)
             tasklet_in_edges = state.in_edges(tasklet)
             tasklet_out_degree = state.out_degree(tasklet)
+            state.isolate_node(tasklet)
             state.remove_node(tasklet)
             added_tasklets = list()
             for i, ssa_statement in enumerate(ssa_statements):  # Since SSA we are going to add in a line
@@ -204,7 +205,8 @@ class SplitTasklets(ppl.Pass):
                     # but if we for example inside a map we need to add a dependency edge
                     if len(matched_in_conns) == 0 and tasklet_in_degree > 0:
                         for ie in tasklet_in_edges:
-                            state.add_edge(ie.src, None, t, None, dace.memlet.Memlet(None))
+                            if not ie.data.is_empty():
+                                state.add_edge(ie.src, None, t, None, dace.memlet.Memlet(None))
                 else:
                     # Input comes from transient accesses (each unique and needs to be added to the SDFG)
                     # or from the unused in edges
@@ -276,6 +278,13 @@ class SplitTasklets(ppl.Pass):
                         None,
                         dace.memlet.Memlet.from_array(dataname=array_name, datadesc=state.sdfg.arrays[array_name]),
                     )
+
+            for ie in tasklet_input_edges:
+                if ie.data.is_empty():
+                    state.add_edge(ie.src, None, added_tasklets[0], None, dace.memlet.Memlet(None))
+            for oe in tasklet_output_edges:
+                if oe.data.is_empty():
+                    state.add_edge(added_tasklets[-1], None, oe.dst, None, dace.memlet.Memlet(None))
 
             split_access_counter += 1
 

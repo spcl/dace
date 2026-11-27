@@ -165,7 +165,7 @@ def nest_sdfg_subgraph(sdfg: SDFG, subgraph: SubgraphView, start: SDFGState | No
             for e in graph.out_edges(sink_node):
                 graph.add_edge(new_state, e.dst, e.data)
 
-        graph.remove_nodes_from(blocks)
+        graph.remove_nodes_and_edges_from(blocks)
 
         # The blocks are gone, so what ``sdfg`` still uses is used before or after the nested SDFG
         used_elsewhere = names_used_in(sdfg)
@@ -483,11 +483,8 @@ def nest_state_subgraph(
     # Reconnect memlets to nested SDFG
     reconnected_in = set()
     reconnected_out = set()
-    empty_input = None
-    empty_output = None
     for edge in inputs:
         if edge.data.data is None:
-            empty_input = edge
             continue
 
         name = input_names[edge]
@@ -499,7 +496,6 @@ def nest_state_subgraph(
 
     for edge in outputs:
         if edge.data.data is None:
-            empty_output = edge
             continue
 
         name = output_names[edge]
@@ -524,14 +520,16 @@ def nest_state_subgraph(
             state.add_nedge(node, exit, Memlet())
         state.add_edge(nested_sdfg, name, node, None, Memlet(data=name, wcr=wcr))
 
-    # Graph was not reconnected, but needs to be
-    if state.in_degree(nested_sdfg) == 0 and empty_input is not None:
-        state.add_edge(empty_input.src, empty_input.src_conn, nested_sdfg, None, empty_input.data)
-    if state.out_degree(nested_sdfg) == 0 and empty_output is not None:
-        state.add_edge(nested_sdfg, None, empty_output.dst, empty_output.dst_conn, empty_output.data)
+    # Preserve ordering across the subgraph boundary even when data edges also connect the nested SDFG.
+    for edge in inputs:
+        if edge.data.data is None:
+            state.add_edge(edge.src, edge.src_conn, nested_sdfg, None, copy.deepcopy(edge.data))
+    for edge in outputs:
+        if edge.data.data is None:
+            state.add_edge(nested_sdfg, None, edge.dst, edge.dst_conn, copy.deepcopy(edge.data))
 
     # Remove subgraph nodes from graph
-    state.remove_nodes_from(subgraph.nodes())
+    state.remove_nodes_and_edges_from(subgraph.nodes())
 
     # Remove subgraph transients from top-level graph
     for transient in subgraph_transients:
@@ -708,7 +706,7 @@ def state_fission(
     edges_to_copy = list(subgraph_to_copy.edges())
 
     # Now remove and the nodes from the first state and add them to the second state.
-    second_state.remove_nodes_from(pure_first_nodes)
+    second_state.remove_nodes_and_edges_from(pure_first_nodes)
     first_state.add_nodes_from(first_nodes_map.values())
 
     # Now recreate the edge structure in the first state based on the first state.
@@ -918,9 +916,7 @@ def isolate_nested_sdfg(
 
     # Remove all nodes from the middle state that are not classified as middle nodes,
     #  this will also remove all the edges that are no longer needed.
-    for node in list(state.nodes()):
-        if node not in middle_nodes:
-            state.remove_node(node)
+    state.remove_nodes_and_edges_from([node for node in state.nodes() if node not in middle_nodes])
 
     return (pre_state, state, post_state)
 
@@ -2094,4 +2090,5 @@ def move_branch_cfg_up_discard_conditions(if_block: ConditionalBlock, body_to_ta
     for oe in graph.out_edges(if_block):
         graph.add_edge(new_end_block, oe.dst, copy.deepcopy(oe.data))
 
+    graph.isolate_node(if_block)
     graph.remove_node(if_block)

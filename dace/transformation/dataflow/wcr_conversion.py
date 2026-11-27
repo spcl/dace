@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Transformations to convert subgraphs to write-conflict resolutions."""
 
 import ast
@@ -358,7 +358,7 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
             elif edge.dst in boundary_nodes:
                 state.add_edge(edge.src, edge.src_conn, new_nodes[edge.dst], edge.dst_conn, copy.deepcopy(edge.data))
 
-        state.remove_nodes_from(nodes_to_move)
+        state.remove_nodes_and_edges_from(nodes_to_move)
 
         # Set the new parent state
         # TODO: Note sure if `add_node()` does it on its own?

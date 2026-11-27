@@ -293,6 +293,8 @@ class InsertExplicitCopies(ppl.Pass):
         except RuntimeError:
             return False
         outer_desc = sdfg.arrays[outer.data]
+        if isinstance(inner_desc, data.NonMaterial) or isinstance(outer_desc, data.NonMaterial):
+            return False
         if (
             outer_desc.storage not in self._STANDARD_STORAGES
             or inner_desc.storage not in self._STANDARD_STORAGES

@@ -3,13 +3,14 @@
 Core data descriptor classes.
 
 This module contains the base ``Data`` class and all core descriptor classes:
-``Scalar``, ``Array``, ``ContainerArray``, ``Stream``, ``Structure``,
-``View``, ``Reference``, and their subclasses.
+``Scalar``, ``NonMaterial``, ``Token``, ``Array``, ``ContainerArray``, ``Stream``,
+``Structure``, ``View``, ``Reference``, and their subclasses.
 """
 
 import copy as cp
 import ctypes
 import dataclasses
+import enum
 from collections import OrderedDict
 from numbers import Integral
 from typing import Any, Union
@@ -404,6 +405,168 @@ class Scalar(Data):
             #      'If this expression is false, please refine symbol definitions in the program.')
 
         return True
+
+
+@make_properties
+class NonMaterial(Data):
+    """Base class for descriptors that carry semantics without occupying memory.
+
+    Non-materialized containers have a scalar-like shape for dataflow analysis,
+    but zero allocation size. They are always transient and cannot be function
+    arguments.
+
+    :param dtype: Element type required by the base descriptor interface.
+    :param storage: Storage location, ignored for allocation.
+    :param location: Full storage location identifier.
+    :param lifetime: Allocation lifetime metadata.
+    :param debuginfo: Source location information.
+    """
+
+    def __init__(
+        self,
+        dtype: dtypes.typeclass | None = None,
+        storage: dtypes.StorageType = dtypes.StorageType.Default,
+        location: dict[str, str] | None = None,
+        lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Scope,
+        debuginfo: dtypes.DebugInfo | None = None,
+    ) -> None:
+        super().__init__(
+            dtype if dtype is not None else dtypes.int32, [1], True, storage, location, lifetime, debuginfo
+        )
+
+    @staticmethod
+    def from_json(json_obj: dict[str, Any], context: Any = None) -> "NonMaterial":
+        if json_obj["type"] != "NonMaterial":
+            raise TypeError("Invalid data type")
+        ret = NonMaterial()
+        serialize.set_properties_from_json(ret, json_obj, context=context)
+        return ret
+
+    def __repr__(self) -> str:
+        return f"NonMaterial (ordering-only container, dtype={self.dtype})"
+
+    def clone(self) -> "NonMaterial":
+        return NonMaterial(self.dtype, self.storage, self.location, self.lifetime, self.debuginfo)
+
+    @property
+    def strides(self) -> list[int]:
+        return []
+
+    @property
+    def total_size(self) -> int:
+        return 0
+
+    @property
+    def offset(self) -> list[int]:
+        return [0]
+
+    @property
+    def start_offset(self) -> int:
+        return 0
+
+    @property
+    def alignment(self) -> int:
+        return 0
+
+    @property
+    def optional(self) -> bool:
+        return False
+
+    @property
+    def pool(self) -> bool:
+        return False
+
+    @property
+    def may_alias(self) -> bool:
+        return False
+
+    def sizes(self) -> None:
+        return None
+
+    def covers_range(self, rng: Any) -> bool:
+        if len(rng) != 1:
+            return False
+        rng = rng[0]
+        try:
+            if (rng[1] - rng[0]) > rng[2]:
+                return False
+        except TypeError:
+            pass
+        return True
+
+    def is_equivalent(self, other: Data, symbol_mapping: SymbolMapping | None = None) -> bool:
+        return type(self) is type(other)
+
+
+class TokenReason(enum.Enum):
+    """Reason that an ordering token exists."""
+
+    SIDE_EFFECT = 0
+    """Orders an effect outside the dataflow graph."""
+    WAR = 1
+    """Orders a read of ``of`` before a later write."""
+    WAW = 2
+    """Orders two writes of ``of``."""
+
+
+@make_properties
+class Token(NonMaterial):
+    """A non-materialized container that carries an ordering obligation.
+
+    :param of: Name of the materialized container this token orders, or ``None``
+               for a pure side effect.
+    :param reason: Why the ordering exists; defaults to ``SIDE_EFFECT``.
+    :param dtype: Element type required by the base descriptor interface.
+    :param storage: Storage location, ignored for allocation.
+    :param location: Full storage location identifier.
+    :param lifetime: Allocation lifetime metadata.
+    :param debuginfo: Source location information.
+    """
+
+    of = Property(
+        dtype=str,
+        allow_none=True,
+        default=None,
+        category="Semantics",
+        desc="Name of the materialized container this token orders, or None for a pure side effect",
+    )
+    reason = EnumProperty(
+        dtype=TokenReason,
+        default=TokenReason.SIDE_EFFECT,
+        category="Semantics",
+        desc="Why this ordering exists",
+    )
+
+    def __init__(
+        self,
+        of: str | None = None,
+        reason: TokenReason | None = None,
+        dtype: dtypes.typeclass | None = None,
+        storage: dtypes.StorageType = dtypes.StorageType.Default,
+        location: dict[str, str] | None = None,
+        lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Scope,
+        debuginfo: dtypes.DebugInfo | None = None,
+    ) -> None:
+        super().__init__(dtype, storage, location, lifetime, debuginfo)
+        self.of = of
+        self.reason = TokenReason.SIDE_EFFECT if reason is None else reason
+
+    @staticmethod
+    def from_json(json_obj: dict[str, Any], context: Any = None) -> "Token":
+        if json_obj["type"] != "Token":
+            raise TypeError("Invalid data type")
+        ret = Token()
+        serialize.set_properties_from_json(ret, json_obj, context=context)
+        return ret
+
+    def __repr__(self) -> str:
+        return f"Token (of={self.of}, reason={self.reason.name})"
+
+    def clone(self) -> "Token":
+        return Token(self.of, self.reason, self.dtype, self.storage, self.location, self.lifetime, self.debuginfo)
+
+    def is_equivalent(self, other: Data, symbol_mapping: SymbolMapping | None = None) -> bool:
+        return super().is_equivalent(other, symbol_mapping) and self.of == other.of and self.reason == other.reason
 
 
 @make_properties

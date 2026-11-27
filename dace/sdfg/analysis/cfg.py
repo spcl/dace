@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Various analyses related to control flow in SDFGs."""
 
 from collections import defaultdict
@@ -103,6 +103,7 @@ def all_postdominators(
         all_postdoms[node] = {dst for _, dst in tc.out_edges(node)}
 
     if remove_sink:
+        cfg.isolate_node(sink)
         cfg.remove_node(sink)
 
     return all_postdoms
@@ -229,6 +230,7 @@ def find_sese_region(
     region_nodes = reachable_from_entry & can_reach_exit
 
     # Remove the dummy sink
+    graph.isolate_node(sink)
     graph.remove_node(sink)
     if sink in region_nodes:
         region_nodes.remove(sink)

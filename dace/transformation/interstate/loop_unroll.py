@@ -121,6 +121,7 @@ class LoopUnroll(xf.MultiStateTransformation):
                 graph.add_edge(unrolled_iterations[-1], oe.dst, oe.data)
 
         # Never the start block here (it got a predecessor above), so removal cannot orphan it.
+        graph.isolate_node(self.loop)
         graph.remove_node(self.loop)
 
         if self.inline_iterations:

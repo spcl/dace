@@ -2710,6 +2710,7 @@ class ProgramVisitor(ExtNodeVisitor):
                     for ie in loop_region.in_edges(n):
                         loop_region.add_edge(ie.src, replacer_state, ie.data)
                         loop_region.remove_edge(ie)
+                    loop_region.isolate_node(n)
                     loop_region.remove_node(n)
             for inner_node in loop_region.nodes():
                 if loop_region.out_degree(inner_node) == 0:

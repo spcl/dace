@@ -298,6 +298,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         # Remove segments that no goto jumps to
         reachable = set(region.bfs_nodes(region.start_block))
         for block in [block for block in region.nodes() if block not in reachable]:
+            region.isolate_node(block)
             region.remove_node(block)
 
         self._current_state = _insert_and_split_assignments(region, label="gblock_after")
@@ -965,7 +966,8 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                         dst_conn=in_connector_name,
                         memlet=edges[0].data,
                     )
-                    self._current_state.remove_node(access_node)  # edge is remove automatically
+                    self._current_state.isolate_node(access_node)
+                    self._current_state.remove_node(access_node)
                 else:
                     self._current_state.add_memlet_path(
                         access_node, map_exit, dst_conn=in_connector_name, memlet=memlet

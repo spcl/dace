@@ -76,6 +76,10 @@ def _use_aligned_operator_new(desc: data.Data) -> bool:
         return False
 
 
+def is_nonmaterial_memlet(sdfg: SDFG, memlet: mmlt.Memlet | None) -> bool:
+    return memlet is not None and isinstance(sdfg.arrays.get(memlet.data), data.NonMaterial)
+
+
 @registry.autoregister_params(name="cpu")
 class CPUCodeGen(TargetCodeGenerator):
     """SDFG CPU code generator."""
@@ -834,6 +838,8 @@ class CPUCodeGen(TargetCodeGenerator):
         stream: CodeIOStream,
     ) -> None:
         u, uconn, v, vconn, memlet = edge
+        if is_nonmaterial_memlet(sdfg, memlet):
+            return
         orig_vconn = vconn
 
         # Determine memlet directionality
@@ -1174,6 +1180,8 @@ class CPUCodeGen(TargetCodeGenerator):
 
         for edge in dfg.out_edges(node):
             _, uconn, v, _, memlet = edge
+            if is_nonmaterial_memlet(sdfg, memlet):
+                continue
             if skip_wcr and memlet.wcr is not None:
                 continue
             dst_edge = dfg.memlet_path(edge)[-1]
@@ -1666,6 +1674,8 @@ class CPUCodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
+        if is_nonmaterial_memlet(sdfg, edge.data):
+            return
         cdtype = src_node.out_connectors[edge.src_conn]
         if isinstance(sdfg.arrays[edge.data.data], data.Stream):
             pass
@@ -2367,6 +2377,8 @@ class CPUCodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
+        if isinstance(sdfg.arrays[node.data], data.NonMaterial):
+            return
         state_dfg: SDFGState = cfg.nodes()[state_id]
 
         if node not in state_dfg.sink_nodes():

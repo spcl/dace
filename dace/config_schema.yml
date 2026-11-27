@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # Schema file for DaCe Preferences
 
 # Metadata fields for elements:
@@ -973,6 +973,14 @@ required:
                 title: Check race conditions
                 description: >
                     Check for potential race conditions during validation.
+
+            strict_node_removal:
+                type: bool
+                default: true
+                title: Strict node removal
+                description: >
+                    Raise instead of implicitly deleting incident edges when removing
+                    nodes. Disable to temporarily restore the legacy behavior.
 
     #############################################
     # Features for unit testing

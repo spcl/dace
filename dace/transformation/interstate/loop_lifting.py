@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 from copy import deepcopy
 
@@ -120,8 +120,7 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
                         loop.add_edge(e.src, e.dst, e.data)
 
             # Remove old loop.
-            for n in full_body:
-                graph.remove_node(n)
+            graph.remove_nodes_and_edges_from(full_body)
 
             pre_block = deepcopy(exec_before_loop)
             pre_block.label = label + "_pre_" + exec_before_loop.label
@@ -198,8 +197,7 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
                             loop.add_edge(src, dst, e.data)
 
             # Remove old loop.
-            for n in full_body:
-                graph.remove_node(n)
+            graph.remove_nodes_and_edges_from(full_body)
 
             if exec_before_loop is not None:
                 # A self loop (expr. index 4) whose block carries dataflow: if the loop condition does not hold

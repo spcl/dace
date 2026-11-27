@@ -550,9 +550,13 @@ class RedundantComm2D(pm.SingleStateTransformation):
             graph.remove_edge(e)
             graph.add_edge(in_array, None, e.dst, e.dst_conn, dace.Memlet.from_array(in_array, in_desc))
 
+        graph.isolate_node(gather)
         graph.remove_node(gather)
+        graph.isolate_node(mid_array)
         graph.remove_node(mid_array)
+        graph.isolate_node(scatter)
         graph.remove_node(scatter)
+        graph.isolate_node(out_array)
         graph.remove_node(out_array)
 
 

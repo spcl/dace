@@ -385,6 +385,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
                         else:
                             result.extend(state.out_edges(node))
 
+                        state.isolate_node(node)
                         state.remove_node(node)
 
         return result
@@ -780,6 +781,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
 
         #######################################################
         # Remove nested SDFG node
+        state.isolate_node(nsdfg_node)
         state.remove_node(nsdfg_node)
 
         # Remove newly-generated isolated nodes if exist
@@ -1060,7 +1062,9 @@ class InlineTransients(transformation.SingleStateTransformation):
             for te in tree:
                 state.remove_edge_and_connectors(te)
             # Remove newly isolated node
-            state.remove_node(tree.root().edge.src)
+            node = tree.root().edge.src
+            if state.degree(node) == 0:
+                state.remove_node(node)
 
         for e in state.out_edges(nsdfg_node):
             if e.data.data not in toremove:
@@ -1069,7 +1073,9 @@ class InlineTransients(transformation.SingleStateTransformation):
             for te in tree:
                 state.remove_edge_and_connectors(te)
             # Remove newly isolated node
-            state.remove_node(tree.root().edge.dst)
+            node = tree.root().edge.dst
+            if state.degree(node) == 0:
+                state.remove_node(node)
 
 
 @make_properties

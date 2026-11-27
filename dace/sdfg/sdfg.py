@@ -1570,11 +1570,6 @@ class SDFG(ControlFlowRegion):
     def parent_nsdfg_node(self, value):
         self._parent_nsdfg_node = value
 
-    def remove_node(self, node: SDFGState):
-        if node is self._cached_start_block:
-            self._cached_start_block = None
-        return super().remove_node(node)
-
     def arrays_recursive(self, include_nested_data: bool = False):
         """Iterate over all arrays in this SDFG, including arrays within
         nested SDFGs. Yields 3-tuples of (sdfg, array name, array).
@@ -2629,7 +2624,7 @@ class SDFG(ControlFlowRegion):
 
         # Remove subgraph from main SDFG, if necessary
         if remove_subgraph:
-            self.remove_nodes_from(blocks)
+            self.remove_nodes_and_edges_from(blocks)
 
         # Connect to graph
         self.add_node(loop_region, is_start_block=(before_block is None))

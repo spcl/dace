@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """This module contains classes that implement a map->for loop transformation."""
 
 import dace
@@ -103,10 +103,11 @@ class MapToForLoop(transformation.SingleStateTransformation):
             nstate.add_edge(edge.src, edge.src_conn, dst_node, None, edge.data)
             nstate.remove_edge(edge)
 
-        # Remove nodes from dynamic map range
-        nstate.remove_nodes_from([e.src for e in dace.sdfg.dynamic_map_inputs(nstate, map_entry)])
+        dynamic_sources = list(dict.fromkeys(e.src for e in dace.sdfg.dynamic_map_inputs(nstate, map_entry)))
         # Remove scope nodes
-        nstate.remove_nodes_from([map_entry, map_exit])
+        nstate.remove_nodes_and_edges_from([map_entry, map_exit])
+        # Remove dynamic map range sources only when they have no other uses
+        nstate.remove_nodes_from([source for source in dynamic_sources if nstate.degree(source) == 0])
 
         # create object field for external nsdfg access
         self.nsdfg = nsdfg

@@ -364,6 +364,21 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
                 )
             references.add(id(desc))
 
+            if isinstance(desc, dt.Token) and desc.of is not None:
+                target = sdfg.arrays.get(desc.of)
+                if target is None:
+                    raise InvalidSDFGError(
+                        f'Token "{name}" orders unknown data container "{desc.of}"',
+                        sdfg,
+                        None,
+                    )
+                if isinstance(target, dt.NonMaterial):
+                    raise InvalidSDFGError(
+                        f'Token "{name}" cannot order non-materialized container "{desc.of}"',
+                        sdfg,
+                        None,
+                    )
+
             # Check for UndefinedSymbol in transient data shape (needed for memory allocation)
             if desc.transient:
                 # Check dimensions
@@ -558,6 +573,110 @@ def _validate_memlet_tree_roots(state: "dace.sdfg.SDFGState", state_id: int):
             )
 
 
+def token_write_dominates_state(state: "dace.sdfg.SDFGState", token_name: str) -> bool:
+    from dace.sdfg import utils as sdutil
+    from dace.sdfg.state import SDFGState
+
+    current = state
+    region = state.parent_graph
+    while region is not None:
+        dominators = sdutil.immediate_dominators(region.nx, region.start_block)
+        while current in dominators:
+            predecessor = dominators[current]
+            if predecessor is current:
+                break
+            if isinstance(predecessor, SDFGState):
+                for token_node in predecessor.data_nodes():
+                    if token_node.data != token_name:
+                        continue
+                    if any(edge.data.data == token_name for edge in predecessor.in_edges(token_node)):
+                        return True
+            current = predecessor
+        current = region
+        region = region.parent_graph
+    return False
+
+
+def validate_token_memlets(
+    sdfg: "dace.sdfg.SDFG",
+    state: "dace.sdfg.SDFGState",
+    state_id: int,
+) -> None:
+    """Validates token memlets and their local write-before-read ordering."""
+    from dace import data as dt
+    from dace import subsets as sbs
+    from dace.sdfg import nodes as nd
+    from dace.sdfg import utils as sdutil
+
+    token_names = {name: None for name, desc in sdfg.arrays.items() if isinstance(desc, dt.NonMaterial)}
+    token_nodes = [node for node in state.nodes() if isinstance(node, nd.AccessNode) and node.data in token_names]
+    writes = {node: None for node in token_nodes if any(edge.data.data == node.data for edge in state.in_edges(node))}
+    reads = [node for node in token_nodes if any(edge.data.data == node.data for edge in state.out_edges(node))]
+
+    if reads:
+        virtual_root = object()
+        graph = nx.DiGraph()
+        graph.add_nodes_from(state.nodes())
+        graph.add_edges_from((edge.src, edge.dst) for edge in state.edges())
+        graph.add_node(virtual_root)
+        graph.add_edges_from((virtual_root, node) for node in state.source_nodes())
+        dominators = sdutil.immediate_dominators(graph, virtual_root)
+
+        for read in reads:
+            current = read
+            while current is not virtual_root and current not in writes:
+                current = dominators[current]
+            if current is not virtual_root or token_write_dominates_state(state, read.data):
+                continue
+            nid = state.node_id(read)
+            raise InvalidSDFGNodeError(
+                f'Token "{read.data}" is read without a dominating write in state "{state.label}"',
+                state.parent_graph,
+                state_id,
+                nid,
+            )
+
+    for eid, edge in enumerate(state.edges()):
+        memlet = edge.data
+        if memlet.data not in token_names:
+            continue
+        if memlet.subset is not None and (
+            not isinstance(memlet.subset, sbs.Range) or memlet.subset.ndrange() != [(0, 0, 1)]
+        ):
+            raise InvalidSDFGEdgeError(
+                f'Memlets on token "{memlet.data}" must access the whole token at [0]',
+                state.parent_graph,
+                state_id,
+                eid,
+            )
+        if memlet.other_subset is not None:
+            raise InvalidSDFGEdgeError(
+                f'Token memlet on "{memlet.data}" cannot reindex',
+                state.parent_graph,
+                state_id,
+                eid,
+            )
+        if memlet.wcr is not None:
+            raise InvalidSDFGEdgeError(
+                f'Token memlet on "{memlet.data}" cannot have write-conflict resolution',
+                state.parent_graph,
+                state_id,
+                eid,
+            )
+        for node, connector in ((edge.src, edge.src_conn), (edge.dst, edge.dst_conn)):
+            if (
+                connector is not None
+                and isinstance(node, nd.Tasklet)
+                and symbolic.symbols_in_code(node.code.as_string, {connector})
+            ):
+                raise InvalidSDFGEdgeError(
+                    f'Token connector "{connector}" is referenced in tasklet "{node.label}"',
+                    state.parent_graph,
+                    state_id,
+                    eid,
+                )
+
+
 def validate_state(
     state: "dace.sdfg.SDFGState",
     state_id: int = None,
@@ -718,8 +837,8 @@ def validate_state(
                     arr.transient
                     and state.in_degree(node) == 0
                     and state.out_degree(node) > 0
-                    # Streams do not need to be initialized
-                    and not isinstance(arr, dt.Stream)
+                    # Streams and tokens have specialized initialization checks
+                    and not isinstance(arr, (dt.Stream, dt.NonMaterial))
                 ):
                     if node.setzero == False:
                         warnings.warn(f'WARNING: Use of uninitialized transient "{node.data}" in state "{state.label}"')
@@ -856,6 +975,7 @@ def validate_state(
         ########################################
 
     _validate_memlet_tree_roots(state, state_id)
+    validate_token_memlets(sdfg, state, state_id)
 
     for eid, e in enumerate(state.edges()):
         # Reference check
@@ -1005,6 +1125,13 @@ def validate_state(
                     state_id,
                     eid,
                 )
+            if isinstance(src_node, nd.CodeNode) and isinstance(dst_node, nd.CodeNode):
+                if scope[src_node] == scope[dst_node]:
+                    warnings.warn(
+                        f'Empty memlet from "{src_node}" to "{dst_node}" in state "{state.label}" appears '
+                        "to be an ordering edge; use a Token for ordering intent.",
+                        FutureWarning,
+                    )
 
         # Check memlet subset validity with respect to source/destination nodes
         if e.data.data is not None and e.data.allow_oob == False:

@@ -255,8 +255,11 @@ class ReduceExpansion(transformation.SingleStateTransformation):
         graph.add_edge(reduce_node_new, None, edge_tmp.dst, edge_tmp.dst_conn, memlet_reduce_dst)
 
         identity_tasklet = graph.out_edges(inner_entry)[0].dst
+        graph.isolate_node(inner_entry)
         graph.remove_node(inner_entry)
+        graph.isolate_node(inner_exit)
         graph.remove_node(inner_exit)
+        graph.isolate_node(identity_tasklet)
         graph.remove_node(identity_tasklet)
 
         # propagate scope for correct volumes

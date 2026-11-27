@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import operator
 
 import dace
@@ -67,6 +67,7 @@ def parameter_to_transient(dace_module: "dace.frontend.ml.torch", parameter_path
         dace_module.sdfg.arrays[gpu_array_name].lifetime = dtypes.AllocationLifetime.Persistent
 
         # remove the CPU node
+        state.isolate_node(cand)
         state.remove_node(cand)
         del dace_module.sdfg[array_name]
 

@@ -1015,6 +1015,7 @@ def propagate_states(sdfg: "SDFG", concretize_dynamic_unbounded: bool = False) -
 
     # If we had to create a temporary exit state, we remove it again here.
     if temp_exit_state is not None:
+        sdfg.isolate_node(temp_exit_state)
         sdfg.remove_node(temp_exit_state)
 
 
