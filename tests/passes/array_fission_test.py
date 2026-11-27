@@ -25,8 +25,9 @@ import pytest
 
 import dace
 from dace import data as dt
+from dace.properties import CodeBlock
 from dace.sdfg import nodes as nd
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes import ArrayFission, PrivatizeArrays, ScalarFission
@@ -596,6 +597,125 @@ def test_interstate_masked_read_value_preserving():
     got = np.zeros(M)
     sdfg.compile()(A=A, out=got, K=1)
     assert np.allclose(got, want, rtol=1e-12, atol=1e-12)
+
+
+def nested_write_sdfg(branch: bool) -> dace.SDFG:
+    """``tmp[i]`` stored by a nested SDFG in each iteration of a map over ``i``, then summed into ``out``; with
+    ``branch``, the store sits under a condition in the nested SDFG."""
+    inner = dace.SDFG("nested_store")
+    inner.add_array("tmp", [M], dace.float64)
+    inner.add_symbol("i", dace.int64)
+    if branch:
+        inner.add_symbol("c", dace.int64)
+    start = inner.add_state("start", is_start_block=True)
+    store = inner.add_state("store")
+    tasklet = store.add_tasklet("put", {}, {"o"}, "o = 2.0 * i")
+    store.add_edge(tasklet, "o", store.add_write("tmp"), None, dace.Memlet("tmp[i]"))
+    inner.add_edge(start, store, dace.InterstateEdge("c > 0" if branch else None))
+    if branch:
+        inner.add_edge(start, inner.add_state("skip"), dace.InterstateEdge("c <= 0"))
+
+    sdfg = dace.SDFG("nested_write_" + ("branch" if branch else "plain"))
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_transient("tmp", [M], dace.float64)
+    if branch:
+        sdfg.add_symbol("c", dace.int64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("fill", dict(i=f"0:{M}"))
+    mapping = {"i": "i", "c": "c"} if branch else {"i": "i"}
+    nested = state.add_nested_sdfg(inner, {}, {"tmp"}, symbol_mapping=mapping)
+    state.add_edge(entry, None, nested, None, dace.Memlet())
+    tmp = state.add_access("tmp")
+    state.add_memlet_path(nested, exit_, tmp, src_conn="tmp", memlet=dace.Memlet("tmp[i]"))
+    total = state.add_tasklet("total", {"t"}, {"o"}, f"o = t[0] + t[{M - 1}]")
+    state.add_edge(tmp, None, total, "t", dace.Memlet(f"tmp[0:{M}]"))
+    state.add_edge(total, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
+    return sdfg
+
+
+# Reproducer: QE init_us_2's ``sk(ig)`` is stored once per map iteration by a nested SDFG, which made the array look
+# partly written, so ``sk`` was never privatized and the atom loop stayed in order on its counter ``jkb``
+def test_a_nested_sdfg_storing_its_map_element_overwrites_the_whole_array():
+    assert "tmp" in fully_overwritten_arrays(nested_write_sdfg(branch=False))
+
+
+def test_a_nested_sdfg_storing_under_a_condition_is_not_a_full_overwrite():
+    assert "tmp" not in fully_overwritten_arrays(nested_write_sdfg(branch=True))
+
+
+def scratch_then_zeroed_sdfg(read_after: bool) -> dace.SDFG:
+    """``for k: for i: if i % 2 == 0: tmp[:] = A[i] + k; out[k, i] = tmp[0] + tmp[M-1]`` then ``tmp[:] = 0`` in each
+    ``k`` (QE init_us_2's ``if (ityp(na) == nt)``); with ``read_after``, ``last[0] = tmp[0]`` reads the zeroed value
+    after the outer loop."""
+    sdfg = dace.SDFG("scratch_then_zeroed" + ("_read" if read_after else ""))
+    sdfg.add_array("A", [N, M], dace.float64)
+    sdfg.add_array("out", [4, N], dace.float64)
+    sdfg.add_array("last", [1], dace.float64)
+    sdfg.add_transient("tmp", [M], dace.float64)
+    outer = LoopRegion("outer", "k < 4", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(outer, is_start_block=True)
+    inner = LoopRegion("inner", f"i < {N}", "i", "i = 0", "i = i + 1")
+    outer.add_node(inner, is_start_block=True)
+    guard = ConditionalBlock("guard")
+    inner.add_node(guard, is_start_block=True)
+    taken = ControlFlowRegion("taken", sdfg=sdfg)
+    guard.add_branch(CodeBlock("i % 2 == 0"), taken)
+    body = taken.add_state("body", is_start_block=True)
+    tmp = body.add_access("tmp")
+    body.add_mapped_tasklet(
+        "fill",
+        dict(j=f"0:{M}"),
+        dict(a=dace.Memlet("A[i, j]")),
+        "t = a + k",
+        dict(t=dace.Memlet("tmp[j]")),
+        external_edges=True,
+        output_nodes={"tmp": tmp},
+    )
+    use = body.add_tasklet("use", {"t"}, {"o"}, f"o = t[0] + t[{M - 1}]")
+    body.add_edge(tmp, None, use, "t", dace.Memlet(f"tmp[0:{M}]"))
+    body.add_edge(use, "o", body.add_write("out"), None, dace.Memlet("out[k, i]"))
+    zero = outer.add_state("zero")
+    zero.add_mapped_tasklet(
+        "clear", dict(j=f"0:{M}"), {}, "t = 0.0", dict(t=dace.Memlet("tmp[j]")), external_edges=True
+    )
+    outer.add_edge(inner, zero, dace.InterstateEdge())
+    if read_after:
+        after = sdfg.add_state("after")
+        copy_ = after.add_tasklet("keep", {"t"}, {"o"}, "o = t")
+        after.add_edge(after.add_read("tmp"), None, copy_, "t", dace.Memlet("tmp[0]"))
+        after.add_edge(copy_, "o", after.add_write("last"), None, dace.Memlet("last[0]"))
+        sdfg.add_edge(outer, after, dace.InterstateEdge())
+    return sdfg
+
+
+# Reproducer: QE init_us_2 zeroes ``sk`` after the atom loop inside the exchange loop; that unread overwrite tied the
+# loop's ``sk`` to the exchange loop, so ``sk`` stayed shared and the atom loop in order
+def test_an_unread_overwrite_outside_the_loop_does_not_block_privatization():
+    sdfg = scratch_then_zeroed_sdfg(read_after=False)
+    A = np.random.default_rng(3).random((N, M))
+    want = np.zeros((4, N))
+    sdfg.compile()(A=A, out=want, last=np.zeros(1))
+    sdfg.reset_cfg_list()
+    renamed = (PrivatizeArrays().apply_pass(sdfg, {}) or {}).get("ArrayFission", {})
+    assert "tmp" in renamed, f"the inner loop's scratch kept the shared name: {dict(renamed)}"
+    sdfg.name = "scratch_then_zeroed_privatized"
+    got = np.zeros((4, N))
+    sdfg.compile()(A=A, out=got, last=np.zeros(1))
+    assert np.array_equal(got, want)
+
+
+def test_an_overwrite_read_after_the_loops_keeps_its_reader():
+    """The zeroed ``tmp`` is read after the loops: the zeroing is no unread overwrite, and its reader keeps its value."""
+    sdfg = scratch_then_zeroed_sdfg(read_after=True)
+    A = np.random.default_rng(4).random((N, M))
+    want, want_last = np.zeros((4, N)), np.full(1, 7.0)
+    sdfg.compile()(A=A, out=want, last=want_last)
+    sdfg.reset_cfg_list()
+    PrivatizeArrays().apply_pass(sdfg, {})
+    sdfg.name = "scratch_then_zeroed_read_privatized"
+    got, got_last = np.zeros((4, N)), np.full(1, 7.0)
+    sdfg.compile()(A=A, out=got, last=got_last)
+    assert np.array_equal(got, want) and np.array_equal(got_last, want_last)
 
 
 if __name__ == "__main__":

@@ -1575,6 +1575,58 @@ def covers_full_extent(subset: Range | None, desc: dt.Data) -> bool:
     return True
 
 
+def nested_sdfg_writes_exactly(edge: Edge[Memlet]) -> bool:
+    """Whether the ``NestedSDFG`` at the source of ``edge`` writes all of ``edge``'s subset on every run: its body is
+    one chain of states, and one of them stores that subset, under the symbol mapping, from a tasklet, with no WCR and
+    not dynamically (QE init_us_2's ``sk(ig) = ...`` per map iteration)."""
+    node: nd.NestedSDFG = edge.src
+    inner = node.sdfg
+    outer = edge.data.subset
+    if not isinstance(outer, Range) or edge.data.wcr is not None or edge.data.dynamic:
+        return False
+    blocks = inner.nodes()
+    if not all(isinstance(b, SDFGState) for b in blocks):
+        return False
+    if any(inner.out_degree(b) > 1 or inner.in_degree(b) > 1 for b in blocks):
+        return False
+    if any(not e.data.is_unconditional() for e in inner.edges()):
+        return False
+    assigned = {name for e in inner.edges() for name in e.data.assignments}
+    mapping = {name: symbolic.pystr_to_symbolic(str(value)) for name, value in node.symbol_mapping.items()}
+
+    def outer_form(bound: Any) -> Any:
+        """``bound`` of the body in the outer SDFG's symbols, matched by name."""
+        expr = symbolic.pystr_to_symbolic(bound)
+        return expr.subs({sym: mapping[str(sym)] for sym in expr.free_symbols if str(sym) in mapping})
+
+    for state in blocks:
+        for access in state.data_nodes():
+            if access.data != edge.src_conn:
+                continue
+            for write in state.in_edges(access):
+                memlet = write.data
+                subset = memlet.get_dst_subset(write, state)
+                if (
+                    not isinstance(write.src, nd.Tasklet)
+                    or memlet.wcr is not None
+                    or memlet.dynamic
+                    or not isinstance(subset, Range)
+                    or len(subset) != len(outer)
+                    or {str(s) for s in subset.free_symbols} & assigned
+                    or memlet.volume != subset.num_elements()
+                ):
+                    continue
+                if all(
+                    symbolic.simplify(a - b) == 0
+                    for inner_bound, outer_bound in zip(subset.ranges, outer.ranges)
+                    for a, b in (
+                        symbolic.equalize_symbols_across(outer_form(i), o) for i, o in zip(inner_bound, outer_bound)
+                    )
+                ):
+                    return True
+    return False
+
+
 def writes_whole_array(state: SDFGState, edge: Edge[Memlet], desc: dt.Data) -> bool:
     """Whether ``edge`` (an incoming edge of an access node) provably overwrites all of ``desc``.
 
@@ -1583,7 +1635,8 @@ def writes_whole_array(state: SDFGState, edge: Edge[Memlet], desc: dt.Data) -> b
     * a WCR edge -- a read-modify-write, not an overwrite;
     * a dynamic edge -- the write may not happen at all;
     * a write handed out of a ``NestedSDFG`` connector -- the outer subset is a propagated
-      over-approximation of what the body actually writes, so it proves nothing;
+      over-approximation of what the body actually writes, so it proves nothing, unless the body stores
+      exactly that subset on every run (:func:`nested_sdfg_writes_exactly`);
     * a write from a ``LibraryNode`` with a non-zero ``beta`` property (BLAS-style accumulate
       nodes: Gemm/Gemv/Symm/Syrk/Einsum...) -- it folds onto the output's PRIOR value in place,
       with no explicit read edge to show it, so the write is a read-modify-write like a WCR one;
@@ -1603,7 +1656,7 @@ def writes_whole_array(state: SDFGState, edge: Edge[Memlet], desc: dt.Data) -> b
     for tree_edge in state.memlet_tree(edge):
         if tree_edge.data.wcr is not None or tree_edge.data.dynamic:
             return False
-        if isinstance(tree_edge.src, nd.NestedSDFG):
+        if isinstance(tree_edge.src, nd.NestedSDFG) and not nested_sdfg_writes_exactly(tree_edge):
             return False
         src = tree_edge.src
         if isinstance(src, nd.LibraryNode) and src.folds_onto_output():

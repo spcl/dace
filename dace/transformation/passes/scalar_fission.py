@@ -817,6 +817,20 @@ class ScalarFission(ppl.Pass):
             rename_into_nested_sdfgs(affected_states, name, newname)
             results[name].add(newname)
 
+    @staticmethod
+    def overwritten_unread(block: ControlFlowBlock, name: str, index: AccessIndex) -> bool:
+        """Whether ``block`` is a state whose every access of ``name`` overwrites all of it and is read by nothing."""
+        if not isinstance(block, SDFGState):
+            return False
+        desc = block.sdfg.arrays[name]
+        accesses = index.nodes(block, name)
+        return bool(accesses) and all(
+            block.out_degree(node) == 0
+            and block.in_degree(node) > 0
+            and all(not e.data.is_empty() and ap.writes_whole_array(block, e, desc) for e in block.in_edges(node))
+            for node in accesses
+        )
+
     def _carrier_free(self, sdfg: SDFG, name: str, index: AccessIndex | None = None) -> bool:
         """Whether no value of ``name`` can flow from one loop to another, or out to non-loop scope.
 
@@ -826,15 +840,30 @@ class ScalarFission(ppl.Pass):
         another (a nested loop's last value is live out into its parent). Otherwise the producing group
         could be renamed away from its consumer (npbench ``vadv``).
 
+        An access that only overwrites all of ``name``, read by nothing in its state, outside every loop holding another
+        access (QE init_us_2's ``sk`` zeroed after the atom loop) is left out: each such loop defines ``name`` before
+        reading it, so no read sees the overwrite.
+
         :param index: Where each container is accessed, built once for a run of queries; ``None`` builds one.
         """
         index = index or AccessIndex(sdfg)
         loops: set[LoopRegion] = set()
+        kills: list[ControlFlowBlock] = []
         for block in (*index.states(name), *index.edge_sources(name)):
+            if self.overwritten_unread(block, name, index):
+                kills.append(block)
+                continue
             loop = innermost_loop(block)
             if loop is None:
                 return False
             loops.add(loop)
+        # An unread overwrite inside a loop that reads the container feeds that read (amg_setup's ``rho``)
+        for kill in kills:
+            outer = innermost_loop(kill)
+            while outer is not None:
+                if outer in loops:
+                    return False
+                outer = innermost_loop(outer)
         for loop in loops:
             outer = innermost_loop(loop)
             while outer is not None:
