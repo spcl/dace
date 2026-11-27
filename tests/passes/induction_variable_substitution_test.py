@@ -753,6 +753,67 @@ def test_iedge_iv_with_a_step_linear_in_the_loop_variable_is_summed():
     assert symbolic.simplify(got - symbolic.pystr_to_symbolic("k + i**2")) == 0
 
 
+def chain_loop_sdfg(label: str, start: str, edges: list[dict[str, str]]) -> tuple[dace.SDFG, LoopRegion]:
+    """Loop ``for i in start:N`` whose body is a chain of empty states joined by ``edges``' assignments; ``k`` starts
+    at 0, ``g*`` gather ``a`` and ``m`` is a plain body symbol."""
+    sdfg = dace.SDFG(label)
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_symbol("k", dace.int64)
+    sdfg.add_symbol("m", dace.int64)
+    for edge in edges:
+        for name in edge:
+            if name not in sdfg.symbols:
+                sdfg.add_symbol(name, dace.float64)
+    init = sdfg.add_state("init", is_start_block=True)
+    loop = LoopRegion(
+        label + "_lp", initialize_expr=f"i = {start}", condition_expr="i < N", update_expr="i = i + 1", loop_var="i"
+    )
+    sdfg.add_node(loop)
+    sdfg.add_edge(init, loop, dace.InterstateEdge(assignments={"k": "0"}))
+    previous = loop.add_state("b0", is_start_block=True)
+    for position, assignments in enumerate(edges):
+        block = loop.add_state(f"b{position + 1}")
+        loop.add_edge(previous, block, dace.InterstateEdge(assignments=assignments))
+        previous = block
+    sdfg.add_edge(loop, sdfg.add_state("done"), dace.InterstateEdge())
+    return sdfg, loop
+
+
+def gather_index(loop: LoopRegion, name: str):
+    for edge in loop.all_interstate_edges():
+        if name in edge.data.assignments:
+            return symbolic.pystr_to_symbolic(edge.data.assignments[name].split("[", 1)[1].rsplit("]", 1)[0])
+    return None
+
+
+def counter_writers(loop: LoopRegion) -> int:
+    return sum(1 for edge in loop.all_interstate_edges() if "k" in edge.data.assignments)
+
+
+# Reproducer: QE ylmr2's l loop bumps lm before and after its (closed) m loop and stayed sequential
+def test_a_counter_bumped_twice_per_iteration_is_merged_and_substituted():
+    """``k += 1; g1 = a[k]; k += 2*i; g2 = a[k]`` over ``i`` from 1: before iteration ``i``, ``k = i**2 - 1``."""
+    sdfg, loop = chain_loop_sdfg("iv_split", "1", [{"k": "k + 1"}, {"g1": "a[k]"}, {"k": "k + 2*i"}, {"g2": "a[k]"}])
+    sdfg.validate()
+    assert InductionVariableSubstitution().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert counter_writers(loop) == 0
+    assert symbolic.simplify(gather_index(loop, "g1") - symbolic.pystr_to_symbolic("k + i**2")) == 0
+    assert symbolic.simplify(gather_index(loop, "g2") - symbolic.pystr_to_symbolic("k + i**2 + 2*i")) == 0
+
+
+# Reproducer: QE qvan_init's ijh := ijh + 1 shares its edge with mb := indv(jh, nt) and stayed sequential
+def test_a_counter_on_an_edge_with_other_assignments_is_substituted():
+    """``k += 3`` next to the data-dependent ``m = a[i]`` on one edge: the counter closes, ``m`` stays on the edge."""
+    sdfg, loop = chain_loop_sdfg("iv_shared", "0", [{"k": "k + 3", "m": "a[i]"}, {"g": "a[k + m]"}])
+    sdfg.validate()
+    assert InductionVariableSubstitution().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert counter_writers(loop) == 0
+    assert any(edge.data.assignments.get("m") == "a[i]" for edge in loop.all_interstate_edges())
+    assert symbolic.simplify(gather_index(loop, "g") - symbolic.pystr_to_symbolic("k + 3*i + 3 + m")) == 0
+
+
 if __name__ == "__main__":
     test_arithmetic_iv_scalar_slot_collapses_to_closed_form()
     test_geometric_iv_scalar_slot_collapses_to_closed_form()
@@ -770,3 +831,5 @@ if __name__ == "__main__":
     test_array_load_not_inlined_as_iv_handbuilt()
     test_a_counter_of_a_loop_that_does_not_run_keeps_its_entry_value()
     test_a_derived_symbol_of_a_loop_that_does_not_run_keeps_its_entry_value()
+    test_a_counter_bumped_twice_per_iteration_is_merged_and_substituted()
+    test_a_counter_on_an_edge_with_other_assignments_is_substituted()

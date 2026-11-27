@@ -93,6 +93,7 @@ class InductionVariableSubstitution(ppl.Pass):
                 if (
                     _try_substitute(region, node, owner, owner_free_symbols)
                     or try_substitute_use_site_iv(region, node, owner, owner_free_symbols)
+                    or merge_split_increments(region, node, owner, owner_free_symbols)
                     or _try_substitute_iedge_iv(region, node, owner, owner_free_symbols)
                     or _try_substitute_derived_symbol(region, node, owner, owner_free_symbols)
                     or _hoist_branch_uniform_iv(region, node, owner, owner_free_symbols)
@@ -173,6 +174,48 @@ def move_update_to_bottom(
         block.replace_dict({name: bumped})
     bottom = loop.add_state(f"{loop.label}_iv_bottom")
     loop.add_edge(order[-1], bottom, InterstateEdge(assignments={name: bumped}))
+
+
+def merge_split_increments(
+    parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]
+) -> bool:
+    """Fold two bumps of one counter on the body's chain into the second: ``k += a; R; k += b`` -> ``R[k := k + a];
+    k += a + b``.
+
+    QE ylmr2's ``l`` loop bumps ``lm`` before its ``m`` loop and, once that loop is substituted, by ``2*l`` after it:
+    one writer per counter is what the edge induction-variable match needs.
+    """
+    from dace.transformation.passes.loop_fission import _linear_blocks
+
+    if not loop.loop_variable:
+        return False
+    order = _linear_blocks(loop, allow_assignments=True)
+    if order is None:
+        return False
+    chain = [loop.out_edges(block)[0] for block in order[:-1]]
+    header = loop_analysis.loop_header_names(loop)
+    for name in sdfg.symbols:
+        positions = [position for position, edge in enumerate(chain) if name in edge.data.assignments]
+        if len(positions) < 2 or name in header or _symbol_updated_in_other_loop(sdfg, loop, name):
+            continue
+        nested = [edge for edge in loop.all_interstate_edges() if name in edge.data.assignments]
+        if len(nested) != len(positions):
+            continue  # a bump inside a nested region
+        first, second = chain[positions[0]], chain[positions[1]]
+        steps = [
+            edge_step(name, edge.data.assignments[name], edge, loop, sdfg, sdfg_free_symbols)
+            for edge in (first, second)
+        ]
+        if any(step is None for step in steps):
+            continue
+        bumped = f"({name} + {symbolic.symstr(steps[0])})"
+        del first.data.assignments[name]
+        for later in chain[positions[0] + 1 : positions[1] + 1]:
+            later.data.replace_dict({name: bumped}, replace_keys=False)
+        for block in order[positions[0] + 1 : positions[1] + 1]:
+            block.replace_dict({name: bumped})
+        return True
+    return False
 
 
 def sink_chained_rewrite(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> bool:
@@ -781,6 +824,37 @@ def _consistent_use_side(loop: LoopRegion, iv_edge: Edge[InterstateEdge], sym_na
     return "unused"  # no body use -> either offset reproduces the (absent) reads
 
 
+def straddling_uses(loop: LoopRegion, iv_edge: Edge[InterstateEdge], sym_name: str) -> tuple[list, list] | None:
+    """The blocks and edges that read ``sym_name`` before and after the increment ``iv_edge``, when every use lies
+    strictly on one side (QE ylmr2's ``lm``, read on both sides of its merged bump); ``iv_edge`` reads the old value."""
+    before = dict.fromkeys(sdutil.dfs_conditional(loop, sources=[iv_edge.src], reverse=True))
+    before[iv_edge.src] = None
+    after = dict.fromkeys(sdutil.dfs_conditional(loop, sources=[iv_edge.dst]))
+    after[iv_edge.dst] = None
+    early: list = [iv_edge]
+    late: list = []
+    for b in loop.nodes():
+        if b in before and b in after:
+            return None  # the increment sits on a cycle
+        if sym_name in (str(s) for s in b.free_symbols):
+            if b in before:
+                early.append(b)
+            elif b in after:
+                late.append(b)
+            else:
+                return None
+    for e in loop.edges():
+        if e is iv_edge or sym_name not in (str(s) for s in e.data.free_symbols):
+            continue
+        if e.dst in before:
+            early.append(e)
+        elif e.src in after:
+            late.append(e)
+        else:
+            return None
+    return early, late
+
+
 def _preloop_symbol_value(parent: ControlFlowRegion, loop: LoopRegion, sym_name: str) -> symbolic.SymbolicType | None:
     """The value ``sym_name`` holds on ENTRY to ``loop``, or ``None`` if it is not locally provable."""
     in_edges = list(parent.in_edges(loop))
@@ -956,34 +1030,43 @@ def iedge_iv(loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> tuple
     for e in loop.edges():
         if e.data.condition.as_string not in ("1", "True", "(1)"):
             return None
-        if not e.data.assignments:
-            continue
-        if len(e.data.assignments) != 1:
-            continue
-        ((lhs, rhs),) = e.data.assignments.items()
-        try:
-            staged = staged_iedge_rhs(rhs, e.src, sdfg)
-            rhs_expr = symbolic.pystr_to_symbolic(rhs) if staged is None else staged
-            lhs_sym = symbolic.pystr_to_symbolic(lhs)
-            diff = symbolic.simplify(rhs_expr - as_expr(lhs_sym))
-        except Exception:
-            continue  # a comparison or another non-arithmetic right-hand side
-        # A numeric literal is always admissible; a step over the loop variable is summed (see stepped_total).
-        if not as_basic(diff).is_number:
-            names = {str(name) for name in as_basic(diff).free_symbols} - {loop.loop_variable}
-            if not step_is_loop_invariant(names, loop, sdfg, sdfg_free_symbols):
+        for lhs, rhs in e.data.assignments.items():
+            # QE qvan_init's ``ijh := ijh + 1`` shares its edge with ``mb := indv(jh, nt)``; validation keeps the
+            # siblings from reading the counter.
+            diff = edge_step(lhs, rhs, e, loop, sdfg, sdfg_free_symbols)
+            if diff is None:
                 continue
-        if lhs == loop.loop_variable:
-            continue
-        if lhs not in sdfg.symbols and lhs not in sdfg_free_symbols:
-            continue
-        other_writers = [oe for oe in loop.all_interstate_edges() if oe is not e and lhs in oe.data.assignments]
-        if other_writers:
-            continue
-        if iv_candidate is not None:
-            return None  # >1 IV pattern; defer to a future multi-IV extension
-        iv_candidate = (e, lhs, diff)
+            other_writers = [oe for oe in loop.all_interstate_edges() if oe is not e and lhs in oe.data.assignments]
+            if other_writers:
+                continue
+            if iv_candidate is not None:
+                return None  # >1 IV pattern; defer to a future multi-IV extension
+            iv_candidate = (e, lhs, diff)
     return iv_candidate
+
+
+def edge_step(lhs: str, rhs: str, edge: Any, loop: LoopRegion, sdfg: SDFG, sdfg_free_symbols: set[str]) -> Any | None:
+    """The step of ``lhs := rhs`` when it is ``lhs := lhs + step`` with an admissible step, else ``None``."""
+    try:
+        staged = staged_iedge_rhs(rhs, edge.src, sdfg)
+        rhs_expr = symbolic.pystr_to_symbolic(rhs) if staged is None else staged
+        lhs_sym = symbolic.pystr_to_symbolic(lhs)
+        diff = symbolic.simplify(rhs_expr - as_expr(lhs_sym))
+    except Exception:
+        return None  # a comparison or another non-arithmetic right-hand side
+    names = {str(name) for name in as_basic(diff).free_symbols}
+    if lhs in names:
+        return None  # ``lhs := 2*lhs``: not an additive step
+    # A numeric literal is always admissible; a step over the loop variable is summed (see stepped_total).
+    if not as_basic(diff).is_number and not step_is_loop_invariant(
+        names - {loop.loop_variable}, loop, sdfg, sdfg_free_symbols
+    ):
+        return None
+    if lhs == loop.loop_variable:
+        return None
+    if lhs not in sdfg.symbols and lhs not in sdfg_free_symbols:
+        return None
+    return diff
 
 
 def stepped_total(
@@ -1078,20 +1161,30 @@ def _try_substitute_iedge_iv(
     norm_iter = trip_index(loop, start, stride)
 
     body_offset = iedge_body_offset(loop, iv_edge, sym_name, norm_iter)
-    if body_offset is None:
+    sides = None if body_offset is not None else straddling_uses(loop, iv_edge, sym_name)
+    if body_offset is None and sides is None:
         return False
 
     # 3. Closed form: with the increment stripped, ``sym`` is ``sym_init``.
-    seen = stepped_total(step, loop, start, stride, body_offset)
     total = stepped_total(step, loop, start, stride, trip_count(loop, start, end, stride, sdfg))
-    if seen is None or total is None:
+    offsets = [norm_iter, norm_iter + 1] if sides is not None else [body_offset]
+    seen = [stepped_total(step, loop, start, stride, offset) for offset in offsets]
+    if total is None or any(value is None for value in seen):
         return False
-    post_iedge_expr = symbolic.simplify(as_expr(sym_sym) + seen)
+    values = [symbolic.symstr(symbolic.simplify(as_expr(sym_sym) + value)) for value in seen]
 
     # 4. Clear the IV iedge first so the substitution does not rewrite it onto itself.
-    iv_edge.data.assignments = {}
+    del iv_edge.data.assignments[sym_name]
 
-    loop.replace_dict({sym_name: symbolic.symstr(post_iedge_expr)})
+    if sides is None:
+        loop.replace_dict({sym_name: values[0]})
+    else:
+        for side, value in zip(sides, values):
+            for element in side:
+                if isinstance(element, Edge):
+                    element.data.replace_dict({sym_name: value}, replace_keys=False)
+                else:
+                    element.replace_dict({sym_name: value})
 
     # 5. Materialize ``sym + trip_count * step`` for later readers (and the next outer iteration) on
     #    the iedge into a spliced ``iv_post`` state; existing exit edges are rerouted from it.
