@@ -5396,7 +5396,8 @@ def tile_extent(max_elem: Any, min_elem: Any) -> Any:
 def slabs_disjoint(stride: Any, begin: Any, end: Any, step: Any = 1, reach: Any = None) -> bool:
     """Whether the range ``begin:end+1:step`` and its shifts by nonzero multiples of the integer ``stride`` provably
     never share an element: the range fits in ``|stride|`` (each argument of a ``Min`` term of ``end`` bounds it),
-    or every shift, at most ``|reach|``, is shorter than ``step`` and so falls between two of its elements."""
+    or every shift, at most ``reach`` in the direction of ``stride``, is shorter than ``step`` and so falls between two
+    of its elements."""
     clamps = [term for term in sympy.Add.make_args(end) if isinstance(term, sympy.Min)]
     ends = [arg + end - clamps[0] for arg in clamps[0].args] if len(clamps) == 1 else [end]
     if any(
@@ -5405,9 +5406,17 @@ def slabs_disjoint(stride: Any, begin: Any, end: Any, step: Any = 1, reach: Any 
         for bound in (1, stride, -stride)
     ):
         return True
-    return reach is not None and any(
-        provably_nonnegative(simplify(step - 1 - r), Facts.none()) for r in (reach, -reach)
-    )
+    if reach is None:
+        return False
+    # The shifts run in the direction of ``stride`` (a loop's span has its step's sign); testing ``-reach`` as well
+    # passed every upward loop (``Q[k:5]`` under ``k < 4`` reaches 3 with step 1)
+    if provably_nonnegative(simplify(stride), Facts.none()):
+        shift = reach
+    elif provably_nonnegative(simplify(-stride), Facts.none()):
+        shift = -reach
+    else:
+        return False
+    return provably_nonnegative(simplify(step - 1 - shift), Facts.none())
 
 
 def affine_coefficients(expr: Any, sym: Any) -> tuple[Any, Any] | None:

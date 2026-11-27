@@ -24,6 +24,12 @@ def overlapping_slabs(Q: dace.int64[M, N]):
 
 
 @dace.program
+def overlapping_constant_slabs(Q: dace.int64[5, N]):
+    for k in range(4):
+        Q[k:5, :] = k
+
+
+@dace.program
 def strided_point_writes(A: dace.int64[N]):
     for i in range(0, N, S):
         A[i] = i
@@ -58,6 +64,16 @@ def test_a_slab_wider_than_the_stride_stays_a_loop():
     q = np.full((6, 3), -1, dtype=np.int64)
     sdfg(Q=q, M=6, N=3)
     assert np.array_equal(q, np.repeat(np.arange(6), 3).reshape(6, 3))
+
+
+def test_a_slab_wider_than_the_stride_by_a_constant_stays_a_loop():
+    """CloudSC's negative-value tidy-up: the species loop ``jm < 5`` writes ``zqx[jm-1:5]``, a reach of 3 under step
+    1. The reach test accepted it for any constant reach, and the map raced on ``zqx[4]``."""
+    sdfg = overlapping_constant_slabs.to_sdfg(simplify=False)
+    assert loops_left(sdfg) == 1
+    q = np.full((5, 3), -1, dtype=np.int64)
+    sdfg(Q=q, N=3)
+    assert np.array_equal(q, np.repeat([0, 1, 2, 3, 3], 3).reshape(5, 3))
 
 
 def test_a_point_write_under_a_symbolic_stride_becomes_a_map():
@@ -97,6 +113,7 @@ def test_interleaved_slabs_within_one_range_step_become_a_map():
 
 if __name__ == "__main__":
     test_a_slab_wider_than_the_stride_stays_a_loop()
+    test_a_slab_wider_than_the_stride_by_a_constant_stays_a_loop()
     test_a_point_write_under_a_symbolic_stride_becomes_a_map()
     test_a_slab_as_wide_as_its_symbolic_stride_becomes_a_map()
     test_a_clamped_tile_as_wide_as_its_symbolic_stride_becomes_a_map()
