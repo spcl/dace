@@ -30,7 +30,7 @@ from typing import Any, NamedTuple
 
 import sympy
 
-from dace import SDFG, InterstateEdge, dtypes, properties, subsets, symbolic
+from dace import SDFG, InterstateEdge, data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
 from dace.ordered import OrderedSet
@@ -49,10 +49,17 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.loop_to_map import LoopLift
 from dace.transformation.passes.analysis.loop_analysis import get_init_assignment, get_loop_end, get_loop_stride
+from dace.transformation.passes.buffer_expansion import BufferExpansion
 from dace.transformation.passes.canonicalize.lift_break_to_find_first import linear_chain, names_in, written_data
 from dace.transformation.passes.canonicalize.loop_to_stream_compaction import LoopToStreamCompaction
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.scalar_fission import (
+    AccessIndex,
+    ScalarFission,
+    rename_access,
+    rename_into_nested_sdfgs,
+)
 
 #: Prefixes of the transients and symbols the lift introduces.
 INCREMENT_PREFIX = "counter_increment_"
@@ -136,6 +143,8 @@ class LiftCounterScan(ppl.Pass):
     """Lift every loop whose one carried counter ``c = c + s(i)`` it can prove to an exclusive scan of the increments."""
 
     CATEGORY: str = "Canonicalization"
+    #: The container the last phase-3 probe refused on, a scratch array :meth:`split_scratch` may give the loop.
+    held_on: str | None = None
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.CFG | ppl.Modifies.States | ppl.Modifies.Nodes | ppl.Modifies.Descriptors
@@ -153,7 +162,13 @@ class LiftCounterScan(ppl.Pass):
                 for loop in [r for r in sd.all_control_flow_regions() if isinstance(r, LoopRegion)]:
                     if not attached(loop, sd):
                         continue
+                    self.held_on = None
                     match = self.match(sd, loop) or self.match_several_bumps(sd, loop)
+                    # A scratch array the iterations share (QE init_us_2's ``sk``) is privatized only later in the
+                    # pipeline, after the counter stopped being a symbol: give the loop its own copy now, and ask again
+                    while match is None and self.held_on is not None and self.split_scratch(sd, loop, self.held_on):
+                        self.held_on = None
+                        match = self.match(sd, loop) or self.match_several_bumps(sd, loop)
                     if match is not None:
                         self.lift(sd, match)
                         lifted_now += 1
@@ -633,11 +648,49 @@ class LiftCounterScan(ppl.Pass):
         return symbolic.provably_le(0, first, facts) and symbolic.provably_le(last, s - 1, facts)
 
     def parallel_with_contract(self, loop: LoopRegion, counter: str, arrays: frozenset[str]) -> bool:
-        """Whether phase 3 lifts once the segment proof vouches for ``arrays`` and the counter is bound per iteration."""
+        """Whether phase 3 lifts once the segment proof vouches for ``arrays`` and the counter is bound per iteration,
+        expanding scratch buffers as :meth:`parallelize` does. On a refusal, :attr:`held_on` names its container."""
         probe = LoopLift()
         probe.contract_arrays, probe.contract_reads = arrays, arrays
         closed = {counter: symbolic.pystr_to_symbolic(loop.loop_variable)}
-        return ParallelizeLoops().accepts(loop, probe, closed_forms=closed)
+        parallelize = ParallelizeLoops()
+        parallelize.expand_buffers = True
+        if parallelize.accepts(loop, probe, closed_forms=closed):
+            return True
+        probe.loop, probe.closed_forms = loop, closed
+        if parallelize.rescuing_buffers(probe, loop, []) is not None:
+            return True
+        self.held_on = probe.last_refusal.container if probe.last_refusal is not None else None
+        return False
+
+    @staticmethod
+    def split_scratch(sdfg: SDFG, loop: LoopRegion, name: str) -> bool:
+        """Give ``loop`` its own copy of the transient ``name`` when no value crosses the loop's boundary: every access
+        outside it overwrites all of ``name`` unread (:meth:`ScalarFission.overwritten_unread`), no interstate edge
+        reads it, and each iteration writes what it reads (:meth:`BufferExpansion.defined_before_read`). The copy is
+        then confined to ``loop``, so the buffer expansion of phase 3 may take it. Whether it split."""
+        desc = sdfg.arrays.get(name)
+        if not isinstance(desc, data.Array) or isinstance(desc, data.View) or not desc.transient:
+            return False
+        index = AccessIndex(sdfg)
+        loop_states = set(loop.states())
+        if index.edge_sources(name) or not any(state in loop_states for state in index.states(name)):
+            return False
+        if not all(
+            state in loop_states or ScalarFission.overwritten_unread(state, name, index) for state in index.states(name)
+        ):
+            return False
+        if not BufferExpansion.defined_before_read(loop, name, index, loop_states):
+            return False
+        copy_name = sdfg.add_datadesc(name, desc.clone(), find_new_name=True)
+        renamed: set[SDFGState] = set()
+        # Over the loop's states: each access of ``name`` names the copy
+        for state in [s for s in index.states(name) if s in loop_states]:
+            for node in index.nodes(state, name):
+                rename_access(state, node, {name}, copy_name)
+            renamed.add(state)
+        rename_into_nested_sdfgs(renamed, name, copy_name)
+        return True
 
     def parallelize(self, loop: LoopRegion, arrays: frozenset[str]) -> None:
         """Lift phase 3 now, on the segment proof: the dependence test cannot see it, so no later sweep would."""

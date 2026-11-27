@@ -515,6 +515,47 @@ def test_a_segment_counter_over_species_and_atoms_runs_the_atom_loop_in_parallel
     assert np.array_equal(vkb, want)
 
 
+@dace.program
+def projector_segments_through_scratch(
+    ityp: dace.int64[NAT], nh: dace.int64[NSP], sk: dace.float64[NAT, P], vkb: dace.float64[NAT * NH, P]
+):
+    # QE init_us_2: each atom fills the scratch ``tmp`` (its ``sk``) before its segment reads it, zeroed after the loops
+    s = 0
+    tmp = np.zeros((P,), dtype=np.float64)
+    for j in range(NSP):
+        for k in range(NAT):
+            if ityp[k] == j:
+                for p in range(P):
+                    tmp[p] = 2.0 * sk[k, p]
+                for m in range(nh[j]):
+                    for p in range(P):
+                        vkb[s + m, p] = tmp[p] * (m + 1)
+                s = s + nh[j]
+    tmp[:] = 0.0
+
+
+# Reproducer: QE init_us_2's atom loop stayed in order on jkb: its scratch sk, shared by the atoms when the lift runs,
+# made phase 3 refuse, and it is privatized only later in the pipeline
+@pytest.mark.parametrize("seed", [1, 2])
+def test_a_segment_counter_through_a_shared_scratch_runs_the_atom_loop_in_parallel(seed):
+    sdfg = canonical(projector_segments_through_scratch)
+    assert scanned(sdfg) and guarded(sdfg)
+    rng = np.random.default_rng(seed)
+    nsp, nat, nhm, p = 3, 11, 4, 5
+    ityp, nh, sk = rng.integers(0, nsp, nat), rng.integers(0, nhm + 1, nsp), rng.random((nat, p))
+    vkb = np.zeros((nat * nhm, p))
+    sdfg(ityp=ityp, nh=nh, sk=sk, vkb=vkb, NSP=nsp, NAT=nat, NH=nhm, P=p)
+    want = np.zeros_like(vkb)
+    s = 0
+    for j in range(nsp):
+        for k in range(nat):
+            if ityp[k] == j:
+                for m in range(nh[j]):
+                    want[s + m] = 2.0 * sk[k] * (m + 1)
+                s += nh[j]
+    assert np.array_equal(vkb, want)
+
+
 if __name__ == "__main__":
     for size in (1, 2, 37, 1000):
         test_a_counter_bumped_every_iteration_becomes_a_scan_and_two_parallel_loops(size)
@@ -545,3 +586,5 @@ if __name__ == "__main__":
     test_two_bump_sites_writing_past_the_bumped_value_are_refused()
     for seed in (1, 2):
         test_a_segment_counter_over_species_and_atoms_runs_the_atom_loop_in_parallel(seed)
+    for seed in (1, 2):
+        test_a_segment_counter_through_a_shared_scratch_runs_the_atom_loop_in_parallel(seed)

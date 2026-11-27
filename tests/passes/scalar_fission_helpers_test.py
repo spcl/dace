@@ -72,6 +72,41 @@ def test_adjacent_writes_together_cover_a_read():
     assert not subsets_cover([subsets.Range.from_string("0:4"), subsets.Range.from_string("5:8")], whole, sdfg.facts())
 
 
+def fill_then_read_sdfg(guarded: bool) -> tuple[dace.SDFG, LoopRegion]:
+    """``for i: (for p in 0..P-1: [if p > 1:] t[p] = 1); for q in 0..P-1: out = t[q]``."""
+    sdfg, loop = loop_sdfg("fill_then_read" + ("_guarded" if guarded else ""), shape=(8,))
+    sdfg.add_symbol("P", dace.int64)
+    fill = LoopRegion("fill", "p < P", "p", "p = 0", "p = p + 1")
+    loop.add_node(fill, is_start_block=True)
+    if guarded:
+        cond = ConditionalBlock("only_some")
+        fill.add_node(cond, is_start_block=True)
+        branch = ControlFlowRegion("taken", sdfg=sdfg)
+        cond.add_branch(CodeBlock("p > 1"), branch)
+        write(branch.add_state("w", is_start_block=True), "t", "p")
+    else:
+        write(fill.add_state("w", is_start_block=True), "t", "p")
+    use = LoopRegion("use", "q < P", "q", "q = 0", "q = q + 1")
+    loop.add_node(use)
+    loop.add_edge(fill, use, dace.InterstateEdge())
+    read(use.add_state("r", is_start_block=True), "t", "q")
+    return sdfg, loop
+
+
+# Reproducer: QE init_us_2 fills its scratch sk in a loop over ig and reads it in another; a loop counted as defining
+# nothing left sk exposed, so the atom loop kept it shared and stayed in order on its counter jkb
+def test_a_counted_loop_defines_the_range_it_writes():
+    sdfg, loop = fill_then_read_sdfg(guarded=False)
+    assert not exposed(sdfg, loop, SubsetAccesses("t", sdfg.facts()))
+
+
+def test_a_loop_writing_under_a_condition_defines_nothing():
+    sdfg, loop = fill_then_read_sdfg(guarded=True)
+    assert exposed(sdfg, loop, SubsetAccesses("t", sdfg.facts()))
+
+
 if __name__ == "__main__":
     test_a_conditional_defines_only_when_every_branch_and_an_else_write()
     test_adjacent_writes_together_cover_a_read()
+    test_a_counted_loop_defines_the_range_it_writes()
+    test_a_loop_writing_under_a_condition_defines_nothing()

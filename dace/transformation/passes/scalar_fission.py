@@ -5,7 +5,17 @@ from typing import Any
 from dace import SDFG, InterstateEdge, subsets, symbolic
 from dace import graphlib as nx
 from dace.sdfg import nodes as nd
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import (
+    BreakBlock,
+    ConditionalBlock,
+    ContinueBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    ReturnBlock,
+    SDFGState,
+)
+from dace.symbolic_facts import Relation, RelationKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
@@ -329,6 +339,11 @@ class Accesses:
         """The reads an expression over ``names`` makes."""
         return [WHOLE] if self.name in names else []
 
+    def widen(self, write, var: str, first, last):
+        """What ``write``, made in every iteration of a loop over ``var`` from ``first`` to ``last``, writes over all of
+        them; ``None`` when it is not that loop's alone to tell (the whole-container view: a loop may run zero times)."""
+        return None
+
 
 class SlotAccesses(Accesses):
     """One constant element ``name[slot]``: only accesses at that point count, and only a write at a
@@ -381,6 +396,24 @@ class SubsetAccesses(Accesses):
 
     def covered(self, writes: list, read) -> bool:
         return read is not ANY_ELEMENT and subsets_cover(writes, read, self.facts)
+
+    def widen(self, write, var: str, first, last):
+        """``write`` with each point dimension ``var + c`` stretched to ``first + c .. last + c``, the elements the
+        iterations write (none when the loop runs zero times); ``None`` if another dimension reads ``var``."""
+        if not isinstance(write, subsets.Range):
+            return None
+        itersym = symbolic.pystr_to_symbolic(var)
+        ranges = []
+        for begin, end, step in write.ranges:
+            names = {str(x) for x in (*symbolic.symlist(begin).values(), *symbolic.symlist(end).values())}
+            if var not in names:
+                ranges.append((begin, end, step))
+                continue
+            offset = symbolic.simplify(begin - itersym)
+            if symbolic.simplify(end - begin) != 0 or var in {str(x) for x in symbolic.symlist(offset).values()}:
+                return None
+            ranges.append((first + offset, last + offset, 1))
+        return subsets.Range(ranges)
 
 
 def topological_order(
@@ -440,7 +473,7 @@ class MustDefinition:
 
     The region tree is walked structurally (no ``states()`` list per query). Within a state a read is covered by
     the writes of its own node and of every node with a dataflow path to it. A ``ConditionalBlock`` defines what
-    all its branches define when it has an ``else``; a loop may run zero times and defines nothing. Cycles in a
+    all its branches define when it has an ``else``; a counted loop defines what each iteration writes, widened over its range (:meth:`loop_gen`; a loop that runs zero times widens to nothing), any other loop nothing. Cycles in a
     region are seeded pessimistically. Branch and loop-header conditions, and interstate edges, read the names
     they mention. One instance per container and pass run: what a block defines is cached.
     """
@@ -529,9 +562,58 @@ class MustDefinition:
         elif isinstance(block, ConditionalBlock):
             if any(cond is None for cond, _ in block.branches):
                 result = self.meet([self.analyze(branch, {})[0] for _, branch in block.branches])
-        elif isinstance(block, ControlFlowRegion) and not isinstance(block, LoopRegion):
+        elif isinstance(block, LoopRegion):
+            result = self.loop_gen(block)
+        elif isinstance(block, ControlFlowRegion):
             result = self.analyze(block, {})[0]
         self.gen_cache[block] = result
+        return result
+
+    def counted_range(self, loop: LoopRegion) -> tuple | None:
+        """``(first, last)`` of a loop that runs each value in between once, in order, to its end; else ``None``."""
+        first, last = ap.get_init_assignment(loop), ap.get_loop_end(loop)
+        if first is None or last is None or loop.inverted or ap.get_loop_stride(loop) != 1:
+            return None
+        if any(isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock)) for b in loop.all_control_flow_blocks()):
+            return None
+        return first, last
+
+    def loop_exposed(self, loop: LoopRegion, defined: dict) -> bool:
+        """Whether a read in ``loop`` may see a value from before it; the reads of a counted loop are judged with its
+        variable in ``[first, last]`` (``tmp[p]`` for ``p < P`` read after ``tmp[0:P]`` is written)."""
+        bounds = self.counted_range(loop)
+        if (
+            bounds is None
+            or not isinstance(self.accesses, SubsetAccesses)
+            or loop.loop_variable in {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
+        ):
+            return self.analyze(loop, defined)[1]
+        itersym = symbolic.pystr_to_symbolic(loop.loop_variable)
+        first, last = bounds
+        saved = self.accesses.facts
+        self.accesses.facts = saved.with_relations(
+            [Relation(RelationKind.LE, first, itersym), Relation(RelationKind.LE, itersym, last)]
+        )
+        try:
+            return self.analyze(loop, defined)[1]
+        finally:
+            self.accesses.facts = saved
+
+    def loop_gen(self, loop: LoopRegion) -> dict:
+        """The writes a counted loop makes over all its iterations: each write every iteration makes
+        (:meth:`Accesses.widen`). Nothing for a loop that may leave early, steps other than 1, or runs its test last."""
+        bounds = self.counted_range(loop)
+        if bounds is None:
+            return {}
+        first, last = bounds
+        assigned = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
+        result: dict = {}
+        for write in self.analyze(loop, {})[0].values():
+            if isinstance(write, subsets.Range) and {str(x) for x in write.free_symbols} & assigned:
+                continue
+            widened = self.accesses.widen(write, loop.loop_variable, first, last)
+            if widened is not None:
+                result[self.accesses.key(widened)] = widened
         return result
 
     def code_reads(self, codes) -> list:
@@ -553,6 +635,8 @@ class MustDefinition:
                 return True
             if isinstance(block, ConditionalBlock):
                 return any(self.analyze(branch, defined)[1] for _, branch in block.branches)
+            if isinstance(block, LoopRegion):
+                return self.loop_exposed(block, defined)
             return self.analyze(block, defined)[1]
         # Break, continue and return blocks hold no dataflow; an unknown block is conservatively a read.
         return any(not acc.covered(held, r) for r in acc.read_by({acc.name}))
