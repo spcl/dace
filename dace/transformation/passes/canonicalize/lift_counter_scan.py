@@ -230,7 +230,8 @@ class LiftCounterScan(ppl.Pass):
             return None
         if symbolic.pystr_to_symbolic(step).is_number and (not nested or self.closable(loop, region, assigned)):
             return None  # a constant step: the induction-variable substitution or the compaction lift owns it
-        if not self.segments_are_own(sdfg, loop, region, bump, counter, step, cursor_arrays):
+        segment_step = self.symbol_holding(sdfg, loop, step) or step
+        if not self.segments_are_own(sdfg, loop, region, bump, counter, segment_step, cursor_arrays):
             return None
         if not self.parallel_with_contract(loop, counter, cursor_arrays):
             return None  # phase 3 would stay in order: three passes for nothing
@@ -517,6 +518,44 @@ class LiftCounterScan(ppl.Pass):
         # A read-only array the counter indexes (a gather) needs no segment
         return frozenset(arrays) & written_data(states)
 
+    def symbol_holding(self, sdfg: SDFG, loop: LoopRegion, step: str) -> str | None:
+        """Another symbol assigned the element ``step`` holds, both read unchanged: QE init_us_2 bumps ``jkb`` by a copy
+        of ``nh(nt)`` (a symbol, later a scalar) while its inner loop runs to the symbol ``nh_index := nh[nt]``."""
+        term = ast.parse(step, mode="eval").body
+        if not isinstance(term, ast.Name):
+            return None
+        step = term.id
+        assigned = [
+            (name, rhs.replace(" ", ""))
+            for edge in loop.all_interstate_edges()
+            for name, rhs in edge.data.assignments.items()
+        ]
+        if step in sdfg.arrays:
+            if sdfg.arrays[step].total_size != 1:
+                return None
+            sources = [
+                f"{edge.src.data}[{edge.data.src_subset or edge.data.subset}]".replace(" ", "")
+                for state in loop.states()
+                for node in state.data_nodes()
+                if node.data == step
+                for edge in state.in_edges(node)
+                if isinstance(edge.src, nodes.AccessNode)
+            ]
+        else:
+            sources = [rhs for name, rhs in assigned if name == step]
+        if len(sources) != 1 or "[" not in sources[0]:
+            return None
+        element = ast.parse(sources[0], mode="eval").body
+        if not isinstance(element, ast.Subscript) or not isinstance(element.value, ast.Name):
+            return None
+        written = {n.data for state in loop.states() for n in state.data_nodes() if state.in_degree(n) > 0}
+        if element.value.id in written or names_in(ast.unparse(element.slice)) & {name for name, rhs in assigned}:
+            return None  # the element may change between the two reads
+        holders = [name for name, rhs in assigned if rhs == sources[0] and name != step]
+        if len(holders) != 1 or sum(name == holders[0] for name, rhs in assigned) != 1:
+            return None
+        return holders[0]
+
     def segments_are_own(
         self,
         sdfg: SDFG,
@@ -644,10 +683,14 @@ class LiftCounterScan(ppl.Pass):
         parent.add_edge(scan, loop, InterstateEdge())
         parent.add_edge(loop, exit_state, InterstateEdge(assignments={counter: f"{base} + {total}"}))
 
-        # Phase 3: each iteration starts from its own value of the counter
+        # Phase 3: each iteration starts from its own value of the counter, a symbol of the loop's own: the counter
+        # itself stays unwritten, so a read after the loop (QE init_us_2's ``jkb`` over the next species) sees the exit
+        own = sdfg.find_new_symbol(f"{counter}_iteration")
+        sdfg.add_symbol(own, dtype)
+        loop.replace_dict({counter: own})
         start = loop.start_block
         bind = loop.add_state(f"{loop.label}_counter_bind", is_start_block=True)
-        loop.add_edge(bind, start, InterstateEdge(assignments={counter: f"{base} + {rank}[{position}]"}))
+        loop.add_edge(bind, start, InterstateEdge(assignments={own: f"{base} + {rank}[{position}]"}))
         if not match.cursor_arrays:
             return
         if match.nonnegative:
