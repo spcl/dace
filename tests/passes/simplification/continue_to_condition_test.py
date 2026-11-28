@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
 
 import dace
@@ -439,6 +439,69 @@ def test_nested_loop_keeps_the_cfg_list_of_a_fresh_reset(monkeypatch):
     sdfg.validate()
 
 
+def test_an_elif_chain_of_continues_becomes_one_guard():
+    """qe_vexx_k skips a band with ``if b == 0: continue`` / ``elif b > m: continue``: every branch continues, so the
+    chain is one ``continue`` under ``b == 0 or b > m``, and the loop has no continue left to block its analysis."""
+
+    @dace.program
+    def tester(a: dace.float64[20], b: dace.int64[20]):
+        for i in range(20):
+            x = int(b[i])
+            if x == 0:
+                continue
+            elif x > 5:
+                continue
+            a[i] = a[i] + 1
+
+    sdfg = tester.to_sdfg(simplify=False)
+    sdfg.simplify(skip=["ContinueToCondition"])
+    assert len([n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ContinueBlock)]) == 2
+    assert ContinueToCondition().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    assert not [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, ContinueBlock)]
+
+    a = np.arange(20, dtype=np.float64)
+    b = np.array([0, 1, 6, 3, 0, 9, 2, 5] + [4] * 12, dtype=np.int64)
+    expected = a + ((b != 0) & (b <= 5))
+    sdfg(a=a, b=b)
+    assert np.array_equal(a, expected)
+
+
+def test_a_skip_of_an_empty_range_leaves_the_loop_unguarded():
+    """qe_vexx_k skips a band with ``if jend < jstart: continue`` before ``for j in range(jstart, jend + 1)``. The loop
+    runs exactly when the guard holds, so the guard goes; kept, it is copied onto every block of the loop body."""
+
+    @dace.program
+    def tester(lo: dace.int64[20], hi: dace.int64[20], v: dace.float64[30], out: dace.float64[20]):
+        for i in range(20):
+            jstart = int(lo[i])
+            jend = int(hi[i])
+            if jend < jstart:
+                continue
+            for j in range(jstart, jend + 1):
+                out[i] = out[i] + v[j]
+
+    sdfg = tester.to_sdfg(simplify=False)
+    sdfg.simplify(skip=["ContinueToCondition"])
+    assert ContinueToCondition().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    guarded = [
+        n
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, ConditionalBlock) and any(isinstance(b, LoopRegion) for _, r in n.branches for b in r.nodes())
+    ]
+    assert not guarded
+
+    rng = np.random.default_rng(3)
+    lo = rng.integers(0, 15, 20)
+    hi = lo + rng.integers(-3, 10, 20)
+    v = rng.random(30)
+    out = np.zeros(20)
+    expected = np.array([v[a : b + 1].sum() if b >= a else 0.0 for a, b in zip(lo, hi)])
+    sdfg(lo=lo, hi=hi, v=v, out=out)
+    assert np.allclose(out, expected)
+
+
 if __name__ == "__main__":
     test_regular_loop()
     test_flipped()
@@ -453,3 +516,5 @@ if __name__ == "__main__":
     test_nested_loops()
     test_consecutive_continues()
     test_continue_in_a_branch_that_ends_the_body()
+    test_an_elif_chain_of_continues_becomes_one_guard()
+    test_a_skip_of_an_empty_range_leaves_the_loop_unguarded()

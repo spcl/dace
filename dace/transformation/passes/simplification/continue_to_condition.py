@@ -1,13 +1,16 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 from typing import Any
 
-from dace import properties
+import sympy
+
+from dace import properties, symbolic
 from dace import sdfg as sd
 from dace.sdfg.sdfg import SDFG
-from dace.sdfg.state import ConditionalBlock, ContinueBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ContinueBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes.analysis import loop_analysis
 
 
 def ends_loop_body(region: ControlFlowRegion) -> bool:
@@ -21,6 +24,64 @@ def ends_loop_body(region: ControlFlowRegion) -> bool:
         if region is None or region.out_degree(block) != 0:
             return False
     return True
+
+
+def continue_condition(block: ConditionalBlock) -> str | None:
+    """When every path through ``block`` only continues (``if a: continue`` / ``elif b: continue``, the ``elif`` nested
+    in an else branch as the frontend builds it), the condition under which it continues; otherwise ``None``."""
+    parts = []
+    for cond, branch in block.branches:
+        nodes = branch.nodes()
+        if len(nodes) != 1:
+            return None
+        if cond is not None and isinstance(nodes[0], ContinueBlock):
+            parts.append(f"({cond.as_string})")
+        elif cond is None and isinstance(nodes[0], ConditionalBlock):
+            inner = continue_condition(nodes[0])
+            if inner is None:
+                return None
+            parts.append(f"({inner})")
+        else:
+            return None
+    return " or ".join(parts)
+
+
+def merge_continue_chains(sdfg: SDFG) -> None:
+    """Rewrite each chain of continues as one ``if <union>: continue``, the form the conversion below matches."""
+    for block, _ in list(sdfg.all_nodes_recursive()):
+        if not isinstance(block, ConditionalBlock) or len(block.branches) < 2:
+            continue
+        union = continue_condition(block)
+        if union is None or block.branches[0][0] is None:
+            continue
+        for _, branch in block.branches[1:]:
+            block.remove_branch(branch)
+        block.branches[0][0].as_string = union
+
+
+def drop_zero_trip_guard(guard: ConditionalBlock) -> None:
+    """Splice out ``guard`` when it holds only a loop that runs exactly when the guard does: ``if jend < jstart:
+    continue`` before ``for j in range(jstart, jend + 1)`` (qe_vexx_k). Kept, the guard is copied onto every block of
+    the loop body, and a buffer written under it and read outside it is no longer private to an iteration."""
+    from dace.transformation.interstate.move_loop_invariant_if_up import splice_guard  # avoid an import cycle
+
+    region = guard.parent_graph
+    if region is None or guard not in region.nodes() or len(guard.branches) != 1:
+        return
+    cond, body = guard.branches[0]
+    loops = [b for b in body.nodes() if isinstance(b, LoopRegion)]
+    others = [b for b in body.nodes() if not isinstance(b, LoopRegion)]
+    if len(loops) != 1 or any(not isinstance(b, SDFGState) or not b.is_empty() for b in others):
+        return
+    if any(e.data.assignments or not e.data.is_unconditional() for e in body.edges()):
+        return
+    loop = loops[0]
+    start, end = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
+    step = loop_analysis.get_loop_stride(loop)
+    if start is None or end is None or step is None or not (sympy.sympify(step).is_number and step > 0):
+        return
+    if symbolic.guards_equal(cond.as_string, f"not (({end}) < ({start}))"):
+        splice_guard(region, guard, take=True)
 
 
 @properties.make_properties
@@ -45,14 +106,19 @@ class ContinueToCondition(ppl.Pass):
         :param pipeline_results: Results of prior passes in the pipeline (unused).
         :returns: Number of continue blocks converted, or ``None`` if there were none.
         """
+        merge_continue_chains(sdfg)
         converted = 0
         # Materialised before the first apply: applying REMOVES the conditional block and the
         # states after it from their region, so a generator over the live graph hands back nodes
         # that no longer belong to it. ``can_be_applied`` re-checks each candidate for exactly that.
+        guards = []
         for node, _ in list(sdfg.all_nodes_recursive()):
             if self.can_be_applied(node):
+                guards.append(node.parent_graph.parent_graph)
                 self.apply(node, sdfg)
                 converted += 1
+        for guard in guards:
+            drop_zero_trip_guard(guard)
 
         return converted or None
 
