@@ -428,12 +428,26 @@ def fills_team(trips: Any, team: int, facts: symbolic.Facts) -> bool:
     )
 
 
+def scatters_unindexed(state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Whether every write-conflict-resolved output of ``entry`` is a data-dependent scatter (a dynamic write) whose
+    subset names none of its parameters (``rhoc[nl[k]]`` as ``rhoc[0:nnr]``): an OpenMP array ``reduction`` serves it
+    under any ``collapse``, and it does not vectorize."""
+    params = set(entry.map.params)
+    wcr = [e for e in state.in_edges(state.exit_node(entry)) if not e.data.is_empty() and e.data.wcr is not None]
+    return bool(wcr) and all(
+        e.data.dynamic and not ({str(s) for s in e.data.subset.free_symbols} & params) for e in wcr
+    )
+
+
 def collapse_leading_axes(state: SDFGState, entry: nodes.MapEntry, resolver: SymbolResolver) -> bool:
-    """Share out the leading axes of a parallel map that writes no write-conflict-resolved output together (an OpenMP
-    ``collapse``) until their iterations provably fill ``ITERATIONS_PER_THREAD`` per core: an elementwise map over
-    ``(nblocks, 1024, k)`` shares out ``nblocks`` alone otherwise. The innermost (contiguous) axis never joins the
-    collapse: it moves into an inner ``Sequential`` map, which ``MarkSIMDMaps`` vectorizes. An axis whose range reads an
-    earlier one ends the collapse.
+    """Share out the leading axes of a parallel map together (an OpenMP ``collapse``) until their iterations provably
+    fill ``ITERATIONS_PER_THREAD`` per core: an elementwise map over ``(nblocks, 1024, k)`` shares out ``nblocks``
+    alone otherwise. In a map that writes no write-conflict-resolved output, the innermost (contiguous) axis never
+    joins the collapse: it moves into an inner ``Sequential`` map, which ``MarkSIMDMaps`` vectorizes. Of the maps that
+    reduce, only a data-dependent scatter into an output no axis indexes (:func:`scatters_unindexed`) is collapsed,
+    over every axis it needs, the innermost included: it does not vectorize, and ``addusxx_g``'s scatter over
+    ``(ntyp, nat, ngms)`` would otherwise share out its one or two species alone. An axis whose range reads an earlier
+    one ends the collapse.
 
     :returns: whether ``entry`` was collapsed.
     """
@@ -441,23 +455,28 @@ def collapse_leading_axes(state: SDFGState, entry: nodes.MapEntry, resolver: Sym
     from dace.transformation.passes.mark_simd_maps import map_has_wcr
 
     params, ranges = entry.map.params, entry.map.range
-    if entry.map.collapse > 1 or len(params) < 3 or map_has_wcr(state, entry):
+    reduces = map_has_wcr(state, entry)
+    if reduces and not scatters_unindexed(state, entry):
+        return False
+    if entry.map.collapse > 1 or len(params) < (2 if reduces else 3):
         return False
     team, facts = ITERATIONS_PER_THREAD * topology().physical_cores, resolver.facts_at(state, entry)
     sizes, depth = ranges.size(), 1
     trips = sizes[0]
-    while depth < len(params) - 1 and not fills_team(trips, team, facts):
+    last = len(params) if reduces else len(params) - 1
+    while depth < last and not fills_team(trips, team, facts):
         if set(subsets.Range([ranges[depth]]).free_symbols) & set(params[:depth]):
             break
         trips, depth = trips * sizes[depth], depth + 1
     if depth == 1:
         return False
-    MapExpansion.apply_to(
-        state.sdfg,
-        map_entry=entry,
-        options={"inner_schedule": dtypes.ScheduleType.Sequential, "split_at": depth},
-        save=False,
-    )
+    if depth < len(params):
+        MapExpansion.apply_to(
+            state.sdfg,
+            map_entry=entry,
+            options={"inner_schedule": dtypes.ScheduleType.Sequential, "split_at": depth},
+            save=False,
+        )
     entry.map.collapse = depth
     return True
 

@@ -316,6 +316,32 @@ def test_a_reducing_or_triangular_map_is_not_collapsed():
         assert map_nest(sdfg) == [(["b", "p", "c"], PAR)] and collapse_of(sdfg) == 1
 
 
+def test_a_map_reducing_into_an_unindexed_output_collapses_every_axis():
+    """``addusxx_g``: ``R[idx[g]] += A[t, a, g]`` over ``(ntyp, nat, ngms)`` reduces into an output no axis indexes (an
+    OpenMP array ``reduction``); sharing out ``ntyp`` alone would leave all but one or two threads idle."""
+    sdfg = dace.SDFG("cpu_collapse_scatter_reduction")
+    for size in ("ntyp", "nat", "ngms", "nnr"):
+        sdfg.add_symbol(size, dace.int64)
+    sdfg.add_array("A", ["ntyp", "nat", "ngms"], dace.float64)
+    sdfg.add_array("idx", ["ngms"], dace.int64)
+    sdfg.add_array("R", ["nnr"], dace.float64)
+    state = sdfg.add_state("compute")
+    entry, exit_ = state.add_map("scatter", {"t": "0:ntyp", "a": "0:nat", "g": "0:ngms"}, schedule=PAR)
+    tasklet = state.add_tasklet("add", {"x", "i"}, {"y"}, "y[i] = x")
+    state.add_memlet_path(state.add_read("A"), entry, tasklet, dst_conn="x", memlet=dace.Memlet("A[t, a, g]"))
+    state.add_memlet_path(state.add_read("idx"), entry, tasklet, dst_conn="i", memlet=dace.Memlet("idx[g]"))
+    state.add_memlet_path(
+        tasklet,
+        exit_,
+        state.add_write("R"),
+        src_conn="y",
+        memlet=dace.Memlet("R[0:nnr]", wcr="lambda a, b: a + b", dynamic=True),
+    )
+    sdfg.validate()
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
+    assert map_nest(sdfg) == [(["t", "a", "g"], PAR)] and collapse_of(sdfg) == 3
+
+
 if __name__ == "__main__":
     test_a_leading_block_axis_is_collapsed_with_the_next()
     test_a_block_map_around_a_row_map_shares_out_the_rows()
@@ -331,3 +357,4 @@ if __name__ == "__main__":
     test_a_first_axis_that_fills_the_team_is_shared_out_alone()
     test_a_map_around_a_loop_keeps_its_innermost_axis_out_of_the_collapse()
     test_a_reducing_or_triangular_map_is_not_collapsed()
+    test_a_map_reducing_into_an_unindexed_output_collapses_every_axis()
