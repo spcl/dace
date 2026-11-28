@@ -14,8 +14,10 @@ from dace import symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SymbolResolver
 from dace.symbolic import Scale
+from dace.transformation import helpers as xfh
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 from dace.transformation.passes.parallelization.wavefront.skew import WavefrontSkew
 
@@ -217,6 +219,66 @@ def test_the_cpu_target_never_shares_out_a_block_axis():
         run_blocked(sdfg, shape, reference)
 
 
+def block_loop_over_data_bounds() -> tuple[dace.SDFG, dace.SDFGState, nodes.MapEntry]:
+    """ICON's block loop: ``jb`` over ``start_blk:end_blk + 1`` (symbols the program reads from data), its body a
+    nested SDFG, so the map's memlets are dynamic, reading ``A[:, jb - off]`` with the Fortran lower bound ``off``."""
+    sdfg = dace.SDFG("block_loop_over_data_bounds")
+    for name in ("start_blk", "end_blk", "off", "np_"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_symbol("nb", dace.int64, scale=Scale.SMALL)
+    sdfg.add_array("A", ["np_", "nb"], dace.float64)
+    sdfg.add_array("B", ["np_", "nb"], dace.float64)
+    inner = dace.SDFG("block_body")
+    for name in ("np_", "nb", "col"):
+        inner.add_symbol(name, dace.int64)
+    inner.add_array("a", ["np_", "nb"], dace.float64)
+    inner.add_array("b", ["np_", "nb"], dace.float64)
+    body = inner.add_state()
+    body.add_mapped_tasklet(
+        "row",
+        {"i": "0:np_"},
+        {"x": dace.Memlet("a[i, col]")},
+        "y = 2.0 * x",
+        {"y": dace.Memlet("b[i, col]")},
+        external_edges=True,
+    )
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("blocks", {"jb": "start_blk:end_blk + 1"})
+    nested = state.add_nested_sdfg(inner, {"a"}, {"b"}, symbol_mapping={"np_": "np_", "nb": "nb", "col": "jb - off"})
+    state.add_memlet_path(
+        state.add_read("A"), entry, nested, dst_conn="a", memlet=dace.Memlet("A[0:np_, jb - off]", dynamic=True)
+    )
+    state.add_memlet_path(
+        nested, exit_node, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[0:np_, jb - off]", dynamic=True)
+    )
+    sdfg.validate()
+    return sdfg, state, entry
+
+
+def test_a_block_index_into_a_small_dimension_bounds_its_map():
+    """``jb - off`` addresses the SMALL ``nb`` dimension in bounds, so ``jb`` takes at most ``nb`` values: the map is
+    as small as ``nb`` although its range is read from data (VT's GPU layout ran its block maps on 2 threads)."""
+    sdfg, state, entry = block_loop_over_data_bounds()
+    assert xfh.small_map_axes(state, entry, SymbolResolver()) == [True]
+
+
+def test_a_block_index_into_a_default_dimension_bounds_nothing():
+    sdfg, state, entry = block_loop_over_data_bounds()
+    sdfg.set_symbol_scale("nb", Scale.DEFAULT)
+    assert xfh.small_map_axes(state, entry, SymbolResolver()) == [False]
+
+
+def test_the_cpu_target_gives_a_data_bounded_block_loops_threads_to_its_rows():
+    """VT's GPU layout on the CPU: two blocks of 20480 cells. The block map runs sequentially and the row map inside
+    it shares the cells out (it ran its block maps on 2 threads)."""
+    sdfg, state, entry = block_loop_over_data_bounds()
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    schedules = {
+        tuple(n.map.params): n.map.schedule for n, owner in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)
+    }
+    assert schedules == {("jb",): dace.ScheduleType.Sequential, ("i",): dace.ScheduleType.CPU_Multicore}, schedules
+
+
 if __name__ == "__main__":
     test_parallelize_loops_maps_the_block_loop()
     test_parallelize_loops_maps_an_inner_block_loop()
@@ -226,3 +288,6 @@ if __name__ == "__main__":
     test_wavefront_skew_refuses_a_nest_with_a_small_axis()
     test_canonicalize_maps_a_block_axis_it_proves_independent()
     test_the_cpu_target_never_shares_out_a_block_axis()
+    test_a_block_index_into_a_small_dimension_bounds_its_map()
+    test_a_block_index_into_a_default_dimension_bounds_nothing()
+    test_the_cpu_target_gives_a_data_bounded_block_loops_threads_to_its_rows()

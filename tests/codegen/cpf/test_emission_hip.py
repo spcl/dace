@@ -134,18 +134,18 @@ def test_each_gpu_scope_says_what_it_is_ahead_of_it():
 
 def test_a_block_tiled_reduction_folds_without_a_runtime_functor():
     """A kernel whose rows reduce is block-tiled: its lanes fold through ``gpucub::BlockReduce`` with a lambda, so the
-    unit needs no ``dace::_wcr_fixed``."""
+    unit needs no ``dace::_wcr_fixed``. The rows sum magnitudes: a product (a matrix-vector product) would lift to a contraction."""
     M = dace.symbol("M")
 
     @dace.program
-    def matvec(A: dace.float64[M, N], x: dace.float64[N], y: dace.float64[M]):
+    def row_norms(A: dace.float64[M, N], y: dace.float64[M]):
         for i in range(M):
             s = 0.0
             for j in range(N):
-                s += A[i, j] * x[j]
+                s += abs(A[i, j])
             y[i] = s
 
-    rendering = render_gpu(matvec, "cpf_hip_block_tiled_reduce")
+    rendering = render_gpu(row_norms, "cpf_hip_block_tiled_reduce")
     assert_standalone_units(rendering, "cpf_hip_block_tiled_reduce")
     assert "gpucub::BlockReduce" in rendering.device_code, rendering.device_code
 

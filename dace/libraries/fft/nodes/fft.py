@@ -136,6 +136,10 @@ COMPLEX_TYPES = (dtypes.complex64, dtypes.complex128)
 #: The most axes one cuFFT / hipFFT plan transforms.
 MAX_GPU_FFT_RANK = 3
 
+#: Points of one execute per FFTW thread: a smaller transform runs on fewer threads, a 2048-point one on one, since the
+#: threads' wake-up and synchronization outweigh the work (FFTW's manual: threads pay off for large transforms only).
+FFT_POINTS_PER_THREAD = 16384
+
 #: cuFFT to hipFFT: a prefix swap, except the inverse direction.
 HIP_FFT = (
     ("CUFFT_INVERSE", "HIPFFT_BACKWARD"),
@@ -360,14 +364,23 @@ def fftw3_call(transform: Transform, threaded: bool | None = None) -> nodes.Task
         else ""
     )
     threaded = fftw3.threaded(transform.double) if threaded is None else threaded
-    # A threaded FFTW plans for the program's OpenMP team, or for one thread inside a parallel region
+    # A threaded FFTW plans for as much of the program's OpenMP team as its size pays for, or for one thread inside a
+    # parallel region
     team = (
         f"static const int __threads_ready = {prefix}_init_threads(); (void)__threads_ready;\n"
         f"{pin}{prefix}_plan_with_nthreads(__threads);"
         if threaded
         else ""
     )
-    threads = "omp_in_parallel() ? 1 : omp_get_max_threads()" if threaded else "1"
+    # One execute's points: the transformed extents times the planned batch
+    points = " * ".join(f"(long long)({entry[0]})" for entry in dims + howmany) or "1"
+    share = f"({points}) / {FFT_POINTS_PER_THREAD}"
+    threads = (
+        f"omp_in_parallel() ? 1 : (int)({share} < 1 ? 1 : ({share} < omp_get_max_threads() ? {share} "
+        ": omp_get_max_threads()))"
+        if threaded
+        else "1"
+    )
     # The cache is shared by every transform of this precision, so the key names the transform kind too.
     kind_key = (
         f"{['dft', 'dft_r2c', 'dft_c2r'].index(kind)}, {int(transform.inverse)}, {int(bool(looped))}, {len(dims)}"
@@ -379,13 +392,23 @@ def fftw3_call(transform: Transform, threaded: bool | None = None) -> nodes.Task
     )
     execute = f"{loop_open}{prefix}_execute_{kind}(__plan, ({in_t} *)__in{in_offset}, ({out_t} *)__out{out_offset});"
     if cpf_lowering.standalone_c():
-        # C has no templated plan cache: plan, run and destroy per call, the planner serialized.
+        # C has no templated plan cache: plan, run and destroy per call, the planner serialized. A threaded plan runs
+        # each transform and its batch on the OpenMP team, or on one thread inside a parallel region.
+        threads_c = (
+            f"static int __threads_ready = 0;\n"
+            f"    if (!__threads_ready) __threads_ready = {prefix}_init_threads();\n"
+            f"    {prefix}_plan_with_nthreads({threads});\n    "
+            if threaded
+            else ""
+        )
         code = f"""
     {iodims("__dims", dims)}
     {iodims("__howmany", howmany)}
     {prefix}_plan __plan;
     #pragma omp critical(dace_fftw_planner)
-    __plan = {plan};
+    {{
+    {threads_c}__plan = {plan};
+    }}
     if (!__plan)
         throw std::runtime_error("FFTW returned no plan for this transform layout");
     {execute}

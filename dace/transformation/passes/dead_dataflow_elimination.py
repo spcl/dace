@@ -36,6 +36,24 @@ def refresh_enclosing_reads(
         block = block.parent_graph
 
 
+def keep_scope_order(state: SDFGState, entered: OrderedSet[tuple[nodes.Node, nodes.Node]]) -> None:
+    """Orders each live scope entry after the source of a removed path into it by an empty edge, where nothing else
+    does and something writes the source: CloudSC's dead first ``zratio`` read ``zsinksum`` inside a live map, the only
+    order between the sum into ``zsinksum`` and the reset the map's ordering edge leads to."""
+    live = set(state.nodes())
+    for src, entry in entered:
+        if src not in live or entry not in live or state.in_degree(src) == 0:
+            continue
+        seen, stack = {src}, [src]
+        while stack and entry not in seen:
+            for succ in state.successors(stack.pop()):
+                if succ not in seen:
+                    seen.add(succ)
+                    stack.append(succ)
+        if entry not in seen:
+            state.add_nedge(src, entry, Memlet())
+
+
 @dataclass(unsafe_hash=True)
 @properties.make_properties
 @transformation.explicit_cf_compatible
@@ -212,12 +230,22 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
 
                 # Removal
                 predecessor_nsdfgs: dict[nodes.NestedSDFG, set[str]] = defaultdict(set)
+                # (source, scope entry) of each removed path that entered a live scope: the scope may have been
+                # ordered after that source by this path alone (a dead read inside a live map)
+                entered: OrderedSet[tuple[nodes.Node, nodes.Node]] = OrderedSet()
                 for node in dead_nodes:
                     # Remove memlet paths and connectors pertaining to dead nodes
                     try:
                         for e in state.in_edges(node):
                             mtree = state.memlet_tree(e)
                             for leaf in mtree.leaves():
+                                path = state.memlet_path(leaf)
+                                if (
+                                    isinstance(path[0].dst, nodes.EntryNode)
+                                    and path[0].src not in dead_nodes
+                                    and path[0].dst not in dead_nodes
+                                ):
+                                    entered.add((path[0].src, path[0].dst))
                                 # Keep track of predecessors of removed nodes for connector pruning
                                 if isinstance(leaf.src, nodes.NestedSDFG):
                                     if not leaf.data.is_empty():
@@ -267,6 +295,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                         continue
 
                 result[state].update(dead_nodes)
+                keep_scope_order(state, entered)
 
                 # Remove access nodes left without data after elimination: an isolated one, or a sink whose only
                 # in-edges are empty memlets, which order nothing once the node is neither read nor written.

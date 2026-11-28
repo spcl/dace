@@ -11,11 +11,10 @@ from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 
-from dace import Config, cpf_lowering, data, dtypes, registry, subsets, symbolic, tile_functions
+from dace import Config, cpf_lowering, data, dtypes, registry, subsets, symbolic
 from dace import memlet as mmlt
 from dace.codegen import compiler_family, cppunparse
 from dace.codegen import exceptions as cgx
-from dace.codegen.codeobject import CodeObject
 from dace.codegen.common import (
     codeblock_to_cpp,
     emits_tree_reductions,
@@ -27,7 +26,6 @@ from dace.codegen.dispatcher import DefinedType, TargetDispatcher
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator, make_absolute
 from dace.codegen.targets import cpp
-from dace.config import set_temporary
 from dace.frontend import operations
 from dace.ordered import OrderedSet
 from dace.sdfg import (
@@ -589,6 +587,65 @@ def _block_threads(red: dict) -> int:
     return red["block_x"] * red["block_y"] * red["block_z"]
 
 
+#: A thread privatizes its rows while they number at most this many per update (``range_private.h``'s kRowsPerUpdate).
+RANGE_PRIVATE_ROWS_PER_UPDATE = 6
+
+#: ``(lowest, highest)`` of an integer element type, as ``<stdint.h>`` spells them in C and C++.
+INTEGER_LIMITS = {
+    dtypes.int8: ("INT8_MIN", "INT8_MAX"),
+    dtypes.int16: ("INT16_MIN", "INT16_MAX"),
+    dtypes.int32: ("INT32_MIN", "INT32_MAX"),
+    dtypes.int64: ("INT64_MIN", "INT64_MAX"),
+    dtypes.uint8: ("0", "UINT8_MAX"),
+    dtypes.uint16: ("0", "UINT16_MAX"),
+    dtypes.uint32: ("0", "UINT32_MAX"),
+    dtypes.uint64: ("0", "UINT64_MAX"),
+}
+
+
+def range_private_identity(redtype: dtypes.ReductionType, dtype: dtypes.typeclass) -> str | None:
+    """The C (and C++) value a standalone range-private row starts at under ``redtype``, or ``None``."""
+    real = dtype in (dtypes.float32, dtypes.float64)
+    if dtype not in INTEGER_LIMITS and not real and dtype != dtypes.bool_:
+        return None
+    if redtype in (
+        dtypes.ReductionType.Sum,
+        dtypes.ReductionType.Logical_Or,
+        dtypes.ReductionType.Bitwise_Or,
+        dtypes.ReductionType.Bitwise_Xor,
+    ):
+        return "0"
+    if redtype in (dtypes.ReductionType.Product, dtypes.ReductionType.Logical_And):
+        return "1"
+    if redtype is dtypes.ReductionType.Bitwise_And and dtype in INTEGER_LIMITS:
+        return f"({dtype.ctype})~({dtype.ctype})0"
+    if redtype in (dtypes.ReductionType.Min, dtypes.ReductionType.Max) and dtype != dtypes.bool_:
+        low, high = ("-INFINITY", "INFINITY") if real else INTEGER_LIMITS[dtype]
+        return high if redtype is dtypes.ReductionType.Min else low
+    return None
+
+
+def node_is_range_private_cached(sdfg: SDFG, node: nodes.Node, stale: str | None) -> bool:
+    """Whether ``node`` is a range-privatized map whose pre-pass a loop of ``sdfg`` leaves invariant, flagged by the
+    transient scalar ``stale`` (``Persistent``, or ``SDFG`` where a CPF unit demoted it to one call)."""
+    desc = sdfg.arrays.get(stale) if stale is not None else None
+    return (
+        isinstance(node, nodes.MapEntry)
+        and node.map.omp_range_privatize
+        and desc is not None
+        and desc.transient
+        and desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.SDFG)
+    )
+
+
+def range_private_free(cache: str) -> str:
+    """Frees a standalone range-private cache block ``cache`` (``NULL`` allowed): its private rows, then itself."""
+    return (
+        f"if ({cache}) {{ for (int64_t {cache}_i = 0; {cache}_i < {cache}[1]; ++{cache}_i) "
+        f"free((void*)(intptr_t){cache}[{cache}[2] + {cache}_i]); free({cache}); {cache} = NULL; }}"
+    )
+
+
 def standalone_wcr_expression(
     redtype, lhs: str, rhs: str, types: tuple[str | None, str | None] | None = None
 ) -> str | None:
@@ -747,14 +804,6 @@ _REDUCTION_TO_OMP_OP = {
 #: Complex element types an OpenMP array/scalar reduction can target -- only via a
 #: ``#pragma omp declare reduction`` (OpenMP has no built-in reduction for complex).
 _COMPLEX_TYPES = (dtypes.complex64, dtypes.complex128)
-
-#: The exported helpers of a ``.cu``, named after neither the target nor the SDFG.
-GPU_RUNTIME_HELPERS = (
-    "__dace_gpu_drain_error",
-    "__dace_gpu_last_error",
-    "__dace_gpu_set_stream",
-    "__dace_gpu_set_all_streams",
-)
 
 
 def array_reductions_enabled(sdfg: SDFG) -> bool:
@@ -985,6 +1034,11 @@ class CPUCodeGen(TargetCodeGenerator):
         #: Per range-privatized scope: ``{data name: flag variable or None}``, the flag naming whether a thread
         #: updates the shared rows atomically instead (None: it never does).
         self._range_private_flags = []
+        #: Per SDFG id: ``{stale flag: (state, map entry)}`` of its cached standalone range-privatized maps.
+        self.range_private_stale: dict[int, dict[str, tuple]] = {}
+        #: ``(sdfg id, hoisting loop id, pre-pass, trips, team)`` -> ``(stale flag, cache)`` of the map whose
+        #: pre-pass a later map with the same index computation reuses.
+        self.range_private_donors: dict[tuple, tuple[str, str]] = {}
         #: Per sequential-map scope: ``{data name: {'var', 'op', 'subset', 'target'}}`` for WCR
         #: accumulators hoisted into a local scalar for the duration of the loop nest. Pushed by
         #: ``_generate_MapEntry``, read by ``write_and_resolve_expr``, drained by ``_generate_MapExit``.
@@ -995,38 +1049,14 @@ class CPUCodeGen(TargetCodeGenerator):
         # nodes share (they are reached through different subgraph views). See map_scope_needs_brace.
         self._map_scope_braced: dict[tuple, bool] = {}
 
+        #: Map parameter -> the bytes of the integer type its loop declares it with (map_loop_ctypes).
+        self.loop_variable_bytes: dict[str, int] = {}
+
         # Keep track of generated NestedSDG, and the name of the assigned function
         self._generated_nested_sdfg = dict()
         # Fingerprint -> how many nests of the emitted tree carry it; see nested_sdfg_may_repeat.
         self.nested_sdfg_fingerprint_counts: dict[tuple, int] = {}
         self.nested_sdfg_fingerprints_counted = False
-
-        # Buffered translation units for the per-nest split
-        # (``compiler.cpu.codegen_params.split_nsdfg_translation_units``):
-        # sdfg_label -> (full C++ text of that nest's function, environments it needs).
-        # ``_generate_NestedSDFG`` routes a split nest's body here instead of into the frame's
-        # function stream, and ``get_generated_codeobjects`` turns each entry into its own
-        # CodeObject (= its own .cpp). Empty unless the flag is on, so the default path is untouched.
-        self._nsdfg_translation_units: dict[str, tuple[str, set[str]]] = {}
-
-        # Top-level GPU nests lifted into their OWN standalone SDFG + translation unit
-        # (``compiler.cpu.codegen_params.external_translation_units``, Model 2):
-        # public-ABI child name -> the child SDFG. ``_generate_NestedSDFG`` emits a handle-ABI call
-        # to the child instead of inlining its kernels here, and ``get_generated_codeobjects`` runs a
-        # fresh ``generate_code`` per child (its own ``.cu``). Empty unless the flag is on.
-        self.external_children: dict[str, SDFG] = {}
-
-        # Identifies the host OUTPUT FILE being generated right now. ``id(self)`` is the frame .cpp,
-        # which is the only host file unless the per-nest split routes a top-level nest into its own
-        # .cpp -- ``_generate_NestedSDFG`` then re-points this at that nest while generating its
-        # subtree, using the nest's ``sdfg_label``. The label (not ``id()`` of the nest's code buffer)
-        # is the key precisely because that buffer is a short-lived local: CPython reuses the address
-        # of a freed object, so successive nests would collide on one key and the second nest's file
-        # would skip a helper the first had already emitted -- the very bug this exists to prevent.
-        # The label is the emitted function's name, so it is unique per TU by construction.
-        # The base generator only maintains the value; the readable generator reads it to scope its
-        # per-file ``<array>_idx`` / ``<array>_size`` dedup (see _flush_generated_functions).
-        self._current_tu_key: int | str = id(self)
 
         # Accumulator data-names whose map-exit WCR is folded by an enclosing GPU thread-block
         # tree reduction. Maps ``data-name -> {'partial', 'credtype', 'ctype'}``: while a name is
@@ -1068,95 +1098,9 @@ class CPUCodeGen(TargetCodeGenerator):
 
         return options
 
-    @staticmethod
-    def _nsdfg_subtree_is_cpu_only(nsdfg: SDFG) -> bool:
-        """Whether a nested SDFG's whole subtree is pure host code, i.e. safe to move into its own
-        host ``.cpp``.
-
-        A nest with a GPU-scheduled interior is generated through the GPU codegen, which emits its
-        own device file and expects the launching host code in the frame TU it cooperates with;
-        relocating that host code into a separate host TU is not a routing decision this pass can
-        make safely. ``codegen is self`` already rejects the case where the GPU generator is the
-        caller, but a CPU-called nest can still contain a GPU map deeper down, so check the subtree.
-        Conservative on purpose: anything not clearly host-only stays in the frame TU.
-        """
-        gpu_schedules = set(dtypes.ALL_GPU_SCHEDULES)
-        gpu_storages = set(dtypes.GPU_STORAGES)
-        for sd in nsdfg.all_sdfgs_recursive():
-            for desc in sd.arrays.values():
-                if desc.storage in gpu_storages:
-                    return False
-            for state in sd.states():
-                for node in state.nodes():
-                    if isinstance(node, nodes.MapEntry) and node.map.schedule in gpu_schedules:
-                        return False
-        return True
-
     def get_generated_codeobjects(self):
-        objects = []
-
-        # External-TU children (Model 2): each top-level GPU nest, lifted in ``_generate_NestedSDFG``,
-        # is code-generated here as its OWN standalone program -- a fresh ``generate_code`` pass, so its
-        # kernels get their own ``.cu``. The child's CodeObjects (its ``.cu``, frame ``.cpp``, etc.) are
-        # flattened into this target's output, which feeds the one flat source list both builders
-        # (cmake ``DACE_FILES`` and the native compiler) consume -- one project, no sub-libraries.
-        if self.external_children:
-            from dace.codegen.codegen import generate_code
-
-            for name, child_sdfg in sorted(self.external_children.items()):
-                child = deepcopy(child_sdfg)
-                child.name = name  # the public ABI the parent forward-declared: __program_<name>, ...
-                child.reset_cfg_list()  # deepcopy leaves _cfg_list empty; rebuild so it is a valid root
-                # Depth 1: a child is generated with the split OFF, so a nest inside it is not re-lifted.
-                with set_temporary("compiler", "cpu", "codegen_params", "external_translation_units", value=False):
-                    child_objects = generate_code(child, validate=False)
-                # Namespace the child's target-level init/exit so N sub-programs share one binary.
-                self._namespace_child_module_symbols(child_objects, name)
-                objects.extend(child_objects)
-
-        # The CPU target normally generates inline code (everything lands in the frame's .cpp), so
-        # unless the per-nest split buffered something there is nothing further to emit here.
-        if not self._nsdfg_translation_units:
-            return objects
-
-        top_sdfg = self._global_sdfg
-        for label, (code, envs) in sorted(self._nsdfg_translation_units.items()):
-            fileheader = CodeIOStream()
-            # Re-emit the shared preamble into this TU: includes, custom type definitions and
-            # constants. Same technique the CUDA target uses to make its .cu self-contained
-            # (cuda.py, get_generated_codeobjects). ``include_hash=False``: the frame's hash.h
-            # include is written relative to src/<target>/ and this file sits one level deeper
-            # (src/cpu/nsdfg/); only frame code uses __HASH_*.
-            #
-            # The <sdfg>_state_t struct is DEFINED here, not forward-declared: dace Streams and
-            # persistent-lifetime storage are state fields, so any nest may dereference __state,
-            # and an incomplete type cannot be.
-            #
-            # This TU therefore carries a second, identical definition of everything
-            # generate_fileheader emits at namespace scope. That is safe for a struct (a type), for
-            # guarded includes, and for generate_constants' ``constexpr`` (internal linkage). It is
-            # NOT safe for ``sdfg.global_code``, which the same function re-emits verbatim
-            # (framecode.py, generate_fileheader) and which accepts arbitrary text: a non-inline
-            # definition there multiply-defines across the frame and every nest TU. That predates
-            # the split -- the frame/.cu pair has the same exposure -- but N nests widen it.
-            self._frame.generate_fileheader(top_sdfg, fileheader, "frame", include_hash=False)
-            objects.append(
-                CodeObject(
-                    f"{top_sdfg.name}.{label}",
-                    "/* DaCe AUTO-GENERATED FILE. DO NOT MODIFY */\n#include <dace/dace.h>\n"
-                    + fileheader.getvalue()
-                    + "\n"
-                    + tile_functions.definitions_in(code)
-                    + code,
-                    "cpp",
-                    CPUCodeGen,
-                    "NestedSDFG",
-                    target_type="nsdfg",
-                    environments=envs,
-                    sdfg=top_sdfg,
-                )
-            )
-        return objects
+        # The CPU target generates inline code: everything lands in the frame's .cpp.
+        return []
 
     @property
     def has_initializer(self):
@@ -1522,6 +1466,9 @@ class CPUCodeGen(TargetCodeGenerator):
             else:
                 declaration_stream.write(f"{nodedesc.dtype.ctype} {name};\n", cfg, state_id, node)
             define_var(name, DefinedType.Scalar, nodedesc.dtype.ctype)
+            # A CPF unit's range-private cache lives as long as the stale flag that says when to rebuild it
+            if cpf_lowering.standalone() and node.data in self.range_private_stale_maps(sdfg):
+                declaration_stream.write(f"int64_t* {name}_cache = NULL;\n", cfg, state_id, node)
         elif isinstance(nodedesc, data.Stream):
             ###################################################################
             # Stream directly connected to an array
@@ -1739,6 +1686,8 @@ class CPUCodeGen(TargetCodeGenerator):
         arrsize = nodedesc.total_size
 
         alloc_name = self.ptr(node.data, nodedesc, sdfg)
+        if cpf_lowering.standalone() and node.data in self.range_private_stale_maps(sdfg):
+            callsite_stream.write(range_private_free(f"{alloc_name}_cache"), cfg, state_id, node)
         if isinstance(nodedesc, data.Array) and nodedesc.start_offset != 0:
             alloc_name = f"({alloc_name} - {cpp.sym2cpp(nodedesc.start_offset)})"
 
@@ -2244,6 +2193,12 @@ class CPUCodeGen(TargetCodeGenerator):
         # matches the reduction runtime's ``::min`` / ``::max`` bit-for-bit.
         if _omp_covered:
             omp_op = _REDUCTION_TO_OMP_OP.get(redtype)
+            if rp_flag is not None and cpf_lowering.standalone():
+                # The thread's flag picks the shared rows (atomic) or its private rows (plain update)
+                base = dtype.base_type if isinstance(dtype, dtypes.pointer) else dtype
+                shared = self.standalone_atomic_wcr(sdfg, memlet, redtype, ptr, inname, base, memlet.data)
+                plain = self.standalone_wcr(sdfg, memlet, redtype, ptr, inname, base, False)
+                return f"if ({rp_flag}) {{\n{shared};\n}} else {{\n{plain};\n}}"
             if rp_flag is not None:
                 credtype = "dace::ReductionType::" + str(redtype)[str(redtype).find(".") + 1 :]
                 return (
@@ -3220,6 +3175,7 @@ class CPUCodeGen(TargetCodeGenerator):
                     f"{node.map.label!r}: its range resolves to {dtype}, not an integer type"
                 )
             ctypes.append(standalone_integer_dtype(dtype).ctype)
+            self.loop_variable_bytes[param] = standalone_integer_dtype(dtype).bytes
         return ctypes
 
     def nested_sdfg_may_repeat(self, sdfg: SDFG, nsdfg: SDFG) -> bool:
@@ -3491,35 +3447,28 @@ class CPUCodeGen(TargetCodeGenerator):
 
         code_already_generated = False
         if unique_functions and not inline and not self._range_private_flags:
-            # Dedup is per OUTPUT FILE, not per whole build: _current_tu_key names the TU being emitted
-            # right now (id(self) -- the frame .cpp -- unless split_nsdfg_translation_units re-points it
-            # at a nest's own .cpp). Keying on it means an inner nest shared by two split top-level nests
-            # is RE-EMITTED into each of their TUs (as an ``inline`` definition, which is ODR-legal across
-            # TUs) instead of being emitted into the first and only CALLED -- with no definition -- from
-            # the second, which would not link. With the flag off _current_tu_key is invariantly
-            # id(self), so this reduces to the old single-key behaviour and the output stays byte-identical.
             if unique_functions_hash:
                 # Use hashing to check whether this Nested SDFG has been already generated. If that is the case,
                 # use the saved name to call it, otherwise save the hash and the associated name. A nest no
                 # other nest can equal is neither found nor ever looked up, so it is not hashed.
                 if self.nested_sdfg_may_repeat(sdfg, node.sdfg):
                     hash = node.sdfg.hash_sdfg()
-                    if (self._current_tu_key, hash) in self._generated_nested_sdfg:
+                    if hash in self._generated_nested_sdfg:
                         code_already_generated = True
-                        sdfg_label = self._generated_nested_sdfg[(self._current_tu_key, hash)]
+                        sdfg_label = self._generated_nested_sdfg[hash]
                     else:
-                        self._generated_nested_sdfg[(self._current_tu_key, hash)] = sdfg_label
+                        self._generated_nested_sdfg[hash] = sdfg_label
             else:
                 hash = node.sdfg.hash_sdfg()
                 # Use the SDFG label to check if this has been already code generated.
                 # Check the hash of the formerly generated SDFG to check that we are not
                 # generating different SDFGs with the same name
-                if (self._current_tu_key, sdfg_label) in self._generated_nested_sdfg:
+                if sdfg_label in self._generated_nested_sdfg:
                     code_already_generated = True
-                    if hash != self._generated_nested_sdfg[(self._current_tu_key, sdfg_label)]:
+                    if hash != self._generated_nested_sdfg[sdfg_label]:
                         raise ValueError(f"Different Nested SDFGs have the same unique name: {sdfg_label}")
                 else:
-                    self._generated_nested_sdfg[(self._current_tu_key, sdfg_label)] = hash
+                    self._generated_nested_sdfg[sdfg_label] = hash
 
         #########################################
         # Take care of nested SDFG I/O (arguments)
@@ -3533,60 +3482,17 @@ class CPUCodeGen(TargetCodeGenerator):
         if flags and not inline:
             memlet_references += [("bool", f, f) for f in flags]
 
-        # Emit this nest into its OWN translation unit? Only for a nest that is already a standalone
-        # function and whose CONTAINING SDFG is the root (``sdfg.parent is None``) -- so each top-level
-        # nest becomes exactly one .cpp carrying everything nested inside it, rather than every nesting
-        # level spraying its own file. ``node.no_inline`` ties the split to OutlineTopLevelNests (which
-        # marks precisely the nests we want split) and ``codegen is self`` keeps a delegating GPU
-        # codegen -- whose ``calling_codegen`` is the GPU generator writing a .cu -- from triggering a
-        # host-side split. ``not inline`` because an inlined nest has no function to move.
-        do_split = (
-            Config.get_bool("compiler", "cpu", "codegen_params", "split_nsdfg_translation_units")
-            and codegen is self
-            and sdfg.parent is None
-            and not inline
-            and node.no_inline
-            and self._nsdfg_subtree_is_cpu_only(node.sdfg)
-        )
-
-        # Model 2 (``external_translation_units``): the COMPLEMENT of do_split -- a top-level nest that
-        # DOES contain GPU work is lifted into its own standalone SDFG and called through that SDFG's
-        # public handle ABI, so its kernels land in their own ``.cu`` (one generate_code pass per nest)
-        # rather than being folded into the parent's. Same enabling conditions as do_split (top-level,
-        # standalone no_inline function, host-side codegen), only the CPU-only test is inverted.
-        do_external = (
-            Config.get_bool("compiler", "cpu", "codegen_params", "external_translation_units")
-            and codegen is self
-            and sdfg.parent is None
-            and not inline
-            and node.no_inline
-            and not self._nsdfg_subtree_is_cpu_only(node.sdfg)
-        )
-        if do_external:
-            self._emit_external_translation_unit_call(
-                sdfg, node, memlet_references, sdfg_label, function_stream, callsite_stream, cfg, state_id
-            )
-            self._dispatcher.declared_arrays.exit_scope(sdfg)
-            self._dispatcher.defined_vars.exit_scope(sdfg)
-            return
-
         if not inline and (not unique_functions or not code_already_generated):
-            # A split nest is DEFINED in its own TU and only DECLARED in the frame's, so it must not be
-            # ``inline``: an inline function used in a TU that lacks its definition is ODR-ill-formed
-            # (and ``static`` would be worse -- unresolvable across TUs). DACE_HIDDEN gives it external
-            # linkage with hidden visibility: the static linker resolves the cross-object call, the
-            # symbol stays out of the .so's public ABI, and ThinLTO may still re-inline it.
             # A standalone unit defines and calls the nest in the SAME file, so it takes internal
             # linkage. Plain ``inline`` is not merely redundant there, it is ill-formed C: an inline
             # function with EXTERNAL linkage may not reference an identifier with internal linkage
-            # (C11 6.7.4p3), and every one of these bodies calls the ``<array>_idx`` helpers, which
-            # the C dialect emits ``static``. gcc rejected 14 of the 38 rendered llr forms for it.
+            # (C11 6.7.4p3), and these bodies may call ``static`` helpers.
             if cpf_lowering.standalone():
                 # A GPU codegen prefixes its own DACE_DFI (``__device__ __forceinline__``), which already implies
                 # ``inline``; spelling it twice is "duplicate specifier in declaration" under nvcc.
                 qualifier = "static inline " if codegen is self else "static "
             else:
-                qualifier = "DACE_HIDDEN " if do_split else ("inline " if codegen is self else "")
+                qualifier = "inline " if codegen is self else ""
             nested_stream.write(
                 qualifier
                 + codegen.generate_nsdfg_header(sdfg, cfg, state_dfg, state_id, node, memlet_references, sdfg_label),
@@ -3628,14 +3534,6 @@ class CPUCodeGen(TargetCodeGenerator):
             nested_stream = callsite_stream
             nested_global_stream = function_stream
 
-        # While generating THIS nest, any per-file bookkeeping belongs to the file the nest is being
-        # written into. Only meaningful when the nest is split into its own TU; otherwise the key is
-        # unchanged and the subtree keeps writing to the frame TU. Saved/restored around the recursion
-        # (rather than reset to a constant) because nests can be generated within nests, and in
-        # `finally` so a failure mid-nest cannot strand the key on an abandoned TU.
-        outer_tu_key = self._current_tu_key
-        if do_split:
-            self._current_tu_key = sdfg_label
         if range_private:
             self._omp_reduction_scope_stack.append(dict.fromkeys(range_private))
             self._range_private_flags.append(range_private)
@@ -3643,7 +3541,7 @@ class CPUCodeGen(TargetCodeGenerator):
             if not unique_functions or not code_already_generated:
                 if not inline:
                     # A standalone unit's helper sees the file-scope constants, so it does not declare them again
-                    standalone = cpf_lowering.standalone() and codegen is self and not do_split
+                    standalone = cpf_lowering.standalone() and codegen is self
                     shared = file_scope_constants(node.sdfg) if standalone else ()
                     self._frame.generate_constants(node.sdfg, nested_stream, skip=shared)
 
@@ -3694,139 +3592,19 @@ class CPUCodeGen(TargetCodeGenerator):
                     node,
                 )
 
-                # Write generated code in the proper places (nested SDFG writes
-                # location info)
-                if do_split and (not unique_functions or not code_already_generated):
-                    # Route the body to this nest's own TU instead of the frame's function stream.
-                    unit = CodeIOStream()
-                    unit.write(global_code)
-                    unit.write(nested_global_stream.getvalue())
-                    unit.write(nested_stream.getvalue())
-                    self._nsdfg_translation_units[sdfg_label] = (unit.getvalue(), set(used_environments))
-
-                if do_split and sdfg_label in self._nsdfg_translation_units:
-                    # The body lives in another TU, so this one gets a forward declaration. Reusing
-                    # ``generate_nsdfg_header`` for the prototype makes it match the definition by
-                    # construction (same arguments, same order, same __restrict__ qualifiers) -- neither
-                    # __restrict__ nor visibility participates in C++ mangling, so the call below resolves
-                    # to the definition emitted in the other object.
-                    decl = codegen.generate_nsdfg_header(
-                        sdfg, cfg, state_dfg, state_id, node, memlet_references, sdfg_label
-                    )
-                    function_stream.write(
-                        "DACE_HIDDEN " + decl.rstrip().removesuffix("{").rstrip() + ";\n", cfg, state_id, node
-                    )
-                else:
-                    # Not split (or ``unique_functions`` deduplicated this label onto a body already
-                    # emitted into THIS TU, in which case the streams below are empty and no declaration
-                    # is needed): write the body inline, exactly as before.
-                    if not unique_functions or not code_already_generated:
-                        function_stream.write(global_code)
-                    function_stream.write(nested_global_stream.getvalue())
-                    function_stream.write(nested_stream.getvalue())
+                # Write generated code in the proper places (nested SDFG writes location info). With
+                # ``unique_functions`` deduplicating this label onto a body already emitted, the streams are empty.
+                if not unique_functions or not code_already_generated:
+                    function_stream.write(global_code)
+                function_stream.write(nested_global_stream.getvalue())
+                function_stream.write(nested_stream.getvalue())
         finally:
-            self._current_tu_key = outer_tu_key
             if range_private:
                 self._omp_reduction_scope_stack.pop()
                 self._range_private_flags.pop()
 
         self._dispatcher.declared_arrays.exit_scope(sdfg)
         self._dispatcher.defined_vars.exit_scope(sdfg)
-
-    def _emit_external_translation_unit_call(
-        self, sdfg, node, memlet_references, child_name, function_stream, callsite_stream, cfg, state_id
-    ):
-        """Call a top-level GPU nest that is code-generated as its OWN standalone SDFG (Model 2).
-
-        The nest is not inlined here; the parent calls the child SDFG's public extern-C handle ABI --
-        ``__dace_init_<name>`` (allocate the child's state, return an opaque handle), ``__program_<name>``
-        (run it), ``__dace_exit_<name>`` (free it) -- forward-declared and resolved in-binary by the
-        static linker. Device pointers pass straight through: parent and child share the process CUDA
-        context. The child is registered for a separate ``generate_code`` pass in
-        ``get_generated_codeobjects`` (its kernels land in its own ``.cu``).
-        """
-        child_sdfg = node.sdfg
-        # Match the child's generated signature EXACTLY: framecode derives both its arglist and its init
-        # parameters from ``used_symbols(all_symbols=False)``, so use the same here, and render the
-        # prototype from the child's own ``signature`` / ``init_signature`` -- that makes the parent's
-        # declaration identical to the child's definition by construction (extern "C", nothing to mangle).
-        child_fsyms = child_sdfg.used_symbols(all_symbols=False)
-        child_arglist = child_sdfg.arglist(scalars_only=False, free_symbols=child_fsyms)
-
-        # Parent-side value for each child argument NAME: array pointers from the memlet references,
-        # symbols from the nest's symbol mapping. Emitted in the child's ARGLIST order -- not the
-        # memlet-reference order, which sorts inputs-then-outputs and would pass swapped pointers when
-        # in/out arrays interleave alphabetically.
-        argval_by_name = {aname: argval for _, aname, argval in memlet_references}
-        for symname, symval in node.symbol_mapping.items():
-            if symname not in sdfg.constants:
-                argval_by_name[symname] = cpp.sym2cpp(symval)
-
-        init_symbols = [s for s in sorted(str(sym) for sym in child_fsyms) if not s.startswith("__dace")]
-        program_args = [argval_by_name[name] for name in child_arglist.keys()]
-        init_args = [argval_by_name[name] for name in init_symbols]
-
-        # Forward declarations. ``void *`` stands in for the child's ``<name>Handle_t`` typedef so the
-        # parent needs none of the child's generated headers.
-        program_sig = child_sdfg.signature(with_types=True, for_call=False, arglist=child_arglist)
-        program_params = "void *__handle" + (f", {program_sig}" if program_sig else "")
-        function_stream.write(
-            f'extern "C" void *__dace_init_{child_name}({child_sdfg.init_signature(free_symbols=child_fsyms)});\n'
-            f'extern "C" int __dace_exit_{child_name}(void *__handle);\n'
-            f'extern "C" void __program_{child_name}({program_params});\n',
-            cfg,
-            state_id,
-            node,
-        )
-
-        # Call site: init -> run -> exit, braced so the handle stays local.
-        handle_var = f"__exttu_h_{child_name}"
-        callsite_stream.write(
-            f"{{\nvoid *{handle_var} = __dace_init_{child_name}({', '.join(init_args)});\n"
-            f"__program_{child_name}({', '.join([handle_var] + program_args)});\n"
-            f"__dace_exit_{child_name}({handle_var});\n}}\n",
-            cfg,
-            state_id,
-            node,
-        )
-
-        self.external_children[child_name] = child_sdfg
-
-    def _namespace_child_module_symbols(self, objects, child_name):
-        """Namespace a child sub-program's TARGET-level ``__dace_init``/``__dace_exit`` symbols.
-
-        Each standalone child is a full program, so its generate_code pass emits target-level init/exit
-        named by the TARGET, not the SDFG -- e.g. ``__dace_init_experimental_cuda`` (and the same for
-        every other target it uses). Linking several children plus the parent into one binary would give
-        each such symbol multiple definitions. Suffix every one with the child name so the copies stay
-        distinct, in lockstep across the child's own translation units (definition and every internal
-        caller). The child's PUBLIC ``__dace_init_<child>`` -- the only entry the parent calls -- is left
-        untouched, so the cross-program handle call still resolves.
-
-        The GPU runtime helpers get the same treatment. They are named after neither the target nor
-        the SDFG, so every ``.cu`` in the binary defines all of :data:`GPU_RUNTIME_HELPERS` and every
-        frame calls its own -- one definition each is fine for a program that is a single translation
-        unit, and a multiple-definition link error the moment a child is added. They cannot share the
-        parent's copy either: each reads ``__state->gpu_context``, and each program has its own state
-        struct. Only the CHILD's objects are rewritten, so the parent keeps the canonical spelling -- the
-        one ``compiled_sdfg`` looks up on the loaded library.
-        """
-        module_targets = set()
-        finder = re.compile(r"__dace_(?:init|exit)_(\w+)")
-        for obj in objects:
-            module_targets.update(m.group(1) for m in finder.finditer(obj.code) if m.group(1) != child_name)
-        for obj in objects:
-            code = obj.code
-            for target in module_targets:
-                for kind in ("init", "exit"):
-                    code = re.sub(
-                        r"\b__dace_%s_%s\b" % (kind, re.escape(target)),
-                        "__dace_%s_%s_%s" % (kind, target, child_name),
-                        code,
-                    )
-            for helper in GPU_RUNTIME_HELPERS:
-                code = re.sub(r"\b%s\b" % re.escape(helper), "%s_%s" % (helper, child_name), code)
-            obj.code = code
 
     def _collect_sequential_accumulators(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry):
         """WCR accumulators of a SEQUENTIAL map that can live in a local scalar for the loop's
@@ -4161,6 +3939,10 @@ class CPUCodeGen(TargetCodeGenerator):
                 # ``bins[ip[i]] += src[i]``: 96 copies of ``LEN_1D`` doubles past any memory cap); atomics instead.
                 if symbolic.symlist(length).keys() & map_entry.map.range.free_symbols:
                     continue
+                # A CPF unit's scatter (rows known only at run time) takes per-element atomics, not a whole-array
+                # copy per thread; a complex element, which no one host atomic updates, keeps the clause
+                if cpf_lowering.standalone() and iedge.data.dynamic and desc.dtype not in _COMPLEX_TYPES:
+                    continue
                 clause_target = "%s[0:%s]" % (var_name, cpp.sym2cpp(length))
                 whole_targets[oedge.dst.data] = "%s[0:%s]" % (var_name, cpp.sym2cpp(count))
             else:
@@ -4187,13 +3969,16 @@ class CPUCodeGen(TargetCodeGenerator):
 
     def _range_private_targets(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) -> dict[str, tuple]:
         """The scatter reductions of a ``Map.omp_range_privatize`` map that lower range-privatized,
-        as ``{data name: (reduction type, ScatterIndexSources)}``; none in a CPF unit."""
-        if not map_entry.map.omp_range_privatize or cpf_lowering.standalone():
+        as ``{data name: (reduction type, ScatterIndexSources)}``."""
+        if not map_entry.map.omp_range_privatize:
             return {}
+        # A standalone unit spells the private rows' identity itself; an element type it cannot keeps the clause
+        standalone = cpf_lowering.standalone()
         return {
             name: plan
             for name, plan in rpsr.range_private_accumulators(state, map_entry).items()
             if (reduction_alias(sdfg, name) or self.ptr(name, sdfg.arrays[name], sdfg)).isidentifier()
+            and (not standalone or range_private_identity(plan[0], sdfg.arrays[name].dtype) is not None)
         }
 
     #: ``(operator, element types)`` whose update ``wcr_fixed`` emits as an ``omp atomic`` on the host.
@@ -4284,6 +4069,10 @@ class CPUCodeGen(TargetCodeGenerator):
         the linearized range, the ``dace::range_private::Order`` that chooses the iteration order from it, then
         each accumulator's private rows shadowing its pointer. Returns the plan :meth:`_close_range_private`
         combines and the body loop iterates."""
+        if cpf_lowering.standalone():
+            return self.open_standalone_range_private(
+                sdfg, state, node, targets, function_stream, result, cfg, state_id
+            )
         function_stream.write("#include <omp.h>\n#include <dace/range_private.h>", cfg, state_id, node)
         prefix = f"__rp{self._range_private_count}"
         self._range_private_count += 1
@@ -4301,7 +4090,7 @@ class CPUCodeGen(TargetCodeGenerator):
             *self._bind_reduction_aliases(sdfg, list(targets)).splitlines(),
             f"const int {prefix}_nt = {nthreads};",
         ]
-        plan = {"prefix": prefix, "accumulators": [], "flags": {}}
+        plan = {"prefix": prefix, "accumulators": [], "flags": {}, "standalone": False}
         for name, (redtype, _sources) in targets.items():
             desc = sdfg.arrays[name]
             ptr = self.ptr(name, desc, sdfg)
@@ -4415,6 +4204,8 @@ class CPUCodeGen(TargetCodeGenerator):
     def _range_private_loop(self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, plan: dict) -> str:
         """The body loop of a range-privatized map: the thread's chunk in the chosen order, one brace per
         parameter as the map exit closes."""
+        if plan["standalone"]:
+            return self.standalone_range_private_loop(sdfg, state, node, plan)
         p = plan["prefix"]
         lines = [
             f"for (int64_t {p}_k = {p}_order.first({p}_t, {p}_T); {p}_k < {p}_order.first({p}_t + 1, {p}_T); "
@@ -4429,10 +4220,333 @@ class CPUCodeGen(TargetCodeGenerator):
     ) -> None:
         """Fold every thread's private rows into the shared accumulators once all bodies are done, and close the
         region."""
+        if plan["standalone"]:
+            self.close_standalone_range_private(plan, result, cfg, state_id, node)
+            return
         p = plan["prefix"]
         lines = ["#pragma omp barrier"]
         lines += [f"{p}_{ptr}.combine({p}_t, {p}_T, {p}_shared_{ptr});" for ptr in plan["accumulators"]]
         lines += ["}"]
+        result.write("\n".join(lines), cfg, state_id, node)
+
+    def range_private_stale_maps(self, sdfg: SDFG) -> dict[str, tuple]:
+        """``{stale flag: (state, map entry)}`` of the range-privatized maps of ``sdfg`` whose pre-pass an
+        enclosing loop leaves invariant, as :func:`rpsr.mark_stale_ahead` marked them; a CPF unit keeps their
+        pre-pass and private rows in a cache the flag's declaration declares and its deallocation frees."""
+        found = self.range_private_stale.get(sdfg.cfg_id)
+        if found is None:
+            found = {}
+            for state in sdfg.states():
+                for node in state.nodes():
+                    stale = node.map.omp_range_privatize_stale if isinstance(node, nodes.MapEntry) else None
+                    if node_is_range_private_cached(sdfg, node, stale):
+                        found[stale] = (state, node)
+            self.range_private_stale[sdfg.cfg_id] = found
+        return found
+
+    def range_private_hoist(self, sdfg: SDFG, stale: str) -> LoopRegion | None:
+        """The loop ahead of which the state setting ``stale`` runs."""
+        for state in sdfg.states():
+            if any(
+                isinstance(n, nodes.AccessNode) and n.data == stale and state.in_degree(n) > 0 for n in state.nodes()
+            ):
+                block = state
+                while block is not None and not isinstance(block, LoopRegion):
+                    following = block.parent_graph.successors(block)
+                    block = following[0] if len(following) == 1 else None
+                return block
+        return None
+
+    def range_private_prepass(
+        self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, groups: dict[tuple, list[str]], p: str
+    ) -> list[str]:
+        """The body of the index pre-pass over iteration ``{p}_j``: the map's parameters at that iteration, then
+        every write site's index computation folding its row into ``{p}_lo``, ``{p}_hi`` and ``{p}_cnt``."""
+        lines = self._range_private_params(sdfg, state, node, f"{p}_j")
+        for i, sites in enumerate(groups):
+            lo, hi, count = f"{p}_lo[{i}]", f"{p}_hi[{i}]", f"{p}_cnt[{i}]"
+            row = (
+                f"{{{{ const int64_t {p}_v = (int64_t)({{}}); if ({p}_v < {lo}) {lo} = {p}_v; "
+                f"if ({p}_v > {hi}) {hi} = {p}_v; {count} += {{}}; }}}}"
+            )
+            for site in sites:
+                types = self._range_private_locals(site, {})
+                lines += ["{", *self._range_private_site(sdfg, site, types, row), "}"]
+        return lines
+
+    def open_standalone_range_private(
+        self,
+        sdfg: SDFG,
+        state: SDFGState,
+        node: nodes.MapEntry,
+        targets: dict[str, tuple],
+        function_stream: CodeIOStream,
+        result: CodeIOStream,
+        cfg: ControlFlowRegion,
+        state_id: int,
+    ) -> dict:
+        """:meth:`_open_range_private` in a CPF unit, which has no ``range_private.h``: plain C that is also C++.
+        Each thread takes one static contiguous chunk in index order (no sampling, no sort). The pre-pass and the
+        private rows live in a cache block, built once per entry of the loop that leaves the index computation
+        invariant (or per execution where none does) and shared with a later map of the same index computation."""
+        function_stream.write("#include <omp.h>", cfg, state_id, node)
+        p = f"__rp{self._range_private_count}"
+        self._range_private_count += 1
+        groups: dict[tuple, list[str]] = {}
+        for name, (redtype, sources) in targets.items():
+            groups.setdefault(sources.sites, []).append(name)
+        g, a = len(groups), len(targets)
+        nthreads = str(node.map.omp_num_threads) if node.map.omp_num_threads > 0 else "omp_get_max_threads()"
+        sizes = [cpp.sym2cpp(size) for size in node.map.range.size(for_codegen=True)]
+        trips = " * ".join(f"(({size}) > 0 ? (int64_t)({size}) : 0)" for size in sizes)
+        stale = node.map.omp_range_privatize_stale
+        cached = stale in self.range_private_stale_maps(sdfg)
+        flag = self.ptr(stale, sdfg.arrays[stale], sdfg) if cached else None
+        cache = f"{flag}_cache" if cached else f"{p}_cache"
+        atomics = not cpf_lowering.device() and all(
+            any(plan[0] in ops and sdfg.arrays[name].dtype in types for ops, types in self._HOST_ATOMIC_UPDATES)
+            for name, plan in targets.items()
+        )
+        # A map of the same index computation, iteration space and team ahead in the same hoisting loop: once its
+        # pre-pass ran for this entry of the loop (its stale flag is clear), this map copies its spans. Every
+        # accumulator of this map must have an atomic update, which it takes while those spans are not current.
+        donor = None
+        if cached:
+            prepass = "\n".join(self.range_private_prepass(sdfg, state, node, groups, "P"))
+            local = list(node.map.params) + [
+                v for sites in groups for site in sites for v in self._range_private_locals(site, {})
+            ]
+            for i, v in enumerate(dict.fromkeys(local)):
+                prepass = re.sub(rf"\b{re.escape(v)}\b", f"P_v{i}", prepass)
+            key = (sdfg.cfg_id, id(self.range_private_hoist(sdfg, stale)), prepass, trips, nthreads)
+            donor = self.range_private_donors.setdefault(key, (flag, cache))
+            donor = None if donor == (flag, cache) or not atomics else donor
+        # Block layout (int64_t words): [0] the team that built it, [1] the number of private-row pointers, [2] the
+        # word they start at; then per thread and group lo, hi, update count; per accumulator and thread its private
+        # span lo, hi; per accumulator and thread the private rows' base pointer (0: none).
+        spans, ranges, pointers = "3", f"{p}_r", f"{p}_q"
+        lines = [
+            f"// range-private scatter reduction into {', '.join(targets)}: the iterations write rows found only at",
+            "// run time (an index array), so no thread can be given a fixed slice of the accumulator. Instead of a",
+            "// private copy of the WHOLE accumulator per thread (an OpenMP array-section reduction clause, which",
+            "// fills and combines every row on every thread), each thread copies only the rows its own iterations",
+            "// write:",
+            "//   1. every thread takes one contiguous chunk of the iterations, the same static split every time;",
+            "//   2. a pre-pass over the chunk evaluates only the index computation of each write and records the",
+            "//      lowest and highest row written ([lo, hi]) and the number of updates;",
+            f"//   3. a thread whose span is at most {RANGE_PRIVATE_ROWS_PER_UPDATE} rows per update accumulates into a "
+            "private copy of",
+            "//      rows [lo, hi] only, reset to the operator's identity before each execution; a thread whose span",
+            "//      is wider (scattered indices: filling and folding the copy would cost more than the updates it",
+            "//      saves) updates the shared rows with omp atomic updates instead, where the element type admits one;",
+            "//   4. the loop body runs over the same chunk, writing through the chosen pointer;",
+            "//   5. after a barrier, the union of all private spans is cut into one block of rows per thread, and each",
+            "//      thread folds every thread's private rows of its block into the shared rows in thread order 0, 1,",
+            "//      ...: no two threads write one row, and each row combines its copies in a fixed order.",
+        ]
+        if cached:
+            lines += [
+                f"// The spans and the private rows live in the block {cache}, declared and freed with {flag}: the",
+                "// index computation reads nothing the enclosing loop writes, so steps 1-3 run only when that loop",
+                f"// is entered anew ({flag} set ahead of it) or the team size changed; other executions reuse them.",
+            ]
+            if donor is not None:
+                lines += [
+                    f"// An earlier loop of this one's index computation and iteration space keeps its spans in "
+                    f"{donor[1]}: while",
+                    f"// they are current ({donor[0]} clear, same team) this loop copies them and runs no pre-pass of its",
+                    "// own; while they are not (that loop did not run since this one's was entered), every thread updates",
+                    "// the shared rows atomically and the spans are copied on a later execution.",
+                ]
+        else:
+            lines.append(f"// The spans and the private rows live in the block {cache} for this execution.")
+        lines += [
+            *self._bind_reduction_aliases(sdfg, list(targets)).splitlines(),
+            f"const int {p}_nt = {nthreads};",
+            f"const int64_t {p}_n = {trips};",
+            *([] if cached else [f"int64_t* {cache} = NULL;"]),
+            f"#pragma omp parallel num_threads({p}_nt)",
+            "{",
+            f"const int {p}_t = omp_get_thread_num();",
+            f"const int {p}_T = omp_get_num_threads();",
+            f"// This thread's chunk: iterations [{p}_first, {p}_last) of the linearized range, in index order",
+            f"const int64_t {p}_first = {p}_n * {p}_t / {p}_T;",
+            f"const int64_t {p}_last = {p}_n * ({p}_t + 1) / {p}_T;",
+            f"// Words of the cache block where the private spans ({p}_r) and the private-row pointers ({p}_q) start",
+            f"const int64_t {p}_r = 3 + 3 * {g} * {p}_T;",
+            f"const int64_t {p}_q = {p}_r + 2 * {a} * {p}_T;",
+            f"if ({f'{flag} || ' if cached else ''}!{cache} || {cache}[0] != {p}_T) {{",
+            "// range-private rebuild: every thread has read the old block before one thread replaces it",
+            "#pragma omp barrier",
+            "#pragma omp single",
+            "{",
+            range_private_free(cache),
+            f"{cache} = (int64_t*)malloc(sizeof(int64_t) * (size_t)({pointers} + {a} * {p}_T));",
+            f"if (!{cache}) abort();",
+            f"{cache}[0] = {p}_T;",
+            f"{cache}[1] = {a} * {p}_T;",
+            f"{cache}[2] = {pointers};",
+            f"for (int64_t {p}_i = 0; {p}_i < {a} * {p}_T; ++{p}_i) {cache}[{pointers} + {p}_i] = 0;",
+            "}",
+        ]
+        span = f"{cache}[{spans} + 3 * ({p}_t * {g} + {{0}}) + {{1}}]"
+        note = [
+            "// range-private pre-pass: per group of accumulators sharing their write sites, the lowest and highest",
+            "// row the chunk writes and how many updates it makes",
+        ]
+        prepass = [
+            f"int64_t {p}_lo[{g}], {p}_hi[{g}], {p}_cnt[{g}];",
+            *[f"{p}_lo[{i}] = INT64_MAX; {p}_hi[{i}] = INT64_MIN; {p}_cnt[{i}] = 0;" for i in range(g)],
+            f"for (int64_t {p}_j = {p}_first; {p}_j < {p}_last; ++{p}_j) {{",
+            *self.range_private_prepass(sdfg, state, node, groups, p),
+            "}",
+            *[
+                f"{span.format(i, 0)} = {p}_lo[{i}]; {span.format(i, 1)} = {p}_hi[{i}]; "
+                f"{span.format(i, 2)} = {p}_cnt[{i}];"
+                for i in range(g)
+            ],
+        ]
+        if donor is not None:
+            other = donor[1]
+            lines += [
+                "// range-private spans: per group, the lowest and highest row the chunk writes and its update count,",
+                f"// copied from {other} while it is current (no pre-pass of its own)",
+                f"if (!{donor[0]} && {other} && {other}[0] == {p}_T) {{",
+                f"for (int64_t {p}_i = 0; {p}_i < 3 * {g}; ++{p}_i) {cache}[{spans} + 3 * {g} * {p}_t + {p}_i] = "
+                f"{other}[{spans} + 3 * {g} * {p}_t + {p}_i];",
+                "} else {",
+                *[
+                    f"{span.format(i, 0)} = INT64_MAX; {span.format(i, 1)} = INT64_MIN; {span.format(i, 2)} = 0;"
+                    for i in range(g)
+                ],
+                "}",
+            ]
+        else:
+            lines += [*note, "{", *prepass, "}"]
+        decide, body, entries = [], [], {}
+        for i, names_in_group in enumerate(groups.values()):
+            for name in names_in_group:
+                index = list(targets).index(name)
+                desc = sdfg.arrays[name]
+                ptr, ctype = self.ptr(name, desc, sdfg), desc.dtype.ctype
+                rows, row = cpp.sym2cpp(desc.shape[0]), cpp.sym2cpp(desc.strides[0])
+                redtype = targets[name][0]
+                atomic = not cpf_lowering.device() and any(
+                    redtype in ops and desc.dtype in types for ops, types in self._HOST_ATOMIC_UPDATES
+                )
+                rflag = f"{p}_atomic_{ptr}" if atomic else None
+                types = (desc.dtype.to_string(), desc.dtype.to_string())
+                entries[name] = (ptr, redtype, ctype, row, types, index, rflag)
+                lo, hi, size, own = f"{p}_lo_{ptr}", f"{p}_hi_{ptr}", f"{p}_size_{ptr}", f"{p}_priv_{ptr}"
+                mine_lo = f"{cache}[{ranges} + 2 * ({index} * {p}_T + {p}_t)]"
+                mine_hi = f"{cache}[{ranges} + 2 * ({index} * {p}_T + {p}_t) + 1]"
+                base = f"{cache}[{pointers} + {index} * {p}_T + {p}_t]"
+                wanted = f"{hi} >= {lo}"
+                if atomic:
+                    wanted += f" && {hi} - {lo} + 1 <= {RANGE_PRIVATE_ROWS_PER_UPDATE} * {span.format(i, 2)}"
+                decide += [
+                    "{",
+                    f"// {name}: the rows [lo, hi] the chunk writes, clipped to the array; private rows only while",
+                    "// the span is narrow, or always where no atomic update exists",
+                    f"const int64_t {lo} = {span.format(i, 0)} > 0 ? {span.format(i, 0)} : 0;",
+                    f"const int64_t {hi} = {span.format(i, 1)} < ({rows}) - 1 ? {span.format(i, 1)} : ({rows}) - 1;",
+                    f"{ctype}* const {own} = ({wanted}) ? ({ctype}*)malloc(sizeof({ctype}) * (size_t)(({hi} - {lo} + 1) * "
+                    f"({row}))) : NULL;",
+                    *([] if atomic else [f"if (({wanted}) && !{own}) abort();"]),
+                    f"{mine_lo} = {own} ? {lo} : 1;",
+                    f"{mine_hi} = {own} ? {hi} : 0;",
+                    f"{base} = (int64_t)(intptr_t){own};",
+                    "}",
+                ]
+                identity = range_private_identity(redtype, desc.dtype)
+                body += [
+                    f"// {name}: this thread's private rows (NULL: it updates the shared rows), reset to the identity",
+                    f"{ctype}* const {p}_shared_{ptr} = {ptr};",
+                    f"{ctype}* const {own} = ({ctype}*)(intptr_t){base};",
+                    f"const int64_t {lo} = {mine_lo};",
+                    f"const int64_t {size} = {own} ? ({mine_hi} - {lo} + 1) * ({row}) : 0;",
+                    f"for (int64_t {p}_i = 0; {p}_i < {size}; ++{p}_i) {own}[{p}_i] = {identity};",
+                    *([f"const bool {rflag} = !{own};"] if atomic else []),
+                    f"// The body writes {name} through this pointer: the private rows, offset so that row r is at r",
+                    f"{ctype}* {ptr} = {own} ? {own} - {lo} * ({row}) : {p}_shared_{ptr};",
+                ]
+        lines += [*decide, "}", *body]
+        plan = {
+            "prefix": p,
+            "standalone": True,
+            "cache": cache,
+            "flag": flag,
+            "donor": donor,
+            "ranges": ranges,
+            "pointers": pointers,
+            "accumulators": list(entries.values()),
+            "flags": {name: entry[-1] for name, entry in entries.items()},
+        }
+        result.write("\n".join(lines), cfg, state_id, node)
+        return plan
+
+    def standalone_range_private_loop(self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, plan: dict) -> str:
+        """The body loop of a standalone range-privatized map: the same chunk the pre-pass visited."""
+        p = plan["prefix"]
+        lines = [
+            f"for (int64_t {p}_k = {p}_first; {p}_k < {p}_last; ++{p}_k) {{",
+            *self._range_private_params(sdfg, state, node, f"{p}_k"),
+        ]
+        return "\n".join(lines + ["{"] * (len(node.map.params) - 1))
+
+    def close_standalone_range_private(
+        self, plan: dict, result: CodeIOStream, cfg: ControlFlowRegion, state_id: int, node: nodes.MapExit
+    ) -> None:
+        """Fold the private rows by row owner in fixed thread order and close the region; the cache stays for the
+        next execution (or is freed here when it is this execution's own)."""
+        p, cache, ranges, pointers = plan["prefix"], plan["cache"], plan["ranges"], plan["pointers"]
+        lines = [
+            "// range-private fold: every body is done; each thread folds into its block of the rows any thread",
+            "// holds privately, the copies taken in thread order, so the result does not depend on the schedule",
+            "#pragma omp barrier",
+        ]
+        for ptr, redtype, ctype, row, types, index, rflag in plan["accumulators"]:
+            shared = f"{p}_shared_{ptr}"
+            slo = f"{cache}[{ranges} + 2 * ({index} * {p}_T + {p}_s)]"
+            shi = f"{cache}[{ranges} + 2 * ({index} * {p}_T + {p}_s) + 1]"
+            fold = standalone_wcr_expression(redtype, f"{shared}[{p}_e]", f"{p}_src[{p}_e - {p}_off]", types)
+            lines += [
+                "{",
+                f"int64_t {p}_a = INT64_MAX, {p}_b = INT64_MIN;",
+                f"for (int {p}_s = 0; {p}_s < {p}_T; ++{p}_s) {{",
+                f"if ({slo} <= {shi}) {{",
+                f"if ({slo} < {p}_a) {p}_a = {slo};",
+                f"if ({shi} > {p}_b) {p}_b = {shi};",
+                "}",
+                "}",
+                f"if ({p}_a <= {p}_b) {{",
+                f"// This thread's block of rows [{p}_blo, {p}_bhi) of the union [{p}_a, {p}_b] of the private spans",
+                f"const int64_t {p}_blo = {p}_a + ({p}_b - {p}_a + 1) * {p}_t / {p}_T;",
+                f"const int64_t {p}_bhi = {p}_a + ({p}_b - {p}_a + 1) * ({p}_t + 1) / {p}_T;",
+                f"for (int {p}_s = 0; {p}_s < {p}_T; ++{p}_s) {{",
+                f"const {ctype}* const {p}_src = (const {ctype}*)(intptr_t){cache}[{pointers} + {index} * {p}_T + {p}_s];",
+                f"const int64_t {p}_off = {slo} * ({row});",
+                f"const int64_t {p}_from = {slo} > {p}_blo ? {slo} : {p}_blo;",
+                f"const int64_t {p}_to = {shi} + 1 < {p}_bhi ? {shi} + 1 : {p}_bhi;",
+                f"for (int64_t {p}_e = {p}_from * ({row}); {p}_e < {p}_to * ({row}); ++{p}_e) {{",
+                f"{shared}[{p}_e] = {fold};",
+                "}",
+                "}",
+                "}",
+                "}",
+            ]
+        lines.append("}")
+        donor = plan["donor"]
+        if donor is not None:
+            current = f"!{donor[0]} && {donor[1]} && {donor[1]}[0] == {cache}[0]"
+            lines += [
+                f"// The spans in {cache} are current until the loop is entered anew, once copied from {donor[1]}",
+                f"{plan['flag']} = !({current});",
+            ]
+        elif plan["flag"] is not None:
+            lines += [f"// The spans in {cache} are current until the loop is entered anew", f"{plan['flag']} = false;"]
+        else:
+            lines.append(range_private_free(cache))
         result.write("\n".join(lines), cfg, state_id, node)
 
     def _range_private_flag(self, name: str) -> str | None:

@@ -539,19 +539,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
-    # Wrap top-level map-nests/loops into no_inline nested SDFGs (own .cpp each, via the do_split path
-    # in _generate_NestedSDFG; and, for GPU nests, own standalone SDFG + .cu via the do_external path).
-    # Must run before inline_host_nested_sdfgs below (which would otherwise inline them straight back)
-    # and after expand_library_nodes.
-    if config.Config.get_bool(
-        "compiler", "cpu", "codegen_params", "split_nsdfg_translation_units"
-    ) or config.Config.get_bool("compiler", "cpu", "codegen_params", "external_translation_units"):
-        from dace.transformation.passes.outline_top_level_nests import outline_top_level_nests
-
-        outline_top_level_nests(sdfg)
-        infer_types.infer_connector_types(sdfg)
-        infer_types.set_default_schedule_and_storage_types(sdfg, None)
-
     # Experimental readable generator: flatten nested SDFGs, promote literal-only transients to constants, and
     # inline tasklet connectors. Runs after library expansion so post-expansion tasklets are seen too.
     if config.Config.get("compiler", "cpu", "implementation") == "experimental_readable":
@@ -598,9 +585,8 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         # accumulator chain has been rewritten to WCR, and fissioning a read-modify-write into a
         # fresh SSA version drops the running value (this silently miscompiled CloudSC full_cpu).
         # A caller who wants more const-markable versions runs it in their own pipeline instead.
-        # ``const_init``: transients that only store literals become ``constexpr`` SDFG constants.
-        if config.Config.get("compiler", "cpu", "codegen_params", "const_init") == "on":
-            PromoteConstantTransients().apply_pass(sdfg, {})
+        # Transients that only store literals become ``constexpr`` SDFG constants.
+        PromoteConstantTransients().apply_pass(sdfg, {})
         # The CUDA preprocess lifts in-kernel arrays too, but after the inlining below froze their accesses
         # into tasklet code, so the readable path lifts them first.
         if sdfg_uses_gpu(sdfg):

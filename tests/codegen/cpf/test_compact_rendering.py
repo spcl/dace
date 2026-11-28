@@ -115,7 +115,7 @@ def run_broadcast_rows(result: Rendering, name: str, language: str, extent: str 
 @pytest.mark.parametrize("language", ["c++", "c"])
 def test_an_index_helper_names_its_indices_i0_i1_on_one_line(language):
     name = f"cpf_compact_idx_names_{'cpp' if language == 'c++' else 'c'}"
-    result = render(broadcast_rows_sdfg(name), language=language)
+    result = render(broadcast_rows_sdfg(name), language=language, index_helpers=True)
     assert re.search(r"\bb_idx\(int64_t i0, int64_t i1, int64_t N\) \{ return .*; \}$", index_helper(result.code, "b"))
     assert "__d" not in result.code
     run_broadcast_rows(result, name, language)
@@ -124,7 +124,7 @@ def test_an_index_helper_names_its_indices_i0_i1_on_one_line(language):
 @pytest.mark.parametrize("language", ["c++", "c"])
 def test_an_index_helper_takes_only_the_indices_its_body_reads(language):
     name = f"cpf_compact_idx_unused_{'cpp' if language == 'c++' else 'c'}"
-    result = render(broadcast_rows_sdfg(name), language=language)
+    result = render(broadcast_rows_sdfg(name), language=language, index_helpers=True)
     helper = index_helper(result.code, "a")
     assert re.search(r"\ba_idx\(int64_t i1\) \{ return i1; \}$", helper), helper
     assert re.search(r"\ba\[a_idx\(\w+\)\]", result.code), result.code
@@ -133,7 +133,7 @@ def test_an_index_helper_takes_only_the_indices_its_body_reads(language):
 
 def test_an_extent_named_like_an_index_keeps_the_helper_indices_apart():
     name = "cpf_compact_idx_clash"
-    result = render(broadcast_rows_sdfg(name, extent="i1"), language="c")
+    result = render(broadcast_rows_sdfg(name, extent="i1"), language="c", index_helpers=True)
     assert re.search(r"\bb_idx\(int64_t __d0, int64_t __d1, int64_t i1\)", index_helper(result.code, "b"))
     run_broadcast_rows(result, name, "c", extent="i1")
 
@@ -283,6 +283,44 @@ KEPT_BLOCKS = {
 
 @pytest.mark.parametrize("text", list(KEPT_BLOCKS.values()), ids=list(KEPT_BLOCKS))
 def test_a_block_that_scopes_or_is_a_body_keeps_its_braces(text):
+    code = "void f(void)\n{\n" + text + "\ny = 2;\n}"
+    assert compact_blocks(code) == code
+
+
+def test_a_declaring_block_that_ends_its_enclosing_block_loses_its_braces():
+    code = "void f(int n)\n{\n    int b = 4;\n    {\n        int k = b + 1;\n        g(k);\n    }\n}"
+    assert compact_blocks(code) == "void f(int n)\n{\n    int b = 4;\n    int k = b + 1;\n    g(k);\n}"
+
+
+def test_a_declaring_block_keeps_its_braces_where_its_name_is_taken():
+    code = "void f(int k)\n{\n    {\n        int k = 1;\n        g(k);\n    }\n}"
+    assert compact_blocks(code) == code
+
+
+def test_declaring_blocks_in_wrappers_that_go_keep_their_braces():
+    """fft_roundtrip: two calls, each a declaring block inside a grouping block. The wrappers go, so the calls'
+    blocks are siblings in one scope, and both declaring ``in`` there would not compile."""
+    call = "    {\n        {\n            double *in = %s;\n            g(in);\n        }\n    }\n"
+    code = "void f(void)\n{\n" + call % "x" + call % "y" + "}"
+    block = "    {\n        double *in = %s;\n        g(in);\n    }\n"
+    assert compact_blocks(code) == "void f(void)\n{\n" + block % "x" + block % "y" + "}"
+
+
+def test_an_if_whose_body_is_one_if_merges_its_condition():
+    code = "void f(void)\n{\n    if (a) {\n        if (b < c) {\n            g();\n        }\n    }\n}"
+    assert compact_blocks(code) == "void f(void)\n{\n    if (a && b < c) {\n        g();\n    }\n}"
+
+
+NESTED_IFS_KEPT = {
+    "an inner else": "if (a) {\n    if (b) {\n        g();\n    } else {\n        h();\n    }\n}",
+    "an outer else": "if (a) {\n    if (b) {\n        g();\n    }\n} else {\n    h();\n}",
+    "a second statement": "if (a) {\n    if (b) {\n        g();\n    }\n    h();\n}",
+    "a disjunction": "if (a || c) {\n    if (b) {\n        g();\n    }\n}",
+}
+
+
+@pytest.mark.parametrize("text", list(NESTED_IFS_KEPT.values()), ids=list(NESTED_IFS_KEPT))
+def test_nested_ifs_that_are_not_one_condition_stay_nested(text):
     code = "void f(void)\n{\n" + text + "\n}"
     assert compact_blocks(code) == code
 
@@ -340,5 +378,11 @@ if __name__ == "__main__":
         test_a_block_that_scopes_or_is_a_body_keeps_its_braces(text)
     test_braces_in_comments_and_literals_do_not_pair()
     test_blank_lines_between_definitions_collapse_to_one()
+    test_a_declaring_block_that_ends_its_enclosing_block_loses_its_braces()
+    test_a_declaring_block_keeps_its_braces_where_its_name_is_taken()
+    test_declaring_blocks_in_wrappers_that_go_keep_their_braces()
+    test_an_if_whose_body_is_one_if_merges_its_condition()
+    for nested_ifs in NESTED_IFS_KEPT.values():
+        test_nested_ifs_that_are_not_one_condition_stay_nested(nested_ifs)
     test_a_compacted_unit_has_no_blank_line_in_a_body_and_computes_the_same("c++")
     test_a_compacted_unit_has_no_blank_line_in_a_body_and_computes_the_same("c")

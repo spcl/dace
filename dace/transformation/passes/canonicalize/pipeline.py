@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """SDFG canonicalization pipeline."""
 
 import os
@@ -49,12 +49,14 @@ from dace.transformation.passes.canonicalize.distribute_producer_consumer import
 from dace.transformation.passes.canonicalize.eliminate_copy_back import EliminateCopyBack
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
+from dace.transformation.passes.canonicalize.expand_constant_tables import ExpandConstantTables
 from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
 from dace.transformation.passes.canonicalize.fill_through_copies import FillThroughCopies
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.forward_copy_maps import ForwardCopyMaps
 from dace.transformation.passes.canonicalize.forward_offset_copies import ForwardOffsetCopies
+from dace.transformation.passes.canonicalize.forward_scalar_accumulator import ForwardScalarAccumulator
 from dace.transformation.passes.canonicalize.forward_store_to_load import ForwardStoreToLoad
 from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import FuseChainedScalarReductions
 from dace.transformation.passes.canonicalize.fuse_consecutive_loops import FuseConsecutiveLoops
@@ -67,6 +69,7 @@ from dace.transformation.passes.canonicalize.induction_variable_substitution imp
     InductionVariableSubstitution,
     LoopCarriedRotationSubstitution,
 )
+from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
 from dace.transformation.passes.canonicalize.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.lift_counter_scan import LiftCounterScan
 from dace.transformation.passes.canonicalize.lift_inv import LiftInv
@@ -79,6 +82,7 @@ from dace.transformation.passes.canonicalize.loop_to_stream_compaction import Lo
 from dace.transformation.passes.canonicalize.loop_to_symm import LoopToSymm
 from dace.transformation.passes.canonicalize.loop_to_symmetrize import LoopToSymmetrize
 from dace.transformation.passes.canonicalize.loop_to_transpose import LoopToTranspose
+from dace.transformation.passes.canonicalize.mask_guarded_accumulation import MaskGuardedAccumulation
 from dace.transformation.passes.canonicalize.materialize_loop_exit_symbols import MaterializeLoopExitSymbols
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
@@ -101,6 +105,7 @@ from dace.transformation.passes.canonicalize.segment_confined_loops import Segme
 from dace.transformation.passes.canonicalize.select_branch_maps import SelectBranchMaps
 from dace.transformation.passes.canonicalize.select_same_element_stores import SelectSameElementStores
 from dace.transformation.passes.canonicalize.sink_last_only_scan_store import SinkLastOnlyScanStore
+from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFlatIterators
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
@@ -243,6 +248,28 @@ class PropagateAndPrune(ppl.Pass):
 
 @properties.make_properties
 @transformation.explicit_cf_compatible
+class DeadStateEliminationEverywhere(ppl.Pass):
+    """``DeadStateElimination`` in every SDFG, nested ones too: the symbol phase folds their guards as well, and a branch
+    folded dead but kept still reads the indices folded with it (an unrolled species copy's ``imelt[4] = -99``)."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return DeadStateElimination().modifies()
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return DeadStateElimination().should_reapply(modified)
+
+    def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
+        return []
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        removed = [DeadStateElimination().apply_pass(nested, {}) for nested in sdfg.all_sdfgs_recursive()]
+        return sum(len(result) for result in removed if result) or None
+
+
+@properties.make_properties
+@transformation.explicit_cf_compatible
 class StructuralCleanup(ppl.Pass):
     """The between-phase structural cleanup, as ONE unit."""
 
@@ -268,8 +295,10 @@ class StructuralCleanup(ppl.Pass):
             FoldScalarReadCopies(),
             walk_fuse,
             EmptyStateElimination(),
-            DeadStateElimination(),
+            DeadStateEliminationEverywhere(),
             RedundantOrderingEdgeElimination(),
+            # A flat View read at a ``0:P*Q`` iterator takes its array's shape, so RemoveViews needs no division
+            SplitFlatIterators(),
             # A View a later pass made (inlining a call, nesting a loop body) reads its array directly again
             RemoveViews(),
             # A library node over one element per operand is the tasklet it computes
@@ -436,12 +465,12 @@ class _ThenIfChanged(ppl.Pass):
 CPU_DEFAULTS: dict[str, Any] = {
     "interchange_carry_with_map": True,
     "scatter_to_guarded_maps": True,
-    "normalize_loop_and_map_origin": False,
+    "normalize_loop_and_map_origin": True,
 }
 GPU_DEFAULTS: dict[str, Any] = {
     "interchange_carry_with_map": False,
     "scatter_to_guarded_maps": True,
-    "normalize_loop_and_map_origin": False,
+    "normalize_loop_and_map_origin": True,
 }
 TARGET_DEFAULTS: dict[str, dict[str, Any]] = {"cpu": CPU_DEFAULTS, "gpu": GPU_DEFAULTS}
 
@@ -630,6 +659,8 @@ def ingest(target: str) -> Stages:
         # A table filled once with literals (CloudSC's ``iphase``) is a constant host code and every kernel read alike,
         # before a fusion moves its fill into a loop
         (INGEST, FoldConstantTables()),
+        # A scalar constant (a Fortran ``parameter``) reads as its literal, so folding and the index tests see the value
+        (INGEST, InlineScalarConstants()),
         # A while loop that counts gets its counter here, so every later pass sees a counted loop.
         (INGEST, WhileToFor()),
         # After simplification: the raised guard of a break still reads its condition through a separate
@@ -674,11 +705,16 @@ def normalize_statements(
     s += [(label, RerollUnrolledLoops()), (label, UntileLoops()), (label, FuseConsecutiveLoops())]
     if unroll_limit > 0:
         s += [(label, ShortLoopUnroll(unroll_limit))]
+    # A constant lookup table reads as its values: an affine one as its line, any other one by unrolling the few-trip
+    # loop reading it at its iterator (lulesh's face corners), so no index is read from data that is not data
+    s += [(label, ExpandConstantTables())]
     # Whether or not short loops unrolled: the statement round's induction-variable substitution closes a counter
     # bumped several times per iteration (``k = k + 1`` before each unrolled copy) only once it is in SSA form.
     s += [(label, UniqueLoopIterators()), (label, SymbolSSA())]
     # An if/else-if chain storing one element is one statement for the split below
     s += [(label, SelectSameElementStores())]
+    # ``acc = 0; for l: acc += t; C[i] = acc`` accumulates into C[i]: the lifts see one spelling of a reduction
+    s += [(label, ForwardScalarAccumulator())]
     s += [
         (
             label,
@@ -715,6 +751,7 @@ def lift_semantics(lift: bool, lift_copy: bool, interchange_carry_with_map: bool
     if lift_copy:
         s += [(label, AssignmentAndCopyKernelToMemsetAndMemcpy())]
     if lift:
+        s += [(label, MaskGuardedAccumulation())]
         s += [(label, LoopToTranspose()), (label, LoopToEinsum()), (label, NestToContraction())]
     s += [
         (label, SinkLastOnlyScanStore()),
@@ -1046,7 +1083,7 @@ def build_stages(
     peel_limit: int = DEFAULT_PEEL_LIMIT,
     interchange_carry_with_map: bool = True,
     scatter_to_guarded_maps: bool = True,
-    normalize_loop_and_map_origin: bool = False,
+    normalize_loop_and_map_origin: bool = True,
     assume_parallel_guards: bool = False,
     perfect_loop_nesting: bool = True,
     target: str = "cpu",
@@ -1233,10 +1270,10 @@ class CanonicalizationPipeline(ppl.Pass):
     )
     normalize_loop_and_map_origin = properties.Property(
         dtype=bool,
-        default=False,
+        default=True,
         desc="Run NormalizeLoopAndMapOrigin at the end of normalize_statements, rebasing every Map range / "
-        "LoopRegion counter to a 0-based begin while keeping the stride. Off by default on both targets "
-        "(see CPU_DEFAULTS).",
+        "LoopRegion counter to a 0-based begin while keeping the stride, so every later phase sees 0-based "
+        "loops (a Fortran 1:n loop as 0:n-1). On by default on both targets (see CPU_DEFAULTS).",
     )
     perfect_loop_nesting = properties.Property(
         dtype=bool,
@@ -1318,7 +1355,7 @@ class CanonicalizationPipeline(ppl.Pass):
             target, "scatter_to_guarded_maps", scatter_to_guarded_maps, fallback=True
         )
         self.normalize_loop_and_map_origin = _resolve_target_default(
-            target, "normalize_loop_and_map_origin", normalize_loop_and_map_origin, fallback=False
+            target, "normalize_loop_and_map_origin", normalize_loop_and_map_origin, fallback=True
         )
         self.assume_parallel_guards = assume_parallel_guards
         self.perfect_loop_nesting = perfect_loop_nesting

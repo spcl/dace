@@ -186,6 +186,37 @@ def test_a_product_that_falls_back_to_the_pure_expansion_names_no_vendor_library
 
 
 @dace.program
+def vendor_batched_fft(a: dace.complex128[N, N], b: dace.complex128[N, N]):
+    b[:] = np.fft.fft(a, axis=1)
+
+
+@pytest.mark.parametrize("language", ["c++", "c"])
+@pytest.mark.parametrize("batched", [False, True])
+def test_a_transform_plans_on_the_openmp_team_and_links_fftw_omp(language, batched):
+    """fft_1d (one large transform) ran on one thread: CPF planned single-threaded and linked only ``libfftw3``. A unit
+    now plans on the team (``fftw_plan_with_nthreads``), as BLAS runs threaded, and names the OpenMP companion ahead of
+    the library it extends; a batch (cegterg's ``notcnv`` bands of one grid) goes to the planner whole."""
+    if not FFTW3.is_installed() or ctypes.util.find_library("fftw3_omp") is None:
+        pytest.skip("FFTW3 with its OpenMP companion is not installed here")
+    program = vendor_batched_fft if batched else vendor_fft
+    sdfg = program.to_sdfg(simplify=True)
+    sdfg.name = f"cpf_threaded_fft_{'batch' if batched else 'one'}_{'c' if language == 'c' else 'cpp'}"
+    rendering = render(sdfg, language=language)
+    assert "fftw_plan_with_nthreads(" in rendering.code, rendering.code
+    assert rendering.link.index("-lfftw3_omp") < rendering.link.index("-lfftw3"), rendering.link
+    assert rendering.libraries[:2] == ("fftw_omp", "fftw"), rendering.libraries
+    assert "#pragma omp parallel for collapse" not in rendering.code, rendering.code
+    library = build_standalone(rendering.code, sdfg.name, language=language, link=rendering.link)
+    rng = np.random.default_rng(0)
+    shape = (SIZE, SIZE) if batched else (SIZE,)
+    a = rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+    arguments = {"a": a.copy(), "b": np.zeros_like(a), "N": SIZE}
+    call_standalone(library, rendering.sdfg, arguments, rendering.arguments)
+    want = np.fft.fft(a, axis=1) if batched else np.fft.fft(a)
+    assert np.allclose(arguments["b"], want, rtol=1e-10, atol=1e-10)
+
+
+@dace.program
 def strided_tap_tensordot(w: dace.float64[N, N, 3], b: dace.float64[N, N], c: dace.float64[N, N]):
     c[:] = np.tensordot(w[:, :, 1], b, axes=([0], [0]))
 
@@ -214,15 +245,54 @@ def test_a_product_whose_operand_no_blas_call_addresses_keeps_its_loops(language
     assert np.allclose(arguments["c"], np.tensordot(w[:, :, 1], b, axes=([0], [0])), rtol=1e-10, atol=1e-10)
 
 
+TI, TJ, TK = (dace.symbol(name, dtype=dace.int64, positive=True) for name in ("TI", "TJ", "TK"))
+
+
+@dace.program
+def vendor_scaled_gemm(
+    alpha: dace.float64, beta: dace.float64, c: dace.float64[TI, TJ], a: dace.float64[TI, TK], b: dace.float64[TK, TJ]
+):
+    c[:] = alpha * a @ b + beta * c
+
+
+# Reproducer: a top-level dgemm ran on one core under the pinned pthreads OpenBLAS (gemm L 0.89x numba, ault 926866)
+@pytest.mark.parametrize("language", ["c++", "c"])
+def test_a_top_level_gemm_splits_its_result_over_the_openmp_team(language):
+    if not OpenBLAS.is_installed():
+        pytest.skip("OpenBLAS is not installed here")
+    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = vendor_scaled_gemm.to_sdfg(simplify=True)
+    sdfg.name = f"cpf_team_gemm_{'c' if language == 'c' else 'cpp'}"
+    canonicalize(sdfg, target="cpu")
+    finalize_for_target(sdfg, "cpu")
+    # The benchmark's CPU form: the LLM-friendly respelling renames the unit's own static helpers
+    rendering = render(sdfg, language=language, llm_friendly=True)
+    assert "omp parallel for collapse(2) schedule(static) if(__pr * __pc > 1)" in rendering.code
+    library = build_standalone(rendering.code, sdfg.name, language=language)
+    rng = np.random.default_rng(0)
+    # Both result extents span tiles: a team of 2 or more threads takes the split
+    a, b, c = rng.standard_normal((300, 40)), rng.standard_normal((40, 520)), rng.standard_normal((300, 520))
+    arguments = {"alpha": 1.5, "beta": 0.25, "a": a, "b": b, "c": c.copy(), "TI": 300, "TJ": 520, "TK": 40}
+    call_standalone(library, rendering.sdfg, arguments, rendering.arguments)
+    assert np.allclose(arguments["c"], 1.5 * (a @ b) + 0.25 * c, rtol=1e-10, atol=1e-10)
+
+
 if __name__ == "__main__":
     for case in sorted(CASES):
         for lang in ("c++", "c"):
             test_a_library_node_renders_as_the_vendor_call_and_computes_what_numpy_does(case, lang)
+    for lang in ("c++", "c"):
+        test_a_transform_plans_on_the_openmp_team_and_links_fftw_omp(lang, False)
+        test_a_transform_plans_on_the_openmp_team_and_links_fftw_omp(lang, True)
     test_the_openblas_unit_keeps_a_pthreads_build_off_the_openmp_team()
     for lang in ("c++", "c"):
         test_a_product_that_falls_back_to_the_pure_expansion_names_no_vendor_library(lang)
     for lang in ("c++", "c"):
         test_a_product_whose_operand_no_blas_call_addresses_keeps_its_loops(lang)
+    for lang in ("c++", "c"):
+        test_a_top_level_gemm_splits_its_result_over_the_openmp_team(lang)
 
 
 # Reproducer: CPF names LAPACKE on the link line: a distro packages it apart from OpenBLAS, so a unit ca... (8ec999547e)

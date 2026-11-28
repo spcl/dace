@@ -488,9 +488,15 @@ SINGLE_THREAD = (
 )
 
 
+TEAM_SPLIT = (
+    "// a pthreads OpenBLAS is pinned to one thread (cpf_defer_openblas_threads): outside a parallel region the "
+    "result is split into tiles over the OpenMP team, one single-threaded call per tile"
+)
+
+
 def note_blas_threads(code: str) -> str:
     """``code`` with, above each BLAS or LAPACK call a library node's comment introduces, that a pthreads OpenBLAS runs
-    it on 1 thread; only in a unit that pins OpenBLAS."""
+    it on 1 thread (or, for a call split over the team, one thread per tile); only in a unit that pins OpenBLAS."""
     if "cpf_defer_openblas_threads" not in code:
         return code
     lines = code.splitlines()
@@ -499,6 +505,9 @@ def note_blas_threads(code: str) -> str:
     for line in lines:
         if BLAS_COMMENT.match(line):
             waiting = True
+        elif waiting and "omp parallel for collapse(2) schedule(static) if(__pr * __pc > 1)" in line:
+            out.append(f"{line[: indent_of(line)]}{TEAM_SPLIT}")
+            waiting = False
         elif waiting and VENDOR_CALL.search(line):
             out.append(f"{line[: indent_of(line)]}{SINGLE_THREAD}")
             waiting = False

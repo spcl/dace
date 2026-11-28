@@ -1,10 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for the placement half of ``compiler.cpu.codegen_params.scalar_decl`` (``eager`` | ``late``).
 
-``eager`` (the default) declares a mutable scope-lifetime value scalar as ``T x;`` at the top of its
-scope, exactly as the legacy generator does. ``late`` defers that declaration to the line immediately
-before the first tasklet that uses the scalar. The knob is experimental_readable-only, so legacy output
-is byte-identical for every value, and the default reproduces today's readable output byte-for-byte.
+``eager`` declares a mutable scope-lifetime value scalar as ``T x;`` at the top of its scope, exactly as
+the legacy generator does. ``late`` defers that declaration to the line immediately before the first
+tasklet that uses the scalar. The knob is experimental_readable-only, so legacy output is byte-identical
+for every value. The default, ``late_fused``, is pinned in ``test_scalar_decl_fused.py``.
 """
 
 import re
@@ -131,14 +131,6 @@ def test_late_moves_declaration_to_first_use(require_experimental):
     eager_decl = eager.index(decl)
     eager_use = next(i for i, l in enumerate(eager) if l.startswith("s = ("))
     assert eager_use - eager_decl > 1, eager
-
-
-def test_default_placement_is_eager(require_experimental):
-    """The default readable output equals the explicit ``eager`` output (byte-identical)."""
-    with use_implementation(EXPERIMENTAL):
-        default = generated_code(reassign_scalar_sdfg("a_def"))
-    explicit_eager = readable_code(reassign_scalar_sdfg("a_def"), "eager")
-    assert default == explicit_eager
 
 
 def test_legacy_byte_identical_across_placement():
@@ -293,7 +285,6 @@ def test_legacy_keeps_the_hoisted_loop_counter():
 
 if __name__ == "__main__":
     test_late_moves_declaration_to_first_use(None)
-    test_default_placement_is_eager(None)
     test_legacy_byte_identical_across_placement()
     test_parallel_map_unaffected(None)
     for p in ("eager", "late", "late_fused"):

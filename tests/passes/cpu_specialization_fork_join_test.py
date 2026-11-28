@@ -155,6 +155,97 @@ def test_a_data_segment_map_in_a_sequential_loop_goes_sequential(in_loop):
         assert entry.map.schedule == dtypes.ScheduleType.CPU_Multicore
 
 
+def segment_wide_body_sdfg(name: str, wcr: str | None) -> tuple[dace.SDFG, nodes.MapEntry]:
+    """QE vexx's ``jblock`` map: trips over a band segment read from data, each running a nested SDFG over ``0:M``
+    grid points; with ``wcr`` the map's exit folds each trip into ``a``."""
+    inner = dace.SDFG(f"{name}_inner")
+    inner.add_symbol("j", dace.int64)
+    inner.add_array("a", [M, M], dace.float64)
+    st = inner.add_state("scale", is_start_block=True)
+    st.add_mapped_tasklet(
+        "points", {"k": "0:M"}, {}, "out = 2.0 * k", {"out": dace.Memlet("a[j, k]")}, external_edges=True
+    )
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("indptr", [N + 1], dace.int64)
+    sdfg.add_array("a", [M, M], dace.float64)
+    for bound in ("b", "e"):
+        sdfg.add_symbol(bound, dace.int64)
+    rows = loop(sdfg, "rows", "N")
+    read = rows.add_state("read_row", is_start_block=True)
+    body = rows.add_state("body")
+    rows.add_edge(read, body, dace.InterstateEdge(assignments={"b": "indptr[it]", "e": "indptr[it + 1]"}))
+    entry, exit_ = body.add_map("segment", {"j": "b:e"})
+    node = body.add_nested_sdfg(inner, {}, {"a": None}, symbol_mapping={"j": "j", "M": "M"})
+    body.add_nedge(entry, node, dace.Memlet())
+    body.add_memlet_path(node, exit_, body.add_write("a"), src_conn="a", memlet=dace.Memlet("a[b:e, 0:M]", wcr=wcr))
+    sdfg.validate()
+    return sdfg, entry
+
+
+def test_a_data_segment_map_whose_body_is_wide_work_stays_parallel():
+    """Four trips of the ``jblock`` map, each FFTing and scaling the whole grid: counting only the map's own
+    iterations made it sequential; a nested body over ``0:M`` points is large work per trip."""
+    sdfg, entry = segment_wide_body_sdfg("segment_wide_body", None)
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    assert entry.map.schedule == dtypes.ScheduleType.CPU_Multicore
+
+
+# Reproducer: a map reducing into complex arrays was shared out, one omp critical per element (QE vexx, ault 926759)
+def test_a_data_segment_map_reducing_its_wide_body_stays_sequential():
+    """vexx's ``jblock`` map folds each trip into the complex ``deexx`` with a WCR exit: shared out, every element
+    took an ``omp critical`` (207 ms at 1 thread, 760 ms at 16 against 100 / 87 sequential). A wide body does not
+    pay for a fork whose exit reduces."""
+    sdfg, entry = segment_wide_body_sdfg("segment_wide_body_wcr", "lambda x, y: x + y")
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    assert entry.map.schedule == dtypes.ScheduleType.Sequential
+
+
+def segment_times_wide_sdfg(name: str) -> dace.SDFG:
+    """QE cegterg's h_psi: a map over ``0:cnt`` bands, ``cnt`` read from data each trip, times ``0:M`` grid points."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("counts", [N], dace.int64)
+    sdfg.add_array("a", [N, M], dace.float64)
+    sdfg.add_symbol("cnt", dace.int64)
+    rows = loop(sdfg, "iterations", "N")
+    read = rows.add_state("read_count", is_start_block=True)
+    body = map_state(rows, sdfg, "body", ["0:cnt", "0:M"])
+    rows.add_edge(read, body, dace.InterstateEdge(assignments={"cnt": "counts[it]"}))
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_data_segment_times_a_wide_axis_stays_parallel_and_collapses():
+    """A segment read from data is a handful of iterations only when nothing else is large: ``0:cnt`` bands of
+    ``0:M`` grid points is wide work, so the map keeps its team and shares out both axes. cegterg's h_psi ran these
+    maps on one thread."""
+    sdfg = segment_times_wide_sdfg("segment_times_wide")
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    entry = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+    assert entry.map.schedule == dtypes.ScheduleType.CPU_Multicore
+    assert entry.map.collapse == 2
+
+
+def test_library_node_over_a_data_segment_of_wide_rows_stays_parallel():
+    """Rule 4 for a blackbox: ``cnt`` rows of ``M`` elements, ``cnt`` read from data each trip, is wide work."""
+    sdfg = dace.SDFG("reduce_wide_segment")
+    sdfg.add_array("counts", [N], dace.int64)
+    sdfg.add_array("rows", [N, M], dace.float64)
+    sdfg.add_array("acc", [N], dace.float64)
+    sdfg.add_symbol("cnt", dace.int64)
+    rows = loop(sdfg, "iterations", "N")
+    read = rows.add_state("read_count", is_start_block=True)
+    state = rows.add_state("body")
+    rows.add_edge(read, state, dace.InterstateEdge(assignments={"cnt": "counts[it]"}))
+    node = Reduce("reduce_sum", wcr="lambda a, b: a + b", axes=None, identity=0.0)
+    node.schedule = dtypes.ScheduleType.CPU_Multicore
+    state.add_node(node)
+    state.add_edge(state.add_access("rows"), None, node, "_in", dace.Memlet("rows[0:cnt, 0:M]"))
+    state.add_edge(node, "_out", state.add_access("acc"), None, dace.Memlet("acc[it]"))
+    sdfg.validate()
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    assert node.schedule == dtypes.ScheduleType.CPU_Multicore
+
+
 def csr_row_sum_sdfg() -> dace.SDFG:
     """sgs_pcg's ``s = s - A_data[k] * y[j]`` over a CSR row: a map over ``b:e`` adding into ``s`` in a row loop."""
     sdfg = dace.SDFG("csr_row_sum")
@@ -786,6 +877,10 @@ if __name__ == "__main__":
     test_threshold_zero_disables_the_cost_model()
     test_library_node_in_long_loop_stays_parallel()
     test_library_node_over_a_data_segment_in_a_loop_goes_sequential()
+    test_library_node_over_a_data_segment_of_wide_rows_stays_parallel()
+    test_a_data_segment_map_whose_body_is_wide_work_stays_parallel()
+    test_a_data_segment_map_reducing_its_wide_body_stays_sequential()
+    test_a_data_segment_times_a_wide_axis_stays_parallel_and_collapses()
     test_library_node_in_short_loop_stays_parallel()
     for kind, implementation in [("copy", "MemcpyCPU"), ("memset", "CPU")]:
         test_re_entered_transfer_collapses_to_libc(kind, implementation)

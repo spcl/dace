@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``BetaFold``: ``X = X + c * T`` after the contraction that writes ``T`` becomes that contraction with ``beta=1``."""
+"""``BetaFold``: the elementwise scaling around a contraction (``X = b * X + a * T`` after it, ``T = a * Y`` into it)
+becomes its ``alpha`` and ``beta``."""
 
 import numpy as np
 
@@ -179,6 +180,24 @@ def test_frontend_accumulated_einsum_lowers_to_one_gemm_with_beta_one():
     assert np.allclose(Q, reference)
 
 
+# Reproducer: alpha * A and beta * C stayed elementwise maps around the GEMM, which read temporaries (gemm L 0.89x numba, ault 926866)
+def test_runtime_alpha_and_beta_fold_into_one_gemm():
+    @dace.program
+    def beta_fold_runtime_scalars(
+        alpha: dace.float64, beta: dace.float64, C: dace.float64[N, M], A: dace.float64[N, K], B: dace.float64[K, M]
+    ):
+        C[:] = alpha * A @ B + beta * C
+
+    sdfg = finalize_for_target(canonicalize(beta_fold_runtime_scalars.to_sdfg(simplify=False)), "cpu")
+    (gemm,) = [n for n, owner in sdfg.all_nodes_recursive() if isinstance(n, blas.Gemm)]
+    assert gemm.alpha_input and gemm.beta_input
+    assert not any(isinstance(n, dace.nodes.MapEntry) for n, owner in sdfg.all_nodes_recursive())
+    A, B, C = operands("matmul")
+    reference = 1.5 * (A @ B) + 0.25 * C
+    sdfg(alpha=1.5, beta=0.25, A=A, B=B, C=C)
+    assert np.allclose(C, reference)
+
+
 if __name__ == "__main__":
     test_einsum_folds_the_add()
     test_matmul_folds_the_add()
@@ -188,3 +207,4 @@ if __name__ == "__main__":
     test_strided_output_region_is_not_folded()
     test_non_add_combine_is_not_folded()
     test_frontend_accumulated_einsum_lowers_to_one_gemm_with_beta_one()
+    test_runtime_alpha_and_beta_fold_into_one_gemm()

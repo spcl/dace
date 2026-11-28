@@ -1,3 +1,4 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 name: General Tests
 
 on:
@@ -423,12 +424,9 @@ jobs:
         export DACE_compiler_command_cache=1
         export DACE_compiler_precompiled_header=1
         export DACE_compiler_configure_cache=1
-        # Both suites drive legacy AND experimental_readable internally; -m "not gpu" keeps this
-        # CPU-only. The GPU external-TU file's codegen-shape tests (per-kernel .cu split) are not
-        # gpu marked and run here too -- they only generate code, no device needed.
+        # The suite drives legacy AND experimental_readable internally; -m "not gpu" keeps this CPU-only.
         pytest -v --tb=short --timeout_method thread --timeout=600 -m "not gpu and not tile" \
-          tests/codegen/readable \
-          tests/codegen/split_nsdfg_translation_units_test.py
+          tests/codegen/readable
 
     # Non-blocking until the ratchet's baselines are re-measured on an idle machine: the numbers in
     # ``_KNOWN_SLOWER`` were taken on a box running eleven other pytest processes, which moved

@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for :class:`SplitMapLocalTransients`: a map-local scratch shared by name across states is split per scope."""
 
+import re
+
 import numpy as np
 
 import dace
@@ -52,10 +54,11 @@ def test_shared_scratch_is_split_per_map_and_allocated_inside_it():
     sdfg.validate()
     assert len(_scratch_names(sdfg)) == 2
     code = sdfg.generate_code()[0].clean_code
-    # Each instance is declared inside its parallel loop, not once for the function
+    # Each instance is declared inside its parallel loop, not once for the function; the declaration may be its first
+    # write (``const double t = ...``, the ``late_fused`` declaration placement)
     body = code[code.index("#pragma omp parallel for") :]
     for name in _scratch_names(sdfg):
-        assert f"double {name};" in body or f"double {name}[1]" in body
+        assert re.search(rf"\bdouble {name}\b(\s*;|\s*=|\[1\])", body), body
     A = np.random.default_rng(3).random(N)
     for flag, factor in ((1, 2.0), (0, 3.0)):
         B = np.zeros(N)

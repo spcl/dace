@@ -119,6 +119,28 @@ def taps_then_reversed_gather(j: dace.float64[N], out: dace.float64[N]):
         out[p] = ix[0, N - 1 - p] * ix[3, p]
 
 
+K = dace.symbol("K")
+
+
+@dace.program
+def tap_table_then_particles(x: dace.float64[N], out: dace.float64[N, K]):
+    tx = np.empty(K, dtype=np.float64)
+    for t in dace.map[0:K]:
+        tx[t] = t * 0.5
+    for p in dace.map[0:N]:
+        for t in dace.map[0:K]:
+            out[p, t] = x[p] + tx[t]
+
+
+@dace.program
+def tap_table_then_one_tap(x: dace.float64[N], out: dace.float64[N]):
+    tx = np.empty(K, dtype=np.float64)
+    for t in dace.map[0:K]:
+        tx[t] = t * 0.5
+    for p in dace.map[0:N]:
+        out[p] = x[p] + tx[2]
+
+
 P = dace.symbol("P")
 G = dace.symbol("G")
 S = dace.symbol("S")
@@ -344,12 +366,14 @@ def test_a_fusion_hint_names_no_map_and_is_said_once_per_pair():
 # Reproducer: v1.0.4 WarpX field gather: canon split a tap map into the tap loop, burying the particle axis
 def test_a_producer_split_fuses_before_a_consumer_split_buries_its_axis():
     """``tx -> ix`` splits ``ix`` at the tap axis, ``ix -> out`` splits it at the particle axis; fused first, the
-    second keeps the per-particle ``ix`` out of memory and leaves the four-element ``tx``."""
+    second keeps the per-particle ``ix`` out of memory. The data-free ``tx`` takes the particle axis instead of a
+    consumer split and becomes a private four-element table per particle."""
     sdfg = taps_then_gather.to_sdfg(simplify=True)
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) == 1
+    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) == 2
     sdfg.validate()
+    assert [str(m.range) for m in top_level_maps(sdfg)] == ["0:N"]
     assert "ix" not in sdfg.arrays and sdfg.arrays["__map_fusion_ix"].total_size == 4
-    assert sdfg.arrays["tx"].total_size == 4
+    assert "tx" not in sdfg.arrays and sdfg.arrays["__map_fusion_tx"].total_size == 4
     j = np.random.default_rng(8).random(10)
     out = np.zeros(10)
     sdfg(j=j, out=out, N=10)
@@ -367,6 +391,31 @@ def test_a_consumer_reading_another_particle_still_takes_the_tap_producer():
     out = np.zeros(10)
     sdfg(j=j, out=out, N=10)
     assert np.allclose(out, j[::-1] * (j + 1.5))
+
+
+# Reproducer: v1.0.4 WarpX field gather kept 18 data-free tap maps beside the particle map after guard hoisting
+def test_a_data_free_tap_map_fuses_into_the_particle_map_recomputed_per_particle():
+    """``tx`` shares no axis with the particle map: it reads no data, so it takes the particle axis and each particle
+    recomputes its ``K`` taps in a private ``tx``."""
+    sdfg = tap_table_then_particles.to_sdfg(simplify=True)
+    assert len(top_level_maps(sdfg)) == 2
+    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    (outer,) = top_level_maps(sdfg)
+    assert str(outer.range) == "0:N"
+    assert "tx" not in sdfg.arrays and sdfg.arrays["__map_fusion_tx"].shape == (K,)
+    x = np.random.default_rng(10).random(10)
+    out = np.zeros((10, 3))
+    sdfg(x=x, out=out, N=10, K=3)
+    assert np.allclose(out, x[:, None] + 0.5 * np.arange(3.0)[None, :])
+
+
+def test_a_data_free_table_the_consumer_reads_one_element_of_stays_apart():
+    """Recomputing all ``K`` taps per particle for one read would cost more than the table: no fusion."""
+    sdfg = tap_table_then_one_tap.to_sdfg(simplify=True)
+    before = sorted((list(m.params), str(m.range)) for m in top_level_maps(sdfg))
+    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) is None
+    assert sorted((list(m.params), str(m.range)) for m in top_level_maps(sdfg)) == before
 
 
 # Reproducer: v1.0.4 WarpX field gather: canon split a tap map into the tap loop, burying the particle axis
@@ -407,5 +456,7 @@ if __name__ == "__main__":
     test_a_fusion_hint_names_no_map_and_is_said_once_per_pair()
     test_a_producer_split_fuses_before_a_consumer_split_buries_its_axis()
     test_a_consumer_reading_another_particle_still_takes_the_tap_producer()
+    test_a_data_free_tap_map_fuses_into_the_particle_map_recomputed_per_particle()
+    test_a_data_free_table_the_consumer_reads_one_element_of_stays_apart()
     test_a_tap_gather_canonicalizes_to_no_per_particle_buffer()
     test_the_fused_tap_gather_matches_numpy_on_the_gpu()

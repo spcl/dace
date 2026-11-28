@@ -22,12 +22,17 @@ M = dace.symbol("M")
 T = dace.symbol("T")
 
 
-def bench_c(program: dace.program, name: str) -> str:
-    """``program`` as the bench renders it for the CPU: canonicalized, finalized, LLM-friendly C."""
+def bench_c(program: dace.program, name: str, range_privatize: bool = True) -> str:
+    """``program`` as the bench renders it for the CPU: canonicalized, finalized, LLM-friendly C; without
+    ``range_privatize``, a scatter keeps the array-section clause it has where range privatization refuses."""
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
     canonicalize(sdfg, validate=True, validate_all=False, target="cpu")
     finalize_for_target(sdfg, "cpu", validate=True)
+    if not range_privatize:
+        for node, parent in sdfg.all_nodes_recursive():
+            if isinstance(node, dace.nodes.MapEntry):
+                node.map.omp_range_privatize = False
     return render(sdfg, language="c", llm_friendly=True).code
 
 
@@ -158,17 +163,49 @@ def test_a_gpu_fallback_arm_says_it_runs_on_the_host_and_what_it_copies():
 
 
 def test_an_array_section_reduction_says_each_thread_holds_a_copy():
-    """Finding 9: ``reduction(+:h[0:M])`` gives every thread M elements, which the comment did not say."""
+    """Finding 9: ``reduction(cpf_cadd:h[0:M])`` gives every thread M elements, which the comment did not say. A
+    complex scatter keeps the section clause: no one host atomic updates a complex element."""
+
+    @dace.program
+    def hist(a: dace.complex128[N], idx: dace.int64[N], h: dace.complex128[M]):
+        for i in range(N):
+            h[idx[i]] += a[i]
+
+    code = bench_c(hist, "cpf_review2_hist", range_privatize=False)
+    (line,) = [line for line in comment_above(code, "reduction(cpf_cadd:h[0:M])") if "parallel --" in line]
+    assert "each thread holds a private copy of the M elements h[0:M]" in line, line
+    assert "alt: omp atomic updates of h" in line, line
+
+
+def test_an_unprivatized_real_scatter_takes_atomics_not_an_array_section():
+    """A real scatter range privatization does not lower takes per-element atomics, never a whole-array copy per
+    thread."""
 
     @dace.program
     def hist(a: dace.float64[N], idx: dace.int64[N], h: dace.float64[M]):
         for i in range(N):
             h[idx[i]] += a[i]
 
-    code = bench_c(hist, "cpf_review2_hist")
-    (line,) = [line for line in comment_above(code, "reduction(+:h[0:M])") if "parallel --" in line]
-    assert "each thread holds a private copy of the M elements h[0:M]" in line, line
-    assert "alt: omp atomic updates of h" in line, line
+    code = bench_c(hist, "cpf_review2_hist_atomic", range_privatize=False)
+    assert "reduction(+:h" not in code, code
+    (line,) = [line for line in comment_above(code, "#pragma omp atomic update") if "atomic update:" in line]
+    assert "the index may repeat across iterations" in line, line
+
+
+def test_a_range_privatized_scatter_says_each_thread_holds_only_its_rows():
+    """A range-privatized scatter has no array-section clause: its class line, above the body loop, says what each
+    thread holds instead."""
+
+    @dace.program
+    def hist(a: dace.float64[N], idx: dace.int64[N], h: dace.float64[M]):
+        for i in range(N):
+            h[idx[i]] += a[i]
+
+    code = bench_c(hist, "cpf_review2_hist_rp")
+    assert "reduction(+:h" not in code, code
+    (line,) = [line for line in code.splitlines() if "parallel -- reduction: + into h" in line]
+    assert "each thread holds a private copy of only the rows its chunk writes" in line, line
+    assert "range-private pre-pass:" in code, code
 
 
 def test_a_fork_note_simplifies_its_trip_counts_and_bounds_a_moving_one():
@@ -315,7 +352,8 @@ def diff_skew(a: dace.float64[L, L]):
 
 def test_a_row_recurrence_read_through_a_map_scalar_is_proven():
     """wf_diff_skew: the search saw only the map's merged read box ``a[i - 1:i + 1, 0:L]`` and left ``i`` unknown."""
-    flow = "// sequential -- proven dependence on a[i - 1, 0:L - 1]: an iteration reads what an earlier one wrote"
+    # NormalizeLoopAndMapOrigin starts ``i`` at 0: the loop writes row ``i + 1`` and reads row ``i``.
+    flow = "// sequential -- proven dependence on a[i, 0:L - 1]: an iteration reads what an earlier one wrote"
     cpu = bench_c(diff_skew, "cpf_review2_skew_cpu")
     gpu = render_gpu(diff_skew, "cpf_review2_skew_gpu", "cuda").code
     for code in (cpu, gpu):
@@ -364,7 +402,8 @@ def unknown_lines(code: str) -> list[str]:
 def test_an_unknown_loop_names_a_read_it_could_only_bound():
     """An unknown loop whose read the test saw only as the range ``a[i - 1, 0:N]`` said nothing of why."""
     (line,) = unknown_lines(bench_c(modular_rows, "cpf_review2_range_read"))
-    assert line.startswith("// unknown -- the test could only bound the read a[i - 1, 0:N]: "), line
+    # NormalizeLoopAndMapOrigin starts ``i`` at 0, so the read of row ``i - 1`` renders as row ``i``.
+    assert line.startswith("// unknown -- the test could only bound the read a[i, 0:N]: "), line
     assert "found no two iterations that meet on one element" in line, line
 
 
@@ -462,6 +501,8 @@ if __name__ == "__main__":
     test_a_scatter_guard_says_what_its_flag_is_and_names_the_scattered_element()
     test_a_gpu_fallback_arm_says_it_runs_on_the_host_and_what_it_copies()
     test_an_array_section_reduction_says_each_thread_holds_a_copy()
+    test_an_unprivatized_real_scatter_takes_atomics_not_an_array_section()
+    test_a_range_privatized_scatter_says_each_thread_holds_only_its_rows()
     test_a_fork_note_simplifies_its_trip_counts_and_bounds_a_moving_one()
     test_an_inline_fused_scan_names_the_scan_not_the_kernel_function()
     test_a_carried_counter_is_named_without_a_stray_space()

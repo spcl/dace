@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # Schema file for DaCe Preferences
 
 # Metadata fields for elements:
@@ -621,99 +621,18 @@ required:
                                     faster / 18 slower in rust#82834; ``!noalias`` has even DISABLED
                                     vectorization via GVN load-PRE in llvm#38583), which is why it is a
                                     knob and not a hardcode. ``restrict`` reproduces today's output.
-                            split_nsdfg_translation_units:
-                                type: bool
-                                default: false
-                                title: Emit each top-level nested SDFG as its own translation unit
-                                description: >
-                                    Applies to: legacy AND experimental_readable.
-
-                                    Split codegen output so that each TOP-LEVEL nested SDFG becomes its
-                                    own ``.cpp``. When on, ``OutlineTopLevelNests`` first wraps every
-                                    top-level map-nest / loop region of the root SDFG in a ``no_inline``
-                                    nested SDFG, and each such nest is emitted to
-                                    ``src/cpu/nsdfg/<label>.cpp`` instead of being written into the one
-                                    frame ``.cpp``. The frame keeps a forward declaration and the call.
-
-                                    This is a BUILD-PARALLELISM tactic, not a codegen-quality one: one
-                                    huge TU is compiled by exactly one core, so a big SDFG serializes
-                                    the build. N translation units let the CMake Ninja generator (used
-                                    automatically when ``ninja`` is on PATH) compile them concurrently.
-
-                                    The nest function is called across the TU boundary as a normal
-                                    IN-BINARY function -- forward-declared, external linkage, and
-                                    ``DACE_HIDDEN`` (hidden visibility) so it stays out of the shared
-                                    library's public ABI. It is NOT a separate ``.so`` and is NOT
-                                    ``dlopen``ed; the static linker resolves the cross-object call.
-                                    (Unrelated to ``NestedSDFG.ext_sdfg_path``, which is a runtime lazy
-                                    LOADER and does not touch codegen.)
-
-                                    COST: splitting puts the nest body behind a TU boundary, so the
-                                    compiler can no longer inline it into the frame or specialize it on
-                                    the call site. Recover that with ThinLTO -- add ``-flto=thin`` to
-                                    ``compiler.cpu.args`` and to ``compiler.linker.args``, which keeps
-                                    the cross-TU inlining while staying parallel and bounded in memory.
-                                    NEVER use plain ``-flto`` (monolithic LTO): it merges every TU into
-                                    one serial link-time module, which both destroys the parallelism
-                                    this knob buys and can exhaust RAM on a small machine. ThinLTO is
-                                    strictly OPT-IN and CORRECTNESS DOES NOT DEPEND ON IT -- it only
-                                    affects whether the cross-TU call is re-inlined.
-
-                                    Default ``false`` reproduces today's output BYTE-IDENTICALLY for
-                                    both generators: every split path is gated on this key, so when it
-                                    is off the nest bodies are written inline into the single frame
-                                    ``.cpp`` exactly as before.
-                            external_translation_units:
-                                type: bool
-                                default: false
-                                title: Emit each top-level GPU nest as its own standalone SDFG + translation unit
-                                description: >
-                                    Applies to: legacy AND experimental cuda backends.
-
-                                    Model 2 of the per-translation-unit split, for GPU. Where
-                                    ``split_nsdfg_translation_units`` relocates a CPU-only nest's function
-                                    into its own ``.cpp`` (still one codegen pass, one ``.cu`` for the whole
-                                    program), THIS key lifts each top-level nest that contains GPU work into a
-                                    STANDALONE SDFG that is code-generated on its OWN -- a separate codegen
-                                    pass, hence its OWN ``.cu`` with only that nest's kernels. Both cuda
-                                    generators emit exactly one ``.cu`` per generate_code invocation, so one
-                                    ``.cu`` per top-level GPU kernel is only reachable this way; it needs no
-                                    change to either cuda backend.
-
-                                    The parent calls each child through the child SDFG's PUBLIC extern-C
-                                    handle ABI -- ``__dace_init_<child>`` / ``__program_<child>`` /
-                                    ``__dace_exit_<child>`` -- forward-declared and resolved in-binary by the
-                                    static linker (the same one-``.so`` contract as
-                                    ``split_nsdfg_translation_units``; NOT a separate library, NOT
-                                    ``dlopen``). Device pointers are passed straight through: parent and
-                                    child share the process's CUDA context, so a device allocation is valid
-                                    across the call.
-
-                                    DEPTH 1: a child is generated with this key forced off, so a nest inside
-                                    a child is not itself lifted again.
-
-                                    Default ``false`` reproduces today's output byte-identically: the lift
-                                    and the recursive per-child codegen are both gated on this key.
                             scalar_decl:
                                 type: str
-                                default: eager
+                                default: late_fused
                                 title: Mutable scalar declaration placement
                                 description: >
                                     Applies to: experimental_readable ONLY. Where a mutable scope-lifetime value scalar (a transient
-                                    ``dace.data.Scalar`` that is not an SDFG constant) is declared: ``eager`` (the default) emits ``T x;``
+                                    ``dace.data.Scalar`` that is not an SDFG constant) is declared: ``eager`` emits ``T x;``
                                     at the top of its scope; ``late`` emits ``T x;`` right before the first tasklet that uses it;
-                                    ``late_fused`` folds the declaration into that first write, ``T x = expr;``. ``late`` and
+                                    ``late_fused`` (the default) folds the declaration into that first write, ``T x = expr;``, and
+                                    ``const T x = expr;`` when that write is the only one. ``late`` and
                                     ``late_fused`` apply only where every use of the scalar is a direct-child tasklet of one scope;
                                     any other scalar keeps the eager declaration. A readability / live-range form, not a speed lever.
-                            const_init:
-                                type: str
-                                default: 'on'
-                                title: constexpr constants for literal-only transients
-                                description: >
-                                    Applies to: experimental_readable ONLY. ``on`` (the default) runs
-                                    :class:`~dace.transformation.passes.promote_constant_transients.PromoteConstantTransients`,
-                                    which turns a transient whose writes all store literals into an SDFG constant
-                                    (``constexpr``) and removes those writes; ``off`` keeps the runtime writes.
 
             #############################################
             # GPU (CUDA/HIP) compiler

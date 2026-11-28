@@ -294,6 +294,14 @@ def unproven_reason(refusal: LoopRefusal, loop: LoopRegion | None = None) -> str
     read = quoted(refusal.container, refusal.reads[0] if refusal.reads else None)
     later_wins = "otherwise a later iteration's write must win, so keep the order"
     container = refusal.container or "an array"
+    # A loop that also reads the refused array needs disjoint reads too: a[p[i]] = a[q[i]] races with p, q permutations.
+    also_read = loop is None or refusal.container in loop.read_and_write_sets()[0]
+    read_clause = " and no iteration reads an element another one writes" if also_read else ""
+    write_tail = (
+        "otherwise a later iteration's write must win and a read may see another iteration's write, so keep the order"
+        if also_read
+        else later_wins
+    )
     if (
         kind is Refusal.NON_UNIQUE_WRITE
         and loop is not None
@@ -308,17 +316,18 @@ def unproven_reason(refusal: LoopRefusal, loop: LoopRegion | None = None) -> str
     if kind is Refusal.NON_UNIQUE_WRITE:
         return (
             f"the solver could not show that each iteration writes a different element of {written}; parallel if no "
-            f"two iterations write the same element (an index array without repeated values); {later_wins}"
+            f"two iterations write the same element (an index array without repeated values){read_clause}; "
+            f"{write_tail}"
         )
     if kind is Refusal.DYNAMIC_WRITE:
         return (
             f"a conditional write to {written} at an index the loop counter does not fix may hit one element in two "
-            f"iterations; parallel if no two iterations write the same element; {later_wins}"
+            f"iterations; parallel if no two iterations write the same element{read_clause}; {write_tail}"
         )
     if kind is Refusal.OVERLAPPING_WRITES:
         return (
             f"the dependence test could not show that writes to {refusal.container or 'an array'} from different "
-            f"iterations never overlap; parallel if they are disjoint; {later_wins}"
+            f"iterations never overlap; parallel if they are disjoint{read_clause}; {write_tail}"
         )
     if kind is Refusal.CARRIED_DEPENDENCE:
         unshown = (
@@ -1602,16 +1611,20 @@ def map_reductions(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
     iteration."""
     found: OrderedSet[str] = OrderedSet()
     params = list(entry.map.params)
+    # Marked non-atomic where the CPU axes split proved the scatter distinct per iteration of this map
+    distinct = {e.data.data for e in state.out_edges(state.exit_node(entry)) if e.data.wcr_nonatomic}
     for edge in state.out_edges(state.exit_node(entry)):
-        if edge.data.is_empty() or edge.data.wcr is None:
+        if edge.data.is_empty() or edge.data.wcr is None or edge.data.data in distinct:
             continue
         leaves = state.memlet_tree(edge).leaves()
         subsets = [leaf.data.get_dst_subset(leaf, state) or leaf.data.subset for leaf in leaves]
         if not all(distinct_per_iteration(subset, params) for subset in subsets):
             found.add(reduction_text(edge.data.wcr, edge.data.data))
     for call in nested_outputs(state, entry):
-        if call.wcr is not None and not all(
-            subset is not None and distinct_per_iteration(subset, params) for subset in call.subsets
+        if (
+            call.wcr is not None
+            and call.container not in distinct
+            and not all(subset is not None and distinct_per_iteration(subset, params) for subset in call.subsets)
         ):
             found.add(reduction_text(call.wcr, call.container))
     return sorted(found)

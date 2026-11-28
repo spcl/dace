@@ -355,7 +355,10 @@ REASON_LEGEND: dict[Reason, tuple[str, str]] = {
     Reason.CHUNK_ORDER: ("order within a chunk; chunks in parallel", "nothing; chunk size is a tuning knob"),
     Reason.WHILE_LOOP: ("each test reads the previous trip", "a counted loop"),
     Reason.PINNED: ("a pass or the user's schedule kept it in order; it tests independent", "see who pinned it"),
-    Reason.NON_UNIQUE_WRITE: ("two iterations may write one element", "distinct indices (a permutation)"),
+    Reason.NON_UNIQUE_WRITE: (
+        "two iterations may write one element",
+        "distinct indices (a permutation); with a read of the same array, also no read of another iteration's write",
+    ),
     Reason.SAME_ELEMENTS: ("every iteration writes the same elements", "a private copy or a reduction"),
     Reason.DYNAMIC_WRITE: ("conditional write at an unfixed index", "distinct indices"),
     Reason.OVERLAPPING_WRITES: ("writes may overlap across iterations", "disjoint writes"),
@@ -412,23 +415,51 @@ def tasklet_labels_scope(on: bool):
         labels_in_force = previous
 
 
-#: Whether a device rendering leaves out the DaCe runtime scaffolding (see :func:`no_boilerplate_scope`).
+#: Whether a standalone rendering reaches arrays through ``<array>_idx`` / ``<array>_size`` helpers instead of the flat
+#: offset written at each access (see :func:`index_helpers_scope`).
+index_helpers_in_force = False
+
+
+def index_helpers() -> bool:
+    """Whether accesses go through ``<array>_idx`` / ``<array>_size`` helpers: always in-tree, in a standalone unit
+    only on request (``render(index_helpers=True)``)."""
+    return index_helpers_in_force or not standalone()
+
+
+@contextlib.contextmanager
+def index_helpers_scope(on: bool):
+    """Emit (or not) ``<array>_idx`` / ``<array>_size`` helpers for the duration of the block."""
+    global index_helpers_in_force
+    previous = index_helpers_in_force
+    index_helpers_in_force = on
+    try:
+        yield on
+    finally:
+        index_helpers_in_force = previous
+
+
+#: Whether a rendering leaves out the DaCe runtime scaffolding (see :func:`no_boilerplate_scope`).
 no_boilerplate_in_force = False
+
+#: The dialects a rendering without boilerplate covers: host units since 1.0.6, device units since 1.0.5. A caller
+#: (HPCAgent-Bench) imports it to learn which targets have a lean form.
+NO_BOILERPLATE_DIALECTS = STANDALONE_DIALECTS
 
 
 def no_boilerplate() -> bool:
-    """Whether the device rendering in force is one unit without DaCe scaffolding (:func:`no_boilerplate_scope`)."""
-    return no_boilerplate_in_force and device()
+    """Whether the rendering in force is one unit without DaCe scaffolding (:func:`no_boilerplate_scope`)."""
+    return no_boilerplate_in_force and _active_dialect in NO_BOILERPLATE_DIALECTS
 
 
 @contextlib.contextmanager
 def no_boilerplate_scope(on: bool):
-    """Render a device form without the DaCe runtime scaffolding for the duration of the block.
+    """Render a form without the DaCe runtime scaffolding for the duration of the block.
 
-    The unit then has no GPU context, no stream variables (every launch, copy and wait is on the default stream,
-    ``nullptr``), no state struct, no ``__cpf_runkernel_*`` launchers (each kernel launches where the entry calls
-    it) and no persistent buffers: a device array the entry allocates lives in the caller's workspace. The host
-    entry and the kernels are one translation unit.
+    The unit then has no "do not modify" banner and no persistent buffers: what the caller's workspace does not hold
+    is the entry's per-call allocation, so no static state outlives a call. A device unit also has no GPU context, no
+    stream variables (every launch, copy and wait is on the default stream, ``nullptr``), no state struct and no
+    ``__cpf_runkernel_*`` launchers (each kernel launches where the entry calls it); every device array the entry
+    allocates lives in the workspace, and the host entry and the kernels are one translation unit.
     """
     global no_boilerplate_in_force
     previous = no_boilerplate_in_force
@@ -4765,6 +4796,9 @@ class VendorLibrary(NamedTuple):
 #: ``DeferOpenBlasThreadsToOpenMP``: contour_integral's LU solves ran 12x slower that way), so a pthreads build is
 #: kept on one thread when the unit is loaded. Weak, so a BLAS without the OpenBLAS extensions still links.
 OPENBLAS_THREADS_DEFINITION = """\
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #pragma weak openblas_get_parallel
 #pragma weak openblas_set_num_threads
 // A pthreads OpenBLAS runs its own pool beside the OpenMP team; keep it on one thread, as DaCe does.
@@ -4772,6 +4806,19 @@ __attribute__((constructor)) static void cpf_defer_openblas_threads(void) {
     if (openblas_get_parallel && openblas_set_num_threads && openblas_get_parallel() == 1) {
         openblas_set_num_threads(1);
     }
+}
+// The tile grid a GEMM result splits into over the OpenMP team (DaCe's BLAS header has it in C++).
+static inline void dace_blas_team_grid(int64_t m, int64_t n, int64_t min_tile, int64_t *pr, int64_t *pc) {
+    int64_t team = 1;
+#ifdef _OPENMP
+    if (!omp_in_parallel()) team = omp_get_max_threads();
+#endif
+    int64_t r = 1, c = team;
+    while (c % 2 == 0 && m * c > n * r) { r *= 2; c /= 2; }
+    if (r > m / min_tile) r = m / min_tile > 0 ? m / min_tile : 1;
+    if (c > n / min_tile) c = n / min_tile > 0 ? n / min_tile : 1;
+    *pr = r;
+    *pc = c;
 }
 """
 
@@ -4791,14 +4838,16 @@ def openblas_link(code: str) -> tuple[str, ...]:
 
 
 def fftw3_link(code: str) -> tuple[str, ...]:
-    """The FFTW3 libraries ``code`` calls: ``libfftw3`` for double precision, ``libfftw3f`` for single. Never a
-    threaded companion: CPF expands for the single-threaded planner
-    (:func:`~dace.libraries.fft.environments.fftw3.single_threaded_planner`)."""
-    return tuple(
-        f"-l{library}"
-        for prefix, library in (("fftw_", "fftw3"), ("fftwf_", "fftw3f"))
-        if re.search(r"\b%s\w+\s*\(" % prefix, code)
-    )
+    """The FFTW3 libraries ``code`` calls: ``libfftw3`` for double precision, ``libfftw3f`` for single, each led by
+    its OpenMP companion (``libfftw3_omp``) when ``code`` plans threaded
+    (:func:`~dace.libraries.fft.environments.fftw3.threaded_planner`)."""
+    out: list[str] = []
+    for prefix, library in (("fftw_", "fftw3"), ("fftwf_", "fftw3f")):
+        if re.search(r"\b%s\w+\s*\(" % prefix, code):
+            if re.search(r"\b%splan_with_nthreads\s*\(" % prefix, code):
+                out.append(f"-l{library}_omp")
+            out.append(f"-l{library}")
+    return tuple(out)
 
 
 #: The FFT expansions' plan cache (``dace::fft::Plans``); a C unit plans per call instead (``fftw3_call``).
@@ -4961,6 +5010,8 @@ def share_library_handles(code: str) -> str:
 VENDOR_FAMILIES: tuple[tuple[str, "re.Pattern"], ...] = (
     ("blas", re.compile(r"\bcblas_\w+\s*\(")),
     ("lapack", re.compile(r"\bLAPACKE_\w+\s*\(")),
+    # The threaded planner's companion library, ahead of the one it extends
+    ("fftw_omp", re.compile(r"\bfftwf?_plan_with_nthreads\s*\(")),
     ("fftw", re.compile(r"\bfftwf?_\w+\s*\(")),
     ("cublas", re.compile(r"\bcublas\w+\s*\(")),
     ("cusolver", re.compile(r"\bcusolverDn\w+\s*\(")),

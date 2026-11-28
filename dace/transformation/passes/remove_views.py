@@ -212,16 +212,17 @@ class DimGroups:
     ``[r, c // B, c % B]``, and ``[i, j]`` of a ``(3*N, B)`` view of ``(N, 3, B)`` is ``[i // 3, i % 3, j]``.
     """
 
-    def __init__(self, groups: list[tuple[list[int], list[int]]], vshape: list, ashape: list):
-        self.groups, self.vshape, self.ashape = groups, vshape, ashape
+    def __init__(self, groups: list[tuple[list[int], list[int]]], vshape: list, ashape: list, fixed: list = ()):
+        self.groups, self.vshape, self.ashape, self.fixed = groups, vshape, ashape, list(fixed)
 
     @staticmethod
-    def of(vdesc: dt.Data, adesc: dt.Data) -> "DimGroups | None":
-        """The groups of ``vdesc`` over ``adesc``, or None if a descriptor is not C-contiguous or no grouping exists."""
+    def of(vdesc: dt.Data, adesc: dt.Data, fixed: list = ()) -> "DimGroups | None":
+        """The groups of ``vdesc`` over ``adesc`` past the leading array indices ``fixed`` (a reshape of the slab
+        ``adesc[fixed..., :, ...]``), or None if a descriptor is not C-contiguous or no grouping exists."""
         for desc in (vdesc, adesc):
             if any(symbolic.equal(st, _product(desc.shape[d + 1 :])) is not True for d, st in enumerate(desc.strides)):
                 return None
-        vshape, ashape = list(vdesc.shape), list(adesc.shape)
+        vshape, ashape = list(vdesc.shape), list(adesc.shape)[len(fixed) :]
         groups, i, j = [], 0, 0
         while i < len(vshape) and j < len(ashape):
             # One to one, one view dimension split over several array dimensions, or several merged into one
@@ -233,11 +234,14 @@ class DimGroups:
                 return None
             groups.append((list(range(i, i + found[0])), list(range(j, j + found[1]))))
             i, j = i + found[0], j + found[1]
-        return DimGroups(groups, vshape, ashape) if (i, j) == (len(vshape), len(ashape)) else None
+        return DimGroups(groups, vshape, ashape, fixed) if (i, j) == (len(vshape), len(ashape)) else None
 
-    def indices(self, index: list, floor: Callable, mod: Callable, mul: Callable, add: Callable) -> list:
-        """Array indices of the view ``index``, built with the given operators (sympy or Python AST)."""
-        out = []
+    def indices(
+        self, index: list, floor: Callable, mod: Callable, mul: Callable, add: Callable, wrap: Callable = lambda x: x
+    ) -> list:
+        """Array indices of the view ``index``, built with the given operators (sympy or Python AST); ``wrap`` turns a
+        fixed leading index into that form."""
+        out = [wrap(f) for f in self.fixed]
         for vdims, adims in self.groups:
             if len(vdims) == len(adims) == 1:
                 out.append(index[vdims[0]])
@@ -267,7 +271,9 @@ class DimGroups:
         ops = (symbolic.int_floor, sympy.Mod, operator.mul, operator.add)
         begins = self.indices([b for b, _, _ in ranges], *ops)
         ends = self.indices([e for _, e, _ in ranges], *ops)
-        out = []
+        nfixed = len(self.fixed)
+        begins, ends = begins[nfixed:], ends[nfixed:]
+        out = [(f, f, 1) for f in self.fixed]
         for vdims, adims in self.groups:
             ranged = [v for v in vdims if not single[v]]
             if len(vdims) == len(adims) == 1:
@@ -301,7 +307,8 @@ class DimGroups:
 
             return build
 
-        return self.indices(index, binop(ast.FloorDiv()), binop(ast.Mod()), binop(ast.Mult()), binop(ast.Add()))
+        ops = (binop(ast.FloorDiv()), binop(ast.Mod()), binop(ast.Mult()), binop(ast.Add()))
+        return self.indices(index, *ops, wrap=_InterstateSubscriptRewriter._sym_to_ast)
 
 
 def dim_groups(view_desc: dt.Data, array_desc: dt.Data) -> DimGroups | None:
@@ -311,6 +318,19 @@ def dim_groups(view_desc: dt.Data, array_desc: dt.Data) -> DimGroups | None:
     :meth:`DimGroups.subset` (a memlet subset) or :meth:`DimGroups.ast_indices` (Python tasklet code).
     """
     return DimGroups.of(view_desc, array_desc)
+
+
+def slab_prefix(subset: subsets.Range, desc: dt.Data) -> list | None:
+    """The single leading indices of ``subset`` when every dimension after them spans ``desc`` whole (``[]`` for the
+    whole array), else None."""
+    ranges = subset.ranges
+    k = 0
+    while k < len(ranges) and symbolic.equal(ranges[k][0], ranges[k][1], is_length=False) is True:
+        k += 1
+    for (b, e, st), n in zip(ranges[k:], desc.shape[k:]):
+        if not (symbolic.equal(b, 0) is True and symbolic.equal(e, n - 1, is_length=False) is True and st == 1):
+            return None
+    return [b for b, end, step in ranges[:k]] if k < len(ranges) else None
 
 
 def _affine(exprs: list) -> bool:
@@ -1178,7 +1198,9 @@ class RemoveViews(ppl.Pass):
         # the entire array.  If the view edge is a partial subset
         # (e.g. a strided slice), vstrides are virtual, not physical.
         full_range = subsets.Range.from_array(adesc)
-        if not same_extent(viewed_subset, full_range):
+        # A reshape of a slab ``A[i, j, :]`` (single leading indices, whole trailing extents) is one of the slab
+        fixed = slab_prefix(viewed_subset, adesc)
+        if fixed is None:
             if _DEBUGPRINT:
                 print(
                     f"[{_PASS}]     {strat_name}: view edge subset"
@@ -1191,8 +1213,9 @@ class RemoveViews(ppl.Pass):
         array_shape = _int_shape(adesc)
         vstrides = _int_strides(vdesc)
         astrides = _int_strides(adesc)
-        # Symbolic sizes: a dense reshape of grouped dimensions, each group rewritten on its own
-        groups = dim_groups(vdesc, adesc) if None in (view_shape, array_shape, vstrides, astrides) else None
+        # Symbolic sizes or a slab: a dense reshape of grouped dimensions, each group rewritten on its own
+        integral = None not in (view_shape, array_shape, vstrides, astrides)
+        groups = None if integral and not fixed else DimGroups.of(vdesc, adesc, fixed)
         if None in (view_shape, array_shape, vstrides, astrides) and groups is None:
             if _DEBUGPRINT:
                 print(f"[{_PASS}]     {strat_name}: symbolic shapes/strides -- skipping")
@@ -1301,14 +1324,15 @@ class RemoveViews(ppl.Pass):
                     if _DEBUGPRINT:
                         print(f"[{_PASS}]       memlet {m.data}: other_subset={old_other} -> {m.other_subset}")
 
-        # apply: rewrite tasklet Python code
+        # apply: rewrite tasklet Python code; a tasklet whose memlet spans the whole view subscripts it element-wise
+        whole = groups.subset(subsets.Range.from_array(vdesc)) if groups is not None else full_range
         for edge in non_view_edges:
             for te in state.memlet_tree(edge):
                 leaf = te.dst if is_viewed_src else te.src
                 conn = te.dst_conn if is_viewed_src else te.src_conn
                 if isinstance(leaf, nd.Tasklet) and conn and leaf.language == dtypes.Language.Python and leaf.code.code:
                     # A part of the view keeps its shape (checked above): its subscripts are its own
-                    if groups is not None and not same_extent(te.data.subset, subsets.Range.from_array(adesc)):
+                    if groups is not None and not same_extent(te.data.subset, whole):
                         continue
                     old_code = leaf.code.as_string
                     rw = _ReshapeIndexRewriter(conn, vstrides, astrides, array_shape, groups)

@@ -953,6 +953,34 @@ def test_a_promoted_negative_zero_keeps_its_sign():
     assert out[0] == 0.0 and np.signbit(out[0])
 
 
+def test_a_value_computed_from_constants_is_promoted_and_computes_the_same():
+    """``a = 2 * SCALE + 1`` reads only an SDFG constant: a compile-time value, so ``a`` is a constant too."""
+    sdfg = dace.SDFG("computed_const")
+    sdfg.add_constant("SCALE", 3.0)
+    sdfg.add_scalar("a", dace.float64, transient=True)
+    sdfg.add_array("B", [1], dace.float64)
+    init = sdfg.add_state("init")
+    init.add_edge(
+        init.add_tasklet("init", {}, {"out"}, "out = 2 * SCALE + 1"),
+        "out",
+        init.add_write("a"),
+        None,
+        dace.Memlet("a[0]"),
+    )
+    use = sdfg.add_state_after(init, "use")
+    use_t = use.add_tasklet("use", {"inp"}, {"out"}, "out = inp + 1")
+    use.add_edge(use.add_read("a"), None, use_t, "inp", dace.Memlet("a[0]"))
+    use.add_edge(use_t, "out", use.add_write("B"), None, dace.Memlet("B[0]"))
+
+    assert "a" in (_run(sdfg) or {}).get(sdfg.cfg_id, {})
+
+    assert sdfg.constants["a"] == 7.0
+    assert _tasklets(init) == []
+    out = np.zeros(1)
+    sdfg(B=out)
+    assert out[0] == 8.0
+
+
 if __name__ == "__main__":
     test_scalar_constant_single_write()
     test_array_full_constant_write()
@@ -984,3 +1012,4 @@ if __name__ == "__main__":
     test_an_array_a_call_takes_by_pointer_is_not_promoted()
     test_a_promoted_column_major_table_is_emitted_in_its_memory_order()
     test_a_promoted_negative_zero_keeps_its_sign()
+    test_a_value_computed_from_constants_is_promoted_and_computes_the_same()

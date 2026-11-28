@@ -941,8 +941,12 @@ def hoist_invariant_guards(sdfg: SDFG, require_full_hoist: bool) -> None:
     """
     from dace.sdfg.propagation import propagate_memlets_sdfg
     from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp, decide_known_guards
+    from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
     from dace.transformation.passes.canonicalize.pipeline import maximal_fusion
 
+    # A map body holding equal consecutive guards (fused guarded maps) is one guard to the hoist only once merged:
+    # warpx kept 36 per-particle maps under ``if bx_type == 1 and depos_order == k`` unhoisted.
+    MergeGuards().apply_pass(sdfg, {})
     hoisted = MoveLoopInvariantIfUp(require_full_hoist=require_full_hoist).apply_pass(sdfg, {})
     hoisted_out_of_maps = MoveMapInvariantIfUp(require_full_hoist=require_full_hoist).apply_pass(sdfg, {})
     # Each unswitched copy knows its guard's value: inner guards testing it again are decided.

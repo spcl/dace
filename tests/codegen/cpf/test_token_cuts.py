@@ -167,7 +167,7 @@ def test_a_float_temporary_keeps_its_rounding():
     sdfg = fp32_chain.to_sdfg(simplify=True)
     sdfg.name = "token_cuts_fp32"
     code = render(sdfg, language="c").code
-    assert re.search(r"^\s*float \w+;$", code, re.MULTILINE), code
+    assert re.search(r"^\s*const float \w+ = \(float\)\(", code, re.MULTILINE), code
 
 
 @dace.program

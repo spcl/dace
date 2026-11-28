@@ -48,10 +48,11 @@ import sympy
 
 from dace import SDFG, Memlet, cpf_lowering, data, dtypes, properties, subsets, symbolic
 from dace.sdfg import nodes
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT, prove
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.helpers import share_out_past_leading_small_axes
+from dace.transformation.helpers import share_out_past_leading_small_axes, small_map_axes
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
@@ -179,18 +180,18 @@ def assigned_in_enclosing_loop(state: SDFGState, names: set[str]) -> set[str]:
     return assigned
 
 
-def data_segment(
-    state: SDFGState, entry: nodes.MapEntry, small: frozenset[str] = frozenset()
-) -> tuple[str, str] | None:
-    """``(begin, end)`` of the first dimension of ``entry`` whose two ends are both read from data, or whose ends
-    name only constants, ``small`` sizes and values an enclosing loop's iteration reads from data (``0:cnt`` with
-    ``cnt = indptr[i + 1] - indptr[i]``, ``0:order + 2 - d`` with ``d = dl[ip]``), if any. A range a loop variable
-    or a size moves (``0:i``, a chunk ``c:min(c + K, hit)``) is not one."""
+def data_segments(state: SDFGState, entry: nodes.MapEntry, small: frozenset[str] = frozenset()) -> list[int]:
+    """The dimensions of ``entry`` whose two ends are both read from data, or whose ends name only constants,
+    ``small`` sizes and values an enclosing loop's iteration reads from data (``0:cnt`` with
+    ``cnt = indptr[i + 1] - indptr[i]``, ``0:order + 2 - d`` with ``d = dl[ip]``). A range a loop variable or a size
+    moves (``0:i``, a chunk ``c:min(c + K, hit)``) is not one."""
     sdfg = state.sdfg
-    for begin, end, _ in entry.map.range:
+    found = []
+    for dim, (begin, end, step) in enumerate(entry.map.range):
         ends = [{str(s) for s in symbolic.free_symbols_and_functions(bound)} for bound in (begin, end)]
         if all(ends) and all(data_derived(sdfg, names) for names in ends):
-            return str(begin), str(end)
+            found.append(dim)
+            continue
         names = set().union(*ends)
         local = assigned_in_enclosing_loop(state, names)
         if (
@@ -198,8 +199,8 @@ def data_segment(
             and names - local <= small
             and all(data_derived(sdfg, {name}) or segment_counter(state, name) for name in local)
         ):
-            return str(begin), str(end)
-    return None
+            found.append(dim)
+    return found
 
 
 def segment_counter(state: SDFGState, name: str) -> bool:
@@ -252,15 +253,61 @@ def small_count(count: Any, facts: symbolic.Facts) -> bool:
 
 def sequential_reason(state: SDFGState, entry: nodes.MapEntry, count: Any, facts: symbolic.Facts) -> str | None:
     """Why the host map of ``entry``, ``count`` iterations, runs on one thread: too few iterations
-    (:func:`small_count`), or a range read from data inside a sequential loop (:func:`data_segment`), which would fork
-    once per trip over a few elements; ``None`` when a team shares it out."""
+    (:func:`small_count`), or ranges read from data inside a sequential loop (:func:`data_segments`) with only a
+    small extent besides, which would fork once per trip over a few elements; ``None`` when a team shares it out. A
+    data segment times a large extent (``0:notcnv`` bands of ``0:nnr`` grid points) is large work."""
     if small_count(count, facts):
         return SMALL_REASON.format(count=count)
     loop = innermost_loop(state)
     if loop is None or short_loop(loop, facts):
         return None
-    segment = data_segment(state, entry, facts.small)
-    return None if segment is None else DATA_SEGMENT_REASON.format(begin=segment[0], end=segment[1])
+    segments = data_segments(state, entry, facts.small)
+    if not segments:
+        return None
+    sizes = entry.map.range.size()
+    rest = count
+    for dim in segments:
+        rest = rest / sizes[dim]
+    if not small_count(symbolic.simplify(rest), facts) or large_body(state, entry, facts):
+        return None
+    begin, end, step = entry.map.range[segments[0]]
+    return DATA_SEGMENT_REASON.format(begin=begin, end=end)
+
+
+def large_body(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Facts) -> bool:
+    """Whether one iteration of ``entry`` is large work by itself: its body, nested SDFGs included, calls a library
+    node (an FFT, a BLAS call) or runs a map whose iterations are not provably few. Then a handful of iterations is
+    worth a fork after all (QE vexx's ``jblock`` map over a data segment of bands: four trips, each FFTs over the
+    grid). A map whose exit reduces (WCR) is not: shared out, every iteration pays one synchronized update per
+    element it folds (a complex sum has no atomic, so an ``omp critical`` each)."""
+    if any(edge.data.wcr is not None for edge in state.in_edges(state.exit_node(entry))):
+        return False
+    body = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
+    inner = body + [m for n in body if isinstance(n, nodes.NestedSDFG) for m, owner in n.sdfg.all_nodes_recursive()]
+    for node in inner:
+        if isinstance(node, nodes.LibraryNode):
+            return True
+        if isinstance(node, nodes.MapEntry) and not small_count(node.map.range.num_elements(), facts):
+            return True
+    return False
+
+
+def share_out_past_leading_segments(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Facts) -> None:
+    """Collapse the leading data-segment axes of a parallel ``entry`` with its first larger one (an OpenMP
+    ``collapse``), as for leading ``SMALL`` axes: the segment alone holds a handful of iterations to share out."""
+    if entry.map.collapse > 1 or innermost_loop(state) is None:
+        return
+    segments = data_segments(state, entry, facts.small)
+    lead = 0
+    while lead in segments:
+        lead += 1
+    if lead == 0 or lead >= len(entry.map.params):
+        return
+    params = entry.map.params
+    for dim in range(1, lead + 1):
+        if {str(s) for s in subsets.Range([entry.map.range[dim]]).free_symbols} & set(params[:dim]):
+            return  # a range that reads an earlier axis is no rectangle to collapse
+    entry.map.collapse = lead + 1
 
 
 def at_most_one_trip(count: Any, facts_of: Callable[[], symbolic.Facts]) -> bool:
@@ -346,8 +393,8 @@ def release_few_trips(
 ) -> bool:
     """Make the unscheduled top-level map ``wrapper`` ``Sequential``, and the maps directly in its body (or at the
     top of a nested SDFG there) ``CPU_Multicore``, when it runs at most one iteration, or fewer than a team has
-    threads (:func:`few_trips`) and one of those maps shares out more (:func:`wider`): the team goes to the inner
-    maps. A body map whose scope reads a shared transient before writing it stays unscheduled, and so sequential
+    threads (:func:`few_trips`) or indexes ``SMALL`` dimensions only (:func:`~dace.transformation.helpers.small_map_axes`),
+    and one of those maps shares out more (:func:`wider`): the team goes to the inner maps. A body map whose scope reads a shared transient before writing it stays unscheduled, and so sequential
     (:func:`privatize_interior_transients`).
 
     :returns: whether ``wrapper`` was released.
@@ -355,7 +402,8 @@ def release_few_trips(
     count = wrapper.map.range.num_elements()
     facts_of = lambda: resolver.facts_at(state)
     one_trip = at_most_one_trip(count, facts_of)
-    if not one_trip and not few_trips(count, facts_of):
+    # A block map over ``start_blk:end_blk``, read from data, is as small as the block dimension it indexes
+    if not one_trip and not few_trips(count, facts_of) and not all(small_map_axes(state, wrapper, resolver)):
         return False
     # Only unscheduled maps can take the team: one already ``Sequential`` (a split-off reduced axis) cannot
     body = [(state.sdfg, state, n) for n in children[wrapper] if unscheduled_map(n)]
@@ -436,15 +484,162 @@ def reduction_output_params(state: SDFGState, entry: nodes.MapEntry) -> set[str]
         if edge.data.is_empty() or edge.data.wcr is None:
             continue
         begin, end, _ = edge.data.subset.ndrange()[0]
-        if edge.data.dynamic and begin != end and not ({str(s) for s in edge.data.subset[0][0].free_symbols} & params):
-            return None
         used = {str(symbol) for symbol in edge.data.subset.free_symbols} & params
+        if edge.data.dynamic and begin != end and not ({str(s) for s in edge.data.subset[0][0].free_symbols} & params):
+            used = injective_scatter_params(state, entry, edge)
+            if not used:
+                return None
         if indexing is not None and used != indexing:
             return None
         indexing = used
     if not indexing or indexing == params:
         return None
     return indexing
+
+
+def injective_scatter_params(state: SDFGState, entry: nodes.MapEntry, edge: MultiConnectorEdge) -> set[str]:
+    """The parameters of ``entry`` along which every write a nested SDFG makes through ``edge`` lands on a distinct
+    element: the write's index is loaded from an array with pairwise distinct entries (an ``INJECTIVE`` fact), at an
+    argument that moves with one axis ``p`` of ``entry`` alone, and whose range over the maps between ``entry`` and
+    the nested SDFG is disjoint across ``p``. QE ``addusxx_g``'s ``rhoc[nl[ig]] += aux[na, ig]`` over ``(ig, na)`` is
+    distinct in ``ig`` and reduced over ``na``; its blocked form over ``(iblock, na)`` with ``ig`` in
+    ``[iblock * bs, min(NGMS, (iblock + 1) * bs))`` inside is distinct in ``iblock``. Empty when ``edge`` does not
+    come out of a nested SDFG."""
+    # Avoid an import cycle: the dataflow transformations import the passes.
+    from dace.transformation.dataflow.wcr_conversion import (
+        injective_entries,
+        loaded_from_injective_point,
+        read_only_outward,
+    )
+    from dace.transformation.passes.analysis.smt_dependence import prove_disjoint_write_ranges
+
+    path = state.memlet_path(edge)
+    nsdfg, conn = path[0].src, path[0].src_conn
+    if not isinstance(nsdfg, nodes.NestedSDFG) or conn is None:
+        return set()
+    outer_exit = state.exit_node(entry)
+    inner_maps = [e.dst for e in path if isinstance(e.dst, nodes.MapExit) and e.dst is not outer_exit]
+    inner_ranges = {
+        param: rng for exit_node in inner_maps for param, rng in zip(exit_node.map.params, exit_node.map.range)
+    }
+    params = set(entry.map.params)
+    inner = nsdfg.sdfg
+    writes = [
+        e.data.get_dst_subset(e, st)
+        for st in inner.states()
+        for dn in st.data_nodes()
+        if dn.data == conn
+        for e in st.in_edges(dn)
+        if not e.data.is_empty()
+    ]
+    if not writes or any(w is None for w in writes):
+        return set()
+    loops = {r.loop_variable for r in inner.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)}
+    bindings = [(e, k, v) for e in inner.all_interstate_edges(recursive=True) for k, v in e.data.assignments.items()]
+    assigned = {k for key, k, value in bindings}
+    found: set[str] | None = None
+    for write in writes:
+        axes: set[str] = set()
+        for begin, end, step in write.ndrange():
+            name = str(begin)
+            binding = [(e, v) for e, k, v in bindings if k == name]
+            if begin != end or len(binding) != 1 or binding[0][0] not in inner.edges():
+                continue
+            if not binding[0][0].data.is_unconditional():
+                continue
+            load = symbolic.pystr_to_symbolic(binding[0][1])
+            if not isinstance(load, symbolic.Subscript) or len(load.args) != 2:
+                continue
+            array, index = str(load.args[0]), load.args[1]
+            if array not in inner.arrays or not read_only_outward(inner, array):
+                continue
+            # The argument in the names of ``entry``'s state
+            mapping = {}
+            ok = True
+            for sym in index.free_symbols:
+                if str(sym) in assigned or str(sym) in loops or str(sym) not in nsdfg.symbol_mapping:
+                    ok = False
+                    break
+                mapping[sym] = symbolic.pystr_to_symbolic(nsdfg.symbol_mapping[str(sym)])
+            if not ok:
+                continue
+            outer_index = index.subs(mapping, simultaneous=True)
+            moving = {str(t) for t in outer_index.free_symbols} & params
+            if len(moving) != 1:
+                continue
+            (p,) = moving
+            if not (
+                injective_entries(inner, binding[0][0].src, array) or loaded_from_injective_point(inner, array, {p})
+            ):
+                offset = injective_connector_offset(state, nsdfg, array)
+                if offset is None:
+                    continue
+                outer_index = outer_index + offset
+            lo, hi = outer_index, outer_index
+            for param, (rb, re, rs) in inner_ranges.items():
+                sym = next((t for t in outer_index.free_symbols if str(t) == param), None)
+                if sym is None:
+                    continue
+                slope = sympy.diff(outer_index, sym)
+                if rs != 1 or not slope.is_number or slope <= 0:
+                    ok = False
+                    break
+                lo, hi = lo.subs(sym, rb), hi.subs(sym, re)
+            if not ok:
+                continue
+            p_begin, p_end, p_step = entry.map.range[entry.map.params.index(p)]
+            if prove_disjoint_write_ranges(lo, hi, p, p_begin, p_end, p_step) is True:
+                axes.add(p)
+        found = axes if found is None else found & axes
+    return found or set()
+
+
+def injective_connector_offset(state: SDFGState, nsdfg: nodes.NestedSDFG, name: str) -> Any:
+    """Where connector ``name`` of ``nsdfg`` starts in a one-dimensional caller array whose entries are pairwise
+    distinct (``INJECTIVE`` without sentinel) and that nothing writes, or ``None``: entry ``x`` of the connector is
+    then entry ``offset + x`` of that array."""
+    from dace.transformation.dataflow.wcr_conversion import injective_entries, read_only_outward
+
+    edges = [e for e in state.in_edges(nsdfg) if e.dst_conn == name and e.data.data is not None]
+    if len(edges) != 1 or edges[0].data.subset is None or len(edges[0].data.subset) != 1:
+        return None
+    source = state.memlet_path(edges[0])[0].src
+    if not isinstance(source, nodes.AccessNode) or source.data != edges[0].data.data:
+        return None
+    if not read_only_outward(state.sdfg, source.data) or not injective_entries(state.sdfg, state, source.data):
+        return None
+    return edges[0].data.subset[0][0]
+
+
+def injective_scatters(
+    state: SDFGState, entry: nodes.MapEntry, indexing: set[str]
+) -> list[tuple[nodes.NestedSDFG, str, str]]:
+    """``(nested SDFG, connector, container)`` of each dynamic write-conflict-resolved output of ``entry`` whose
+    scatter is distinct along the ``indexing`` axes (:func:`injective_scatter_params`)."""
+    return [
+        (state.memlet_path(edge)[0].src, state.memlet_path(edge)[0].src_conn, edge.data.data)
+        for edge in state.in_edges(state.exit_node(entry))
+        if not edge.data.is_empty()
+        and edge.data.wcr is not None
+        and edge.data.dynamic
+        and indexing <= injective_scatter_params(state, entry, edge)
+    ]
+
+
+def mark_nonatomic(state: SDFGState, entry: nodes.MapEntry, scatters: list[tuple[nodes.NestedSDFG, str, str]]) -> None:
+    """Marks non-atomic each scatter of ``scatters``: its writes in the nested SDFG and the edges out of ``entry``'s
+    exit. With the distinct axes shared out and the others walked in order inside, no two threads update
+    one element. The edges of the inner sequential maps keep their marks, so their loop notes still name the
+    reduction."""
+    names = {name for nsdfg, conn, name in scatters}
+    for edge in state.out_edges(state.exit_node(entry)):
+        if edge.data.wcr is not None and edge.data.data in names:
+            edge.data.wcr_nonatomic = True
+    for nsdfg, conn, scattered in scatters:
+        for inner in nsdfg.sdfg.states():
+            for edge in inner.edges():
+                if edge.data.wcr is not None and edge.data.data == conn:
+                    edge.data.wcr_nonatomic = True
 
 
 def small_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> bool:
@@ -468,6 +663,7 @@ def share_out_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: s
 
     order = [p for p in entry.map.params if p in indexing] + [p for p in entry.map.params if p not in indexing]
     inverted = small_indexing_axes(state, entry, indexing)
+    distinct = [] if inverted else injective_scatters(state, entry, indexing)
     axis = None if inverted else contiguous_indexing_axis(state, entry, indexing)
     if axis is not None:
         return stripe_inside_reduced_axes(state, entry, indexing, axis)
@@ -493,6 +689,7 @@ def share_out_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: s
         save=False,
     )
     entry.map.collapse = len(indexing)
+    mark_nonatomic(state, entry, distinct)
     accumulate_in_registers(state, entry)
     return entry
 
@@ -788,9 +985,11 @@ class DecideCpuParallelAxes(ppl.Pass):
             children = state.scope_children()
             if node.map.schedule == dtypes.ScheduleType.Sequential:
                 return False, True
-        reason = sequential_reason(state, node, count, SymbolResolver().facts_at(state, node))
+        facts = SymbolResolver().facts_at(state, node)
+        reason = sequential_reason(state, node, count, facts)
         if reason is None:
             node.map.schedule = dtypes.ScheduleType.CPU_Multicore
+            share_out_past_leading_segments(state, node, facts)
             return True, reshaped
         note_sequential(state, node, reason)
         self.pinned += 1

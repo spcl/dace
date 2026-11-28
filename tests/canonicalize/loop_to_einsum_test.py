@@ -632,5 +632,63 @@ def test_a_contraction_under_an_enclosing_loop_lifts_and_keeps_accumulating():
     assert np.allclose(y, want)
 
 
+@dace.program
+def conjugate_left_overlap(A: dace.complex128[N, M], B: dace.complex128[N, M], C: dace.complex128[N, N]):
+    for i in range(N):
+        for j in range(N):
+            for l in range(M):
+                C[i, j] += np.conj(A[i, l]) * B[j, l]
+
+
+@dace.program
+def conjugate_right_overlap(A: dace.complex128[N, M], B: dace.complex128[N, M], C: dace.complex128[N, N]):
+    for i in range(N):
+        for j in range(N):
+            for l in range(M):
+                C[i, j] += A[i, l] * np.conj(B[j, l])
+
+
+@dace.program
+def conjugate_transpose(A: dace.complex128[N, N], B: dace.complex128[N, N]):
+    for i in range(N):
+        for j in range(N):
+            B[i, j] = np.conj(A[j, i])
+
+
+def complex_operands(n: int, m: int) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(0)
+    a = rng.standard_normal((n, m)) + 1j * rng.standard_normal((n, m))
+    b = rng.standard_normal((n, m)) + 1j * rng.standard_normal((n, m))
+    return a, b
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_a_contraction_of_a_conjugated_operand_lifts_to_one_einsum(side: str):
+    """QE cegterg's overlap ``hc = psi^H hpsi``, spelled ``conj(A[i, l]) * B[j, l]``: one ``Einsum`` over a conjugated
+    copy of the operand, not a loop nest around a complex multiply."""
+    prog = conjugate_left_overlap if side == "left" else conjugate_right_overlap
+    sdfg = prog.to_sdfg(simplify=True)
+    assert LoopToEinsum().apply_pass(sdfg, {}) == 1
+    assert sum(isinstance(n, Einsum) for n, owner in sdfg.all_nodes_recursive()) == 1
+    assert not any(isinstance(r, LoopRegion) for r in sdfg.all_control_flow_regions(recursive=True))
+    n, m = 5, 9
+    a, b = complex_operands(n, m)
+    c = np.ones((n, n), dtype=np.complex128)
+    sdfg(A=a, B=b, C=c, N=n, M=m)
+    want = 1 + (np.conj(a) @ b.T if side == "left" else a @ np.conj(b).T)
+    assert np.allclose(c, want, rtol=1e-13, atol=1e-13)
+
+
+def test_a_conjugate_transpose_is_no_transpose():
+    """``B[i, j] = conj(A[j, i])`` is not a ``Transpose``: lifting it as one would drop the conjugate."""
+    sdfg = conjugate_transpose.to_sdfg(simplify=True)
+    LoopToEinsum().apply_pass(sdfg, {})
+    assert not any(isinstance(n, Transpose) for n, owner in sdfg.all_nodes_recursive())
+    a, other = complex_operands(4, 4)
+    b = np.zeros((4, 4), dtype=np.complex128)
+    sdfg(A=a, B=b, N=4)
+    assert np.array_equal(b, np.conj(a).T)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

@@ -38,7 +38,7 @@ def assert_one_global_slab(host: str, device: str) -> None:
     """``tmp`` is no allocation of the kernel: the host allocates ``N * N`` once, each thread indexes its slice."""
     assert not re.search(r"= new\b|operator delete|double tmp\[", device), device
     assert re.search(r"cudaMalloc\(\(void\*\*\)&__cpf_persistent_tmp, ipow\(N, 2\) \* sizeof\(double\)\)", host), host
-    assert "tmp[tmp_idx(i, j, N)] = " in device, device
+    assert "tmp[i + j * N] = " in device, device
 
 
 def test_a_cpu_buffer_sized_by_the_iteration_is_a_stack_array():

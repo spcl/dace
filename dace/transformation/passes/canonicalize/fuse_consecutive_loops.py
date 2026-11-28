@@ -218,8 +218,10 @@ class FuseConsecutiveLoops(ppl.Pass):
                 # state, which is exactly what this index tracks, so it goes stale the
                 # moment one fires -- the next sweep iteration rebuilds it fresh.
                 scratch_index = self._build_scratch_index(sd)
+                # Per sweep too: nothing changes between two pair checks, and a merge ends the sweep
+                resolver = SymbolResolver()
                 for cfg in list(sd.all_control_flow_regions()):
-                    if self._fuse_one(cfg, scratch_index):
+                    if self.fuse_adjacent_pair(cfg, scratch_index, resolver):
                         fused += 1
                         changed = True
                         break
@@ -234,7 +236,7 @@ class FuseConsecutiveLoops(ppl.Pass):
                     index.setdefault(n.data, OrderedSet()).add(st)
         return index
 
-    def _fuse_one(self, cfg: ControlFlowRegion, scratch_index: ScratchIndex) -> bool:
+    def fuse_adjacent_pair(self, cfg: ControlFlowRegion, scratch_index: ScratchIndex, resolver: SymbolResolver) -> bool:
         """Find and fuse one consecutive-loop pair inside ``cfg``."""
         for first in cfg.nodes():
             if not isinstance(first, LoopRegion):
@@ -253,7 +255,7 @@ class FuseConsecutiveLoops(ppl.Pass):
                     continue
                 if link.data.condition is not None and link.data.condition.as_string not in ("1", "True"):
                     continue
-                if self._adjacent_identical(first, second, scratch_index):
+                if self.adjacent_identical(first, second, scratch_index, resolver):
                     self._merge(cfg, first, second, link)
                     return True
             elif isinstance(second, SDFGState) and self.try_fuse_split_accumulator(
@@ -262,7 +264,9 @@ class FuseConsecutiveLoops(ppl.Pass):
                 return True
         return False
 
-    def _adjacent_identical(self, first: LoopRegion, second: LoopRegion, scratch_index: ScratchIndex) -> bool:
+    def adjacent_identical(
+        self, first: LoopRegion, second: LoopRegion, scratch_index: ScratchIndex, resolver: SymbolResolver
+    ) -> bool:
         """Whether ``first`` then ``second`` are unit-stride, structurally identical, cover adjacent index ranges
         ``[A, B)`` and ``[B, C)``, and nothing outside reads the iterator value the fusion changes."""
         for loop in (first, second):
@@ -276,7 +280,7 @@ class FuseConsecutiveLoops(ppl.Pass):
             if start is None or end is None:
                 return False
         # Adjacency: first's exclusive end (last value + 1) == second's start.
-        facts = SymbolResolver().facts_at(first.parent_graph)
+        facts = resolver.facts_at(first.parent_graph)
         first_end_excl = symbolic.simplify(as_expr(symbolic.pystr_to_symbolic(loop_analysis.get_loop_end(first))) + 1)
         second_start = loop_analysis.get_init_assignment(second)
         if not symbolically_equal(first_end_excl, second_start, facts):

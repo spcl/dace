@@ -1274,7 +1274,38 @@ def test_symbolic_reshape_across_groups_is_kept():
     assert _count_views(sdfg) == 1
 
 
+def test_symbolic_reshape_of_a_slab_reads_the_slab():
+    """``V[i, j]`` of a ``(N, M)`` view of the row ``A[k, 0:N*M]`` is ``A[k, M*i + j]`` (qe_vexx_k's
+    ``exxbuff[ikq, buf, :].reshape((npol, nrxxs))``): affine, so the View goes."""
+    K, N, M, k = 3, 4, 5, 1
+    sdfg = dace.SDFG("symbolic_slab_reshape")
+    sdfg.add_array("A", [K, dace.symbolic.pystr_to_symbolic("N*M")], dace.float64)
+    sdfg.add_array("out", [dace.symbol("N"), dace.symbol("M")], dace.float64)
+    sdfg.add_view("V", [dace.symbol("N"), dace.symbol("M")], dace.float64)
+    sdfg.add_symbol("k", dace.int64)
+    state = sdfg.add_state()
+    a, v = state.add_access("A"), state.add_access("V")
+    state.add_edge(a, None, v, "views", Memlet("A[k, 0:N*M]"))
+    state.add_mapped_tasklet(
+        "r",
+        {"i": "0:N", "j": "0:M"},
+        {"x": Memlet("V[i, j]")},
+        "y = x",
+        {"y": Memlet("out[i, j]")},
+        input_nodes={"V": v},
+        external_edges=True,
+    )
+    assert RemoveViews().apply_pass(sdfg, {}) == {"V"}
+    assert _count_views(sdfg) == 0
+    sdfg.validate()
+    A = np.random.default_rng(5).random((K, N * M))
+    out = np.zeros((N, M))
+    sdfg(A=A.copy(), out=out, N=N, M=M, k=k)
+    np.testing.assert_allclose(out, A[k].reshape(N, M))
+
+
 if __name__ == "__main__":
+    test_symbolic_reshape_of_a_slab_reads_the_slab()
     test_symbolic_split_view_copied_whole()
     test_symbolic_split_view_element_access_keeps_view()
     test_symbolic_merge_view_reads_and_writes()

@@ -21,6 +21,11 @@ from dace.transformation import pass_pipeline as ppl
 #: caller passes a workspace aligned at least as strictly.
 WORKSPACE_ALIGNMENT = 64
 
+#: Each array after the first starts this many bytes past the end of the one before (a cache line): with sizes a
+#: multiple of 4 KiB (a power-of-two extent) same-index elements of every array would otherwise share one cache set,
+#: and a loop reading 30 such arrays per iteration evicts its own lines (warpx_field_gather's per-particle tables).
+WORKSPACE_STAGGER = 64
+
 #: The storages a workspace of a given storage holds: a host workspace the heap arrays, a device one the device arrays.
 HELD_STORAGES: dict[dtypes.StorageType, tuple[dtypes.StorageType, ...]] = {
     dtypes.StorageType.Default: (dtypes.StorageType.CPU_Heap, dtypes.StorageType.Default),
@@ -40,8 +45,9 @@ class WorkspaceLayout:
 
     ``offsets`` maps a data name to its byte offset, ``descriptors`` the same name to the descriptor that was placed
     (a nested SDFG's array of the same name is not placed), and ``size_bytes`` bounds the bytes the workspace must
-    hold: each array's bytes plus one :data:`WORKSPACE_ALIGNMENT`, plain arithmetic a caller evaluates without the
-    rounding helpers the offsets use. Offsets and size are symbolic expressions over the entry's scalar arguments.
+    hold: each array's bytes plus one :data:`WORKSPACE_ALIGNMENT`, and :data:`WORKSPACE_STAGGER` between two arrays,
+    plain arithmetic a caller evaluates without the rounding helpers the offsets use. Offsets and size are symbolic
+    expressions over the entry's scalar arguments.
     """
 
     workspace: str
@@ -138,6 +144,8 @@ class CarveTransientsFromWorkspace(ppl.Pass):
             ):
                 continue
             desc.lifetime, desc.pool = dtypes.AllocationLifetime.SDFG, False
+            if offsets:
+                end, bound = end + WORKSPACE_STAGGER, bound + WORKSPACE_STAGGER
             offsets[name], descriptors[name] = end, desc
             nbytes = desc.total_size * desc.dtype.bytes
             end, bound = end + aligned(nbytes), bound + nbytes + WORKSPACE_ALIGNMENT

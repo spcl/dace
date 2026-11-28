@@ -11,7 +11,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.sdfg.validation import InvalidSDFGNodeError
-from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.pass_pipeline import FixedPointPipeline, Pipeline
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 from dace.transformation.passes.dead_state_elimination import DeadStateElimination
 
@@ -1218,6 +1218,48 @@ def test_dde_annotations_name_only_imported_types():
     assert hints["edge"] is dace.sdfg.graph.MultiConnectorEdge
 
 
+# Reproducer: DDE dropped the only order of a live map after the sum it read in a dead computation, so a later reset of the sum raced it (CloudSC zratio/zsinksum, ault csfuse 926937)
+def test_a_live_map_stays_ordered_after_the_data_its_dead_part_read():
+    """``s = x``; map B reads ``s`` into a dead ``d`` and writes a live ``y``; map C, ordered after B, resets ``s``.
+    Removing B's dead read must keep C after the write of ``s``."""
+    sdfg = dace.SDFG("dde_keeps_scope_order")
+    sdfg.add_array("x", [8], dace.float64)
+    sdfg.add_array("s", [8], dace.float64)
+    sdfg.add_array("y", [8], dace.float64)
+    sdfg.add_transient("d", [8], dace.float64)
+    state = sdfg.add_state()
+    x, s_written, s_reset = state.add_read("x"), state.add_access("s"), state.add_write("s")
+    d, y = state.add_write("d"), state.add_write("y")
+    a_entry, a_exit = state.add_map("a", {"i": "0:8"})
+    copy = state.add_tasklet("copy", {"inp"}, {"out"}, "out = inp")
+    state.add_memlet_path(x, a_entry, copy, dst_conn="inp", memlet=dace.Memlet("x[i]"))
+    state.add_memlet_path(copy, a_exit, s_written, src_conn="out", memlet=dace.Memlet("s[i]"))
+    b_entry, b_exit = state.add_map("b", {"i": "0:8"})
+    dead = state.add_tasklet("dead", {"inp"}, {"out"}, "out = inp * 2.0")
+    live = state.add_tasklet("live", {}, {"out"}, "out = 1.0")
+    state.add_memlet_path(s_written, b_entry, dead, dst_conn="inp", memlet=dace.Memlet("s[i]"))
+    state.add_memlet_path(dead, b_exit, d, src_conn="out", memlet=dace.Memlet("d[i]"))
+    state.add_nedge(b_entry, live, dace.Memlet())
+    state.add_memlet_path(live, b_exit, y, src_conn="out", memlet=dace.Memlet("y[i]"))
+    c_entry, c_exit = state.add_map("c", {"i": "0:8"})
+    reset = state.add_tasklet("reset", {}, {"out"}, "out = 0.0")
+    state.add_nedge(b_exit, c_entry, dace.Memlet())
+    state.add_nedge(c_entry, reset, dace.Memlet())
+    state.add_memlet_path(reset, c_exit, s_reset, src_conn="out", memlet=dace.Memlet("s[i]"))
+    sdfg.validate()
+
+    FixedPointPipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    assert dead not in state.nodes() and d not in state.nodes()
+    assert c_entry in state.nodes() and s_written in state.nodes()
+    reached, stack = {s_written}, [s_written]
+    while stack:
+        for succ in state.successors(stack.pop()):
+            if succ not in reached:
+                reached.add(succ)
+                stack.append(succ)
+    assert c_entry in reached, "the reset of s lost its order after the write of s"
+
+
 if __name__ == "__main__":
     test_dse_simple()
     test_dse_unconditional()
@@ -1265,3 +1307,4 @@ if __name__ == "__main__":
     test_dead_map_with_an_ordering_edge_out_goes_whole()
     test_a_tasklet_left_without_outputs_leaves_its_map()
     test_dde_annotations_name_only_imported_types()
+    test_a_live_map_stays_ordered_after_the_data_its_dead_part_read()

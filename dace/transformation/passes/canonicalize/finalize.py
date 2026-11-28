@@ -43,7 +43,7 @@ from dace.transformation.passes.bound_data_dependent_extents import BoundDataDep
 from dace.transformation.passes.canonicalize.beta_fold import BetaFold
 from dace.transformation.passes.canonicalize.hoist_loop_range_calls import HoistLoopRangeCalls
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
-from dace.transformation.passes.canonicalize.pipeline import run_structural_cleanup
+from dace.transformation.passes.canonicalize.pipeline import DeadStateEliminationEverywhere, run_structural_cleanup
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
 from dace.transformation.passes.canonicalize.skew_loop_into_diagonal_map import SkewLoopIntoDiagonalMap
 from dace.transformation.passes.canonicalize.split_map_local_transients import SplitMapLocalTransients
@@ -61,6 +61,7 @@ from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_m
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
+from dace.transformation.passes.fold_constant_tables import read_constant_table_guards
 from dace.transformation.passes.fuse_maps import FuseMaps
 from dace.transformation.passes.fusion_inline import FuseStates
 from dace.transformation.passes.gpu_block_size_selection import select_gpu_device_block_size
@@ -651,17 +652,50 @@ def unroll_short_loops(sdfg: SDFG) -> None:
     (``ShortLoopUnroll``), in every SDFG, the innermost first."""
     for nested in reversed(list(sdfg.all_sdfgs_recursive())):
         ShortLoopUnroll().apply_pass(nested, {})
+    # A copy reads its tables at a literal index, its guard too: the copies a guard rules out go before the indices
+    # they read fold (CloudSC's melt copy of vapour under ``iphase[4] == 2`` indexes ``imelt[4] = -99``).
+    if read_constant_table_guards(sdfg):
+        DeadStateEliminationEverywhere().apply_pass(sdfg, {})
     UniqueLoopIterators().apply_pass(sdfg, {})
     SymbolSSA().apply_pass(sdfg, {})
 
 
-def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = False) -> None:
+def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = False, specialize: bool = True) -> None:
     """Move a canonicalized SDFG onto the GPU, in place. A map the caller made ``Sequential`` around maps stays a host
-    loop, the maps inside it the kernels, and so does a map over a small extent (:func:`small_maps`)."""
+    loop, the maps inside it the kernels, and so does a map over a small extent (:func:`small_maps`).
+
+    :param specialize: ``False`` offloads only: storage, the device move and the extents a kernel needs to own its
+                       buffers, with no GPU rewrite and the default block size (pass the same to
+                       :func:`finalize_for_target`).
+    """
     Config.set("compiler", "cuda", "max_concurrent_streams", value=-1)
-    unroll_short_loops(sdfg)
+    if specialize:
+        unroll_short_loops(sdfg)
     # Inside the function: a caller's passes since canonicalize leave the pipeline's own cleanup stale.
     run_structural_cleanup(sdfg)
+    if specialize:
+        specialize_before_offload(sdfg)
+    # Before the offload decides what a kernel can own: a buffer sized per iteration by data is allocated by the host.
+    BoundDataDependentExtents().apply_pass(sdfg, {})
+    if specialize:
+        # A compaction's mask and rank buffers span its iteration space, which can exceed the device.
+        ChunkStreamCompaction(block=GPU_BLOCK, schedule=dtypes.ScheduleType.Default).apply_pass(sdfg, {})
+    apply_gpu_storage(sdfg)
+    # A map over a few blocks is no kernel: sequential before the offload, it stays a host map, and the maps in its
+    # body are the kernels, each with a full grid.
+    for entry in small_maps(sdfg) if specialize else ():
+        entry.map.schedule = dtypes.ScheduleType.Sequential
+    # One validation for the whole offload, at the end.
+    sdfg.apply_gpu_transformations(validate=False, simplify=False)
+    SimplifyPass(pass_options={"FuseStates.aggressive_merges": True}).apply_pass(sdfg, {})
+    if specialize:
+        specialize_after_offload(sdfg, tile_programs)
+    if validate:
+        sdfg.validate()
+
+
+def specialize_before_offload(sdfg: SDFG) -> None:
+    """The GPU rewrites of :func:`offload_to_gpu` that run while the schedules are still ``Default``."""
     # Before the offload makes each copy of a chain its own transfer: independent copies are one kernel.
     FuseCopyChains().apply_pass(sdfg, {})
     # Before the offload reads a map around a device-wide scan as a host loop of launches.
@@ -683,18 +717,10 @@ def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = Fal
     if demote_uncoalesced_level_maps(sdfg):
         # The level loops are new to the launch rule: one that can run inside its planes makes the nest one launch.
         MoveLoopIntoMapGated(target="gpu").apply_pass(sdfg, {})
-    # Before the offload decides what a kernel can own: a buffer sized per iteration by data is allocated by the host.
-    BoundDataDependentExtents().apply_pass(sdfg, {})
-    # A compaction's mask and rank buffers span its iteration space, which can exceed the device.
-    ChunkStreamCompaction(block=GPU_BLOCK, schedule=dtypes.ScheduleType.Default).apply_pass(sdfg, {})
-    apply_gpu_storage(sdfg)
-    # A map over a few blocks is no kernel: sequential before the offload, it stays a host map, and the maps in its
-    # body are the kernels, each with a full grid.
-    for entry in small_maps(sdfg):
-        entry.map.schedule = dtypes.ScheduleType.Sequential
-    # One validation for the whole offload, at the end.
-    sdfg.apply_gpu_transformations(validate=False, simplify=False)
-    SimplifyPass(pass_options={"FuseStates.aggressive_merges": True}).apply_pass(sdfg, {})
+
+
+def specialize_after_offload(sdfg: SDFG, tile_programs: bool) -> None:
+    """The GPU rewrites of :func:`offload_to_gpu` that read the kernels the device move made, block sizes included."""
     # A host block map whose body the offload left as one kernel map: one launch over both, not one per block.
     rejoin_block_maps(sdfg)
     # After the offload, which makes nested scopes Sequential, and before the block size, which skips a kernel holding
@@ -705,8 +731,6 @@ def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = Fal
     # Sized by the block just chosen: a scatter kernel covers enough elements per block for its private copy
     if not tile_programs:
         CoarsenScatterKernels().apply_pass(sdfg, {})
-    if validate:
-        sdfg.validate()
 
 
 def assert_offloaded(sdfg: SDFG) -> None:
@@ -763,23 +787,29 @@ def codegen_aids(sdfg: SDFG, device: dtypes.DeviceType) -> None:
         IfConvertParallelMapBodies().apply_pass(sdfg, {})
 
 
-def finalize_for_target(sdfg: SDFG, target: str = "cpu", validate: bool = False) -> SDFG:
-    """Apply the performance tail to a canonicalized ``sdfg``, in place: fast library implementations (expanded at
-    codegen) and transient storage."""
+def finalize_for_target(sdfg: SDFG, target: str = "cpu", validate: bool = False, specialize: bool = True) -> SDFG:
+    """Apply the performance tail to a canonicalized ``sdfg``, in place: the target's specialization, fast library
+    implementations (expanded at codegen) and transient storage.
+
+    :param specialize: ``False`` yields the unspecialized form: default schedules (top-level maps parallel, nested
+                       ones sequential), the fast library implementations and the transient storage, with no CPU or
+                       GPU specialization pass, so an array scatter stays a WCR the code generator lowers to
+                       atomics. On the GPU, offload with the same flag (:func:`offload_to_gpu`).
+    """
     if target not in TARGET_DEVICE:
         raise ValueError(f"target must be one of {sorted(TARGET_DEVICE)}; got {target!r}")
     device = TARGET_DEVICE[target]
     with equalized(sdfg):
-        if device == dtypes.DeviceType.CPU:
+        if specialize and device == dtypes.DeviceType.CPU:
             unroll_short_loops(sdfg)  # the GPU path ran it before its offload
-        finalize_stages(sdfg, device)
+        finalize_stages(sdfg, device, specialize)
     if validate:
         assert_no_nested_parallel_maps(sdfg, device)
         sdfg.validate()
     return sdfg
 
 
-def finalize_stages(sdfg: SDFG, device: dtypes.DeviceType) -> None:
+def finalize_stages(sdfg: SDFG, device: dtypes.DeviceType, specialize: bool = True) -> None:
     """The stages of :func:`finalize_for_target`, for the ``device`` it resolved."""
     if device == dtypes.DeviceType.GPU:
         assert_offloaded(sdfg)
@@ -787,25 +817,10 @@ def finalize_stages(sdfg: SDFG, device: dtypes.DeviceType) -> None:
     FuseStates(aggressive_merges=True, order_array_seeds=True).apply_pass(sdfg, {})
 
     # Schedules before the library selection, which follows them.
-    if device == dtypes.DeviceType.CPU:
-        # While canonicalization's maps are still Default: a demoted level map's plane maps are decided top-level.
-        demote_strided_level_maps(sdfg)
-        # A sequential loop over maps of one lane axis becomes one parallel map over it, the loop inside
-        InterchangeLoopsIntoLaneMaps().apply_pass(sdfg, {})
+    if specialize:
+        specialize_schedules(sdfg, device)
     else:
-        # A row loop over a kernel whose dependences all lie on one diagonal: one kernel over the diagonals instead
-        SkewLoopIntoDiagonalMap().apply_pass(sdfg, {})
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
-
-    # The target's specialization, before the library selection reads its schedules. Both are idempotent.
-    if device == dtypes.DeviceType.GPU:
-        gpu_specialize_offloaded(sdfg)
-    else:
-        cpu_specialize(sdfg, validate=False)
-        codegen_aids(sdfg, device)
-        # The CPU lowering of a lifted stream compaction: per-block counts and ordered per-block writes instead of
-        # the mask and rank buffers. After the stage, whose tests read the device-neutral three-phase form.
-        ChunkStreamCompaction().apply_pass(sdfg, {})
 
     # ``X = X + T`` onto the contraction writing ``T``: once on the lifted nodes, once on the BLAS nodes the
     # selection specializes them to, before either expands to a call.
@@ -820,13 +835,11 @@ def finalize_stages(sdfg: SDFG, device: dtypes.DeviceType) -> None:
     # the threads of a parallel map share.
     SplitMapLocalTransients().apply_pass(sdfg, {})
     finalize_transient_storage(sdfg, device)
-    # Once storage and lifetimes are final, and before the parallel-region hoist reads dependences by name.
-    if device == dtypes.DeviceType.CPU:
+    if specialize and device == dtypes.DeviceType.CPU:
+        # Once storage and lifetimes are final, and before the parallel-region hoist reads dependences by name.
         MinimizeTransients().apply_pass(sdfg, {})
-
-    # One OpenMP team per sequential loop instead of one per trip
-    if device == dtypes.DeviceType.CPU:
-        # Strip-mining takes the carried nests it can tile: one worksharing construct outside the carry.
+        # One OpenMP team per sequential loop instead of one per trip. Strip-mining takes the carried nests it can
+        # tile: one worksharing construct outside the carry.
         tiled = StripMineInterchange().apply_pass(sdfg, {})
         if HoistParallelRegion().apply_pass(sdfg, {}) is not None or tiled is not None:
             infer_types.infer_connector_types(sdfg)
@@ -834,3 +847,27 @@ def finalize_stages(sdfg: SDFG, device: dtypes.DeviceType) -> None:
     # anti-dependence prologue, an outlined team, an if-conversion's branches, an expansion's transposes ahead of its
     # GEMM. The GPU lane barriers are side effects and keep their states apart.
     FuseStates(aggressive_merges=True, order_array_seeds=True).apply_pass(sdfg, {})
+
+
+def specialize_schedules(sdfg: SDFG, device: dtypes.DeviceType) -> None:
+    """The target's specialization passes of :func:`finalize_stages`, which decide the schedules the library
+    selection then reads."""
+    if device == dtypes.DeviceType.CPU:
+        # While canonicalization's maps are still Default: a demoted level map's plane maps are decided top-level.
+        demote_strided_level_maps(sdfg)
+        # A sequential loop over maps of one lane axis becomes one parallel map over it, the loop inside
+        InterchangeLoopsIntoLaneMaps().apply_pass(sdfg, {})
+    else:
+        # A row loop over a kernel whose dependences all lie on one diagonal: one kernel over the diagonals instead
+        SkewLoopIntoDiagonalMap().apply_pass(sdfg, {})
+        infer_types.set_default_schedule_and_storage_types(sdfg, None)
+
+    # Both specializations are idempotent.
+    if device == dtypes.DeviceType.GPU:
+        gpu_specialize_offloaded(sdfg)
+    else:
+        cpu_specialize(sdfg)
+        codegen_aids(sdfg, device)
+        # The CPU lowering of a lifted stream compaction: per-block counts and ordered per-block writes instead of
+        # the mask and rank buffers. After the stage, whose tests read the device-neutral three-phase form.
+        ChunkStreamCompaction().apply_pass(sdfg, {})

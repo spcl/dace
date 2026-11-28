@@ -5,9 +5,13 @@ import numpy as np
 import pytest
 
 import dace
+from dace.properties import CodeBlock
 from dace.sdfg.graph import SubgraphView
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import helpers as xfh
 from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.passes.canonicalize.finalize import unroll_short_loops
+from dace.transformation.passes.canonicalize.pipeline import run_structural_cleanup
 from dace.transformation.passes.fold_constant_tables import FoldConstantTables, read_constant_tables
 
 N = 8
@@ -111,9 +115,141 @@ def test_a_literal_read_of_a_table_on_an_edge_becomes_its_value():
     assert edge.data.assignments == {"k": str(TABLE[3]), "n": "table[i]"}
 
 
+# Reproducer: an unrolled copy read a table at a literal expression and kept the table (CloudSC iphase, ault 926828)
+def test_a_read_at_a_literal_expression_becomes_its_value():
+    """An unrolled CloudSC species loop reads ``iphase[4 - 1]`` in its branch conditions: the index is a literal, so
+    the read is the element; ``iphase`` and ``imelt`` stayed tables read in every copy."""
+    sdfg = dace.SDFG("table_read_at_expression")
+    sdfg.add_constant("table", np.array(TABLE, dtype=np.int32))
+    first = sdfg.add_state(is_start_block=True)
+    edge = sdfg.add_edge(
+        first, sdfg.add_state(), dace.InterstateEdge(assignments={"k": "table[4 - 1]", "n": "table[i - 1]"})
+    )
+
+    assert read_constant_tables(sdfg) == 1
+
+    assert edge.data.assignments == {"k": str(TABLE[3]), "n": "table[i - 1]"}
+
+
+def test_a_two_dimensional_literal_table_becomes_a_constant_of_its_shape():
+    sdfg = dace.SDFG("table_2d")
+    sdfg.add_array("grid", [2, 3], dace.int32, transient=True)
+    sdfg.add_array("out", [2, 3], dace.int32)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    table = fill.add_write("grid")
+    for i in range(2):
+        for j in range(3):
+            tasklet = fill.add_tasklet(f"set_{i}_{j}", {}, {"o"}, f"o = {10 * i + j}")
+            fill.add_edge(tasklet, "o", table, None, dace.Memlet(f"grid[{i}, {j}]"))
+    use = sdfg.add_state_after(fill, "use")
+    use.add_mapped_tasklet(
+        "copy",
+        {"i": "0:2", "j": "0:3"},
+        {"t": dace.Memlet("grid[i, j]")},
+        "o = t",
+        {"o": dace.Memlet("out[i, j]")},
+        external_edges=True,
+    )
+
+    assert Pipeline([FoldConstantTables()]).apply_pass(sdfg, {})
+
+    expected = np.array([[0, 1, 2], [10, 11, 12]], dtype=np.int32)
+    assert np.array_equal(sdfg.constants["grid"], expected)
+    out = np.zeros((2, 3), dtype=np.int32)
+    sdfg(out=out)
+    assert np.array_equal(out, expected)
+
+
+def melt_species_loop(named_by_destination: bool) -> dace.SDFG:
+    """CloudSC's melt loop: ``for jm in range(5): if iphase[jm] == 2: q[imelt[jm]] += 1``, the guard read through a
+    copy into a scalar, its memlet naming the table or the scalar; ``imelt`` names vapour's partner ``-99``, which only
+    a dead branch reads."""
+    sdfg = dace.SDFG("melt_species")
+    sdfg.add_array("q", [5], dace.float64)
+    for name, values in (("iphase", TABLE), ("imelt", (1, 2, 3, 2, -99))):
+        sdfg.add_array(name, [5], dace.int32, transient=True)
+        sdfg.add_constant(name, np.array(values, dtype=np.int32), sdfg.arrays[name])
+    sdfg.add_scalar("phase", dace.int32, transient=True)
+    sdfg.add_symbol("jmelt", dace.int32)
+    loop = LoopRegion("species", "jm < 5", "jm", "jm = 0", "jm = jm + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    read = loop.add_state("read_phase", is_start_block=True)
+    copy = (
+        dace.Memlet(data="phase", subset="0", other_subset="jm") if named_by_destination else dace.Memlet("iphase[jm]")
+    )
+    read.add_nedge(read.add_read("iphase"), read.add_write("phase"), copy)
+    melts = ConditionalBlock("melts")
+    loop.add_node(melts)
+    loop.add_edge(read, melts, dace.InterstateEdge())
+    body = ControlFlowRegion("melt_body", sdfg=sdfg)
+    melts.add_branch(CodeBlock("phase == 2"), body)
+    pick = body.add_state("pick", is_start_block=True)
+    add = body.add_state("add")
+    body.add_edge(pick, add, dace.InterstateEdge(assignments={"jmelt": "imelt[jm]"}))
+    tasklet = add.add_tasklet("add", {"a"}, {"b"}, "b = a + 1.0")
+    add.add_edge(add.add_read("q"), None, tasklet, "a", dace.Memlet("q[jmelt]"))
+    add.add_edge(tasklet, "b", add.add_write("q"), None, dace.Memlet("q[jmelt]"))
+    return sdfg
+
+
+# Reproducer: cloudsc_monolith's CPU canon failed to compile, ``Memlet subset negative out-of-bounds`` at
+# ``zqxfg[__i0_lane, -99, __i1_lane]``: the unrolled melt copy of vapour read ``imelt[4] = -99`` under a guard
+# ``iphase[4] == 2`` read through a scalar, which nothing folded, so the dead copy stayed
+@pytest.mark.parametrize("named_by_destination", [False, True])
+def test_an_unrolled_copy_whose_table_guard_is_false_goes_with_its_out_of_bounds_index(named_by_destination: bool):
+    sdfg = melt_species_loop(named_by_destination)
+    unroll_short_loops(sdfg)
+    run_structural_cleanup(sdfg)
+    sdfg.validate()
+    q = np.zeros(5)
+    sdfg(q=q)
+    assert np.array_equal(q, [0.0, 0.0, 2.0, 0.0, 0.0])
+
+
+@dace.program
+def nested_melt(q: dace.float64[5, N]):
+    iphase = np.empty((5,), dtype=np.int32)
+    imelt = np.empty((5,), dtype=np.int32)
+    iphase[0] = 1
+    iphase[1] = 2
+    iphase[2] = 1
+    iphase[3] = 2
+    iphase[4] = 0
+    imelt[0] = 1
+    imelt[1] = 2
+    imelt[2] = 3
+    imelt[3] = 2
+    imelt[4] = -99
+    for i in dace.map[0:N]:
+        for jm in range(5):
+            if iphase[jm] == 2:
+                jmelt = imelt[jm]
+                q[jmelt, i] = q[jmelt, i] + 1.0
+
+
+# Reproducer: the structural cleanup folded the guards of a nested SDFG (``0 == 2``) and the indices under them
+# (``q[-99, i]``) but pruned dead branches of the outermost SDFG only
+def test_a_nested_copy_whose_guard_folds_false_is_pruned_with_its_out_of_bounds_index():
+    sdfg = nested_melt.to_sdfg(simplify=True)
+    FoldConstantTables().apply_pass(sdfg, {})
+    unroll_short_loops(sdfg)
+    run_structural_cleanup(sdfg)
+    sdfg.validate()
+    q = np.zeros((5, N))
+    sdfg(q=q)
+    want = np.zeros((5, N))
+    want[2] = 2.0
+    assert np.array_equal(q, want)
+
+
 if __name__ == "__main__":
     test_a_literal_table_becomes_a_constant_and_computes_the_same(False)
     test_a_literal_table_becomes_a_constant_and_computes_the_same(True)
     test_an_outlined_reader_of_the_constant_still_compiles_and_computes_the_same()
     test_a_table_written_again_stays_a_container()
     test_a_literal_read_of_a_table_on_an_edge_becomes_its_value()
+    test_a_read_at_a_literal_expression_becomes_its_value()
+    test_a_two_dimensional_literal_table_becomes_a_constant_of_its_shape()
+    test_an_unrolled_copy_whose_table_guard_is_false_goes_with_its_out_of_bounds_index(False)
+    test_an_unrolled_copy_whose_table_guard_is_false_goes_with_its_out_of_bounds_index(True)
+    test_a_nested_copy_whose_guard_folds_false_is_pruned_with_its_out_of_bounds_index()

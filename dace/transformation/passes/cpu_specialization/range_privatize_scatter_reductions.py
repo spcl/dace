@@ -838,7 +838,7 @@ def range_private_accumulators(state: SDFGState, map_entry: nodes.MapEntry) -> d
     out = {}
     for edge in state.out_edges(state.exit_node(map_entry)):
         name = edge.data.data
-        if edge.data.wcr is None or name is None or name in out or name in read:
+        if edge.data.wcr is None or edge.data.wcr_nonatomic or name is None or name in out or name in read:
             continue
         desc = state.sdfg.arrays[name]
         if desc.may_alias or desc.lifetime == dtypes.AllocationLifetime.External:

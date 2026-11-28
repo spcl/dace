@@ -44,7 +44,7 @@ from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_expr
 from dace.sdfg.propagation import propagate_memlet
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.loop_specialization import (
@@ -54,6 +54,16 @@ from dace.transformation.passes.loop_specialization import (
 )
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
 from dace.transformation.transformation import explicit_cf_compatible
+
+
+def attached(block: ControlFlowBlock, sdfg: SDFG) -> bool:
+    """Whether ``block`` and every region around it are still nodes of their parents, up to ``sdfg``."""
+    while block is not sdfg:
+        parent = block.parent_graph
+        if parent is None or block not in parent.nodes():
+            return False
+        block = parent
+    return True
 
 
 @dataclass(slots=True)
@@ -124,8 +134,8 @@ class ParallelizeUnderConstraint(ppl.Pass):
             for loop in list(sd.all_control_flow_regions(recursive=True)):
                 if not (isinstance(loop, LoopRegion) and loop.loop_variable):
                     continue
-                parent = loop.parent_graph
-                if parent is None or loop not in parent.nodes():
+                # A loop inside a loop versioned above sits in the copy left behind, no longer in the SDFG
+                if not attached(loop, sd):
                     continue
                 refusal = None if refusals is None else refusals.get(loop)
                 if (

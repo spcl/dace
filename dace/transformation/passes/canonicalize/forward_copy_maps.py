@@ -170,14 +170,20 @@ def ordered(state: SDFGState, found: CopyMap, roots: list[MultiConnectorEdge]) -
     return True
 
 
-def state_local(sdfg: SDFG, name: str) -> bool:
-    """Whether every access node of ``name`` is the only one of its state and is written whole there, so no value of
-    it flows from one state to another."""
-    whole = subsets.Range.from_array(sdfg.arrays[name])
+def access_nodes_by_state(sdfg: SDFG) -> dict[str, dict[SDFGState, list[nodes.AccessNode]]]:
+    """Every access node of ``sdfg``'s own states, by data name and then by state (in state order)."""
+    held: dict[str, dict[SDFGState, list[nodes.AccessNode]]] = {}
     for state in sdfg.states():
-        held = [n for n in state.data_nodes() if n.data == name]
-        if not held:
-            continue
+        for node in state.data_nodes():
+            held.setdefault(node.data, {}).setdefault(state, []).append(node)
+    return held
+
+
+def state_local(sdfg: SDFG, name: str, by_state: dict[SDFGState, list[nodes.AccessNode]]) -> bool:
+    """Whether every access node of ``name`` (``by_state``, from ``access_nodes_by_state``) is the only one of its
+    state and is written whole there, so no value of it flows from one state to another."""
+    whole = subsets.Range.from_array(sdfg.arrays[name])
+    for state, held in by_state.items():
         if len(held) != 1:
             return False
         if not any(
@@ -275,14 +281,20 @@ class ForwardCopyMaps(ppl.Pass):
     @staticmethod
     def apply_to_sdfg(sdfg: SDFG) -> int:
         named = control_flow_reads(sdfg)
+        held = access_nodes_by_state(sdfg)
         candidates = [
             name
             for name, desc in sdfg.arrays.items()
-            if desc.transient and type(desc) is data.Array and name not in named and state_local(sdfg, name)
+            if desc.transient
+            and type(desc) is data.Array
+            and name not in named
+            and state_local(sdfg, name, held.get(name, {}))
         ]
         forwarded = 0
         for name in candidates:
-            forwarded += sum(forward_in(sdfg, state, name) for state in sdfg.states())
-            if not any(n.data == name for st in sdfg.states() for n in st.data_nodes()):
+            # Forwarding removes nodes only, so the states that held ``name`` are the only ones left to check
+            states = list(held.get(name, {}))
+            forwarded += sum(forward_in(sdfg, state, name) for state in states)
+            if not any(n.data == name for st in states for n in st.data_nodes()):
                 sdfg.remove_data(name, validate=False)
         return forwarded

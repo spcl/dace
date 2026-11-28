@@ -394,11 +394,7 @@ def test_index_functions_defined_in_every_file():
 
     # NOTE: this deliberately does NOT assert that some index function is re-emitted across two files.
     # Device code carries no ``<array>_idx`` helpers at all (the .cu file defines none), so the .cpp and
-    # the .cu can never share one and such an assertion is unsatisfiable here rather than a regression
-    # guard. The per-file re-emission mechanism is guarded where it is actually observable -- across the
-    # per-nest host TUs -- by ``test_split_readable_index_helpers_are_per_tu`` in
-    # tests/codegen/split_nsdfg_translation_units_test.py, which asserts every TU that USES ``A_idx``
-    # also DEFINES it exactly once.
+    # the .cu can never share one and such an assertion is unsatisfiable here rather than a regression guard.
 
 
 @restores_implementation

@@ -159,9 +159,45 @@ def test_a_program_using_openblas_defers_its_threads_to_openmp():
     assert "dace::blas::DeferOpenBlasThreadsToOpenMP();" in code
 
 
+def mapped_openblas() -> ctypes.CDLL:
+    with open("/proc/self/maps", encoding="utf-8") as maps:
+        paths = sorted(dict.fromkeys(line.split()[-1] for line in maps if "/" in line and "libopenblas" in line))
+    assert paths, "the OpenBLAS program mapped no libopenblas"
+    return ctypes.CDLL(paths[0])
+
+
+# Reproducer: the OpenBLAS pin outlived its program, and children the host forked later inherited one thread
+def test_a_finalized_program_gives_openblas_its_thread_count_back():
+    """The pin to one thread lasts the program's lifetime: its exit restores the count the process had."""
+    assert _openmp_runtime_loadable(), "OpenMP runtime (libomp/libgomp) not loadable"
+    prev = Gemm.default_implementation
+    Gemm.default_implementation = "OpenBLAS"
+    try:
+
+        @dace.program
+        def restoring_gemm(A: dace.float64[32, 24], B: dace.float64[24, 16]):
+            return A @ B
+
+        program = restoring_gemm.to_sdfg().compile()
+    finally:
+        Gemm.default_implementation = prev
+    library = mapped_openblas()
+    library.openblas_set_num_threads(3)
+    before = library.openblas_get_num_threads()
+    A = np.random.rand(32, 24)
+    B = np.random.rand(24, 16)
+    assert np.allclose(program(A=A, B=B), A @ B)
+    during = library.openblas_get_num_threads()
+    program.finalize()
+    if library.openblas_get_parallel() == 1:
+        assert during == 1, "a pthreads OpenBLAS ran beside the OpenMP team"
+    assert library.openblas_get_num_threads() == before, "the program's exit left OpenBLAS at its pinned count"
+
+
 if __name__ == "__main__":
     test_some_blas_environment_detected_when_a_blas_is_present()
     test_openblas_single_library_is_detected()
     test_openblas_threading_flavor_is_probed_and_never_fatal()
     test_gemm_compiles_and_runs_through_openblas()
     test_a_program_using_openblas_defers_its_threads_to_openmp()
+    test_a_finalized_program_gives_openblas_its_thread_count_back()

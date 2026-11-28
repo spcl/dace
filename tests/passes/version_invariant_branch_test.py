@@ -106,7 +106,37 @@ def test_a_branch_on_a_condition_the_loop_changes_is_not_versioned():
     assert ParallelizeUnderConstraint().apply_pass(sdfg, {}) is None
 
 
+@dace.program
+def flag_stores_shared_around_a_loop(flag: dace.int32, a: dace.float64[N, M], v: dace.float64[4], b: dace.float64[N]):
+    for i in range(N):
+        if flag:
+            v[1] = 0.002 * a[i, 0]
+        for k in range(M):
+            b[i] = b[i] + v[1] * a[i, k]
+
+
+# Reproducer: the inner loop of a loop versioned before it was probed where the versioning left it, outside the SDFG
+# (qe_vexx_k after SplitFlatIterators nested a loop in a new one; KeyError)
+def test_a_loop_inside_a_versioned_loop_is_not_probed_after_it():
+    sdfg = flag_stores_shared_around_a_loop.to_sdfg(simplify=True)
+    assert ParallelizeUnderConstraint().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    rng = np.random.default_rng(2)
+    for flag in (0, 1):
+        a = rng.standard_normal((6, 5))
+        v, b = rng.standard_normal(4), np.zeros(6)
+        v_ref, b_ref = v.copy(), b.copy()
+        for i in range(6):
+            if flag:
+                v_ref[1] = 0.002 * a[i, 0]
+            for k in range(5):
+                b_ref[i] = b_ref[i] + v_ref[1] * a[i, k]
+        sdfg(flag=flag, a=a, v=v, b=b, N=6, M=5)
+        assert np.allclose(b, b_ref) and np.allclose(v, v_ref), flag
+
+
 if __name__ == "__main__":
     test_a_loop_storing_only_under_an_invariant_flag_is_versioned_on_it()
     test_a_loop_in_a_nested_sdfg_is_versioned_in_its_own_sdfg()
     test_a_branch_on_a_condition_the_loop_changes_is_not_versioned()
+    test_a_loop_inside_a_versioned_loop_is_not_probed_after_it()

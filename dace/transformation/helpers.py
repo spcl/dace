@@ -2103,9 +2103,47 @@ def small_map_axes(state: SDFGState, map_entry: nodes.MapEntry, resolver: Symbol
     # Only an extent over the SDFG's SMALL names needs the facts at the map, which cost a scope walk per map
     small = resolver.sdfg_small(state.sdfg)
     if not any(not extent.is_number and {str(free) for free in extent.free_symbols} <= small for extent in extents):
-        return [bool(extent.is_number and extent < SMALL_CONSTANT_EXTENT) for extent in extents]
-    facts = resolver.facts_at(state, map_entry)
-    return [symbolic.is_small_extent(extent, facts) for extent in extents]
+        axes = [bool(extent.is_number and extent < SMALL_CONSTANT_EXTENT) for extent in extents]
+    else:
+        facts = resolver.facts_at(state, map_entry)
+        axes = [symbolic.is_small_extent(extent, facts) for extent in extents]
+    indexed = small_dimension_params(state, map_entry, small)
+    return [axis or param in indexed for axis, param in zip(axes, map_entry.map.params)]
+
+
+def small_dimension_params(state: SDFGState, map_entry: nodes.MapEntry, small: AbstractSet[str]) -> dict[str, set[str]]:
+    """The parameters of ``map_entry`` that an edge at the map's boundary reads at ``param + c`` (``c`` the same in
+    every iteration, such as a Fortran lower bound) in a dimension whose size names only ``small`` symbols or is a
+    literal below :data:`SMALL_CONSTANT_EXTENT`, each with the symbols of those sizes. An access is in bounds, so such a
+    parameter takes no more values than the size: ICON's block maps over ``start_blk:end_blk``, read from data, index
+    the ``nblks`` dimension of their fields (``p_prog_w[..., jb]``).
+
+    shortcut: a dynamic memlet counts too (a nested SDFG's accesses all propagate as dynamic), although an access
+    under a condition bounds only the iterations that take it; the answer picks a schedule, never the result."""
+    params = set(map_entry.map.params)
+    found: dict[str, set[str]] = {}
+    for edge in [*state.out_edges(map_entry), *state.in_edges(state.exit_node(map_entry))]:
+        memlet = edge.data
+        if memlet.is_empty() or memlet.data not in state.sdfg.arrays:
+            continue
+        shape = state.sdfg.arrays[memlet.data].shape
+        ranges = memlet.subset.ndrange()
+        if len(ranges) != len(shape):
+            continue
+        for (begin, end, step), size in zip(ranges, shape):
+            begin = symbolic.sympy.sympify(as_expr(begin))
+            read = {str(free): free for free in begin.free_symbols}
+            hits = params & set(read)
+            if len(hits) != 1:
+                continue
+            (param,) = hits
+            if read[param] in (begin - read[param]).free_symbols:
+                continue
+            size = symbolic.sympy.sympify(as_expr(size))
+            names = {str(free) for free in size.free_symbols}
+            if (size.is_number and size < SMALL_CONSTANT_EXTENT) or (names and names <= small):
+                found.setdefault(param, set()).update(names)
+    return found
 
 
 def isolate_small_map_axes(

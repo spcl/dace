@@ -9,9 +9,10 @@ import dace
 from dace import dtypes, symbolic
 from dace.codegen import cpf
 from dace.sdfg.utils import specialize_symbols
+from dace.transformation.helpers import small_dimension_params
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.cpu_specialization.demote_level_maps import block_params, rejoin_block_maps
+from dace.transformation.passes.cpu_specialization.demote_level_maps import rejoin_block_maps
 
 N = dace.symbol("N")
 
@@ -54,8 +55,10 @@ def levels_offloaded(small: bool) -> dace.SDFG:
 
 
 def test_a_block_dimension_of_a_map_without_inner_maps_stays_in_the_one_kernel():
-    """ICON's ``jb`` x ``jk`` with no map inside is all parallelism: one kernel over both, not a host loop over the
-    blocks launching a kernel each (velocity_tendencies left a MapFusion buffer in host memory between them)."""
+    """ICON's ``jb`` x ``jk`` with no map inside is one kernel, not a host loop over the blocks launching a kernel each
+    (velocity_tendencies left a MapFusion buffer in host memory between them). ``jb`` indexes the SMALL ``NB``
+    dimension, so its ``lo:hi`` is as small as ``NB``: it leaves the grid for a sequential map inside the kernel, as a
+    ``0:NB`` block axis does."""
     from dace.sdfg.scope import is_devicelevel_gpu
 
     sdfg = levels_offloaded(small=True)
@@ -68,7 +71,14 @@ def test_a_block_dimension_of_a_map_without_inner_maps_stays_in_the_one_kernel()
     ]
     assert not hosts, "a host map around the kernel"
     assert len(kernels(sdfg)) == 1
-    assert {"lo", "hi"} <= {str(free) for free in kernels(sdfg)[0].map.range.free_symbols}
+    (kernel,) = kernels(sdfg)
+    assert kernel.map.params == ["jk"]
+    inner = [
+        entry
+        for entry, state in sdfg.all_nodes_recursive()
+        if isinstance(entry, dace.nodes.MapEntry) and is_devicelevel_gpu(state.sdfg, state, entry)
+    ]
+    assert [(entry.map.params, entry.map.schedule) for entry in inner] == [(["jb"], dtypes.ScheduleType.Sequential)]
 
 
 def test_a_block_dimension_of_undeclared_scale_stays_in_the_grid():
@@ -225,7 +235,7 @@ def test_a_block_index_read_through_an_approximated_bound_is_found():
         memlet=dace.Memlet(data="A", subset=dace.subsets.Range([(bound, bound, 1), (0, K - 1, 1)])),
     )
     state.add_nedge(tasklet, exit_, dace.Memlet())
-    assert block_params(state, entry, {"NB"}) == {"jb": {"NB"}}
+    assert small_dimension_params(state, entry, {"NB"}) == {"jb": {"NB"}}
 
 
 def test_a_host_block_map_around_one_kernel_map_becomes_one_kernel():

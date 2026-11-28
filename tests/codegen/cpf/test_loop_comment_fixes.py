@@ -91,6 +91,22 @@ def test_a_scatter_through_an_index_array_still_asks_for_no_repeated_values():
     first = class_lines(rendered(scatter, "cpf_comment_scatter"))[0]
     assert "(an index array without repeated values)" in first, first
     assert "same elements" not in first, first
+    assert "reads an element another one writes" not in first, first
+
+
+# Reproducer: the unknown note of a scatter that also reads its array gave a write-only condition (permute_inplace, sptrsv_level, CPF E8)
+def test_a_scatter_that_reads_its_own_array_asks_for_no_read_of_another_iterations_write():
+    """``a[p[i]] = a[q[i]]`` races even with ``p`` and ``q`` permutations: distinct writes alone do not suffice."""
+
+    @dace.program
+    def permute_inplace(a: dace.float64[N], p: dace.int64[N], q: dace.int64[N]):
+        for i in range(N):
+            a[p[i]] = a[q[i]]
+
+    first = class_lines(rendered(permute_inplace, "cpf_comment_permute_inplace"))[0]
+    assert first.startswith("// unknown"), first
+    assert "no two iterations write the same element" in first, first
+    assert "no iteration reads an element another one writes" in first, first
 
 
 # Reproducer: CPF loop comments: name a write that does not move with the loop and a read of earlier ite... (63eed8dd1f)
@@ -378,6 +394,7 @@ if __name__ == "__main__":
     test_an_unproven_loop_over_a_few_iterations_is_unknown_not_sequential()
     test_a_conditional_write_to_a_fixed_element_says_every_iteration_writes_it()
     test_a_scatter_through_an_index_array_still_asks_for_no_repeated_values()
+    test_a_scatter_that_reads_its_own_array_asks_for_no_read_of_another_iterations_write()
     test_a_read_of_what_earlier_iterations_write_is_named_as_such()
     test_only_the_loop_that_shares_the_accumulator_is_a_reduction()
     test_the_header_lists_every_reduction_of_a_loop()

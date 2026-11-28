@@ -47,7 +47,7 @@ N = dace.symbol("N")
 M = dace.symbol("M")
 
 
-def render_c(program, name: str, simplify: bool = True):
+def render_c(program, name: str, simplify: bool = True, index_helpers: bool = False):
     """``(sdfg, code)`` for a ``@dace.program`` rendered as C under its own kernel name.
 
     The SDFG returned is the PREPARED one CPF rendered: expanding a library node can introduce an
@@ -55,7 +55,7 @@ def render_c(program, name: str, simplify: bool = True):
     """
     sdfg = program.to_sdfg(simplify=simplify)
     sdfg.name = name
-    rendering = render_sdfg(sdfg, language="c")
+    rendering = render_sdfg(sdfg, language="c", index_helpers=index_helpers)
     return rendering.sdfg, rendering.code
 
 
@@ -159,7 +159,7 @@ def test_two_dimensional_index_helper_carries_the_stride():
     body: an argument cannot re-associate into the stride expression, and an index wide enough to
     overflow int32 is widened at the call rather than inside arithmetic it was never evaluated in.
     """
-    sdfg, code = render_c(c_transpose_add, "mprc_transpose")
+    sdfg, code = render_c(c_transpose_add, "mprc_transpose", index_helpers=True)
     assert "#pragma omp parallel for" in code
     helper = re.search(
         r"^static inline int64_t a_idx\((int64_t i0, int64_t i1[^)]*)\) "

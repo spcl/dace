@@ -15,6 +15,7 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.normalize_loop_and_map_origin import NormalizeLoopAndMapOrigin
 from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeLoopsAndMaps
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
 
@@ -425,6 +426,50 @@ def test_loop_whose_body_reassigns_its_start_symbol_is_left_unchanged(normalizer
     assert np.array_equal(a[2:12], np.arange(2, 12)) and np.all(a[:2] == -1)
 
 
+@dace.program
+def fortran_style_nest(A: dace.float64[N, N], s: dace.float64[N]):
+    for j in range(1, N):
+        for i in range(1, N):
+            A[i, j] = A[i, j - 1] * 0.5 + s[i]
+
+
+@pytest.mark.parametrize("target", ["cpu", "gpu"])
+def test_default_canonicalize_rebases_one_based_loops_to_zero(target):
+    """The default recipe rebases every 1-based loop and map (a Fortran ``1:n``) to begin at 0 on both targets,
+    so every later phase sees 0-based iteration spaces."""
+    n = 12
+    rng = np.random.default_rng(0)
+    a, s = rng.random((n, n)), rng.random(n)
+    expected = a.copy()
+    for j in range(1, n):
+        expected[1:, j] = expected[1:, j - 1] * 0.5 + s[1:]
+    sdfg = canonicalize(fortran_style_nest.to_sdfg(simplify=True), target=target)
+    begins = [r[0] for r in _map_ranges(sdfg)] + [loop_analysis.get_init_assignment(l) for l in _loops(sdfg)]
+    assert begins and all(b == 0 for b in begins), begins
+    if target == "cpu":
+        got = a.copy()
+        sdfg(A=got, s=s, N=n)
+        assert np.allclose(got, expected)
+
+
+# Reproducer: a rebased loop bound turned C integer division into true division, one trip more (QE vexx, ault 926768)
+def test_loop_bound_with_an_integer_division_keeps_its_trip_count():
+    """dace-fortran writes a ceiling division as ``i < (n + 255) / 256 + 1`` (C integer division, QE vexx's block
+    loop). Rebased, the bound folded to ``int_floor(n, 256) + 255.0 / 256``: one trip too many when 256 divides ``n``."""
+    sdfg = dace.SDFG("integer_division_bound")
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_array("A", [8], dace.int64)
+    loop = LoopRegion("blocks", "i < (n + 255) / 256 + 1", "i", "i = 1", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    tasklet = body.add_tasklet("mark", {}, {"out"}, "out = i")
+    body.add_edge(tasklet, "out", body.add_write("A"), None, dace.Memlet("A[i]"))
+    NormalizeLoopAndMapOrigin().apply_pass(sdfg, {})
+    a = np.zeros(8, dtype=np.int64)
+    sdfg(A=a, n=1024)
+    assert list(a) == [0, 1, 2, 3, 4, 0, 0, 0]
+
+
 if __name__ == "__main__":
     test_map_rebased_keeping_stride()
     test_map_value_preserving()
@@ -449,3 +494,6 @@ if __name__ == "__main__":
     test_map_whose_tasklet_assigns_the_parameter_is_left_unchanged()
     test_loop_whose_body_reassigns_its_start_symbol_is_left_unchanged(NormalizeLoopAndMapOrigin)
     test_loop_whose_body_reassigns_its_start_symbol_is_left_unchanged(NormalizeLoopsAndMaps)
+    test_default_canonicalize_rebases_one_based_loops_to_zero("cpu")
+    test_default_canonicalize_rebases_one_based_loops_to_zero("gpu")
+    test_loop_bound_with_an_integer_division_keeps_its_trip_count()

@@ -735,13 +735,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
                 )
             if parts is None:
                 return cpp.cpp_array_expr(state.sdfg, edge.data, framecode=self._frame)
-            return format_index_access(
-                parts.ptrname,
-                parts.fnname,
-                [str(index) for index in as_range(edge.data.subset).min_element()],
-                parts.extra,
-                parts.kept,
-            )
+            return format_index_access(parts, [str(index) for index in as_range(edge.data.subset).min_element()])
         return assigned_stream_expr(producer)
 
     def reads_unsynchronized_device_copy(self, state: SDFGState, node: nodes.Node) -> bool:
@@ -1069,6 +1063,16 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         declaration_stream: CodeIOStream,
         allocation_stream: CodeIOStream,
     ):
+        name = ptr(node.data, nodedesc, sdfg, self._frame)
+        slot = cpf_lowering.workspace_slot(name, node.data, nodedesc, nodedesc.dtype.ctype)
+        if (
+            slot is not None
+            and declaration_stream is allocation_stream
+            and not self._dispatcher.declared_arrays.has(name)
+        ):
+            # One statement where the declaration and the slot share a scope: ``T * t = (T *)(workspace + 0);``
+            declaration_stream = CodeIOStream()
+            slot = f"{nodedesc.dtype.ctype} * {slot}"
         dataname = self.declare_pointer_if_needed(sdfg, cfg, state_id, node, nodedesc, declaration_stream)
         arrsize_malloc = f"{sym2cpp(nodedesc.total_size)} * sizeof({nodedesc.dtype.ctype})"
         assert isinstance(nodedesc, (dt.Array, dt.Scalar))  # the only GPU_Global descriptors with ``pool``
@@ -1078,7 +1082,6 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         # call that needs more, freed at exit. The entry drains the device before it returns, so the next call never
         # races the last one's kernels.
         holder = self.persistent_device_holder(node.data, nodedesc)
-        slot = cpf_lowering.workspace_slot(dataname, node.data, nodedesc, nodedesc.dtype.ctype)
         if slot is not None:
             # A slot of the caller's workspace (``CarveTransientsFromWorkspace``): no allocation, nothing to free.
             allocation_stream.write(slot, cfg, state_id, node)

@@ -3,14 +3,15 @@
 Experimental "readable" CPU code generator (``compiler.cpu.implementation = experimental_readable``).
 
 Changes only how tasklets and array accesses are emitted: accesses go through a generated
-``<array>_idx(...)`` index function, tasklets whose connectors ``InlineTaskletConnectors`` inlined access
-arrays directly, and transients that only store literals are ``constexpr`` SDFG constants
+``<array>_idx(...)`` index function (a CPF unit writes the flat offset itself unless asked for the helpers),
+tasklets whose connectors ``InlineTaskletConnectors`` inlined access arrays directly, and transients that only store literals are ``constexpr`` SDFG constants
 (``PromoteConstantTransients``). The GPU
 generator emits device tasklets through the shared CPU instance, so this also applies inside kernels.
 """
 
 import ast
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import NamedTuple, Optional
 
@@ -59,6 +60,13 @@ SIMD_PRAGMA = re.compile(r"^\s*#pragma omp simd\b", re.MULTILINE)
 REDUCED_SECTION = re.compile(r"#pragma omp parallel\b.*?\breduction\([^:]+:\s*(\w+)\[([^:\]]+):([^\]]+)\]")
 
 
+#: The class-line note of a standalone range-privatized map (``CPUCodeGen.open_standalone_range_private``).
+RANGE_PRIVATE_NOTE = (
+    "; each thread holds a private copy of only the rows its chunk writes (range-private, see the lowering above), "
+    "or updates the shared rows atomically where those rows are too spread, combined after the loop"
+)
+
+
 def with_private_copies(text: str, header: CodeIOStream) -> str:
     """``text`` with, on its class line, what the thread pragma's array-section reduction costs: OpenMP gives every
     thread a private copy of the section and combines them after the loop, which an agent weighs against atomics."""
@@ -88,6 +96,8 @@ STANDALONE_DEVICE_INDEX_FUNCTION_QUALIFIER = "[[maybe_unused]] static __host__ _
 STANDALONE_DEVICE_SIZE_CONSTEVAL_QUALIFIER = "[[maybe_unused]] static __host__ __device__ consteval inline"
 # C has no constexpr functions; gcc and clang emit the same code for this and a macro at -O1 and up.
 STANDALONE_C_INDEX_FUNCTION_QUALIFIER = "static inline"
+# The 64-bit integer spellings a declared variable may carry.
+WIDE_INTEGER_CTYPES = frozenset({"int64_t", "uint64_t", "long long", "unsigned long long", "size_t", "long"})
 # Identifier tokens of code without an AST here; over-matching only costs a refusal.
 IDENTIFIER_TOKENS = re.compile(r"[A-Za-z_]\w*")
 # Declarator punctuation _declared_identifiers looks through (``double *p``, ``T &r``, ``vector<T> v``).
@@ -100,9 +110,9 @@ VALUE_SCALAR_STORAGES = (dtypes.StorageType.Register, dtypes.StorageType.Default
 
 
 def scalar_decl() -> str:
-    """Where a mutable scope scalar is declared, per ``codegen_params.scalar_decl``: ``eager`` (the default, ``T x;``
-    at the top of its scope), ``late`` (``T x;`` right before its first use) or ``late_fused`` (``T x = expr;``, the
-    declaration is the first write)."""
+    """Where a mutable scope scalar is declared, per ``codegen_params.scalar_decl``: ``eager`` (``T x;`` at the top of
+    its scope), ``late`` (``T x;`` right before its first use) or ``late_fused`` (the default: ``T x = expr;``, the
+    declaration is the first write, ``const T x = expr;`` when it is the only one)."""
     return Config.get("compiler", "cpu", "codegen_params", "scalar_decl")
 
 
@@ -293,26 +303,61 @@ def format_index_helper(qualifier: str, ctype: str, fnname: str, parameters: lis
 
 class IndexAccess(NamedTuple):
     """A registered ``<array>_idx`` helper and how to call it: ``kept`` are the positions of the indices it takes,
-    every index unless a CPF helper dropped the ones its body does not read."""
+    every index unless a CPF helper dropped the ones its body does not read. Without helpers (``fnname`` empty),
+    ``strides`` holds ``(position, stride)`` of each kept index, ``offset`` the constant part of the flat offset and
+    ``wide`` tells whether a name is declared with a 64-bit integer type, as the helper's ``int64_t`` parameters."""
 
     ptrname: str
     fnname: str
     ndim: int
     extra: list[str]
     kept: tuple[int, ...]
+    strides: tuple[tuple[int, sympy.Basic], ...] = ()
+    offset: sympy.Basic = sympy.Integer(0)
+    wide: Callable[[str], bool] = lambda name: False
 
 
-def format_index_access(
-    ptrname: str, fnname: str, indices: list[str | sympy.Basic], extra: list[str], kept: tuple[int, ...] | None = None
-) -> str:
+def wide_index(index: sympy.Basic, wide: Callable[[str], bool]) -> bool:
+    """Whether ``index`` computes in 64 bits already: it reads a 64-bit name and multiplies no two narrow ones, so
+    every operation has a 64-bit operand."""
+    narrow = {str(s) for s in index.free_symbols if not wide(str(s))}
+    if len(narrow) == len(index.free_symbols):
+        return False
+    for term in sympy.Add.make_args(sympy.expand(index)):
+        if sum(power for factor, power in term.as_powers_dict().items() if str(factor) in narrow) > 1:
+            return False
+    return True
+
+
+def inline_offset(info: IndexAccess, indices: list[str | sympy.Basic]) -> str:
+    """The flat offset the ``<array>_idx`` helper would return, written out: ``i * M + j``. The index leads each
+    product so the product computes in its 64-bit type; a narrow index is cast to ``int64_t`` first."""
+    terms: list[str] = []
+    for position, stride in info.strides:
+        index = symbolic.pystr_to_symbolic(indices[position])
+        if index == 0:
+            continue
+        printed = sym2cpp(index)
+        if stride == 1:
+            terms.append(printed)
+            continue
+        if not wide_index(index, info.wide):
+            printed = "(int64_t)" + (printed if index.is_Atom else f"({printed})")
+        factors = sorted(sympy.Mul.make_args(stride), key=lambda f: (not f.is_Number, str(f)))
+        terms.append(" * ".join([printed] + [sym2cpp(f) for f in factors if f != 1]))
+    if info.offset != 0:
+        terms.append(sym2cpp(info.offset))
+    return " + ".join(terms) or "0"
+
+
+def format_index_access(info: IndexAccess, indices: list[str | sympy.Basic]) -> str:
     """C++ ``ptr[fn(idx.., extra..)]`` access through a registered ``<array>_idx`` index function, passing the
-    indices at ``kept`` (all of them when ``None``)."""
-    passed = indices if kept is None else [indices[position] for position in kept]
-    call_args = [sym2cpp(symbolic.pystr_to_symbolic(ix)) for ix in passed] + list(extra)
-    if not fnname:
-        # The identity helper (a CPF unit's 1-D, unit-stride, zero-offset array) is not emitted: index directly.
-        return "%s[%s]" % (ptrname, call_args[0])
-    return "%s[%s(%s)]" % (ptrname, fnname, ", ".join(call_args))
+    indices at ``kept``; without a helper, ``ptr[offset]`` (:func:`inline_offset`)."""
+    if not info.fnname:
+        return "%s[%s]" % (info.ptrname, inline_offset(info, indices))
+    passed = [indices[position] for position in info.kept]
+    call_args = [sym2cpp(symbolic.pystr_to_symbolic(ix)) for ix in passed] + list(info.extra)
+    return "%s[%s(%s)]" % (info.ptrname, info.fnname, ", ".join(call_args))
 
 
 def index_parameter_names(ndim: int, extra_names: list[str]) -> list[str]:
@@ -402,7 +447,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         # was deferred by allocate_array is held here until the first tasklet that uses it is emitted
         # (see late_declarable_scalar / emit_pending_late_decls). ptrname -> declaration info. Empty in
         # the default ``eager`` mode, so the emit hook is a no-op and the output stays byte-identical.
-        self._late_pending: dict[str, dict] = {}
+        self._late_pending: dict[tuple[int, str], dict] = {}
         # Deferral-gate caches keyed by id() of frozen codegen-time objects; None means "not analysable".
         self._eager_alloc_scopes: dict[tuple[int, str], list] | None = None
         self._name_owners: dict[int, dict[str, set[int]] | None] = {}
@@ -491,10 +536,21 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         super()._generate_MapEntry(sdfg, cfg, dfg, state_id, node, function_stream, header)
         simd = SIMD_PRAGMA.search(header.getvalue()) is not None
         text = with_private_copies(self.with_not_parallelized(sdfg, cfg.state(state_id), node, text, simd), header)
+        # A standalone range-privatized map's loop is the body loop after its rebuild and pre-pass loops
+        plan = self._range_private_maps.get(node.map)
+        lead, body = "", header.getvalue()
+        if plan is not None and plan["standalone"]:
+            first, newline, notes = text.partition("\n")
+            text = f"{first}{RANGE_PRIVATE_NOTE}{newline}{notes}"
+            head = f"for (int64_t {plan['prefix']}_k = {plan['prefix']}_first;"
+            lead, sep, rest = body.partition(head)
+            body = sep + rest
+        if lead:
+            callsite_stream.write(lead, cfg, state_id, node)
         hint = cpf_lowering.hint_comment(text)
         if hint:
             callsite_stream.write(hint.rstrip("\n"), cfg, state_id, node)
-        callsite_stream.write(header.getvalue(), cfg, state_id, node)
+        callsite_stream.write(body, cfg, state_id, node)
 
     def with_not_parallelized(
         self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, text: str, simd: bool = False
@@ -638,7 +694,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if info is None or info.ndim != len(memlet.subset):
             return lvalue
         starts = [str(start) for start in memlet.subset.min_element()]
-        return format_index_access(info.ptrname, info.fnname, starts, info.extra, info.kept)
+        return format_index_access(info, starts)
 
     def block_types(self, cfg, state_id: int, node) -> dict[str, str]:
         """The C type of each container a tasklet's edges name, and of each sequential accumulator in scope."""
@@ -882,7 +938,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             return self.ptr(memlet.data, desc, sdfg)
         if len(indices) != info.ndim:
             return None
-        return format_index_access(info.ptrname, info.fnname, indices, info.extra, info.kept)
+        return format_index_access(info, indices)
 
     def allocate_array(
         self,
@@ -954,7 +1010,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         # The base aligned ``operator new[]``, with the count through an ``<array>_size`` helper when one
         # is worthwhile (_register_size_function).
         count = arrsize
-        if sdfg is not None and nodedesc is not None and data_name is not None:
+        if sdfg is not None and nodedesc is not None and data_name is not None and cpf_lowering.index_helpers():
             registered = self._register_size_function(data_name, nodedesc)
             if registered is not None:
                 fnname, call_args = registered
@@ -1056,9 +1112,9 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
 
     def _flush_generated_functions(self, function_stream, cfg, state_id, node) -> None:
         # Emit each registered helper once per output file, since many streams feed one unit. Host code
-        # keys on ``_current_tu_key`` (the frame .cpp, or a split nest's own unit); device code keys on the
-        # delegating GPU codegen, which owns the single .cu.
-        file_key = self._current_tu_key if self.calling_codegen is self else id(self.calling_codegen)
+        # keys on this generator (the frame .cpp); device code keys on the delegating GPU codegen, which owns
+        # the single .cu.
+        file_key = id(self.calling_codegen)
         # A stream belongs to one file: the legacy GPU codegen also hands its device stream to allocations it
         # dispatches without delegating, which would key that same file as host code and emit every helper twice.
         file_key = self._stream_file_keys.setdefault(function_stream, file_key)
@@ -1082,7 +1138,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         state: SDFGState = dfg
         # Only a writer can carry a fused ``T x = expr;``; a ``setzero`` scalar's ``T x = 0;`` never fuses.
         writers = {id(edge.src) for an in state.data_nodes() if an.data == node.data for edge in state.in_edges(an)}
-        self._late_pending[ptrname] = {
+        # Keyed per SDFG: a nested SDFG generated inside this scope may reuse the name
+        self._late_pending[(id(sdfg), ptrname)] = {
             "ctype": desc.dtype.ctype,
             "ptrname": ptrname,
             "setzero": setzero,
@@ -1268,25 +1325,29 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         """Fold a pending declaration into ``line``, the brace-free statement of ``tasklet`` (``x = expr;``
         becomes ``T x = expr;``). Unchanged unless ``scalar_decl`` is ``late_fused`` and the text itself
         spells the scalar's first write."""
-        for ptrname, info in list(self._late_pending.items()):
+        for key, info in list(self._late_pending.items()):
             if not info["fusable"] or id(tasklet) not in info["writers"]:
                 continue
-            if not re.match(r"%s\s*=[^=]" % re.escape(ptrname), line):
+            ptrname = info["ptrname"]
+            assignment = re.match(r"%s\s*=([^=].*)" % re.escape(ptrname), line)
+            if assignment is None or re.search(r"\b%s\b" % re.escape(ptrname), assignment.group(1)):
                 continue
-            del self._late_pending[ptrname]
-            return "%s %s" % (info["ctype"], line)
+            del self._late_pending[key]
+            # The only writer of a scalar no other scope sees: written once, then only read
+            const = "const " if len(info["writers"]) == 1 else ""
+            return "%s%s %s" % (const, info["ctype"], line)
         return line
 
     def emit_pending_late_decls(self, cfg, state_id, tasklet, callsite_stream) -> None:
         """Emit before ``tasklet`` the deferred ``T x;`` of every scalar it uses first."""
         if not self._late_pending:
             return
-        for ptrname, info in list(self._late_pending.items()):
+        for key, info in list(self._late_pending.items()):
             if id(tasklet) not in info["tasklets"]:
                 continue
             zero = " = 0" if info["setzero"] else ""
             callsite_stream.write("%s %s%s;" % (info["ctype"], info["ptrname"], zero), cfg, state_id, tasklet)
-            del self._late_pending[ptrname]
+            del self._late_pending[key]
 
     def array_index_access(self, sdfg, desc, data_name: str):
         """Register the ``<array>_idx`` helper of ``data_name`` and return ``(ptrname, fnname, ndim,
@@ -1295,8 +1356,37 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if self._is_value_scalar(ptrname, desc):
             return None
         ndim = len(desc.shape)
+        # ``a_idx(i0) { return i0; }`` is text an agent reads at every access for nothing.
+        identity = ndim == 1 and str(desc.strides[0]) == "1" and str(desc.offset[0]) == "0"
+        if not cpf_lowering.index_helpers() or (cpf_lowering.standalone() and identity):
+            strides = tuple(
+                (position, symbolic.pystr_to_symbolic(str(stride)))
+                for position, stride in enumerate(desc.strides)
+                if symbolic.pystr_to_symbolic(str(stride)) != 0
+            )
+            offset = as_basic(flat_offset([0] * ndim, desc))
+            return IndexAccess(
+                ptrname,
+                "",
+                ndim,
+                [],
+                tuple(p for p, stride in strides),
+                strides,
+                offset,
+                lambda n: self.wide_name(sdfg, n),
+            )
         fnname, extra_syms = self._register_index_function(data_name, desc)
         return IndexAccess(ptrname, fnname, ndim, extra_syms, self._index_kept[fnname])
+
+    def wide_name(self, sdfg, name: str) -> bool:
+        """Whether ``name`` is declared with a 64-bit integer type: a map parameter (``map_loop_ctypes``), a
+        variable the dispatcher declared (a GPU thread index), or an SDFG symbol."""
+        if name in self.loop_variable_bytes:
+            return self.loop_variable_bytes[name] >= 8
+        for registry in (self._dispatcher.defined_vars, self.calling_codegen._dispatcher.defined_vars):
+            if registry.has(name):
+                return registry.get(name)[1].strip() in WIDE_INTEGER_CTYPES
+        return name in sdfg.symbols and sdfg.symbols[name].bytes >= 8
 
     def _is_value_scalar(self, ptrname: str, desc) -> bool:
         # Plain value (``x``) or pointer (``x[...]``), by the emitted DefinedType; an undeclared name falls
@@ -1330,11 +1420,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         extra = sorted((free - set(placeholders)), key=lambda s: str(s))
         extra_names = [str(s) for s in extra]
 
-        identity = ndim == 1 and not extra and as_basic(flat_offset(placeholders, desc)) == placeholders[0]
-        if cpf_lowering.standalone() and identity:
-            # ``a_idx(i0) { return i0; }`` is text an agent reads at every access for nothing.
-            self._index_kept[""] = (0,)
-            return "", []
         base = re.sub(r"\W", "_", data_name)
         sig = (ndim, tuple(str(s) for s in desc.strides), tuple(str(o) for o in desc.offset))
         key = (base, sig)
@@ -1444,7 +1529,7 @@ class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
             return None
         # An index that reads a container (``A[i + off[0]]``) names it as the generated code does.
         indices = [cpp.containers_by_pointer(self.sdfg, symbolic.pystr_to_symbolic(ix), self.codegen) for ix in indices]
-        return format_index_access(info.ptrname, info.fnname, indices, info.extra, info.kept)
+        return format_index_access(info, indices)
 
     def visit_Assign(self, node: ast.Assign) -> ast.AST:
         target_node = node.targets[-1]

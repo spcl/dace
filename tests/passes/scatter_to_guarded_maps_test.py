@@ -1187,3 +1187,38 @@ def test_two_planes_of_one_shifted_chain_are_guarded_on_both():
         out = np.zeros((n, 2))
         sdfg(c=c, d=d, nl=(nl + 1).astype(np.int64), igk=(igk + 1).astype(np.int64), out=out, N=n)
         assert np.allclose(out, expected)
+
+
+@dace.program
+def melt_through_species_tables(q: dace.float64[N, 5, 64], d: dace.float64[N, 64]):
+    iphase = np.empty((5,), dtype=np.int32)
+    imelt = np.empty((5,), dtype=np.int32)
+    iphase[0] = 1
+    iphase[1] = 2
+    iphase[2] = 1
+    iphase[3] = 2
+    iphase[4] = 0
+    imelt[0] = 1
+    imelt[1] = 2
+    imelt[2] = 3
+    imelt[3] = 2
+    imelt[4] = -99
+    for jm in range(5):
+        if iphase[jm] == 2:
+            jmelt = imelt[jm]
+            q[:, jmelt, :] = np.where(d > 0.5, q[:, jmelt, :] + d, q[:, jmelt, :])
+
+
+# Reproducer: the sequential fallback's private copy of a constant table held no values (CloudSC melting, ault 926868)
+def test_the_sequential_fallback_reads_a_constant_table_it_shares():
+    """CloudSC's melting loop: ice and snow (``iphase == 2``) both melt into one species (``imelt``), so the scatter
+    check routes to the sequential copy. That copy must read the promoted ``iphase`` table, not an empty duplicate."""
+    sdfg = melt_through_species_tables.to_sdfg()
+    canonicalize(sdfg, target="cpu")
+    rng = np.random.default_rng(0)
+    q, d = rng.random((7, 5, 64)), rng.random((7, 64))
+    expected = q.copy()
+    for jm, target in ((1, 2), (3, 2)):  # the species of phase 2 and where each melts
+        expected[:, target, :] = np.where(d > 0.5, expected[:, target, :] + d, expected[:, target, :])
+    sdfg(q=q, d=d, N=7)
+    assert np.allclose(q, expected)

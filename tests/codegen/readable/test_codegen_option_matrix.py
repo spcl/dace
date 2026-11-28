@@ -7,25 +7,21 @@ module parametrizes over the FULL option matrix -- default plus one deviation pe
 every arm to COMPILE, RUN, and reproduce the exact same numbers as a numpy reference. A knob that
 silently changes the answer is a miscompile, and until now only a throwaway shell sweep caught it.
 
-THE KERNEL (:func:`option_matrix_sdfg`) is a single, hand-built SDFG (not a ``@dace.program`` -- several
-arms need explicit control the frontend does not expose: ``no_inline`` nested SDFGs for the split knobs)
+THE KERNEL (:func:`option_matrix_sdfg`) is a single, hand-built SDFG (not a ``@dace.program`` -- an
+arm needs explicit control the frontend does not expose: a ``no_inline`` nested SDFG with a scalar connector)
 that in one pass touches: a symbolic-size heap transient (``heap_ptr_restrict``), a write-once constant
-scalar (``const_init``) and a separate genuinely MUTABLE, twice-reassigned scalar
+scalar and a separate genuinely MUTABLE, twice-reassigned scalar
 (``scalar_decl``) feeding a write-once length-1 array, two SEQUENTIAL strided maps, a direct array-to-array copy
 (``explicit_copy``), and TWO separate top-level ``no_inline`` nested SDFGs: one with ONLY full-array
-connectors (``split_nsdfg_translation_units``/``external_translation_units``) and one with a READ-ONLY SCALAR
-connector (``const_scalar_abi``).
+connectors and one with a READ-ONLY SCALAR connector (``const_scalar_abi``).
 
 Every arithmetic step is a small-integer multiply/add/subtract, so every intermediate value stays
 exact in float64 -- every arm is checked with ``np.array_equal``, never a tolerance.
 
-DEGENERATE ARMS. Several entries in the requested matrix are NOT distinct settable values: the
-implementation only special-cases one literal string per key, and these are OTHER terms borrowed from
-that key's own schema prose (an internal classification label, or an unrelated flag) rather than a
-value the code branches on. Each is confirmed by reading the branch in question and is pinned below as
+DEGENERATE ARMS. An entry in the requested matrix is NOT a distinct settable value: the
+implementation only special-cases one literal string per key, and this is another term borrowed from
+that key's own schema prose (an unrelated flag) rather than a value the code branches on. Each is confirmed by reading the branch in question and is pinned below as
 its OWN regression test rather than silently "fixed":
-  - ``const_init = 'const'/'constexpr_static'`` -- only 'on' is special-cased; both behave like 'off'
-                                             (neither is a value of this key).
   - ``heap_ptr_restrict = 'may_alias'``   -- only 'restrict' is special-cased; behaves like 'none'
                                              ('may_alias' is the ARRAY-DESCRIPTOR flag this key reads,
                                              not a value of the key itself).
@@ -60,7 +56,7 @@ def option_matrix_sdfg(name: str) -> dace.SDFG:
     sdfg.add_array("buf", [1], dace.float64, transient=True)
     sdfg.add_array("heap", [N], dace.float64, transient=True)  # symbolic size -> heap allocation
 
-    # Write-once constant scalar `s` (const_init).
+    # Write-once constant scalar `s`.
     init_s = sdfg.add_state("init_s", is_start_block=True)
     ts = init_s.add_tasklet("set_s", {}, {"o": None}, "o = 3.0")
     init_s.add_edge(ts, "o", init_s.add_access("s"), None, dace.Memlet("s[0]"))
@@ -108,8 +104,7 @@ def option_matrix_sdfg(name: str) -> dace.SDFG:
     copy_state = sdfg.add_state_after(compute, "copy")
     copy_state.add_edge(copy_state.add_read("heap"), None, copy_state.add_write("B"), None, dace.Memlet("heap[0:N]"))
 
-    # Nested SDFG #1: ONLY a full-array connector (offset 0, whole range, matching shape/strides) --
-    # split_nsdfg_translation_units / external_translation_units.
+    # Nested SDFG #1: ONLY a full-array connector (offset 0, whole range, matching shape/strides).
     inner = dace.SDFG(f"{name}_inner")
     inner.add_array("io", [N], dace.float64)
     ist = inner.add_state("scale", is_start_block=True)
@@ -168,12 +163,7 @@ ARMS: tuple[tuple[str, tuple[str, ...] | None, object], ...] = (
     ("heap_ptr_restrict_may_alias", ("compiler", "cpu", "codegen_params", "heap_ptr_restrict"), "may_alias"),
     ("scalar_decl_late", ("compiler", "cpu", "codegen_params", "scalar_decl"), "late"),
     ("scalar_decl_late_fused", ("compiler", "cpu", "codegen_params", "scalar_decl"), "late_fused"),
-    ("const_init_off", ("compiler", "cpu", "codegen_params", "const_init"), "off"),
-    ("const_init_const", ("compiler", "cpu", "codegen_params", "const_init"), "const"),
-    ("const_init_constexpr_static", ("compiler", "cpu", "codegen_params", "const_init"), "constexpr_static"),
     ("const_scalar_abi_by_value", ("compiler", "cpu", "codegen_params", "const_scalar_abi"), "by_value"),
-    ("split_nsdfg_translation_units", ("compiler", "cpu", "codegen_params", "split_nsdfg_translation_units"), True),
-    ("external_translation_units", ("compiler", "cpu", "codegen_params", "external_translation_units"), True),
 )
 
 
@@ -248,42 +238,17 @@ def test_const_scalar_abi_by_value_drops_the_reference() -> None:
     assert "const double&  sc" not in arm
 
 
-def test_split_nsdfg_translation_units_splits_the_frame() -> None:
-    default_objs = [o for o in option_matrix_sdfg("nv_split_default").generate_code() if o.language == "cpp"]
-    with set_temporary("compiler", "cpu", "codegen_params", "split_nsdfg_translation_units", value=True):
-        split_objs = [o for o in option_matrix_sdfg("nv_split_on").generate_code() if o.language == "cpp"]
-    assert len(split_objs) > len(default_objs)
-
-
 # #
 # Degenerate arms: each requested value below is confirmed (by reading the branch, then verifying
 # here) to be indistinguishable from an existing value rather than a genuine third state. Each is
 # still exercised for the numeric invariant in ARMS above; these pin what it ACTUALLY does.
 # #
-@pytest.mark.parametrize("value", ["const", "constexpr_static"])
-def test_const_init_recognizes_only_on(value: str) -> None:
-    """Only the literal 'on' runs PromoteConstantTransients; any other value behaves like 'off'."""
-    off = cpp_text("nv_ci_off", ("compiler", "cpu", "codegen_params", "const_init"), "off")
-    arm = cpp_text("nv_ci_off", ("compiler", "cpu", "codegen_params", "const_init"), value)
-    assert arm == off
-
-
 def test_heap_ptr_restrict_may_alias_behaves_like_none() -> None:
     """Only the literal 'restrict' is special-cased; 'may_alias' is the ARRAY-DESCRIPTOR flag this
     key reads (``desc.may_alias``), not a value of the key itself -- behaves exactly like 'none'."""
     none_arm = cpp_text("nv_hpr", ("compiler", "cpu", "codegen_params", "heap_ptr_restrict"), "none")
     arm = cpp_text("nv_hpr", ("compiler", "cpu", "codegen_params", "heap_ptr_restrict"), "may_alias")
     assert arm == none_arm
-
-
-def test_external_translation_units_restructures_a_cpu_only_kernel_too() -> None:
-    """Documented as GPU-only, but ``OutlineTopLevelNests`` runs whenever EITHER split flag is set,
-    regardless of GPU content: the two sequential maps get wrapped into no_inline nested-SDFG
-    functions and the frame's text changes, even though no work is ever routed to a .cu (there is
-    none). Not a no-op on a CPU-only kernel -- pinned so it is not mistaken for one."""
-    default = cpp_text("nv_ext_tu")
-    arm = cpp_text("nv_ext_tu", ("compiler", "cpu", "codegen_params", "external_translation_units"), True)
-    assert default != arm
 
 
 if __name__ == "__main__":
@@ -293,9 +258,5 @@ if __name__ == "__main__":
     test_heap_ptr_restrict_none_drops_restrict()
     test_explicit_copy_always_lifts_in_readable()
     test_const_scalar_abi_by_value_drops_the_reference()
-    test_split_nsdfg_translation_units_splits_the_frame()
-    for _value in ("const", "constexpr_static"):
-        test_const_init_recognizes_only_on(_value)
     test_heap_ptr_restrict_may_alias_behaves_like_none()
-    test_external_translation_units_restructures_a_cpu_only_kernel_too()
     print("ok")

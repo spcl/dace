@@ -35,6 +35,7 @@ from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_dim_shuffle import MapDimShuffle
 from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
+from dace.transformation.helpers import small_dimension_params
 from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
 from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
 from dace.transformation.passes.loop_fission import LoopFission, _independent_block_groups
@@ -299,28 +300,6 @@ def holds_maps(state: SDFGState, entry: nodes.MapEntry) -> bool:
     return False
 
 
-def block_params(state: SDFGState, entry: nodes.MapEntry, small: set[str]) -> dict[str, set[str]]:
-    """The parameters of ``entry`` that index an array dimension whose size names only ``small`` symbols, on an edge
-    at the map's boundary, each with those symbols: ICON's ``jb`` indexes ``p_prog_w[..., jb]``, sized by
-    ``nblks_c``, whatever the block tables bound it to."""
-    edges = [*state.out_edges(entry), *state.in_edges(state.exit_node(entry))]
-    found: dict[str, set[str]] = {}
-    for param in entry.map.params:
-        for edge in edges:
-            if edge.data.data is None or edge.data.subset is None:
-                continue
-            shape = state.sdfg.arrays[edge.data.data].shape
-            ranges = edge.data.subset.ndrange()
-            if len(ranges) != len(shape):
-                continue
-            for rng, size in zip(ranges, shape):
-                names = {str(free) for free in symbolic.pystr_to_symbolic(size).free_symbols}
-                read = set(symbolic.symlist(rng[:2]))
-                if names and names <= small and param in read:
-                    found.setdefault(param, set()).update(names)
-    return found
-
-
 def split_out(state: SDFGState, entry: nodes.MapEntry, outer: list[str]) -> nodes.MapEntry:
     """Split the dimensions ``outer`` of ``entry`` out as a map around the rest; return the outer map's entry."""
     order = outer + [param for param in entry.map.params if param not in outer]
@@ -354,7 +333,8 @@ def small_maps(sdfg: SDFG) -> list[nodes.MapEntry]:
     threads that walks whole columns.
 
     A map around maps is one when its every extent is small (:func:`~dace.symbolic_facts.is_small_extent`: a literal,
-    or symbols declared ``SMALL``), or when its every parameter is a block index (:func:`block_params`). A map whose
+    or symbols declared ``SMALL``), or when its every parameter is a block index
+    (:func:`~dace.transformation.helpers.small_dimension_params`). A map whose
     parameters are only partly block indices (ICON's ``jb`` x ``jk`` around a map over ``jc``) splits them out as a map
     around the rest. A map with no map inside is never one: the whole nest is the kernel. Such a map whose body is one
     perfectly nested map collapses with it into one map, which the offload launches once. A
@@ -371,7 +351,7 @@ def small_maps(sdfg: SDFG) -> list[nodes.MapEntry]:
             if not holds_maps(state, entry):
                 continue
             sizes = [symbolic.pystr_to_symbolic(size) for size in entry.map.range.size()]
-            blocks = block_params(state, entry, set(facts.small))
+            blocks = small_dimension_params(state, entry, set(facts.small))
             if not (blocks or all(is_small_extent(size, facts) for size in sizes)):
                 continue
             # One perfectly nested map inside: one map over both, launched once, not a host loop of launches

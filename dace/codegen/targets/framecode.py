@@ -717,7 +717,7 @@ DACE_EXPORTED int __dace_exit_{sdfg.name}({mangle_dace_state_struct_name(sdfg)} 
                 + ", which runs outside the entry function and has no place to run in a "
                 "single self-contained translation unit"
             )
-        if cpf_lowering.no_boilerplate():
+        if cpf_lowering.no_boilerplate() and cpf_lowering.device():
             # What the drain guard did: nothing the entry launched is still running when it returns.
             callsite_stream.write("DACE_GPU_CHECK(gpuDeviceSynchronize());\n", sdfg)
         callsite_stream.write("}", sdfg)

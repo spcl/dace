@@ -54,20 +54,23 @@ Order within the stage, and why:
    :class:`~dace.transformation.passes.cpu_specialization.fuse_scan_chains.FuseScanChains` -- then fuses an
    elementwise producer map into the top-level ``Scan`` it feeds: one tiled scan tasklet that evaluates the
    producer in both passes, so the buffer between them disappears.
-4. :class:`~dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes.DecideCpuParallelAxes`
+4. :class:`~dace.transformation.passes.cpu_specialization.pad_transient_rows.PadTransientRows` -- pads each row of a
+   transient one parallel iteration reads row by row (``sx[k, i]`` for every ``k``) by a cache line, so a
+   power-of-two row length does not put all of them into one cache set.
+5. :class:`~dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes.DecideCpuParallelAxes`
    -- the one decision on parallel axes, top-down, while the schedules are still unset: a one- or few-trip map
    hands the team to its body maps, a reducing map shares out the axes its outputs are indexed by and walks the
    reduced ones inside, small maps and data segments under a long loop run sequentially, and a map's leading
    ``SMALL`` axes are shared out with the first larger one. Schedule inference then resolves what it left unset.
    A copy or fill it sequentializes picks its single ``memcpy`` / ``memset`` itself, at implementation selection.
-5. :class:`~dace.transformation.passes.privatize_scatter_reduction.PrivatizeScatterReduction` then
+6. :class:`~dace.transformation.passes.privatize_scatter_reduction.PrivatizeScatterReduction` then
    :class:`~dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions.RangePrivatizeScatterReductions`
    -- after the schedules are final: a parallel map scattering into an array through data-dependent
    indices reduces into a private copy (an OpenMP array-section ``reduction``), of only the rows its chunk writes
    where that is smaller than the whole array.
-6. :class:`~dace.transformation.passes.specialize_small_gemms.SpecializeSmallGemms` -- a small GEMM a map or
+7. :class:`~dace.transformation.passes.specialize_small_gemms.SpecializeSmallGemms` -- a small GEMM a map or
    loop repeats runs as the row-wise loop nest in the iteration's thread, not as a BLAS call per iteration.
-7. :class:`~dace.transformation.passes.cpu_specialization.choose_omp_schedule.ChooseOmpSchedule` -- once the parallel
+8. :class:`~dace.transformation.passes.cpu_specialization.choose_omp_schedule.ChooseOmpSchedule` -- once the parallel
    maps are final: one whose iterations do data-dependent work (a loop over a CSR row) is scheduled ``guided``.
 """
 
@@ -78,6 +81,7 @@ from dace.transformation.passes.cpu_specialization.choose_omp_schedule import Ch
 from dace.transformation.passes.cpu_specialization.chunk_anti_dependence import ChunkAntiDependence
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
 from dace.transformation.passes.cpu_specialization.fuse_scan_chains import FuseScanChains
+from dace.transformation.passes.cpu_specialization.pad_transient_rows import PadTransientRows
 from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (
     RangePrivatizeScatterReductions,
 )
@@ -89,7 +93,7 @@ from dace.transformation.passes.privatize_scatter_reduction import PrivatizeScat
 from dace.transformation.passes.specialize_small_gemms import SpecializeSmallGemms
 
 
-def cpu_specialize(sdfg: SDFG, validate: bool = False) -> SDFG:
+def cpu_specialize(sdfg: SDFG) -> SDFG:
     """Specialize a canonicalized ``sdfg`` for the CPU, in place.
 
     Run this AFTER :func:`~dace.transformation.passes.canonicalize.pipeline.canonicalize`, which
@@ -97,7 +101,6 @@ def cpu_specialize(sdfg: SDFG, validate: bool = False) -> SDFG:
     the same verdicts.
 
     :param sdfg: A canonicalized SDFG.
-    :param validate: Validate the SDFG once at the end.
     :returns: The same ``sdfg`` instance, specialized.
     """
     hoist_invariant_guards(sdfg, require_full_hoist=False)
@@ -106,6 +109,8 @@ def cpu_specialize(sdfg: SDFG, validate: bool = False) -> SDFG:
     ChunkAntiDependence().apply_pass(sdfg, {})
     RecomputeIntermediates().apply_pass(sdfg, {})
     FuseScanChains().apply_pass(sdfg, {})
+    # Layout, before anything sizes the workspace: rows one iteration reads together do not share cache sets.
+    PadTransientRows().apply_pass(sdfg, {})
     # Canonicalization leaves schedules unset (``Default``), which is not a decision but the absence
     # of one. The CPU maps' schedules are decided first, before inference would pin every nested map
     # ``Sequential``; inference then resolves the rest (library nodes, storage), so this stage's
@@ -116,7 +121,4 @@ def cpu_specialize(sdfg: SDFG, validate: bool = False) -> SDFG:
     RangePrivatizeScatterReductions().apply_pass(sdfg, {})
     SpecializeSmallGemms(dtypes.DeviceType.CPU).apply_pass(sdfg, {})
     ChooseOmpSchedule().apply_pass(sdfg, {})
-
-    if validate:
-        sdfg.validate()
     return sdfg

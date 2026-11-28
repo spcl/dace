@@ -188,11 +188,11 @@ def test_reduction_writes_index_as_reads_do():
     sdfg = row_sums.to_sdfg(simplify=True)
     sdfg.name = "clutter_row_sums_idx"
     code = render(sdfg, language="c").code
-    assert re.search(r"\bout\[out_idx\(i, 1\)\]", code) and "*(" not in code.split("clutter_row_sums_idx(")[-1], code
+    assert re.search(r"\bout\[i \* 2 \+ 1\]", code) and "*(" not in code.split("clutter_row_sums_idx(")[-1], code
     scatter = scatter_2d.to_sdfg(simplify=True)
     scatter.name = "clutter_scatter_2d"
     code = render(scatter, language="c").code
-    assert re.search(r"#pragma omp atomic update\n\s*counts\[counts_idx\(", code), code
+    assert re.search(r"#pragma omp atomic update\n\s*counts\[\w+ \* 2 \+ 1\]", code), code
     rng = np.random.default_rng(19)
     idx, counts = rng.integers(0, 6, 11), np.zeros((11, 2), dtype=np.int64)
     call_standalone(

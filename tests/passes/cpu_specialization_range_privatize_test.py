@@ -559,6 +559,7 @@ def test_arithmetic_index_of_an_index_array():
     assert np.allclose(out, ref, rtol=1e-12, atol=1e-12)
 
 
+# Reproducer: MaskGuardedAccumulation masked a guarded scatter out[idx[i]] += val[i], so every iteration wrote a zero the guard skipped (range privatize scatter_guarded, ext-perf 11-28)
 def test_guarded_write_is_counted_only_where_it_runs():
     sdfg, code = _specialize(scatter_guarded, "guarded")
     _assert_range_privatized(sdfg, code)

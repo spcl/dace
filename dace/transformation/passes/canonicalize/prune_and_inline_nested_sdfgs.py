@@ -150,14 +150,15 @@ class PruneAndInlineNestedSDFGs(ppl.Pass):
             entry = state.entry_node(node)
             if isinstance(xform, InlineSDFG) and entry is not None:
                 scoped[state] = None
+            if isinstance(xform, InlineMultistateSDFG):
+                # The nest's blocks move into the parent, whose descriptors they then read: only they are re-judged
+                dirty.extend(node.sdfg.all_control_flow_blocks(recursive=True))
+                dirty.extend(node.sdfg.all_control_flow_regions(recursive=True))
             xform.permissive = False
             xform.apply(state, state.sdfg)
             applied += 1
             walk.forget(dirty)
             if isinstance(xform, InlineMultistateSDFG):
-                # The nest's regions moved with their states into the parent, whose descriptors they now read
-                walk.clean_states.clear()
-                walk.clean_regions.clear()
                 inline.connector_names.clear()
             candidate = walk.first_accepted(sdfg)
         # Only memlets change here, under which a resolver stays valid

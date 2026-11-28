@@ -3022,6 +3022,8 @@ class ProgramVisitor(ExtNodeVisitor):
     def _visit_complex_test(self, node: ast.Expr):
         test_region = ControlFlowRegion("{}_{}".format("cond_prep", node.lineno), self.sdfg)
         inner_start = test_region.add_state("{}_start_{}".format("cond_prep", node.lineno))
+        # Attached before its body is parsed: a program called in the test propagates over the whole SDFG tree
+        self.cfg_target.add_node(test_region)
 
         p_last_cfg_target, p_last_block, p_target = self.last_cfg_target, self.last_block, self.cfg_target
         self.cfg_target, self.last_block, self.last_cfg_target = test_region, inner_start, test_region
@@ -3044,7 +3046,6 @@ class ProgramVisitor(ExtNodeVisitor):
         # Visit test-condition
         if not is_test_simple:
             parsed_node, test_region = self._visit_complex_test(node)
-            self.cfg_target.add_node(test_region)
             self._on_block_added(test_region)
         else:
             parsed_node = astutils.unparse(node)

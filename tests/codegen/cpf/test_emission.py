@@ -93,7 +93,7 @@ def test_elementwise_map_is_rendered_parallel():
 
 
 def test_two_dimensional_map_indexes_through_a_stride():
-    """A 2-D array: the index helper carries the stride, so the access is not just ``p[i]``."""
+    """A 2-D array: the access carries the stride, so it is not just ``p[i]``."""
 
     @dace.program
     def transpose_add(a: dace.float64[M, N], b: dace.float64[N, M]):
@@ -102,11 +102,8 @@ def test_two_dimensional_map_indexes_through_a_stride():
 
     sdfg, code = render(transpose_add, "cpf_transpose")
     assert "#pragma omp parallel for" in code
-    # The helper takes the two indices, then whichever extents the stride arithmetic needs (a
-    # symbolic shape is passed in rather than baked in), so match the leading two and not the arity.
-    assert re.search(r"a_idx\(int64_t i0, int64_t i1[,)]", code), (
-        "a 2-D array needs a two-index helper; a one-index one would mean the shape was lost"
-    )
+    # Each access writes both indices with the symbolic row stride; one index would mean the shape was lost
+    assert re.search(r"\ba\[i \* N \+ j\]", code) and re.search(r"\bb\[j \* M \+ i\]", code), code
 
     m, n = 12, 20
     a = np.random.rand(m, n)

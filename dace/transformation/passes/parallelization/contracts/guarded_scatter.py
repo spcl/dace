@@ -1735,7 +1735,13 @@ def privatize_clone_local_transients(owner_sdfg: SDFG, loop: LoopRegion, clone: 
     """
     loop_states = set(loop.states())
     clone_states = set(clone.states())
-    loop_names = {n.data for st in loop_states for n in st.data_nodes() if owner_sdfg.arrays[n.data].transient}
+    # A compile-time constant (a promoted lookup table) is read-only: a renamed copy would hold no values
+    loop_names = {
+        n.data
+        for st in loop_states
+        for n in st.data_nodes()
+        if owner_sdfg.arrays[n.data].transient and n.data not in owner_sdfg.constants_prop
+    }
     outside_names = {
         n.data
         for st in owner_sdfg.states()

@@ -1,9 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Fuse a producer map and a consumer map where one iterates over a subset of the other's axes."""
+"""Fuse a producer map and a consumer map where one iterates over a subset of the other's axes, or where the producer
+reads no data and takes the consumer's missing axes (recomputed per consumer iteration, index arithmetic only)."""
 
 from typing import Any
 
-from dace import SDFG, SDFGState, properties
+from dace import SDFG, SDFGState, properties, subsets
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import forget_all_facts
@@ -14,10 +16,13 @@ from dace.transformation.dataflow.map_fusion_vertical import MapFusionVertical
 from dace.transformation.passes import analysis as ap
 
 
-def shared_axes(producer: nodes.Map, consumer: nodes.Map, pairs: dict[str, str] | None = None) -> list[str] | None:
+def shared_axes(
+    producer: nodes.Map, consumer: nodes.Map, pairs: dict[str, str] | None = None, replicate: bool = False
+) -> list[str] | None:
     """The producer parameters, in the consumer's parameter order, that iterate the consumer's ranges; ``None`` unless
-    every consumer parameter has one and the producer keeps at least one axis of its own."""
-    if len(consumer.params) >= len(producer.params):
+    every consumer parameter has one and the producer keeps at least one axis of its own. With ``replicate``, a
+    consumer parameter without one names a new producer axis (itself) and at least one must."""
+    if len(consumer.params) >= len(producer.params) and not replicate:
         return None
     ranges = dict(zip(producer.params, producer.range.ranges, strict=False))
     crange_of = dict(zip(consumer.params, consumer.range.ranges, strict=False))
@@ -32,10 +37,33 @@ def shared_axes(producer: nodes.Map, consumer: nodes.Map, pairs: dict[str, str] 
             continue
         taken = set(chosen.values())
         match = next((p for p, r in ranges.items() if p not in taken and same_range(r, crange)), None)
+        if match is None and replicate and cparam not in ranges:
+            match = cparam
         if match is None:
             return None
         chosen[cparam] = match
+    if replicate and all(p in ranges for p in chosen.values()):
+        return None
     return [chosen[c] for c in consumer.params]
+
+
+def names_in_scope(state: SDFGState, entry: nodes.MapEntry) -> OrderedSet[str]:
+    """The free symbols of the scope at ``entry`` and every map parameter in it."""
+    body = state.scope_subgraph(entry)
+    names = OrderedSet(str(name) for name in body.free_symbols)
+    for node in body.nodes():
+        if isinstance(node, nodes.MapEntry):
+            names.update(node.map.params)
+    return names
+
+
+def reads_no_data(state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Whether the map at ``entry`` takes no input edge and its body names no data outside it: recomputing it costs
+    index arithmetic only."""
+    if state.in_degree(entry) > 0:
+        return False
+    body = state.scope_subgraph(entry, include_entry=False, include_exit=False)
+    return not any(isinstance(n, (nodes.AccessNode, nodes.NestedSDFG, nodes.LibraryNode)) for n in body.nodes())
 
 
 def reorder(entry: nodes.MapEntry, params: list[str]) -> None:
@@ -44,6 +72,20 @@ def reorder(entry: nodes.MapEntry, params: list[str]) -> None:
     entry.map.range.ranges = [entry.map.range.ranges[i] for i in order]
     entry.map.range.tile_sizes = [entry.map.range.tile_sizes[i] for i in order]
     entry.map.params = list(params)
+
+
+def reads_whole_outputs(state: SDFGState, producer: nodes.MapEntry, consumer: nodes.MapEntry) -> bool:
+    """Whether each ``consumer`` iteration reads all that ``producer`` writes to each intermediate between them: a
+    per-iteration recompute then costs no more than those reads."""
+    facts = state.sdfg.facts()
+    for ie in state.out_edges(state.exit_node(producer)):
+        for oe in state.out_edges(ie.dst):
+            if oe.dst is not consumer or oe.dst_conn is None:
+                continue
+            inner = state.out_edges_by_connector(consumer, "OUT_" + oe.dst_conn[3:])
+            if not any(not e.data.is_empty() and e.data.subset.covers(ie.data.subset, facts) for e in inner):
+                return False
+    return True
 
 
 def candidates(
@@ -66,19 +108,23 @@ def candidates(
             for oe in state.out_edges(node):
                 if not isinstance(oe.dst, nodes.MapEntry) or sdict[oe.dst] is not None:
                     continue
-                if len(oe.dst.map.params) == len(producer.map.params):
-                    continue
                 pairs = index_pairs(state, ie, oe)
-                axes = shared_axes(producer.map, oe.dst.map, {c: p for p, c in pairs.items()})
+                axes, split_axes = None, None
+                if len(oe.dst.map.params) != len(producer.map.params):
+                    axes = shared_axes(producer.map, oe.dst.map, {c: p for p, c in pairs.items()})
+                    split_axes = shared_axes(oe.dst.map, producer.map, pairs)
+                if axes is None and reads_no_data(state, producer) and reads_whole_outputs(state, producer, oe.dst):
+                    # The consumer's missing axes join the producer: each consumer iteration recomputes its slice
+                    axes = shared_axes(producer.map, oe.dst.map, {c: p for p, c in pairs.items()}, replicate=True)
+                    if axes is not None and not names_in_scope(state, producer).isdisjoint(axes):
+                        axes = None
                 if axes is not None:
                     found.append((producer, node, oe.dst, axes, False))
-                    continue
                 # The consumer keeps its loop order: the shared axes are its outermost ones
-                axes = shared_axes(oe.dst.map, producer.map, pairs)
-                if axes is not None and set(axes) == set(oe.dst.map.params[: len(axes)]):
-                    found.append((producer, node, oe.dst, axes, True))
-                elif axes is not None and inner_axis is not None:
-                    inner_axis.append((producer, node, oe.dst, axes))
+                elif split_axes is not None and set(split_axes) == set(oe.dst.map.params[: len(split_axes)]):
+                    found.append((producer, node, oe.dst, split_axes, True))
+                elif split_axes is not None and inner_axis is not None:
+                    inner_axis.append((producer, node, oe.dst, split_axes))
     # A split consumer keeps its other axes in a sequential inner map no top-level fusion reaches: split producers first
     return sorted(found, key=lambda candidate: candidate[4])
 
@@ -202,6 +248,13 @@ class FuseMapsAtSharedAxes(ppl.Pass):
         )
         original = list(split.map.params)
         collapse = split.map.collapse
+        # A replicated axis is new to the producer: it iterates the consumer's range and ``reorder`` drops it again
+        added = [] if split_consumer else [(r, a) for r, a in zip(consumer.map.range.ranges, axes) if a not in original]
+        for crange, axis in added:
+            tiles = [*split.map.range.tile_sizes, 1]
+            split.map.params = [*split.map.params, axis]
+            split.map.range = subsets.Range([*split.map.range.ranges, crange])
+            split.map.range.tile_sizes = tiles
         # A thread block sized for all of the split map's axes fits none of the maps it splits into
         block = split.map.gpu_block_size
         rest = [p for p in original if p not in axes]

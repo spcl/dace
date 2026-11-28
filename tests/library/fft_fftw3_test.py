@@ -9,6 +9,8 @@ into the CI step that installs ``libfftw3-dev``.
 import ctypes
 import gc
 import os
+import subprocess
+import tempfile
 
 import numpy as np
 import pytest
@@ -73,7 +75,33 @@ def test_a_threaded_fftw_plans_for_the_team(monkeypatch, threaded):
     desc = data.Array(dace.complex128, [64])
     code = fftw3_call(Transform(desc, desc, [0], inverse=False, half_spectrum=False)).code.as_string
     assert ("fftw_plan_with_nthreads(__threads)" in code) == threaded
-    assert ("__threads = omp_in_parallel() ? 1 : omp_get_max_threads()" in code) == threaded
+    assert ("__threads = omp_in_parallel() ? 1 : " in code) == threaded
+    assert ("omp_get_max_threads()" in code) == threaded
+
+
+@pytest.mark.parametrize("batch, threads", [(1, 1), (64, 4), (4096, 128)])
+# Reproducer: vexx ran 2048-point transforms on all 128 threads, slower with every thread added
+def test_a_threaded_fftw_plans_one_thread_per_share_of_points(monkeypatch, batch, threads):
+    from dace import data
+    from dace.libraries.fft.environments import fftw3
+    from dace.libraries.fft.nodes.fft import Transform, fftw3_call
+
+    monkeypatch.setattr(fftw3, "threaded", lambda double: True)
+    desc = data.Array(dace.complex128, [batch, 1024])
+    code = fftw3_call(Transform(desc, desc, [1], inverse=False, half_spectrum=False)).code.as_string
+    line = next(line for line in code.splitlines() if "const int __threads =" in line)
+    # The emitted count, outside a parallel region on a 128-thread team
+    program = (
+        "#include <stdio.h>\nstatic int omp_in_parallel(void) { return 0; }\n"
+        "static int omp_get_max_threads(void) { return 128; }\n"
+        f'int main(void) {{ {line} printf("%d", __threads); return 0; }}\n'
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        source, binary = os.path.join(tmp, "threads.c"), os.path.join(tmp, "threads")
+        with open(source, "w") as file:
+            file.write(program)
+        subprocess.run([os.environ.get("CC", "cc"), source, "-o", binary], check=True)
+        assert int(subprocess.run([binary], check=True, capture_output=True, text=True).stdout) == threads
 
 
 @pytest.mark.fftw
@@ -117,3 +145,6 @@ if __name__ == "__main__":
     for threaded in (True, False):
         with pytest.MonkeyPatch.context() as mp:
             test_a_threaded_fftw_plans_for_the_team(mp, threaded)
+    for batch, threads in ((1, 1), (64, 4), (4096, 128)):
+        with pytest.MonkeyPatch.context() as mp:
+            test_a_threaded_fftw_plans_one_thread_per_share_of_points(mp, batch, threads)

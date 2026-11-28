@@ -565,8 +565,8 @@ def libnode_domain_small(node: nodes.LibraryNode, state: SDFGState) -> bool:
 
 
 def libnode_reads_data_segment(node: nodes.LibraryNode, state: SDFGState) -> bool:
-    """Whether a sequential loop encloses ``node`` and a memlet volume of it is read from data (a CSR row): a handful
-    of elements per entry that nothing bounds at compile time, as for a map
+    """Whether a sequential loop encloses ``node`` and a memlet volume of it is read from data (a CSR row) times only a
+    small extent: a handful of elements per entry that nothing bounds at compile time, as for a map
     (:mod:`~dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes`, rule 4).
 
     :param node: The library node.
@@ -579,13 +579,20 @@ def libnode_reads_data_segment(node: nodes.LibraryNode, state: SDFGState) -> boo
 
     if not in_sequential_loop(state):
         return False
-    names = {
-        str(free)
-        for edge in state.all_edges(node)
-        if not edge.data.is_empty()
-        for free in symbolic.free_symbols_and_functions(edge.data.volume)
-    }
-    return bool(names) and data_derived(state.sdfg, names)
+    facts = None
+    for edge in state.all_edges(node):
+        if edge.data.is_empty():
+            continue
+        volume = symbolic.pystr_to_symbolic(edge.data.volume)
+        derived = {free for free in volume.free_symbols if data_derived(state.sdfg, {str(free)})}
+        if not derived:
+            continue
+        # A segment times a large extent (``notcnv`` bands of ``npwx`` plane waves) is large work: only the rest
+        # being small makes the node a handful of elements
+        facts = state.sdfg.facts() if facts is None else facts
+        if symbolic.is_small_extent(volume.subs(dict.fromkeys(derived, 1)), facts):
+            return True
+    return False
 
 
 def libnode_is_sequential(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG) -> bool:

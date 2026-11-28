@@ -53,32 +53,31 @@ def prefix_libraries(prefix: str) -> list[str]:
     return found
 
 
-#: Set while :func:`single_threaded_planner` is active.
-_SINGLE_THREADED_PLANNER = False
+#: Set while :func:`threaded_planner` is active.
+THREADED_PLANNER = False
 
 
 @contextlib.contextmanager
-def single_threaded_planner():
-    """Expand FFT nodes for the single-threaded planner whatever this machine's install carries.
+def threaded_planner():
+    """Expand FFT nodes for the threaded planner whatever this machine's install carries.
 
-    For a unit built on another machine (DaCe's CPF): the threaded planner lives in a companion library
-    (``libfftw3_omp`` or ``libfftw3_threads``) an install may or may not have, so code that calls it links only
-    where the rendering machine's choice happens to be available. ``libfftw3`` and ``libfftw3f`` alone are what
-    every FFTW3 install provides.
+    For a unit built on another machine (DaCe's CPF): the unit plans on the OpenMP team as BLAS runs threaded, and its
+    caller links the threaded companion (``libfftw3_omp``, ``libfftw3f_omp``) with the library it extends
+    (:func:`~dace.cpf_lowering.fftw3_link`). The rendering machine's install does not decide the unit's text.
     """
-    global _SINGLE_THREADED_PLANNER
-    previous, _SINGLE_THREADED_PLANNER = _SINGLE_THREADED_PLANNER, True
+    global THREADED_PLANNER
+    previous, THREADED_PLANNER = THREADED_PLANNER, True
     try:
         yield
     finally:
-        _SINGLE_THREADED_PLANNER = previous
+        THREADED_PLANNER = previous
 
 
 def threaded(double: bool) -> bool:
     """Whether the build links the threaded planner of double (``fftw3_omp``/``fftw3_threads``) or single
-    (``fftw3f_*``) precision, outside a :func:`single_threaded_planner`."""
-    if _SINGLE_THREADED_PLANNER:
-        return False
+    (``fftw3f_*``) precision: always under a :func:`threaded_planner`, else as the install carries."""
+    if THREADED_PLANNER:
+        return True
     names = tuple(f"lib{'fftw3' if double else 'fftw3f'}{suffix}." for suffix in THREADED_SUFFIXES)
     return any(os.path.basename(lib).startswith(names) for lib in fftw_install()[1])
 

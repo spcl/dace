@@ -57,7 +57,8 @@ refused where it cannot:
 - a ``Tasklet`` is wrapped in its own one-iteration ``CPU_Multicore`` map (an ``omp for`` over one
   iteration -- run once, by one thread, with a barrier after);
 - a ``Sequential`` map with no parallel map inside it -- one ``cpu_specialize`` sequentialized for
-  its size -- becomes a worksharing map: inside the team it costs one barrier, not a fork;
+  its size -- becomes a worksharing map: inside the team it costs one barrier, not a fork. One that reduces into
+  its outputs is refused: shared out, each of its updates would become an atomic (:func:`sequential_leaf_map`);
 - an edge between two ACCESS NODES copying one element is an assignment statement, run as one (a tasklet);
 - an edge between two ACCESS NODES is a bulk copy, the statement that does not look like one:
   ``jacobi_2d``'s ``A[1:N-1, 1:N-1] = B[1:N-1, 1:N-1]`` is two access nodes and a memlet, and
@@ -370,15 +371,101 @@ def split_shared_views(sdfg: SDFG, loop: LoopRegion) -> None:
 
 
 def sequential_leaf_map(node: nodes.Node, state: SDFGState) -> bool:
-    """Whether ``node`` enters a ``Sequential`` map with no parallel map anywhere inside it."""
+    """Whether ``node`` enters a ``Sequential`` map with no parallel map anywhere inside it and no reduction out of it.
+
+    A write-conflict-resolved write out of the map is a plain update while the map is sequential; shared out, every
+    such write becomes an atomic, and one into a complex array a critical section per element (QE vexx's ``jblock`` map
+    accumulating ``deexx`` and ``result_d``: 2.2x on one thread, slower on every team size). This repair privatizes
+    no reduction, so the map stays sequential and its loop is refused."""
     if not isinstance(node, nodes.MapEntry) or node.map.schedule != dtypes.ScheduleType.Sequential:
         return False
-    inner = state.scope_subgraph(node).nodes()
+    if any(edge.data.wcr is not None for edge in state.in_edges(state.exit_node(node))):
+        return False
+    body = map_body(node, state)
+    if any(isinstance(n, nodes.MapEntry) and n.map.schedule != dtypes.ScheduleType.Sequential for n, owner in body):
+        return False
+    return private_scratch(node, state, body) is not None
+
+
+def map_body(entry: nodes.MapEntry, state: SDFGState) -> list[tuple[nodes.Node, SDFGState]]:
+    """Every node in ``entry``'s scope, nested SDFGs included, with the state that holds it."""
+    inner = state.scope_subgraph(entry).nodes()
     nested = [n.sdfg for n in inner if isinstance(n, nodes.NestedSDFG)]
-    return not any(
-        isinstance(n, nodes.MapEntry) and n.map.schedule != dtypes.ScheduleType.Sequential
-        for n in [*inner, *(m for sd in nested for m, _ in sd.all_nodes_recursive())]
-    )
+    return [(n, state) for n in inner] + [(m, parent) for sd in nested for m, parent in sd.all_nodes_recursive()]
+
+
+def private_scratch(
+    entry: nodes.MapEntry, state: SDFGState, body: list[tuple[nodes.Node, SDFGState]]
+) -> list[tuple[SDFG, str]] | None:
+    """The ``Persistent`` transients the map body writes, which an ``omp for`` makes thread-private by returning them
+    to a ``Scope`` lifetime, or ``None`` if a shared one is not the body's alone.
+
+    ``finalize_transient_storage`` makes a map body's scratch ``Persistent`` (one instance in the state struct) while
+    its map is still sequential (QE vexx's ``vc_d`` per ``jblock``). A map is parallel by definition, so an iteration
+    cannot carry a value in a buffer only the body touches: each thread may hold its own. A ``Global`` or
+    ``External`` buffer, or one the SDFG also touches outside the map, keeps its one instance and refuses."""
+    scope = {id(n) for n, parent in body if parent is state}
+    found: dict[tuple[int, str], tuple[SDFG, str]] = {}
+    for node, parent in body:
+        if not isinstance(node, nodes.AccessNode) or parent.in_degree(node) == 0:
+            continue
+        desc = node.desc(parent.sdfg)
+        if not desc.transient or desc.lifetime not in SHARED_LIFETIMES:
+            continue
+        if desc.lifetime != dtypes.AllocationLifetime.Persistent:
+            return None
+        # A nested SDFG of the body is the body's alone; the map's own SDFG may touch the buffer elsewhere
+        if parent.sdfg is state.sdfg and any(
+            n.data == node.data and id(n) not in scope for s in state.sdfg.states() for n in s.data_nodes()
+        ):
+            return None
+        found[(id(parent.sdfg), node.data)] = (parent.sdfg, node.data)
+    return list(found.values())
+
+
+def privatize_scratch(entry: nodes.MapEntry, state: SDFGState) -> None:
+    """Give every thread of ``entry``'s ``omp for`` its own copy of the scratch :func:`private_scratch` names.
+
+    A scratch of the map's own SDFG returns to a ``Scope`` lifetime. One of a nested SDFG moves up to the nested SDFG
+    the map calls (:func:`lift_scratch`), allocated once per map iteration: left where it is, a loop inside the body
+    allocates it (and faults its pages in) on every trip -- vexx's ``vc_d`` 128 times per call, 2.2x the runtime."""
+    bodies = {
+        id(n.sdfg) for n in state.scope_children()[entry] if isinstance(n, nodes.NestedSDFG) and n.sdfg is not None
+    }
+    for sdfg, name in private_scratch(entry, state, map_body(entry, state)) or []:
+        if sdfg is state.sdfg:
+            sdfg.arrays[name].lifetime = dtypes.AllocationLifetime.Scope
+            continue
+        while id(sdfg) not in bodies and lifts(sdfg, name):
+            sdfg, name = lift_scratch(sdfg, name)
+        sdfg.arrays[name].lifetime = dtypes.AllocationLifetime.SDFG
+
+
+def lifts(sdfg: SDFG, name: str) -> bool:
+    """Whether ``sdfg``'s transient ``name`` can be declared in the parent SDFG instead: the nested SDFG node sits at
+    its state's top level and maps every symbol the descriptor names to itself.
+
+    shortcut: a renaming symbol mapping or a node under a map keeps the scratch where it is; substitute the mapping
+    into the descriptor and route through the scope exits when a kernel needs it."""
+    node, parent = sdfg.parent_nsdfg_node, sdfg.parent
+    if node is None or parent is None or parent.entry_node(node) is not None:
+        return False
+    names = {str(s) for s in sdfg.arrays[name].free_symbols}
+    return all(str(node.symbol_mapping.get(s, "")) == s for s in names) and names <= {
+        str(s) for s in parent.sdfg.free_symbols
+    }
+
+
+def lift_scratch(sdfg: SDFG, name: str) -> tuple[SDFG, str]:
+    """Declare ``sdfg``'s transient ``name`` in the parent SDFG and hand it to the nested SDFG node as an output.
+
+    :returns: the parent SDFG and the descriptor's name there."""
+    node, parent = sdfg.parent_nsdfg_node, sdfg.parent
+    outer = parent.sdfg.add_datadesc(name, copy.deepcopy(sdfg.arrays[name]), find_new_name=True)
+    sdfg.arrays[name].transient = False
+    node.add_out_connector(name)
+    parent.add_edge(node, name, parent.add_write(outer), None, Memlet.from_array(outer, parent.sdfg.arrays[outer]))
+    return parent.sdfg, outer
 
 
 def shares_real_work(
@@ -649,6 +736,7 @@ def share_out_bulk_statements(sdfg: SDFG, loop: LoopRegion) -> None:
             for entry in expand_in_place(node, block):
                 entry.map.schedule = WORKSHARED if block.entry_node(entry) is None else dtypes.ScheduleType.Sequential
         for node in [n for n in top_level_nodes(block) if sequential_leaf_map(n, block)]:
+            privatize_scratch(node, block)
             node.map.schedule = WORKSHARED
             node.specialization_hint = without_sequential_note(node.specialization_hint)
         for entry in [n for n in top_level_nodes(block) if isinstance(n, nodes.MapEntry)]:

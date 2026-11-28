@@ -37,7 +37,11 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
-from dace.transformation.passes.cpu_specialization.hoist_parallel_region import HoistParallelRegion, narrow_whole_fills
+from dace.transformation.passes.cpu_specialization.hoist_parallel_region import (
+    WORKSHARED,
+    HoistParallelRegion,
+    narrow_whole_fills,
+)
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
 from tests.cfg_tree import assert_tree_matches_a_reset, spy_on_resets
 from tests.corpus.tsvc import tsvc
@@ -378,6 +382,141 @@ def test_a_map_the_team_shares_out_drops_its_no_thread_pragma_note():
     assert shared.map.schedule == dtypes.ScheduleType.CPU_Multicore
     assert SEQUENTIAL_ON_CPU.split("{")[0] not in (shared.specialization_hint or ""), shared.specialization_hint
     assert shared.specialization_hint.startswith("parallel -- "), shared.specialization_hint
+
+
+def persistent_scratch_sdfg(name, lifetime=dtypes.AllocationLifetime.Persistent):
+    """``for it: { map i: b[i] = 1; seq map j: { scratch[0] = 2 j; b[j] = scratch[0] + 1 } }`` with ``scratch`` of
+    ``lifetime``, as ``finalize_transient_storage`` leaves a sequential map body's scratch."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("b", [N], dace.float64)
+    sdfg.add_array("scratch", [N], dace.float64, transient=True, lifetime=lifetime)
+    outer = loop_region(sdfg, "outer", "N")
+    # Both maps write ``b``, so loop distribution cannot set the parallel map apart and hoist it alone
+    mapped_state(outer, "par", "b", "1.0", ["0:N"])
+    seq = outer.add_state("seq")
+    entry, exit_ = seq.add_map("seq", {"j": "0:N"}, schedule=dtypes.ScheduleType.Sequential)
+    stage = seq.add_tasklet("stage", {}, {"out"}, "out = 2.0 * j")
+    use = seq.add_tasklet("use", {"inp"}, {"out"}, "out = inp + 1.0")
+    scratch = seq.add_access("scratch")
+    seq.add_nedge(entry, stage, dace.Memlet())
+    seq.add_edge(stage, "out", scratch, None, dace.Memlet("scratch[0]"))
+    seq.add_edge(scratch, None, use, "inp", dace.Memlet("scratch[0]"))
+    seq.add_memlet_path(use, exit_, seq.add_access("b"), src_conn="out", memlet=dace.Memlet("b[j]"))
+    outer.add_edge(outer.nodes()[0], seq, dace.InterstateEdge())
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_sequential_map_staging_through_a_persistent_scratch_gets_a_copy_per_thread():
+    """``finalize_transient_storage`` makes a sequential map body's scratch ``Persistent``: one instance in the state
+    struct. Shared out as an ``omp for``, every thread wrote that one buffer (QE vexx: ``vc_d`` per ``jblock``, wrong
+    from 16 threads on); refusing the map left vexx's ``jblock`` loop on one thread. The map is parallel by
+    definition, so its scratch returns to a ``Scope`` lifetime, one copy per thread."""
+    sdfg = persistent_scratch_sdfg("sequential_persistent_scratch")
+    assert HoistParallelRegion().apply_pass(sdfg, {}) is not None
+    assert teams(sdfg) == 1
+    lifetimes = {
+        sd.arrays[name].lifetime for sd in sdfg.all_sdfgs_recursive() for name in sd.arrays if "scratch" in name
+    }
+    assert lifetimes == {dtypes.AllocationLifetime.Scope}, lifetimes
+    (seq,) = [n for n, owner in sdfg.all_nodes_recursive() if isinstance(n, nd.MapEntry) and n.map.params == ["j"]]
+    assert seq.map.schedule == WORKSHARED
+    n = 4096
+    b = np.zeros(n)
+    sdfg(b=b, N=n)
+    np.testing.assert_array_equal(b, 2.0 * np.arange(n) + 1.0)
+
+
+def band_loop_scratch_sdfg(name):
+    """``for it: { map i: b[i] = 1; seq map j: body(j) }`` where ``body`` loops ``k`` over an ``inner`` nested SDFG
+    staging through a ``Persistent`` ``scratch[N]`` of its own: QE vexx's ``jblock`` map over its band loop."""
+    inner = dace.SDFG(f"{name}_inner")
+    inner.add_symbol("j", dace.int64)
+    inner.add_array("o", [N], dace.float64)
+    inner.add_array("scratch", [N], dace.float64, transient=True, lifetime=dtypes.AllocationLifetime.Persistent)
+    st = inner.add_state("stage", is_start_block=True)
+    stage = st.add_tasklet("stage", {}, {"out"}, "out = 2.0 * j")
+    use = st.add_tasklet("use", {"inp"}, {"out"}, "out = inp + 1.0")
+    scratch = st.add_access("scratch")
+    st.add_edge(stage, "out", scratch, None, dace.Memlet("scratch[0]"))
+    st.add_edge(scratch, None, use, "inp", dace.Memlet("scratch[0]"))
+    st.add_edge(use, "out", st.add_write("o"), None, dace.Memlet("o[j]"))
+
+    body = dace.SDFG(f"{name}_body")
+    body.add_symbol("j", dace.int64)
+    body.add_array("o", [N], dace.float64)
+    trips = loop_region(body, "trips", "2", var="k")
+    call = trips.add_state("call", is_start_block=True)
+    node = call.add_nested_sdfg(inner, {}, {"o": None}, symbol_mapping={"j": "j", "N": "N"})
+    call.add_edge(node, "o", call.add_write("o"), None, dace.Memlet("o[j]"))
+
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("b", [N], dace.float64)
+    outer = loop_region(sdfg, "outer", "N")
+    mapped_state(outer, "par", "b", "1.0", ["0:N"])
+    seq = outer.add_state("seq")
+    entry, exit_ = seq.add_map("seq", {"j": "0:N"}, schedule=dtypes.ScheduleType.Sequential)
+    node = seq.add_nested_sdfg(body, {}, {"o": None}, symbol_mapping={"j": "j", "N": "N"})
+    seq.add_nedge(entry, node, dace.Memlet())
+    seq.add_memlet_path(node, exit_, seq.add_access("b"), src_conn="o", memlet=dace.Memlet("b[0:N]"))
+    outer.add_edge(outer.nodes()[0], seq, dace.InterstateEdge())
+    sdfg.validate()
+    return sdfg, body, inner
+
+
+def test_a_private_scratch_inside_a_loop_of_the_map_body_is_allocated_once_per_iteration():
+    """vexx's ``vc_d`` sits in a nested SDFG the band loop of the ``jblock`` body calls. Returned to a ``Scope``
+    lifetime there, it was allocated on every band trip: 128 allocations per call, 2.2x the runtime on one thread.
+    It moves up to the body the map calls, one copy per map iteration and thread."""
+    sdfg, body, inner = band_loop_scratch_sdfg("nested_private_scratch")
+    assert HoistParallelRegion().apply_pass(sdfg, {}) is not None
+    assert teams(sdfg) == 1
+    assert not inner.arrays["scratch"].transient
+    (lifted,) = [desc for name, desc in body.arrays.items() if "scratch" in name]
+    assert lifted.transient and lifted.lifetime == dtypes.AllocationLifetime.SDFG
+    (seq,) = [n for n, owner in sdfg.all_nodes_recursive() if isinstance(n, nd.MapEntry) and n.map.params == ["j"]]
+    assert seq.map.schedule == WORKSHARED
+    n = 4096
+    b = np.zeros(n)
+    sdfg(b=b, N=n)
+    np.testing.assert_array_equal(b, 2.0 * np.arange(n) + 1.0)
+
+
+def test_a_sequential_map_reducing_into_its_output_is_not_shared_out():
+    """QE vexx's ``jblock`` map adds into ``deexx`` and ``result_d`` (complex). Shared out, each ``+`` update became a
+    per-element critical section: 208 ms against 93 ms on one thread, 580 ms on 16 to 128. The map stays sequential:
+    the parallel map may take a team, the reducing one never becomes an ``omp for``."""
+    sdfg = dace.SDFG("sequential_reducing_map")
+    sdfg.add_array("b", [N], dace.float64)
+    sdfg.add_array("s", [1], dace.complex128)
+    outer = loop_region(sdfg, "outer", "N")
+    mapped_state(outer, "par", "b", "1.0", ["0:N"])
+    seq = outer.add_state("seq")
+    seq.add_mapped_tasklet(
+        "acc",
+        {"j": "0:N"},
+        {},
+        "out = dace.complex128(j, 1.0)",
+        {"out": dace.Memlet("s[0]", wcr="lambda a, b: a + b")},
+        schedule=dtypes.ScheduleType.Sequential,
+        external_edges=True,
+    )
+    outer.add_edge(outer.nodes()[0], seq, dace.InterstateEdge())
+    sdfg.validate()
+    HoistParallelRegion().apply_pass(sdfg, {})
+    (acc,) = [n for n, owner in sdfg.all_nodes_recursive() if isinstance(n, nd.MapEntry) and n.map.params == ["j"]]
+    assert acc.map.schedule == dtypes.ScheduleType.Sequential
+    n = 64
+    b, s = np.zeros(n), np.zeros(1, np.complex128)
+    sdfg(b=b, s=s, N=n)
+    np.testing.assert_array_equal(b, np.ones(n))
+    assert s[0] == n * complex(n * (n - 1) / 2, n)
+
+
+def test_a_sequential_map_staging_through_a_global_scratch_is_refused():
+    """A ``Global`` buffer is one instance by request, not by storage choice: the map stays sequential."""
+    sdfg = persistent_scratch_sdfg("sequential_global_scratch", dtypes.AllocationLifetime.Global)
+    assert_declined(sdfg, "a shared-out map would race on its Global scratch")
 
 
 def test_sequential_map_around_a_parallel_map_is_refused():
@@ -1653,6 +1792,10 @@ if __name__ == "__main__":
     test_second_run_adds_no_second_team()
     test_nested_sdfg_inside_the_map_keeps_its_parent_pointers(pytest.MonkeyPatch())
     test_top_level_sequential_map_in_the_loop_is_shared_out()
+    test_a_sequential_map_staging_through_a_persistent_scratch_gets_a_copy_per_thread()
+    test_a_private_scratch_inside_a_loop_of_the_map_body_is_allocated_once_per_iteration()
+    test_a_sequential_map_reducing_into_its_output_is_not_shared_out()
+    test_a_sequential_map_staging_through_a_global_scratch_is_refused()
     test_sequential_map_around_a_parallel_map_is_refused()
     test_a_read_inside_a_map_narrows_a_whole_fill_over_the_map_range()
     test_a_fill_read_by_an_interstate_edge_keeps_the_cell_it_reads()

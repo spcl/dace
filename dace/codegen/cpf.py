@@ -10,8 +10,8 @@ rendering of a program can be compared against the original the way Pluto's outp
 
 Nothing here re-implements code generation. The readable CPU generator
 (``compiler.cpu.implementation = experimental_readable``) already emits the shape CPF wants --
-``<array>_idx`` index helpers, connector-free tasklets, ``#pragma omp parallel for`` on parallel
-maps. CPF is that generator run under :attr:`~dace.cpf_lowering.Dialect.STANDALONE`, which changes
+flat offsets at each access (``<array>_idx`` helpers on request), connector-free tasklets, ``#pragma omp parallel
+for`` on parallel maps. CPF is that generator run under :attr:`~dace.cpf_lowering.Dialect.STANDALONE`, which changes
 three things and no more:
 
 * the printers spell runtime functions with the standard library or CPF's own inline definitions
@@ -408,8 +408,8 @@ DEVICE_SCHEDULES = frozenset(
 )
 
 
-def uses_device_code(sdfg: SDFG, dialect: cpf_lowering.Dialect | None = None) -> list[str]:
-    """Names of the constructs in ``sdfg`` that ``dialect`` cannot render.
+def uses_device_code(sdfg: SDFG) -> list[str]:
+    """Names of the constructs in ``sdfg`` that the ambient dialect cannot render.
 
     Under a host dialect that is every device construct, because CPF would have to invoke a
     compiler it does not have. Under a device dialect the kernels are the POINT, so the allowlists
@@ -417,11 +417,10 @@ def uses_device_code(sdfg: SDFG, dialect: cpf_lowering.Dialect | None = None) ->
     what no single unit can hold whichever compiler builds it (FPGA, SVE, Snitch).
 
     :param sdfg: the SDFG to inspect (recursively).
-    :param dialect: the dialect being rendered; the ambient one when omitted.
     :returns: a description per offending construct, empty when the SDFG fits the dialect.
     :seealso: :data:`HOST_STORAGE`, :data:`HOST_SCHEDULES`.
     """
-    on_device = (dialect in cpf_lowering.DEVICE_DIALECTS) if dialect is not None else cpf_lowering.device()
+    on_device = cpf_lowering.device()
     storages = HOST_STORAGE | DEVICE_STORAGE if on_device else HOST_STORAGE
     schedules = HOST_SCHEDULES | DEVICE_SCHEDULES if on_device else HOST_SCHEDULES
     # Device tasklets are written in CPP -- there is no separate device language in the enum -- so
@@ -1277,9 +1276,7 @@ def split_units(objects: list[CodeObject], name: str) -> tuple[CodeObject, CodeO
 
     The frame holds the entry and, on a device dialect, calls ``__cpf_runkernel_*``; the device object
     defines those launchers and the kernels. Any other split -- a device object under a host dialect,
-    a second device object, a separate unit per nest under
-    ``codegen_params.split_nsdfg_translation_units`` -- means a unit CPF does not render would hold
-    part of the computation. Non-linkable objects (the call header, the sample ``main``) are
+    a second device object -- means a unit CPF does not render would hold part of the computation. Non-linkable objects (the call header, the sample ``main``) are
     generated for every SDFG and are not part of the build, so they do not count.
 
     :param objects: what :func:`dace.codegen.codegen.generate_code` returned.
@@ -1767,6 +1764,10 @@ NON_DECLARING_LINE = re.compile(
 )
 
 
+#: The name a one-line declaration declares: ``int k = ...``, ``double * __restrict__ t;``, ``const T x[4] = ...``.
+DECLARED_NAME = re.compile(r"^(?:[\w:<>,]+[\s*&]+)+(\w+)\s*(?:=|;|\[)")
+
+
 def line_braces(line: str, in_comment: bool) -> tuple[list[str], bool]:
     """The braces of one line outside comments and literals, and whether a block comment is open at its end."""
     braces: list[str] = []
@@ -1842,6 +1843,33 @@ def is_bare_block(lines: list[str], depth: list[int], opened: int, closed: int) 
     return declares_nothing([lines[n].strip() for n in range(opened + 1, closed) if depth[n] == depth[opened] + 1])
 
 
+def enclosing_opener(depth: list[int], opened: int) -> int:
+    """The line that opens the block enclosing the one opening at ``opened``."""
+    head = opened - 1
+    while head > 0 and depth[head] >= depth[opened]:
+        head -= 1
+    return head
+
+
+def ends_its_block(lines: list[str], depth: list[int], opened: int, closed: int) -> bool:
+    """Whether the block from ``opened`` to ``closed`` is the last statement of its enclosing block and every name
+    it declares at its own level is new there (the enclosing head and its lines before the block), so its braces
+    end nothing the enclosing ``}`` does not end one line later."""
+    before = code_line(lines, opened - 1, -1)
+    if before.startswith("#") or not before.endswith((";", "{", "}")) or code_line(lines, closed + 1, 1) != "}":
+        return False
+    names: list[str] = []
+    for text in (lines[n].strip() for n in range(opened + 1, closed) if depth[n] == depth[opened] + 1):
+        if NON_DECLARING_LINE.match(text):
+            continue
+        match = DECLARED_NAME.match(text)
+        if match is None:
+            return False
+        names.append(match.group(1))
+    scope = "\n".join(lines[max(enclosing_opener(depth, opened) - 1, 0) : opened])
+    return not any(re.search(rf"\b{name}\b", scope) for name in names)
+
+
 def declares_nothing(own: list[str]) -> bool:
     """Whether the lines at a block's own level declare nothing and end in no directive, which would bind to
     whatever follows the block once its braces are gone."""
@@ -1851,10 +1879,50 @@ def declares_nothing(own: list[str]) -> bool:
     return not (statements and statements[-1].startswith("#pragma"))
 
 
+#: A line that is only an ``if`` head opening its block.
+IF_HEAD = re.compile(r"^(\s*)if \((.*)\) \{$")
+
+
+def block_end(lines: list[str], depth: list[int], opened: int) -> int:
+    """The line holding only the ``}`` that closes the block the line ``opened`` ends by opening; -1 when the line
+    that closes it holds more (``} else {``)."""
+    for number in range(opened + 1, len(lines)):
+        if depth[number] == depth[opened] + 1 and lines[number].lstrip().startswith("}"):
+            return number if lines[number].strip() == "}" else -1
+    return -1
+
+
+def merge_nested_ifs(lines: list[str], indent: str) -> list[str]:
+    """``lines`` with each ``if (a) { if (b) { ... } }`` whose outer body is the inner ``if`` alone, neither with an
+    ``else``, written ``if (a && b) { ... }``: one block less, the same short-circuit order."""
+    outer = 0
+    while outer < len(lines) - 1:
+        head, inner = IF_HEAD.match(lines[outer]), IF_HEAD.match(lines[outer + 1])
+        conditions = head.group(2) + inner.group(2) if head is not None and inner is not None else "||"
+        if "||" in conditions or "?" in conditions:
+            outer += 1
+            continue
+        depth, pairs = brace_structure(lines)
+        depth.append(0)
+        outer_end, inner_end = block_end(lines, depth, outer), block_end(lines, depth, outer + 1)
+        if inner_end < 0 or outer_end != inner_end + 1 or code_line(lines, outer_end + 1, 1).startswith("else"):
+            outer += 1
+            continue
+        body = [line.removeprefix(indent) for line in lines[outer + 2 : inner_end]]
+        lines = [
+            *lines[:outer],
+            f"{head.group(1)}if ({head.group(2)} && {inner.group(2)}) {{",
+            *body,
+            *lines[outer_end:],
+        ]
+    return lines
+
+
 def compact_blocks(code: str, indent: str = "    ") -> str:
     """``code`` without the brace pairs that only group (:func:`is_bare_block`), their contents dedented one level,
-    and without blank lines inside braces; runs of blank lines between top-level definitions become one."""
-    lines = code.split("\n")
+    with nested ``if`` heads merged (:func:`merge_nested_ifs`) and without blank lines inside braces; runs of blank
+    lines between top-level definitions become one."""
+    lines = merge_nested_ifs(code.split("\n"), indent)
     depth, pairs = brace_structure(lines)
     dropped, levels = unwrap_plan(lines, depth, pairs)
     kept: list[str] = []
@@ -1874,11 +1942,18 @@ def unwrap_plan(lines: list[str], depth: list[int], pairs: dict[int, int]) -> tu
     """The brace lines :func:`compact_blocks` removes, and per line how many removed blocks enclose it."""
     dropped: OrderedSet[int] = OrderedSet()
     change = [0] * (len(lines) + 1)
-    for opened, closed in pairs.items():
-        if is_bare_block(lines, depth, opened, closed):
-            dropped.update((opened, closed))
-            change[opened + 1] += 1
-            change[closed] -= 1
+    grouping = [(o, c) for o, c in pairs.items() if is_bare_block(lines, depth, o, c)]
+    dropped.update(line for pair in grouping for line in pair)
+    # A declaring block that ends its block, unless that block's braces go too and widen the scope it lands in
+    ending = [
+        (o, c)
+        for o, c in pairs.items()
+        if o not in dropped and ends_its_block(lines, depth, o, c) and enclosing_opener(depth, o) not in dropped
+    ]
+    dropped.update(line for pair in ending for line in pair)
+    for opened, closed in grouping + ending:
+        change[opened + 1] += 1
+        change[closed] -= 1
     levels: list[int] = []
     level = 0
     for delta in change[: len(lines)]:
@@ -2124,6 +2199,7 @@ def render(
     llm_friendly: bool = False,
     tasklet_labels: bool = False,
     no_boilerplate: bool = False,
+    index_helpers: bool = False,
 ) -> Rendering:
     """Render ``sdfg`` and return the text together with the SDFG it describes.
 
@@ -2156,11 +2232,15 @@ def render(
                          their names, and :attr:`Rendering.names` maps each short name back. Host dialects only.
     :param tasklet_labels: end each tasklet statement with ``// <tasklet label>``, for a tool that maps the unit's
                            lines (a compiler's line table) back to the SDFG's tasklets. Comments only: same code.
-    :param no_boilerplate: under a device dialect, render ONE unit (:attr:`Rendering.code`; ``device_code`` stays
-                           empty) without the DaCe runtime scaffolding: no GPU context or stream variables (the
-                           default stream, ``nullptr``), no state struct, no ``__cpf_runkernel_*`` launchers, and
-                           every device array the entry allocates placed in the workspace
-                           (:func:`dace.cpf_lowering.no_boilerplate_scope`). Ignored under a host dialect.
+    :param no_boilerplate: render ONE unit the agent edits, without the DaCe runtime scaffolding
+                           (:func:`dace.cpf_lowering.no_boilerplate_scope`): no "do not modify" banner and no
+                           persistent buffer that outlives a call (what the workspace does not hold, the entry
+                           allocates per call). Under a device dialect also no GPU context or stream variables (the
+                           default stream, ``nullptr``), no state struct, no ``__cpf_runkernel_*`` launchers,
+                           ``device_code`` empty, and every device array the entry allocates placed in the workspace.
+    :param index_helpers: reach each array through an ``<array>_idx(...)`` helper and size each allocation through
+                          an ``<array>_size(...)`` one, instead of the flat offset written at the access
+                          (``x[i * M + j]``) and the size written at the allocation.
     :returns: the :class:`Rendering`.
     :raises NotImplementedError: if the SDFG needs anything the dialect's units cannot hold; the
                                  message names the construct.
@@ -2173,6 +2253,7 @@ def render(
         cpf_lowering.hint_detail_scope(cpf_lowering.HintDetail(hints)),
         cpf_lowering.tasklet_labels_scope(tasklet_labels),
         cpf_lowering.no_boilerplate_scope(no_boilerplate),
+        cpf_lowering.index_helpers_scope(index_helpers),
     ):
         return render_unit(sdfg, validate, language, signature, check_compiles, isa, llm_friendly)
 
@@ -2420,7 +2501,7 @@ def render_unit(
     signature: EntrySignature | None,
     check_compiles: bool,
     isa: ISA,
-    llm_friendly: bool = False,
+    llm_friendly: bool,
 ) -> Rendering:
     """:func:`render` under the hint detail already in force."""
     dialect = dialect_for(language)
@@ -2440,11 +2521,11 @@ def render_unit(
         # ``prepare`` expands library nodes into loops and tasklets on this throwaway copy; nothing
         # CPF emits reads node.debuginfo, so the inspect.stack() walk behind it is pure overhead. No
         # history either: the first recorded expansion deep-copies the whole copy into ``orig_sdfg``.
-        # A unit is built where the rendering machine's FFTW3 companion libraries may not be: plan single-threaded.
+        # A unit plans FFTW3 on the OpenMP team, as BLAS runs threaded; its caller links the threaded companion.
         with (
             set_temporary("compiler", "lineinfo", value="none"),
             set_temporary("store_history", value=False),
-            fftw3.single_threaded_planner(),
+            fftw3.threaded_planner(),
         ):
             persistent = prepare(prepared, provenance)
     # DACE_* environment variables outrank set_temporary, so a shell that pins the CPU generator to
@@ -2480,7 +2561,7 @@ def render_unit(
                 with (
                     set_temporary("compiler", "lineinfo", value="none"),
                     set_temporary("compiler", "unique_functions", value="unique_name"),
-                    fftw3.single_threaded_planner(),
+                    fftw3.threaded_planner(),
                     cpf_lowering.workspace_scope(request),
                     cpf_lowering.persistent_static_scope(held),
                 ):
@@ -2520,7 +2601,7 @@ def render_unit(
                         cpf_lowering.device_spell_out(device_body, dialect)
                     )
                 body = cpf_lowering.respell_vendor_namespaces(body)
-                if cpf_lowering.no_boilerplate():
+                if cpf_lowering.no_boilerplate() and dialect in cpf_lowering.DEVICE_DIALECTS:
                     if dialect is cpf_lowering.Dialect.STANDALONE_CUDA:
                         # nvcc refuses std::complex in a kernel; the entry keeps the caller's std::complex.
                         device_body = cpf_lowering.cuda_std_spell_out(device_body, "")
@@ -2599,7 +2680,7 @@ def render_unit(
     )
 
 
-def link_libraries(frame: CodeObject, dialect: cpf_lowering.Dialect, code: str = "") -> tuple[str, ...]:
+def link_libraries(frame: CodeObject, dialect: cpf_lowering.Dialect, code: str) -> tuple[str, ...]:
     """The libraries of the frame's environments, by environment name, without those CPF supplies itself. Only
     link-only environments carry any here: the standalone footer refuses every other kind."""
     libraries: list[str] = []

@@ -32,7 +32,7 @@ import re
 import pytest
 
 import dace
-from dace.codegen.cpf import cpf
+from dace.codegen.cpf import render
 from dace.config import set_temporary
 from dace.transformation.passes.canonicalize import canonicalize
 from tests.corpus.tsvc import tsvc
@@ -75,7 +75,8 @@ def emitted(sdfg: dace.SDFG, renderer: str) -> str:
     ``dace::CopyND`` calls one of the tests is here to forbid.
     """
     if renderer == "cpf":
-        return cpf(sdfg)
+        # With its index helpers, so both renderers spell each array's index function the same way
+        return render(sdfg, index_helpers=True).code
     with set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
         return "\n".join(obj.clean_code for obj in sdfg.generate_code())
 

@@ -656,11 +656,14 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
             opt["alpha"] = "&__alpha" if is_complex else "__alpha"
             opt["beta"] = "&__beta" if is_complex else "__beta"
 
-        code += (
-            "cblas_{func}(CblasColMajor, {ta}, {tb}, "
-            "{M}, {N}, {K}, {alpha}, {x}, {lda}, {y}, {ldb}, {beta}, "
-            "_c, {ldc});"
-        ).format_map(opt)
+        if node.schedule == dtypes.ScheduleType.Sequential:
+            code += (
+                "cblas_{func}(CblasColMajor, {ta}, {tb}, "
+                "{M}, {N}, {K}, {alpha}, {x}, {lda}, {y}, {ldb}, {beta}, "
+                "_c, {ldc});"
+            ).format_map(opt)
+        else:
+            code += ExpandGemmOpenBLAS.team_call(opt, dtype.bytes if is_complex else None)
 
         tasklet = dace.sdfg.nodes.Tasklet(
             node.name,
@@ -670,6 +673,53 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
             language=dace.dtypes.Language.CPP,
         )
         return tasklet
+
+    #: The smallest tile side :meth:`team_call` gives a thread.
+    MIN_TILE = 128
+
+    @staticmethod
+    def team_call(opt: dict[str, Any], complex_bytes: int | None = None) -> str:
+        """The call split over the OpenMP team as a grid of result tiles, one single-threaded call per tile.
+
+        A pthreads OpenBLAS is kept on one thread (``DeferOpenBlasThreadsToOpenMP``), so one call outside a parallel
+        region ran on one core (gemm at size L: 0.89x numba). Tiles keep their aspect near the result's, so each
+        operand is read once per tile row or column; ``K`` is not split, so every element is one full dot product.
+        Inside a parallel region (or without OpenMP) the grid is one tile and the ``if`` clause opens no region.
+        No preprocessor line (``_Pragma``; the grid comes from ``dace_blas_team_grid``): the code generator inlines a
+        tasklet's connectors only without one.
+        """
+        x_offset = "__i0" if opt["ta"] == "CblasNoTrans" else f"__i0 * ({opt['lda']})"
+        y_offset = f"__j0 * ({opt['ldb']})" if opt["tb"] == "CblasNoTrans" else "__j0"
+        c_offset = f"__i0 + __j0 * ({opt['ldc']})"
+
+        def at(pointer: str, offset: str, const: str = "const ") -> str:
+            # A complex call takes ``void *`` operands, which may arrive cast to another element type: step in bytes
+            if complex_bytes is None:
+                return f"{pointer} + {offset}"
+            return f"({const}void *)(({const}char *)({pointer}) + ({offset}) * {complex_bytes})"
+
+        tile = ExpandGemmOpenBLAS.MIN_TILE
+        # One line: a reader (and the readable generator's tests) sees the whole call at once
+        call = (
+            f"CblasColMajor, {opt['ta']}, {opt['tb']}, __i1 - __i0, __j1 - __j0, __k, {opt['alpha']}, "
+            f"{at(opt['x'], x_offset)}, {opt['lda']}, {at(opt['y'], y_offset)}, {opt['ldb']}, {opt['beta']}, "
+            f"{at('_c', c_offset, '')}, {opt['ldc']}"
+        )
+        return f"""
+{{
+const int64_t __m = {opt["M"]}, __n = {opt["N"]}, __k = {opt["K"]};
+int64_t __pr, __pc;
+dace_blas_team_grid(__m, __n, {tile}, &__pr, &__pc);
+_Pragma("omp parallel for collapse(2) schedule(static) if(__pr * __pc > 1)")
+for (int64_t __r = 0; __r < __pr; ++__r) {{
+    for (int64_t __s = 0; __s < __pc; ++__s) {{
+        const int64_t __i0 = __m * __r / __pr, __i1 = __m * (__r + 1) / __pr;
+        const int64_t __j0 = __n * __s / __pc, __j1 = __n * (__s + 1) / __pc;
+        cblas_{opt["func"]}({call});
+    }}
+}}
+}}
+"""
 
 
 @dace.library.expansion
@@ -682,9 +732,9 @@ class ExpandGemmPlanned(ExpandTransformation):
     * The same operand on both sides (``X.T @ X``) multiplies each slice with ``syrk``, half the flops, and the
       sum mirrors the triangle, so the result is exactly symmetric at any thread count and size (one slice when
       the result is too large to split).
-    * Any other shape is one threaded ``gemm``.
+    * Any other shape is one ``gemm`` split over the team by result tiles (:meth:`ExpandGemmOpenBLAS.team_call`).
 
-    Real types and compile-time coefficients only.
+    Real types only.
     """
 
     environments = [environments.openblas.OpenBLAS]
@@ -699,14 +749,17 @@ class ExpandGemmPlanned(ExpandTransformation):
         node.validate(sdfg, state)
         (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), _ = _get_matmul_operands(node, state, sdfg)
         dtype = adesc.dtype.base_type
-        if dtype not in (dace.float32, dace.float64) or _coeff_conn_descs(node, state, sdfg):
-            raise ValueError("the planned GEMM supports real types with compile-time coefficients only")
+        if dtype not in (dace.float32, dace.float64):
+            raise ValueError("the planned GEMM supports real types only")
+        scalars = _coeff_conn_descs(node, state, sdfg)
         prefix = to_blastype(dtype.type).lower()
         cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)
         opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, "1", "0", dtype.ctype, prefix + "gemm")
         ctype = dtype.ctype
-        alpha, beta = f"{ctype}({node.alpha})", f"{ctype}({node.beta})"
+        # A runtime coefficient (``_alpha`` / ``_beta``) arrives by value and composes with the property
+        alpha = f"{ctype}({node.alpha})" + (" * _alpha" if "_alpha" in scalars else "")
+        beta = f"{ctype}({node.beta})" + (" * _beta" if "_beta" in scalars else "")
         # Column-major views: the first operand is M x K (K x M when transposed), the second K x N (N x K).
         x_offset = "__k0" if opt["ta"] == "T" else "__k0 * __lda"
         y_offset = "__k0 * __ldb" if opt["tb"] == "T" else "__k0"
@@ -715,7 +768,8 @@ class ExpandGemmPlanned(ExpandTransformation):
         # ``X X^T`` (``ta`` N, ``tb`` T) is syrk NoTrans; ``X^T X`` (``ta`` T, ``tb`` N) is syrk Trans.
         gram = opt["ta"] != opt["tb"]
         syrk_trans = "CblasTrans" if opt["ta"] == "T" else "CblasNoTrans"
-        keep = "" if node.beta == 0 else f" + {beta} * _c[__i + __j * __ldc]"
+        keep = "" if node.beta == 0 and "_beta" not in scalars else f" + {beta} * _c[__i + __j * __ldc]"
+        whole = dict(opt, ta=ta, tb=tb, alpha=alpha, beta=beta)
         code = f"""
 const int64_t __m = {opt["M"]}, __n = {opt["N"]}, __k = {opt["K"]};
 const int64_t __lda = {opt["lda"]}, __ldb = {opt["ldb"]}, __ldc = {opt["ldc"]};
@@ -723,8 +777,7 @@ const int64_t __slices = __m * __n > {ExpandGemmPlanned.MAX_SPLIT_RESULT} ? 1
     : std::max<int64_t>(1, std::min<int64_t>(omp_get_max_threads(), __k / {ExpandGemmPlanned.MIN_SLICE}));
 const bool __gram = {"true" if gram else "false"} && (const void*){opt["x"]} == (const void*){opt["y"]} && __lda == __ldb && __m == __n;
 if (!__gram && __slices < 2) {{
-    cblas_{prefix}gemm(CblasColMajor, {ta}, {tb}, __m, __n, __k, {alpha}, {opt["x"]}, __lda, {opt["y"]}, __ldb, {beta},
-                 _c, __ldc);
+{ExpandGemmOpenBLAS.team_call(whole)}
 }} else {{
     std::vector<{ctype}> __partial(__slices * __m * __n);
     #pragma omp parallel for schedule(static)

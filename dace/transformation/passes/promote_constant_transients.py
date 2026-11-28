@@ -72,7 +72,7 @@ class PromoteConstantTransients(ppl.Pass):
                     or not is_candidate(desc)
                 ):
                     continue
-                value = constant_value(desc, writes.get(name, []))
+                value = constant_value(desc, writes.get(name, []), scalar_constants(sdfg))
                 if value is None:
                     continue
                 sdfg.add_constant(name, value, copy.deepcopy(desc))
@@ -123,8 +123,21 @@ def symbolic_reads(sdfg: SDFG) -> set[str]:
     return refs
 
 
-def literal_written(state: SDFGState, edge: MultiConnectorEdge) -> Any | None:
-    """The literal a write edge stores: from a data-free tasklet, or through a map exit holding only one."""
+def scalar_constants(sdfg: SDFG) -> dict[str, Any]:
+    """The 0-d constants of ``sdfg`` and its parents, by name: what a constant initializer may be computed from."""
+    names: dict[str, Any] = {}
+    current: SDFG | None = sdfg
+    while current is not None:
+        for name, value in current.constants.items():
+            if np.ndim(value) == 0:
+                names.setdefault(name, value.item() if isinstance(value, np.generic) else value)
+        current = current.parent_sdfg
+    return names
+
+
+def literal_written(state: SDFGState, edge: MultiConnectorEdge, constants: dict[str, Any]) -> Any | None:
+    """The value a write edge stores, computed from literals and the 0-d ``constants`` alone: from a data-free
+    tasklet, or through a map exit holding only one."""
     if edge.data.wcr is not None:
         return None
     src, conn = edge.src, edge.src_conn
@@ -146,13 +159,14 @@ def literal_written(state: SDFGState, edge: MultiConnectorEdge) -> Any | None:
     if astutils.rname(stmts[0].targets[0]) != conn:
         return None
     try:
-        value = astutils.evalnode(stmts[0].value, {})
+        value = astutils.evalnode(stmts[0].value, constants)
     except SyntaxError:
         return None
+    value = value.item() if isinstance(value, np.generic) else value
     return value if isinstance(value, (bool, int, float, complex)) else None
 
 
-def constant_value(desc: dt.Data, writes: list[Write]) -> Any | None:
+def constant_value(desc: dt.Data, writes: list[Write], constants: dict[str, Any]) -> Any | None:
     """The initializer if every write stores a literal to a disjoint constant subset, else ``None``."""
     # Only a plain scalar type has a numpy value (not e.g. an opaque ``MPI_Request``).
     if not writes or type(desc.dtype) is not dtypes.typeclass:
@@ -161,7 +175,7 @@ def constant_value(desc: dt.Data, writes: list[Write]) -> Any | None:
     array = np.zeros(shape, dtype=desc.dtype.as_numpy_dtype())
     touched = np.zeros(shape, dtype=bool)
     for state, edge in writes:
-        value = literal_written(state, edge)
+        value = literal_written(state, edge, constants)
         subset = edge.data.get_dst_subset(edge, state)
         if value is None or not isinstance(subset, subsets.Range) or len(subset) != len(shape):
             return None

@@ -7,6 +7,8 @@ emits (``if <side condition>: map else: sequential loop``) is a different kind o
 passes nor the hoist may take apart.
 """
 
+import copy
+
 import numpy as np
 
 import dace
@@ -146,7 +148,77 @@ def test_a_guard_reading_device_memory_stays_in_the_kernel():
     assert not [b for b in sdfg.nodes() if isinstance(b, ConditionalBlock)], "the guard left the kernel"
 
 
+def guarded_map(state: dace.SDFGState, label: str, bodies: list[tuple[str, list[str], str]]) -> None:
+    """``map i: { if C > 0: out[i] = f(ins[i]) }`` per ``(out, ins, f)`` in ``bodies``, ``f`` reading ``v_<in>``."""
+    inner = dace.SDFG(f"{label}_body")
+    inner.add_symbol("i", dace.int64)
+    inner.add_symbol("C", dace.int64)
+    names = list(dict.fromkeys(name for out, ins, code in bodies for name in [*ins, out]))
+    for name in names:
+        inner.add_array(name, [N], dace.float64)
+    previous = None
+    for index, (out, ins, code) in enumerate(bodies):
+        guard = ConditionalBlock(f"{label}_if_{index}", sdfg=inner)
+        inner.add_node(guard, is_start_block=previous is None)
+        if previous is not None:
+            inner.add_edge(previous, guard, dace.InterstateEdge())
+        previous = guard
+        branch = ControlFlowRegion(f"{label}_if_{index}_body", sdfg=inner)
+        guard.add_branch(CodeBlock("C > 0"), branch)
+        body = branch.add_state(f"{label}_{index}", is_start_block=True)
+        tasklet = body.add_tasklet(f"{label}_{index}", {f"v_{name}": None for name in ins}, {"o": None}, f"o = {code}")
+        for name in ins:
+            body.add_edge(body.add_read(name), None, tasklet, f"v_{name}", dace.Memlet(f"{name}[i]"))
+        body.add_edge(tasklet, "o", body.add_write(out), None, dace.Memlet(f"{out}[i]"))
+    outs = [body[0] for body in bodies]
+    ins = [name for name in names if name not in outs]
+    entry, exit_ = state.add_map(label, dict(i="0:N"))
+    nest = state.add_nested_sdfg(
+        inner, dict.fromkeys(ins), dict.fromkeys(outs), symbol_mapping={"N": N, "i": "i", "C": C}
+    )
+    for name in ins:
+        state.add_memlet_path(state.add_read(name), entry, nest, dst_conn=name, memlet=dace.Memlet(f"{name}[0:N]"))
+    for name in outs:
+        state.add_memlet_path(nest, exit_, state.add_write(name), src_conn=name, memlet=dace.Memlet(f"{name}[0:N]"))
+
+
+def equal_guards_in_one_map_body() -> dace.SDFG:
+    """``map: { if C > 0: y = 2x; if C > 0: z = x + 1 }``, then ``map: { if C > 0: w = y * z }``."""
+    sdfg = dace.SDFG("equal_guards_in_one_map_body")
+    sdfg.add_symbol("C", dace.int64)
+    for name in ("x", "y", "z", "w"):
+        sdfg.add_array(name, [N], dace.float64)
+    first = sdfg.add_state("first", is_start_block=True)
+    guarded_map(first, "produce", [("y", ["x"], "2.0 * v_x"), ("z", ["x"], "v_x + 1.0")])
+    guarded_map(sdfg.add_state_after(first, "second"), "consume", [("w", ["y", "z"], "v_y * v_z")])
+    sdfg.validate()
+    return sdfg
+
+
+def test_equal_guards_in_one_map_body_hoist_and_fuse():
+    """Two equal guards in one map body (what fusing guarded maps leaves) used to stop the hoist, which takes a body
+    with ONE guard: the producer map stayed guarded inside and never fused with its hoisted consumer."""
+    sdfg = equal_guards_in_one_map_body()
+    reference = copy.deepcopy(sdfg)
+    reference.name = f"{sdfg.name}_reference"
+    hoist_invariant_guards(sdfg, require_full_hoist=False)
+    sdfg.validate()
+    assert len([b for b in sdfg.nodes() if isinstance(b, ConditionalBlock)]) == 1, conditionals(sdfg)
+    assert len(conditionals(sdfg)) == 1, "a guard stayed inside a map body"
+    assert len(maps(sdfg)) == 1, "the producer and consumer maps under the hoisted guard were not fused"
+    for c_value in (1, 0):
+        x = np.random.rand(16)
+        results = []
+        for program in (reference, sdfg):
+            arrays = {name: np.full(16, 3.0) for name in ("y", "z", "w")}
+            program(x=x.copy(), **arrays, N=16, C=c_value)
+            results.append(arrays)
+        for name in ("y", "z", "w"):
+            assert np.allclose(results[0][name], results[1][name]), name
+
+
 if __name__ == "__main__":
     test_maps_under_equal_hoisted_guards_are_fused()
     test_the_versioning_guard_survives_push_in_and_hoist()
     test_a_guard_reading_device_memory_stays_in_the_kernel()
+    test_equal_guards_in_one_map_body_hoist_and_fuse()

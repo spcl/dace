@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ctypes
 import ctypes.util
 import functools
@@ -263,9 +263,10 @@ class OpenBLAS:
     cmake_files = []
 
     headers = ["cblas.h", "lapacke.h", "../include/dace_blas.h", "../include/dace_openblas.h"]
-    state_fields = []
-    init_code = "dace::blas::DeferOpenBlasThreadsToOpenMP();"
-    finalize_code = ""
+    # The OpenBLAS thread count before init pinned it, restored at exit (it is process-wide).
+    state_fields = ["int openblas_threads_before;"]
+    init_code = "__state->openblas_threads_before = dace::blas::DeferOpenBlasThreadsToOpenMP();"
+    finalize_code = "dace::blas::RestoreOpenBlasThreads(__state->openblas_threads_before);"
     dependencies = []
 
     @staticmethod

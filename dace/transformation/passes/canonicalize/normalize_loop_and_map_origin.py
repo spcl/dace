@@ -11,7 +11,7 @@ from dace import SDFG, properties, subsets
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, LoopRegion
-from dace.symbolic import pystr_to_symbolic, symstr
+from dace.symbolic import integral_index_expression, pystr_to_symbolic, symstr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis, map_scope
@@ -137,6 +137,8 @@ class NormalizeLoopAndMapOrigin(ppl.Pass):
         for i, (param, (begin, end, stride)) in enumerate(zip(entry.map.params, entry.map.range.ranges)):
             if begin == 0:
                 continue
+            if not all(integral_index_expression(bound) for bound in (begin, end)):
+                return 0  # a true division (``(n + 255) / 256``) is no integer bound to shift
             new_ranges[i] = (0, end - begin, stride)
             repldict[str(param)] = f"({param} + ({symstr(begin)}))"
         if not repldict:
@@ -166,7 +168,11 @@ class NormalizeLoopAndMapOrigin(ppl.Pass):
         start = loop_analysis.get_init_assignment(loop)
         if start is None or start == 0:
             return 0
-        if loop_analysis.get_loop_end(loop) is None or loop_analysis.get_loop_stride(loop) is None:
+        end = loop_analysis.get_loop_end(loop)
+        if end is None or loop_analysis.get_loop_stride(loop) is None:
+            return 0
+        # ``i < (n + 255) / 256 + 1`` is C integer division; rewritten, it folds to ``int_floor(n, 256) + 255.0 / 256``
+        if not integral_index_expression(pystr_to_symbolic(start)) or not integral_index_expression(end):
             return 0
         # The body would read ``var + start`` with the CURRENT start, not the one the loop began at
         if loop_analysis.body_writes(loop, start):
