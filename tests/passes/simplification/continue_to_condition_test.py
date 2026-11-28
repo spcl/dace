@@ -487,8 +487,9 @@ def test_a_skip_of_an_empty_range_leaves_the_loop_unguarded():
     sdfg.validate()
     guarded = [
         n
-        for n, _ in sdfg.all_nodes_recursive()
-        if isinstance(n, ConditionalBlock) and any(isinstance(b, LoopRegion) for _, r in n.branches for b in r.nodes())
+        for n, parent in sdfg.all_nodes_recursive()
+        if isinstance(n, ConditionalBlock)
+        and any(isinstance(b, LoopRegion) for cond, branch in n.branches for b in branch.nodes())
     ]
     assert not guarded
 
