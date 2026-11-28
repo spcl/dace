@@ -651,7 +651,7 @@ def test_inlining_view_input():
     # find nested_sdfg
     nsdfg = [n for n in state.nodes() if isinstance(n, dace.sdfg.nodes.NestedSDFG)][0]
     # delete gemm initialization state
-    nsdfg.sdfg.remove_node(nsdfg.sdfg.nodes()[0])
+    nsdfg.sdfg.remove_node_and_edges(nsdfg.sdfg.nodes()[0])
 
     # check that inlining the sdfg works
     sdfg.simplify()

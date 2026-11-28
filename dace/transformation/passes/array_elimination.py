@@ -179,8 +179,7 @@ class ArrayElimination(ppl.Pass):
                         else:
                             state.add_edge(first_node, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
                     # Remove merged node and associated edges
-                    state.isolate_node(node)
-                    state.remove_node(node)
+                    state.remove_node_and_edges(node)
                     removed_nodes.add(node)
                 access_nodes[data_container] = [n for n in nodeset if n not in removed_nodes]
         return removed_nodes

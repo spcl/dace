@@ -265,8 +265,7 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
             graph.add_edge(copy_mapping[sink], dst_state, InterstateEdge())
 
         # Remove the conditional block
-        graph.isolate_node(self.cond_block)
-        graph.remove_node(self.cond_block)
+        graph.remove_node_and_edges(self.cond_block)
 
         # Set the parent references of nested SDFGs
         set_nested_sdfg_parent_references(graph)

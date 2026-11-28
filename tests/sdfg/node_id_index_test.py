@@ -75,7 +75,7 @@ def test_removing_first_middle_and_last():
     for position in (0, 5, -1):
         state = chain(5)
         assert_ids_match_the_scan(state)
-        state.remove_node(state.nodes()[position])
+        state.remove_node_and_edges(state.nodes()[position])
         assert_ids_match_the_scan(state)
         state.add_access("A")
         assert_ids_match_the_scan(state)
@@ -104,7 +104,7 @@ def test_deepcopy_keeps_its_own_index():
     copied = copy.deepcopy(sdfg)
     copied_state = copied.nodes()[0]
     assert_ids_match_the_scan(copied_state)
-    state.remove_node(state.nodes()[0])
+    state.remove_node_and_edges(state.nodes()[0])
     state.add_access("A")
     assert_ids_match_the_scan(state)
     assert_ids_match_the_scan(copied_state)
@@ -114,8 +114,8 @@ def test_deepcopy_keeps_its_own_index():
 def test_json_round_trip():
     state = chain(4)
     # Drop the last tasklet and its output so the ids of the saved graph come from a rebuilt index
-    state.remove_node(state.nodes()[-1])
-    state.remove_node(state.nodes()[-1])
+    state.remove_node_and_edges(state.nodes()[-1])
+    state.remove_node_and_edges(state.nodes()[-1])
     state.sdfg.validate()
     loaded = dace.SDFG.from_json(state.sdfg.to_json())
     loaded_state = loaded.nodes()[0]

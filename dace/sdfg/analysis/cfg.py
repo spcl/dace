@@ -103,8 +103,7 @@ def all_postdominators(
         all_postdoms[node] = {dst for _, dst in tc.out_edges(node)}
 
     if remove_sink:
-        cfg.isolate_node(sink)
-        cfg.remove_node(sink)
+        cfg.remove_node_and_edges(sink)
 
     return all_postdoms
 
@@ -230,8 +229,7 @@ def find_sese_region(
     region_nodes = reachable_from_entry & can_reach_exit
 
     # Remove the dummy sink
-    graph.isolate_node(sink)
-    graph.remove_node(sink)
+    graph.remove_node_and_edges(sink)
     if sink in region_nodes:
         region_nodes.remove(sink)
     if exit_node == sink:

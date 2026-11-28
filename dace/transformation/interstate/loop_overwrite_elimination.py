@@ -209,7 +209,6 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
             graph.add_edge(e.src, e.dst, e.data)
 
         # Remove loop and if necessary also the loop variable.
-        graph.isolate_node(self.loop)
-        graph.remove_node(self.loop)
+        graph.remove_node_and_edges(self.loop)
         if itervar in sdfg.symbols and helpers.is_symbol_unused(sdfg, itervar):
             sdfg.remove_symbol(itervar)

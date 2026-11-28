@@ -218,8 +218,7 @@ class ControlFlowRaising(ppl.Pass):
                     if (dummy_exit is None or merge_block is not dummy_exit) and merge_block is not None:
                         graph.add_edge(conditional, merge_block, InterstateEdge())
             if dummy_exit is not None:
-                region.isolate_node(dummy_exit)
-                region.remove_node(dummy_exit)
+                region.remove_node_and_edges(dummy_exit)
 
         n_cond_regions_post = len([x for x in sdfg.all_control_flow_blocks() if isinstance(x, ConditionalBlock)])
         lifted = n_cond_regions_post - n_cond_regions_pre

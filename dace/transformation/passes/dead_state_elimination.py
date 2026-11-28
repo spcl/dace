@@ -85,16 +85,14 @@ class DeadStateElimination(ppl.Pass):
                                 for oe in cfg.out_edges(node):
                                     cfg.add_edge(branch, oe.dst, oe.data)
                                 result.add(node)
-                                cfg.isolate_node(node)
-                                cfg.remove_node(node)
+                                cfg.remove_node_and_edges(node)
                     else:
                         result.add(node)
                         is_start = node is cfg.start_block
                         replacement_pre = cfg.add_state_before(node, node.label + "_pre", is_start_block=is_start)
                         replacement_post = cfg.add_state_after(node, node.label + "_post")
                         cfg.add_edge(replacement_pre, replacement_post, InterstateEdge())
-                        cfg.isolate_node(node)
-                        cfg.remove_node(node)
+                        cfg.remove_node_and_edges(node)
 
         if not annotated:
             return result or None

@@ -67,8 +67,7 @@ def parameter_to_transient(dace_module: "dace.frontend.ml.torch", parameter_path
         dace_module.sdfg.arrays[gpu_array_name].lifetime = dtypes.AllocationLifetime.Persistent
 
         # remove the CPU node
-        state.isolate_node(cand)
-        state.remove_node(cand)
+        state.remove_node_and_edges(cand)
         del dace_module.sdfg[array_name]
 
     def post_compile_hook(compiled_sdfg):

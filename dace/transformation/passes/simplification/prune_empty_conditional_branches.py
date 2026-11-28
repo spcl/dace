@@ -64,8 +64,7 @@ class PruneEmptyConditionalBranches(ppl.ControlFlowRegionPass):
             replacement_node_before = region.parent_graph.add_state_before(region)
             replacement_node_after = region.parent_graph.add_state_after(region)
             region.parent_graph.add_edge(replacement_node_before, replacement_node_after, InterstateEdge())
-            region.parent_graph.isolate_node(region)
-            region.parent_graph.remove_node(region)
+            region.parent_graph.remove_node_and_edges(region)
 
         if removed_branches > 0:
             region.reset_cfg_list()

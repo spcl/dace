@@ -2079,8 +2079,7 @@ def postdominators(
 
     # If a new sink was added for post-dominator computation, remove it
     if len(sink_nodes) > 1:
-        cfg.isolate_node(sink)
-        cfg.remove_node(sink)
+        cfg.remove_node_and_edges(sink)
 
     return retval
 
@@ -2467,8 +2466,7 @@ def get_control_flow_block_dominators(
                         changed = True
 
         for cf, v in added_sinks.items():
-            cf.isolate_node(v)
-            cf.remove_node(v)
+            cf.remove_node_and_edges(v)
 
         if all_dom is not None:
             all_dom.update(cfg_analysis.all_dominators(sdfg, idom))
@@ -2526,8 +2524,7 @@ def get_control_flow_block_dominators(
                         changed = True
 
         for cf, v in added_sinks.items():
-            cf.isolate_node(v)
-            cf.remove_node(v)
+            cf.remove_node_and_edges(v)
 
         if all_postdom is not None:
             all_postdom.update(cfg_analysis.all_dominators(sdfg, ipostdom))

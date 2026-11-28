@@ -185,7 +185,7 @@ class ReferenceToView(ppl.Pass):
                     state.remove_memlet_path(e)
                 for n in nodes_to_remove:
                     if n in state.nodes() and not isinstance(n, (nodes.EntryNode, nodes.ExitNode)):
-                        state.splice_node(n)
+                        state.remove_node(n)
                 for e in edges_to_add:
                     if len(state.edges_between(e[0], e[2])) == 0:
                         state.add_edge(*e)

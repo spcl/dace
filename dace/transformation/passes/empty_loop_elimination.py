@@ -62,8 +62,7 @@ class EmptyLoopElimination(ppl.Pass):
 
         if len(ies) == 0 and len(oes) == 0:
             parent_graph.add_state_before(node)
-            parent_graph.isolate_node(node)
-            parent_graph.remove_node(node)
+            parent_graph.remove_node_and_edges(node)
             return
 
         if len(ies) == 0:
@@ -77,5 +76,4 @@ class EmptyLoopElimination(ppl.Pass):
         new_assignments.update(ies[0].data.assignments)
         new_assignments.update(oes[0].data.assignments)
         parent_graph.add_edge(ies[0].src, oes[0].dst, InterstateEdge(condition="1", assignments=new_assignments))
-        parent_graph.isolate_node(node)
-        parent_graph.remove_node(node)
+        parent_graph.remove_node_and_edges(node)

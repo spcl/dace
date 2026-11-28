@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains redundant array removal transformations."""
 
 from dace.sdfg import nodes
@@ -63,8 +63,8 @@ class RedundantArrayCopyingIn(pm.SingleStateTransformation):
             graph.remove_edge(in_edge)
             graph.add_edge(in_edge.src, in_edge.src_conn, out_array, None, in_edge.data)
 
-        graph.remove_node(med_array)
-        graph.remove_node(in_array)
+        graph.remove_node_and_edges(med_array)
+        graph.remove_node_and_edges(in_array)
 
 
 class RedundantArrayCopying(pm.SingleStateTransformation):
@@ -143,7 +143,7 @@ class RedundantArrayCopying(pm.SingleStateTransformation):
                 # Remove out_array
                 for e in graph.edges_between(med_e, med_e.dst):
                     graph.remove_edge(e)
-                graph.remove_node(med_e.dst)
+                graph.remove_node_and_edges(med_e.dst)
                 med_out_edges += 1
 
         # Finally, med_array node

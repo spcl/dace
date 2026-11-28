@@ -1048,10 +1048,8 @@ class SubgraphFusion(transformation.SubgraphTransformation):
 
             # maps are now ready to be discarded
             # all connected edges will be finally removed as well
-            graph.isolate_node(map_entry)
-            graph.remove_node(map_entry)
-            graph.isolate_node(map_exit)
-            graph.remove_node(map_exit)
+            graph.remove_node_and_edges(map_entry)
+            graph.remove_node_and_edges(map_exit)
 
         # create a mapping from data arrays to offsets
         # for later memlet adjustments later

@@ -163,8 +163,7 @@ class MoveIfIntoMap(transformation.MultiStateTransformation):
                 memlet = mm.Memlet.from_array(name, enclosing.arrays[name])
                 state.add_memlet_path(state.add_read(name), entry, nsdfg, memlet=memlet, dst_conn=name)
 
-        cond_block.branches[0][1].isolate_node(state)
-        cond_block.branches[0][1].remove_node(state)
+        cond_block.branches[0][1].remove_node_and_edges(state)
         enclosing.add_node(state, ensure_unique_name=True)
         for e in enclosing.out_edges(cond_block):
             enclosing.add_edge(state, e.dst, e.data)

@@ -152,8 +152,7 @@ class SplitTasklets(ppl.Pass):
             tasklet_in_degree = state.in_degree(tasklet)
             tasklet_in_edges = state.in_edges(tasklet)
             tasklet_out_degree = state.out_degree(tasklet)
-            state.isolate_node(tasklet)
-            state.remove_node(tasklet)
+            state.remove_node_and_edges(tasklet)
             added_tasklets = list()
             for i, ssa_statement in enumerate(ssa_statements):  # Since SSA we are going to add in a line
                 lhs_vars, rhs_vars = _get_vars(ssa_statement)

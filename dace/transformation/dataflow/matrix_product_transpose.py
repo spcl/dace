@@ -73,16 +73,12 @@ class MatrixProductTranspose(transformation.SingleStateTransformation):
 
         for src, src_conn, _, _, memlet in graph.in_edges(transpose_a):
             graph.add_edge(src, src_conn, a_times_b, "_b", memlet)
-        graph.isolate_node(transpose_a)
-        graph.remove_node(transpose_a)
+        graph.remove_node_and_edges(transpose_a)
         for src, src_conn, _, _, memlet in graph.in_edges(transpose_b):
             graph.add_edge(src, src_conn, a_times_b, "_a", memlet)
-        graph.isolate_node(transpose_b)
-        graph.remove_node(transpose_b)
-        graph.isolate_node(_at)
-        graph.remove_node(_at)
-        graph.isolate_node(_bt)
-        graph.remove_node(_bt)
+        graph.remove_node_and_edges(transpose_b)
+        graph.remove_node_and_edges(_at)
+        graph.remove_node_and_edges(_bt)
 
         for _, _, dst, dst_conn, memlet in graph.out_edges(a_times_b):
             subset = dcpy(memlet.subset)

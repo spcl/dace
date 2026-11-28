@@ -172,8 +172,7 @@ class ConditionFusion(xf.MultiStateTransformation):
         # Remove cblck2
         for e in outer_cfg.out_edges(cblck2):
             outer_cfg.add_edge(cblck1, e.dst, copy.deepcopy(e.data))
-        outer_cfg.isolate_node(cblck2)
-        outer_cfg.remove_node(cblck2)
+        outer_cfg.remove_node_and_edges(cblck2)
 
         # If a branch is empty (single empty state), remove branch (implicit else)
         implicit_else = False

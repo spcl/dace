@@ -247,13 +247,10 @@ class TaskletFusion(pm.SingleStateTransformation):
         for out_edge in graph.out_edges(t2):
             graph.add_edge(new_tasklet, out_edge.src_conn, out_edge.dst, out_edge.dst_conn, out_edge.data)
 
-        graph.isolate_node(t1)
-        graph.remove_node(t1)
-        graph.isolate_node(data)
-        graph.remove_node(data)
+        graph.remove_node_and_edges(t1)
+        graph.remove_node_and_edges(data)
 
-        graph.isolate_node(t2)
-        graph.remove_node(t2)
+        graph.remove_node_and_edges(t2)
 
 
 def _merge_dicts(a: dict[Any, Any] | None, b: dict[Any, Any] | None):

@@ -68,8 +68,7 @@ class ContinueToCondition(ppl.Pass):
         if len(outer_cfg.successors(pg)) == 0:
             replacement = outer_cfg.add_state_after(pg)
             sdutil.change_edge_dest(outer_cfg, pg, replacement)
-            outer_cfg.isolate_node(pg)
-            outer_cfg.remove_node(pg)
+            outer_cfg.remove_node_and_edges(pg)
             return
 
         # Eliminate the continue node

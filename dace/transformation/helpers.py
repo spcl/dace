@@ -2090,5 +2090,4 @@ def move_branch_cfg_up_discard_conditions(if_block: ConditionalBlock, body_to_ta
     for oe in graph.out_edges(if_block):
         graph.add_edge(new_end_block, oe.dst, copy.deepcopy(oe.data))
 
-    graph.isolate_node(if_block)
-    graph.remove_node(if_block)
+    graph.remove_node_and_edges(if_block)

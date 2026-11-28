@@ -106,8 +106,7 @@ class MapFission(transformation.SingleStateTransformation):
             (feed,) = graph.in_edges(node)
             for e in graph.out_edges(node):
                 graph.add_edge(nsdfg_node, feed.src_conn, map_exit, e.dst_conn, dcpy(e.data))
-            graph.isolate_node(node)
-            graph.remove_node(node)
+            graph.remove_node_and_edges(node)
             del graph.sdfg.arrays[node.data]
 
     @staticmethod

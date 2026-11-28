@@ -151,15 +151,13 @@ def _prune_descendants_recomputation_nsdfg(
 
         # Remove the state from the nested_sdfg
         parent = state.parent_graph
-        parent.isolate_node(state)
-        parent.remove_node(state)
+        parent.remove_node_and_edges(state)
 
     # Cleanup empty LoopRegions if any
     for node in nsdfg.sdfg.all_nodes_recursive():
         if isinstance(node, LoopRegion) and len(node.nodes()) == 0:
             parent = node.parent_graph
-            parent.isolate_node(node)
-            parent.remove_node(node)
+            parent.remove_node_and_edges(node)
 
     # 2
     # Within the same state
@@ -181,8 +179,7 @@ def _prune_descendants_recomputation_nsdfg(
 
         for node in descendant_nodes:
             if node is not target_an:
-                forward_state.isolate_node(node)
-                forward_state.remove_node(node)
+                forward_state.remove_node_and_edges(node)
 
 
 def _prune_recomputation_sdfg(forward_state: SDFGState, target_an: nodes.AccessNode, nsdfg: nodes.NestedSDFG):

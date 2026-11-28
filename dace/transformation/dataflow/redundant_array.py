@@ -2022,7 +2022,7 @@ class RemoveIntermediateWrite(pm.SingleStateTransformation):
         outer_write = state.add_access(self.write.data)
         for edge in state.in_edges(self.write):
             state.add_memlet_path(edge.src, self.map_exit, outer_write, memlet=edge.data, src_conn=edge.src_conn)
-        state.remove_node(self.write)
+        state.remove_node_and_edges(self.write)
 
         if scope_dict[entry_node] is not None:
             exit_node = state.exit_node(scope_dict[entry_node])

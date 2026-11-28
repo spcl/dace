@@ -385,8 +385,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
                         else:
                             result.extend(state.out_edges(node))
 
-                        state.isolate_node(node)
-                        state.remove_node(node)
+                        state.remove_node_and_edges(node)
 
         return result
 
@@ -781,8 +780,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
 
         #######################################################
         # Remove nested SDFG node
-        state.isolate_node(nsdfg_node)
-        state.remove_node(nsdfg_node)
+        state.remove_node_and_edges(nsdfg_node)
 
         # Remove newly-generated isolated nodes if exist
         for dnode in state.data_nodes():

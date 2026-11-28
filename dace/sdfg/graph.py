@@ -23,7 +23,7 @@ class EdgeNotFoundError(Exception):
 
 
 class NodeRemovalError(RuntimeError):
-    """Raised when strict node removal would implicitly delete edges.
+    """Raised when dependency-preserving removal encounters unsupported edges.
 
     All offending edges are available in :attr:`edges`, in graph insertion order.
     """
@@ -260,29 +260,31 @@ class Graph(Generic[NodeT, EdgeT]):
         Returns the added edge."""
         raise self._not_implemented_error()
 
-    def remove_node(self, node: NodeT) -> None:
-        """Removes an isolated node, or applies the configured legacy behavior.
+    def remove_node(self, node: NodeT, preserve_dependencies: bool = True) -> None:
+        """Removes a node, preserving dependencies when the graph supports splicing.
 
         :param node: Node to remove.
-        :raises NodeRemovalError: If strict removal is enabled and the node has incident edges.
-        :raises NodeNotFoundError: If strict removal is enabled and the node is missing.
+        :param preserve_dependencies: Whether to reconnect rather than discard incident dependencies.
+        :raises NodeRemovalError: If dependencies cannot be preserved by this graph type.
+        :raises NodeNotFoundError: If dependency preservation is requested for a missing node.
         """
         raise self._not_implemented_error()
 
-    def remove_nodes_from(self, node_list: Sequence[NodeT]) -> None:
-        """Removes nodes after preflighting every missing node and dangling edge.
+    def remove_nodes_from(self, node_list: Sequence[NodeT], preserve_dependencies: bool = True) -> None:
+        """Removes nodes, preflighting missing nodes and dependencies that cannot be preserved.
 
-        In strict mode, internal edges are removed, duplicate nodes are ignored, and any edge
-        with exactly one endpoint in the removal set aborts the operation before mutation.
+        Internal edges are removed, duplicate nodes are ignored, and unsupported dangling edges
+        abort the operation before mutation. SDFG states override this to splice ordering chains.
 
         :param node_list: Nodes to remove.
+        :param preserve_dependencies: Whether to reconnect rather than discard incident dependencies.
         """
-        if not dace.Config.get_bool("experimental", "strict_node_removal"):
-            for node in node_list:
-                self.remove_node(node)
+        requested = dict.fromkeys(node_list)
+        if not preserve_dependencies:
+            for node in requested:
+                self.remove_node(node, preserve_dependencies=False)
             return
 
-        requested = dict.fromkeys(node_list)
         present_nodes = self.nodes()
         present = dict.fromkeys(present_nodes)
         missing = [node for node in requested if node not in present]
@@ -307,14 +309,14 @@ class Graph(Generic[NodeT, EdgeT]):
             self.remove_node(node)
 
     def remove_node_and_edges(self, node: NodeT) -> None:
-        """Removes a node and all incident edges using pre-strict legacy behavior.
+        """Removes a node and all incident edges without preserving dependencies.
 
         :param node: Node to remove.
         """
         raise self._not_implemented_error()
 
     def remove_nodes_and_edges_from(self, node_list: Sequence[NodeT]) -> None:
-        """Removes nodes and incident edges using pre-strict legacy behavior.
+        """Removes nodes and incident edges without preserving dependencies.
 
         :param node_list: Nodes to remove in the given order.
         """
@@ -584,10 +586,10 @@ class SubgraphView(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
     def add_edge(self, source, destination, data):
         raise PermissionError
 
-    def remove_node(self, node):
+    def remove_node(self, node, preserve_dependencies: bool = True):
         raise PermissionError
 
-    def remove_nodes_from(self, node_list):
+    def remove_nodes_from(self, node_list, preserve_dependencies: bool = True):
         raise PermissionError
 
     def remove_edge(self, edge):
@@ -649,21 +651,21 @@ class DiGraph(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
     def add_edge(self, source, destination, data):
         return self._nx.add_edge(source, destination, data=data)
 
-    def remove_node(self, node: NodeT) -> None:
-        if dace.Config.get_bool("experimental", "strict_node_removal"):
+    def remove_node(self, node: NodeT, preserve_dependencies: bool = True) -> None:
+        if preserve_dependencies:
             if node not in self._nx:
                 raise NodeNotFoundError(node)
             incident_edges = [edge for edge in self.edges() if edge.src == node or edge.dst == node]
             if incident_edges:
                 raise NodeRemovalError(
-                    f"Removing node '{node}' would implicitly delete {len(incident_edges)} connected edge(s). "
-                    "Remove or rewire them explicitly, or use remove_node_and_edges.",
+                    f"Removing node '{node}' cannot preserve {len(incident_edges)} connected edge(s). "
+                    "Remove or rewire them explicitly, or set preserve_dependencies=False.",
                     edges=incident_edges,
                 )
         DiGraph.remove_node_and_edges(self, node)
 
     def remove_node_and_edges(self, node: NodeT) -> None:
-        """Removes a node and all incident edges using pre-strict legacy behavior.
+        """Removes a node and all incident edges without preserving dependencies.
 
         :param node: Node to remove.
         """
@@ -817,15 +819,15 @@ class OrderedDiGraph(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
         self._nx.add_edge(src, dst, data=data)
         return edge
 
-    def remove_node(self, node: NodeT) -> None:
-        if dace.Config.get_bool("experimental", "strict_node_removal"):
+    def remove_node(self, node: NodeT, preserve_dependencies: bool = True) -> None:
+        if preserve_dependencies:
             if node not in self._nodes:
                 raise NodeNotFoundError(node)
             incident_edges = [edge for edge in self.edges() if edge.src == node or edge.dst == node]
             if incident_edges:
                 raise NodeRemovalError(
-                    f"Removing node '{node}' would implicitly delete {len(incident_edges)} connected edge(s). "
-                    "Remove or rewire them explicitly, or use remove_node_and_edges.",
+                    f"Removing node '{node}' cannot preserve {len(incident_edges)} connected edge(s). "
+                    "Remove or rewire them explicitly, or set preserve_dependencies=False.",
                     edges=incident_edges,
                 )
         OrderedDiGraph.remove_node_and_edges(self, node)

@@ -2,7 +2,6 @@
 import pytest
 
 import dace
-from dace import config
 from dace import data as dt
 from dace import subsets as sbs
 from dace.memlet import Memlet
@@ -45,6 +44,7 @@ def assert_snapshot(state, snapshot):
     nodes, edges = snapshot
     assert state.nodes() == nodes
     assert state.edges() == edges
+    assert all(current is original for current, original in zip(state.edges(), edges, strict=True))
 
 
 def assert_scope_caches(state, snapshot):
@@ -62,25 +62,20 @@ def populate_graph(graph):
         graph.add_edge("predecessor", "node", "parallel")
 
 
-def test_strict_connected_and_missing_refusals_are_atomic():
+def test_dependency_preserving_default_and_missing_refusal():
     state, predecessor, node, successor = chain_state()
+    state.remove_node(node)
+    assert state.nodes() == [predecessor, successor]
+    assert [(edge.src, edge.dst) for edge in state.edges()] == [(predecessor, successor)]
+
     prime_scope_caches(state)
     snapshot = state_snapshot(state)
     cache_snapshot = scope_cache_snapshot(state)
-
-    with pytest.raises(gr.NodeRemovalError) as removal_info:
-        state.remove_node(node)
-    assert removal_info.value.edges == [state.edges()[0], state.edges()[1]]
-    assert len(removal_info.value.edges) == 2
-    assert_snapshot(state, snapshot)
-    assert_scope_caches(state, cache_snapshot)
-
     missing = nd.Tasklet("missing")
     with pytest.raises(gr.NodeNotFoundError):
         state.remove_node(missing)
     assert_snapshot(state, snapshot)
     assert_scope_caches(state, cache_snapshot)
-    assert predecessor in state.nodes() and successor in state.nodes()
 
 
 def test_isolated_node_removal():
@@ -91,6 +86,11 @@ def test_isolated_node_removal():
     state.remove_node(node)
     assert state.nodes() == [predecessor, successor]
 
+    entry, exit_node = state.add_map("map", {"i": "0:1"})
+    state.remove_node(entry)
+    state.remove_node(exit_node)
+    assert entry not in state.nodes() and exit_node not in state.nodes()
+
 
 def test_bulk_internal_edges_self_loops_and_duplicates():
     state, predecessor, node, successor = chain_state()
@@ -100,25 +100,63 @@ def test_bulk_internal_edges_self_loops_and_duplicates():
     assert state.number_of_edges() == 0
 
 
-def test_bulk_dangling_refusal_is_deterministic_and_atomic():
-    signatures = []
+def test_bulk_dependency_preservation_is_order_independent():
     for request_order in (0, 1):
-        state, predecessor, node, successor = chain_state(f"dangling_{request_order}")
+        state, predecessor, node, successor = chain_state(f"preserved_bulk_{request_order}")
         tail = state.add_tasklet("tail", {}, {}, "pass")
         state.add_nedge(successor, tail, Memlet())
-        prime_scope_caches(state)
-        snapshot = state_snapshot(state)
-        cache_snapshot = scope_cache_snapshot(state)
         request = [node, successor] if request_order == 0 else [successor, node, successor, node]
 
-        with pytest.raises(gr.NodeRemovalError) as removal_info:
-            state.remove_nodes_from(request)
-        signatures.append([(edge.src.label, edge.dst.label) for edge in removal_info.value.edges])
-        assert len(removal_info.value.edges) == 2
-        assert_snapshot(state, snapshot)
-        assert_scope_caches(state, cache_snapshot)
+        state.remove_nodes_from(request)
 
-    assert signatures[0] == signatures[1] == [("predecessor", "node"), ("successor", "tail")]
+        assert state.nodes() == [predecessor, tail]
+        assert [(edge.src, edge.dst) for edge in state.edges()] == [(predecessor, tail)]
+
+
+def test_bulk_discards_internal_real_data_and_preserves_boundary_order():
+    sdfg = dace.SDFG("bulk_internal_real_data")
+    sdfg.add_array("A", [1], dace.int32)
+    state = sdfg.add_state("state")
+    predecessor = state.add_tasklet("predecessor", {}, {}, "pass")
+    first = state.add_tasklet("first", {}, {}, "pass")
+    second = state.add_tasklet("second", {}, {}, "pass")
+    successor = state.add_tasklet("successor", {}, {}, "pass")
+    state.add_nedge(predecessor, first, Memlet())
+    state.add_nedge(first, second, Memlet("A[0]"))
+    state.add_nedge(second, successor, Memlet())
+
+    state.remove_nodes_from([first, second])
+
+    assert state.nodes() == [predecessor, successor]
+    assert [(edge.src, edge.dst) for edge in state.edges()] == [(predecessor, successor)]
+    assert state.edges()[0].data.is_empty()
+
+
+def test_bulk_late_splice_failure_restores_complete_graph():
+    state, predecessor, node, successor = chain_state("bulk_late_splice_failure")
+    second = state.add_tasklet("second", {}, {}, "pass")
+    second_successor = state.add_tasklet("second_successor", {}, {}, "pass")
+    state.sdfg.add_array("A", [1], dace.int32)
+    internal_edge = state.add_nedge(node, second, Memlet("A[0]"))
+    internal_memlet = internal_edge.data
+    entry, exit_node = state.add_map("scope", {"i": "0:1"})
+    entry_edge = state.add_nedge(entry, second, Memlet())
+    entry_edge.src_conn = "invalid"
+    state.add_nedge(second, second_successor, Memlet())
+    state.add_nedge(second_successor, exit_node, Memlet())
+    prime_scope_caches(state)
+    snapshot = state_snapshot(state)
+    cache_snapshot = scope_cache_snapshot(state)
+
+    with pytest.raises(AssertionError):
+        state.remove_nodes_from([node, second])
+
+    assert_snapshot(state, snapshot)
+    assert internal_edge.data is internal_memlet
+    assert_scope_caches(state, cache_snapshot)
+    assert predecessor in state.nodes() and successor in state.nodes()
+    state.remove_edge(snapshot[1][0])
+    assert predecessor in state.nodes() and node in state.nodes()
 
 
 def test_bulk_missing_preflight_precedes_dangling_refusal():
@@ -173,6 +211,13 @@ def test_graph_families_isolate_and_legacy_removal():
         assert strict_bulk_graph.number_of_nodes() == 0
         assert strict_bulk_graph.number_of_edges() == 0
 
+        destructive_bulk_graph = factory()
+        populate_graph(destructive_bulk_graph)
+        destructive_bulk_graph.remove_nodes_from(
+            ["predecessor", "predecessor", "node", "successor"], preserve_dependencies=False
+        )
+        assert destructive_bulk_graph.number_of_nodes() == 0
+
         dangling_graph = factory()
         populate_graph(dangling_graph)
         edge_count = dangling_graph.number_of_edges()
@@ -183,12 +228,10 @@ def test_graph_families_isolate_and_legacy_removal():
         assert dangling_graph.number_of_edges() == edge_count
 
 
-def test_strict_default_and_legacy_escape_hatch():
-    assert dace.Config.get_default("experimental", "strict_node_removal") is True
+def test_destructive_removal_opt_out_discards_dependencies():
     state, predecessor, node, successor = chain_state()
-    with config.set_temporary("experimental", "strict_node_removal", value=False):
-        state.remove_node(node)
-        state.remove_node(node)
+    state.remove_node(node, preserve_dependencies=False)
+    state.remove_node(node, preserve_dependencies=False)
     assert state.nodes() == [predecessor, successor]
     assert state.number_of_edges() == 0
 
@@ -331,7 +374,7 @@ def test_token_splice_and_mixed_token_refusals():
     state.add_nedge(predecessor, node, Memlet(data="token", subset=sbs.Range([(0, 0, 1)]), volume=1))
     state.add_nedge(node, successor, Memlet(data="token", subset=sbs.Range([(0, 0, 1)]), volume=1))
     state.add_nedge(node, second_successor, Memlet(data="token", subset=sbs.Range([(0, 0, 1)]), volume=1))
-    state.splice_node(node)
+    state.remove_node(node)
 
     assert state.number_of_edges() == 2
     first, second = state.edges()
@@ -372,14 +415,16 @@ def test_token_splice_and_mixed_token_refusals():
 
 
 if __name__ == "__main__":
-    test_strict_connected_and_missing_refusals_are_atomic()
+    test_dependency_preserving_default_and_missing_refusal()
     test_isolated_node_removal()
     test_bulk_internal_edges_self_loops_and_duplicates()
-    test_bulk_dangling_refusal_is_deterministic_and_atomic()
+    test_bulk_dependency_preservation_is_order_independent()
+    test_bulk_discards_internal_real_data_and_preserves_boundary_order()
+    test_bulk_late_splice_failure_restores_complete_graph()
     test_bulk_missing_preflight_precedes_dangling_refusal()
     test_self_loop_refusal_reports_unique_edges()
     test_graph_families_isolate_and_legacy_removal()
-    test_strict_default_and_legacy_escape_hatch()
+    test_destructive_removal_opt_out_discards_dependencies()
     test_start_state_refusal_is_atomic()
     test_inline_sinkless_region_discards_unconnectable_exit()
     test_empty_splice_deduplicates_and_uses_fresh_memlets()
