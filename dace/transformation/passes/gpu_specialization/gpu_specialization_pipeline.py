@@ -16,6 +16,7 @@ from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes imp
     ExpandLibraryNodes,
     InferDefaultSchedulesAndStorages,
     ReinferConnectorTypes,
+    SequentialMegakernelBodies,
     SynchronizeStreamUnawareGPUCallbacks,
 )
 from dace.transformation.passes.gpu_specialization.column_lane_kernels import ColumnLaneKernels
@@ -97,6 +98,8 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #     inside a thread-block map
         #   * AutoGPUStreamScheduler (with its dependency SplitStateByGPUClass) and GPUStreamWiring right after
         #     InsertExplicitCopies; ExpandLibraryNodes after them carries each library node's stream onto its expansion
+        #   * SequentialMegakernelBodies after ExpandLibraryNodes and before AddThreadBlockMaps: an expansion or the
+        #     default schedule can put a thread-block map in a megakernel, which would then go untiled
         #   * SynchronizeStreamUnawareGPUCallbacks after GPUStreamWiring
         #   * PromoteWarpTiles before AddThreadBlockMaps: a kernel with a pending ``is_warp_tile`` takes its
         #     thread-block level from the tile
@@ -124,6 +127,7 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                 strategy,
                 GPUStreamWiring(strategy),
                 ExpandLibraryNodes(),
+                SequentialMegakernelBodies(),
                 SynchronizeStreamUnawareGPUCallbacks(),
                 PromoteWarpTiles(),
                 AddThreadBlockMaps(),
