@@ -956,27 +956,19 @@ def _interleaved_two_accum(A: dace.float64[N], evens_out: dace.float64[1], odds_
     odds_out[0] = odds
 
 
-def test_interleaved_two_accumulator_partial_lift(prefer):
+def test_interleaved_two_accumulators_both_lift(prefer):
     """Single loop with two independent accumulators
     (``evens += A[2*i]; odds += A[2*i+1]``).
 
-    LoopToReduce's matchers are single-accumulator by design; it lifts at most one, the
-    other stays sequential. Correctness holds (partial privatisation is
-    semantics-preserving). Parallelising both needs ``LoopFission`` to split into two
-    single-accumulator loops first (see
-    ``test_interleaved_two_accumulator_lifts_both_after_loop_fission``).
+    LoopToReduce's matchers are single-accumulator by design, so the pass first splits a loop that writes only
+    accumulators into one loop per accumulator (``LoopFission``); both then lift.
     """
     import numpy as np
 
     sdfg = _interleaved_two_accum.to_sdfg(simplify=True)
     sdfg.validate()
     lifted = _prep_and_lift(sdfg, prefer)
-    if prefer == "reduce-libnode":
-        assert lifted == 0
-    else:
-        # At least one accumulator lifted; the matcher is single-accumulator
-        # so it returns after the first chain match.
-        assert lifted >= 1
+    assert lifted == 2
     sdfg.validate()
     n = 16
     rng = np.random.default_rng(0)
@@ -1686,31 +1678,54 @@ def test_a_mixed_operator_update_of_the_accumulator_stays_a_loop():
     assert run_accumulation(subtracted_from_an_operand, lambda s, x, y: x - s + y)
 
 
-if __name__ == "__main__":
-    test_a_sum_chain_over_the_accumulator_is_a_reduction()
-    test_a_mixed_operator_update_of_the_accumulator_stays_a_loop()
-    test_a_staged_sum_a_branch_condition_reads_keeps_its_scalar()
-    test_sdfg_api_sum_reduction_is_lifted()
-    test_frontend_augassign_length1_array_is_lifted()
-    test_frontend_augassign_array_slice_is_lifted()
-    test_interstate_edge_direct_index_is_lifted()
-    test_conditional_interstate_gt_lifts_to_max()
-    test_conditional_interstate_lt_lifts_to_min()
-    test_conditional_interstate_unrelated_array_is_not_lifted()
-    test_interstate_edge_bitwise_or_is_lifted()
-    test_interstate_edge_bitwise_and_is_lifted()
-    test_interstate_edge_logical_or_is_lifted()
-    test_interstate_edge_logical_and_is_lifted()
-    test_tasklet_body_boolop_or_is_lifted()
-    test_any_pattern_not_lifted_without_permissive()
-    test_any_pattern_lifts_to_or_in_permissive()
-    test_all_pattern_lifts_to_and_in_permissive()
-    test_any_pattern_symbol_bridge_via_tmp_scalar()
-    test_array_slot_sum_reduction_is_lifted()
-    test_reduce_lift_inside_nested_sdfg_uses_the_nested_sdfgs_arrays("reduce-libnode")
-    test_reduce_lift_inside_nested_sdfg_uses_the_nested_sdfgs_arrays("wcr-scalar")
-    test_reduce_refusal_inside_nested_sdfg_ignores_a_same_named_outer_transient()
-    test_retarget_wcr_accumulator_inside_nested_sdfg_uses_the_nested_sdfgs_arrays()
+@dace.program
+def _three_running_sums(x: dace.float64[N], y: dace.float64[N], z: dace.float64[N], out: dace.float64[3]):
+    sx = 0.0
+    sy = 0.0
+    sz = 0.0
+    for i in range(N):
+        sx = sx + x[i]
+        sy = sy + y[i]
+        sz = sz + z[i]
+    out[0] = sx
+    out[1] = sy
+    out[2] = sz
+
+
+@dace.program
+def _two_scatters(a: dace.float64[N], idx: dace.int32[N], b: dace.float64[N], e: dace.float64[N]):
+    for i in range(N):
+        k = idx[i]
+        b[k] = a[i] * 2.0
+        e[k] = a[i] + 1.0
+
+
+# Reproducer: the accumulator split took ``b[idx[i]]`` for a fixed slot and split the guarded scatter's loop in two
+def test_two_scatters_through_a_loop_assigned_index_are_not_accumulators():
+    from dace.transformation.passes.loop_to_reduce import writes_only_accumulators
+
+    sdfg = _two_scatters.to_sdfg(simplify=True)
+    (loop,) = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+
+    assert not writes_only_accumulators(loop)
+
+
+def test_three_running_sums_in_one_loop_are_three_reductions():
+    """cp2k trs4's three traces share one loop; the matcher takes one update per loop, so the loop stayed sequential
+    and summed ``3 * n_block_rows * block_size**2`` products on one thread per iteration (0.098x numba at XL). Each sum
+    is split into its own loop and lifted."""
+    sdfg = _three_running_sums.to_sdfg(simplify=True)
+    lifted = _prep_and_lift(sdfg, "reduce-libnode")
+    sdfg.validate()
+    assert lifted == 3 and _count_loops(sdfg) == 0
+    assert sum(isinstance(node, Reduce) for node, _ in sdfg.all_nodes_recursive()) == 3
+
+    rng = np.random.default_rng(4)
+    x, y, z = rng.random(17), rng.random(17), rng.random(17)
+    out = np.zeros(3)
+    sdfg(x=x, y=y, z=z, out=out, N=17)
+    np.testing.assert_allclose(out, [x.sum(), y.sum(), z.sum()])
+
 
 # scatter: the accumulator SLOT moves per iteration
 
@@ -2398,5 +2413,96 @@ def test_a_staging_copy_read_after_the_loop_is_kept():
     a, out = np.arange(1.0, 5.0), np.zeros(2)
     sdfg(a=a, out=out, N=4)
     assert np.allclose(out, [11.0, 11.0])
+
+
+if __name__ == "__main__":
+    test_two_scatters_through_a_loop_assigned_index_are_not_accumulators()
+    test_a_sum_chain_over_the_accumulator_is_a_reduction()
+    test_a_mixed_operator_update_of_the_accumulator_stays_a_loop()
+    test_a_staged_sum_a_branch_condition_reads_keeps_its_scalar()
+    test_sdfg_api_sum_reduction_is_lifted("reduce-libnode")
+    test_sdfg_api_sum_reduction_is_lifted("wcr-scalar")
+    test_frontend_augassign_length1_array_is_lifted()
+    test_frontend_augassign_array_slice_is_lifted("reduce-libnode")
+    test_frontend_augassign_array_slice_is_lifted("wcr-scalar")
+    test_interstate_edge_direct_index_is_lifted("reduce-libnode")
+    test_interstate_edge_direct_index_is_lifted("wcr-scalar")
+    test_conditional_interstate_gt_lifts_to_max()
+    test_conditional_interstate_lt_lifts_to_min()
+    test_conditional_interstate_unrelated_array_is_not_lifted()
+    test_interstate_edge_bitwise_or_is_lifted()
+    test_interstate_edge_bitwise_and_is_lifted()
+    test_interstate_edge_logical_or_is_lifted()
+    test_interstate_edge_logical_and_is_lifted()
+    test_tasklet_body_boolop_or_is_lifted()
+    test_any_pattern_not_lifted_without_permissive()
+    test_any_pattern_lifts_to_or_in_permissive("reduce-libnode")
+    test_any_pattern_lifts_to_or_in_permissive("wcr-scalar")
+    test_all_pattern_lifts_to_and_in_permissive("reduce-libnode")
+    test_all_pattern_lifts_to_and_in_permissive("wcr-scalar")
+    test_any_pattern_symbol_bridge_via_tmp_scalar("reduce-libnode")
+    test_any_pattern_symbol_bridge_via_tmp_scalar("wcr-scalar")
+    test_array_slot_sum_reduction_is_lifted("reduce-libnode")
+    test_array_slot_sum_reduction_is_lifted("wcr-scalar")
+    test_reduce_lift_inside_nested_sdfg_uses_the_nested_sdfgs_arrays("reduce-libnode")
+    test_reduce_lift_inside_nested_sdfg_uses_the_nested_sdfgs_arrays("wcr-scalar")
+    test_reduce_refusal_inside_nested_sdfg_ignores_a_same_named_outer_transient()
+    test_retarget_wcr_accumulator_inside_nested_sdfg_uses_the_nested_sdfgs_arrays()
     test_a_diagonal_read_folds_the_diagonal_only()
     test_an_input_wider_than_the_accumulator_stays_a_loop()
+    test_three_running_sums_in_one_loop_are_three_reductions()
+    test_per_row_inner_reduction_multidim_is_lifted("reduce-libnode")
+    test_per_row_inner_reduction_multidim_is_lifted("wcr-scalar")
+    test_array_slot_dot_product_is_lifted("reduce-libnode")
+    test_array_slot_dot_product_is_lifted("wcr-scalar")
+    test_array_slot_const_product_not_lifted_iv("reduce-libnode")
+    test_array_slot_const_product_not_lifted_iv("wcr-scalar")
+    test_a_strided_interstate_edge_sum_reduces_only_the_visited_elements(2)
+    test_a_strided_interstate_edge_sum_reduces_only_the_visited_elements(3)
+    test_a_strided_conditional_interstate_edge_max_reduces_only_the_visited_elements(2)
+    test_a_strided_conditional_interstate_edge_max_reduces_only_the_visited_elements(3)
+    test_gather_sum_reduction_is_lifted("reduce-libnode")
+    test_gather_sum_reduction_is_lifted("wcr-scalar")
+    test_gemm_innermost_loop_not_lifted_to_reduce("reduce-libnode")
+    test_gemm_innermost_loop_not_lifted_to_reduce("wcr-scalar")
+    test_matvec_innermost_loop_not_lifted_to_reduce("reduce-libnode")
+    test_matvec_innermost_loop_not_lifted_to_reduce("wcr-scalar")
+    test_outer_axis_reduction_per_column_is_lifted("reduce-libnode")
+    test_outer_axis_reduction_per_column_is_lifted("wcr-scalar")
+    test_masked_compound_gather_is_lifted("reduce-libnode")
+    test_masked_compound_gather_is_lifted("wcr-scalar")
+    test_interleaved_two_accumulators_both_lift("reduce-libnode")
+    test_interleaved_two_accumulators_both_lift("wcr-scalar")
+    test_interleaved_two_accumulator_lifts_both_after_loop_fission()
+    test_interleaved_dual_strided_lifts_to_two_reduce_nodes()
+    test_geometric_iv_handled_by_induction_pass_not_loop_to_reduce()
+    test_split_two_strided_loops_both_lift("reduce-libnode")
+    test_split_two_strided_loops_both_lift("wcr-scalar")
+    test_wcr_scalar_refuses_scan_shape_recurrence()
+    test_scalarised_scan_writeback_into_folded_array_not_lifted()
+    test_transient_scan_writeback_not_lifted()
+    test_double_buffer_carry_scan_not_lifted()
+    test_scatter_by_index_array_is_not_retargeted()
+    test_scatter_with_guarded_bin_index_is_not_retargeted()
+    test_guarded_scatter_histogram_keeps_every_bin()
+    test_body_reinitialized_accumulator_is_not_retargeted()
+    test_slot_accumulated_twice_per_iteration_is_not_retargeted()
+    test_accumulator_initialized_before_the_loop_is_still_retargeted()
+    test_an_accumulator_of_a_pinned_loop_is_not_retargeted()
+    test_wcr_write_beside_a_plain_chain_on_the_same_slot_is_not_retargeted()
+    test_wcr_write_beside_a_read_of_other_elements_is_retargeted()
+    test_accumulator_read_in_the_body_is_not_retargeted(False)
+    test_accumulator_read_in_the_body_is_not_retargeted(True)
+    test_loop_to_reduce_doesnt_lift_break_loop()
+    test_a_read_modify_write_that_runs_once_stays_plain()
+    test_an_accumulation_the_loop_reads_back_stays_plain()
+    test_an_update_of_a_row_each_map_iteration_owns_stays_plain()
+    test_augassign_traversal_matches_old_generic_driver(build_free_tasklet_rmw)
+    test_augassign_traversal_matches_old_generic_driver(build_free_map_rmw)
+    test_augassign_traversal_matches_old_generic_driver(build_copy_wrapped_rmw)
+    test_a_tasklet_computing_more_than_the_fold_is_no_reduction()
+    test_a_recurrence_the_chain_cannot_split_leaves_the_loop_alone()
+    test_a_carried_input_the_tasklet_does_not_feed_is_no_accumulator()
+    test_a_map_fanning_the_accumulator_out_to_another_reader_is_no_pure_update(False)
+    test_a_map_fanning_the_accumulator_out_to_another_reader_is_no_pure_update(True)
+    test_a_staging_copy_read_after_the_loop_is_kept()

@@ -136,7 +136,7 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
     environments = []
 
     @staticmethod
-    def make_sdfg(node, parent_state, parent_sdfg):
+    def make_sdfg(node, parent_state, parent_sdfg, rowwise=False):
         # Get metadata from parent SDFG
         (
             (edge_a, outer_array_a, shape_a, strides_a, _, _),
@@ -216,7 +216,10 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
             map_params["__i%d" % i] = f"0:{symstr(shape_c[i])}"
 
         # M, N, K dimensions
+        # The row-wise form orders them (M, K, N), as ``ExpandGemmPure`` does
         map_params["__im"] = f"0:{symstr(rows_a)}"
+        if rowwise:
+            map_params["__ik"] = f"0:{symstr(cols_a)}"
         map_params["__in"] = f"0:{symstr(cols_b)}"
         map_params["__ik"] = f"0:{symstr(cols_a)}"
 
@@ -252,7 +255,7 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
             alpha_lit = format_scalar_literal(node.alpha, dace.dtype_to_typeclass(dtype_c))
             product = f"{alpha_lit} * {product}"
 
-        state.add_mapped_tasklet(
+        _, entry, _ = state.add_mapped_tasklet(
             "_BatchedMatMult_",
             map_params,
             {"__a": dace.Memlet.simple("_a", memlet_a), "__b": dace.Memlet.simple("_b", memlet_b)},
@@ -260,6 +263,12 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
             {"__c": dace.Memlet.simple("_c", c_indices, wcr_str="lambda x, y: x + y")},
             external_edges=True,
         )
+        if rowwise:
+            # The batch map keeps its schedule outside; each product is one Sequential (m, k, n) nest inside it, so
+            # the K sum runs in the thread owning the product instead of through a per-element WCR conflict.
+            from dace.transformation.dataflow.map_expansion import MapExpansion
+
+            MapExpansion.apply_to(sdfg, verify=False, map_entry=entry, options={"split_at": num_batch_dims or None})
 
         return sdfg
 
@@ -317,6 +326,22 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
         if gathered_operands(node):
             return ExpandBatchedMatMulPure.make_gathered_sdfg(node, state, sdfg)
         return ExpandBatchedMatMulPure.make_sdfg(node, state, sdfg)
+
+
+@dace.library.expansion
+class ExpandBatchedMatMulPureRowWise(ExpandTransformation):
+    """The ``pure`` products with each one a Sequential (m, k, n) nest inside the batch map, the order of
+    :class:`~dace.libraries.blas.nodes.gemm.ExpandGemmPureRowWise`. For small products, where a BLAS call per batch
+    index costs more than the product computes."""
+
+    environments = []
+
+    @staticmethod
+    def expansion(node, state, sdfg):
+        node.validate(sdfg, state)
+        if gathered_operands(node):
+            return ExpandBatchedMatMulPure.make_gathered_sdfg(node, state, sdfg)
+        return ExpandBatchedMatMulPure.make_sdfg(node, state, sdfg, rowwise=True)
 
 
 @dace.library.expansion
@@ -851,6 +876,7 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
     # Global properties
     implementations = {
         "pure": ExpandBatchedMatMulPure,
+        "rowwise": ExpandBatchedMatMulPureRowWise,
         "MKL": ExpandBatchedMatMulMKL,
         "OpenBLAS": ExpandBatchedMatMulOpenBLAS,
         "LIBXSMM": ExpandBatchedMatMulLIBXSMM,

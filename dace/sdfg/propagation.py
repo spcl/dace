@@ -1578,6 +1578,12 @@ def propagate_memlets_nested_sdfg(
     )
 
     sdfg = nsdfg_node.sdfg
+    # A nest no one annotated (LoopToMap's loop body, a loaded SDFG) reads as executing an unknown number of times,
+    # which turns every write it makes into a dynamic one and blocks fusion through it (warpx's per-particle maps).
+    # An annotated start block runs exactly once, so the default on it says the states were never annotated.
+    start = sdfg.start_block
+    if start.dynamic_executions and symbolic.equal_valued(0, start.executions):
+        propagate_states(sdfg)
     if symbols is None:
         from dace.sdfg.state import SymbolResolver
 

@@ -29,16 +29,18 @@ from dace.transformation import transformation as xf
 SMALL_MATMUL_DIM = 32
 
 
-def matmul_extents_small(state: SDFGState, node: nodes.LibraryNode, limit: int) -> bool:
+def matmul_extents_small(state: SDFGState, node: nodes.LibraryNode, limit: int, per_matrix: bool = False) -> bool:
     """True iff every operand/output extent of library ``node`` is provably at most ``limit``: a compile-time constant
     (a literal, or a symbol ``SDFG.specialize`` fixed), or bounded by the facts at ``node`` (a symbol relation, a
-    guard, an enclosing range). A ``SMALL`` scale alone bounds nothing."""
+    guard, an enclosing range). A ``SMALL`` scale alone bounds nothing. ``per_matrix`` bounds only the last two
+    extents of each operand, the matrix of one product of a batch."""
     saw = False
     facts = None
     for e in list(state.in_edges(node)) + list(state.out_edges(node)):
         if e.data is None or e.data.subset is None:
             continue
-        for ext in as_range(e.data.subset).size():
+        extents = as_range(e.data.subset).size()
+        for ext in extents[-2:] if per_matrix else extents:
             saw = True
             value = compile_time_extent(ext, state.sdfg)
             if value is not None:

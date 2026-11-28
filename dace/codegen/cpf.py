@@ -278,7 +278,8 @@ QUALIFIED_DESCRIPTIONS: dict[str, str] = {
 #:
 #: ``pure`` is an SDFG made of maps and tasklets -- which is the whole point: it renders as loops,
 #: and it is the PARALLEL form. ``pure-seq`` is the sequential fallback for a node with no parallel
-#: pure expansion, ``MappedTasklet`` the spelling used by a copy node that has no ``Auto``.
+#: pure expansion, ``MappedTasklet`` the spelling used by a copy node that has no ``Auto``, ``rowwise`` the loop
+#: nest finalize pins on a batch of small products.
 #:
 #: DELIBERATELY ABSENT, and the reason this list is a checked allowlist rather than a filter on
 #: ``environments``: DaCe's faster-sounding implementations declare no environment and still name a
@@ -286,7 +287,7 @@ QUALIFIED_DESCRIPTIONS: dict[str, str] = {
 #: ``dace/horizontal_reduce.h`` (its ``CPU`` is re-spelled, see :data:`RENDERABLE_BY_NODE`). ``Auto`` is a
 #: per-node dispatcher that can land on those, so it is listed only for the nodes whose ``Auto``
 #: always renders (:data:`RENDERABLE_BY_NODE`).
-RENDERABLE_IMPLEMENTATIONS = ("pure", "pure-seq", "MappedTasklet")
+RENDERABLE_IMPLEMENTATIONS = ("pure", "pure-seq", "MappedTasklet", "rowwise")
 
 #: Per-node-type implementations that ARE renderable, tried ahead of the global list. The criterion
 #: is unchanged -- "expands to something a standalone unit can compile" -- but it is a property of
@@ -676,6 +677,8 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
             renderable = renderable_implementations(node, state)
             # A node whose implementation was chosen deliberately keeps it, when the unit can render it
             pinned = not node.auto_select_implementation and node.implementation in renderable
+            # Only finalize picks ``rowwise``, deliberately; the pin flag is not serialized, so a reloaded SDFG loses it
+            pinned = pinned or node.implementation == "rowwise"
             selected = node.implementation if pinned else next((c for c in renderable if c in available), None)
             if selected is not None:
                 node.implementation = selected

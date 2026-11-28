@@ -33,6 +33,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, sole_access
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.loop_fission import LoopFission, _single_compute_state
 
 #: The WCR of each update operator a ``Reduce`` folds: ``AugAssignToWCR.increment``'s, except subtraction, which is no
 #: fold of the read array over the accumulator.
@@ -142,8 +143,8 @@ class LoopToReduce(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, _) -> int | None:
         """Lift reduction loops to ``Reduce`` library nodes.
 
-        :returns: The number of reductions lifted, or ``None`` when none was -- in which case
-                  the SDFG is left untouched.
+        :returns: The number of reductions lifted, or ``None`` when none was and no loop was split -- in which
+                  case the SDFG is left untouched.
 
         ``apply_pass`` returning ``None`` means "did not modify the SDFG", and callers act
         on it: the pipeline skips its per-stage ``validate()`` and leaves ``self._modified``
@@ -158,6 +159,9 @@ class LoopToReduce(ppl.Pass):
         only = None if self._only is None else {id(loop) for loop in self._only}
         if only is not None and not only:
             return None
+        # One loop per accumulator first: the matcher takes one update per loop.
+        # shortcut: not under ``only``, whose loop ids a split would replace; distribute there too if a segment needs it.
+        distributed = distribute_accumulator_loops(sdfg) if only is None else 0
         # The matcher reads the facts of each loop's SDFG; they are derived once per SDFG between lifts
         with memoize_facts(sdfg):
             # Innermost first: an outer loop whose body is the ``Reduce`` its inner loop became widens that ``Reduce``
@@ -184,7 +188,66 @@ class LoopToReduce(ppl.Pass):
             from dace.sdfg.propagation import propagate_memlets_sdfg
 
             propagate_memlets_sdfg(sdfg)
-        return count or None
+        # A split that lifted nothing still changed the graph: 0, not ``None``
+        return count if count or distributed else None
+
+
+def writes_only_accumulators(loop: LoopRegion) -> bool:
+    """Whether ``loop``'s body is one compute state whose every write is one loop-invariant element: several running
+    sums (cp2k trs4's three traces), each a reduction of its own once the loop is split."""
+    state = _single_compute_state(loop)
+    if state is None:
+        return False
+    written = [
+        edge.data.get_dst_subset(edge, state)
+        for node in state.data_nodes()
+        for edge in state.in_edges(node)
+        if not edge.data.is_empty()
+    ]
+    from dace.transformation.interstate.loop_to_map import loop_varying_symbols  # avoid an import cycle
+
+    # A slot indexed by a symbol the body assigns (``b[idx[i]]``) is a scatter, not an accumulator
+    varying = loop_varying_symbols(loop) | {loop.loop_variable}
+    # One loop-invariant element each: a scalar, a length-1 array or a fixed slot ``out[k]``
+    return len(written) > 1 and all(
+        subset is not None
+        and symbolic.equal_valued(1, subset.num_elements())
+        and not varying & {str(symbol) for symbol in subset.free_symbols}
+        for subset in written
+    )
+
+
+def nested_in_loop(region: ControlFlowRegion) -> bool:
+    """Whether a ``LoopRegion`` encloses ``region`` within its SDFG."""
+    parent = region.parent_graph
+    while parent is not None and not isinstance(parent, SDFG):
+        if isinstance(parent, LoopRegion):
+            return True
+        parent = parent.parent_graph
+    return False
+
+
+def distribute_accumulator_loops(sdfg: SDFG) -> int:
+    """Split every loop of ``sdfg`` that :func:`writes_only_accumulators` into one loop per independent accumulator
+    (:class:`~dace.transformation.passes.loop_fission.LoopFission`).
+
+    :returns: The number of loops split.
+    """
+    count = 0
+    changed = True
+    while changed:
+        changed = False
+        for loop in list(sdfg.all_control_flow_regions(recursive=True)):
+            if not isinstance(loop, LoopRegion):
+                continue
+            # Split inside an outer loop, the sums leave two loops in its body, which then stays sequential
+            if nested_in_loop(loop):
+                continue
+            if writes_only_accumulators(loop) and LoopFission.can_fission(loop) and LoopFission.fission(loop):
+                count += 1
+                changed = True
+                break
+    return count
 
 
 @xf.explicit_cf_compatible

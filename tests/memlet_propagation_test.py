@@ -540,6 +540,39 @@ def test_a_read_on_a_nests_interstate_edge_joins_the_reads_of_its_states():
     assert nest_reading_on_an_edge(True).subset.covers(dace.subsets.Range.from_string("i:i + 1"), Facts.none())
 
 
+def test_an_unannotated_nest_writes_each_element_it_writes():
+    """A nest whose states were never annotated (LoopToMap's loop body, a loaded SDFG) is propagated as written: its one
+    unconditional write ``B[i] = A[i]`` is not dynamic. Dynamic, warpx's 312 per-particle producer maps refused vertical
+    fusion and kept 49 particle-length temporaries."""
+    from dace.sdfg.propagation import propagate_memlets_nested_sdfg
+
+    N = dace.symbol("N")
+    inner = dace.SDFG("unannotated_body")
+    inner.add_array("a", [N], dace.float64)
+    inner.add_array("b", [N], dace.float64)
+    inner.add_symbol("i", dace.int64)
+    body = inner.add_state("body")
+    copy = body.add_tasklet("copy", {"x"}, {"y"}, "y = x")
+    body.add_edge(body.add_read("a"), None, copy, "x", dace.Memlet("a[i]"))
+    body.add_edge(copy, "y", body.add_write("b"), None, dace.Memlet("b[i]"))
+
+    outer = dace.SDFG("unannotated_outer")
+    outer.add_array("A", [N], dace.float64)
+    outer.add_array("B", [N], dace.float64)
+    state = outer.add_state()
+    entry, exit_node = state.add_map("per_element", {"i": "0:N"})
+    nest = state.add_nested_sdfg(inner, {"a": None}, {"b": None}, symbol_mapping={"i": "i", "N": "N"})
+    state.add_memlet_path(state.add_read("A"), entry, nest, dst_conn="a", memlet=dace.Memlet("A[0:N]"))
+    write = dace.Memlet("B[0:N]")
+    write.dynamic = True
+    state.add_memlet_path(nest, exit_node, state.add_write("B"), src_conn="b", memlet=write)
+    assert body.dynamic_executions and body.executions == 0
+
+    propagate_memlets_nested_sdfg(outer, state, nest)
+    out = state.out_edges(nest)[0].data
+    assert str(out.subset) == "i" and not out.dynamic
+
+
 if __name__ == "__main__":
     test_undefined_symbol_propagation()
     test_conditional()
@@ -564,3 +597,4 @@ if __name__ == "__main__":
     test_ascending_range_ends_on_the_last_index()
     test_a_read_on_a_nests_interstate_edge_bounds_its_connector()
     test_a_read_on_a_nests_interstate_edge_joins_the_reads_of_its_states()
+    test_an_unannotated_nest_writes_each_element_it_writes()

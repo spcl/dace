@@ -206,6 +206,13 @@ def cpu_library_choice(
         and has_libxsmm
     ):
         return "LIBXSMM"
+    # A batch of small products: each one inline in the thread owning its batch index, not a library call per index.
+    if (
+        isinstance(node, BatchedMatMul)
+        and "rowwise" in impls
+        and matmul_extents_small(state, node, SMALL_MATMUL_DIM, per_matrix=True)
+    ):
+        return "rowwise"
     # A batch of real products not known to be large: a LIBXSMM kernel per product.
     if isinstance(node, BatchedMatMul) and libxsmm_batched_product(node, state) and has_libxsmm:
         return "LIBXSMM"

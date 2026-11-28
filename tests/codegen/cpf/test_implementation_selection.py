@@ -115,7 +115,26 @@ def test_a_product_pinned_to_its_pure_expansion_keeps_it_and_renders_as_loops():
     assert "for (" in code
 
 
+# Reproducer: lulesh rendered its batches of 4x8 products as one cblas_dgemm per element although finalize chose rowwise
+def test_a_batch_of_small_products_finalize_chose_inline_renders_without_a_blas_call():
+    from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
+    from dace.transformation.passes.canonicalize.finalize import canonicalize_set_fast_implementations
+
+    @dace.program
+    def corner_products(gam: dace.float64[M, 4, 8], xd: dace.float64[M, 8, 1], out: dace.float64[M, 4, 1]):
+        out[:] = gam @ xd
+
+    sdfg = corner_products.to_sdfg()
+    canonicalize_set_fast_implementations(sdfg, dace.DeviceType.CPU)
+    assert [n.implementation for n, _ in sdfg.all_nodes_recursive() if isinstance(n, BatchedMatMul)] == ["rowwise"]
+
+    # The bench saves the finalized SDFG and renders it from the file
+    reloaded = dace.SDFG.from_json(sdfg.to_json())
+    assert "cblas_dgemm" not in render(reloaded).code
+
+
 if __name__ == "__main__":
+    test_a_batch_of_small_products_finalize_chose_inline_renders_without_a_blas_call()
     test_a_small_constant_copy_renders_as_one_memcpy()
     test_an_unpinned_product_renders_as_the_host_blas_call()
     test_a_product_pinned_to_its_pure_expansion_keeps_it_and_renders_as_loops()

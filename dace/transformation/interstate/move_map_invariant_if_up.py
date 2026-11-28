@@ -939,6 +939,7 @@ def hoist_invariant_guards(sdfg: SDFG, require_full_hoist: bool) -> None:
     :param require_full_hoist: Hoist a guard only if it leaves every enclosing scope (GPU: a guard stalled between
                                two maps splits the kernel).
     """
+    from dace.sdfg.propagation import propagate_memlets_sdfg
     from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp, decide_known_guards
     from dace.transformation.passes.canonicalize.pipeline import maximal_fusion
 
@@ -948,6 +949,9 @@ def hoist_invariant_guards(sdfg: SDFG, require_full_hoist: bool) -> None:
     decided = decide_known_guards(sdfg) if hoisted or hoisted_out_of_maps else 0
     if not hoisted_out_of_maps and not decided:
         return
+    # A decided guard leaves its nest's writes marked dynamic (one may not happen), which refuses every fusion through
+    # them: warpx kept 312 per-particle intermediates. Propagation re-derives them from the guard-free bodies.
+    propagate_memlets_sdfg(sdfg)
     # Two maps under the same guard come out as two ``if c`` blocks: canonicalization's own maximal fusion merges the
     # guards, inlines the bodies and fuses the maps.
     maximal_fusion("gpu" if require_full_hoist else "cpu").apply_pass(sdfg, {})

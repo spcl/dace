@@ -1058,7 +1058,9 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 # A conditional writer fused into a consumer under another guard wraps the consumer's statements in the
                 #  writer's guard, one nested SDFG each: warpx's per-particle maps went from 37 to 1603 nested SDFGs,
                 #  1.7x slower. Under the same guard the two bodies merge into one (`NormalizeMapBody`, `MergeGuards`).
-                if producer_edge.data.dynamic and not self.guarded_alike(state, producer_edge, second_map_entry):
+                if writes_conditionally(state, producer_edge) and not self.guarded_alike(
+                    state, producer_edge, second_map_entry
+                ):
                     return None
                 # `compute_reduced_intermediate()` sizes the new intermediate from this subset
                 #  and `compute_offset_subset()` walks it dimension by dimension, so a subset
@@ -3299,3 +3301,15 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             new_shape=tuple(new_inner_shape),
             strides=tuple(new_inner_strides),
         )
+
+
+def writes_conditionally(state: SDFGState, edge: graph.MultiConnectorEdge) -> bool:
+    """Whether the write ``edge`` makes may not happen. A copy out of an access node runs whenever the state does, so
+    it is conditional only if a write into that node is; inlining a nest leaves the copy marked dynamic regardless."""
+    src = edge.src
+    if not edge.data.dynamic:
+        return False
+    if not isinstance(src, nodes.AccessNode):
+        return True
+    writes = [e for e in state.in_edges(src) if not e.data.is_empty()]
+    return not writes or any(e.data.dynamic for e in writes)

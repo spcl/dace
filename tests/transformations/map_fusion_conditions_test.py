@@ -207,5 +207,46 @@ def test_three_identical_guards_fuse_to_one_map():
             assert np.allclose(out_A, 9.0) and np.allclose(out_B, 9.0) and np.allclose(out_C, 9.0)
 
 
+def copy_out_marked_dynamic() -> dace.SDFG:
+    """``tmp[i] = a[i] + 1`` then ``b[i] = tmp[i] * 2``, the first map copying out of an inner access node of ``tmp``
+    through a memlet marked dynamic, as inlining a nest leaves it."""
+    sdfg = dace.SDFG("copy_out_marked_dynamic")
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_array("b", [N], dace.float64)
+    sdfg.add_array("tmp", [N], dace.float64, transient=True)
+    state = sdfg.add_state()
+    a, tmp, b = state.add_read("a"), state.add_access("tmp"), state.add_write("b")
+    entry, exit = state.add_map("produce", {"i": "0:N"})
+    tasklet = state.add_tasklet("inc", {"x"}, {"y"}, "y = x + 1.0")
+    inner = state.add_access("tmp")
+    state.add_memlet_path(a, entry, tasklet, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    state.add_edge(tasklet, "y", inner, None, dace.Memlet("tmp[i]"))
+    state.add_memlet_path(inner, exit, tmp, memlet=dace.Memlet("tmp[i] -> [i]", dynamic=True))
+    state.add_mapped_tasklet(
+        "consume",
+        {"j": "0:N"},
+        {"x": dace.Memlet("tmp[j]")},
+        "y = x * 2.0",
+        {"y": dace.Memlet("b[j]")},
+        input_nodes={"tmp": tmp},
+        output_nodes={"b": b},
+        external_edges=True,
+    )
+    return sdfg
+
+
+# Reproducer: warpx kept 312 per-particle intermediates, every copy-out an inlined nest left marked dynamic
+def test_a_copy_out_of_an_unconditionally_written_node_fuses():
+    sdfg = copy_out_marked_dynamic()
+    sdfg.validate()
+
+    assert sdfg.apply_transformations_repeated(MapFusionVertical) == 1
+
+    a = np.random.default_rng(3).random(20)
+    b = np.zeros(20)
+    sdfg(a=a, b=b, N=20)
+    assert np.allclose(b, (a + 1.0) * 2.0)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

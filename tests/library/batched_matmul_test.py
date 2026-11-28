@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import re
 import warnings
 
@@ -16,6 +16,7 @@ from dace.library import change_default
     [
         pytest.param("pure", dace.float32),
         pytest.param("pure", dace.float64),
+        pytest.param("rowwise", dace.float64),
         pytest.param("MKL", dace.float32, marks=pytest.mark.mkl),
         pytest.param("MKL", dace.float64, marks=pytest.mark.mkl),
         pytest.param("cuBLAS", dace.float32, marks=pytest.mark.gpu),
@@ -56,6 +57,7 @@ def test_batchmm(implementation: str, dtype):
     [
         pytest.param("pure", dace.float32),
         pytest.param("pure", dace.float64),
+        pytest.param("rowwise", dace.float64),
         pytest.param("MKL", dace.float32, marks=pytest.mark.mkl),
         pytest.param("MKL", dace.float64, marks=pytest.mark.mkl),
         pytest.param("cuBLAS", dace.float32, marks=pytest.mark.gpu),
@@ -96,6 +98,7 @@ def test_batchmm_broadcast_rhs(implementation: str, dtype):
     [
         pytest.param("pure", dace.float32),
         pytest.param("pure", dace.float64),
+        pytest.param("rowwise", dace.float64),
         pytest.param("MKL", dace.float32, marks=pytest.mark.mkl),
         pytest.param("MKL", dace.float64, marks=pytest.mark.mkl),
         pytest.param("cuBLAS", dace.float32, marks=pytest.mark.gpu),
@@ -136,6 +139,7 @@ def test_batchmm_broadcast_lhs(implementation: str, dtype):
     [
         pytest.param("pure", dace.float32),
         pytest.param("pure", dace.float64),
+        pytest.param("rowwise", dace.float64),
         pytest.param("MKL", dace.float32, marks=pytest.mark.mkl),
         pytest.param("MKL", dace.float64, marks=pytest.mark.mkl),
         pytest.param("cuBLAS", dace.float32, marks=pytest.mark.gpu),
@@ -174,6 +178,7 @@ def test_batchmm_4d(implementation: str, dtype):
     [
         pytest.param("pure", dace.float32),
         pytest.param("pure", dace.float64),
+        pytest.param("rowwise", dace.float64),
         pytest.param("MKL", dace.float32, marks=pytest.mark.mkl),
         pytest.param("MKL", dace.float64, marks=pytest.mark.mkl),
         pytest.param("cuBLAS", dace.float32, marks=pytest.mark.gpu),
@@ -212,6 +217,7 @@ def test_batchmm_4d_broadcast_rhs(implementation: str, dtype):
     [
         pytest.param("pure", dace.float32),
         pytest.param("pure", dace.float64),
+        pytest.param("rowwise", dace.float64),
         pytest.param("MKL", dace.float32, marks=pytest.mark.mkl),
         pytest.param("MKL", dace.float64, marks=pytest.mark.mkl),
         pytest.param("cuBLAS", dace.float32, marks=pytest.mark.gpu),
@@ -300,6 +306,7 @@ def create_bmm_sdfg(dtype, A_shape, B_shape, C_shape, alpha, beta, implementatio
     [
         pytest.param("pure", dace.float32),
         pytest.param("pure", dace.float64),
+        pytest.param("rowwise", dace.float64),
         pytest.param("MKL", dace.float32, marks=pytest.mark.mkl),
         pytest.param("MKL", dace.float64, marks=pytest.mark.mkl),
         pytest.param("OpenBLAS", dace.float32, marks=pytest.mark.lapack),
@@ -376,6 +383,7 @@ def test_batchmm_alpha_complex(implementation: str, dtype, rtol: float):
     "implementation, dtype",
     [
         pytest.param("pure", dace.float64),
+        pytest.param("rowwise", dace.float64),
         pytest.param("MKL", dace.float64, marks=pytest.mark.mkl),
         pytest.param("OpenBLAS", dace.float64, marks=pytest.mark.lapack),
         pytest.param("hipBLAS", dace.float64, marks=pytest.mark.gpu),
@@ -517,7 +525,30 @@ def test_a_batched_matmul_under_a_sequential_loop_shares_out_its_batch():
     assert SHARED_BATCH.search(lowered_code(looped))
 
 
+def test_small_products_of_a_large_batch_expand_inline():
+    """lulesh's ``einsum('eik,ek->ei')`` over numElem elements is a batch of 4x8 products: one BLAS call per element
+    cost more than the product (105M calls at preset L). Each small product takes the inline ``rowwise`` nest."""
+    from dace.transformation.passes.canonicalize.finalize import canonicalize_set_fast_implementations
+
+    N = dace.symbol("N")
+
+    @dace.program
+    def corner_products(gam: dace.float64[N, 4, 8], xd: dace.float64[N, 8, 1], out: dace.float64[N, 4, 1]):
+        out[:] = gam @ xd
+
+    sdfg = corner_products.to_sdfg()
+    canonicalize_set_fast_implementations(sdfg, dace.DeviceType.CPU)
+    products = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, BatchedMatMul)]
+    assert [node.implementation for node in products] == ["rowwise"]
+    rng = np.random.default_rng(7)
+    gam, xd = rng.random((50, 4, 8)), rng.random((50, 8, 1))
+    out = np.zeros((50, 4, 1))
+    sdfg(gam=gam, xd=xd, out=out, N=50)
+    np.testing.assert_allclose(out, gam @ xd)
+
+
 if __name__ == "__main__":
+    test_small_products_of_a_large_batch_expand_inline()
     test_batchmm_unit_column_rhs_keeps_its_k_dimension()
     test_a_top_level_batched_matmul_shares_out_its_batch()
     test_an_einsum_batched_matmul_at_top_level_shares_out_its_batch()
@@ -525,36 +556,42 @@ if __name__ == "__main__":
     test_a_batched_matmul_under_a_sequential_loop_shares_out_its_batch()
     test_batchmm("pure", dace.float32)
     test_batchmm("pure", dace.float64)
+    test_batchmm("rowwise", dace.float64)
     test_batchmm("MKL", dace.float32)
     test_batchmm("MKL", dace.float64)
     test_batchmm("cuBLAS", dace.float32)
     test_batchmm("cuBLAS", dace.float64)
     test_batchmm_broadcast_rhs("pure", dace.float32)
     test_batchmm_broadcast_rhs("pure", dace.float64)
+    test_batchmm_broadcast_rhs("rowwise", dace.float64)
     test_batchmm_broadcast_rhs("MKL", dace.float32)
     test_batchmm_broadcast_rhs("MKL", dace.float64)
     test_batchmm_broadcast_rhs("cuBLAS", dace.float32)
     test_batchmm_broadcast_rhs("cuBLAS", dace.float64)
     test_batchmm_broadcast_lhs("pure", dace.float32)
     test_batchmm_broadcast_lhs("pure", dace.float64)
+    test_batchmm_broadcast_lhs("rowwise", dace.float64)
     test_batchmm_broadcast_lhs("MKL", dace.float32)
     test_batchmm_broadcast_lhs("MKL", dace.float64)
     test_batchmm_broadcast_lhs("cuBLAS", dace.float32)
     test_batchmm_broadcast_lhs("cuBLAS", dace.float64)
     test_batchmm_4d("pure", dace.float32)
     test_batchmm_4d("pure", dace.float64)
+    test_batchmm_4d("rowwise", dace.float64)
     test_batchmm_4d("MKL", dace.float32)
     test_batchmm_4d("MKL", dace.float64)
     test_batchmm_4d("cuBLAS", dace.float32)
     test_batchmm_4d("cuBLAS", dace.float64)
     test_batchmm_4d_broadcast_rhs("pure", dace.float32)
     test_batchmm_4d_broadcast_rhs("pure", dace.float64)
+    test_batchmm_4d_broadcast_rhs("rowwise", dace.float64)
     test_batchmm_4d_broadcast_rhs("MKL", dace.float32)
     test_batchmm_4d_broadcast_rhs("MKL", dace.float64)
     test_batchmm_4d_broadcast_rhs("cuBLAS", dace.float32)
     test_batchmm_4d_broadcast_rhs("cuBLAS", dace.float64)
     test_batchmm_4d_broadcast_lhs("pure", dace.float32)
     test_batchmm_4d_broadcast_lhs("pure", dace.float64)
+    test_batchmm_4d_broadcast_lhs("rowwise", dace.float64)
     test_batchmm_4d_broadcast_lhs("MKL", dace.float32)
     test_batchmm_4d_broadcast_lhs("MKL", dace.float64)
     test_batchmm_4d_broadcast_lhs("cuBLAS", dace.float32)
