@@ -89,6 +89,22 @@ and `pluto` on CPU, and of `triton` and `ppcg_hip` on GPU (`baselines-rev-1117a2
   recompute-or-store choice, so it is left to the agent. Separate, unconfirmed: which `BlockTileKernels` check keeps
   the particle-pair loop serial in one thread. The diagnosis job (751988) was cancelled.
 
+### State scan: a fixed 256 chunks (kmp), TODO
+
+Found 2026-11-29 on the A/A renders (dace extended 5b74516f7). `StateScan.chunks` defaults to 256
+(`dace/libraries/standard/nodes/state_scan.py:573`), a count no device fact sets. kmp's CPU form verifies at 1.28x
+(preset S) but simulates every block from all M pattern states, M times the sequential work. The lean HIP form runs
+the whole text of size M (N = 130M) on 256 GPU threads, about 500k symbols each, so it is expected to lose to the
+reference. kmp was dropped from the A/A study for this reason. Two fixes, both TODO:
+
+- **(a) Device chunk count (small, general).** Set `chunks` from the device: about cores x
+  `ITERATIONS_PER_THREAD` on the CPU, and enough blocks to fill the resident CTAs on the GPU. The M-fold work then
+  spreads over the device; on the CPU it remains M-fold.
+- **(b) Bounded-history halo chunks (work-optimal).** When the analysis proves that the state after a symbol
+  depends only on the last W symbols (W = M - 1 for a KMP automaton), each chunk starts from the initial state W
+  symbols before its own start and runs the sequential recurrence. This needs no state table and no compose pass,
+  and scales to any chunk count. It needs a new proof (bounded history) and a design decision.
+
 ## CPU
 
 No CPU code was generated for these kernels (the codegen job was cancelled), so every entry below comes from the
