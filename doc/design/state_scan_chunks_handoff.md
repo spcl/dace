@@ -30,6 +30,87 @@ Measured and read on the renders made with dace extended 5b74516f7 / 2cc1c41b5 (
   the reference.
 - The judge grades at preset `XL+fuzz` (`config.yaml` `preset`), so XL is the size that counts.
 
+## Example: the kmp text loop
+
+The kernel is `hpcagent_bench/benchmarks/scientific_computing/finite_state_machine/kmp/kmp_numpy.py` (HB). Its text
+loop is the recurrence that becomes the `StateScan`. The state `q` takes `M` values, and one step reads one symbol:
+
+```python
+count = 0
+q = 0
+for i in range(N):
+    while q > 0 and pattern[q] != text[i]:
+        q = fail[q - 1]
+    if pattern[q] == text[i]:
+        q += 1
+    if q == M:
+        count += 1
+        q = fail[q - 1]
+matches[0] = count
+```
+
+`LoopToStateScan` splits this into the scan of `q` (kind `FINITE`, `count = M`) and a parallel `+` reduction of
+`count` over the recorded states.
+
+## Sample: the rendered forms
+
+Both forms are in `cpf-workspace/.cache/runs-dace-aa-106/cpf` (rendered at dace extended 5b74516f7):
+
+- C: `73/73dcdc51.../kmp_fp64_cpf.c` (`verified-2.json`: ok, 1.25x at preset S).
+- lean HIP: `48/483559ec.../kmp_fp64_cpf.hip` (not graded).
+
+C driver, `kmp_fp64_cpf.c:248-276`. Every `256` is the default `StateScan.chunks`:
+
+```c
+// state scan: a finite-state or linear recurrence run as a parallel prefix over blocks
+#pragma omp parallel for
+for (int64_t c = 0; c < 256; c += 1) {          // phase 1: one end-state table per chunk
+    for (int64_t j = 0; j < M; j += 1) {        //   M start states: M-fold work
+        f0(&fail[0], &pattern[0], &text[0], &arr9[0], M, N, c, j);
+    }
+}
+arr10[0] = arr1;
+// sequential -- proven dependence on arr10[c3]
+for (int64_t c3 = 0; (c3 < 256); c3 = (c3 + 1)) {   // phase 2: compose the chunk tables
+    arr10[(c3 + 1)] = arr9[((c3 * M) + arr10[c3])];
+}
+arr0[N] = arr10[256];
+#pragma omp parallel for
+for (int64_t c2 = 0; c2 < 256; c2 += 1) {        // phase 3: rerun each chunk, record every state
+    f1(&fail[0], &pattern[0], &arr10[0], &text[0], &arr0[0], M, N, c2);
+}
+```
+
+`f0` and `f1` step `i` over `[c * ceil(N/256), min((c+1) * ceil(N/256), N))` (`kmp_fp64_cpf.c:62,106`).
+
+lean HIP launches, `kmp_fp64_cpf.hip:494-502`:
+
+```cpp
+kmp_fp64_block_table_0_6_7<<<dim3(int_ceil(M, 128), 256, 1), dim3(128, 1, 1), 0>>>(...);  // phase 1: 256 x M lanes
+kmp_fp64_compose_0_7_7<<<dim3(1, 1, 1), dim3(1, 1, 1), 0>>>(...);                         // phase 2: one thread
+kmp_fp64_block_states_0_8_8<<<dim3(2, 1, 1), dim3(128, 1, 1), 0>>>(...);                  // phase 3: 256 threads in all
+kmp_fp64_single_state_body_map_0_3_24<<<dim3(cpf_min(880, int_ceil(N, 256)), ...), dim3(256, 1, 1), 0>>>(...);
+```
+
+The `880` in the count reduction comes from the device's resident blocks, which is the machine fact fix (a) needs.
+Phase 3 runs on 2 blocks of 128 threads, and each thread steps `ceil(N/256)` symbols in sequence.
+
+What fix (b) would emit instead, with `W = M - 1` and `C` chunks taken from the device:
+
+```c
+#pragma omp parallel for
+for (int64_t c = 0; c < C; c += 1) {
+    int64_t begin = c * ceil(N, C), end = min(begin + ceil(N, C), N);
+    int64_t q = 0;                                   // the initial state
+    for (int64_t i = max(begin - W, 0); i < end; i += 1) {
+        q = step(q, text[i]);                        // the loop body above
+        if (i >= begin) states[i] = q;               // the halo's W states are discarded
+    }
+}
+```
+
+The halo start is only correct for `c = 0` or `begin >= W`, and for a history proven bounded by `W`.
+
 ## Fix (a): chunk count from the device (small, general)
 
 Choose `chunks` where the node is created (`loop_to_state_scan.py:88,93`), or in the CPU/GPU expansions, from
