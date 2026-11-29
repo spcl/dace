@@ -189,7 +189,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             self.loop.init_statement,
             self.loop.update_statement,
             self.loop.inverted,
-            nsdfg,
+            nsdfg.sdfg,
             self.loop.update_before_condition,
         )
         inner_loop.add_node(nested_state, is_start_block=True)
