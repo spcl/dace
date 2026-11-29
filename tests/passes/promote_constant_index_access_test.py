@@ -12,6 +12,7 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.promote_constant_index_access import PromoteConstantIndexAccess
 
 N = dace.symbol("N")
@@ -1015,6 +1016,32 @@ def test_promotes_when_write_dominates_read_across_states():
     sdfg(arr_in=arr_in.copy(), out=out, scale=scale, tmp=tmp, N=n)
     assert np.allclose(tmp, expected_tmp)
     assert np.allclose(out, expected_out)
+
+
+# Reproducer: PromoteConstantIndexAccess named the copy-out symbol for a point an origin-normalized iterator places after its spelling, a_at__loop_it_0 + 8_promoted_at, so the name did not parse (tsvc s257, CI 5b74516f70)
+def test_a_point_an_outer_iterator_places_gets_an_identifier_name():
+
+    @dace.program
+    def kern_outer_iterator_point(a: dace.float64[N], aa: dace.float64[N, N], bb: dace.float64[N, N]):
+        for i in range(8, N):
+            for j in range(N):
+                a[i] = aa[j, i] - a[i - 1]
+                aa[j, i] = a[i] + bb[j, i]
+
+    sdfg = kern_outer_iterator_point.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    assert all(name.isidentifier() for name in sdfg.arrays) and all(name.isidentifier() for name in sdfg.symbols)
+
+    n = 12
+    rng = np.random.default_rng(5)
+    a, aa, bb = rng.random(n), rng.random((n, n)), rng.random((n, n))
+    want_a, want_aa = a.copy(), aa.copy()
+    for i in range(8, n):
+        for j in range(n):
+            want_a[i] = want_aa[j, i] - want_a[i - 1]
+            want_aa[j, i] = want_a[i] + bb[j, i]
+    sdfg(a=a, aa=aa, bb=bb, N=n)
+    assert np.allclose(a, want_a) and np.allclose(aa, want_aa)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ wavefront and no amount of memlet precision makes it a DOALL.
 import numpy as np
 
 import dace
+from dace import symbolic
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize import canonicalize
@@ -43,7 +44,9 @@ def test_the_carrying_loop_survives_canonicalization():
     assert len(loops) == 1, f"expected the wavefront axis to stay sequential, got {[c.label for c in loops]}"
     start = loop_analysis.get_init_assignment(loops[0])
     end = loop_analysis.get_loop_end(loops[0])
-    assert (str(start), str(end)) == ("1", "N - 1"), f"the surviving loop is not the outer sweep: {start}..{end}"
+    # The outer sweep runs ``1 .. N-1``: N - 1 trips, whatever origin NormalizeLoopAndMapOrigin gave it
+    trips = symbolic.simplify(symbolic.pystr_to_symbolic(str(end)) - symbolic.pystr_to_symbolic(str(start)) + 1)
+    assert symbolic.simplify(trips - (N - 1)) == 0, f"the surviving loop is not the outer sweep: {start}..{end}"
 
 
 def test_the_wavefront_keeps_its_values():

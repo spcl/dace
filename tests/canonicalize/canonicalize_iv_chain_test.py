@@ -138,8 +138,7 @@ def test_s126_two_level_counter_leaves_no_k_and_an_affine_subset():
     trailing ``k += 1`` in the outer body, which skips one element per row -- getting that wrong
     still parallelizes, so the loop/map counts above cannot catch it and this subset can.
 
-    The two indices are pinned by the ranges of the maps that ENCLOSE the read (``i`` from 0,
-    ``j`` from 1), not by name, and the comparison is symbolic: the symbols are taken from the
+    The two indices are pinned by the maps that ENCLOSE the read (``j`` innermost), not by name, and the comparison is symbolic: the symbols are taken from the
     expression itself so both sides carry the same assumptions (two ``LEN_2D`` objects that
     differ only in assumptions do not cancel).
     """
@@ -168,14 +167,16 @@ def test_s126_two_level_counter_leaves_no_k_and_an_affine_subset():
         node = scope[node]
         if isinstance(node, nodes.MapEntry):
             enclosing.update(zip(node.map.params, node.map.range))
-    (outer,) = [p for p, rng in enclosing.items() if symbolic.simplify(rng[0]) == 0]
-    (inner,) = [p for p, rng in enclosing.items() if symbolic.simplify(rng[0]) == 1]
-
+    # Innermost map first. ``i*LEN_2D + j - 1`` over ``i`` in [0, LEN_2D), ``j`` in [1, LEN_2D): stride LEN_2D along the
+    # outer map, 1 along the inner (LEN_2D - 1 trips), element 0 first -- whatever origin the ranges were given
+    (inner, inner_range), (outer, outer_range) = enclosing.items()
     by_name = {str(s): s for s in expr.free_symbols}
     i, j, n = by_name[outer], by_name[inner], by_name["LEN_2D"]
-    assert symbolic.simplify(expr - (i * n + j - 1)) == 0, (
+    first = symbolic.simplify(expr.subs({i: outer_range[0], j: inner_range[0]}))
+    assert first == 0 and symbolic.simplify(expr.diff(i) - n) == 0 and symbolic.simplify(expr.diff(j) - 1) == 0, (
         f"s126 gather must be i*LEN_2D + j - 1, got {expr} (i={outer}, j={inner})"
     )
+    assert symbolic.simplify(inner_range[1] - inner_range[0] + 1 - (n - 1)) == 0, inner_range
 
 
 def test_two_level_counter_exit_value_is_exact():

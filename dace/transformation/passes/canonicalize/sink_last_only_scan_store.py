@@ -75,23 +75,27 @@ def _store_source(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> nodes.A
 
 
 def _last_subset(subset: Range | None, loop_var: str, end) -> Range | None:
-    """``subset`` with ``loop_var := end`` if it is a point indexed by ``loop_var`` in exactly one dimension."""
+    """``subset`` with ``loop_var := end`` if it is a point indexed by ``loop_var + c`` (``c`` a number) in exactly one
+    dimension."""
     # A memlet that names its source carries no destination subset
     if subset is None or subset.num_elements() != 1:
         return None
     axis = None
+    offset = 0
     for k, (b, e, s) in enumerate(subset.ranges):
         free = set(symbolic.symlist(b))
-        if free == {loop_var} and str(b) == loop_var:
+        shift = symbolic.simplify(symbolic.pystr_to_symbolic(b) - symbolic.pystr_to_symbolic(loop_var))
+        if free == {loop_var} and not shift.free_symbols:
             if axis is not None:
                 return None
-            axis = k
+            axis, offset = k, shift
         elif free:
             return None
     if axis is None:
         return None
     ranges = list(subset.ranges)
-    ranges[axis] = (end, end, 1)
+    last = symbolic.simplify(symbolic.pystr_to_symbolic(end) + offset)
+    ranges[axis] = (last, last, 1)
     return Range(ranges)
 
 

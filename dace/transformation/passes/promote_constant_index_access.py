@@ -88,6 +88,7 @@ import copy
 import enum
 import io
 import itertools
+import re
 from typing import Any
 
 from dace import SDFG, InterstateEdge, data, dtypes, properties, subsets, symbolic
@@ -969,6 +970,8 @@ class PromoteConstantIndexAccess(ppl.Pass):
         # Use every axis of the constant point in the scalar's label so multi-dim slots
         # (``arr[3, 5]``) stay distinguishable from sibling slots (``arr[3, 6]``).
         c_str = "_".join(str(symbolic.pystr_to_symbolic(rng[0])) for rng in c_subset.ranges)
+        # A point an outer iterator places (``a[i + 8]``) is spelled as an identifier: the name becomes a symbol
+        c_str = re.sub(r"\W+", "_", c_str).strip("_")
         base = f"{arr_name}_at_{c_str}_promoted"
         scalar_name, _ = sdfg.add_scalar(
             base, desc.dtype, transient=True, lifetime=dtypes.AllocationLifetime.Scope, find_new_name=True

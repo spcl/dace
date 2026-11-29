@@ -140,17 +140,18 @@ def test_idempotent():
     assert sdfg.hash_sdfg() == ref_hash
 
 
+# Reproducer: NormalizeLoopAndMapOrigin rebased a begin an outer iterator places (j in range(i, N) -> j + i), which
+# skewed the triangles of LU and symmetrize past the wavefront and symm analyses (polybench lu, correlation, CI 5b74516f70)
 def test_triangular_nest_inner_bound_rewritten_and_value_preserving():
     """``for i in 1:N: for j in i:N`` -- the inner loop's begin is the literal
-    token ``i``. Both loops must end up 0-based, with the inner bound
-    correctly re-expressed in terms of the (also rebased) outer iterator, and
-    the rewrite must be value-preserving (verified by EXECUTION, not by
-    inspecting the symbolic form).
+    token ``i``. The outer loop moves to 0 (a constant shift); the inner keeps its
+    begin, the triangle's shape, re-expressed in terms of the rebased outer
+    iterator, and the rewrite must be value-preserving (verified by EXECUTION,
+    not by inspecting the symbolic form).
 
-    This is the case that the traversal order has to get right in ONE pass: the
-    lazy walk rebases the outer loop, which rewrites the inner header to
-    ``j = i + 1``, and only then reads the inner begin -- so it sees ``i + 1``,
-    not the stale ``i``.
+    The traversal order has to get this right in ONE pass: the lazy walk rebases
+    the outer loop, which rewrites the inner header to ``j = i + 1``, and only
+    then reads the inner begin -- so it sees ``i + 1``, not the stale ``i``.
     """
     n = 8
     rng = np.random.default_rng(0)
@@ -162,21 +163,20 @@ def test_triangular_nest_inner_bound_rewritten_and_value_preserving():
 
     sdfg = triangular_nest.to_sdfg(simplify=False)
     changed = NormalizeLoopAndMapOrigin().apply_pass(sdfg, {})
-    assert changed == 2  # both loops, one pass -- no residual, no second round
+    assert changed == 1  # the outer loop, one pass -- no residual, no second round
     sdfg.validate()
 
     loops = {loop.loop_variable: loop for loop in _loops(sdfg)}
     assert set(loops) == {"i", "j"}
     for loop in loops.values():
-        assert str(loop_analysis.get_init_assignment(loop)) == "0", loop.loop_variable
         assert str(loop_analysis.get_loop_stride(loop)) == "1", loop.loop_variable
 
     # ``i`` ran ``1 .. N-1``, so rebased it runs ``0 .. N-2`` (inclusive end).
+    assert str(loop_analysis.get_init_assignment(loops["i"])) == "0"
     assert str(loop_analysis.get_loop_end(loops["i"])) == "N - 2"
-    # ``j`` ran ``i .. N-1`` with the OLD ``i``; with the rebased ``i`` (old ``i+1``)
-    # its begin was ``i+1``, so rebased it runs ``0 .. N-i-2`` -- the same trip count,
-    # now expressed against the rebased outer iterator.
-    assert str(loop_analysis.get_loop_end(loops["j"])) == "N - i - 2"
+    # ``j`` ran ``i .. N-1`` with the OLD ``i``; against the rebased ``i`` (old ``i+1``) it runs ``i+1 .. N-1``.
+    assert str(loop_analysis.get_init_assignment(loops["j"])) == "i + 1"
+    assert str(loop_analysis.get_loop_end(loops["j"])) == "N - 1"
 
     a_post = a0.copy()
     sdfg(A=a_post, N=n)
@@ -186,10 +186,33 @@ def test_triangular_nest_inner_bound_rewritten_and_value_preserving():
 def test_triangular_nest_idempotent():
     """The nested-begin case converges in one pass: re-applying is a pure no-op."""
     sdfg = triangular_nest.to_sdfg(simplify=False)
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 2
+    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 1
     ref_hash = sdfg.hash_sdfg()
     assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) is None
     assert sdfg.hash_sdfg() == ref_hash
+
+
+@dace.program
+def segment_sweep(ptr: dace.int64[N + 1], vals: dace.float64[N * 4], out: dace.float64[N]):
+    for c in range(N):
+        for k in range(ptr[c], ptr[c + 1]):
+            out[c] = out[c] + vals[k]
+
+
+# Reproducer: NormalizeLoopAndMapOrigin rebased a CSR segment loop by its data-loaded begin (k in range(ptr[c], ptr[c+1]) -> k + ptr_c), hiding the segment SegmentConfinedLoops proves confinement on (segment_confined_loops frontier_walk, CI 5b74516f70)
+def test_a_begin_a_symbol_set_on_an_interstate_edge_places_stays():
+    sdfg = segment_sweep.to_sdfg(simplify=True)
+    begins = {loop.loop_variable: str(loop_analysis.get_init_assignment(loop)) for loop in _loops(sdfg)}
+    NormalizeLoopAndMapOrigin().apply_pass(sdfg, {})
+    sdfg.validate()
+    after = {loop.loop_variable: str(loop_analysis.get_init_assignment(loop)) for loop in _loops(sdfg)}
+    (inner,) = [var for var, begin in begins.items() if begin != "0"]
+    assert after[inner] == begins[inner], after
+    ptr = np.array([0, 3, 3, 7, 8], dtype=np.int64)
+    vals = np.random.default_rng(1).random(16)
+    out = np.zeros(4)
+    sdfg(ptr=ptr, vals=vals, out=out, N=4)
+    assert np.allclose(out, [vals[ptr[c] : ptr[c + 1]].sum() for c in range(4)])
 
 
 def test_two_sided_copy_memlet_is_rebased_not_crashed():
@@ -296,7 +319,8 @@ def written_cells(sdfg: dace.SDFG) -> np.ndarray:
 
 def test_inner_map_range_reading_the_rebased_param_follows_the_shift():
     """``for i in 2:10: for j in i:10`` (TSVC s212 shape): the inner RANGE reads ``i`` like a memlet does, so
-    rebasing ``i`` has to shift it too, or the inner sweep starts two columns early."""
+    rebasing ``i`` has to shift it too, or the inner sweep starts two columns early. The inner begin is the outer
+    iterator's, so the inner range keeps it."""
     sdfg = dace.SDFG("inner_range_reads_outer_param")
     sdfg.add_array("A", [12, 12], dace.float64)
     state = sdfg.add_state("body", is_start_block=True)
@@ -305,10 +329,10 @@ def test_inner_map_range_reading_the_rebased_param_follows_the_shift():
     sdfg.validate()
     oracle = written_cells(sdfg)
 
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 2
+    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 1
 
     assert str(outer.map.range) == "0:8", outer.map.range
-    assert str(inner.map.range) == "0:8 - i", inner.map.range
+    assert str(inner.map.range) == "i + 2:10", inner.map.range
     assert np.array_equal(written_cells(sdfg), oracle)
 
 
@@ -322,10 +346,10 @@ def test_map_range_reading_a_rebased_loop_counter_follows_the_shift():
     sdfg.validate()
     oracle = written_cells(sdfg)
 
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 2
+    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 1
 
     assert str(loop_analysis.get_init_assignment(loop)) == "0"
-    assert str(inner.map.range) == "0:8 - i", inner.map.range
+    assert str(inner.map.range) == "i + 2:10", inner.map.range
     assert np.array_equal(written_cells(sdfg), oracle)
 
 
@@ -346,9 +370,9 @@ def test_nested_sdfg_map_range_reading_the_rebased_param_follows_the_shift():
     sdfg.validate()
     oracle = written_cells(sdfg)
 
-    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 2
+    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 1
 
-    assert str(inner.map.range) == "0:8 - i", inner.map.range
+    assert str(inner.map.range) == "i + 2:10", inner.map.range
     assert np.array_equal(written_cells(sdfg), oracle)
 
 
@@ -479,6 +503,7 @@ if __name__ == "__main__":
     test_idempotent()
     test_triangular_nest_inner_bound_rewritten_and_value_preserving()
     test_triangular_nest_idempotent()
+    test_a_begin_a_symbol_set_on_an_interstate_edge_places_stays()
     test_two_sided_copy_memlet_is_rebased_not_crashed()
     test_while_shaped_loop_is_refused_not_crashed()
     test_nested_sdfg_map_is_rebased_after_its_enclosing_map()

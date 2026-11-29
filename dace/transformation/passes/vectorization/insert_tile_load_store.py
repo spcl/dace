@@ -119,6 +119,16 @@ def _assert_post_stage_invariants(state: SDFGState) -> None:
                 )
 
 
+def an_side_memlet(edge: MultiConnectorEdge[Memlet], an: AccessNode, sdfg: SDFG, state: SDFGState) -> Memlet:
+    """``edge``'s memlet spelled on ``an``'s side: a self-copy ``A[i, j] -> A[j, i]`` names both ends ``A``, so only
+    the edge's direction tells the subset ``an`` holds."""
+    memlet = Memlet.from_memlet(edge.data)
+    memlet.data = an.data
+    memlet.subset = an_side_subset(edge, an, sdfg, state)
+    memlet.other_subset = None
+    return memlet
+
+
 def _side_of(memlet: Memlet, name: str) -> Memlet:
     """``memlet`` spelled on the side of ``name``: a copy edge's memlet may name the other container, with ``name``'s
     subset as its other subset."""
@@ -671,7 +681,7 @@ class InsertTileLoadStore(ppl.Pass):
                     staged += 1
                     continue
                 # Structured tile load: LINEAR / AFFINE / REPLICATE / MODULAR (possibly mixed with CONSTANT).
-                src_subset_memlet = Memlet.from_memlet(s_edges[0].data)
+                src_subset_memlet = an_side_memlet(s_edges[0], an, inner_sdfg, inner_state)
                 # Pass src strides so the diagonal-as-affine path can combine per-dim
                 # strides when one iter-var dominates multiple source dims.
                 src_arr_strides = tuple(desc.strides) if desc.strides else None
@@ -832,7 +842,7 @@ class InsertTileLoadStore(ppl.Pass):
             self._rewire_producers_to_bridge(inner_state, an, bridge_name, w_edges, lane_widths(self.widths, iter_vars))
             return 1
         # Structured tile store: LINEAR / AFFINE / REPLICATE / MODULAR.
-        dst_subset_memlet = Memlet.from_memlet(w_edges[0].data)
+        dst_subset_memlet = an_side_memlet(w_edges[0], an, inner_sdfg, inner_state)
         dst_arr_strides = tuple(desc.strides) if desc.strides else None
         # Each tile dim writes along the array dim its iter-var indexes (Fortran ``C[i, j]`` strides the
         # ``i``-tile by 1); diagonal ``C[i, i]`` uses the combined byte stride.
@@ -1334,12 +1344,18 @@ class InsertTileLoadStore(ppl.Pass):
             try:
                 _sd, _ss, dst_data, dst_subset = infer_edge_endpoints(orig_edge, sdfg, inner_state)
                 if dst_data == consumer_an.data and dst_subset is not None and len(dst_subset.ranges) == D:
+                    if not self.tile_dims_trail(dst_subset, iter_vars):
+                        # A tile iterator indexes another dimension (the mirror ``corr[j, i]`` of a symmetrize, the
+                        # row iterator first): store along the dimension it indexes
+                        return self.stage_placed_store(inner_state, bridge_an, consumer_an, dst_subset, iter_vars)
                     prefix_begins = [dst_subset.ranges[d][0] for d in range(D - K)]
                     for k in range(K):
                         begin = symbolic.pystr_to_symbolic(dst_subset.ranges[D - K + k][0])
                         named = [s for s in begin.free_symbols if str(s) == iter_vars[k]]
                         if len(named) == 1 and named[0] not in (begin - named[0]).free_symbols:
                             tile_begins[k] = begin
+            except VectorizeUnsupported:
+                raise
             except Exception:  # noqa: BLE001 -- exotic edge; fall back to full extent
                 prefix_begins = None
         if prefix_begins is not None:
@@ -1372,6 +1388,58 @@ class InsertTileLoadStore(ppl.Pass):
         inner_state.add_edge(
             store, store.OUTPUT_CONNECTOR_NAME, consumer_an, None, Memlet(data=consumer_an.data, subset=dst_subset_str)
         )
+        return True
+
+    @staticmethod
+    def tile_dims_trail(dst_subset: subsets.Range, iter_vars: tuple[str, ...]) -> bool:
+        """Whether tile iterator ``k`` of ``K`` appears in destination dimension ``D - K + k`` and in no other."""
+        dims, count = len(dst_subset.ranges), len(iter_vars)
+        for d, rng in enumerate(dst_subset.ranges):
+            names = {str(sym) for sym in symbolic.pystr_to_symbolic(rng[0]).free_symbols}
+            for k, var in enumerate(iter_vars):
+                if (var in names) != (d == dims - count + k):
+                    return False
+        return True
+
+    def stage_placed_store(
+        self,
+        inner_state: SDFGState,
+        bridge_an: AccessNode,
+        consumer_an: AccessNode,
+        dst_subset: subsets.Range,
+        iter_vars: tuple[str, ...],
+    ) -> bool:
+        """Store ``bridge_an`` into ``consumer_an`` along the destination dimensions the tile iterators index, as the
+        structured write phase does (:meth:`stage_write_group`)."""
+        sdfg = inner_state.sdfg
+        desc = sdfg.arrays[consumer_an.data]
+        record = classify_tile_access(dst_subset, iter_vars=iter_vars, inner_sdfg=sdfg, state=inner_state)
+        kinds = set(record.per_dim_kind)
+        if not kinds or kinds == {PerDimKind.CONSTANT} or PerDimKind.GATHER in kinds:
+            raise VectorizeUnsupported(
+                f"InsertTileLoadStore: the store into '{consumer_an.data}' at {dst_subset} is no structured tile window"
+            )
+        refuse_linearized_multi_var_dim(record, consumer_an.data, dst_subset, iter_vars)
+        strides, replicate, dst_dims = self._pad_to_tile_dims(
+            record, iter_vars, src_arr_strides=tuple(desc.strides) if desc.strides else None
+        )
+        widths = lane_widths(self.widths, iter_vars)
+        mask_name = self._find_inner_mask_name(sdfg)
+        mask_an = self._find_mask_producer_an(inner_state, mask_name) if mask_name else None
+        label = f"store_{bridge_an.data}_to_{consumer_an.data}"
+        if stages_as_masked_copy(desc, dst_subset, widths, widths, strides, dst_dims, None, (), "Tile", True):
+            store = MaskedCopyLibraryNode(label, widths=widths, has_mask=mask_an is not None)
+        else:
+            store = TileScatter(
+                name=label, widths=widths, dim_strides=strides, dst_dims=dst_dims, has_mask=mask_an is not None
+            )
+        inner_state.add_node(store)
+        lanes = ", ".join(f"0:{w}" for w in widths)
+        inner_state.add_edge(bridge_an, None, store, store.INPUT_CONNECTOR_NAME, Memlet(f"{bridge_an.data}[{lanes}]"))
+        if mask_an is not None:
+            inner_state.add_edge(mask_an, None, store, "_mask", Memlet(f"{mask_an.data}[{lanes}]"))
+        written = Memlet(data=consumer_an.data, subset=copy.deepcopy(dst_subset))
+        inner_state.add_edge(store, store.OUTPUT_CONNECTOR_NAME, consumer_an, None, written)
         return True
 
     def _resize_scalar_chain_downstream_of_tiles(

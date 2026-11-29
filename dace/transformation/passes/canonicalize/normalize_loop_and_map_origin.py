@@ -64,7 +64,13 @@ def shift_map_ranges(node_list: Iterable[nodes.Node], repldict: dict[str, str]) 
 @transformation.explicit_cf_compatible
 class NormalizeLoopAndMapOrigin(ppl.Pass):
     """Rebase every Map range / ``LoopRegion`` counter to begin at 0, keeping the stride (``b:e:s`` -> ``0:(e-b):s``,
-    ``p -> p + b`` substituted in the scope)."""
+    ``p -> p + b`` substituted in the scope).
+
+    Only an invariant begin moves: a Fortran ``do i = 1, n``, ``do k = kts, kte`` or a ``range(8, n)`` shifts by a
+    program constant, which leaves every dependence distance as it was. A begin that varies stays: one an enclosing
+    iterator places (``range(i, n)``, the triangle of an LU or a symmetrize) would become a skewed nest whose accesses
+    ``a[j + i]`` hide the shape the dependence and lift analyses read, and one a symbol set on an interstate edge places
+    (``range(start_ptr[c], start_ptr[c + 1])``, a CSR segment) would hide the segment the confinement proofs read."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -85,6 +91,17 @@ class NormalizeLoopAndMapOrigin(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Rebase every Map/LoopRegion begin to 0 (recursively), keeping stride."""
+        # Every symbol whose value varies in the program: iterators and interstate-assigned symbols
+        self.varying: dict[str, None] = {}
+        for region in sdfg.all_control_flow_regions(recursive=True):
+            if isinstance(region, LoopRegion) and region.loop_variable:
+                self.varying[region.loop_variable] = None
+            for edge in region.edges():
+                self.varying.update(dict.fromkeys(edge.data.assignments))
+        for node, owner in sdfg.all_nodes_recursive():
+            if isinstance(node, nodes.MapEntry):
+                self.varying.update(dict.fromkeys(node.map.params))
+                self.varying.update(dict.fromkeys(node.in_connectors))
         rebased = self.visit_region(sdfg)
         if rebased == 0:
             return None
@@ -135,7 +152,7 @@ class NormalizeLoopAndMapOrigin(ppl.Pass):
         new_ranges = list(entry.map.range.ranges)
         repldict: dict[str, str] = {}
         for i, (param, (begin, end, stride)) in enumerate(zip(entry.map.params, entry.map.range.ranges)):
-            if begin == 0:
+            if begin == 0 or self.varies(begin):
                 continue
             if not all(integral_index_expression(bound) for bound in (begin, end)):
                 return 0  # a true division (``(n + 255) / 256``) is no integer bound to shift
@@ -160,13 +177,17 @@ class NormalizeLoopAndMapOrigin(ppl.Pass):
                 repl_recursive(node.sdfg, repldict)
         return 1
 
+    def varies(self, begin: Any) -> bool:
+        """Whether an iterator, a dynamic map input or an interstate-assigned symbol appears in ``begin``."""
+        return any(str(sym) in self.varying for sym in pystr_to_symbolic(begin).free_symbols)
+
     def rebase_loop(self, loop: LoopRegion) -> int:
         """Rebase ``loop``'s counter to 0, keeping its stride."""
         var = loop.loop_variable
         if not var or loop.init_statement is None or loop.loop_condition is None or loop.update_statement is None:
             return 0
         start = loop_analysis.get_init_assignment(loop)
-        if start is None or start == 0:
+        if start is None or start == 0 or self.varies(start):
             return 0
         end = loop_analysis.get_loop_end(loop)
         if end is None or loop_analysis.get_loop_stride(loop) is None:

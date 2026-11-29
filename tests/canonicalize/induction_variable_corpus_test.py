@@ -235,12 +235,17 @@ def check_s126_closed(sdfg: dace.SDFG) -> None:
     assert len(reads) == 1, f"s126: expected one single-element flat_2d_array read, got {len(reads)}"
     state, edge = reads[0]
     (expr,) = edge.data.subset.min_element()
-    enclosing = enclosing_map_params(state, edge.dst)
-    (outer,) = [p for p, rng in enclosing.items() if symbolic.simplify(rng[0]) == 0]
-    (inner,) = [p for p, rng in enclosing.items() if symbolic.simplify(rng[0]) == 1]
+    # Innermost map first. The read is i*LEN_2D + j - 1 over i in [0, LEN_2D), j in [1, LEN_2D): stride LEN_2D along
+    # the outer map, 1 along the inner one (LEN_2D - 1 trips), element 0 at the first iteration -- whatever origin
+    # NormalizeLoopAndMapOrigin gave the ranges
+    (inner, inner_range), (outer, outer_range) = enclosing_map_params(state, edge.dst).items()
     by_name = {str(s): s for s in expr.free_symbols}
     i, j, n = by_name[outer], by_name[inner], by_name["LEN_2D"]
-    assert symbolic.simplify(expr - (i * n + j - 1)) == 0, f"s126: expected i*LEN_2D+j-1, got {expr}"
+    first = expr.subs({i: outer_range[0], j: inner_range[0]})
+    trips = inner_range[1] - inner_range[0] + 1
+    assert symbolic.simplify(first) == 0, f"s126: expected i*LEN_2D+j-1, got {expr}"
+    assert symbolic.simplify(expr.diff(i) - n) == 0 and symbolic.simplify(expr.diff(j) - 1) == 0, expr
+    assert symbolic.simplify(trips - (n - 1)) == 0, f"s126: the inner map runs {trips} trips"
 
 
 def check_s125_closed(sdfg: dace.SDFG) -> None:

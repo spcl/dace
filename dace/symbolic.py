@@ -4290,19 +4290,37 @@ def guard_crossing(
     coeffs = poly.all_coeffs()
     if poly.degree() == 1 and coeffs[0].is_number and coeffs[0] > 0:
         numerator, denominator = sympy.fraction(sympy.together(-coeffs[1] / coeffs[0]))
-        # The runtime rounds like C division, which is the ceiling / floor only for a nonnegative numerator.
-        if (
-            denominator.is_integer
-            and denominator.is_number
-            and denominator > 0
-            and provably_nonnegative(numerator, facts)
-        ):
-            return int_ceil(numerator, denominator) if strict else int_floor(numerator, denominator) + 1
-        return None
-    if poly.degree() == 2 and coeffs[0] == 1 and coeffs[1] == 0 and _integral(-coeffs[2]):
-        square = -coeffs[2]
-        return int_sqrt(square - 1) + 1 if strict else int_sqrt(square) + 1
+        if not (denominator.is_integer and denominator.is_number and denominator > 0):
+            return None
+        # The runtime rounds like C division, which is the ceiling / floor only for a nonnegative numerator. A shifted
+        # guard (``(i + 1) * 4 < N``, an origin-normalized loop) has ``N - 4``: round ``N - 4 + 4k`` and take ``k`` back.
+        constant = numerator.as_coeff_Add()[0]
+        lift = int_ceil_number(-constant, denominator) if constant.is_integer and constant < 0 else 0
+        if not provably_nonnegative(numerator + lift * denominator, facts):
+            return None
+        shifted = numerator + lift * denominator
+        crossing = int_ceil(shifted, denominator) if strict else int_floor(shifted, denominator) + 1
+        return crossing - lift
+    if (
+        poly.degree() == 2
+        and coeffs[0] == 1
+        and coeffs[1].is_integer
+        and coeffs[1].is_number
+        and coeffs[1] % 2 == 0
+        and coeffs[1] >= 0
+    ):
+        # ``(var + s)**2 + d``, increasing for ``var >= 0``: ``var + s`` crosses where ``var**2 + d`` would
+        shift = coeffs[1] / 2
+        square = shift**2 - coeffs[2]
+        if not _integral(square):
+            return None
+        return (int_sqrt(square - 1) + 1 if strict else int_sqrt(square) + 1) - shift
     return None
+
+
+def int_ceil_number(numerator: sympy.Integer, denominator: sympy.Integer) -> int:
+    """``ceil(numerator / denominator)`` of two numbers, ``denominator > 0``."""
+    return -((-int(numerator)) // int(denominator))
 
 
 #: The facts at the code being printed, for the C++ printer to prove what SymPy's assumptions cannot (a registry symbol

@@ -363,7 +363,8 @@ def test_stencil_reduction_mixed_value_preserving():
     sdfg = stencil_reduction_mixed.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
     assert _nmaps(sdfg) == 2, f"expected a row map and a reduction map, got {_nmaps(sdfg)}"
-    assert _map_ranges(sdfg) == {"0:N", "1:M - 1"}, (
+    # ``1:M - 1`` is ``0:M - 2`` once NormalizeLoopAndMapOrigin moved the constant begin
+    assert _map_ranges(sdfg) in ({"0:N", "1:M - 1"}, {"0:N", "0:M - 2"}), (
         f"the row axis and the reduction axis must each be a map, got {_map_ranges(sdfg)}"
     )
     assert _wcr_signatures(sdfg) == {("s", "lambda a,b: a + b")}, (

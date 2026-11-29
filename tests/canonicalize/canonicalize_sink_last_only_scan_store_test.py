@@ -70,6 +70,26 @@ def _acc_written_after_store(a: dace.float64[N], out: dace.float64[1]):
     out[0] = scan[N - 1]
 
 
+@dace.program
+def shifted_scan_read_at_last(a: dace.float64[N], out: dace.float64[1]):
+    scan = np.zeros(N + 1, dtype=np.float64)
+    acc = 0.0
+    for i in range(N):
+        acc = acc + a[i]
+        scan[i + 1] = acc
+    out[0] = scan[N]
+
+
+def test_a_scan_stored_one_past_its_iterator_keeps_one_store():
+    """``scan[i + 1] = acc`` (an origin-normalized ``for i in range(1, N + 1)``) reads at ``end + 1``."""
+    sdfg = shifted_scan_read_at_last.to_sdfg(simplify=True)
+    assert _apply(sdfg) == 1
+    sdfg.validate()
+    a, out = np.random.rand(100), np.zeros(1)
+    sdfg(a=a, out=out, N=100)
+    assert out[0] == np.cumsum(a)[-1]
+
+
 def test_scans_read_at_last_keep_one_store_and_the_sequential_order():
     sdfg = _two_scans_read_at_last.to_sdfg(simplify=True)
     assert _apply(sdfg) == 2
@@ -132,3 +152,4 @@ if __name__ == "__main__":
     test_scan_read_in_the_loop_is_refused()
     test_accumulator_written_after_the_store_is_refused()
     test_store_memlet_naming_its_source_is_refused()
+    test_a_scan_stored_one_past_its_iterator_keeps_one_store()

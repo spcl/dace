@@ -86,11 +86,11 @@ def value_of(
     ``staged`` values of scalars set in earlier states, and an opaque symbol per other read."""
     source = edge.src
     if isinstance(source, nodes.AccessNode):
-        if same_element(edge.data, *coeff):
+        # The element read from ``source``: a copy's memlet may name its destination (``x[1]``, source in other_subset)
+        read = Memlet(data=source.data, subset=copy.deepcopy(edge.data.get_src_subset(edge, state)))
+        if same_element(read, *coeff):
             return COEFF
-        if prior is not None and same_element(
-            edge.data, prior.data, tuple(b for b, end, step in prior.subset.ndrange())
-        ):
+        if prior is not None and same_element(read, prior.data, tuple(b for b, end, step in prior.subset.ndrange())):
             return PRIOR
         desc = state.sdfg.arrays[source.data]
         if desc.transient and desc.total_size == 1 and state.in_degree(source) == 1:
@@ -147,16 +147,17 @@ def loaded_symbols(sdfg: SDFG) -> set[str]:
     }
 
 
-def vanishes(state: SDFGState, coeff: tuple, staged: dict[str, sympy.Basic], loaded: set[str]) -> bool:
+def vanishes(state: SDFGState, coeff: tuple, staged: dict[str, sympy.Basic], loaded: set[str], local: set[str]) -> bool:
     """Whether every store in ``state`` leaves its element as it was when the coefficient element is zero, through
-    an index no array read gives: a masked scatter lifts to nothing and writes a zero where the guard skipped."""
+    an index no array read gives: a masked scatter lifts to nothing and writes a zero where the guard skipped.
+    Only the scalars in ``local`` (read nowhere outside the guarded body) are staged values, exempt from the check."""
     for node in state.nodes():
         if isinstance(node, (nodes.Tasklet, nodes.AccessNode)):
             continue
         return False  # a map, nested SDFG or library node: not checked
     for node in state.data_nodes():
         desc = state.sdfg.arrays[node.data]
-        if state.in_degree(node) == 0 or (desc.transient and desc.total_size == 1):
+        if state.in_degree(node) == 0 or (desc.transient and desc.total_size == 1 and node.data in local):
             continue  # a read, or a staged value
         for edge in state.in_edges(node):
             if edge.data.is_empty():
@@ -166,7 +167,9 @@ def vanishes(state: SDFGState, coeff: tuple, staged: dict[str, sympy.Basic], loa
             wcr = edge.data.wcr is not None
             if wcr and detect_reduction_type(edge.data.wcr) != dtypes.ReductionType.Sum:
                 return False
-            value = value_of(state, edge, coeff, None if wcr else edge.data, [], staged)
+            # The stored element is the destination's: a copy ``x_slice[0] -> x[1]`` names its source in ``data``
+            stored = Memlet(data=node.data, subset=copy.deepcopy(edge.data.get_dst_subset(edge, state)))
+            value = value_of(state, edge, coeff, None if wcr else stored, [], staged)
             try:
                 if value is None or symbolic.simplify(value.xreplace({COEFF: 0}) - (0 if wcr else PRIOR)) != 0:
                     return False
@@ -263,10 +266,18 @@ class MaskGuardedAccumulation(ppl.Pass):
         coeff, tested = found
         if coeff[0] not in sdfg.arrays:
             return 0
+        if any(e.data.assignments for r in branch.all_control_flow_regions() for e in r.edges()):
+            return 0  # the body sets a symbol (an argmax's ``maxv = a[i]``): a store the masked read cannot undo
         states = [b for b in branch.all_control_flow_blocks(recursive=True) if isinstance(b, SDFGState)]
         staged = staged_values(states, coeff)
         loaded = loaded_symbols(sdfg)
-        if not states or not all(vanishes(state, coeff, staged, loaded) for state in states):
+        inside = {id(state) for state in states}
+        # A scalar the body sets and something after the guard reads (an argmax's ``maxv``) is a store, not a stage
+        outside = {node.data for state in sdfg.states() if id(state) not in inside for node in state.data_nodes()} | {
+            str(s) for e in sdfg.all_interstate_edges() for s in e.data.free_symbols
+        }
+        local = {name for state in states for name in (n.data for n in state.data_nodes())} - outside
+        if not states or not all(vanishes(state, coeff, staged, loaded, local) for state in states):
             return 0
         if any(node.data == coeff[0] and state.in_degree(node) for state in states for node in state.data_nodes()):
             return 0  # the body writes the coefficient array

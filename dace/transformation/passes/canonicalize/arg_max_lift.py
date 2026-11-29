@@ -127,6 +127,7 @@ class _Match(NamedTuple):
     last_wins: bool = False
     keeps_seed: bool = False  # the fold starts from the carrier's value, which is no element of the gather
     stride: Any = 1  # of the loop: only a value fold takes one, its gather striding along
+    idx_offset: Any = 0  # the index carrier is ``loop_var + idx_offset`` (an origin-normalized ``range(1, n)``)
 
 
 class _Match2D(NamedTuple):
@@ -154,6 +155,7 @@ class MatchPredIndex(NamedTuple):
     guard_inputs: list[tuple[str, mm.Memlet]]
     iter_start: Any
     iter_end: Any
+    offset: Any = 0  # the carrier is ``loop_var + offset``
 
 
 class GuardReadWiring(ast.NodeTransformer):
@@ -431,7 +433,6 @@ class ArgMaxLift(ppl.Pass):
         # TSVC s318) gathers a strided set, which only the transform+index path handles (its ArgReduce takes the stride
         # and the transform as operand properties); * a non-zero BASE merely SHIFTS the gathered slice.
         unit_coeff = bool(symbolic.simplify(gather_coeff) == 1)
-        zero_base = bool(symbolic.simplify(gather_base) == 0)
 
         # Classify the carrier's storage first
         carrier_kind, carrier_subset = self._classify_carrier(carrier_name, sdfg)
@@ -439,6 +440,7 @@ class ArgMaxLift(ppl.Pass):
             return None
 
         idx_carrier_name = None
+        idx_offset: Any = 0
         keeps_seed = False
         if carrier_kind in ("scalar", "length_one_array"):
             # Data-carrier path: the in-loop write lives on AccessNode chains
@@ -458,7 +460,7 @@ class ArgMaxLift(ppl.Pass):
             # Symbol-carrier path: the in-loop write is an iedge assignment ``carrier := [f](arr[b+c*i])`` (or ``carrier
             # := [f](gather_sym)`` where ``gather_sym`` was bound to ``arr[b+c*i]``) inside the true-branch, OPTIONALLY
             # plus an index carrier ``idx := loop_var`` (argmax position, s315).
-            ok, idx_carrier_name = self._symbol_true_branch_writes_carrier(
+            ok, idx_carrier_name, idx_offset = self._symbol_true_branch_writes_carrier(
                 true_branch,
                 loop,
                 carrier_name,
@@ -478,17 +480,22 @@ class ArgMaxLift(ppl.Pass):
             has_transform_and_index = transform is not None and idx_carrier_name is not None
             if not unit_coeff and not has_transform_and_index:
                 return None
-            # A SHIFTED gather is folded into the emitted slice by the plain value-only rewrite and by the
-            # transform+index buffer.
+            # Every rewrite reads its slice in array positions, so a SHIFTED gather folds into the emitted slice
             value_only = transform is None and idx_carrier_name is None
-            folds_base = has_transform_and_index or value_only
-            if not zero_base and not folds_base:
-                return None
             # Every symbol-carrier rewrite DROPS the pre-loop bind and reconstructs the seed positionally at ``base +
             # coeff*(start-1)`` -- the combined path by starting its slice there (plus an index init of ``start-1``),
             # the others by extending the emitted slice down to it.
             keeps_seed = stride != 1 or not self._verify_affine_seed(
-                loop, sdfg, carrier_name, idx_carrier_name, input_array, gather_base, gather_coeff, start, transform
+                loop,
+                sdfg,
+                carrier_name,
+                idx_carrier_name,
+                input_array,
+                gather_base,
+                gather_coeff,
+                start,
+                transform,
+                idx_offset,
             )
             if keeps_seed and not value_only:
                 return None
@@ -515,6 +522,7 @@ class ArgMaxLift(ppl.Pass):
             last_wins=last_wins,
             keeps_seed=keeps_seed,
             stride=stride,
+            idx_offset=idx_offset,
         )
 
     def _guard_comparison(
@@ -1165,16 +1173,17 @@ class ArgMaxLift(ppl.Pass):
         gather_base: symbolic.SymbolicType,
         gather_coeff: symbolic.SymbolicType,
         transform: str | None = None,
-    ) -> tuple[bool, str | None]:
+    ) -> tuple[bool, str | None, Any]:
         """For the symbol-carrier case, verify the true-branch binds the value carrier (``carrier :=
         [f](array[gather_base + gather_coeff*loop_var])`` or ``carrier := [f](gather_sym)``, with the same gather
-        transform ``f`` the comparison used) and, optionally, ONE index carrier (``idx := loop_var`` -- the argmax
-        position, TSVC s315)."""
+        transform ``f`` the comparison used) and, optionally, ONE index carrier (``idx := loop_var + c``, ``c``
+        loop-invariant -- the argmax position, TSVC s315). Returns the verdict, the index carrier and ``c``."""
         if not isinstance(true_branch, ControlFlowRegion):
-            return False, None
+            return False, None, 0
         loop_var = loop.loop_variable
         carrier_write_seen = False
         idx_carrier = None
+        idx_offset: Any = 0
         for e in true_branch.edges():
             assigns = e.data.assignments or {}
             for lhs, rhs in assigns.items():
@@ -1183,20 +1192,36 @@ class ArgMaxLift(ppl.Pass):
                     if not self._rhs_is_value_write(
                         rhs_str, gather_sym, array, loop_var, loop, gather_base, gather_coeff, transform
                     ):
-                        return False, None
+                        return False, None, 0
                     carrier_write_seen = True
-                elif rhs_str == loop_var and idx_carrier is None:
-                    # Index carrier := the loop variable (argmax position).
-                    idx_carrier = lhs
+                elif idx_carrier is None and (offset := self.loop_var_offset(rhs_str, loop)) is not None:
+                    # Index carrier := the loop variable plus an invariant (argmax position).
+                    idx_carrier, idx_offset = lhs, offset
                 else:
-                    return False, None  # unrecognised extra write -> refuse
+                    return False, None, 0  # unrecognised extra write -> refuse
         # All true-branch states must be empty -- any contained tasklet / AccessNode work is a separate side effect.
         for n in true_branch.nodes():
             if isinstance(n, SDFGState) and len(n.nodes()) > 0:
-                return False, None
+                return False, None, 0
             if not isinstance(n, SDFGState):
-                return False, None  # nested control flow not supported in v1
-        return carrier_write_seen, idx_carrier
+                return False, None, 0  # nested control flow not supported in v1
+        return carrier_write_seen, idx_carrier, idx_offset
+
+    @staticmethod
+    def loop_var_offset(rhs: str, loop: LoopRegion) -> Any | None:
+        """``c`` when ``rhs`` is ``loop_var + c`` with ``c`` free of every symbol the loop sets, else ``None``."""
+        try:
+            expr = symbolic.pystr_to_symbolic(rhs)
+        except (TypeError, ValueError, SyntaxError):
+            return None
+        var = symbolic.pystr_to_symbolic(loop.loop_variable)
+        offset = symbolic.simplify(expr - var)
+        assigned = {k for e in loop.all_interstate_edges(recursive=True) for k in e.data.assignments} | {
+            loop.loop_variable
+        }
+        if any(str(sym) in assigned for sym in offset.free_symbols):
+            return None
+        return offset
 
     def _collect_preloop_assignments(self, loop: LoopRegion, sdfg: SDFG) -> dict[str, str]:
         """Walk back the linear pre-loop chain (each block reached by a single in-edge) and accumulate interstate-edge
@@ -1248,9 +1273,10 @@ class ArgMaxLift(ppl.Pass):
         coeff: Any,
         start: Any,
         transform: str | None,
+        idx_offset: Any = 0,
     ) -> bool:
         """Check the pre-loop seed is ``value_carrier := [f](array[base + coeff*(start-1)])`` and, with an index
-        carrier, ``idx_carrier := start-1`` -- ``start`` for both when ``start-1`` gathers a negative position (see
+        carrier ``loop_var + idx_offset``, ``idx_carrier := start-1 + idx_offset`` -- ``start`` for both when ``start-1`` gathers a negative position (see
         :meth:`_seed_iteration`)."""
         preloop = self._collect_preloop_assignments(loop, sdfg)
         if value_carrier not in preloop:
@@ -1278,7 +1304,7 @@ class ArgMaxLift(ppl.Pass):
                 return None
 
         seed_pos = _resolve(base + coeff * (start - 1))
-        seed_idx = _resolve(start - 1)
+        seed_idx = _resolve(start - 1 + idx_offset)
         if seed_pos is None or seed_idx is None:
             return False
         # The rewrite picks its slice lower bound off the sign of this position, so an undecidable sign has no single
@@ -1289,7 +1315,7 @@ class ArgMaxLift(ppl.Pass):
         # A loop that already starts at the array's first element seeds from that element
         # (``x = a[0]; for i in range(N)``): the seed stands at ``start``, as in :meth:`_seed_iteration`.
         if negative:
-            seed_pos, seed_idx = _resolve(base + coeff * start), _resolve(start)
+            seed_pos, seed_idx = _resolve(base + coeff * start), _resolve(start + idx_offset)
             if seed_pos is None or seed_idx is None:
                 return False
 
@@ -1459,7 +1485,7 @@ class ArgMaxLift(ppl.Pass):
 
         # Include the seed ``a[start-1]`` in the slice.
         slice_lo = self._seed_iteration(m, start)
-        lo_is_zero = bool(symbolic.simplify(slice_lo) == 0)
+        lo_is_zero = bool(symbolic.simplify(slice_lo + m.idx_offset) == 0)
 
         argmax_state = m.parent.add_state(m.loop.label + "_argreduce")
 
@@ -1474,7 +1500,9 @@ class ArgMaxLift(ppl.Pass):
             m.parent.remove_edge(ie)
 
         # Bind state: re-materialise both carrier symbols from the scalars (bare names).
-        idx_rhs = idx_buf if lo_is_zero else f"({symbolic.symstr(slice_lo)} + {idx_buf})"
+        idx_rhs = (
+            idx_buf if lo_is_zero else f"({symbolic.symstr(symbolic.simplify(slice_lo + m.idx_offset))} + {idx_buf})"
+        )
         bind_state = m.parent.add_state(m.loop.label + "_argreduce_bind")
         m.parent.add_edge(
             argmax_state,
@@ -1492,7 +1520,9 @@ class ArgMaxLift(ppl.Pass):
         node = ArgReduce(name=f"{m.loop.label}_argreduce", op=op, tie="last" if m.last_wins else "first")
         argmax_state.add_node(node)
         read = argmax_state.add_read(m.input_array)
-        in_memlet = mm.Memlet(data=m.input_array, subset=subsets.Range([(slice_lo, end, 1)]))
+        # Array positions: a shifted gather (``a[i + 1]``, an origin-normalized ``range(1, n)``) reads its own slice
+        pos_lo, pos_hi = self._gather_range(m, slice_lo, end)
+        in_memlet = mm.Memlet(data=m.input_array, subset=subsets.Range([(pos_lo, pos_hi, 1)]))
         argmax_state.add_edge(read, None, node, "_in", in_memlet)
         argmax_state.add_edge(node, "_out_val", wv, None, mm.Memlet(data=val_buf, subset=subsets.Range([(0, 0, 1)])))
         argmax_state.add_edge(node, "_out_idx", wi, None, mm.Memlet(data=idx_buf, subset=subsets.Range([(0, 0, 1)])))
@@ -1512,7 +1542,7 @@ class ArgMaxLift(ppl.Pass):
 
         # Materialisation state: buf[_j] = f(input_array[slice_lo + _j]).
         mat_state = m.parent.add_state(m.loop.label + "_argf")
-        gather = slice_lo + symbolic.symbol("_j")
+        gather = self._gather_range(m, slice_lo, slice_lo)[0] + symbolic.symbol("_j")
         mat_state.add_mapped_tasklet(
             name="transform_gather",
             map_ranges={"_j": (0, n_elems - 1, 1)},
@@ -1594,8 +1624,8 @@ class ArgMaxLift(ppl.Pass):
             m.parent.remove_edge(ie)
 
         # Bind state: value carrier := val_buf
-        lo_is_zero = bool(symbolic.simplify(iter_lo) == 0)
-        idx_rhs = idx_buf if lo_is_zero else f"({symbolic.symstr(iter_lo)} + {idx_buf})"
+        index_lo = symbolic.simplify(iter_lo + m.idx_offset)
+        idx_rhs = idx_buf if index_lo == 0 else f"({symbolic.symstr(index_lo)} + {idx_buf})"
         bind_state = m.parent.add_state(m.loop.label + "_argfi_bind")
         m.parent.add_edge(
             argmax_state,
@@ -1637,9 +1667,10 @@ class ArgMaxLift(ppl.Pass):
             return None
         start, end, cond_block, cond_codeblock, true_branch = skeleton
 
-        idx_carrier = self.true_branch_writes_index_only(true_branch, loop.loop_variable)
-        if idx_carrier is None or idx_carrier not in sdfg.symbols:
+        written = self.true_branch_writes_index_only(true_branch, loop)
+        if written is None or written[0] not in sdfg.symbols:
             return None
+        idx_carrier, offset = written
 
         # The ConditionalBlock owns no edges of its own, so ``loop.edges()`` is
         # exactly the pre-guard binding chain (``a_index := a[i]``, ``t := a_index < 0``).
@@ -1657,8 +1688,8 @@ class ArgMaxLift(ppl.Pass):
             return None
         guard_code, guard_inputs = wired
 
-        seed = self.predicate_seed(loop, idx_carrier, bindings, start)
-        if seed is None:
+        seed = self.predicate_seed(loop, idx_carrier, bindings, start + offset)
+        if seed is None or any(str(sym) in bindings for sym in offset.free_symbols):
             return None
         return MatchPredIndex(
             loop=loop,
@@ -1669,27 +1700,29 @@ class ArgMaxLift(ppl.Pass):
             guard_inputs=guard_inputs,
             iter_start=start,
             iter_end=end,
+            offset=offset,
         )
 
-    def true_branch_writes_index_only(self, true_branch: ControlFlowBlock, loop_var: str) -> str | None:
-        """The one index carrier the true branch writes (``idx := loop_var``), or
+    def true_branch_writes_index_only(self, true_branch: ControlFlowBlock, loop: LoopRegion) -> tuple[str, Any] | None:
+        """The one index carrier the true branch writes (``idx := loop_var + c``, ``c`` loop-invariant) and ``c``, or
         ``None`` if it writes anything else, writes twice, or holds any node work --
         the rewrite drops the branch wholesale, so a second effect would be lost.
         """
         if not isinstance(true_branch, ControlFlowRegion):
             return None
-        idx_carrier = None
+        written = None
         for e in true_branch.edges():
             if not e.data.is_unconditional():
                 return None
             for lhs, rhs in (e.data.assignments or {}).items():
-                if idx_carrier is not None or str(rhs).strip() != loop_var:
+                offset = self.loop_var_offset(str(rhs).strip(), loop)
+                if written is not None or offset is None:
                     return None
-                idx_carrier = lhs
+                written = (lhs, offset)
         for n in true_branch.nodes():
             if not isinstance(n, SDFGState) or len(n.nodes()) > 0:
                 return None  # nested control flow / tasklet work is out of scope
-        return idx_carrier
+        return written
 
     def wire_guard(
         self, guard_str: str, bindings: dict[str, str], idx_carrier: str, loop: LoopRegion, sdfg: SDFG
@@ -1783,7 +1816,7 @@ class ArgMaxLift(ppl.Pass):
             name="pred_index",
             map_ranges={ivar: subsets.Range([(symbolic.simplify(m.iter_start), symbolic.simplify(m.iter_end), 1)])},
             inputs={conn: copy.deepcopy(memlet) for conn, memlet in m.guard_inputs},
-            code=f"__out = ({ivar} if ({m.guard_code}) else ({seed_str}))",
+            code=f"__out = (({ivar} + ({symbolic.symstr(m.offset)})) if ({m.guard_code}) else ({seed_str}))",
             outputs={"__out": mm.Memlet(data=priv, subset=copy.deepcopy(priv_subset), wcr="lambda a, b: max(a, b)")},
             external_edges=True,
         )
