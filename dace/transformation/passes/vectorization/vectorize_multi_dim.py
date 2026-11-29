@@ -155,6 +155,7 @@ TILE_NODE_TYPES: tuple[type[LibraryNode], ...] = (
     TileBinop,
     TileFMA,
     TileGather,
+    TileIota,
     TileMaskGen,
     TileITE,
     TileReduce,
@@ -162,9 +163,9 @@ TILE_NODE_TYPES: tuple[type[LibraryNode], ...] = (
     TileUnop,
 )
 
-#: Every node the emit stage can produce, including the two the selector above does not stamp.
+#: Every node the emit stage can produce, including the one the selector above does not stamp.
 #: Used ONLY by the empty-emit audit, which must not report a kernel that did tile.
-EMITTABLE_TILE_NODE_TYPES = TILE_NODE_TYPES + (TileIota, TileMMA)
+EMITTABLE_TILE_NODE_TYPES = TILE_NODE_TYPES + (TileMMA,)
 
 
 def restore_sdfg_in_place(target: dace.SDFG, source: dace.SDFG) -> None:
@@ -1017,10 +1018,10 @@ class VectorizeMultiDim(ppl.Pipeline):
             # index tiles for gathers and scatters; InsertTileLoadStore wires them into ``_idx_<k>``.
             WidenAccesses(widths=widths_t),
             GenerateTileIterationMask(widths=widths_t),
-            InsertTileLoadStore(widths=widths_t),
+            InsertTileLoadStore(widths=widths_t, as_tile_iota=config.tile_programs),
             # Converter sees the walker's lib nodes + the mask in scope; sets has_mask=True +
             # wires _mask onto Tile{Binop, Unop, ITE, Reduce}.
-            ConvertTaskletsToTileOps(widths=widths_t),
+            ConvertTaskletsToTileOps(widths=widths_t, as_tile_iota=config.tile_programs),
             # A map the emitters skipped still carries the stride ``StrideMapByTileWidths`` gave
             # it, and a scalar body under ``step = W`` runs one iteration in W. The two select
             # through different predicates -- the shared gate reads ``all_nodes_between``, which
@@ -1476,8 +1477,8 @@ class VectorizeGPUMultiDim(VectorizeMultiDim):
         pass never offloads / schedules the SDFG itself (no ``apply_gpu_transformations``): the
         canonicalize-GPU pipeline offloads BEFORE the vectorizer runs.
 
-        :param config: The vectorizer configuration; its ``device`` / ``target_isa`` /
-            ``assume_even`` are overridden with the GPU values.
+        :param config: The vectorizer configuration; its ``device`` / ``target_isa`` are overridden with the GPU
+            values, and ``assume_even`` is derived from the request and remainder strategy.
         """
         # GPU multidim DEFAULT (K=1): the ``branched_masked_tail`` remainder strategy -- one kernel
         # with ``if(full-tile) -> mask-free (widened) tile body / else -> MASKED tile body`` -- so
@@ -1486,9 +1487,10 @@ class VectorizeGPUMultiDim(VectorizeMultiDim):
         # no scalar lane loop is emitted at all. This is the ONLY place the device picks a strategy
         # for the caller: the base :class:`VectorizeMultiDim` default (``masked_tail``) stays
         # untouched, so the CPU path is unaffected. Applied only when the caller left that base
-        # default and the tile is single-dim; the branched strategies are K=1-only, so a K>1 request
-        # keeps the even-extent fast path. Any explicitly requested strategy is honored as given --
-        # ``branched_tail`` (scalar else-arm) remains reachable by naming it.
+        # default and the tile is single-dim; the branched strategies are K=1-only, so a K>1 thread-block
+        # request keeps the even-extent fast path. K>1 tile programs honor masked remainders instead.
+        # Any explicitly requested strategy is honored as given -- ``branched_tail`` (scalar else-arm)
+        # remains reachable by naming it.
         resolved = config
         if (
             len(config.widths) == 1
@@ -1497,16 +1499,22 @@ class VectorizeGPUMultiDim(VectorizeMultiDim):
         ):
             resolved = dataclasses.replace(config, remainder_strategy=RemainderStrategy.BRANCHED_MASKED_TAIL)
         # A branched strategy handles the non-divisible extent itself, so it must NOT run under
-        # ``assume_even`` (which would instead RAISE on the provably-non-divisible case). Every
-        # other strategy keeps the even-extent fast path (single strided map, no remainder).
+        # ``assume_even`` (which would instead RAISE on the provably-non-divisible case). Tile
+        # programs also support full and boundary masks at K > 1. Their scalar postamble remains
+        # even-only: the Python tile backend cannot emit a GPU map without tile ops.
         branched = resolved.remainder_strategy in _BRANCHED_REMAINDER
+        tile_remainder = branched or resolved.remainder_strategy in (
+            RemainderStrategy.FULL_MASK,
+            RemainderStrategy.MASKED_TAIL,
+        )
+        assume_even = (resolved.assume_even or not tile_remainder) if resolved.tile_programs else not branched
         # A block tile: each thread takes the given innermost lanes, and the tile spans the block's threads
         lanes_per_thread = resolved.widths[-1]
         if resolved.tile_group is TileGroup.BLOCK:
             threads = 32 * resolved.num_warps
             resolved = dataclasses.replace(resolved, widths=(*resolved.widths[:-1], lanes_per_thread * threads))
         super().__init__(
-            dataclasses.replace(resolved, device=DeviceType.GPU, target_isa=ISA.CUDA, assume_even=not branched),
+            dataclasses.replace(resolved, device=DeviceType.GPU, target_isa=ISA.CUDA, assume_even=assume_even),
             even_widths=(*resolved.widths[:-1], lanes_per_thread),
         )
         self._tile_group = resolved.tile_group

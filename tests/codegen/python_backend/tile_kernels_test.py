@@ -10,6 +10,7 @@ import pytest
 
 import dace
 from dace.codegen.exceptions import CodegenError
+from dace.libraries import tileops
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.tileops.dispatch import TileGroup
 from dace.libraries.tileops.kinds import TILE
@@ -20,6 +21,8 @@ from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
+from dace.transformation.passes.vectorization.enums import RemainderStrategy
+from dace.transformation.passes.vectorization.utils.tasklets import LANE_ID_MATERIALISER_PREFIX
 from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
 
 pytestmark = [
@@ -65,7 +68,10 @@ SPELLINGS = {
         "tilelang": ["y[(0 + _idx_scatter_y_0_load0[lane0]) * 1] = y_scatter_out[lane0]"],
     },
     "invariant": {
-        "triton": ["tl.store(a + (0 + 0 * tl.arange(0, 512)) * 1, ", ", TritonPointer(c), t[0])"],
+        "triton": [
+            "tl.store(a + (0 + 0 * tl.arange(0, 512)) * 1, ",
+            ", TritonPointer(c), triton_scalar(t[0]))",
+        ],
         "cutile": ["ct.scatter(a, (0 + 0 * ct.arange(512, dtype=ct.int32),), ", ", c, t[0],)"],
         "tilelang": ["a[(0 + 0 * lane0) * 1] = "],
     },
@@ -673,6 +679,38 @@ def test_a_guard_a_read_needs_leaves_the_map_untiled():
 
 
 @dace.program
+def float32_scaled(x: dace.float32[N], factor: dace.float32, y: dace.float32[N]):
+    for i in dace.map[0:N]:
+        y[i] = factor * x[i]
+
+
+def test_a_triton_launch_converts_a_numpy_float32_scalar_to_a_python_number():
+    import cupy
+
+    sdfg = canonical_tile_sdfg(float32_scaled)
+    x = np.random.default_rng(18).random(1000, dtype=np.float32)
+    y = cupy.zeros(1000, dtype=np.float32)
+    with tile_backend("triton"):
+        compiled = sdfg.compile()
+        compiled(x=cupy.asarray(x), factor=np.float32(2.5), y=y, N=1000)
+
+    np.testing.assert_array_equal(y.get(), np.float32(2.5) * x)
+    assert "triton_scalar(factor[0])" in kernel_source(compiled)
+
+
+def test_a_triton_symbol_cast_uses_the_dialect_type_spelling():
+    from dace.codegen.python.dialects.triton import Triton
+    from dace.codegen.python.kernel import scalar
+
+    value = scalar("dace.float32(2.0) * (x + dace.float64(1))", Triton())
+
+    assert "float32(2.0)" not in value
+    assert "float64(1)" not in value
+    assert "tl.cast(2.0, tl.float32)" in value
+    assert "tl.cast(1, tl.float64)" in value
+
+
+@dace.program
 def scalar_guarded(x: dace.float64[1], a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
     for i in range(N):
         if a[i] > b[i]:
@@ -698,6 +736,38 @@ def two_dim_tile_sdfg(program) -> dace.SDFG:
     offload_to_gpu(sdfg)
     VectorizeGPU(VectorizeConfig(widths=(4, 4), tile_programs=True)).apply_pass(sdfg, {})
     return sdfg
+
+
+@dace.program
+def modular_gather_both_dims(x: dace.float64[8, 8], y: dace.float64[8, 8]):
+    for i, j in dace.map[0:8, 0:8]:
+        y[i, j] = x[i % 3, j % 3]
+
+
+def test_a_two_dim_expression_gather_reaches_triton_as_tile_iotas():
+    import cupy
+
+    sdfg = two_dim_tile_sdfg(modular_gather_both_dims)
+    iotas = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, tileops.TileIota)]
+
+    assert len(iotas) == 2
+    assert all(n.group is TileGroup.BLOCK for n in iotas)
+    assert not any(
+        isinstance(n, dace.nodes.Tasklet)
+        and n.language is dace.Language.CPP
+        and n.label.startswith(LANE_ID_MATERIALISER_PREFIX)
+        for n, _ in sdfg.all_nodes_recursive()
+    )
+
+    x = np.random.default_rng(17).random((8, 8))
+    y = cupy.zeros((8, 8))
+    with tile_backend("triton"):
+        compiled = sdfg.compile()
+        compiled(x=cupy.asarray(x), y=y)
+
+    indices = np.arange(8) % 3
+    np.testing.assert_array_equal(y.get(), x[indices[:, None], indices[None, :]])
+    assert "tile_py_mod(" in kernel_source(compiled)
 
 
 @pytest.mark.parametrize("dialect", DIALECTS)
@@ -734,14 +804,43 @@ def test_a_row_value_reaches_every_column_of_a_two_dim_tile(dialect: str):
     assert np.array_equal(a.get(), np.where(cond[:, None] > 0.0, src * 2.0, 0.0))
 
 
-def test_a_two_dim_tile_kernel_aborts_on_an_extent_its_tiles_do_not_divide():
-    """The even 4 x 4 tiling holds only for an extent the width divides; the host guard is the Python ``abort()``."""
+def test_a_two_dim_tile_kernel_masks_an_extent_its_tiles_do_not_divide():
+    """A 4-wide tile program peels a masked row remainder instead of assuming that N is divisible by four."""
     import cupy
 
+    sdfg = two_dim_tile_sdfg(row_guarded)
+    a = cupy.zeros((601, 601))
     with tile_backend("triton"):
-        compiled = two_dim_tile_sdfg(row_guarded).compile()
-    with pytest.raises(RuntimeError, match="an assumption of the program does not hold"):
-        compiled(cond=cupy.ones(601), src=cupy.ones((601, 601)), a=cupy.zeros((601, 601)), N=601)
+        compiled = sdfg.compile()
+        compiled(cond=cupy.ones(601), src=cupy.ones((601, 601)), a=a, N=601)
+
+    np.testing.assert_array_equal(a.get(), 2 * np.ones((601, 601)))
+
+
+@pytest.mark.parametrize(
+    ("assume_even", "remainder"),
+    [
+        (True, RemainderStrategy.MASKED_TAIL),
+        (False, RemainderStrategy.SCALAR_POSTAMBLE),
+    ],
+    ids=["explicit_even", "scalar_postamble"],
+)
+def test_a_two_dim_tile_without_masked_remainder_still_rejects_a_non_divisible_extent(
+    assume_even: bool, remainder: RemainderStrategy
+):
+    """An even request or unsupported scalar postamble keeps the host guard, not an unlowerable scalar kernel."""
+    import cupy
+
+    sdfg = row_guarded.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    config = VectorizeConfig(widths=(4, 4), tile_programs=True, assume_even=assume_even, remainder_strategy=remainder)
+    VectorizeGPU(config).apply_pass(sdfg, {})
+    a = cupy.zeros((601, 601))
+    with tile_backend("triton"):
+        compiled = sdfg.compile()
+        with pytest.raises(RuntimeError, match="an assumption of the program does not hold"):
+            compiled(cond=cupy.ones(601), src=cupy.ones((601, 601)), a=a, N=601)
 
 
 S, E = dace.symbol("S"), dace.symbol("E")
@@ -826,10 +925,19 @@ if __name__ == "__main__":
         test_a_compaction_stores_only_the_lanes_its_guard_keeps(dialect)
         test_a_scalar_condition_reaches_every_lane_through_a_tile_node(dialect)
         test_a_row_value_reaches_every_column_of_a_two_dim_tile(dialect)
+    test_a_triton_launch_converts_a_numpy_float32_scalar_to_a_python_number()
+    test_a_triton_symbol_cast_uses_the_dialect_type_spelling()
     test_a_tile_node_writing_a_tile_into_one_global_element_is_refused()
     test_a_loop_bounded_by_the_tiled_param_leaves_the_map_untiled()
     test_a_scatter_combined_by_a_max_leaves_the_map_untiled()
     test_a_guard_a_read_needs_leaves_the_map_untiled()
-    test_a_two_dim_tile_kernel_aborts_on_an_extent_its_tiles_do_not_divide()
+    test_a_two_dim_expression_gather_reaches_triton_as_tile_iotas()
+    test_a_two_dim_tile_kernel_masks_an_extent_its_tiles_do_not_divide()
+    test_a_two_dim_tile_without_masked_remainder_still_rejects_a_non_divisible_extent(
+        True, RemainderStrategy.MASKED_TAIL
+    )
+    test_a_two_dim_tile_without_masked_remainder_still_rejects_a_non_divisible_extent(
+        False, RemainderStrategy.SCALAR_POSTAMBLE
+    )
     test_a_reduction_nested_in_a_kernel_folds_its_tiles_into_the_accumulator("triton")
     test_a_thread_lowered_kernel_keeps_the_nested_reduction_a_reduce_node()

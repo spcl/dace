@@ -424,17 +424,24 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         default=(8,),
         desc="Widths of the body being converted: a map tiles only its params that index no reduction target.",
     )
+    as_tile_iota = properties.Property(
+        dtype=bool,
+        default=False,
+        desc="Produce lane-dependent symbol tiles as TileIota nodes instead of CPP tasklets.",
+    )
 
-    def __init__(self, widths: tuple[int, ...] = (8,)) -> None:
+    def __init__(self, widths: tuple[int, ...] = (8,), as_tile_iota: bool = False) -> None:
         """Build the pass.
 
         :param widths: Per-tile-dim widths.
+        :param as_tile_iota: Produce lane-dependent symbol tiles as ``TileIota`` nodes.
         :raises ValueError: If ``widths`` length is not in ``{1, 2, 3}``.
         """
         super().__init__()
         check_tile_widths("ConvertTaskletsToTileOps", widths)
         self.widths = tuple(widths)
         self.body_widths = self.widths
+        self.as_tile_iota = as_tile_iota
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Nodes | ppl.Modifies.Memlets | ppl.Modifies.Tasklets
@@ -486,7 +493,9 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         # Mint a per-lane int64 tile = ``expr`` at ``(iter_var_k -> iter_var_k + __l_k)``.
         from dace.transformation.passes.vectorization.utils.tasklets import materialise_lane_id_index_tile
 
-        return materialise_lane_id_index_tile(inner_state, expr, iter_vars, tuple(self.body_widths)).data
+        return materialise_lane_id_index_tile(
+            inner_state, expr, iter_vars, tuple(self.body_widths), as_tile_iota=self.as_tile_iota
+        ).data
 
     def _find_mask_an(self, inner_state: SDFGState) -> AccessNode | None:
         # Find the AccessNode that :class:`TileMaskGen` WRITES to (its ``_o`` target).

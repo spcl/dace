@@ -474,14 +474,21 @@ class InsertTileLoadStore(ppl.Pass):
         default=(8,),
         desc="Per-dim tile widths, innermost-last; length in {1, 2, 3}.",
     )
+    as_tile_iota = properties.Property(
+        dtype=bool,
+        default=False,
+        desc="Produce expression index tiles as TileIota nodes instead of CPP tasklets.",
+    )
 
-    def __init__(self, widths: tuple[int, ...] = (8,)) -> None:
+    def __init__(self, widths: tuple[int, ...] = (8,), as_tile_iota: bool = False) -> None:
         """:param widths: Per-tile-dim widths, innermost-last.
+        :param as_tile_iota: Produce expression index tiles as ``TileIota`` nodes.
         :raises ValueError: If ``widths`` length not in ``{1, 2, 3}``.
         """
         super().__init__()
         check_tile_widths("InsertTileLoadStore", widths)
         self.widths = tuple(widths)
+        self.as_tile_iota = as_tile_iota
 
     def modifies(self) -> ppl.Modifies:
         return (
@@ -1114,7 +1121,12 @@ class InsertTileLoadStore(ppl.Pass):
                 from dace.transformation.passes.vectorization.utils.tasklets import materialise_lane_id_index_tile
 
                 return materialise_lane_id_index_tile(
-                    inner_state, begin_str, iter_vars, lane_widths(self.widths, iter_vars), name_hint=name_hint
+                    inner_state,
+                    begin_str,
+                    iter_vars,
+                    lane_widths(self.widths, iter_vars),
+                    name_hint=name_hint,
+                    as_tile_iota=self.as_tile_iota,
                 )
             return None  # no data-dependent symbol / not a lane expr
         sym_to_conn: dict[str, tuple[str, AccessNode]] = {}

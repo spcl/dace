@@ -55,6 +55,10 @@ class TritonPointer:
 
     def data_ptr(self):
         return self.pointer
+
+
+def triton_scalar(value):
+    return value.item() if isinstance(value, np.generic) else value
 """
 
 
@@ -120,5 +124,5 @@ class Triton(Dialect):
         return f"tl.atomic_add({base} + {at.flat()}, {value}{masked})"
 
     def launch(self, kernel: str, grid: list[str], arrays: list[str], symbols: list[str]) -> str:
-        args = [f"TritonPointer({name})" for name in arrays] + symbols
+        args = [f"TritonPointer({name})" for name in arrays] + [f"triton_scalar({name})" for name in symbols]
         return f"{kernel}[({', '.join(grid)},)]({', '.join(args)})"

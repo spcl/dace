@@ -443,9 +443,21 @@ def per_lane(text: str, dialect: Dialect, widths: list[int]) -> str:
     return LANE.sub(lambda m: dialect.lane(widths, int(m.group(1))), text)
 
 
-def scalar(text: str) -> str:
-    """A scalar expression of the symbols in scope, as Python."""
-    return expr(symbolic.pystr_to_symbolic(text))
+def scalar(text: str, dialect: Dialect) -> str:
+    """A scalar expression of the symbols in scope, with dtype calls spelled by the tile dialect."""
+
+    class Casts(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            self.generic_visit(node)
+            if not (isinstance(node.func, ast.Name) and node.func.id in ops.CAST_OPS):
+                return node
+            if len(node.args) != 1 or node.keywords:
+                raise CodegenError(f"Python backend: invalid dtype cast {ast.unparse(node)!r}")
+            value = ast.unparse(node.args[0])
+            return ast.parse(dialect.cast(value, dtypes.TYPECLASS_BY_NAME[node.func.id]), mode="eval").body
+
+    tree = ast.parse(expr(symbolic.pystr_to_symbolic(text)), mode="eval")
+    return ast.unparse(Casts().visit(tree))
 
 
 class TileStatement:
@@ -515,7 +527,7 @@ class TileStatement:
         self.emitter.line(f"{name} = {self.dialect.cast(value, self.sdfg.arrays[name].dtype)}")
 
     def operand(self, conn: str, kind: str, text: str | None) -> str:
-        return f"({scalar(text)})" if kind == SYMBOL else self.input(conn)
+        return f"({scalar(text, self.dialect)})" if kind == SYMBOL else self.input(conn)
 
     def masked(self, value: str, zero: str = "0") -> str:
         if not getattr(self.node, "has_mask", False):
@@ -551,7 +563,10 @@ class TileStatement:
     def lane_mask(self) -> str | None:
         """The lanes in range: ``_mask`` and the ``lane_bounds`` of a tile at the end of its map."""
         widths = self.node.widths
-        terms = [f"({self.dialect.lane(widths, k)} < ({scalar(b)}))" for k, b in enumerate(self.node.lane_bounds)]
+        terms = [
+            f"({self.dialect.lane(widths, k)} < ({scalar(b, self.dialect)}))"
+            for k, b in enumerate(self.node.lane_bounds)
+        ]
         if getattr(self.node, "has_mask", False):
             terms.append(self.input("_mask"))
         return " & ".join(terms) or None
@@ -641,7 +656,7 @@ class TileStatement:
         node = self.node
         dtype = self.sdfg.arrays[self.outputs["_dst"].data.data].dtype
         if node.src_kind == SYMBOL:
-            return self.dialect.full(node.widths, scalar(node.src_expr), dtype)
+            return self.dialect.full(node.widths, scalar(node.src_expr, self.dialect), dtype)
         source = self.inputs["_src"]
         name = source.data.data
         if node.src_kind == SCALAR:
@@ -658,7 +673,7 @@ class TileStatement:
             raise CodegenError(f"Python backend: {node.label!r} scatters into the register tile {name!r}")
         dtype = self.sdfg.arrays[name].dtype
         if node.src_kind == SYMBOL:
-            value = self.dialect.full(node.widths, scalar(node.src_expr), dtype)
+            value = self.dialect.full(node.widths, scalar(node.src_expr, self.dialect), dtype)
         elif node.src_kind == SCALAR:
             value = self.broadcast_source(self.inputs["_src"].data.data, self.inputs["_src"].data.subset, dtype)
         else:
@@ -672,7 +687,9 @@ class TileStatement:
     def mask_gen(self) -> str:
         node, lanes = self.node, []
         for k, (var, bound) in enumerate(zip(node.iter_vars, node.global_ubs)):
-            lanes.append(f"(({scalar(var)}) + {self.dialect.lane(node.widths, k)} < ({scalar(bound)}))")
+            lanes.append(
+                f"(({scalar(var, self.dialect)}) + {self.dialect.lane(node.widths, k)} < ({scalar(bound, self.dialect)}))"
+            )
         if node.guard_predicate:
             lanes.append(f"({per_lane(node.guard_predicate, self.dialect, node.widths)})")
         return " & ".join(lanes)

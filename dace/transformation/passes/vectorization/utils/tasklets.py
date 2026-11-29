@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 import dace
 from dace import typeclass
+from dace.libraries import tileops
 from dace.memlet import Memlet
 
 #: Label prefix of every tasklet :func:`materialise_lane_id_index_tile` mints. The tile pipeline
@@ -91,6 +92,7 @@ def materialise_lane_id_index_tile(
     iter_vars: tuple[str, ...],
     widths: tuple[int, ...],
     name_hint: str = "_sym_tile",
+    as_tile_iota: bool = False,
 ) -> "dace.nodes.AccessNode":
     """Mint a per-lane int64 tile = ``expr`` evaluated at ``(iter_var_k -> iter_var_k + __l_k)``
     for each tile dim ``k`` -- i.e. the function is EXPANDED INSIDE per lane, not widened as if
@@ -100,12 +102,12 @@ def materialise_lane_id_index_tile(
     K=1, expr ``"py_mod(ii,K)"`` -> ``_tile[l] = py_mod((ii + l), K)``  (cyclic per-lane index).
     K=2, expr ``"2 * ii + jj"`` -> ``_tile[l0, l1] = 2*(ii+l0) + (jj+l1)``.
 
-    The lane loop is a ``constexpr``-bounded ``DACE_LANE_SIMD`` (compiler lowers to SIMD), NOT a
-    data-dependent CPP gather loop -- the sanctioned tile-op index materialisation. Shared by
-    :meth:`ConvertTaskletsToTileOps._materialise_lane_id_tile` (lane-id symbol operands) and
-    :meth:`InsertTileLoadStore._stage_index_via_tileops` (modular / non-affine gather indices).
+    By default a ``constexpr``-bounded CPP lane loop fills the tile. Tile programs request a ``TileIota`` instead,
+    which their Python backend can emit directly. Shared by :meth:`ConvertTaskletsToTileOps._materialise_lane_id_tile`
+    (lane-id symbol operands) and :meth:`InsertTileLoadStore._stage_index_via_tileops` (non-affine gather indices).
 
-    :returns: the ``AccessNode`` (wired as the fill tasklet's output) holding the
+    :param as_tile_iota: Emit a ``TileIota`` producer instead of a CPP lane-loop tasklet.
+    :returns: the ``AccessNode`` (wired as the producer's output) holding the
         ``(W_0, .., W_{K-1})`` index tile. Consumers MUST read THIS node so the scheduler orders
         the fill before the gather -- a fresh ``add_access`` of the same array is an unproduced
         orphan the gather may read before it is populated (uninitialised index -> OOB).
@@ -132,16 +134,23 @@ def materialise_lane_id_index_tile(
         storage=dtypes.StorageType.Register,
         find_new_name=True,
     )
-    tasklet = inner_state.add_tasklet(
-        name=f"{LANE_ID_MATERIALISER_PREFIX}{arr_name}",
-        inputs=set(),
-        outputs={"_out"},
-        code=lane_loop_code(widths, f"({index_desc.dtype.ctype})({body_expr})"),
-        language=dtypes.Language.CPP,
-    )
+    producer_name = f"{LANE_ID_MATERIALISER_PREFIX}{arr_name}"
+    if as_tile_iota:
+        producer = tileops.TileIota(name=producer_name, widths=widths, expr=body_expr)
+        inner_state.add_node(producer)
+        out_connector = "_dst"
+    else:
+        producer = inner_state.add_tasklet(
+            name=producer_name,
+            inputs=set(),
+            outputs={"_out"},
+            code=lane_loop_code(widths, f"({index_desc.dtype.ctype})({body_expr})"),
+            language=dtypes.Language.CPP,
+        )
+        out_connector = "_out"
     out_an = inner_state.add_access(arr_name)
     out_subset = ", ".join(f"0:{w}" for w in widths)
-    inner_state.add_edge(tasklet, "_out", out_an, None, Memlet(f"{arr_name}[{out_subset}]"))
+    inner_state.add_edge(producer, out_connector, out_an, None, Memlet(f"{arr_name}[{out_subset}]"))
     return out_an
 
 
