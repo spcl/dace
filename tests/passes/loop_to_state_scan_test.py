@@ -356,7 +356,9 @@ def test_each_expansion_runs_the_block_maps_on_its_device(implementation, schedu
         if isinstance(node, dace.nodes.MapEntry) and node.map.label.startswith("block_")
     ]
 
-    assert len(block_maps) == 2
+    # table and states; the device expansions also speculate first (block_guess), the tables their fallback
+    want = {"block_table", "block_states"} | ({"block_guess"} if implementation != "pure" else set())
+    assert sorted(entry.map.label for entry in block_maps) == sorted(want)
     assert {entry.map.schedule for entry in block_maps} == {schedule}
 
 

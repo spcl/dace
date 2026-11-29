@@ -10,6 +10,7 @@ import re
 from typing import Any, NamedTuple, TypeVar
 
 import numpy as np
+import sympy
 
 import dace
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
@@ -1213,6 +1214,9 @@ class ArgMaxLift(ppl.Pass):
         try:
             expr = symbolic.pystr_to_symbolic(rhs)
         except (TypeError, ValueError, SyntaxError):
+            return None
+        # a flag (``not done``, ``x < y``) is no index
+        if not isinstance(expr, sympy.Expr):
             return None
         var = symbolic.pystr_to_symbolic(loop.loop_variable)
         offset = symbolic.simplify(expr - var)

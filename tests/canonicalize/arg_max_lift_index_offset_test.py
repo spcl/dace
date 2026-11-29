@@ -8,6 +8,7 @@ import pytest
 import dace
 from dace.libraries.standard.nodes import ArgReduce
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.canonicalize.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -77,7 +78,18 @@ def test_a_last_position_from_two_lifts_with_either_origin(origin: bool):
         assert b[0] == (negative[-1] if negative else -1)
 
 
+# Reproducer: ArgMaxLift subtracted the loop variable from a guarded flag write ``x = not y``, TypeError
+# "unsupported operand type(s) for -: 'Not' and 'symbol'" (QE vexx_k render, L sweep 927060)
+@pytest.mark.parametrize("rhs", ["not done", "i > 3"])
+def test_a_flag_is_no_index_offset(rhs: str):
+    loop = LoopRegion("scan", "i < N", "i", "i = 0", "i = i + 1")
+    assert ArgMaxLift.loop_var_offset(rhs, loop) is None
+    assert ArgMaxLift.loop_var_offset("i + 2", loop) == 2
+
+
 if __name__ == "__main__":
+    test_a_flag_is_no_index_offset("not done")
+    test_a_flag_is_no_index_offset("i > 3")
     for origin in (False, True):
         test_an_argmax_from_one_lifts_with_either_origin(argmax_from_one, origin)
         test_an_argmax_from_one_lifts_with_either_origin(abs_argmax_from_one, origin)

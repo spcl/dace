@@ -48,6 +48,7 @@ from dace.transformation.passes.canonicalize.shrink_map_local_transients import 
 from dace.transformation.passes.canonicalize.skew_loop_into_diagonal_map import SkewLoopIntoDiagonalMap
 from dace.transformation.passes.canonicalize.split_map_local_transients import SplitMapLocalTransients
 from dace.transformation.passes.canonicalize.transpose_into_blas_flag import transposes_as_blas_flags
+from dace.transformation.passes.choose_state_scan_chunks import ChooseStateScanChunks
 from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import GPU_BLOCK, ChunkStreamCompaction
 from dace.transformation.passes.cpu_specialization.demote_level_maps import (
     demote_strided_level_maps,
@@ -867,6 +868,9 @@ def specialize_schedules(sdfg: SDFG, device: dtypes.DeviceType) -> None:
         gpu_specialize_offloaded(sdfg)
     else:
         cpu_specialize(sdfg)
+    # like an OpenMP schedule: a scan's chunks fill the target machine
+    ChooseStateScanChunks(device).apply_pass(sdfg, {})
+    if device != dtypes.DeviceType.GPU:
         codegen_aids(sdfg, device)
         # The CPU lowering of a lifted stream compaction: per-block counts and ordered per-block writes instead of
         # the mask and rank buffers. After the stage, whose tests read the device-neutral three-phase form.

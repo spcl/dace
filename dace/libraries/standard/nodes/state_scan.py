@@ -23,6 +23,7 @@ states recording every state. A finite scan does ``(count + 1) * N`` steps again
 
 import copy
 import enum
+import re
 
 import dace
 from dace import SDFG, dtypes, library, symbolic
@@ -83,10 +84,17 @@ def declare_operands(node: "StateScan", sdfg: SDFG, outer: SDFG, state: dace.SDF
 
 
 def run_sdfg(
-    node: "StateScan", label: str, outer: SDFG, seed: str, bounds: tuple[str, str], sink: str | None, index: str
+    node: "StateScan",
+    label: str,
+    outer: SDFG,
+    seed: str,
+    bounds: tuple[str, str],
+    sink: str | None,
+    index: str,
+    record: bool = False,
 ) -> SDFG:
-    """A sequential run of the step from ``seed`` over ``bounds``. It writes its end state to ``sink[index]``, or,
-    with no ``sink``, records every state into ``_out``. ``__c`` and ``__j`` are the map's symbols."""
+    """A sequential run of the step from ``seed`` over ``bounds``. It writes its end state to ``sink[index]`` and,
+    with ``record`` or no ``sink``, records every state into ``_out``. ``__c`` and ``__j`` are the map's symbols."""
     inner = SDFG(label)
     step = copy.deepcopy(node.step)
     for name, desc in step.arrays.items():
@@ -96,16 +104,17 @@ def run_sdfg(
         bound = name == node.iterate
         if not bound and name not in inner.symbols and (name in step.symbols or name in used):
             inner.add_symbol(name, dtype)
-    for name in [name for name in outer.arrays if name in seed]:
+    for name in [name for name in outer.arrays if name in re.findall(r"[A-Za-z_]\w*", seed)]:
         inner.add_datadesc(name, argument(outer, name))
-    target = sink if sink is not None else OUT_CONNECTOR
-    inner.add_datadesc(target, argument(outer, target))
+    recording = record or sink is None
+    for target in [name for name in (sink, OUT_CONNECTOR if recording else None) if name is not None]:
+        inner.add_datadesc(target, argument(outer, target))
     loop = counted_loop(f"{label}_iterations", node.iterate, bounds[0], bounds[1])
     for block in list(step.nodes()):
-        loop.add_node(block, is_start_block=sink is not None and block is step.start_block)
+        loop.add_node(block, is_start_block=not recording and block is step.start_block)
     for edge in step.edges():
         loop.add_edge(edge.src, edge.dst, edge.data)
-    if sink is None:
+    if recording:
         record = dace.SDFGState(f"{label}_record", sdfg=inner)
         write = record.add_tasklet("record", {}, {"out": None}, f"out = {node.state}")
         record.add_edge(
@@ -368,11 +377,211 @@ def nest(
         state.add_edge(leave, f"OUT_{name}", state.add_write(name), None, whole(sdfg, name))
 
 
-def phases(sdfg: SDFG, count: int) -> list[dace.SDFGState]:
-    states = [sdfg.add_state(f"phase_{index}", is_start_block=index == 0) for index in range(count)]
+def phases(region: ControlFlowRegion, count: int) -> list[dace.SDFGState]:
+    states = [region.add_state(f"phase_{index}", is_start_block=index == 0) for index in range(count)]
     for first, second in zip(states, states[1:]):
-        sdfg.add_edge(first, second, dace.InterstateEdge())
+        region.add_edge(first, second, dace.InterstateEdge())
     return states
+
+
+#: The schedules a FINITE scan speculates on: one team or grid runs every chunk at once.
+SPECULATIVE_SCHEDULES = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.GPU_Device)
+
+
+def last_chunk(node: "StateScan") -> str:
+    """The last chunk that holds an iteration (0 when none does): the chunks after it are empty."""
+    span = text(node.end - node.begin)
+    return f"max(int_ceil({span}, max(int_ceil({span}, {text(node.chunks)}), 1)) - 1, 0)"
+
+
+def fixup_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
+    """Chunk ``__c`` (at least 1) reruns from the end state of the last chunk before it until its state meets the
+    one its previous run recorded there: from that iteration on both runs agree. ``__scan_next[__c]`` is its end
+    state, and ``__scan_moved[__c]`` is 1 iff that end state changed."""
+    inner = SDFG("fixup")
+    step = copy.deepcopy(node.step)
+    for name, desc in step.arrays.items():
+        inner.add_datadesc(name, argument(outer, name) if name in node.in_connectors else copy.deepcopy(desc))
+    for name in ("__scan_ends", "__scan_next", "__scan_moved", OUT_CONNECTOR):
+        inner.add_datadesc(name, argument(outer, name))
+    for name, dtype in step.symbols.items():
+        if name != node.iterate:
+            inner.add_symbol(name, dtype)
+    if node.state not in inner.symbols:
+        inner.add_symbol(node.state, outer.arrays[OUT_CONNECTOR].dtype)
+    for name in ("__c", "__lo", "__hi", "__pos"):
+        inner.add_symbol(name, dtypes.int64)
+    inner.add_symbol("__rec", outer.arrays[OUT_CONNECTOR].dtype)
+    low, high = chunk_bounds(node)
+    first, end, it = text(node.begin), text(node.end), node.iterate
+    loop = LoopRegion(
+        "fixup_iterations", f"{it} < __hi and {node.state} != __rec", it, f"{it} = __lo", f"{it} = {it} + 1"
+    )
+    record = dace.SDFGState("fixup_record", sdfg=inner)
+    write = record.add_tasklet("record", {}, {"__o": None}, f"__o = {node.state}")
+    record.add_edge(write, "__o", record.add_write(OUT_CONNECTOR), None, Memlet(f"{OUT_CONNECTOR}[{it} - ({first})]"))
+    loop.add_node(record, is_start_block=True)
+    for block in list(step.nodes()):
+        loop.add_node(block)
+    for edge in step.edges():
+        loop.add_edge(edge.src, edge.dst, edge.data)
+    # the state the previous run recorded before the next iteration, read before this run overwrites it
+    loop.add_edge(
+        record,
+        step.start_block,
+        dace.InterstateEdge(
+            assignments={"__pos": f"{it} + 1", "__rec": f"{OUT_CONNECTOR}[min({it} + 1, __hi - 1) - ({first})]"}
+        ),
+    )
+    entry = dace.SDFGState("fixup_entry", sdfg=inner)
+    seed = dace.SDFGState("fixup_seed", sdfg=inner)
+    leave = tasklet_state(
+        inner,
+        "fixup_leave",
+        f"__nxt = __old if __pos < __hi else {node.state}\n__moved = 1 if (__nxt != __old and __lo < __hi) else 0",
+        {"__old": Memlet("__scan_ends[__c]")},
+        {"__nxt": Memlet("__scan_next[__c]"), "__moved": Memlet("__scan_moved[__c]")},
+    )
+    chain(inner, [entry, seed, loop, leave])
+    inner.out_edges(entry)[0].data.assignments.update(
+        {node.state: f"__scan_ends[min(__c - 1, {last_chunk(node)})]", "__lo": low, "__hi": high}
+    )
+    inner.out_edges(seed)[0].data.assignments.update(
+        {"__pos": "__lo", "__rec": f"{OUT_CONNECTOR}[min(__lo, {end}) - ({first})]"}
+    )
+    inner.reset_cfg_list()
+    return inner
+
+
+def any_moved_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
+    """One thread: ``__scan_flag[0]`` is 1 iff some chunk's end state moved."""
+    inner = SDFG("any_moved")
+    for name in ("__scan_moved", "__scan_flag"):
+        inner.add_datadesc(name, argument(outer, name))
+    clear = tasklet_state(inner, "clear", "f = 0", {}, {"f": Memlet("__scan_flag[0]")})
+    fold = counted_loop("any_chunk", "__c", "1", text(node.chunks))
+    fold.add_node(
+        tasklet_state(
+            inner,
+            "fold",
+            "f = a | m",
+            {"a": Memlet("__scan_flag[0]"), "m": Memlet("__scan_moved[__c]")},
+            {"f": Memlet("__scan_flag[0]")},
+        ),
+        is_start_block=True,
+    )
+    chain(inner, [clear, fold])
+    inner.reset_cfg_list()
+    return inner
+
+
+def final_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
+    """One thread: the state after the last iteration into ``_out``."""
+    inner = SDFG("final")
+    for name in ("__scan_ends", OUT_CONNECTOR):
+        inner.add_datadesc(name, argument(outer, name))
+    chain(
+        inner,
+        [
+            tasklet_state(
+                inner,
+                "final",
+                "out = cur",
+                {"cur": Memlet(f"__scan_ends[{last_chunk(node)}]")},
+                {"out": Memlet(f"{OUT_CONNECTOR}[{text(node.end - node.begin)}]")},
+            )
+        ],
+    )
+    inner.reset_cfg_list()
+    return inner
+
+
+def speculate(
+    node: "StateScan",
+    sdfg: SDFG,
+    tables: list[str],
+    schedule: dtypes.ScheduleType,
+    storage: dtypes.StorageType,
+    single: dtypes.ScheduleType,
+) -> ControlFlowRegion:
+    """The work-optimal form of a FINITE scan, built into ``sdfg``; returns the region of the table form it falls
+    back on.
+
+    Every chunk runs once from a guess, ``_init`` for the first and ``base`` for the rest, recording its states.
+    Then rounds of fix-ups: in parallel, each chunk reruns from the end state the chunk before it reached in the
+    previous round and stops at the first state that equals the one it recorded, since both runs agree from there
+    on. A round in which no end state moves leaves every state right. An automaton that forgets its start (KMP: the
+    state depends on the last ``count - 1`` symbols only) meets the recorded run within a few iterations, so the scan
+    does about ``N`` steps in two rounds instead of ``(count + 1) * N``. After ``count + 1`` rounds that still move
+    states (a counter modulo ``count`` never meets), the table form runs instead.
+    """
+    chunks = text(node.chunks)
+    dtype = sdfg.arrays[OUT_CONNECTOR].dtype
+    for name in ("__scan_ends", "__scan_next"):
+        sdfg.add_array(name, [node.chunks + 1], dtype, storage=storage, transient=True)
+    sdfg.add_array("__scan_moved", [node.chunks + 1], dtypes.int64, storage=storage, transient=True)
+    sdfg.add_array("__scan_flag", [2], dtypes.int64, storage=storage, transient=True)
+    flag = "__scan_flag"
+    if schedule in dtypes.ALL_GPU_SCHEDULES:
+        flag = "__scan_flag_host"
+        sdfg.add_array(flag, [2], dtypes.int64, storage=dtypes.StorageType.CPU_Heap, transient=True)
+    sdfg.add_symbol("__changed", dtypes.int64)
+    guess = dace.SDFGState("speculate", sdfg=sdfg)
+    seed = f"{INIT_CONNECTOR}[0] + min(__c, 1) * (({text(node.base)}) - {INIT_CONNECTOR}[0])"
+    nest(
+        guess,
+        sdfg,
+        run_sdfg(node, "block_guess", sdfg, seed, chunk_bounds(node), "__scan_ends", "__c", record=True),
+        [*tables, INIT_CONNECTOR],
+        ["__scan_ends", OUT_CONNECTOR],
+        {"__c": f"0:{chunks}"},
+        schedule,
+    )
+    rounds = LoopRegion(
+        "fixup_rounds", f"__r < ({text(node.count)}) + 1 and __changed != 0", "__r", "__r = 0", "__r = __r + 1"
+    )
+    fix = dace.SDFGState("fixup", sdfg=sdfg)
+    nest(
+        fix,
+        sdfg,
+        fixup_sdfg(node, sdfg),
+        [*tables, "__scan_ends", OUT_CONNECTOR],
+        ["__scan_next", "__scan_moved", OUT_CONNECTOR],
+        {"__c": f"1:{chunks}"},
+        schedule,
+    )
+    advance = dace.SDFGState("advance", sdfg=sdfg)
+    entry = advance.add_mapped_tasklet(
+        "advance",
+        {"__c": f"1:{chunks}"},
+        {"n": Memlet("__scan_next[__c]")},
+        "e = n",
+        {"e": Memlet("__scan_ends[__c]")},
+        schedule=schedule,
+        external_edges=True,
+    )[1]
+    if schedule == dtypes.ScheduleType.GPU_Device:
+        entry.map.gpu_block_size = [GPU_BLOCK_THREADS, 1, 1]
+    check = dace.SDFGState("any_moved", sdfg=sdfg)
+    nest(check, sdfg, any_moved_sdfg(node, sdfg), ["__scan_moved"], ["__scan_flag"], {"__unit": "0:1"}, single)
+    body = [fix, advance, check]
+    if flag != "__scan_flag":
+        fetch = dace.SDFGState("fetch_flag", sdfg=sdfg)
+        fetch.add_nedge(fetch.add_read("__scan_flag"), fetch.add_write(flag), Memlet("__scan_flag[0:2]"))
+        body.append(fetch)
+    body.append(dace.SDFGState("round_end", sdfg=sdfg))
+    chain(rounds, body)
+    rounds.in_edges(body[-1])[0].data.assignments["__changed"] = f"{flag}[0]"
+    decide = ConditionalBlock("speculation_failed")
+    fallback = ControlFlowRegion("table_scan", sdfg=sdfg)
+    decide.add_branch(CodeBlock("__changed != 0"), fallback)
+    held = ControlFlowRegion("speculation_held", sdfg=sdfg)
+    done = held.add_state("final", is_start_block=True)
+    nest(done, sdfg, final_sdfg(node, sdfg), ["__scan_ends"], [OUT_CONNECTOR], {"__unit": "0:1"}, single)
+    decide.add_branch(None, held)
+    chain(sdfg, [guess, rounds, decide])
+    sdfg.out_edges(guess)[0].data.assignments["__changed"] = "1"
+    return fallback
 
 
 def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: dtypes.ScheduleType) -> SDFG:
@@ -393,7 +602,10 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
     blocks = chunk_bounds(node)
     if node.kind is StateScanKind.FINITE:
         sdfg.add_array("__scan_table", [node.chunks * node.count + 1], dtype, storage=storage, transient=True)
-        first, second, third = phases(sdfg, 3)
+        region = sdfg
+        if schedule in SPECULATIVE_SCHEDULES:
+            region = speculate(node, sdfg, tables, schedule, storage, single)
+        first, second, third = phases(region, 3)
         table_range = {"__c": f"0:{chunks}", "__j": f"0:{text(node.count)}"}
         if schedule == dtypes.ScheduleType.GPU_ThreadBlock:
             # a block's x lane takes the last parameter: chunks there, as in the last phase, keep the block at
@@ -471,6 +683,7 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
         {"__c": f"0:{chunks}"},
         schedule,
     )
+    sdfg.reset_cfg_list()
     return sdfg
 
 

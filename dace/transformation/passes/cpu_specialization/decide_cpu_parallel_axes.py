@@ -583,17 +583,7 @@ def injective_scatter_params(state: SDFGState, entry: nodes.MapEntry, edge: Mult
             if not ok:
                 continue
             outer_index = index.subs(mapping, simultaneous=True)
-            moving = {str(t) for t in outer_index.free_symbols} & params
-            if len(moving) != 1:
-                continue
-            (p,) = moving
-            if not (
-                injective_entries(inner, binding[0][0].src, array) or loaded_from_injective_point(inner, array, {p})
-            ):
-                offset = injective_connector_offset(state, nsdfg, array)
-                if offset is None:
-                    continue
-                outer_index = outer_index + offset
+            # the range the inner maps sweep, which a begin such as ``iblock * bs`` ties to an outer axis
             lo, hi = outer_index, outer_index
             for param, (rb, re, rs) in inner_ranges.items():
                 sym = next((t for t in outer_index.free_symbols if str(t) == param), None)
@@ -606,6 +596,18 @@ def injective_scatter_params(state: SDFGState, entry: nodes.MapEntry, edge: Mult
                 lo, hi = lo.subs(sym, rb), hi.subs(sym, re)
             if not ok:
                 continue
+            direct = injective_entries(inner, binding[0][0].src, array)
+            offset = None if direct else injective_connector_offset(state, nsdfg, array)
+            moving = {str(t) for t in lo.free_symbols | hi.free_symbols} & params
+            if len(moving) != 1 and offset is not None:
+                moving = {str(t) for t in (lo + offset).free_symbols | (hi + offset).free_symbols} & params
+            if len(moving) != 1:
+                continue
+            (p,) = moving
+            if not direct and not loaded_from_injective_point(inner, array, {p}):
+                if offset is None:
+                    continue
+                lo, hi = lo + offset, hi + offset
             p_begin, p_end, p_step = entry.map.range[entry.map.params.index(p)]
             if prove_disjoint_write_ranges(lo, hi, p, p_begin, p_end, p_step) is True:
                 axes.add(p)

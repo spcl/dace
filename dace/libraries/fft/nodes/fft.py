@@ -17,7 +17,7 @@ from dace.libraries import hip_dialect
 from dace.libraries.blas.environments.intel_mkl import IntelMKL
 from dace.libraries.fft import environments as env
 from dace.libraries.standard.environments.cuda import CUDA
-from dace.libraries.standard.helper import call_scratch_lifetime, scratch_storage
+from dace.libraries.standard.helper import call_scratch_lifetime, cpu_transfer_parallelizes, scratch_storage
 from dace.sdfg import utils as sdutil
 
 
@@ -232,12 +232,15 @@ def vendor_fft_sdfg(
     sdfg.add_array(
         "_out", outdesc.shape, outdesc.dtype, storage=outdesc.storage, strides=outdesc.strides, offset=outdesc.offset
     )
-    # Explicit on the GPU: the maps sit at host level next to a host-side library call.
-    schedule = (
-        dtypes.ScheduleType.GPU_Device
-        if outdesc.storage == dtypes.StorageType.GPU_Global
-        else dtypes.ScheduleType.Default
-    )
+    # Explicit on the GPU: the maps sit at host level next to a host-side library call. On the CPU the expansion runs
+    # after the parallel axes were decided, so its maps decide as a CPU transfer does: their own OpenMP region unless
+    # small or re-entered by a parallel map or a long loop (QE vexx's normalize after the batched inverse FFT).
+    if outdesc.storage == dtypes.StorageType.GPU_Global:
+        schedule = dtypes.ScheduleType.GPU_Device
+    elif cpu_transfer_parallelizes(node, parent_state, outdesc.total_size):
+        schedule = dtypes.ScheduleType.CPU_Multicore
+    else:
+        schedule = dtypes.ScheduleType.Sequential
     # Divide in floating point: ``1/N`` over an integer extent symbol is C integer division.
     scale = (
         ""

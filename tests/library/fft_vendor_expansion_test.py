@@ -176,6 +176,21 @@ def test_cpu_in_place(implementation):
 
 
 @pytest.mark.fftw
+@pytest.mark.fftw
+# Reproducer: the FFTW3 wrapper's normalize map stayed Default, so after the CPU parallel axes were decided the
+# 1/N scale of QE vexx's batched inverse FFT ran on one thread (vexx_k CPF render, z6c)
+def test_fftw3_normalize_of_a_large_transform_takes_the_threads():
+    sdfg = compile_with(fft_1d_round_trip, "FFTW3")
+    sdfg.expand_library_nodes(recursive=True)
+    scales = [
+        node.map.schedule
+        for node, owner in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and "normalize" in node.map.label
+    ]
+    assert scales == [dtypes.ScheduleType.CPU_Multicore], scales
+    check_fft_1d_round_trip("FFTW3")
+
+
 def test_fftw3_falls_back_to_pure_for_a_repeated_axis():
     """numpy transforms a repeated axis twice; one FFTW plan cannot, so the expansion hands it to ``pure``."""
 
