@@ -58,8 +58,10 @@ from dace.transformation.passes.cpu_specialization.demote_level_maps import (
 )
 from dace.transformation.passes.cpu_specialization.hoist_parallel_region import HoistParallelRegion
 from dace.transformation.passes.cpu_specialization.if_convert_map_bodies import IfConvertParallelMapBodies
+from dace.transformation.passes.cpu_specialization.interchange_column_folds import InterchangeColumnFolds
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import InterchangeLoopsIntoLaneMaps
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
+from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
 from dace.transformation.passes.fold_constant_tables import read_constant_table_guards
@@ -858,6 +860,10 @@ def specialize_schedules(sdfg: SDFG, device: dtypes.DeviceType) -> None:
         demote_strided_level_maps(sdfg)
         # A sequential loop over maps of one lane axis becomes one parallel map over it, the loop inside
         InterchangeLoopsIntoLaneMaps().apply_pass(sdfg, {})
+        # A map folding each column down its rows walks a row stride per load: the rows go outside, the columns inside
+        InterchangeColumnFolds().apply_pass(sdfg, {})
+        # An elementwise intermediate the folds read one element at a time is recomputed there, not stored
+        RecomputeElementwiseReads().apply_pass(sdfg, {})
     else:
         # A row loop over a kernel whose dependences all lie on one diagonal: one kernel over the diagonals instead
         SkewLoopIntoDiagonalMap().apply_pass(sdfg, {})
