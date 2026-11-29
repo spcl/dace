@@ -277,7 +277,8 @@ def test_a_fold_into_an_element_its_iteration_owns_needs_no_atomic():
     canonicalize(sdfg, target="cpu")
     finalize_for_target(sdfg, "cpu")
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
-    assert "reduce_atomic" not in code, "every element of x_sqnorm has one writing iteration of the parallel map"
+    atomic = [line for line in code.splitlines() if "reduce_atomic" in line and "x_sqnorm" in line]
+    assert not atomic, "every element of x_sqnorm has one writing iteration of the parallel map"
 
     rng = np.random.default_rng(20261129)
     X, centroids = rng.random((300, 5)), rng.random((4, 5))
@@ -293,8 +294,9 @@ def test_a_column_sum_beside_a_row_read_is_striped_along_the_columns():
     from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
+    # Without the semantic lifts: IndicatorProductToScatter would replace onehot.T @ X, and with it the one-hot matrix
     sdfg = kmeans.to_sdfg(simplify=True)
-    canonicalize(sdfg, target="cpu")
+    canonicalize(sdfg, target="cpu", lift=False)
     finalize_for_target(sdfg, "cpu")
     stripes = [
         node

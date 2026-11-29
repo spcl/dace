@@ -65,6 +65,7 @@ from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
 from dace.transformation.passes.canonicalize.hoist_iv_updates import HoistInductionVariableUpdates
 from dace.transformation.passes.canonicalize.in_bounds_facts import DeclareInBoundsExtents, declare_in_bounds_extents
+from dace.transformation.passes.canonicalize.indicator_product_to_scatter import IndicatorProductToScatter
 from dace.transformation.passes.canonicalize.induction_variable_substitution import (
     InductionVariableSubstitution,
     LoopCarriedRotationSubstitution,
@@ -1032,6 +1033,9 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     s: Stages = [(label, DeclareInBoundsExtents())]
     # Before fusion: the WCR map it leaves fuses with the matrix's producer
     s += [(label, FuseElementwiseIntoGemv())]
+    # Before fusion: the scatter by label replaces the one-hot matrix product, so fusion sees the matrix unread
+    if lift:
+        s += [(label, IndicatorProductToScatter())]
     s += [
         (label, CascadeInterstateEdgeAssignmentsUp()),
         # A per-iteration assignment between two body states keeps them, and the maps in them, apart
