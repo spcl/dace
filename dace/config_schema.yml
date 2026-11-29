@@ -161,6 +161,15 @@ required:
                             (``TileKernelsCoalesced``); one-dimensional, warp-tiled and tree-reduction kernels
                             keep their selected block. 1 disables. Measured on MI300A, 20 2-D / 3-D LLR kernels at M
                             (then with 64-lane blocks): 4 is 1.05x geomean over 1 (stencils up to 1.25x).
+
+                    gpu_dynamic_maps:
+                        type: bool
+                        default: false
+                        title: Load-balance data-bounded inner maps of GPU kernels
+                        description: >
+                            Make a one-dimensional kernel's inner map whose range is read from memory (a CSR row)
+                            a GPU_ThreadBlock_Dynamic map (``DynamicRowKernels``), its block sized by
+                            compiler.cuda.dynamic_map_block_size, instead of a thread block per outer iteration.
     compiler:
         type: dict
         title: Compiler

@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Lowering of dynamic thread-block maps into thread-block maps that drive the ``dace::DynamicMap`` work queue."""
 
+import ast
 import copy
 
 from ordered_set import OrderedSet
@@ -8,6 +9,7 @@ from ordered_set import OrderedSet
 import dace
 from dace import SDFG, config, dtypes, properties, symbolic
 from dace.codegen import common
+from dace.frontend.python import astutils
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -216,7 +218,8 @@ class LowerDynamicThreadBlockMaps(ppl.Pass):
         )
 
         # Out of bounds, a thread only takes part in the queue
-        guard = f"{param} <= {symbolic.symstr(end, cpp_mode=False)}"
+        last = symbolic.symstr(end, cpp_mode=False)
+        guard = f"{param} <= {last}"
         # The queue's state, which the dynamic maps of the kernel share one after the other. The other threads of the
         # block write it, so it may not be ``__restrict__``: the compiler would forward a thread's own stores across
         # the barriers.
@@ -228,7 +231,7 @@ class LowerDynamicThreadBlockMaps(ppl.Pass):
             transient=True,
             may_alias=True,
         )
-        lowering = KernelLowering(guard, param, queue, listed, index_type)
+        lowering = KernelLowering(guard, param, last, queue, listed, index_type)
         forward_symbols(state, threads, lowering.guard_names)
         lowering.lower_region(threads.sdfg)
         propagation.propagate_memlets_state(sdfg, state)
@@ -314,11 +317,26 @@ def queue_type(head: str, dynamic_map: nodes.Map) -> str:
 class KernelLowering:
     """Lowers the dynamic maps below the thread-block map of one kernel."""
 
-    __slots__ = ("guard", "guard_names", "param", "queue_head", "queue", "shared", "listed", "index_type", "lowered")
+    __slots__ = (
+        "guard",
+        "guard_names",
+        "param",
+        "last",
+        "queue_head",
+        "queue",
+        "shared",
+        "listed",
+        "index_type",
+        "lowered",
+    )
 
-    def __init__(self, guard: str, param: str, queue: str, listed: bool, index_type: dtypes.typeclass) -> None:
+    def __init__(
+        self, guard: str, param: str, last: str, queue: str, listed: bool, index_type: dtypes.typeclass
+    ) -> None:
         #: The condition selecting the threads of in-bounds iterations, over ``param`` and symbols of the kernel
         self.guard = guard
+        #: The last in-bounds value of ``param``: an interstate edge reads data at ``min(param, last)``
+        self.last = last
         self.guard_names = sorted(str(s) for s in symbolic.pystr_to_symbolic(guard).free_symbols)
         #: The kernel parameter that identifies the iteration of a thread
         self.param = param
@@ -336,11 +354,24 @@ class KernelLowering:
     def lower_region(self, region: ControlFlowRegion) -> None:
         """Guards the blocks of ``region`` that hold no dynamic map and lowers the dynamic maps of the others."""
         for edge in region.edges():
-            if not edge.data.read_symbols().isdisjoint(region.sdfg.arrays):
+            if edge.data.read_symbols().isdisjoint(region.sdfg.arrays):
+                continue
+            if not edge.data.is_unconditional() and not edge.data.condition_sympy().free_symbols.isdisjoint(
+                symbolic.symbol(name) for name in region.sdfg.arrays
+            ):
                 raise NotImplementedError(
-                    f"The interstate edge {edge.src.label} -> {edge.dst.label} reads data, which out-of-bounds "
-                    "threads would read too"
+                    f"The condition of the interstate edge {edge.src.label} -> {edge.dst.label} reads data, which "
+                    "out-of-bounds threads would read too"
                 )
+            # An out-of-bounds thread reads the last in-bounds iteration's data instead: what it then computes is
+            # guarded, and its range on the queue is empty
+            clamp = {self.param: f"min({self.param}, {self.last})"}
+            edge.data.assignments = {
+                name: astutils.unparse(astutils.ASTFindReplace(dict(clamp)).visit(ast.parse(value)))
+                if not set(symbolic.symbols_in_code(value)).isdisjoint(region.sdfg.arrays)
+                else value
+                for name, value in edge.data.assignments.items()
+            }
         for block in list(region.nodes()):
             if not has_dynamic_map(block):
                 guard_block(region, block, self.guard)

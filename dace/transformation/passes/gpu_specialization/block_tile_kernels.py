@@ -42,6 +42,7 @@ from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.warp_tiling import WarpTiling
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
+from dace.transformation.passes.lower_dynamic_thread_block_maps import scope_has_dynamic_map
 from dace.transformation.passes.minimize_stride_permutation import (
     UndecidableStride,
     score_indexed_strides,
@@ -516,7 +517,7 @@ class BlockTileKernels(ppl.Pass):
         ]
         tiled = 0
         for kernel, state in kernels:
-            if xfh.gpu_map_has_explicit_threadblocks(state, kernel):
+            if xfh.gpu_map_has_explicit_threadblocks(state, kernel) or scope_has_dynamic_map(state, kernel):
                 continue
             strided = strided_maps(state, kernel)
             # Every inner map the kernel's own threads coalesce: one thread per iteration walks them, untiled

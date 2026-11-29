@@ -41,6 +41,7 @@ import copy
 import dataclasses
 import functools
 import os
+import pathlib
 import platform
 import re
 import shutil
@@ -1620,6 +1621,24 @@ def preamble(
     return "\n".join(lines)
 
 
+#: Where the work queue of a lowered dynamic thread-block map is defined, and the namespace a unit gives it.
+DYNAMIC_MAP_HEADER = pathlib.Path(__file__).parent.parent / "runtime" / "include" / "dace" / "cuda" / "dynmap.cuh"
+DYNAMIC_MAP_NAMESPACE = "cpf_dynmap"
+
+
+def dynamic_map_runtime(code: str) -> tuple[str, str]:
+    """``code`` with the ``dace::DynamicMap`` work queue of a lowered dynamic thread-block map renamed into
+    :data:`DYNAMIC_MAP_NAMESPACE`, and the queue's definition (the runtime header's text, its namespace renamed the
+    same way) for the unit to carry; ``(code, "")`` when it has no such queue."""
+    if not re.search(r"\bdace::DynamicMap\b", code):
+        return code, ""
+    header = DYNAMIC_MAP_HEADER.read_text(encoding="utf-8")
+    body = header[header.index("namespace dace {") : header.rindex("}  // namespace dace") + 1]
+    body = body.replace("namespace dace {", f"namespace {DYNAMIC_MAP_NAMESPACE} {{", 1)
+    definition = f"// The work queue a dynamic thread-block map runs on (DaCe's dynmap.cuh).\n{body}\n\n"
+    return re.sub(r"\bdace::(DynamicMap|dynmap_warp)\b", rf"{DYNAMIC_MAP_NAMESPACE}::\1", code), definition
+
+
 #: The first line of every unit.
 RENDERED_BY = "// Rendered by DaCe CPF (canonical parallel form): self-contained, no DaCe runtime."
 
@@ -2616,8 +2635,9 @@ def render_unit(
     unit_environments = set(frame.environments)
     if cpf_lowering.no_boilerplate_in_force and device is not None:
         unit_environments |= set(device.environments)
+    body, queue_runtime = dynamic_map_runtime(body)
     code = drop_repeated_includes(
-        keep_target_path(preamble(body, dialect, unit_environments) + body, renders_for_x86(isa))
+        keep_target_path(preamble(body, dialect, unit_environments) + queue_runtime + body, renders_for_x86(isa))
     )
     names: tuple[tuple[str, str], ...] = ()
     if llm_friendly:
@@ -2641,7 +2661,10 @@ def render_unit(
         )
     # The device unit repeats the frame's state struct, whose vendor handles and plans need their declarations.
     device_environments = (set(device.environments) | set(frame.environments)) if device is not None else set()
-    device_code = preamble(device_body, dialect, device_environments) + device_body if device_body else ""
+    device_body, device_queue_runtime = dynamic_map_runtime(device_body)
+    device_code = (
+        preamble(device_body, dialect, device_environments) + device_queue_runtime + device_body if device_body else ""
+    )
     if dialect is cpf_lowering.Dialect.STANDALONE_CUDA:
         # nvcc refuses std::complex in a kernel; the host unit and the lines it shares keep it.
         device_code = cpf_lowering.cuda_std_spell_out(device_code, state_struct(device_code, sdfg.name))

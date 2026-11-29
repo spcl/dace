@@ -28,6 +28,7 @@ def gpu_specialize_offloaded(sdfg: SDFG) -> SDFG:
     from dace.transformation.passes.gpu_specialization.block_tile_kernels import BlockTileKernels
     from dace.transformation.passes.gpu_specialization.column_lane_kernels import ColumnLaneKernels
     from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import ContiguousAxisToThreads
+    from dace.transformation.passes.gpu_specialization.dynamic_row_kernels import DynamicRowKernels
     from dace.transformation.passes.gpu_specialization.promote_host_maps_to_kernels import PromoteHostMapsToKernels
     from dace.transformation.passes.gpu_specialization.sequentialize_nested_device_scopes import (
         SequentializeNestedDeviceScopes,
@@ -50,6 +51,8 @@ def gpu_specialize_offloaded(sdfg: SDFG) -> SDFG:
     # A column kernel (a level loop around maps over one column axis) runs a block per outer iteration, a lane per
     # column, before the general tiling below would stride its columns over a fixed block.
     ColumnLaneKernels().apply_pass(sdfg, {})
+    # A row whose range is read from memory (CSR) is load-balanced at run time when gpu_dynamic_maps is set.
+    DynamicRowKernels().apply_pass(sdfg, {})
     # What stays nested gets a block per outer iteration and its inner maps across the lanes, where
     # running the body once per lane is sound; the rest is pinned sequential below.
     BlockTileKernels().apply_pass(sdfg, {})
