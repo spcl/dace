@@ -142,6 +142,13 @@ def test_sym2cpp_emits_float32_literals():
     assert "1.5f" in cpp_expr
 
 
+@pytest.mark.parametrize("rounding", [sympy.floor, sympy.ceiling])
+def test_compound_denominator_rounding(rounding):
+    """C's truncating int_floor/int_ceil cannot implement rounding with unknown operand signs."""
+    expr = rounding(symbolic.symbol("N") / (symbolic.symbol("M") + 1))
+    assert symbolic.sympy_intdiv_fix(expr) == expr
+
+
 def test_undefined_symbol_serialization_uses_dollar_prefix():
     undefined = symbolic.UndefinedSymbol()
 
@@ -157,6 +164,28 @@ def test_symbol_serializes_as_its_bare_name():
     for sym in (symbolic.symbol("i"), symbolic.symbol("i", dtype=dace.int16), symbolic.symbol("i", positive=True)):
         assert symbolic.serialize_symbolic(sym) == "$i"
         assert symbolic.serialize_symbolic(sym + 1) == "1 + $i"
+
+
+def test_legacy_typed_symbol_loads_by_name():
+    """Old SDFG input still loads, but new output keeps declarations only in the symbol repository."""
+    sdfg = dace.SDFG("legacy_typed_symbol")
+    sdfg.add_symbol("N", dace.int16)
+    sdfg.add_array("A", ["N + 1"], dace.float64)
+    sdfg.add_state(is_start_block=True)
+    saved = sdfg.to_json()
+    legacy = "1 + symbol($N, dtype=dace.int16, nonnegative=True)"
+    descriptor = saved["attributes"]["_arrays"]["A"]["attributes"]
+    descriptor["shape"] = [legacy]
+    descriptor["total_size"] = legacy
+    del saved["attributes"]["symbol_repo"]
+    saved["attributes"]["symbols"] = {"N": "int16"}
+
+    with pytest.warns(UserWarning, match="Unused properties: symbols"):
+        restored = dace.SDFG.from_json(saved)
+
+    assert restored.symbols == {"N": dace.int16}
+    assert restored.arrays["A"].shape == (symbolic.symbol("N") + 1,)
+    assert restored.to_json()["attributes"]["_arrays"]["A"]["attributes"]["shape"] == ["1 + $N"]
 
 
 def test_symbol_identity_is_its_name():

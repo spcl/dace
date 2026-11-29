@@ -1506,11 +1506,11 @@ def sympy_intdiv_fix(expr):
     processed = 1
     while processed > 0:
         processed = 0
-        # One division over one positive denominator: C would truncate each term of a sum on its own, and ``int_ceil``
-        # (``(x + y - 1) / y``) is right for ``y > 0`` only
+        # Print one division over a positive denominator, not C-truncated quotient terms. C's rounding helpers require
+        # that positive denominator, so a compound denominator of unknown sign keeps SymPy's exact rounding.
         for rounded in nexpr.find(lambda k: isinstance(k, (sympy.floor, sympy.ceiling))):
             numerator, denominator = sympy.fraction(sympy.together(rounded.args[0]))
-            if denominator != 1 and not rounded.has(sympy.Float):
+            if denominator != 1 and denominator.is_positive and not rounded.has(sympy.Float):
                 lowered = int_floor if isinstance(rounded, sympy.floor) else int_ceil
                 nexpr = nexpr.subs(rounded, lowered(numerator, denominator))
                 processed += 1
@@ -2206,6 +2206,12 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
             else:
                 value = int(value)
             return TypedConstant(value, dtype)
+
+        if isinstance(node.func, ast.Name) and node.func.id == "symbol":
+            if len(node.args) != 1 or not isinstance(node.args[0], ast.Name):
+                raise TypeError("symbol(...) expects its first argument to be a serialized symbol name")
+            # Legacy declarations are superseded by the SDFG repository; only the expression's name remains.
+            return self.visit(node.args[0])
 
         if isinstance(node.func, ast.Name) and node.func.id == "SymExpr":
             args = [self.visit(arg) for arg in node.args]

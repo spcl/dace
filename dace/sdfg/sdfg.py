@@ -752,7 +752,6 @@ class SDFG(ControlFlowRegion):
         self._propagate = propagate
         self._parent = parent
         self._symbol_repo = SymbolRepo()
-        self._bound_names: tuple[frozenset[str], frozenset[str]] | None = None
         # Symbols ``add_datadesc`` declared because a shape names them; a scope that binds one later takes it over
         self._parent_sdfg = None
         self._parent_nsdfg_node = None
@@ -1091,8 +1090,6 @@ class SDFG(ControlFlowRegion):
         """
 
         repldict = {k: v for k, v in repldict.items() if k != v}
-        # Renames map parameters and interstate assignments in place
-        self.forget_bound_names()
         if symrepl is None:
             symrepl = {
                 symbolic.pystr_to_symbolic(k): symbolic.pystr_to_symbolic(v) if isinstance(k, str) else v
@@ -1105,9 +1102,11 @@ class SDFG(ControlFlowRegion):
         if replace_keys:
             # Filter out nested data names, as we cannot and do not want to replace names in nested data descriptors
             repldict_filtered = {k: v for k, v in repldict.items() if "." not in k}
-            # Only an expression declares names, and never those of data or of a scope
+            # Only an expression declares names, and never those of data or of a scope, including renamed scopes
+            renames = {name: new_name for name, new_name in repldict_filtered.items() if validate_name(new_name)}
+            scoped, assigned = self.bound_names()
             reserved = (
-                self.arrays.keys() | self.bound_names()[0] | self.bound_names()[1]
+                self.arrays.keys() | {renames.get(name, name) for name in scoped | assigned}
                 if not all(validate_name(new_name) for new_name in repldict_filtered.values())
                 else set()
             )
@@ -1116,7 +1115,6 @@ class SDFG(ControlFlowRegion):
                 {name: symrepl[symbolic.pystr_to_symbolic(name)] for name in repldict_filtered},
                 reserved,
             )
-            renames = {name: new_name for name, new_name in repldict_filtered.items() if validate_name(new_name)}
             for d in (self._arrays, self.constants_prop, self.callback_mapping):
                 _replace_dict_keys(d, renames)
             _replace_dict_values(self.callback_mapping, renames)
@@ -1166,7 +1164,6 @@ class SDFG(ControlFlowRegion):
         elif name in self.arrays:
             # Data constants are not checked, as they are linked to the data descriptors.
             raise NameCollisionError(f'Cannot create symbol "{name}", the name is used by a data descriptor.')
-        # Not the cached names: a stale one would refuse a free name
         elif name not in self.symbols and name in scope_bound_names(self):
             raise NameCollisionError(
                 f'Cannot create symbol "{name}", a loop or map scope binds it; its facts come from the scope.'
@@ -1224,12 +1221,8 @@ class SDFG(ControlFlowRegion):
 
     def bound_names(self) -> tuple[frozenset[str], frozenset[str]]:
         """The names this SDFG's scopes bind (see ``scope_bound_names``) and those its interstate edges assign, for
-        picking names that clash with neither. Cached until a node, block or edge is added to or removed from the
-        SDFG; a name bound by editing an existing map or edge in place is seen after the next such change. Facts and
-        validation walk the graph instead, as a stale name there would be unsound."""
-        if self._bound_names is None:
-            self._bound_names = (frozenset(scope_bound_names(self)), frozenset(interstate_bound_names(self)))
-        return self._bound_names
+        picking names that clash with neither. Read from the current graph: maps and interstate edges can be edited."""
+        return frozenset(scope_bound_names(self)), frozenset(interstate_bound_names(self))
 
     @property
     def symbol_repo(self) -> SymbolRepo:

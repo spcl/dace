@@ -705,14 +705,14 @@ class DaceProgram(pycommon.SDFGConvertible):
                         f'arguments (invalid argument name: "{aname}").'
                     )
 
-                types.update({f"__arg{j}": create_datadescriptor(varg) for j, varg in enumerate(vargs)})
+                types.update({f"__arg{j}": self._descriptor_of(varg) for j, varg in enumerate(vargs)})
                 arg_mapping.update({f"__arg{j}": varg for j, varg in enumerate(vargs)})
                 gvar_mapping[aname] = tuple(ast.Name(id=f"__arg{j}") for j in range(len(vargs)))
                 specified_args.update(set(gvar_mapping[aname]))
                 # Shift arg_ind to the end
                 arg_ind = len(given_args)
             elif sig_arg.kind is sig_arg.VAR_KEYWORD:
-                vargs = {k: create_datadescriptor(v) for k, v in given_kwargs.items() if k not in types}
+                vargs = {k: self._descriptor_of(v) for k, v in given_kwargs.items() if k not in types}
                 # If an annotation is given but the argument list is empty, fail
                 if not _is_empty(ann) and len(vargs) == 0:
                     raise SyntaxError(

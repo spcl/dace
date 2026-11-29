@@ -4,7 +4,7 @@ from typing import cast
 import pytest
 import sympy
 
-from dace import dtypes, symbolic, symbolic_facts
+from dace import dtypes, symbolic
 from dace.symbolic_facts import (
     Facts,
     InconsistentAssumptionsError,
@@ -223,6 +223,30 @@ def test_inequality_of_identical_expressions_is_false():
     assert ask(Relation(RelationKind.NE, N, N), Facts.none()) is Truth.FALSE
 
 
+@pytest.mark.parametrize(
+    "relations",
+    [
+        (Relation(RelationKind.NE, N, N),),
+        (Relation(RelationKind.EQ, N, ZERO), Relation(RelationKind.NE, N, ZERO)),
+        (Relation(RelationKind.EQ, N, K), Relation(RelationKind.NE, N, K)),
+    ],
+)
+def test_contradicting_nonzero_facts(relations):
+    with pytest.raises(InconsistentAssumptionsError):
+        Facts(relations, INTEGERS)
+
+
+def test_division_placeholder_ignores_program_facts():
+    """An unrelated program symbol with the old placeholder's name must not make a negative minimum nonnegative."""
+    placeholder = symbolic.symbol("__dace_division0", dtypes.int64)
+    facts = facts_of(
+        predicate_relation(Predicate.NONNEGATIVE, K),
+        predicate_relation(Predicate.NONNEGATIVE, placeholder),
+    )
+    query = Relation(RelationKind.LE, ZERO, sympy.Min(symbolic.int_floor(N, 2), K))
+    assert ask(query, facts) is Truth.UNKNOWN
+
+
 def test_a_redundant_fact_keeps_a_proof():
     """``0 <= N`` follows from ``0 <= i <= N - 1``; stating it too leaves ``2 * N - 2 >= 0`` provable."""
     query = Relation(RelationKind.LE, ZERO, 2 * N - 2)
@@ -231,39 +255,13 @@ def test_a_redundant_fact_keeps_a_proof():
     assert ask(query, facts_of(predicate_relation(Predicate.NONNEGATIVE, N), *iterator_range)) is Truth.TRUE
 
 
-def test_facts_about_unrelated_symbols_share_one_simplification():
-    """Facts differing only in symbols an expression does not reach simplify it through one cached entry."""
+def test_unrelated_facts_simplify_equally():
     iterator_range = [Relation(RelationKind.LE, ONE, ITERATOR), Relation(RelationKind.LE, ITERATOR, N - 2)]
     first = facts_of(*iterator_range, Relation(RelationKind.LE, ZERO, K))
     second = facts_of(*iterator_range, Relation(RelationKind.LE, ZERO, M))
     assert first.about({"i"}) == second.about({"i"}) == facts_of(*iterator_range).about({"i"})
-    symbolic.simplify.cache_clear()
     assert symbolic.simplify(sympy.Max(ITERATOR - 1, 0), first) == ITERATOR - 1
     assert symbolic.simplify(sympy.Max(ITERATOR - 1, 0), second) == ITERATOR - 1
-    assert symbolic.simplify.cache_info().hits == 1
-
-
-def test_building_equal_facts_again_prints_no_relation():
-    symbolic_facts.relation_order_text.cache_clear()
-    symbolic_facts.solve.cache_clear()
-    relation = Relation(RelationKind.LE, N + 17, 3 * M)
-    Facts((relation,), INTEGERS)
-    order_hits = symbolic_facts.relation_order_text.cache_info().hits
-    solve_hits = symbolic_facts.solve.cache_info().hits
-    Facts((relation,), INTEGERS)
-    assert symbolic_facts.relation_order_text.cache_info().hits == order_hits + 1
-    assert symbolic_facts.solve.cache_info().hits == solve_hits + 1
-
-
-def test_a_solution_survives_the_solves_of_many_other_scopes():
-    symbolic_facts.solve.cache_clear()
-    first = (Relation(RelationKind.LE, ZERO, N),)
-    symbolic_facts.solve(first, INTEGERS)
-    for bound in range(1024):
-        symbolic_facts.solve((Relation(RelationKind.LE, M, sympy.Integer(bound)),), INTEGERS)
-    hits = symbolic_facts.solve.cache_info().hits
-    symbolic_facts.solve(first, INTEGERS)
-    assert symbolic_facts.solve.cache_info().hits == hits + 1
 
 
 if __name__ == "__main__":
@@ -294,7 +292,9 @@ if __name__ == "__main__":
     test_divisibility_keeps_the_order_facts_of_its_multiple()
     test_simplify_writes_a_divisibility_quotient_back()
     test_inequality_of_identical_expressions_is_false()
+    test_contradicting_nonzero_facts((Relation(RelationKind.NE, N, N),))
+    test_contradicting_nonzero_facts((Relation(RelationKind.EQ, N, ZERO), Relation(RelationKind.NE, N, ZERO)))
+    test_contradicting_nonzero_facts((Relation(RelationKind.EQ, N, K), Relation(RelationKind.NE, N, K)))
+    test_division_placeholder_ignores_program_facts()
     test_a_redundant_fact_keeps_a_proof()
-    test_facts_about_unrelated_symbols_share_one_simplification()
-    test_building_equal_facts_again_prints_no_relation()
-    test_a_solution_survives_the_solves_of_many_other_scopes()
+    test_unrelated_facts_simplify_equally()

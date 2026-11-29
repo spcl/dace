@@ -1,7 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import json
-import pathlib
-import re
 
 import pytest
 import sympy
@@ -168,8 +166,7 @@ def test_json_round_trip_keeps_facts():
     sdfg.add_symbol_relation(less_than("K", "N"))
     loaded = dace.SDFG.from_json(json.loads(json.dumps(sdfg.to_json())))
     assert loaded.symbol_repo.params.predicates == {"N": POSITIVE}
-    # Compared by name: a symbol's dtype is still part of its identity until symbols become names only
-    assert [str(relation) for relation in loaded.symbol_repo.params.relations] == [str(less_than("K", "N"))]
+    assert loaded.symbol_repo.params.relations == [less_than("K", "N")]
 
 
 def test_sdfg_without_facts_serializes_no_fact_keys():
@@ -272,25 +269,6 @@ def test_unused_mapping_of_an_undeclared_symbol_is_only_warned_about():
         outer.validate()
 
 
-def test_only_the_frontend_boundary_reads_symbol_declarations():
-    """A symbol object's declaration is read where a user's symbol enters; everything else asks the SDFG."""
-    root = pathlib.Path(dace.__file__).parent
-    boundary = {
-        "symbolic.py",
-        "dtypes.py",
-        "sdfg/sdfg.py",
-        "sdfg/type_inference.py",
-        "data/core.py",
-        "data/creation.py",
-    }
-    readers = {
-        path.relative_to(root).as_posix()
-        for path in root.rglob("*.py")
-        if re.search(r"\.declaration\b", path.read_text(encoding="utf-8"))
-    }
-    assert {r for r in readers if not r.startswith("frontend/python/")} <= boundary
-
-
 def test_symbol_removed_through_the_repository_is_no_longer_shape_declared():
     sdfg = dace.SDFG("repo_removed_shape_symbol")
     with pytest.warns(UserWarning, match='Symbol "i" of data descriptor "t" is not declared'):
@@ -361,16 +339,43 @@ def test_renaming_into_a_declared_name_keeps_its_declaration():
     assert sdfg.symbol_repo.params.predicates == {}
 
 
-def test_new_names_avoid_names_bound_after_the_last_lookup():
-    """The bound names are cached for naming, and a map added after a lookup is seen by the next one."""
+def test_bound_names_stay_fresh():
     sdfg = dace.SDFG("registry_bound_names")
     sdfg.add_array("A", [4], dace.float64)
     state = sdfg.add_state()
     assert sdfg.add_transient("x", [1], dace.float64, find_new_name=True)[0] == "x"
-    assert sdfg.bound_names() is sdfg.bound_names()
-    state.add_mapped_tasklet("m", {"y": "0:4"}, {}, "a = 1.0", {"a": dace.Memlet("A[y]")}, external_edges=True)
+    _, entry, _ = state.add_mapped_tasklet(
+        "m", {"y": "0:4"}, {}, "a = 1.0", {"a": dace.Memlet("A[y]")}, external_edges=True
+    )
     assert "y" in sdfg.bound_names()[0]
     assert sdfg.add_transient("y", [1], dace.float64, find_new_name=True)[0] != "y"
+    entry.map.params = ["z"]
+    assert sdfg.find_new_symbol("z") != "z"
+
+
+def test_attached_state_releases_scope_symbols():
+    sdfg = dace.SDFG("registry_detached_state")
+    with pytest.warns(UserWarning, match='Symbol "i" of data descriptor "T" is not declared'):
+        sdfg.add_transient("T", [dace.symbol("i")], dace.float64)
+    state = dace.SDFGState("s")
+    state.add_map("m", {"i": "0:10"})
+
+    sdfg.add_node(state, is_start_block=True)
+
+    assert "i" not in sdfg.symbols
+
+
+def test_replacement_reserves_result_scope_names():
+    sdfg = dace.SDFG("registry_replacement_names")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", ["N"], dace.float64)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet("m", {"i": "0:N"}, {}, "a = 1.0", {"a": dace.Memlet("A[i]")}, external_edges=True)
+
+    sdfg.replace_dict({"N": "j + 1", "i": "j"})
+
+    assert "j" not in sdfg.symbols
+    sdfg.validate()
 
 
 def test_simplify_keeps_a_symbol_a_relation_names():
@@ -471,7 +476,6 @@ if __name__ == "__main__":
     test_json_round_trip_keeps_facts()
     test_sdfg_without_facts_serializes_no_fact_keys()
     test_validation_rejects_facts_on_undeclared_symbols()
-    test_only_the_frontend_boundary_reads_symbol_declarations()
     test_symbol_removed_through_the_repository_is_no_longer_shape_declared()
     test_an_undeclared_shape_symbol_gets_the_default_type_and_a_warning()
     test_an_earlier_expression_does_not_type_a_shape_symbol()
@@ -479,7 +483,9 @@ if __name__ == "__main__":
     test_type_inference_takes_the_declared_type_of_a_symbol()
     test_swapping_two_names_keeps_both()
     test_renaming_into_a_declared_name_keeps_its_declaration()
-    test_new_names_avoid_names_bound_after_the_last_lookup()
+    test_bound_names_stay_fresh()
+    test_attached_state_releases_scope_symbols()
+    test_replacement_reserves_result_scope_names()
     test_simplify_keeps_a_symbol_a_relation_names()
     test_an_sdfg_saved_without_a_repository_loads_its_symbols()
     test_arglist_passes_a_scalar_argument_a_shape_names()

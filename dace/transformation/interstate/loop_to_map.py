@@ -447,7 +447,18 @@ class LoopToMap(xf.MultiStateTransformation):
         for loop_state in loop_states:
             if [n for n in loop_state.data_nodes() if isinstance(n.desc(sdfg), dt.StructureView)]:
                 return False
-
+            # Privatizing a symbolic temporary of an expanded library call is target-dependent (its copies may be
+            # lowered before GPU privatization). Keep that case sequential until their lowering order supports it.
+            for edge in loop_state.edges():
+                library = edge.src if isinstance(edge.src, nodes.LibraryNode) else edge.dst
+                access = edge.dst if library is edge.src else edge.src
+                if (
+                    isinstance(library, nodes.LibraryNode)
+                    and isinstance(access, nodes.AccessNode)
+                    and access.desc(sdfg).transient
+                    and any(not isinstance(size, (int, sp.Integer)) for size in access.desc(sdfg).shape)
+                ):
+                    return False
         # At most one iteration cannot carry a dependence; a clamped bound only confuses.
         if loop_analysis.loop_provably_at_most_one_iteration(self.loop):
             return True

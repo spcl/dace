@@ -1438,12 +1438,6 @@ class ControlFlowBlock(BlockGraphView, abc.ABC):
     def sdfg(self, sdfg: "SDFG"):
         self._sdfg = sdfg
 
-    def forget_bound_names(self) -> None:
-        """Drops the names the SDFG's scopes and interstate edges bind (``SDFG.bound_names``) after this graph changed."""
-        sdfg = self if isinstance(self, dace.SDFG) else self.sdfg
-        if sdfg is not None:
-            sdfg._bound_names = None
-
     @property
     def parent_graph(self) -> "ControlFlowRegion":
         return self._parent_graph
@@ -1556,12 +1550,10 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             elif isinstance(node, nd.ConsumeEntry):
                 self.sdfg.release_scope_bound_symbols([node.consume.pe_index])
         self._clear_scopedict_cache()
-        self.forget_bound_names()
         return super().add_node(node)
 
     def remove_node(self, node):
         self._clear_scopedict_cache()
-        self.forget_bound_names()
         super().remove_node(node)
 
     def add_edge(self, u, u_connector, v, v_connector, memlet):
@@ -1583,19 +1575,16 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
         self._clear_scopedict_cache()
         # A dynamic connector of a scope entry binds a name once connected
-        self.forget_bound_names()
         result = super().add_edge(u, u_connector, v, v_connector, memlet)
         memlet.try_initialize(self.sdfg, self, result)
         return result
 
     def remove_edge(self, edge):
         self._clear_scopedict_cache()
-        self.forget_bound_names()
         super().remove_edge(edge)
 
     def remove_edge_and_connectors(self, edge):
         self._clear_scopedict_cache()
-        self.forget_bound_names()
         super().remove_edge(edge)
         if edge.src_conn in edge.src.out_connectors:
             edge.src.remove_out_connector(edge.src_conn)
@@ -2854,6 +2843,16 @@ class SymbolResolver:
         own, (outer_relations, outer_integers) = self._sdfg_facts[sdfg]
         relations = [*outer_relations, *own.relations]
         integers = outer_integers | own.integers
+        if isinstance(block, SDFGState) and block.parent_graph is not None:
+            incoming = block.parent_graph.in_edges(block)
+            if len(incoming) == 1:
+                assignments = incoming[0].data.assignments
+                for name, value in assignments.items():
+                    expression = symbolic.pystr_to_symbolic(value)
+                    # Simultaneous right-hand sides read the old values, so one that reads a target defines no result.
+                    if not assignments.keys() & {str(free) for free in expression.free_symbols}:
+                        relation = symbolic.Relation(symbolic.RelationKind.EQ, symbolic.symbol(name), expression)
+                        relations.append(relation)
         scopes: list[tuple[Any, dict[str, dtypes.typeclass], list[tuple[str, Any, Any, Any]]]] = []
         region = block
         while region is not None and region is not sdfg:
@@ -3283,11 +3282,9 @@ class AbstractControlFlowRegion(
             raise TypeError("Expected InterstateEdge, got " + str(type(data)))
         if dst is self._cached_start_block:
             self._cached_start_block = None
-        self.forget_bound_names()
         return super().add_edge(src, dst, data)
 
     def remove_edge(self, edge):
-        self.forget_bound_names()
         super().remove_edge(edge)
 
     def _ensure_unique_block_name(self, proposed: str | None = None) -> str:
@@ -3323,13 +3320,18 @@ class AbstractControlFlowRegion(
         self._labels.add(node.label)
         super().add_node(node)
         self._cached_start_block = None
-        self.forget_bound_names()
         node.parent_graph = self
         if isinstance(self, dace.SDFG):
             sdfg = self
         else:
             sdfg = self.sdfg
         node.sdfg = sdfg
+        if isinstance(node, SDFGState) and sdfg is not None:
+            from dace.sdfg.symbol_repo import bound_names  # Avoid import loop
+
+            sdfg.release_scope_bound_symbols(
+                name for entry in node.nodes() if isinstance(entry, nd.EntryNode) for name in bound_names(entry)
+            )
         if isinstance(node, AbstractControlFlowRegion):
             for n in node.all_control_flow_blocks():
                 n.sdfg = sdfg
@@ -3366,7 +3368,6 @@ class AbstractControlFlowRegion(
             self._start_block = None
         super().remove_node(node)
         self._cached_start_block = None
-        self.forget_bound_names()
         if start_block is node:
             self._start_block = None
         elif start_block is not None:

@@ -776,7 +776,6 @@ def control_flow_region_work_depth(
                 )
                 fallback = True
                 executions = loop.start_block.executions
-                executions = executions
 
             # Recursively get the work and depth of the loop body
             loop_work, loop_depth = control_flow_region_work_depth(
