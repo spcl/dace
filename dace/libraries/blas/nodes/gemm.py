@@ -758,8 +758,8 @@ class ExpandGemmPlanned(ExpandTransformation):
         opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, "1", "0", dtype.ctype, prefix + "gemm")
         ctype = dtype.ctype
         # A runtime coefficient (``_alpha`` / ``_beta``) arrives by value and composes with the property
-        alpha = f"{ctype}({node.alpha})" + (" * _alpha" if "_alpha" in scalars else "")
-        beta = f"{ctype}({node.beta})" + (" * _beta" if "_beta" in scalars else "")
+        alpha = f"(({ctype})({node.alpha}))" + (" * _alpha" if "_alpha" in scalars else "")
+        beta = f"(({ctype})({node.beta}))" + (" * _beta" if "_beta" in scalars else "")
         # Column-major views: the first operand is M x K (K x M when transposed), the second K x N (N x K).
         x_offset = "__k0" if opt["ta"] == "T" else "__k0 * __lda"
         y_offset = "__k0 * __ldb" if opt["tb"] == "T" else "__k0"
@@ -779,17 +779,18 @@ const bool __gram = {"true" if gram else "false"} && (const void*){opt["x"]} == 
 if (!__gram && __slices < 2) {{
 {ExpandGemmOpenBLAS.team_call(whole)}
 }} else {{
-    std::vector<{ctype}> __partial(__slices * __m * __n);
+    // malloc, not a vector: the code is C as well as C++ (a CPF C unit keeps this expansion)
+    {ctype}* __partial = ({ctype}*)malloc(sizeof({ctype}) * __slices * __m * __n);
     #pragma omp parallel for schedule(static)
     for (int64_t __p = 0; __p < __slices; ++__p) {{
         const int64_t __k0 = __k * __p / __slices, __k1 = __k * (__p + 1) / __slices;
-        {ctype}* __part = __partial.data() + __p * __m * __n;
+        {ctype}* __part = __partial + __p * __m * __n;
         if (__gram) {{
-            cblas_{prefix}syrk(CblasColMajor, CblasUpper, {syrk_trans}, __m, __k1 - __k0, {ctype}(1), {opt["x"]} + {x_offset},
-                        __lda, {ctype}(0), __part, __m);
+            cblas_{prefix}syrk(CblasColMajor, CblasUpper, {syrk_trans}, __m, __k1 - __k0, ({ctype})(1), {opt["x"]} + {x_offset},
+                        __lda, ({ctype})(0), __part, __m);
         }} else {{
-            cblas_{prefix}gemm(CblasColMajor, {ta}, {tb}, __m, __n, __k1 - __k0, {ctype}(1), {opt["x"]} + {x_offset}, __lda,
-                         {opt["y"]} + {y_offset}, __ldb, {ctype}(0), __part, __m);
+            cblas_{prefix}gemm(CblasColMajor, {ta}, {tb}, __m, __n, __k1 - __k0, ({ctype})(1), {opt["x"]} + {x_offset}, __lda,
+                         {opt["y"]} + {y_offset}, __ldb, ({ctype})(0), __part, __m);
         }}
     }}
     #pragma omp parallel for collapse(2) schedule(static)
@@ -803,6 +804,7 @@ if (!__gram && __slices < 2) {{
             _c[__i + __j * __ldc] = {alpha} * __s{keep};
         }}
     }}
+    free(__partial);
 }}
 """
         return dace.sdfg.nodes.Tasklet(

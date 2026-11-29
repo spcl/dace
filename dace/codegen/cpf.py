@@ -677,8 +677,9 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
             renderable = renderable_implementations(node, state)
             # A node whose implementation was chosen deliberately keeps it, when the unit can render it
             pinned = not node.auto_select_implementation and node.implementation in renderable
-            # Only finalize picks ``rowwise``, deliberately; the pin flag is not serialized, so a reloaded SDFG loses it
-            pinned = pinned or node.implementation == "rowwise"
+            # Only finalize picks ``rowwise`` and ``Planned`` (split-K), deliberately; the pin flag is not serialized,
+            # so a reloaded SDFG loses it
+            pinned = pinned or node.implementation in ("rowwise", "Planned")
             selected = node.implementation if pinned else next((c for c in renderable if c in available), None)
             if selected is not None:
                 node.implementation = selected
