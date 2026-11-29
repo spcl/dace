@@ -422,6 +422,36 @@ def test_a_reduction_inside_an_outer_map_is_reinitialized_every_outer_iteration(
     assert np.allclose(out, (a * a).sum(axis=1)), out
 
 
+# Reproducer: reducing every axis into one element of a 2-D output (np.sum(X * X, axis=1, keepdims=True)) wrote the
+# fused WCR to element [0] of that output, which validation refused (kmeans, L sweep 927096)
+def test_a_full_reduction_into_an_element_of_a_matrix_keeps_the_element():
+    n, m = 6, 5
+    sdfg = dace.SDFG("reduce_into_matrix_element")
+    sdfg.add_array("a", (N, M), dace.float64)
+    sdfg.add_array("out", (N, 1), dace.float64)
+    sdfg.add_transient("tmp", (1, M), dace.float64)
+
+    state = sdfg.add_state()
+    ome, omx = state.add_map("rows", dict(b="0:N"))
+    ime, imx = state.add_map("cols", dict(j="0:M"))
+    square = state.add_tasklet("square", {"inp"}, {"o"}, "o = inp * inp")
+    tmp = state.add_access("tmp")
+    state.add_memlet_path(state.add_read("a"), ome, ime, square, dst_conn="inp", memlet=dace.Memlet("a[b, j]"))
+    state.add_memlet_path(square, imx, tmp, src_conn="o", memlet=dace.Memlet("tmp[0, j]"))
+    red = state.add_reduce("lambda x, y: x + y", [0, 1], identity=0)
+    state.add_edge(tmp, None, red, None, dace.Memlet("tmp[0, 0:M]"))
+    state.add_memlet_path(red, omx, state.add_write("out"), memlet=dace.Memlet("out[b, 0]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
+    sdfg.validate()
+
+    a = np.random.default_rng(20261129).random((n, m))
+    out = np.zeros((n, 1))
+    sdfg(a=a.copy(), out=out, N=n, M=m)
+    assert np.allclose(out, (a * a).sum(axis=1, keepdims=True)), out
+
+
 def test_a_reduction_written_straight_into_the_outer_map_exit_fuses():
     """``InlineSDFG`` drops the access node between a Reduce and the scope exit, so a per-block
     ``out[4b:4b+4] = (A[4b:4b+4] * A[4b:4b+4]).sum(1)`` reaches fusion as ``Reduce -> MapExit``.
@@ -624,6 +654,7 @@ if __name__ == "__main__":
     test_fuse_maps_removes_the_reduced_intermediate()
     test_a_second_body_tasklet_does_not_break_the_match()
     test_a_reduction_inside_an_outer_map_is_reinitialized_every_outer_iteration()
+    test_a_full_reduction_into_an_element_of_a_matrix_keeps_the_element()
     test_a_reduction_written_straight_into_the_outer_map_exit_fuses()
     test_a_write_beside_the_blocks_past_their_tiles_still_initializes_once()
     test_a_reduction_into_an_offset_slice_keeps_the_offset()

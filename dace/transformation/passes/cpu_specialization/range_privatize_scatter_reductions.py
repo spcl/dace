@@ -376,7 +376,10 @@ class SiteSlicer:
         """The one element ``edge`` reads, as a local or outer name."""
         mpath = state.memlet_path(edge)
         src = mpath[0].src
-        if not isinstance(src, nodes.AccessNode) or edge.data.data != src.data or edge.data.wcr is not None:
+        if not isinstance(src, nodes.AccessNode) or edge.data.wcr is not None:
+            raise Refuse(str(edge.data))
+        # a copy may name its destination (``dst[0]`` with the source's ``img[i, j]`` as the other subset)
+        if edge.data.data != src.data and (len(mpath) != 1 or edge.data.other_subset is None):
             raise Refuse(str(edge.data))
         desc = nest.sdfg.arrays[src.data]
         if _is_scalar(desc):

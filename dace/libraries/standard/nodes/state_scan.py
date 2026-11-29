@@ -404,8 +404,9 @@ def fixup_sdfg(node: "StateScan", outer: SDFG) -> SDFG:
         inner.add_datadesc(name, argument(outer, name) if name in node.in_connectors else copy.deepcopy(desc))
     for name in ("__scan_ends", "__scan_next", "__scan_moved", OUT_CONNECTOR):
         inner.add_datadesc(name, argument(outer, name))
+    # a shape may have declared one already (a reloaded SDFG types it from its text)
     for name, dtype in step.symbols.items():
-        if name != node.iterate:
+        if name != node.iterate and name not in inner.symbols:
             inner.add_symbol(name, dtype)
     if node.state not in inner.symbols:
         inner.add_symbol(node.state, outer.arrays[OUT_CONNECTOR].dtype)

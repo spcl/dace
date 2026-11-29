@@ -151,6 +151,17 @@ def test_a_finite_scan_whose_runs_never_meet_falls_back_on_the_tables():
     np.testing.assert_array_equal(run_dfa(trans, symbols, "cpf_state_scan_counter"), reference_dfa(trans, symbols))
 
 
+# Reproducer: the fix-up of a reloaded SDFG re-declared the step's M as int64 next to the int its shapes gave it,
+# "Inconsistent facts about M" (kmp and dfa through the HPCAgent-Bench render cache, L sweep 927097)
+def test_a_reloaded_finite_scan_expands():
+    sdfg = canonical(kmp, "cpf_state_scan_kmp_reloaded")
+    reloaded = dace.SDFG.from_json(sdfg.to_json())
+
+    reloaded.expand_library_nodes()
+
+    reloaded.validate()
+
+
 def kmp_failure(pattern: np.ndarray) -> np.ndarray:
     fail = np.zeros(pattern.size, np.int64)
     k = 0
@@ -221,6 +232,7 @@ def test_a_gf2_state_scan_runs_its_block_maps_in_parallel_and_equals_the_bytewis
 if __name__ == "__main__":
     test_a_host_state_scan_is_offered_its_cpu_expansion_first()
     test_a_finite_scan_whose_runs_never_meet_falls_back_on_the_tables()
+    test_a_reloaded_finite_scan_expands()
     test_a_kmp_scan_speculates_with_the_tables_only_as_fallback_and_counts_straddling_matches()
     for lang in ("c", "c++"):
         test_a_finite_state_scan_runs_its_block_maps_in_parallel_and_counts_what_the_loop_counted(lang)

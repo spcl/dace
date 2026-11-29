@@ -10,6 +10,8 @@ FINITE scan falls back on holds ``chunks * count`` states, so the count is cappe
 
 from typing import Any
 
+import sympy
+
 from dace import SDFG, SDFGState, dtypes, symbolic
 from dace.libraries.standard.nodes.state_scan import GPU_BLOCK_THREADS, StateScan, StateScanKind
 from dace.transformation import pass_pipeline as ppl
@@ -37,11 +39,12 @@ def machine_chunks(device: dtypes.DeviceType) -> int | None:
 def capped(node: StateScan, target: int):
     """``target`` chunks, at most one per :data:`MIN_CHUNK_ITERATIONS` and within :data:`MAX_TABLE_ENTRIES`, and at
     least two: the fix-up maps run over the chunks after the first."""
-    span = symbolic.symstr(node.end - node.begin, cpp_mode=False)
-    bound = f"int_ceil({span}, {MIN_CHUNK_ITERATIONS})"
+    # from the node's own expressions, not their text: a symbol re-parsed from a name loses its dtype
+    span = symbolic.pystr_to_symbolic(node.end) - symbolic.pystr_to_symbolic(node.begin)
+    bound = symbolic.int_ceil(span, MIN_CHUNK_ITERATIONS)
     if node.kind is StateScanKind.FINITE:
-        bound = f"min({bound}, int_floor({MAX_TABLE_ENTRIES}, {symbolic.symstr(node.count, cpp_mode=False)}))"
-    return symbolic.pystr_to_symbolic(f"min({target}, max(2, {bound}))")
+        bound = sympy.Min(bound, symbolic.int_floor(MAX_TABLE_ENTRIES, symbolic.pystr_to_symbolic(node.count)))
+    return sympy.Min(target, sympy.Max(2, bound))
 
 
 def inside_map(state: SDFGState, node: StateScan) -> bool:

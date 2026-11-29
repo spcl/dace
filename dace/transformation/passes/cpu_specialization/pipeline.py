@@ -65,7 +65,9 @@ Order within the stage, and why:
    reduced ones inside, small maps and data segments under a long loop run sequentially, and a map's leading
    ``SMALL`` axes are shared out with the first larger one. Schedule inference then resolves what it left unset.
    A copy or fill it sequentializes picks its single ``memcpy`` / ``memset`` itself, at implementation selection.
-6. :class:`~dace.transformation.passes.privatize_scatter_reduction.PrivatizeScatterReduction` then
+6. :class:`~dace.transformation.passes.cpu_specialization.fold_symbol_clamps.FoldSymbolClamps` gives a clamped scatter
+   index one definition, then
+   :class:`~dace.transformation.passes.privatize_scatter_reduction.PrivatizeScatterReduction` then
    :class:`~dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions.RangePrivatizeScatterReductions`
    -- after the schedules are final: a parallel map scattering into an array through data-dependent
    indices reduces into a private copy (an OpenMP array-section ``reduction``), of only the rows its chunk writes
@@ -82,6 +84,7 @@ from dace.transformation.interstate.move_map_invariant_if_up import hoist_invari
 from dace.transformation.passes.cpu_specialization.choose_omp_schedule import ChooseOmpSchedule
 from dace.transformation.passes.cpu_specialization.chunk_anti_dependence import ChunkAntiDependence
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
+from dace.transformation.passes.cpu_specialization.fold_symbol_clamps import FoldSymbolClamps
 from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import FuseIterationChains
 from dace.transformation.passes.cpu_specialization.fuse_scan_chains import FuseScanChains
 from dace.transformation.passes.cpu_specialization.pad_transient_rows import PadTransientRows
@@ -122,6 +125,8 @@ def cpu_specialize(sdfg: SDFG) -> SDFG:
     # output states its verdicts outright instead of leaving half of them implicit in a codegen rule.
     DecideCpuParallelAxes().apply_pass(sdfg, {})
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
+    # A clamped scatter index (a histogram's last bin) has one definition, which range privatization needs
+    FoldSymbolClamps().apply_pass(sdfg, {})
     PrivatizeScatterReduction().apply_pass(sdfg, {})
     RangePrivatizeScatterReductions().apply_pass(sdfg, {})
     SpecializeSmallGemms(dtypes.DeviceType.CPU).apply_pass(sdfg, {})

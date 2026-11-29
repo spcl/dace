@@ -155,8 +155,8 @@ class MapReduceFusion(pm.SingleStateTransformation):
 
         # Filter out reduced dimensions from subset
         filtered_subset = [dim for i, dim in enumerate(memlet_edge.data.subset) if i not in axes]
-        if len(filtered_subset) == 0:  # Output is a scalar
-            filtered_subset = [(0, 0, 1)]
+        if len(filtered_subset) == 0:  # Every axis reduces: each iteration updates the one element the Reduce wrote
+            filtered_subset = list(array_edge.data.subset.ndrange())
         else:
             # The kept dimensions index the intermediate; the output may write them at an offset (``out[4*b:4*b+4]``).
             kept_in = [dim for i, dim in enumerate(input_edge.data.subset) if i not in axes]
