@@ -918,7 +918,9 @@ class NestedSDFG(CodeNode):
                 # to the external data descriptor connected to the connector.
                 edge = next(iter(state.edges_by_connector(self, conn)))
                 if not inner_desc.is_equivalent(sdfg.arrays[edge.data.data], symbol_mapping=replacements):
-                    from dace.transformation.passes.cast_nested_sdfg_arguments import dtype_only_mismatch
+                    from dace.transformation.passes.cast_nested_sdfg_arguments import (
+                        dtype_only_mismatch,  # Avoid import loop
+                    )
 
                     hint = "If a reinterpretation or a subset is needed, use a view."
                     if dtype_only_mismatch(inner_desc, sdfg.arrays[edge.data.data], self.symbol_mapping):

@@ -9,7 +9,7 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.sdfg import nodes
-from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
+from dace.transformation.passes import CastNestedSDFGArguments
 
 N = 32
 

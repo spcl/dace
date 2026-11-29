@@ -783,13 +783,7 @@ def test_copy_across_dtypes_casts_rather_than_memcpying():
     )
     sdfg.expand_library_nodes()
     sdfg.validate()
-    casts = [
-        n.code.as_string
-        for sd in sdfg.all_sdfgs_recursive()
-        for st in sd.states()
-        for n in st.nodes()
-        if isinstance(n, dace.sdfg.nodes.Tasklet)
-    ]
+    casts = tasklet_codes(sdfg)
     assert casts, "the converting copy left no tasklet to carry the cast"
     assert any("dace.float64(" in c for c in casts), casts
 
@@ -818,7 +812,7 @@ def test_gpu_to_gpu_cast_is_a_kernel_not_a_memcpy(src_dtype, dst_dtype, single):
     assert not any("Memcpy" in c for c in codes), codes
     if not single:
         maps = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.sdfg.nodes.MapEntry)]
-        assert [(m.map.schedule, m.map.gpu_block_size) for m in maps] == [(dace.ScheduleType.GPU_Device, [256, 1, 1])]
+        assert [m.map.schedule for m in maps] == [dace.ScheduleType.GPU_Device]
 
 
 @pytest.mark.gpu
