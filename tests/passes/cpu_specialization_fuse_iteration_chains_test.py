@@ -1,0 +1,125 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""CPU specialization fuses a chain of guarded per-element maps over one range into one map over it, so the
+intermediates between them stay in the iteration."""
+
+import numpy as np
+
+import dace
+from dace import symbolic
+from dace.sdfg import nodes
+from dace.sdfg.state import SDFGState
+from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+N = dace.symbol("N", dtype=dace.int64, positive=True)
+O = dace.symbol("O", dtype=dace.int64)
+
+
+@dace.program
+def guarded_shape_gather(xp: dace.float64[N], typ: dace.int32[3], grid: dace.float64[64], out: dace.float64[N]):
+    x = (xp - 1.0) * 2.0
+    sx_node = np.zeros((O + 1, N), dtype=np.float64)
+    sx_cell = np.zeros((O + 1, N), dtype=np.float64)
+    j_node = np.zeros(N, dtype=np.int64)
+    j_cell = np.zeros(N, dtype=np.int64)
+    if typ[0] == 1 or typ[1] == 1:
+        idx = np.zeros(N, dtype=np.int64)
+        if O == 1:
+            j = x.astype(np.int64)
+            xint = x - j
+            sx_node[0, :] = 1.0 - xint
+            sx_node[1, :] = xint
+            idx[:] = j
+        if O == 2:
+            r = x + 0.5
+            j2 = r.astype(np.int64)
+            xint2 = x - j2
+            sx_node[0, :] = 0.5 * (0.5 - xint2) * (0.5 - xint2)
+            sx_node[1, :] = 0.75 - xint2 * xint2
+            sx_node[2, :] = 0.5 * (0.5 + xint2) * (0.5 + xint2)
+            idx[:] = j2 - 1
+        j_node[:] = idx
+    if typ[0] == 0 or typ[1] == 0:
+        xm = x - 0.5
+        idx2 = np.zeros(N, dtype=np.int64)
+        if O == 1:
+            j3 = xm.astype(np.int64)
+            xint3 = xm - j3
+            sx_cell[0, :] = 1.0 - xint3
+            sx_cell[1, :] = xint3
+            idx2[:] = j3
+        if O == 2:
+            r2 = xm + 0.5
+            j4 = r2.astype(np.int64)
+            xint4 = xm - j4
+            sx_cell[0, :] = 0.5 * (0.5 - xint4) * (0.5 - xint4)
+            sx_cell[1, :] = 0.75 - xint4 * xint4
+            sx_cell[2, :] = 0.5 * (0.5 + xint4) * (0.5 + xint4)
+            idx2[:] = j4 - 1
+        j_cell[:] = idx2
+    sx = np.where(typ[2] == 1, sx_node, sx_cell)
+    jj = np.where(typ[2] == 1, j_node, j_cell)
+    for p in dace.map[0:N]:
+        acc = 0.0
+        for t in range(O + 1):
+            acc += sx[t, p] * grid[jj[p] + t]
+        out[p] += acc
+
+
+def reference(xp: np.ndarray, typ: np.ndarray, grid: np.ndarray, out: np.ndarray, order: int) -> None:
+    for p, x in enumerate((xp - 1.0) * 2.0):
+        xm = x if typ[2] == 1 else x - 0.5
+        if order == 1:
+            j = int(xm)
+            xint = xm - j
+            factors, base = [1.0 - xint, xint], j
+        else:
+            j = int(xm + 0.5)
+            xint = xm - j
+            factors, base = [0.5 * (0.5 - xint) ** 2, 0.75 - xint * xint, 0.5 * (0.5 + xint) ** 2], j - 1
+        out[p] += sum(f * grid[base + t] for t, f in enumerate(factors))
+
+
+def particle_sized_transients(sdfg: dace.SDFG) -> list[str]:
+    return [
+        name
+        for sd in sdfg.all_sdfgs_recursive()
+        for name, desc in sd.arrays.items()
+        if desc.transient and any(symbolic.symlist(size).get("N") is not None for size in desc.shape)
+    ]
+
+
+# Reproducer: per-particle shape-factor tables materialized as (taps, N) arrays between guarded maps
+# (warpx_field_gather, 0.14x numba at L, cache-z7-L)
+def test_guarded_per_particle_maps_fuse_into_one_map():
+    sdfg = guarded_shape_gather.to_sdfg(simplify=True)
+    sdfg.set_symbol_scale("O", symbolic.Scale.SMALL)
+    canonicalize(sdfg, target="cpu", nonnegative_symbols=["N", "O"])
+    finalize_for_target(sdfg, "cpu", validate=True)
+
+    top = [
+        n
+        for state in sdfg.nodes()
+        if isinstance(state, SDFGState)
+        for n in state.nodes()
+        if isinstance(n, nodes.MapEntry) and state.entry_node(n) is None
+    ]
+    assert len(top) == 1, f"the per-particle maps stayed apart: {[str(e.map) for e in top]}"
+    assert not particle_sized_transients(sdfg), particle_sized_transients(sdfg)
+
+    rng = np.random.default_rng(0)
+    for order in (1, 2):
+        for typ in ([1, 0, 1], [0, 1, 0], [1, 1, 1], [0, 0, 0]):
+            n = 37
+            xp = rng.uniform(5.0, 20.0, n)
+            types = np.array(typ, dtype=np.int32)
+            grid = rng.random(64)
+            out = rng.random(n)
+            expected = out.copy()
+            reference(xp, types, grid, expected, order)
+            sdfg(xp=xp, typ=types, grid=grid, out=out, N=n, O=order)
+            assert np.allclose(out, expected), (order, typ)
+
+
+if __name__ == "__main__":
+    test_guarded_per_particle_maps_fuse_into_one_map()
