@@ -66,14 +66,6 @@ static DACE_CONSTEXPR DACE_HDFI T ldexp(const T& x, int n) {
     return std::ldexp(x, n);
 }
 
-// Fortran EXPONENT(x): e with x = m * 2^e and 0.5 <= |m| < 1 (frexp's exponent), one above C's ilogb.
-template<typename T, std::enable_if_t<std::is_floating_point<T>::value>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI int ftn_exponent(const T& x) {
-    int e = 0;
-    std::frexp(x, &e);
-    return e;
-}
-
 // Implement to support Fortran's intrinsic NINT - round, but return an integer
 template<typename T, std::enable_if_t<std::is_floating_point<T>::value>* = nullptr>
 static DACE_CONSTEXPR DACE_HDFI int iround(const T& a) {
@@ -709,7 +701,6 @@ namespace dace
         static DACE_CONSTEXPR_HOSTDEV typeless_pi pi{};
         static DACE_CONSTEXPR typeless_nan nan{};
         //////////////////////////////////////////////////////
-
         template<typename T>
         DACE_CONSTEXPR DACE_HDFI T exp(const T& a)
         {
