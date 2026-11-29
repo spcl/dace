@@ -720,9 +720,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         from dace.codegen.targets.experimental_cuda_helpers.scope_strategies import ScopeManager
 
         tasklet: nodes.Tasklet = node
-        with ScopeManager(
-            self, sdfg, cfg, dfg, state_id, function_stream, callsite_stream, brackets_on_enter=False
-        ) as scope_manager:
+        with ScopeManager(cfg, dfg, state_id, callsite_stream, brackets_on_enter=False) as scope_manager:
             # ``location`` guards run the tasklet on a specific slice of threads/warps/blocks.
             for name, index_expr in location_index_exprs(self._current_kernel_spec.block_dims):
                 if name in tasklet.location:

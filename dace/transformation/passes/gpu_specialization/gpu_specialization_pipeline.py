@@ -52,12 +52,11 @@ class GPUCodegenPreprocessPipeline(Pipeline):
             SynchronizeStreamUnawareGPUCallbacks,
         )
         from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
-        from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
         from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
         from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 
+        # The codegen entry point has already lowered dynamic thread-block and nested device maps.
         # Order constraints:
-        #   * NestedGPUDeviceMapLowering first -- everything downstream assumes one-level kernels.
         #   * scheduler after ExpandLibraryNodes -- it would miss opaque libnodes.
         #   * AddThreadBlockMaps after the MoveArrayOutOfKernel hoist -- tiling first leaks the
         #     inner-map outer-loop symbol into host-side cudaMalloc sizes.
@@ -71,7 +70,6 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         super().__init__(
             [
                 InferDefaultSchedulesAndStorages(),
-                NestedGPUDeviceMapLowering(),
                 scalar_promotion,
                 MoveArrayOutOfKernel(),
                 InsertExplicitCopies(),

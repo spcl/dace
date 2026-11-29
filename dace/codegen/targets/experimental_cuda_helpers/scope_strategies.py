@@ -16,7 +16,6 @@ from dace.codegen.targets.cuda import (
     kernel_launch_qualifiers,
 )
 from dace.codegen.targets.experimental_cuda import ExperimentalCUDACodeGen, KernelSpec
-from dace.codegen.targets.framecode import DaCeCodeGenerator
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
 from dace.sdfg.state import ControlFlowRegion
 from dace.transformation import helpers
@@ -68,12 +67,10 @@ class ScopeGenerationStrategy(ABC):
     """Base strategy for generating GPU scope code.
 
     Subclasses set ``SCHEDULE`` (matched by ``applicable()`` against the source MapEntry's
-    schedule) and ``SCOPE_COMMENT``, implement ``generate()``, and reuse the
-    ``dispatch_and_deallocate`` tail.
+    schedule), implement ``generate()``, and reuse the ``dispatch_and_deallocate`` tail.
     """
 
     SCHEDULE: dtypes.ScheduleType = None
-    SCOPE_COMMENT: str = ""
 
     def __init__(self, codegen: ExperimentalCUDACodeGen):
         self.codegen: ExperimentalCUDACodeGen = codegen
@@ -123,7 +120,6 @@ class ScopeGenerationStrategy(ABC):
 
 class KernelScopeGenerator(ScopeGenerationStrategy):
     SCHEDULE = dtypes.ScheduleType.GPU_Device
-    SCOPE_COMMENT = "Kernel scope"
 
     def generate(
         self,
@@ -135,17 +131,7 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
         callsite_stream: CodeIOStream,
     ):
 
-        with ScopeManager(
-            frame_codegen=self.codegen._frame,
-            sdfg=sdfg,
-            cfg=cfg,
-            dfg_scope=dfg_scope,
-            state_id=state_id,
-            function_stream=function_stream,
-            callsite_stream=callsite_stream,
-            comment=self.SCOPE_COMMENT,
-            brackets_on_enter=False,
-        ) as scope_manager:
+        with ScopeManager(cfg, dfg_scope, state_id, callsite_stream, brackets_on_enter=False) as scope_manager:
             scope_manager.open(prefix=self.kernel_signature(dfg_scope))
             # Device code cannot read a host ``constexpr`` array at file scope
             self.codegen._frame.generate_constants(sdfg, callsite_stream)
@@ -195,7 +181,6 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
 
 class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
     SCHEDULE = dtypes.ScheduleType.GPU_ThreadBlock
-    SCOPE_COMMENT = "ThreadBlock Scope"
 
     def generate(
         self,
@@ -207,16 +192,7 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
         callsite_stream: CodeIOStream,
     ):
 
-        with ScopeManager(
-            frame_codegen=self.codegen._frame,
-            sdfg=sdfg,
-            cfg=cfg,
-            dfg_scope=dfg_scope,
-            state_id=state_id,
-            function_stream=function_stream,
-            callsite_stream=callsite_stream,
-            comment=self.SCOPE_COMMENT,
-        ) as scope_manager:
+        with ScopeManager(cfg, dfg_scope, state_id, callsite_stream) as scope_manager:
             node = dfg_scope.source_nodes()[0]
             scope_map = node.map
             kernel_block_dims = self._current_kernel_spec.block_dims
@@ -263,7 +239,6 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
 
 class WarpScopeGenerator(ScopeGenerationStrategy):
     SCHEDULE = dtypes.ScheduleType.GPU_Warp
-    SCOPE_COMMENT = "WarpLevel Scope"
 
     def generate(
         self,
@@ -275,16 +250,7 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
         callsite_stream: CodeIOStream,
     ):
 
-        with ScopeManager(
-            frame_codegen=self.codegen._frame,
-            sdfg=sdfg,
-            cfg=cfg,
-            dfg_scope=dfg_scope,
-            state_id=state_id,
-            function_stream=function_stream,
-            callsite_stream=callsite_stream,
-            comment=self.SCOPE_COMMENT,
-        ) as scope_manager:
+        with ScopeManager(cfg, dfg_scope, state_id, callsite_stream) as scope_manager:
             kernel_spec = self._current_kernel_spec
             block_dims = kernel_spec.block_dims
             warpSize = common.gpu_warp_size()
@@ -417,44 +383,23 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
 
 
 class ScopeManager:
-    """RAII context manager that balances ``{`` / ``}`` for a generated scope.
-
-    Optional ``debug`` mode annotates each bracket with ``comment`` for readability.
-    """
+    """RAII context manager that balances ``{`` / ``}`` for a generated scope."""
 
     def __init__(
         self,
-        frame_codegen: DaCeCodeGenerator,
-        sdfg: SDFG,
         cfg: ControlFlowRegion,
         dfg_scope: ScopeSubgraphView,
         state_id: int,
-        function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
-        comment: str = None,
         brackets_on_enter: bool = True,
-        debug: bool = False,
     ):
-        """Initialize the scope manager.
-
-        :param frame_codegen: frame codegen used for in-scope array (de)allocation.
-        :param comment: block label surfaced in ``debug`` mode.
-        :param brackets_on_enter: open a bracket on ``__enter__`` (default).
-        """
-        self.frame_codegen = frame_codegen
-        self.sdfg = sdfg
         self.cfg = cfg
-        self.dfg_scope = dfg_scope
         self.state_id = state_id
-        self.function_stream = function_stream
         self.callsite_stream = callsite_stream
-        self.comment = comment
         self.brackets_on_enter = brackets_on_enter
-        self.debug = debug
         self._opened = 0
-
-        self.entry_node = self.dfg_scope.source_nodes()[0]
-        self.exit_node = self.dfg_scope.sink_nodes()[0]
+        self.entry_node = dfg_scope.source_nodes()[0]
+        self.exit_node = dfg_scope.sink_nodes()[0]
 
     def __enter__(self):
         """Open a bracket when ``brackets_on_enter`` is set (the default)."""
@@ -464,17 +409,12 @@ class ScopeManager:
 
     def __exit__(self, exc_type, exc_value, traceback):
         """Write the closing bracket for every bracket opened by this manager."""
-        for i in range(self._opened):
-            line = "}"
-            if self.debug:
-                line += f" // {self.comment} (close {i + 1})"
-            self.callsite_stream.write(line, self.cfg, self.state_id, self.exit_node)
+        for closing_bracket in range(self._opened):
+            self.callsite_stream.write("}", self.cfg, self.state_id, self.exit_node)
 
     def open(self, condition: str = None, prefix: str = ""):
         """Open a bracket, emitting ``if (condition) {`` when ``condition`` is given else ``{prefix}{``."""
         line = f"if ({condition}) {{" if condition else f"{prefix}{{"
-        if self.debug:
-            line += f" // {self.comment} (open {self._opened + 1})"
         self.callsite_stream.write(line, self.cfg, self.state_id, self.entry_node)
         self._opened += 1
 
