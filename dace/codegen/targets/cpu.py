@@ -1636,7 +1636,6 @@ class CPUCodeGen(TargetCodeGenerator):
 
         # Use outgoing edges to preallocate output local vars
         tasklet_out_connectors = set()
-        locals_defined = False
         for edge in state_dfg.out_edges(node):
             dst_node = state_dfg.memlet_path(edge)[-1].dst
 
@@ -1708,12 +1707,7 @@ class CPUCodeGen(TargetCodeGenerator):
         # A tasklet with no copy-in/out temporaries and no code->code locals can be
         # emitted without its own scope block (used by the readable code generator to
         # collapse a connector-free element-wise tasklet onto a single line).
-        has_locals = (
-            bool(arrays)
-            or bool(tasklet_out_connectors)
-            or locals_defined
-            or bool(after_memlets_stream.getvalue().strip())
-        )
+        has_locals = bool(arrays) or bool(tasklet_out_connectors) or bool(after_memlets_stream.getvalue().strip())
         codegen.emit_tasklet_body_block(
             callsite_stream, cfg, state_id, node, inner_stream.getvalue(), after_memlets_stream.getvalue(), has_locals
         )

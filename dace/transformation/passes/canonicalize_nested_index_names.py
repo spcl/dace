@@ -6,8 +6,8 @@ generator's per-name ``<name>_idx`` index helper has a single body per output fi
 
 A nested SDFG that receives a view / non-full subset of a parent array under the *same* connector name
 gives the inner descriptor different strides / offset -- i.e. a *different-body* ``A_idx`` with the same
-base name. That is a hard C++ redefinition that the byte-identical ``deduplicate_functions`` post-pass
-cannot collapse. This pass renames the inner (nested) occurrence to a fresh, globally-unique name --
+base name. Identical emission-time helpers cannot collapse different bodies, so this is a hard C++
+redefinition. The pass renames the inner (nested) occurrence to a fresh, globally-unique name --
 updating the descriptor (``replace_dict``), every internal occurrence, and the owning ``NestedSDFG``
 node's connector + incident edge -- so the name -> body map is 1:1 before codegen runs.
 

@@ -371,17 +371,40 @@ required:
 
                     implementation:
                         type: str
-                        default: experimental_readable
+                        default: legacy
                         title: CPU code generator implementation
                         description: >
                             Selects the CPU code generator. ``legacy`` uses the classic
                             connector-based tasklet codegen (copy-in / compute / copy-out
-                            blocks). ``experimental_readable`` emits human-readable code: one
+                            blocks). ``experimental_readable`` opts into human-readable code: one
                             ``static constexpr``/``consteval`` ``<array>_idx(...)`` index
                             function per array, connector-free tasklets that access arrays
                             directly, and ``const``/``constexpr`` initialization for
                             write-once data. This flag also governs GPU-kernel tasklets,
                             which are emitted through the shared CPU generator instance.
+
+                    codegen_params:
+                        type: dict
+                        title: CPU code generator parameters
+                        required:
+                            const_scalar_abi:
+                                type: str
+                                default: by_ref
+                                title: Read-only scalar calling convention
+                                description: >
+                                    Applies to experimental_readable only. ``by_ref`` emits the
+                                    legacy ``const T& x`` binding and ``by_value`` emits ``const T x``.
+                                    Both are semantically identical, but their generated code can
+                                    optimize differently on a particular compiler and target.
+                            scalarize_length_one_arrays:
+                                type: bool
+                                default: true
+                                title: Convert length-one transient arrays to scalars
+                                description: >
+                                    Applies to experimental_readable only. Convert transient
+                                    length-one arrays to scalars before emitting code, leaving
+                                    signature arrays and GPU kernel outputs unchanged. Disable this
+                                    to retain the frontend's array representation.
 
             cuda:
                 type: dict

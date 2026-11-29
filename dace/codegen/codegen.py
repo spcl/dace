@@ -342,17 +342,23 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
             sdfg.expand_library_nodes()
         infer_types.infer_connector_types(sdfg)
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
-        # GPU preprocessing, before the inlining below freezes accesses into tasklet code. Single-value transients
-        # become Scalars, kernel outputs are widened back to length-1 arrays (a by-value Scalar cannot live in device
-        # memory), and in-kernel arrays are lifted out of their kernels.
+        # Normalize length-one transients before copy lowering and connector inlining. Signature arrays
+        # stay unchanged and GPU kernel outputs keep their array representation and storage.
+        if config.Config.get_bool("compiler", "cpu", "codegen_params", "scalarize_length_one_arrays"):
+            from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
+
+            ConvertLengthOneArraysToScalars(skip_gpu_outputs=True).apply_pass(sdfg, {})
+            infer_types.infer_connector_types(sdfg)
+            infer_types.set_default_schedule_and_storage_types(sdfg, None)
+        # GPU preprocessing, before the inlining below freezes accesses into tasklet code. Kernel outputs
+        # are widened back to length-1 arrays (a by-value Scalar cannot live in device memory), and in-kernel
+        # arrays are lifted out of their kernels.
         from dace.transformation.gpu_helpers import gpu_kernels
 
         if gpu_kernels(sdfg):
-            from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
             from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
             from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 
-            ConvertLengthOneArraysToScalars(skip_gpu_outputs=True).apply_pass(sdfg, {})
             promote_gpu_scalars = PromoteScalarOutputsToArrays()
             promote_gpu_scalars.gpu = True
             promote_gpu_scalars.apply_pass(sdfg, {})
@@ -373,14 +379,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
         if validate:
             sdfg.validate()
-
-        # The readable ``<arr>_idx`` / ``<arr>_size`` helpers are ``constexpr``; when they are reached
-        # from device code, nvcc needs ``--expt-relaxed-constexpr`` to evaluate a host/device constexpr
-        # in a constant context. Ensure it is on the CUDA flags (idempotent) so a GPU build under the
-        # readable generator compiles without a manual config edit.
-        cuda_args = config.Config.get("compiler", "cuda", "args")
-        if "--expt-relaxed-constexpr" not in cuda_args:
-            config.Config.set("compiler", "cuda", "args", value=(cuda_args + " --expt-relaxed-constexpr").strip())
 
     # Right before codegen, not in simplify: until here SymPy's power laws can still fold ``Pow``
     # (``R**i * R**(K-i-1) -> R**(K-1)``), which the opaque ``ipow`` would freeze.

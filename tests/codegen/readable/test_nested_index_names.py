@@ -55,7 +55,7 @@ def _signatures(sdfg):
     sigs = {}
     for sub in sdfg.all_sdfgs_recursive():
         for name, desc in sub.arrays.items():
-            if hasattr(desc, "strides"):
+            if isinstance(desc, dace.data.Array):
                 sig = (len(desc.shape), tuple(str(s) for s in desc.strides), tuple(str(o) for o in desc.offset))
                 sigs.setdefault(name, set()).add(sig)
     return sigs

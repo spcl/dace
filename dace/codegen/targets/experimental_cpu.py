@@ -734,23 +734,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         return super().heap_alloc_stmt(alloc_name, ctype, count, alignment, sdfg, nodedesc, data_name)
 
     def _flush_generated_functions(self, function_stream, cfg, state_id, node) -> None:
-        # Emit each registered index / size helper once per OUTPUT FILE. A non-inline nested-SDFG
-        # function has its own function stream but shares the host .cpp translation unit with every
-        # other host stream, so keying the emitted-set on the individual stream re-emits an identical
-        # ``<name>_idx`` definition per stream -> a C++ redefinition in that one TU. Key on the
-        # output-file owner instead: during host codegen ``calling_codegen is self`` (one key for the
-        # whole .cpp, so each helper is emitted exactly once and ``o.code`` is duplicate-free on its own
-        # -- a consumer that writes the file itself no longer needs the ``deduplicate_functions``
-        # post-pass). A device (.cu) file is generated through a delegating GPU codegen that sets
-        # ``calling_codegen`` to itself, so its streams keep the per-stream emitted-set and their own
-        # copy, exactly as before.
-        #
-        # A device (.cu) file has the same shape: the delegating GPU codegen sets ``calling_codegen`` to itself and
-        # feeds MANY streams (one per kernel/nested-SDFG scope, plus the file-scope global stream) into the single
-        # ``<name>_cuda.cu`` translation unit it owns. Keying on ``id(function_stream)`` there re-emits an identical
-        # ``<name>_idx`` per stream -> a C++ redefinition. ``ExperimentalCUDACodeGen`` builds exactly one CodeObject
-        # (.cu), so key device emission on ``id(self.calling_codegen)`` -- one key for the whole .cu, each helper
-        # emitted once.
+        # Emit each helper once per output file, not once per function stream. Host code is owned by
+        # this generator; a delegating GPU generator owns its device file and all streams within it.
         file_key = id(self) if self.calling_codegen is self else id(self.calling_codegen)
         emitted = self._emitted_functions.setdefault(file_key, set())
         for registry in (self._index_functions, self._size_functions):
