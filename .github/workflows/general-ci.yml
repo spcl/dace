@@ -164,7 +164,8 @@ jobs:
         uv sync --project dace-fortran --no-default-groups --group testing --no-install-package dace --inexact
         echo "DACE_FORTRAN_BUILD_DIR=$RUNNER_TEMP/bridge" >> "$GITHUB_ENV"
     - name: Build the HLFIR bridge
-      run: uv run --no-sync python -c "import dace_fortran; dace_fortran.SDFGBuilder"
+      working-directory: dace-fortran
+      run: PYTHONPATH="$PWD" uv run --no-sync python -c "import dace_fortran; dace_fortran.SDFGBuilder"
     - name: Ingest and optimize CloudSC
       working-directory: dace-fortran
       run: |
