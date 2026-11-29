@@ -451,6 +451,7 @@ class InsertExplicitCopies(ppl.Pass):
         outer_side_memlet = Memlet(data=outer.data, subset=copy.deepcopy(outer_subset))
         outer_side_memlet.dynamic = outer_memlet.dynamic
         outer_side_memlet.wcr = outer_memlet.wcr
+        outer_side_memlet.wcr_nonatomic = outer_memlet.wcr_nonatomic
         # When the memlet already names both sides that mapping IS the copy -- deriving from the
         # outer subset instead silently retargets the write.
         if stage_in:

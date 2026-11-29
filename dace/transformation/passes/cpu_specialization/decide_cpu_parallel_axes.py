@@ -818,28 +818,32 @@ def contiguous_indexing_axis(state: SDFGState, entry: nodes.MapEntry, indexing: 
     stride, since an extent may be one), when the top-level SDFG's
     thread count sizes its stripes; else ``None``. Sharing it out whole walks the reduced axes across the
     contiguous one: a column argmax reading ``h[i0, i1]`` down each column ``i1``."""
+    from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
     from dace.transformation.passes.minimize_stride_permutation import (  # Avoid an import cycle
         UndecidableStride,
         score_indexed_strides,
         stride_difference_sign,
     )
 
+    # Ingestion declares the thread count, and pruning drops it again while nothing reads it; a nested SDFG would
+    # need it mapped in
+    if state.sdfg.parent_sdfg is None:
+        SupplyNumThreads().apply_pass(state.sdfg, {})
     if symbolic.NUM_THREADS_SYMBOL not in state.sdfg.symbols:
         return None
     params = entry.map.params
     body = state.scope_subgraph(entry, include_entry=True, include_exit=True)
     scores = score_indexed_strides(body.edges(), state.sdfg, params)
+
+    def finer(p: str, r: str) -> bool:
+        # A tie on the smallest stride (both read a vector contiguously) goes to the sum over all accesses: kmeans'
+        # ``onehot[i0, i1]`` is contiguous in ``i1`` and ``nclusters`` apart in ``i0``, beside ``labels[i0]``
+        if scores[p][0] != scores[r][0]:
+            return stride_difference_sign(scores[p][0], scores[r][0]) <= 0
+        return scores[p][1] != scores[r][1] and stride_difference_sign(scores[p][1], scores[r][1]) < 0
+
     try:
-        axes = [
-            p
-            for p in params
-            if p in indexing
-            and all(
-                scores[p][0] != scores[r][0] and stride_difference_sign(scores[p][0], scores[r][0]) <= 0
-                for r in params
-                if r not in indexing
-            )
-        ]
+        axes = [p for p in params if p in indexing and all(finer(p, r) for r in params if r not in indexing)]
     except UndecidableStride:
         return None
     return axes[-1] if axes else None
@@ -884,6 +888,16 @@ def stripe_inside_reduced_axes(
     stripes.map.schedule = schedule
     stripes.map.collapse = len(indexing)
     inner.map.schedule = dtypes.ScheduleType.Sequential
+    # The stripes cut ``axis`` into disjoint ranges, so a fold into an element the indexing axes name has one writer
+    owned = [
+        edge
+        for edge in state.scope_subgraph(stripes, include_entry=False, include_exit=False).edges()
+        if edge.data.wcr is not None and owned_by_iteration(edge.data.subset, sorted(indexing))
+    ]
+    names = {edge.data.data for edge in owned}
+    for edge in owned + state.out_edges(state.exit_node(stripes)):
+        if edge.data.wcr is not None and edge.data.data in names:
+            edge.data.wcr_nonatomic = True
     return stripes
 
 

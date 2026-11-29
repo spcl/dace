@@ -286,6 +286,24 @@ def test_a_fold_into_an_element_its_iteration_owns_needs_no_atomic():
     np.testing.assert_allclose(xs, (X * X).sum(axis=1, keepdims=True), rtol=1e-12)
 
 
+# Reproducer: counts = sum(onehot, axis=0) shared its clusters out and walked the points inside, each thread writing a
+# column of onehot nclusters apart: the stride tie with labels[i0] refused the stripes, and so did the thread count
+# pruned before the decision (kmeans, L sweep Lg106 guillotined at 0.5x)
+def test_a_column_sum_beside_a_row_read_is_striped_along_the_columns():
+    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = kmeans.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    finalize_for_target(sdfg, "cpu")
+    stripes = [
+        node
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and any(p.startswith("tile_") for p in node.map.params)
+    ]
+    assert stripes, "the clusters are not cut into stripes walked inside the points"
+
+
 def test_only_an_element_per_iteration_counts_as_owned():
     assert owned_by_iteration(dace.subsets.Range.from_string("j + 1, i"), ["i", "j"])
     assert not owned_by_iteration(dace.subsets.Range.from_string("i + j, 0"), ["i", "j"]), "i + j repeats"
@@ -302,4 +320,5 @@ if __name__ == "__main__":
     test_an_output_the_reduced_walk_reads_keeps_accumulating_in_memory()
     test_a_contiguous_indexing_axis_is_shared_out_in_stripes_walked_inside_the_reduced_axis()
     test_a_fold_into_an_element_its_iteration_owns_needs_no_atomic()
+    test_a_column_sum_beside_a_row_read_is_striped_along_the_columns()
     test_only_an_element_per_iteration_counts_as_owned()
