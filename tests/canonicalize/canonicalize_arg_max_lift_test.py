@@ -1505,14 +1505,15 @@ def test_predicate_index_refuses_indirect_guard_read():
 def test_predicate_index_refuses_stale_seed_behind_a_prior_loop():
     """A LOOP sits between the ``j = -1`` seed and the matched loop and can rebind
     ``j`` to a value above the iteration range. The collected pre-loop binding is then
-    stale, so the seed check must refuse rather than trust it."""
+    stale, so the seed check must refuse rather than trust it. The prior loop stores
+    ``2 * k + 5``, which no lift takes (``k + 5`` is an index offset the lift now takes)."""
 
     @dace.program
     def stale_seed(a: dace.float64[N], b: dace.float64[2]):
         j = -1
         for k in range(N):
             if a[k] > 100.0:
-                j = k + 5
+                j = 2 * k + 5
         for i in range(N):
             if a[i] < 0.0:
                 j = i
@@ -1526,7 +1527,7 @@ def test_predicate_index_refuses_stale_seed_behind_a_prior_loop():
     n = 12
     a = np.abs(np.random.default_rng(3315).standard_normal(n)) + 1.0
     a[3] = 200.0
-    assert _run_s331(sdfg, a, n) == 8, "the live seed comes from the prior loop, not from -1"
+    assert _run_s331(sdfg, a, n) == 11, "the live seed comes from the prior loop, not from -1"
 
 
 def test_predicate_index_does_not_mutate_on_refusal():

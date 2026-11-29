@@ -733,6 +733,41 @@ def test_species_sort_canonicalizes_its_masked_argmin_and_keeps_the_first_tie():
 
 
 @dace.program
+def species_sort_from_one(
+    ratio: dace.float64[K, 6], order: dace.int64[K, 5], mask: dace.bool_[K, 6], zmin: dace.float64[K]
+):
+    """CloudSC's species sort as Fortran counts: species ``JN = 1..5``, column 0 unused."""
+    for m in range(5):
+        for k in range(K):
+            zmin[k] = 1e32
+        for n in range(1, 6):
+            for k in range(K):
+                if mask[k, n] and ratio[k, n] < zmin[k]:
+                    order[k, m] = n
+                    zmin[k] = ratio[k, n]
+        for k in range(K):
+            mask[k, order[k, m]] = False
+
+
+# Reproducer: the masked argmin took only idx = n, so after NormalizeLoopAndMapOrigin (order = n + 1) CloudSC's species
+# sort stayed a loop and its kinds test counted a fifth unknown loop (dace-fortran CI, cloudsc_fortran_kinds, 5b74516f70)
+def test_a_species_sort_from_one_lifts_its_masked_argmin():
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = species_sort_from_one.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    guards = [b for sd in sdfg.all_sdfgs_recursive() for b in sd.all_control_flow_blocks()]
+    assert not [b for b in guards if isinstance(b, ConditionalBlock)], "the guarded argmin loop must be lifted"
+    ratio = np.round(2 * np.random.default_rng(7).random((33, 6)))
+    order, mask, zmin = np.zeros((33, 5), dtype=np.int64), np.ones((33, 6), dtype=bool), np.zeros(33)
+    sdfg(ratio=ratio, order=order, mask=mask, zmin=zmin, K=33)
+    want_order, want_mask, want_zmin = sequential_species_sort(ratio[:, 1:])
+    assert np.array_equal(order, want_order + 1)
+    assert np.array_equal(mask[:, 1:], want_mask)
+    assert np.array_equal(zmin, want_zmin)
+
+
+@dace.program
 def masked_argmin_columns_inside(
     a: dace.float64[K, 6], mask: dace.bool_[K, 6], best: dace.float64[K], idx: dace.int32[K, 2]
 ):
@@ -836,6 +871,7 @@ if __name__ == "__main__":
     test_2d_non_strict_nest_lift_follows_the_loop_on_nan_data()
     test_a_scan_starting_at_the_seed_element_is_lifted()
     test_species_sort_canonicalizes_its_masked_argmin_and_keeps_the_first_tie()
+    test_a_species_sort_from_one_lifts_its_masked_argmin()
     test_masked_argmin_into_array_elements_matches_the_loop(masked_argmin_columns_inside, False, False, True)
     test_masked_argmin_into_array_elements_matches_the_loop(masked_argmin_columns_outside, False, False, True)
     test_masked_argmin_into_array_elements_matches_the_loop(masked_argmin_non_strict, True, False, True)

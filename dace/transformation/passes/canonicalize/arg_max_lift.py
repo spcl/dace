@@ -107,6 +107,7 @@ class MaskedArgReduction(NamedTuple):
     last_wins: bool
     start: Any
     end: Any
+    offset: Any = 0  # the branch stores ``i + offset`` as the index (a loop rebased to start at 0)
 
 
 class _Match(NamedTuple):
@@ -2283,10 +2284,11 @@ class ArgMaxLift(ppl.Pass):
         extents = self._box_extents(nest, set(names) | set(bindings))
         if extents is None:
             return None
-        writes = self.arg_writes(true_branch, loop.loop_variable, sdfg)
+        writes = self.arg_writes(true_branch, loop, sdfg, bindings)
         if writes is None:
             return None
-        carrier, carrier_subset, value, scratch, index, index_subset = writes
+        carrier, carrier_subset, value, scratch, index, index_subset, offset = writes
+        writes = writes[:-1]
         varying = {loop.loop_variable, *bindings}
         for element in (carrier_subset, index_subset):
             if any(rng[0] != rng[1] for rng in element.ranges) or self._names_in(*element.min_element()) & varying:
@@ -2327,6 +2329,7 @@ class ArgMaxLift(ppl.Pass):
             last_wins=self._resolve_last_wins(op_ast, True),
             start=extents[0][0],
             end=extents[0][1],
+            offset=offset,
         )
 
     def masked_compare(
@@ -2347,6 +2350,20 @@ class ArgMaxLift(ppl.Pass):
             return None
         return op_ast, gather, compare.comparators[0] if compare.left is gather else compare.left  # type: ignore[attr-defined]
 
+    @staticmethod
+    def bound(expr: str, bindings: dict[str, str]) -> str:
+        """``expr`` with every name ``bindings`` binds replaced by its expression, or ``expr`` when it does not parse."""
+        try:
+            parsed = symbolic.pystr_to_symbolic(expr)
+        except (TypeError, ValueError, SyntaxError):
+            return expr
+        if not isinstance(parsed, sympy.Basic):
+            return expr
+        names = {str(sym): sym for sym in parsed.free_symbols}
+        return symbolic.symstr(
+            parsed.subs({names[k]: symbolic.pystr_to_symbolic(v) for k, v in bindings.items() if k in names})
+        )
+
     def moves_with(self, element: subsets.Range, var: str, blocked: set[str]) -> bool:
         """Whether one dimension of ``element`` is ``var + c``, ``c`` free of ``var`` and ``blocked``."""
         for begin in element.min_element():
@@ -2356,10 +2373,11 @@ class ArgMaxLift(ppl.Pass):
         return False
 
     def arg_writes(
-        self, true_branch: ControlFlowBlock, var: str, sdfg: SDFG
-    ) -> tuple[str, subsets.Range, ast.expr, set[str], str, subsets.Range] | None:
-        """``(carrier, K, source[I], scratch, index, J)`` of a true branch that does exactly ``index[J] = var`` and
-        ``carrier[K] = source[I]``, or ``None``."""
+        self, true_branch: ControlFlowBlock, loop: LoopRegion, sdfg: SDFG, bindings: dict[str, str]
+    ) -> tuple[str, subsets.Range, ast.expr, set[str], str, subsets.Range, Any] | None:
+        """``(carrier, K, source[I], scratch, index, J, c)`` of a true branch that does exactly ``index[J] = i + c``
+        and ``carrier[K] = source[I]``, ``i`` the loop variable (or a name ``bindings`` binds to an expression of
+        it), or ``None``."""
         if any(e.data.assignments or not e.data.is_unconditional() for e in true_branch.all_interstate_edges()):
             return None
         state = self._extract_singleton_state(true_branch)
@@ -2374,15 +2392,20 @@ class ArgMaxLift(ppl.Pass):
             src = into[0].src
             if not isinstance(element, subsets.Range):
                 return None
+            stored = (
+                re.fullmatch(rf"{re.escape(into[0].src_conn)}\s*=\s*(.+)", src.code.as_string.strip())
+                if isinstance(src, nodes.Tasklet)
+                else None
+            )
+            offset = None if stored is None else self.loop_var_offset(self.bound(stored.group(1), bindings), loop)
             if (
-                isinstance(src, nodes.Tasklet)
+                offset is not None
                 and src.code.language == dtypes.Language.Python
                 and not src.side_effects
                 and not state.in_edges(src)
                 and state.out_degree(src) == 1
-                and re.fullmatch(rf"{re.escape(into[0].src_conn)}\s*=\s*{re.escape(var)}", src.code.as_string.strip())
             ):
-                index_write = (sink.data, element)
+                index_write = (sink.data, element, offset)
                 covered += 2
                 continue
             walked = self._copy_chain(state, sink, src, sdfg)
@@ -2463,7 +2486,8 @@ class ArgMaxLift(ppl.Pass):
             "arg_bind",
             dict.fromkeys(["__pick", "__src"]),
             dict.fromkeys(["__index", "__value"]),
-            f"if __pick != {sentinel}:\n    __index = __pick\n    __value = __src[{ast.unparse(kept)}]",
+            f"if __pick != {sentinel}:\n    __index = __pick + ({symbolic.symstr(m.offset)})\n"
+            f"    __value = __src[{ast.unparse(kept)}]",
         )
         bind_state.add_edge(
             bind_state.add_read(pick), None, bind, "__pick", mm.Memlet(data=pick, subset=copy.deepcopy(point))
