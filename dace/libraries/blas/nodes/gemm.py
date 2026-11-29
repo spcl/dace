@@ -693,10 +693,12 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
         c_offset = f"__i0 + __j0 * ({opt['ldc']})"
 
         def at(pointer: str, offset: str, const: str = "const ") -> str:
+            # A leading dimension may print as ``dace::math::pow`` (a double): the offset is an integer
+            offset = f"(int64_t)({offset})"
             # A complex call takes ``void *`` operands, which may arrive cast to another element type: step in bytes
             if complex_bytes is None:
                 return f"{pointer} + {offset}"
-            return f"({const}void *)(({const}char *)({pointer}) + ({offset}) * {complex_bytes})"
+            return f"({const}void *)(({const}char *)({pointer}) + {offset} * {complex_bytes})"
 
         tile = ExpandGemmOpenBLAS.MIN_TILE
         # One line: a reader (and the readable generator's tests) sees the whole call at once

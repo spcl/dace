@@ -22,6 +22,9 @@ carries nothing a map cannot.
 """
 
 import ast
+from typing import Any
+
+import sympy
 
 import dace
 from dace import SDFG, dtypes, symbolic
@@ -96,6 +99,33 @@ def scan_node(loop: LoopRegion) -> tuple[StateScan, StepSlice] | None:
     return None
 
 
+def declared_dtypes(expr: Any, sdfg: SDFG) -> Any:
+    """``expr`` with each free symbol whose dtype is not the one ``sdfg`` declares replaced by one that is: a loop bound
+    re-parsed from its text can come back from SymPy's cache at another dtype (``N`` as ``int``, not ``int64``)."""
+    expr = symbolic.pystr_to_symbolic(expr)
+    if not isinstance(expr, sympy.Basic):
+        return expr
+    wrong = [sym for sym in expr.free_symbols if str(sym) in sdfg.symbols and sym.dtype != sdfg.symbols[str(sym)]]
+    if not wrong:
+        return expr
+    # The instance an array shape holds keeps the declared assumptions too
+    shapes = {
+        str(sym): sym
+        for desc in sdfg.arrays.values()
+        for dim in desc.shape
+        if isinstance(dim, sympy.Basic)
+        for sym in dim.free_symbols
+    }
+
+    def declared(sym: sympy.Symbol) -> sympy.Symbol:
+        dtype = sdfg.symbols[str(sym)]
+        shaped = shapes.get(str(sym))
+        return shaped if shaped is not None and shaped.dtype == dtype else symbolic.symbol(str(sym), dtype)
+
+    # ``subs`` sees same-named symbols as equal and keeps the stale one; ``xreplace`` swaps the instance
+    return expr.xreplace({sym: declared(sym) for sym in wrong})
+
+
 def lift(loop: LoopRegion, node: StateScan, found: StepSlice) -> None:
     """Replace ``loop``'s carried state by ``node``, in a state in front of it."""
     sdfg = loop.sdfg
@@ -110,8 +140,9 @@ def lift(loop: LoopRegion, node: StateScan, found: StepSlice) -> None:
     node.step = step_sdfg(loop, found)
     node.state = found.symbol
     node.iterate = loop.loop_variable
-    node.begin = begin
-    node.end = end
+    node.begin = declared_dtypes(begin, sdfg)
+    node.end = declared_dtypes(end, sdfg)
+    node.count = declared_dtypes(node.count, sdfg)
     scan_state.add_node(node)
     # the program may have an array named like the connector, which validation refuses
     conn = sdfg.find_new_symbol("out")

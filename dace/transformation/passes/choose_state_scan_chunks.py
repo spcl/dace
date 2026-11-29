@@ -44,7 +44,15 @@ def capped(node: StateScan, target: int):
     bound = symbolic.int_ceil(span, MIN_CHUNK_ITERATIONS)
     if node.kind is StateScanKind.FINITE:
         bound = sympy.Min(bound, symbolic.int_floor(MAX_TABLE_ENTRIES, symbolic.pystr_to_symbolic(node.count)))
-    return sympy.Min(target, sympy.Max(2, bound))
+    chunks = sympy.Min(target, sympy.Max(2, bound))
+    # SymPy's construction cache can hand back an equal expression over a same-named symbol of another dtype: put the
+    # node's own instances back (``xreplace``; ``subs`` sees the two as equal and keeps the stale one)
+    own = {
+        str(sym): sym
+        for expr in (node.begin, node.end, node.count)
+        for sym in symbolic.pystr_to_symbolic(expr).free_symbols
+    }
+    return chunks.xreplace({sym: own[str(sym)] for sym in chunks.free_symbols if str(sym) in own})
 
 
 def inside_map(state: SDFGState, node: StateScan) -> bool:

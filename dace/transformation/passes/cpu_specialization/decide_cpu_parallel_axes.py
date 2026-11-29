@@ -731,7 +731,8 @@ def share_out_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: s
     order = [p for p in entry.map.params if p in indexing] + [p for p in entry.map.params if p not in indexing]
     inverted = small_indexing_axes(state, entry, indexing)
     distinct = [] if inverted else injective_scatters(state, entry, indexing)
-    axis = None if inverted else contiguous_indexing_axis(state, entry, indexing)
+    # An injective scatter keeps the plain split, which writes it without atomics (``mark_nonatomic`` below)
+    axis = None if inverted or distinct else contiguous_indexing_axis(state, entry, indexing)
     if axis is not None:
         return stripe_inside_reduced_axes(state, entry, indexing, axis)
     if order != entry.map.params:

@@ -2,6 +2,10 @@
 """ChooseStateScanChunks gives a top-level StateScan the chunk count of the target machine, built from the node's own
 symbols."""
 
+import pathlib
+import subprocess
+import sys
+
 import numpy as np
 
 import dace
@@ -49,5 +53,20 @@ def test_the_chunk_count_keeps_the_dtype_of_the_extent_it_reads():
     np.testing.assert_array_equal(counts, want)
 
 
+# Reproducer: another test module's int32 ``N`` (a module-level ``dace.symbol("N")``) came back from SymPy's construction
+# cache inside the chunk count and the loop bound, so the count read ``N`` as ``int`` (CI General Tests, 86d06d8388)
+def test_a_same_named_int32_symbol_built_first_does_not_retype_the_chunk_count():
+    # A fresh interpreter, where another module's ``a: dace.float64[N]`` (``N`` the default int32) comes first
+    script = (
+        "import dace; dace.float64[dace.symbol('N')]; "
+        "import tests.passes.choose_state_scan_chunks_test as t; "
+        "t.test_the_chunk_count_keeps_the_dtype_of_the_extent_it_reads()"
+    )
+    root = pathlib.Path(__file__).resolve().parents[2]
+    done = subprocess.run([sys.executable, "-c", script], cwd=root, capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr[-2000:]
+
+
 if __name__ == "__main__":
     test_the_chunk_count_keeps_the_dtype_of_the_extent_it_reads()
+    test_a_same_named_int32_symbol_built_first_does_not_retype_the_chunk_count()
