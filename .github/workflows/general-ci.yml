@@ -166,10 +166,11 @@ jobs:
     - name: Build the HLFIR bridge
       run: uv run --no-sync python -c "import dace_fortran; dace_fortran.SDFGBuilder"
     - name: Ingest and optimize CloudSC
+      working-directory: dace-fortran
       run: |
         export NOSTATUSBAR=1
         export DACE_cache=unique
-        PYTHONPATH=dace-fortran uv run --no-sync python - <<'PY'
+        PYTHONPATH="$PWD" uv run --no-sync python - <<'PY'
         import dace_fortran
         from dace_fortran.pipelines import assert_parallelized, num_loops, optimize
         from samples.cloudsc_monolith import MAX_MAPS, SEQUENTIAL_LOOPS, SOURCE
