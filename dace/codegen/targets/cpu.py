@@ -4040,19 +4040,52 @@ class CPUCodeGen(TargetCodeGenerator):
                 CPUCodeGen._range_private_locals(stmt.body, types)
         return types
 
-    def _range_private_params(self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, index: str) -> list[str]:
+    def range_private_params(
+        self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, index: str, counter: str | None = None
+    ) -> list[str]:
         """Declarations of the parameters of ``node`` at the linear iteration ``index`` of its range, the last
-        parameter running fastest."""
+        parameter running fastest. With ``counter``, the positions are the counters
+        :meth:`range_private_odometer` steps, which the loop advances first."""
         lines, stride = [], ""
         sizes = node.map.range.size(for_codegen=True)
-        for var, (begin, end, step), size, ctype in reversed(
-            list(zip(node.map.params, node.map.range, sizes, self.map_loop_ctypes(sdfg, state, node)))
+        for d, (var, (begin, end, step), size, ctype) in reversed(
+            list(enumerate(zip(node.map.params, node.map.range, sizes, self.map_loop_ctypes(sdfg, state, node))))
         ):
             ctype = "int64_t" if ctype == "auto" else ctype
-            position = f"({index}{stride})" if len(sizes) == 1 else f"(({index}{stride}) % ({cpp.sym2cpp(size)}))"
+            if counter is not None:
+                position = f"{counter}{d}"
+            elif d == 0:
+                # the slowest position is below its extent: the linear index is below the trip count
+                position = f"({index}{stride})"
+            else:
+                position = f"(({index}{stride}) % ({cpp.sym2cpp(size)}))"
             lines.append(f"const {ctype} {var} = {cpp.sym2cpp(begin)} + {cpp.sym2cpp(step)} * {position};")
             stride += f" / ({cpp.sym2cpp(size)})"
+        if counter is not None:
+            lines.append(self.range_private_odometer(node, counter)[1])
         return lines[::-1]
+
+    @staticmethod
+    def range_private_odometer(
+        node: nodes.MapEntry, counter: str, first: str = "", last: str = ""
+    ) -> tuple[list[str], str]:
+        """``(declarations, step)`` of the positions of ``node``'s parameters over consecutive linear iterations from
+        ``first``: one division per parameter before the loop, then the step atop each iteration carries the last
+        position into the earlier ones, where the delinearization costs a division per parameter per iteration
+        (two 64-bit divisions per pixel of a histogram). The last position starts one below, as the step comes
+        first. An empty chunk ``[first, last)`` divides by nothing: an extent may be zero."""
+        sizes = [cpp.sym2cpp(size) for size in node.map.range.size(for_codegen=True)]
+        final = len(sizes) - 1
+        declarations, stride = [], ""
+        for d in reversed(range(len(sizes))):
+            position = f"({first}{stride})" if d == 0 else f"(({first}{stride}) % ({sizes[d]}))"
+            start = f"({first} < {last}) ? {position} : 0"
+            declarations.append(f"int64_t {counter}{d} = ({start}){' - 1' if d == final else ''};")
+            stride += f" / ({sizes[d]})"
+        step = f"++{counter}0;"
+        for d in range(1, len(sizes)):
+            step = f"if (++{counter}{d} == ({sizes[d]})) {{ {counter}{d} = 0; {step} }}"
+        return declarations[::-1], step
 
     def _open_range_private(
         self,
@@ -4145,7 +4178,7 @@ class CPUCodeGen(TargetCodeGenerator):
             ]
         # The rows one iteration writes: its parameters at ``{prefix}_k``, then ``lo``, ``hi`` and the update count
         visit = [
-            *self._range_private_params(sdfg, state, node, f"{prefix}_k"),
+            *self.range_private_params(sdfg, state, node, f"{prefix}_k"),
             f"int64_t {prefix}_lo[{g}], {prefix}_hi[{g}], {prefix}_n[{g}];",
         ]
         for i, sites in enumerate(groups):
@@ -4211,7 +4244,7 @@ class CPUCodeGen(TargetCodeGenerator):
             f"for (int64_t {p}_k = {p}_order.first({p}_t, {p}_T); {p}_k < {p}_order.first({p}_t + 1, {p}_T); "
             f"++{p}_k) {{",
             f"const int64_t {p}_i = {p}_order[{p}_k];",
-            *self._range_private_params(sdfg, state, node, f"{p}_i"),
+            *self.range_private_params(sdfg, state, node, f"{p}_i"),
         ]
         return "\n".join(lines + ["{"] * (len(node.map.params) - 1))
 
@@ -4262,7 +4295,7 @@ class CPUCodeGen(TargetCodeGenerator):
     ) -> list[str]:
         """The body of the index pre-pass over iteration ``{p}_j``: the map's parameters at that iteration, then
         every write site's index computation folding its row into ``{p}_lo``, ``{p}_hi`` and ``{p}_cnt``."""
-        lines = self._range_private_params(sdfg, state, node, f"{p}_j")
+        lines = self.range_private_params(sdfg, state, node, f"{p}_j", f"{p}_d")
         for i, sites in enumerate(groups):
             lo, hi, count = f"{p}_lo[{i}]", f"{p}_hi[{i}]", f"{p}_cnt[{i}]"
             row = (
@@ -4397,6 +4430,7 @@ class CPUCodeGen(TargetCodeGenerator):
         prepass = [
             f"int64_t {p}_lo[{g}], {p}_hi[{g}], {p}_cnt[{g}];",
             *[f"{p}_lo[{i}] = INT64_MAX; {p}_hi[{i}] = INT64_MIN; {p}_cnt[{i}] = 0;" for i in range(g)],
+            *self.range_private_odometer(node, f"{p}_d", f"{p}_first", f"{p}_last")[0],
             f"for (int64_t {p}_j = {p}_first; {p}_j < {p}_last; ++{p}_j) {{",
             *self.range_private_prepass(sdfg, state, node, groups, p),
             "}",
@@ -4489,8 +4523,9 @@ class CPUCodeGen(TargetCodeGenerator):
         """The body loop of a standalone range-privatized map: the same chunk the pre-pass visited."""
         p = plan["prefix"]
         lines = [
+            *self.range_private_odometer(node, f"{p}_c", f"{p}_first", f"{p}_last")[0],
             f"for (int64_t {p}_k = {p}_first; {p}_k < {p}_last; ++{p}_k) {{",
-            *self._range_private_params(sdfg, state, node, f"{p}_k"),
+            *self.range_private_params(sdfg, state, node, f"{p}_k", f"{p}_c"),
         ]
         return "\n".join(lines + ["{"] * (len(node.map.params) - 1))
 

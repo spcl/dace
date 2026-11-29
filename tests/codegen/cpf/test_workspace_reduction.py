@@ -28,21 +28,30 @@ def cpf_ws_histogram(img: dace.uint16[H, W], out: dace.int64[B]):
     out[:] = hist * 2
 
 
-# Reproducer: range privatization refused the clamped bin (two definitions of b) and the pixel copy named by its
-# destination, so every pixel took an atomic on shared bins, 0.18x numba (histogram_equalization, L sweep 927096)
-def test_a_workspace_histogram_reduces_into_per_thread_copies():
-    sdfg = cpf_ws_histogram.to_sdfg(simplify=True)
-    sdfg.name = "cpf_ws_histogram"
+@dace.program
+def cpf_ws_histogram_2d(img: dace.uint16[H, W], out: dace.int64[B]):
+    hist = np.zeros(B, np.int64)
+    for i in range(H):
+        for j in range(W):
+            b = img[i, j] - 0
+            if b > B - 1:
+                b = B - 1
+            hist[b] = hist[b] + 1
+    out[:] = hist * 2
+
+
+def render_histogram(program: dace.frontend.python.parser.DaceProgram):
+    sdfg = program.to_sdfg(simplify=True)
+    sdfg.name = program.name
     canonicalize(sdfg, target="cpu")
     finalize_for_target(sdfg, "cpu")
     signature = EntrySignature(
         order=("img", "out", "H", "W", "B", *WORKSPACE), workspace=WORKSPACE[0], workspace_size=WORKSPACE[1]
     )
-    result = render(sdfg, language="c", signature=signature)
+    return sdfg, render(sdfg, language="c", signature=signature)
 
-    assert "reduction(+:" in result.code or "range-private" in result.code, result.code
 
-    h, w, bins = 150, 130, 64
+def run_histogram(sdfg: dace.SDFG, result, h: int, w: int, bins: int) -> None:
     img = np.random.default_rng(9).integers(0, bins, (h, w)).astype(np.uint16)
     out = np.zeros(bins, np.int64)
     needed = max(64, int(eval(result.workspace_bytes, {"H": h, "W": w, "B": bins})))  # noqa: S307 -- the renderer's expression
@@ -57,5 +66,25 @@ def test_a_workspace_histogram_reduces_into_per_thread_copies():
     np.testing.assert_array_equal(out, 2 * np.bincount(img.ravel(), minlength=bins))
 
 
+# Reproducer: range privatization refused the clamped bin (two definitions of b) and the pixel copy named by its
+# destination, so every pixel took an atomic on shared bins, 0.18x numba (histogram_equalization, L sweep 927096)
+def test_a_workspace_histogram_reduces_into_per_thread_copies():
+    sdfg, result = render_histogram(cpf_ws_histogram)
+    assert "reduction(+:" in result.code or "range-private" in result.code, result.code
+    run_histogram(sdfg, result, 150, 130, 64)
+
+
+# Reproducer: every pixel of a range-private chunk recovered its row and column with two 64-bit divisions, in the
+# pre-pass and again in the body, 0.40x numba (histogram_equalization, L recheck 927127)
+def test_a_range_private_chunk_steps_its_indices_without_dividing():
+    sdfg, result = render_histogram(cpf_ws_histogram_2d)
+    assert "range-private" in result.code, result.code
+    divisions = [line.strip() for line in result.code.splitlines() if "% (W)" in line]
+    assert divisions and all(line.startswith("int64_t __rp") for line in divisions), divisions
+    # 37 x 53 pixels: the thread chunks start inside rows, so the carry crosses a row in every chunk
+    run_histogram(sdfg, result, 37, 53, 64)
+
+
 if __name__ == "__main__":
     test_a_workspace_histogram_reduces_into_per_thread_copies()
+    test_a_range_private_chunk_steps_its_indices_without_dividing()

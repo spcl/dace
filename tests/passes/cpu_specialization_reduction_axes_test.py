@@ -12,7 +12,10 @@ import dace
 from dace import dtypes, symbolic
 from dace.sdfg import nodes
 from dace.symbolic import Scale
-from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
+    DecideCpuParallelAxes,
+    owned_by_iteration,
+)
 
 N = 64
 
@@ -227,6 +230,69 @@ def test_a_contiguous_indexing_axis_is_shared_out_in_stripes_walked_inside_the_r
     np.testing.assert_allclose(m, np.abs(h).max(axis=0))
 
 
+npoints, dim, nclusters, niter = (
+    dace.symbol(name, dace.int64, positive=True) for name in ("npoints", "dim", "nclusters", "niter")
+)
+
+
+@dace.program
+def kmeans(X: dace.float64[npoints, dim], centroids: dace.float64[nclusters, dim], xs: dace.float64[npoints, 1]):
+    """HPCAgent-Bench's kmeans as its numpy translator spells it, with ``x_sqnorm`` returned in ``xs``."""
+    ids = np.arange(nclusters)
+    squares = X * X
+    sums = np.empty((npoints, 1), squares.dtype)
+    for k in range(npoints):
+        sums[k, 0] = 0
+        for j in range(dim):
+            sums[k, 0] = sums[k, 0] + squares[k, j]
+    x_sqnorm = sums
+    for iteration in range(niter):
+        c_sqnorm = np.sum(centroids * centroids, axis=1)
+        dist = x_sqnorm - 2.0 * (X @ centroids.T) + c_sqnorm[None, :]
+        labels = np.empty((npoints,), np.int64)
+        for k in range(npoints):
+            best = dist[k, 0]
+            labels[k] = 0
+            for j in range(1, nclusters):
+                if dist[k, j] < best:
+                    best = dist[k, j]
+                    labels[k] = j
+        onehot = (labels[:, None] == ids[None, :]).astype(X.dtype)
+        counts = np.empty((nclusters,), onehot.dtype)
+        for c in range(nclusters):
+            counts[c] = 0
+            for k in range(npoints):
+                counts[c] = counts[c] + onehot[k, c]
+        centroids[:] = onehot.T @ X / np.maximum(counts[:, None], 1.0)
+    xs[:] = x_sqnorm
+
+
+# Reproducer: the walk over j folded into x_sqnorm[k] through an omp atomic although the map over k gives every
+# element to one thread (kmeans, L recheck 927127)
+def test_a_fold_into_an_element_its_iteration_owns_needs_no_atomic():
+    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = kmeans.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    finalize_for_target(sdfg, "cpu")
+    code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    assert "reduce_atomic" not in code, "every element of x_sqnorm has one writing iteration of the parallel map"
+
+    rng = np.random.default_rng(20261129)
+    X, centroids = rng.random((300, 5)), rng.random((4, 5))
+    xs = np.zeros((300, 1))
+    sdfg(X=X, centroids=centroids, xs=xs, npoints=300, dim=5, nclusters=4, niter=2)
+    np.testing.assert_allclose(xs, (X * X).sum(axis=1, keepdims=True), rtol=1e-12)
+
+
+def test_only_an_element_per_iteration_counts_as_owned():
+    assert owned_by_iteration(dace.subsets.Range.from_string("j + 1, i"), ["i", "j"])
+    assert not owned_by_iteration(dace.subsets.Range.from_string("i + j, 0"), ["i", "j"]), "i + j repeats"
+    assert not owned_by_iteration(dace.subsets.Range.from_string("0, i"), ["i", "j"]), "every j writes s[0, i]"
+    assert not owned_by_iteration(dace.subsets.Range.from_string("i, 0:4"), ["i"]), "a row, not an element"
+
+
 if __name__ == "__main__":
     test_the_reduced_axis_becomes_an_inner_sequential_loop_and_the_write_needs_no_atomic()
     test_every_indexing_axis_is_shared_out_in_one_collapsed_map()
@@ -235,3 +301,5 @@ if __name__ == "__main__":
     test_the_reduced_walk_accumulates_in_a_register_and_resolves_into_the_output_once()
     test_an_output_the_reduced_walk_reads_keeps_accumulating_in_memory()
     test_a_contiguous_indexing_axis_is_shared_out_in_stripes_walked_inside_the_reduced_axis()
+    test_a_fold_into_an_element_its_iteration_owns_needs_no_atomic()
+    test_only_an_element_per_iteration_counts_as_owned()

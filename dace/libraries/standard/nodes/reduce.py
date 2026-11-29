@@ -594,6 +594,64 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
             cut -= 1
         return raxes[cut:]
 
+    #: How the output element ``{a}`` takes in the input element ``{x}`` in the column form, valid C and C++; min and
+    #: max order NaN as ``std::min`` / ``std::max`` do, as the ``dace::reduce`` entries do.
+    COLUMN_FOLDS = {
+        dtypes.ReductionType.Sum: "{a} + {x}",
+        dtypes.ReductionType.Product: "{a} * {x}",
+        dtypes.ReductionType.Min: "((({T}){x}) < {a}) ? (({T}){x}) : {a}",
+        dtypes.ReductionType.Max: "({a} < (({T}){x})) ? (({T}){x}) : {a}",
+    }
+
+    #: Output elements per block of the column form: eight cache lines of doubles, one block per thread at a time.
+    COLUMN_BLOCK = 64
+
+    @staticmethod
+    def column_code(node: "Reduce", inedge, outedge, input_data, output_data, redtype) -> str | None:
+        """The column form of a partial reduction, or ``None`` where it does not apply.
+
+        Reducing the strided axes of ``in[r, o]`` into a contiguous ``out[o]`` one output element at a time walks a
+        column per element, a cache line per input. The column form interchanges the loops: per block of outputs, the
+        reduced axes in order outside and the kept axis contiguous inside, so every input line is read whole and the
+        fold vectorizes across outputs. It applies to one kept axis of unit input stride, reduced axes that are one
+        strided walk, and a sum, product, min or max.
+        """
+        if redtype not in ExpandReduceOpenMP.COLUMN_FOLDS:
+            return None
+        if numpy.issubdtype(output_data.dtype.type, numpy.complexfloating):
+            return None
+        subset = inedge.data.subset
+        input_dims = len(subset)
+        axes = node.axes if node.axes is not None else list(range(input_dims))
+        sizes = subset.size()
+        kept = [i for i in range(input_dims) if i not in axes and sizes[i] != 1]
+        raxes = sorted(a for a in axes if sizes[a] != 1)
+        if len(kept) != 1 or not raxes:
+            return None
+        (axis,) = kept
+        strides = {a: input_data.strides[a] * subset[a][2] for a in range(input_dims)}
+        group = ExpandReduceOpenMP.contiguous_tail(raxes, {a: sizes[a] for a in raxes}, strides)
+        if len(group) != len(raxes) or simplify(strides[axis] - 1) != 0 or simplify(strides[group[-1]] - 1) == 0:
+            return None
+        out_dims = [i for i, size in enumerate(outedge.data.subset.size()) if size != 1]
+        if len(out_dims) != 1:
+            return None
+        out_stride = sym2cpp(output_data.strides[out_dims[0]] * outedge.data.subset[out_dims[0]][2])
+        count = sym2cpp(functools.reduce(lambda a, b: a * b, [sizes[a] for a in group], 1))
+        width = sym2cpp(sizes[axis])
+        block = ExpandReduceOpenMP.COLUMN_BLOCK
+        out = f"{_OUT}[_o * {out_stride}]"
+        fold = ExpandReduceOpenMP.COLUMN_FOLDS[redtype].format(
+            a=out, x=f"{_IN}[_r * {sym2cpp(strides[group[-1]])} + _o]", T=output_data.dtype.ctype
+        )
+        code = f"for (long _b = 0; _b < {width}; _b += {block}) {{\n"
+        code += f"const long _e = (_b + {block} < {width}) ? (_b + {block}) : {width};\n"
+        if node.identity is not None:
+            code += f"for (long _o = _b; _o < _e; ++_o) {out} = {sym2cpp(node.identity)};\n"
+        code += f"for (long _r = 0; _r < {count}; ++_r) {{\n#pragma omp simd\n"
+        code += f"for (long _o = _b; _o < _e; ++_o) {out} = {fold};\n"
+        return code + "}\n}\n"
+
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         node.validate(sdfg, state)
@@ -670,6 +728,23 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
 
         def collapse_clause(ndims):
             return "collapse(%d) " % ndims if ndims > 1 else ""
+
+        columns = ExpandReduceOpenMP.column_code(node, inedge, outedge, input_data, output_data, redtype)
+        if columns is not None:
+            if not reentered:
+                columns = "#pragma omp parallel for schedule(static)\n" + columns
+            tnode = dace.nodes.Tasklet(
+                "reduce",
+                {_IN: dace.pointer(input_data.dtype)},
+                {_OUT: dace.pointer(output_data.dtype)},
+                columns,
+                language=dace.Language.CPP,
+            )
+            inedge._dst_conn = _IN
+            outedge._src_conn = _OUT
+            node.add_in_connector(_IN)
+            node.add_out_connector(_OUT)
+            return tnode
 
         # Output loops carry a partial reduction's parallelism; ``collapse(1)`` is the no-op default.
         code = ""

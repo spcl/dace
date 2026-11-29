@@ -452,6 +452,43 @@ def test_a_full_reduction_into_an_element_of_a_matrix_keeps_the_element():
     assert np.allclose(out, (a * a).sum(axis=1, keepdims=True)), out
 
 
+# Reproducer: a Reduce without identity folds into its zero fill, ordered by an empty edge the fusion dropped with the
+# Reduce, so the fill ran after the accumulation and x_sqnorm came out zero (kmeans, L recheck 927127)
+def test_a_reduction_folding_into_an_earlier_fill_stays_after_it():
+    n, m = 6, 5
+    sdfg = dace.SDFG("reduce_after_its_fill")
+    sdfg.add_array("a", (N, M), dace.float64)
+    sdfg.add_array("out", (N, 1), dace.float64)
+    sdfg.add_transient("tmp", (1, M), dace.float64)
+
+    state = sdfg.add_state()
+    ome, omx = state.add_map("rows", dict(b="0:N"))
+    fill = state.add_tasklet("fill", {}, {"o"}, "o = 0")
+    out = state.add_write("out")
+    state.add_nedge(ome, fill, dace.Memlet())
+    ime, imx = state.add_map("cols", dict(j="0:M"))
+    square = state.add_tasklet("square", {"inp"}, {"o"}, "o = inp * inp")
+    tmp = state.add_access("tmp")
+    state.add_memlet_path(state.add_read("a"), ome, ime, square, dst_conn="inp", memlet=dace.Memlet("a[b, j]"))
+    state.add_memlet_path(square, imx, tmp, src_conn="o", memlet=dace.Memlet("tmp[0, j]"))
+    red = state.add_reduce("lambda x, y: x + y", [0, 1], identity=None)
+    state.add_edge(tmp, None, red, None, dace.Memlet("tmp[0, 0:M]"))
+    state.add_nedge(fill, red, dace.Memlet())
+    state.add_memlet_path(red, omx, out, memlet=dace.Memlet("out[b, 0]", wcr="lambda x, y: x + y"))
+    state.add_memlet_path(fill, omx, out, src_conn="o", memlet=dace.Memlet("out[b, 0]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
+    sdfg.validate()
+    (inner,) = [n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry) and n.map.label == "cols"]
+    assert fill in state.predecessors(inner), "the fill no longer precedes the fused accumulation"
+
+    a = np.random.default_rng(20261129).random((n, m))
+    result = np.full((n, 1), 7.0)
+    sdfg(a=a.copy(), out=result, N=n, M=m)
+    assert np.allclose(result, (a * a).sum(axis=1, keepdims=True)), result
+
+
 def test_a_reduction_written_straight_into_the_outer_map_exit_fuses():
     """``InlineSDFG`` drops the access node between a Reduce and the scope exit, so a per-block
     ``out[4b:4b+4] = (A[4b:4b+4] * A[4b:4b+4]).sum(1)`` reaches fusion as ``Reduce -> MapExit``.
@@ -655,6 +692,7 @@ if __name__ == "__main__":
     test_a_second_body_tasklet_does_not_break_the_match()
     test_a_reduction_inside_an_outer_map_is_reinitialized_every_outer_iteration()
     test_a_full_reduction_into_an_element_of_a_matrix_keeps_the_element()
+    test_a_reduction_folding_into_an_earlier_fill_stays_after_it()
     test_a_reduction_written_straight_into_the_outer_map_exit_fuses()
     test_a_write_beside_the_blocks_past_their_tiles_still_initializes_once()
     test_a_reduction_into_an_offset_slice_keeps_the_offset()

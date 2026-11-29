@@ -663,6 +663,52 @@ def mark_nonatomic(state: SDFGState, entry: nodes.MapEntry, scatters: list[tuple
                     edge.data.wcr_nonatomic = True
 
 
+def owned_by_iteration(subset: subsets.Subset, params: list[str]) -> bool:
+    """Whether ``subset`` is one element, distinct per iteration of the map over ``params``: every parameter is, plus
+    a term free of parameters, the index of a dimension of its own, and the other dimensions name no parameter."""
+    owners: list[str] = []
+    for begin, end, step in subset.ndrange():
+        if symbolic.simplify(begin - end) != 0:
+            return False
+        index = symbolic.pystr_to_symbolic(begin)
+        named = [s for s in index.free_symbols if str(s) in params]
+        if not named:
+            continue
+        rest = symbolic.simplify(index - named[0])
+        if len(named) != 1 or any(str(s) in params for s in rest.free_symbols):
+            return False
+        owners.append(str(named[0]))
+    return sorted(owners) == sorted(params)
+
+
+def mark_owned_folds_nonatomic(state: SDFGState, entry: nodes.MapEntry) -> None:
+    """Marks non-atomic the folds inside the parallel map ``entry`` into outputs each iteration owns
+    (:func:`owned_by_iteration`): kmeans' ``x_sqnorm[i] += X[i, j] ** 2`` walks ``j`` inside the map over ``i`` on one
+    thread, so no other thread updates ``x_sqnorm[i]``. :func:`reduction_output_params` splits nothing off such a
+    map, as no axis is reduced."""
+    exit_node = state.exit_node(entry)
+    owned = [
+        edge
+        for edge in state.in_edges(exit_node)
+        if not edge.data.is_empty()
+        and edge.data.wcr is not None
+        and owned_by_iteration(edge.data.subset, entry.map.params)
+    ]
+    names = {edge.data.data for edge in owned}
+    if not names:
+        return
+    for edge in state.out_edges(exit_node):
+        if edge.data.wcr is not None and edge.data.data in names:
+            edge.data.wcr_nonatomic = True
+    for edge in state.scope_subgraph(entry, include_entry=False, include_exit=False).edges():
+        if edge.data.wcr is not None and edge.data.data in names:
+            edge.data.wcr_nonatomic = True
+    scatters = [(state.memlet_path(edge)[0].src, state.memlet_path(edge)[0].src_conn, edge.data.data) for edge in owned]
+    mark_nonatomic(state, entry, [s for s in scatters if isinstance(s[0], nodes.NestedSDFG)])
+    for edge in owned:
+        edge.data.wcr_nonatomic = True
+
+
 def small_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> bool:
     """Whether every axis indexing ``entry``'s reduced outputs is SMALL and some reduced axis is not: sharing the
     indexing axes out would leave the threads idle."""
@@ -1010,6 +1056,7 @@ class DecideCpuParallelAxes(ppl.Pass):
         reason = sequential_reason(state, node, count, facts)
         if reason is None:
             node.map.schedule = dtypes.ScheduleType.CPU_Multicore
+            mark_owned_folds_nonatomic(state, node)
             share_out_past_leading_segments(state, node, facts)
             return True, reshaped
         note_sequential(state, node, reason)

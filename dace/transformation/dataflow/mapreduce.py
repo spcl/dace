@@ -140,8 +140,28 @@ class MapReduceFusion(pm.SingleStateTransformation):
         axes = reduce_node.axes or list(range(len(input_edge.data.subset)))
         array_edge = graph.out_edges(reduce_node)[0]
 
+        # The fused map takes the removed nodes' ordering: a Reduce without identity folds into what an earlier
+        # write (its zero fill) left, ordered by an empty edge only
+        tmap_entry = graph.entry_node(tmap_exit)
+        before = [
+            e.src
+            for n in nodes_to_remove
+            for e in graph.in_edges(n)
+            if e.data.is_empty() and e.src not in nodes_to_remove
+        ]
+        after = [
+            e.dst
+            for n in nodes_to_remove
+            for e in graph.out_edges(n)
+            if e.data.is_empty() and e.dst not in nodes_to_remove
+        ]
+
         # Delete relevant edges and nodes
         graph.remove_nodes_from(nodes_to_remove)
+        for src in dict.fromkeys(before):
+            graph.add_nedge(src, tmap_entry, Memlet())
+        for dst in dict.fromkeys(after):
+            graph.add_nedge(tmap_exit, dst, Memlet())
 
         # Delete relevant data descriptors
         for node in set(nodes_to_remove):
@@ -196,7 +216,6 @@ class MapReduceFusion(pm.SingleStateTransformation):
                 )
             },
         )
-        tmap_entry = graph.entry_node(tmap_exit)
         scope = graph.entry_node(tmap_entry)
         # A top-level outer map whose every iteration reduces into a tile of its own writes the identity over all the
         # tiles once, ahead of it: its body is then the fused map alone, which collapses into it (gem's point blocks).
