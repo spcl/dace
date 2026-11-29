@@ -298,7 +298,7 @@ def test_a_column_sum_beside_a_row_read_is_striped_along_the_columns():
     finalize_for_target(sdfg, "cpu")
     stripes = [
         node
-        for node, _ in sdfg.all_nodes_recursive()
+        for node, owner in sdfg.all_nodes_recursive()
         if isinstance(node, nodes.MapEntry) and any(p.startswith("tile_") for p in node.map.params)
     ]
     assert stripes, "the clusters are not cut into stripes walked inside the points"
