@@ -346,8 +346,9 @@ class OTFMapFusion(transformation.SingleStateTransformation):
     ):
         inter_nodes = list(graph.all_nodes_between(first_map_entry, first_map_exit) - {first_map_entry})
 
-        # Add new nodes
-        new_inter_nodes = [copy.deepcopy(node) for node in inter_nodes]
+        # One memo for the scope: its entry and exit share the same Map object.
+        memo = {}
+        new_inter_nodes = [copy.deepcopy(node, memo) for node in inter_nodes]
         for node in new_inter_nodes:
             graph.add_node(node)
 

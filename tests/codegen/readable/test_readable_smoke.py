@@ -19,7 +19,7 @@ import numpy as np
 
 import dace
 from dace.config import Config
-from tests.codegen.readable.common import max_abs_diff, tolerance_for
+from tests.codegen.readable.common import max_abs_diff, tolerance_for, use_implementation
 
 N, M, K = (dace.symbol(s) for s in ("N", "M", "K"))
 
@@ -35,10 +35,10 @@ def mm(A: dace.float64[M, K], B: dace.float64[K, N], C: dace.float64[M, N]):
 
 
 def _build(prog, impl, name):
-    Config.set("compiler", "cpu", "implementation", value=impl)
-    sdfg = prog.to_sdfg(simplify=True)
-    sdfg.name = name
-    return sdfg.compile()
+    with use_implementation(impl):
+        sdfg = prog.to_sdfg(simplify=True)
+        sdfg.name = name
+        return sdfg.compile()
 
 
 def _equivalence(prog, args):
@@ -56,21 +56,22 @@ def _equivalence(prog, args):
 
 
 def test_const_init_constexpr():
-    # Constant-shape write-once array is promoted to a constexpr initializer.
-    sdfg_e = _const_sdfg("experimental_readable")
-    code = sdfg_e.generate_code()[0].clean_code
-    assert any("constexpr" in l and "tbl[" in l and "= {" in l for l in code.splitlines())
-    # No runtime allocation of the promoted array.
-    assert not any("tbl = new" in l for l in code.splitlines())
-    # Correct result.
-    A = np.arange(4, dtype=np.float64)
-    B = np.zeros(4)
-    sdfg_e.compile()(A=A.copy(), B=B)
-    assert np.array_equal(B, A + 2.0)
+    with use_implementation("experimental_readable"):
+        # Constant-shape write-once array is promoted to a constexpr initializer.
+        sdfg_e = _const_sdfg("experimental_readable")
+        code = sdfg_e.generate_code()[0].clean_code
+        assert any("constexpr" in l and "tbl[" in l and "= {" in l for l in code.splitlines())
+        # No runtime allocation of the promoted array.
+        assert not any("tbl = new" in l for l in code.splitlines())
+        # Correct result.
+        A = np.arange(4, dtype=np.float64)
+        B = np.zeros(4)
+        sdfg_e.compile()(A=A.copy(), B=B)
+        assert np.array_equal(B, A + 2.0)
+    assert Config.get("compiler", "cpu", "implementation") == "legacy"
 
 
 def _const_sdfg(impl):
-    Config.set("compiler", "cpu", "implementation", value=impl)
     sdfg = dace.SDFG("cinit_%s" % impl)
     sdfg.add_array("A", [4], dace.float64)
     sdfg.add_array("B", [4], dace.float64)
