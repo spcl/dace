@@ -138,20 +138,38 @@ def test_a_fill_node_fills_the_live_rows_alone():
     fill = FillLibraryNode("fill", value=2.0)
     state.add_node(fill)
     state.add_edge(
-        fill, FillLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("sink"), None, dace.Memlet("sink[0:4, 0:N + 1]")
+        fill, FillLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("sink"), None, dace.Memlet("sink[0:4, 1:N + 1]")
     )
     state = sdfg.add_state_after(state, "back")
-    state.add_nedge(state.add_read("sink"), state.add_write("c"), dace.Memlet("sink[0:4, 0:N] -> [0:4, 0:N]"))
+    state.add_nedge(state.add_read("sink"), state.add_write("c"), dace.Memlet("sink[0:4, 1:N] -> [0:4, 1:N]"))
     sdfg.validate()
     # Live rows lie along the second axis here
     assert DeadRowElimination().apply_pass(sdfg, {}) == 1
     edge = next(e for s in sdfg.states() for e in s.edges() if e.src is fill)
-    assert str(edge.data.subset) == "0:4, 0:N"
+    assert str(edge.data.subset) == "0:4, 1:N"
     assert DeadRowElimination().apply_pass(sdfg, {}) is None
     n = 5
     c = np.zeros((4, n + 1))
     sdfg(c=c, N=n)
-    assert np.allclose(c[:, :n], 2.0) and np.allclose(c[:, n], 0.0)
+    assert np.allclose(c[:, 1:n], 2.0) and np.allclose(c[:, n], 0.0) and np.allclose(c[:, 0], 0.0)
+
+
+def test_a_fill_of_the_whole_array_stays_whole():
+    # Reproducer: polybench adi's np.zeros fills of v, p and q, read only inside their boundary rows, shrank
+    # along different axes and no longer fused into one parallel map
+    sdfg = dace.SDFG("rows_whole_fill")
+    sdfg.add_array("c", [N, N], dace.float64)
+    sdfg.add_transient("sink", [N, N], dace.float64)
+    state = sdfg.add_state("fill", is_start_block=True)
+    state.add_mapped_tasklet(
+        "zeros", {"i": "0:N", "j": "0:N"}, {}, "o = 0.0", {"o": dace.Memlet("sink[i, j]")}, external_edges=True
+    )
+    state = sdfg.add_state_after(state, "back")
+    state.add_nedge(state.add_read("sink"), state.add_write("c"), dace.Memlet("sink[1:N - 1, 0:N] -> [1:N - 1, 0:N]"))
+    sdfg.validate()
+    before = sdfg.to_json()
+    assert DeadRowElimination().apply_pass(sdfg, {}) is None
+    assert sdfg.to_json() == before
 
 
 if __name__ == "__main__":
@@ -160,3 +178,4 @@ if __name__ == "__main__":
     test_a_map_writing_an_affine_row_runs_over_the_live_rows_alone()
     test_a_map_into_rows_all_read_or_a_non_transient_is_kept()
     test_a_fill_node_fills_the_live_rows_alone()
+    test_a_fill_of_the_whole_array_stays_whole()

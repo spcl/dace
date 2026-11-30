@@ -12,8 +12,9 @@ access nodes; a write-conflict-resolved store reads only the element it updates,
 Where ``[lo, hi]`` lies strictly inside the axis's extent:
 
 * a write whose rows all lie outside ``[lo, hi]`` (the dump row's fill) is removed;
-* a map whose only write is into the array at an affine row ``a * p + b`` of its parameter ``p`` (``a > 0``) runs
-  ``p`` over the live rows alone, and a fill library node fills the live rows alone;
+* a map whose only write is into part of the array at an affine row ``a * p + b`` of its parameter ``p`` (``a > 0``)
+  runs ``p`` over the live rows alone, and a fill library node of part of the array fills the live rows alone; a write
+  over the whole array stays whole, since it defines the array (adi's ``np.zeros`` fills fuse into one map);
 * a nested SDFG's state that only stores into the array at one row ``r`` read at run time is guarded by
   ``lo <= r <= hi``: the select ``where(ok, x, n)`` becomes the guard ``if ok`` on the store.
 
@@ -342,6 +343,9 @@ class DeadRowElimination(ppl.Pass):
         if outside(subset[axis][0], subset[axis][1], rows):
             remove_write(state, edge)
             return 1
+        # A write over the whole container is its definition, which fusion and memset lowering keep whole
+        if subset.covers(subsets.Range.from_array(sdfg.arrays[edge.dst.data]), sdfg.facts()):
+            return 0
         if isinstance(edge.src, FillLibraryNode):
             return int(shrink_fill(state, edge, axis, rows))
         return int(shrink_map(sdfg, state, edge, axis, rows, bound))
