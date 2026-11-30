@@ -31,6 +31,8 @@ def test_int_floor_truncates_and_py_floor_floors():
     assert symbolic.int_floor(-7, 2) == -3
     assert symbolic.int_floor(7, -2) == -3
     assert symbolic.int_floor(7, 2) == 3
+    assert symbolic.int_floor(-7.0, 2) == -3
+    assert symbolic.int_floor(-7.5, 2) == -3
     assert symbolic.py_floor(-7, 2) == -4
     assert symbolic.py_floor(7, -2) == -4
     assert symbolic.py_floor(7, 2) == 3

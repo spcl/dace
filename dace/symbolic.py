@@ -1212,6 +1212,9 @@ class int_floor(sympy.Function):
             quotient = abs(x) // abs(y)
             return quotient if (x >= 0) == (y > 0) else -quotient
         if x.is_Number and y.is_Number:
+            quotient = x / y
+            if quotient.is_finite:
+                return sympy.Integer(quotient)
             return x // y
         if y.is_Number:
             if y == 1:
@@ -1584,9 +1587,6 @@ def sympy_intdiv_fix(expr):
     c = sympy.Wild("c")
     d = sympy.Wild("d")
     e = sympy.Wild("e", properties=[lambda k: isinstance(k, sympy.Basic) and not isinstance(k, sympy.Atom)])
-    int_ceil = sympy.Function("int_ceil")
-    int_floor = sympy.Function("int_floor")
-    py_floor = sympy.Function("py_floor")
 
     processed = 1
     while processed > 0:

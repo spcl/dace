@@ -10,7 +10,15 @@ folded back to ``N``. Both functions now share the unit-denominator and exact-di
 import pytest
 import sympy
 
-from dace.symbolic import deserialize_symbolic, int_ceil, int_floor, pystr_to_symbolic, sympy_intdiv_fix, symstr
+from dace.symbolic import (
+    deserialize_symbolic,
+    int_ceil,
+    int_floor,
+    py_floor,
+    pystr_to_symbolic,
+    sympy_intdiv_fix,
+    symstr,
+)
 
 N = pystr_to_symbolic("N")
 M = pystr_to_symbolic("M")
@@ -75,10 +83,12 @@ def test_ceiling_of_an_integer_prints_as_its_argument():
     assert symstr(stored, cpp_mode=True) == "(py_floor(N, 2))"
 
 
-@pytest.mark.parametrize("rounding,name", [(sympy.floor, "py_floor"), (sympy.ceiling, "int_ceil")])
-def test_division_by_an_integer_still_rewrites(rounding, name):
-    """The integer-division rewrite is unchanged where a real denominator is present."""
-    assert sympy_intdiv_fix(rounding(N / 8)).func.__name__ == name
+@pytest.mark.parametrize("rounding,function", [(sympy.floor, py_floor), (sympy.ceiling, int_ceil)])
+def test_division_by_an_integer_still_rewrites(rounding, function):
+    """The rewrite keeps the typed integer function needed by subsequent symbolic analysis."""
+    rewritten = sympy_intdiv_fix(rounding(N / 8))
+    assert rewritten.func is function
+    assert rewritten.is_integer
 
 
 @pytest.mark.parametrize("x,y,expected", [(17, 8, 3), (16, 8, 2), (1, 8, 1), (0, 8, 0)])
@@ -91,5 +101,11 @@ if __name__ == "__main__":
     for fn in (int_floor, int_ceil):
         test_exact_division_yields_the_quotient(fn)
         test_inexact_division_is_left_symbolic(fn)
+    for rounding, call in ((sympy.floor, "floor"), (sympy.ceiling, "ceil")):
+        test_rounding_of_a_non_integer_expression_is_kept(rounding)
+        test_rounding_of_a_non_integer_expression_lowers_to_the_math_call(rounding, call)
+    test_ceiling_of_an_integer_prints_as_its_argument()
+    for args in ((sympy.floor, py_floor), (sympy.ceiling, int_ceil)):
+        test_division_by_an_integer_still_rewrites(*args)
     for args in [(17, 8, 3), (16, 8, 2), (1, 8, 1), (0, 8, 0)]:
         test_numeric_operands_fold(*args)
