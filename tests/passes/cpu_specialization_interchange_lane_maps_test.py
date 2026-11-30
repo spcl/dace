@@ -70,6 +70,37 @@ def test_level_loop_moves_into_one_block_map():
     assert np.allclose(q, ref_q) and np.allclose(s, ref_s)
 
 
+# Reproducer: cloudsc_monolith's level loop stayed outside its block maps (37 barriers per level): one block map
+# named its lane parameter apart and touched only a block-local array, so that parameter's summed stride came out
+# below the level iterator's, although both index with the same narrowest stride.
+def test_a_lane_parameter_named_apart_does_not_refuse_the_loop():
+    sdfg = level_sweep()
+    sdfg.add_transient("u", [NB, NL], dace.float64)
+    loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion))
+    last = next(s for s in loop.states() if s.label == "sum")
+    copy = loop.add_state_after(last, "copy")
+    copy.add_mapped_tasklet(
+        "copy",
+        {"c": "0:NB", "m": "0:NL"},
+        {"x": dace.Memlet("t[c, m]")},
+        "y = x",
+        {"y": dace.Memlet("u[c, m]")},
+        external_edges=True,
+    )
+    # A constant column width, as cloudsc's 64: the scores compare as numbers
+    sdfg.replace_dict({"NL": 5})
+    assert InterchangeLoopsIntoLaneMaps().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    rng = np.random.default_rng(1)
+    q, s = rng.random((8, 6, 5)), rng.random(8)
+    ref_q, ref_s = q.copy(), s.copy()
+    for k in range(1, 6):
+        ref_q[:, k, :] += 2 * ref_q[:, k - 1, :]
+        ref_s += ref_q[:, k, 0]
+    sdfg(q=q, s=s, NB=8, NK=6)
+    assert np.allclose(q, ref_q) and np.allclose(s, ref_s)
+
+
 def test_a_time_step_loop_stays_outside():
     """A loop whose iterator indexes nothing re-applies the same statements to the same cells: inside the lanes it only
     grows each lane's working set (fv3_xppm), so it is left alone."""
@@ -141,6 +172,7 @@ def test_stencil_time_steps_stay_outside_the_lanes():
 
 if __name__ == "__main__":
     test_level_loop_moves_into_one_block_map()
+    test_a_lane_parameter_named_apart_does_not_refuse_the_loop()
     test_a_time_step_loop_stays_outside()
     test_a_loop_whose_iterator_bounds_an_inner_loop_indexes_its_cells()
     test_stencil_time_steps_stay_outside_the_lanes()

@@ -107,9 +107,11 @@ def stride_costs(itervar: str | None, facts: mlim.LaneFacts, sdfg: SDFG) -> tupl
 
 def loop_strides_no_wider(itervar: str, facts: mlim.LaneFacts, sdfg: SDFG) -> bool:
     """Whether the loop variable ``itervar`` is at least as contiguous as every lane parameter in the lane maps'
-    accesses."""
+    accesses: its narrowest indexed stride is no wider than theirs."""
     costs, lanes, _ = stride_costs(itervar, facts, sdfg)
-    return all(costs[itervar] <= costs[p] for p in lanes)
+    # The summed stride grows with the number of accesses, and each lane map names its parameter apart: compared, it
+    # refused cloudsc_monolith's level loop, whose iterator and lanes both index with stride 64 at the narrowest
+    return all(costs[itervar][0] <= costs[p][0] for p in lanes)
 
 
 def lanes_coalesce(itervar: str | None, facts: mlim.LaneFacts, sdfg: SDFG) -> bool:

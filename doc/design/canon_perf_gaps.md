@@ -1,3 +1,4 @@
+<!-- Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved. -->
 # Canonical pipeline performance gaps
 
 This file tracks where the canonical pipeline (`canonicalize`, then `offload_to_gpu` on GPU, then
@@ -89,21 +90,37 @@ and `pluto` on CPU, and of `triton` and `ppcg_hip` on GPU (`baselines-rev-1117a2
   recompute-or-store choice, so it is left to the agent. Separate, unconfirmed: which `BlockTileKernels` check keeps
   the particle-pair loop serial in one thread. The diagnosis job (751988) was cancelled.
 
-### State scan: a fixed 256 chunks (kmp), TODO
+### State scan: chunk count and bounded history (kmp), fixed
 
-Found 2026-11-29 on the A/A renders (dace extended 5b74516f7). `StateScan.chunks` defaults to 256
-(`dace/libraries/standard/nodes/state_scan.py:573`), a count no device fact sets. kmp's CPU form verifies at 1.28x
-(preset S) but simulates every block from all M pattern states, M times the sequential work. The lean HIP form runs
-the whole text of size M (N = 130M) on 256 GPU threads, about 500k symbols each, so it is expected to lose to the
-reference. kmp was dropped from the A/A study for this reason. Two fixes, both TODO:
+Found 2026-11-29 on the A/A renders (dace extended 5b74516f7): `StateScan.chunks` defaulted to 256, a count no
+device fact set, and a FINITE scan simulated every chunk from all `count` start states, `(count + 1) * N` steps. kmp's
+CPU form verified at 1.28x (preset S) with M times the sequential work, and the lean HIP form ran the whole text on
+256 GPU threads. Both fixes are in since efd2d2b975 (2026-11-29); the second takes a different route from the halo
+planned here.
 
-- **(a) Device chunk count (small, general).** Set `chunks` from the device: about cores x
-  `ITERATIONS_PER_THREAD` on the CPU, and enough blocks to fill the resident CTAs on the GPU. The M-fold work then
-  spreads over the device; on the CPU it remains M-fold.
-- **(b) Bounded-history halo chunks (work-optimal).** When the analysis proves that the state after a symbol
-  depends only on the last W symbols (W = M - 1 for a KMP automaton), each chunk starts from the initial state W
-  symbols before its own start and runs the sequential recurrence. This needs no state table and no compose pass,
-  and scales to any chunk count. It needs a new proof (bounded history) and a design decision.
+- **(a) Device chunk count.** `ChooseStateScanChunks` sets `chunks` at specialization, as a symbolic `Min`:
+  physical cores x `ITERATIONS_PER_THREAD` on the CPU, resident GPU threads on the GPU, capped by one chunk per
+  256 iterations and by the fallback table size, and never below 2. The expansion only needs `chunks` to be a
+  constant during the scan; it may be a symbol, so the form adapts to the machine it runs on.
+- **(b) Bounded history, by speculation instead of a halo.** The CPU and GPU-device expansions of a FINITE scan
+  run every chunk once from a guess (`_init` for the first, `base` for the others) and record its states. Then
+  fix-up rounds run in parallel: chunk `c` reruns from the end state of chunk `c - 1` and stops at the first state
+  that equals the one it recorded. If the state after a symbol depends only on the last `W` symbols (`W = M` for a
+  KMP automaton), the two runs meet within `W` iterations. One round then moves no end state, and the scan costs
+  `N + chunks * W` steps. A history longer than a chunk (a chunk shorter than the pattern) takes further rounds. A
+  run that never forgets its start (a counter modulo `count`) still moves states after `count + 1` rounds, and the
+  table form runs instead. The result is exact in every case.
+- **Why no halo.** The halo planned as (b) starts chunk `c` at the guess `W` symbols before its own start. That
+  costs the same `chunks * W` steps that the fix-up round spends. Without a proof of bounded history it also needs
+  the same verifying round, so it saves no phase. A static proof is out of reach for the general step: kmp's state
+  goes through the data-dependent `fail` array, and a DFA's goes through its transition table. The speculation
+  checks bounded history at run time instead, without `W` or a proof. A halo would pay off only where a
+  bounded-history proof lets the scan skip the verifying round, and no lifted kernel has one today.
+- **Covered.** `tests/codegen/cpf/test_state_scan_chunk_counts.py` checks kmp at the machine's symbolic count, at
+  a symbol bound at run time, and at constants 2, 7 and 4096, with chunks both shorter and longer than the pattern.
+  It also checks a one-symbol history and a counter that falls back on the tables. A literal count of 1 expands
+  to the plain sequential scan, without guess, fix-up or tables; it used to render an empty fix-up map under an
+  OpenMP pragma that did not compile (`not enough nested loops`).
 
 ## CPU
 

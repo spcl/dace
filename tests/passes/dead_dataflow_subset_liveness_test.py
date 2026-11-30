@@ -1,0 +1,124 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Subset liveness in DeadDataflowElimination: a write into a transient that no later read can see is dead, while
+the container (and every write a read covers) stays."""
+
+import numpy as np
+
+import dace
+from dace.sdfg import nodes
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
+
+N = dace.symbol("N")
+
+
+def dump_row_sdfg(read_rows: str) -> dace.SDFG:
+    """``sink = zeros(N + 1, 4)`` as a fill of row ``N`` and a copy of ``c`` into rows ``0:N``, an accumulation into
+    row ``N``, then ``c[read_rows] = sink[read_rows]``."""
+    sdfg = dace.SDFG("subset_liveness_" + read_rows.replace(":", "_").replace(" ", "").replace("+", "p"))
+    sdfg.add_array("c", [N + 1, 4], dace.float64)
+    sdfg.add_array("v", [4], dace.float64)
+    sdfg.add_transient("sink", [N + 1, 4], dace.float64)
+    state = sdfg.add_state("init", is_start_block=True)
+    state.add_mapped_tasklet(
+        "dump_fill", {"t": "0:4"}, {}, "o = 0.0", {"o": dace.Memlet("sink[N, t]")}, external_edges=True
+    )
+    state.add_nedge(state.add_read("c"), state.add_write("sink"), dace.Memlet("c[0:N, 0:4] -> [0:N, 0:4]"))
+    state = sdfg.add_state_after(state, "accumulate")
+    state.add_mapped_tasklet(
+        "dump_add",
+        {"t": "0:4"},
+        {"a": dace.Memlet("v[t]")},
+        "b = a",
+        {"b": dace.Memlet("sink[N, t]", wcr="lambda x, y: x + y")},
+        external_edges=True,
+    )
+    state = sdfg.add_state_after(state, "back")
+    copy = f"sink[{read_rows}, 0:4] -> [{read_rows}, 0:4]"
+    state.add_nedge(state.add_read("sink"), state.add_write("c"), dace.Memlet(copy))
+    sdfg.validate()
+    return sdfg
+
+
+def tasklet_labels(sdfg: dace.SDFG) -> set[str]:
+    return {n.label for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.Tasklet)}
+
+
+def test_a_fill_of_rows_no_later_read_sees_is_dead():
+    # Reproducer: cp2k_density_matrix_trs4's sink = zeros(3n + 1) fills row 3n, which only += stores touch
+    sdfg = dump_row_sdfg("0:N")
+    assert "DeadDataflowElimination" in ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    # A += store reads row N only through a later plain read of it, so it goes too
+    assert not {"dump_fill", "dump_add"} & tasklet_labels(sdfg)
+    # Only the writes go: the container keeps its shape
+    assert "sink" in sdfg.arrays and str(sdfg.arrays["sink"].shape[0]) == "N + 1"
+    # Nothing is left to remove, and a pass reporting a change anyway keeps simplify looping
+    assert "DeadDataflowElimination" not in ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    n = 6
+    c = np.random.default_rng(1).random((n + 1, 4))
+    want = c.copy()
+    sdfg(c=c, v=np.ones(4), N=n)
+    assert np.allclose(c, want)
+
+
+def test_a_fill_a_later_read_covers_is_kept():
+    sdfg = dump_row_sdfg("0:N + 1")
+    ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    assert {"dump_fill", "dump_add"} <= tasklet_labels(sdfg)
+    n = 6
+    c = np.random.default_rng(2).random((n + 1, 4))
+    v = np.random.default_rng(3).random(4)
+    want = c.copy()
+    want[n] = v
+    sdfg(c=c, v=v, N=n)
+    assert np.allclose(c, want)
+
+
+def test_a_write_a_loop_body_reads_on_its_next_trip_is_kept():
+    """``for it: c[it] = t[0]; t[0] = c[it] + 1``: the read sits upstream of the write in the state, and the next trip
+    runs it after the write."""
+    sdfg = dace.SDFG("subset_liveness_loop")
+    sdfg.add_array("c", [N], dace.float64)
+    sdfg.add_transient("t", [2], dace.float64)
+    init = sdfg.add_state("init", is_start_block=True)
+    init.add_mapped_tasklet("t_fill", {"q": "0:2"}, {}, "o = 0.0", {"o": dace.Memlet("t[q]")}, external_edges=True)
+    loop = dace.sdfg.state.LoopRegion("trips", "it < N", "it", "it = 0", "it = it + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(init, loop, dace.InterstateEdge())
+    body = loop.add_state("body", is_start_block=True)
+    read, write = body.add_read("t"), body.add_write("t")
+    out = body.add_access("c")
+    first = body.add_tasklet("take", {"a"}, {"b"}, "b = a")
+    body.add_edge(read, None, first, "a", dace.Memlet("t[0]"))
+    body.add_edge(first, "b", out, None, dace.Memlet("c[it]"))
+    second = body.add_tasklet("bump", {"a"}, {"b"}, "b = a + 1")
+    body.add_edge(out, None, second, "a", dace.Memlet("c[it]"))
+    body.add_edge(second, "b", write, None, dace.Memlet("t[0]"))
+    sdfg.validate()
+    ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    assert "bump" in tasklet_labels(sdfg)
+    c = np.zeros(5)
+    sdfg(c=c, N=5)
+    assert np.allclose(c, np.arange(5))
+
+
+def test_a_fill_a_loop_bound_read_may_see_is_kept():
+    """``for it in 0:N + 1: c[it] = sink[it]``: the read row names the loop variable, so it counts as the whole array."""
+    sdfg = dump_row_sdfg("0:N")
+    back = next(s for s in sdfg.states() if s.label == "back")
+    sdfg.remove_node(back)
+    loop = dace.sdfg.state.LoopRegion("rows", "it < N + 1", "it", "it = 0", "it = it + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(next(s for s in sdfg.states() if s.label == "accumulate"), loop, dace.InterstateEdge())
+    body = loop.add_state("row", is_start_block=True)
+    body.add_nedge(body.add_read("sink"), body.add_write("c"), dace.Memlet("sink[it, 0:4] -> [it, 0:4]"))
+    sdfg.validate()
+    ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    assert {"dump_fill", "dump_add"} <= tasklet_labels(sdfg)
+
+
+if __name__ == "__main__":
+    test_a_fill_of_rows_no_later_read_sees_is_dead()
+    test_a_fill_a_later_read_covers_is_kept()
+    test_a_write_a_loop_body_reads_on_its_next_trip_is_kept()
+    test_a_fill_a_loop_bound_read_may_see_is_kept()

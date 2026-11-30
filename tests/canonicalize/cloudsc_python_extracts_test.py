@@ -96,7 +96,12 @@ def test_init_loc_tendencies_2d_elementwise_multi_array():
     # Five sibling constant stores over the same 2-D box: the nest lifts away entirely, each store
     # becoming one whole-array assignment. A no-op canonicalize would leave the jk/jl loop pair.
     assert nloops(sdfg) == 0, f"the elementwise zero-init kept a LoopRegion: {nloops(sdfg)}"
-    assert nmaps(sdfg) == 0, f"a constant store needs no Map either; got {nmaps(sdfg)}"
+    # Fills stay maps (lift_copy off): the five constant stores fuse into one nest over the box, not five memsets
+    top = [
+        n for n, state in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and state.entry_node(n) is None
+    ]
+    assert len(top) == 1, f"the five constant stores fuse into one map nest; got {len(top)}"
+    assert not any(isinstance(n, nodes.LibraryNode) for n, _ in sdfg.all_nodes_recursive())
 
 
 # Kernel 2: 3D elementwise init with timestep shift

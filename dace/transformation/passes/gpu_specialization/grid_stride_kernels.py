@@ -148,12 +148,22 @@ def contended_accumulator(state: SDFGState, entry: nodes.MapEntry) -> bool:
     it is wide onto a single atomic target, and halving the grid halves the contention on it. A wcr
     that scatters over many addresses (``out[ix[i]] += ...``) contends with nothing in particular and
     is deliberately NOT matched: ``scatter_accum_dup`` has one and measured 1.01x, i.e. nothing.
+    Nor is a one-element wcr whose subset names a parameter of the kernel or of a map inside it
+    (``phi[i] += acc``): each iteration updates its own element, which no other block touches.
     """
-    for node in state.scope_subgraph(entry).nodes():
+    scope = state.scope_subgraph(entry).nodes()
+    params = {p for node in scope if isinstance(node, nodes.MapEntry) for p in node.map.params}
+    for node in scope:
         if not isinstance(node, nodes.MapExit):
             continue
         for edge in state.in_edges(node) + state.out_edges(node):
-            if edge.data.wcr and edge.data.subset is not None and as_int(edge.data.subset.num_elements()) == 1:
+            subset = edge.data.subset
+            if (
+                edge.data.wcr
+                and subset is not None
+                and as_int(subset.num_elements()) == 1
+                and not params & {str(s) for s in subset.free_symbols}
+            ):
                 return True
     return False
 
@@ -175,15 +185,16 @@ def spread_note(hint: str | None, state: SDFGState, entry: nodes.MapEntry, how: 
 
 def note_grid_stride(state: SDFGState, outer: nodes.MapEntry, inner: nodes.MapEntry, blocks: int, threads: int) -> None:
     """Say on the kernel :class:`GPUGridStridedTiling` made of ``(outer, inner)``, and on the two loops it left inside,
-    how the grid shares the iterations out. The tiling's gate is a contended accumulator, so the kernel reduces."""
+    how the grid shares the iterations out. How the blocks fold an accumulator is said at render time, from the code
+    emitted (:func:`~dace.codegen.targets.experimental_cuda_helpers.scope_strategies.block_fold_note`): a later pass may
+    have turned the accumulation the tiling's gate saw into an update each thread owns."""
     lanes = state.entry_node(outer)
     kernel = state.entry_node(lanes)
     block, thread, tile = kernel.map.params[0], lanes.map.params[0], outer.map.params[0]
     mapping = (
-        f"grid-stride reduction, at most {blocks} blocks of {threads} threads (the blocks the device holds at once); "
+        f"grid-stride, at most {blocks} blocks of {threads} threads (the blocks the device holds at once); "
         f"block {block} takes tiles {block}, {block} + G, ... of {threads} iterations (G = the grid's blocks), thread "
-        f"{thread} takes iteration {tile} + {thread} of each tile; each block folds its threads' partials "
-        "(gpucub::BlockReduce) and adds them with one atomic"
+        f"{thread} takes iteration {tile} + {thread} of each tile"
     )
     line = f"{parallel_hint(state, kernel, [])}{cpf_lowering.KERNEL_MAPPING}{mapping}"
     kernel.specialization_hint = "\n".join(filter(None, (line, kernel.specialization_hint)))

@@ -177,6 +177,9 @@ REAL_KERNEL_SHAPES = {
     # The exact distribution splits each sweep's lane-uniform statements off into maps of their own, which tile
     "adi": (
         [
+            # The zero init np.zeros is a fill map (fills stay maps) and tiles like any elementwise map
+            ("_numpy_full__map", "CPU_Multicore", 8, True),
+            ("_numpy_full__map__tile_main", "CPU_Multicore", 8, True),
             ("single_state_body_0_map__no_vectorize", "CPU_Multicore", 1, False),
             ("single_state_body_1_map", "CPU_Multicore", 8, True),
             ("single_state_body_1_map__tile_main", "CPU_Multicore", 8, True),

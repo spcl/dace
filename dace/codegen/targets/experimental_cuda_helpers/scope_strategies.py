@@ -184,14 +184,43 @@ def class_line_and_notes(hint: str | None) -> tuple[str, str]:
     return "", "\n".join(filter(None, lines))
 
 
-def kernel_hint(state: SDFGState, entry: nodes.MapEntry, block_dims: list) -> str:
+def block_fold_note(
+    sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry, block_dims: list, per_thread: bool, frame
+) -> str:
+    """How the kernel ``entry`` folds the map-exit WCR accumulators of its thread blocks ("" when it folds none),
+    decided by :func:`collect_gpu_block_reductions`, the collector the fold is emitted from: a rendering claims a
+    ``gpucub::BlockReduce`` and its atomic only where the code has them."""
+    scopes = [entry] if per_thread else []
+    scopes += [
+        node
+        for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+    ]
+    folds = []
+    for scope in scopes:
+        for red in collect_gpu_block_reductions(sdfg, state, scope, block_dims, frame):
+            if red["shared"]:
+                folds.append(
+                    f"each block accumulates {red['data']} in a block-private copy and commits each element with one "
+                    "atomic"
+                )
+            else:
+                folds.append(
+                    f"each block folds its threads' partials of {red['data']} (gpucub::BlockReduce) and adds them with "
+                    "one atomic"
+                )
+    return "; ".join(dict.fromkeys(folds))
+
+
+def kernel_hint(state: SDFGState, entry: nodes.MapEntry, block_dims: list, fold: str = "") -> str:
     """The comment of a kernel: ONE class line, the class and reason of the loop the kernel runs (the program loop's
     own line when the kernel map carries it, else the line its accesses give it, a reduction where it accumulates),
-    then how the launch grid maps that loop's iterations to threads. A pass that shaped the kernel (grid-stride) wrote
-    the whole line itself."""
+    then how the launch grid maps that loop's iterations to threads, then ``fold`` (:func:`block_fold_note`). A pass
+    that shaped the kernel (grid-stride) wrote the mapping itself."""
     first, notes = class_line_and_notes(entry.specialization_hint)
+    tail = f"; {fold}" if fold else ""
     if cpf_lowering.KERNEL_MAPPING in first:
-        return entry.specialization_hint
+        return "\n".join(filter(None, (f"{first}{tail}", notes)))
     if not first:
         first = parallel_hint(state, entry, [])
     threads = sym2cpp(product(block_dims))
@@ -221,7 +250,7 @@ def kernel_hint(state: SDFGState, entry: nodes.MapEntry, block_dims: list) -> st
             f"one GPU thread per iteration of {', '.join(entry.map.params)} (the launch grid), blocks of {threads} "
             "threads, trailing threads masked"
         )
-    return "\n".join(filter(None, (f"{first}{cpf_lowering.KERNEL_MAPPING}{mapping}", notes)))
+    return "\n".join(filter(None, (f"{first}{cpf_lowering.KERNEL_MAPPING}{mapping}{tail}", notes)))
 
 
 def threads_inside(state: SDFGState, entry: nodes.MapEntry) -> bool:
@@ -262,7 +291,9 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
         """Explain the kernel ahead of it in a CPF rendering (:func:`kernel_hint`); a no-op in an ordinary build."""
         if not cpf_lowering.standalone():
             return
-        hint = cpf_lowering.hint_comment(kernel_hint(cfg.state(state_id), node, self._current_kernel_spec.block_dims))
+        state, spec = cfg.state(state_id), self._current_kernel_spec
+        fold = block_fold_note(cfg.sdfg, state, node, spec.block_dims, spec.per_thread, self.codegen._frame)
+        hint = cpf_lowering.hint_comment(kernel_hint(state, node, spec.block_dims, fold))
         if hint:
             callsite_stream.write(hint.rstrip("\n"), cfg, state_id, node)
 

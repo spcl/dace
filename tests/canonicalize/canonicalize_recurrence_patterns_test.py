@@ -40,6 +40,19 @@ def _nmaps(sdfg):
     return sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
 
 
+def _work_maps(sdfg):
+    """The maps that compute: a zero-init fill canonicalization keeps as a map (``lift_copy`` off) reads nothing."""
+    return sum(
+        1
+        for n, state in sdfg.all_nodes_recursive()
+        if isinstance(n, nodes.MapEntry)
+        and any(
+            isinstance(m, nodes.Tasklet) and m.in_connectors or isinstance(m, nodes.NestedSDFG)
+            for m in state.scope_subgraph(n).nodes()
+        )
+    )
+
+
 def carried_axis_loops(sdfg, extent: str):
     """Residual ``LoopRegion`` s whose last iteration is a function of the symbol ``extent`` -- the
     sweeps over the carried axis. A loop COUNT alone cannot tell one of those from an outer loop
@@ -137,7 +150,8 @@ def test_thomas_solve_keeps_vertical_axis_sequential():
     assert len(carried_axis_loops(sdfg, "K")) == 2, (
         "a jk sweep was lifted to a Map -- parallelizing a Thomas sweep is a correctness bug"
     )
-    assert _nmaps(sdfg) == 1, f"only the independent jc axis may map; got {_nmaps(sdfg)} maps"
+    # cp and dp's zero init is a fill map now (fills stay maps): it reads nothing and carries no recurrence
+    assert _work_maps(sdfg) == 1, f"only the independent jc axis may map; got {_work_maps(sdfg)} maps"
 
 
 # Vertical flux prefix-scan / sedimentation

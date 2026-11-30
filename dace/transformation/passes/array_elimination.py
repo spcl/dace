@@ -166,10 +166,18 @@ class ArrayElimination(ppl.Pass):
         desc="Also eliminate in every nested SDFG, for a caller that is not a recursive pipeline (canonicalization)",
     )
 
-    def __init__(self, fold_ordered_copies: bool = False, nested: bool = False):
+    write_through = properties.Property(
+        dtype=bool,
+        default=False,
+        desc="Also fold a transient that leaves its map scope through one copy into the copied slice "
+        "(canonicalization, see scope_write_through)",
+    )
+
+    def __init__(self, fold_ordered_copies: bool = False, nested: bool = False, write_through: bool = False):
         super().__init__()
         self.fold_ordered_copies = fold_ordered_copies
         self.nested = nested
+        self.write_through = write_through
 
     def folding_races(self, state: SDFGState, source: str, copy: nodes.AccessNode, first: bool) -> bool:
         """Whether folding ``copy`` onto ``source`` could reorder a read past a write; without
@@ -261,7 +269,7 @@ class ArrayElimination(ppl.Pass):
                     removable_data.add(s)
 
             # A transient that only leaves its map scope through one copy into a slice becomes that slice
-            only_here = [name for name in removable_data if access_sets[name] == {state}]
+            only_here = [name for name in removable_data if access_sets[name] == {state}] if self.write_through else []
             for name in write_through_scope_copies(state, sdfg, only_here):
                 access_sets[name].discard(state)
                 result.add(name)

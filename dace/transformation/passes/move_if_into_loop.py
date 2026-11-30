@@ -132,7 +132,10 @@ def pays(cb: ConditionalBlock, loops: list[LoopRegion]) -> bool:
         if block is cb or not isinstance(block, LoopRegion):
             continue
         other = loop_range(block)
-        if other is not None and any(all(dace.symbolic.equal(a, b) is True for a, b in zip(other, r)) for r in ranges):
+        # Bounds are values, not lengths: a start of 0 assumed positive makes the solver raise
+        if other is not None and any(
+            all(dace.symbolic.equal(a, b, is_length=False) is True for a, b in zip(other, r)) for r in ranges
+        ):
             return True
     return any(scatters_injectively(lp) for lp in loops)
 
