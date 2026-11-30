@@ -15,6 +15,7 @@ from dace.symbolic_facts import SMALL_CONSTANT_EXTENT
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow import MapExpansion
+from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.canonicalize import annotate_loop_kinds
 from dace.transformation.passes.unroll_small_maps import constant_trips, outside_every_map
 
@@ -83,10 +84,11 @@ def map_body_is_leaf(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
         return True
 
     try:
-        map_exit = state.exit_node(map_entry)
+        state.exit_node(map_entry)
     except (KeyError, StopIteration):
         return False
-    return all(node_is_loop_free(state, n, set()) for n in state.all_nodes_between(map_entry, map_exit))
+    # Scope membership: a reachability walk comes back empty past a write-only node
+    return all(node_is_loop_free(state, n, set()) for n in map_body_nodes(state, map_entry))
 
 
 def body_wcr(state: SDFGState, map_entry: nodes.MapEntry):
@@ -104,7 +106,7 @@ def body_wcr(state: SDFGState, map_entry: nodes.MapEntry):
     except (KeyError, StopIteration):
         return []
     wcrs = [e.data.wcr for e in state.in_edges(map_exit) if e.data is not None and e.data.wcr is not None]
-    for n in state.all_nodes_between(map_entry, map_exit):
+    for n in map_body_nodes(state, map_entry):
         if not isinstance(n, nodes.NestedSDFG) or n.sdfg is None:
             continue
         for inner in n.sdfg.all_sdfgs_recursive():
