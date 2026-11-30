@@ -529,14 +529,17 @@ def reduction_output_params(state: SDFGState, entry: nodes.MapEntry) -> set[str]
     return indexing
 
 
-def injective_scatter_params(state: SDFGState, entry: nodes.MapEntry, edge: MultiConnectorEdge) -> set[str]:
+def injective_scatter_params(
+    state: SDFGState, entry: nodes.MapEntry, edge: MultiConnectorEdge, chain: list[nodes.MapEntry] | None = None
+) -> set[str]:
     """The parameters of ``entry`` along which every write a nested SDFG makes through ``edge`` lands on a distinct
     element: the write's index is loaded from an array with pairwise distinct entries (an ``INJECTIVE`` fact), at an
     argument that moves with one axis ``p`` of ``entry`` alone, and whose range over the maps between ``entry`` and
     the nested SDFG is disjoint across ``p``. QE ``addusxx_g``'s ``rhoc[nl[ig]] += aux[na, ig]`` over ``(ig, na)`` is
     distinct in ``ig`` and reduced over ``na``; its blocked form over ``(iblock, na)`` with ``ig`` in
     ``[iblock * bs, min(NGMS, (iblock + 1) * bs))`` inside is distinct in ``iblock``. Empty when ``edge`` does not
-    come out of a nested SDFG."""
+    come out of a nested SDFG. ``chain`` (``entry`` and the maps perfectly nested in it, outermost first) counts
+    the axes of all of them as ``entry``'s, for a nest :func:`collapse_onto_injective_scatter` would merge."""
     # Avoid an import cycle: the dataflow transformations import the passes.
     from dace.transformation.dataflow.wcr_conversion import (
         injective_entries,
@@ -549,12 +552,14 @@ def injective_scatter_params(state: SDFGState, entry: nodes.MapEntry, edge: Mult
     nsdfg, conn = path[0].src, path[0].src_conn
     if not isinstance(nsdfg, nodes.NestedSDFG) or conn is None:
         return set()
-    outer_exit = state.exit_node(entry)
-    inner_maps = [e.dst for e in path if isinstance(e.dst, nodes.MapExit) and e.dst is not outer_exit]
+    own = chain if chain is not None else [entry]
+    own_exits = [state.exit_node(e) for e in own]
+    inner_maps = [e.dst for e in path if isinstance(e.dst, nodes.MapExit) and e.dst not in own_exits]
     inner_ranges = {
         param: rng for exit_node in inner_maps for param, rng in zip(exit_node.map.params, exit_node.map.range)
     }
-    params = set(entry.map.params)
+    own_ranges = {param: rng for e in own for param, rng in zip(e.map.params, e.map.range)}
+    params = set(own_ranges)
     inner = nsdfg.sdfg
     writes = [
         e.data.get_dst_subset(e, st)
@@ -575,9 +580,9 @@ def injective_scatter_params(state: SDFGState, entry: nodes.MapEntry, edge: Mult
         for begin, end, step in write.ndrange():
             name = str(begin)
             binding = [(e, v) for e, k, v in bindings if k == name]
-            if begin != end or len(binding) != 1 or binding[0][0] not in inner.edges():
-                continue
-            if not binding[0][0].data.is_unconditional():
+            # One assignment and no outer binding: that assignment is the index's only definition, so every write
+            # through it stores at the loaded element, also when a guard (QE's ``ityp(na) == nt``) encloses both
+            if begin != end or len(binding) != 1 or name in nsdfg.symbol_mapping:
                 continue
             load = symbolic.pystr_to_symbolic(binding[0][1])
             if not isinstance(load, symbolic.Subscript) or len(load.args) != 2:
@@ -621,7 +626,7 @@ def injective_scatter_params(state: SDFGState, entry: nodes.MapEntry, edge: Mult
                 if offset is None:
                     continue
                 lo, hi = lo + offset, hi + offset
-            p_begin, p_end, p_step = entry.map.range[entry.map.params.index(p)]
+            p_begin, p_end, p_step = own_ranges[p]
             if prove_disjoint_write_ranges(lo, hi, p, p_begin, p_end, p_step) is True:
                 axes.add(p)
         found = axes if found is None else found & axes
@@ -658,6 +663,41 @@ def injective_scatters(
         and edge.data.dynamic
         and indexing <= injective_scatter_params(state, entry, edge)
     ]
+
+
+def collapse_onto_injective_scatter(state: SDFGState, entry: nodes.MapEntry) -> nodes.MapEntry:
+    """Merge the maps perfectly nested in ``entry`` into it when a dynamic write-conflict-resolved output of the nest
+    is distinct along an inner map's axis only (:func:`injective_scatter_params` over the whole nest): rule 2 can then
+    share that axis out and walk the outer ones inside, without atomics. QE ``addusxx_g``'s nest over ``(nt, na, ig)``
+    scatters ``rhoc[nl[ig]]``: before the merge, ``(nt, na)`` reduced into the whole of ``rhoc``.
+
+    :returns: the merged map entry, or ``entry`` unchanged.
+    """
+    from dace.transformation.dataflow import MapCollapse  # Avoid an import cycle
+
+    chain = [entry]
+    while True:
+        inner = [n for n in state.scope_children()[chain[-1]] if isinstance(n, nodes.MapEntry)]
+        axes = {p for e in chain for p in e.map.params}
+        # The merged map is a rectangle: no inner range may read an axis of the chain
+        if len(inner) != 1 or {str(s) for s in inner[0].map.range.free_symbols} & axes:
+            break
+        if not MapCollapse.can_be_applied_to(state.sdfg, outer_map_entry=chain[-1], inner_map_entry=inner[0]):
+            break
+        chain.append(inner[0])
+    if len(chain) < 2:
+        return entry
+    nested = {p for e in chain[1:] for p in e.map.params}
+    edges = [
+        e
+        for e in state.in_edges(state.exit_node(entry))
+        if not e.data.is_empty() and e.data.wcr is not None and e.data.dynamic
+    ]
+    if not edges or not all(injective_scatter_params(state, entry, e, chain) & nested for e in edges):
+        return entry
+    for inner_entry in chain[1:]:
+        entry, _ = MapCollapse.apply_to(state.sdfg, outer_map_entry=entry, inner_map_entry=inner_entry, save=False)
+    return entry
 
 
 def mark_nonatomic(state: SDFGState, entry: nodes.MapEntry, scatters: list[tuple[nodes.NestedSDFG, str, str]]) -> None:
@@ -1000,7 +1040,7 @@ class DecideCpuParallelAxes(ppl.Pass):
         """
         for node in list(children[entry]):
             if isinstance(node, nodes.MapEntry):
-                body_in_parallel, reshaped = self.decide_map(state, node, in_parallel, enclosing, children)
+                body_in_parallel, reshaped, node = self.decide_map(state, node, in_parallel, enclosing, children)
                 if reshaped:
                     children = state.scope_children()
                 # A map left to schedule inference leaves its body to it too
@@ -1038,7 +1078,7 @@ class DecideCpuParallelAxes(ppl.Pass):
         in_parallel: bool,
         enclosing: dtypes.ScheduleType | None,
         children: dict[Any, list[nodes.Node]],
-    ) -> tuple[bool, bool]:
+    ) -> tuple[bool, bool, nodes.MapEntry]:
         """Set ``node``'s schedule, splitting off the axes it reduces.
 
         :param state: the state holding ``node``.
@@ -1046,21 +1086,21 @@ class DecideCpuParallelAxes(ppl.Pass):
         :param in_parallel: whether a device-parallel map encloses this map.
         :param enclosing: the schedule of the innermost map enclosing this one, or ``None``.
         :param children: ``state.scope_children()``.
-        :returns: whether the map's body runs inside a parallel map, and whether the map was split (``children``
-            is then stale).
+        :returns: whether the map's body runs inside a parallel map, whether the map was split or merged (``children``
+            is then stale), and the map entry decided (a merge replaces ``node``).
         """
         schedule = node.map.schedule
         if schedule == dtypes.ScheduleType.Default and enclosing is not None:
             # Another schedule (a GPU kernel, ``Unrolled``) leaves its inner maps to schedule inference
             if enclosing in SEQUENTIAL_UNDER_A_MAP + CPU_PARALLEL_SCHEDULES:
                 node.map.schedule = dtypes.ScheduleType.Sequential
-            return in_parallel, False
+            return in_parallel, False, node
         if schedule not in CPU_PARALLEL_SCHEDULES:
-            return in_parallel, False
+            return in_parallel, False, node
         if in_parallel:
             note_sequential(state, node, NESTED_REASON)
             self.pinned += 1
-            return True, False
+            return True, False, node
         # Only the root SDFG's own top-level maps: a released one hands the team to its body
         if (
             schedule == dtypes.ScheduleType.Default
@@ -1068,26 +1108,33 @@ class DecideCpuParallelAxes(ppl.Pass):
             and release_few_trips(state, node, children, self.resolver)
         ):
             self.pinned += 1
-            return False, False
+            return False, False, node
         reshaped = False
         # Counted before a split, which moves trips into the inner maps and not out of the region (a stripe count is
         # the thread count alone)
         count = node.map.range.num_elements() * pinned_inner_trips(node, children)
+        if node.map.collapse <= 1 and reduction_output_params(state, node) is None:
+            merged = collapse_onto_injective_scatter(state, node)
+            if merged is not node:
+                node, reshaped, children = merged, True, state.scope_children()
         if node.map.collapse <= 1 and (indexing := reduction_output_params(state, node)) is not None:
             node = share_out_indexing_axes(state, node, indexing)
             self.pinned += 1
             reshaped = True
             children = state.scope_children()
             if node.map.schedule == dtypes.ScheduleType.Sequential:
-                return False, True
+                return False, True, node
         facts = SymbolResolver().facts_at(state, node)
         reason = sequential_reason(state, node, count, facts)
         if reason is None:
             node.map.schedule = dtypes.ScheduleType.CPU_Multicore
             set_parallel_work_guard(state, node, count)
             mark_owned_folds_nonatomic(state, node)
+            # A scatter distinct along every axis (one block of QE's blocked G loop each) needs no atomic either
+            if not reshaped:
+                mark_nonatomic(state, node, injective_scatters(state, node, set(node.map.params)))
             share_out_past_leading_segments(state, node, facts)
-            return True, reshaped
+            return True, reshaped, node
         note_sequential(state, node, reason)
         self.pinned += 1
-        return False, reshaped
+        return False, reshaped, node

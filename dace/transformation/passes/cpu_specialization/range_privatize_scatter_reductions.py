@@ -398,7 +398,8 @@ class SiteSlicer:
         for s in expr.free_symbols:
             local = self.symbol(nest, str(s), at, bound)
             if local != str(s):
-                subs[s] = symbolic.symbol(local, self.locals[local])
+                # A name of the map's scope (a caller's map parameter bound to ``s``) is no local: it keeps ``s``'s type
+                subs[s] = symbolic.symbol(local, self.locals.get(local, s.dtype))
         return expr.subs(subs) if subs else expr
 
     def array(self, nest: Nest, name: str) -> str:
