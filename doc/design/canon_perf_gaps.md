@@ -1,3 +1,4 @@
+<!-- Copyright 2026 ETH Zurich and the DaCe authors. All rights reserved. -->
 # Canonical pipeline performance gaps
 
 This file tracks where the canonical pipeline (`canonicalize`, then `offload_to_gpu` on GPU, then
@@ -117,8 +118,9 @@ planned here.
   bounded-history proof lets the scan skip the verifying round, and no lifted kernel has one today.
 - **Covered.** `tests/codegen/cpf/test_state_scan_chunk_counts.py` checks kmp at the machine's symbolic count, at
   a symbol bound at run time, and at constants 2, 7 and 4096, with chunks both shorter and longer than the pattern.
-  It also checks a one-symbol history and a counter that falls back on the tables. A literal count of 1 does not
-  render (`not enough nested loops`): `ChooseStateScanChunks` never produces it.
+  It also checks a one-symbol history and a counter that falls back on the tables. A literal count of 1 expands
+  to the plain sequential scan, without guess, fix-up or tables; it used to render an empty fix-up map under an
+  OpenMP pragma that did not compile (`not enough nested loops`).
 
 ## CPU
 

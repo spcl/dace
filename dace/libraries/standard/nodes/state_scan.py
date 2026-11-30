@@ -107,7 +107,7 @@ def run_sdfg(
     for name in [name for name in outer.arrays if name in re.findall(r"[A-Za-z_]\w*", seed)]:
         inner.add_datadesc(name, argument(outer, name))
     recording = record or sink is None
-    for target in [name for name in (sink, OUT_CONNECTOR if recording else None) if name is not None]:
+    for target in dict.fromkeys(name for name in (sink, OUT_CONNECTOR if recording else None) if name is not None):
         inner.add_datadesc(target, argument(outer, target))
     loop = counted_loop(f"{label}_iterations", node.iterate, bounds[0], bounds[1])
     for block in list(step.nodes()):
@@ -595,10 +595,27 @@ def scan_sdfg(node: "StateScan", state: dace.SDFGState, outer: SDFG, schedule: d
         # one block runs the whole scan: its scratch is the block's
         storage = dtypes.StorageType.GPU_Shared
     single = schedule if on_gpu else dtypes.ScheduleType.Sequential
+    tables = sorted(edge.dst_conn for edge in state.in_edges(node) if edge.dst_conn != INIT_CONNECTOR)
+    if symbolic.pystr_to_symbolic(node.chunks) == 1:
+        # one chunk: the plain sequential scan, its end state after the recorded ones
+        span = text(node.end - node.begin)
+        run = run_sdfg(
+            node,
+            "sequential_scan",
+            sdfg,
+            f"{INIT_CONNECTOR}[0]",
+            (text(node.begin), text(node.end)),
+            OUT_CONNECTOR,
+            span,
+            record=True,
+        )
+        main = sdfg.add_state("sequential_scan", is_start_block=True)
+        nest(main, sdfg, run, [*tables, INIT_CONNECTOR], [OUT_CONNECTOR], {"__unit": "0:1"}, single)
+        sdfg.reset_cfg_list()
+        return sdfg
     dtype = sdfg.arrays[OUT_CONNECTOR].dtype
     # flat and one element longer than needed: a container of one element reaches a tasklet as a scalar, not an array
     sdfg.add_array("__scan_starts", [node.chunks + 1], dtype, storage=storage, transient=True)
-    tables = sorted(edge.dst_conn for edge in state.in_edges(node) if edge.dst_conn != INIT_CONNECTOR)
     chunks = text(node.chunks)
     blocks = chunk_bounds(node)
     if node.kind is StateScanKind.FINITE:

@@ -90,3 +90,24 @@ def test_a_one_symbol_history_and_a_counter_stay_exact_at_a_constant_or_symbolic
             },
         )
         np.testing.assert_array_equal(counts, reference_dfa(trans, symbols), err_msg=label)
+
+
+# Reproducer: a literal chunk count of 1 rendered an empty fix-up map under an OpenMP pragma, C that does not compile
+# ("not enough nested loops")
+def test_one_chunk_is_a_plain_sequential_scan():
+    sdfg = canonical(kmp, "cpf_scan_kmp_one_chunk")
+    scan_node(sdfg).chunks = 1
+    pattern = np.array([1, 2, 1, 2, 3], np.int64)
+    text = np.tile(np.array([1, 2, 1, 2, 3, 2], np.int64), 50)
+    matches, want = np.zeros(1, np.int64), np.zeros(1, np.int64)
+    reference_kmp(text, pattern, kmp_failure(pattern), want)
+    rendering = cpf.render(sdfg, language="c")
+    pragmas = [line for line in rendering.code.splitlines() if "#pragma omp" in line]
+    # the match count's reduction is the only parallel loop left: the scan runs in order
+    assert len(pragmas) == 1 and "reduction" in pragmas[0], pragmas
+    call_standalone(
+        build_standalone(rendering.code, sdfg.name, language="c"),
+        rendering.sdfg,
+        {"text": text, "pattern": pattern, "fail": kmp_failure(pattern), "matches": matches, "N": text.size, "M": 5},
+    )
+    assert matches[0] == want[0] > 0
