@@ -402,6 +402,25 @@ def test_a_nested_argument_with_no_access_node_is_relaxed_like_its_outer_descrip
     assert symstr(middle.arrays["y"].total_size) == symstr(outer.arrays["y"].total_size)
 
 
+def test_a_power_of_a_clamped_array_element_lowers_to_ipow():
+    """``2**Max(0, b)`` with ``b = idx[0]`` from an interstate edge is a non-negative integer power: an ``ipow``."""
+    # Reproducer: spgemm_hash's hash-table size ``32 * 2**Max(0, row_bin[row])`` printed as a libm ``pow``.
+    sdfg = dace.SDFG("clamped_element_power")
+    sdfg.add_symbol("b", dace.int64)
+    sdfg.add_array("idx", [1], dace.int64)
+    sdfg.add_array("x", [64], dace.float64)
+    first = sdfg.add_state("read", is_start_block=True)
+    fill = sdfg.add_state_after(first, "fill", assignments={"b": "idx[0]"})
+    fill.add_mapped_tasklet(
+        "w", {"j": "0:2**Max(0, b)"}, {}, "o = 1.0", {"o": dace.Memlet("x[j]")}, external_edges=True
+    )
+    assert RelaxIntegerPowers().apply_pass(sdfg, {}) is not None
+    assert ipow_count(sdfg) > 0
+    x = np.zeros(64)
+    sdfg(idx=np.array([3], dtype=np.int64), x=x)
+    assert np.array_equal(x, np.concatenate([np.ones(8), np.zeros(56)]))
+
+
 def test_int64_power_compiles_as_an_integer():
     """A power of int64 symbols the pass proves non-negative lowers to ``ipow`` and stays integral: as a
     double it is neither a legal OpenMP controlling predicate nor a pointer offset."""
@@ -486,6 +505,7 @@ if __name__ == "__main__":
     test_relaxes_pow_inside_a_packed_product()
     test_nested_sdfg_inherits_outer_sign_facts()
     test_a_nested_argument_with_no_access_node_is_relaxed_like_its_outer_descriptor()
+    test_a_power_of_a_clamped_array_element_lowers_to_ipow()
     test_int64_power_compiles_as_an_integer()
     test_a_relaxed_power_inside_a_rounding_loses_the_rounding()
     test_interstate_assignment_keeps_array_access_and_evaluation_order()

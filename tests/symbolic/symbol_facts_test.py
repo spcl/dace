@@ -287,6 +287,17 @@ def test_a_redundant_fact_keeps_a_proof():
     assert ask(query, facts_of(predicate_relation(Predicate.NONNEGATIVE, N), *iterator_range)) is Truth.TRUE
 
 
+def test_an_order_on_a_symbol_bound_to_an_array_element_is_kept():
+    """``x = a[i]`` solves ``x`` away, so ``0 <= x`` is an order over ``a[i]`` alone, kept as a bound."""
+    # Reproducer: spgemm_hash's ``2**Max(0, row_bin[row])`` table size stayed a libm ``pow`` in its hash probe loop.
+    element = symbolic.pystr_to_symbolic("a[i]")
+    bound = facts_of(Relation(RelationKind.EQ, M, element))
+    assert ask(Relation(RelationKind.LE, ZERO, sympy.Max(0, M)), bound) is Truth.TRUE
+    case = bound.with_relations([Relation(RelationKind.LE, ZERO, M)])
+    assert ask(Relation(RelationKind.LE, ZERO, M), case) is Truth.TRUE
+    assert ask(Relation(RelationKind.LE, ONE, sympy.Max(0, M)), bound) is Truth.UNKNOWN
+
+
 def test_facts_about_unrelated_symbols_share_one_simplification():
     """Facts differing only in symbols an expression does not reach simplify it through one cached entry."""
     iterator_range = [Relation(RelationKind.LE, ONE, ITERATOR), Relation(RelationKind.LE, ITERATOR, N - 2)]
@@ -331,4 +342,5 @@ if __name__ == "__main__":
     test_inequality_of_identical_expressions_is_false()
     test_extremum_only_inside_a_division_is_generalized_away_without_error()
     test_a_redundant_fact_keeps_a_proof()
+    test_an_order_on_a_symbol_bound_to_an_array_element_is_kept()
     test_facts_about_unrelated_symbols_share_one_simplification()
