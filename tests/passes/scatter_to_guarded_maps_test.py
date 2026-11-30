@@ -769,7 +769,7 @@ def test_a_scatter_inside_a_map_is_dispatched_outside_the_map(repeat_first_index
     parallel_maps = [
         (n, st) for n, st in dispatchers[0].branches[1][1].all_nodes_recursive() if isinstance(n, nodes.MapEntry)
     ]
-    assert sum(len(m.map.params) for m, _ in parallel_maps) == 2
+    assert sum(len(m.map.params) for m, st in parallel_maps) == 2
     outer = [(m, st) for m, st in parallel_maps if st.scope_dict()[m] is None]
     assert len(outer) == 1
     entry, state = outer[0]
