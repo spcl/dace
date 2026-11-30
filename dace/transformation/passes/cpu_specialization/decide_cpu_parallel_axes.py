@@ -700,6 +700,11 @@ def stripe_inside_reduced_axes(
     for edge in owned + state.out_edges(state.exit_node(stripes)):
         if edge.data.wcr is not None and edge.data.data in names:
             edge.data.wcr_nonatomic = True
+    # A guarded fold writes from inside a nested SDFG (ICON graupel's species sum): its inner writes have one writer too
+    sources = [(state.memlet_path(edge)[0], edge.data.data) for edge in owned]
+    mark_nonatomic(
+        state, stripes, [(e.src, e.src_conn, name) for e, name in sources if isinstance(e.src, nodes.NestedSDFG)]
+    )
     return stripes
 
 

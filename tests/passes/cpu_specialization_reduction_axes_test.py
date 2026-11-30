@@ -326,6 +326,40 @@ def test_a_column_sum_beside_a_row_read_is_striped_along_the_columns():
     np.testing.assert_allclose(centroids, expected, rtol=1e-12)
 
 
+NSPECIES = dace.symbol("NSPECIES", dace.int64, positive=True)
+
+
+@dace.program
+def guarded_species_sum(
+    q: dace.float64[NSPECIES, npoints], f: dace.bool_[npoints], w: dace.float64[npoints], acc: dace.float64[npoints]
+):
+    for s, j in dace.map[0:NSPECIES, 0:npoints]:
+        if f[j]:
+            acc[j] += q[s, j] * w[j]
+        else:
+            acc[j] += q[s, j]
+
+
+# Reproducer: ICON graupel's species sum, guarded per column, folded into arr175[j] through an omp atomic although the
+# stripes over j give each column to one thread: the stripe split marked only the folds outside the guard's nested SDFG
+def test_a_guarded_fold_inside_the_column_stripes_needs_no_atomic():
+    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = guarded_species_sum.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    finalize_for_target(sdfg, "cpu")
+    code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    assert "atomic" not in code, code
+
+    rng = np.random.default_rng(20261130)
+    q, f, w = rng.random((6, 1000)), rng.random(1000) < 0.5, rng.random(1000)
+    acc = rng.random(1000)
+    expected = acc + np.where(f, (q * w).sum(axis=0), q.sum(axis=0))
+    sdfg(q=q, f=f, w=w, acc=acc, npoints=1000, NSPECIES=6)
+    np.testing.assert_allclose(acc, expected, rtol=1e-12)
+
+
 def test_only_an_element_per_iteration_counts_as_owned():
     assert owned_by_iteration(dace.subsets.Range.from_string("j + 1, i"), ["i", "j"])
     assert not owned_by_iteration(dace.subsets.Range.from_string("i + j, 0"), ["i", "j"]), "i + j repeats"
@@ -343,4 +377,5 @@ if __name__ == "__main__":
     test_a_contiguous_indexing_axis_is_shared_out_in_stripes_walked_inside_the_reduced_axis()
     test_a_fold_into_an_element_its_iteration_owns_needs_no_atomic()
     test_a_column_sum_beside_a_row_read_is_striped_along_the_columns()
+    test_a_guarded_fold_inside_the_column_stripes_needs_no_atomic()
     test_only_an_element_per_iteration_counts_as_owned()
