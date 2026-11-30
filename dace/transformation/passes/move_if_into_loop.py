@@ -75,11 +75,55 @@ def loop_range(loop: LoopRegion) -> tuple | None:
     return None if any(b is None for b in bounds) else bounds
 
 
+def scatters_injectively(loop: LoopRegion) -> bool:
+    """Whether ``loop`` stores through an index it loads from an array whose entries the array facts hold pairwise
+    distinct, at an argument naming its loop variable: QE ``addusxx_g``'s ``nl_index = nl[ig]`` then
+    ``rhoc[nl_index] += ...`` under ``if ityp[na] == nt``. Each iteration of such a loop owns the element it updates,
+    so with the guard inside, the loop joins the nest around it and owns the scatter alone, which needs no atomic
+    (:mod:`~dace.transformation.passes.analysis.owner_axes`); with the guard outside, the nest's other axes run in
+    parallel around it and every update conflicts."""
+    from dace.transformation.dataflow.wcr_conversion import injective_entries  # Avoid an import cycle
+
+    lvar = str(loop.loop_variable)
+    regions = list(loop.all_control_flow_regions(recursive=True))
+    # Cheapest first: an assignment that subscripts something, then the stores through it, then the facts
+    loads = [
+        (cfg, edge, symbol, value)
+        for cfg in regions
+        for edge in cfg.edges()
+        for symbol, value in edge.data.assignments.items()
+        if "[" in value
+    ]
+    if not loads:
+        return False
+    stored_at = {
+        str(s)
+        for cfg in regions
+        for st in cfg.nodes()
+        if isinstance(st, SDFGState)
+        for e in st.edges()
+        if isinstance(e.dst, nodes.AccessNode) and e.data.data == e.dst.data and e.data.subset is not None
+        for s in e.data.subset.free_symbols
+    }
+    for cfg, edge, symbol, value in loads:
+        if symbol not in stored_at:
+            continue
+        load = dace.symbolic.pystr_to_symbolic(value)
+        if not isinstance(load, dace.symbolic.Subscript) or len(load.args) != 2:
+            continue
+        if lvar in {str(s) for s in load.args[1].free_symbols} and injective_entries(
+            cfg.sdfg, edge.src, str(load.args[0])
+        ):
+            return True
+    return False
+
+
 def pays(cb: ConditionalBlock, loops: list[LoopRegion]) -> bool:
-    """Whether moving ``cb`` into ``loops`` can pay: ``cb`` is the body of a loop (the move perfects the nest), or a
-    loop beside ``cb`` runs one of their ranges, so fission and fusion can join the two. A guard alone around its loops
-    stays: inside, it splits the loop body it guards and keeps the body's temporaries (velocity's ``z_w_v`` under
-    ``if not lvn_only``)."""
+    """Whether moving ``cb`` into ``loops`` can pay: ``cb`` is the body of a loop (the move perfects the nest), a
+    loop beside ``cb`` runs one of their ranges, so fission and fusion can join the two, or one of ``loops`` scatters
+    injectively along its variable (:func:`scatters_injectively`), so it can own the scatter once it joins the nest
+    around ``cb``. A guard alone around its loops stays: inside, it splits the loop body it guards and keeps the body's
+    temporaries (velocity's ``z_w_v`` under ``if not lvn_only``)."""
     parent = cb.parent_graph
     if isinstance(parent, LoopRegion):
         return True
@@ -90,7 +134,7 @@ def pays(cb: ConditionalBlock, loops: list[LoopRegion]) -> bool:
         other = loop_range(block)
         if other is not None and any(all(dace.symbolic.equal(a, b) is True for a, b in zip(other, r)) for r in ranges):
             return True
-    return False
+    return any(scatters_injectively(lp) for lp in loops)
 
 
 def match_guard(cb: ConditionalBlock) -> tuple[ConditionalBlock, CodeBlock, ControlFlowRegion] | None:
