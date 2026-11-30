@@ -279,10 +279,9 @@ def own_symbol_write(outer_has_symbol: bool, constant: bool = False):
     state = outer.add_state()
     inner = dace.SDFG("inner")
     inner.add_array("b", [10], dace.float64)
+    inner.add_symbol("s", dace.int64)
     if constant:
         inner.add_constant("s", 3)
-    else:
-        inner.add_symbol("s", dace.int64)
     first = inner.add_state()
     second = inner.add_state()
     inner.add_edge(first, second, dace.InterstateEdge(assignments={} if constant else {"s": "3"}))

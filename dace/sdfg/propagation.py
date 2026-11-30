@@ -1487,6 +1487,7 @@ def propagate_memlets_nested_sdfg(
         str(s) for value in nsdfg_node.symbol_mapping.values() for s in symbolic.pystr_to_symbolic(value).free_symbols
     }
     visible |= parent_sdfg.constants.keys()
+    visible.difference_update(sdfg.constants_prop)
 
     # Collect contributions from top-level CFG blocks. Plain states contribute
     # directly, while control-flow regions aggregate their child blocks via
