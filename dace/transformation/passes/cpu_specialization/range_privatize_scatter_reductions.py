@@ -12,7 +12,7 @@ import ast
 from dataclasses import dataclass, field
 from typing import Any
 
-from dace import SDFG, Memlet, data, dtypes, properties, symbolic
+from dace import SDFG, Memlet, data, dtypes, properties, subsets, symbolic
 from dace.frontend import operations
 from dace.sdfg import nodes
 from dace.sdfg.state import (
@@ -331,6 +331,9 @@ class SiteSlicer:
                 raise Refuse(name)
             return self.edge_value(nest.parent, nest.state, feeds[0], (nest.frame, float("inf")))
         if nest.node is None:
+            # Set before the map and not written in it: one value for the whole map, read by name
+            if isinstance(desc, data.Scalar) and name not in self.written:
+                return name
             raise Refuse(name)
         writers = nest.writers.get(name, [])
         if len(writers) != 1:
@@ -347,7 +350,7 @@ class SiteSlicer:
 
     def node_value(self, nest: Nest, state: SDFGState, node: nodes.AccessNode, at: tuple[int, float]) -> str:
         """The value of the scalar ``node`` in ``state``, written there or before."""
-        if state.in_degree(node) == 0:
+        if state.in_degree(node) == 0 or nest.node is None and state.entry_node(node) is not self.map_entry:
             if any(w[1] is not node and w[0] is state for w in nest.writers.get(node.data, [])):
                 raise Refuse(node.data)
             return self.scalar(nest, node.data, at)
@@ -499,6 +502,18 @@ class SiteSlicer:
             def visit_Subscript(self, node: ast.Subscript):
                 if isinstance(node.value, ast.Name) and scalar_feed(node.value.id):
                     return self.value(node.value.id)
+                if isinstance(node.value, ast.Name) and node.value.id in feeds:
+                    # A gather through a feed of a whole array indexes that array
+                    edge = feeds[node.value.id]
+                    src = state.memlet_path(edge)[0].src
+                    if (
+                        isinstance(src, nodes.AccessNode)
+                        and edge.data.data == src.data
+                        and edge.data.get_src_subset(edge, state) == subsets.Range.from_array(src.desc(nest.sdfg))
+                    ):
+                        node.value = ast.Name(id=src.data, ctx=ast.Load())
+                        node.slice = self.visit(node.slice)
+                        return node
                 return self.generic_visit(node)
 
             def visit_Name(self, node: ast.Name):
