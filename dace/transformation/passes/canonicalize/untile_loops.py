@@ -423,7 +423,8 @@ def reads_only_through_sum(text: str, outer_var: str, inner_var: str) -> bool:
 @dataclasses.dataclass(frozen=True)
 class MapTilePair:
     """Dimension ``dim`` of ``outer`` strides by the tile ``K_expr``; dimension ``inner_dim`` of ``inner`` covers one
-    tile (``case``, ``stride``, ``needs_div`` and ``clamped`` as :func:`classify_inner_range` returns them)."""
+    tile (``case``, ``stride``, ``needs_div`` and ``clamped`` as :func:`classify_inner_range` returns them). Case
+    ``S``: ``outer`` counts tiles with unit step and the body reads the point ``K_expr * outer + inner``."""
 
     outer: nodes.MapEntry
     dim: int
@@ -467,6 +468,74 @@ def exact_bounds(rng: tuple) -> tuple:
     return tuple(bound.expr if isinstance(bound, symbolic.SymExpr) else bound for bound in rng)
 
 
+def reads_only_through_scaled_sum(text: str, outer_var: str, inner_var: str, scale: int) -> bool:
+    """Whether the bound ``text`` reads ``outer_var`` and ``inner_var`` only through ``scale * outer_var + inner_var``:
+    with ``inner_var`` written as that sum less ``scale * outer_var``, ``outer_var`` cancels."""
+    expr = symbolic.pystr_to_symbolic(text)
+    names = {str(s): s for s in expr.free_symbols}
+    if outer_var not in names:
+        return True
+    outer_sym = names[outer_var]
+    inner_sym = names.get(inner_var, symbolic.pystr_to_symbolic(inner_var))
+    rebased = symbolic.simplify(expr.subs(inner_sym, inner_sym - scale * outer_sym, simultaneous=True))
+    return outer_var not in {str(s) for s in rebased.free_symbols}
+
+
+def scope_reads_only_through_scaled_sum(
+    state: SDFGState, inner: nodes.MapEntry, outer_var: str, inner_var: str, scale: int
+) -> bool:
+    """Whether the scope of ``inner`` reads ``outer_var`` and ``inner_var`` only through ``scale * outer_var +
+    inner_var``; no code node may name either."""
+    scope = state.scope_subgraph(inner)
+    texts = [text for e in scope.edges() if not e.data.is_empty() for text in memlet_bound_texts(e.data)]
+    for node in scope.nodes():
+        if node is inner:
+            continue
+        if isinstance(node, nodes.EntryNode):
+            texts.extend(str(bound) for rng in node.map.range.ranges for bound in rng)
+        elif isinstance(node, nodes.NestedSDFG):
+            texts.extend(str(value) for value in node.symbol_mapping.values())
+        elif isinstance(node, nodes.CodeNode) and not code_node_allows(node, outer_var, inner_var, "A"):
+            return False
+    return all(reads_only_through_scaled_sum(text, outer_var, inner_var, scale) for text in texts)
+
+
+def counts_whole_tiles(stop: symbolic.SymbolicType, scale: int) -> bool:
+    """Whether the exclusive end ``stop`` of a tile counter is ``X // scale``: the count of whole tiles of an extent,
+    which tells a block loop apart from a loop over records of ``scale`` fields (``x[3 * atom + c]``)."""
+    stop = as_basic(symbolic.simplify(stop))
+    return isinstance(stop, symbolic.int_floor) and _is_constant_positive_int(stop.args[1]) == scale
+
+
+def match_scaled_pair(
+    state: SDFGState, outer: nodes.MapEntry, dim: int, inner: nodes.MapEntry, between: list[nodes.MapEntry]
+) -> MapTilePair | None:
+    """The tile pair of the unit-step dimension ``dim`` of ``outer``, a tile counter ``i``, with a dimension ``ii``
+    of ``inner`` over ``[0, K)`` that the body reads only as the point ``K * i + ii`` (a strided tile loop after
+    its origin was normalized), or ``None``."""
+    outer_var = outer.map.params[dim]
+    for inner_dim, (inner_var, inner_rng) in enumerate(zip(inner.map.params, inner.map.range.ranges)):
+        low, high, stride = exact_bounds(inner_rng)
+        if not (_is_zero(low) and _is_constant_positive_int(stride) == 1):
+            continue
+        scale = _is_constant_positive_int(symbolic.simplify(high + 1))
+        if (
+            scale is None
+            or scale < 2
+            or not counts_whole_tiles(exact_bounds(outer.map.range.ranges[dim])[1] + 1, scale)
+        ):
+            continue
+        others = [str(bound) for m in between for rng in m.map.range for bound in exact_bounds(rng)] + [
+            str(bound) for j, rng in enumerate(inner.map.range.ranges) if j != inner_dim for bound in exact_bounds(rng)
+        ]
+        if any(free_symbol_names(text) & {outer_var, inner_var} for text in others):
+            continue
+        if not scope_reads_only_through_scaled_sum(state, inner, outer_var, inner_var, scale):
+            continue
+        return MapTilePair(outer, dim, inner, inner_dim, "S", 1, False, False, sympy.Integer(scale))
+    return None
+
+
 def match_map_pair(
     state: SDFGState, outer: nodes.MapEntry, inner: nodes.MapEntry, between: list[nodes.MapEntry]
 ) -> MapTilePair | None:
@@ -476,6 +545,9 @@ def match_map_pair(
         begin, end, step = exact_bounds(rng)
         tile = _tile_size(step)
         if tile is None:
+            scaled = match_scaled_pair(state, outer, dim, inner, between) if step == 1 else None
+            if scaled is not None:
+                return scaled
             continue
         K_expr, K_const = tile
         if any(
@@ -550,6 +622,20 @@ def untile_map_pair(sdfg: SDFG, state: SDFGState, pair: MapTilePair) -> None:
     outer_var = outer.map.params[pair.dim]
     inner_var = inner.map.params[pair.inner_dim]
     begin, end, _ = outer.map.range.ranges[pair.dim]
+    if pair.case == "S":
+        # ``K * i + ii`` over ``i`` in ``[b, e]`` and ``ii`` in ``[0, K)`` is every point of ``[K * b, K * (e + 1))``
+        ranges = list(inner.map.range.ranges)
+        ranges[pair.inner_dim] = (
+            symbolic.simplify(pair.K_expr * begin),
+            symbolic.simplify(pair.K_expr * (end + 1) - 1),
+            1,
+        )
+        inner.map.range = subsets.Range(ranges)
+        state.scope_subgraph(inner).replace_dict({inner_var: f"(({inner_var}) - {pair.K_expr} * ({outer_var}))"})
+        outer_ranges = list(outer.map.range.ranges)
+        outer_ranges[pair.dim] = (begin, begin, 1)
+        outer.map.range = subsets.Range(outer_ranges)
+        return
     if pair.needs_div:
         record_assumption(sdfg, sympy.Eq(sympy.Mod(pair.K_expr, pair.stride), 0))
     scope = state.scope_dict()[outer]
@@ -580,6 +666,67 @@ def eliminate_pinned_maps(sdfg: SDFG, state: SDFGState, entries: set[nodes.MapEn
         xform.setup_match(sdfg, cfg_id, state.block_id, {TrivialMapElimination.map_entry: state.node_id(entry)}, 0)
         if xform.can_be_applied(state, 0, sdfg):
             xform.apply(state, sdfg)
+
+
+def scaled_dimensions(state: SDFGState, entry: nodes.MapEntry) -> tuple[int, int, int] | None:
+    """``(counter, point, K)`` for two dimensions of the one Map ``entry`` (a tile nest collapsed into one Map): the
+    tile counter with unit step over ``[b, X // K)`` and the point over ``[0, K)``, which the scope reads only as
+    ``K * counter + point``; else ``None``."""
+    ranges = [exact_bounds(rng) for rng in entry.map.range.ranges]
+    for point, (low, high, stride) in enumerate(ranges):
+        if not (_is_zero(low) and _is_constant_positive_int(stride) == 1):
+            continue
+        scale = _is_constant_positive_int(symbolic.simplify(high + 1))
+        if scale is None or scale < 2:
+            continue
+        for counter, (_, end, step) in enumerate(ranges):
+            if counter == point or _is_constant_positive_int(step) != 1 or not counts_whole_tiles(end + 1, scale):
+                continue
+            names = {entry.map.params[counter], entry.map.params[point]}
+            others = [str(bound) for d, rng in enumerate(ranges) if d not in (counter, point) for bound in rng]
+            if any(free_symbol_names(text) & names for text in others):
+                continue
+            if scope_reads_only_through_scaled_sum(
+                state, entry, entry.map.params[counter], entry.map.params[point], scale
+            ):
+                return counter, point, scale
+    return None
+
+
+def untile_scaled_dimensions(state: SDFGState, entry: nodes.MapEntry, counter: int, point: int, scale: int) -> None:
+    """Fold the tile counter of ``entry`` into its point dimension, which then walks every point of the tiles."""
+    counter_var, point_var = entry.map.params[counter], entry.map.params[point]
+    begin, end, _ = entry.map.range.ranges[counter]
+    ranges = list(entry.map.range.ranges)
+    ranges[point] = (symbolic.simplify(scale * begin), symbolic.simplify(scale * (end + 1) - 1), 1)
+    state.scope_subgraph(entry).replace_dict({point_var: f"(({point_var}) - {scale} * ({counter_var}))"})
+    del ranges[counter]
+    params = list(entry.map.params)
+    del params[counter]
+    entry.map.params = params
+    entry.map.range = subsets.Range(ranges)
+
+
+def untile_state_maps(sdfg: SDFG, state: SDFGState) -> int:
+    """Collapse the Map tile pairs of ``state`` until none is left; returns how many were collapsed."""
+    total = 0
+    for entry in [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and len(n.map.params) > 1]:
+        if entry.map.schedule in dtypes.GPU_SCHEDULES:
+            continue
+        found = scaled_dimensions(state, entry)
+        if found is not None:
+            untile_scaled_dimensions(state, entry, *found)
+            total += 1
+    # Every collapse removes a tile dimension, so their count bounds the sweeps.
+    for _ in range(1 + sum(len(n.map.params) for n in state.nodes() if isinstance(n, nodes.MapEntry))):
+        pairs = map_tile_pairs(state)
+        if not pairs:
+            break
+        for pair in pairs:
+            untile_map_pair(sdfg, state, pair)
+        total += len(pairs)
+        eliminate_pinned_maps(sdfg, state, {pair.outer for pair in pairs})
+    return total
 
 
 @properties.make_properties
@@ -621,19 +768,7 @@ class UntileLoops(ppl.Pass):
 
     def untile_map_fixpoint(self, sdfg: SDFG) -> int:
         """Collapse Map tile pairs, state by state, until none is left; returns how many were collapsed."""
-        total = 0
-        for sd in sdfg.all_sdfgs_recursive():
-            for state in sd.states():
-                # Every collapse removes a tile dimension, so their count bounds the sweeps.
-                for _ in range(1 + sum(len(n.map.params) for n in state.nodes() if isinstance(n, nodes.MapEntry))):
-                    pairs = map_tile_pairs(state)
-                    if not pairs:
-                        break
-                    for pair in pairs:
-                        untile_map_pair(sd, state, pair)
-                    total += len(pairs)
-                    eliminate_pinned_maps(sd, state, {pair.outer for pair in pairs})
-        return total
+        return sum(untile_state_maps(sd, state) for sd in sdfg.all_sdfgs_recursive() for state in sd.states())
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """Collapse every Map and loop tile pair, each as a fixpoint, then propagate memlets once."""
@@ -791,4 +926,35 @@ class UntileLoops(ppl.Pass):
         return True
 
 
-__all__ = ["UntileLoops"]
+@properties.make_properties
+@xf.explicit_cf_compatible
+class UntileMaps(ppl.Pass):
+    """The Map half of :class:`UntileLoops`: collapse each manually-tiled perfect Map nest to one Map, for the nests
+    that only fusion makes perfect (a tile loop whose body was several Maps over one tile)."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Symbols | ppl.Modifies.Memlets | ppl.Modifies.Nodes
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
+        """Collapse every Map tile pair, state by state; memlets are propagated in the states that changed."""
+        from dace.sdfg.propagation import propagate_memlets_state
+
+        total = 0
+        for sd in sdfg.all_sdfgs_recursive():
+            for state in sd.states():
+                # Cheapest test first: a pair needs two Map dimensions in the state
+                if sum(len(n.map.params) for n in state.nodes() if isinstance(n, nodes.MapEntry)) < 2:
+                    continue
+                collapsed = untile_state_maps(sd, state)
+                if collapsed:
+                    propagate_memlets_state(sd, state)
+                    total += collapsed
+        return total or None
+
+
+__all__ = ["UntileLoops", "UntileMaps"]

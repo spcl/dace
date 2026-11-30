@@ -71,6 +71,7 @@ from dace.transformation.passes.canonicalize.induction_variable_substitution imp
     LoopCarriedRotationSubstitution,
 )
 from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
+from dace.transformation.passes.canonicalize.join_index_sets import JoinIndexSets
 from dace.transformation.passes.canonicalize.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.lift_counter_scan import LiftCounterScan
 from dace.transformation.passes.canonicalize.lift_inv import LiftInv
@@ -86,6 +87,7 @@ from dace.transformation.passes.canonicalize.loop_to_transpose import LoopToTran
 from dace.transformation.passes.canonicalize.loop_to_triangular_solve import LoopToTriangularSolve
 from dace.transformation.passes.canonicalize.mask_guarded_accumulation import MaskGuardedAccumulation
 from dace.transformation.passes.canonicalize.materialize_loop_exit_symbols import MaterializeLoopExitSymbols
+from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
 from dace.transformation.passes.canonicalize.nest_to_contraction import NestToContraction
@@ -111,7 +113,7 @@ from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFl
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
-from dace.transformation.passes.canonicalize.untile_loops import UntileLoops
+from dace.transformation.passes.canonicalize.untile_loops import UntileLoops, UntileMaps
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
@@ -1009,8 +1011,11 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
 def after_fusion_units(lift: bool, lift_copy: bool, target: str) -> list[ppl.Pass]:
     """Fresh units that lift and tidy what fusion exposed: they close every round of maximal fusion, and a caller that
     chose the fusions itself runs them once before the ``finish`` stages."""
+    # A block loop over one tile's points is untiled only once fusion made its nest perfect; the remainder block
+    # computed after it then joins it once its invariant scalars are one
+    units: list[ppl.Pass] = [UntileMaps(), MergeDuplicateScalars(), JoinIndexSets()]
     # A reduction fused over one element leaves its init map
-    units: list[ppl.Pass] = [PatternApplyOnceEverywhere([TrivialMapElimination()])]
+    units += [PatternApplyOnceEverywhere([TrivialMapElimination()])]
     # Out of phase: these matchers need the fused map form (contractions split over maps, durbin's unary copy).
     if lift_copy:
         units += [AssignmentAndCopyKernelToMemsetAndMemcpy()]
