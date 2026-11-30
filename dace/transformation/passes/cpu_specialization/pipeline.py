@@ -53,6 +53,8 @@ Order within the stage, and why:
    verdict the fork/join model exists to give.
 3. :class:`~dace.transformation.passes.cpu_specialization.recompute_oversized_intermediates.RecomputeIntermediates`
    -- recomputes a producer map inside every consumer map and drops the intermediate, wherever legal.
+   :class:`~dace.transformation.passes.cpu_specialization.recompute_index_tables.RecomputeIndexTables` -- then
+   recomputes an integer index table (``idx + arange(n)``) at each element read, so a gather through it is affine.
    :class:`~dace.transformation.passes.cpu_specialization.fuse_scan_chains.FuseScanChains` -- then fuses an
    elementwise producer map into the top-level ``Scan`` it feeds: one tiled scan tasklet that evaluates the
    producer in both passes, so the buffer between them disappears.
@@ -91,6 +93,7 @@ from dace.transformation.passes.cpu_specialization.pad_transient_rows import Pad
 from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (
     RangePrivatizeScatterReductions,
 )
+from dace.transformation.passes.cpu_specialization.recompute_index_tables import RecomputeIndexTables
 from dace.transformation.passes.cpu_specialization.recompute_oversized_intermediates import (
     RecomputeIntermediates,
 )
@@ -118,6 +121,7 @@ def cpu_specialize(sdfg: SDFG) -> SDFG:
     SplitInvariantMapNests().apply_pass(sdfg, {})
     ChunkAntiDependence().apply_pass(sdfg, {})
     RecomputeIntermediates().apply_pass(sdfg, {})
+    RecomputeIndexTables().apply_pass(sdfg, {})
     FuseScanChains().apply_pass(sdfg, {})
     # Layout, before anything sizes the workspace: rows one iteration reads together do not share cache sets.
     PadTransientRows().apply_pass(sdfg, {})
