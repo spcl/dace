@@ -25,7 +25,9 @@ import sympy
 
 from dace import data as dt
 from dace import dtypes, subsets, symbolic
+from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import Scan, ScanOp, segmented
 from dace.optionals import required
 from dace.sdfg import nodes
@@ -475,18 +477,182 @@ def scan_fact(state: SDFGState, name: str, nonneg: set[str]) -> ArrayFact | None
     )
 
 
+def accessed(edge: Any, name: str) -> Any:
+    """The subset of ``name`` the memlet of ``edge`` accesses."""
+    return edge.data.subset if edge.data.data == name else edge.data.other_subset
+
+
+def copied_read(state: SDFGState, edge: Any, dtype: dtypes.typeclass, depth: int = SUBSTITUTION_DEPTH) -> Any | None:
+    """The edge reading the one element ``edge`` stores unchanged: through copies, tasklets storing their one input
+    (``x``, ``0 + x``) and single-element transients of ``dtype``, to a read of ``edge.data.data`` from a scope entry
+    or of another container."""
+    node = edge.src
+    if depth == 0 or edge.data.subset is None or edge.data.subset.num_elements() != 1:
+        return None
+    if isinstance(node, nodes.EntryNode):
+        return edge
+    if isinstance(node, nodes.AccessNode):
+        desc = state.sdfg.arrays[node.data]
+        if not (desc.transient and desc.total_size == 1):
+            return edge
+        into = state.in_edges(node)
+        return copied_read(state, into[0], dtype, depth - 1) if len(into) == 1 and desc.dtype == dtype else None
+    if not isinstance(node, nodes.Tasklet) or len(node.in_connectors) != 1:
+        return None
+    text = assignment_value(node)
+    conn = next(iter(node.in_connectors))
+    if text is None or symbolic.pystr_to_symbolic(text) != symbolic.symbol(conn):
+        return None
+    reads = [e for e in state.in_edges(node) if e.dst_conn == conn]
+    return copied_read(state, reads[0], dtype, depth - 1) if len(reads) == 1 else None
+
+
+def copied_connector(
+    node: nodes.Tasklet | nodes.NestedSDFG, state: SDFGState, conn: str, dtype: dtypes.typeclass
+) -> Any | None:
+    """The edge into ``node`` whose element ``node`` stores unchanged through its output ``conn``."""
+    if isinstance(node, nodes.Tasklet):
+        return copied_read(state, next(e for e in state.out_edges(node) if e.src_conn == conn), dtype)
+    edges = write_edges(node.sdfg, conn)
+    if len(edges) != 1:
+        return None
+    inner_state, edge = edges[0]
+    if edge.data.wcr is not None or inner_state.entry_node(edge.src) is not None:
+        return None
+    if enclosing_loops(inner_state, node.sdfg) or not runs_once(inner_state, node.sdfg):
+        return None
+    read = copied_read(inner_state, edge, dtype)
+    if read is None or not isinstance(read.src, nodes.AccessNode):
+        return None
+    source = read.src.data
+    # The same element of both connectors is the same element of both outer containers
+    if (
+        accessed(read, source) != accessed(edge, conn)
+        or node.sdfg.arrays[source].strides != node.sdfg.arrays[conn].strides
+    ):
+        return None
+    outer = [e for e in state.in_edges(node) if e.dst_conn == source]
+    return outer[0] if len(outer) == 1 else None
+
+
+def copy_store(state: SDFGState, name: str) -> tuple[str, Any, Any] | None:
+    """``(source, lo, hi)`` when ``state`` stores into ``name`` only through a one-dimensional map copying
+    ``source[i + b]`` into ``name[i + b]`` for every ``i + b`` in ``[lo, hi]``, the two of one type."""
+    edges = write_edges(state, name)
+    if len(edges) != 1 or edges[0][1].data.wcr is not None or not isinstance(edges[0][1].src, nodes.MapExit):
+        return None
+    node, inner = producer(state, edges[0][1])
+    written = None if inner is None else accessed(inner, name)
+    if not isinstance(node, (nodes.Tasklet, nodes.NestedSDFG)) or written is None or written.num_elements() != 1:
+        return None
+    entry = state.entry_node(node)
+    if entry is None or state.entry_node(entry) is not None or len(entry.map.params) != 1:
+        return None
+    start, end, step = entry.map.range[0]
+    arrays = state.sdfg.arrays
+    read = copied_connector(node, state, inner.src_conn, arrays[name].dtype)
+    if read is None or step != 1 or accessed(read, read.data.data) != written:
+        return None
+    if arrays[read.data.data].dtype != arrays[name].dtype:
+        return None
+    param = symbolic.symbol(entry.map.params[0])
+    offset = symbolic.simplify(symbolic.pystr_to_symbolic(str(written[0][0])) - param)
+    if param in offset.free_symbols:
+        return None
+    return read.data.data, start + offset, end + offset
+
+
+def zero_or_none(value: Any) -> bool:
+    """Whether a library node's ``identity`` is unset or zero (a number or its text)."""
+    return value is None or symbolic.pystr_to_symbolic(str(value)) == 0
+
+
+def scan_total(state: SDFGState, name: str, nonneg: set[str]) -> str | None:
+    """The single-element container a ``Reduce`` in ``state`` sums the input of the unseeded prefix-sum ``Scan`` of
+    nonnegative values storing into ``name`` into: the scan's total, no smaller than any of its outputs."""
+    edges = write_edges(state, name)
+    if len(edges) != 1 or not isinstance(edges[0][1].src, Scan) or scan_fact(state, name, nonneg) is None:
+        return None
+    scan = edges[0][1].src
+    if scan.op is not ScanOp.SUM or not zero_or_none(scan.identity):
+        return None
+    inputs = list(state.in_edges(scan))
+    if len(inputs) != 1 or inputs[0].dst_conn != Scan.INPUT_CONNECTOR_NAME:
+        return None
+    scanned = inputs[0]
+    for edge in state.out_edges(scanned.src):
+        node = edge.dst
+        if not isinstance(node, Reduce) or edge.data.subset != scanned.data.subset:
+            continue
+        if detect_reduction_type(node.wcr) is not dtypes.ReductionType.Sum or not zero_or_none(node.identity):
+            continue
+        outs = state.out_edges(node)
+        if len(outs) == 1 and outs[0].data.subset.num_elements() == 1 and isinstance(outs[0].dst, nodes.AccessNode):
+            return outs[0].dst.data
+    return None
+
+
+def copied_nondecreasing(
+    chain: list[ControlFlowBlock], copy: SDFGState, tail: SDFGState | None, name: str, nonneg: set[str]
+) -> ArrayFact | None:
+    """``NONDECREASING`` of ``name`` from ``copy``, a state copying a nondecreasing range of another container into
+    it (:func:`copy_store`), optionally followed by ``tail``, one store of that container's prefix-sum total right
+    after the copied range (:func:`scan_total`): CSR row pointers built from an exclusive scan and its total."""
+    found = copy_store(copy, name)
+    if found is None:
+        return None
+    source, lo, hi = found
+    rest = chain[chain.index(copy) + 1 :]
+    fact = nondecreasing_fact(rest, source, copy.sdfg.arrays[source], nonneg)
+    if fact is None or symbolic.simplify(fact.lo - lo) != 0 or symbolic.simplify(fact.hi - hi) != 0:
+        return None
+    origin = f"copy {copy.label} of {fact.origin}"
+    if tail is None:
+        return ArrayFact(FactKind.NONDECREASING, name, lo, hi, None, origin)
+    scans = [b for b in rest if writes(b, source)]
+    total = scan_total(scans[0], source, nonneg) if isinstance(scans[0], SDFGState) else None
+    edges = write_edges(tail, name)
+    if total is None or len(edges) != 1 or edges[0][1].data.wcr is not None:
+        return None
+    state, edge = edges[0]
+    element = accessed(edge, name)
+    if element is None or element.num_elements() != 1 or symbolic.simplify(element[0][0] - (hi + 1)) != 0:
+        return None
+    what = stored(state, edge)
+    if what is None:
+        return None
+    value = what[1] or (str(what[0]) if what[0] is not None and what[0].is_Symbol else None)
+    # A symbol holds the total when the one edge into ``tail`` assigns it from there
+    into = tail.parent_graph.in_edges(tail)
+    assigned = into[0].data.assignments.get(value) if len(into) == 1 else None
+    if value != total and (assigned is None or symbolic.pystr_to_symbolic(assigned) != symbolic.symbol(total)):
+        return None
+    between = chain[chain.index(tail) + 1 : chain.index(scans[0])]
+    if any(writes(b, total) for b in between):
+        return None
+    return ArrayFact(FactKind.NONDECREASING, name, lo, hi + 1, None, f"{origin} and its total in {tail.label}")
+
+
 def nondecreasing_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data, nonneg: set[str]) -> ArrayFact | None:
-    """``NONDECREASING`` from the nearest writers of ``name``: a prefix ``Scan`` (:func:`scan_fact`), or a running-sum
-    loop storing the sum at ``i + b`` on every iteration, optionally followed by one store of the final sum at
-    ``end + b + 1``."""
+    """``NONDECREASING`` from the nearest writers of ``name``: a prefix ``Scan`` (:func:`scan_fact`), a copy of a
+    nondecreasing range (:func:`copied_nondecreasing`), or a running-sum loop storing the sum at ``i + b`` on every
+    iteration, optionally followed by one store of the final sum at ``end + b + 1``."""
     if len(desc.shape) != 1:
         return None
     writers = [b for b in chain if writes(b, name)]
     if writers and isinstance(writers[0], SDFGState) and (fact := scan_fact(writers[0], name, nonneg)) is not None:
         return fact
+    if (
+        writers
+        and isinstance(writers[0], SDFGState)
+        and (fact := copied_nondecreasing(chain, writers[0], None, name, nonneg))
+    ):
+        return fact
     tail = writers[0] if writers and isinstance(writers[0], SDFGState) else None
     if tail is not None:
         writers = writers[1:]
+    if tail is not None and writers and isinstance(writers[0], SDFGState):
+        return copied_nondecreasing(chain, writers[0], tail, name, nonneg)
     if not writers or not isinstance(writers[0], LoopRegion):
         return None
     loop = writers[0]

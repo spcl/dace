@@ -125,6 +125,28 @@ def test_a_segment_store_through_running_sum_row_pointers_maps():
     assert np.array_equal(ptr, ref_ptr) and np.array_equal(seg, ref_seg)
 
 
+def test_segments_of_scanned_row_pointers_map_after_canonicalize():
+    """``canonicalize`` lifts the running sum into an exclusive ``Scan`` copied into ``ptr`` with its total stored
+    at ``ptr[M]``; the copy and the total keep ``ptr`` nondecreasing, so the segment loop still maps."""
+    # Reproducer: spgemm_hash's numeric phase (C_indices[C_indptr[row] + t]) stayed sequential after the lift.
+    from dace.libraries.standard.nodes.scan import Scan
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = segments_by_bin.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    assert any(isinstance(n, Scan) for n, _ in sdfg.all_nodes_recursive())
+    assert not loop_variables(sdfg)
+    notes = "\n".join(fact_notes(sdfg))
+    assert "ptr nondecreasing on [0, M] (copy" in notes and "and its total in" in notes
+    rng = np.random.default_rng(2)
+    key = rng.integers(-1, 2, 40)
+    nnz = int(2 * np.count_nonzero(key >= 0))
+    ptr, seg = np.zeros(41, dtype=np.int64), np.full(nnz, -7, dtype=np.int64)
+    sdfg(key=key, ptr=ptr, seg=seg, M=40, NNZ=nnz)
+    assert np.array_equal(ptr, np.concatenate([[0], np.cumsum(np.where(key >= 0, 2, 0))]))
+    assert np.array_equal(seg, np.repeat(np.flatnonzero(key >= 0), 2))
+
+
 @dace.program
 def two_scatters_after_one_fill(key: dace.int64[M], out: dace.float64[M]):
     perm = np.zeros((M,), dtype=np.int64)
@@ -214,6 +236,16 @@ def test_segments_of_a_running_sum_over_caller_widths_stay_sequential():
     """A caller's width can be negative, so the running sum need not be nondecreasing and segments can overlap."""
     sdfg = parallelized(widths_of_unknown_sign)
     assert "r" in loop_variables(sdfg)
+
+
+def test_segments_of_a_scan_over_caller_widths_stay_sequential_after_canonicalize():
+    """The lifted scan of a caller's widths proves nothing either: its copy into ``ptr`` stays unordered."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = widths_of_unknown_sign.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    assert loop_variables(sdfg)
+    assert not any("ptr nondecreasing" in n for n in fact_notes(sdfg))
 
 
 def test_a_declared_permutation_maps_a_store_through_a_caller_array():
