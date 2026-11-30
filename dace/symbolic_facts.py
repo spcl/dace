@@ -511,6 +511,9 @@ def eliminate(
         # that slack's own bound only proves less
         linear = linear_symbols(difference) or linear_slacks(difference)
         if not linear:
+            # An order over terms no symbol is solvable from (``0 <= a[i]`` once ``x = a[i]``) is still a bound
+            if kind is not RelationKind.EQ and not difference.is_number:
+                residuals.append(difference)
             continue
         target = linear[-1]
         coefficient = cast(sympy.Expr, difference.coeff(target))  # numeric, checked by linear_symbols
