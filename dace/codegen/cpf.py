@@ -382,6 +382,10 @@ VENDOR_IMPLEMENTATIONS_DEVICE: dict[cpf_lowering.Dialect, tuple[str, ...]] = {
     cpf_lowering.Dialect.STANDALONE_CUDA: ("cuBLAS", "cuSolverDn", "cuFFT"),
     cpf_lowering.Dialect.STANDALONE_HIP: ("hipBLAS", "hipSolverDn", "hipFFT"),
 }
+#: Every implementation above that is a vendor library call, host and device.
+VENDOR_LIBRARY_NAMES: frozenset[str] = frozenset(VENDOR_IMPLEMENTATIONS_HOST).union(
+    *VENDOR_IMPLEMENTATIONS_DEVICE.values()
+)
 
 
 #: Consecutive rounds of :func:`force_renderable_expansions` that may leave the library-node census
@@ -531,6 +535,44 @@ def host_vendor_implementations() -> tuple[str, ...]:
     return tuple(impl for impl in VENDOR_IMPLEMENTATIONS_HOST if installed[impl]())
 
 
+def library_equivalent(node: nodes.LibraryNode, state: SDFGState) -> str | None:
+    """The vendor call ``node`` stands for when it renders as loops (:func:`~dace.cpf_lowering.library_calls` off):
+    the call statements its first vendor expansion emits, taken from that expansion on a copy of ``node``'s SDFG.
+    ``None`` when no vendor library covers the node."""
+    with cpf_lowering.library_calls_scope(True):
+        vendors = [impl for impl in renderable_implementations(node, state) if impl in VENDOR_LIBRARY_NAMES]
+    implementation = next((impl for impl in vendors if impl in type(node).implementations), None)
+    if implementation is None:
+        return None
+    scratch = copy.deepcopy(state.sdfg)
+    earlier = {n.guid for n, owner in scratch.all_nodes_recursive() if isinstance(n, nodes.LibraryNode)} - {node.guid}
+    # The expansion may yield further library nodes (Cholesky -> Potrf): each is expanded through its vendor call too
+    for round_index in range(MAX_EXPANSION_STALLED_ROUNDS):
+        pending = [
+            (n, s)
+            for n, s in scratch.all_nodes_recursive()
+            if isinstance(n, nodes.LibraryNode) and n.guid not in earlier
+        ]
+        if not pending:
+            break
+        twin, twin_state = pending[0]
+        with cpf_lowering.library_calls_scope(True):
+            choices = [impl for impl in renderable_implementations(twin, twin_state) if impl in VENDOR_LIBRARY_NAMES]
+        chosen = next((impl for impl in choices if impl in type(twin).implementations), implementation)
+        try:
+            twin.expand(twin_state, chosen)
+        except (NotImplementedError, ValueError, KeyError):  # a comment only: a refusal leaves the plain description
+            return None
+    calls: list[str] = []
+    for inner, owner in scratch.all_nodes_recursive():
+        if isinstance(inner, nodes.Tasklet):
+            for statement in inner.code.as_string.split(";"):
+                statement = " ".join(statement.split())
+                if cpf_lowering.vendor_families(statement) and statement not in calls:
+                    calls.append(statement)
+    return "; ".join(calls) or None
+
+
 def renderable_implementations(node: nodes.LibraryNode, state: SDFGState) -> tuple[str, ...]:
     """The implementations to try for ``node``, best first.
 
@@ -550,7 +592,8 @@ def renderable_implementations(node: nodes.LibraryNode, state: SDFGState) -> tup
     # A GEMM whose operands no leading dimension names (a view strided on both matrix axes) is one finalize already
     # gave the loop expansion; a vendor call in front of it would raise ``sAM or sAK should be 1`` on expansion.
     vendored = (
-        type(node).__name__ not in VENDOR_EXCLUDED_NODES
+        cpf_lowering.library_calls()
+        and type(node).__name__ not in VENDOR_EXCLUDED_NODES
         and not (isinstance(node, Gemm) and not blas_addresses(node, state))
         and not narrow_float_operands(node, state)
     )
@@ -689,6 +732,9 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
                     schedule_host_level_device_node(node, state)
             if provenance is not None:
                 description = instance_description(node, state) or description_of(node)
+                equivalent = None if cpf_lowering.library_calls() else library_equivalent(node, state)
+                if description is not None and equivalent is not None:
+                    description = f"{description}; library equivalent: {equivalent}"
                 if description is not None:
                     # Recorded BEFORE the expansion: afterwards the node is gone from the graph, and
                     # with it any way to ask what it was.
@@ -2220,6 +2266,7 @@ def render(
     tasklet_labels: bool = False,
     no_boilerplate: bool = False,
     index_helpers: bool = False,
+    library_calls: bool = True,
 ) -> Rendering:
     """Render ``sdfg`` and return the text together with the SDFG it describes.
 
@@ -2261,6 +2308,10 @@ def render(
     :param index_helpers: reach each array through an ``<array>_idx(...)`` helper and size each allocation through
                           an ``<array>_size(...)`` one, instead of the flat offset written at the access
                           (``x[i * M + j]``) and the size written at the allocation.
+    :param library_calls: lower each library node to the vendor library call it has (BLAS, LAPACK, FFT; the
+                          default). ``False`` renders every node as loops and comments each with the call it stands
+                          for (``library equivalent: cblas_dgemm(...)``); reductions and scans keep their OpenMP
+                          lowerings either way.
     :returns: the :class:`Rendering`.
     :raises NotImplementedError: if the SDFG needs anything the dialect's units cannot hold; the
                                  message names the construct.
@@ -2274,6 +2325,7 @@ def render(
         cpf_lowering.tasklet_labels_scope(tasklet_labels),
         cpf_lowering.no_boilerplate_scope(no_boilerplate),
         cpf_lowering.index_helpers_scope(index_helpers),
+        cpf_lowering.library_calls_scope(library_calls),
     ):
         return render_unit(sdfg, validate, language, signature, check_compiles, isa, llm_friendly)
 

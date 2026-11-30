@@ -143,6 +143,33 @@ def test_a_library_node_renders_as_the_vendor_call_and_computes_what_numpy_does(
         )
 
 
+# Reproducer: CPF had no way to render library nodes as loops on purpose; with library calls off, each expansion names
+# the vendor call it stands for
+@pytest.mark.parametrize("label", ["gemm", "cholesky", "fft"])
+def test_without_library_calls_a_node_renders_as_loops_commented_with_its_call(label):
+    program, call, family, make_inputs, expected = CASES[label]
+    environment = FFTW3 if family == "fftw" else OpenBLAS
+    if not environment.is_installed():
+        pytest.skip(f"{environment.__name__} is not installed here")
+    sdfg = program.to_sdfg(simplify=True)
+    sdfg.name = f"cpf_loops_{label}"
+    rendering = render(sdfg, language="c", library_calls=False)
+    code_lines = [line for line in rendering.code.splitlines() if not line.lstrip().startswith("//")]
+    assert not any(f"{call}(" in line for line in code_lines), rendering.code
+    assert any("library equivalent:" in line and call in line for line in rendering.code.splitlines()), rendering.code
+    assert family not in rendering.libraries, rendering.libraries
+
+    library = build_standalone(rendering.code, sdfg.name, language="c")
+    inputs = make_inputs(np.random.default_rng(0))
+    arguments = {name: value.copy() for name, value in inputs.items()}
+    for name, want in expected(inputs).items():
+        arguments[name] = np.zeros_like(want)
+    arguments["N"] = SIZE
+    call_standalone(library, rendering.sdfg, arguments, rendering.arguments)
+    for name, want in expected(inputs).items():
+        assert np.allclose(arguments[name], want, rtol=1e-10, atol=1e-10), f"{label}/{name}"
+
+
 def test_the_openblas_unit_keeps_a_pthreads_build_off_the_openmp_team():
     """DaCe's environment runs ``DeferOpenBlasThreadsToOpenMP`` at init; the unit has no init, so it carries the
     same step as a load-time constructor -- and no DaCe header for it."""
@@ -314,6 +341,8 @@ if __name__ == "__main__":
     for lang in ("c++", "c"):
         test_a_transform_plans_on_the_openmp_team_and_links_fftw_omp(lang, False)
         test_a_transform_plans_on_the_openmp_team_and_links_fftw_omp(lang, True)
+    for case in ("gemm", "cholesky", "fft"):
+        test_without_library_calls_a_node_renders_as_loops_commented_with_its_call(case)
     test_the_openblas_unit_keeps_a_pthreads_build_off_the_openmp_team()
     for lang in ("c++", "c"):
         test_a_product_that_falls_back_to_the_pure_expansion_names_no_vendor_library(lang)

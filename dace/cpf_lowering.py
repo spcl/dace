@@ -415,6 +415,28 @@ def tasklet_labels_scope(on: bool):
         labels_in_force = previous
 
 
+#: Whether a standalone rendering calls vendor libraries (BLAS, LAPACK, FFT, ...) for library nodes, or renders them as
+#: loops commented with the call they stand for (see :func:`library_calls_scope`).
+library_calls_in_force = True
+
+
+def library_calls() -> bool:
+    """Whether the rendering in force lowers library nodes to vendor library calls."""
+    return library_calls_in_force
+
+
+@contextlib.contextmanager
+def library_calls_scope(on: bool):
+    """Lower (or not) library nodes to vendor library calls for the duration of the block."""
+    global library_calls_in_force
+    previous = library_calls_in_force
+    library_calls_in_force = on
+    try:
+        yield on
+    finally:
+        library_calls_in_force = previous
+
+
 #: Whether a standalone rendering reaches arrays through ``<array>_idx`` / ``<array>_size`` helpers instead of the flat
 #: offset written at each access (see :func:`index_helpers_scope`).
 index_helpers_in_force = False
@@ -5038,8 +5060,14 @@ VENDOR_NAMES: dict[str, "re.Pattern"] = {
 }
 
 
+#: A ``//`` comment to the end of its line.
+LINE_COMMENT: "re.Pattern" = re.compile(r"//[^\n]*")
+
+
 def vendor_families(code: str) -> tuple[str, ...]:
-    """The vendor library families ``code`` calls into, in :data:`VENDOR_FAMILIES` order."""
+    """The vendor library families ``code`` calls into, in :data:`VENDOR_FAMILIES` order. Comments call nothing: a
+    loop commented with the call it stands for (:func:`library_calls` off) links no library."""
+    code = LINE_COMMENT.sub("", code)
     return tuple(family for family, call in VENDOR_FAMILIES if call.search(code))
 
 
@@ -5059,6 +5087,7 @@ def vendor_libraries(environments, code: str, dialect: Dialect | None = None) ->
     one (an int64 GEMV has no CBLAS call); such a unit carries none of the library's headers or link tokens. A
     library is used when ``code`` names one of its :attr:`~VendorLibrary.families` (:data:`VENDOR_NAMES`), or its
     inlined wrapper's namespace (a state struct's handle field, which the device unit repeats without the call)."""
+    code = LINE_COMMENT.sub("", code)
     named = {family for family, names in VENDOR_NAMES.items() if names.search(code)}
     wrapped = VENDOR_QUALIFIED.search(code) is not None or f"{VENDOR_NAMESPACE}::" in code
     # A HIP unit shares the CUDA libraries' wrappers and so their namespace, but never links the CUDA ones
