@@ -39,7 +39,9 @@ def kernel_internal_scalars(sdfg: SDFG, device_function: bool) -> set[str]:
         name
         for name, desc in sdfg.arrays.items()
         if type(desc) is data.Scalar
-        and (device_function or (all_accesses_within_gpu_kernel(sdfg, name) and not written_by_gpu_map_exit(sdfg, name)))
+        and (
+            device_function or (all_accesses_within_gpu_kernel(sdfg, name) and not written_by_gpu_map_exit(sdfg, name))
+        )
     }
 
 
