@@ -175,7 +175,14 @@ def test_outer_param_guard_still_tiles():
     ref[1:, :] = a[1:, :] + b[1:, :] * c[1:, :]
 
     sdfg = vectorized(outer_param_guard_kernel, "outer_param_guard")
-    assert step_of(sole_map(sdfg, 2)) == str(W), "lane-uniform outer guard wrongly refused the tiled dim"
+    # The lane axis is the map over N: its own map on CPU (nests stay uncollapsed), or the last dim of a merged one
+    lane_maps = [
+        m
+        for m, _ in sdfg.all_nodes_recursive()
+        if isinstance(m, nd.MapEntry) and "N" in map(str, m.map.range[-1][1].free_symbols)
+    ]
+    assert len(lane_maps) == 1, [m.map.params for m in lane_maps]
+    assert step_of(lane_maps[0]) == str(W), "lane-uniform outer guard wrongly refused the tiled dim"
 
     work = a.copy()
     run_isolated(sdfg, dict(a=work, b=b, c=c, M=mm, N=nn), [(work, ref)])
