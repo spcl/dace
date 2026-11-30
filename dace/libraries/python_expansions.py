@@ -26,6 +26,7 @@ from dace.libraries.blas.nodes.gemv import Gemv
 from dace.libraries.blas.nodes.ger import Ger
 from dace.libraries.linalg.nodes.cholesky import Cholesky
 from dace.libraries.linalg.nodes.solve import Solve
+from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
 from dace.libraries.standard.nodes import scan as scan_node
@@ -214,6 +215,13 @@ def einsum(o: Operands) -> str:
 def cholesky(o: Operands) -> str:
     factor = f"{o.xp}.linalg.cholesky({o['_a']})"
     return o.store("_b", factor if o.node.lower else f"{factor}.conj().T")
+
+
+def triangular_solve(o: Operands) -> str:
+    node = o.node
+    module = "cupyx.scipy.linalg" if o.xp == "cupy" else "scipy.linalg"
+    flags = f"trans={node.trans}, lower={node.lower}, unit_diagonal={node.unit_diagonal}"
+    return o.store("_x", f"{module}.solve_triangular({o['_a']}, {o['_b']}, {flags})")
 
 
 def solve(o: Operands) -> str:
@@ -457,6 +465,7 @@ for node_type, body in (
     (Einsum, einsum),
     (Cholesky, cholesky),
     (Solve, solve),
+    (TriangularSolve, triangular_solve),
     (Reduce, reduce),
     (FillLibraryNode, fill),
     (TensorTranspose, tensor_transpose),

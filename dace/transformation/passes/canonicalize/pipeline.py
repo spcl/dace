@@ -83,6 +83,7 @@ from dace.transformation.passes.canonicalize.loop_to_stream_compaction import Lo
 from dace.transformation.passes.canonicalize.loop_to_symm import LoopToSymm
 from dace.transformation.passes.canonicalize.loop_to_symmetrize import LoopToSymmetrize
 from dace.transformation.passes.canonicalize.loop_to_transpose import LoopToTranspose
+from dace.transformation.passes.canonicalize.loop_to_triangular_solve import LoopToTriangularSolve
 from dace.transformation.passes.canonicalize.mask_guarded_accumulation import MaskGuardedAccumulation
 from dace.transformation.passes.canonicalize.materialize_loop_exit_symbols import MaterializeLoopExitSymbols
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
@@ -748,7 +749,8 @@ def lift_semantics(lift: bool, lift_copy: bool, interchange_carry_with_map: bool
     s: Stages = []
     # Before LoopToEinsum, which would take the inner product out of the nest.
     if lift:
-        s += [(label, LoopToGetrfNoPivot(target=target)), (label, LoopToSymm()), (label, LoopToRankKUpdate())]
+        s += [(label, LoopToGetrfNoPivot(target=target)), (label, LoopToTriangularSolve())]
+        s += [(label, LoopToSymm()), (label, LoopToRankKUpdate())]
     s += [(label, LoopToSymmetrize())]
     if lift_copy:
         s += [(label, AssignmentAndCopyKernelToMemsetAndMemcpy())]

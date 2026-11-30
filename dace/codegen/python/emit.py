@@ -621,6 +621,10 @@ def generate(sdfg: SDFG) -> str:
     prelude = PRELUDE
     if "cupy." in function or emitter.kernels:
         prelude = prelude.replace("import numpy as np\n", "import cupy\nimport numpy as np\n")
+    # A library expansion may call SciPy's (or CuPy's) linear algebra: imported only then
+    for module in ("scipy.linalg", "cupyx.scipy.linalg"):
+        if f"{module}." in function:
+            prelude = prelude.replace("import numpy as np\n", f"import numpy as np\nimport {module}\n")
     if emitter.kernels:
         prelude += f"\n\n{tile_dialect().imports}"
     return "\n\n\n".join([prelude, *emitter.kernels, function]) + "\n"

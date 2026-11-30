@@ -377,6 +377,77 @@ def scipy_cho_factor(
     return add_cholesky(pv, sdfg, state, inp_op, lower), bool(lower)
 
 
+#: ``solve_triangular``'s ``trans`` spellings -> 0 (``a x = b``), 1 (``a^T x = b``), 2 (``a^H x = b``).
+TRANS_CODES = {0: 0, 1: 1, 2: 2, "N": 0, "T": 1, "C": 2}
+
+
+def add_triangular_solve(
+    pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, b: str, lower: bool, trans: int, unit_diagonal: bool
+) -> str:
+    """Add a ``TriangularSolve`` of ``op(a) x = b`` and return the name of ``x``."""
+    for op in (a, b):
+        if not isinstance(op, str) or op not in sdfg.arrays:
+            raise SyntaxError("solve_triangular takes arrays")
+    for name, flag in (("lower", lower), ("unit_diagonal", unit_diagonal)):
+        if not isinstance(flag, (bool, np.bool_)):
+            raise DaceSyntaxError(pv, None, f"solve_triangular: {name} must be a constant bool, not {flag!r}")
+    a_arr, b_arr = sdfg.arrays[a], sdfg.arrays[b]
+    if len(a_arr.shape) != 2 or len(b_arr.shape) not in (1, 2):
+        raise ValueError(f"solve_triangular takes a matrix and a vector or matrix, not {a_arr.shape} and {b_arr.shape}")
+    out_name, out_arr = pv.add_temp_transient(b_arr.shape, b_arr.dtype, storage=b_arr.storage)
+
+    from dace.libraries.linalg import TriangularSolve
+
+    node = TriangularSolve("solve_triangular", lower=bool(lower), trans=trans, unit_diagonal=bool(unit_diagonal))
+    state.add_edge(state.add_read(a), None, node, "_a", Memlet.from_array(a, a_arr))
+    state.add_edge(state.add_read(b), None, node, "_b", Memlet.from_array(b, b_arr))
+    state.add_edge(node, "_x", state.add_write(out_name), None, Memlet.from_array(out_name, out_arr))
+    return out_name
+
+
+@oprepo.replaces("scipy.linalg.solve_triangular")
+@oprepo.replaces("scipy.linalg._basic.solve_triangular")
+def scipy_solve_triangular(
+    pv: ProgramVisitor,
+    sdfg: SDFG,
+    state: SDFGState,
+    a: str,
+    b: str,
+    trans: int | str = 0,
+    lower: bool = False,
+    unit_diagonal: bool = False,
+    overwrite_b: bool = False,
+    check_finite: bool = True,
+) -> str:
+    """``scipy.linalg.solve_triangular(a, b, trans=0, lower=False, unit_diagonal=False)``."""
+    code = TRANS_CODES.get(str(trans) if isinstance(trans, StringLiteral) else trans)
+    if code is None:
+        raise DaceSyntaxError(pv, None, f"solve_triangular: trans must be 0, 1, 2, 'N', 'T' or 'C', not {trans!r}")
+    return add_triangular_solve(pv, sdfg, state, a, b, lower, code, unit_diagonal)
+
+
+@oprepo.replaces("scipy.linalg.cho_solve")
+@oprepo.replaces("scipy.linalg._decomp_cholesky.cho_solve")
+def scipy_cho_solve(
+    pv: ProgramVisitor,
+    sdfg: SDFG,
+    state: SDFGState,
+    c_and_lower: tuple,
+    b: str,
+    overwrite_b: bool = False,
+    check_finite: bool = True,
+) -> str:
+    """``scipy.linalg.cho_solve((c, lower), b)``: two triangular solves, ``L y = b`` then ``L^H x = y`` (``c = L``),
+    or ``U^H y = b`` then ``U x = y`` (``c = U``). ``lower`` must be a constant: pass ``cho_factor(a)`` itself or a
+    literal pair, since unpacking it first binds ``lower`` to a runtime scalar."""
+    if not isinstance(c_and_lower, (tuple, list)) or len(c_and_lower) != 2:
+        raise DaceSyntaxError(pv, None, "cho_solve takes (c, lower) as cho_factor returns it")
+    c, lower = c_and_lower
+    first, second = (0, 2) if lower else (2, 0)
+    half = add_triangular_solve(pv, sdfg, state, c, b, lower, first, False)
+    return add_triangular_solve(pv, sdfg, state, c, half, lower, second, False)
+
+
 def add_eigh(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, inp_op: str, uplo: str | StringLiteral):
     """Add an ``Eigh`` node over ``inp_op`` and return the names of its ``(w, v)`` outputs.
 
