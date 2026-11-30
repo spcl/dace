@@ -995,7 +995,10 @@ class DefinedNames(collections.abc.Mapping):
     def __init__(self, pv: "ProgramVisitor") -> None:
         self.pv = pv
 
-    def lookup(self, name: str) -> Any:
+    def lookup(self, name: object) -> Any:
+        # The merged dict has only str keys, so any other key (a callback argument can be a symbol) is missing
+        if not isinstance(name, str):
+            return MISSING
         pv = self.pv
         arrays = pv.sdfg.arrays
         value = pv.globals.get(name)
@@ -1028,7 +1031,7 @@ class DefinedNames(collections.abc.Mapping):
             raise KeyError(name)
         return value
 
-    def __contains__(self, name: str) -> bool:
+    def __contains__(self, name: object) -> bool:
         return self.lookup(name) is not MISSING
 
     def __iter__(self) -> Iterator[str]:

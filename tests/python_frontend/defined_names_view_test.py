@@ -102,6 +102,39 @@ def test_the_view_resolves_each_source_the_way_the_merge_order_says():
     assert "g_plain" not in view
 
 
+def test_a_non_string_key_is_missing_like_in_the_merged_dict():
+    """Reproducer: a symbol callback argument crashed ``in`` with ``argument of type 'symbol' is not iterable``."""
+    view = make_visitor().defined
+    for key in (dace.symbol("N"), None, 3, ("A", 0)):
+        assert key not in view
+        assert key not in view.materialize()
+        assert view.get(key) is None
+        with pytest.raises(KeyError):
+            view[key]
+
+
+def dace_inhibitor(func):
+    """The frontend turns a function with a decorator of this name into a callback."""
+    return func
+
+
+def test_a_callback_takes_a_loop_symbol_as_argument():
+    """Reproducer: passing a ``nounroll`` loop variable to a callback crashed the parse."""
+
+    @dace_inhibitor
+    def record_step(step):
+        print(step)
+
+    @dace.program
+    def callback_in_loop(steps_count: dace.int64):
+        for step in dace.nounroll(range(steps_count)):
+            record_step(step)
+
+    callback_in_loop.to_sdfg(simplify=False).validate()
+
+
 if __name__ == "__main__":
     test_the_view_and_the_merged_dict_agree_entry_for_entry()
     test_the_view_resolves_each_source_the_way_the_merge_order_says()
+    test_a_non_string_key_is_missing_like_in_the_merged_dict()
+    test_a_callback_takes_a_loop_symbol_as_argument()
