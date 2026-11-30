@@ -6,3 +6,4 @@ from .solve import Solve
 from .cholesky import Cholesky
 from .tensordot import TensorDot
 from .eigh import Eigh
+from .einsum_contraction import ExpandEinsumCuTensor, ExpandEinsumHipTensor, ExpandEinsumTBLIS

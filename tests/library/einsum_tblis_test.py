@@ -1,6 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """The ``TBLIS`` Einsum expansion: one TBLIS call per contraction BLAS does not serve, ``specialize`` for the rest."""
 
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 
@@ -94,7 +97,37 @@ def test_tblis_takes_what_blas_does_not_serve_and_computes_what_numpy_does(spec:
         run_against_numpy(sdfg, spec, terms, out, beta)
 
 
+#: Imports only LAPACK and BLAS, then expands an Einsum to TBLIS by name.
+LAPACK_FIRST = """
+import dace.libraries.lapack
+from dace.libraries.blas.nodes.einsum import Einsum
+import dace
+sdfg = dace.SDFG("lapack_first")
+sdfg.add_array("a", [4, 4, 4], dace.float64)
+sdfg.add_array("b", [4, 4, 4], dace.float64)
+sdfg.add_array("c", [4, 4], dace.float64)
+state = sdfg.add_state()
+node = Einsum("e")
+node.einsum_str = "ijk,jkl->il"
+node.add_in_connector("_a"); node.add_in_connector("_b"); node.add_out_connector("_c")
+state.add_node(node)
+state.add_edge(state.add_read("a"), None, node, "_a", dace.Memlet("a"))
+state.add_edge(state.add_read("b"), None, node, "_b", dace.Memlet("b"))
+state.add_edge(node, "_c", state.add_write("c"), None, dace.Memlet("c"))
+print(node.expand(state, "TBLIS"))
+"""
+
+
+def test_lapack_imports_first_and_einsum_still_finds_tblis():
+    # Reproducer: BLAS's einsum imported the linalg environments at load, so ``import dace.libraries.lapack`` first
+    # failed with "cannot import name 'Getrf' from partially initialized module"
+    done = subprocess.run([sys.executable, "-c", LAPACK_FIRST], capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout.strip().endswith("TBLIS")
+
+
 if __name__ == "__main__":
+    test_lapack_imports_first_and_einsum_still_finds_tblis()
     test_a_permuted_reduction_is_no_in_order_reduce()
     test_a_stacked_accumulation_sums_its_private_label_then_contracts_through_tblis()
     for case in sorted(CASES):
