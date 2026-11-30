@@ -11,16 +11,20 @@ environment-free spellings are the CUDA ones -- symbols a unit with no include p
 So the selection is an allowlist that has been checked, and these tests hold both edges of it.
 """
 
+import unittest.mock
+
 import numpy as np
 import pytest
 
 import dace
+from dace.codegen import cpf
 from dace.codegen.cpf import RENDERABLE_IMPLEMENTATIONS, render
 from dace.libraries.blas.environments.libxsmm import LIBXSMM
 from dace.libraries.standard.helper import is_parallel_cpu_transfer_size
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.copy.select import select_copy_implementation
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
+from tests.codegen.cpf.conftest import build_standalone, call_standalone
 
 N = 64
 
@@ -127,7 +131,9 @@ def test_a_batch_of_small_products_finalize_chose_inline_renders_without_a_blas_
 
     sdfg = corner_products.to_sdfg()
     canonicalize_set_fast_implementations(sdfg, dace.DeviceType.CPU)
-    assert [n.implementation for n, _ in sdfg.all_nodes_recursive() if isinstance(n, BatchedMatMul)] == ["rowwise"]
+    # A LIBXSMM kernel per product where LIBXSMM is installed (cp2k_trs4's small blocks), else inline
+    chosen = "LIBXSMM" if LIBXSMM.is_installed() else "rowwise"
+    assert [n.implementation for n, _ in sdfg.all_nodes_recursive() if isinstance(n, BatchedMatMul)] == [chosen]
 
     # The bench saves the finalized SDFG and renders it from the file
     reloaded = dace.SDFG.from_json(sdfg.to_json())
@@ -140,8 +146,42 @@ def test_a_batch_of_small_products_finalize_chose_inline_renders_without_a_blas_
         assert "cblas_dgemm" not in code
 
 
+# Reproducer: finalize gives a small batch LIBXSMM first; a unit that cannot call it must not fall to BLAS per element
+@pytest.mark.parametrize("language", ["c++", "c"])
+def test_a_small_batch_given_libxsmm_in_a_unit_without_it_renders_inline(language: str):
+    from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
+    from dace.transformation.passes.canonicalize.finalize import canonicalize_set_fast_implementations
+
+    @dace.program
+    def corner_products(gam: dace.float64[M, 4, 8], xd: dace.float64[M, 8, 1], out: dace.float64[M, 4, 1]):
+        out[:] = gam @ xd
+
+    sdfg = corner_products.to_sdfg()
+    sdfg.name = f"cpf_batch_without_libxsmm_{'c' if language == 'c' else 'cpp'}"
+    canonicalize_set_fast_implementations(sdfg, dace.DeviceType.CPU)
+    # What finalize chooses where LIBXSMM is installed
+    for node, parent in sdfg.all_nodes_recursive():
+        if isinstance(node, BatchedMatMul):
+            node.implementation = "LIBXSMM"
+    with unittest.mock.patch.object(LIBXSMM, "is_installed", return_value=False):
+        cpf.host_vendor_implementations.cache_clear()
+        try:
+            rendering = render(sdfg, language=language)
+        finally:
+            cpf.host_vendor_implementations.cache_clear()
+    assert "cblas_dgemm" not in rendering.code and "libxsmm" not in rendering.libraries, rendering.code
+    rng = np.random.default_rng(6)
+    gam, xd = rng.random((9, 4, 8)), rng.random((9, 8, 1))
+    library = build_standalone(rendering.code, sdfg.name, language=language)
+    arguments = {"gam": gam, "xd": xd, "out": np.zeros((9, 4, 1)), "M": 9}
+    call_standalone(library, rendering.sdfg, arguments, rendering.arguments)
+    np.testing.assert_allclose(arguments["out"], gam @ xd, rtol=1e-12)
+
+
 if __name__ == "__main__":
     test_a_batch_of_small_products_finalize_chose_inline_renders_without_a_blas_call_per_element()
+    for lang in ("c++", "c"):
+        test_a_small_batch_given_libxsmm_in_a_unit_without_it_renders_inline(lang)
     test_a_small_constant_copy_renders_as_one_memcpy()
     test_an_unpinned_product_renders_as_the_host_blas_call()
     test_a_product_pinned_to_its_pure_expansion_keeps_it_and_renders_as_loops()

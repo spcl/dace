@@ -214,16 +214,17 @@ def cpu_library_choice(
         and has_libxsmm
     ):
         return "LIBXSMM"
-    # A batch of small products: each one inline in the thread owning its batch index, not a library call per index.
+    # A batch of real products not known to be large: a LIBXSMM kernel per product, small ones included.
+    if isinstance(node, BatchedMatMul) and libxsmm_batched_product(node, state) and has_libxsmm:
+        return "LIBXSMM"
+    # Without LIBXSMM, a batch of small products: each one inline in the thread owning its batch index, not a BLAS
+    # call per index (lulesh: 105M calls at L).
     if (
         isinstance(node, BatchedMatMul)
         and "rowwise" in impls
         and matmul_extents_small(state, node, SMALL_MATMUL_DIM, per_matrix=True)
     ):
         return "rowwise"
-    # A batch of real products not known to be large: a LIBXSMM kernel per product.
-    if isinstance(node, BatchedMatMul) and libxsmm_batched_product(node, state) and has_libxsmm:
-        return "LIBXSMM"
     # A top-level GEMM takes OpenBLAS with a run-time shape plan (split-K, syrk for ``X.T @ X``).
     if (
         not sequential

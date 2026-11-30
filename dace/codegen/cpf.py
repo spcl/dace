@@ -59,6 +59,7 @@ from dace.config import Config, set_temporary
 from dace.cpf_lowering import LoopClass
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.blas.environments import libxsmm, openblas
+from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.fft.environments import fftw3
 from dace.libraries.linalg.environments import hptt, tblis
@@ -90,6 +91,7 @@ from dace.transformation.passes.readable_names import ReadableNames
 from dace.transformation.passes.scalar_fission import AccessIndex, MustDefinition, SubsetAccesses, edge_subset
 from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 from dace.transformation.passes.scatter_conflict_guard import names_are_free_symbols
+from dace.transformation.passes.specialize_small_gemms import SMALL_MATMUL_DIM, matmul_extents_small
 from dace.transformation.passes.workspace_carving import CarveTransientsFromWorkspace
 
 #: The storage types CPF can render, as an ALLOWLIST. Ordinary host memory, plain locals and Arm SVE
@@ -779,6 +781,14 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
             if isinstance(node, TensorTranspose) and node.implementation == "sequential":
                 renderable = tuple(impl for impl in renderable if impl != "HPTT")
             pinned = pinned or node.implementation == "LIBXSMM" and "LIBXSMM" in renderable
+            # A small batch finalize gave LIBXSMM in a unit that cannot call it: inline, not a BLAS call per element
+            if (
+                isinstance(node, BatchedMatMul)
+                and node.implementation == "LIBXSMM"
+                and "LIBXSMM" not in renderable
+                and matmul_extents_small(state, node, SMALL_MATMUL_DIM, per_matrix=True)
+            ):
+                node.implementation, pinned = "rowwise", True
             # A small real product finalize inlines takes LIBXSMM's generated kernel where the unit can call it
             if node.implementation == "rowwise" and "LIBXSMM" in renderable and "LIBXSMM" in available:
                 node.implementation = "LIBXSMM" if real_operands(node, state) else node.implementation
