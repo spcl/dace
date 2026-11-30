@@ -126,12 +126,14 @@ def unroll(state: SDFGState, entry: nodes.MapEntry) -> None:
             elif id(edge) in hops:
                 # A connector pair of its own on each enclosing exit, so each copy's element stays apart
                 current, src, src_conn = memlet(edge), clone[edge.src], edge.src_conn
-                for hop in hops[id(edge)][:-1]:
+                for hop, following in zip(hops[id(edge)][:-1], hops[id(edge)][1:]):
                     conn = hop.dst.next_connector(current.data)
                     hop.dst.add_in_connector("IN_" + conn)
                     hop.dst.add_out_connector("OUT_" + conn)
                     state.add_edge(src, src_conn, hop.dst, "IN_" + conn, current)
                     current = propagation.propagate_memlet(state, current, scope[hop.dst], False)
+                    # Only the copy's own write is non-atomic; outer hops keep theirs, so loop kinds still see a reduction
+                    current.wcr_nonatomic = following.data.wcr_nonatomic
                     src, src_conn = hop.dst, "OUT_" + conn
                 last = hops[id(edge)][-1]
                 state.add_edge(src, src_conn, last.dst, last.dst_conn, current)

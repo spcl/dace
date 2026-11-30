@@ -58,6 +58,9 @@ def test_a_three_coordinate_accumulator_becomes_scalars_and_the_pair_loop_takes_
     code = rendering.code
     assert "#pragma omp simd reduction(+:" in code, code
     assert "#pragma omp atomic" not in code, code
+    # The loop-kind comment on the simd-reduction loop names the reduction, not independence
+    simd_line = code.splitlines().index(next(line for line in code.splitlines() if "omp simd reduction(+:" in line))
+    assert "parallel -- reduction: +" in code.splitlines()[simd_line - 1], code
     rng = np.random.default_rng(2)
     pos = rng.random((97, 3)) * 4.0
     force = np.zeros((97, 3))
