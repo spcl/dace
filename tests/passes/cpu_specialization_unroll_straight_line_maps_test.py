@@ -121,6 +121,29 @@ def test_an_accumulator_written_and_copied_out_through_map_exits_splits_into_sca
     np.testing.assert_allclose(out, 1.0 + a.sum(axis=1))
 
 
+@dace.program
+def one_row_of_a_square(A: dace.float64[8, 8], B: dace.float64[8]):
+    T = np.empty((8, 8), dtype=np.float64)
+    for i, k in dace.map[0:8, 0:8]:
+        T[i, k] = A[i, k] * 2.0
+    for j in dace.map[0:8]:
+        B[j] = T[3, j] + 1.0
+
+
+# Reproducer: the unrolled copies of rows nothing reads split into scalars with no reader, which codegen emitted
+# after the column map with its parameter undeclared ('k' was not declared in this scope)
+def test_an_unrolled_copy_nothing_reads_stays_inside_its_map():
+    sdfg = one_row_of_a_square.to_sdfg(simplify=True)
+    sdfg.name = "unrolled_dead_copy_stays_in_scope"
+    canonicalize(sdfg, target="cpu", validate=True)
+    finalize_for_target(sdfg, "cpu", validate=True)
+    a = np.random.default_rng(5).random((8, 8))
+    b = np.zeros(8)
+    sdfg(A=a, B=b)
+    np.testing.assert_allclose(b, 2.0 * a[3, :] + 1.0)
+
+
 if __name__ == "__main__":
     test_a_three_coordinate_accumulator_becomes_scalars_and_the_pair_loop_takes_simd_reduction()
     test_an_accumulator_written_and_copied_out_through_map_exits_splits_into_scalars()
+    test_an_unrolled_copy_nothing_reads_stays_inside_its_map()

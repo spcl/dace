@@ -245,6 +245,8 @@ def split_constant_indexed_buffer(sdfg: SDFG, name: str, desc: data.Data | None 
     def element_memlet(old: Memlet, element: tuple[int, ...]) -> Memlet:
         return Memlet(data=scalar(element), subset="0", wcr=old.wcr, wcr_nonatomic=old.wcr_nonatomic)
 
+    # The scope of each original node, read before any edge moves: an element nothing reads keeps it below
+    scope_of = {id(node): state.scope_dict()[node] for state, node in accesses}
     # Each copy out through an exit, lifted before any edge moves: a half-rewired exit has no scope
     lifted: dict[int, list[tuple[Memlet, Memlet]]] = {}
     for st, e, elements, others in plan:
@@ -302,6 +304,15 @@ def split_constant_indexed_buffer(sdfg: SDFG, name: str, desc: data.Data | None 
                 else:
                     state.add_edge(edge.src, None, piece, None, Memlet())
         state.remove_edge(edge)
+    # An element nothing reads (an unrolled copy whose value is dead) is a sink: tied to its map's exit, it stays in
+    # the map, or codegen emits it after the map with the map's parameter undefined
+    for state, node in accesses:
+        entry = scope_of[id(node)]
+        if entry is None:
+            continue
+        for (key, element), piece in per_node.items():
+            if key == id(node) and state.out_degree(piece) == 0:
+                state.add_nedge(piece, state.exit_node(entry), Memlet())
     for state, node in accesses:
         state.remove_node(node)
     del sdfg.arrays[name]
