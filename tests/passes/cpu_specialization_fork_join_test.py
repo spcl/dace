@@ -128,6 +128,34 @@ def test_a_symbolic_map_enters_a_team_only_when_its_runtime_extent_pays_for_one(
         assert np.array_equal(result, np.ones(count))
 
 
+# Reproducer: velocity_tendencies' level loop (nlev = 90) ran on one thread once a fill map sat beside its body's
+# map: the work guard counted the levels only, ``90 >= 256`` failed at run time.
+def test_the_work_guard_counts_every_sequential_map_of_the_body():
+    """Two sequential maps over ``M`` in the body of a map over ``N``: the guard counts ``N * 2 * M`` iterations."""
+    sdfg = dace.SDFG("guard_sibling_maps")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("a", [N, M], dace.float64)
+    state = sdfg.add_state()
+    outer_entry, outer_exit = state.add_map("levels", {"i": "0:N"})
+    write = state.add_write("a")
+    for name in ("fill", "body"):
+        entry, exit_node = state.add_map(name, {"j": "0:M"}, schedule=dtypes.ScheduleType.Sequential)
+        tasklet = state.add_tasklet(name, {}, {"out"}, "out = 1.0")
+        state.add_nedge(outer_entry, entry, dace.Memlet())
+        state.add_nedge(entry, tasklet, dace.Memlet())
+        state.add_edge(tasklet, "out", exit_node, "IN_a", dace.Memlet("a[i, j]"))
+        exit_node.add_in_connector("IN_a")
+        exit_node.add_out_connector("OUT_a")
+        state.add_edge(exit_node, "OUT_a", outer_exit, f"IN_a_{name}", dace.Memlet("a[i, 0:M]"))
+        outer_exit.add_in_connector(f"IN_a_{name}")
+        outer_exit.add_out_connector(f"OUT_a_{name}")
+        state.add_edge(outer_exit, f"OUT_a_{name}", write, None, dace.Memlet("a[0:N, 0:M]"))
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    guard = str(outer_entry.map.omp_parallel_if)
+    assert "M" in guard, guard
+
+
 def test_runtime_guard_threshold_zero_disables_the_guard():
     with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_region", value=0):
         sdfg = one_map_sdfg("symbolic_runtime_guard_disabled", [N], ["0:N"])
@@ -929,6 +957,7 @@ if __name__ == "__main__":
     test_map_above_break_even_stays_parallel()
     test_symbolic_extent_stays_parallel()
     test_a_symbolic_map_enters_a_team_only_when_its_runtime_extent_pays_for_one()
+    test_the_work_guard_counts_every_sequential_map_of_the_body()
     test_runtime_guard_threshold_zero_disables_the_guard()
     test_map_re_entered_by_symbolic_loop_stays_parallel()
     for in_loop in [True, False]:

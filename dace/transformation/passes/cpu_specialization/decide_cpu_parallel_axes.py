@@ -88,15 +88,16 @@ DATA_SEGMENT_REASON = "its range {begin}:{end} is read from data inside a sequen
 
 
 def pinned_inner_trips(entry: nodes.MapEntry, children: dict[Any, list[nodes.Node]]) -> Any:
-    """The iterations of the deepest chain of sequential maps in ``entry``'s body: ``Sequential`` ones (a reduced
-    axis split off) and the unscheduled ones a parallel ``entry`` makes sequential. The region ``entry`` opens pays
-    for them."""
+    """The iterations of the sequential maps in ``entry``'s body, nested ones multiplied and siblings added:
+    ``Sequential`` ones (a reduced axis split off) and the unscheduled ones a parallel ``entry`` makes sequential. The
+    region ``entry`` opens pays for them."""
     trips = [
         child.map.range.num_elements() * pinned_inner_trips(child, children)
         for child in children[entry]
         if isinstance(child, nodes.MapEntry) and child.map.schedule in SEQUENTIAL_UNDER_A_MAP
     ]
-    return trips[0] if len(trips) == 1 else 1
+    # A fill beside the body's map once made this 1: velocity's level loop (nlev = 90 < 256) then ran on one thread
+    return sum(trips) if trips else 1
 
 
 def set_parallel_work_guard(state: SDFGState, entry: nodes.MapEntry, count: Any) -> None:
