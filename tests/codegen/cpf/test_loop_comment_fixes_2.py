@@ -540,3 +540,28 @@ if __name__ == "__main__":
     for member in Reason:
         test_every_reason_is_told_apart_and_has_a_legend_row(member)
     test_the_summary_names_a_scans_blocked_code_as_one_scan()
+
+
+def test_a_parallel_loop_region_inside_a_parallel_map_says_why_it_runs_in_order():
+    """A/A addusxx_g: the ``i2`` loop of the tile body said ``parallel -- reduction`` with no ``not parallelized``
+    note, although it runs in order inside the parallel ``tile`` loop; a ``LoopRegion`` renders as a plain ``for``,
+    so only maps got the note."""
+    from dace.codegen.control_flow import nested_loop_hint
+    from dace.sdfg.state import LoopRegion
+
+    inner = dace.SDFG("cpf_review2_nested_loop_inner")
+    loop = LoopRegion("i2", "i2 < 4", "i2", "i2 = 0", "i2 = i2 + 1")
+    inner.add_node(loop, is_start_block=True)
+    loop.add_state("body", is_start_block=True)
+    loop.specialization_hint = LoopClass.PARALLEL.prefix + Reason.REDUCTION.value + " + into rhoc"
+    outer = dace.SDFG("cpf_review2_nested_loop")
+    state = outer.add_state("s", is_start_block=True)
+    entry, exit_node = state.add_map("tile", {"tile": "0:4"}, schedule=dace.ScheduleType.CPU_Multicore)
+    nested = state.add_nested_sdfg(inner, set(), set())
+    state.add_nedge(entry, nested, dace.Memlet())
+    state.add_nedge(nested, exit_node, dace.Memlet())
+    hint = nested_loop_hint(loop)
+    assert hint.endswith(cpf_lowering.NOT_PARALLELIZED + "inside parallel loop tile"), hint
+    assert nested_loop_hint(loop) == hint
+    loop.specialization_hint = hint  # a note already there is not written twice
+    assert nested_loop_hint(loop) == hint

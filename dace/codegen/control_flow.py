@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from dace import cpf_lowering, dtypes, properties
 from dace.codegen.common import unparse_interstate_edge
 from dace.codegen.prettycode import CodeIOStream
+from dace.sdfg import nodes
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.graph import Edge
 from dace.sdfg.sdfg import SDFG, InterstateEdge
@@ -103,6 +104,35 @@ def _statements(block: properties.CodeBlock) -> list[ast.AST | str]:
     return [code]
 
 
+def nested_loop_hint(loop: LoopRegion) -> str | None:
+    """``loop``'s comment, with why a ``parallel`` loop runs in order when a parallel map encloses it (through the
+    nested SDFGs that hold it): a ``LoopRegion`` renders as a plain ``for``, and only maps get the note in their own
+    codegen (``with_not_parallelized``)."""
+    text = loop.specialization_hint
+    first, newline, notes = (text or "").partition("\n")
+    if (
+        not first.startswith(cpf_lowering.LoopClass.PARALLEL.prefix)
+        or cpf_lowering.NOT_PARALLELIZED in first
+        or cpf_lowering.SPREAD_OVER_THREADS in first
+    ):
+        return text
+    parallel = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent, *dtypes.GPU_SCHEDULES)
+    sdfg = loop.sdfg
+    while sdfg.parent_nsdfg_node is not None:
+        state = sdfg.parent
+        scope = state.entry_node(sdfg.parent_nsdfg_node)
+        while scope is not None:
+            if isinstance(scope, nodes.MapEntry) and scope.map.schedule in parallel:
+                if scope.map.schedule in dtypes.GPU_SCHEDULES:
+                    reason = f"inside GPU kernel loop {scope.map.params[0]}: each thread runs these iterations in order"
+                else:
+                    reason = f"inside parallel loop {scope.map.params[0]}"
+                return f"{first}{cpf_lowering.NOT_PARALLELIZED}{reason}{newline}{notes}"
+            scope = state.entry_node(scope)
+        sdfg = sdfg.parent_sdfg
+    return text
+
+
 def _loop_region_to_code(
     region: LoopRegion,
     dispatch_state: Callable[[SDFGState], str],
@@ -123,7 +153,7 @@ def _loop_region_to_code(
 
     # Ahead of every spelling of the loop below, so a hint on an inverted loop is not silently
     # dropped. Empty unless the rendering is standalone and a pass recorded an alternative.
-    expr = cpf_lowering.hint_comment(loop.specialization_hint)
+    expr = cpf_lowering.hint_comment(nested_loop_hint(loop))
 
     lsyms = {}
     lsyms.update(symbols)
