@@ -168,6 +168,22 @@ def test_reductions_and_scans_on_a_cpu():
     check_reductions(operands, a)
 
 
+def check_opposite_infinities(sdfg: dace.SDFG, name: str):
+    sdfg.name = name
+    operands = reduction_operands()
+    with new_code_generators():
+        for value, reduced_axis in ((-np.inf, 2), (np.inf, 3)):
+            operands["A"].fill(value)
+            sdfg(**operands, L=4)
+            np.testing.assert_array_equal(operands["R"][:, reduced_axis], np.full(4, value))
+            if reduced_axis == 2:
+                np.testing.assert_array_equal(operands["X"], np.full((4, W), -np.inf))
+
+
+def test_opposite_infinities_survive_reductions_and_scans_on_a_cpu():
+    check_opposite_infinities(row_reductions.to_sdfg(), "row_opposite_infinities_cpu")
+
+
 def test_a_warp_reduction_is_not_supported_yet():
     sdfg = row_reductions.to_sdfg()
     state, node = next(
@@ -194,6 +210,13 @@ def test_block_reductions_and_scans_use_cub_on_a_gpu():
         )
     check_reductions(operands, a)
     assert "dace::tileops::BlockReduce<double, 128>" in kernel and "dace::tileops::BlockScan<double, 128>" in kernel
+
+
+@pytest.mark.gpu
+def test_opposite_infinities_survive_block_reductions_and_scans_on_a_gpu():
+    sdfg = row_reductions.to_sdfg()
+    sdfg.apply_gpu_transformations()
+    check_opposite_infinities(sdfg, "row_opposite_infinities_gpu")
 
 
 @dace.program
@@ -244,7 +267,9 @@ if __name__ == "__main__":
     test_blocked_gemm_with_mma_on_a_gpu()
     test_elementwise_and_sum_on_a_gpu()
     test_reductions_and_scans_on_a_cpu()
+    test_opposite_infinities_survive_reductions_and_scans_on_a_cpu()
     test_a_warp_reduction_is_not_supported_yet()
     test_block_reductions_and_scans_use_cub_on_a_gpu()
+    test_opposite_infinities_survive_block_reductions_and_scans_on_a_gpu()
     test_a_write_conflict_from_a_tile_lands_once_per_block_on_a_gpu()
     test_a_block_reduction_under_a_sequential_map_on_a_gpu()
