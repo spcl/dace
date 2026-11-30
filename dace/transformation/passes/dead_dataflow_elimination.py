@@ -432,6 +432,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         """
         removed = []
         bound: set[str] | None = None
+        edge_reads: set[str] | None = None
         later: dict[str, list[subsets.Range] | None] = {}
         for node in list(state.data_nodes()):
             desc = sdfg.arrays[node.data]
@@ -457,6 +458,11 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                     continue
                 bound = bound_names(sdfg) if bound is None else bound
                 if not known_range(written, bound):
+                    continue
+                # An interstate edge reads a container as a whole: its condition and assignments index it outside dataflow
+                if edge_reads is None:
+                    edge_reads = {n for e in sdfg.all_interstate_edges() for n in e.data.used_arrays(sdfg.arrays)}
+                if node.data in edge_reads:
                     continue
                 reads = self.later_reads(state, node, bound, descendants, access_sets, later)
                 if reads is None or not all(provably_disjoint(written, read) for read in reads):
