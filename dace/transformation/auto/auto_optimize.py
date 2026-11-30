@@ -834,7 +834,6 @@ def make_transients_persistent(
     Helper function to change several storage and scheduling properties
 
         * Makes non-view array lifetimes persistent, with some restrictions depending on the device
-        * Reset nonatomic WCR edges on GPU
 
     The promotion itself is :class:`~dace.transformation.passes.persistent_transients.MakeTransientsPersistent`:
     arrays outside every scope whose size reads only top-level parameters that are never reassigned.
@@ -849,13 +848,6 @@ def make_transients_persistent(
     # Callers may index any cfg_id; the pass returns only the ones where something qualified.
     result: dict[int, set[str]] = {nsdfg.cfg_id: set() for nsdfg in sdfg.all_sdfgs_recursive()}
     result.update(MakeTransientsPersistent(toplevel_only=toplevel_only).apply_pass(sdfg, {}) or {})
-
-    if device == dtypes.DeviceType.GPU:
-        # Reset nonatomic WCR edges
-        for state in sdfg.states():
-            for edge in state.edges():
-                edge.data.wcr_nonatomic = False
-
     return result
 
 
@@ -1013,6 +1005,11 @@ def auto_optimize(
 
     # Make all independent arrays persistent
     make_transients_persistent(sdfg, device)
+    if device == dtypes.DeviceType.GPU:
+        # auto_optimize's own transformations do not prove top-level WCR writes conflict-free on the GPU: reset them
+        for state in sdfg.states():
+            for edge in state.edges():
+                edge.data.wcr_nonatomic = False
 
     if symbols:
         # Specialize for all known symbols
