@@ -32,9 +32,11 @@ def identity_literal(op: str, ctype: str) -> str:
     if op == "*":
         return f"{ctype}(1)"
     if op == "min":
-        return f"std::numeric_limits<{ctype}>::max()"
+        finite = f"std::numeric_limits<{ctype}>::max()"
+        return f"(std::numeric_limits<{ctype}>::has_infinity ? std::numeric_limits<{ctype}>::infinity() : {finite})"
     if op == "max":
-        return f"std::numeric_limits<{ctype}>::lowest()"
+        finite = f"std::numeric_limits<{ctype}>::lowest()"
+        return f"(std::numeric_limits<{ctype}>::has_infinity ? -std::numeric_limits<{ctype}>::infinity() : {finite})"
     raise ValueError(f"unknown op {op!r}")
 
 

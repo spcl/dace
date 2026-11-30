@@ -88,14 +88,18 @@ class TileScan(TileOp):
         scan = f"dace::tileops::BlockScan<{ctype}, {threads}>"
         combine = f"dace::tileops::tile_combine<{ctype}, '{BINARY_OPS[self.op].isa_code}'>()"
         lane = f"{THREAD_INDEX} * {items} + __j"
+        valid = f"{lane} < {width}"
+        if lowering.bounds is not None:
+            valid = f"({valid}) && ({lowering.bounds.of_element(lane)})"
         # The storage is reused by the next run of the node, after every thread has left this one
+        identity = identity_literal(self.op, ctype)
         code = (
             f"{ctype} __items[{items}];\n"
             f"for (int __j = 0; __j < {items}; ++__j) "
-            f"__items[__j] = ({lane} < {width}) ? _src[{lane}] : {identity_literal(self.op, ctype)};\n"
+            f"__items[__j] = ({valid}) ? _src[{lane}] : {identity};\n"
             f"__shared__ typename {scan}::TempStorage __scan_storage;\n"
             f"{scan}(__scan_storage).InclusiveScan(__items, __items, {combine});\n"
-            f"for (int __j = 0; __j < {items}; ++__j) if ({lane} < {width}) _dst[{lane}] = __items[__j];\n"
+            f"for (int __j = 0; __j < {items}; ++__j) if ({valid}) _dst[{lane}] = __items[__j];\n"
             "__syncthreads();"
         )
         tasklet = nodes.Tasklet(

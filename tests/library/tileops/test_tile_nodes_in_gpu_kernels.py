@@ -156,6 +156,26 @@ def test_scan_in_a_gpu_kernel(group: TileGroup):
 
 
 @pytest.mark.gpu
+def test_a_bounded_block_scan_preserves_the_lanes_outside_its_tile():
+    """The lane predicate guards both loads and stores, not CUB's block-wide barriers."""
+    size = dace.symbol("size")
+    sdfg = dace.SDFG("tile_bounded_scan_gpu")
+    sdfg.add_array("A", (size + 2,), dace.float64)
+    sdfg.add_array("D", (size + 2,), dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("tiles", {"i": "0:size:4"})
+    node = TileScan("scan", widths=(4,))
+    node.lane_bounds = ["size-i"]
+    state.add_memlet_path(state.add_read("A"), entry, node, dst_conn="_src", memlet=dace.Memlet("A[i:i+4]"))
+    state.add_memlet_path(node, exit_node, state.add_write("D"), src_conn="_dst", memlet=dace.Memlet("D[i:i+4]"))
+    sdfg = gpu_sdfg(sdfg, TileGroup.BLOCK, sdfg.name)
+    a = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 100.0, 1000.0])
+    d = np.full(8, -7.0)
+    run_on_gpu(sdfg, TileScan, TileGroup.BLOCK, A=a, D=d, size=6)
+    np.testing.assert_array_equal(d, [1.0, 3.0, 6.0, 10.0, 5.0, 11.0, -7.0, -7.0])
+
+
+@pytest.mark.gpu
 @GROUPS
 def test_mma_in_a_gpu_kernel(group: TileGroup):
     sdfg = gpu_sdfg(multiplied.to_sdfg(), group, f"tile_mma_gpu_{group.name.lower()}")
