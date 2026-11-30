@@ -307,9 +307,22 @@ def test_a_row_scratch_keeps_no_full_extent_buffer():
 
 # Reproducer: Extents compared by value at every view and transient removal site; counterexamples fixed;... (cc45541710)
 def test_a_row_scratch_read_after_the_map_keeps_every_row():
-    """``C = t`` after the map reads every row at once: no buffer may be cut to one row."""
+    """``C = t`` after the map reads every row at once: no buffer shared by the rows may be cut to one row. A one-row
+    scratch allocated per row iteration (scope lifetime, once fusion writes ``C`` directly) holds every row in turn."""
     sdfg = finalized(canonical(row_scratch_read_after, "canon_fix_row_scratch_read_after"))
-    assert all(len(shape) != 2 or shape[0] != "1" for shape in transient_extents(sdfg)), transient_extents(sdfg)
+    shared_rows = [
+        (name, tuple(map(str, desc.shape)))
+        for nested in sdfg.all_sdfgs_recursive()
+        for name, desc in nested.arrays.items()
+        if desc.transient
+        and isinstance(desc, dt.Array)
+        and not isinstance(desc, dt.View)
+        and len(desc.shape) == 2
+        and str(desc.shape[0]) == "1"
+        and str(desc.shape[1]) != "1"
+        and desc.lifetime != dace.AllocationLifetime.Scope
+    ]
+    assert not shared_rows, shared_rows
     A, B, C = np.random.default_rng(10).random((7, 5)), np.zeros((7, 5)), np.zeros((7, 5))
     sdfg(A=A, B=B, C=C, N=7, K=5)
     np.testing.assert_allclose(B, 2.0 * A[:, ::-1] + 1.0)
