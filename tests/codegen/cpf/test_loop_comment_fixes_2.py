@@ -5,6 +5,7 @@ Each test renders a few-line program the way the bench does and checks the line 
 
 from unittest import mock
 
+import numpy as np
 import pytest
 
 import dace
@@ -67,9 +68,25 @@ def test_a_grid_stride_reduction_kernel_says_reduction_and_grid_stride():
     device = render_gpu(dot, "cpf_review2_dot", "cuda").device_code
     (kernel,) = comment_above(device, "__global__")
     assert kernel.startswith("// parallel -- reduction: + into priv_r"), kernel
-    assert "kernel: grid-stride reduction" in kernel and "one atomic" in kernel, kernel
+    assert "kernel: grid-stride" in kernel and "(gpucub::BlockReduce) and adds them with one atomic" in kernel, kernel
     assert "independent iterations" not in device and "one GPU thread each" not in device, device
     assert "each thread runs these iterations in order" not in device, device
+
+
+@dace.program
+def owned_sum(pos: dace.float64[N], apos: dace.float64[M], phi: dace.float64[N]):
+    for i in range(N):
+        for j in range(M):
+            phi[i] += np.exp(-abs(pos[i] - apos[j]))
+
+
+def test_a_kernel_whose_accumulation_each_thread_owns_claims_no_block_fold():
+    """A/A gem: the kernel said ``grid-stride reduction ... BlockReduce ... one atomic`` over ``phi[i] += acc``,
+    which each thread owns and the emitted code updates with neither."""
+    device = render_gpu(owned_sum, "cpf_review2_owned", "hip").device_code
+    kernel = next(line for line in comment_above(device, "__global__") if "kernel: grid-stride" in line)
+    assert "BlockReduce" not in kernel and "atomic" not in kernel, kernel
+    assert "gpucub::BlockReduce" not in device and "atomic" not in device.replace(kernel, ""), device
 
 
 def test_a_block_per_row_kernel_has_one_line_per_kernel_and_per_thread_block():

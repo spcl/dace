@@ -175,15 +175,16 @@ def spread_note(hint: str | None, state: SDFGState, entry: nodes.MapEntry, how: 
 
 def note_grid_stride(state: SDFGState, outer: nodes.MapEntry, inner: nodes.MapEntry, blocks: int, threads: int) -> None:
     """Say on the kernel :class:`GPUGridStridedTiling` made of ``(outer, inner)``, and on the two loops it left inside,
-    how the grid shares the iterations out. The tiling's gate is a contended accumulator, so the kernel reduces."""
+    how the grid shares the iterations out. How the blocks fold an accumulator is said at render time, from the code
+    emitted (:func:`~dace.codegen.targets.experimental_cuda_helpers.scope_strategies.block_fold_note`): a later pass may
+    have turned the accumulation the tiling's gate saw into an update each thread owns."""
     lanes = state.entry_node(outer)
     kernel = state.entry_node(lanes)
     block, thread, tile = kernel.map.params[0], lanes.map.params[0], outer.map.params[0]
     mapping = (
-        f"grid-stride reduction, at most {blocks} blocks of {threads} threads (the blocks the device holds at once); "
+        f"grid-stride, at most {blocks} blocks of {threads} threads (the blocks the device holds at once); "
         f"block {block} takes tiles {block}, {block} + G, ... of {threads} iterations (G = the grid's blocks), thread "
-        f"{thread} takes iteration {tile} + {thread} of each tile; each block folds its threads' partials "
-        "(gpucub::BlockReduce) and adds them with one atomic"
+        f"{thread} takes iteration {tile} + {thread} of each tile"
     )
     line = f"{parallel_hint(state, kernel, [])}{cpf_lowering.KERNEL_MAPPING}{mapping}"
     kernel.specialization_hint = "\n".join(filter(None, (line, kernel.specialization_hint)))
