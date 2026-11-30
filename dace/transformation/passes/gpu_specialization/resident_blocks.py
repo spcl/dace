@@ -25,6 +25,11 @@ class DeviceLimits:
     threads_per_multiprocessor: int
     blocks_per_multiprocessor: int
 
+    @property
+    def resident_threads(self) -> int:
+        """Threads resident at once over all multiprocessors: the device is full with this many."""
+        return self.multiprocessors * self.threads_per_multiprocessor
+
     def resident_blocks(self, block_threads: int) -> int:
         """Blocks of ``block_threads`` threads resident at once over all multiprocessors, at least one each."""
         per_multiprocessor = self.threads_per_multiprocessor // block_threads

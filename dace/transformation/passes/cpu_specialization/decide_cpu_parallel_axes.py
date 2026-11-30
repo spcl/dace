@@ -48,16 +48,22 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, Config, Memlet, cpf_lowering, data, dtypes, properties, subsets, symbolic
+from dace import SDFG, Config, cpf_lowering, data, dtypes, properties, subsets, symbolic
 from dace.sdfg import nodes
-from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT, prove
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import share_out_past_leading_small_axes, small_map_axes
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.owner_axes import (
+    injective_scatter_params,
+    injective_scatters,
+    owned_by_iteration,
+    reduction_output_params,
+)
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
+from dace.transformation.passes.split_reduced_axes import mark_nonatomic, split_off_reduced_axes
 
 #: Schedules a CPU map or library node still parallelizes under. ``Default`` is included because
 #: canonicalization leaves the schedule unset: codegen infers it, and a top-level ``Default`` map
@@ -499,172 +505,6 @@ def unscheduled_map(node: nodes.Node) -> bool:
     return isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.Default
 
 
-def reduction_output_params(state: SDFGState, entry: nodes.MapEntry) -> set[str] | None:
-    """The parameters of ``entry`` that index its write-conflict-resolved outputs.
-
-    ``None`` when there is nothing to split: no such output, outputs indexed by DIFFERENT parameters
-    (no one order serves them all), every parameter indexes them (no axis is reduced) or none does
-    (a reduction to one element, which OpenMP's ``reduction`` clause already serves), or a data-dependent
-    scatter of rows (a dynamic write whose first dimension no parameter indexes, cp2k_trs4's
-    ``sink[x0[i0], t0, t1]``): its parallel axis is the one that scatters, which
-    :class:`~dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions.RangePrivatizeScatterReductions`
-    serves by rows.
-    """
-    params = set(entry.map.params)
-    indexing: set[str] | None = None
-    for edge in state.in_edges(state.exit_node(entry)):
-        if edge.data.is_empty() or edge.data.wcr is None:
-            continue
-        begin, end, _ = edge.data.subset.ndrange()[0]
-        used = {str(symbol) for symbol in edge.data.subset.free_symbols} & params
-        if edge.data.dynamic and begin != end and not ({str(s) for s in edge.data.subset[0][0].free_symbols} & params):
-            used = injective_scatter_params(state, entry, edge)
-            if not used:
-                return None
-        if indexing is not None and used != indexing:
-            return None
-        indexing = used
-    if not indexing or indexing == params:
-        return None
-    return indexing
-
-
-def injective_scatter_params(
-    state: SDFGState, entry: nodes.MapEntry, edge: MultiConnectorEdge, chain: list[nodes.MapEntry] | None = None
-) -> set[str]:
-    """The parameters of ``entry`` along which every write a nested SDFG makes through ``edge`` lands on a distinct
-    element: the write's index is loaded from an array with pairwise distinct entries (an ``INJECTIVE`` fact), at an
-    argument that moves with one axis ``p`` of ``entry`` alone, and whose range over the maps between ``entry`` and
-    the nested SDFG is disjoint across ``p``. QE ``addusxx_g``'s ``rhoc[nl[ig]] += aux[na, ig]`` over ``(ig, na)`` is
-    distinct in ``ig`` and reduced over ``na``; its blocked form over ``(iblock, na)`` with ``ig`` in
-    ``[iblock * bs, min(NGMS, (iblock + 1) * bs))`` inside is distinct in ``iblock``. Empty when ``edge`` does not
-    come out of a nested SDFG. ``chain`` (``entry`` and the maps perfectly nested in it, outermost first) counts
-    the axes of all of them as ``entry``'s, for a nest :func:`collapse_onto_injective_scatter` would merge."""
-    # Avoid an import cycle: the dataflow transformations import the passes.
-    from dace.transformation.dataflow.wcr_conversion import (
-        injective_entries,
-        loaded_from_injective_point,
-        read_only_outward,
-    )
-    from dace.transformation.passes.analysis.smt_dependence import prove_disjoint_write_ranges
-
-    path = state.memlet_path(edge)
-    nsdfg, conn = path[0].src, path[0].src_conn
-    if not isinstance(nsdfg, nodes.NestedSDFG) or conn is None:
-        return set()
-    own = chain if chain is not None else [entry]
-    own_exits = [state.exit_node(e) for e in own]
-    inner_maps = [e.dst for e in path if isinstance(e.dst, nodes.MapExit) and e.dst not in own_exits]
-    inner_ranges = {
-        param: rng for exit_node in inner_maps for param, rng in zip(exit_node.map.params, exit_node.map.range)
-    }
-    own_ranges = {param: rng for e in own for param, rng in zip(e.map.params, e.map.range)}
-    params = set(own_ranges)
-    inner = nsdfg.sdfg
-    writes = [
-        e.data.get_dst_subset(e, st)
-        for st in inner.states()
-        for dn in st.data_nodes()
-        if dn.data == conn
-        for e in st.in_edges(dn)
-        if not e.data.is_empty()
-    ]
-    if not writes or any(w is None for w in writes):
-        return set()
-    loops = {r.loop_variable for r in inner.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)}
-    bindings = [(e, k, v) for e in inner.all_interstate_edges(recursive=True) for k, v in e.data.assignments.items()]
-    assigned = {k for key, k, value in bindings}
-    found: set[str] | None = None
-    for write in writes:
-        axes: set[str] = set()
-        for begin, end, step in write.ndrange():
-            name = str(begin)
-            binding = [(e, v) for e, k, v in bindings if k == name]
-            # One assignment and no outer binding: that assignment is the index's only definition, so every write
-            # through it stores at the loaded element, also when a guard (QE's ``ityp(na) == nt``) encloses both
-            if begin != end or len(binding) != 1 or name in nsdfg.symbol_mapping:
-                continue
-            load = symbolic.pystr_to_symbolic(binding[0][1])
-            if not isinstance(load, symbolic.Subscript) or len(load.args) != 2:
-                continue
-            array, index = str(load.args[0]), load.args[1]
-            if array not in inner.arrays or not read_only_outward(inner, array):
-                continue
-            # The argument in the names of ``entry``'s state
-            mapping = {}
-            ok = True
-            for sym in index.free_symbols:
-                if str(sym) in assigned or str(sym) in loops or str(sym) not in nsdfg.symbol_mapping:
-                    ok = False
-                    break
-                mapping[sym] = symbolic.pystr_to_symbolic(nsdfg.symbol_mapping[str(sym)])
-            if not ok:
-                continue
-            outer_index = index.subs(mapping, simultaneous=True)
-            # the range the inner maps sweep, which a begin such as ``iblock * bs`` ties to an outer axis
-            lo, hi = outer_index, outer_index
-            for param, (rb, re, rs) in inner_ranges.items():
-                sym = next((t for t in outer_index.free_symbols if str(t) == param), None)
-                if sym is None:
-                    continue
-                slope = sympy.diff(outer_index, sym)
-                if rs != 1 or not slope.is_number or slope <= 0:
-                    ok = False
-                    break
-                lo, hi = lo.subs(sym, rb), hi.subs(sym, re)
-            if not ok:
-                continue
-            direct = injective_entries(inner, binding[0][0].src, array)
-            offset = None if direct else injective_connector_offset(state, nsdfg, array)
-            moving = {str(t) for t in lo.free_symbols | hi.free_symbols} & params
-            if len(moving) != 1 and offset is not None:
-                moving = {str(t) for t in (lo + offset).free_symbols | (hi + offset).free_symbols} & params
-            if len(moving) != 1:
-                continue
-            (p,) = moving
-            if not direct and not loaded_from_injective_point(inner, array, {p}):
-                if offset is None:
-                    continue
-                lo, hi = lo + offset, hi + offset
-            p_begin, p_end, p_step = own_ranges[p]
-            if prove_disjoint_write_ranges(lo, hi, p, p_begin, p_end, p_step) is True:
-                axes.add(p)
-        found = axes if found is None else found & axes
-    return found or set()
-
-
-def injective_connector_offset(state: SDFGState, nsdfg: nodes.NestedSDFG, name: str) -> Any:
-    """Where connector ``name`` of ``nsdfg`` starts in a one-dimensional caller array whose entries are pairwise
-    distinct (``INJECTIVE`` without sentinel) and that nothing writes, or ``None``: entry ``x`` of the connector is
-    then entry ``offset + x`` of that array."""
-    from dace.transformation.dataflow.wcr_conversion import injective_entries, read_only_outward
-
-    edges = [e for e in state.in_edges(nsdfg) if e.dst_conn == name and e.data.data is not None]
-    if len(edges) != 1 or edges[0].data.subset is None or len(edges[0].data.subset) != 1:
-        return None
-    source = state.memlet_path(edges[0])[0].src
-    if not isinstance(source, nodes.AccessNode) or source.data != edges[0].data.data:
-        return None
-    if not read_only_outward(state.sdfg, source.data) or not injective_entries(state.sdfg, state, source.data):
-        return None
-    return edges[0].data.subset[0][0]
-
-
-def injective_scatters(
-    state: SDFGState, entry: nodes.MapEntry, indexing: set[str]
-) -> list[tuple[nodes.NestedSDFG, str, str]]:
-    """``(nested SDFG, connector, container)`` of each dynamic write-conflict-resolved output of ``entry`` whose
-    scatter is distinct along the ``indexing`` axes (:func:`injective_scatter_params`)."""
-    return [
-        (state.memlet_path(edge)[0].src, state.memlet_path(edge)[0].src_conn, edge.data.data)
-        for edge in state.in_edges(state.exit_node(entry))
-        if not edge.data.is_empty()
-        and edge.data.wcr is not None
-        and edge.data.dynamic
-        and indexing <= injective_scatter_params(state, entry, edge)
-    ]
-
-
 def collapse_onto_injective_scatter(state: SDFGState, entry: nodes.MapEntry) -> nodes.MapEntry:
     """Merge the maps perfectly nested in ``entry`` into it when a dynamic write-conflict-resolved output of the nest
     is distinct along an inner map's axis only (:func:`injective_scatter_params` over the whole nest): rule 2 can then
@@ -698,40 +538,6 @@ def collapse_onto_injective_scatter(state: SDFGState, entry: nodes.MapEntry) -> 
     for inner_entry in chain[1:]:
         entry, _ = MapCollapse.apply_to(state.sdfg, outer_map_entry=entry, inner_map_entry=inner_entry, save=False)
     return entry
-
-
-def mark_nonatomic(state: SDFGState, entry: nodes.MapEntry, scatters: list[tuple[nodes.NestedSDFG, str, str]]) -> None:
-    """Marks non-atomic each scatter of ``scatters``: its writes in the nested SDFG and the edges out of ``entry``'s
-    exit. With the distinct axes shared out and the others walked in order inside, no two threads update
-    one element. The edges of the inner sequential maps keep their marks, so their loop notes still name the
-    reduction."""
-    names = {name for nsdfg, conn, name in scatters}
-    for edge in state.out_edges(state.exit_node(entry)):
-        if edge.data.wcr is not None and edge.data.data in names:
-            edge.data.wcr_nonatomic = True
-    for nsdfg, conn, scattered in scatters:
-        for inner in nsdfg.sdfg.states():
-            for edge in inner.edges():
-                if edge.data.wcr is not None and edge.data.data == conn:
-                    edge.data.wcr_nonatomic = True
-
-
-def owned_by_iteration(subset: subsets.Subset, params: list[str]) -> bool:
-    """Whether ``subset`` is one element, distinct per iteration of the map over ``params``: every parameter is, plus
-    a term free of parameters, the index of a dimension of its own, and the other dimensions name no parameter."""
-    owners: list[str] = []
-    for begin, end, step in subset.ndrange():
-        if symbolic.simplify(begin - end) != 0:
-            return False
-        index = symbolic.pystr_to_symbolic(begin)
-        named = [s for s in index.free_symbols if str(s) in params]
-        if not named:
-            continue
-        rest = symbolic.simplify(index - named[0])
-        if len(named) != 1 or any(str(s) in params for s in rest.free_symbols):
-            return False
-        owners.append(str(named[0]))
-    return sorted(owners) == sorted(params)
 
 
 def mark_owned_folds_nonatomic(state: SDFGState, entry: nodes.MapEntry) -> None:
@@ -781,16 +587,16 @@ def share_out_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: s
     """
     from dace.transformation.dataflow import MapDimShuffle, MapExpansion  # Avoid an import cycle
 
-    order = [p for p in entry.map.params if p in indexing] + [p for p in entry.map.params if p not in indexing]
     inverted = small_indexing_axes(state, entry, indexing)
     distinct = [] if inverted else injective_scatters(state, entry, indexing)
-    # An injective scatter keeps the plain split, which writes it without atomics (``mark_nonatomic`` below)
+    # An injective scatter keeps the plain split, which writes it without atomics (``mark_nonatomic``)
     axis = None if inverted or distinct else contiguous_indexing_axis(state, entry, indexing)
     if axis is not None:
         return stripe_inside_reduced_axes(state, entry, indexing, axis)
-    if order != entry.map.params:
-        MapDimShuffle.apply_to(state.sdfg, map_entry=entry, options={"parameters": order}, save=False)
     if inverted:
+        order = [p for p in entry.map.params if p in indexing] + [p for p in entry.map.params if p not in indexing]
+        if order != entry.map.params:
+            MapDimShuffle.apply_to(state.sdfg, map_entry=entry, options={"parameters": order}, save=False)
         MapExpansion.apply_to(
             state.sdfg,
             map_entry=entry,
@@ -803,67 +609,9 @@ def share_out_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: s
             inner = next(e.dst for e in state.out_edges(inner) if isinstance(e.dst, nodes.MapEntry))
         inner.map.schedule = dtypes.ScheduleType.CPU_Multicore
         return entry
-    MapExpansion.apply_to(
-        state.sdfg,
-        map_entry=entry,
-        options={"inner_schedule": dtypes.ScheduleType.Sequential, "split_at": len(indexing)},
-        save=False,
-    )
+    split_off_reduced_axes(state, entry, indexing, distinct)
     entry.map.collapse = len(indexing)
-    mark_nonatomic(state, entry, distinct)
-    accumulate_in_registers(state, entry)
     return entry
-
-
-def accumulate_in_registers(state: SDFGState, entry: nodes.MapEntry) -> None:
-    """Accumulate every write-conflict-resolved output of the inner map ``entry`` walks its reduced axes in into a
-    ``Register`` transient seeded with the operator's identity, resolved into the output once per iteration of
-    ``entry``: every reduced iteration updates the same elements, so the sum stays in a register, not in memory
-    (examinimd's per-atom force over its neighbours). Not for an output the scope also reads."""
-    from dace.frontend.operations import detect_reduction_type  # Avoid an import cycle
-    from dace.transformation.dataflow.local_storage import OutLocalStorage
-    from dace.transformation.dataflow.map_fusion_helper import scope_accesses
-
-    sdfg, outer_exit = state.sdfg, state.exit_node(entry)
-    inner = next(e.dst for e in state.out_edges(entry) if isinstance(e.dst, nodes.MapEntry))
-    inner_exit = state.exit_node(inner)
-    read = {name for name, _ in scope_accesses(state, entry, outer_exit)[0]}
-    edges = [e for e in state.edges_between(inner_exit, outer_exit) if not e.data.is_empty()]
-    for edge in edges:
-        name = edge.data.data
-        if edge.data.wcr is None or edge.data.dynamic or None in read or name in read:
-            continue
-        # A register holds a literal number of elements: not a scatter's whole row (``out[j, idx[j, i]]``)
-        if [e.data.data for e in edges].count(name) != 1 or symbolic.issymbolic(edge.data.subset.num_elements()):
-            continue
-        identity = dtypes.reduction_identity(sdfg.arrays[name].dtype, detect_reduction_type(edge.data.wcr))
-        if identity is None:
-            continue
-        acc = OutLocalStorage.apply_to(
-            sdfg, {"array": name, "prefix": "__acc_"}, verify=False, save=False, node_a=inner_exit, node_b=outer_exit
-        )
-        shape = sdfg.arrays[acc.data].shape
-        sdfg.arrays[acc.data].storage = dtypes.StorageType.Register
-        ranges = {f"__a{d}": f"0:{size}" for d, size in enumerate(shape) if size != 1}
-        index = ", ".join(f"__a{d}" if size != 1 else "0" for d, size in enumerate(shape))
-        seeded = state.add_access(acc.data)
-        out = {"__out": Memlet(f"{acc.data}[{index}]")}
-        if ranges:
-            _, first, _ = state.add_mapped_tasklet(
-                "accumulator_init",
-                ranges,
-                {},
-                f"__out = {identity}",
-                out,
-                external_edges=True,
-                output_nodes={acc.data: seeded},
-                schedule=dtypes.ScheduleType.Sequential,
-            )
-        else:
-            first = state.add_tasklet("accumulator_init", {}, {"__out"}, f"__out = {identity}")
-            state.add_edge(first, "__out", seeded, None, out["__out"])
-        state.add_nedge(entry, first, Memlet())
-        state.add_nedge(seeded, inner, Memlet())
 
 
 def contiguous_indexing_axis(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> str | None:

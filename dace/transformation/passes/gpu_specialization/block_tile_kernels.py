@@ -251,8 +251,19 @@ def strided_map_is_safe(state: SDFGState, entry: nodes.MapEntry, private: LanePr
     """A strided map's outputs survive lane splitting: a lane-private output is one element reduced
     with a known identity (folded across the lanes), or nothing outside the map reads it."""
     inner = set(state.scope_subgraph(entry).nodes())
+    params = set(entry.map.params)
     for edge in state.out_edges(state.exit_node(entry)):
-        if edge.data.is_empty() or (state.sdfg, edge.data.data) not in private:
+        if edge.data.is_empty():
+            continue
+        # A shared element one thread folds into over the whole map (OwnerAxesToThreads): lanes would update it at once
+        if (
+            edge.data.wcr_nonatomic
+            and edge.data.wcr is not None
+            and (state.sdfg, edge.data.data) not in private
+            and (edge.data.dynamic or not {str(s) for s in edge.data.subset.free_symbols} & params)
+        ):
+            return False
+        if (state.sdfg, edge.data.data) not in private:
             continue
         if edge.data.wcr is not None:
             if required(edge.data.subset).num_elements() != 1:

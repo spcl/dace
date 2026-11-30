@@ -12,10 +12,8 @@ import dace
 from dace import dtypes, symbolic
 from dace.sdfg import nodes
 from dace.symbolic import Scale
-from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
-    DecideCpuParallelAxes,
-    owned_by_iteration,
-)
+from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
 
 N = 64
 

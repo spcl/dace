@@ -50,7 +50,9 @@ class CoarsenScatterKernels(ppl.Pass):
             targets = [
                 desc
                 for e in state.in_edges(state.exit_node(kernel))
+                # A fold the kernel's thread owns (OwnerAxesToThreads) conflicts with no other block
                 if e.data.wcr is not None
+                and not e.data.wcr_nonatomic
                 and (e.data.dynamic or {str(sym) for sym in e.data.subset.free_symbols} & params)
                 and shared_scatter_target(
                     state.sdfg, state, kernel, e.data.data, desc := state.sdfg.arrays[e.data.data]
