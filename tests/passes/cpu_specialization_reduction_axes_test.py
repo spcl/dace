@@ -288,6 +288,9 @@ def test_a_fold_into_an_element_its_iteration_owns_needs_no_atomic():
 # Reproducer: counts = sum(onehot, axis=0) shared its clusters out and walked the points inside, each thread writing a
 # column of onehot nclusters apart: the stride tie with labels[i0] refused the stripes, and so did the thread count
 # pruned before the decision (kmeans, L sweep Lg106 guillotined at 0.5x)
+# Reproducer: without the CPU collapse (21aa5aa378) the points map fills a row buffer its plane maps read and copies it
+# out to onehot[i0, :]; the level demotion scored only the planes, so it ran the points one by one inside a map over
+# the clusters, a column of onehot per thread again
 def test_a_column_sum_beside_a_row_read_is_striped_along_the_columns():
     from dace.transformation.passes.canonicalize.finalize import finalize_for_target
     from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -296,12 +299,31 @@ def test_a_column_sum_beside_a_row_read_is_striped_along_the_columns():
     sdfg = kmeans.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu", lift=False)
     finalize_for_target(sdfg, "cpu")
-    stripes = [
-        node
+    folds = [
+        (node, owner)
         for node, owner in sdfg.all_nodes_recursive()
-        if isinstance(node, nodes.MapEntry) and any(p.startswith("tile_") for p in node.map.params)
+        if isinstance(node, nodes.MapEntry)
+        and owner.entry_node(node) is not None
+        and any(e.data.data == "counts" and e.data.wcr is not None for e in owner.in_edges(owner.exit_node(node)))
     ]
-    assert stripes, "the clusters are not cut into stripes walked inside the points"
+    assert folds, "counts is folded into one cluster at a time inside a map"
+    for node, owner in folds:
+        outer = owner.entry_node(node)
+        assert outer.map.schedule == dtypes.ScheduleType.CPU_Multicore, (
+            "the points are shared out and every thread walks whole rows of onehot, no column"
+        )
+        assert outer.map.range.size() == [npoints], outer.map.range
+
+    rng = np.random.default_rng(20261130)
+    X, centroids = rng.random((300, 5)), rng.random((4, 5))
+    expected = centroids.copy()
+    for iteration in range(2):
+        labels = np.argmin(((X[:, None, :] - expected[None, :, :]) ** 2).sum(axis=2), axis=1)
+        onehot = (labels[:, None] == np.arange(4)[None, :]).astype(X.dtype)
+        expected = onehot.T @ X / np.maximum(onehot.sum(axis=0)[:, None], 1.0)
+    xs = np.zeros((300, 1))
+    sdfg(X=X, centroids=centroids, xs=xs, npoints=300, dim=5, nclusters=4, niter=2)
+    np.testing.assert_allclose(centroids, expected, rtol=1e-12)
 
 
 def test_only_an_element_per_iteration_counts_as_owned():

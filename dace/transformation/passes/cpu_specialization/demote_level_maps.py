@@ -159,7 +159,34 @@ def level_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
                     return False
             except UndecidableStride:
                 return False
+        if not row_moves_along_level(owner, state, entry, param):
+            return False
     return homed
+
+
+def row_moves_along_level(owner: SDFG, state: SDFGState, entry: nodes.MapEntry, param: str) -> bool:
+    """Whether every access in the level map's own scope that moves a whole row of the plane ``entry`` (a dimension
+    spanning its outer range) does so at a smaller stride along the level ``param`` than along that row. A plane that
+    fills a row buffer the level map then copies out, kmeans' ``onehot[i, 0:nclusters]``, indexes no array by both
+    axes; the copy does, and the level runs across rows."""
+    level_entry = state.entry_node(entry)
+    if level_entry is None:
+        return True
+    row = entry.map.range[0]
+    for edge in state.scope_subgraph(level_entry, include_entry=False, include_exit=True).edges():
+        desc = owner.arrays.get(edge.data.data) if not edge.data.is_empty() else None
+        if desc is None or edge.data.subset is None:
+            continue
+        dims = [d for d, r in enumerate(edge.data.subset.ndrange()) if r == row and d < len(desc.strides)]
+        level = score_indexed_strides([edge], owner, [param])[param][0]
+        if not dims or level is NO_HOME_SCORE:
+            continue
+        try:
+            if stride_difference_sign(level, abs(desc.strides[dims[0]])) >= 0:
+                return False
+        except UndecidableStride:
+            return False
+    return True
 
 
 def plane_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
