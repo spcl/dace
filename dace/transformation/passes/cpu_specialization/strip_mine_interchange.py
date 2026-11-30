@@ -113,7 +113,7 @@ from dace.sdfg.narrowing import as_basic
 from dace.sdfg.sdfg import memlets_in_ast
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState, SymbolResolver
 from dace.transformation import transformation
-from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
+from dace.transformation.passes.analysis.owner_axes import injective_scatter_params, owned_by_iteration
 from dace.transformation.passes.canonicalize.supply_num_threads import DTYPE as NUM_THREADS_DTYPE
 from dace.transformation.passes.cpu_specialization.hoist_parallel_region import (
     WORKSHARED,
@@ -1406,12 +1406,16 @@ class StripMineInterchange(HoistParallelRegion):
         self._approved = None
         cut = required(cut)
         size = tile_size(cut)
+        # Asked before the narrowing, over the cut parameter's whole range
+        owned = injectively_owned_folds(cut)
         for statement in cut.statements:
             # Narrowed BEFORE outlining, while the maps are still reachable from here: the outlining
             # moves these states into a nested SDFG and the node handles would go stale.
             cut_into_tiles(statement, TILE_SYMBOL, size)
             for target in statement.targets:
                 mark_tile_owned_folds(statement, target)
+            if owned:
+                mark_stores_nonatomic(statement.state.sdfg, owned, [statement.state])
             # The tile loop is the worksharing construct now; everything under it is one thread's.
             for entry in map_nest(statement.entry, statement.state.scope_children()):
                 entry.map.schedule = dtypes.ScheduleType.Sequential
@@ -1458,6 +1462,8 @@ class StripMineInterchange(HoistParallelRegion):
         for edge in [*required(state).in_edges(team_exit), *required(state).out_edges(team_exit)]:
             if edge.data.data in cut.folds:
                 edge.data.wcr = cut.folds[edge.data.data]
+                # No two tiles store one element of an injective scatter: no private copies, no atomics
+                edge.data.wcr_nonatomic = edge.data.data in owned
         # The narrowed maps sit inside the nested SDFG the outlining made, so the tile parameter
         # has to be handed across that boundary like any other symbol.
         for node in required(state).scope_subgraph(team).nodes():
@@ -1465,6 +1471,74 @@ class StripMineInterchange(HoistParallelRegion):
                 node.symbol_mapping[TILE_PARAM] = TILE_SYMBOL
                 if TILE_PARAM not in node.sdfg.symbols:
                     node.sdfg.add_symbol(TILE_PARAM, NUM_THREADS_DTYPE)
+
+
+def target_state(statement: Statement, target: Target) -> SDFGState:
+    """The state holding ``target``'s map."""
+    if target.nested is None:
+        return statement.state
+    return next(st for st in target.nested.sdfg.states() if target.owner in st.nodes())
+
+
+def sole_store(states: list[SDFGState], path: list) -> bool:
+    """Whether the memlet ``path`` leaves its scopes through map exits alone and ends at the one store into its
+    container in ``states``."""
+    last = path[-1].dst
+    if not isinstance(last, nodes.AccessNode) or any(not isinstance(e.dst, nodes.MapExit) for e in path[:-1]):
+        return False
+    stores = [
+        e
+        for st in states
+        for dn in st.data_nodes()
+        if dn.data == last.data
+        for e in st.in_edges(dn)
+        if not e.data.is_empty()
+    ]
+    return stores == [path[-1]]
+
+
+def injectively_owned_folds(cut: Cut) -> set[str]:
+    """The folds of ``cut`` each tile owns alone: stored once, by one target, through an index distinct along the
+    target's cut parameter (:func:`~dace.transformation.passes.analysis.owner_axes.injective_scatter_params`, an
+    ``INJECTIVE`` index array). Tiles hold disjoint positions of that parameter, so they store disjoint elements: QE
+    ``addusxx_g``'s ``rhoc[nl[ig]] += ...`` cut along ``ig`` needs neither a private copy of ``rhoc`` per thread
+    nor atomics. A fold through an index that may repeat stays the tile loop's reduction."""
+    # The statements are the only stores into data from outside the loop (a statement beside them is replicated
+    # and writes loop-local scalars alone)
+    states = list(dict.fromkeys(statement.state for statement in cut.statements))
+    found: dict[str, list[bool]] = {}
+    for statement in cut.statements:
+        for target in statement.targets:
+            state = target_state(statement, target)
+            for edge in state.in_edges(state.exit_node(target.owner)):
+                if edge.data.is_empty() or edge.data.wcr is None:
+                    continue
+                path = state.memlet_path(edge)
+                owns = sole_store(states if target.nested is None else list(state.sdfg.states()), path)
+                name = path[-1].dst.data if isinstance(path[-1].dst, nodes.AccessNode) else None
+                if owns and target.nested is not None:
+                    outer = [e for e in statement.state.out_edges(target.nested) if e.src_conn == name]
+                    owns = len(outer) == 1 and sole_store(states, statement.state.memlet_path(outer[0]))
+                    name = outer[0].data.data if outer else None
+                owns = owns and target.param in injective_scatter_params(state, target.owner, edge)
+                found.setdefault(str(name), []).append(owns)
+    return {name for name, owns in found.items() if name in cut.folds and owns == [True]}
+
+
+def mark_stores_nonatomic(sdfg: SDFG, names: set[str], states: list[SDFGState]) -> None:
+    """Mark non-atomic the write-conflict-resolved stores of ``names`` in ``states`` of ``sdfg``, and, under the
+    connectors those names leave a nested SDFG by, inside it: the stores of the folds a tile owns alone
+    (:func:`injectively_owned_folds`), which one thread runs. Not the edges out of a map exit: marked, they would
+    read as distinct per iteration of that map, which the sequential maps inside a tile are not."""
+    for state in states:
+        for edge in state.edges():
+            if edge.data.wcr is not None and edge.data.data in names and not isinstance(edge.src, nodes.MapExit):
+                edge.data.wcr_nonatomic = True
+        for node in state.nodes():
+            if isinstance(node, nodes.NestedSDFG) and node.sdfg is not None:
+                inner = {e.src_conn for e in state.out_edges(node) if e.data.data in names}
+                if inner:
+                    mark_stores_nonatomic(node.sdfg, inner, list(node.sdfg.states()))
 
 
 def mark_tile_owned_folds(statement: Statement, target: Target) -> None:

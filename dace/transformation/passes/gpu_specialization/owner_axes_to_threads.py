@@ -115,10 +115,12 @@ class OwnerAxesToThreads(ppl.Pass):
             return False
         names = {e.data.data for e in state.in_edges(state.exit_node(kernel)) if e.data.wcr is not None}
         split_off_reduced_axes(state, kernel, owners, scatters)
-        # One thread runs every update of its elements, through the reduced loop and the kernel's exit
+        # One thread runs every update of its elements, through the reduced loop and the kernel's exit. Not the edges
+        # out of the reduced loop's exit: marked, they would read as distinct per reduced iteration, which they are not
         exit_node = state.exit_node(kernel)
         for edge in state.scope_subgraph(kernel, include_entry=False).edges() + state.out_edges(exit_node):
-            if edge.data.wcr is not None and edge.data.data in names:
+            reduced_exit = isinstance(edge.src, nodes.MapExit) and edge.src is not exit_node
+            if edge.data.wcr is not None and edge.data.data in names and not reduced_exit:
                 edge.data.wcr_nonatomic = True
         return True
 
