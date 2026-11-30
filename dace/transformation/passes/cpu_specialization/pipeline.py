@@ -95,8 +95,10 @@ from dace.transformation.passes.cpu_specialization.recompute_oversized_intermedi
     RecomputeIntermediates,
 )
 from dace.transformation.passes.cpu_specialization.split_invariant_map_nests import SplitInvariantMapNests
+from dace.transformation.passes.cpu_specialization.unroll_straight_line_maps import UnrollStraightLineMaps
 from dace.transformation.passes.privatize_scatter_reduction import PrivatizeScatterReduction
 from dace.transformation.passes.specialize_small_gemms import SpecializeSmallGemms
+from dace.transformation.passes.vectorization.split_constant_indexed_buffers import SplitConstantIndexedBuffers
 
 
 def cpu_specialize(sdfg: SDFG) -> SDFG:
@@ -125,6 +127,9 @@ def cpu_specialize(sdfg: SDFG) -> SDFG:
     # output states its verdicts outright instead of leaving half of them implicit in a codegen rule.
     DecideCpuParallelAxes().apply_pass(sdfg, {})
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
+    # Small loops of an iteration's own values unrolled, their buffers scalars: the enclosing loop vectorizes
+    if UnrollStraightLineMaps().apply_pass(sdfg, {}) is not None:
+        SplitConstantIndexedBuffers(scopes=True).apply_pass(sdfg, {})
     # A clamped scatter index (a histogram's last bin) has one definition, which range privatization needs
     FoldSymbolClamps().apply_pass(sdfg, {})
     PrivatizeScatterReduction().apply_pass(sdfg, {})

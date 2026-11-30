@@ -24,7 +24,7 @@ import sympy
 
 from dace import data, properties, subsets
 from dace.memlet import Memlet
-from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import SDFG, SDFGState, nodes, propagation
 from dace.sdfg.narrowing import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -84,8 +84,10 @@ def _other_elements(other: subsets.Range, count: int) -> list[subsets.Range] | N
     return [subsets.Range(pick) for pick in picks]
 
 
-def _buffer_accesses(sdfg: SDFG, name: str) -> list[tuple[SDFGState, nodes.AccessNode]] | None:
-    """Every access node of ``name`` in ``sdfg``, or ``None`` if an access is not splittable (see the module)."""
+def buffer_accesses(sdfg: SDFG, name: str, scopes: bool = False) -> list[tuple[SDFGState, nodes.AccessNode]] | None:
+    """Every access node of ``name`` in ``sdfg``, or ``None`` if an access is not splittable (see the module).
+    ``scopes`` also admits accumulations (WCR), ordering edges and the edges of map exits and entries
+    (:func:`scope_edge_ok`)."""
     if name in {str(s) for e in sdfg.all_interstate_edges() for s in e.data.free_symbols}:
         return None
     found = []
@@ -95,12 +97,41 @@ def _buffer_accesses(sdfg: SDFG, name: str) -> list[tuple[SDFGState, nodes.Acces
                 continue
             for edge in state.all_edges(node):
                 other = edge.dst if edge.src is node else edge.src
+                if scopes and (edge.data.is_empty() or isinstance(other, (nodes.MapEntry, nodes.MapExit))):
+                    if not scope_edge_ok(state, edge, node):
+                        return None
+                    continue
                 if not isinstance(other, (nodes.Tasklet, nodes.AccessNode)):
                     return None
-                if edge.data.is_empty() or edge.data.wcr is not None:
+                if (
+                    edge.data.is_empty()
+                    or edge.data.wcr is not None
+                    and not (scopes and isinstance(other, nodes.Tasklet))
+                ):
                     return None
             found.append((state, node))
     return found
+
+
+def scope_edge_ok(state: SDFGState, edge, node: nodes.AccessNode) -> bool:
+    """An ordering edge; a map exit writing one constant element through a connector of its own; or the buffer
+    copied out through a map exit into one access node."""
+    if edge.data.is_empty():
+        return True
+    if isinstance(edge.src, nodes.MapExit):
+        element = _constant_ranges(edge.data.subset if edge.data.data == node.data else None)
+        if element is None or len(_elements(element)) != 1:
+            return False
+        tree = list(state.memlet_tree(edge))
+        return all(e.data.data == node.data and _constant_ranges(e.data.subset) == element for e in tree)
+    if isinstance(edge.dst, nodes.MapExit):
+        outer = [e for e in state.out_edges(edge.dst) if e.src_conn == "OUT_" + edge.dst_conn[3:]]
+        return (
+            len(list(state.in_edges_by_connector(edge.dst, edge.dst_conn))) == 1
+            and len(outer) == 1
+            and isinstance(outer[0].dst, nodes.AccessNode)
+        )
+    return False
 
 
 def _side(memlet: Memlet, name: str) -> tuple[subsets.Range | None, subsets.Range | None]:
@@ -117,6 +148,16 @@ class SplitConstantIndexedBuffers(ppl.Pass):
 
     CATEGORY: str = "Vectorization"
 
+    scopes = properties.Property(
+        dtype=bool,
+        default=False,
+        desc="Also split accumulations (WCR), ordering edges, and buffers a map exit writes or copies out",
+    )
+
+    def __init__(self, scopes: bool = False):
+        super().__init__()
+        self.scopes = scopes
+
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Descriptors | ppl.Modifies.AccessNodes | ppl.Modifies.Memlets
 
@@ -132,18 +173,21 @@ class SplitConstantIndexedBuffers(ppl.Pass):
         return split or None
 
     @staticmethod
-    def _plan(sdfg: SDFG, name: str, accesses) -> list | None:
+    def plan_edges(sdfg: SDFG, name: str, accesses) -> list | None:
         """Per edge, ``(state, edge, buffer elements, other-end element subsets or None)``; ``None`` if any edge is
-        not exact."""
+        not exact. An ordering edge has no elements."""
         plan = []
         for state, node in accesses:
             for edge in state.all_edges(node):
+                if edge.data.is_empty():
+                    plan.append((state, edge, [], None))
+                    continue
                 own, other = _side(edge.data, name)
                 ranges = _constant_ranges(own)
                 if ranges is None:
                     return None
                 elements = _elements(ranges)
-                if isinstance(edge.src, nodes.Tasklet) or isinstance(edge.dst, nodes.Tasklet):
+                if isinstance(edge.src, (nodes.Tasklet, nodes.MapExit)) or isinstance(edge.dst, nodes.Tasklet):
                     if len(elements) != 1:
                         return None
                     plan.append((state, edge, elements, None))
@@ -157,10 +201,10 @@ class SplitConstantIndexedBuffers(ppl.Pass):
         return plan
 
     def _split(self, sdfg: SDFG, name: str, desc: data.Data) -> bool:
-        return split_constant_indexed_buffer(sdfg, name, desc)
+        return split_constant_indexed_buffer(sdfg, name, desc, self.scopes)
 
 
-def split_constant_indexed_buffer(sdfg: SDFG, name: str, desc: data.Data | None = None) -> bool:
+def split_constant_indexed_buffer(sdfg: SDFG, name: str, desc: data.Data | None = None, scopes: bool = False) -> bool:
     """Split the buffer ``name`` of ``sdfg`` into one scalar per element if it qualifies (see the module)."""
     desc = sdfg.arrays[name] if desc is None else desc
     if not isinstance(desc, data.Array) or isinstance(desc, data.View) or not desc.transient:
@@ -170,10 +214,10 @@ def split_constant_indexed_buffer(sdfg: SDFG, name: str, desc: data.Data | None 
         return False
     if int(sympy.prod(shape)) <= 1 or int(sympy.prod(shape)) > MAX_ELEMENTS:
         return False
-    accesses = _buffer_accesses(sdfg, name)
+    accesses = buffer_accesses(sdfg, name, scopes)
     if not accesses:
         return False
-    plan = SplitConstantIndexedBuffers._plan(sdfg, name, accesses)
+    plan = SplitConstantIndexedBuffers.plan_edges(sdfg, name, accesses)
     if plan is None:
         return False
     scalars: dict[tuple[int, ...], str] = {}
@@ -198,13 +242,49 @@ def split_constant_indexed_buffer(sdfg: SDFG, name: str, desc: data.Data | None 
             per_node[key] = state.add_access(scalar(element))
         return per_node[key]
 
+    def element_memlet(old: Memlet, element: tuple[int, ...]) -> Memlet:
+        return Memlet(data=scalar(element), subset="0", wcr=old.wcr, wcr_nonatomic=old.wcr_nonatomic)
+
+    # Each copy out through an exit, lifted before any edge moves: a half-rewired exit has no scope
+    lifted: dict[int, list[tuple[Memlet, Memlet]]] = {}
+    for st, e, elements, others in plan:
+        if elements and isinstance(e.dst, nodes.MapExit):
+            (outer,) = [o for o in st.out_edges(e.dst) if o.src_conn == "OUT_" + e.dst_conn[3:]]
+            pieces = [Memlet(data=outer.dst.data, subset=o, other_subset="0", wcr=e.data.wcr) for o in others]
+            entry = st.entry_node(e.dst)
+            lifted[id(e)] = [(m, propagation.propagate_memlet(st, m, entry, False)) for m in pieces]
+    ordering = []
     for state, edge, elements, others in plan:
         on_src = isinstance(edge.src, nodes.AccessNode) and edge.src.data == name
         node = edge.src if on_src else edge.dst
+        if not elements:
+            ordering.append((state, edge, node, on_src))
+            continue
+        if isinstance(edge.src, nodes.MapExit):
+            # The exit's connector pair carries this one element: every memlet inside names the scalar
+            for inner in state.memlet_tree(edge):
+                inner.data = element_memlet(inner.data, elements[0])
+            state.add_edge(edge.src, edge.src_conn, element_node(state, node, elements[0]), edge.dst_conn, edge.data)
+            state.remove_edge(edge)
+            continue
+        if isinstance(edge.dst, nodes.MapExit):
+            # Copied out through the exit: one connector pair per element
+            (outer,) = [e for e in state.out_edges(edge.dst) if e.src_conn == "OUT_" + edge.dst_conn[3:]]
+            for element, (memlet, outer_memlet) in zip(elements, lifted[id(edge)]):
+                conn = edge.dst.next_connector(outer.dst.data)
+                edge.dst.add_in_connector("IN_" + conn)
+                edge.dst.add_out_connector("OUT_" + conn)
+                state.add_edge(element_node(state, node, element), None, edge.dst, "IN_" + conn, memlet)
+                state.add_edge(edge.dst, "OUT_" + conn, outer.dst, outer.dst_conn, outer_memlet)
+            state.remove_edge(outer)
+            state.remove_edge(edge)
+            edge.dst.remove_in_connector(edge.dst_conn)
+            edge.dst.remove_out_connector(outer.src_conn)
+            continue
         for index, element in enumerate(elements):
             piece = element_node(state, node, element)
             if others is None:
-                memlet = Memlet(data=scalar(element), subset="0")
+                memlet = element_memlet(edge.data, element)
             else:
                 other_node = edge.dst if on_src else edge.src
                 memlet = Memlet(data=other_node.data, subset=others[index], other_subset="0")
@@ -212,6 +292,15 @@ def split_constant_indexed_buffer(sdfg: SDFG, name: str, desc: data.Data | None 
                 state.add_edge(piece, edge.src_conn, edge.dst, edge.dst_conn, memlet)
             else:
                 state.add_edge(edge.src, edge.src_conn, piece, edge.dst_conn, memlet)
+        state.remove_edge(edge)
+    # An ordering edge orders every element of its node
+    for state, edge, node, on_src in ordering:
+        for (key, element), piece in list(per_node.items()):
+            if key == id(node):
+                if on_src:
+                    state.add_edge(piece, None, edge.dst, None, Memlet())
+                else:
+                    state.add_edge(edge.src, None, piece, None, Memlet())
         state.remove_edge(edge)
     for state, node in accesses:
         state.remove_node(node)

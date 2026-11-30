@@ -31,13 +31,15 @@ def is_straight_line_map(state: SDFGState, entry: nodes.MapEntry) -> bool:
     for edge in state.out_edges(state.exit_node(entry)):
         if edge.data.is_empty():
             continue
-        if not isinstance(edge.dst, nodes.AccessNode):
+        # Through the exits of enclosing maps (an accumulation of the enclosing loop) to where the value lands
+        dst = state.memlet_path(edge)[-1].dst
+        if not isinstance(dst, nodes.AccessNode):
             return False
-        desc = state.sdfg.arrays[edge.dst.data]
+        desc = state.sdfg.arrays[dst.data]
         if not desc.transient or desc.lifetime != dtypes.AllocationLifetime.Scope:
             return False
         # At the top level of a state the transient must live inside an enclosing map, not beside it
-        if state.entry_node(edge.dst) is None and state.sdfg.parent_nsdfg_node is None:
+        if state.entry_node(dst) is None and state.sdfg.parent_nsdfg_node is None:
             return False
     return True
 
