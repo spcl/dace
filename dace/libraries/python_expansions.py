@@ -25,6 +25,7 @@ from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.gemv import Gemv
 from dace.libraries.blas.nodes.ger import Ger
 from dace.libraries.linalg.nodes.cholesky import Cholesky
+from dace.libraries.linalg.nodes.lu import LU, LUSolve
 from dace.libraries.linalg.nodes.solve import Solve
 from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
@@ -222,6 +223,17 @@ def triangular_solve(o: Operands) -> str:
     module = "cupyx.scipy.linalg" if o.xp == "cupy" else "scipy.linalg"
     flags = f"trans={node.trans}, lower={node.lower}, unit_diagonal={node.unit_diagonal}"
     return o.store("_x", f"{module}.solve_triangular({o['_a']}, {o['_b']}, {flags})")
+
+
+def lu(o: Operands) -> str:
+    module = "cupyx.scipy.linalg" if o.xp == "cupy" else "scipy.linalg"
+    factors = f"{module}.lu_factor({o['_a']})"
+    return "\n".join((f"__lu, __piv = {factors}", o.store("_lu", "__lu"), o.store("_piv", "__piv")))
+
+
+def lu_solve(o: Operands) -> str:
+    module = "cupyx.scipy.linalg" if o.xp == "cupy" else "scipy.linalg"
+    return o.store("_x", f"{module}.lu_solve(({o['_lu']}, {o['_piv']}), {o['_b']}, trans={o.node.trans})")
 
 
 def solve(o: Operands) -> str:
@@ -466,6 +478,8 @@ for node_type, body in (
     (Cholesky, cholesky),
     (Solve, solve),
     (TriangularSolve, triangular_solve),
+    (LU, lu),
+    (LUSolve, lu_solve),
     (Reduce, reduce),
     (FillLibraryNode, fill),
     (TensorTranspose, tensor_transpose),

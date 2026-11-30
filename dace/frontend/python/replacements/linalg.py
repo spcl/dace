@@ -16,6 +16,7 @@ from collections.abc import Sequence
 import warnings
 
 import numpy as np
+import sympy
 
 
 def check_batched_matmul_support(visitor: ProgramVisitor, shape_a: Sequence, shape_b: Sequence) -> None:
@@ -446,6 +447,64 @@ def scipy_cho_solve(
     first, second = (0, 2) if lower else (2, 0)
     half = add_triangular_solve(pv, sdfg, state, c, b, lower, first, False)
     return add_triangular_solve(pv, sdfg, state, c, half, lower, second, False)
+
+
+@oprepo.replaces("scipy.linalg.lu_factor")
+@oprepo.replaces("scipy.linalg._decomp_lu.lu_factor")
+def scipy_lu_factor(
+    pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, overwrite_a: bool = False, check_finite: bool = True
+) -> tuple[str, str]:
+    """``scipy.linalg.lu_factor(a)``: ``(lu, piv)``, ``piv`` the 0-based row interchanges."""
+    if not isinstance(a, str) or a not in sdfg.arrays:
+        raise SyntaxError("lu_factor takes an array")
+    a_arr = sdfg.arrays[a]
+    if len(a_arr.shape) != 2:
+        raise ValueError(f"lu_factor takes a matrix, not a {len(a_arr.shape)}-dimensional array")
+    lu_name, lu_arr = pv.add_temp_transient(a_arr.shape, a_arr.dtype, storage=a_arr.storage)
+    rows, columns = a_arr.shape
+    count = rows if symbolic.equal(rows, columns) else sympy.Min(rows, columns)
+    piv_name, piv_arr = pv.add_temp_transient([count], dace.int32, storage=a_arr.storage)
+
+    from dace.libraries.linalg import LU
+
+    node = LU("lu_factor")
+    state.add_edge(state.add_read(a), None, node, "_a", Memlet.from_array(a, a_arr))
+    state.add_edge(node, "_lu", state.add_write(lu_name), None, Memlet.from_array(lu_name, lu_arr))
+    state.add_edge(node, "_piv", state.add_write(piv_name), None, Memlet.from_array(piv_name, piv_arr))
+    return lu_name, piv_name
+
+
+@oprepo.replaces("scipy.linalg.lu_solve")
+@oprepo.replaces("scipy.linalg._decomp_lu.lu_solve")
+def scipy_lu_solve(
+    pv: ProgramVisitor,
+    sdfg: SDFG,
+    state: SDFGState,
+    lu_and_piv: tuple,
+    b: str,
+    trans: int = 0,
+    overwrite_b: bool = False,
+    check_finite: bool = True,
+) -> str:
+    """``scipy.linalg.lu_solve((lu, piv), b, trans=0)``."""
+    if not isinstance(lu_and_piv, (tuple, list)) or len(lu_and_piv) != 2:
+        raise DaceSyntaxError(pv, None, "lu_solve takes (lu, piv) as lu_factor returns it")
+    lu, piv = lu_and_piv
+    if trans not in (0, 1, 2):
+        raise DaceSyntaxError(pv, None, f"lu_solve: trans must be 0, 1 or 2, not {trans!r}")
+    for op in (lu, piv, b):
+        if not isinstance(op, str) or op not in sdfg.arrays:
+            raise SyntaxError("lu_solve takes arrays")
+    b_arr = sdfg.arrays[b]
+    out_name, out_arr = pv.add_temp_transient(b_arr.shape, b_arr.dtype, storage=b_arr.storage)
+
+    from dace.libraries.linalg import LUSolve
+
+    node = LUSolve("lu_solve", trans)
+    for name, conn in ((lu, "_lu"), (piv, "_piv"), (b, "_b")):
+        state.add_edge(state.add_read(name), None, node, conn, Memlet.from_array(name, sdfg.arrays[name]))
+    state.add_edge(node, "_x", state.add_write(out_name), None, Memlet.from_array(out_name, out_arr))
+    return out_name
 
 
 def add_eigh(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, inp_op: str, uplo: str | StringLiteral):

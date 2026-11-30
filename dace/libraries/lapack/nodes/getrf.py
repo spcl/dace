@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 
 import dace.library
@@ -106,6 +106,10 @@ class ExpandGetrfGPUSolver(ExpandTransformation):
         if veclen != 1:
             n /= veclen
 
+        # The solver reads column-major: a row-major buffer holds the transpose of the matrix it factors, so the
+        # matrix's rows are the buffer's columns (``LU`` stages a non-square A that way)
+        if blas_helpers.matrix_layout(blas_helpers.operand(node, parent_state, parent_sdfg, "_xin")).row_major:
+            rows_x, cols_x = cols_x, rows_x
         code = cls.environments[0].handle_setup_code(node) + cls.call(func, cuda_type, rows_x, cols_x, stride_x)
 
         tasklet = dace.sdfg.nodes.Tasklet(

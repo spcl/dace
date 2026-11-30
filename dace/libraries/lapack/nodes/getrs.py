@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 
 import dace.library
@@ -48,7 +48,7 @@ class ExpandGetrsOpenBLAS(ExpandTransformation):
             raise (NotImplementedError)
 
         n = n or node.n
-        code = f"_res = LAPACKE_{lapack_dtype}getrs(LAPACK_ROW_MAJOR, 'N', {rows_a}, {cols_rhs}, {cast}_a, {stride_a}, _ipiv, {cast}_rhs_in, {stride_rhs});"
+        code = f"_res = LAPACKE_{lapack_dtype}getrs(LAPACK_ROW_MAJOR, '{node.trans}', {rows_a}, {cols_rhs}, {cast}_a, {stride_a}, _ipiv, {cast}_rhs_in, {stride_rhs});"
         tasklet = dace.sdfg.nodes.Tasklet(
             node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
         )
@@ -75,7 +75,7 @@ class ExpandGetrsMKL(ExpandTransformation):
             raise (NotImplementedError)
 
         n = n or node.n
-        code = f"_res = LAPACKE_{lapack_dtype}getrs(LAPACK_ROW_MAJOR, 'N', {rows_a}, {cols_rhs}, {cast}_a, {stride_a}, _ipiv, {cast}_rhs_in, {stride_rhs});"
+        code = f"_res = LAPACKE_{lapack_dtype}getrs(LAPACK_ROW_MAJOR, '{node.trans}', {rows_a}, {cols_rhs}, {cast}_a, {stride_a}, _ipiv, {cast}_rhs_in, {stride_rhs});"
         tasklet = dace.sdfg.nodes.Tasklet(
             node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
         )
@@ -114,7 +114,7 @@ class ExpandGetrsGPUSolver(ExpandTransformation):
             rhs_count = rows_rhs
 
         code = cls.environments[0].handle_setup_code(node) + cls.call(
-            func, cuda_type, rows_a, rhs_count, stride_a, stride_rhs
+            func, cuda_type, rows_a, rhs_count, stride_a, stride_rhs, node.trans
         )
 
         tasklet = dace.sdfg.nodes.Tasklet(
@@ -132,10 +132,10 @@ class ExpandGetrsCuSolverDn(ExpandGetrsGPUSolver):
     environments = [environments.cusolverdn.cuSolverDn]
 
     @classmethod
-    def call(cls, func, ctype, rows_a, cols_rhs, stride_a, stride_rhs) -> str:
+    def call(cls, func, ctype, rows_a, cols_rhs, stride_a, stride_rhs, trans: str = "N") -> str:
         return f"""
                 cusolverDn{func}(
-                    __dace_cusolverDn_handle, CUBLAS_OP_N, {rows_a}, {cols_rhs},
+                    __dace_cusolverDn_handle, CUBLAS_OP_{trans}, {rows_a}, {cols_rhs},
                     ({ctype}*)_a, {stride_a}, _ipiv, ({ctype}*)_rhs_in, {stride_rhs}, _res);
                 """
 
@@ -154,6 +154,8 @@ class ExpandGetrsBlock(ExpandLapackBlock):
 
     @classmethod
     def body(cls, node, ops, uid):
+        if node.trans != "N":
+            raise NotImplementedError(f"{node.label}: the block getrs solves only op(A) = A")
         return (
             lapack_block.copy_code(ops, "_rhs_in", "_rhs_out")
             + f"dace::block_lapack::getrs({lapack_block.mat(ops, '_a', True)}, {lapack_block.order(ops, '_a')}, {lapack_block.pointer('_ipiv', True)}, "
@@ -176,8 +178,9 @@ class Getrs(dace.sdfg.nodes.LibraryNode):
 
     # Object fields
     n = dace.properties.SymbolicProperty(allow_none=True, default=None, category="Semantics")
+    trans = dace.properties.Property(dtype=str, default="N", category="Semantics", desc="op(A): 'N', 'T' or 'C'")
 
-    def __init__(self, name, n=None, *args, **kwargs):
+    def __init__(self, name, n=None, *args, trans: str = "N", **kwargs):
         super().__init__(
             name,
             *args,
@@ -185,6 +188,7 @@ class Getrs(dace.sdfg.nodes.LibraryNode):
             outputs=OrderedSet(("_rhs_out", "_res")),
             **kwargs,
         )
+        self.trans = trans
 
     def validate(self, sdfg, state):
         """

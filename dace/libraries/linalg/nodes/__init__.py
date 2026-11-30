@@ -7,4 +7,5 @@ from .cholesky import Cholesky
 from .tensordot import TensorDot
 from .eigh import Eigh
 from .triangular_solve import TriangularSolve
+from .lu import LU, LUSolve
 from .einsum_contraction import ExpandEinsumCuTensor, ExpandEinsumHipTensor, ExpandEinsumTBLIS
