@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests automatic detection and baking of callbacks in the Python frontend."""
 
 import time
@@ -1135,6 +1135,29 @@ def test_nested_callback_with_nested_arraylike_object():
     assert test
 
 
+seen_steps = []
+
+
+@dace_inhibitor
+def record_step(step):
+    seen_steps.append(int(step))
+
+
+def test_callback_takes_a_loop_symbol():
+    """Reproducer: a loop symbol or symbolic expression passed to a callback crashed the parse."""
+
+    @dace.program
+    def callback_with_loop_symbols(A: dace.float32[20, 20], steps_count: int = 10):
+        for step in dace.nounroll(range(steps_count)):
+            record_step(step)
+        for i in range(steps_count):
+            record_step(i + 1)
+
+    seen_steps.clear()
+    callback_with_loop_symbols(np.zeros((20, 20), dtype=np.float32), 3)
+    assert seen_steps == [0, 1, 2, 1, 2, 3]
+
+
 if __name__ == "__main__":
     test_automatic_callback()
     test_automatic_callback_2()
@@ -1183,3 +1206,4 @@ if __name__ == "__main__":
     test_callback_with_arraylike_object()
     test_callback_with_arraylike_object_typehints()
     test_nested_callback_with_nested_arraylike_object()
+    test_callback_takes_a_loop_symbol()
