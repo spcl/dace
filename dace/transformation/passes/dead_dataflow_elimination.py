@@ -1,18 +1,19 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import ast
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
-from dace import SDFG, Memlet, SDFGState, data, dtypes, properties
+from dace import SDFG, Memlet, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.ordered import OrderedSet
 from dace.sdfg import infer_types, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import ControlFlowBlock
+from dace.sdfg.sdfg import interstate_bound_names
+from dace.sdfg.state import ControlFlowBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
@@ -52,6 +53,73 @@ def keep_scope_order(state: SDFGState, entered: OrderedSet[tuple[nodes.Node, nod
                     stack.append(succ)
         if entry not in seen:
             state.add_nedge(src, entry, Memlet())
+
+
+def bound_names(sdfg: SDFG) -> set[str]:
+    """The symbols a scope, loop or interstate edge of ``sdfg`` rebinds: a subset naming one is not one range."""
+    names = interstate_bound_names(sdfg)
+    for state in sdfg.states():
+        for node in state.nodes():
+            if isinstance(node, nodes.MapEntry):
+                names.update(node.map.params)
+                names.update(c for c in node.in_connectors if not c.startswith("IN_"))
+            elif isinstance(node, nodes.ConsumeEntry):
+                names.add(node.consume.pe_index)
+    for region in sdfg.all_control_flow_regions():
+        if isinstance(region, LoopRegion) and region.loop_variable:
+            names.add(region.loop_variable)
+    return names
+
+
+def known_range(subset: Any, bound: set[str]) -> bool:
+    """Whether ``subset`` is one range over symbols nothing rebinds."""
+    return isinstance(subset, subsets.Range) and not {str(s) for s in subset.free_symbols} & bound
+
+
+def provably_disjoint(write: subsets.Range, read: subsets.Range) -> bool:
+    """Whether some dimension of ``write`` and ``read`` is apart by a positive constant gap."""
+    for (wb, we, _), (rb, re, _) in zip(write, read):
+        for gap in (wb - re, rb - we):
+            value = symbolic.simplify(gap)
+            if not symbolic.issymbolic(value) and value > 0:
+                return True
+    return False
+
+
+def views_of(state: SDFGState, name: str) -> bool:
+    """Whether a view in ``state`` binds ``name``: its reads go under another name."""
+    return any(
+        isinstance(n.desc(state.sdfg), data.View)
+        and sdutil.get_view_edge(state, n) is not None
+        and sdutil.get_view_edge(state, n).data.data == name
+        for n in state.data_nodes()
+    )
+
+
+def block_reads(block: ControlFlowBlock, name: str, bound: set[str]) -> list[subsets.Range] | None:
+    """The subsets of ``name`` that ``block`` reads in its dataflow, a write-conflict-resolved store being none;
+    ``None`` where one is not a known range (:func:`known_range`) or its control flow reads ``name``."""
+    from dace.transformation.passes.dead_fill_elimination import blocks_within, control_reads  # Avoid a cycle
+
+    within = list(blocks_within(block))
+    if any(name in control_reads(inner) for inner in within):
+        return None
+    states = [inner for inner in within if isinstance(inner, SDFGState)]
+    out = []
+    for state in states:
+        if views_of(state, name):
+            return None
+        for node in state.data_nodes():
+            if node.data != name:
+                continue
+            for edge in state.out_edges(node):
+                if edge.data.is_empty():
+                    continue
+                subset = edge.data.get_src_subset(edge, state)
+                if not known_range(subset, bound):
+                    return None
+                out.append(subset)
+    return out
 
 
 @dataclass(unsafe_hash=True)
@@ -175,6 +243,12 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                         break
                     unread -= access_sets[succ][0]
                 no_longer_used: set[str] = {data for data in writes if data in unread}
+
+                # Subset liveness: a write into a transient that no later read can see is dead on its own
+                later_blocks = list(descendants.unordered() if isinstance(descendants, ReachSet) else descendants)
+                removed_writes = self.remove_unread_writes(sdfg, state, later_blocks, access_sets)
+                if removed_writes:
+                    result[state].update(removed_writes)
 
                 # Compute dead nodes
                 dead_nodes: list[nodes.Node] = []
@@ -342,6 +416,94 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                 refresh_enclosing_reads(sdfg, state, access_sets)
 
         return result or None
+
+    def remove_unread_writes(
+        self,
+        sdfg: SDFG,
+        state: SDFGState,
+        descendants: list[ControlFlowBlock],
+        access_sets: dict[ControlFlowBlock, tuple[set[str], set[str]]],
+    ) -> list[MultiConnectorEdge]:
+        """Remove each write into a transient whose subset provably intersects no later plain read of it: in this state
+        (any reader not upstream of the write) or in a block reachable from it. A read naming a rebound symbol, or one
+        through a view or control flow, counts as the whole container, so a container read in full keeps every write.
+
+        :returns: the removed write edges.
+        """
+        removed = []
+        bound: set[str] | None = None
+        later: dict[str, list[subsets.Range] | None] = {}
+        for node in list(state.data_nodes()):
+            desc = sdfg.arrays[node.data]
+            if type(desc) is not data.Array or not desc.transient or node.data in PROTECTED_NAMES:
+                continue
+            if not self.remove_persistent_memory and desc.lifetime in (
+                dtypes.AllocationLifetime.Persistent,
+                dtypes.AllocationLifetime.External,
+            ):
+                continue
+            for edge in list(state.in_edges(node)):
+                if edge.data.is_empty() or edge.dst_conn == "set":
+                    continue
+                source = state.memlet_path(edge)[0].src
+                if not isinstance(source, (nodes.Tasklet, nodes.AccessNode)) or (
+                    isinstance(source, nodes.Tasklet) and source.has_side_effects(sdfg)
+                ):
+                    continue
+                written = edge.data.get_dst_subset(edge, state)
+                if not isinstance(written, subsets.Range) or written.covers(
+                    subsets.Range.from_array(desc), sdfg.facts()
+                ):
+                    continue
+                bound = bound_names(sdfg) if bound is None else bound
+                if not known_range(written, bound):
+                    continue
+                reads = self.later_reads(state, node, bound, descendants, access_sets, later)
+                if reads is None or not all(provably_disjoint(written, read) for read in reads):
+                    continue
+                state.remove_memlet_path(edge, remove_orphans=False)
+                removed.append(edge)
+        return removed
+
+    @staticmethod
+    def later_reads(
+        state: SDFGState,
+        node: nodes.AccessNode,
+        bound: set[str],
+        descendants: list[ControlFlowBlock],
+        access_sets: dict[ControlFlowBlock, tuple[set[str], set[str]]],
+        later: dict[str, list[subsets.Range] | None],
+    ) -> list[subsets.Range] | None:
+        """The plain reads of ``node``'s container after ``node``: in ``state`` and in the blocks it reaches."""
+        name = node.data
+        if name not in later:
+            found: list[subsets.Range] | None = []
+            for block in descendants:
+                if found is None:
+                    break
+                if block is state or name not in access_sets[block][0]:
+                    continue
+                inner = block_reads(block, name, bound)
+                found = None if inner is None else found + inner
+            later[name] = found
+        reads = later[name]
+        if reads is None:
+            return None
+        if views_of(state, name):
+            return None
+        # A state that reaches itself (a loop body) runs its upstream readers again after this write
+        upstream = () if state in descendants else sdutil.find_upstream_nodes(node, state)
+        for other in state.data_nodes():
+            if other.data != name or (other is not node and other in upstream):
+                continue
+            for edge in state.out_edges(other):
+                if edge.data.is_empty():
+                    continue
+                subset = edge.data.get_src_subset(edge, state)
+                if not known_range(subset, bound):
+                    return None
+                reads = [*reads, subset]
+        return reads
 
     def report(self, pass_retval: dict[SDFGState, set[str]]) -> str:
         n = sum(len(v) for v in pass_retval.values())
