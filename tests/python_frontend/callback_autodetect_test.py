@@ -1149,7 +1149,8 @@ def test_symbol_arguments_reach_a_callback():
         record(N)
         record(N + 1)
 
-    symbol_callback(np.zeros(4))
+    with pytest.warns(match="Automatically creating callback"):
+        symbol_callback(np.zeros(4))
     assert seen == [0, 1, 4, 5]
 
 
