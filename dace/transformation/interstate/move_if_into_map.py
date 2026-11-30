@@ -360,6 +360,27 @@ def guard_maps(match: GuardMatch, label: str, condition: str, states: list[SDFGS
                     edge.data.dynamic = True
 
 
+def touched(state: SDFGState, entry: MapEntry) -> set[str]:
+    """The containers the map of ``entry`` reads or writes."""
+    edges = (*state.in_edges(entry), *state.out_edges(state.exit_node(entry)))
+    return {e.data.data for e in edges if not e.data.is_empty()}
+
+
+def has_neighbour(cb: ConditionalBlock, states: list[SDFGState]) -> bool:
+    """Whether a state beside ``cb`` holds a top-level map over the range of a branch map that touches a container the
+    branch map touches: moving the condition in pays only when the guarded map can then fuse with it."""
+    branch = [(s, me) for s in states for me in sibling_maps(s)]
+    for st in cb.parent_graph.nodes():
+        if not isinstance(st, SDFGState):
+            continue
+        for n in st.nodes():
+            if not isinstance(n, MapEntry) or st.entry_node(n) is not None:
+                continue
+            if any(n.map.range == me.map.range and touched(st, n) & touched(s, me) for s, me in branch):
+                return True
+    return False
+
+
 def guarded_chains(cb: ConditionalBlock) -> list[tuple[str, list[SDFGState], GuardMatch]] | None:
     """Per branch of ``if c: A`` or ``if c: A else: B``, the condition under which it runs, its map states and the
     condition's footprint; ``None`` when a branch is not a chain of map states or reads a value the branches change."""
@@ -378,6 +399,8 @@ def guarded_chains(cb: ConditionalBlock) -> list[tuple[str, list[SDFGState], Gua
         if match is None:
             return None
         found.append((condition if i == 0 else f"not ({condition})", states, match))
+    if not has_neighbour(cb, [s for f in found for s in f[1]]):
+        return None
     return found
 
 

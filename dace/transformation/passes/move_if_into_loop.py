@@ -65,6 +65,34 @@ def _free(expr: str) -> set:
         return set()
 
 
+def loop_range(loop: LoopRegion) -> tuple | None:
+    """``loop``'s start, end and stride, or ``None`` when one of them is unknown."""
+    bounds = (
+        loop_analysis.get_init_assignment(loop),
+        loop_analysis.get_loop_end(loop),
+        loop_analysis.get_loop_stride(loop),
+    )
+    return None if any(b is None for b in bounds) else bounds
+
+
+def pays(cb: ConditionalBlock, loops: list[LoopRegion]) -> bool:
+    """Whether moving ``cb`` into ``loops`` can pay: ``cb`` is the body of a loop (the move perfects the nest), or a
+    loop beside ``cb`` runs one of their ranges, so fission and fusion can join the two. A guard alone around its loops
+    stays: inside, it splits the loop body it guards and keeps the body's temporaries (velocity's ``z_w_v`` under
+    ``if not lvn_only``)."""
+    parent = cb.parent_graph
+    if isinstance(parent, LoopRegion):
+        return True
+    ranges = [r for r in (loop_range(lp) for lp in loops) if r is not None]
+    for block in parent.nodes():
+        if block is cb or not isinstance(block, LoopRegion):
+            continue
+        other = loop_range(block)
+        if other is not None and any(all(dace.symbolic.equal(a, b) is True for a, b in zip(other, r)) for r in ranges):
+            return True
+    return False
+
+
 def match_guard(cb: ConditionalBlock) -> tuple[ConditionalBlock, CodeBlock, ControlFlowRegion] | None:
     """Match ``cb`` as a guard over (loop-invariant prep then) a loop.
 
@@ -81,6 +109,8 @@ def match_guard(cb: ConditionalBlock) -> tuple[ConditionalBlock, CodeBlock, Cont
     if order is None or not isinstance(order[-1], LoopRegion) or not order[-1].loop_variable:
         return None
     loop = order[-1]
+    if not pays(cb, [loop]):
+        return None
     prep = order[:-1]
     if any(not isinstance(p, SDFGState) for p in prep):
         return None
@@ -397,6 +427,8 @@ def match_imperfect(
     states = [b for b in order if isinstance(b, SDFGState)]
     if not loops or not states:
         return None  # heterogeneous only; the pure cases are match_guard's job
+    if not pays(cb, loops):
+        return None
     # Leave the existing ``[prep states..., exactly one trailing loop]``
     # fast path entirely to match_guard (it places prep *inside* that loop).
     if len(loops) == 1 and order[-1] is loops[0] and all(isinstance(b, SDFGState) for b in order[:-1]):

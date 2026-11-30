@@ -75,6 +75,47 @@ def test_a_per_level_accumulator_writes_its_strided_output_slice():
 
 
 @dace.program
+def guarded_zeta_levels(
+    vn: dace.float64[NB, K, NP],
+    blk: dace.int32[6, NB, NP],
+    idx: dace.int32[6, NB, NP],
+    g: dace.float64[NB, 6, NP],
+    zeta: dace.float64[NB, K, NP],
+    flag: dace.int64,
+):
+    if not flag:
+        for jk in range(K):
+            acc = np.zeros((NB, NP), dtype=np.float64)
+            for n in range(6):
+                gathered = np.empty((NB, NP), dtype=np.float64)
+                for b in range(NB):
+                    for p in range(NP):
+                        gathered[b, p] = vn[blk[n, b, p], jk, idx[n, b, p]]
+                acc += gathered * g[:, n, :]
+            zeta[:, jk, :] = acc
+
+
+def test_a_guarded_per_level_accumulator_writes_its_strided_output_slice():
+    """Reproducer: velocity_tendencies' ``z_w_v`` under ``if not lvn_only`` kept its level-sized accumulator: the
+    guard moved into the level loop and its maps, with nothing beside it to fuse with, and split the level body."""
+    sdfg = guarded_zeta_levels.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True)
+    assert not transients(sdfg, 2), transients(sdfg, 2)
+    nb, k, npr = 2, 3, 5
+    args = gather_inputs(nb, k, npr)
+    for flag in (0, 1):
+        zeta = np.full((nb, k, npr), 7.0)
+        sdfg(**args, zeta=zeta, flag=flag, NB=nb, K=k, NP=npr)
+        ref = np.full_like(zeta, 7.0)
+        if not flag:
+            ref[:] = 0.0
+            for jk in range(k):
+                for n in range(6):
+                    ref[:, jk, :] += args["vn"][args["blk"][n], jk, args["idx"][n]] * args["g"][:, n, :]
+        assert np.allclose(zeta, ref)
+
+
+@dace.program
 def reads_the_previous_level(a: dace.float64[K, NP], out: dace.float64[K, NP]):
     for jk in range(1, K):
         acc = np.zeros(NP, dtype=np.float64)
@@ -116,5 +157,6 @@ def test_a_slice_shared_by_every_iteration_is_not_a_target():
 
 if __name__ == "__main__":
     test_a_per_level_accumulator_writes_its_strided_output_slice()
+    test_a_guarded_per_level_accumulator_writes_its_strided_output_slice()
     test_a_scope_reading_the_target_keeps_its_transient()
     test_a_slice_shared_by_every_iteration_is_not_a_target()
