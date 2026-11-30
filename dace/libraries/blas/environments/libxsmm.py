@@ -9,7 +9,8 @@ from dace import config, library
 
 @library.environment
 class LIBXSMM:
-    """Links LIBXSMM, found through ``LIBXSMM_ROOT`` (``$LIBXSMM_ROOT/{include/libxsmm,lib}``) or the loader path.
+    """Links LIBXSMM, found through ``LIBXSMM_ROOT`` (``$LIBXSMM_ROOT/{include/libxsmm,lib}``) or the loader path, and
+    included as ``<libxsmm/libxsmm.h>``, the path its install gives the header.
     ``libxsmm_?gemm`` falls back to the BLAS ``?gemm_`` symbol for a shape it does not generate, so an expansion
     calling it links OpenBLAS too."""
 
@@ -20,7 +21,7 @@ class LIBXSMM:
     cmake_link_flags: list[str] = []
     cmake_files: list[str] = []
 
-    headers = ["libxsmm.h", "../include/dace_libxsmm.h"]
+    headers = ["libxsmm/libxsmm.h", "../include/dace_libxsmm.h"]
     state_fields: list[str] = []
     init_code = "libxsmm_init();"
     finalize_code = ""
@@ -41,7 +42,7 @@ class LIBXSMM:
     @staticmethod
     def cmake_includes():
         if "LIBXSMM_ROOT" in os.environ:
-            return [os.path.join(os.environ["LIBXSMM_ROOT"], "include", "libxsmm")]
+            return [os.path.join(os.environ["LIBXSMM_ROOT"], "include")]
         return []
 
     @staticmethod

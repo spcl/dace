@@ -2,7 +2,7 @@
 #pragma once
 
 #include <cblas.h>
-#include <libxsmm.h>
+#include <libxsmm/libxsmm.h>
 
 #include <cstdint>
 

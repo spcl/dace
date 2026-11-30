@@ -203,6 +203,34 @@ class ExpandTransposeMKL(ExpandTransformation):
 
 
 @dace.library.expansion
+class ExpandTransposeHPTT(ExpandTransformation):
+    """The 2-D transpose as a ``TensorTranspose`` on HPTT: a vectorized, threaded transpose. A one-element operand or
+    differing operand types take the pure copy."""
+
+    environments = []
+
+    @staticmethod
+    def expansion(node, state, sdfg):
+        from dace.libraries.linalg.nodes.ttranspose import TensorTranspose  # Avoid import loop
+
+        node.validate(sdfg, state)
+        in_types = {sdfg.arrays[e.data.data].dtype for e in state.in_edges(node) if not e.data.is_empty()}
+        out_types = {sdfg.arrays[e.data.data].dtype for e in state.out_edges(node) if not e.data.is_empty()}
+        if _is_single_element(node, state, sdfg) or in_types != out_types:
+            return ExpandTransposePure.make_sdfg(node, state, sdfg)
+        nested = ExpandTransposePure.make_sdfg(node, state, sdfg)
+        body = nested.start_state
+        body.remove_nodes_from(list(body.nodes()))
+        transpose = TensorTranspose(node.label + "_hptt", axes=[1, 0])
+        transpose.implementation = "HPTT"
+        body.add_node(transpose)
+        inp, out = nested.arrays["_inp"], nested.arrays["_out"]
+        body.add_edge(body.add_read("_inp"), None, transpose, "_inp_tensor", dace.Memlet.from_array("_inp", inp))
+        body.add_edge(transpose, "_out_tensor", body.add_write("_out"), None, dace.Memlet.from_array("_out", out))
+        return nested
+
+
+@dace.library.expansion
 class ExpandTransposeOpenBLAS(ExpandTransformation):
     environments = [blas_environments.openblas.OpenBLAS]
 
@@ -476,6 +504,7 @@ class Transpose(dace.sdfg.nodes.LibraryNode):
         "pure": ExpandTransposePure,
         "MKL": ExpandTransposeMKL,
         "OpenBLAS": ExpandTransposeOpenBLAS,
+        "HPTT": ExpandTransposeHPTT,
         "cuBLAS": ExpandTransposeCuBLAS,
         "hipBLAS": ExpandTransposeHipBLAS,
         "CUDA": ExpandTransposeCUDA,

@@ -4809,6 +4809,8 @@ class VendorLibrary(NamedTuple):
     wrapper: str = ""
     #: The :data:`VENDOR_FAMILIES` whose calls say a unit uses this library.
     families: tuple[str, ...] = ()
+    #: Whether its expansions have a C spelling; without one, only C++ units call the library.
+    c_expansion: bool = True
 
     def link_tokens(self, code: str) -> tuple[str, ...]:
         """The link-line tokens of a unit whose text is ``code``."""
@@ -4882,6 +4884,17 @@ def tblis_link(code: str) -> tuple[str, ...]:
     return search + ("-ltblis",) + (("-ltci",) if has_tci else ())
 
 
+def root_link(variable: str, libraries: tuple[str, ...]) -> tuple[str, ...]:
+    """``libraries`` as link tokens, after the ``-L`` and rpath of the install ``variable`` names, if it is set."""
+    root = os.environ.get(variable)
+    return ((f"-L{root}/lib", f"-Wl,-rpath,{root}/lib") if root else ()) + libraries
+
+
+def libxsmm_link(code: str) -> tuple[str, ...]:
+    """LIBXSMM, and OpenBLAS for the shapes the wrapper hands BLAS (:func:`openblas_link`)."""
+    return root_link("LIBXSMM_ROOT", ("-lxsmm",)) + openblas_link(code)
+
+
 #: The FFT expansions' plan cache (``dace::fft::Plans``); a C unit plans per call instead (``fftw3_call``).
 FFT_PLANS_WRAPPER = "libraries/fft/include/dace_fft.h"
 
@@ -4897,6 +4910,15 @@ VENDOR_LIBRARIES: dict[str, VendorLibrary] = {
     ),
     # A C++ unit reaches the C interface through ``using namespace tblis`` in the call itself.
     "TBLIS": VendorLibrary(("<tblis/tblis.h>",), tblis_link, families=("tblis",)),
+    # Its expansions call through DaCe's C++ wrapper (``SmallGemm``), which has no C spelling
+    "LIBXSMM": VendorLibrary(
+        ("<libxsmm/libxsmm.h>", "<cblas.h>"),
+        libxsmm_link,
+        wrapper="libraries/blas/include/dace_libxsmm.h",
+        families=("libxsmm", "blas"),
+        c_expansion=False,
+    ),
+    "HPTT": VendorLibrary(("<hptt.h>",), lambda code: root_link("HPTT_ROOT", ("-lhptt",)), families=("hptt",)),
     "cuBLAS": VendorLibrary((), ("-lcublas",), wrapper="libraries/blas/include/dace_cublas.h", families=("cublas",)),
     "cuSolverDn": VendorLibrary(
         (), ("-lcusolver",), wrapper="libraries/lapack/include/dace_cusolverdn.h", families=("cusolver",)
@@ -5048,6 +5070,8 @@ VENDOR_FAMILIES: tuple[tuple[str, "re.Pattern"], ...] = (
     ("fftw_omp", re.compile(r"\bfftwf?_plan_with_nthreads\s*\(")),
     ("fftw", re.compile(r"\bfftwf?_\w+\s*\(")),
     ("tblis", re.compile(r"\btblis_\w+\s*\(")),
+    ("libxsmm", re.compile(r"\blibxsmm_\w+\s*\(")),
+    ("hptt", re.compile(r"\b[sdcz]TensorTranspose\s*\(")),
     ("cublas", re.compile(r"\bcublas\w+\s*\(")),
     ("cusolver", re.compile(r"\bcusolverDn\w+\s*\(")),
     ("cufft", re.compile(r"\bcufft\w+\s*\(")),
@@ -5065,6 +5089,8 @@ VENDOR_NAMES: dict[str, "re.Pattern"] = {
     "lapack": re.compile(r"\b(?:LAPACKE_\w+|LAPACK_(?:ROW|COL)_MAJOR|lapack_(?:int|complex_\w+))\b"),
     "fftw": re.compile(r"\bfftwf?_\w+"),
     "tblis": re.compile(r"\btblis_\w+"),
+    "libxsmm": re.compile(r"\b(?:libxsmm_|LIBXSMM_)\w+"),
+    "hptt": re.compile(r"\b[sdcz]TensorTranspose\b"),
     "cublas": re.compile(r"\b(?:cublas|CUBLAS_)\w+"),
     "cusolver": re.compile(r"\b(?:cusolver|CUSOLVER_)\w+"),
     "cufft": re.compile(r"\b(?:cufft|CUFFT_)\w+"),

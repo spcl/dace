@@ -58,11 +58,11 @@ from dace.codegen.codeobject import CodeObject
 from dace.config import Config, set_temporary
 from dace.cpf_lowering import LoopClass
 from dace.frontend.operations import detect_reduction_type
-from dace.libraries.blas.environments import openblas
+from dace.libraries.blas.environments import libxsmm, openblas
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.fft.environments import fftw3
-from dace.libraries.linalg.environments import tblis
-from dace.libraries.linalg.nodes.tensordot import ExpandTBLIS
+from dace.libraries.linalg.environments import hptt, tblis
+from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.tileops.dispatch import FUNCTION_ISAS, ISA, isa_implementation, widest_function_isa
 from dace.libraries.tileops.nodes.tile_op import TileOp
@@ -377,12 +377,13 @@ RENDERABLE_BY_NODE_DEVICE: dict[str, tuple[str, ...]] = {
 #: with the toolkit (CUDA, ROCm) or are the one CPU BLAS the environment provides (OpenBLAS with its CBLAS and
 #: LAPACKE interfaces, FFTW3 for transforms), so the unit only adds them to its link line (:attr:`Rendering.link`).
 #: Tensor contractions (``Einsum`` past what BLAS serves, ``TensorDot``) go to TBLIS on the host, natively strided,
-#: in place of a loop nest. MKL and HPTT are not offered. A host-level node over device memory takes its device
+#: in place of a loop nest; transposes to HPTT; the small products finalize gives LIBXSMM (or inlines as ``rowwise``)
+#: to LIBXSMM. MKL is not offered. A host-level node over device memory takes its device
 #: dialect's family; every other node, the host one.
-VENDOR_IMPLEMENTATIONS_HOST: tuple[str, ...] = ("OpenBLAS", "FFTW3", "TBLIS")
-#: Library nodes that move data rather than compute, kept as CPF loops although a vendor offers them: a transpose
-#: is a copy the rest of the unit can fuse with, where ``cblas_domatcopy`` would be an opaque OpenBLAS extension.
-VENDOR_EXCLUDED_NODES: frozenset[str] = frozenset({"Transpose"})
+VENDOR_IMPLEMENTATIONS_HOST: tuple[str, ...] = ("OpenBLAS", "FFTW3", "TBLIS", "HPTT", "LIBXSMM")
+#: Node -> vendors it does not take although it has their expansion: a transpose goes to HPTT, the transpose
+#: library, not to ``cblas_domatcopy`` (an OpenBLAS extension) or the BLAS ``geam``.
+VENDOR_EXCLUDED_NODES: dict[str, frozenset[str]] = {"Transpose": frozenset({"OpenBLAS", "cuBLAS", "hipBLAS"})}
 VENDOR_IMPLEMENTATIONS_DEVICE: dict[cpf_lowering.Dialect, tuple[str, ...]] = {
     cpf_lowering.Dialect.STANDALONE_CUDA: ("cuBLAS", "cuSolverDn", "cuFFT"),
     cpf_lowering.Dialect.STANDALONE_HIP: ("hipBLAS", "hipSolverDn", "hipFFT"),
@@ -532,7 +533,13 @@ def narrow_float_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
 
 
 #: The DaCe environment of each :data:`VENDOR_IMPLEMENTATIONS_HOST` entry: whether it is installed, where its headers are.
-HOST_VENDOR_ENVIRONMENTS: dict[str, type] = {"OpenBLAS": openblas.OpenBLAS, "FFTW3": fftw3.FFTW3, "TBLIS": tblis.TBLIS}
+HOST_VENDOR_ENVIRONMENTS: dict[str, type] = {
+    "OpenBLAS": openblas.OpenBLAS,
+    "FFTW3": fftw3.FFTW3,
+    "TBLIS": tblis.TBLIS,
+    "HPTT": hptt.HPTT,
+    "LIBXSMM": libxsmm.LIBXSMM,
+}
 
 
 @functools.cache
@@ -600,14 +607,24 @@ def dialect_vendor_implementations(node: nodes.LibraryNode, state: SDFGState) ->
     """:func:`host_vendor_implementations` the active dialect's unit can include, TBLIS only over the types it
     contracts (a complex ``TensorDot`` keeps its own lowering)."""
     in_c = cpf_lowering.active_dialect() is cpf_lowering.Dialect.STANDALONE_C
-    excluded = {impl for impl in host_vendor_implementations() if in_c and not c_unit_includes(impl)}
-    if not all(
-        state.sdfg.arrays[edge.data.data].dtype.base_type in ExpandTBLIS.TYPE_MAP
-        for edge in state.all_edges(node)
-        if not edge.data.is_empty()
-    ):
+    excluded = {
+        impl
+        for impl in host_vendor_implementations()
+        if in_c and not (cpf_lowering.VENDOR_LIBRARIES[impl].c_expansion and c_unit_includes(impl))
+    }
+    excluded |= VENDOR_EXCLUDED_NODES.get(type(node).__name__, frozenset())
+    if not real_operands(node, state):
         excluded = {*excluded, "TBLIS"}
     return tuple(impl for impl in host_vendor_implementations() if impl not in excluded)
+
+
+def real_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
+    """Whether every operand of ``node`` is ``float32`` or ``float64``."""
+    return all(
+        state.sdfg.arrays[edge.data.data].dtype.base_type in (dtypes.float32, dtypes.float64)
+        for edge in state.all_edges(node)
+        if not edge.data.is_empty()
+    )
 
 
 def renderable_implementations(node: nodes.LibraryNode, state: SDFGState) -> tuple[str, ...]:
@@ -630,12 +647,13 @@ def renderable_implementations(node: nodes.LibraryNode, state: SDFGState) -> tup
     # gave the loop expansion; a vendor call in front of it would raise ``sAM or sAK should be 1`` on expansion.
     vendored = (
         cpf_lowering.library_calls()
-        and type(node).__name__ not in VENDOR_EXCLUDED_NODES
         and not (isinstance(node, Gemm) and not blas_addresses(node, state))
         and not narrow_float_operands(node, state)
     )
     if cpf_lowering.device() and on_device_at_host_level(node, state):
+        excluded = VENDOR_EXCLUDED_NODES.get(type(node).__name__, frozenset())
         vendor = VENDOR_IMPLEMENTATIONS_DEVICE[cpf_lowering.active_dialect()] if vendored else ()
+        vendor = tuple(impl for impl in vendor if impl not in excluded)
         preferred = vendor + RENDERABLE_BY_NODE_DEVICE.get(type(node).__name__, ()) + preferred
     elif vendored and not is_devicelevel_gpu(state.sdfg, state, node):
         preferred = dialect_vendor_implementations(node, state) + preferred
@@ -760,6 +778,14 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
             # Only finalize picks ``rowwise`` and ``Planned`` (split-K), deliberately; the pin flag is not serialized,
             # so a reloaded SDFG loses it
             pinned = pinned or node.implementation in ("rowwise", "Planned")
+            # Finalize keeps a transpose inside a parallel region in-thread (its ``sequential`` is DaCe runtime, so the
+            # loops), and gives a small product there LIBXSMM: an HPTT plan or BLAS call per iteration is slower there
+            if isinstance(node, TensorTranspose) and node.implementation == "sequential":
+                renderable = tuple(impl for impl in renderable if impl != "HPTT")
+            pinned = pinned or node.implementation == "LIBXSMM" and "LIBXSMM" in renderable
+            # A small real product finalize inlines takes LIBXSMM's generated kernel where the unit can call it
+            if node.implementation == "rowwise" and "LIBXSMM" in renderable and "LIBXSMM" in available:
+                node.implementation = "LIBXSMM" if real_operands(node, state) else node.implementation
             selected = node.implementation if pinned else next((c for c in renderable if c in available), None)
             if selected is not None:
                 node.implementation = selected
