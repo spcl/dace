@@ -323,7 +323,12 @@ def test_scans_read_at_last_keep_one_store_and_the_sequential_order():
     sdfg = _two_scans_read_at_last.to_sdfg(simplify=True)
     canonicalize(sdfg)
     assert _num_loops(sdfg) == 1
-    assert not any(isinstance(n, dace.nodes.MapEntry) for n, _ in sdfg.all_nodes_recursive())
+    # The scans' zero init is a fill map now (fills stay maps); no map computes the scans
+    assert not any(
+        isinstance(n, dace.nodes.MapEntry)
+        and any(isinstance(m, dace.nodes.Tasklet) and m.in_connectors for m in state.scope_subgraph(n).nodes())
+        for n, state in sdfg.all_nodes_recursive()
+    )
     a, b, out = np.random.rand(1000), np.random.rand(1000), np.zeros(2)
     sdfg(a=a, b=b, out=out, N=1000)
     # Bit-identical to the sequential cumsum: the summation order is kept
