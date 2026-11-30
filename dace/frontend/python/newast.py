@@ -995,10 +995,7 @@ class DefinedNames(collections.abc.Mapping):
     def __init__(self, pv: "ProgramVisitor") -> None:
         self.pv = pv
 
-    def lookup(self, name: object) -> Any:
-        # The merged dict has only str keys, so any other key (a callback argument can be a symbol) is missing
-        if not isinstance(name, str):
-            return MISSING
+    def lookup(self, name: str) -> Any:
         pv = self.pv
         arrays = pv.sdfg.arrays
         value = pv.globals.get(name)
@@ -1031,7 +1028,7 @@ class DefinedNames(collections.abc.Mapping):
             raise KeyError(name)
         return value
 
-    def __contains__(self, name: object) -> bool:
+    def __contains__(self, name: str) -> bool:
         return self.lookup(name) is not MISSING
 
     def __iter__(self) -> Iterator[str]:
@@ -4552,7 +4549,8 @@ class ProgramVisitor(ExtNodeVisitor):
                 parsed_args = [parsed_args]
 
             for parsed_arg in parsed_args:
-                if parsed_arg in self.defined:
+                # Only a name can be defined; a symbol, number or literal argument is described below
+                if isinstance(parsed_arg, str) and parsed_arg in self.defined:
                     atype = self.defined[parsed_arg]
                     args.append(parsed_arg)
                     if isinstance(atype, data.Array):
