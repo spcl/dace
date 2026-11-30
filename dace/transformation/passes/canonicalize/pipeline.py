@@ -169,6 +169,7 @@ from dace.transformation.passes.single_element_library_nodes import SingleElemen
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
 from dace.transformation.passes.symbol_ssa import SymbolSSA
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
+from dace.transformation.passes.unobserved_row_writes import DropUnobservedRowWrites
 from dace.transformation.passes.vectorization.propagate_index_subsets import PropagateIndexSubsets
 from dace.transformation.passes.vectorization.tasklet_preprocessing_passes import RewriteModuloToPyMod
 
@@ -1051,6 +1052,8 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     # fusion, so its state does not stand between the maps; the finish runs it again for the fills lifted after.
     # A copy of a fill is a fill of its own (warpx's i_old = np.copy(i_new) after i_new = np.zeros(n)), dead or not.
     s += [(label, FillThroughCopies())]
+    # A dump row nothing reads (``sink[where(ok, x, n)] += v``, ``sink[0:n]`` read back) loses its fill and its stores
+    s += [(label, DropUnobservedRowWrites())]
     s += [(label, DeadFillElimination())]
     # The fills and copies left are maps from here on, so fusion joins them with their producers and consumers
     s += [(label, ExpandFillCopy())]
