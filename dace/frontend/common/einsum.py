@@ -135,6 +135,9 @@ class EinsumParser:
         # Reduction must contract dimensions
         if set(self.output) - set(input):
             return False
+        # ``Reduce`` keeps the remaining axes in input order: a permuted output (``ijk->ki``) is no reduction
+        if [label for label in input if label in self.output] != list(self.output):
+            return False
         return len(self.output) < len(input)
 
     def fields(self):

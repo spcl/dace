@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 General purpose Einstein sum (einsum) library node.
 
@@ -12,7 +12,9 @@ from dace import SDFG, Memlet, SDFGState, dtypes, library, nodes, properties, sy
 from dace import transformation as xf
 from dace.frontend.common import einsum
 from dace.libraries.blas import block
+from dace.libraries.linalg.environments.tblis import TBLIS
 from dace.libraries.standard.environments.cuda import CUDA
+from dace.ordered import OrderedSet
 from dace.sdfg.scope import is_devicelevel_gpu
 
 
@@ -214,6 +216,110 @@ class SpecializeEinsum(xf.ExpandTransformation):
             alpha=coeffs["alpha"],
             beta=coeffs["beta"],
         )
+        return sdfg
+
+
+def served_by_specialize(parsed: einsum.EinsumParser, einsum_str: str) -> bool:
+    """Whether ``specialize`` lowers the contraction to a library that is already good: a DOT, a GEMV, a (batched)
+    GEMM, or a reduction (the OpenMP ``Reduce``)."""
+    return (
+        parsed.is_reduce()
+        or parsed.is_bmm()
+        or _is_dot_einsum(einsum_str, len(parsed.inputs))
+        or einsum.broadcast_matmul_batch(parsed) is not None
+    )
+
+
+def tblis_operands(node: Einsum, state: SDFGState, sdfg: SDFG) -> list | None:
+    """The TBLIS operands of ``node``, inputs first, or ``None`` where TBLIS does not take it: ``specialize`` serves
+    it well (:func:`served_by_specialize`), a coefficient is data, an operand is a single element or on the device,
+    a term repeats a label, or the dtypes differ or are not ones TBLIS contracts."""
+    from dace.libraries.linalg.nodes.tensordot import ExpandTBLIS, TBLISOperand  # Avoid import loop
+
+    parsed = einsum.EinsumParser(node.einsum_str)
+    inputs = sorted(node.in_connectors)
+    if (
+        not 1 <= len(inputs) <= 2
+        or len(inputs) != len(parsed.inputs)
+        or len(node.out_connectors) != 1
+        or served_by_specialize(parsed, node.einsum_str)
+        or is_devicelevel_gpu(sdfg, state, node)
+    ):
+        return None
+    terms = parsed.inputs + [parsed.output]
+    if any(len(set(term)) != len(term) for term in terms) or set(parsed.output) - set("".join(parsed.inputs)):
+        return None
+    operands, dtypes_seen = [], set()
+    (output,) = node.out_connectors
+    for conn, term in zip(inputs + [output], terms):
+        edge = next(e for e in state.all_edges(node) if conn in (e.dst_conn, e.src_conn))
+        desc = sdfg.arrays[edge.data.data]
+        subset = deepcopy(edge.data.subset)
+        dims = subset.squeeze()
+        if len(dims) != len(term) or not term or desc.storage == dtypes.StorageType.GPU_Global:
+            return None
+        strides = [desc.strides[d] * edge.data.subset[d][2] for d in dims]
+        scale = node.alpha if conn == inputs[0] and not symbolic.equal_valued(1, node.alpha) else None
+        operands.append(TBLISOperand(conn, subset.size(), strides, term, node.beta if conn == output else scale))
+        dtypes_seen.add(desc.dtype)
+    if len(dtypes_seen) != 1 or next(iter(dtypes_seen)) not in ExpandTBLIS.TYPE_MAP:
+        return None
+    return operands
+
+
+@library.register_expansion(Einsum, "TBLIS")
+class ExpandEinsumTBLIS(xf.ExpandTransformation):
+    """The contraction as one TBLIS call (``tblis_tensor_mult``, or ``tblis_tensor_add`` summing the labels the
+    output lacks): native strided contraction, no loop nest with atomic accumulation. Einsums ``specialize`` serves
+    with BLAS or the reduction, and the shapes TBLIS does not take (:func:`tblis_operands`), take ``specialize``."""
+
+    environments = [TBLIS]
+
+    @staticmethod
+    def expansion(node: Einsum, parent_state: SDFGState, parent_sdfg: SDFG):
+        from dace.libraries.linalg.nodes.tensordot import ExpandTBLIS, TBLISOperand  # Avoid import loop
+
+        operands = tblis_operands(node, parent_state, parent_sdfg)
+        if operands is None:
+            return SpecializeEinsum.expansion(node, parent_state, parent_sdfg)
+        *inputs, output = operands
+        (edge,) = [e for e in parent_state.out_edges(node) if e.src_conn == output.connector]
+        dtype = parent_sdfg.arrays[edge.data.data].dtype
+        sdfg = SDFG(node.label + "_tblis")
+        state = sdfg.add_state()
+        for operand in operands:
+            sdfg.add_array(operand.connector, operand.lens, dtype, strides=operand.strides)
+
+        def call(name: str, sources: list, target) -> None:
+            # One tasklet: ``target = contract(sources)`` through TBLIS, each tensor behind connector ``_t<i>``
+            conns = [f"_t{i}" for i in range(len(sources))]
+            code = ExpandTBLIS.call(
+                dtype, [op._replace(connector=c) for op, c in zip(sources, conns)], target._replace(connector="_r")
+            )
+            tasklet = state.add_tasklet(
+                name, OrderedSet(conns), OrderedSet(["_r"]), code, dtypes.Language.CPP, side_effects=True
+            )
+            for op, conn in zip(sources, conns):
+                desc = sdfg.arrays[op.connector]
+                state.add_edge(state.add_read(op.connector), None, tasklet, conn, Memlet.from_array(op.connector, desc))
+            desc = sdfg.arrays[target.connector]
+            state.add_edge(
+                tasklet, "_r", state.add_write(target.connector), None, Memlet.from_array(target.connector, desc)
+            )
+
+        # ``tblis_tensor_mult`` takes no label private to one operand: sum those out first, into a transient
+        if len(inputs) == 2:
+            for index, operand in enumerate(inputs):
+                others = inputs[1 - index].labels + output.labels
+                kept = "".join(label for label in operand.labels if label in others)
+                if kept == operand.labels:
+                    continue
+                lens = [operand.lens[operand.labels.index(label)] for label in kept]
+                name, desc = sdfg.add_temp_transient(lens, dtype)
+                partial = TBLISOperand(name, lens, list(desc.strides), kept, 0)
+                call(f"{node.label}_sum{index}", [operand._replace(scale=None)], partial)
+                inputs[index] = partial._replace(scale=operand.scale)
+        call(node.label, inputs, output)
         return sdfg
 
 

@@ -40,6 +40,7 @@ import ctypes.util
 import dataclasses
 import enum
 import functools
+import glob
 import os
 import re
 from collections.abc import Callable
@@ -4872,6 +4873,15 @@ def fftw3_link(code: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+def tblis_link(code: str) -> tuple[str, ...]:
+    """TBLIS, followed by its threading runtime ``libtci`` where that is a library of its own; ``TBLIS_ROOT`` names an
+    install off the default search path."""
+    root = os.environ.get("TBLIS_ROOT")
+    search = (f"-L{root}/lib", f"-Wl,-rpath,{root}/lib") if root else ()
+    has_tci = ctypes.util.find_library("tci") is not None or bool(root and glob.glob(f"{root}/lib/libtci.*"))
+    return search + ("-ltblis",) + (("-ltci",) if has_tci else ())
+
+
 #: The FFT expansions' plan cache (``dace::fft::Plans``); a C unit plans per call instead (``fftw3_call``).
 FFT_PLANS_WRAPPER = "libraries/fft/include/dace_fft.h"
 
@@ -4885,6 +4895,8 @@ VENDOR_LIBRARIES: dict[str, VendorLibrary] = {
     "FFTW3": VendorLibrary(
         ("<fftw3.h>",), fftw3_link, cxx_headers=("<stdexcept>",), wrapper=FFT_PLANS_WRAPPER, families=("fftw",)
     ),
+    # A C++ unit reaches the C interface through ``using namespace tblis`` in the call itself.
+    "TBLIS": VendorLibrary(("<tblis/tblis.h>",), tblis_link, families=("tblis",)),
     "cuBLAS": VendorLibrary((), ("-lcublas",), wrapper="libraries/blas/include/dace_cublas.h", families=("cublas",)),
     "cuSolverDn": VendorLibrary(
         (), ("-lcusolver",), wrapper="libraries/lapack/include/dace_cusolverdn.h", families=("cusolver",)
@@ -5035,6 +5047,7 @@ VENDOR_FAMILIES: tuple[tuple[str, "re.Pattern"], ...] = (
     # The threaded planner's companion library, ahead of the one it extends
     ("fftw_omp", re.compile(r"\bfftwf?_plan_with_nthreads\s*\(")),
     ("fftw", re.compile(r"\bfftwf?_\w+\s*\(")),
+    ("tblis", re.compile(r"\btblis_\w+\s*\(")),
     ("cublas", re.compile(r"\bcublas\w+\s*\(")),
     ("cusolver", re.compile(r"\bcusolverDn\w+\s*\(")),
     ("cufft", re.compile(r"\bcufft\w+\s*\(")),
@@ -5051,6 +5064,7 @@ VENDOR_NAMES: dict[str, "re.Pattern"] = {
     "blas": re.compile(r"\b(?:cblas_|Cblas)\w+"),
     "lapack": re.compile(r"\b(?:LAPACKE_\w+|LAPACK_(?:ROW|COL)_MAJOR|lapack_(?:int|complex_\w+))\b"),
     "fftw": re.compile(r"\bfftwf?_\w+"),
+    "tblis": re.compile(r"\btblis_\w+"),
     "cublas": re.compile(r"\b(?:cublas|CUBLAS_)\w+"),
     "cusolver": re.compile(r"\b(?:cusolver|CUSOLVER_)\w+"),
     "cufft": re.compile(r"\b(?:cufft|CUFFT_)\w+"),

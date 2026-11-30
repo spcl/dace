@@ -61,6 +61,8 @@ from dace.frontend.operations import detect_reduction_type
 from dace.libraries.blas.environments import openblas
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.fft.environments import fftw3
+from dace.libraries.linalg.environments import tblis
+from dace.libraries.linalg.nodes.tensordot import ExpandTBLIS
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.tileops.dispatch import FUNCTION_ISAS, ISA, isa_implementation, widest_function_isa
 from dace.libraries.tileops.nodes.tile_op import TileOp
@@ -325,6 +327,8 @@ RENDERABLE_BY_NODE: dict[str, tuple[str, ...]] = {
     "Scan": ("CPU",),
     "ScatterConflictCheck": ("CPU",),
     "StateScan": ("CPU",),
+    # Where no tensor library is (a C unit, :data:`C_EXCLUDED_VENDORS`): its transposes and one BLAS GEMM, not loops
+    "TensorDot": ("TTGT",),
 }
 
 #: Per-node-type implementations tried ahead of everything else when a DEVICE dialect renders a
@@ -372,9 +376,10 @@ RENDERABLE_BY_NODE_DEVICE: dict[str, tuple[str, ...]] = {
 #: FFT node with one of these implementations becomes that library call rather than CPF loops: the libraries ship
 #: with the toolkit (CUDA, ROCm) or are the one CPU BLAS the environment provides (OpenBLAS with its CBLAS and
 #: LAPACKE interfaces, FFTW3 for transforms), so the unit only adds them to its link line (:attr:`Rendering.link`).
-#: One variant per architecture: MKL, cuTENSOR/hipTENSOR, TBLIS and HPTT are not offered. A host-level node over
-#: device memory takes its device dialect's family; every other node, the host one.
-VENDOR_IMPLEMENTATIONS_HOST: tuple[str, ...] = ("OpenBLAS", "FFTW3")
+#: Tensor contractions (``Einsum`` past what BLAS serves, ``TensorDot``) go to TBLIS on the host, natively strided,
+#: in place of a loop nest. MKL and HPTT are not offered. A host-level node over device memory takes its device
+#: dialect's family; every other node, the host one.
+VENDOR_IMPLEMENTATIONS_HOST: tuple[str, ...] = ("OpenBLAS", "FFTW3", "TBLIS")
 #: Library nodes that move data rather than compute, kept as CPF loops although a vendor offers them: a transpose
 #: is a copy the rest of the unit can fuse with, where ``cblas_domatcopy`` would be an opaque OpenBLAS extension.
 VENDOR_EXCLUDED_NODES: frozenset[str] = frozenset({"Transpose"})
@@ -531,7 +536,11 @@ def host_vendor_implementations() -> tuple[str, ...]:
     """:data:`VENDOR_IMPLEMENTATIONS_HOST` whose library this machine has: :func:`compile_check` compiles the unit
     against this machine's headers, so a call into a library it lacks (``fftw3.h`` on a host without FFTW3) fails the
     check every time, where the node's own loop expansion would have rendered."""
-    installed = {"OpenBLAS": openblas.OpenBLAS.is_installed, "FFTW3": fftw3.FFTW3.is_installed}
+    installed = {
+        "OpenBLAS": openblas.OpenBLAS.is_installed,
+        "FFTW3": fftw3.FFTW3.is_installed,
+        "TBLIS": tblis.TBLIS.is_installed,
+    }
     return tuple(impl for impl in VENDOR_IMPLEMENTATIONS_HOST if installed[impl]())
 
 
@@ -573,6 +582,25 @@ def library_equivalent(node: nodes.LibraryNode, state: SDFGState) -> str | None:
     return "; ".join(calls) or None
 
 
+#: Host vendor libraries a C unit cannot include. TBLIS's threading runtime declares a ``pthread_spinlock_t``, which
+#: ``-std=c23`` with ``_POSIX_C_SOURCE`` below 200112L (HPCAgent-Bench's C flags) hides, and a unit may not define
+#: the macro itself (:data:`BANNED`): C units keep the node's own lowering.
+C_EXCLUDED_VENDORS: frozenset[str] = frozenset({"TBLIS"})
+
+
+def dialect_vendor_implementations(node: nodes.LibraryNode, state: SDFGState) -> tuple[str, ...]:
+    """:func:`host_vendor_implementations` the active dialect's unit can include, TBLIS only over the types it
+    contracts (a complex ``TensorDot`` keeps its own lowering)."""
+    excluded = C_EXCLUDED_VENDORS if cpf_lowering.active_dialect() is cpf_lowering.Dialect.STANDALONE_C else set()
+    if not all(
+        state.sdfg.arrays[edge.data.data].dtype.base_type in ExpandTBLIS.TYPE_MAP
+        for edge in state.all_edges(node)
+        if not edge.data.is_empty()
+    ):
+        excluded = {*excluded, "TBLIS"}
+    return tuple(impl for impl in host_vendor_implementations() if impl not in excluded)
+
+
 def renderable_implementations(node: nodes.LibraryNode, state: SDFGState) -> tuple[str, ...]:
     """The implementations to try for ``node``, best first.
 
@@ -601,7 +629,7 @@ def renderable_implementations(node: nodes.LibraryNode, state: SDFGState) -> tup
         vendor = VENDOR_IMPLEMENTATIONS_DEVICE[cpf_lowering.active_dialect()] if vendored else ()
         preferred = vendor + RENDERABLE_BY_NODE_DEVICE.get(type(node).__name__, ()) + preferred
     elif vendored and not is_devicelevel_gpu(state.sdfg, state, node):
-        preferred = host_vendor_implementations() + preferred
+        preferred = dialect_vendor_implementations(node, state) + preferred
     return preferred + RENDERABLE_IMPLEMENTATIONS
 
 

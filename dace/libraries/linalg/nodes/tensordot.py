@@ -2,6 +2,7 @@
 """TensorDot library node and its pure / TTGT / cuTENSOR expansions."""
 
 import collections
+from typing import NamedTuple
 
 import dace
 from dace import library, nodes, properties, symbolic
@@ -494,6 +495,16 @@ class ExpandGPUTensorDot(ExpandTransformation):
         return tasklet
 
 
+class TBLISOperand(NamedTuple):
+    """One tensor of a TBLIS call: its connector, extents, strides, index labels and scalar (``None``: 1)."""
+
+    connector: str
+    lens: list
+    strides: list
+    labels: str
+    scale: object = None
+
+
 @library.expansion
 class ExpandTBLIS(ExpandTransformation):
     """TensorDot via TBLIS ``tblis_tensor_mult`` -- native, transpose-free CPU contraction.
@@ -535,9 +546,42 @@ class ExpandTBLIS(ExpandTransformation):
         )
 
     @staticmethod
-    def expansion(node, parent_state, parent_sdfg):
+    def call(dtype: dace.typeclass, inputs: list["TBLISOperand"], output: "TBLISOperand") -> str:
+        """C and C++ code that runs ``output = alpha * contract(inputs) + beta * output``: ``tblis_tensor_mult`` for two
+        operands, ``tblis_tensor_add`` (summing the labels the output lacks) for one. The tensors are ``A``, ``B``
+        and ``C``; each operand's ``scale`` is its scalar (alpha on an input, beta on the output)."""
         from dace.codegen.common import sym2cpp  # Avoid import loop
 
+        suffix, ctype = ExpandTBLIS.TYPE_MAP[dtype]
+
+        def carr(name: str, vals: list) -> str:
+            if len(vals) == 0:
+                return f"ptrdiff_t* {name} = NULL;"
+            return f"ptrdiff_t {name}[] = {{{', '.join(sym2cpp(v) for v in vals)}}};"
+
+        # In C++ the TBLIS C interface lives in namespace tblis
+        lines = ["#ifdef __cplusplus", "using namespace tblis;", "#endif", "tblis_tensor A, B, C;"]
+        for name, operand in zip(("A", "B", "C")[: len(inputs)] + ("C",), [*inputs, output]):
+            lines += [carr(f"len{name}", operand.lens), carr(f"stride{name}", list(operand.strides))]
+            ndim, data = len(operand.lens), f"({ctype}*){operand.connector}"
+            if operand.scale is None:
+                lines.append(f"tblis_init_tensor_{suffix}(&{name}, {ndim}, len{name}, {data}, stride{name});")
+            else:
+                scale = f"({ctype})({sym2cpp(operand.scale)})"
+                lines.append(
+                    f"tblis_init_tensor_scaled_{suffix}(&{name}, {scale}, {ndim}, len{name}, {data}, stride{name});"
+                )
+        if len(inputs) == 2:
+            lines.append(
+                f'tblis_tensor_mult(NULL, NULL, &A, "{inputs[0].labels}", &B, "{inputs[1].labels}", '
+                f'&C, "{output.labels}");'
+            )
+        else:
+            lines.append(f'tblis_tensor_add(NULL, NULL, &A, "{inputs[0].labels}", &C, "{output.labels}");')
+        return "\n".join(lines)
+
+    @staticmethod
+    def expansion(node, parent_state, parent_sdfg):
         left_tensor, right_tensor, out_tensor, left_ext, right_ext, out_ext = node.validate(parent_sdfg, parent_state)
 
         dtype = out_tensor.dtype.base_type
@@ -546,31 +590,17 @@ class ExpandTBLIS(ExpandTransformation):
                 f"TBLIS TensorDot does not support dtype {dtype}; supported: "
                 f"{sorted(str(t) for t in ExpandTBLIS.TYPE_MAP)}"
             )
-        suffix, ctype = ExpandTBLIS.TYPE_MAP[dtype]
-
         idx_a, idx_b, idx_c = ExpandTBLIS.contraction_labels(
             len(left_ext), len(right_ext), node.left_axes, node.right_axes, node.permutation
         )
 
-        def carr(name, vals):
-            if len(vals) == 0:
-                return f"ptrdiff_t* {name} = nullptr;"
-            return f"ptrdiff_t {name}[] = {{{', '.join(sym2cpp(v) for v in vals)}}};"
-
-        code = f"""
-            {carr("lenA", list(left_ext))}
-            {carr("strideA", list(left_tensor.strides))}
-            {carr("lenB", list(right_ext))}
-            {carr("strideB", list(right_tensor.strides))}
-            {carr("lenC", list(out_ext))}
-            {carr("strideC", list(out_tensor.strides))}
-            using namespace tblis;
-            tblis_tensor A, B, C;
-            tblis_init_tensor_{suffix}(&A, {len(left_ext)}, lenA, ({ctype}*)_left_tensor, strideA);
-            tblis_init_tensor_{suffix}(&B, {len(right_ext)}, lenB, ({ctype}*)_right_tensor, strideB);
-            tblis_init_tensor_scaled_{suffix}(&C, ({ctype})0, {len(out_ext)}, lenC, ({ctype}*)_out_tensor, strideC);
-            tblis_tensor_mult(NULL, NULL, &A, "{idx_a}", &B, "{idx_b}", &C, "{idx_c}");
-        """
+        operands = [
+            TBLISOperand("_left_tensor", list(left_ext), list(left_tensor.strides), idx_a),
+            TBLISOperand("_right_tensor", list(right_ext), list(right_tensor.strides), idx_b),
+        ]
+        code = ExpandTBLIS.call(
+            dtype, operands, TBLISOperand("_out_tensor", list(out_ext), out_tensor.strides, idx_c, 0)
+        )
 
         return dace.sdfg.nodes.Tasklet(
             node.name,

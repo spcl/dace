@@ -398,7 +398,7 @@ def _context(code: str, offset: int, radius: int = 160) -> str:
 
 
 #: Vendor family -> the DaCe environment that finds its install on this machine.
-VENDOR_FAMILY_ENVIRONMENTS = {"blas": "OpenBLAS", "lapack": "OpenBLAS", "fftw": "FFTW3"}
+VENDOR_FAMILY_ENVIRONMENTS = {"blas": "OpenBLAS", "lapack": "OpenBLAS", "fftw": "FFTW3", "tblis": "TBLIS"}
 
 
 def vendor_build_flags(code: str) -> tuple[list[str], list[str]]:
