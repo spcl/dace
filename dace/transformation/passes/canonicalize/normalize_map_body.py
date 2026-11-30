@@ -287,20 +287,23 @@ def _dedup_boundary_aliases(state: SDFGState, keep: nodes.NestedSDFG) -> None:
             if old in base.symbols:
                 base.symbol_repo.remove(old)
 
-    # In-connector dedup: an in-edge whose outer memlet matches an earlier one reads identical data
+    # In-connector dedup: an in-edge whose memlet matches an earlier one and whose path starts at the same node reads
+    # identical data, whether or not the enclosing maps already route both through one connector (an uncollapsed
+    # nest gives each sibling's read of ``idx[n, b, p]`` a connector pair of its own)
     seen: dict[tuple, str] = {}
     data_repl: dict[str, str] = {}
     for e in list(state.in_edges(keep)):
         if e.dst_conn is None:
             continue
-        sig = (id(e.src), e.src_conn, e.data.data, str(e.data.subset))
+        root = state.memlet_path(e)[0]
+        sig = (id(root.src), root.src_conn, e.data.data, str(e.data.subset))
         canon = seen.get(sig)
         if canon is None:
             seen[sig] = e.dst_conn
             continue
         data_repl[e.dst_conn] = canon
-        state.remove_edge(e)
-        keep.remove_in_connector(e.dst_conn)
+        # The rest of the path up to where it joins another read goes too, with the connectors only it used
+        state.remove_memlet_path(e, remove_orphans=False)
     if data_repl:
         replace_datadesc_names(base, data_repl)
 

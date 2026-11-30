@@ -449,10 +449,6 @@ def test_ordering_memlet_into_sibling_keeps_no_connector():
     assert np.allclose(c, 7.0), f"got {c}"
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 def single_tasklet_body(name: str) -> dace.SDFG:
     """A trivial map body: ``o[0] = a[0] + 1``."""
     sdfg = dace.SDFG(name)
@@ -733,3 +729,58 @@ def test_merge_siblings_renames_a_symbol_the_other_sibling_binds(binder_first):
     A, B = np.zeros(n), np.zeros(n)
     sdfg(X=X.copy(), A=A, B=B, N=n)
     assert np.allclose(A, X) and np.allclose(B, X + np.arange(n))
+
+
+# Reproducer: gather_twice (tests/codegen/cpf/test_aliased_connectors.py) bound ``nbr_idx[n, b, p]`` to its loop body
+# twice once CPU nests stopped collapsing (21aa5aa378): each sibling's read kept a map-entry connector pair of its own
+def test_siblings_reading_one_element_through_connectors_of_their_own_take_it_once():
+    """Two siblings read ``X[i]`` from one access node, each through its own map-entry connectors: the merged body
+    binds ``X`` once, and the map entry keeps the one connector pair left in use."""
+    sdfg = dace.SDFG("siblings_own_connectors")
+    for name in ("X", "B", "C"):
+        sdfg.add_array(name, [N], dace.float64)
+    state = sdfg.add_state()
+    read = state.add_read("X")
+    entry, exit_node = state.add_map("m", {"i": "0:N"})
+    for k, (out, code) in enumerate((("B", "o = v + 1.0"), ("C", "o = v * 2.0"))):
+        body = state.add_nested_sdfg(_scalar_body(f"body_{out}", "x", "y", code), {"x"}, {"y"})
+        entry.add_in_connector(f"IN_{k}")
+        entry.add_out_connector(f"OUT_{k}")
+        state.add_edge(read, None, entry, f"IN_{k}", dace.Memlet("X[0:N]"))
+        state.add_edge(entry, f"OUT_{k}", body, "x", dace.Memlet("X[i]"))
+        state.add_memlet_path(body, exit_node, state.add_write(out), src_conn="y", memlet=dace.Memlet(f"{out}[i]"))
+    convert_legacy_nested_sdfgs(sdfg)
+    sdfg.validate()
+
+    assert NormalizeMapBody().apply_pass(sdfg, {}) == 1, "the two siblings must merge"
+    sdfg.validate()
+    (merged,) = [n for n in state.nodes() if isinstance(n, nodes.NestedSDFG)]
+    assert [e.data.data for e in state.in_edges(merged)] == ["X"]
+    assert len(entry.in_connectors) == len(entry.out_connectors) == 1
+
+    x = np.random.default_rng(0).random(8)
+    b, c = np.zeros(8), np.zeros(8)
+    sdfg(X=x, B=b, C=c, N=8)
+    assert np.allclose(b, x + 1.0) and np.allclose(c, x * 2.0)
+
+
+if __name__ == "__main__":
+    test_merges_two_sibling_nsdfgs_into_one()
+    test_all_tasklet_body_untouched()
+    test_merge_siblings_data_vs_connector_name_collision()
+    test_merge_siblings_carries_a_constant_of_the_tail()
+    test_siblings_joined_through_a_tasklet_stay_apart()
+    test_merge_siblings_preserves_deep_nested_state_backpointers()
+    test_data_dependent_siblings_merge_without_a_cycle()
+    test_ordering_memlet_into_sibling_keeps_no_connector()
+    test_a_map_body_collects_only_its_own_scopes_nested_sdfgs()
+    test_a_sibling_inner_map_keeps_the_nested_sdfg_that_forms_its_body()
+    with pytest.MonkeyPatch.context() as patch:
+        test_a_map_with_one_nested_body_never_sorts_its_state(patch)
+    with pytest.MonkeyPatch.context() as patch:
+        test_merging_conditional_block_siblings_keeps_the_cfg_list_of_a_fresh_reset(patch)
+    test_producers_of_one_window_merge_with_their_own_element_and_index()
+    test_a_symbol_the_nest_reassigns_is_no_alias_of_its_bound_value()
+    test_merge_siblings_renames_a_symbol_the_other_sibling_binds(True)
+    test_merge_siblings_renames_a_symbol_the_other_sibling_binds(False)
+    test_siblings_reading_one_element_through_connectors_of_their_own_take_it_once()
