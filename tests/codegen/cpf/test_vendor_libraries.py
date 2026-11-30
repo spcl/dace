@@ -170,6 +170,19 @@ def test_without_library_calls_a_node_renders_as_loops_commented_with_its_call(l
         assert np.allclose(arguments[name], want, rtol=1e-10, atol=1e-10), f"{label}/{name}"
 
 
+# Reproducer: the comment named one result tile's call of the team split (``__i1 - __i0`` rows at ``_c + __i0``), not
+# the call the loops stand for
+def test_the_library_equivalent_of_a_gemm_is_the_whole_call():
+    if not OpenBLAS.is_installed():
+        pytest.skip("OpenBLAS is not installed here")
+    sdfg = vendor_gemm.to_sdfg(simplify=True)
+    sdfg.name = "cpf_loops_gemm_whole_call"
+    rendering = render(sdfg, language="c", library_calls=False, check_compiles=False)
+    comment = next(line for line in rendering.code.splitlines() if "library equivalent:" in line)
+    assert "cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, N, N, N," in comment, comment
+    assert "__i0" not in comment and "__j0" not in comment, comment
+
+
 def test_the_openblas_unit_keeps_a_pthreads_build_off_the_openmp_team():
     """DaCe's environment runs ``DeferOpenBlasThreadsToOpenMP`` at init; the unit has no init, so it carries the
     same step as a load-time constructor -- and no DaCe header for it."""
@@ -372,6 +385,7 @@ if __name__ == "__main__":
         test_a_transform_plans_on_the_openmp_team_and_links_fftw_omp(lang, True)
     for case in ("gemm", "cholesky", "fft"):
         test_without_library_calls_a_node_renders_as_loops_commented_with_its_call(case)
+    test_the_library_equivalent_of_a_gemm_is_the_whole_call()
     test_the_openblas_unit_keeps_a_pthreads_build_off_the_openmp_team()
     for lang in ("c++", "c"):
         test_a_product_that_falls_back_to_the_pure_expansion_names_no_vendor_library(lang)

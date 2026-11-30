@@ -586,6 +586,9 @@ def library_equivalent(node: nodes.LibraryNode, state: SDFGState) -> str | None:
         with cpf_lowering.library_calls_scope(True):
             choices = [impl for impl in renderable_implementations(twin, twin_state) if impl in VENDOR_LIBRARY_NAMES]
         chosen = next((impl for impl in choices if impl in type(twin).implementations), implementation)
+        if chosen in VENDOR_IMPLEMENTATIONS_HOST:
+            # A host call shared over the team is one call per result tile; the comment names the whole call
+            twin.schedule = dtypes.ScheduleType.Sequential
         try:
             twin.expand(twin_state, chosen)
         except (NotImplementedError, ValueError, KeyError):  # a comment only: a refusal leaves the plain description
