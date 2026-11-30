@@ -700,8 +700,23 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         # See `partition_first_outputs()`: moved behind the fused Map it would close a cycle
         ordered: set[str] = set()
         enclosing_entry = graph.entry_node(first_map_entry)
+        second_writes = {e.data.data for e in graph.out_edges(second_map_exit) if not e.data.is_empty()}
         for edge in list(pure_outputs):
-            if edge.data.is_empty() and any(e.dst is second_map_entry for e in graph.out_edges(edge.dst)):
+            into_second = [e for e in graph.out_edges(edge.dst) if e.dst is second_map_entry]
+            if (
+                edge.data.is_empty()
+                and isinstance(edge.dst, nodes.AccessNode)
+                and into_second
+                and all(e.data.is_empty() for e in into_second)
+                and edge.dst.data not in second_writes
+            ):
+                # The node itself stays after the fused Map: a source node would read the container's earlier value
+                for ordering in into_second:
+                    graph.remove_edge(ordering)
+                graph.remove_edge(edge)
+                pure_outputs.remove(edge)
+                graph.add_nedge(second_map_exit, edge.dst, dace.Memlet())
+            elif edge.data.is_empty() and into_second:
                 # The node's other readers ran after the first Map: they stay after the fused one
                 for reader in OrderedSet(e.dst for e in graph.out_edges(edge.dst)) - {second_map_entry}:
                     graph.add_nedge(second_map_exit, reader, dace.Memlet())

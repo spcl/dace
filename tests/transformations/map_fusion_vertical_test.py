@@ -15,9 +15,11 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapExpansion, MapFusion, MapFusionVertical
 from dace.transformation.dataflow.map_fusion_helper import is_node_reachable_from
 from dace.transformation.passes import FuseMaps
+from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 
 
 def count_nodes(
@@ -4681,6 +4683,45 @@ def test_a_node_only_the_first_map_ordered_stays_in_the_enclosing_scope():
     assert np.allclose(ref["out"], res["out"])
 
 
+def test_a_read_node_only_the_first_map_ordered_stays_after_the_fused_map():
+    """``flag`` is written by the first Map into one node and read by a third Map through another, which an empty
+    Memlet orders after the first Map and before the second. Fused, that node itself follows the fused Map: as a source
+    node it read the value before the write, and dead dataflow elimination dropped the write.
+    Reproducer: canonicalizing ``flag = x < c; y = where(flag, ...); x = where(flag, 0, x)`` zeroed nothing."""
+    sdfg = dace.SDFG(unique_name("ordered_read_node_after_fusion"))
+    for name in ("a", "b", "z"):
+        sdfg.add_array(name, [10], dace.float64)
+    sdfg.add_transient("flag", [10], dace.float64)
+    state = sdfg.add_state()
+    written, read = state.add_access("flag"), state.add_access("flag")
+    first_exit = state.add_mapped_tasklet(
+        "first", {"i": "0:10"}, {"_a": dace.Memlet("a[i]")}, "_f = _a * 2.0", {"_f": dace.Memlet("flag[i]")},
+        external_edges=True, output_nodes={"flag": written},
+    )[2]  # fmt: skip
+    second_entry = state.add_mapped_tasklet(
+        "second", {"i": "0:10"}, {"_f": dace.Memlet("flag[i]")}, "_b = _f + 1.0", {"_b": dace.Memlet("b[i]")},
+        external_edges=True, input_nodes={"flag": written},
+    )[1]  # fmt: skip
+    state.add_mapped_tasklet(
+        "third", {"i": "0:10"}, {"_f": dace.Memlet("flag[i]")}, "_z = _f - 1.0", {"_z": dace.Memlet("z[i]")},
+        external_edges=True, input_nodes={"flag": read},
+    )  # fmt: skip
+    state.add_nedge(first_exit, read, dace.Memlet())
+    state.add_nedge(read, second_entry, dace.Memlet())
+    sdfg.validate()
+
+    ref, res = make_sdfg_args(sdfg)
+    compile_and_run_sdfg(sdfg, **ref)
+    assert sdfg.apply_transformations(MapFusionVertical(relaxed_dataflow=True), validate_all=True) == 1
+    fused_exit = next(
+        n for n in state.nodes() if isinstance(n, nodes.MapExit) and "b" in state.out_edges(n)[0].data.data
+    )
+    assert [e.data.is_empty() for e in state.in_edges(read)] == [True] and state.in_edges(read)[0].src is fused_exit
+    ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    compile_and_run_sdfg(sdfg, **res)
+    assert np.allclose(ref["z"], res["z"]) and np.allclose(ref["b"], res["b"])
+
+
 if __name__ == "__main__":
     test_map_fusion_refuses_a_nested_producer_updating_the_whole_intermediate_in_place()
     test_fusion_intrinsic_memlet_direction()
@@ -4756,3 +4797,4 @@ if __name__ == "__main__":
     test_an_output_that_only_orders_the_second_map_is_a_pure_output()
     test_an_ordering_edge_into_a_node_another_reader_shares_keeps_that_reader_after_the_fused_map()
     test_a_node_only_the_first_map_ordered_stays_in_the_enclosing_scope()
+    test_a_read_node_only_the_first_map_ordered_stays_after_the_fused_map()
