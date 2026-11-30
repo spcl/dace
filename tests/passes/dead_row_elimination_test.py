@@ -1,12 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A dump row nothing reads loses its fill and the scatter stores that land in it."""
+"""DeadRowElimination: rows of a transient nothing reads lose their fills, shrink out of maps and fills, and guard
+the stores a run-time index sends there."""
 
 import numpy as np
 
 import dace
+from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
-from dace.transformation.passes.unobserved_row_writes import DropUnobservedRowWrites
+from dace.transformation.passes.dead_row_elimination import DeadRowElimination
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -70,8 +72,8 @@ def scatter(c: np.ndarray, pos: np.ndarray, v: np.ndarray, rows: int) -> np.ndar
 def test_a_dump_row_nobody_reads_loses_its_fill_and_its_stores():
     # Reproducer: cp2k_density_matrix_trs4's sink row 3n, where every invalid block product lands
     sdfg = dump_row_sdfg()
-    assert DropUnobservedRowWrites().apply_pass(sdfg, {}) == 2
-    assert DropUnobservedRowWrites().apply_pass(sdfg, {}) is None
+    assert DeadRowElimination().apply_pass(sdfg, {}) == 2
+    assert DeadRowElimination().apply_pass(sdfg, {}) is None
     assert not any(isinstance(n, nodes.Tasklet) and n.label == "dump_fill" for n in sdfg.start_block.nodes())
     body = next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
     blocks = [b for b in body.nodes() if isinstance(b, ConditionalBlock)]
@@ -88,9 +90,73 @@ def test_a_dump_row_nobody_reads_loses_its_fill_and_its_stores():
 
 def test_a_dump_row_that_is_read_keeps_its_writes():
     sdfg = dump_row_sdfg("0:N + 1")
-    assert DropUnobservedRowWrites().apply_pass(sdfg, {}) is None
+    before = sdfg.to_json()
+    assert DeadRowElimination().apply_pass(sdfg, {}) is None
+    assert sdfg.to_json() == before
+
+
+def fill_then_read(fill: str, read: str, transient: bool = True) -> dace.SDFG:
+    """``sink[fill] = 1`` over a map ``i``, then ``c[read] = sink[read]``."""
+    sdfg = dace.SDFG("rows_" + "".join(ch if ch.isalnum() else "_" for ch in fill + read) + str(transient))
+    sdfg.add_array("c", [N + 1, 4], dace.float64)
+    sdfg.add_array("sink", [N + 1, 4], dace.float64, transient=transient)
+    state = sdfg.add_state("fill", is_start_block=True)
+    state.add_mapped_tasklet(
+        "ones", {"i": "0:N", "t": "0:4"}, {}, "o = 1.0", {"o": dace.Memlet(f"sink[{fill}, t]")}, external_edges=True
+    )
+    state = sdfg.add_state_after(state, "back")
+    state.add_nedge(state.add_read("sink"), state.add_write("c"), dace.Memlet(f"sink[{read}, 0:4] -> [{read}, 0:4]"))
+    sdfg.validate()
+    return sdfg
+
+
+def map_range(sdfg: dace.SDFG) -> str:
+    return next(str(n.map.range) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+
+
+def test_a_map_writing_an_affine_row_runs_over_the_live_rows_alone():
+    sdfg = fill_then_read("i + 1", "2:N")
+    assert DeadRowElimination().apply_pass(sdfg, {}) == 1
+    assert map_range(sdfg) == "1:N - 1, 0:4"
+    assert DeadRowElimination().apply_pass(sdfg, {}) is None
+    n = 6
+    c = np.zeros((n + 1, 4))
+    sdfg(c=c, N=n)
+    assert np.allclose(c[2:n], 1.0) and np.allclose(c[:2], 0.0) and np.allclose(c[n], 0.0)
+
+
+def test_a_map_into_rows_all_read_or_a_non_transient_is_kept():
+    assert DeadRowElimination().apply_pass(fill_then_read("i", "0:N"), {}) is None
+    assert DeadRowElimination().apply_pass(fill_then_read("i + 1", "2:N", transient=False), {}) is None
+
+
+def test_a_fill_node_fills_the_live_rows_alone():
+    sdfg = dace.SDFG("rows_fill_node")
+    sdfg.add_array("c", [4, N + 1], dace.float64)
+    sdfg.add_transient("sink", [4, N + 1], dace.float64)
+    state = sdfg.add_state("fill", is_start_block=True)
+    fill = FillLibraryNode("fill", value=2.0)
+    state.add_node(fill)
+    state.add_edge(
+        fill, FillLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("sink"), None, dace.Memlet("sink[0:4, 0:N + 1]")
+    )
+    state = sdfg.add_state_after(state, "back")
+    state.add_nedge(state.add_read("sink"), state.add_write("c"), dace.Memlet("sink[0:4, 0:N] -> [0:4, 0:N]"))
+    sdfg.validate()
+    # Live rows lie along the second axis here
+    assert DeadRowElimination().apply_pass(sdfg, {}) == 1
+    edge = next(e for s in sdfg.states() for e in s.edges() if e.src is fill)
+    assert str(edge.data.subset) == "0:4, 0:N"
+    assert DeadRowElimination().apply_pass(sdfg, {}) is None
+    n = 5
+    c = np.zeros((4, n + 1))
+    sdfg(c=c, N=n)
+    assert np.allclose(c[:, :n], 2.0) and np.allclose(c[:, n], 0.0)
 
 
 if __name__ == "__main__":
     test_a_dump_row_nobody_reads_loses_its_fill_and_its_stores()
     test_a_dump_row_that_is_read_keeps_its_writes()
+    test_a_map_writing_an_affine_row_runs_over_the_live_rows_alone()
+    test_a_map_into_rows_all_read_or_a_non_transient_is_kept()
+    test_a_fill_node_fills_the_live_rows_alone()

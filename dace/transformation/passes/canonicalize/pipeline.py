@@ -121,6 +121,7 @@ from dace.transformation.passes.consolidate_edges import ConsolidateEdges
 from dace.transformation.passes.constant_propagation import ConstantPropagation
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 from dace.transformation.passes.dead_fill_elimination import DeadFillElimination
+from dace.transformation.passes.dead_row_elimination import DeadRowElimination
 from dace.transformation.passes.dead_state_elimination import DeadStateElimination
 from dace.transformation.passes.demote_non_structural_symbols import DemoteNonStructuralSymbols
 from dace.transformation.passes.detach_disjoint_reads import DetachDisjointReads
@@ -173,7 +174,6 @@ from dace.transformation.passes.single_element_library_nodes import SingleElemen
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
 from dace.transformation.passes.symbol_ssa import SymbolSSA
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
-from dace.transformation.passes.unobserved_row_writes import DropUnobservedRowWrites
 from dace.transformation.passes.vectorization.propagate_index_subsets import PropagateIndexSubsets
 from dace.transformation.passes.vectorization.tasklet_preprocessing_passes import RewriteModuloToPyMod
 
@@ -1066,8 +1066,8 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     # fusion, so its state does not stand between the maps; the finish runs it again for the fills lifted after.
     # A copy of a fill is a fill of its own (warpx's i_old = np.copy(i_new) after i_new = np.zeros(n)), dead or not.
     s += [(label, FillThroughCopies())]
-    # A dump row nothing reads (``sink[where(ok, x, n)] += v``, ``sink[0:n]`` read back) loses its fill and its stores
-    s += [(label, DropUnobservedRowWrites())]
+    # Rows nothing reads (``sink[where(ok, x, n)] += v``, ``sink[0:n]`` read back) lose their fills and stores
+    s += [(label, DeadRowElimination())]
     s += [(label, DeadFillElimination())]
     # The fills and copies left are maps from here on, inside parallel maps too, so fusion joins them with their
     # producers and consumers (velocity's per-level accumulators); the cleanup merges the states they leave
