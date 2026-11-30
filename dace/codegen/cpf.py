@@ -88,6 +88,7 @@ from dace.transformation.passes.canonicalize.annotate_loop_kinds import (
     require_classes,
 )
 from dace.transformation.passes.canonicalize.finalize import blas_addresses
+from dace.transformation.passes.canonicalize.privatize_reduction_accumulator import FoldSequentialPrivateAccumulators
 from dace.transformation.passes.readable_names import ReadableNames
 from dace.transformation.passes.scalar_fission import AccessIndex, MustDefinition, SubsetAccesses, edge_subset
 from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
@@ -1267,6 +1268,8 @@ def prepare(sdfg: SDFG, provenance: dict[str, tuple[str, str]] | None = None) ->
     EliminateTrivialMaps().apply_pass(sdfg, {})
     # Before the demotion: a buffer every call shares must reach the entry first.
     lift_persistent_transients(sdfg)
+    # A private accumulator no OpenMP clause takes is two staging copies an agent reads: before the kinds name it.
+    FoldSequentialPrivateAccumulators().apply_pass(sdfg, {})
     # Only here, once canonicalization and specialization are over: the kinds and their proofs are CPF facts, and
     # no pass before rendering reads them. After the lift, which can make a loop's iterations share a buffer.
     AnnotateLoopKinds().apply_pass(sdfg, {})
@@ -2453,10 +2456,10 @@ CONNECTOR_DECL = re.compile(
     r"(?<!\w)(?P<name>__(?:in|out|arr)\w*|_(?:in|out)_\w+)(?: = (?P<value>.+))?;"
 )
 CONNECTOR_SET = re.compile(r"(?P<name>__(?:in|out|arr)\w*|_(?:in|out)_\w+) = (?P<value>.+);")
-#: A literal or one access to a container (``x``, ``x[e]``, ``*(x)``, ``*(&x)``, ``*(x + e)``).
+#: A literal or one access to a container (``x``, ``x[e]``, ``*x``, ``*(x)``, ``*(&x)``, ``*(x + e)``).
 FLOAT_LITERAL = re.compile(r"\d+\.\d*(?:[eE][-+]?\d+)?")
 INT_LITERAL = re.compile(r"\d+")
-ACCESS = re.compile(r"\*\(&?(?P<pointer>\w+)(?: \+ .+)?\)|(?P<name>\w+)(?P<index>\[.+\])?")
+ACCESS = re.compile(r"\*(?:\(&?(?P<pointer>\w+)(?: \+ .+)?\)|(?P<deref>\w+))|(?P<name>\w+)(?P<index>\[.+\])?")
 
 
 def closing_bracket(text: str, start: int) -> int | None:
@@ -2488,6 +2491,8 @@ def known_type(expression: str, types: dict[str, str]) -> str | None:
     access = ACCESS.fullmatch(expression)
     if access is None:
         return None
+    if access["deref"] is not None:
+        return types.get(access["deref"])
     if access["pointer"] is not None:
         return types.get(access["pointer"]) if closing_bracket(expression, 1) == len(expression) - 1 else None
     if access["index"] is not None and closing_bracket(expression, len(access["name"])) != len(expression) - 1:

@@ -718,6 +718,8 @@ def cpp_array_expr(
             ptrname = codegen.ptr(name, desc, sdfg, memlet.subset)
         else:
             ptrname = ptr(name, desc, sdfg, framecode=framecode)
+        if offset_cppstr == "0" and cpf_lowering.dereferenced_out_parameter(sdfg, desc):
+            return f"*{ptrname}"
         return f"{ptrname}[{offset_cppstr}]"
     else:
         return offset_cppstr

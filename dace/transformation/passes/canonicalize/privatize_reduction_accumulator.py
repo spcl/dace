@@ -3,14 +3,20 @@
 seeded from the element before the map and written back after it, so CPU codegen emits an OpenMP
 ``reduction(op:scalar)`` clause instead of an atomic per iteration. The seed read and the writeback are
 unconditional, so the rewrite holds when the map runs no iteration.
+
+``FoldSequentialPrivateAccumulators`` undoes it before code generation where the map stayed sequential and no
+clause takes the scalar.
 """
 
-from dace import data, subsets
+from dace import SDFG, data, dtypes, subsets
 from dace import memlet as mm
 from dace.optionals import required
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_map_entry
+from dace.sdfg.state import SymbolResolver
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.transformation import explicit_cf_compatible
 
 
 def order_after_writeback(state: SDFGState, arr_node: nodes.AccessNode, after_map) -> None:
@@ -152,3 +158,115 @@ def privatize_reduction_accumulator(
     wb_state = state.parent_graph.add_state_after(state, label=f"priv_wb_{scalar_name}")
     wb_state.add_edge(wb_state.add_read(scalar_name), None, wb_state.add_write(arr_node.data), None, slot_memlet())
     return True
+
+
+def single_element(desc: data.Data) -> bool:
+    """Whether ``desc`` holds one element as a ``Scalar`` does: a ``Scalar`` or a length-1 array."""
+    return isinstance(desc, data.Scalar) or (type(desc) is data.Array and tuple(desc.shape) == (1,))
+
+
+def privatized_slot(state: SDFGState, written: nodes.AccessNode) -> tuple[nodes.AccessNode, nodes.AccessNode] | None:
+    """``(seed, writeback)`` when ``written`` is the private scalar a sequential map's WCR reduces into, seeded in
+    ``state`` from a single-element container ``x`` and written back to it, and nothing else in the SDFG touches the
+    scalar or, in ``state``, ``x``: the access node of ``x`` the seed reads and the one the writeback writes."""
+    sdfg = state.sdfg
+    desc = sdfg.arrays[written.data]
+    if not desc.transient or not isinstance(desc, data.Scalar):
+        return None
+    if state.in_degree(written) != 1 or state.out_degree(written) != 1:
+        return None
+    reduced, wb_edge = state.in_edges(written)[0], state.out_edges(written)[0]
+    if not isinstance(reduced.src, nodes.MapExit) or not (reduced.src_conn or "").startswith("OUT_"):
+        return None
+    # The privatization writes the scalar plainly; the WCR is on the exit's in-edge.
+    if not any(e.data.wcr is not None for e in state.in_edges_by_connector(reduced.src, "IN_" + reduced.src_conn[4:])):
+        return None
+    if not isinstance(wb_edge.dst, nodes.AccessNode) or wb_edge.data.wcr is not None:
+        return None
+    # A thread team's OpenMP clause takes the private scalar, not a pointer the scope holds.
+    if reduced.src.map.schedule != dtypes.ScheduleType.Sequential:
+        return None
+    writeback = wb_edge.dst
+    target = sdfg.arrays[writeback.data]
+    if not single_element(target) or target.dtype != desc.dtype or state.in_degree(writeback) != 1:
+        return None
+    privates = [n for n in state.data_nodes() if n.data == written.data and n is not written]
+    targets = [n for n in state.data_nodes() if n.data == writeback.data and n is not writeback]
+    if len(privates) != 1 or len(targets) != 1 or state.in_degree(privates[0]) != 1:
+        return None
+    seed_edge = state.in_edges(privates[0])[0]
+    if seed_edge.src is not targets[0]:
+        return None
+    # The seed is the one read of ``x`` before the writeback; an empty memlet only orders.
+    if any(e is not seed_edge and not e.data.is_empty() for e in state.out_edges(targets[0])):
+        return None
+    # As the privatization leaves it: outside every scope, where no enclosing map shares ``x`` among iterations.
+    if state.entry_node(written) is not None:
+        return None
+    # Only this state names the scalar: no other state, no interstate edge.
+    if any(n.data == written.data for s in sdfg.states() if s is not state for n in s.data_nodes()) or any(
+        written.data in e.data.free_symbols for e in sdfg.all_interstate_edges()
+    ):
+        return None
+    # Last, the costliest: a vector loop's ``simd`` clause takes the private scalar too.
+    from dace.transformation.passes.mark_simd_maps import MarkSIMDMaps
+
+    if reduced.src.map.omp_simd or MarkSIMDMaps().map_takes_simd(
+        state, state.entry_node(reduced.src), SymbolResolver()
+    ):
+        return None
+    return privates[0], writeback
+
+
+@explicit_cf_compatible
+class FoldSequentialPrivateAccumulators(ppl.Pass):
+    """Undo :func:`privatize_reduction_accumulator` where nothing takes the private scalar: a sequential map that
+    no ``simd`` clause vectorizes reduces into the single-element container it was seeded from and written back to.
+    The scalar exists for an OpenMP ``reduction`` clause; without one it is two staging copies (``priv = x; ...;
+    x = priv``). Same accumulation, in the same order."""
+
+    CATEGORY: str = "Code Generation Preparation"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.AccessNodes | ppl.Modifies.Memlets | ppl.Modifies.Descriptors
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def apply_pass(self, sdfg: SDFG, _) -> int | None:
+        folded = 0
+        for state in [s for nsdfg in sdfg.all_sdfgs_recursive() for s in nsdfg.states()]:
+            for written in [n for n in state.data_nodes() if isinstance(state.sdfg.arrays[n.data], data.Scalar)]:
+                # A fold before removed this one, the seed of its scalar
+                if written.data not in state.sdfg.arrays:
+                    continue
+                found = privatized_slot(state, written)
+                if found is None:
+                    continue
+                seed, writeback = found
+                fold_private_accumulator(state, written, seed, writeback)
+                folded += 1
+        return folded or None
+
+
+def fold_private_accumulator(
+    state: SDFGState, written: nodes.AccessNode, seed: nodes.AccessNode, writeback: nodes.AccessNode
+) -> None:
+    """Rename the private scalar of :func:`privatized_slot` to the container it stages and drop both copies."""
+    private, wb_edge = written.data, state.out_edges(written)[0]
+    seed_edge = state.in_edges(seed)[0]
+    origin = seed_edge.src
+    # Both hold one element: the scalar's ``[0]`` is the container's.
+    for edge in state.edges():
+        if edge.data.data == private:
+            edge.data.data = writeback.data
+    state.remove_edge(seed_edge)
+    for edge in state.out_edges(seed):
+        state.add_edge(origin, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
+    state.remove_node(seed)
+    state.remove_edge(wb_edge)
+    for edge in state.out_edges(writeback):
+        state.add_edge(written, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
+    state.remove_node(writeback)
+    written.data = writeback.data
+    state.sdfg.remove_data(private, validate=False)

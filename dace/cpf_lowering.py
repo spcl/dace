@@ -161,6 +161,21 @@ def standalone_c() -> bool:
     return _active_dialect is Dialect.STANDALONE_C
 
 
+def dereferenced_out_parameter(sdfg: Any, desc: Any) -> bool:
+    """Whether a C unit reads and writes ``desc`` of ``sdfg`` as ``*p``, not ``p[0]``: the one value a nested SDFG
+    writes back through a pointer. C has no reference, so the written scalar stays the length-1 array
+    ``PromoteScalarOutputsToArrays`` made it, and ``p[0]`` reads as an array where there is one value."""
+    from dace import data
+
+    return (
+        standalone_c()
+        and type(desc) is data.Array
+        and not desc.transient
+        and desc.total_size == 1
+        and sdfg.parent_nsdfg_node is not None
+    )
+
+
 #: Node GUID -> ``(origin GUID, description)`` of the library node it came from, for the rendering
 #: in progress. Set only through :func:`provenance_scope`.
 #:

@@ -16,7 +16,10 @@ from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.interstate.state_fusion import StateFusion
-from dace.transformation.passes.canonicalize.privatize_reduction_accumulator import privatize_reduction_accumulator
+from dace.transformation.passes.canonicalize.privatize_reduction_accumulator import (
+    FoldSequentialPrivateAccumulators,
+    privatize_reduction_accumulator,
+)
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
 N = dace.symbol("N")
@@ -563,6 +566,39 @@ def test_a_nested_reduction_seeded_in_its_state_is_left_alone():
     assert np.allclose(acc, x.sum(axis=1))
 
 
+def test_a_sequential_reduction_folds_back_into_its_seed_container():
+    """``s[0] = 5; for i, j in sequential maps: s[0] += a[i, j]``: no OpenMP clause takes the private scalar of a
+    sequential map that does not vectorize (its body is a loop), so the fold accumulates into ``s`` again, without the
+    seed and writeback copies."""
+    sdfg = dace.SDFG("sequential_seed_reduce")
+    sdfg.add_array("a", [8, 4], dace.float64)
+    sdfg.add_array("s", [1], dace.float64)
+    state = sdfg.add_state()
+    s_init = state.add_access("s")
+    state.add_edge(state.add_tasklet("seed", {}, {"__o"}, "__o = 5.0"), "__o", s_init, None, dace.Memlet("s[0]"))
+    rows, rows_exit = state.add_map("rows", {"i": "0:8"}, schedule=dace.ScheduleType.Sequential)
+    cols, cols_exit = state.add_map("cols", {"j": "0:4"}, schedule=dace.ScheduleType.Sequential)
+    tasklet = state.add_tasklet("acc", {"__a"}, {"__o"}, "__o = __a")
+    state.add_memlet_path(state.add_read("a"), rows, cols, tasklet, dst_conn="__a", memlet=dace.Memlet("a[i, j]"))
+    state.add_memlet_path(
+        tasklet,
+        cols_exit,
+        rows_exit,
+        state.add_write("s"),
+        src_conn="__o",
+        memlet=dace.Memlet("s[0]", wcr="lambda x, y: x + y"),
+    )
+    state.add_nedge(s_init, rows, dace.Memlet())
+    assert privatize_all(sdfg) == 1
+
+    assert FoldSequentialPrivateAccumulators().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert not any(desc.transient for desc in sdfg.arrays.values())
+    s = np.ones(1)
+    sdfg(a=np.arange(32.0).reshape(8, 4), s=s)
+    assert s[0] == 501.0
+
+
 if __name__ == "__main__":
     test_array_slot_dot_product_privatized()
     test_two_reductions_get_unique_scalar_names()
@@ -576,3 +612,4 @@ if __name__ == "__main__":
     test_a_write_after_the_map_through_its_own_node_follows_the_writeback()
     test_a_reduction_map_inside_another_map_is_left_alone()
     test_a_nested_reduction_seeded_in_its_state_is_left_alone()
+    test_a_sequential_reduction_folds_back_into_its_seed_container()

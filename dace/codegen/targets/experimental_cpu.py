@@ -315,6 +315,8 @@ class IndexAccess(NamedTuple):
     strides: tuple[tuple[int, sympy.Basic], ...] = ()
     offset: sympy.Basic = sympy.Integer(0)
     wide: Callable[[str], bool] = lambda name: False
+    #: The pointer stands for one value, read and written as ``*ptr`` (:func:`cpf_lowering.dereferenced_out_parameter`).
+    deref: bool = False
 
 
 def wide_index(index: sympy.Basic, wide: Callable[[str], bool]) -> bool:
@@ -354,7 +356,8 @@ def format_index_access(info: IndexAccess, indices: list[str | sympy.Basic]) -> 
     """C++ ``ptr[fn(idx.., extra..)]`` access through a registered ``<array>_idx`` index function, passing the
     indices at ``kept``; without a helper, ``ptr[offset]`` (:func:`inline_offset`)."""
     if not info.fnname:
-        return "%s[%s]" % (info.ptrname, inline_offset(info, indices))
+        offset = inline_offset(info, indices)
+        return "*" + info.ptrname if info.deref and offset == "0" else "%s[%s]" % (info.ptrname, offset)
     passed = [indices[position] for position in info.kept]
     call_args = [sym2cpp(symbolic.pystr_to_symbolic(ix)) for ix in passed] + list(info.extra)
     return "%s[%s(%s)]" % (info.ptrname, info.fnname, ", ".join(call_args))
@@ -1374,6 +1377,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 strides,
                 offset,
                 lambda n: self.wide_name(sdfg, n),
+                cpf_lowering.dereferenced_out_parameter(sdfg, desc),
             )
         fnname, extra_syms = self._register_index_function(data_name, desc)
         return IndexAccess(ptrname, fnname, ndim, extra_syms, self._index_kept[fnname])

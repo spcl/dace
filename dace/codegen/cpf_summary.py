@@ -45,9 +45,9 @@ EXAMPLE = re.compile(r" \(example[^)]*\)")
 #: Lines codegen puts between a loop's comment and its head: an accumulator load, the bounds of a range read from
 #: data, a step check, a lone brace.
 #: A line between a loop's comment and its head: an opening brace, an assert, or the declaration of a reduction
-#: accumulator or map buffer, spelled ``__acc_*`` / ``__map_*`` by the generator and ``<container>_acc<n>`` once
-#: ``cpf_compact`` respells it (``__acc_1_0_out`` -> ``out_acc0``).
-BEFORE_LOOP = re.compile(r"^(?:[\w\s]+ (?:__(?:acc|map)_\w*|\w+_acc\d+) = .*;|assert\(.*\);|\{)$")
+#: accumulator or map buffer of a C or C++ type (``std::complex<double>``), spelled ``__acc_*`` / ``__map_*`` by the
+#: generator and ``<container>_acc<n>`` once ``cpf_compact`` respells it (``__acc_1_0_out`` -> ``out_acc0``).
+BEFORE_LOOP = re.compile(r"^(?:[\w\s:<>,]+ (?:__(?:acc|map)_\w*|\w+_acc\d+) = .*;|assert\(.*\);|\{)$")
 #: A loop head: ``for (``, ``while (`` or ``do`` opening a statement; a ``} while (c);`` tail starts with ``}``.
 ANY_LOOP_HEAD = re.compile(r"^\s*(?:for|while)\s*\(|^\s*do\b")
 #: The counter a ``for`` head declares or steps: ``for (long i = 0; ...``, or ``for (; i < n; ...`` (first name in
