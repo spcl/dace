@@ -22,6 +22,7 @@ from dace import SDFG, InterstateEdge, Memlet, dtypes, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.frontend.python import astutils
 from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
@@ -118,6 +119,19 @@ def value_of(
         return None  # sympy cannot compose them (a ``Max`` of a non-comparable value)
 
 
+def readers_follow_writer(states: list[SDFGState], name: str, write_state: SDFGState, dominators: dict) -> bool:
+    """Whether one writer reaches every bare read of ``name`` on every control-flow path."""
+    readers = [
+        state
+        for state in states
+        if any(
+            node.data == name and state.in_degree(node) == 0 and state.out_degree(node) > 0
+            for node in state.data_nodes()
+        )
+    ]
+    return write_state not in readers and all(write_state in dominators.get(state, ()) for state in readers)
+
+
 def staged_values(states: list[SDFGState], coeff: tuple) -> dict[str, sympy.Basic]:
     """The value of each transient scalar that exactly one access node of ``states`` writes, by one edge."""
     writers: dict[str, list] = {}
@@ -126,15 +140,60 @@ def staged_values(states: list[SDFGState], coeff: tuple) -> dict[str, sympy.Basi
             desc = state.sdfg.arrays[node.data]
             if desc.transient and desc.total_size == 1 and state.in_degree(node):
                 writers.setdefault(node.data, []).append((state, node))
+    dominators = {}
+    if writers and states:
+        sdutil.get_control_flow_block_dominators(states[0].sdfg, all_dom=dominators)
     staged: dict[str, sympy.Basic] = {}
     for round_index in range(2):  # a staged value may read one staged before it
         for name, found in writers.items():
-            if len(found) == 1 and found[0][0].in_degree(found[0][1]) == 1:
+            if (
+                len(found) == 1
+                and found[0][0].in_degree(found[0][1]) == 1
+                and readers_follow_writer(states, name, found[0][0], dominators)
+            ):
                 state, node = found[0]
                 value = value_of(state, state.in_edges(node)[0], coeff, None, [], staged)
                 if value is not None:
                     staged[name] = value
     return staged
+
+
+def live_out_scalar_write(sdfg: SDFG, states: list[SDFGState]) -> bool:
+    """Whether the guarded states overwrite a scalar with a dataflow or control-flow use."""
+    written: dict[str, None] = {}
+    for state in states:
+        for node in state.data_nodes():
+            desc = state.sdfg.arrays[node.data]
+            stores = any(not edge.data.is_empty() for edge in state.in_edges(node))
+            if desc.transient and desc.total_size == 1 and stores:
+                written[node.data] = None
+    guarded = dict.fromkeys(states)
+    outside_states = [
+        block
+        for block in sdfg.all_control_flow_blocks(recursive=True)
+        if isinstance(block, SDFGState) and block not in guarded
+    ]
+    dataflow_read = any(
+        node.data in written and any(not edge.data.is_empty() for edge in state.out_edges(node))
+        for state in outside_states
+        for node in state.data_nodes()
+    )
+    edge_read = any(
+        name in written
+        for edge in sdfg.all_interstate_edges(recursive=True)
+        for name in edge.data.used_arrays(sdfg.arrays)
+    )
+    control_read = False
+    for region in sdfg.all_control_flow_regions(recursive=True):
+        blocks = []
+        if isinstance(region, ConditionalBlock):
+            blocks.extend(condition for condition, branch in region.branches)
+        if isinstance(region, LoopRegion):
+            blocks.extend((region.loop_condition, region.init_statement, region.update_statement))
+        control_read |= any(
+            block is not None and any(name in written for name in block.get_free_symbols()) for block in blocks
+        )
+    return dataflow_read or edge_read or control_read
 
 
 def loaded_symbols(sdfg: SDFG) -> set[str]:
@@ -147,10 +206,9 @@ def loaded_symbols(sdfg: SDFG) -> set[str]:
     }
 
 
-def vanishes(state: SDFGState, coeff: tuple, staged: dict[str, sympy.Basic], loaded: set[str], local: set[str]) -> bool:
+def vanishes(state: SDFGState, coeff: tuple, staged: dict[str, sympy.Basic], loaded: set[str]) -> bool:
     """Whether every store in ``state`` leaves its element as it was when the coefficient element is zero, through
-    an index no array read gives: a masked scatter lifts to nothing and writes a zero where the guard skipped.
-    Only the scalars in ``local`` (read nowhere outside the guarded body) are staged values, exempt from the check."""
+    an index no array read gives: a masked scatter lifts to nothing and writes a zero where the guard skipped."""
     for edge in state.edges():
         if not isinstance(edge.src, nodes.AccessNode) or edge.data.is_empty():
             continue
@@ -166,7 +224,7 @@ def vanishes(state: SDFGState, coeff: tuple, staged: dict[str, sympy.Basic], loa
         return False  # a map, nested SDFG or library node: not checked
     for node in state.data_nodes():
         desc = state.sdfg.arrays[node.data]
-        if state.in_degree(node) == 0 or (desc.transient and desc.total_size == 1 and node.data in local):
+        if state.in_degree(node) == 0 or (desc.transient and desc.total_size == 1):
             continue  # a read, or a staged value
         for edge in state.in_edges(node):
             if edge.data.is_empty():
@@ -278,15 +336,11 @@ class MaskGuardedAccumulation(ppl.Pass):
         if any(e.data.assignments for r in branch.all_control_flow_regions() for e in r.edges()):
             return 0  # the body sets a symbol (an argmax's ``maxv = a[i]``): a store the masked read cannot undo
         states = [b for b in branch.all_control_flow_blocks(recursive=True) if isinstance(b, SDFGState)]
+        if not states or live_out_scalar_write(sdfg, states):
+            return 0
         staged = staged_values(states, coeff)
         loaded = loaded_symbols(sdfg)
-        inside = {id(state) for state in states}
-        # A scalar the body sets and something after the guard reads (an argmax's ``maxv``) is a store, not a stage
-        outside = {node.data for state in sdfg.states() if id(state) not in inside for node in state.data_nodes()} | {
-            str(s) for e in sdfg.all_interstate_edges() for s in e.data.free_symbols
-        }
-        local = {name for state in states for name in (n.data for n in state.data_nodes())} - outside
-        if not states or not all(vanishes(state, coeff, staged, loaded, local) for state in states):
+        if not all(vanishes(state, coeff, staged, loaded) for state in states):
             return 0
         if any(node.data == coeff[0] and state.in_degree(node) for state in states for node in state.data_nodes()):
             return 0  # the body writes the coefficient array

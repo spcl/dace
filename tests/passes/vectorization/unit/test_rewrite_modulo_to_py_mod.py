@@ -82,7 +82,8 @@ def test_rewrite_loop_range_codeblock():
     assert "PyMod" not in cond
 
 
-def test_rewrite_branch_condition():
+@pytest.mark.parametrize("tuple_branch", [False, True])
+def test_rewrite_branch_condition(tuple_branch):
     sdfg = dace.SDFG("mod_if")
     sdfg.add_symbol("a", dace.int64)
     cblock = ConditionalBlock("C")
@@ -90,6 +91,8 @@ def test_rewrite_branch_condition():
     branch = ControlFlowRegion("then", sdfg=sdfg)
     cblock.add_branch(CodeBlock("PyMod(a, 2) == 0"), branch)
     branch.add_state("s", is_start_block=True)
+    if tuple_branch:
+        cblock.branches[0] = (cblock.branches[0][0], branch)
 
     _apply(sdfg)
 

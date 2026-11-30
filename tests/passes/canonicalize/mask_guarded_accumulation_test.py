@@ -36,7 +36,7 @@ def guarded_copy(a: dace.float64[N], b: dace.float64[N], x: dace.float64[4]):
         b[i] = x[1] * 3.0
 
 
-def indirect_read_program() -> dace.SDFG:
+def indirect_read_program(index_on_edge: bool = False) -> dace.SDFG:
     sdfg = dace.SDFG("guarded_indirect_read")
     sdfg.add_array("y", [1], dace.float64)
     sdfg.add_array("X", [1, K], dace.float64)
@@ -50,16 +50,90 @@ def indirect_read_program() -> dace.SDFG:
 
     branch = ControlFlowRegion("guard_body", sdfg=sdfg)
     cond.add_branch(CodeBlock("c[k] > 0"), branch)
-    state = branch.add_state("update", is_start_block=True)
+    index_state = branch.add_state("index", is_start_block=True)
+    state = branch.add_state("update")
+    index_assignment = {"index": "c[k] - 1"} if index_on_edge else {}
+    branch.add_edge(index_state, state, dace.InterstateEdge(assignments=index_assignment))
     task = state.add_tasklet(
         "update", {"prior": None, "coeff": None, "value": None}, {"out": None}, "out = prior - coeff * value"
     )
     state.add_edge(state.add_read("y"), None, task, "prior", dace.Memlet("y[0]"))
     state.add_edge(state.add_read("c"), None, task, "coeff", dace.Memlet("c[k]"))
-    index = symbolic.pystr_to_symbolic("c[k] - 1")
+    index = symbolic.pystr_to_symbolic("index" if index_on_edge else "c[k] - 1")
     bounds = [(0, 0, 1), (index, index, 1)]
     state.add_edge(state.add_read("X"), None, task, "value", dace.Memlet(data="X", subset=subsets.Range(bounds)))
     state.add_edge(task, "out", state.add_write("y"), None, dace.Memlet("y[0]"))
+    return sdfg
+
+
+def live_out_scalar_program() -> dace.SDFG:
+    sdfg = dace.SDFG("guarded_live_out_scalar")
+    sdfg.add_array("y", [1], dace.float64)
+    sdfg.add_array("c", [1], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+
+    initial = sdfg.add_state("initial", is_start_block=True)
+    initialize = initial.add_tasklet("initialize", {}, {"result": None}, "result = 3.0")
+    initial.add_edge(initialize, "result", initial.add_write("t"), None, dace.Memlet("t[0]"))
+    prep = sdfg.add_state("prep")
+    sdfg.add_edge(initial, prep, dace.InterstateEdge())
+    cond = ConditionalBlock("guard")
+    sdfg.add_node(cond)
+    sdfg.add_edge(prep, cond, dace.InterstateEdge())
+
+    branch = ControlFlowRegion("guard_body", sdfg=sdfg)
+    cond.add_branch(CodeBlock("c[0] > 0"), branch)
+    state = branch.add_state("guarded_updates", is_start_block=True)
+    coefficient = state.add_read("c")
+    accumulate = state.add_tasklet(
+        "accumulate", {"prior": None, "value": None}, {"result": None}, "result = prior + value"
+    )
+    state.add_edge(state.add_read("y"), None, accumulate, "prior", dace.Memlet("y[0]"))
+    state.add_edge(coefficient, None, accumulate, "value", dace.Memlet("c[0]"))
+    state.add_edge(accumulate, "result", state.add_write("y"), None, dace.Memlet("y[0]"))
+    assign = state.add_tasklet("assign", {"value": None}, {"result": None}, "result = 2 * value")
+    state.add_edge(coefficient, None, assign, "value", dace.Memlet("c[0]"))
+    state.add_edge(assign, "result", state.add_write("t"), None, dace.Memlet("t[0]"))
+
+    output = sdfg.add_state("output")
+    sdfg.add_edge(cond, output, dace.InterstateEdge())
+    copy = output.add_tasklet("copy", {"value": None}, {"result": None}, "result = value")
+    output.add_edge(output.add_read("t"), None, copy, "value", dace.Memlet("t[0]"))
+    output.add_edge(copy, "result", output.add_write("out"), None, dace.Memlet("out[0]"))
+    return sdfg
+
+
+def carried_scalar_program() -> dace.SDFG:
+    sdfg = dace.SDFG("guarded_read_before_write")
+    sdfg.add_array("y", [1], dace.float64)
+    sdfg.add_array("c", [K], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+
+    initial = sdfg.add_state("initial", is_start_block=True)
+    initialize = initial.add_tasklet("initialize", {}, {"out": None}, "out = 3.0")
+    initial.add_edge(initialize, "out", initial.add_write("t"), None, dace.Memlet("t[0]"))
+    loop = LoopRegion("k_loop", "k < K", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(initial, loop, dace.InterstateEdge())
+    prep = loop.add_state("prep", is_start_block=True)
+    cond = ConditionalBlock("guard")
+    loop.add_node(cond)
+    loop.add_edge(prep, cond, dace.InterstateEdge())
+
+    branch = ControlFlowRegion("guard_body", sdfg=sdfg)
+    cond.add_branch(CodeBlock("c[k] > 0"), branch)
+    accumulate = branch.add_state("accumulate", is_start_block=True)
+    task = accumulate.add_tasklet("accumulate", {"prior": None, "value": None}, {"out": None}, "out = prior + value")
+    accumulate.add_edge(accumulate.add_read("y"), None, task, "prior", dace.Memlet("y[0]"))
+    accumulate.add_edge(accumulate.add_read("t"), None, task, "value", dace.Memlet("t[0]"))
+    accumulate.add_edge(task, "out", accumulate.add_write("y"), None, dace.Memlet("y[0]"))
+
+    assign = branch.add_state("assign")
+    task = assign.add_tasklet("assign", {"value": None}, {"out": None}, "out = 2 * value")
+    assign.add_edge(assign.add_read("c"), None, task, "value", dace.Memlet("c[k]"))
+    assign.add_edge(task, "out", assign.add_write("t"), None, dace.Memlet("t[0]"))
+    branch.add_edge(accumulate, assign, dace.InterstateEdge())
     return sdfg
 
 
@@ -79,6 +153,42 @@ def test_an_indirect_read_whose_address_depends_on_the_guard_stays_guarded():
     y = np.ones(1)
     sdfg(y=y, X=np.array([[1.0, 2.0]]), c=np.array([1, 0], dtype=np.int64), K=2)
     np.testing.assert_array_equal(y, [0])
+
+
+def test_an_address_symbol_assigned_inside_the_guard_stays_guarded():
+    sdfg = indirect_read_program(index_on_edge=True)
+    sdfg.validate()
+
+    assert MaskGuardedAccumulation().apply_pass(sdfg, {}) is None
+
+    assert any(isinstance(block, ConditionalBlock) for block in sdfg.all_control_flow_blocks(recursive=True))
+    y = np.ones(1)
+    sdfg(y=y, X=np.array([[1.0, 2.0]]), c=np.array([1, 0], dtype=np.int64), K=2)
+    np.testing.assert_array_equal(y, [0])
+
+
+def test_a_guarded_store_to_a_live_out_scalar_stays_guarded():
+    sdfg = live_out_scalar_program()
+    sdfg.validate()
+
+    assert MaskGuardedAccumulation().apply_pass(sdfg, {}) is None
+
+    y = np.ones(1)
+    out = np.full(1, -1.0)
+    sdfg(c=np.zeros(1), y=y, out=out)
+    np.testing.assert_array_equal(y, [1])
+    np.testing.assert_array_equal(out, [3])
+
+
+def test_a_loop_carried_scalar_read_before_its_write_stays_guarded():
+    sdfg = carried_scalar_program()
+    sdfg.validate()
+
+    assert MaskGuardedAccumulation().apply_pass(sdfg, {}) is None
+
+    y = np.zeros(1)
+    sdfg(y=y, c=np.array([1.0, 0.0]), K=2)
+    np.testing.assert_array_equal(y, [3])
 
 
 # Reproducer: MaskGuardedAccumulation dropped an argmax guard whose body sets maxv and index on interstate edges, so the ArgReduce lift saw no guard (tsvc s13110/s3110, CI 5b74516f70)
@@ -107,5 +217,8 @@ def test_a_guarded_copy_of_the_coefficient_keeps_its_guard():
 
 if __name__ == "__main__":
     test_an_indirect_read_whose_address_depends_on_the_guard_stays_guarded()
+    test_an_address_symbol_assigned_inside_the_guard_stays_guarded()
+    test_a_guarded_store_to_a_live_out_scalar_stays_guarded()
+    test_a_loop_carried_scalar_read_before_its_write_stays_guarded()
     test_a_body_that_assigns_symbols_keeps_its_guard()
     test_a_guarded_copy_of_the_coefficient_keeps_its_guard()

@@ -442,10 +442,10 @@ class RewriteModuloToPyMod(_BodyRewritePass):
                     cfg.update_statement = new
                     rewritten += 1
             elif isinstance(cfg, ConditionalBlock):
-                for branch in cfg.branches:  # each branch is a ``[condition, body]`` pair
-                    new = self._rewritten_codeblock(branch[0])
-                    if new is not branch[0]:
-                        branch[0] = new
+                for index, (condition, body) in enumerate(cfg.branches):
+                    new = self._rewritten_codeblock(condition)
+                    if new is not condition:
+                        cfg.branches[index] = (new, body)
                         rewritten += 1
         return rewritten
 
