@@ -91,17 +91,18 @@ def test_unsupported_reduction_operator_raises():
         ExpandReduceVectorized.expansion(rnode, st, sdfg)
 
 
-def _reduce_sdfg(wcr, identity, dtype, schedule=dtypes.ScheduleType.Sequential, tag=""):
+def _reduce_sdfg(wcr, identity, dtype, schedule=dtypes.ScheduleType.Sequential, tag="", output_dtype=None):
     # A unique SDFG name per parametrization: parallel (xdist) workers
     # compiling different cases must not collide in .dacecache/<name>/.
     # Hash the raw wcr (a regex sanitiser would collapse + * & | ^ all to
     # '_', aliasing distinct operators into the same .dacecache dir).
     import hashlib
 
-    h = hashlib.md5(f"{tag}|{wcr}|{dtype.ctype}|{schedule.name}".encode()).hexdigest()[:10]
+    result_dtype = dtype if output_dtype is None else output_dtype
+    h = hashlib.md5(f"{tag}|{wcr}|{dtype.ctype}|{result_dtype.ctype}|{schedule.name}".encode()).hexdigest()[:10]
     sdfg = dace.SDFG(f"vr_{tag}_{h}")
     sdfg.add_array("A", [N], dtype)
-    sdfg.add_array("out", [1], dtype)
+    sdfg.add_array("out", [1], result_dtype)
     st = sdfg.add_state()
     rnode = Reduce("red", wcr=wcr, axes=[0], identity=identity)
     rnode.implementation = "vectorized"
@@ -115,8 +116,8 @@ def _reduce_sdfg(wcr, identity, dtype, schedule=dtypes.ScheduleType.Sequential, 
 FP_OPS = [
     ("lambda a, b: a + b", 0.0, lambda x: np.add.reduce(x)),
     ("lambda a, b: a * b", 1.0, lambda x: np.multiply.reduce(x)),
-    ("lambda a, b: max(a, b)", None, lambda x: np.maximum.reduce(x)),
-    ("lambda a, b: min(a, b)", None, lambda x: np.minimum.reduce(x)),
+    ("lambda a, b: max(a, b)", -np.inf, lambda x: np.maximum.reduce(x)),
+    ("lambda a, b: min(a, b)", np.inf, lambda x: np.minimum.reduce(x)),
 ]
 INT_OPS = [
     ("lambda a, b: a + b", 0, lambda x: np.add.reduce(x)),
@@ -160,6 +161,32 @@ def test_symbolic_length_vectorized_reduction():
         out = np.zeros(1, dtype=np.float64)
         sdfg(A=a, out=out, N=n)
         assert np.allclose(out[0], a.sum(), atol=1e-10), f"N={n}"
+
+
+@pytest.mark.parametrize("wcr,identity,expected", [("lambda a, b: a + b", 5.0, 13.0), ("lambda a, b: a * b", 2.0, 2.0)])
+def test_an_explicit_initial_value_is_combined_once(wcr, identity, expected):
+    sdfg = _reduce_sdfg(wcr, identity, dace.float64, tag="initial_once")
+    sdfg.expand_library_nodes()
+    out = np.zeros(1)
+    sdfg(A=np.ones(8), out=out, N=8)
+    assert out[0] == expected
+
+
+def test_an_unseeded_reduction_folds_onto_output_even_when_empty():
+    sdfg = _reduce_sdfg("lambda a, b: a + b", None, dace.float64, tag="output_seed")
+    sdfg.expand_library_nodes()
+    for size in (0, 8):
+        out = np.array([10.0])
+        sdfg(A=np.ones(size), out=out, N=size)
+        assert out[0] == 10.0 + size
+
+
+def test_a_vectorized_sum_accumulates_at_output_width():
+    sdfg = _reduce_sdfg("lambda a, b: a + b", 0, dace.int8, output_dtype=dace.int64, tag="widening")
+    sdfg.expand_library_nodes()
+    out = np.zeros(1, dtype=np.int64)
+    sdfg(A=np.ones(256, dtype=np.int8), out=out, N=256)
+    assert out[0] == 256
 
 
 def test_1d_full_reduction_takes_vectorized_path():

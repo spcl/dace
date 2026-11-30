@@ -24,6 +24,7 @@ from copy import deepcopy as dcpy
 import dace
 import dace.library
 from dace import dtypes
+from dace.codegen.common import sym2cpp
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.reduce import (
     ExpandReduceOpenMP,
@@ -111,7 +112,7 @@ def _build_vectorized_full_reduction(node: Reduce, state: SDFGState, sdfg: SDFG,
     ):
         return None
 
-    ctype = input_data.dtype.ctype
+    ctype = output_data.dtype.ctype
     m_expr = symstr(in_sizes[0])
 
     nsdfg = dace.SDFG("reduce_vectorized")
@@ -130,10 +131,8 @@ def _build_vectorized_full_reduction(node: Reduce, state: SDFGState, sdfg: SDFG,
     node.add_in_connector("_in")
     node.add_out_connector("_out")
 
-    if node.identity is not None:
-        ident = f"({ctype})({node.identity})"
-    else:
-        ident = _OP_IDENTITY_CXX[opname].replace("{T}", ctype)
+    neutral = _OP_IDENTITY_CXX[opname].replace("{T}", ctype)
+    initial = "__out" if node.identity is None else f"(({ctype})({sym2cpp(node.identity)}))"
     fold = _OP_CXX[opname]
     W = _VEC_W
     # Per-lane loops have compile-time-constant trip (vector width): ``constexpr``
@@ -144,15 +143,15 @@ constexpr int _W = {W};
 const long long _M = (long long)({m_expr});
 {ctype} _vacc[_W];
 DACE_UNROLL
-for (int _l = 0; _l < _W; ++_l) _vacc[_l] = {ident};
+for (int _l = 0; _l < _W; ++_l) _vacc[_l] = {neutral};
 long long _i = 0;
 for (; _i + _W <= _M; _i += _W) {{
   DACE_UNROLL
-  for (int _l = 0; _l < _W; ++_l) _vacc[_l] = {fold("_vacc[_l]", "__inp[_i + _l]")};
+  for (int _l = 0; _l < _W; ++_l) _vacc[_l] = {fold("_vacc[_l]", f"(({ctype})__inp[_i + _l])")};
 }}
 {ctype} _s = horizontal_reduce_{opname}<{ctype}, _W>(_vacc);
-for (; _i < _M; ++_i) _s = {fold("_s", "__inp[_i]")};
-__out = _s;
+for (; _i < _M; ++_i) _s = {fold("_s", f"(({ctype})__inp[_i])")};
+__out = {fold(initial, "_s")};
 }}"""
 
     nstate = nsdfg.add_state()
