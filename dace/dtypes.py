@@ -568,6 +568,7 @@ def reduction_identity(dtype: typeclass, red: ReductionType) -> Any:
         ReductionType.Logical_Or: lambda x: x(False),
         ReductionType.Bitwise_And: lambda x: ~x(0),
         ReductionType.Bitwise_Or: lambda x: x(0),
+        ReductionType.Bitwise_Xor: lambda x: x(0),
     }
     if red not in _VALUE_GENERATORS:
         return None

@@ -38,10 +38,17 @@ for (size_t i = 0; i < M; ++i) {
 ```
 """
 
+import dataclasses
+
 import dace
 from dace import library, properties
 from dace.libraries.tileops.expansions import ExpandTilePure
-from dace.libraries.tileops.lanes import SEQUENTIAL, TileLowering, distributed_element_loop
+from dace.libraries.tileops.lanes import (
+    SEQUENTIAL,
+    LaneBounds,
+    TileLowering,
+    distributed_element_loop,
+)
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.libraries.tileops.operands import edge_ctype, output_edge
 from dace.optionals import required
@@ -172,13 +179,21 @@ class TileMMA(TileOp):
             update = f"_c[i * {N} + j] = acc + {out_dtype}({beta}) * _cin[i * {N} + j];"
         else:
             update = f"_c[i * {N} + j] = {out_dtype}({alpha}) * acc + {out_dtype}({beta}) * _cin[i * {N} + j];"
+        output_lowering = lowering
+        k_end = str(K_inner)
+        output_guard = None
+        if lowering.bounds is not None:
+            output_bounds = LaneBounds((M, N), (lowering.bounds.bounds[0], lowering.bounds.bounds[2]))
+            output_lowering = dataclasses.replace(lowering, bounds=output_bounds)
+            k_end = f"{K_inner} && k < ({lowering.bounds.bounds[1]})"
+            output_guard = f"i < ({lowering.bounds.bounds[0]}) && j < ({lowering.bounds.bounds[2]})"
         # ``M`` / ``N`` / ``K_inner`` are compile-time-constant tile widths, so every loop
         # (including the ``k`` dot-product accumulation) carries ``DACE_UNROLL`` -- the
         # accumulator stays in a register and the compiler can re-vectorise the fold.
         dot = [
             f"{out_dtype} acc = {out_dtype}(0);",
             "DACE_UNROLL",
-            f"for (std::size_t k = 0; k < {K_inner}; ++k) {{",
+            f"for (std::size_t k = 0; k < {k_end}; ++k) {{",
             f"    acc += _a[i * {K_inner} + k] * _b[k * {N} + j];",
             "}",
             update,
@@ -188,14 +203,16 @@ class TileMMA(TileOp):
             M * N,
             [f"const std::size_t i = __e / {N};", f"const std::size_t j = __e % {N};"],
             "\n".join(dot),
-            lowering=lowering,
+            lowering=output_lowering,
         )
         if code is None:
+            guard = [] if output_guard is None else [f"        if (!({output_guard})) continue;"]
             lines = [
                 "DACE_UNROLL",
                 f"for (std::size_t i = 0; i < {M}; ++i) {{",
                 "    DACE_UNROLL",
                 f"    for (std::size_t j = 0; j < {N}; ++j) {{",
+                *guard,
                 *(f"        {line}" for line in dot),
                 "    }",
                 "}",

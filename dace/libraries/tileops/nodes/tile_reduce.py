@@ -17,7 +17,14 @@ from dace.libraries.tileops.environments import (
 )
 from dace.libraries.tileops.expansions import THREAD_INDEX, ExpandTileIsa, ExpandTilePure
 from dace.libraries.tileops.isa import element_code, pointer, require_k1
-from dace.libraries.tileops.lanes import SEQUENTIAL, LaneDistribution, TileLowering, nested_loops, tile_offset
+from dace.libraries.tileops.lanes import (
+    SEQUENTIAL,
+    LaneBounds,
+    LaneDistribution,
+    TileLowering,
+    nested_loops,
+    tile_offset,
+)
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.libraries.tileops.operands import connected_edges, edge_ctype, output_edge
 from dace.libraries.tileops.ops import BINARY_OPS, REDUCE_OPS
@@ -200,8 +207,12 @@ class TileReduce(TileOp):
             reduce_offset = tile_offset(kept_widths, [f"__l{dim}" for dim in kept])
             init_offset = tile_offset(kept_widths)
             combined = combine_expr(self.op, f"_dst[{reduce_offset}]", f"_src[{source_offset}]", ctype)
+            init_lowering = lowering
+            if lowering.bounds is not None and kept:
+                init_bounds = LaneBounds(tuple(kept_widths), tuple(lowering.bounds.bounds[dim] for dim in kept))
+                init_lowering = dataclasses.replace(lowering, bounds=init_bounds)
             code = (
-                f"{nested_loops(kept_widths, f'_dst[{init_offset}] = {identity};', lowering=lowering)}\n"
+                f"{nested_loops(kept_widths, f'_dst[{init_offset}] = {identity};', lowering=init_lowering)}\n"
                 f"{nested_loops(widths, f'{gate}_dst[{reduce_offset}] = {combined};', lowering=lowering)}"
             )
         return nodes.Tasklet(

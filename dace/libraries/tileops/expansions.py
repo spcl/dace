@@ -198,17 +198,29 @@ def chunked_isa_tasklet(
     edges = {edge.dst_conn: edge for edge in state.in_edges(node)} | {
         edge.src_conn: edge for edge in state.out_edges(node)
     }
-    views = [
-        f"auto {conn} = {lane_connector(conn)} + {CHUNK_OFFSET};"
-        if edges[conn].data.subset.num_elements() == width
-        else f"auto {conn} = {lane_connector(conn)};"
-        for conn in (*call.in_connectors, *call.out_connectors)
-    ]
-    body = "\n".join(f"    {line}" for line in (*views, *call.code.as_string.splitlines()))
+
+    def chunk_body(chunk_call: nodes.Tasklet) -> str:
+        views = [
+            f"auto {conn} = {lane_connector(conn)} + {CHUNK_OFFSET};"
+            if edges[conn].data.subset.num_elements() == width
+            else f"auto {conn} = {lane_connector(conn)};"
+            for conn in (*chunk_call.in_connectors, *chunk_call.out_connectors)
+        ]
+        return "\n".join(f"        {line}" for line in (*views, *chunk_call.code.as_string.splitlines()))
+
+    body = chunk_body(call)
     c = CHUNK_OFFSET
-    # A chunk that starts in range runs whole: an unmasked map iterates whole chunks, a mask covers a partial one
     end = f"{c} < {width}" + (f" && {c} < ({node.lane_bounds[0]})" if node.lane_bounds else "")
-    code = f"for (std::size_t {c} = {THREAD_INDEX} * {chunk}; {end}; {c} += {threads * chunk}) {{\n{body}\n}}"
+    if node.lane_bounds:
+        full = f"{c} + {chunk} <= {width} && {c} + {chunk} <= ({node.lane_bounds[0]})"
+        tail_call = node.isa_tasklet(state, sdfg, expansion.backend, dataclasses.replace(lowering, chunk=1))
+        tail = (
+            f"const std::size_t __tail = {c};\n"
+            f"        for (std::size_t {c} = __tail; {c} < __tail + {chunk} && {end}; ++{c}) {{\n"
+            f"{chunk_body(tail_call)}\n        }}"
+        )
+        body = f"if ({full}) {{\n{body}\n        }} else {{\n        {tail}\n        }}"
+    code = f"for (std::size_t {c} = {THREAD_INDEX} * {chunk}; {end}; {c} += {threads * chunk}) {{\n    {body}\n}}"
     tasklet = nodes.Tasklet(
         call.label,
         inputs={lane_connector(conn): None for conn in call.in_connectors},
