@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
 import pytest
 
@@ -265,7 +265,7 @@ def test_redistribute_uses_the_communicator_of_the_node():
         a_subarr = dace.comm.BlockScatter(A, lA, a_scatter_grid, a_bcast_grid)
         lB = np.zeros_like(A, shape=(16,))
         b_subarr = dace.comm.Subarray((8 * P,), lB, process_grid=b_scatter_grid)
-        dace.comm.Redistribute(lA, a_subarr, lB, b_subarr)
+        redistr = dace.comm.Redistribute(lA, a_subarr, lB, b_subarr)
         return lB
 
     sdfg = vector_2d_2d.to_sdfg()
