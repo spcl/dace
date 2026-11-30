@@ -20,7 +20,7 @@ from dace.transformation.dataflow.mapreduce import MapReduceFusion, MapWCRFusion
 from dace.transformation.dataflow.perf_loop_nesting import PerfLoopNesting
 from dace.transformation.dataflow.redundant_array import RedundantArray, RedundantMapReadCopy
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
-from dace.transformation.interstate.move_if_into_map import DistributeIfIntoMaps, MoveIfIntoMap
+from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
 from dace.transformation.passes import scalar_to_symbol
 from dace.transformation.passes.analysis import array_facts, canon_stats
@@ -45,6 +45,7 @@ from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import
 from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseNoOpCast
 from dace.transformation.passes.canonicalize.constant_store_to_logical_reduction import ConstantStoreToLogicalReduction
 from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
+from dace.transformation.passes.canonicalize.distribute_if_into_maps import DistributeIfIntoMaps
 from dace.transformation.passes.canonicalize.distribute_producer_consumer import DistributeProducerConsumerLoop
 from dace.transformation.passes.canonicalize.eliminate_copy_back import EliminateCopyBack
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
