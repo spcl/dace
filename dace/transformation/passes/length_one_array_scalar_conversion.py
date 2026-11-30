@@ -389,6 +389,23 @@ def _copyout_state(sdfg: SDFG) -> SDFGState:
     return out
 
 
+def scalars_nests_only_read(sdfg: SDFG) -> set[str]:
+    """The transient ``Scalar``s of ``sdfg`` that some nested SDFG takes and no nested SDFG writes."""
+    taken: set[str] = set()
+    written: set[str] = set()
+    for state in sdfg.states():
+        for nest in state.nodes():
+            if not isinstance(nest, nodes.NestedSDFG):
+                continue
+            taken.update(e.data.data for e in state.in_edges(nest) if e.data.data is not None)
+            written.update(e.data.data for e in state.out_edges(nest) if e.data.data is not None)
+    return {
+        name
+        for name in taken - written
+        if type(sdfg.arrays.get(name)) is dace.data.Scalar and sdfg.arrays[name].transient
+    }
+
+
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class ConvertLengthOneArraysToScalars(ppl.Pass):
@@ -704,8 +721,11 @@ class ConvertLengthOneArraysToScalars(ppl.Pass):
             if any(nm.startswith(p) for p in prefixes):
                 sdfg.symbol_repo.remove(nm)
 
-        # A nested SDFG's connector descriptor follows the array it takes, so no single-element array is left.
-        self.scalarize_connectors(sdfg, set(rename.values()))
+        # A nested SDFG's connector descriptor follows the array it takes, so no single-element array is left. It also
+        # follows a transient that already was a Scalar, where every nest only reads it: the callee takes ``const T``,
+        # not a ``const T*`` it indexes at ``[0]``. A callee that writes one keeps the pointer, the one indirection C
+        # has (a C++ unit gets its reference from the device pass, DemoteKernelInternalArraysToScalars).
+        self.scalarize_connectors(sdfg, set(rename.values()) | scalars_nests_only_read(sdfg))
 
         rewritten = set(rename)
         if self.recursive:

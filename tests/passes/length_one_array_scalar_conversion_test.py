@@ -770,6 +770,38 @@ def test_single_element_scratch_a_nested_sdfg_reads_becomes_a_scalar_on_both_sid
     assert _run(sdfg, 3.0) == 7.0
 
 
+def test_a_nested_sdfg_fed_by_a_scalar_takes_a_scalar():
+    """A callee's length-1 argument fed by a value that already is a transient ``Scalar`` becomes a ``Scalar`` too: the
+    callee takes the value (or a reference it writes), never a pointer indexed at ``[0]``. The outer signature array
+    ``beta`` keeps its shape."""
+    sdfg = dace.SDFG("scalar_into_nest")
+    sdfg.add_array("alpha", [1], dace.float64)
+    sdfg.add_array("beta", [1], dace.float64)
+    sdfg.add_scalar("val", dace.float64, transient=True)
+    st = sdfg.add_state()
+    seed = st.add_tasklet("seed", {"x"}, {"y"}, "y = 2.0 * x")
+    st.add_edge(st.add_read("alpha"), None, seed, "x", dace.Memlet("alpha[0]"))
+    val = st.add_access("val")
+    st.add_edge(seed, "y", val, None, dace.Memlet("val"))
+    inner = dace.SDFG("callee")
+    inner.add_array("s", [1], dace.float64)
+    inner.add_array("o", [1], dace.float64)
+    ist = inner.add_state()
+    it = ist.add_tasklet("inc", {"x"}, {"y"}, "y = x + 1.0")
+    ist.add_edge(ist.add_read("s"), None, it, "x", dace.Memlet("s[0]"))
+    ist.add_edge(it, "y", ist.add_write("o"), None, dace.Memlet("o[0]"))
+    nest = st.add_nested_sdfg(inner, {"s"}, {"o"})
+    st.add_edge(val, None, nest, "s", dace.Memlet("val"))
+    st.add_edge(nest, "o", st.add_write("beta"), None, dace.Memlet("beta[0]"))
+
+    ConvertLengthOneArraysToScalars().apply_pass(sdfg, {})
+    assert isinstance(inner.arrays["s"], dd.Scalar), inner.arrays["s"]
+    assert isinstance(inner.arrays["o"], dd.Array), inner.arrays["o"]
+    assert isinstance(sdfg.arrays["beta"], dd.Array), sdfg.arrays["beta"]
+    sdfg.validate()
+    assert _run(sdfg, 3.0) == 7.0
+
+
 def test_a_heap_length_one_array_becomes_a_stack_scalar():
     """A ``CPU_Heap`` transient must not become a heap scalar: that is a new/delete per allocation (warpx_field_gather)."""
     sdfg = _single_element_scratch_sdfg(nested=False)
@@ -841,5 +873,6 @@ if __name__ == "__main__":
     test_a_rewritten_symbol_mapping_stays_symbolic()
     test_single_element_scratch_becomes_a_scalar()
     test_single_element_scratch_a_nested_sdfg_reads_becomes_a_scalar_on_both_sides()
+    test_a_nested_sdfg_fed_by_a_scalar_takes_a_scalar()
     test_a_heap_length_one_array_becomes_a_stack_scalar()
     test_a_conditionally_written_output_keeps_its_value_when_the_branch_is_skipped()

@@ -251,6 +251,40 @@ def test_nested_sdfg_neighbor_does_not_crash():
     assert isinstance(sdfg.arrays["buf"], data.Scalar), sdfg.arrays["buf"]
 
 
+def test_a_kernel_scalar_passed_to_a_nested_sdfg_is_a_scalar_there():
+    """A value already a ``Scalar`` inside the kernel, passed to a nested SDFG (a device function) whose connector is a
+    length-1 array, becomes a ``Scalar`` in the callee too: the callee takes ``T``, not a ``T*`` indexed at ``[0]``.
+    The callee's connector to the kernel output ``B[i]`` stays an array."""
+    inner = dace.SDFG("inner_kernel_scalar_follows")
+    inner.add_array("a", (1,), dace.float64)
+    inner.add_array("b", (1,), dace.float64)
+    s = inner.add_state("s")
+    t = s.add_tasklet("t", {"x": None}, {"y": None}, "y = x + 1.0")
+    s.add_edge(s.add_access("a"), None, t, "x", dace.Memlet("a[0]"))
+    s.add_edge(t, "y", s.add_access("b"), None, dace.Memlet("b[0]"))
+
+    sdfg = dace.SDFG("outer_kernel_scalar_follows")
+    sdfg.add_array("A", (16,), dace.float64, storage=GPU_GLOBAL)
+    sdfg.add_array("B", (16,), dace.float64, storage=GPU_GLOBAL)
+    sdfg.add_scalar("val", dace.float64, transient=True, storage=REGISTER)
+    st = sdfg.add_state("m")
+    e, x = st.add_map("k", dict(i="0:16"), schedule=GPU_DEVICE)
+    seed = st.add_tasklet("seed", {"x": None}, {"y": None}, "y = 2.0 * x")
+    n = st.add_nested_sdfg(inner, {"a": None}, {"b": None})
+    val = st.add_access("val")
+    st.add_memlet_path(st.add_access("A"), e, seed, dst_conn="x", memlet=dace.Memlet("A[i]"))
+    st.add_edge(seed, "y", val, None, dace.Memlet("val"))
+    st.add_edge(val, None, n, "a", dace.Memlet("val"))
+    st.add_memlet_path(n, x, st.add_access("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
+
+    InferDefaultSchedulesAndStorages().apply_pass(sdfg, {})
+    assert DemoteKernelInternalArraysToScalars().apply_pass(sdfg, {}) is not None
+    assert type(inner.arrays["a"]) is data.Scalar, inner.arrays["a"]
+    assert type(inner.arrays["b"]) is data.Array, inner.arrays["b"]
+    # The caller passes the value: its connector is the scalar type, not a pointer to one.
+    assert n.in_connectors["a"] == dace.float64, n.in_connectors
+
+
 def test_gpu_scheduled_nested_map_boundary_not_demoted():
     """A length-1 array on the boundary of a GPU-scheduled *nested* map (a thread-block sub-kernel)
     is kept -- it is a multi-thread buffer, not a single per-thread value."""
@@ -283,4 +317,5 @@ if __name__ == "__main__":
     test_block_reduce_output_not_scalarized_end_to_end()
     test_cpp_tasklet_neighbor_not_demoted()
     test_nested_sdfg_neighbor_does_not_crash()
+    test_a_kernel_scalar_passed_to_a_nested_sdfg_is_a_scalar_there()
     test_gpu_scheduled_nested_map_boundary_not_demoted()

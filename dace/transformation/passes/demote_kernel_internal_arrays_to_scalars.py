@@ -32,6 +32,28 @@ def kernel_internal_len1_array(sdfg: SDFG, name: str, desc: data.Data, device_fu
     return device_function or all_accesses_within_gpu_kernel(sdfg, name)
 
 
+def kernel_internal_scalars(sdfg: SDFG, device_function: bool) -> set[str]:
+    """The ``Scalar``s of ``sdfg`` that live inside a GPU kernel: every one in a device function, else those only
+    accessed inside ``GPU_Device`` maps and not written out by one (a kernel output crosses the kernel boundary)."""
+    return {
+        name
+        for name, desc in sdfg.arrays.items()
+        if type(desc) is data.Scalar
+        and (device_function or (all_accesses_within_gpu_kernel(sdfg, name) and not written_by_gpu_map_exit(sdfg, name)))
+    }
+
+
+def nested_length_one_arrays(sdfg: SDFG) -> int:
+    """How many length-1 ``Array``s the nested SDFGs below ``sdfg`` hold."""
+    return sum(
+        1
+        for sub in sdfg.all_sdfgs_recursive()
+        if sub is not sdfg
+        for desc in sub.arrays.values()
+        if type(desc) is data.Array and tuple(desc.shape) == (1,)
+    )
+
+
 def reset_parent_connectors(sub: SDFG, names: set[str]) -> None:
     """Reset the parent ``NestedSDFG`` connectors of the scalarized descriptors for re-inference."""
     node = sub.parent_nsdfg_node
@@ -63,11 +85,19 @@ class DemoteKernelInternalArraysToScalars(ppl.Pass):
                 for name, desc in sub.arrays.items()
                 if kernel_internal_len1_array(sub, name, desc, device_function)
             }
-            if not names:
-                continue
-            converted = ConvertLengthOneArraysToScalars(recursive=False, filter=names).apply_pass(sub, {}) or set()
-            reset_parent_connectors(sub, set(converted))
-            demoted += len(converted)
+            converter = ConvertLengthOneArraysToScalars(recursive=False, filter=names)
+            if names:
+                converted = converter.apply_pass(sub, {}) or set()
+                reset_parent_connectors(sub, set(converted))
+                demoted += len(converted)
+            # A kernel-internal value is a Scalar in the nested SDFGs it is passed to as well: the callee takes
+            # ``T&`` (or ``const T``), not a ``T*`` it indexes at ``[0]``. A scalar the conversion above did not make
+            # (already a Scalar) is followed here.
+            scalars = kernel_internal_scalars(sub, device_function)
+            if scalars:
+                before = nested_length_one_arrays(sub)
+                converter.scalarize_connectors(sub, scalars)
+                demoted += before - nested_length_one_arrays(sub)
 
         if demoted == 0:
             return None
