@@ -309,7 +309,7 @@ class StructuralCleanup(ppl.Pass):
             # A library node over one element per operand is the tasklet it computes
             SingleElementLibraryNodes(),
             # After the state fusion above, so a copy and its readers share a state: redundant copies fold away
-            ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True)]),
+            ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)]),
             # A shifted copy array elimination keeps (read in several states) is read at the shifted source index
             ForwardOffsetCopies(),
             # A transient a map copies element by element (nbody's x.T) is read from the array it copies
@@ -607,7 +607,9 @@ def clean_anti_dependency_units() -> list[ppl.Pass]:
 
 def dead_dataflow_units() -> list[ppl.Pass]:
     return [
-        ppl.FixedPointPipeline([DeadDataflowElimination(), ArrayElimination(fold_ordered_copies=True, nested=True)]),
+        ppl.FixedPointPipeline(
+            [DeadDataflowElimination(), ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)]
+        ),
         DeadCarriedStoreElimination(),
     ]
 
@@ -1024,7 +1026,9 @@ def after_fusion_units(lift: bool, lift_copy: bool, target: str) -> list[ppl.Pas
     # Fusion joined a slice update's map with the copy of its result, across the states the frontend gave them.
     units += [
         EliminateCopyBack(),
-        ppl.FixedPointPipeline([DeadDataflowElimination(), ArrayElimination(fold_ordered_copies=True, nested=True)]),
+        ppl.FixedPointPipeline(
+            [DeadDataflowElimination(), ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)]
+        ),
         PruneEmptyConditionalBranches(),
         PatternApplyOnceEverywhere([RedundantArray()]),
         RematerializeDerivedTemporaries(),
@@ -1091,7 +1095,7 @@ def finish() -> Stages:
         (FINISH, FoldScalarReadCopies(scopes=True)),
         # A staging copy sits in its readers' map scope, fed from the map entry, only once the terminal inlining has run
         (FINISH, PatternApplyOnceEverywhere([RedundantMapReadCopy()])),
-        (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True)])),
+        (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
     ]
     return s
 
