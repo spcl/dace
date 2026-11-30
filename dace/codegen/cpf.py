@@ -633,13 +633,22 @@ def dialect_vendor_implementations(node: nodes.LibraryNode, state: SDFGState) ->
     return tuple(impl for impl in host_vendor_implementations() if impl not in excluded)
 
 
-def real_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
-    """Whether every operand of ``node`` is ``float32`` or ``float64``."""
+#: The element types BLAS multiplies.
+BLAS_TYPES: tuple[dtypes.typeclass, ...] = (dtypes.float32, dtypes.float64, dtypes.complex64, dtypes.complex128)
+
+
+def operands_of_types(node: nodes.LibraryNode, state: SDFGState, types: tuple[dtypes.typeclass, ...]) -> bool:
+    """Whether every operand of ``node`` has one of ``types``."""
     return all(
-        state.sdfg.arrays[edge.data.data].dtype.base_type in (dtypes.float32, dtypes.float64)
+        state.sdfg.arrays[edge.data.data].dtype.base_type in types
         for edge in state.all_edges(node)
         if not edge.data.is_empty()
     )
+
+
+def real_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
+    """Whether every operand of ``node`` is ``float32`` or ``float64``."""
+    return operands_of_types(node, state, (dtypes.float32, dtypes.float64))
 
 
 def renderable_implementations(node: nodes.LibraryNode, state: SDFGState) -> tuple[str, ...]:
@@ -661,6 +670,9 @@ def renderable_implementations(node: nodes.LibraryNode, state: SDFGState) -> tup
         block = node.implementation in RENDERABLE_BLOCK_BY_NODE.get(type(node).__name__, ())
         return ((node.implementation,) if block else ()) + RENDERABLE_IMPLEMENTATIONS
     preferred = RENDERABLE_BY_NODE.get(type(node).__name__, ())
+    # TTGT's GEMM is BLAS, which has no integer or boolean product (comet_int4_gemm, dist_moe_router)
+    if not operands_of_types(node, state, BLAS_TYPES):
+        preferred = tuple(impl for impl in preferred if impl != "TTGT")
     # A GEMM whose operands no leading dimension names (a view strided on both matrix axes) is one finalize already
     # gave the loop expansion; a vendor call in front of it would raise ``sAM or sAK should be 1`` on expansion.
     vendored = (

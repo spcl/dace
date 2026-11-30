@@ -92,6 +92,39 @@ def test_a_tensordot_renders_as_tblis_or_else_a_blas_gemm(language: str):
     np.testing.assert_allclose(arguments["c"], np.tensordot(a, b, axes=([1, 2], [0, 1])), rtol=1e-12)
 
 
+def integer_contraction(dtype: dace.typeclass, name: str) -> dace.SDFG:
+    @dace.program
+    def contract(a: dtype[N, 6, 5], b: dtype[6, 5, N], c: dtype[N, N]):
+        c[:] = np.tensordot(a, b, axes=([1, 2], [0, 1]))
+
+    sdfg = contract.to_sdfg(simplify=True)
+    sdfg.name = name
+    return sdfg
+
+
+@pytest.mark.parametrize("language", ["c++", "c"])
+def test_an_integer_tensordot_renders_without_blas(language: str):
+    # Reproducer: TTGT went ahead of the loops for every TensorDot and raised "Type int32 not supported in BLAS
+    # operations" (comet_int4_gemm)
+    sdfg = integer_contraction(dace.int32, f"cpf_tensordot_int_{'c' if language == 'c' else 'cpp'}")
+    rendering = render(sdfg, language=language)
+    assert "blas" not in rendering.libraries, rendering.libraries
+    rng = np.random.default_rng(2)
+    a, b = rng.integers(-3, 4, (SIZE, 6, 5), dtype=np.int32), rng.integers(-3, 4, (6, 5, SIZE), dtype=np.int32)
+    arguments = {"a": a, "b": b, "c": np.zeros((SIZE, SIZE), np.int32), "N": SIZE}
+    run(rendering, sdfg, arguments, language)
+    np.testing.assert_array_equal(arguments["c"], np.tensordot(a, b, axes=([1, 2], [0, 1])))
+
+
+@pytest.mark.parametrize("language", ["c++", "c"])
+def test_a_boolean_tensordot_renders_without_blas(language: str):
+    # Reproducer: the same TypeError for bool operands (dist_moe_router)
+    rendering = render(
+        integer_contraction(dace.bool_, f"cpf_tensordot_bool_{'c' if language == 'c' else 'cpp'}"), language=language
+    )
+    assert "blas" not in rendering.libraries, rendering.libraries
+
+
 @dace.program
 def transpose_matrix(a: dace.float64[N, 24], b: dace.float64[24, N]):
     b[:] = np.transpose(a)
@@ -210,6 +243,8 @@ if __name__ == "__main__":
     for lang in ("c++", "c"):
         test_a_stacked_accumulation_renders_as_tblis_where_the_unit_can_include_it(lang)
         test_a_tensordot_renders_as_tblis_or_else_a_blas_gemm(lang)
+        test_an_integer_tensordot_renders_without_blas(lang)
+        test_a_boolean_tensordot_renders_without_blas(lang)
         for prog in (transpose_matrix, permute_tensor):
             test_a_transpose_renders_as_hptt(prog, lang)
         test_a_small_product_finalize_inlines_renders_as_libxsmm(lang)
