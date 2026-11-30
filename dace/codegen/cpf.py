@@ -327,7 +327,7 @@ RENDERABLE_BY_NODE: dict[str, tuple[str, ...]] = {
     "Scan": ("CPU",),
     "ScatterConflictCheck": ("CPU",),
     "StateScan": ("CPU",),
-    # Where no tensor library is (a C unit, :data:`C_EXCLUDED_VENDORS`): its transposes and one BLAS GEMM, not loops
+    # Where a C unit cannot include the tensor library (:func:`c_unit_includes`): transposes and one BLAS GEMM
     "TensorDot": ("TTGT",),
 }
 
@@ -531,17 +531,16 @@ def narrow_float_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
     )
 
 
+#: The DaCe environment of each :data:`VENDOR_IMPLEMENTATIONS_HOST` entry: whether it is installed, where its headers are.
+HOST_VENDOR_ENVIRONMENTS: dict[str, type] = {"OpenBLAS": openblas.OpenBLAS, "FFTW3": fftw3.FFTW3, "TBLIS": tblis.TBLIS}
+
+
 @functools.cache
 def host_vendor_implementations() -> tuple[str, ...]:
     """:data:`VENDOR_IMPLEMENTATIONS_HOST` whose library this machine has: :func:`compile_check` compiles the unit
     against this machine's headers, so a call into a library it lacks (``fftw3.h`` on a host without FFTW3) fails the
     check every time, where the node's own loop expansion would have rendered."""
-    installed = {
-        "OpenBLAS": openblas.OpenBLAS.is_installed,
-        "FFTW3": fftw3.FFTW3.is_installed,
-        "TBLIS": tblis.TBLIS.is_installed,
-    }
-    return tuple(impl for impl in VENDOR_IMPLEMENTATIONS_HOST if installed[impl]())
+    return tuple(impl for impl in VENDOR_IMPLEMENTATIONS_HOST if HOST_VENDOR_ENVIRONMENTS[impl].is_installed())
 
 
 def library_equivalent(node: nodes.LibraryNode, state: SDFGState) -> str | None:
@@ -582,16 +581,26 @@ def library_equivalent(node: nodes.LibraryNode, state: SDFGState) -> str | None:
     return "; ".join(calls) or None
 
 
-#: Host vendor libraries a C unit cannot include. TBLIS's threading runtime declares a ``pthread_spinlock_t``, which
-#: ``-std=c23`` with ``_POSIX_C_SOURCE`` below 200112L (HPCAgent-Bench's C flags) hides, and a unit may not define
-#: the macro itself (:data:`BANNED`): C units keep the node's own lowering.
-C_EXCLUDED_VENDORS: frozenset[str] = frozenset({"TBLIS"})
+@functools.lru_cache(maxsize=None, typed=True)
+def c_unit_includes(vendor: str) -> bool:
+    """Whether a C unit on this machine compiles with ``vendor``'s headers: HPTT's are C++ only, and a TBLIS whose
+    threading runtime locks with a ``pthread_spinlock_t`` needs a POSIX level ``-std=c23`` does not give (a unit may
+    not define the macro, :data:`BANNED`). Where it does not, C units keep the node's own lowering."""
+    environment = HOST_VENDOR_ENVIRONMENTS[vendor]
+    includes = environment.cmake_includes() if callable(environment.cmake_includes) else environment.cmake_includes
+    code = "".join(f"#include {header}\n" for header in cpf_lowering.VENDOR_LIBRARIES[vendor].headers)
+    try:
+        compile_check(code, f"cpf_probe_{vendor}", cpf_lowering.Dialect.STANDALONE_C, [f"-I{i}" for i in includes])
+    except RuntimeError:
+        return False
+    return True
 
 
 def dialect_vendor_implementations(node: nodes.LibraryNode, state: SDFGState) -> tuple[str, ...]:
     """:func:`host_vendor_implementations` the active dialect's unit can include, TBLIS only over the types it
     contracts (a complex ``TensorDot`` keeps its own lowering)."""
-    excluded = C_EXCLUDED_VENDORS if cpf_lowering.active_dialect() is cpf_lowering.Dialect.STANDALONE_C else set()
+    in_c = cpf_lowering.active_dialect() is cpf_lowering.Dialect.STANDALONE_C
+    excluded = {impl for impl in host_vendor_implementations() if in_c and not c_unit_includes(impl)}
     if not all(
         state.sdfg.arrays[edge.data.data].dtype.base_type in ExpandTBLIS.TYPE_MAP
         for edge in state.all_edges(node)
