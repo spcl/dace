@@ -176,8 +176,28 @@ def test_negative_stride_aborts_at_runtime(implementation):
     )
 
 
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+def cub_scan_with_operand_step(operand: str) -> dace.SDFG:
+    """A four-element CUB scan whose input or output subset addresses every other element."""
+    sdfg = dace.SDFG(f"cub_scan_{operand}_step")
+    sdfg.add_array("A", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("B", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    node = Scan("scan")
+    node.implementation = "CUDA"
+    state.add_node(node)
+    in_subset = "A[0:8:2]" if operand == "input" else "A[0:4]"
+    out_subset = "B[0:8:2]" if operand == "output" else "B[0:4]"
+    state.add_edge(state.add_read("A"), None, node, INPUT_CONNECTOR_NAME, dace.Memlet(in_subset))
+    state.add_edge(node, OUTPUT_CONNECTOR_NAME, state.add_write("B"), None, dace.Memlet(out_subset))
+    sdfg.validate()
+    return sdfg
+
+
+def test_cub_rejects_non_unit_input_and_output_memlet_steps():
+    """CUB walks contiguous pointers; a strided memlet must refuse instead of silently reading or writing a prefix."""
+    for operand in ("input", "output"):
+        with pytest.raises(NotImplementedError, match="unit-step"):
+            cub_scan_with_operand_step(operand).expand_library_nodes()
 
 
 def _scan_in_map_sdfg(n: int, rows: int) -> dace.SDFG:
@@ -604,3 +624,7 @@ def test_the_sequential_form_takes_one_arm_per_carry_distance(op: ScanOp):
             csdfg(x=values, y=out, SN=n, SS=stride)
             want = np.stack([class_scan_oracle(row, stride, op) for row in values])
             np.testing.assert_allclose(out, want, rtol=1e-9, err_msg=f"{stride} {n}")
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

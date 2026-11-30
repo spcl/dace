@@ -55,7 +55,15 @@ def block_redop(redtype: dtypes.ReductionType, ctype: str) -> str:
 
 
 def block_reduce_code(
-    idstr: str, ctype: str, lanes: int, count_expr: str, element_expr: str, redop: str, identity: str, out_expr: str
+    idstr: str,
+    ctype: str,
+    lanes: int,
+    count_expr: str,
+    element_expr: str,
+    redop: str,
+    identity: str,
+    out_expr: str,
+    initial: str | None = None,
 ) -> str:
     """C++ for ``out_expr = reduce(element_expr(i) for i in range(count_expr))``, by one thread block.
 
@@ -66,18 +74,20 @@ def block_reduce_code(
     :param count_expr: Number of elements, as C++.
     :param element_expr: The i-th element, as C++ over the loop variable ``__bri``.
     :param redop: A CUB-compatible binary functor EXPRESSION (:func:`block_redop`).
-    :param identity: The op's identity, at ``ctype``. Lanes past the end fold this, so a short final
+    :param identity: The op's neutral value, at ``ctype``. Lanes past the end fold this, so a short final
                      chunk needs no special case -- and every lane must still reach the collective
                      below, which carries a barrier.
     :param out_expr: The C++ lvalue the result is written to.
+    :param initial: An optional user initial value, folded only into lane zero rather than every partial.
     """
+    lane_initial = identity if initial is None else f"threadIdx.x == 0 ? {initial} : {identity}"
     # ``redop`` is called UNPARENTHESISED. Wrapping it, as ``(redop)(a, b)``, is read as a C-style
     # cast of the comma expression ``(a, b)`` to the function type ``redop``, and the fold never
     # compiles -- which is what kept every ``CUDA (block strided)`` reduce off the device.
     fold = block_allreduce_code(idstr, ctype, lanes, f"__bracc_{idstr}", redop, out_expr)
     return f"""{{
     const long __brn_{idstr} = (long)({count_expr});
-    {ctype} __bracc_{idstr} = {identity};
+    {ctype} __bracc_{idstr} = {lane_initial};
     for (long __bri = (long)threadIdx.x; __bri < __brn_{idstr}; __bri += {lanes}) {{
         __bracc_{idstr} = {redop}(__bracc_{idstr}, ({element_expr}));
     }}

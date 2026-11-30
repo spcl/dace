@@ -1252,8 +1252,8 @@ def block_strided_refusal(node: "Reduce", state: SDFGState, sdfg: SDFG) -> str |
     if len(kept) != 1:
         return f"the reduced region is not a single 1-D run (kept axes: {kept})."
     dtype = sdfg.arrays[state.out_edges(node)[0].data.data].dtype.base_type
-    if node.identity is None and dtypes.reduction_identity(dtype, redtype) is None:
-        return f"{redtype} has no identity to pad the final partial chunk with."
+    if dtypes.reduction_identity(dtype, redtype) is None:
+        return f"{redtype} has no neutral value to pad the final partial chunk with."
     return None
 
 
@@ -1305,7 +1305,8 @@ class ExpandReduceCUDABlockStrided(pm.ExpandTransformation):
         stride = in_desc.strides[kept[0]] * in_edge.data.subset[kept[0]][2]
         dtype = out_desc.dtype.base_type
         ctype = dtype.ctype
-        identity = node.identity if node.identity is not None else dtypes.reduction_identity(dtype, redtype)
+        identity = dtypes.reduction_identity(dtype, redtype)
+        initial = node.identity if node.identity is not None else identity
         redop = block_redop(redtype, ctype)
 
         idstr = global_code_id(sdfg, state, node)
@@ -1318,6 +1319,7 @@ class ExpandReduceCUDABlockStrided(pm.ExpandTransformation):
             redop=redop,
             identity=f"static_cast<{ctype}>({sym2cpp(identity)})",
             out_expr="__brout[0]",
+            initial=f"static_cast<{ctype}>({sym2cpp(initial)})",
         )
 
         nsdfg = dace.SDFG(node.label + "_block")
@@ -1564,7 +1566,8 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
         # which lowers a Custom op as a device functor (``struct __reduce_{id}``) -- an efficient
         # device reduction that is storage-aware (host output via a GPU scratch + copy). Identity is
         # guaranteed set here (checked above), which CUB device requires.
-        if detect_reduction_type(node.wcr) == dtypes.ReductionType.Custom:
+        redtype = detect_reduction_type(node.wcr)
+        if redtype == dtypes.ReductionType.Custom:
             # The CUB DeviceReduce functor path emits ``::dace::cub::get_scratch<ReduceTag>`` and needs
             # the per-stream scratch-pool environment (ReduceScratch). ``ExpandTransformation.apply``
             # attaches THIS transformation's ``environments`` to the delegated expansion, so carry the
@@ -1572,29 +1575,26 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
             ExpandReduceGPUAuto.environments = list(ExpandReduceCUDADevice._resolve_environments())
             return ExpandReduceCUDADevice.expansion(node, state, sdfg)
 
+        partial_identity = dtypes.reduction_identity(raw_output_data.dtype.base_type, redtype)
+        if partial_identity is None:
+            warnings.warn(f"Cannot use GPUAuto expansion: {redtype} has no neutral partial value. Falling back to Pure")
+            return ExpandReducePure.expansion(node, state, sdfg)
+
         # Standardize and squeeze axes
         axes = node.axes if node.axes is not None else list(range(len(inedge.data.subset)))
         # this removes reduction of size 1 axes from the list
         axes = [axis for axis in axes if axis in isqdim]
 
-        # When the reduce reads a View (e.g. the sliced ``x[:, 2*i:2*i+2, ...]`` window feeding a
-        # maxpool, or a reshaped array), a View is ``source_ptr + offset`` with its own strides/step.
-        # Resolve it to a plain array describing the actual viewed region: fold the input memlet
-        # subset's step into the underlying strides (exactly like :class:`ExpandReducePure`). This lets
-        # the planner schedule the efficient device reduction directly over the (possibly strided) view,
-        # and keeps ``_in`` a plain array rather than a bare View access node (which is an invalid
-        # nested-SDFG input connector with no defining view edge). Non-View inputs are handed to the
-        # planner unchanged.
-        if isinstance(raw_input_data, dace.data.View):
-            in_subset = inedge.data.subset
-            planner_input = dace.data.Array(
-                raw_input_data.dtype,
-                in_subset.size(),
-                storage=raw_input_data.storage,
-                strides=[raw_input_data.strides[i] * in_subset[i][2] for i in range(len(in_subset))],
-            )
-        else:
-            planner_input = raw_input_data
+        # Describe the actual input region to the planner, whether it is an array or a view. The
+        # connector supplies the subset's starting offset; its shape and descriptor-stride × memlet-step
+        # products describe every logical element (exactly like :class:`ExpandReducePure`).
+        in_subset = inedge.data.subset
+        planner_input = dace.data.Array(
+            raw_input_data.dtype,
+            in_subset.size(),
+            storage=raw_input_data.storage,
+            strides=[raw_input_data.strides[i] * in_subset[i][2] for i in range(len(in_subset))],
+        )
 
         # call the planner script. The vectorized path accumulates in ``vec_len`` INPUT-typed
         # lanes, which cannot hold a wider accumulator, so a widening reduction is scheduled
@@ -1633,16 +1633,16 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
         # ``_out``'s declared strides must match the memory it is written into. The planner derives
         # ``out_strides`` from the INPUT array, which is only a valid layout for the reconciled host
-        # scratch. When ``_out`` IS the real device output (written directly) and that output is a
-        # strided View (e.g. ``output[:, i, j, :]``), those input-derived strides send the writes to
-        # the wrong offsets, so use the real output's strides for the written (squeezed) region. Those
-        # stay the VIEW's own strides, unlike the storage above: the nested SDFG is handed the view's
-        # pointer, so it must index the way the view does.
+        # scratch. When ``_out`` IS the real device output, use descriptor-stride × memlet-step products
+        # for the written (squeezed) region. The nested SDFG is handed the output pointer, so it must
+        # index the selected region rather than assume contiguous output elements.
         out_strides = schedule.out_strides
-        if output_on_device:
-            osqdim = dcpy(outedge.data.subset).squeeze()
-            if len(osqdim) == len(schedule.out_shape):
-                out_strides = [raw_output_data.strides[i] for i in osqdim]
+        osqdim = dcpy(outedge.data.subset).squeeze()
+        physical_out_strides = None
+        if len(osqdim) == len(schedule.out_shape):
+            physical_out_strides = [raw_output_data.strides[i] * outedge.data.subset[i][2] for i in osqdim]
+        if output_on_device and physical_out_strides is not None:
+            out_strides = physical_out_strides
         nsdfg.add_array(
             "_out",
             schedule.out_shape,
@@ -1730,10 +1730,14 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 schedule=dtypes.ScheduleType.GPU_Device,
             )
 
-            # add map, which corresponds to the thread blocks
+            # warpReduce uses every physical lane. Pad a partial block with neutral-initialized lanes;
+            # they skip the input loops, while every real warp now executes the same shuffles.
+            reduction_block = list(schedule.block)
+            if len(reduction_block) == 1 and reduction_block[0] % warp_size != 0:
+                reduction_block[0] += warp_size - reduction_block[0] % warp_size
             bme, bmx = nstate.add_map(
                 "thread_block",
-                {"tid": subsets.Range([(0, sz - 1, 1)]) for sz in schedule.block},
+                {"tid": subsets.Range([(0, sz - 1, 1)]) for sz in reduction_block},
                 schedule=dtypes.ScheduleType.GPU_ThreadBlock,
             )
 
@@ -1744,14 +1748,18 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
                 if schedule.vec_len == 2:
                     init_vec = nstate.add_tasklet(
-                        "init_vec", {}, {"__o_out"}, f"__o_out.x = {node.identity}\n__o_out.y = {node.identity}"
+                        "init_vec",
+                        {},
+                        {"__o_out"},
+                        f"__o_out.x = {partial_identity}\n__o_out.y = {partial_identity}",
                     )
                 elif schedule.vec_len == 4:
                     init_vec = nstate.add_tasklet(
                         "init_vec",
                         {},
                         {"__o_out"},
-                        f"__o_out.x = {node.identity}\n__o_out.y = {node.identity}\n__o_out.z = {node.identity}\n__o_out.w = {node.identity}",
+                        f"__o_out.x = {partial_identity}\n__o_out.y = {partial_identity}\n"
+                        f"__o_out.z = {partial_identity}\n__o_out.w = {partial_identity}",
                     )
                 else:
                     raise ValueError(f"Vector length of {schedule.vec_len} not supported")
@@ -1767,7 +1775,11 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
             acc_2 = nstate.add_access("acc")
             acc_3 = nstate.add_access("acc")
 
-            init_scalar = nstate.add_tasklet("init_scalar", {}, {"__o_out"}, f"__o_out = {node.identity}")
+            output_is_seeded = schedule.one_d_reduction or schedule.multi_axes
+            lane_identity = (
+                partial_identity if output_is_seeded else f"{node.identity} if tid == 0 else {partial_identity}"
+            )
+            init_scalar = nstate.add_tasklet("init_scalar", {}, {"__o_out"}, f"__o_out = {lane_identity}")
             nstate.add_edge(bme, None, init_scalar, None, dace.Memlet())
             nstate.add_edge(init_scalar, "__o_out", acc_1, None, dace.Memlet("acc[0]"))
 
@@ -1825,7 +1837,6 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
             # add warpReduce tasklet
             ctype = raw_output_data.dtype
-            redtype = detect_reduction_type(node.wcr)
             if redtype == dtypes.ReductionType.Custom:
                 # Unreachable: a Custom WCR is delegated to the CUB DeviceReduce functor path at the
                 # top of this expansion (``dace::warpReduce`` has no Custom variant).
@@ -1997,10 +2008,11 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
             accwrite = real_state.add_access("acc")
             final_inner_smem = real_state.add_access("s_mem")
 
-            init_scalar = real_state.add_tasklet("reset_acc", {}, {"__o_out"}, f"__o_out = {node.identity}")
+            init_scalar = real_state.add_tasklet("reset_acc", {}, {"__o_out"}, f"__o_out = {partial_identity}")
             real_state.add_edge(init_scalar, "__o_out", accread, None, dace.Memlet("acc"))
 
-            init_smem = nstate.add_tasklet("reset_smem", {"__a_in"}, {"__o_out"}, f"__o_out = {node.identity}")
+            shared_identity = partial_identity if schedule.multi_axes else node.identity
+            init_smem = nstate.add_tasklet("reset_smem", {"__a_in"}, {"__o_out"}, f"__o_out = {shared_identity}")
             s_mem2 = nstate.add_access("s_mem")
 
             nstate.add_memlet_path(s_mem1, bme1, init_smem, dst_conn="__a_in", memlet=dace.Memlet("s_mem[_b]"))
@@ -2113,7 +2125,12 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
         # (host) output via a device->host copy so a device kernel never writes host memory.
         if not output_on_device:
             route_gpu_reduce_result_to_host_output(
-                nsdfg, nstate, raw_output_data.dtype, schedule.out_shape, schedule.out_strides, out_storage
+                nsdfg,
+                nstate,
+                raw_output_data.dtype,
+                schedule.out_shape,
+                physical_out_strides if physical_out_strides is not None else schedule.out_strides,
+                out_storage,
             )
 
         # Rename outer connectors and add to node

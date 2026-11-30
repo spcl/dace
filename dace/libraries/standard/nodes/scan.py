@@ -467,6 +467,20 @@ def _validate_inputs_and_outputs(node: "Scan", state: dace.SDFGState, sdfg: dace
                 f"{required(in_edge.data.subset).num_elements()} elements against chain 0's "
                 f"{required(first[2].data.subset).num_elements()}; chains share one scan loop."
             )
+    if segmented(node):
+        count = symbolic.simplify(node.segments)
+        if isinstance(count, sympy.Integer) and int(count) <= 0:
+            raise ValueError(f"Scan node {node.label}: ``segments`` must be positive; got {count}.")
+        length = symbolic.simplify(required(first[2].data.subset).num_elements())
+        if (
+            isinstance(count, sympy.Integer)
+            and int(count) > 0
+            and isinstance(length, sympy.Integer)
+            and int(length) % int(count) != 0
+        ):
+            raise ValueError(
+                f"Scan node {node.label}: ``segments`` must evenly divide the scan length; got {length} % {count} != 0."
+            )
     return first
 
 
@@ -599,12 +613,12 @@ def degenerate_scan_tasklet(node: "Scan", state: dace.SDFGState) -> nodes.Taskle
 
 
 def device_one_element_scan(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> dace.SDFG:
-    """:func:`degenerate_scan_tasklet` in a one-thread kernel: the operands live in device memory, which a host
+    """The one-element tasklet in a one-thread kernel: the operands live in device memory, which a host
     tasklet may not touch. A host-resident seed is copied to the device first."""
     nsdfg = dace.SDFG(f"{node.label}_one")
     seeds = nsdfg.add_state(f"{node.label}_seeds")
     kernel = nsdfg.add_state_after(seeds, f"{node.label}_kernel")
-    tasklet = degenerate_scan_tasklet(node, state)
+    tasklet = degenerate_affine_tasklet(node) if node.op is ScanOp.AFFINE else degenerate_scan_tasklet(node, state)
     kernel.add_node(tasklet)
     entry, exit_node = kernel.add_map(f"{node.label}_one", {"scan_one": "0:1"}, schedule=dtypes.ScheduleType.GPU_Device)
     for edge in state.in_edges(node) + state.out_edges(node):
@@ -1640,10 +1654,22 @@ def batched_cuda_tasklet(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG, o
     wrapper = f"__dace_scan_{kind}_{global_code_id(sdfg, state, node)}"
     params = f"const {ctype}* __sc_in, {ctype}* __sc_out, long __sc_n, long __sc_s, gpuStream_t __sc_stream"
     prototype = f"DACE_EXPORTED gpuError_t {wrapper}({params});"
+    check = ""
+    if kind == "segmented":
+        check = (
+            "    if (__sc_s <= 0 || __sc_n % __sc_s != 0) {\n"
+            "#if defined(__HIPCC__) || defined(WITH_HIP)\n"
+            "        return hipErrorInvalidValue;\n"
+            "#else\n"
+            "        return cudaErrorInvalidValue;\n"
+            "#endif\n"
+            "    }\n"
+        )
     sdfg.append_global_code(prototype + "\n")
     sdfg.append_global_code(
         f"{prototype}\n"
         f"gpuError_t {wrapper}({params}) {{\n"
+        f"{check}"
         f"    return ::dace::cuda_scan::{kind}_inclusive_{suffix}<{ctype}>("
         f"__sc_in, __sc_out, __sc_n, __sc_s, __sc_stream);\n"
         f"}}\n",
@@ -1956,7 +1982,7 @@ class ExpandCUDA(ExpandTransformation):
         if node.op is ScanOp.AFFINE:
             refuse_unsupported_affine_flags(node)
             if _is_length_one(node, state):
-                return degenerate_affine_tasklet(node)
+                return device_one_element_scan(node, state, sdfg)
             return affine_cuda_tasklet(node, state, sdfg, out_desc)
         # A widening scan is safe here exactly where the accumulator's type is pinned by an argument
         # this expansion controls. ``ExclusiveScan`` deduces ``AccumT`` from the init value, so
@@ -1978,6 +2004,16 @@ class ExpandCUDA(ExpandTransformation):
             # implementation key: a caller that asks for the GPU should not also have to know
             # the stride, and the fast-library priority lists only ever name ``CUDA``.
             return batched_cuda_tasklet(node, state, sdfg, out_desc)
+
+        for chain in range(node.chains):
+            in_edge = next(e for e in state.in_edges(node) if e.dst_conn == in_connector(chain))
+            out_edge = next(e for e in state.out_edges(node) if e.src_conn == out_connector(chain))
+            for edge in (in_edge, out_edge):
+                if any(not symbolic.equal_valued(1, step) for _, _, step in required(edge.data.subset).ranges):
+                    raise NotImplementedError(
+                        f"Scan(CUDA): CUB requires unit-step input/output memlets; "
+                        f"operand {edge.data.data} has a non-unit or symbolic step."
+                    )
 
         # The chains are independent, so on the device they stay independent cub
         # launches -- the CPU-side fork/join fusion the multi-chain shape exists for

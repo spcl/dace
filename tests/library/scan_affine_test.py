@@ -317,7 +317,7 @@ def test_a_strided_affine_scan_takes_the_per_class_entry_point():
     assert "inclusive_affine_strided" in code, "strided affine scan did not take the per-class entry point"
 
 
-def build_affine_cuda_sdfg(seed_on_device: bool, stride: int = 1) -> dace.SDFG:
+def build_affine_cuda_sdfg(seed_on_device: bool | None, stride: int = 1, static_length: bool = False) -> dace.SDFG:
     """The affine scan over device-global buffers, with the seed on whichever side is asked for.
 
     The seed's side is the branch that matters: the wrapper takes it as a pointer and as a value and
@@ -326,24 +326,32 @@ def build_affine_cuda_sdfg(seed_on_device: bool, stride: int = 1) -> dace.SDFG:
     """
     from dace import dtypes
 
-    sdfg = dace.SDFG(f"affine_scan_cuda_{int(seed_on_device)}_{stride}")
+    seeded = seed_on_device is not None
+    seed_kind = "noinit" if seed_on_device is None else int(seed_on_device)
+    suffix = "_one" if static_length else ""
+    sdfg = dace.SDFG(f"affine_scan_cuda_{seed_kind}_{stride}{suffix}")
+    extent = 1 if static_length else N
+    subset = "0" if static_length else "0:N"
     for name in ("coef", "delta", "out"):
-        sdfg.add_array(name, [N], dace.float64, storage=dtypes.StorageType.GPU_Global)
+        sdfg.add_array(name, [extent], dace.float64, storage=dtypes.StorageType.GPU_Global)
     seed_storage = dtypes.StorageType.GPU_Global if seed_on_device else dtypes.StorageType.Default
-    sdfg.add_array("seed", [stride], dace.float64, storage=seed_storage)
+    if seeded:
+        sdfg.add_array("seed", [stride], dace.float64, storage=seed_storage)
     state = sdfg.add_state()
 
     node = Scan("affine", op=ScanOp.AFFINE)
     node.stride = stride
     node.implementation = "CUDA"
     node.schedule = dtypes.ScheduleType.GPU_Device
-    node.add_in_connector(INIT_CONNECTOR_NAME)
+    if seeded:
+        node.add_in_connector(INIT_CONNECTOR_NAME)
     state.add_node(node)
-    state.add_edge(state.add_read("delta"), None, node, INPUT_CONNECTOR_NAME, dace.Memlet("delta[0:N]"))
-    state.add_edge(state.add_read("coef"), None, node, COEF_CONNECTOR_NAME, dace.Memlet("coef[0:N]"))
-    seed_subset = "seed[0]" if stride == 1 else f"seed[0:{stride}]"
-    state.add_edge(state.add_read("seed"), None, node, INIT_CONNECTOR_NAME, dace.Memlet(seed_subset))
-    state.add_edge(node, OUTPUT_CONNECTOR_NAME, state.add_write("out"), None, dace.Memlet("out[0:N]"))
+    state.add_edge(state.add_read("delta"), None, node, INPUT_CONNECTOR_NAME, dace.Memlet(f"delta[{subset}]"))
+    state.add_edge(state.add_read("coef"), None, node, COEF_CONNECTOR_NAME, dace.Memlet(f"coef[{subset}]"))
+    if seeded:
+        seed_subset = "seed[0]" if stride == 1 else f"seed[0:{stride}]"
+        state.add_edge(state.add_read("seed"), None, node, INIT_CONNECTOR_NAME, dace.Memlet(seed_subset))
+    state.add_edge(node, OUTPUT_CONNECTOR_NAME, state.add_write("out"), None, dace.Memlet(f"out[{subset}]"))
     sdfg.validate()
     return sdfg
 
@@ -381,6 +389,23 @@ def test_the_cuda_affine_scan_computes_the_recurrence(seed_on_device, n):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("seed_on_device", [False, True, None], ids=["host_seed", "device_seed", "unseeded"])
+def test_the_cuda_affine_scan_of_one_static_element_runs_on_device(seed_on_device):
+    """A device operand may not reach the host tasklet; both seed placements and no seed take the device kernel."""
+    import cupy as cp
+
+    sdfg = build_affine_cuda_sdfg(seed_on_device, static_length=True)
+    out = cp.full(1, -99.0)
+    arguments: dict = {"coef": cp.asarray([3.0]), "delta": cp.asarray([0.5]), "out": out}
+    if seed_on_device is not None:
+        seed = np.array([2.0])
+        arguments["seed"] = cp.asarray(seed) if seed_on_device else seed
+    sdfg(**arguments)
+    expected = 3.0 * 2.0 + 0.5 if seed_on_device is not None else 0.5
+    assert cp.asnumpy(out)[0] == expected
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("n", [3, 17, 100003])
 # Reproducer: CPF fixes from the llr40 and scicomp prerender (f91e1cfe51)
 def test_the_cuda_affine_scan_computes_a_strided_recurrence(n):
@@ -401,13 +426,29 @@ def test_the_cuda_affine_scan_computes_a_strided_recurrence(n):
 
 
 if __name__ == "__main__":
-    test_affine_scan_matches_sequential_recurrence("CPU", 40001)
+    for implementation in ("pure", "Auto", "CPU"):
+        for n in (1, 2, 17, 40001):
+            test_affine_scan_matches_sequential_recurrence(implementation, n)
     test_affine_scan_without_init_enters_at_zero()
-    test_affine_scan_of_one_static_element()
     test_affine_scan_is_thread_count_stable_on_contracting_coefficients()
+    test_affine_scan_is_exact_on_an_expanding_coefficient()
+    test_affine_scan_is_thread_count_stable_on_an_expanding_coefficient()
+    test_affine_scan_of_one_static_element()
+    for dtype, nptype in ((dace.float32, np.float32), (dace.float64, np.float64), (dace.int64, np.int64)):
+        test_affine_scan_over_dtypes(dtype, nptype)
+    for n in (255, 256, 257, 2047, 2048, 2049):
+        test_affine_scan_across_block_boundaries(n)
+    test_affine_scan_with_growing_coefficients_is_thread_stable()
     test_affine_node_wires_the_coefficient_connector()
     test_affine_scan_refuses_a_coefficient_of_the_wrong_length()
     test_affine_scan_refuses_shapes_without_a_lowering()
+    test_a_strided_affine_scan_takes_the_per_class_entry_point()
     test_the_cuda_affine_call_is_emitted_into_the_cuda_unit()
-    test_the_cuda_affine_scan_computes_a_strided_recurrence(100003)
+    for seed_on_device in (False, True):
+        for n in (17, 4096):
+            test_the_cuda_affine_scan_computes_the_recurrence(seed_on_device, n)
+    for seed_on_device in (False, True, None):
+        test_the_cuda_affine_scan_of_one_static_element_runs_on_device(seed_on_device)
+    for n in (3, 17, 100003):
+        test_the_cuda_affine_scan_computes_a_strided_recurrence(n)
     print("ok")
