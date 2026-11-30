@@ -442,6 +442,44 @@ def test_the_fused_tap_gather_matches_numpy_on_the_gpu():
     assert np.allclose(device["out"].get(), expected, rtol=1e-12)
 
 
+def rows_in_an_enclosing_map() -> dace.SDFG:
+    """``row_then_columns`` inside an outer map over ``r``: both maps and ``T`` sit in that map's scope."""
+    sdfg = dace.SDFG("shared_axes_in_an_enclosing_map")
+    sdfg.add_array("A", [2, N, 8], dace.float64)
+    sdfg.add_array("B", [2, N], dace.float64)
+    sdfg.add_transient("T", [N, 8], dace.float64)
+    state = sdfg.add_state()
+    a, b = state.add_read("A"), state.add_write("B")
+    outer_entry, outer_exit = state.add_map("outer", {"r": "0:2"})
+    producer_entry, producer_exit = state.add_map("producer", {"i": "0:N", "k": "0:8"})
+    double = state.add_tasklet("double", {"x"}, {"y"}, "y = x * 2.0")
+    t = state.add_access("T")
+    state.add_memlet_path(a, outer_entry, producer_entry, double, dst_conn="x", memlet=dace.Memlet("A[r, i, k]"))
+    state.add_memlet_path(double, producer_exit, t, src_conn="y", memlet=dace.Memlet("T[i, k]"))
+    consumer_entry, consumer_exit = state.add_map("consumer", {"j": "0:N"})
+    add = state.add_tasklet("add", {"u", "v"}, {"w"}, "w = u + v")
+    state.add_memlet_path(t, consumer_entry, add, dst_conn="u", memlet=dace.Memlet("T[j, 4]"))
+    state.add_memlet_path(t, consumer_entry, add, dst_conn="v", memlet=dace.Memlet("T[j, 7]"))
+    state.add_memlet_path(add, consumer_exit, outer_exit, b, src_conn="w", memlet=dace.Memlet("B[r, j]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_pair_inside_an_enclosing_map_fuses_like_a_top_level_one():
+    """Reproducer: the pass only looked at top-level maps, so velocity's gathers inside the level map
+    (``__gather10_o`` ...) kept full-extent buffers beside the consumer nest they feed."""
+    sdfg = rows_in_an_enclosing_map()
+    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    (state,) = sdfg.states()
+    outer = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry) and n.map.label == "outer")
+    assert len([n for n in state.scope_children()[outer] if isinstance(n, nodes.MapEntry)]) == 1
+    a = np.random.default_rng(1).random((2, 10, 8))
+    b = np.zeros((2, 10))
+    sdfg(A=a, B=b, N=10)
+    assert np.allclose(b, 2.0 * (a[:, :, 4] + a[:, :, 7]))
+
+
 if __name__ == "__main__":
     test_a_producer_over_more_axes_fuses_as_an_inner_map()
     test_the_fused_map_drops_a_thread_block_sized_for_the_split_axes()
@@ -460,3 +498,4 @@ if __name__ == "__main__":
     test_a_data_free_table_the_consumer_reads_one_element_of_stays_apart()
     test_a_tap_gather_canonicalizes_to_no_per_particle_buffer()
     test_the_fused_tap_gather_matches_numpy_on_the_gpu()
+    test_a_pair_inside_an_enclosing_map_fuses_like_a_top_level_one()
