@@ -153,6 +153,18 @@ def test_a_conflict_resolution_that_scatters_is_not_contention():
     assert str(kernels(sdfg)[0].map.range) == before
 
 
+def test_an_update_each_iteration_owns_is_not_contention():
+    """``phi[i] += acc`` writes one element per iteration, which no other block touches: a wcr on
+    one element whose subset names a map parameter is not one shared accumulator."""
+    sdfg = straight_line(N, accumulate="b[i]")
+    for edge, parent in sdfg.all_edges_recursive():
+        if isinstance(edge.data, dace.Memlet) and edge.data.data == "b":
+            edge.data.wcr = SUM
+    before = str(kernels(sdfg)[0].map.range)
+    assert GridStrideKernels().apply_pass(sdfg, {}) is None
+    assert str(kernels(sdfg)[0].map.range) == before
+
+
 def test_a_grid_smaller_than_the_device_keeps_its_own_shape():
     """A kernel that already fits the device once has nothing to fold, so nothing is folded."""
     small = DEVICE_GRID_BLOCKS * BLOCK // 2
