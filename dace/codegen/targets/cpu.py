@@ -862,6 +862,109 @@ def written_span(desc: data.Array, subset: subsets.Subset | None, count):
     return symbolic.simplify(last + 1)
 
 
+def omp_reduction_writes(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry, map_exit: nodes.MapExit):
+    """The WCR writes through ``map_exit`` an OpenMP ``reduction(...)`` clause may take, as ``(edge into the exit,
+    edge into the accumulator, accumulator descriptor, OpenMP operator)``: conditions (a)-(d) of
+    :meth:`CPUCodeGen._collect_omp_reductions`, none of which depends on the name the accumulator is emitted as.
+    """
+    for iedge in state.in_edges(map_exit):
+        if iedge.data is None or iedge.data.wcr is None:
+            continue
+        in_conn = iedge.dst_conn
+        if not in_conn or not in_conn.startswith("IN_"):
+            continue
+        out_conn = "OUT_" + in_conn[3:]
+        out_edges = [e for e in state.out_edges(map_exit) if e.src_conn == out_conn]
+        if len(out_edges) != 1:
+            continue
+        oedge = out_edges[0]
+        # Through the exits of enclosing sequential maps: a loop over a SMALL axis around this map
+        # (``DecideCpuParallelAxes``) re-enters it per trip, and each trip is one reduction
+        while (
+            isinstance(oedge.dst, nodes.MapExit)
+            and oedge.dst.map.schedule == dtypes.ScheduleType.Sequential
+            and oedge.data.wcr is not None
+        ):
+            outer_conn = "OUT_" + oedge.dst_conn[3:]
+            outer_edges = [e for e in state.out_edges(oedge.dst) if e.src_conn == outer_conn]
+            if len(outer_edges) != 1:
+                break
+            oedge = outer_edges[0]
+        if not isinstance(oedge.dst, nodes.AccessNode):
+            continue
+        desc = sdfg.arrays.get(oedge.dst.data)
+        if desc is None:
+            continue
+        # A persistent accumulator is a state-struct member (``__state->x``), which is no ``reduction(...)``
+        # lvalue: an array is named by a local pointer bound around the map (:meth:`_bind_reduction_aliases`) in
+        # the clause and the body. A persistent scalar, and an External accumulator (the caller's), stay atomic.
+        if desc.lifetime == dtypes.AllocationLifetime.External or (
+            desc.lifetime == dtypes.AllocationLifetime.Persistent and not isinstance(desc, data.Array)
+        ):
+            continue
+        # Loop-invariant subset (independent of THIS map's iter variables): the WCR
+        # accumulates into the same region every iteration -- a genuine reduction over
+        # this map. A param-dependent subset is a scatter, not a reduction: atomic path.
+        if iedge.data.subset is not None:
+            map_param_set = set(map_entry.map.params)
+            if any(s in map_param_set for s in (str(x) for x in iedge.data.subset.free_symbols)):
+                continue
+        redtype = operations.detect_reduction_type(iedge.data.wcr)
+        op_str = _REDUCTION_TO_OMP_OP.get(redtype)
+        if op_str is None:
+            continue
+        # A reduction clause privatizes the target per thread, identity-initialized, for
+        # the whole region. If the map body also READS the accumulator, those reads see
+        # the private identity instead of the shared value -- silently wrong, and for a
+        # Scalar exactly as for an array section. polybench ``trisolv``: the
+        # forward-substitution map reduces into ``x[i]`` but also reads ``x[j]`` (j < i);
+        # a whole-``x`` reduction makes every ``x[j]`` read ``0``, dropping the sum
+        # (``x[i]=b[i]/L[i,i]``). A sound reduction is a WRITE-ONLY accumulate; if the
+        # container is also read, fall through to the (correct, contended) atomic path.
+        # EMPTY memlets are excluded: an empty edge orders the map after a producer and
+        # reads nothing, so it cannot observe the privatized copy. Counting one as a read
+        # costs the clause and drops the map onto the atomic path -- measured at 2662 ms
+        # against 40 ms on tsvc s319, whose seed ``sum_val = 0`` is held in front of the
+        # accumulating map by exactly such an edge.
+        # A View accumulator privatizes the memory it views: a read of the viewed array counts too.
+        viewed = sdutils.get_last_view_node(state, oedge.dst) if isinstance(desc, data.View) else None
+        accumulator_names = {oedge.dst.data} | ({viewed.data} if viewed is not None else set())
+        if any(
+            isinstance(e.src, nodes.AccessNode)
+            and e.src.data in accumulator_names
+            and e.data is not None
+            and not e.data.is_empty()
+            for e in state.in_edges(map_entry)
+        ):
+            continue
+        yield iedge, oedge, desc, op_str
+
+
+def array_section(
+    state: SDFGState,
+    map_entry: nodes.MapEntry,
+    iedge: MultiConnectorEdge[mmlt.Memlet],
+    oedge: MultiConnectorEdge[mmlt.Memlet],
+    desc: data.Data,
+) -> tuple[symbolic.SymbolicType, symbolic.SymbolicType] | None:
+    """``(element count, written span)`` of the OpenMP array section ``A[0:span]`` (``A[0:count]`` when the array
+    is reduced through two spans) that reduces the write ``iedge`` of :func:`omp_reduction_writes` into ``desc``;
+    ``None`` when the accumulator takes atomics instead."""
+    count = _contiguous_element_count(desc)
+    if count is None:
+        return None
+    length = written_span(desc, oedge.data.get_dst_subset(oedge, state), count)
+    # A section sized by the iteration space costs every thread a copy of it (scatter_accum_dup's
+    # ``bins[ip[i]] += src[i]``: 96 copies of ``LEN_1D`` doubles past any memory cap); atomics instead.
+    if symbolic.symlist(length).keys() & map_entry.map.range.free_symbols:
+        return None
+    # A CPF unit's scatter (rows known only at run time) takes per-element atomics, not a whole-array
+    # copy per thread; a complex element, which no one host atomic updates, keeps the clause
+    if cpf_lowering.standalone() and iedge.data.dynamic and desc.dtype not in _COMPLEX_TYPES:
+        return None
+    return count, length
+
+
 def one_section_per_array(clauses: list[tuple], whole_targets: dict[str, str]) -> list[tuple]:
     """``clauses`` with one section per array: OpenMP refuses an array in two reduction clauses, so an
     array reduced through two different spans falls back to its whole buffer."""
@@ -1001,6 +1104,8 @@ class CPUCodeGen(TargetCodeGenerator):
         #: Per-SDFG "may be written" sets, for :meth:`standalone_readonly`. Keyed by id because a
         #: descriptor set is asked for once per pointer connector and the walk behind it is not free.
         self._standalone_mutated: dict[int, set[str]] = {}
+        #: Per-SDFG :meth:`reduction_section_symbols`, keyed by id like the free-symbol cache of the frame.
+        self._section_symbols: dict[int, tuple[SDFG, frozenset[str]]] = {}
         # Root SDFG, kept for get_generated_codeobjects (which runs after frame codegen and has no
         # SDFG argument), mirroring the CUDA target's ``_global_sdfg``.
         self._global_sdfg: SDFG = sdfg
@@ -3195,6 +3300,45 @@ class CPUCodeGen(TargetCodeGenerator):
             self.nested_sdfg_fingerprints_counted = True
         return self.nested_sdfg_fingerprint_counts.get(nested_sdfg_fingerprint(nsdfg), 0) != 1
 
+    def nsdfg_symbols(self, nsdfg: SDFG) -> frozenset[str]:
+        """The symbols of ``nsdfg`` its function takes (header and call): those its code uses, and those its
+        OpenMP array-section reduction clauses spell (:meth:`reduction_section_symbols`)."""
+        return self._frame.free_symbols(nsdfg, keep_defined_in_mapping=True) | self.reduction_section_symbols(nsdfg)
+
+    def reduction_section_symbols(self, sdfg: SDFG) -> frozenset[str]:
+        """Symbols of ``sdfg`` that the OpenMP array-section reduction clauses in it, or in the SDFGs it nests, spell.
+
+        A section is often the whole accumulator, ``A[0:n]``, and ``n`` the extent of an argument array, which the
+        used symbols leave out: the code passes the array's pointer, never its extent. A nested SDFG holding such a
+        clause (the body of a ``HoistParallelRegion`` thread team) must take ``n`` too, or the clause names an
+        undeclared symbol. The scan applies the clause's structural conditions (:func:`omp_reduction_writes`,
+        :func:`array_section`), so a clause the map then drops costs at most one unused argument.
+        """
+        cached = self._section_symbols.get(id(sdfg))
+        if cached is not None and cached[0] is sdfg:
+            return cached[1]
+        sections = emits_tree_reductions(self.experimental_codegen) and array_reductions_enabled(sdfg)
+        result: set[str] = set()
+        for state in sdfg.states():
+            for node in state.nodes():
+                if isinstance(node, nodes.NestedSDFG):
+                    inner = self.reduction_section_symbols(node.sdfg)
+                    for name in inner & node.symbol_mapping.keys():
+                        result |= symbolic.symlist(node.symbol_mapping[name]).keys()
+                elif (
+                    sections
+                    and isinstance(node, nodes.MapExit)
+                    and node.map.schedule == dtypes.ScheduleType.CPU_Multicore
+                ):
+                    entry = state.entry_node(node)
+                    for iedge, oedge, desc, _ in omp_reduction_writes(sdfg, state, entry, node):
+                        section = array_section(state, entry, iedge, oedge, desc)
+                        if section is not None:
+                            result |= symbolic.symlist(section).keys()
+        frozen = frozenset(result)
+        self._section_symbols[id(sdfg)] = (sdfg, frozen)
+        return frozen
+
     def generate_nsdfg_header(self, sdfg, cfg, state, state_id, node, memlet_references, sdfg_label, state_struct=True):
         arguments = []
 
@@ -3229,7 +3373,7 @@ class CPUCodeGen(TargetCodeGenerator):
         arguments += [
             f"{atype} {restrict} {aname}" for (atype, aname, _), restrict in zip(memlet_references, restrict_args)
         ]
-        fsyms = self._frame.free_symbols(node.sdfg, keep_defined_in_mapping=True)
+        fsyms = self.nsdfg_symbols(node.sdfg)
         arguments += [
             f"{self.nsdfg_symbol_argument(node.sdfg.symbols[aname], aname)}"
             for aname in sorted(node.symbol_mapping.keys())
@@ -3244,7 +3388,7 @@ class CPUCodeGen(TargetCodeGenerator):
             state_struct = False  # matches generate_nsdfg_header, which drops the parameter
         if state_struct:
             prepend = ["__state"]
-        fsyms = self._frame.free_symbols(node.sdfg, keep_defined_in_mapping=True)
+        fsyms = self.nsdfg_symbols(node.sdfg)
         args = ", ".join(
             prepend
             + [argval for _, _, argval in memlet_references]
@@ -3837,78 +3981,8 @@ class CPUCodeGen(TargetCodeGenerator):
         covered: collections.Counter[str] = collections.Counter()
         written_as: dict[str, str] = {}
         # The reduction targets reachable from the map scope.
-        for iedge in state.in_edges(map_exit):
-            if iedge.data is None or iedge.data.wcr is None:
-                continue
-            in_conn = iedge.dst_conn
-            if not in_conn or not in_conn.startswith("IN_"):
-                continue
-            out_conn = "OUT_" + in_conn[3:]
-            out_edges = [e for e in state.out_edges(map_exit) if e.src_conn == out_conn]
-            if len(out_edges) != 1:
-                continue
-            oedge = out_edges[0]
-            # Through the exits of enclosing sequential maps: a loop over a SMALL axis around this map
-            # (``DecideCpuParallelAxes``) re-enters it per trip, and each trip is one reduction
-            while (
-                isinstance(oedge.dst, nodes.MapExit)
-                and oedge.dst.map.schedule == dtypes.ScheduleType.Sequential
-                and oedge.data.wcr is not None
-            ):
-                outer_conn = "OUT_" + oedge.dst_conn[3:]
-                outer_edges = [e for e in state.out_edges(oedge.dst) if e.src_conn == outer_conn]
-                if len(outer_edges) != 1:
-                    break
-                oedge = outer_edges[0]
-            if not isinstance(oedge.dst, nodes.AccessNode):
-                continue
-            desc = sdfg.arrays.get(oedge.dst.data)
-            if desc is None:
-                continue
-            # A persistent accumulator is a state-struct member (``__state->x``), which is no ``reduction(...)``
-            # lvalue: an array is named by a local pointer bound around the map (:meth:`_bind_reduction_aliases`) in
-            # the clause and the body. A persistent scalar, and an External accumulator (the caller's), stay atomic.
-            if desc.lifetime == dtypes.AllocationLifetime.External or (
-                desc.lifetime == dtypes.AllocationLifetime.Persistent and not isinstance(desc, data.Array)
-            ):
-                continue
-            # Loop-invariant subset (independent of THIS map's iter variables): the WCR
-            # accumulates into the same region every iteration -- a genuine reduction over
-            # this map. A param-dependent subset is a scatter, not a reduction: atomic path.
-            if iedge.data.subset is not None:
-                map_param_set = set(map_entry.map.params)
-                if any(s in map_param_set for s in (str(x) for x in iedge.data.subset.free_symbols)):
-                    continue
-            redtype = operations.detect_reduction_type(iedge.data.wcr)
-            op_str = _REDUCTION_TO_OMP_OP.get(redtype)
-            if op_str is None:
-                continue
+        for iedge, oedge, desc, op_str in omp_reduction_writes(sdfg, state, map_entry, map_exit):
             var_name = reduction_alias(sdfg, oedge.dst.data) or self.ptr(oedge.dst.data, desc, sdfg)
-
-            # A reduction clause privatizes the target per thread, identity-initialized, for
-            # the whole region. If the map body also READS the accumulator, those reads see
-            # the private identity instead of the shared value -- silently wrong, and for a
-            # Scalar exactly as for an array section. polybench ``trisolv``: the
-            # forward-substitution map reduces into ``x[i]`` but also reads ``x[j]`` (j < i);
-            # a whole-``x`` reduction makes every ``x[j]`` read ``0``, dropping the sum
-            # (``x[i]=b[i]/L[i,i]``). A sound reduction is a WRITE-ONLY accumulate; if the
-            # container is also read, fall through to the (correct, contended) atomic path.
-            # EMPTY memlets are excluded: an empty edge orders the map after a producer and
-            # reads nothing, so it cannot observe the privatized copy. Counting one as a read
-            # costs the clause and drops the map onto the atomic path -- measured at 2662 ms
-            # against 40 ms on tsvc s319, whose seed ``sum_val = 0`` is held in front of the
-            # accumulating map by exactly such an edge.
-            # A View accumulator privatizes the memory it views: a read of the viewed array counts too.
-            viewed = sdutils.get_last_view_node(state, oedge.dst) if isinstance(desc, data.View) else None
-            accumulator_names = {oedge.dst.data} | ({viewed.data} if viewed is not None else set())
-            if any(
-                isinstance(e.src, nodes.AccessNode)
-                and e.src.data in accumulator_names
-                and e.data is not None
-                and not e.data.is_empty()
-                for e in state.in_edges(map_entry)
-            ):
-                continue
             # A true Scalar is always eligible for a plain ``reduction(op:var)`` clause
             # (the pre-existing, flag-independent behavior). A whole contiguous Array
             # buffer is eligible for an array-section clause ``reduction(op:A[0:n])`` ONLY
@@ -3931,18 +4005,10 @@ class CPUCodeGen(TargetCodeGenerator):
                 # a provably contiguous buffer is eligible, anything else falls through to the atomic
                 # path. The section is the written span, not the buffer: ``sum[0]`` of a length-N
                 # array reduced as ``sum[0:N]`` gives every thread N private elements (tsvc s311).
-                count = _contiguous_element_count(desc)
-                if count is None:
+                section = array_section(state, map_entry, iedge, oedge, desc)
+                if section is None:
                     continue
-                length = written_span(desc, oedge.data.get_dst_subset(oedge, state), count)
-                # A section sized by the iteration space costs every thread a copy of it (scatter_accum_dup's
-                # ``bins[ip[i]] += src[i]``: 96 copies of ``LEN_1D`` doubles past any memory cap); atomics instead.
-                if symbolic.symlist(length).keys() & map_entry.map.range.free_symbols:
-                    continue
-                # A CPF unit's scatter (rows known only at run time) takes per-element atomics, not a whole-array
-                # copy per thread; a complex element, which no one host atomic updates, keeps the clause
-                if cpf_lowering.standalone() and iedge.data.dynamic and desc.dtype not in _COMPLEX_TYPES:
-                    continue
+                count, length = section
                 clause_target = "%s[0:%s]" % (var_name, cpp.sym2cpp(length))
                 whole_targets[oedge.dst.data] = "%s[0:%s]" % (var_name, cpp.sym2cpp(count))
             else:
