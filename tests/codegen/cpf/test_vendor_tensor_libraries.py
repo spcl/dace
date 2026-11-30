@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """CPF lowers tensor operations to their libraries on the host, named on ``Rendering.libraries``: contractions to
-TBLIS, transposes to HPTT, the small products finalize inlines to LIBXSMM (the last two in C++ units: HPTT's header
-and DaCe's LIBXSMM wrapper are C++).
+TBLIS, transposes to HPTT, the small products finalize inlines to LIBXSMM. A C unit declares HPTT's C interface
+itself (``hptt.h`` is C++) and calls LIBXSMM through a C spelling of DaCe's ``SmallGemm`` wrapper.
 
 A C unit includes TBLIS where this machine's TBLIS headers compile as strict C (:func:`~dace.codegen.cpf.c_unit_includes`;
 a runtime locking with POSIX spinlocks does not); otherwise an ``Einsum`` keeps ``specialize`` and a ``TensorDot``
@@ -104,14 +104,15 @@ def permute_tensor(a: dace.float64[N, 6, 5], b: dace.float64[5, N, 6]):
 
 @pytest.mark.parametrize("program", [transpose_matrix, permute_tensor])
 @pytest.mark.parametrize("language", ["c++", "c"])
-def test_a_transpose_renders_as_hptt_in_cpp(program, language: str):
+def test_a_transpose_renders_as_hptt(program, language: str):
+    # Reproducer: a C form transposed in loops, hptt.h being C++ only
     if not HPTT.is_installed():
         pytest.skip("HPTT is not installed here; the ault judge image has it")
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = f"cpf_{program.name}_{'c' if language == 'c' else 'cpp'}"
     rendering = render(sdfg, language=language)
-    assert ("dTensorTranspose(" in rendering.code) is (language == "c++"), rendering.code
-    assert ("hptt" in rendering.libraries) is (language == "c++"), rendering.libraries
+    assert "dTensorTranspose(" in rendering.code, rendering.code
+    assert "hptt" in rendering.libraries, rendering.libraries
     assert "omatcopy" not in rendering.code
     rng = np.random.default_rng(2)
     a = rng.random((SIZE, *sdfg.arrays["a"].shape[1:]))
@@ -127,7 +128,8 @@ def small_product(a: dace.float64[4, 5], b: dace.float64[5, 3], c: dace.float64[
 
 
 @pytest.mark.parametrize("language", ["c++", "c"])
-def test_a_small_product_finalize_inlines_renders_as_libxsmm_in_cpp(language: str):
+def test_a_small_product_finalize_inlines_renders_as_libxsmm(language: str):
+    # Reproducer: a C form kept the inlined loops, DaCe's LIBXSMM wrapper being C++
     if not LIBXSMM.is_installed():
         pytest.skip("LIBXSMM is not installed here; the ault judge image has it")
     sdfg = small_product.to_sdfg(simplify=True)
@@ -137,8 +139,9 @@ def test_a_small_product_finalize_inlines_renders_as_libxsmm_in_cpp(language: st
         if isinstance(node, Gemm):
             node.implementation = "rowwise"
     rendering = render(sdfg, language=language)
-    assert ("libxsmm" in rendering.libraries) is (language == "c++"), rendering.libraries
-    assert ("SmallGemm<double>" in rendering.code) is (language == "c++"), rendering.code
+    assert "libxsmm" in rendering.libraries, rendering.libraries
+    call = "SmallGemm<double>" if language == "c++" else "cpf_small_dgemm_run("
+    assert call in rendering.code, rendering.code
     rng = np.random.default_rng(3)
     a, b = rng.random((4, 5)), rng.random((5, 3))
     arguments = {"a": a, "b": b, "c": np.zeros((4, 3))}
@@ -186,16 +189,20 @@ def test_a_transpose_finalize_keeps_in_thread_stays_in_thread_inside_a_parallel_
     np.testing.assert_array_equal(arguments["c"], np.swapaxes(a, 1, 2))
 
 
-def test_a_product_finalize_gave_libxsmm_inside_a_parallel_map_keeps_it():
+@pytest.mark.parametrize("language", ["c++", "c"])
+def test_a_product_finalize_gave_libxsmm_inside_a_parallel_map_keeps_it(language: str):
     if not LIBXSMM.is_installed():
         pytest.skip("LIBXSMM is not installed here; the ault judge image has it")
-    sdfg = in_parallel_map("cpf_gemm_in_map", Gemm("g", alpha=1.0, beta=0.0), "LIBXSMM")
-    rendering = render(sdfg, language="c++")
-    assert "SmallGemm<double>" in rendering.code and "libxsmm" in rendering.libraries, rendering.code
+    sdfg = in_parallel_map(
+        f"cpf_gemm_in_map_{'c' if language == 'c' else 'cpp'}", Gemm("g", alpha=1.0, beta=0.0), "LIBXSMM"
+    )
+    rendering = render(sdfg, language=language)
+    call = "SmallGemm<double>" if language == "c++" else "cpf_small_dgemm_run("
+    assert call in rendering.code and "libxsmm" in rendering.libraries, rendering.code
     rng = np.random.default_rng(5)
     a, x = rng.random((SIZE, 4, 5)), rng.random((SIZE, 5, 3))
     arguments = {"a": a, "x": x, "c": np.zeros((SIZE, 4, 3)), "N": SIZE}
-    run(rendering, sdfg, arguments, "c++")
+    run(rendering, sdfg, arguments, language)
     np.testing.assert_allclose(arguments["c"], a @ x, rtol=1e-12)
 
 
@@ -204,7 +211,8 @@ if __name__ == "__main__":
         test_a_stacked_accumulation_renders_as_tblis_where_the_unit_can_include_it(lang)
         test_a_tensordot_renders_as_tblis_or_else_a_blas_gemm(lang)
         for prog in (transpose_matrix, permute_tensor):
-            test_a_transpose_renders_as_hptt_in_cpp(prog, lang)
-        test_a_small_product_finalize_inlines_renders_as_libxsmm_in_cpp(lang)
+            test_a_transpose_renders_as_hptt(prog, lang)
+        test_a_small_product_finalize_inlines_renders_as_libxsmm(lang)
     test_a_transpose_finalize_keeps_in_thread_stays_in_thread_inside_a_parallel_map()
-    test_a_product_finalize_gave_libxsmm_inside_a_parallel_map_keeps_it()
+    for lang in ("c++", "c"):
+        test_a_product_finalize_gave_libxsmm_inside_a_parallel_map_keeps_it(lang)

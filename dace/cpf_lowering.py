@@ -4809,8 +4809,8 @@ class VendorLibrary(NamedTuple):
     wrapper: str = ""
     #: The :data:`VENDOR_FAMILIES` whose calls say a unit uses this library.
     families: tuple[str, ...] = ()
-    #: Whether its expansions have a C spelling; without one, only C++ units call the library.
-    c_expansion: bool = True
+    #: File-scope definitions only a C unit carries (a C spelling of what the C++ wrapper or header provides).
+    c_definitions: str = ""
 
     def link_tokens(self, code: str) -> tuple[str, ...]:
         """The link-line tokens of a unit whose text is ``code``."""
@@ -4895,6 +4895,74 @@ def libxsmm_link(code: str) -> tuple[str, ...]:
     return root_link("LIBXSMM_ROOT", ("-lxsmm",)) + openblas_link(code)
 
 
+#: :class:`dace::blas::SmallGemm` (``dace_libxsmm.h``) in C, per real type: a plan dispatches the LIBXSMM kernel of
+#: one shape once, packing a transposed operand of at most ``CPF_SMALL_GEMM_PACK`` elements; a shape past the
+#: kernel bound or coefficients no kernel has take the CBLAS call. C units' LIBXSMM expansions call it.
+LIBXSMM_C_DEFINITIONS = "\n".join(
+    f"""\
+typedef struct {{
+    char ta, tb;
+    libxsmm_blasint m, n, k, lda, ldb, ldc;
+    {t} alpha, beta;
+    libxsmm_gemmfunction kernel;
+}} cpf_small_{c}gemm;
+
+static inline cpf_small_{c}gemm cpf_small_{c}gemm_plan(char ta, char tb, libxsmm_blasint m, libxsmm_blasint n,
+        libxsmm_blasint k, libxsmm_blasint lda, libxsmm_blasint ldb, libxsmm_blasint ldc, {t} alpha, {t} beta) {{
+    cpf_small_{c}gemm plan = {{ta, tb, m, n, k, lda, ldb, ldc, alpha, beta, NULL}};
+    const int pack_a = ta != 'N', pack_b = tb != 'N';
+    if (alpha != 1 || (beta != 0 && beta != 1) || m < 1 || n < 1 || k < 1 || (int64_t)m * n * k > 64 * 64 * 64 ||
+        (pack_a && (int64_t)m * k > 1024) || (pack_b && (int64_t)k * n > 1024)) {{
+        return plan;
+    }}
+    plan.kernel = libxsmm_dispatch_gemm(
+        libxsmm_create_gemm_shape(m, n, k, pack_a ? m : lda, pack_b ? k : ldb, ldc, {type_}, {type_}, {type_}, {type_}),
+        beta == 0 ? LIBXSMM_GEMM_FLAG_BETA_0 : LIBXSMM_GEMM_FLAG_NONE, LIBXSMM_GEMM_PREFETCH_NONE);
+    return plan;
+}}
+
+// ``c = alpha * op(a) * op(b) + beta * c``, column-major.
+static inline void cpf_small_{c}gemm_run(const cpf_small_{c}gemm *g, const {t} *a, const {t} *b, {t} *c) {{
+    if (g->kernel == NULL) {{
+        cblas_{c}gemm(CblasColMajor, g->ta == 'N' ? CblasNoTrans : CblasTrans, g->tb == 'N' ? CblasNoTrans : CblasTrans,
+                    g->m, g->n, g->k, g->alpha, a, g->lda, b, g->ldb, g->beta, c, g->ldc);
+        return;
+    }}
+    {t} packed_a[1024], packed_b[1024];
+    if (g->ta != 'N') {{
+        for (libxsmm_blasint l = 0; l < g->k; ++l)
+            for (libxsmm_blasint i = 0; i < g->m; ++i) packed_a[i + l * g->m] = a[l + i * g->lda];
+        a = packed_a;
+    }}
+    if (g->tb != 'N') {{
+        for (libxsmm_blasint j = 0; j < g->n; ++j)
+            for (libxsmm_blasint l = 0; l < g->k; ++l) packed_b[l + j * g->k] = b[j + l * g->ldb];
+        b = packed_b;
+    }}
+    libxsmm_gemm_param args;
+    args.a.primary = (void *)a;
+    args.b.primary = (void *)b;
+    args.c.primary = c;
+    g->kernel(&args);
+}}
+"""
+    for c, t, type_ in (("d", "double", "LIBXSMM_DATATYPE_F64"), ("s", "float", "LIBXSMM_DATATYPE_F32"))
+)
+
+#: HPTT's C interface (``hptt.h`` is C++ throughout): what a C unit declares in place of the header.
+HPTT_C_DECLARATIONS = "\n".join(
+    f"void {c}TensorTranspose(const int *perm, const int dim, const {t} alpha, {conj}const {t} *A, const int *sizeA,\n"
+    f"    const int *outerSizeA, const {t} beta, {t} *B, const int *outerSizeB, const int numThreads,\n"
+    "    const int useRowMajor);"
+    for c, t, conj in (
+        ("s", "float", ""),
+        ("d", "double", ""),
+        ("c", "float _Complex", "bool conjA, "),
+        ("z", "double _Complex", "bool conjA, "),
+    )
+)
+
+
 #: The FFT expansions' plan cache (``dace::fft::Plans``); a C unit plans per call instead (``fftw3_call``).
 FFT_PLANS_WRAPPER = "libraries/fft/include/dace_fft.h"
 
@@ -4910,15 +4978,22 @@ VENDOR_LIBRARIES: dict[str, VendorLibrary] = {
     ),
     # A C++ unit reaches the C interface through ``using namespace tblis`` in the call itself.
     "TBLIS": VendorLibrary(("<tblis/tblis.h>",), tblis_link, families=("tblis",)),
-    # Its expansions call through DaCe's C++ wrapper (``SmallGemm``), which has no C spelling
+    # A C++ unit calls through DaCe's wrapper (``SmallGemm``), a C unit through its C spelling
     "LIBXSMM": VendorLibrary(
         ("<libxsmm/libxsmm.h>", "<cblas.h>"),
         libxsmm_link,
         wrapper="libraries/blas/include/dace_libxsmm.h",
         families=("libxsmm", "blas"),
-        c_expansion=False,
+        c_definitions=LIBXSMM_C_DEFINITIONS,
     ),
-    "HPTT": VendorLibrary(("<hptt.h>",), lambda code: root_link("HPTT_ROOT", ("-lhptt",)), families=("hptt",)),
+    # ``hptt.h`` is C++ throughout; a C unit declares the library's C interface itself
+    "HPTT": VendorLibrary(
+        (),
+        lambda code: root_link("HPTT_ROOT", ("-lhptt",)),
+        cxx_headers=("<hptt.h>",),
+        families=("hptt",),
+        c_definitions=HPTT_C_DECLARATIONS,
+    ),
     "cuBLAS": VendorLibrary((), ("-lcublas",), wrapper="libraries/blas/include/dace_cublas.h", families=("cublas",)),
     "cuSolverDn": VendorLibrary(
         (), ("-lcusolver",), wrapper="libraries/lapack/include/dace_cusolverdn.h", families=("cusolver",)
@@ -5089,7 +5164,8 @@ VENDOR_NAMES: dict[str, "re.Pattern"] = {
     "lapack": re.compile(r"\b(?:LAPACKE_\w+|LAPACK_(?:ROW|COL)_MAJOR|lapack_(?:int|complex_\w+))\b"),
     "fftw": re.compile(r"\bfftwf?_\w+"),
     "tblis": re.compile(r"\btblis_\w+"),
-    "libxsmm": re.compile(r"\b(?:libxsmm_|LIBXSMM_)\w+"),
+    # ``cpf_small_?gemm``: a C unit's calls into the C spelling of DaCe's wrapper
+    "libxsmm": re.compile(r"\b(?:libxsmm_|LIBXSMM_|cpf_small_[sd]gemm)\w*"),
     "hptt": re.compile(r"\b[sdcz]TensorTranspose\b"),
     "cublas": re.compile(r"\b(?:cublas|CUBLAS_)\w+"),
     "cusolver": re.compile(r"\b(?:cusolver|CUSOLVER_)\w+"),

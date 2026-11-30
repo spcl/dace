@@ -15,7 +15,7 @@ from dace.libraries.linalg.nodes.ttranspose import ExpandHPTT
     "dtype, call",
     [
         (dace.float64, "dTensorTranspose(perm, 2, 1, _inp_tensor"),
-        (dace.complex128, "zTensorTranspose(perm, 2, 1, false, reinterpret_cast<const double _Complex*>(_inp_tensor)"),
+        (dace.complex128, "zTensorTranspose(perm, 2, 1, false, (const double _Complex*)(_inp_tensor)"),
     ],
 )
 def test_an_hptt_call_matches_the_signature_of_its_type(dtype, call):
@@ -215,7 +215,7 @@ def test_a_transpose_between_two_host_storages_validates():
 if __name__ == "__main__":
     test_an_hptt_call_matches_the_signature_of_its_type(dace.float64, "dTensorTranspose(perm, 2, 1, _inp_tensor")
     test_an_hptt_call_matches_the_signature_of_its_type(
-        dace.complex128, "zTensorTranspose(perm, 2, 1, false, reinterpret_cast<const double _Complex*>(_inp_tensor)"
+        dace.complex128, "zTensorTranspose(perm, 2, 1, false, (const double _Complex*)(_inp_tensor)"
     )
     if "HPTT_ROOT" in os.environ:
         test_a_complex_hptt_transpose_compiles_and_matches_numpy()

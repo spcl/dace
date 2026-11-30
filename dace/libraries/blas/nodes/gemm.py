@@ -9,7 +9,7 @@ import numpy as np
 
 import dace.library
 import dace.sdfg.nodes
-from dace import SDFG, SDFGState, dtypes, properties
+from dace import SDFG, SDFGState, cpf_lowering, dtypes, properties
 from dace import data as dt
 from dace import memlet as mm
 from dace.frontend.common import op_repository as oprepo
@@ -874,10 +874,17 @@ class ExpandGemmLIBXSMM(ExpandTransformation):
         code = _cblas_coeff("__alpha", "_alpha", node.alpha, scalars.get("_alpha"), dtype) + _cblas_coeff(
             "__beta", "_beta", node.beta, scalars.get("_beta"), dtype
         )
-        code += (
-            "dace::blas::SmallGemm<{dtype}>('{ta}', '{tb}', {M}, {N}, {K}, {lda}, {ldb}, {ldc}, __alpha, __beta)"
-            "({x}, {y}, _c);"
-        ).format_map(opt)
+        if cpf_lowering.standalone_c():
+            # The C spelling of the wrapper (``cpf_lowering.LIBXSMM_C_DEFINITIONS``)
+            code += (
+                "const cpf_small_{c}gemm __plan = cpf_small_{c}gemm_plan('{ta}', '{tb}', {M}, {N}, {K}, {lda}, {ldb}, "
+                "{ldc}, __alpha, __beta);\ncpf_small_{c}gemm_run(&__plan, {x}, {y}, _c);"
+            ).format_map({**opt, "c": func[0]})
+        else:
+            code += (
+                "dace::blas::SmallGemm<{dtype}>('{ta}', '{tb}', {M}, {N}, {K}, {lda}, {ldb}, {ldc}, __alpha, __beta)"
+                "({x}, {y}, _c);"
+            ).format_map(opt)
         return dace.sdfg.nodes.Tasklet(
             node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
         )

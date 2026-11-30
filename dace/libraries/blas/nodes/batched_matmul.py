@@ -5,8 +5,8 @@ from copy import deepcopy as dc
 
 import dace.library
 import dace.sdfg.nodes
+from dace import cpf_lowering, dtypes, properties
 from dace import data as dt
-from dace import dtypes, properties
 from dace import memlet as mm
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
@@ -623,7 +623,17 @@ class ExpandBatchedMatMulLIBXSMM(ExpandTransformation):
         opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, cdesc.dtype.ctype, func)
         shared = shares_out_batch(node, state, sdfg)
         opt["pragma"] = "#pragma omp parallel for\n        " if shared else ""
-        code = """
+        if cpf_lowering.standalone_c():
+            # The C spelling of the wrapper (``cpf_lowering.LIBXSMM_C_DEFINITIONS``), planned once per batch too
+            code = """
+        const cpf_small_{c}gemm __gemm = cpf_small_{c}gemm_plan('{ta}', '{tb}', {M}, {N}, {K}, {lda}, {ldb}, {ldc},
+            {alpha}, {beta});
+        {pragma}for (int64_t __ib = 0; __ib < {BATCH}; ++__ib) {{
+            cpf_small_{c}gemm_run(&__gemm, (({dtype}*){x}) + __ib*{stride_a}, (({dtype}*){y}) + __ib*{stride_b},
+                   (({dtype}*)_c) + __ib*{stride_c});
+        }}""".format_map({**opt, "c": func[0]})
+        else:
+            code = """
         const dace::blas::SmallGemm<{dtype}> __gemm('{ta}', '{tb}', {M}, {N}, {K}, {lda}, {ldb}, {ldc}, {alpha}, {beta});
         {pragma}for (int64_t __ib = 0; __ib < {BATCH}; ++__ib) {{
             __gemm((({dtype}*){x}) + __ib*{stride_a}, (({dtype}*){y}) + __ib*{stride_b},

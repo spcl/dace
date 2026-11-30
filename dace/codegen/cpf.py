@@ -607,11 +607,7 @@ def dialect_vendor_implementations(node: nodes.LibraryNode, state: SDFGState) ->
     """:func:`host_vendor_implementations` the active dialect's unit can include, TBLIS only over the types it
     contracts (a complex ``TensorDot`` keeps its own lowering)."""
     in_c = cpf_lowering.active_dialect() is cpf_lowering.Dialect.STANDALONE_C
-    excluded = {
-        impl
-        for impl in host_vendor_implementations()
-        if in_c and not (cpf_lowering.VENDOR_LIBRARIES[impl].c_expansion and c_unit_includes(impl))
-    }
+    excluded = {impl for impl in host_vendor_implementations() if in_c and not c_unit_includes(impl)}
     excluded |= VENDOR_EXCLUDED_NODES.get(type(node).__name__, frozenset())
     if not real_operands(node, state):
         excluded = {*excluded, "TBLIS"}
@@ -1720,9 +1716,12 @@ def preamble(
         lines.append("// Functions the DaCe runtime headers would otherwise provide.")
         lines.extend(definitions)
     for vendor in vendors:
-        if vendor.definitions:
+        definitions = vendor.definitions
+        if dialect is cpf_lowering.Dialect.STANDALONE_C and vendor.c_definitions:
+            definitions = f"{definitions}\n{vendor.c_definitions}".strip("\n")
+        if definitions:
             lines.append("")
-            lines.append(vendor.definitions.rstrip("\n"))
+            lines.append(definitions.rstrip("\n"))
     for wrapper in filter(None, wrappers):
         lines.append("")
         lines.append("// DaCe's wrapper of the vendor library, which the library calls below go through.")

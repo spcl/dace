@@ -233,8 +233,9 @@ class ExpandHPTT(ExpandTransformation):
             edge.dst_conn = inp
         for edge in parent_state.out_edges_by_connector(node, "_out_tensor"):
             edge.src_conn = out
-        inp_arg = f"reinterpret_cast<const {ctype}*>({inp})" if ctype else inp
-        out_arg = f"reinterpret_cast<{ctype}*>({out})" if ctype else out
+        # C-style casts: the call is C and C++ (a C unit declares HPTT's C interface itself)
+        inp_arg = f"(const {ctype}*)({inp})" if ctype else inp
+        out_arg = f"({ctype}*)({out})" if ctype else out
         code = f"""
             int perm[{len(inp_shape)}] = {{{axes}}};
             int size[{len(inp_shape)}] = {{{shape}}};
