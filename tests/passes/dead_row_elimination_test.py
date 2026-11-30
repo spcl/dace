@@ -3,6 +3,7 @@
 the stores a run-time index sends there."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
@@ -172,6 +173,45 @@ def test_a_fill_of_the_whole_array_stays_whole():
     assert sdfg.to_json() == before
 
 
+@pytest.mark.parametrize("through", ["assignment", "condition"])
+def test_a_row_an_interstate_edge_reads_is_kept(through: str):
+    """``t[N] = 7; c[0:N] = t[0:N]``, then ``k = t[N]`` on an interstate edge or ``if t[N] > 0`` reads row ``N``
+    outside every dataflow read: control flow reads count as the whole array."""
+    sdfg = dace.SDFG(f"rows_interstate_{through}")
+    sdfg.add_array("c", [N + 1], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_transient("t", [N + 1], dace.float64)
+    state = sdfg.add_state("init", is_start_block=True)
+    seven = state.add_tasklet("seven", {}, {"o"}, "o = 7.0")
+    state.add_edge(seven, "o", state.add_write("t"), None, dace.Memlet("t[N]"))
+    state.add_mapped_tasklet("row", {"i": "0:N"}, {}, "o = 1.0", {"o": dace.Memlet("t[i]")}, external_edges=True)
+    back = sdfg.add_state_after(state, "back")
+    back.add_nedge(back.add_read("t"), back.add_write("c"), dace.Memlet("t[0:N] -> [0:N]"))
+    store = dace.SDFGState("store")
+    if through == "assignment":
+        sdfg.add_symbol("k", dace.float64)
+        sdfg.add_node(store)
+        sdfg.add_edge(back, store, dace.InterstateEdge(assignments={"k": "t[N]"}))
+        code = "o = k"
+    else:
+        branch = ConditionalBlock("if_row")
+        sdfg.add_node(branch)
+        sdfg.add_edge(back, branch, dace.InterstateEdge())
+        body = dace.sdfg.state.ControlFlowRegion("then", sdfg=sdfg, parent=branch)
+        body.add_node(store, is_start_block=True)
+        branch.add_branch(dace.properties.CodeBlock("t[N] > 0"), body)
+        code = "o = 7.0"
+    write = store.add_tasklet("write", {}, {"o"}, code)
+    store.add_edge(write, "o", store.add_write("out"), None, dace.Memlet("out[0]"))
+    sdfg.validate()
+    before = sdfg.to_json()
+    assert DeadRowElimination().apply_pass(sdfg, {}) is None
+    assert sdfg.to_json() == before
+    out = np.zeros(1)
+    sdfg(c=np.zeros(5), out=out, N=4)
+    assert out[0] == 7.0
+
+
 if __name__ == "__main__":
     test_a_dump_row_nobody_reads_loses_its_fill_and_its_stores()
     test_a_dump_row_that_is_read_keeps_its_writes()
@@ -179,3 +219,5 @@ if __name__ == "__main__":
     test_a_map_into_rows_all_read_or_a_non_transient_is_kept()
     test_a_fill_node_fills_the_live_rows_alone()
     test_a_fill_of_the_whole_array_stays_whole()
+    test_a_row_an_interstate_edge_reads_is_kept("assignment")
+    test_a_row_an_interstate_edge_reads_is_kept("condition")
