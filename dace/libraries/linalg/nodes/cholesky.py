@@ -35,6 +35,15 @@ GPU_SOLVERS = tuple(hip_dialect.GPU_SOLVER_BLAS)
 SOLVER_BLAS = hip_dialect.GPU_SOLVER_BLAS
 
 
+def matrix_view(desc: dace.data.Array, shape: list, dims: list) -> dace.data.Array:
+    """``desc`` cut to the matrix a memlet selects: ``shape``, and the strides of the kept ``dims``."""
+    if len(desc.shape) == len(shape):
+        return desc
+    view = copy.deepcopy(desc)
+    view.set_shape(shape, strides=[desc.strides[d] for d in dims])
+    return view
+
+
 def device_solver_implementation(node, state, connector):
     """The vendor GPU solver for ``node`` when its ``connector`` operand is GPU-resident, else ``None``.
 
@@ -322,7 +331,7 @@ class Cholesky(dace.sdfg.nodes.LibraryNode):
         cols_b = shape_b[1]
 
         if len(squeezed1.size()) != 2:
-            print(str(squeezed1))
-            raise ValueError("Choleksy only supported on 2-dimensional arrays")
+            raise ValueError("Cholesky only supported on 2-dimensional arrays")
 
-        return desc_ain, shape_a, desc_bout, shape_b
+        # A matrix of a stack (``A[b, :, :]``) is the container's descriptor cut to the matrix: its own strides
+        return matrix_view(desc_ain, shape_a, sqdims1), shape_a, matrix_view(desc_bout, shape_b, sqdims2), shape_b

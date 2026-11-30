@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
 import pytest
 
@@ -38,27 +38,30 @@ def make_sdfg(implementation, dtype, storage=dace.StorageType.Default):
     return sdfg
 
 
-def test_cholesky_pure_refuses_a_slice_of_a_higher_rank_array():
-    """A connector that is a slice of a bigger array is refused, not read as if it were contiguous.
+@pytest.mark.parametrize("implementation", ["pure", "OpenBLAS"])
+def test_cholesky_factors_a_slice_of_a_higher_rank_array(implementation):
+    """A connector that is one matrix of a stack factors with the slice's own strides.
 
-    ``Cholesky.validate`` returns the caller's whole descriptor alongside a SQUEEZED shape, so the
-    slice's own strides are not recoverable in the expansion. No implementation supports this (the
-    vendor path fails with a bare ``TypeError`` about stride length); the pure one at least says
-    which connector and why.
+    Reproducer: ``Cholesky.validate`` returned the caller's whole descriptor alongside a SQUEEZED shape, so the
+    pure expansion refused the slice and the vendor path failed with a bare ``TypeError`` about stride length.
     """
     size = 5
-    sdfg = dace.SDFG("linalg_cholesky_pure_sliced")
+    sdfg = dace.SDFG(f"linalg_cholesky_{implementation}_sliced")
     sdfg.add_array("xin", [2, size, size], dace.float64)
     sdfg.add_array("xout", [2, size, size], dace.float64)
     state = sdfg.add_state("dataflow")
     node = Cholesky("cholesky", lower=True)
-    node.implementation = "pure"
+    node.implementation = implementation
     subset = "1, 0:%d, 0:%d" % (size, size)
     state.add_memlet_path(state.add_read("xin"), node, dst_conn="_a", memlet=Memlet.simple("xin", subset))
     state.add_memlet_path(node, state.add_write("xout"), src_conn="_b", memlet=Memlet.simple("xout", subset))
 
-    with pytest.raises(NotImplementedError, match="rank-2 slice of a rank-3"):
-        sdfg.expand_library_nodes()
+    x = np.random.default_rng(3).random((2, size, size))
+    a = x @ x.transpose(0, 2, 1) + size * np.eye(size)
+    out = np.zeros_like(a)
+    sdfg(xin=a.copy(), xout=out)
+    np.testing.assert_allclose(out[1], np.linalg.cholesky(a[1]), rtol=1e-12)
+    np.testing.assert_array_equal(out[0], 0)
 
 
 @pytest.mark.parametrize("lower", [True, False])

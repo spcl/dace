@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Contains linear algebra function and operator replacements.
 """
@@ -306,26 +306,75 @@ def _solve(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, op_a: str, op_b: st
     return out_arr[0]
 
 
-@oprepo.replaces("dace.linalg.cholesky")
-@oprepo.replaces("numpy.linalg.cholesky")
-def _inv(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, inp_op: str):
-
-    if not isinstance(inp_op, str) or not inp_op in sdfg.arrays.keys():
-        raise SyntaxError
-
+def add_cholesky(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, inp_op: str, lower: bool) -> str:
+    """Add a ``Cholesky`` node over ``inp_op`` and return the name of its factor: the ``lower`` triangle (else the
+    upper one), the other triangle zero, as numpy and scipy return it. A stack ``(..., n, n)`` factors one matrix per
+    point of a map over the leading dimensions."""
+    if not isinstance(inp_op, str) or inp_op not in sdfg.arrays:
+        raise SyntaxError("cholesky takes an array")
+    if not isinstance(lower, (bool, np.bool_)):
+        raise DaceSyntaxError(pv, None, f"cholesky: the triangle must be a constant bool, not {lower!r}")
     inp_arr = sdfg.arrays[inp_op]
-    out_arr = pv.add_temp_transient(inp_arr.shape, inp_arr.dtype, storage=inp_arr.storage)
+    if len(inp_arr.shape) < 2:
+        raise ValueError(f"cholesky needs at least a 2-dimensional array, not {len(inp_arr.shape)}-dimensional")
+    out_name, _ = pv.add_temp_transient(inp_arr.shape, inp_arr.dtype, storage=inp_arr.storage)
 
     from dace.libraries.linalg import Cholesky
 
-    inp = state.add_read(inp_op)
-    out = state.add_write(out_arr[0])
-    chlsky_node = Cholesky("cholesky", lower=True)
+    node = Cholesky("cholesky", lower=bool(lower))
+    batch = inp_arr.shape[:-2]
+    index = [f"__cholesky_i{d}" for d in range(len(batch))]
+    matrix = ", ".join(index + [f"0:{s}" for s in inp_arr.shape[-2:]])
+    inp, out = state.add_read(inp_op), state.add_write(out_name)
+    if batch:
+        entry, exit_node = state.add_map("cholesky_batch", {i: f"0:{s}" for i, s in zip(index, batch, strict=True)})
+        state.add_memlet_path(inp, entry, node, dst_conn="_a", memlet=Memlet(f"{inp_op}[{matrix}]"))
+        state.add_memlet_path(node, exit_node, out, src_conn="_b", memlet=Memlet(f"{out_name}[{matrix}]"))
+    else:
+        state.add_edge(inp, None, node, "_a", Memlet(f"{inp_op}[{matrix}]"))
+        state.add_edge(node, "_b", out, None, Memlet(f"{out_name}[{matrix}]"))
+    return out_name
 
-    state.add_memlet_path(inp, chlsky_node, dst_conn="_a", memlet=Memlet.from_array(inp_op, inp_arr))
-    state.add_memlet_path(chlsky_node, out, src_conn="_b", memlet=Memlet.from_array(*out_arr))
 
-    return out_arr[0]
+@oprepo.replaces("dace.linalg.cholesky")
+@oprepo.replaces("numpy.linalg.cholesky")
+def cholesky(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, inp_op: str, upper: bool = False) -> str:
+    """``numpy.linalg.cholesky(a, upper=False)``: ``L`` with ``a = L @ L^H``, or with ``upper`` its ``L^H``."""
+    if not isinstance(upper, (bool, np.bool_)):
+        raise DaceSyntaxError(pv, None, f"numpy.linalg.cholesky: upper must be a constant bool, not {upper!r}")
+    return add_cholesky(pv, sdfg, state, inp_op, not upper)
+
+
+@oprepo.replaces("scipy.linalg.cholesky")
+@oprepo.replaces("scipy.linalg._decomp_cholesky.cholesky")
+def scipy_cholesky(
+    pv: ProgramVisitor,
+    sdfg: SDFG,
+    state: SDFGState,
+    inp_op: str,
+    lower: bool = False,
+    overwrite_a: bool = False,
+    check_finite: bool = True,
+) -> str:
+    """``scipy.linalg.cholesky(a, lower=False)``: the UPPER factor by default. ``overwrite_a`` and ``check_finite``
+    change no result."""
+    return add_cholesky(pv, sdfg, state, inp_op, lower)
+
+
+@oprepo.replaces("scipy.linalg.cho_factor")
+@oprepo.replaces("scipy.linalg._decomp_cholesky.cho_factor")
+def scipy_cho_factor(
+    pv: ProgramVisitor,
+    sdfg: SDFG,
+    state: SDFGState,
+    inp_op: str,
+    lower: bool = False,
+    overwrite_a: bool = False,
+    check_finite: bool = True,
+) -> tuple[str, bool]:
+    """``scipy.linalg.cho_factor(a, lower=False)``: ``(c, lower)``; scipy leaves arbitrary data in the other
+    triangle of ``c``, here zeros."""
+    return add_cholesky(pv, sdfg, state, inp_op, lower), bool(lower)
 
 
 def add_eigh(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, inp_op: str, uplo: str | StringLiteral):
