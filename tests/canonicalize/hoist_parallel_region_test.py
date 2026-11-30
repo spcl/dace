@@ -278,6 +278,32 @@ def test_the_team_is_sized_to_the_work_one_trip_shares_out():
     assert "num_threads" not in code
 
 
+# Reproducer: QE addusxx_g without array facts shares out its few atoms with a whole G-vector loop inside each, and
+# the team took one thread per 1024 ATOMS -- one thread at every real atom count
+def test_the_team_counts_the_iterations_of_a_sequential_map_inside_the_shared_one():
+    """``for it in 0:N { map i in 0:M { seq map k in 0:K: a[i, k] = 1.0 } }``: each shared iteration runs K inner
+    ones, so the team takes one thread per ``parallel_min_work_per_thread`` of the ``M * K`` iterations, not of M."""
+    M, K = dace.symbol("M"), dace.symbol("K")
+    sdfg = dace.SDFG("sized_team_inner_map")
+    sdfg.add_array("a", [M, K], dace.float64)
+    state = loop_region(sdfg, "outer", "N").add_state("body", is_start_block=True)
+    entry, exit_ = state.add_map("shared", {"i": "0:M"}, schedule=dtypes.ScheduleType.CPU_Multicore)
+    inner_entry, inner_exit = state.add_map("inner", {"k": "0:K"}, schedule=dtypes.ScheduleType.Sequential)
+    tasklet = state.add_tasklet("one", {}, {"out"}, "out = 1.0")
+    write = state.add_access("a")
+    state.add_nedge(entry, inner_entry, dace.Memlet())
+    state.add_nedge(inner_entry, tasklet, dace.Memlet())
+    state.add_memlet_path(tasklet, inner_exit, exit_, write, src_conn="out", memlet=dace.Memlet("a[i, k]"))
+    sdfg.validate()
+    assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
+    (team,) = [
+        n
+        for n, parent in sdfg.all_nodes_recursive()
+        if isinstance(n, nd.MapEntry) and n.map.schedule == dtypes.ScheduleType.CPU_Persistent
+    ]
+    assert team.map.omp_team_work == sympy.Max(0, M * K)
+
+
 def test_a_row_whose_length_moves_with_the_loop_leaves_the_team_at_its_default_size():
     """``for it in 0:N { map i in it:N }``: no symbol ahead of the region bounds the row (a wavefront's rows are
     longest in the middle of the range), and a team sized too small costs more than the barriers of a large one."""
@@ -1788,6 +1814,7 @@ if __name__ == "__main__":
     test_wavefront_reaching_into_the_neighbouring_tile_is_still_correct()
     test_minimal_loop_over_map_hoists()
     test_the_team_is_sized_to_the_work_one_trip_shares_out()
+    test_the_team_counts_the_iterations_of_a_sequential_map_inside_the_shared_one()
     test_a_row_whose_length_moves_with_the_loop_leaves_the_team_at_its_default_size()
     test_second_run_adds_no_second_team()
     test_nested_sdfg_inside_the_map_keeps_its_parent_pointers(pytest.MonkeyPatch())

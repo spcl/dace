@@ -916,6 +916,20 @@ def outlinable(sdfg: SDFG, loop: LoopRegion) -> bool:
     )
 
 
+def scope_iterations(
+    entry: nodes.MapEntry, children: dict[nodes.Node | None, list[nodes.Node]], outer: OrderedSet[str]
+) -> symbolic.SymbolicType:
+    """The iterations ``entry``'s map runs, times the most any map in its body runs per iteration (QE addusxx_g
+    shares out its atoms with a whole G-vector loop in each). An inner extent reading an enclosing map parameter
+    counts once: no bound ahead of the region holds it."""
+    params = outer | OrderedSet(entry.map.params)
+    inner = [scope_iterations(c, children, params) for c in children.get(entry, []) if isinstance(c, nodes.MapEntry)]
+    count = symbolic.pystr_to_symbolic(entry.map.range.num_elements())
+    if any(str(s) in outer for s in count.free_symbols):
+        count = sympy.Integer(1)
+    return count * sympy.Max(*inner) if inner else count
+
+
 def shared_work(loop: LoopRegion) -> symbolic.SymbolicType | None:
     """The most iterations a worksharing map at the top level of ``loop``'s states shares out in one execution, in
     symbols defined ahead of ``loop``. ``None`` if an extent reads a loop variable or a symbol the nest assigns (a
@@ -924,9 +938,10 @@ def shared_work(loop: LoopRegion) -> symbolic.SymbolicType | None:
     work = sympy.Integer(0)
     for block in loop.all_control_flow_blocks():
         if isinstance(block, SDFGState):
+            children = block.scope_children()
             for node in top_level_nodes(block):
                 if isinstance(node, nodes.MapEntry) and node.map.schedule == WORKSHARED:
-                    work = sympy.Max(work, symbolic.pystr_to_symbolic(node.map.range.num_elements()))
+                    work = sympy.Max(work, scope_iterations(node, children, OrderedSet()))
     inside = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
     inside |= {b.loop_variable for b in (loop, *loop.all_control_flow_blocks()) if isinstance(b, LoopRegion)}
     if any(str(s) in inside for s in work.free_symbols):
