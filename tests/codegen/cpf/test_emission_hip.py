@@ -569,24 +569,25 @@ def doitgen(A: dace.float64[NR, NQ, NP], C4: dace.float64[NP, NP]):
     A[:] = out
 
 
-def test_a_matmul_an_offloaded_contraction_expands_to_is_a_hipblas_call():
-    """doitgen: the contraction's expansion leaves its matmul at host level carrying the thread-block
-    schedule of the device scope it came from; it renders as the hipBLAS call all the same."""
+def test_an_offloaded_contraction_is_one_hiptensor_call():
+    """doitgen: the device contraction renders as hipTensor's contraction (CPF lowers device tensor nodes to the
+    toolkit's tensor library), not as a kernel of loops."""
     rendering = render_gpu(doitgen, "cpf_hip_doitgen")
     assert_standalone_units(rendering, "cpf_hip_doitgen")
-    assert "hipblas" in rendering.libraries, rendering.libraries
+    assert "hiptensorContract(" in rendering.code, rendering.code
+    assert rendering.libraries == ("hiptensor",), rendering.libraries
 
 
-def test_a_contraction_reaches_hipblas_on_a_host_with_hiptensor(monkeypatch):
-    """Where hipTENSOR is installed canonicalize picks it for the contraction, and CPF renders no tensor library:
-    the unit must still reach hipBLAS through TTGT's GEMM, not fall back to one kernel of loops."""
+def test_a_contraction_reaches_hiptensor_on_a_host_with_hiptensor(monkeypatch):
+    """Where hipTENSOR is installed canonicalize picks it for the contraction; the unit renders that call too."""
     from dace.libraries.linalg.environments import hiptensor
 
     monkeypatch.setattr(hiptensor.hipTensor, "is_installed", staticmethod(lambda: True))
     with dace.config.set_temporary("compiler", "cuda", "backend", value="hip"):
         rendering = render_gpu(doitgen, "cpf_hip_doitgen_hiptensor")
     assert_standalone_units(rendering, "cpf_hip_doitgen_hiptensor")
-    assert "hipblas" in rendering.libraries, rendering.libraries
+    assert "hiptensorContract(" in rendering.code, rendering.code
+    assert rendering.libraries == ("hiptensor",), rendering.libraries
 
 
 @pytest.mark.gpu
@@ -705,7 +706,9 @@ if __name__ == "__main__":
     with pytest.MonkeyPatch.context() as patch:
         test_a_nested_function_passes_the_state_to_its_launchers(patch)
     test_a_sequential_factorization_over_device_memory_touches_it_only_in_kernels()
-    test_a_matmul_an_offloaded_contraction_expands_to_is_a_hipblas_call()
+    test_an_offloaded_contraction_is_one_hiptensor_call()
+    with pytest.MonkeyPatch.context() as patch:
+        test_a_contraction_reaches_hiptensor_on_a_host_with_hiptensor(patch)
     test_the_units_build_with_hipcc(s255, "cpf_hip_s255_build", pathlib.Path(tempfile.mkdtemp()))
     test_the_units_build_with_hipcc(gramschmidt, "cpf_hip_nested_build", pathlib.Path(tempfile.mkdtemp()))
     test_the_units_build_with_hipcc(cholesky_plus_upper, "cpf_hip_chol_build", pathlib.Path(tempfile.mkdtemp()))

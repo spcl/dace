@@ -12,6 +12,8 @@ from dace import SDFG, Memlet, SDFGState, dtypes, library, nodes, properties, sy
 from dace import transformation as xf
 from dace.frontend.common import einsum
 from dace.libraries.blas import block
+from dace.libraries.linalg.environments.cutensor import cuTensor
+from dace.libraries.linalg.environments.hiptensor import hipTensor
 from dace.libraries.linalg.environments.tblis import TBLIS
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.ordered import OrderedSet
@@ -230,11 +232,11 @@ def served_by_specialize(parsed: einsum.EinsumParser, einsum_str: str) -> bool:
     )
 
 
-def tblis_operands(node: Einsum, state: SDFGState, sdfg: SDFG) -> list | None:
-    """The TBLIS operands of ``node``, inputs first, or ``None`` where TBLIS does not take it: ``specialize`` serves
-    it well (:func:`served_by_specialize`), a coefficient is data, an operand is a single element or on the device,
-    a term repeats a label, or the dtypes differ or are not ones TBLIS contracts."""
-    from dace.libraries.linalg.nodes.tensordot import ExpandTBLIS, TBLISOperand  # Avoid import loop
+def contraction_operands(node: Einsum, state: SDFGState, sdfg: SDFG) -> tuple[list, list] | None:
+    """The operands of ``node`` as one library contraction takes them, inputs first, with their containers, or
+    ``None``: ``specialize`` serves it well (:func:`served_by_specialize`), a coefficient is data, an operand is a
+    single element, a term repeats a label, the node is inside a kernel, or the dtypes differ."""
+    from dace.libraries.linalg.nodes.tensordot import TBLISOperand  # Avoid import loop
 
     parsed = einsum.EinsumParser(node.einsum_str)
     inputs = sorted(node.in_connectors)
@@ -249,20 +251,37 @@ def tblis_operands(node: Einsum, state: SDFGState, sdfg: SDFG) -> list | None:
     terms = parsed.inputs + [parsed.output]
     if any(len(set(term)) != len(term) for term in terms) or set(parsed.output) - set("".join(parsed.inputs)):
         return None
-    operands, dtypes_seen = [], set()
+    operands, descs = [], []
     (output,) = node.out_connectors
     for conn, term in zip(inputs + [output], terms):
         edge = next(e for e in state.all_edges(node) if conn in (e.dst_conn, e.src_conn))
         desc = sdfg.arrays[edge.data.data]
         subset = deepcopy(edge.data.subset)
         dims = subset.squeeze()
-        if len(dims) != len(term) or not term or desc.storage == dtypes.StorageType.GPU_Global:
+        if len(dims) != len(term) or not term:
             return None
         strides = [desc.strides[d] * edge.data.subset[d][2] for d in dims]
         scale = node.alpha if conn == inputs[0] and not symbolic.equal_valued(1, node.alpha) else None
         operands.append(TBLISOperand(conn, subset.size(), strides, term, node.beta if conn == output else scale))
-        dtypes_seen.add(desc.dtype)
-    if len(dtypes_seen) != 1 or next(iter(dtypes_seen)) not in ExpandTBLIS.TYPE_MAP:
+        descs.append(desc)
+    if len({desc.dtype for desc in descs}) != 1:
+        return None
+    return operands, descs
+
+
+def tblis_operands(node: Einsum, state: SDFGState, sdfg: SDFG) -> list | None:
+    """The TBLIS operands of ``node``, inputs first, or ``None`` where TBLIS does not take it: no single contraction
+    (:func:`contraction_operands`), an operand on the device, or a dtype TBLIS does not contract."""
+    from dace.libraries.linalg.nodes.tensordot import ExpandTBLIS  # Avoid import loop
+
+    found = contraction_operands(node, state, sdfg)
+    if found is None:
+        return None
+    operands, descs = found
+    if (
+        any(desc.storage == dtypes.StorageType.GPU_Global for desc in descs)
+        or descs[0].dtype not in ExpandTBLIS.TYPE_MAP
+    ):
         return None
     return operands
 
@@ -321,6 +340,62 @@ class ExpandEinsumTBLIS(xf.ExpandTransformation):
                 inputs[index] = partial._replace(scale=operand.scale)
         call(node.label, inputs, output)
         return sdfg
+
+
+class ExpandEinsumGPUTensor(xf.ExpandTransformation):
+    """The contraction of device memory as one vendor tensor-library call (the TensorDot expansion :meth:`contract`). Einsums
+    ``specialize`` serves with BLAS or the reduction, a label only one operand carries, a dtype the library does not
+    contract, host memory, and a hipTensor output it cannot zero in one memset take ``specialize``."""
+
+    environments = []
+
+    @classmethod
+    def expansion(cls, node: Einsum, parent_state: SDFGState, parent_sdfg: SDFG):
+        from dace.libraries.linalg.nodes.tensordot import ContractionOperand  # Avoid import loop
+
+        found = contraction_operands(node, parent_state, parent_sdfg)
+        if found is None or len(found[0]) != 3:
+            return SpecializeEinsum.expansion(node, parent_state, parent_sdfg)
+        operands, descs = found
+        contract = cls.contract()
+        labels = "".join(operand.labels for operand in operands)
+        out_edge = next(e for e in parent_state.out_edges(node) if e.src_conn == operands[2].connector)
+        if (
+            any(desc.storage != dtypes.StorageType.GPU_Global for desc in descs)
+            or descs[0].dtype not in contract.environments[0].CONTRACTION_TYPE_MAP
+            or any(labels.count(label) < 2 for label in labels)
+            or (contract.reads_c_at_zero_beta and not out_edge.data.subset.is_contiguous_subset(descs[2]))
+        ):
+            return SpecializeEinsum.expansion(node, parent_state, parent_sdfg)
+        modes = {label: index for index, label in enumerate(dict.fromkeys(labels))}
+        contraction = [
+            ContractionOperand(op.connector, [modes[label] for label in op.labels], op.lens, op.strides)
+            for op in operands
+        ]
+        code = contract.contraction(node, descs[0].dtype, contraction, node.alpha, node.beta, prod(operands[2].lens))
+        return nodes.Tasklet(node.name, node.in_connectors, node.out_connectors, code, language=dtypes.Language.CPP)
+
+
+@library.register_expansion(Einsum, "cuTENSOR")
+class ExpandEinsumCuTensor(ExpandEinsumGPUTensor):
+    environments = [cuTensor]
+
+    @staticmethod
+    def contract() -> type:
+        from dace.libraries.linalg.nodes.tensordot import ExpandCuTensor  # Avoid import loop
+
+        return ExpandCuTensor
+
+
+@library.register_expansion(Einsum, "hipTENSOR")
+class ExpandEinsumHipTensor(ExpandEinsumGPUTensor):
+    environments = [hipTensor]
+
+    @staticmethod
+    def contract() -> type:
+        from dace.libraries.linalg.nodes.tensordot import ExpandHipTensorDot  # Avoid import loop
+
+        return ExpandHipTensorDot
 
 
 @library.register_expansion(Einsum, "CUDA (block strided)")

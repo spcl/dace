@@ -354,8 +354,6 @@ class ExpandGPUTensorDot(ExpandTransformation):
 
     @classmethod
     def expansion(cls, node, parent_state, parent_sdfg):
-        from dace.codegen.common import sym2cpp  # Avoid import loop
-
         left_tensor, right_tensor, out_tensor, left_ext, right_ext, out_ext = node.validate(parent_sdfg, parent_state)
 
         dtype = out_tensor.dtype.base_type
@@ -366,14 +364,6 @@ class ExpandGPUTensorDot(ExpandTransformation):
             # The vendor library cannot contract this dtype (hipTensor takes no complex one). The pure
             # expansion over GPU-resident operands is still a device map, as the environment documents.
             return ExpandPure.expansion(node, parent_state, parent_sdfg)
-        tensor_dtype, compute_desc, scalar_type = supported[dtype]
-
-        alpha = f"({scalar_type})1.0"
-        beta = f"({scalar_type})0.0"
-        abtext = f"""
-            {scalar_type} alpha = {alpha};
-            {scalar_type} beta = {beta};
-        """
 
         left_modes = list(range(len(left_ext)))
         right_modes = [
@@ -384,36 +374,41 @@ class ExpandGPUTensorDot(ExpandTransformation):
         out_modes.extend([i for i in right_modes if i not in node.left_axes])
         if node.permutation and node.permutation != list(range(len(node.permutation))):
             out_modes = [out_modes[i] for i in node.permutation]
+        # A contracted right axis shares its left partner's mode, whose extent the left operand gives
+        extent = dict(zip(left_modes, left_ext)) | {
+            mode: size for axis, (mode, size) in enumerate(zip(right_modes, right_ext)) if axis not in node.right_axes
+        }
+        operands = [
+            ContractionOperand("_left_tensor", left_modes, [extent[m] for m in left_modes], left_tensor.strides),
+            ContractionOperand("_right_tensor", right_modes, [extent[m] for m in right_modes], right_tensor.strides),
+            ContractionOperand("_out_tensor", out_modes, [extent[m] for m in out_modes], out_tensor.strides),
+        ]
+        code = cls.contraction(node, dtype, operands, 1, 0, _prod(out_ext))
+        return dace.sdfg.nodes.Tasklet(
+            node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
+        )
 
-        modes = f"""
-            std::vector<int32_t> modeA{{{",".join(str(m) for m in left_modes)}}};
-            std::vector<int32_t> modeB{{{",".join(str(m) for m in right_modes)}}};
-            std::vector<int32_t> modeC{{{",".join(str(m) for m in out_modes)}}};
+    @classmethod
+    def contraction(cls, node, dtype, operands: list["ContractionOperand"], alpha, beta, out_size) -> str:
+        """The vendor call ``C = alpha * A * B + beta * C`` over ``operands`` (A, B, C; C read and written in place),
+        modes being integers shared between the operands that carry them."""
+        from dace.codegen.common import sym2cpp  # Avoid import loop
+
+        tensor_dtype, compute_desc, scalar_type = cls.environments[0].CONTRACTION_TYPE_MAP[dtype]
+        (left, right, out) = operands
+        abtext = f"""
+            {scalar_type} alpha = ({scalar_type})({sym2cpp(alpha)});
+            {scalar_type} beta = ({scalar_type})({sym2cpp(beta)});
         """
-
-        # Modes are dense indices into the concatenated shapes, so a vector indexes them directly.
-        extents = f"std::vector<int64_t> extent({len(left_ext) + len(right_ext)});\n"
-        for i, s in zip(left_modes, left_ext):
-            extents += f"extent[{i}] = {sym2cpp(s)};\n"
-        # A contracted right axis shares its left partner's mode, whose extent is already set. The
-        # test is on the AXIS index: a free right mode id can equal a contracted axis index.
-        for axis, (i, s) in enumerate(zip(right_modes, right_ext)):
-            if axis in node.right_axes:
-                continue
-            extents += f"extent[{i}] = {sym2cpp(s)};\n"
-        extents += """
-            std::vector<int64_t> extentA;
-            for (auto mode : modeA) extentA.push_back(extent[mode]);
-            std::vector<int64_t> extentB;
-            for (auto mode : modeB) extentB.push_back(extent[mode]);
-            std::vector<int64_t> extentC;
-            for (auto mode : modeC) extentC.push_back(extent[mode]);
-        """
-
-        extents += f"""
-            std::vector<int64_t> stridesA{{{",".join(sym2cpp(s) for s in left_tensor.strides)}}};
-            std::vector<int64_t> stridesB{{{",".join(sym2cpp(s) for s in right_tensor.strides)}}};
-            std::vector<int64_t> stridesC{{{",".join(sym2cpp(s) for s in out_tensor.strides)}}};
+        # Modes are dense indices into one extent table, so a vector indexes them directly.
+        extent = {mode: size for operand in operands for mode, size in zip(operand.modes, operand.extents)}
+        listing = f"std::vector<int64_t> extent({max(extent) + 1});\n"
+        listing += "".join(f"extent[{mode}] = {sym2cpp(size)};\n" for mode, size in sorted(extent.items()))
+        for letter, operand in zip("ABC", operands):
+            listing += f"""
+            std::vector<int32_t> mode{letter}{{{",".join(str(m) for m in operand.modes)}}};
+            std::vector<int64_t> extent{letter}{{{",".join(f"extent[{m}]" for m in operand.modes)}}};
+            std::vector<int64_t> strides{letter}{{{",".join(sym2cpp(e) for e in operand.strides)}}};
         """
 
         # cuTENSOR v2: descriptors take an alignment hint (bytes) instead of
@@ -457,9 +452,9 @@ class ExpandGPUTensorDot(ExpandTransformation):
         """
 
         zero = ""
-        if cls.reads_c_at_zero_beta:
+        if cls.reads_c_at_zero_beta and symbolic.equal_valued(0, beta):
             zero = (
-                f"gpuMemsetAsync(_out_tensor, 0, ({sym2cpp(_prod(out_ext))}) * sizeof({scalar_type}), "
+                f"gpuMemsetAsync({out.connector}, 0, ({sym2cpp(out_size)}) * sizeof({scalar_type}), "
                 "__dace_current_stream);"
             )
         execute = f"""
@@ -469,8 +464,8 @@ class ExpandGPUTensorDot(ExpandTransformation):
             {zero}
             {cls.vendor_lower}Status_t err = {cls.vendor_lower}Contract(
                 {cls.handle}, plan,
-                (const void*)&alpha, _left_tensor, _right_tensor,
-                (const void*)&beta,  _out_tensor,  _out_tensor,
+                (const void*)&alpha, {left.connector}, {right.connector},
+                (const void*)&beta,  {out.connector},  {out.connector},
                 work, worksize, __dace_current_stream);
             if (err != {cls.status_success}) {{
                 printf("ERROR: %s\\n", {cls.vendor_lower}GetErrorString(err));
@@ -483,16 +478,16 @@ class ExpandGPUTensorDot(ExpandTransformation):
             {cls.vendor_lower}DestroyTensorDescriptor(descA);
             if (work) gpuFree(work);
         """
+        return f"{cls.environments[0].handle_setup_code(node)}{abtext}{listing}{tdesc}{cdesc}{workspace}{execute}"
 
-        code = (
-            f"{cls.environments[0].handle_setup_code(node)}{abtext}{modes}{extents}{tdesc}{cdesc}{workspace}{execute}"
-        )
 
-        tasklet = dace.sdfg.nodes.Tasklet(
-            node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
-        )
+class ContractionOperand(NamedTuple):
+    """One tensor of a vendor contraction: its connector, integer modes, extents and element strides."""
 
-        return tasklet
+    connector: str
+    modes: list
+    extents: list
+    strides: list
 
 
 class TBLISOperand(NamedTuple):

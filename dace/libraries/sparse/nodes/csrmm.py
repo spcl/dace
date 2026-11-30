@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 from copy import deepcopy as dc
 
 import numpy as np
@@ -471,13 +471,14 @@ class ExpandCSRMMGPUSparse(ExpandTransformation):
             {d.prefix}DnMatDescr_t matB, matC;
             void*                dBuffer    = NULL;
             size_t               bufferSize = 0;
-            // Create sparse matrix A in CSR format
+            // Create sparse matrix A in CSR format (the descriptors take ``void *``; the inputs arrive ``const``)
             {d.check}( {d.prefix}CreateCsr(&matA, {arows}, {acols}, {annz},
-                                                {arr_prefix}_a_rows, {arr_prefix}_a_cols, {arr_prefix}_a_vals,
+                                                (void *){arr_prefix}_a_rows, (void *){arr_prefix}_a_cols,
+                                                (void *){arr_prefix}_a_vals,
                                                 {d.upper}_INDEX_32I, {d.upper}_INDEX_32I,
                                                 {d.upper}_INDEX_BASE_ZERO, {compute}) );
             // Create dense matrix B
-            {d.check}( {d.prefix}CreateDnMat(&matB, {brows}, {bcols}, {ldb}, {arr_prefix}_b,
+            {d.check}( {d.prefix}CreateDnMat(&matB, {brows}, {bcols}, {ldb}, (void *){arr_prefix}_b,
                                                 {compute}, {layout}) );
             // Create dense matrix C
             {d.check}( {d.prefix}CreateDnMat(&matC, {nrows}, {ncols}, {ldc}, {arr_prefix}_c,

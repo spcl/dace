@@ -387,8 +387,8 @@ VENDOR_IMPLEMENTATIONS_HOST: tuple[str, ...] = ("OpenBLAS", "FFTW3", "TBLIS", "H
 #: library, not to ``cblas_domatcopy`` (an OpenBLAS extension) or the BLAS ``geam``.
 VENDOR_EXCLUDED_NODES: dict[str, frozenset[str]] = {"Transpose": frozenset({"OpenBLAS", "cuBLAS", "hipBLAS"})}
 VENDOR_IMPLEMENTATIONS_DEVICE: dict[cpf_lowering.Dialect, tuple[str, ...]] = {
-    cpf_lowering.Dialect.STANDALONE_CUDA: ("cuBLAS", "cuSolverDn", "cuFFT"),
-    cpf_lowering.Dialect.STANDALONE_HIP: ("hipBLAS", "hipSolverDn", "hipFFT"),
+    cpf_lowering.Dialect.STANDALONE_CUDA: ("cuBLAS", "cuSolverDn", "cuFFT", "cuTENSOR", "cuSPARSE"),
+    cpf_lowering.Dialect.STANDALONE_HIP: ("hipBLAS", "hipSolverDn", "hipFFT", "hipTENSOR", "hipSPARSE"),
 }
 #: Every implementation above that is a vendor library call, host and device.
 VENDOR_LIBRARY_NAMES: frozenset[str] = frozenset(VENDOR_IMPLEMENTATIONS_HOST).union(

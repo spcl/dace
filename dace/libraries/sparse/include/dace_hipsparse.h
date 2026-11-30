@@ -1,4 +1,4 @@
-// Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+// Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 #pragma once
 
 #include <hip/hip_runtime.h>
@@ -37,8 +37,7 @@ class HipsparseHandle {
 
   hipsparseHandle_t& Get() {
     if (!handle_) {
-      auto handle = CreateHipsparseHandle();
-      handle_ = handle;
+      handle_ = CreateHipsparseHandle();
     }
     return *handle_;
   }

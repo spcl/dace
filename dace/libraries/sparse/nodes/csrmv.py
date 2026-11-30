@@ -1,4 +1,4 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 from copy import deepcopy as dc
 
 import numpy as np
@@ -422,13 +422,14 @@ class ExpandCSRMVGPUSparse(ExpandTransformation):
             {d.prefix}DnVecDescr_t vecB, vecC;
             void*                dBuffer    = NULL;
             size_t               bufferSize = 0;
-            // Create sparse matrix A in CSR format
+            // Create sparse matrix A in CSR format (the descriptors take ``void *``; the inputs arrive ``const``)
             {d.check}( {d.prefix}CreateCsr(&matA, {arows}, {acols}, {annz},
-                                                {arr_prefix}_a_rows, {arr_prefix}_a_cols, {arr_prefix}_a_vals,
+                                                (void *){arr_prefix}_a_rows, (void *){arr_prefix}_a_cols,
+                                                (void *){arr_prefix}_a_vals,
                                                 {d.upper}_INDEX_32I, {d.upper}_INDEX_32I,
                                                 {d.upper}_INDEX_BASE_ZERO, {compute}) );
             // Create dense vector B
-            {d.check}( {d.prefix}CreateDnVec(&vecB, {bsize}, {arr_prefix}_b,
+            {d.check}( {d.prefix}CreateDnVec(&vecB, {bsize}, (void *){arr_prefix}_b,
                                                 {compute}) );
             // Create dense vector C
             {d.check}( {d.prefix}CreateDnVec(&vecC, {csize}, {arr_prefix}_c,

@@ -632,10 +632,18 @@ def test_a_unit_without_a_library_handle_has_no_static_member():
             "  cpf_vendor::lapack::CusolverDnHandle cusolverDn_handle;",
             "  inline static cpf_vendor::lapack::CusolverDnHandle cusolverDn_handle;",
         ),
+        (
+            "    dace::linalg::CuTensorHandle cutensor_handle;",
+            "    inline static cpf_vendor::linalg::CuTensorHandle cutensor_handle;",
+        ),
+        (
+            "    dace::sparse::CusparseHandle cusparse_handle;",
+            "    inline static cpf_vendor::sparse::CusparseHandle cusparse_handle;",
+        ),
         ("    cpf_gpu_context *gpu_context;", "    cpf_gpu_context *gpu_context;"),
         ("    dace::fft::Plans plans;", "    dace::fft::Plans plans;"),
     ],
-    ids=["blas", "lapack", "context-unchanged", "fft-unchanged"],
+    ids=["blas", "lapack", "tensor", "sparse", "context-unchanged", "fft-unchanged"],
 )
 def test_only_library_handle_fields_are_shared(field: str, expected: str):
     from dace.cpf_lowering import share_library_handles

@@ -5015,23 +5015,40 @@ VENDOR_LIBRARIES: dict[str, VendorLibrary] = {
         wrapper=FFT_PLANS_WRAPPER,
         families=("hipfft",),
     ),
+    # Tensor contractions and transposes, sparse products: DaCe's handle wrappers, inlined
+    "cuTensor": VendorLibrary(
+        (), ("-lcutensor",), wrapper="runtime/include/dace/dace_cutensor.h", families=("cutensor",)
+    ),
+    "hipTensor": VendorLibrary(
+        (), ("-lhiptensor",), wrapper="runtime/include/dace/dace_hiptensor.h", families=("hiptensor",)
+    ),
+    "cuSPARSE": VendorLibrary(
+        (), ("-lcusparse",), wrapper="libraries/sparse/include/dace_cusparse.h", families=("cusparse",)
+    ),
+    "hipSPARSE": VendorLibrary(
+        (), ("-lhipsparse",), wrapper="libraries/sparse/include/dace_hipsparse.h", families=("hipsparse",)
+    ),
 }
 
 #: Per device dialect, the vendor libraries of the other device toolkit.
 OTHER_DEVICE_LIBRARIES: dict[Dialect, frozenset[str]] = {
-    Dialect.STANDALONE_HIP: frozenset({"cuBLAS", "cuSolverDn", "cuFFT"}),
-    Dialect.STANDALONE_CUDA: frozenset({"hipBLAS", "hipSolverDn", "hipFFT"}),
+    Dialect.STANDALONE_HIP: frozenset({"cuBLAS", "cuSolverDn", "cuFFT", "cuTensor", "cuSPARSE"}),
+    Dialect.STANDALONE_CUDA: frozenset({"hipBLAS", "hipSolverDn", "hipFFT", "hipTensor", "hipSPARSE"}),
 }
 
 #: The namespace a unit's inlined vendor wrappers live in, in place of ``dace``.
 VENDOR_NAMESPACE = "cpf_vendor"
 
 #: A qualified name into one of the wrappers' namespaces, as an expansion or a state field spells it.
-VENDOR_QUALIFIED: "re.Pattern" = re.compile(r"(?<![\w:])(?:::)?dace::(blas|lapack|fft)::")
+#: ``linalg`` only for the tensor-library wrappers' names: the namespace also holds runtime the unit may not name.
+VENDOR_QUALIFIED: "re.Pattern" = re.compile(
+    r"(?<![\w:])(?:::)?dace::(blas|lapack|fft|sparse|linalg(?=::(?:Check(?:Cu|Hip)TensorError|(?:Cu|Hip)TensorHandle)\b))::"
+)
 
 
 def respell_vendor_namespaces(code: str) -> str:
-    """``dace::blas::`` / ``dace::lapack::`` / ``dace::fft::`` as the inlined wrappers spell them (:data:`VENDOR_NAMESPACE`)."""
+    """``dace::blas::`` / ``lapack`` / ``fft`` / ``sparse`` and the tensor wrappers' ``linalg`` names as the inlined
+    wrappers spell them (:data:`VENDOR_NAMESPACE`)."""
     return VENDOR_QUALIFIED.sub(lambda match: f"{VENDOR_NAMESPACE}::{match.group(1)}::", code)
 
 
@@ -5114,7 +5131,7 @@ def vendor_wrapper(path: str, seen: set[str], hip: bool = False) -> tuple[list[s
 #: ``Get()``), in the ``dace`` spelling of the environment's ``state_fields`` or the respelled one.
 LIBRARY_HANDLE_FIELD: "re.Pattern" = re.compile(
     rf"^(?P<indent>[ \t]*)(?:::)?(?:dace|{VENDOR_NAMESPACE})::"
-    r"(?P<type>(?:blas|lapack)::\w+Handle)[ \t]+(?P<name>\w+);[ \t]*$",
+    r"(?P<type>(?:blas|lapack|linalg|sparse)::\w+Handle)[ \t]+(?P<name>\w+);[ \t]*$",
     re.MULTILINE,
 )
 
@@ -5153,6 +5170,10 @@ VENDOR_FAMILIES: tuple[tuple[str, "re.Pattern"], ...] = (
     ("hipblas", re.compile(r"\bhipblas\w+\s*\(")),
     ("hipsolver", re.compile(r"\bhipsolverDn\w+\s*\(")),
     ("hipfft", re.compile(r"\bhipfft\w+\s*\(")),
+    ("cutensor", re.compile(r"\bcutensor\w+\s*\(")),
+    ("hiptensor", re.compile(r"\bhiptensor\w+\s*\(")),
+    ("cusparse", re.compile(r"\bcusparse\w+\s*\(")),
+    ("hipsparse", re.compile(r"\bhipsparse\w+\s*\(")),
 )
 
 
@@ -5173,6 +5194,10 @@ VENDOR_NAMES: dict[str, "re.Pattern"] = {
     "hipblas": re.compile(r"\b(?:hipblas|HIPBLAS_)\w+"),
     "hipsolver": re.compile(r"\b(?:hipsolver|HIPSOLVER_)\w+"),
     "hipfft": re.compile(r"\b(?:hipfft|HIPFFT_)\w+"),
+    "cutensor": re.compile(r"\b(?:cutensor|CUTENSOR_)\w+"),
+    "hiptensor": re.compile(r"\b(?:hiptensor|HIPTENSOR_)\w+"),
+    "cusparse": re.compile(r"\b(?:cusparse|CUSPARSE_)\w+"),
+    "hipsparse": re.compile(r"\b(?:hipsparse|HIPSPARSE_)\w+"),
 }
 
 

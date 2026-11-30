@@ -48,8 +48,7 @@ class CuTensorHandle {
 
   cutensorHandle_t& Get() {
     if (!handle_) {
-      auto handle = CreateCuTensorHandle();
-      handle_ = handle;
+      handle_ = CreateCuTensorHandle();
     }
     return *handle_;
   }

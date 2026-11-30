@@ -204,13 +204,14 @@ class ExpandTransposeMKL(ExpandTransformation):
 
 @dace.library.expansion
 class ExpandTransposeHPTT(ExpandTransformation):
-    """The 2-D transpose as a ``TensorTranspose`` on HPTT: a vectorized, threaded transpose. A one-element operand or
-    differing operand types take the pure copy."""
+    """The 2-D transpose as a ``TensorTranspose`` on a tensor library (:attr:`tensor_implementation`): HPTT on the host,
+    a vectorized, threaded transpose. A one-element operand or differing operand types take the pure copy."""
 
     environments = []
+    tensor_implementation = "HPTT"
 
-    @staticmethod
-    def expansion(node, state, sdfg):
+    @classmethod
+    def expansion(cls, node, state, sdfg):
         from dace.libraries.linalg.nodes.ttranspose import TensorTranspose  # Avoid import loop
 
         node.validate(sdfg, state)
@@ -221,13 +222,27 @@ class ExpandTransposeHPTT(ExpandTransformation):
         nested = ExpandTransposePure.make_sdfg(node, state, sdfg)
         body = nested.start_state
         body.remove_nodes_from(list(body.nodes()))
-        transpose = TensorTranspose(node.label + "_hptt", axes=[1, 0])
-        transpose.implementation = "HPTT"
+        transpose = TensorTranspose(f"{node.label}_{cls.tensor_implementation.lower()}", axes=[1, 0])
+        transpose.implementation = cls.tensor_implementation
         body.add_node(transpose)
         inp, out = nested.arrays["_inp"], nested.arrays["_out"]
         body.add_edge(body.add_read("_inp"), None, transpose, "_inp_tensor", dace.Memlet.from_array("_inp", inp))
         body.add_edge(transpose, "_out_tensor", body.add_write("_out"), None, dace.Memlet.from_array("_out", out))
         return nested
+
+
+@dace.library.expansion
+class ExpandTransposeCuTensor(ExpandTransposeHPTT):
+    """The 2-D transpose of device memory as a ``TensorTranspose`` on cuTENSOR."""
+
+    tensor_implementation = "cuTENSOR"
+
+
+@dace.library.expansion
+class ExpandTransposeHipTensor(ExpandTransposeHPTT):
+    """The 2-D transpose of device memory as a ``TensorTranspose`` on hipTensor."""
+
+    tensor_implementation = "hipTENSOR"
 
 
 @dace.library.expansion
@@ -505,6 +520,8 @@ class Transpose(dace.sdfg.nodes.LibraryNode):
         "MKL": ExpandTransposeMKL,
         "OpenBLAS": ExpandTransposeOpenBLAS,
         "HPTT": ExpandTransposeHPTT,
+        "cuTENSOR": ExpandTransposeCuTensor,
+        "hipTENSOR": ExpandTransposeHipTensor,
         "cuBLAS": ExpandTransposeCuBLAS,
         "hipBLAS": ExpandTransposeHipBLAS,
         "CUDA": ExpandTransposeCUDA,

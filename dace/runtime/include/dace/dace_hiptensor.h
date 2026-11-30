@@ -36,8 +36,7 @@ class HipTensorHandle {
 
   hiptensorHandle_t& Get() {
     if (!handle_) {
-      auto handle = CreateHipTensorHandle();
-      handle_ = handle;
+      handle_ = CreateHipTensorHandle();
     }
     return *handle_;
   }
