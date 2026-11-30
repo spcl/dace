@@ -205,15 +205,8 @@ def test_tasklets_without_inputs_fuse():
     np.testing.assert_allclose(c, 2 * np.arange(17))
 
 
-def dynamic_range_chain(case: str) -> tuple[dace.SDFG, dace.SDFGState, list[nodes.Node]]:
-    """``B[i] = A[i] + 1`` then ``C[i] = 2 * B[i]`` for ``i`` in ``0:lim``, both maps reading ``lim`` through a
-    dynamic map range connector.
-
-    :param case: ``"one_node"``: both read one access node of ``LIM``. ``"two_nodes"``: each reads its own.
-                 ``"written"``: like ``two_nodes``, but a tasklet writes ``LIM`` into the second map's node.
-                 ``"other_element"``: the second map reads ``LIM[1]`` instead of ``LIM[0]``.
-    :return: The SDFG, its state, and the nodes to fuse.
-    """
+def dynamic_range_chain(case: str, stencil: bool = False) -> tuple[dace.SDFG, dace.SDFGState, list[nodes.Node]]:
+    """Build two maps with dynamic ranges and the requested dynamic-input variation."""
     sdfg = dace.SDFG(f"dynamic_range_{case}")
     for name in "AC":
         sdfg.add_array(name, [N], dace.float64)
@@ -225,17 +218,25 @@ def dynamic_range_chain(case: str) -> tuple[dace.SDFG, dace.SDFGState, list[node
     if case == "written":
         writer = state.add_tasklet("set_lim", {}, {"l"}, "l = 10")
         state.add_edge(writer, "l", second_lim, None, dace.Memlet("LIM[0]"))
+    elif case == "ordered":
+        state.add_nedge(first_lim, second_lim, dace.Memlet())
     b = state.add_access("B")
     fused = [b]
     for label, src, code, dst, lim, element in [
         ("first", state.add_read("A"), "o = a + 1", b, first_lim, 0),
         ("second", b, "o = 2 * a", state.add_write("C"), second_lim, 1 if case == "other_element" else 0),
     ]:
-        entry, exit_ = state.add_map(label, {"i": "0:lim"})
+        map_range = "1:lim - 1" if stencil and label == "second" else "0:lim"
+        entry, exit_ = state.add_map(label, {"i": map_range})
         entry.add_in_connector("lim")
         state.add_edge(lim, None, entry, "lim", dace.Memlet(f"LIM[{element}]"))
-        tasklet = state.add_tasklet(label, {"a"}, {"o"}, code)
-        state.add_memlet_path(src, entry, tasklet, dst_conn="a", memlet=dace.Memlet(f"{src.data}[i]"))
+        if stencil and label == "second":
+            tasklet = state.add_tasklet(label, {"left": None, "right": None}, {"o": None}, "o = left + right")
+            state.add_memlet_path(src, entry, tasklet, dst_conn="left", memlet=dace.Memlet("B[i - 1]"))
+            state.add_memlet_path(src, entry, tasklet, dst_conn="right", memlet=dace.Memlet("B[i + 1]"))
+        else:
+            tasklet = state.add_tasklet(label, {"a"}, {"o"}, code)
+            state.add_memlet_path(src, entry, tasklet, dst_conn="a", memlet=dace.Memlet(f"{src.data}[i]"))
         state.add_memlet_path(tasklet, exit_, dst, src_conn="o", memlet=dace.Memlet(f"{dst.data}[i]"))
         fused += [entry, tasklet, exit_]
     sdfg.validate()
@@ -253,7 +254,7 @@ def fuse_dynamic_range_chain(case: str) -> tuple[dace.SDFG, dace.SDFGState, bool
     return sdfg, state, applicable
 
 
-@pytest.mark.parametrize("case", ["one_node", "two_nodes"])
+@pytest.mark.parametrize("case", ["one_node", "two_nodes", "ordered"])
 def test_maps_reading_the_same_dynamic_range_input_fuse(case):
     """Both maps read ``LIM[0]``, which nothing in the state writes: the fused map reads it once."""
     sdfg, state, applicable = fuse_dynamic_range_chain(case)
@@ -276,6 +277,18 @@ def test_maps_that_may_read_different_dynamic_range_values_are_not_fused(case):
     assert not applicable
 
 
+@pytest.mark.parametrize("case", ["one_node", "two_nodes", "ordered"])
+def test_stencil_tiling_accepts_shared_dynamic_range_inputs(case: str):
+    sdfg, state, fused = dynamic_range_chain(case, stencil=True)
+    assert StencilTiling.can_be_applied(sdfg, SubgraphView(state, fused))
+
+
+@pytest.mark.parametrize("case", ["written", "other_element"])
+def test_stencil_tiling_refuses_dynamic_range_inputs_that_may_differ(case: str):
+    sdfg, state, fused = dynamic_range_chain(case, stencil=True)
+    assert not StencilTiling.can_be_applied(sdfg, SubgraphView(state, fused))
+
+
 if __name__ == "__main__":
     test_an_ordering_edge_into_both_maps_orders_the_fused_map_once()
     test_an_ordering_edge_out_of_a_map_follows_the_fused_map()
@@ -284,7 +297,11 @@ if __name__ == "__main__":
         test_stencil_tiling_refuses_an_ordered_intermediate(ordered)
     test_an_ordering_edge_into_the_intermediate_is_not_fused()
     test_tasklets_without_inputs_fuse()
-    for case in ["one_node", "two_nodes"]:
+    for case in ["one_node", "two_nodes", "ordered"]:
         test_maps_reading_the_same_dynamic_range_input_fuse(case)
     for case in ["written", "other_element"]:
         test_maps_that_may_read_different_dynamic_range_values_are_not_fused(case)
+    for case in ["one_node", "two_nodes", "ordered"]:
+        test_stencil_tiling_accepts_shared_dynamic_range_inputs(case)
+    for case in ["written", "other_element"]:
+        test_stencil_tiling_refuses_dynamic_range_inputs_that_may_differ(case)

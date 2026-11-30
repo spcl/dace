@@ -40,18 +40,16 @@ def add_ordering_edge(graph: SDFGState, src: nodes.Node, dst: nodes.Node) -> Non
 
 
 def same_dynamic_inputs(graph: SDFGState, map_entries: list[nodes.MapEntry]) -> bool:
-    """Whether every map reads the same dynamic range inputs, with values that cannot differ between the maps: each
-    connector reads the same data and subset, either from one access node or from access nodes nothing writes to in
-    ``graph`` (so no write can land between two of the reads)."""
+    """Whether all maps read the same dynamic range values from one source node or from read-only data."""
     inputs = [{e.dst_conn: e for e in sdutil.dynamic_map_inputs(graph, entry)} for entry in map_entries]
     if any(i.keys() != inputs[0].keys() for i in inputs):
         return False
-    written = {n.data for n in graph.data_nodes() if graph.in_degree(n) > 0}
+    written = dict.fromkeys(n.data for n in graph.data_nodes() if any(not e.data.is_empty() for e in graph.in_edges(n)))
     for conn, first in inputs[0].items():
         edges = [i[conn] for i in inputs]
         if any(e.data.data != first.data.data or e.data.subset != first.data.subset for e in edges):
             return False
-        if len({e.src for e in edges}) > 1 and (
+        if any(e.src != first.src for e in edges) and (
             not isinstance(first.src, nodes.AccessNode) or first.data.data in written
         ):
             return False
@@ -981,7 +979,6 @@ class SubgraphFusion(transformation.SubgraphTransformation):
 
         for map_entry, map_exit in zip(map_entries, map_exits):
             # handle inputs
-            # TODO: dynamic map range -- this is fairly unrealistic in such a setting
             dynamic = sdutil.dynamic_map_inputs(graph, map_entry)
             for edge in graph.in_edges(map_entry):
                 src = edge.src
