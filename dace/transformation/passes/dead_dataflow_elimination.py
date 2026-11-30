@@ -264,6 +264,17 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                     if isinstance(node, nodes.ExitNode) and state.entry_node(node) not in dead_nodes:
                         live_nodes.add(node)
                 dead_nodes = dtypes.deduplicate([n for n in dead_nodes if n not in live_nodes])
+                # An entry is dead only with its whole scope: a live node inside may hang off a dead one by an order
+                # edge alone, and the exit still carries its writes out (CloudSC's zsinksum fill beside zmax)
+                if any(isinstance(n, nodes.EntryNode) for n in dead_nodes):
+                    children = state.scope_children()
+                    dead_set = set(dead_nodes)
+                    dead_nodes = [
+                        n
+                        for n in dead_nodes
+                        if not isinstance(n, nodes.EntryNode)
+                        or all(c in dead_set or c is state.exit_node(n) for c in children[n])
+                    ]
                 # A dead entry takes its exit along, whose order edges ``keep_order_through`` moves
                 dead_nodes += [state.exit_node(n) for n in dead_nodes if isinstance(n, nodes.EntryNode)]
                 dead_nodes = dtypes.deduplicate(dead_nodes)

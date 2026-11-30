@@ -1260,6 +1260,34 @@ def test_a_live_map_stays_ordered_after_the_data_its_dead_part_read():
     assert c_entry in reached, "the reset of s lost its order after the write of s"
 
 
+def test_a_live_body_ordered_after_a_dead_value_keeps_its_map():
+    """Reproducer: CloudSC's ``zsinksum = 0`` fill sat in one map with the dead ``zmax``, reached from the entry only
+    through an order edge out of ``zmax``. Every successor of the entry was dead, so the entry and the exit carrying
+    the fill went, leaving the fill outside any map (wrong ``zsinksum`` in the fuse phase)."""
+    sdfg = dace.SDFG("dde_live_body_after_dead_value")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    sdfg.add_transient("zmax", [1], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:4"})
+    dead = state.add_tasklet("dead", {"a"}, {"o"}, "o = max(a, 1e-14)")
+    state.add_memlet_path(state.add_read("A"), entry, dead, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    value = state.add_access("zmax")
+    state.add_edge(dead, "o", value, None, dace.Memlet("zmax[0]"))
+    fill = state.add_tasklet("fill", {}, {"o"}, "o = 0.0")
+    state.add_nedge(value, fill, dace.Memlet())
+    state.add_memlet_path(fill, exit_node, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i]"))
+    sdfg.validate()
+
+    Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+
+    sdfg.validate()
+    assert any(isinstance(n, nodes.MapEntry) for n in state.nodes())
+    out = np.ones(4)
+    sdfg(A=np.arange(4.0), B=out)
+    assert np.all(out == 0.0)
+
+
 if __name__ == "__main__":
     test_dse_simple()
     test_dse_unconditional()
@@ -1308,3 +1336,4 @@ if __name__ == "__main__":
     test_a_tasklet_left_without_outputs_leaves_its_map()
     test_dde_annotations_name_only_imported_types()
     test_a_live_map_stays_ordered_after_the_data_its_dead_part_read()
+    test_a_live_body_ordered_after_a_dead_value_keeps_its_map()
