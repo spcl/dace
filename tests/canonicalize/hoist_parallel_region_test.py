@@ -42,6 +42,9 @@ from dace.transformation.passes.cpu_specialization.hoist_parallel_region import 
     HoistParallelRegion,
     narrow_whole_fills,
 )
+from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (
+    RangePrivatizeScatterReductions,
+)
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
 from tests.cfg_tree import assert_tree_matches_a_reset, spy_on_resets
 from tests.corpus.tsvc import tsvc
@@ -1434,6 +1437,70 @@ def test_strip_mine_refuses_an_accumulation_into_one_location():
     )
     sdfg.validate()
     assert tiled(sdfg) is None
+
+
+def scatter_fold_sdfg():
+    """``for it: map i: out[x[i], it] += v[i, it]``, the row ``x[i]`` read into a symbol of the map's nested body:
+    cp2k_trs4's ``sink[x0[i0], t0, t1] += v`` after its block-row loop is demoted around the scatter map."""
+    sdfg = dace.SDFG("tile_scatter_fold")
+    sdfg.add_symbol("R", dace.int64)
+    sdfg.add_array("x", [N], dace.int64)
+    sdfg.add_array("v", [N, 8], dace.float64)
+    sdfg.add_array("out", ["R", 8], dace.float64)
+    body = dace.SDFG("fold_body")
+    body.add_symbol("i", dace.int64)
+    body.add_symbol("it", dace.int64)
+    body.add_array("xi", [N], dace.int64)
+    body.add_array("vi", [N, 8], dace.float64)
+    body.add_array("oi", ["R", 8], dace.float64)
+    read = body.add_state("read", is_start_block=True)
+    add = body.add_state("add")
+    body.add_edge(read, add, dace.InterstateEdge(assignments={"r": "xi[i]"}))
+    tasklet = add.add_tasklet("fold", {"a"}, {"b"}, "b = a")
+    add.add_edge(add.add_read("vi"), None, tasklet, "a", dace.Memlet("vi[i, it]"))
+    add.add_edge(tasklet, "b", add.add_write("oi"), None, dace.Memlet("oi[r, it]", wcr="lambda p, q: p + q"))
+    outer = loop_region(sdfg, "outer", "8")
+    state = outer.add_state("scatter", is_start_block=True)
+    entry, exit_ = state.add_map("rows", {"i": "0:N"}, schedule=dtypes.ScheduleType.CPU_Multicore)
+    node = state.add_nested_sdfg(body, {"xi", "vi"}, {"oi"}, symbol_mapping={"i": "i", "it": "it", "N": "N", "R": "R"})
+    state.add_memlet_path(state.add_read("x"), entry, node, dst_conn="xi", memlet=dace.Memlet("x[0:N]"))
+    state.add_memlet_path(state.add_read("v"), entry, node, dst_conn="vi", memlet=dace.Memlet("v[0:N, 0:8]"))
+    state.add_memlet_path(
+        node,
+        exit_,
+        state.add_write("out"),
+        src_conn="oi",
+        memlet=dace.Memlet("out[0:R, 0:8]", wcr="lambda p, q: p + q", dynamic=True),
+    )
+    sdfg.validate()
+    return sdfg
+
+
+def test_strip_mine_cuts_a_scatter_fold_along_its_rows():
+    """A loop that only folds into rows read at run time carries no dependence across tiles: the tiles take the
+    scatter map's rows (one worksharing construct, the loop inside each tile), and the tile loop keeps the fold as
+    its range-private reduction. Cut along the loop's own short axis instead, cp2k_trs4 ran one tile on one thread."""
+    # Reproducer: cp2k_density_matrix_trs4's sink scatter tiled along t1 (ceil(6/16) = 1 tile) with atomics
+    sdfg = scatter_fold_sdfg()
+    assert tiled(sdfg) is not None
+    teams = [
+        (n, s) for n, s in sdfg.all_nodes_recursive() if isinstance(n, nd.MapEntry) and n.map.params == ["__dace_tile"]
+    ]
+    assert len(teams) == 1
+    team, state = teams[0]
+    assert team.map.schedule == WORKSHARED
+    # Tiles of the rows ``0:N``, not of the loop's eight positions
+    assert "N" in {str(symbol) for symbol in team.map.range.free_symbols}
+    assert [e.data.wcr is not None for e in state.out_edges(state.exit_node(team))] == [True]
+    assert RangePrivatizeScatterReductions().apply_pass(sdfg, {}) is not None
+    assert team.map.omp_range_privatize
+    rng = np.random.default_rng(7)
+    x = rng.integers(0, 5, 37).astype(np.int64)
+    v = rng.random((37, 8))
+    out = rng.random((5, 8))
+    ref = out.copy()
+    np.add.at(ref, x, v)
+    matches_at_every_team_size(sdfg, {"out": ref}, x=x, v=v, out=out, N=37, R=5)
 
 
 def test_strip_mine_takes_a_map_inside_a_conditional():

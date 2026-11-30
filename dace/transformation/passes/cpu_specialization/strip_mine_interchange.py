@@ -67,6 +67,10 @@ over ``0:n`` and ``t[i - k]`` over ``k:k+n`` are one position.
   parameter, so a tile would read a neighbour's column. Refused.
 - ``s115`` reads a scalar every tile needs but one tile writes: its destination names no map
   parameter at all, so it is a location shared across tiles. Refused.
+- cp2k_trs4's ``sink[x0[i0], t0, t1] += v``: the loop only folds into ``sink``, at rows read at run
+  time (:func:`folds_only`). A reduction is no dependence, so the scatter's rows are cut; the tile loop
+  leaves the team with the fold as its reduction, range-privatized after tiling. A fold into one fixed location
+  (``s += a[it, i]``) is still ``s115``'s shared location: every tile would contend for it.
 - The wavefront skew's diagonal writes ``A[t - 2*p]`` from a row assembled in a transient, so the
   carried write leaves as a COPY through the map exit rather than as a tasklet store. The boundary
   edges are read as accesses too (:func:`boundary_accesses`); a test that sees tasklet stores alone
@@ -93,13 +97,14 @@ not apply: a tile runs its whole carry on one thread. A loop this pass refuses i
 ``HoistParallelRegion``, which keeps the barrier per trip.
 """
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Container, Iterable, Iterator
 from functools import lru_cache
 from typing import Any, NamedTuple
 
 import sympy
 
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
+from dace.frontend.operations import detect_reduction_type
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
@@ -923,7 +928,63 @@ def replicated_reads(state: SDFGState, node: nodes.NestedSDFG, reads: dict[str, 
     return True
 
 
-def tile_local(reads: dict[str, list[list[Any]]], writes: dict[str, list[list[Any]]], carried: set[str]) -> bool:
+def fold_wcrs(graph: AbstractControlFlowRegion, name: str) -> dict[dtypes.ReductionType, str] | None:
+    """``{reduction type: wcr}`` of the folds into ``name`` in ``graph``, when every access to ``name`` there is such a
+    fold (a write-conflict-resolved store, in nested SDFGs too) and nothing reads it; else ``None``."""
+    if any(read == name for read, _ in control_flow_reads(graph)):
+        return None
+    found: dict[dtypes.ReductionType, str] = {}
+    for state in graph.states():
+        for node in state.nodes():
+            if isinstance(node, nodes.NestedSDFG):
+                if any(e.data.data == name for e in state.in_edges(node)):
+                    return None
+                for edge in state.out_edges(node):
+                    if edge.data.data != name:
+                        continue
+                    inner = fold_wcrs(node.sdfg, edge.src_conn) if node.sdfg is not None else None
+                    if inner is None:
+                        return None
+                    found.update(inner)
+            if not isinstance(node, nodes.AccessNode):
+                continue
+            # A view of ``name`` may be read through
+            if isinstance(node.desc(state.sdfg), data.View) and sdutil.get_view_edge(state, node).data.data == name:
+                return None
+            if node.data != name:
+                continue
+            if any(not edge.data.is_empty() for edge in state.out_edges(node)):
+                return None
+            for edge in state.in_edges(node):
+                if edge.data.is_empty():
+                    continue
+                if edge.data.wcr is None:
+                    return None
+                found[detect_reduction_type(edge.data.wcr)] = edge.data.wcr
+    return found
+
+
+def folds_only(loop: LoopRegion, names: Iterable[str]) -> dict[str, str]:
+    """``{name: wcr}`` for those of ``names`` that ``loop`` only folds into, with one commutative operator: a
+    reduction, not a carry. Each tile may add its share in any order, through atomic or range-private stores."""
+    from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (  # Avoid a cycle
+        RANGE_PRIVATIZABLE_OPS,
+    )
+
+    folded = {}
+    for name in names:
+        wcrs = fold_wcrs(loop, name)
+        if wcrs is not None and len(wcrs) == 1 and next(iter(wcrs)) in RANGE_PRIVATIZABLE_OPS:
+            folded[name] = next(iter(wcrs.values()))
+    return folded
+
+
+def tile_local(
+    reads: dict[str, list[list[Any]]],
+    writes: dict[str, list[list[Any]]],
+    carried: set[str],
+    folds: Container[str] = frozenset(),
+) -> bool:
     """Whether every dependence among ``reads`` / ``writes`` stays inside one tile.
 
     A tile owns a slice of the CUT axis (``axis_symbol(0)``, the innermost parameter of every tiled
@@ -935,10 +996,17 @@ def tile_local(reads: dict[str, list[list[Any]]], writes: dict[str, list[list[An
     :param reads: ``name -> [index expression lists]``, on the tile's own axes.
     :param writes: the same for the writes.
     :param carried: the symbols the loop defines: a cut dimension naming one moves across tiles from trip to trip.
+    :param folds: the containers the loop only folds into (:func:`folds_only`): where every store lands in a row
+                  read at run time, a scatter reduction any tile may add to, not a dependence (cp2k_trs4's
+                  ``sink[x0[i0], t0, t1] += v``).
     :returns: ``True`` if no dependence crosses a tile boundary.
     """
     cut = {str(axis_symbol(0))}
+    scattered = {str(INNER_SYMBOL)}
     for name, write_list in writes.items():
+        # A fold into rows read at run time spreads over the array; one into a fixed location (``s115``) does not
+        if name in folds and all(any(names_a_param(expr, scattered) for expr in w) for w in write_list):
+            continue
         for write_indices in write_list:
             # Which dimensions the tile is cut along is a property of the WRITE alone, so it is
             # decided once per write rather than per read.
@@ -1110,6 +1178,8 @@ class Cut(NamedTuple):
     #: (:func:`collect_tile_accesses`), nested SDFGs' included under their enclosing names.
     reads: dict[str, list[list[Any]]] = {}  # noqa: RUF012 -- read only
     writes: dict[str, list[list[Any]]] = {}  # noqa: RUF012 -- read only
+    #: The containers the loop only folds into (:func:`folds_only`), ``name -> wcr``: the tile loop's own reductions.
+    folds: dict[str, str] = {}  # noqa: RUF012 -- read only
 
 
 def tileable_maps(loop: LoopRegion, sdfg: SDFG) -> Cut | None:
@@ -1147,7 +1217,7 @@ def tileable_maps(loop: LoopRegion, sdfg: SDFG) -> Cut | None:
         # loop assigns (a CSR row's bounds, read per trip) has no value there.
         if {str(name) for name in symbolic.free_symbols_and_functions(size)} & defined:
             continue
-        cut = cut_along(shapes, size, innermost, reads, sdfg, defined)
+        cut = cut_along(shapes, size, innermost, reads, sdfg, defined, loop)
         if cut is not None:
             return cut
     return None
@@ -1160,6 +1230,7 @@ def cut_along(
     replicated: dict[str, list[list[Any]]],
     sdfg: SDFG,
     carried: set[str],
+    loop: LoopRegion,
 ) -> Cut | None:
     """The cut of ``shapes`` along their axis of extent ``size``, or ``None`` if a dependence crosses tiles.
 
@@ -1168,6 +1239,8 @@ def cut_along(
     :param innermost: whether that axis is innermost in every statement.
     :param replicated: the reads of the statements beside the maps (:func:`collect_replicated_reads`).
     :param sdfg: the SDFG owning the loop.
+    :param carried: the symbols the loop defines.
+    :param loop: the loop, whose fold-only containers are no dependence (:func:`folds_only`).
     """
     reads = {name: list(lists) for name, lists in replicated.items()}
     writes: dict[str, list[list[Any]]] = {}
@@ -1182,7 +1255,8 @@ def cut_along(
     # loop-carried one is -- and a per-map test never compares two maps against each other. The jacobi
     # stencils are that shape: ``B[i+1] = f(A[i..i+2])`` then ``A[i+1] = f(B[i..i+2])``. Hence ONE test
     # over every map that would be tiled.
-    if not tile_local(reads, writes, carried):
+    folds = folds_only(loop, writes)
+    if not tile_local(reads, writes, carried, folds):
         return None
     cut_axis = {str(axis_symbol(0))}
     touched = {
@@ -1199,7 +1273,7 @@ def cut_along(
         if not collect_tile_accesses(statement, shape, *elements, every_array=True):
             elements = ({}, {})
             break
-    return Cut(statements, size, innermost, footprint, *elements)
+    return Cut(statements, size, innermost, footprint, *elements, folds=folds)
 
 
 def same_extent(left: Any, right: Any) -> bool:
@@ -1338,6 +1412,9 @@ class StripMineInterchange(HoistParallelRegion):
             # The tile loop is the worksharing construct now; everything under it is one thread's.
             for entry in map_nest(statement.entry, statement.state.scope_children()):
                 entry.map.schedule = dtypes.ScheduleType.Sequential
+                # Range privatization is the tile loop's now (re-decided on it after tiling)
+                entry.map.omp_range_privatize = False
+                entry.map.omp_range_privatize_stale = None
             for target in statement.targets:
                 if target.nested is not None:
                     for inner, _ in target.nested.sdfg.all_nodes_recursive():
@@ -1373,6 +1450,11 @@ class StripMineInterchange(HoistParallelRegion):
         team.map.params = [TILE_PARAM]
         team.map.range = subsets.Range([(0, symbolic.int_ceil(cut.size, size) - 1, 1)])
         team.map.schedule = WORKSHARED
+        # A fold-only container is the tile loop's reduction: its stores leave the team write-conflict-resolved
+        team_exit = required(state).exit_node(team)
+        for edge in [*required(state).in_edges(team_exit), *required(state).out_edges(team_exit)]:
+            if edge.data.data in cut.folds:
+                edge.data.wcr = cut.folds[edge.data.data]
         # The narrowed maps sit inside the nested SDFG the outlining made, so the tile parameter
         # has to be handed across that boundary like any other symbol.
         for node in required(state).scope_subgraph(team).nodes():

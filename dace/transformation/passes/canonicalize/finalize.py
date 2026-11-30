@@ -61,6 +61,9 @@ from dace.transformation.passes.cpu_specialization.if_convert_map_bodies import 
 from dace.transformation.passes.cpu_specialization.interchange_column_folds import InterchangeColumnFolds
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import InterchangeLoopsIntoLaneMaps
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
+from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (
+    RangePrivatizeScatterReductions,
+)
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
@@ -847,6 +850,9 @@ def finalize_stages(sdfg: SDFG, device: dtypes.DeviceType, specialize: bool = Tr
         # One OpenMP team per sequential loop instead of one per trip. Strip-mining takes the carried nests it can
         # tile: one worksharing construct outside the carry.
         tiled = StripMineInterchange().apply_pass(sdfg, {})
+        if tiled is not None:
+            # A tile loop that folds into a scatter takes the range-private reduction its tiled map had
+            RangePrivatizeScatterReductions().apply_pass(sdfg, {})
         if HoistParallelRegion().apply_pass(sdfg, {}) is not None or tiled is not None:
             infer_types.infer_connector_types(sdfg)
     # The states specialization adds beside states they fuse with: a flag set ahead of a privatized loop, an
