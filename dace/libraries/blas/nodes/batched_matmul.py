@@ -28,6 +28,10 @@ from dace.transformation.transformation import ExpandTransformation
 
 #: Dynamic loops beat a BLAS call only for tiny products; the dimension bounds avoid overflow in the work product.
 OPENBLAS_MAX_INLINE_WORK = 16
+#: Concurrent calls into a pthreads OpenBLAS run one at a time (27000 6x6 products take as long on 32 threads as on
+#: one, EPYC 7742), so a product beside others on the OpenMP team inlines up to 16x16x16.
+OPENBLAS_MAX_CONCURRENT_INLINE_WORK = 4096
+OPENBLAS_MAX_INLINE_DIM = 16
 
 
 def refuse_broadcast_batches(node, state, sdfg) -> None:
@@ -87,6 +91,17 @@ def shares_out_batch(node, state, sdfg) -> bool:
     cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
     bopt = _get_batchmm_opts(shape_a, strides_a, shape_b, strides_b, cdesc.shape, cdesc.strides)
     return bool(bopt) and not is_small_extent(bopt["b"], sdfg.facts())
+
+
+def runs_concurrently(node, state, sdfg, shared: bool) -> bool:
+    """Whether the products of ``node`` run beside others on an OpenMP team: its batch loop is the team (``shared``),
+    or a parallel map encloses it, across nested SDFGs."""
+    from dace.transformation import helpers as xfh  # Avoid import loops
+
+    return shared or any(
+        isinstance(scope, dace.sdfg.nodes.MapEntry) and scope.map.schedule != dtypes.ScheduleType.Sequential
+        for scope in xfh.get_parent_map_and_loop_scopes(sdfg, node, state)
+    )
 
 
 def format_scalar_literal(value, ctype: "dtypes.typeclass") -> str:
@@ -524,7 +539,8 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
         # Adaptations for MKL/BLAS API
         opt["ta"] = "CblasNoTrans" if opt["ta"] == "N" else "CblasTrans"
         opt["tb"] = "CblasNoTrans" if opt["tb"] == "N" else "CblasTrans"
-        opt["pragma"] = "#pragma omp parallel for\n        " if shares_out_batch(node, state, sdfg) else ""
+        shared = shares_out_batch(node, state, sdfg)
+        opt["pragma"] = "#pragma omp parallel for\n        " if shared else ""
 
         from dace.codegen.common import sym2cpp  # Avoid import loops
 
@@ -556,8 +572,13 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
                     }}
                 }}
             }}"""
-        limit = OPENBLAS_MAX_INLINE_WORK
-        opt["small_condition"] = f"{m} <= {limit} && {n} <= {limit} && {k} <= {limit} && ({m} * {n} * {k}) <= {limit}"
+        work = (
+            OPENBLAS_MAX_CONCURRENT_INLINE_WORK
+            if runs_concurrently(node, state, sdfg, shared)
+            else OPENBLAS_MAX_INLINE_WORK
+        )
+        dim = min(OPENBLAS_MAX_INLINE_DIM, work)
+        opt["small_condition"] = f"{m} <= {dim} && {n} <= {dim} && {k} <= {dim} && ({m} * {n} * {k}) <= {work}"
 
         code = """
         {decls}const bool __bmm_small = {small_condition};
@@ -600,7 +621,8 @@ class ExpandBatchedMatMulLIBXSMM(ExpandTransformation):
         func = to_blastype(dtype.type).lower() + "gemm"
         alpha, beta = f"{dtype.ctype}({node.alpha})", f"{dtype.ctype}({node.beta})"
         opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, cdesc.dtype.ctype, func)
-        opt["pragma"] = "#pragma omp parallel for\n        " if shares_out_batch(node, state, sdfg) else ""
+        shared = shares_out_batch(node, state, sdfg)
+        opt["pragma"] = "#pragma omp parallel for\n        " if shared else ""
         code = """
         const dace::blas::SmallGemm<{dtype}> __gemm('{ta}', '{tb}', {M}, {N}, {K}, {lda}, {ldb}, {ldc}, {alpha}, {beta});
         {pragma}for (int64_t __ib = 0; __ib < {BATCH}; ++__ib) {{

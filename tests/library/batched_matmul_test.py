@@ -510,6 +510,8 @@ def test_a_small_batch_keeps_the_sequential_loop():
     code = lowered_code(small_batch)
     assert "__ib" in code
     assert not SHARED_BATCH.search(code)
+    # One product at a time: only a tiny one beats the BLAS call
+    assert "&& (m * n * k) <= 16;" in code
 
 
 @pytest.mark.lapack
@@ -523,6 +525,32 @@ def test_a_batched_matmul_under_a_sequential_loop_shares_out_its_batch():
             C[:] = C + A @ B
 
     assert SHARED_BATCH.search(lowered_code(looped))
+
+
+@pytest.mark.lapack
+def test_products_beside_others_on_the_team_inline_up_to_sixteen_cubed():
+    """Under a parallel map the products run concurrently, which a pthreads OpenBLAS serializes: 6x6 blocks inline."""
+    # Reproducer: cp2k_density_matrix_trs4's 6x6 block products called cblas_dgemm from 32 threads (0.05x numba).
+    n, s = (dace.symbol(name) for name in "ns")
+
+    @dace.program
+    def block_row(A: dace.float64[3, s, s], B: dace.float64[3, s, s], C: dace.float64[3, s, s]):
+        C[:] = A @ B
+
+    @dace.program
+    def blocks(A: dace.float64[n, 3, s, s], B: dace.float64[n, 3, s, s], C: dace.float64[n, 3, s, s]):
+        for i in dace.map[0:n]:
+            block_row(A[i], B[i], C[i])
+
+    code = lowered_code(blocks)
+    assert "&& (s * s * s) <= 4096;" in code and "cblas_dgemm(" in code
+    rng = np.random.default_rng(31)
+    for size in (6, 17):
+        A, B = rng.random((5, 3, size, size)), rng.random((5, 3, size, size))
+        C = np.zeros((5, 3, size, size))
+        with change_default(blas, "OpenBLAS"):
+            blocks(A=A, B=B, C=C)
+        np.testing.assert_allclose(C, A @ B, rtol=1e-12)
 
 
 @pytest.mark.lapack
@@ -540,7 +568,8 @@ def test_symbolic_products_dispatch_small_and_large_shapes():
         "bmm_runtime_small_large_dispatch",
     )
     code = sdfg.generate_code()[0].clean_code
-    assert "const bool __bmm_small = m <= 16 && n <= 16 && k <= 16 && (m * n * k) <= 16;" in code
+    # The batch is the OpenMP team: its products run concurrently
+    assert "const bool __bmm_small = m <= 16 && n <= 16 && k <= 16 && (m * n * k) <= 4096;" in code
     small_branch = code.index("if (__bmm_small) {")
     blas_call = code.index("cblas_dgemm(")
     large_branch = code.rindex("} else {", 0, blas_call)
@@ -583,6 +612,7 @@ def test_small_products_of_a_large_batch_expand_inline():
 
 
 if __name__ == "__main__":
+    test_products_beside_others_on_the_team_inline_up_to_sixteen_cubed()
     test_symbolic_products_dispatch_small_and_large_shapes()
     test_small_products_of_a_large_batch_expand_inline()
     test_batchmm_unit_column_rhs_keeps_its_k_dimension()
