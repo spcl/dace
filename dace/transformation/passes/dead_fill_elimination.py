@@ -164,6 +164,7 @@ def covers_every_element(
         return False
     ranges = dict(zip(entry.map.params, entry.map.range.ranges))
     seen = set()
+    independent_axes = 0
     box = []
     for axis, (begin, end, step) in enumerate(inner[0].data.subset.ranges):
         if axis in fixed:
@@ -172,6 +173,11 @@ def covers_every_element(
             continue
         # ``p + c``: one parameter with unit coefficient, the offset free of every parameter.
         params = [s for s in symbolic.pystr_to_symbolic(begin).free_symbols if str(s) in ranges]
+        end_params = [s for s in symbolic.pystr_to_symbolic(end).free_symbols if str(s) in ranges]
+        if not params and not end_params and (begin == end or step == 1):
+            box.append((begin, end, 1))
+            independent_axes += 1
+            continue
         if begin != end or len(params) != 1 or str(params[0]) in seen:
             return False
         offset = symbolic.simplify(begin - params[0])
@@ -182,9 +188,9 @@ def covers_every_element(
         if stride != 1:
             return False
         box.append((low + offset, high + offset, 1))
-    # One parameter per axis and no other: a parameter left over repeats the stores, so it is still a map whose
-    # iterations outnumber the elements -- kept, not reasoned about.
-    if len(seen) != len(desc.shape) - len(fixed) or len(entry.map.params) != len(seen):
+    # One parameter or independent point/range per axis and no other: a parameter left over repeats the stores, so it is
+    # still a map whose iterations outnumber the elements -- kept, not reasoned about.
+    if len(seen) + independent_axes != len(desc.shape) - len(fixed) or len(entry.map.params) != len(seen):
         return False
     if any(e.data.data == written.data for e in state.in_edges(entry)):
         return False
@@ -297,38 +303,46 @@ def dead_part_of_fill_map(
 ) -> tuple[nodes.AccessNode, tuple] | None:
     """The array a top-level map writes element for element, and what of it a copy in the same state overwrites before
     anything reads it: the :func:`copy_leaves` of that copy, or all of it when a map there or the control flow after
-    overwrites it (:func:`covers_every_element`); ``None`` when nothing of the map's work is dead."""
+    overwrites it (:func:`covers_every_element`); ``None`` when nothing of the map's work is dead. A fused map is
+    removed only when all of its outputs are dead in full."""
     exit_node = state.exit_node(entry)
     out_edges = state.out_edges(exit_node)
-    if len(out_edges) != 1 or not isinstance(out_edges[0].dst, nodes.AccessNode):
+    if not out_edges or any(not isinstance(edge.dst, nodes.AccessNode) for edge in out_edges):
         return None
-    zeroed = out_edges[0].dst
-    desc = state.sdfg.arrays[zeroed.data]
-    if not desc.transient or not isinstance(desc, data.Array) or isinstance(desc, data.View):
-        return None
-    if any(not e.data.is_empty() for e in state.out_edges(zeroed)) or len(state.in_edges(zeroed)) != 1:
-        return None
-    if not covers_every_element(state, zeroed, desc):
-        return None
-    scope = state.scope_subgraph(entry).nodes()
-    if any(isinstance(n, nodes.CodeNode) and n.has_side_effects(state.sdfg) for n in scope):
-        return None
-    others = [n for n in state.data_nodes() if n.data == zeroed.data and n is not zeroed]
-    reachable = set(state.bfs_nodes(zeroed))
-    for written in others:
-        if written not in reachable:
-            continue
-        left = copy_leaves(state, written, desc)
-        if left is None and covers_every_element(state, written, desc, reads=reads):
-            left = (-1, ())
-        if left is None:
-            continue
-        downstream = set(state.bfs_nodes(written))
-        if all(n is written or n in downstream for n in others):
-            return zeroed, left
-    if not others and overwritten_after(state, zeroed.data, desc, reads):
-        return zeroed, (-1, ())
-    return None
+    result = None
+    for out_edge in out_edges:
+        zeroed = out_edge.dst
+        desc = state.sdfg.arrays[zeroed.data]
+        if not desc.transient or not isinstance(desc, data.Array) or isinstance(desc, data.View):
+            return None
+        if any(not e.data.is_empty() for e in state.out_edges(zeroed)) or len(state.in_edges(zeroed)) != 1:
+            return None
+        if not covers_every_element(state, zeroed, desc):
+            return None
+        scope = state.scope_subgraph(entry).nodes()
+        if any(isinstance(n, nodes.CodeNode) and n.has_side_effects(state.sdfg) for n in scope):
+            return None
+        others = [n for n in state.data_nodes() if n.data == zeroed.data and n is not zeroed]
+        reachable = set(state.bfs_nodes(zeroed))
+        dead = None
+        for written in others:
+            if written not in reachable:
+                continue
+            left = copy_leaves(state, written, desc)
+            if left is None and covers_every_element(state, written, desc, reads=reads):
+                left = (-1, ())
+            if left is None:
+                continue
+            downstream = set(state.bfs_nodes(written))
+            if all(n is written or n in downstream for n in others):
+                dead = (zeroed, left)
+                break
+        if dead is None and not others and overwritten_after(state, zeroed.data, desc, reads):
+            dead = (zeroed, (-1, ()))
+        if dead is None or (len(out_edges) > 1 and dead[1][0] != -1):
+            return None
+        result = dead
+    return result
 
 
 def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.AccessNode, left: tuple) -> None:
@@ -337,8 +351,11 @@ def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.Acces
     if axis == -1:
         scope = state.scope_subgraph(entry).nodes()
         sources = {e.src for e in state.in_edges(entry)}
-        state.keep_order_through([*scope, zeroed])
-        state.remove_nodes_from([*scope, zeroed])
+        outputs = [
+            edge.dst for edge in state.out_edges(state.exit_node(entry)) if isinstance(edge.dst, nodes.AccessNode)
+        ]
+        state.keep_order_through([*scope, *outputs])
+        state.remove_nodes_from([*scope, *outputs])
         state.remove_nodes_from([n for n in sources if isinstance(n, nodes.AccessNode) and state.degree(n) == 0])
         return
     exit_node = state.exit_node(entry)

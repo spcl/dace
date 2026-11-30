@@ -26,6 +26,9 @@ from dace.ordered import OrderedSet
 from dace.symbolic import equal, equal_valued, is_small_extent, symstr
 from dace.transformation.transformation import ExpandTransformation
 
+#: Dynamic loops beat a BLAS call only for tiny products; the dimension bounds avoid overflow in the work product.
+OPENBLAS_MAX_INLINE_WORK = 16
+
 
 def refuse_broadcast_batches(node, state, sdfg) -> None:
     """Refuse a broadcast batch dimension for the fixed-stride BLAS lowerings.
@@ -490,7 +493,7 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
         if gathered_operands(node) or node.vector_rank(state) < 2:
             return ExpandBatchedMatMulPure.expansion(node, state, sdfg)
         refuse_broadcast_batches(node, state, sdfg)
-        (_, adesc, ashape, astrides, _, _), (_, bdesc, bshape, bstrides, _, _), _ = _get_matmul_operands(
+        (_, adesc, ashape, astrides, _, _), (_, bdesc, bshape, bstrides, _, _), cdata = _get_matmul_operands(
             node, state, sdfg
         )
         cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
@@ -523,13 +526,50 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
         opt["tb"] = "CblasNoTrans" if opt["tb"] == "N" else "CblasTrans"
         opt["pragma"] = "#pragma omp parallel for\n        " if shares_out_batch(node, state, sdfg) else ""
 
+        from dace.codegen.common import sym2cpp  # Avoid import loops
+
+        bopt = _get_batchmm_opts(ashape, astrides, bshape, bstrides, cdata[2], cdata[3])
+        m = sym2cpp(ashape[-1] if node.transA else ashape[-2])
+        n = sym2cpp(bshape[-2] if node.transB else bshape[-1])
+        k = sym2cpp(ashape[-2] if node.transA else ashape[-1])
+        ai, ak = ("__bmm_k", "__bmm_i") if node.transA else ("__bmm_i", "__bmm_k")
+        bk, bn = ("__bmm_j", "__bmm_k") if node.transB else ("__bmm_k", "__bmm_j")
+        a_at = f"{ai} * ({sym2cpp(astrides[-2])}) + {ak} * ({sym2cpp(astrides[-1])})"
+        b_at = f"{bk} * ({sym2cpp(bstrides[-2])}) + {bn} * ({sym2cpp(bstrides[-1])})"
+        c_at = f"__bmm_i * ({sym2cpp(cdata[3][-2])}) + __bmm_j * ({sym2cpp(cdata[3][-1])})"
+        coeff_alpha = "__bmm_alpha" if dtype.is_complex() else alpha
+        coeff_beta = "__bmm_beta" if dtype.is_complex() else beta
+        initial = f"static_cast<{dtype}>(0)" if equal_valued(0, node.beta) else f"({coeff_beta}) * __bmm_c[{c_at}]"
+        opt["small"] = f"""
+            const {dtype}* __bmm_a = ((const {dtype}*)_a) + __ib*{sym2cpp(bopt["sa"])};
+            const {dtype}* __bmm_b = ((const {dtype}*)_b) + __ib*{sym2cpp(bopt["sb"])};
+            {dtype}* __bmm_c = (({dtype}*)_c) + __ib*{sym2cpp(bopt["sc"])};
+            for (int64_t __bmm_i = 0; __bmm_i < {m}; ++__bmm_i) {{
+                for (int64_t __bmm_j = 0; __bmm_j < {n}; ++__bmm_j) {{
+                    __bmm_c[{c_at}] = {initial};
+                }}
+            }}
+            for (int64_t __bmm_i = 0; __bmm_i < {m}; ++__bmm_i) {{
+                for (int64_t __bmm_k = 0; __bmm_k < {k}; ++__bmm_k) {{
+                    for (int64_t __bmm_j = 0; __bmm_j < {n}; ++__bmm_j) {{
+                        __bmm_c[{c_at}] += ({coeff_alpha}) * __bmm_a[{a_at}] * __bmm_b[{b_at}];
+                    }}
+                }}
+            }}"""
+        limit = OPENBLAS_MAX_INLINE_WORK
+        opt["small_condition"] = f"{m} <= {limit} && {n} <= {limit} && {k} <= {limit} && ({m} * {n} * {k}) <= {limit}"
+
         code = """
-        {decls}{pragma}for (int __ib = 0; __ib < {BATCH}; ++__ib) {{
-            cblas_{func}(CblasColMajor, {ta}, {tb}, {M}, {N}, {K}, {alpha},
-                         (({dtype}*){x}) + __ib*{stride_a}, {lda},
-                         (({dtype}*){y}) + __ib*{stride_b}, {ldb},
-                         {beta},
-                         (({dtype}*)_c) + __ib*{stride_c}, {ldc});
+        {decls}const bool __bmm_small = {small_condition};
+        {pragma}for (int __ib = 0; __ib < {BATCH}; ++__ib) {{
+            if (__bmm_small) {{{small}
+            }} else {{
+                cblas_{func}(CblasColMajor, {ta}, {tb}, {M}, {N}, {K}, {alpha},
+                             (({dtype}*){x}) + __ib*{stride_a}, {lda},
+                             (({dtype}*){y}) + __ib*{stride_b}, {ldb},
+                             {beta},
+                             (({dtype}*)_c) + __ib*{stride_c}, {ldc});
+            }}
         }}""".format_map(opt)
 
         tasklet = dace.sdfg.nodes.Tasklet(

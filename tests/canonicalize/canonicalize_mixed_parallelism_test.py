@@ -12,7 +12,7 @@ Canonical form: the two statements must **fission apart** because they do
 not share parallelism --
 
 * the ``A`` statement is fully parallel (independent per ``(i, j)``) and
-  must become a single collapsed 2D Map;
+  becomes two nested maps on CPU or one collapsed 2D map on GPU;
 * the ``B`` statement carries a dependence along ``j`` (``B[i, j-1]``) but
   is independent across ``i``, so it must become ``map i: { loop j }``
   (``i`` parallel, ``j`` sequential).
@@ -55,7 +55,7 @@ def _nloops(sdfg):
 
 def _map_param_counts(sdfg):
     """Sorted list of each MapEntry's parameter count (e.g. ``[1, 2]`` =
-    one 1D map and one collapsed 2D map)."""
+    one 1D map and one 2D map)."""
     return sorted(len(n.map.params) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
 
 
@@ -92,12 +92,13 @@ def test_mixed_parallelism_b_keeps_sequential_j():
     canonicalize(sdfg, validate=True)
     sdfg.validate()
     assert _nloops(sdfg) == 1, f"exactly the j-carried B statement stays a LoopRegion, got {_nloops(sdfg)}"
-    assert _nmaps(sdfg) == 2, f"expected A's 2D map and B's i-map, got {_nmaps(sdfg)}"
-    assert _map_param_counts(sdfg) == [1, 2], f"maps={_map_param_counts(sdfg)}"
+    assert _nmaps(sdfg) == 3, f"expected A's nested 1D maps and B's i-map, got {_nmaps(sdfg)}"
+    assert _map_param_counts(sdfg) == [1, 1, 1], f"maps={_map_param_counts(sdfg)}"
 
 
-def test_mixed_parallelism_default_pipeline_distributes():
-    """The default pipeline distributes the nest: a collapsed 2D map for A, a 1-D i-map for B.
+@pytest.mark.parametrize(("target", "map_params"), [("cpu", [1, 1, 1]), ("gpu", [1, 2])])
+def test_target_pipeline_distributes(target, map_params):
+    """Each target distributes the nest and gives A two independent axes without collapsing them on CPU.
 
     ``perfect_loop_nesting`` is ON by default (user ruling 2026-09-01, reversing the 2026-08-18
     ruling that kept it opt-in). The 08-18 ruling existed for a defect, not for a preference:
@@ -105,8 +106,8 @@ def test_mixed_parallelism_default_pipeline_distributes():
     carries no dependence distance or direction, and a single application reproduced the CloudSC
     read-modify-write miscompile (``tendency_loc_a`` rel=0.13). That path is severed -- the pass
     groups with Allen-Kennedy at block granularity and refuses what it cannot prove disjoint --
-    so the pin now points the other way. A default that silently stopped distributing would leave
-    the collapsed 2D map reachable only through a knob nobody passes, which is what this catches.
+    so the pin now points the other way. A target that silently stopped distributing would leave
+    the independent A maps reachable only through a knob nobody passes, which is what this catches.
 
     Values are checked against the un-canonicalized original in the same run: the distribution is
     only worth having if it is also correct, and this kernel is exactly the shape whose grouping
@@ -120,10 +121,10 @@ def test_mixed_parallelism_default_pipeline_distributes():
     ref.compile()(A=A_ref, B=B_ref, N=n)
 
     sdfg = mixed_parallelism.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
+    canonicalize(sdfg, target=target, validate=True)
     sdfg.validate()
-    assert _map_param_counts(sdfg) == [1, 2], (
-        "the default pipeline no longer distributes this nest into a collapsed 2D map for A and a "
+    assert _map_param_counts(sdfg) == map_params, (
+        f"the {target} pipeline no longer distributes this nest into A's independent maps and a "
         f"1-D i-map for B; maps={_map_param_counts(sdfg)}"
     )
 

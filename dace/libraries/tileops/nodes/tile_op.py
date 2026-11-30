@@ -18,8 +18,8 @@ class TileOp(nodes.LibraryNode):
 
     The implementation is chosen from the vectorizer's ``target_isa`` (see :mod:`dace.libraries.tileops.dispatch`),
     not from the schedule, so device auto-selection must leave it alone. A node lowers either ``pure``, as a loop over
-    the lanes, or, for K=1 and where :meth:`can_lower_to_isa` allows it, as a call into an ISA backend. A
-    ``WARP`` or ``BLOCK`` node in a GPU kernel lowers ``block``: the lanes spread over the threads of its ``group``.
+    the lanes, or, for K=1 and where :meth:`can_lower_to_isa` allows it, as a call into an ISA backend. A ``BLOCK``
+    node in a GPU kernel lowers ``block``: its lanes spread over the block's threads. ``WARP`` has no GPU lowering.
     """
 
     auto_select_implementation = False
@@ -42,8 +42,8 @@ class TileOp(nodes.LibraryNode):
     group = properties.EnumProperty(
         dtype=TileGroup,
         default=TileGroup.THREAD,
-        desc="The threads that execute the node together. THREAD is one thread's register tile; WARP and BLOCK "
-        "spread the lanes over a warp or a thread block in a GPU kernel and lower as THREAD on a CPU.",
+        desc="The threads that execute the node together. THREAD is one thread's register tile; BLOCK spreads lanes "
+        "over a thread block in a GPU kernel; WARP has no GPU lowering yet. Non-THREAD groups lower as THREAD on a CPU.",
     )
     num_warps = properties.Property(
         dtype=int,
@@ -53,13 +53,13 @@ class TileOp(nodes.LibraryNode):
     lanes_per_thread = properties.Property(
         dtype=int,
         default=1,
-        desc="Consecutive lanes each thread of a WARP or BLOCK node takes at a time (Triton's sizePerThread); a node "
+        desc="Consecutive lanes each thread of a BLOCK node takes at a time (Triton's sizePerThread); a node "
         "with a target ISA runs its ISA call on them, two fp16 lanes for one half2 instruction.",
     )
     lane_bounds = properties.ListProperty(
         element_type=str,
         default=[],
-        desc="Per-dim exclusive bound on the lane index of a WARP or BLOCK node, innermost last: the iterations its "
+        desc="Per-dim exclusive bound on the lane index of a BLOCK node, innermost last: the iterations its "
         "map has left from the tile start, a C++ expression of the symbols in scope. Its block lowering skips the "
         "lanes past the bound of a tile at the end of the map; empty: every lane is in range.",
     )

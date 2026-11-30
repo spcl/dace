@@ -22,7 +22,6 @@ from dace.libraries.tileops import (
     MaskedCopyLibraryNode,
     TileBinop,
     TileGather,
-    TileIota,
     TileITE,
     TileMaskGen,
     TileReduce,
@@ -480,15 +479,6 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         an_name = self._materialise_lane_id_tile(inner_state, expr, iter_vars)
         return "Tile", None, an_name
 
-    @staticmethod
-    def _per_lane_expr(expr: str, iter_vars: tuple[str, ...]) -> str:
-        # C++ spelling of ``expr`` with each tile iter-var ``v`` expanded to ``v + __l<k>``.
-        from dace import symbolic
-        from dace.codegen.common import sym2cpp
-
-        subs = {symbolic.symbol(v): symbolic.symbol(v) + symbolic.symbol(f"__l{k}") for k, v in enumerate(iter_vars)}
-        return sym2cpp(symbolic.pystr_to_symbolic(expr).subs(subs))
-
     def _materialise_lane_id_tile(self, inner_state: SDFGState, expr: str, iter_vars: tuple[str, ...]) -> str:
         # Mint a per-lane int64 tile = ``expr`` at ``(iter_var_k -> iter_var_k + __l_k)``.
         from dace.transformation.passes.vectorization.utils.tasklets import materialise_lane_id_index_tile
@@ -828,22 +818,12 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         )
         if not is_tile_out:
             return False  # scalar const store -- keep the single-statement python tasklet
-        # A tile iter-var in the expression makes the value LANE-VARYING (``Yi[:, j] = j``,
-        # npbench mandelbrot2): broadcasting the tile base would write ``j`` to all W lanes.
-        # Expand ``v -> v + __l<k>`` per lane and fill with a TileIota instead.
-        if self._is_lane_id_dependent(str(expr), iter_vars):
-            tl = TileIota(
-                name=f"{tasklet.label}_lane_iota",
-                widths=tuple(self.body_widths),
-                expr=self._per_lane_expr(str(expr), iter_vars),
-            )
-        else:
-            tl = TileGather(
-                name=f"{tasklet.label}_const_bcast",
-                widths=tuple(self.body_widths),
-                src_kind="Symbol",
-                src_expr=str(expr),
-            )
+        tl = TileGather(
+            name=f"{tasklet.label}_const_bcast",
+            widths=tuple(self.body_widths),
+            src_kind="Symbol",
+            src_expr=str(expr),
+        )
         inner_state.add_node(tl)
         subset = ", ".join(f"0:{w}" for w in self.body_widths)
         inner_state.add_edge(tl, "_dst", out_edge.dst, out_edge.dst_conn, dace.Memlet(f"{out_edge.dst.data}[{subset}]"))

@@ -139,8 +139,7 @@ class Order {
  public:
   static constexpr int64_t kNone = std::numeric_limits<int64_t>::max();
 
-  Order(int nthreads, int64_t n, int groups)
-      : n_(std::max<int64_t>(n, 0)), groups_(groups), stats_(nthreads), keys_(new int64_t[std::max<int64_t>(n, 1)]) {
+  Order(int nthreads, int64_t n, int groups) : n_(std::max<int64_t>(n, 0)), groups_(groups), stats_(nthreads) {
     restart();
   }
 
@@ -187,6 +186,9 @@ class Order {
       mine = mine && atomic[g] && lo[g] <= hi[g] && hi[g] - lo[g] + 1 > kRowsPerUpdate * updates[g] * step;
     }
     stats_[t].sampled = mine;
+    if (t == 0 && !keys_) {
+      keys_.reset(new int64_t[std::max<int64_t>(n_, 1)]);
+    }
 #pragma omp barrier
     bool all = true;
     for (int s = 0; s < nthreads; ++s) {
@@ -334,10 +336,13 @@ class Order {
       return;
     }
     const int64_t start = n_ * t / nthreads, end = n_ * (t + 1) / nthreads;
-    mine.dkmax = std::numeric_limits<int64_t>::min();
-    for (int64_t k = start; k < end; ++k) {
-      if (key(k) != kNone) {
-        mine.dkmax = std::max(mine.dkmax, key(k));
+    const bool sorted = perm_ != nullptr;
+    mine.dkmax = sorted ? std::numeric_limits<int64_t>::min() : mine.kmax;
+    if (sorted) {
+      for (int64_t k = start; k < end; ++k) {
+        if (key(k) != kNone) {
+          mine.dkmax = std::max(mine.dkmax, key(k));
+        }
       }
     }
 #pragma omp barrier
@@ -374,13 +379,16 @@ class Order {
       bounds_.swap(bounds);
     }
     mine.moved = first(t, nthreads) != start || first(t + 1, nthreads) != end;
-    mine.ckmin = kNone;
-    mine.ckmax = std::numeric_limits<int64_t>::min();
-    for (int64_t k = first(t, nthreads); k < first(t + 1, nthreads); ++k) {
-      const int64_t c = key(k);
-      if (c != kNone) {
-        mine.ckmin = std::min(mine.ckmin, c);
-        mine.ckmax = std::max(mine.ckmax, c);
+    const bool noted = !sorted && !mine.moved;
+    mine.ckmin = noted ? mine.kmin : kNone;
+    mine.ckmax = noted ? mine.kmax : std::numeric_limits<int64_t>::min();
+    if (!noted) {
+      for (int64_t k = first(t, nthreads); k < first(t + 1, nthreads); ++k) {
+        const int64_t c = key(k);
+        if (c != kNone) {
+          mine.ckmin = std::min(mine.ckmin, c);
+          mine.ckmax = std::max(mine.ckmax, c);
+        }
       }
     }
 #pragma omp barrier

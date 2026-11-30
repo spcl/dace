@@ -1114,8 +1114,8 @@ class InsertTileLoadStore(ppl.Pass):
                 sym_subs[fresh] = sub
             begin_str = str(parsed)
         if not sym_subs:
-            # Expression gather (``py_mod(i, K)``, ``i**2``, no array read): compute the per-lane index by
-            # expanding the function per lane into a constexpr-unrolled int64 tile.
+            # Expression gather (``py_mod(i, K)``, ``i**2``, no array read): compute the per-lane index with a CPP
+            # lane loop or, for a tile program, a ``TileIota``.
             free = {str(s) for s in parsed.free_symbols}
             if any(v in free for v in iter_vars):
                 from dace.transformation.passes.vectorization.utils.tasklets import materialise_lane_id_index_tile

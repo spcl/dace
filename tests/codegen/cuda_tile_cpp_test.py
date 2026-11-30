@@ -12,10 +12,13 @@ import pytest
 
 import dace
 from dace.codegen.exceptions import CodegenError
+from dace.libraries.tileops.dispatch import TileGroup
+from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
+from dace.transformation.passes.vectorization.enums import RemainderStrategy
 from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
 
 pytestmark = [pytest.mark.gpu, pytest.mark.cuda_tile, pytest.mark.tile]
@@ -198,6 +201,59 @@ def vectorized_gpu_sdfg(program, name: str, tile_programs: bool = False) -> dace
     return sdfg
 
 
+def two_dim_tile_sdfg(program, name: str) -> dace.SDFG:
+    sdfg = program.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    VectorizeGPU(VectorizeConfig(widths=(4, 4), tile_programs=True)).apply_pass(sdfg, {})
+    sdfg.name = name
+    return sdfg
+
+
+def test_a_thread_only_gpu_map_is_not_selected_as_a_cuda_tile_kernel():
+    from dace.codegen.python.dialects.cuda_tile_cpp import is_tile_kernel
+
+    sdfg = vectorized_gpu_sdfg(scale_add, "cuda_tile_thread_only", tile_programs=True)
+    for node, state in sdfg.all_nodes_recursive():
+        if isinstance(node, TileOp):
+            node.group = TileGroup.THREAD
+    entries = [
+        (node, state)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and node.map.schedule is dace.ScheduleType.GPU_Device
+    ]
+
+    assert entries
+    with cuda_tile_backend():
+        assert not any(is_tile_kernel(state, entry) for entry, state in entries)
+
+
+@dace.program
+def modular_gather_both_dims(x: dace.float64[8, 8], y: dace.float64[8, 8]):
+    for i, j in dace.map[0:8, 0:8]:
+        y[i, j] = x[i % 3, j % 3]
+
+
+def test_a_two_dim_expression_gather_becomes_two_broadcast_tile_iotas():
+    import cupy
+
+    from dace.libraries import tileops
+
+    sdfg = two_dim_tile_sdfg(modular_gather_both_dims, "cuda_tile_modular_gather")
+    iotas = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, tileops.TileIota)]
+    x = np.random.default_rng(17).random((8, 8))
+    y = cupy.zeros((8, 8))
+
+    with cuda_tile_backend():
+        sdfg(x=cupy.asarray(x), y=y)
+
+    indices = np.arange(8) % 3
+    np.testing.assert_array_equal(y.get(), x[indices[:, None], indices[None, :]])
+    assert len(iotas) == 2 and all(node.group is TileGroup.BLOCK for node in iotas)
+    source = device_source(sdfg)
+    assert "dace_tile::py_mod(" in source and "ct::broadcast<ct::shape<4, 512>>" in source
+
+
 def test_a_load_through_an_index_tile_is_a_load_of_a_pointer_tile():
     import cupy
 
@@ -241,7 +297,8 @@ def test_two_kernels_of_one_file_share_one_prelude_and_floor_their_tile_starts()
     sdfg = snapshot_and_stencil.to_sdfg(simplify=True)
     canonicalize(sdfg, target="gpu", validate_all=False)
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(4,))).apply_pass(sdfg, {})
+    config = VectorizeConfig(widths=(4,), tile_programs=True, remainder_strategy=RemainderStrategy.MASKED_TAIL)
+    VectorizeGPU(config).apply_pass(sdfg, {})
     sdfg.name = "cuda_tile_snapshot_and_stencil"
     rng = np.random.default_rng(5)
     initial_a, b, c = rng.random(1000), rng.random(1000), rng.random(1000)
@@ -258,6 +315,30 @@ def test_two_kernels_of_one_file_share_one_prelude_and_floor_their_tile_starts()
     source = device_source(sdfg)
     assert source.count("__tile_global__ void") == 2 and source.count("#define DACE_TILE_PRELUDE") == 2
     assert "* dace_tile::py_floor(" in source
+
+
+@dace.program
+def row_guarded(cond: dace.float64[N], src: dace.float64[N, N], a: dace.float64[N, N]):
+    for i in range(N):
+        if cond[i] > 0.0:
+            for j in range(N):
+                a[i, j] = src[i, j] * 2.0
+
+
+def test_a_two_dim_tile_kernel_masks_a_non_divisible_extent():
+    import cupy
+
+    sdfg = two_dim_tile_sdfg(row_guarded, "cuda_tile_row_remainder")
+    rng = np.random.default_rng(21)
+    cond, src = rng.random(601) - 0.5, rng.random((601, 601))
+    a = cupy.zeros((601, 601))
+
+    with cuda_tile_backend():
+        sdfg(cond=cupy.asarray(cond), src=cupy.asarray(src), a=a, N=601)
+
+    np.testing.assert_array_equal(a.get(), np.where(cond[:, None] > 0.0, src * 2.0, 0.0))
+    source = device_source(sdfg)
+    assert "ct::load_masked(" in source and "ct::store_masked(" in source
 
 
 @dace.program

@@ -1020,6 +1020,15 @@ class MoveArrayOutOfKernel(ppl.Pass):
                             set.
         """
         candidates = move_candidates(sdfg, self.register_limit)
+        if candidates:
+            from dace.codegen.python.dialects.cuda_tile_cpp import is_tile_kernel
+
+            # A CUDA Tile block owns one whole tile, not one slice per ordinary GPU thread.
+            candidates = [
+                candidate
+                for candidate in candidates
+                if not any(is_tile_kernel(state, entry) for entry, state in candidate[3])
+            ]
         # A register cannot accumulate across threads, so a WCR target stays in memory.
         accumulated = OrderedSet(
             e.data.data

@@ -538,7 +538,9 @@ required:
                             Iterations a top-level map must have to pay for the fork/join of
                             its own OpenMP region. The cpu_specialize band sequentializes a
                             parallel map whose iteration count is PROVABLY below this. A
-                            symbolic count is assumed big enough and stays parallel. An
+                            symbolic count over SDFG argument symbols stays parallel on the
+                            graph, but its generated OpenMP region takes the serial branch
+                            below this runtime count. An
                             enclosing loop is NOT a reason to sequentialize: it multiplies
                             the parallel and the sequential cost alike. 0 disables the size
                             rule, leaving only the nested-parallelism rule.

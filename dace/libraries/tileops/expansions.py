@@ -13,7 +13,7 @@ from typing import NamedTuple
 
 import dace
 from dace import data, dtypes
-from dace.libraries.tileops.dispatch import lane_implementation
+from dace.libraries.tileops.dispatch import TileGroup, lane_implementation
 from dace.libraries.tileops.isa import CHUNK_OFFSET
 from dace.libraries.tileops.lanes import SEQUENTIAL, LaneBounds, LaneDistribution, TileLowering
 from dace.memlet import Memlet
@@ -53,8 +53,8 @@ class ExpandTileIsa(ExpandTransformation):
 
 
 class ExpandTileBlock(ExpandTransformation):
-    """A ``WARP`` or ``BLOCK`` node in a GPU kernel: a thread-block map over the threads of its group, thread ``t``
-    running its share of the output elements (:func:`block_layout`).
+    """A ``BLOCK`` node in a GPU kernel: a thread-block map whose thread ``t`` runs its share of the output elements
+    (:func:`block_layout`).
 
     The register tiles the node touches move to shared memory, where every thread of the block sees them. The barriers
     between the nodes come from :class:`~dace.transformation.passes.tile_synchronization.InsertTileSync`. The lanes
@@ -66,6 +66,8 @@ class ExpandTileBlock(ExpandTransformation):
 
     @classmethod
     def expansion(cls, node: nodes.LibraryNode, parent_state: dace.SDFGState, parent_sdfg: dace.SDFG) -> dace.SDFG:
+        if node.group is TileGroup.WARP:
+            raise NotImplementedError(f"{node.label}: a WARP group has no lowering yet, use BLOCK or THREAD")
         layout = block_layout(node, parent_state)
         bounds = LaneBounds(tuple(node.widths), tuple(node.lane_bounds)) if node.lane_bounds else None
         lowering = TileLowering(bounds=bounds)

@@ -5,6 +5,7 @@ Verifies the lifting of in-map memset / element-wise-copy patterns to ``FillLibr
 and ``CopyLibraryNode`` instances, across pure / CPU / CUDA expansion variants.
 """
 
+import copy
 import functools
 
 import numpy
@@ -14,6 +15,7 @@ import dace
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.properties import CodeBlock
+from dace.sdfg import infer_types
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
@@ -268,6 +270,7 @@ def _prepare_sdfg(sdfg: dace.SDFG, expansion_type: str, name_suffix: str = "") -
 
 def _expand_and_validate(sdfg: dace.SDFG, expansion_type: str):
     _set_lib_node_type(sdfg, expansion_type)
+    infer_types.set_default_schedule_and_storage_types(sdfg, None)
     sdfg.expand_library_nodes(recursive=True)
     sdfg.validate()
 
@@ -390,12 +393,7 @@ def test_nested_memset_maps_with_dynamic_connectors(expansion_type, xp):
     A_IN = xp.random.rand(5, 5, DIM_SIZE)
     B_IN = xp.random.rand(5, DIM_SIZE)
 
-    _set_lib_node_type(sdfg, expansion_type)
-    sdfg.expand_library_nodes(recursive=True)
-    from dace.sdfg import infer_types
-
-    infer_types.set_default_schedule_and_storage_types(sdfg, None)
-    sdfg.validate()
+    _expand_and_validate(sdfg, expansion_type)
     sdfg(llindex=A_IN, zsinksum=B_IN, kidia=0, kfdia=DIM_SIZE, D=DIM_SIZE)
     assert xp.allclose(A_IN, 0.0)
     assert xp.allclose(B_IN, 0.0)
@@ -1385,6 +1383,139 @@ def test_lifted_copy_leaves_the_rest_of_the_map_ordered():
     sdfg.validate()
     assert any(isinstance(n, CopyLibraryNode) for n in state.nodes())
     assert dace.graphlib.has_path(state.nx, x_written, rest)
+
+
+def nested_transfer_sdfg(kind: str, depth: int = 2, siblings: int = 2, dynamic: bool = False) -> dace.SDFG:
+    sdfg = dace.SDFG(f"nested_{kind}_{depth}_{siblings}_{dynamic}")
+    state = sdfg.add_state("body", is_start_block=True)
+    params = ("i", "j", "k")[:depth]
+    extents = (4, 5, 3)[:depth]
+    entries, exits = [], []
+    for axis, (param, extent) in enumerate(zip(params, extents)):
+        bound = f"bound_{axis}" if dynamic else str(extent)
+        entry, exit_node = state.add_map(
+            f"level_{axis}",
+            {param: f"0:{bound}"},
+            schedule=dace.ScheduleType.CPU_Multicore if axis == 0 else dace.ScheduleType.Sequential,
+        )
+        entries.append(entry)
+        exits.append(exit_node)
+    for outer, inner in zip(entries, entries[1:]):
+        state.add_nedge(outer, inner, dace.Memlet())
+    if dynamic:
+        for axis, entry in enumerate(entries):
+            bound, scalar = f"bound_{axis}", f"extent_{axis}"
+            sdfg.add_scalar(scalar, dace.int64)
+            entry.add_in_connector(bound)
+            state.add_edge(state.add_read(scalar), None, entry, bound, dace.Memlet(f"{scalar}[0]"))
+
+    indices = ", ".join(params)
+    shape = extents
+    for sibling in range(siblings):
+        output = f"A{sibling}_OUT"
+        sdfg.add_array(output, shape, dace.float64)
+        tasklet = state.add_tasklet(
+            f"transfer_{sibling}",
+            {"inp"} if kind == "copy" else {},
+            {"out"},
+            "out = inp" if kind == "copy" else "out = 0.0",
+        )
+        if kind == "copy":
+            source_name = f"A{sibling}_IN"
+            sdfg.add_array(source_name, shape, dace.float64)
+            source = state.add_read(source_name)
+            state.add_memlet_path(
+                source, *entries, tasklet, dst_conn="inp", memlet=dace.Memlet(f"{source_name}[{indices}]")
+            )
+        else:
+            state.add_nedge(entries[-1], tasklet, dace.Memlet())
+        destination = state.add_write(output)
+        if dynamic:
+            exits[-1].add_in_connector(f"IN_{output}")
+            state.add_edge(tasklet, "out", exits[-1], f"IN_{output}", dace.Memlet(f"{output}[{indices}]"))
+            for level in range(depth - 1, -1, -1):
+                coordinates = list(params[:level]) + [f"0:bound_{axis}" for axis in range(level, depth)]
+                memlet = dace.Memlet(f"{output}[{', '.join(coordinates)}]")
+                exits[level].add_out_connector(f"OUT_{output}")
+                if level == 0:
+                    state.add_edge(exits[level], f"OUT_{output}", destination, None, memlet)
+                else:
+                    exits[level - 1].add_in_connector(f"IN_{output}")
+                    state.add_edge(exits[level], f"OUT_{output}", exits[level - 1], f"IN_{output}", memlet)
+        else:
+            state.add_memlet_path(
+                tasklet, *reversed(exits), destination, src_conn="out", memlet=dace.Memlet(f"{output}[{indices}]")
+            )
+    sdfg.validate()
+    return sdfg
+
+
+def map_entry_count(sdfg: dace.SDFG) -> int:
+    return sum(isinstance(node, dace.nodes.MapEntry) for node, state in sdfg.all_nodes_recursive())
+
+
+def test_two_level_memsets_with_siblings_lift_atomically():
+    sdfg = nested_transfer_sdfg("fill", siblings=5)
+    lifted = AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
+    assert lifted == 5
+    assert _get_num_memset_library_nodes(sdfg) == 5
+    assert map_entry_count(sdfg) == 0
+    state = next(iter(sdfg.states()))
+    for node in state.nodes():
+        if isinstance(node, FillLibraryNode):
+            assert str(state.out_edges(node)[0].data.subset) == "0:4, 0:5"
+    assert AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {}) is None
+    arrays = {f"A{sibling}_OUT": numpy.full((4, 5), 0.75) for sibling in range(5)}
+    sdfg(**arrays)
+    assert all(numpy.all(array == 0.0) for array in arrays.values())
+
+
+def test_three_level_copies_lift_without_collapsing_a_partial_nest():
+    sdfg = nested_transfer_sdfg("copy", depth=3)
+    AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
+    assert _get_num_memcpy_library_nodes(sdfg) == 2
+    assert map_entry_count(sdfg) == 0
+    arrays = {f"A{sibling}_IN": numpy.random.default_rng(sibling).random((4, 5, 3)) for sibling in range(2)}
+    outputs = {f"A{sibling}_OUT": numpy.zeros((4, 5, 3)) for sibling in range(2)}
+    sdfg(**arrays, **outputs)
+    for sibling in range(2):
+        numpy.testing.assert_array_equal(outputs[f"A{sibling}_OUT"], arrays[f"A{sibling}_IN"])
+
+
+def test_nested_dynamic_bounds_at_every_level_lift_to_symbols():
+    sdfg = nested_transfer_sdfg("fill", dynamic=True)
+    AssignmentAndCopyKernelToMemsetAndMemcpy(overapproximate_first_dimensions=True).apply_pass(sdfg, {})
+    assert _get_num_memset_library_nodes(sdfg) == 2
+    assert map_entry_count(sdfg) == 0
+    assert "bound_0" in sdfg.symbols
+    assert "bound_1" not in sdfg.symbols
+    arrays = {f"A{sibling}_OUT": numpy.full((4, 5), 0.75) for sibling in range(2)}
+    sdfg(**arrays, extent_0=4, extent_1=5)
+    assert all(numpy.all(array == 0.0) for array in arrays.values())
+
+
+def test_an_intermediate_wcr_keeps_the_whole_nested_transfer():
+    sdfg = nested_transfer_sdfg("fill")
+    state = next(iter(sdfg.states()))
+    inner = next(
+        node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry) and node.map.label == "level_1"
+    )
+    outer = next(
+        node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry) and node.map.label == "level_0"
+    )
+    inner_exit, outer_exit = state.exit_node(inner), state.exit_node(outer)
+    edge = next(edge for edge in state.out_edges(inner_exit) if edge.dst is outer_exit)
+    edge.data.wcr = "lambda old, new: old + new"
+    reference_sdfg = copy.deepcopy(sdfg)
+    AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
+    assert _get_num_memset_library_nodes(sdfg) == 0
+    assert map_entry_count(sdfg) == 2
+    arrays = {f"A{sibling}_OUT": numpy.full((4, 5), 0.75) for sibling in range(2)}
+    expected = {name: array.copy() for name, array in arrays.items()}
+    reference_sdfg(**expected)
+    sdfg(**arrays)
+    for name, array in arrays.items():
+        numpy.testing.assert_array_equal(array, expected[name])
 
 
 if __name__ == "__main__":

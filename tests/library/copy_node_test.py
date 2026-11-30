@@ -2204,11 +2204,40 @@ def test_copy_symbolic_size_emits_omp_parallel_for():
     with _pinned_transfer_threshold(1024):
         n = dace.symbol("N_copy_symbolic")
         sdfg, libnode = _cpu_copy_sdfg(n, "copy_symbolic_size")
+        libnode.schedule = dace.dtypes.ScheduleType.CPU_Multicore
         sdfg.expand_library_nodes(recursive=True)
         assert libnode.implementation == "MappedTasklet"
+        entry = next(
+            node
+            for node, parent in sdfg.all_nodes_recursive()
+            if isinstance(node, dace.sdfg.nodes.MapEntry)
+            and node.map.schedule == dace.dtypes.ScheduleType.CPU_Multicore
+        )
+        assert entry.map.omp_parallel_if is not None
         code = _generated_code(sdfg)
-        assert "#pragma omp parallel for" in code
+        pragma = next(line.strip() for line in code.splitlines() if line.strip().startswith("#pragma omp parallel for"))
+        assert "if(" in pragma
         assert "dace::CopyImpl<" not in code
+
+
+def test_implicit_symbolic_copy_emits_guarded_omp_parallel_for():
+    """A copy lifted during code generation gets the same runtime work guard as an explicit symbolic copy."""
+    with _pinned_transfer_threshold(1024), dace.config.set_temporary("compiler", "cpu", "explicit_copy", value=True):
+        n = dace.symbol("N_implicit_copy_symbolic")
+        sdfg = dace.SDFG("implicit_copy_symbolic_size")
+        sdfg.add_array("src", [n], dace.float64)
+        sdfg.add_array("dst", [n], dace.float64)
+        state = sdfg.add_state("copy")
+        state.add_nedge(state.add_read("src"), state.add_write("dst"), dace.Memlet(f"src[0:{n}]"))
+        code = _generated_code(sdfg)
+        pragma = next(line.strip() for line in code.splitlines() if line.strip().startswith("#pragma omp parallel for"))
+        assert "if(" in pragma
+        program = sdfg.compile()
+        for count in (12, 4096):
+            src = np.arange(count, dtype=np.float64)
+            dst = np.zeros(count)
+            program(src=src, dst=dst, N_implicit_copy_symbolic=count)
+            np.testing.assert_array_equal(dst, src)
 
 
 # --- Regression pins for the codegen bugs fixed alongside the explicit-copy lowering ---
@@ -3756,6 +3785,7 @@ if __name__ == "__main__":
     test_copy_below_threshold_emits_memcpy()
     test_copy_at_threshold_emits_omp_parallel_for()
     test_copy_symbolic_size_emits_omp_parallel_for()
+    test_implicit_symbolic_copy_emits_guarded_omp_parallel_for()
     test_collapse_expands_tiled_dimension()
     test_copy_tiled_subset_rank_mismatch_numbers()
     test_copy_symbolic_shapes_that_cannot_be_compared_are_not_refused()

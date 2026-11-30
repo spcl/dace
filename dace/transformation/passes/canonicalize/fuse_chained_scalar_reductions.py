@@ -41,6 +41,8 @@ def _chase_write_to_accum(
     """From a binop's output edge, follow the staging chain forward to the AccessNode it ultimately writes."""
     intermediates: list = []
     copies: list = []
+    if out_edge.data.wcr is not None:
+        return None
     node = out_edge.dst
     while True:
         if not isinstance(node, nodes.AccessNode):
@@ -57,6 +59,8 @@ def _chase_write_to_accum(
         if len(outs) != 1 or len(state.in_edges(node)) != 1:
             return node, intermediates, copies
         nxt = outs[0]
+        if nxt.data.wcr is not None:
+            return None
         if isinstance(nxt.dst, nodes.AccessNode):
             # Direct transient->AccessNode memlet copy (post-TrivialTaskletElimination shape).
             intermediates.append(node)
@@ -69,7 +73,7 @@ def _chase_write_to_accum(
             return node, intermediates, copies
         copy_tasklet = nxt.dst
         cout = state.out_edges(copy_tasklet)
-        if len(cout) != 1:
+        if len(cout) != 1 or cout[0].data.wcr is not None:
             return None
         intermediates.append(node)
         copies.append(copy_tasklet)

@@ -856,6 +856,8 @@ class VectorizeMultiDim(ppl.Pipeline):
         :raises NotImplementedError: On any disallowed knob combination (a K=1-only knob at
             K>=2, or fp_factor with a masked remainder).
         """
+        if config.remainder_strategy is None:
+            config = dataclasses.replace(config, remainder_strategy=RemainderStrategy.MASKED_TAIL)
         self._config = config
         widths = config.widths
         target_isa = config.target_isa
@@ -1492,12 +1494,10 @@ class VectorizeGPUMultiDim(VectorizeMultiDim):
         # Any explicitly requested strategy is honored as given -- ``branched_tail`` (scalar else-arm)
         # remains reachable by naming it.
         resolved = config
-        if (
-            len(config.widths) == 1
-            and not config.assume_even
-            and config.remainder_strategy is RemainderStrategy.MASKED_TAIL
-        ):
+        if len(config.widths) == 1 and not config.assume_even and config.remainder_strategy is None:
             resolved = dataclasses.replace(config, remainder_strategy=RemainderStrategy.BRANCHED_MASKED_TAIL)
+        elif resolved.remainder_strategy is None:
+            resolved = dataclasses.replace(resolved, remainder_strategy=RemainderStrategy.MASKED_TAIL)
         # A branched strategy handles the non-divisible extent itself, so it must NOT run under
         # ``assume_even`` (which would instead RAISE on the provably-non-divisible case). Tile
         # programs also support full and boundary masks at K > 1. Their scalar postamble remains

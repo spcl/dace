@@ -631,6 +631,212 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
         """
         return self._lift_paths(state, node, is_memset=True, verbose=verbose)
 
+    def nested_map_chain(
+        self, state: dace.SDFGState, node: dace.nodes.MapEntry
+    ) -> tuple[list[dace.nodes.MapEntry], list[dace.nodes.MapExit], list[dace.nodes.Tasklet]] | None:
+        """Return a root-owned perfect nest whose complete body consists of tasklets."""
+        if state.entry_node(node) is not None:
+            return None
+        entries = [node]
+        exits = [required(state.exit_node(node))]
+        while True:
+            outer = entries[-1]
+            outer_exit = exits[-1]
+            successors = list(dict.fromkeys(edge.dst for edge in state.out_edges(outer)))
+            if len(successors) != 1 or not isinstance(successors[0], dace.nodes.MapEntry):
+                break
+            inner = successors[0]
+            inner_exit = required(state.exit_node(inner))
+            if any(
+                edge.src is not outer
+                and not (
+                    isinstance(edge.src, dace.nodes.AccessNode)
+                    and edge.dst_conn is not None
+                    and not edge.dst_conn.startswith("IN_")
+                )
+                for edge in state.in_edges(inner)
+            ):
+                return None
+            if any(edge.dst is not outer_exit for edge in state.out_edges(inner_exit)):
+                return None
+            if any(edge.src is not inner_exit for edge in state.in_edges(outer_exit)):
+                return None
+            outer_params = {param for entry in entries for param in entry.map.params}
+            range_expressions = [expr for bounds in inner.map.range for expr in bounds]
+            if outer_params & dace.symbolic.symlist(range_expressions).keys():
+                return None
+            for edge in state.in_edges(inner):
+                if edge.dst_conn is None or edge.dst_conn.startswith("IN_") or edge.data.subset is None:
+                    continue
+                subset_expressions = [expr for bounds in edge.data.subset for expr in bounds]
+                if outer_params & dace.symbolic.symlist(subset_expressions).keys():
+                    return None
+            entries.append(inner)
+            exits.append(inner_exit)
+
+        if len(entries) == 1:
+            return None
+        scopes = dict.fromkeys([*entries, *exits])
+        body = list(state.all_nodes_between(node, exits[0]))
+        tasklets = [item for item in body if item not in scopes]
+        if not tasklets or any(not isinstance(item, dace.nodes.Tasklet) for item in tasklets):
+            return None
+        direct = dict.fromkeys(edge.dst for edge in state.out_edges(entries[-1]))
+        if any(tasklet not in direct for tasklet in tasklets):
+            return None
+        return entries, exits, tasklets
+
+    def lift_nested_paths(self, state: dace.SDFGState, node: dace.nodes.MapEntry, *, is_memset: bool) -> int:
+        """Lift a complete nested transfer without first collapsing its CPU maps."""
+        chain = self.nested_map_chain(state, node)
+        if chain is None:
+            return 0
+        entries, exits, tasklets = chain
+        map_params = [param for entry in entries for param in entry.map.params]
+        if len(map_params) != len(dict.fromkeys(map_params)):
+            return 0
+        libnode_cls = fill.FillLibraryNode if is_memset else copy.CopyLibraryNode
+        connector_names = {libnode_cls.OUTPUT_CONNECTOR_NAME}
+        if not is_memset:
+            connector_names.add(libnode_cls.INPUT_CONNECTOR_NAME)
+        if connector_names & set(state.sdfg.arrays):
+            return 0
+
+        prepared = []
+        destinations = {}
+        for tasklet in tasklets:
+            expected_inputs = 0 if is_memset else 1
+            if len(tasklet.in_connectors) != expected_inputs or len(tasklet.out_connectors) != 1:
+                return 0
+            if state.degree(tasklet) != 2 or tasklet.language not in (dace.Language.Python, dace.Language.CPP):
+                return 0
+            in_edges = state.in_edges(tasklet)
+            out_edges = state.out_edges(tasklet)
+            if len(in_edges) != 1 or len(out_edges) != 1:
+                return 0
+            in_edge, out_edge = in_edges[0], out_edges[0]
+            if in_edge.src is not entries[-1] or out_edge.dst is not exits[-1]:
+                return 0
+            out_path = state.memlet_path(out_edge)
+            if [edge.src for edge in out_path] != [tasklet, *reversed(exits)]:
+                return 0
+            destination = out_path[-1].dst
+            if not isinstance(destination, dace.nodes.AccessNode) or destination.data in destinations:
+                return 0
+            source = None
+            in_path = []
+            if not is_memset:
+                in_path = state.memlet_path(in_edge)
+                source = in_path[0].src
+                if not isinstance(source, dace.nodes.AccessNode):
+                    return 0
+                if [edge.dst for edge in in_path] != [*entries, tasklet] or source.data == destination.data:
+                    return 0
+            if any(edge.data.wcr is not None for edge in [*in_path, *out_path]):
+                return 0
+            for edge in [*in_path, *out_path]:
+                for scope, connector in ((edge.src, edge.src_conn), (edge.dst, edge.dst_conn)):
+                    if not isinstance(scope, (dace.nodes.MapEntry, dace.nodes.MapExit)) or connector is None:
+                        continue
+                    if connector.startswith(("IN_", "OUT_")) and self._passthrough_is_shared(state, scope, connector):
+                        return 0
+
+            suffix = ";" if tasklet.language == dace.Language.CPP else ""
+            output_connector = next(iter(tasklet.out_connectors))
+            if is_memset:
+                expected_codes = {f"{output_connector} = 0{suffix}", f"{output_connector} = 0.0{suffix}"}
+                if tasklet.code.as_string not in expected_codes:
+                    return 0
+            else:
+                input_connector = next(iter(tasklet.in_connectors))
+                if tasklet.code.as_string != f"{output_connector} = {input_connector}{suffix}":
+                    return 0
+                if not self._in_out_subsets_are_pure_copy(in_edge.data.subset, out_edge.data.subset, map_params):
+                    return 0
+                source_desc = state.sdfg.arrays[source.data]
+                destination_desc = state.sdfg.arrays[destination.data]
+                if source_desc.dtype != destination_desc.dtype or source_desc.storage != destination_desc.storage:
+                    return 0
+
+            subsets = [out_edge.data.subset] if is_memset else [in_edge.data.subset, out_edge.data.subset]
+            expressions = [expr for subset in subsets for bounds in subset for expr in bounds]
+            parameter_symbols = dace.symbolic.symlist(expressions)
+            ranges = {}
+            for entry in entries:
+                for param, bounds in zip(entry.map.params, entry.map.range):
+                    if param not in parameter_symbols:
+                        return 0
+                    ranges[parameter_symbols[param]] = bounds
+            in_data = None if is_memset else in_edge.data.data
+            in_subset = None if is_memset else in_edge.data.subset
+            begin, end, length = self._begin_and_length_from_ranges(
+                state.sdfg, ranges, in_subset, in_data, out_edge.data.subset, out_edge.data.data
+            )
+            if length is None or self._is_single_element_copy(length):
+                return 0
+            if any(
+                other.data == destination.data and other is not destination and is_written(state, other)
+                for other in state.data_nodes()
+            ):
+                return 0
+            destinations[destination.data] = None
+            prepared.append((source, destination, begin, end, in_path, out_path))
+
+        if not is_memset and any(record[0].data in destinations for record in prepared):
+            return 0
+        used_symbols = self._subset_symbols(
+            *[subset for record in prepared for subset in (record[2], record[3]) if subset is not None]
+        )
+        dynamic_edges = {
+            entry: [edge for edge in sdutils.dynamic_map_inputs(state, entry) if edge.dst_conn in used_symbols]
+            for entry in entries
+        }
+        if any(dynamic_edges.values()):
+            written = state.read_and_write_sets()[1]
+            for edges in dynamic_edges.values():
+                if any(
+                    not isinstance(edge.src, dace.nodes.AccessNode)
+                    or edge.src.data in written
+                    or edge.dst_conn in state.sdfg.arrays
+                    for edge in edges
+                ):
+                    return 0
+
+        joined_edges = OrderedSet()
+        for outer, inner in zip(entries, entries[1:]):
+            joined_edges.update(state.out_edges(outer))
+        joined_edges.update(state.out_edges(entries[-1]))
+        for entry in entries:
+            if dynamic_edges[entry]:
+                assert self._hoist_dynamic_inputs_to_symbols(state, entry, used_symbols)
+        for source, destination, begin, end, in_path, out_path in prepared:
+            if is_memset:
+                libnode = libnode_cls(name=f"memsetLib_{destination.data}_{self.rmid}")
+            else:
+                libnode = libnode_cls(name=f"copyLib_{source.data}_{destination.data}_{self.rmid}")
+            state.add_node(libnode)
+            if not is_memset:
+                state.add_edge(
+                    source,
+                    None,
+                    libnode,
+                    libnode_cls.INPUT_CONNECTOR_NAME,
+                    Memlet(subset=dace.subsets.Range(begin), data=source.data),
+                )
+            state.add_edge(
+                libnode,
+                libnode_cls.OUTPUT_CONNECTOR_NAME,
+                destination,
+                None,
+                Memlet(subset=dace.subsets.Range(end), data=destination.data),
+            )
+            self.carry_ordering_edges(state, entries[0], exits[0], libnode)
+            joined_edges.update(in_path)
+            joined_edges.update(out_path)
+            self.rmid += 1
+        self.rm_edges(state, joined_edges)
+        return len(prepared)
+
     def _lift_paths(self, state: dace.SDFGState, node: dace.nodes.MapEntry, *, is_memset: bool, verbose: bool) -> int:
         """Lift every detected pure-copy / constant-zero path under map ``node`` to a library node.
 
@@ -647,6 +853,9 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
         :param verbose: Emit warnings for skipped lift opportunities.
         :returns: Number of paths lifted.
         """
+        lifted_nested = self.lift_nested_paths(state, node, is_memset=is_memset)
+        if lifted_nested:
+            return lifted_nested
         if is_memset:
             paths = self._detect_contiguous_memset_paths(state, node)
             libnode_cls, kind = fill.FillLibraryNode, "memset"

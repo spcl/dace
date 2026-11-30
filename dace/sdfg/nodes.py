@@ -1396,6 +1396,14 @@ class Map:
         "compiler.cpu.parallel_min_work_per_thread of them. 0 emits no clause",
         serialize_if=lambda m: m.schedule == dtypes.ScheduleType.CPU_Persistent,
     )
+    omp_parallel_if = SymbolicProperty(
+        default=None,
+        allow_none=True,
+        category="Scheduling",
+        desc="Runtime condition for entering an OpenMP team instead of executing its map serially (set by "
+        "DecideCpuParallelAxes when a region's symbolic work cannot be costed statically)",
+        serialize_if=lambda m: m.omp_parallel_if is not None,
+    )
     omp_simd = Property(
         dtype=bool,
         default=False,

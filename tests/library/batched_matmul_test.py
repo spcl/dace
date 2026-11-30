@@ -525,6 +525,41 @@ def test_a_batched_matmul_under_a_sequential_loop_shares_out_its_batch():
     assert SHARED_BATCH.search(lowered_code(looped))
 
 
+@pytest.mark.lapack
+def test_symbolic_products_dispatch_small_and_large_shapes():
+    b, m, n, k = (dace.symbol(s, dace.int64, positive=True) for s in "bmnk")
+    alpha, beta = 2.5, 0.5
+    sdfg = create_bmm_sdfg(
+        dace.float64,
+        [b, m, k],
+        [b, k, n],
+        [b, m, n],
+        alpha,
+        beta,
+        "OpenBLAS",
+        "bmm_runtime_small_large_dispatch",
+    )
+    code = sdfg.generate_code()[0].clean_code
+    assert "const bool __bmm_small = m <= 16 && n <= 16 && k <= 16 && (m * n * k) <= 16;" in code
+    small_branch = code.index("if (__bmm_small) {")
+    blas_call = code.index("cblas_dgemm(")
+    large_branch = code.rindex("} else {", 0, blas_call)
+    assert small_branch < large_branch < blas_call
+    small_code = code[small_branch:large_branch]
+    row_loop = small_code.rindex("for (int64_t __bmm_i")
+    reduction_loop = small_code.index("for (int64_t __bmm_k", row_loop)
+    column_loop = small_code.index("for (int64_t __bmm_j", reduction_loop)
+    assert row_loop < reduction_loop < column_loop
+    rng = np.random.default_rng(29)
+    for md, nd, kd in ((2, 2, 2), (4, 4, 1), (2, 3, 3), (3, 5, 4), (33, 5, 4)):
+        a = rng.random((3, md, kd))
+        bval = rng.random((3, kd, nd))
+        c0 = rng.random((3, md, nd))
+        c = c0.copy()
+        sdfg(A=a, B=bval, C=c, b=3, m=md, n=nd, k=kd)
+        np.testing.assert_allclose(c, alpha * (a @ bval) + beta * c0, rtol=1e-12, atol=1e-12)
+
+
 def test_small_products_of_a_large_batch_expand_inline():
     """lulesh's ``einsum('eik,ek->ei')`` over numElem elements is a batch of 4x8 products: one BLAS call per element
     cost more than the product (105M calls at preset L). Each small product takes the inline ``rowwise`` nest."""
@@ -548,6 +583,7 @@ def test_small_products_of_a_large_batch_expand_inline():
 
 
 if __name__ == "__main__":
+    test_symbolic_products_dispatch_small_and_large_shapes()
     test_small_products_of_a_large_batch_expand_inline()
     test_batchmm_unit_column_rhs_keeps_its_k_dimension()
     test_a_top_level_batched_matmul_shares_out_its_batch()

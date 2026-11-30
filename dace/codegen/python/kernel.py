@@ -10,6 +10,7 @@ only a tile node reads or writes it; a tile node is one statement of the :class:
 import ast
 import re
 import textwrap
+from collections.abc import Iterator
 from typing import NamedTuple
 
 from dace import SDFG, data, dtypes, symbolic
@@ -170,15 +171,25 @@ class Dialect:
         raise NotImplementedError
 
 
+def scope_tile_ops(state: SDFGState, entry: nodes.MapEntry) -> Iterator[TileOp]:
+    """The tile nodes in the scope of ``entry``, nested SDFGs included."""
+    for node in state.scope_subgraph(entry).nodes():
+        if isinstance(node, TileOp):
+            yield node
+        elif isinstance(node, nodes.NestedSDFG):
+            for nested, _ in node.sdfg.all_nodes_recursive():
+                if isinstance(nested, TileOp):
+                    yield nested
+
+
 def holds_tile_ops(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> bool:
     """Whether the scope of ``entry``, nested SDFGs included, holds a BLOCK tile node."""
-    for node in state.scope_subgraph(entry).nodes():
-        if isinstance(node, TileOp) and node.group is not TileGroup.THREAD:
-            return True
-        if isinstance(node, nodes.NestedSDFG):
-            if any(isinstance(n, TileOp) for n, _ in node.sdfg.all_nodes_recursive()):
-                return True
-    return False
+    groups = {node.group for node in scope_tile_ops(state, entry)}
+    if TileGroup.WARP in groups:
+        raise CodegenError(
+            "Python backend: tile kernels support BLOCK tiles, not WARP; use BLOCK or native THREAD lowering"
+        )
+    return TileGroup.BLOCK in groups
 
 
 #: The storages of a container a tile kernel holds itself, as a value or a buffer of its own.
@@ -269,9 +280,11 @@ class KernelEmitter(Emitter):
 
     def scope(self, sdfg, state, scope, order, entry) -> None:
         for node in order:
-            if scope[node] is entry and isinstance(node, TileOp):
-                if node.group is TileGroup.THREAD:
-                    raise CodegenError(f"Python backend: tile kernels take BLOCK tiles; {node.label!r} is THREAD")
+            if scope[node] is entry and isinstance(node, TileOp) and node.group is not TileGroup.BLOCK:
+                raise CodegenError(
+                    f"Python backend: tile kernels take BLOCK tiles; {node.label!r} is {node.group.name}; "
+                    "use BLOCK or native THREAD lowering"
+                )
         super().scope(sdfg, state, scope, order, entry)
 
     def library(self, sdfg: SDFG, state: SDFGState, node: nodes.LibraryNode) -> None:

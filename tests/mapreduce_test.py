@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import contextlib
 import io
 
@@ -404,6 +404,11 @@ def test_a_reduction_inside_an_outer_map_is_reinitialized_every_outer_iteration(
     ime, imx = state.add_map("cols", dict(j="0:M"))
     square = state.add_tasklet("square", {"inp"}, {"o"}, "o = inp * inp")
     tmp, acc = state.add_access("tmp"), state.add_access("s")
+    previous = state.add_tasklet("previous", {}, {"o"}, "o = 7.0")
+    previous_acc = state.add_access("s")
+    state.add_nedge(ome, previous, dace.Memlet())
+    state.add_edge(previous, "o", previous_acc, None, dace.Memlet("s[0]"))
+    state.add_nedge(previous_acc, tmp, dace.Memlet())
     state.add_memlet_path(state.add_read("a"), ome, ime, square, dst_conn="inp", memlet=dace.Memlet("a[b, j]"))
     state.add_memlet_path(square, imx, tmp, src_conn="o", memlet=dace.Memlet("tmp[j]"))
     red = state.add_reduce("lambda x, y: x + y", None, identity=0)
@@ -415,6 +420,20 @@ def test_a_reduction_inside_an_outer_map_is_reinitialized_every_outer_iteration(
     sdfg.validate()
 
     assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
+    ordered = [
+        edge
+        for edge in state.out_edges(previous_acc)
+        if edge.data.is_empty() and isinstance(edge.dst, dace.nodes.MapEntry)
+    ]
+    assert len(ordered) == 1
+    assert ordered[0].dst.map.label.startswith("freduce_init")
+    identity_out = [
+        edge.dst
+        for edge in state.out_edges(state.exit_node(ordered[0].dst))
+        if isinstance(edge.dst, dace.nodes.AccessNode) and edge.dst.data == "s"
+    ]
+    assert len(identity_out) == 1
+    assert any(edge.src is identity_out[0] and edge.dst is ime and edge.data.is_empty() for edge in state.in_edges(ime))
 
     a = np.random.default_rng(20261013).random((n, m))
     out = np.zeros(n)
@@ -452,6 +471,38 @@ def test_a_full_reduction_into_an_element_of_a_matrix_keeps_the_element():
     assert np.allclose(out, (a * a).sum(axis=1, keepdims=True)), out
 
 
+def test_a_partial_reduction_preserves_singleton_output_axes():
+    sdfg = dace.SDFG("reduce_keepdims")
+    sdfg.add_array("a", (N, M), dace.float64)
+    sdfg.add_array("out", (N, 1), dace.float64)
+    sdfg.add_transient("tmp", (N, M), dace.float64)
+    state = sdfg.add_state()
+    sq = state.add_access("tmp")
+    state.add_mapped_tasklet(
+        "square",
+        dict(i="0:N", j="0:M"),
+        dict(inp=dace.Memlet("a[i, j]")),
+        "o = inp * inp",
+        dict(o=dace.Memlet("tmp[i, j]")),
+        output_nodes={"tmp": sq},
+        external_edges=True,
+    )
+    red = state.add_reduce("lambda x, y: x + y", axes=[1], identity=0)
+    state.add_edge(sq, None, red, None, dace.Memlet("tmp[0:N, 0:M]"))
+    state.add_edge(red, None, state.add_write("out"), None, dace.Memlet("out[0:N, 0:1]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
+    sdfg.validate()
+    assert "tmp" not in sdfg.arrays
+
+    n, m = 4, 3
+    a = np.random.default_rng(20261129).random((n, m))
+    out = np.full((n, 1), np.nan)
+    sdfg(a=a, out=out, N=n, M=m)
+    np.testing.assert_allclose(out, np.sum(a * a, axis=1, keepdims=True))
+
+
 # Reproducer: a Reduce without identity folds into its zero fill, ordered by an empty edge the fusion dropped with the
 # Reduce, so the fill ran after the accumulation and x_sqnorm came out zero (kmeans, L recheck 927127)
 def test_a_reduction_folding_into_an_earlier_fill_stays_after_it():
@@ -487,6 +538,52 @@ def test_a_reduction_folding_into_an_earlier_fill_stays_after_it():
     result = np.full((n, 1), 7.0)
     sdfg(a=a.copy(), out=result, N=n, M=m)
     assert np.allclose(result, (a * a).sum(axis=1, keepdims=True)), result
+
+
+def test_an_ordering_edge_to_the_reduced_intermediate_does_not_block_fusion():
+    sdfg = dace.SDFG("reduce_ordered_intermediate")
+    sdfg.add_array("a", (8,), dace.float64)
+    sdfg.add_array("out", (1,), dace.float64)
+    sdfg.add_scalar("factor", dace.float64, transient=True)
+    sdfg.add_transient("tmp", (8,), dace.float64)
+    state = sdfg.add_state()
+    init = state.add_tasklet("init", {}, {"value": None}, "value = 3.0")
+    factor = state.add_access("factor")
+    state.add_edge(init, "value", factor, None, dace.Memlet("factor[0]"))
+    entry, exit_node = state.add_map("scale", {"i": "0:8"})
+    scale = state.add_tasklet("scale", {"ain": None, "fin": None}, {"result": None}, "result = ain * fin")
+    state.add_memlet_path(state.add_read("a"), entry, scale, dst_conn="ain", memlet=dace.Memlet("a[i]"))
+    state.add_memlet_path(factor, entry, scale, dst_conn="fin", memlet=dace.Memlet("factor[0]"))
+    tmp = state.add_access("tmp")
+    state.add_memlet_path(scale, exit_node, tmp, src_conn="result", memlet=dace.Memlet("tmp[i]"))
+    state.add_nedge(factor, tmp, dace.Memlet())
+    init_out = state.add_tasklet("init_out", {}, {"value": None}, "value = 7.0")
+    old_out = state.add_write("out")
+    state.add_edge(init_out, "value", old_out, None, dace.Memlet("out[0]"))
+    state.add_nedge(old_out, tmp, dace.Memlet())
+    reduction = state.add_reduce("lambda a, b: a + b", axes=None, identity=0)
+    state.add_edge(tmp, None, reduction, None, dace.Memlet("tmp[0:8]"))
+    state.add_edge(reduction, None, state.add_write("out"), None, dace.Memlet("out[0]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
+    sdfg.validate()
+    assert "tmp" not in sdfg.arrays
+    ordered = [e for e in state.out_edges(old_out) if e.data.is_empty()]
+    assert len(ordered) == 1 and isinstance(ordered[0].dst, dace.nodes.MapEntry)
+    identity_entry = ordered[0].dst
+    assert identity_entry.map.label.startswith("freduce_init")
+    assert any(
+        e.src is factor and e.dst is identity_entry and e.data.is_empty() for e in state.in_edges(identity_entry)
+    )
+    identity_exit = state.exit_node(identity_entry)
+    identity_out = [e.dst for e in state.out_edges(identity_exit) if isinstance(e.dst, dace.nodes.AccessNode)]
+    assert len(identity_out) == 1 and identity_out[0].data == "out"
+    assert any(e.src is identity_out[0] and e.dst is entry and e.data.is_empty() for e in state.in_edges(entry))
+    a = np.random.default_rng(20261130).random(8)
+    out = np.zeros(1)
+    sdfg(a=a, out=out)
+    np.testing.assert_allclose(out[0], 3.0 * np.sum(a))
 
 
 def test_a_reduction_written_straight_into_the_outer_map_exit_fuses():
@@ -692,7 +789,9 @@ if __name__ == "__main__":
     test_a_second_body_tasklet_does_not_break_the_match()
     test_a_reduction_inside_an_outer_map_is_reinitialized_every_outer_iteration()
     test_a_full_reduction_into_an_element_of_a_matrix_keeps_the_element()
+    test_a_partial_reduction_preserves_singleton_output_axes()
     test_a_reduction_folding_into_an_earlier_fill_stays_after_it()
+    test_an_ordering_edge_to_the_reduced_intermediate_does_not_block_fusion()
     test_a_reduction_written_straight_into_the_outer_map_exit_fuses()
     test_a_write_beside_the_blocks_past_their_tiles_still_initializes_once()
     test_a_reduction_into_an_offset_slice_keeps_the_offset()

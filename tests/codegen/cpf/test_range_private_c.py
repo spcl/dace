@@ -42,7 +42,9 @@ def element_scatter_steps(
                 g[conn[e * 8 + k]] += f[conn[e * 8 + k]] * v[e, k]
 
 
-def render_range_private(program, name: str, language: str, range_privatize: bool = True):
+def render_range_private(
+    program, name: str, language: str, range_privatize: bool = True, parallel_if: str | None = None
+):
     """``(sdfg, code)`` of ``program`` with its maps parallel and, with ``range_privatize``, range-privatized, as CPU
     specialization leaves them."""
     sdfg = program.to_sdfg(simplify=True)
@@ -51,6 +53,7 @@ def render_range_private(program, name: str, language: str, range_privatize: boo
     for node, parent in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry):
             node.map.schedule = dace.ScheduleType.CPU_Multicore
+            node.map.omp_parallel_if = parallel_if
     if range_privatize:
         assert RangePrivatizeScatterReductions().apply_pass(sdfg, {})
     rendering = render_sdfg(sdfg, language=language)
@@ -127,6 +130,29 @@ def test_two_scatters_of_one_index_in_a_time_loop_share_one_hoisted_pre_pass(lan
     assert_matches({"f": expected_f, "g": expected_g}, {"f": f, "g": g}, name)
 
 
+@pytest.mark.parametrize("language", ["c", "c++"])
+def test_a_serial_scatter_skips_private_bookkeeping(language: str):
+    name = f"cpf_rp_serial_{'c' if language == 'c' else 'cxx'}"
+    sdfg, code = render_range_private(element_scatter_steps, name, language, parallel_if="N >= 256")
+    for p in ("__rp0", "__rp1"):
+        assert f"#pragma omp parallel num_threads({p}_nt) if(" in code, code
+        assert code.count(f"if ({p}_T > 1) {{") == 2, code
+        assert f"* const {p}_priv_f = ({p}_T > 1) ?" in code or f"* const {p}_priv_g = ({p}_T > 1) ?" in code, code
+    conn, nodes = hex_mesh(7)
+    v = np.random.default_rng(15).random((7, 8))
+    f, g = np.zeros(nodes), np.zeros(nodes)
+    expected_f, expected_g = f.copy(), g.copy()
+    for _ in range(3):
+        np.add.at(expected_f, conn, v.reshape(-1))
+        np.add.at(expected_g, conn, expected_f[conn] * v.reshape(-1))
+    call_standalone(
+        build_standalone(code, name, language=language),
+        sdfg,
+        {"f": f, "g": g, "conn": conn, "v": v, "M": nodes, "N": 7, "steps": 3},
+    )
+    assert_matches({"f": expected_f, "g": expected_g}, {"f": f, "g": g}, name)
+
+
 if __name__ == "__main__":
     test_a_lulesh_scatter_takes_private_rows_not_a_whole_array_clause("c")
     test_a_lulesh_scatter_takes_private_rows_not_a_whole_array_clause("c++")
@@ -134,3 +160,5 @@ if __name__ == "__main__":
     test_an_unprivatized_scatter_takes_atomics_not_a_whole_array_clause("c++")
     test_two_scatters_of_one_index_in_a_time_loop_share_one_hoisted_pre_pass("c")
     test_two_scatters_of_one_index_in_a_time_loop_share_one_hoisted_pre_pass("c++")
+    test_a_serial_scatter_skips_private_bookkeeping("c")
+    test_a_serial_scatter_skips_private_bookkeeping("c++")

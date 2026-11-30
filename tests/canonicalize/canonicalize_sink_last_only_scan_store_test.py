@@ -2,6 +2,8 @@
 """Tests for :class:`SinkLastOnlyScanStore`: a scan read only at its last element loses its dead stores and keeps
 its summation order."""
 
+import copy
+
 import numpy as np
 
 import dace
@@ -11,6 +13,8 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.sink_last_only_scan_store import SinkLastOnlyScanStore
 
 N = dace.symbol("N")
+M = dace.symbol("M")
+K = dace.symbol("K")
 
 
 def _apply(sdfg) -> int:
@@ -71,9 +75,75 @@ def _acc_written_after_store(a: dace.float64[N], out: dace.float64[1]):
 
 
 @dace.program
+def row_scans_read_at_last(a: dace.float64[N, M], out: dace.float64[N]):
+    scan = np.zeros((N, M), dtype=np.float64)
+    for row in dace.map[0:N]:
+        acc = 0.0
+        for col in range(M):
+            acc = acc + a[row, col] * a[row, col]
+            scan[row, col] = acc
+    out[:] = scan[:, M - 1]
+
+
+@dace.program
+def row_scans_read_at_middle(a: dace.float64[N, M], out: dace.float64[N]):
+    scan = np.zeros((N, M), dtype=np.float64)
+    for row in dace.map[0:N]:
+        acc = 0.0
+        for col in range(M):
+            acc = acc + a[row, col]
+            scan[row, col] = acc
+    out[:] = scan[:, M // 2]
+
+
+@dace.program
+def row_scans_read_in_loop(a: dace.float64[N, M], out: dace.float64[N, M]):
+    scan = np.zeros((N, M), dtype=np.float64)
+    for row in dace.map[0:N]:
+        acc = 0.0
+        for col in range(M):
+            acc = acc + a[row, col]
+            scan[row, col] = acc
+            out[row, col] = scan[row, col] * 2.0
+    out[:, M - 1] = scan[:, M - 1]
+
+
+@dace.program
+def triangular_row_scans_read_whole_array(a: dace.float64[5, 5], out: dace.float64[5, 5]):
+    scan = np.zeros((5, 5), dtype=np.float64)
+    for row in dace.map[0:5]:
+        acc = 0.0
+        for col in range(5 - row):
+            acc = acc + a[row, col]
+            scan[row, col] = acc
+    out[:] = scan
+
+
+@dace.program
+def shifted_row_scans_with_dynamic_trip(a: dace.float64[5, 5], out: dace.float64[5]):
+    scan = np.ones((5, 6), dtype=np.float64)
+    for row in dace.map[0:5]:
+        acc = 7.0
+        for col in range(N):
+            acc = acc + a[row, col]
+            scan[row, col + 1] = acc
+    out[:] = scan[:, N]
+
+
+@dace.program
 def shifted_scan_read_at_last(a: dace.float64[N], out: dace.float64[1]):
     scan = np.zeros(N + 1, dtype=np.float64)
     acc = 0.0
+    for i in range(N):
+        acc = acc + a[i]
+        scan[i + 1] = acc
+    out[0] = scan[N]
+
+
+@dace.program
+def shifted_scan_with_dynamic_trip(a: dace.float64[N], out: dace.float64[1]):
+    scan = np.ones(N + 1, dtype=np.float64)
+    acc = 7.0
     for i in range(N):
         acc = acc + a[i]
         scan[i + 1] = acc
@@ -88,6 +158,162 @@ def test_a_scan_stored_one_past_its_iterator_keeps_one_store():
     a, out = np.random.rand(100), np.zeros(1)
     sdfg(a=a, out=out, N=100)
     assert out[0] == np.cumsum(a)[-1]
+
+
+def test_zero_trip_shifted_scan_keeps_its_unwritten_value():
+    reference = shifted_scan_with_dynamic_trip.to_sdfg(simplify=True)
+    reference.name = f"{reference.name}_reference"
+    sdfg = shifted_scan_with_dynamic_trip.to_sdfg(simplify=True)
+    assert _apply(sdfg) == 1
+    sdfg.validate()
+    actual, expected = np.zeros(1), np.zeros(1)
+    sdfg(a=np.empty(0), out=actual, N=0)
+    reference(a=np.empty(0), out=expected, N=0)
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_zero_trip_nested_shifted_scans_keep_their_unwritten_values():
+    reference = shifted_row_scans_with_dynamic_trip.to_sdfg(simplify=True)
+    reference.name = f"{reference.name}_reference"
+    sdfg = shifted_row_scans_with_dynamic_trip.to_sdfg(simplify=True)
+    assert _apply(sdfg) == 1
+    sdfg.validate()
+    a = np.random.default_rng(83).random((5, 5))
+    actual, expected = np.zeros(5), np.zeros(5)
+    sdfg(a=a, out=actual, N=0)
+    reference(a=a, out=expected, N=0)
+    np.testing.assert_array_equal(actual, expected)
+
+
+def count_scan_stores_in_loops(sdfg: dace.SDFG) -> int:
+    count = 0
+    for graph in sdfg.all_sdfgs_recursive():
+        for loop in graph.all_control_flow_regions():
+            if not isinstance(loop, LoopRegion):
+                continue
+            for state in loop.states():
+                count += sum(state.in_degree(node) > 0 for node in state.data_nodes() if node.data == "scan")
+    return count
+
+
+def test_independent_row_scans_keep_only_each_rows_last_store():
+    reference = row_scans_read_at_last.to_sdfg(simplify=True)
+    reference.name = f"{reference.name}_reference"
+    sdfg = row_scans_read_at_last.to_sdfg(simplify=True)
+    assert _apply(sdfg) == 1
+    assert count_scan_stores_in_loops(sdfg) == 0
+    sdfg.validate()
+    a = np.random.default_rng(42).random((7, 5))
+    out, expected = np.zeros(7), np.zeros(7)
+    cpu_args = dace.config.Config.get("compiler", "cpu", "args") + " -fno-fast-math -ffp-contract=off"
+    with dace.config.set_temporary("compiler", "cpu", "args", value=cpu_args):
+        reference(a=a, out=expected, N=7, M=5)
+        sdfg(a=a, out=out, N=7, M=5)
+    np.testing.assert_array_equal(out, expected)
+
+
+def test_canonicalization_sinks_row_scans_exposed_by_its_later_phases():
+    sdfg = row_scans_read_at_last.to_sdfg(simplify=True)
+    canonicalize(sdfg)
+    assert _apply(sdfg) == 0
+    assert count_scan_stores_in_loops(sdfg) == 0
+    writers = sum(
+        state.in_degree(node) for state in sdfg.states() for node in state.data_nodes() if node.data == "scan"
+    )
+    assert writers == 1
+    sdfg.validate()
+
+
+def reverse_nested_scan_output(sdfg: dace.SDFG) -> None:
+    outputs = []
+    for state in sdfg.states():
+        for nested in (n for n in state.nodes() if isinstance(n, dace.nodes.NestedSDFG)):
+            for out in state.out_edges(nested):
+                path = state.memlet_path(out)
+                if isinstance(path[-1].dst, dace.nodes.AccessNode) and path[-1].dst.data == "scan":
+                    outputs.append(path)
+    assert len(outputs) == 1
+    for edge in outputs[0]:
+        edge.data.other_subset = copy.deepcopy(edge.data.subset)
+        edge.data.subset[1] = (M - 1, 0, -1)
+
+
+def test_non_identity_nested_output_coordinates_are_refused():
+    reference = row_scans_read_at_last.to_sdfg(simplify=True)
+    reference.name = f"{reference.name}_reference"
+    reverse_nested_scan_output(reference)
+    reference.validate()
+    sdfg = row_scans_read_at_last.to_sdfg(simplify=True)
+    reverse_nested_scan_output(sdfg)
+    sdfg.validate()
+    assert _apply(sdfg) == 0
+    a = np.random.default_rng(79).random((7, 5))
+    actual, expected = np.zeros(7), np.zeros(7)
+    reference(a=a, out=expected, N=7, M=5)
+    sdfg(a=a, out=actual, N=7, M=5)
+    np.testing.assert_array_equal(actual, expected)
+
+
+def read_penultimate_parent_column_through_symbol_mapping(sdfg: dace.SDFG) -> None:
+    nested = next(
+        node
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.NestedSDFG) and "scan" in node.out_connectors
+    )
+    loop = next(region for region in nested.sdfg.all_control_flow_regions() if isinstance(region, LoopRegion))
+    loop.loop_condition = dace.properties.CodeBlock("col < K")
+    nested.sdfg.add_symbol("K", dace.int64)
+    nested.symbol_mapping["K"] = M
+    reads = [
+        (state, edge)
+        for state in sdfg.states()
+        for node in state.data_nodes()
+        if node.data == "scan"
+        for edge in state.out_edges(node)
+        if not edge.data.is_empty()
+        and isinstance(state.memlet_path(edge)[-1].dst, dace.nodes.AccessNode)
+        and state.memlet_path(edge)[-1].dst.data == "out"
+    ]
+    assert len(reads) == 1
+    state, edge = reads[0]
+    edge.data.get_src_subset(edge, state)[1] = (M - 2, M - 2, 1)
+
+
+def test_child_loop_bound_symbols_are_translated_for_parent_reads():
+    reference = row_scans_read_at_last.to_sdfg(simplify=True)
+    reference.name = f"{reference.name}_reference"
+    read_penultimate_parent_column_through_symbol_mapping(reference)
+    reference.validate()
+    sdfg = row_scans_read_at_last.to_sdfg(simplify=True)
+    read_penultimate_parent_column_through_symbol_mapping(sdfg)
+    sdfg.validate()
+    assert _apply(sdfg) == 0
+    a = np.array([[1.0, 2.0, 4.0]])
+    actual, expected = np.zeros(1), np.zeros(1)
+    reference(a=a, out=expected, N=1, M=3)
+    np.testing.assert_array_equal(expected, [5.0])
+    sdfg(a=a, out=actual, N=1, M=3)
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_row_dependent_last_column_does_not_expand_to_the_whole_scan():
+    reference = triangular_row_scans_read_whole_array.to_sdfg(simplify=True)
+    reference.name = f"{reference.name}_reference"
+    sdfg = triangular_row_scans_read_whole_array.to_sdfg(simplify=True)
+    assert _apply(sdfg) == 0
+    a = np.random.default_rng(71).random((5, 5))
+    actual, expected = np.zeros((5, 5)), np.zeros((5, 5))
+    sdfg(a=a, out=actual)
+    reference(a=a, out=expected)
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_row_scans_read_at_another_column_are_refused():
+    assert _apply(row_scans_read_at_middle.to_sdfg(simplify=True)) == 0
+
+
+def test_row_scans_read_in_the_loop_are_refused():
+    assert _apply(row_scans_read_in_loop.to_sdfg(simplify=True)) == 0
 
 
 def test_scans_read_at_last_keep_one_store_and_the_sequential_order():
@@ -137,6 +363,22 @@ def _store_named_by_its_source() -> dace.SDFG:
     return sdfg
 
 
+def test_side_effecting_copy_tasklet_is_not_removed():
+    sdfg = _store_named_by_its_source()
+    body = next(state for state in sdfg.states() if state.label == "body")
+    old_store = next(
+        edge for edge in body.edges() if isinstance(edge.dst, dace.nodes.AccessNode) and edge.dst.data == "scan"
+    )
+    acc, scan = old_store.src, old_store.dst
+    body.remove_edge(old_store)
+    copy_tasklet = body.add_tasklet("effectful_copy", {"v": None}, {"o": None}, "o = v", side_effects=True)
+    body.add_edge(acc, None, copy_tasklet, "v", dace.Memlet("acc[0]"))
+    body.add_edge(copy_tasklet, "o", scan, None, dace.Memlet("scan[i]"))
+    sdfg.validate()
+    assert _apply(sdfg) == 0
+    assert copy_tasklet in body.nodes()
+
+
 def test_store_memlet_naming_its_source_is_refused():
     sdfg = _store_named_by_its_source()
     sdfg.validate()
@@ -153,3 +395,13 @@ if __name__ == "__main__":
     test_accumulator_written_after_the_store_is_refused()
     test_store_memlet_naming_its_source_is_refused()
     test_a_scan_stored_one_past_its_iterator_keeps_one_store()
+    test_zero_trip_shifted_scan_keeps_its_unwritten_value()
+    test_zero_trip_nested_shifted_scans_keep_their_unwritten_values()
+    test_independent_row_scans_keep_only_each_rows_last_store()
+    test_canonicalization_sinks_row_scans_exposed_by_its_later_phases()
+    test_non_identity_nested_output_coordinates_are_refused()
+    test_child_loop_bound_symbols_are_translated_for_parent_reads()
+    test_side_effecting_copy_tasklet_is_not_removed()
+    test_row_dependent_last_column_does_not_expand_to_the_whole_scan()
+    test_row_scans_read_at_another_column_are_refused()
+    test_row_scans_read_in_the_loop_are_refused()

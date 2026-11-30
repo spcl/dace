@@ -530,10 +530,19 @@ def test_fill_symbolic_size_emits_omp_parallel_for():
     with _pinned_transfer_threshold(1024):
         n = dace.symbol("N_fill_symbolic")
         sdfg, libnode = cpu_fill_sdfg(n, "fill_symbolic_size")
+        libnode.schedule = dace.dtypes.ScheduleType.CPU_Multicore
         sdfg.expand_library_nodes(recursive=True)
         assert libnode.implementation == "pure"
+        entry = next(
+            node
+            for node, parent in sdfg.all_nodes_recursive()
+            if isinstance(node, dace.sdfg.nodes.MapEntry)
+            and node.map.schedule == dace.dtypes.ScheduleType.CPU_Multicore
+        )
+        assert entry.map.omp_parallel_if is not None
         code = _generated_code(sdfg)
-        assert "#pragma omp parallel for" in code
+        pragma = next(line.strip() for line in code.splitlines() if line.strip().startswith("#pragma omp parallel for"))
+        assert "if(" in pragma
         assert "std::fill_n" not in code
 
 

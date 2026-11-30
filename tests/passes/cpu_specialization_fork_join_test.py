@@ -15,6 +15,8 @@ jacobi/heat ``for t: map[i, j] over N x N`` -- must KEEP its map: the work per e
 number of entries, which is exactly what separates it from the two above.
 """
 
+import re
+
 import numpy as np
 import pytest
 
@@ -106,6 +108,33 @@ def test_symbolic_extent_stays_parallel():
     DecideCpuParallelAxes().apply_pass(sdfg, {})
     entry = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
     assert entry.map.schedule == dtypes.ScheduleType.CPU_Multicore
+
+
+# Reproducer: TRS4 S re-enters symbolic 12 -- 48-trip maps hundreds of times and pays for a full team on every entry.
+def test_a_symbolic_map_enters_a_team_only_when_its_runtime_extent_pays_for_one():
+    """A symbolic extent is not necessarily large. Preserve the parallel map for large inputs, but let small inputs
+    take OpenMP's serial path instead of choosing one of those costs statically."""
+    sdfg = one_map_sdfg("symbolic_runtime_guard", [N], ["0:N"], loop_end=N)
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    code = "\n".join(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cpp")
+    pragma = next(line.strip() for line in code.splitlines() if line.strip().startswith("#pragma omp parallel for"))
+    assert re.search(r"\bif\(", pragma), pragma
+
+    sdfg = dace.SDFG.from_json(sdfg.to_json())
+    program = sdfg.compile()
+    for count in (12, 4096):
+        result = np.zeros(count)
+        program(a=result, N=count)
+        assert np.array_equal(result, np.ones(count))
+
+
+def test_runtime_guard_threshold_zero_disables_the_guard():
+    with dace.config.set_temporary("compiler", "cpu", "parallel_min_work_per_region", value=0):
+        sdfg = one_map_sdfg("symbolic_runtime_guard_disabled", [N], ["0:N"])
+        DecideCpuParallelAxes().apply_pass(sdfg, {})
+    entry = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+    assert entry.map.schedule == dtypes.ScheduleType.CPU_Multicore
+    assert entry.map.omp_parallel_if is None
 
 
 # Reproducer: canonicalize: fix untile test assertion, and sequentialize only provably-small top-level maps (1981aec775)
@@ -845,6 +874,21 @@ def test_a_short_map_over_a_pinned_inner_map_counts_the_whole_nest():
     assert schedules(sdfg)["outer"] == dtypes.ScheduleType.CPU_Multicore
 
 
+# Reproducer: TSVC s1232 generated ``if(... b ... )`` before the loop that declares ``b``.
+def test_a_runtime_guard_does_not_read_the_maps_own_iterator():
+    sdfg = one_map_sdfg("triangular_runtime_guard", [N, N], ["0:N", "0:Min(N - 1, __i0 // 8)"])
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    result = np.zeros((64, 64))
+    sdfg.compile()(a=result, N=64)
+
+    entry = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+    assert entry.map.omp_parallel_if is None
+    expected = np.zeros((64, 64))
+    for row in range(64):
+        expected[row, : min(63, row // 8)] = 1.0
+    assert np.array_equal(result, expected)
+
+
 def test_a_short_map_over_a_short_pinned_inner_map_goes_sequential():
     sdfg = short_map_over_a_pinned_inner_map("short_over_pinned_small", 1)
     DecideCpuParallelAxes().apply_pass(sdfg, {})
@@ -856,6 +900,8 @@ if __name__ == "__main__":
     test_map_below_break_even_goes_sequential()
     test_map_above_break_even_stays_parallel()
     test_symbolic_extent_stays_parallel()
+    test_a_symbolic_map_enters_a_team_only_when_its_runtime_extent_pays_for_one()
+    test_runtime_guard_threshold_zero_disables_the_guard()
     test_map_re_entered_by_symbolic_loop_stays_parallel()
     for in_loop in [True, False]:
         test_a_data_segment_map_in_a_sequential_loop_goes_sequential(in_loop)
@@ -892,4 +938,5 @@ if __name__ == "__main__":
     test_strided_re_entered_copy_is_sequential_but_not_memcpy()
     test_converting_re_entered_copy_is_not_memcpy()
     test_a_short_map_over_a_pinned_inner_map_counts_the_whole_nest()
+    test_a_runtime_guard_does_not_read_the_maps_own_iterator()
     test_a_short_map_over_a_short_pinned_inner_map_goes_sequential()

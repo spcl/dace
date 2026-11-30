@@ -32,11 +32,11 @@ class TileGroup(enum.Enum):
     """The threads that execute a tile node together, which decides how it is lowered.
 
     On a CPU one core runs the whole tile, so every group lowers as ``THREAD`` does. In a GPU kernel ``THREAD`` is one
-    thread's register tile, and ``WARP`` and ``BLOCK`` spread the lanes over the threads of a warp or a thread block.
+    thread's register tile and ``BLOCK`` spreads lanes over a thread block. ``WARP`` has no GPU lowering yet.
     """
 
     THREAD = enum.auto()  #: one thread (one SIMD vector on a CPU); what the vectorizer emits
-    WARP = enum.auto()  #: the 32 threads of a warp
+    WARP = enum.auto()  #: reserved for a future warp lowering; currently unsupported on a GPU
     BLOCK = enum.auto()  #: the threads of a thread block (one core on a CPU); what ``dace.tile`` calls create
 
 
@@ -117,7 +117,8 @@ def select_tile_implementation(node: nodes.LibraryNode, parent_state: dace.SDFGS
     everywhere; CUDA carries complex natively and keeps its path) and a node over an element type no CPU tile function
     takes (``float16``). The rest take the implementation of their ISA.
 
-    A ``WARP`` or ``BLOCK`` node in a GPU kernel lowers ``block``, spread over the threads of its group.
+    A ``BLOCK`` node in a GPU kernel lowers ``block``, spread over the threads of its group. ``WARP`` is rejected by
+    that expansion.
 
     :param node: The tile library node (carries ``widths``, ``target_isa`` and ``group``).
     :param parent_state: The state holding ``node``.

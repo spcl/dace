@@ -555,6 +555,15 @@ def test_a_tile_node_writing_a_tile_into_one_global_element_is_refused():
         sdfg.compile()
 
 
+def test_a_nested_warp_tile_is_refused_before_python_tile_kernel_selection():
+    sdfg = canonical_tile_sdfg(scale_add)
+    node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, TileOp))
+    node.group = TileGroup.WARP
+
+    with tile_backend("triton"), pytest.raises(CodegenError, match="WARP.*use BLOCK or native THREAD"):
+        sdfg.generate_code()
+
+
 @dace.program
 def column_sweep(A: dace.float64[N, M], B: dace.float64[N, M]):
     for i in dace.map[0:M]:
@@ -698,16 +707,25 @@ def test_a_triton_launch_converts_a_numpy_float32_scalar_to_a_python_number():
     assert "triton_scalar(factor[0])" in kernel_source(compiled)
 
 
-def test_a_triton_symbol_cast_uses_the_dialect_type_spelling():
-    from dace.codegen.python.dialects.triton import Triton
+def test_symbol_casts_use_each_dialect_type_spelling():
+    from dace.codegen.python.dialects import cuda_tile_cpp, cutile, tilelang, triton
     from dace.codegen.python.kernel import scalar
 
-    value = scalar("dace.float32(2.0) * (x + dace.float64(1))", Triton())
+    backends = (
+        (triton.Triton(), "tl.cast(2.0, tl.float32)", "tl.cast(1, tl.float64)"),
+        (cutile.CuTile(), "ct.astype(2.0, ct.float32)", "ct.astype(1, ct.float64)"),
+        (tilelang.TileLang(), "T.cast(2.0, 'float32')", "T.cast(1, 'float64')"),
+        (
+            cuda_tile_cpp.CudaTileCpp(),
+            "dace_tile.cast[float](2.0)",
+            "dace_tile.cast[double](1)",
+        ),
+    )
+    for dialect, float32_cast, float64_cast in backends:
+        value = scalar("dace.float32(2.0) * (x + dace.float64(1))", dialect)
 
-    assert "float32(2.0)" not in value
-    assert "float64(1)" not in value
-    assert "tl.cast(2.0, tl.float32)" in value
-    assert "tl.cast(1, tl.float64)" in value
+        assert "dace.float32" not in value and "dace.float64" not in value
+        assert float32_cast in value and float64_cast in value
 
 
 @dace.program
@@ -744,7 +762,8 @@ def modular_gather_both_dims(x: dace.float64[8, 8], y: dace.float64[8, 8]):
         y[i, j] = x[i % 3, j % 3]
 
 
-def test_a_two_dim_expression_gather_reaches_triton_as_tile_iotas():
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_two_dim_expression_gather_reaches_every_dialect_as_tile_iotas(dialect: str):
     import cupy
 
     sdfg = two_dim_tile_sdfg(modular_gather_both_dims)
@@ -761,7 +780,7 @@ def test_a_two_dim_expression_gather_reaches_triton_as_tile_iotas():
 
     x = np.random.default_rng(17).random((8, 8))
     y = cupy.zeros((8, 8))
-    with tile_backend("triton"):
+    with tile_backend(dialect):
         compiled = sdfg.compile()
         compiled(x=cupy.asarray(x), y=y)
 
@@ -804,13 +823,14 @@ def test_a_row_value_reaches_every_column_of_a_two_dim_tile(dialect: str):
     assert np.array_equal(a.get(), np.where(cond[:, None] > 0.0, src * 2.0, 0.0))
 
 
-def test_a_two_dim_tile_kernel_masks_an_extent_its_tiles_do_not_divide():
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_two_dim_tile_kernel_masks_an_extent_its_tiles_do_not_divide(dialect: str):
     """A 4-wide tile program peels a masked row remainder instead of assuming that N is divisible by four."""
     import cupy
 
     sdfg = two_dim_tile_sdfg(row_guarded)
     a = cupy.zeros((601, 601))
-    with tile_backend("triton"):
+    with tile_backend(dialect):
         compiled = sdfg.compile()
         compiled(cond=cupy.ones(601), src=cupy.ones((601, 601)), a=a, N=601)
 
@@ -925,14 +945,15 @@ if __name__ == "__main__":
         test_a_compaction_stores_only_the_lanes_its_guard_keeps(dialect)
         test_a_scalar_condition_reaches_every_lane_through_a_tile_node(dialect)
         test_a_row_value_reaches_every_column_of_a_two_dim_tile(dialect)
+        test_a_two_dim_expression_gather_reaches_every_dialect_as_tile_iotas(dialect)
+        test_a_two_dim_tile_kernel_masks_an_extent_its_tiles_do_not_divide(dialect)
     test_a_triton_launch_converts_a_numpy_float32_scalar_to_a_python_number()
-    test_a_triton_symbol_cast_uses_the_dialect_type_spelling()
+    test_symbol_casts_use_each_dialect_type_spelling()
     test_a_tile_node_writing_a_tile_into_one_global_element_is_refused()
+    test_a_nested_warp_tile_is_refused_before_python_tile_kernel_selection()
     test_a_loop_bounded_by_the_tiled_param_leaves_the_map_untiled()
     test_a_scatter_combined_by_a_max_leaves_the_map_untiled()
     test_a_guard_a_read_needs_leaves_the_map_untiled()
-    test_a_two_dim_expression_gather_reaches_triton_as_tile_iotas()
-    test_a_two_dim_tile_kernel_masks_an_extent_its_tiles_do_not_divide()
     test_a_two_dim_tile_without_masked_remainder_still_rejects_a_non_divisible_extent(
         True, RemainderStrategy.MASKED_TAIL
     )

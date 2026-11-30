@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains classes and functions that implement the map-reduce-fusion
 transformation."""
 
@@ -66,10 +66,10 @@ class MapReduceFusion(pm.SingleStateTransformation):
         if reduce_node.identity is not None and not self.no_init and isinstance(sdfg.arrays[out_data], dt.View):
             return False
 
-        # Make sure that the array is only accessed by the map and the reduce
-        if any(src != tmap_exit for src, _, _, _, memlet in graph.in_edges(in_array)):
+        # Empty edges only order the map and reduction; apply moves them to the fused map.
+        if any(src != tmap_exit for src, _, _, _, memlet in graph.in_edges(in_array) if not memlet.is_empty()):
             return False
-        if any(dest != reduce_node for _, _, dest, _, memlet in graph.out_edges(in_array)):
+        if any(dest != reduce_node for _, _, dest, _, memlet in graph.out_edges(in_array) if not memlet.is_empty()):
             return False
 
         # Fused, the map accumulates into the output (seeded with the identity ahead of it), so nothing ahead of the
@@ -80,7 +80,7 @@ class MapReduceFusion(pm.SingleStateTransformation):
         for node in graph.data_nodes():
             if (
                 node.data == out_data
-                and graph.out_degree(node) > 0
+                and any(not e.data.is_empty() for e in graph.out_edges(node))
                 and not mfhelper.is_node_reachable_from(graph, reduce_node, node)
             ):
                 return False
@@ -108,8 +108,8 @@ class MapReduceFusion(pm.SingleStateTransformation):
             return False
 
         # Verify that reduction ranges match tasklet map
-        tout_memlet = graph.in_edges(in_array)[0].data
-        rin_memlet = graph.out_edges(in_array)[0].data
+        tout_memlet = next(e.data for e in graph.in_edges(in_array) if not e.data.is_empty())
+        rin_memlet = next(e.data for e in graph.out_edges(in_array) if not e.data.is_empty())
         if tout_memlet.subset != rin_memlet.subset:
             return False
 
@@ -175,14 +175,19 @@ class MapReduceFusion(pm.SingleStateTransformation):
 
         # Filter out reduced dimensions from subset
         filtered_subset = [dim for i, dim in enumerate(memlet_edge.data.subset) if i not in axes]
-        if len(filtered_subset) == 0:  # Every axis reduces: each iteration updates the one element the Reduce wrote
+        keepdims = len(array_edge.data.subset) == len(input_edge.data.subset)
+        if len(filtered_subset) == 0 and not keepdims:
             filtered_subset = list(array_edge.data.subset.ndrange())
         else:
             # The kept dimensions index the intermediate; the output may write them at an offset (``out[4*b:4*b+4]``).
             kept_in = [dim for i, dim in enumerate(input_edge.data.subset) if i not in axes]
-            if len(kept_in) == len(array_edge.data.subset):
-                offsets = [o[0] - k[0] for o, k in zip(array_edge.data.subset, kept_in)]
+            kept_out = [dim for i, dim in enumerate(array_edge.data.subset) if not keepdims or i not in axes]
+            if len(kept_in) == len(kept_out):
+                offsets = [o[0] - k[0] for o, k in zip(kept_out, kept_in)]
                 filtered_subset = [(b + d, e + d, st) for (b, e, st), d in zip(filtered_subset, offsets)]
+            if keepdims:
+                kept = iter(filtered_subset)
+                filtered_subset = [next(kept) if i not in axes else dim for i, dim in enumerate(array_edge.data.subset)]
 
         # Modify edge from tasklet to map exit
         memlet_edge.data.data = array_edge.data.data
@@ -222,6 +227,7 @@ class MapReduceFusion(pm.SingleStateTransformation):
         tiles = tile_union(array_edge.data.subset, scope.map) if scope and not graph.entry_node(scope) else None
         if (
             tiles is not None
+            and not before
             and not any(
                 name is None or name == array_edge.data.data
                 for name, _ in mfhelper.scope_accesses(graph, scope, graph.exit_node(scope))[0]
@@ -230,16 +236,22 @@ class MapReduceFusion(pm.SingleStateTransformation):
         ):
             init_args = (init_args[0], [(f"o{i}", f"{b}:{e + 1}") for i, (b, e) in enumerate(tiles)], *init_args[2:])
             scope = None
-        if scope is None:
+        if scope is None and not before:
             graph.parent_graph.add_state_before(graph).add_mapped_tasklet(*init_args, external_edges=True)
             return
-        # Inside an enclosing map the accumulator is re-initialized every outer iteration, so the identity is written
-        # in that scope, ordered before the fused map; an init state would write it once for all iterations.
+        # An enclosing map or a predecessor of the removed reduction keeps the identity in this scope, ordered before
+        # the fused map. In particular, an earlier output write must not move behind a hoisted identity.
         init_out = graph.add_access(array_edge.data.data)
         _, init_entry, _ = graph.add_mapped_tasklet(
             *init_args, external_edges=True, output_nodes={array_edge.data.data: init_out}
         )
-        graph.add_nedge(scope, init_entry, Memlet())
+        for src in dict.fromkeys(before):
+            for edge in list(graph.edges_between(src, tmap_entry)):
+                if edge.data.is_empty():
+                    graph.remove_edge(edge)
+                    graph.add_nedge(src, init_entry, Memlet())
+        if scope is not None:
+            graph.add_nedge(scope, init_entry, Memlet())
         graph.add_nedge(init_out, tmap_entry, Memlet())
 
 

@@ -7,6 +7,7 @@ no array-section clause) and the values against numpy. The scatter maps run on a
 the combine of overlapping spans and the atomic fallback run even when the suite pins one OpenMP thread.
 """
 
+import ctypes
 import os
 
 import numpy as np
@@ -117,6 +118,20 @@ def scatter_in_time_loop(idx: dace.int64[N], val: dace.float64[N], out: dace.flo
     for t in range(T):
         for i in dace.map[0:N]:
             out[idx[i]] += val[i] * (t + 1)
+
+
+@dace.program
+def relax_with_nested_team_change(
+    idx: dace.int64[N], val: dace.float64[N], out: dace.float64[M], w: dace.float64[N, M]
+):
+    for _ in range(T):
+        for i in dace.map[0:N]:
+            out[idx[i]] += val[i]
+        val[:] = 0.5 * val + 0.001 * (w @ out)
+        with dace.tasklet("CPP", side_effects=True):
+            """
+            omp_set_max_active_levels(1);
+            """
 
 
 @dace.program
@@ -373,6 +388,38 @@ def test_fewer_iterations_than_threads(n):
     np.add.at(ref, idx, val)
     _run(sdfg, idx=idx, val=val, out=out, L=n, M=MV)
     assert np.array_equal(out, ref)
+
+
+def test_one_thread_updates_shared_rows_without_sampling_or_private_spans():
+    sdfg, code = _specialize(scatter_sum, "one_thread")
+    _assert_range_privatized(sdfg, code)
+    (m,) = _marked_maps(sdfg)
+    assert m.omp_parallel_if is not None
+    bookkeeping = code.index("if (__rp0_T > 1) {")
+    sample = code.index("__rp0_order.sampled_atomic(")
+    prepass = code.index("__rp0_order.note(")
+    opened = code.index("double* out = __rp0_out.open(")
+    combined = code.index("__rp0_out.combine(")
+    assert bookkeeping < sample < prepass < opened
+    assert code.rindex("if (__rp0_T > 1) {", 0, combined) > opened
+    assert "__rp0_T == 1 || __rp0_order.owned(__rp0_t, 0)" in code
+    idx = np.zeros(7, dtype=np.int64)
+    val = np.random.default_rng(21).random(7)
+    out = np.random.default_rng(22).random(MV)
+    ref = out.copy()
+    np.add.at(ref, idx, val)
+    _run(sdfg, idx=idx, val=val, out=out, N=7, M=MV)
+    assert np.array_equal(out, ref)
+    idx = _indices("random", NV, MV)
+    val = np.random.default_rng(23).random(NV)
+    initial = np.random.default_rng(24).random(MV)
+    first, second = initial.copy(), initial.copy()
+    ref = initial.copy()
+    np.add.at(ref, idx, val)
+    _run(sdfg, idx=idx, val=val, out=first, N=NV, M=MV)
+    _run(sdfg, idx=idx, val=val, out=second, N=NV, M=MV)
+    assert np.allclose(first, ref, rtol=1e-12, atol=1e-12)
+    assert np.array_equal(first, second)
 
 
 def test_complex_sum_matches_add_at():
@@ -756,6 +803,12 @@ def test_an_invariant_index_is_inspected_once_per_loop_entry():
     assert loops and len(writers) == 1
     assert all(writers[0] not in list(loop.states()) for loop in loops), "the pre-pass trigger must leave the loop"
     assert "dace::range_private::cached_order(" in code
+    serial_reuse = code.index("if (__rp0_T == 1 && __rp0_reuse) {")
+    assert [line.strip() for line in code[serial_reuse:].splitlines()[:3]] == [
+        "if (__rp0_T == 1 && __rp0_reuse) {",
+        "__rp0_order.restart();",
+        "}",
+    ]
     with set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
         csdfg = sdfg.compile()
     for seed in (11, 12):
@@ -764,6 +817,33 @@ def test_an_invariant_index_is_inspected_once_per_loop_entry():
         _ridx, rval, rout = _relax_reference(idx, val, out, w, moving=False)
         csdfg(idx=idx, val=val, out=out, w=w, N=NV, M=MV, T=3)
         assert np.allclose(out, rout, rtol=1e-10) and np.allclose(val, rval, rtol=1e-10)
+
+
+def test_a_cached_order_restarts_when_nested_execution_serializes_the_team():
+    """A nesting-limit change reuses a two-thread order on one thread in later iterations."""
+    sdfg, code = _specialize(relax_with_nested_team_change, "nested_serial_cache", threads=2)
+    assert "dace::range_private::cached_order(" in code
+    csdfg = sdfg.compile()
+    rng = np.random.default_rng(91)
+    idx, val, out, w = rng.integers(0, MV, NV), rng.random(NV), rng.random(MV), rng.random((NV, MV))
+    _, rval, rout = _relax_reference(idx, val, out, w, moving=False)
+    libgomp = ctypes.CDLL("libgomp.so.1")
+    callback_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+    libgomp.GOMP_parallel.argtypes = [callback_type, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]
+    libgomp.GOMP_parallel.restype = None
+    libgomp.omp_in_parallel.restype = ctypes.c_int
+    libgomp.omp_get_thread_num.restype = ctypes.c_int
+
+    def enter_nested(_):
+        assert libgomp.omp_in_parallel() == 1
+        if libgomp.omp_get_thread_num() == 0:
+            libgomp.omp_set_max_active_levels(2)
+            csdfg(idx=idx, val=val, out=out, w=w, N=NV, M=MV, T=3)
+
+    callback = callback_type(enter_nested)
+    libgomp.GOMP_parallel(callback, None, 2, 0)
+    np.testing.assert_allclose(out, rout, rtol=1e-10)
+    np.testing.assert_allclose(val, rval, rtol=1e-10)
 
 
 def test_an_index_the_loop_rewrites_is_inspected_every_execution():
@@ -786,6 +866,7 @@ if __name__ == "__main__":
     test_block_rows_split_by_no_chunk_are_written_in_place_bitwise()
     for n in (0, 1, 3):
         test_fewer_iterations_than_threads(n)
+    test_one_thread_updates_shared_rows_without_sampling_or_private_spans()
     test_complex_sum_matches_add_at()
     for p in ("sorted", "random", "equal"):
         test_integer_histogram_is_exact(p)
@@ -815,4 +896,5 @@ if __name__ == "__main__":
     test_an_index_read_through_a_view_of_the_map_state_is_sliced()
     test_a_row_stride_spelled_as_a_power_is_contiguous()
     test_an_invariant_index_is_inspected_once_per_loop_entry()
+    test_a_cached_order_restarts_when_nested_execution_serializes_the_team()
     test_an_index_the_loop_rewrites_is_inspected_every_execution()

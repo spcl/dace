@@ -3,6 +3,7 @@
 ``THREAD`` node is one thread's register tile and lowers ``pure``, a ``BLOCK`` node spreads over the thread block."""
 
 import contextlib
+import re
 from collections.abc import Callable, Iterator
 
 import numpy as np
@@ -112,7 +113,7 @@ def check_group_code(kernel: str, group: TileGroup) -> None:
     if group is TileGroup.THREAD:
         assert "tile_threads_" not in kernel and "__shared__" not in kernel
     else:
-        assert "tile_threads_" in kernel and "__shared__ double" in kernel
+        assert "tile_threads_" in kernel and re.search(r"__shared__[^;\n]*\bdouble\b", kernel)
 
 
 GROUPS = pytest.mark.parametrize("group", [TileGroup.THREAD, TileGroup.BLOCK], ids=lambda group: group.name)
@@ -129,6 +130,15 @@ def test_iota_in_a_gpu_kernel(group: TileGroup):
     kernel = run_on_gpu(sdfg, TileIota, group, F=f, L=4)
     check_group_code(kernel, group)
     np.testing.assert_array_equal(f, np.broadcast_to(3.0 * np.arange(W) + 1, (4, W)))
+
+
+@pytest.mark.parametrize("requested", [None, "block"], ids=["automatic", "explicit"])
+def test_a_warp_tile_has_no_native_gpu_lowering(requested: str | None):
+    sdfg = gpu_sdfg(filled.to_sdfg(), TileGroup.WARP, f"tile_iota_warp_{requested or 'automatic'}")
+    node, state = next((n, s) for n, s in tile_nodes(sdfg) if isinstance(n, TileIota))
+
+    with pytest.raises(NotImplementedError, match="WARP.*use BLOCK or THREAD"):
+        node.expand(state) if requested is None else node.expand(state, requested)
 
 
 @pytest.mark.gpu
@@ -196,6 +206,8 @@ def all_groups(test: Callable[[TileGroup], None]) -> None:
 
 if __name__ == "__main__":
     all_groups(test_iota_in_a_gpu_kernel)
+    test_a_warp_tile_has_no_native_gpu_lowering(None)
+    test_a_warp_tile_has_no_native_gpu_lowering("block")
     all_groups(test_scan_in_a_gpu_kernel)
     all_groups(test_mma_in_a_gpu_kernel)
     all_groups(test_scatter_with_conflicts_in_a_gpu_kernel)

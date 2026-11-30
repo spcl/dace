@@ -46,15 +46,23 @@ __tile__ inline auto cast(X x) {
         return cuda::tiles::element_cast<T>(x);
     }
 }
+template <typename C, typename T>
+__tile__ inline auto select(C condition, T value, T otherwise) {
+    if constexpr (std::is_arithmetic_v<T>) {
+        return condition ? value : otherwise;
+    } else {
+        return cuda::tiles::select(condition, value, otherwise);
+    }
+}
 template <typename A, typename B>
 __tile__ inline auto py_floor(A a, B b) {
     auto quotient = a / b;
-    return (a % b != 0 && ((a < 0) != (b < 0))) ? quotient - 1 : quotient;
+    return select(a % b != 0 && ((a < 0) != (b < 0)), quotient - 1, quotient);
 }
 template <typename A, typename B>
 __tile__ inline auto py_mod(A a, B b) {
     auto remainder = a % b;
-    return (remainder != 0 && ((remainder < 0) != (b < 0))) ? remainder + b : remainder;
+    return select(remainder != 0 && ((remainder < 0) != (b < 0)), remainder + b, remainder);
 }
 template <typename A, typename B>
 __tile__ inline auto c_mod(A a, B b) {

@@ -18,7 +18,7 @@ class VectorizeConfig:
 
     :param widths: Per-dim tile widths, innermost-last (1..3 entries).
     :param target_isa: K=1 tile-op backend ISA.
-    :param remainder_strategy: How a non-divisible map extent is tiled.
+    :param remainder_strategy: How a non-divisible map extent is tiled. ``None`` selects the device-specific default.
     :param branch_mode: How a same-write-set ``if/else`` lowers to a per-lane select.
     :param scalar_remainder_emit: ``"scalar"`` step-1 tail or ``"tile_k1"`` masked K=1 tile.
     :param expand_tile_nodes: Expand tile lib nodes to tasklets before returning.
@@ -42,7 +42,7 @@ class VectorizeConfig:
 
     widths: tuple[int, ...]
     target_isa: ISA = ISA.AUTO
-    remainder_strategy: RemainderStrategy = RemainderStrategy.MASKED_TAIL
+    remainder_strategy: RemainderStrategy | None = None
     branch_mode: BranchMode = BranchMode.MERGE
     scalar_remainder_emit: str = "scalar"
     expand_tile_nodes: bool = False
@@ -58,10 +58,14 @@ class VectorizeConfig:
     def __post_init__(self) -> None:
         for name, value, enum_cls in (
             ("target_isa", self.target_isa, ISA),
-            ("remainder_strategy", self.remainder_strategy, RemainderStrategy),
             ("branch_mode", self.branch_mode, BranchMode),
             ("tile_group", self.tile_group, TileGroup),
         ):
             if not isinstance(value, enum_cls):
                 raise TypeError(f"VectorizeConfig.{name} must be a {enum_cls.__name__} member, got {value!r}")
+        if self.remainder_strategy is not None and not isinstance(self.remainder_strategy, RemainderStrategy):
+            raise TypeError(
+                "VectorizeConfig.remainder_strategy must be a RemainderStrategy member or None, "
+                f"got {self.remainder_strategy!r}"
+            )
         self.widths = tuple(self.widths)

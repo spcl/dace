@@ -5,9 +5,9 @@
 index-dependent guards on the same N x M iteration space. The guards
 must survive, each still depending on its own map index (so neither can
 be hoisted past the map that defines that index), and the result must be
-value-preserving. The ideal -- full cross-nest collapse to a single
-``map[i, j]`` carrying both ``if i: A`` and ``if j: B`` -- is reached:
-the two nests fuse into one 2D map and ``ConditionFusion`` then folds
+value-preserving. The two nests fuse; CPU preserves their nested maps and
+GPU collapses them to ``map[i, j]`` carrying both ``if i: A`` and
+``if j: B``. ``ConditionFusion`` then folds
 the two now-consecutive guards into ONE ``ConditionalBlock`` whose
 branches are their cross product.
 """
@@ -77,13 +77,10 @@ def _oracle(a, n, m):
     return eA, eB
 
 
-def test_coexisting_index_guards_collapse_to_single_nest():
-    """Cross-nest fusion of two differently-guarded map nests collapses to
-    a single 2D ``map[i, j]`` carrying both ``if i: A`` and ``if j: B``
-    (1 map total, recursive count -- the fully-parallel ``i``/``j`` nest
-    folds together). Each guard still depends on its own map index, no
-    guard is hoisted to SDFG top level, and the result is
-    value-preserving.
+@pytest.mark.parametrize(("target", "expected_maps"), [("cpu", 2), ("gpu", 1)])
+def test_coexisting_index_guards_fuse_by_target(target, expected_maps):
+    """Cross-nest fusion keeps two nested maps on CPU and collapses them on GPU. Each guard still depends on its own
+    map index, no guard is hoisted to SDFG top level, and the result is value-preserving.
 
     Achieved by running ``UniqueLoopIterators`` with the post-value
     epilogue OFF inside the canonicalize pipeline: with the epilogue ON
@@ -92,7 +89,7 @@ def test_coexisting_index_guards_collapse_to_single_nest():
     with it OFF the two nests share a single iteration space and the
     guards coexist inside it.
 
-    Once collapsed the two guards are consecutive but test different
+    Once fused the two guards are consecutive but test different
     predicates, so ``MergeGuards`` keeps them apart: merging them would copy
     a body per combination of branches. What must hold is that both guard
     predicates still gate their own store, i.e. the surviving conditions
@@ -103,8 +100,8 @@ def test_coexisting_index_guards_collapse_to_single_nest():
     eA, eB = _oracle(a, n, m)
 
     sdfg = two_guarded_nests.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)
-    assert _nmaps(sdfg) == 1
+    canonicalize(sdfg, target=target, validate=True)
+    assert _nmaps(sdfg) == expected_maps
 
     cbs = _conds(sdfg)
     assert [len(cb.branches) for cb in cbs] == [1, 1], f"each guard stays one single-branch block, got {cbs}"

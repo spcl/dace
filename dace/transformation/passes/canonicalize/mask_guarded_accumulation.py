@@ -151,6 +151,15 @@ def vanishes(state: SDFGState, coeff: tuple, staged: dict[str, sympy.Basic], loa
     """Whether every store in ``state`` leaves its element as it was when the coefficient element is zero, through
     an index no array read gives: a masked scatter lifts to nothing and writes a zero where the guard skipped.
     Only the scalars in ``local`` (read nowhere outside the guarded body) are staged values, exempt from the check."""
+    for edge in state.edges():
+        if not isinstance(edge.src, nodes.AccessNode) or edge.data.is_empty():
+            continue
+        read_subset = edge.data.get_src_subset(edge, state)
+        expressions = [bound for dimension in read_subset.ndrange() for bound in dimension]
+        if edge.data.dynamic or {str(s) for expr in expressions for s in expr.free_symbols} & loaded:
+            return False  # speculating an indirect read may evaluate an address the guard prevents
+        if any(str(read.args[0]) == coeff[0] for expr in expressions for read in expr.atoms(symbolic.Subscript)):
+            return False
     for node in state.nodes():
         if isinstance(node, (nodes.Tasklet, nodes.AccessNode)):
             continue

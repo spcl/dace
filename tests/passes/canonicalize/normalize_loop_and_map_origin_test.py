@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.libraries.blas.nodes import dot as dot_nodes
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
@@ -494,6 +495,51 @@ def test_loop_bound_with_an_integer_division_keeps_its_trip_count():
     assert list(a) == [0, 1, 2, 3, 4, 0, 0, 0]
 
 
+@dace.program
+def durbin_with_stopped_flip_slices(r: dace.float64[N], y: dace.float64[N]):
+    flip_r = np.zeros((N,), dtype=np.float64)
+    flip_y = np.zeros((N,), dtype=np.float64)
+    alpha = -r[0]
+    beta = 1.0
+    y[0] = -r[0]
+    for k in range(1, N):
+        beta = beta * (1.0 - alpha * alpha)
+        for i in range(k):
+            flip_r[i] = r[k - 1 - i]
+        alpha = -(r[k] + np.dot(flip_r[0:k], y[:k])) / beta
+        for i in range(k):
+            flip_y[i] = y[k - 1 - i]
+        y[:k] = y[:k] + alpha * flip_y[0:k]
+        y[k] = alpha
+
+
+def test_origin_rebase_updates_stopped_flip_slice_extent():
+    sdfg = durbin_with_stopped_flip_slices.to_sdfg(simplify=True)
+
+    assert NormalizeLoopAndMapOrigin().apply_pass(sdfg, {}) == 1
+
+    view = sdfg.arrays["flip_r_0"]
+    dot, state = next((n, s) for n, s in sdfg.all_nodes_recursive() if isinstance(n, dot_nodes.Dot))
+    edge = next(e for e in state.in_edges(dot) if e.data.data == "flip_r_0")
+    assert view.shape[0] == edge.data.subset.size()[0]
+    sdfg.validate()
+
+
+def test_stopped_flip_slices_preserve_durbin_during_canonicalization():
+    sdfg = durbin_with_stopped_flip_slices.to_sdfg(simplify=True)
+    reference = copy.deepcopy(sdfg)
+
+    canonicalize(sdfg, validate=True, validate_all=True, target="cpu", nonnegative_symbols=["N"])
+
+    n = 6
+    r = np.array([0.2, -0.1, 0.05, 0.125, -0.075, 0.025], dtype=np.float64)
+    expected = np.zeros(n, dtype=np.float64)
+    actual = np.zeros(n, dtype=np.float64)
+    reference(r=r, y=expected, N=n)
+    sdfg(r=r, y=actual, N=n)
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
 if __name__ == "__main__":
     test_map_rebased_keeping_stride()
     test_map_value_preserving()
@@ -522,3 +568,5 @@ if __name__ == "__main__":
     test_default_canonicalize_rebases_one_based_loops_to_zero("cpu")
     test_default_canonicalize_rebases_one_based_loops_to_zero("gpu")
     test_loop_bound_with_an_integer_division_keeps_its_trip_count()
+    test_origin_rebase_updates_stopped_flip_slice_extent()
+    test_stopped_flip_slices_preserve_durbin_during_canonicalization()

@@ -366,54 +366,40 @@ class ArrayElimination(ppl.Pass):
                     if not condition(node):
                         continue
 
-                    # Reconnect edges to first node.
-                    # If we are handling views, we do not want to add more than one edge going into a 'views' connector,
-                    # so we only merge nodes if the memlets match exactly (which they should). But in that case without
-                    # copying the edge.
+                    # A view connector can have only one edge. Check all view bindings before rewiring anything, so a
+                    # mismatch declines the whole node merge rather than leaving a partial merge behind.
                     edges: list[MultiConnectorEdge[Memlet]] = state.all_edges(node)
-                    other_edges: list[MultiConnectorEdge[Memlet]] = []
+                    view_mismatch = False
+                    for edge in edges:
+                        other_edges: list[MultiConnectorEdge[Memlet]] = []
+                        if edge.dst is node and edge.dst_conn == "views":
+                            other_edges = list(state.in_edges_by_connector(first_node, "views"))
+                        elif edge.src is node and edge.src_conn == "views":
+                            other_edges = list(state.out_edges_by_connector(first_node, "views"))
+                        else:
+                            continue
+                        if len(other_edges) != 1:
+                            raise InvalidSDFGNodeError(
+                                "Multiple edges connected to views connector",
+                                state.sdfg,
+                                state.block_id,
+                                state.node_id(first_node),
+                            )
+                        if other_edges[0].data != edge.data:
+                            view_mismatch = True
+                            break
+                    if view_mismatch:
+                        continue
+
+                    # Matching view edges need no copy; every other edge moves to the merged node with a fresh memlet.
                     for edge in edges:
                         if edge.dst is node:
-                            if edge.dst_conn == "views":
-                                other_edges = list(state.in_edges_by_connector(first_node, "views"))
-                                if len(other_edges) != 1:
-                                    raise InvalidSDFGNodeError(
-                                        "Multiple edges connected to views connector",
-                                        state.sdfg,
-                                        state.block_id,
-                                        state.node_id(first_node),
-                                    )
-                                other_view_edge = other_edges[0]
-                                if other_view_edge.data != edge.data:
-                                    # The memlets do not match, skip the node.
-                                    continue
-                            else:
-                                # Fresh Memlet per edge: re-attaching the object leaves one Memlet on
-                                # two edges, and a later subset write through one of them turns the
-                                # other (an empty ordering edge with dst_conn=None) into an invalid
-                                # non-empty edge.
+                            if edge.dst_conn != "views":
                                 state.add_edge(
                                     edge.src, edge.src_conn, first_node, edge.dst_conn, copy.deepcopy(edge.data)
                                 )
-                        else:
-                            if edge.src_conn == "views":
-                                other_edges = list(state.out_edges_by_connector(first_node, "views"))
-                                if len(other_edges) != 1:
-                                    raise InvalidSDFGNodeError(
-                                        "Multiple edges connected to views connector",
-                                        state.sdfg,
-                                        state.block_id,
-                                        state.node_id(first_node),
-                                    )
-                                other_view_edge = other_edges[0]
-                                if other_view_edge.data != edge.data:
-                                    # The memlets do not match, skip the node.
-                                    continue
-                            else:
-                                state.add_edge(
-                                    first_node, edge.src_conn, edge.dst, edge.dst_conn, copy.deepcopy(edge.data)
-                                )
-                    # Remove merged node and associated edges
+                        elif edge.src_conn != "views":
+                            state.add_edge(first_node, edge.src_conn, edge.dst, edge.dst_conn, copy.deepcopy(edge.data))
                     state.remove_node(node)
                     removed_nodes.add(node)
                 access_nodes[data_container] = [n for n in nodeset if n not in removed_nodes]

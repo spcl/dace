@@ -14,9 +14,9 @@ from dace import typeclass
 from dace.libraries import tileops
 from dace.memlet import Memlet
 
-#: Label prefix of every tasklet :func:`materialise_lane_id_index_tile` mints. The tile pipeline
-#: emits these itself, already at tile shape, so the tile-candidate gates recognise them by this
-#: prefix and stay transparent to them the way they do to the vectorizer's own tile lib nodes.
+#: Label prefix of every CPP tasklet or ``TileIota`` :func:`materialise_lane_id_index_tile` mints. The tile pipeline
+#: emits these itself, already at tile shape, so the tile-candidate gates recognise them by this prefix and stay
+#: transparent to them the way they do to the vectorizer's own tile lib nodes.
 LANE_ID_MATERIALISER_PREFIX = "lane_id_mat_"
 
 

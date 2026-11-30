@@ -82,6 +82,13 @@ def two_independent(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N], 
 
 
 @dace.program
+def nested_maps(a: dace.float64[N, M], b: dace.float64[N, M]):
+    for i in dace.map[0:N]:
+        for j in dace.map[0:M]:
+            b[i, j] = a[i, j] * 2.0 + 1.0
+
+
+@dace.program
 def jacobi2d(a: dace.float64[N, M], b: dace.float64[N, M]):
     for i, j in dace.map[1 : N - 1, 1 : M - 1]:
         b[i, j] = 0.25 * (a[i - 1, j] + a[i + 1, j] + a[i, j - 1] + a[i, j + 1])
@@ -155,6 +162,25 @@ def test_canonicalize_two_independent_fission_fuse_roundtrip():
     assert np.allclose(out_b, a + 1.0) and np.allclose(out_d, c * 3.0)
     # Fission splits the body, fusion puts the two independent statements back under one map.
     assert (nmaps(sdfg), nloops(sdfg)) == (1, 0), f"fission/fuse left {nmaps(sdfg)} maps, {nloops(sdfg)} loops"
+
+
+@pytest.mark.parametrize(("target", "dimensions"), [(None, [1, 1]), ("cpu", [1, 1]), ("gpu", [2])])
+def test_nested_map_collapse_is_target_specific(target, dimensions):
+    sdfg = nested_maps.to_sdfg(simplify=False)
+    if target is None:
+        canonicalize(sdfg, validate=True)
+    else:
+        canonicalize(sdfg, target=target, validate=True)
+
+    state = next(sdfg.states())
+    entries = [node for node in state.nodes() if isinstance(node, nodes.MapEntry)]
+    assert sorted(len(entry.map.params) for entry in entries) == dimensions
+    assert sum(state.entry_node(entry) in entries for entry in entries) == len(dimensions) - 1
+
+    a = np.arange(30.0).reshape(5, 6).copy()
+    out = np.zeros_like(a)
+    sdfg(a=a, b=out, N=5, M=6)
+    np.testing.assert_allclose(out, a * 2.0 + 1.0)
 
 
 def test_canonicalize_jacobi_2d():

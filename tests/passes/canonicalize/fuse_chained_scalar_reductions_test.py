@@ -186,6 +186,32 @@ def test_a_step_whose_increment_is_an_expression_keeps_its_value():
     assert s[0] == 4 * x.sum()
 
 
+def test_a_wcr_write_in_the_chain_refuses_the_fold():
+    """Deleting a WCR chain step would drop its extra read-modify-write update."""
+    sdfg = dace.SDFG("wcr_chain")
+    sdfg.add_array("s", [1], dace.int64)
+    sdfg.add_array("x", [1], dace.int64)
+    loop = LoopRegion("L", "i < 1", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state(is_start_block=True)
+    acc = state.add_read("s")
+    writes = []
+    for step_index in range(2):
+        step = state.add_tasklet(f"step{step_index}", dict.fromkeys(["acc", "v"]), {"o": None}, "o = acc + v")
+        state.add_edge(acc, None, step, "acc", dace.Memlet("s[0]"))
+        state.add_edge(state.add_read("x"), None, step, "v", dace.Memlet("x[i]"))
+        acc = state.add_access("s")
+        writes.append(state.add_edge(step, "o", acc, None, dace.Memlet("s[0]")))
+    writes[-1].data.wcr = "lambda a, b: a + b"
+    sdfg.validate()
+
+    assert FuseChainedScalarReductions().apply_pass(sdfg, {}) is None
+    assert writes[-1].data.wcr is not None
+    s = np.array([10], dtype=np.int64)
+    sdfg(s=s, x=np.array([3], dtype=np.int64))
+    assert s[0] == 29
+
+
 def test_narrow_increments_widen_before_they_combine():
     """``s: int64``, ``s = s + x[i]; s = s + x[i]`` with ``x: int32`` near its maximum: the fused increment
     ``x[i] + x[i]`` must not wrap in 32 bits."""
@@ -213,4 +239,3 @@ def test_narrow_increments_widen_before_they_combine():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
-    test_a_step_whose_increment_is_an_expression_keeps_its_value()

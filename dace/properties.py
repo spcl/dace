@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Generic, TypeVar, Union, overload
 import numpy as np
 import sympy
 from packaging.version import parse as parse_version
+from sympy.logic.boolalg import Boolean
 
 import dace
 import dace.serialize
@@ -1321,7 +1322,7 @@ class SymbolicProperty(Property):
         return None
 
     def __set__(self, obj, val):
-        if val is not None and not isinstance(val, (symbolic.SymbolicExpr, Number, np.bool_, str)):
+        if val is not None and not isinstance(val, (symbolic.SymbolicExpr, Boolean, Number, np.bool_, str)):
             raise TypeError(f"Property {self.attr_name} must be a literal or symbolic expression, got: {type(val)}")
         # A sympy number is a ``Number`` too, and re-parsing it through ``str`` ROUNDS it to 15
         # significant digits -- loading an SDFG whose factor is 1/21 stored back a different double.

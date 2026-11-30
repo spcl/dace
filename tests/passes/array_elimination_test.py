@@ -457,6 +457,40 @@ def test_slice_view_fold_still_removes_a_safe_view():
     assert np.array_equal(got, 2.0 * inp[:, 0:8:2] + 3.0 * inp[:, 1:8:2])
 
 
+def test_merging_views_with_different_bindings_keeps_the_second_node():
+    """A mismatched view edge must decline the whole node merge, not delete its producer chain."""
+    sdfg = dace.SDFG("mismatched_view_merge")
+    sdfg.add_array("a", [5], dace.float64)
+    sdfg.add_view("v", [4], dace.float64)
+    sdfg.add_array("out", [2], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    v1, v2 = state.add_access("v"), state.add_access("v")
+    second_binding = dace.Memlet("a[0:4]")
+    second_binding.volume = 5
+    state.add_edge(state.add_read("a"), None, v1, "views", dace.Memlet("a[0:4]"))
+    state.add_edge(state.add_read("a"), None, v2, "views", second_binding)
+    for index, view in enumerate((v1, v2)):
+        tasklet = state.add_tasklet(f"use{index}", {"x": None}, {"y": None}, "y = x + 1.0")
+        state.add_edge(view, None, tasklet, "x", dace.Memlet("v[0]"))
+        state.add_edge(tasklet, "y", state.add_write("out"), None, dace.Memlet(f"out[{index}]"))
+    sdfg.validate()
+    reference = np.full(2, -9.0)
+    inputs = np.array([10.0, 20.0, 30.0, 40.0, 50.0])
+    sdfg(a=inputs, out=reference)
+    assert np.array_equal(reference, [11.0, 11.0])
+
+    removed = ArrayElimination().merge_access_nodes(state, {"v": [v1, v2]}, lambda node: node.data == "v")
+
+    assert not removed
+    assert v2 in state.nodes()
+    assert len(list(state.in_edges_by_connector(v1, "views"))) == 1
+    assert len(list(state.in_edges_by_connector(v2, "views"))) == 1
+    sdfg.validate()
+    result = np.full(2, -9.0)
+    sdfg(a=inputs, out=result)
+    assert np.array_equal(result, reference)
+
+
 def test_folding_a_dead_view_chain_does_not_leave_its_source_isolated():
     """A state that only views a container through views nothing reads (cp2k_grid_integrate's broadcast gather
     indices) lost both views to the slice-view fold and kept the container's access node with no edges."""
@@ -544,5 +578,6 @@ if __name__ == "__main__":
     test_source_merge_preserves_carrier_raw_order_on_sibling_transient()
     test_slice_view_fold_preserves_anti_dependence_on_output()
     test_slice_view_fold_still_removes_a_safe_view()
+    test_merging_views_with_different_bindings_keeps_the_second_node()
     test_remove_unused_scalars()
     test_a_stepped_copy_back_is_not_an_in_place_update()

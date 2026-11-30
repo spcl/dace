@@ -205,8 +205,10 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
 
         if Config.get("compiler", "cuda", "auto_syncthreads_insertion"):
             DefaultSharedMemorySync().apply_pass(sdfg, None)
-            # Its barriers come after the pipeline expanded the library nodes
-            sdfg.expand_library_nodes(recursive=True)
+            # Its barriers come after the pipeline expanded the library nodes; tile kernels write their nodes themselves.
+            from dace.codegen.python.dialects.cuda_tile_cpp import expand_outside_tile_kernels
+
+            expand_outside_tile_kernels(sdfg)
 
         if compute_pool_release(sdfg, self.pool_release):
             self.has_pool = True

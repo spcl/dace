@@ -15,7 +15,7 @@ import pytest
 import dace
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.interstate.move_map_invariant_if_up import MoveMapInvariantIfUp
-from dace.transformation.passes.canonicalize.pipeline import CANONICALIZE_STAGES
+from dace.transformation.passes.canonicalize.pipeline import build_stages
 
 N = dace.symbol("N")
 
@@ -49,11 +49,10 @@ def _collapsed_form(prog):
     """Run canonicalize stages up to (excluding) ``hoist_guards`` so the
     fully-parallel nest is a collapsed map still carrying its guard inside."""
     sdfg = prog.to_sdfg(simplify=True)
-    for label, factory in CANONICALIZE_STAGES:
+    for label, unit in build_stages(target="gpu"):
         if label == "hoist_guards":
             break
-        for unit in factory():
-            unit.apply_pass(sdfg, {})
+        unit.apply_pass(sdfg, {})
     return sdfg
 
 

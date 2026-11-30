@@ -766,7 +766,7 @@ def adopt_top_level_schedule(expansion: SDFG, schedule: ScheduleType) -> None:
 
 
 def share_out_no_small_axis(expansion: SDFG) -> None:
-    """Share out the leading ``SMALL`` axes of the ``CPU_Multicore`` maps a library expansion just made together with
+    """Give expanded ``CPU_Multicore`` maps the runtime work guard and share out their leading ``SMALL`` axes with
     the first larger one, as
     :class:`~dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes.DecideCpuParallelAxes` does
     for the maps that exist before code generation. A library node expands at code generation, after that
@@ -777,8 +777,13 @@ def share_out_no_small_axis(expansion: SDFG) -> None:
     """
     # Avoid import loop
     from dace.transformation.helpers import share_out_past_leading_small_axes
+    from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
+        pinned_inner_trips,
+        set_parallel_work_guard,
+    )
 
     resolver = st.SymbolResolver()
+    children = {state: state.scope_children() for state in expansion.states()}
     candidates = [
         (node, state)
         for state in expansion.states()
@@ -786,6 +791,8 @@ def share_out_no_small_axis(expansion: SDFG) -> None:
         if isinstance(node, nd.MapEntry) and node.map.schedule == ScheduleType.CPU_Multicore
     ]
     for entry, state in candidates:
+        count = entry.map.range.num_elements() * pinned_inner_trips(entry, children[state])
+        set_parallel_work_guard(state, entry, count)
         share_out_past_leading_small_axes(state, entry, resolver)
 
 

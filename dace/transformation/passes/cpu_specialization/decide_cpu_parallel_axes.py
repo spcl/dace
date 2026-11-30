@@ -27,9 +27,11 @@ level, in order:
    against 0.55 s. A short loop does not count (a level loop of 15 trips, :func:`short_loop`): each of its trips
    reads a whole level, not a handful.
 
-Every other top-level map runs in parallel. An enclosing loop alone is no reason against it: a region entered ``E``
-times costs ``E * (fork + work/P)`` against ``E * work``, so ``E`` cancels (npbench ``cavity_flow``'s
-1,044,484-element pressure map). A ``CPU_Multicore`` map inside a parallel one (a schedule set before this pass)
+Every other top-level map runs in parallel. A symbolic count over SDFG argument symbols gets a runtime OpenMP ``if``
+clause, so an extent that turns out small takes the serial branch while a large one still uses the team. An enclosing
+loop alone is no reason
+against it: a region entered ``E`` times costs ``E * (fork + work/P)`` against ``E * work``, so ``E`` cancels (npbench
+``cavity_flow``'s 1,044,484-element pressure map). A ``CPU_Multicore`` map inside a parallel one (a schedule set before this pass)
 runs sequentially: one region opens one OpenMP team level. Last, a parallel map's leading ``SMALL`` axes are shared
 out with the first larger one (``collapse(2)`` for ``(b, k, i)`` with ``b`` small), keeping the axis order
 (:func:`~dace.transformation.helpers.share_out_past_leading_small_axes`), and a map without a reduced output
@@ -46,7 +48,7 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, Memlet, cpf_lowering, data, dtypes, properties, subsets, symbolic
+from dace import SDFG, Config, Memlet, cpf_lowering, data, dtypes, properties, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
@@ -89,6 +91,17 @@ def pinned_inner_trips(entry: nodes.MapEntry, children: dict[Any, list[nodes.Nod
         if isinstance(child, nodes.MapEntry) and child.map.schedule in SEQUENTIAL_UNDER_A_MAP
     ]
     return trips[0] if len(trips) == 1 else 1
+
+
+def set_parallel_work_guard(state: SDFGState, entry: nodes.MapEntry, count: Any) -> None:
+    """Let a symbolic map use a team only when its runtime work reaches the configured threshold."""
+    min_work = int(Config.get("compiler", "cpu", "parallel_min_work_per_region"))
+    can_guard = (
+        min_work > 0
+        and symbolic.issymbolic(count)
+        and {str(free) for free in sympy.sympify(count).free_symbols} <= state.sdfg.symbols.keys()
+    )
+    entry.map.omp_parallel_if = f"({count}) >= {min_work}" if can_guard else None
 
 
 def note_sequential(state: SDFGState, entry: nodes.MapEntry, reason: str) -> None:
@@ -1071,6 +1084,7 @@ class DecideCpuParallelAxes(ppl.Pass):
         reason = sequential_reason(state, node, count, facts)
         if reason is None:
             node.map.schedule = dtypes.ScheduleType.CPU_Multicore
+            set_parallel_work_guard(state, node, count)
             mark_owned_folds_nonatomic(state, node)
             share_out_past_leading_segments(state, node, facts)
             return True, reshaped

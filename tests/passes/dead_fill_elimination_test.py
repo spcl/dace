@@ -313,7 +313,147 @@ def test_fill_kept_when_a_read_reaches_one_element_past_the_overwrite():
     assert out[0] == 0 and np.array_equal(out[1:], b[:-1])
 
 
+def zeros_then_constant_column_write(read_column: str = "M - 1", row_slices: bool = False) -> dace.SDFG:
+    sdfg = dace.SDFG(f"zeros_then_constant_column_{abs(hash((read_column, row_slices)))}")
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_array("out", [N], dace.float64)
+    sdfg.add_transient("tmp", [N, M], dace.float64)
+    state = sdfg.add_state()
+    zeroed = state.add_access("tmp")
+    if row_slices:
+        outer_entry, outer_exit = state.add_map("zero_rows", {"i": "0:N"})
+        inner_entry, inner_exit = state.add_map("zero_columns", {"j": "0:M"})
+        state.add_nedge(outer_entry, inner_entry, dace.Memlet())
+        tasklet = state.add_tasklet("zero", {}, {"value"}, "value = 0.0")
+        state.add_nedge(inner_entry, tasklet, dace.Memlet())
+        state.add_memlet_path(
+            tasklet, inner_exit, outer_exit, zeroed, src_conn="value", memlet=dace.Memlet("tmp[i, j]")
+        )
+    else:
+        state.add_mapped_tasklet(
+            "zeros",
+            {"i": "0:N", "j": "0:M"},
+            {},
+            "__o = 0.0",
+            {"__o": dace.Memlet("tmp[i, j]")},
+            output_nodes={"tmp": zeroed},
+            external_edges=True,
+        )
+    a = state.add_read("a")
+    state.add_nedge(zeroed, a, dace.Memlet())
+    written = state.add_access("tmp")
+    state.add_mapped_tasklet(
+        "last_column",
+        {"i": "0:N"},
+        {"__a": dace.Memlet("a[i]")},
+        "__o = __a",
+        {"__o": dace.Memlet("tmp[i, M - 1]")},
+        input_nodes={"a": a},
+        output_nodes={"tmp": written},
+        external_edges=True,
+    )
+    state.add_nedge(written, state.add_write("out"), dace.Memlet(f"tmp[0:N, {read_column}] -> [0:N]"))
+    return sdfg
+
+
+def test_fill_a_constant_column_overwrite_covers_every_read_of_is_dropped():
+    sdfg = zeros_then_constant_column_write()
+    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    maps = [str(n.map.range) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    assert maps == ["0:N"]
+    sdfg.validate()
+    a = np.random.rand(9)
+    out = np.full(9, np.nan)
+    sdfg(a=a, out=out, N=9, M=4)
+    assert np.array_equal(out, a)
+
+
+def test_nested_row_slice_fill_overwrite_covers_every_read_of_is_dropped():
+    sdfg = zeros_then_constant_column_write(row_slices=True)
+    sdfg.validate()
+    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    maps = [str(n.map.range) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    assert maps == ["0:N"]
+    sdfg.validate()
+    a = np.random.rand(9)
+    out = np.full(9, np.nan)
+    sdfg(a=a, out=out, N=9, M=4)
+    assert np.array_equal(out, a)
+
+
+def test_fill_another_column_reads_is_kept():
+    sdfg = zeros_then_constant_column_write("M - 2")
+    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    sdfg.validate()
+    out = np.full(9, np.nan)
+    sdfg(a=np.random.rand(9), out=out, N=9, M=4)
+    assert np.array_equal(out, np.zeros(9))
+
+
+def zeros_two_arrays_then_constant_column_writes(second_read: str = "M - 1") -> dace.SDFG:
+    sdfg = dace.SDFG(f"zeros_two_arrays_then_constant_columns_{abs(hash(second_read))}")
+    sdfg.add_array("a", [N], dace.float64)
+    for k in range(2):
+        sdfg.add_array(f"out{k}", [N], dace.float64)
+        sdfg.add_transient(f"tmp{k}", [N, M], dace.float64)
+    state = sdfg.add_state()
+    zeroed = [state.add_access(f"tmp{k}") for k in range(2)]
+    state.add_mapped_tasklet(
+        "zeros",
+        {"i": "0:N", "j": "0:M"},
+        {},
+        "__o0 = 0.0\n__o1 = 0.0",
+        {f"__o{k}": dace.Memlet(f"tmp{k}[i, j]") for k in range(2)},
+        output_nodes={f"tmp{k}": zeroed[k] for k in range(2)},
+        external_edges=True,
+    )
+    a = state.add_read("a")
+    for node in zeroed:
+        state.add_nedge(node, a, dace.Memlet())
+    for k, read_column in enumerate(("M - 1", second_read)):
+        written = state.add_access(f"tmp{k}")
+        state.add_mapped_tasklet(
+            f"last_column{k}",
+            {"i": "0:N"},
+            {"__a": dace.Memlet("a[i]")},
+            "__o = __a",
+            {"__o": dace.Memlet(f"tmp{k}[i, M - 1]")},
+            input_nodes={"a": a},
+            output_nodes={f"tmp{k}": written},
+            external_edges=True,
+        )
+        state.add_nedge(written, state.add_write(f"out{k}"), dace.Memlet(f"tmp{k}[0:N, {read_column}] -> [0:N]"))
+    return sdfg
+
+
+def test_two_output_fill_all_reads_overwritten_is_dropped():
+    sdfg = zeros_two_arrays_then_constant_column_writes()
+    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    maps = [str(n.map.range) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    assert maps == ["0:N", "0:N"]
+    sdfg.validate()
+    a = np.random.rand(9)
+    out0, out1 = np.full(9, np.nan), np.full(9, np.nan)
+    sdfg(a=a, out0=out0, out1=out1, N=9, M=4)
+    assert np.array_equal(out0, a) and np.array_equal(out1, a)
+
+
+def test_two_output_fill_one_read_not_overwritten_is_kept():
+    sdfg = zeros_two_arrays_then_constant_column_writes("M - 2")
+    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    sdfg.validate()
+    a = np.random.rand(9)
+    out0, out1 = np.full(9, np.nan), np.full(9, np.nan)
+    sdfg(a=a, out0=out0, out1=out1, N=9, M=4)
+    assert np.array_equal(out0, a) and np.array_equal(out1, np.zeros(9))
+
+
 if __name__ == "__main__":
+    test_two_output_fill_all_reads_overwritten_is_dropped()
+    test_two_output_fill_one_read_not_overwritten_is_kept()
+    test_fill_a_constant_column_overwrite_covers_every_read_of_is_dropped()
+    test_nested_row_slice_fill_overwrite_covers_every_read_of_is_dropped()
+    test_fill_another_column_reads_is_kept()
     test_overwritten_memset_is_dropped()
     test_memset_kept_when_the_map_misses_elements()
     test_memset_kept_under_an_indirect_write()

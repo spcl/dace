@@ -26,7 +26,7 @@ compiler decides which thread computes which element:
   target ISA takes ``lanes_per_thread`` consecutive elements at a time, two fp16 lanes for one half2 instruction. The
   tiles move to shared memory. A full reduction folds each thread's share of the lanes and then the threads with
   ``cub::BlockReduce`` (``hipcub`` on AMD), and a scan uses ``cub::BlockScan``; a reduction along one axis runs on one
-  thread of the block. ``WARP`` reductions and scans have no lowering yet and raise.
+  thread of the block. The ``WARP`` group has no GPU lowering yet and raises; use ``BLOCK`` or ``THREAD``.
 * The code between the tile calls runs on every thread of the block. A write-conflict resolution there into memory
   the threads share, ``S[0:1] += dace.tile.sum(...)``, runs on one thread, as a loop of atomics.
 

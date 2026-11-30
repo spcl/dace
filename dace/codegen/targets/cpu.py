@@ -4114,6 +4114,10 @@ class CPUCodeGen(TargetCodeGenerator):
             groups.setdefault(sources.sites, []).append(name)
 
         nthreads = str(node.map.omp_num_threads) if node.map.omp_num_threads > 0 else "omp_get_max_threads()"
+        parallel_if = node.map.omp_parallel_if
+        condition = None if parallel_if is None else sym2cpp(parallel_if)
+        if condition is not None:
+            nthreads = f"(({condition}) ? {nthreads} : 1)"
         trips = " * ".join(
             f"std::max<int64_t>(0, {cpp.sym2cpp(size)})" for size in node.map.range.size(for_codegen=True)
         )
@@ -4163,11 +4167,14 @@ class CPUCodeGen(TargetCodeGenerator):
         lines += [
             f"const int64_t {prefix}_rb[{g}] = {{{', '.join(f'(int64_t)({b})' for b in row_bytes)}}};",
             f"const bool {prefix}_at[{g}] = {{{', '.join(atomic_groups)}}};",
-            f"#pragma omp parallel num_threads({prefix}_nt)",
+            f"#pragma omp parallel num_threads({prefix}_nt)" + ("" if condition is None else f" if({condition})"),
             "{",
             f"const int {prefix}_t = omp_get_thread_num();",
             f"const int {prefix}_T = omp_get_num_threads();",
         ]
+        if cached:
+            lines += [f"if ({prefix}_T == 1 && {prefix}_reuse) {{", f"{order}.restart();", "}"]
+        lines.append(f"if ({prefix}_T > 1) {{")
         if cached:
             lines += [
                 f"if (!({prefix}_reuse && {prefix}_T == {order}.teams())) {{",
@@ -4218,6 +4225,7 @@ class CPUCodeGen(TargetCodeGenerator):
             f"{order}.arrange({prefix}_t, {prefix}_T, {prefix}_rb, {prefix}_at);",
             "}",
             *(["}"] if cached else []),
+            "}",
         ]
         for i, names in enumerate(groups.values()):
             for name in names:
@@ -4229,7 +4237,7 @@ class CPUCodeGen(TargetCodeGenerator):
                     f"bool {flag};",
                     f"{ctype}* {ptr} = {prefix}_{ptr}.open({prefix}_t, {prefix}_shared_{ptr}, "
                     f"{order}.lo({prefix}_t, {i}), {order}.hi({prefix}_t, {i}), {order}.updates({prefix}_t, {i}), "
-                    f"{order}.owned({prefix}_t, {i}), {flag});",
+                    f"{prefix}_T == 1 || {order}.owned({prefix}_t, {i}), {flag});",
                 ]
         result.write("\n".join(lines), cfg, state_id, node)
         return plan
@@ -4257,9 +4265,9 @@ class CPUCodeGen(TargetCodeGenerator):
             self.close_standalone_range_private(plan, result, cfg, state_id, node)
             return
         p = plan["prefix"]
-        lines = ["#pragma omp barrier"]
+        lines = [f"if ({p}_T > 1) {{", "#pragma omp barrier"]
         lines += [f"{p}_{ptr}.combine({p}_t, {p}_T, {p}_shared_{ptr});" for ptr in plan["accumulators"]]
-        lines += ["}"]
+        lines += ["}", "}"]
         result.write("\n".join(lines), cfg, state_id, node)
 
     def range_private_stale_maps(self, sdfg: SDFG) -> dict[str, tuple]:
@@ -4330,6 +4338,10 @@ class CPUCodeGen(TargetCodeGenerator):
             groups.setdefault(sources.sites, []).append(name)
         g, a = len(groups), len(targets)
         nthreads = str(node.map.omp_num_threads) if node.map.omp_num_threads > 0 else "omp_get_max_threads()"
+        parallel_if = node.map.omp_parallel_if
+        condition = None if parallel_if is None else sym2cpp(parallel_if)
+        if condition is not None:
+            nthreads = f"(({condition}) ? {nthreads} : 1)"
         sizes = [cpp.sym2cpp(size) for size in node.map.range.size(for_codegen=True)]
         trips = " * ".join(f"(({size}) > 0 ? (int64_t)({size}) : 0)" for size in sizes)
         stale = node.map.omp_range_privatize_stale
@@ -4398,7 +4410,8 @@ class CPUCodeGen(TargetCodeGenerator):
             f"const int {p}_nt = {nthreads};",
             f"const int64_t {p}_n = {trips};",
             *([] if cached else [f"int64_t* {cache} = NULL;"]),
-            f"#pragma omp parallel num_threads({p}_nt)",
+            f"int {p}_parallel = 0;",
+            f"#pragma omp parallel num_threads({p}_nt)" + ("" if condition is None else f" if({condition})"),
             "{",
             f"const int {p}_t = omp_get_thread_num();",
             f"const int {p}_T = omp_get_num_threads();",
@@ -4408,6 +4421,7 @@ class CPUCodeGen(TargetCodeGenerator):
             f"// Words of the cache block where the private spans ({p}_r) and the private-row pointers ({p}_q) start",
             f"const int64_t {p}_r = 3 + 3 * {g} * {p}_T;",
             f"const int64_t {p}_q = {p}_r + 2 * {a} * {p}_T;",
+            f"if ({p}_T > 1) {{",
             f"if ({f'{flag} || ' if cached else ''}!{cache} || {cache}[0] != {p}_T) {{",
             "// range-private rebuild: every thread has read the old block before one thread replaces it",
             "#pragma omp barrier",
@@ -4496,15 +4510,15 @@ class CPUCodeGen(TargetCodeGenerator):
                 body += [
                     f"// {name}: this thread's private rows (NULL: it updates the shared rows), reset to the identity",
                     f"{ctype}* const {p}_shared_{ptr} = {ptr};",
-                    f"{ctype}* const {own} = ({ctype}*)(intptr_t){base};",
-                    f"const int64_t {lo} = {mine_lo};",
+                    f"{ctype}* const {own} = ({p}_T > 1) ? ({ctype}*)(intptr_t){base} : NULL;",
+                    f"const int64_t {lo} = ({p}_T > 1) ? {mine_lo} : 0;",
                     f"const int64_t {size} = {own} ? ({mine_hi} - {lo} + 1) * ({row}) : 0;",
                     f"for (int64_t {p}_i = 0; {p}_i < {size}; ++{p}_i) {own}[{p}_i] = {identity};",
-                    *([f"const bool {rflag} = !{own};"] if atomic else []),
+                    *([f"const bool {rflag} = {p}_T > 1 && !{own};"] if atomic else []),
                     f"// The body writes {name} through this pointer: the private rows, offset so that row r is at r",
                     f"{ctype}* {ptr} = {own} ? {own} - {lo} * ({row}) : {p}_shared_{ptr};",
                 ]
-        lines += [*decide, "}", *body]
+        lines += [*decide, "}", "}", *body]
         plan = {
             "prefix": p,
             "standalone": True,
@@ -4536,6 +4550,8 @@ class CPUCodeGen(TargetCodeGenerator):
         next execution (or is freed here when it is this execution's own)."""
         p, cache, ranges, pointers = plan["prefix"], plan["cache"], plan["ranges"], plan["pointers"]
         lines = [
+            f"if ({p}_T > 1) {{",
+            f"if ({p}_t == 0) {p}_parallel = 1;",
             "// range-private fold: every body is done; each thread folds into its block of the rows any thread",
             "// holds privately, the copies taken in thread order, so the result does not depend on the schedule",
             "#pragma omp barrier",
@@ -4570,7 +4586,7 @@ class CPUCodeGen(TargetCodeGenerator):
                 "}",
                 "}",
             ]
-        lines.append("}")
+        lines += ["}", "}", f"if ({p}_parallel) {{"]
         donor = plan["donor"]
         if donor is not None:
             current = f"!{donor[0]} && {donor[1]} && {donor[1]}[0] == {cache}[0]"
@@ -4582,6 +4598,7 @@ class CPUCodeGen(TargetCodeGenerator):
             lines += [f"// The spans in {cache} are current until the loop is entered anew", f"{plan['flag']} = false;"]
         else:
             lines.append(range_private_free(cache))
+        lines.append("}")
         result.write("\n".join(lines), cfg, state_id, node)
 
     def _range_private_flag(self, name: str) -> str | None:
@@ -4750,6 +4767,8 @@ class CPUCodeGen(TargetCodeGenerator):
                     map_header += schedule
 
             if not in_persistent and not range_private:
+                if node.map.omp_parallel_if is not None:
+                    map_header += f" if({sym2cpp(node.map.omp_parallel_if)})"
                 if node.map.omp_num_threads > 0:
                     map_header += f" num_threads({node.map.omp_num_threads})"
 

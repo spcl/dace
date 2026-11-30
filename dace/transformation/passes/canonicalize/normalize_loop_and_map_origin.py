@@ -10,6 +10,7 @@ import dace
 from dace import SDFG, properties, subsets
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, LoopRegion
 from dace.symbolic import integral_index_expression, pystr_to_symbolic, symstr
 from dace.transformation import pass_pipeline as ppl
@@ -60,6 +61,36 @@ def shift_map_ranges(node_list: Iterable[nodes.Node], repldict: dict[str, str]) 
             shift_map_ranges([n for state in node.sdfg.states() for n in state.nodes()], repldict)
 
 
+def descriptors_are_scope_local(node_list: Iterable[nodes.Node], sdfg: SDFG, repldict: dict[str, str]) -> bool:
+    scope_nodes = dict.fromkeys(node_list)
+    dependent = dict.fromkeys(
+        node.data
+        for node in scope_nodes
+        if isinstance(node, nodes.AccessNode)
+        and sdfg.arrays[node.data].transient
+        and not repldict.keys().isdisjoint(str(symbol) for symbol in sdfg.arrays[node.data].free_symbols)
+    )
+    return all(
+        node in scope_nodes
+        for block in sdfg.all_control_flow_blocks(recursive=True)
+        if isinstance(block, dace.SDFGState)
+        for node in block.data_nodes()
+        if node.data in dependent
+    )
+
+
+def shift_data_descriptors(node_list: Iterable[nodes.Node], sdfg: SDFG, repldict: dict[str, str]) -> None:
+    nodes_in_scope = list(node_list)
+    accessed = dict.fromkeys(n.data for n in nodes_in_scope if isinstance(n, nodes.AccessNode))
+    for name in accessed:
+        desc = sdfg.arrays[name]
+        if desc.transient and not repldict.keys().isdisjoint(str(s) for s in desc.free_symbols):
+            replace_properties_dict(desc, repldict, sdfg=sdfg)
+    for node in nodes_in_scope:
+        if isinstance(node, nodes.NestedSDFG):
+            shift_data_descriptors([n for state in node.sdfg.states() for n in state.nodes()], node.sdfg, repldict)
+
+
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class NormalizeLoopAndMapOrigin(ppl.Pass):
@@ -81,7 +112,13 @@ class NormalizeLoopAndMapOrigin(ppl.Pass):
     )
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Scopes | ppl.Modifies.Tasklets | ppl.Modifies.Memlets | ppl.Modifies.CFG
+        return (
+            ppl.Modifies.Scopes
+            | ppl.Modifies.Tasklets
+            | ppl.Modifies.Memlets
+            | ppl.Modifies.CFG
+            | ppl.Modifies.Descriptors
+        )
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
@@ -165,12 +202,17 @@ class NormalizeLoopAndMapOrigin(ppl.Pass):
         # scope holds one node with no out-edge (a write-only scratch scalar), and the rebase would then
         # shift the map range while substituting the shift into nothing -- every body read off by ``begin``.
         scope_nodes = map_scope.map_body_nodes(state, entry)
-        if rebinds_params(scope_nodes, repldict) or tasklets_assign(scope_nodes, repldict):
+        if (
+            rebinds_params(scope_nodes, repldict)
+            or tasklets_assign(scope_nodes, repldict)
+            or not descriptors_are_scope_local(scope_nodes, state.sdfg, repldict)
+        ):
             return 0  # refuse before touching anything
 
         entry.map.range = subsets.Range(new_ranges)
         process_memlets_in_edges(state, list(state.all_edges(*scope_nodes)), repldict)
         repl_tasklets_on_node_list(scope_nodes, repldict)
+        shift_data_descriptors(scope_nodes, state.sdfg, repldict)
         shift_map_ranges(scope_nodes, repldict)
         for node in scope_nodes:
             if isinstance(node, nodes.NestedSDFG):
@@ -205,13 +247,18 @@ class NormalizeLoopAndMapOrigin(ppl.Pass):
 
         repldict = {str(var): f"({var} + ({symstr(start)}))"}
         body_nodes = [n for state in loop.states() for n in state.nodes()]
-        if rebinds_params(body_nodes, dict.fromkeys([str(var)])) or tasklets_assign(body_nodes, [str(var)]):
+        if (
+            rebinds_params(body_nodes, dict.fromkeys([str(var)]))
+            or tasklets_assign(body_nodes, [str(var)])
+            or not descriptors_are_scope_local(body_nodes, loop.sdfg, repldict)
+        ):
             return 0  # refuse before touching anything
 
         loop.init_statement = CodeBlock(f"{var} = 0")
         loop.loop_condition = CodeBlock(new_condition)
         # ``repl_recursive`` skips the region it is rooted at, so the header just set stands.
         repl_recursive(loop, repldict)
+        shift_data_descriptors(body_nodes, loop.sdfg, repldict)
         shift_map_ranges(body_nodes, repldict)
         return 1
 

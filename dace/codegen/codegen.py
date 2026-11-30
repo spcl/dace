@@ -337,6 +337,8 @@ def lower_implicit_copies(sdfg: SDFG) -> None:
     from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 
     InsertExplicitCopies().apply_pass(sdfg, {})
+    # Expansion inherits the library node's schedule, so resolve the inserted nodes before expanding them.
+    infer_types.set_default_schedule_and_storage_types(sdfg, None)
     # A masked tile copy is a copy too, but a CUDA Tile C++ kernel writes its own (``compiler.cuda.tile_backend``)
     from dace.codegen.python.dialects.cuda_tile_cpp import expand_outside_tile_kernels
 
