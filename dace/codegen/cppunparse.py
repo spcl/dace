@@ -220,6 +220,24 @@ def numeric_power_value(node: ast.AST):
     return None
 
 
+#: The float exponents whose product (or reciprocal) rounds like libm ``pow``: ``x * x`` and ``1 / x`` round once,
+#: as ``pow(x, 2.0)`` and ``pow(x, -1.0)`` do, but ``x * x * x`` rounds twice where ``pow(x, 3.0)`` rounds once.
+EXACT_FLOAT_POWERS = (-1.0, 0.0, 1.0, 2.0)
+
+
+def product_power(value: int | float | None, pow_rounding: bool) -> int | None:
+    """The integer exponent when ``x ** value`` lowers to a product, else ``None`` (libm ``pow``).
+
+    Every integral exponent is a product, except under ``pow_rounding`` (the CPF dialects, whose reference is
+    Python, NumPy or Numba: all three compute ``x ** 3.0`` with ``pow``): there a float exponent is a product only
+    in :data:`EXACT_FLOAT_POWERS`."""
+    if value is None or int(value) != value:
+        return None
+    if pow_rounding and isinstance(value, float) and value not in EXACT_FLOAT_POWERS:
+        return None
+    return int(value)
+
+
 class LocalScheme:
     def is_defined(self, local_name, current_depth):
         raise NotImplementedError("Abstract class")
@@ -1409,16 +1427,16 @@ class CPPUnparser:
             self.write(")")
         # Special cases for powers
         elif t.op.__class__.__name__ == "Pow":
-            # A compile-time numeric exponent -- a plain literal, a float that is an exact
-            # integer (``x ** 2.0``), or a dtype-cast-wrapped constant (``x ** dace.float64(2)``)
-            # -- lowers to an ``ipow`` product or a ``sqrt``, never a libm ``pow`` call.
-            # ``numeric_power_value`` unwraps those forms; a non-integer or non-constant
-            # exponent (``0.5`` stays a ``sqrt``, ``2.5`` / a symbolic exponent) falls through
-            # to the general ``pow`` path below.
+            # A compile-time numeric exponent -- a plain literal, a float that is an exact integer
+            # (``x ** 2.0``; in CPF only those of ``EXACT_FLOAT_POWERS``), or a dtype-cast-wrapped
+            # constant (``x ** dace.float64(2)``) -- lowers to an ``ipow`` product or a ``sqrt``.
+            # ``numeric_power_value`` unwraps those forms; any other exponent (``2.5``, a symbolic
+            # one) falls through to the general ``pow`` path below.
             power = numeric_power_value(t.right)
-            if power is not None and int(power) == power:
-                negative = power < 0
-                power = int(-power if negative else power)
+            count = product_power(power, cpf_lowering.standalone())
+            if count is not None:
+                negative = count < 0
+                power = -count if negative else count
                 left = t.left
                 if negative and self.c_integral(left):
                     # Python's ``int ** -k`` is a float: an integer reciprocal truncates to zero.
