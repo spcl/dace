@@ -120,8 +120,8 @@ def test_rank_changing_copy_stays_a_library_call():
     assert np.allclose(b, (2 * a + 1).reshape(2, 18))
 
 
-def test_fill_inside_a_parallel_map_stays_a_library_call():
-    """Inside a parallel map the fill's selection takes the single call, so the node stays."""
+def test_fill_inside_a_parallel_map_becomes_a_map():
+    """Inside a parallel map the fill becomes a map as well, so fusion can join it with the maps beside it."""
     sdfg = dace.SDFG("fill_in_map")
     sdfg.add_array("b", [N, 8], dace.float64)
     state = sdfg.add_state()
@@ -137,12 +137,49 @@ def test_fill_inside_a_parallel_map_stays_a_library_call():
         memlet=dace.Memlet("b[i, 0:8]"),
     )
     sdfg.validate()
-    assert ExpandFillCopy().apply_pass(sdfg, {}) is None
-    assert count(sdfg, FillLibraryNode) == 1
+    assert ExpandFillCopy().apply_pass(sdfg, {}) == 1
+    assert count(sdfg, FillLibraryNode) == 0
+    sdfg.validate()
+    b = np.ones((5, 8))
+    sdfg(b=b, N=5)
+    assert np.all(b == 0)
+
+
+K = dace.symbol("K")
+
+
+@dace.program
+def level_accumulate(a: dace.float64[K, 4, N], w: dace.float64[4, N], out: dace.float64[K, N]):
+    for k in range(K):
+        acc = np.zeros(N, dtype=np.float64)
+        for n in range(4):
+            acc += a[k, n, :] * w[n, :]
+        out[k, :] = acc
+
+
+def test_a_per_level_accumulator_fuses_into_one_map_per_level():
+    """Reproducer: velocity_tendencies' ``acc = zeros; acc += ...; vt[:, jk, :] = acc`` per level kept a level-sized
+    accumulator, zeroed by a memset and copied out, because the fill inside the level map stayed a library node."""
+    sdfg = level_accumulate.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True)
+    assert count(sdfg, FillLibraryNode) == 0 and count(sdfg, CopyLibraryNode) == 0
+    level_sized = [
+        name
+        for sd in sdfg.all_sdfgs_recursive()
+        for name, desc in sd.arrays.items()
+        if desc.transient and N in desc.free_symbols
+    ]
+    assert not level_sized, level_sized
+    rng = np.random.default_rng(0)
+    a, w = rng.random((3, 4, 7)), rng.random((4, 7))
+    out = np.zeros((3, 7))
+    sdfg(a=a, w=w, out=out, K=3, N=7)
+    assert np.allclose(out, np.einsum("knj,nj->kj", a, w))
 
 
 if __name__ == "__main__":
     test_fill_expands_and_fuses_with_its_reader()
     test_copy_expands_and_fuses_producer_and_consumer()
     test_rank_changing_copy_stays_a_library_call()
-    test_fill_inside_a_parallel_map_stays_a_library_call()
+    test_fill_inside_a_parallel_map_becomes_a_map()
+    test_a_per_level_accumulator_fuses_into_one_map_per_level()

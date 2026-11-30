@@ -2428,7 +2428,9 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         first_map_exit = state.exit_node(first_map_entry)
         reads = {node.data: node for node in self.get_access_set(first_map_entry, state)}
         writes = {node.data: node for node in self.get_access_set(first_map_exit, state)}
-        in_place = {e.dst.data for e in state.out_edges(second_map_exit) if isinstance(e.dst, nodes.AccessNode)} & names
+        # A write may leave through enclosing scope exits before it reaches its access node
+        written = (state.memlet_path(e)[-1].dst for e in state.out_edges(second_map_exit) if not e.data.is_empty())
+        in_place = {node.data for node in written if isinstance(node, nodes.AccessNode)} & names
         for name in names & reads.keys() & writes.keys():
             accessed = [
                 self.find_subsets(node=node, scope_node=scope_node, state=state, sdfg=sdfg, param_repl=None)

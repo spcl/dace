@@ -264,6 +264,9 @@ class FuseMapsAtSharedAxes(ppl.Pass):
             sdfg, state.parent_graph.cfg_id, state.block_id, {MapExpansion.map_entry: split}, 0, override=True
         )
         expansion.expansion_limit = len(axes)
+        # The inner map keeps the split map's schedule: a Sequential one (the expansion's default) no longer fuses
+        # with the Default maps beside it
+        expansion.inner_schedule = None
         entries = expansion.apply(state, sdfg)
         outer, inner = entries[0], entries[-1]
         outer.map.gpu_block_size = None

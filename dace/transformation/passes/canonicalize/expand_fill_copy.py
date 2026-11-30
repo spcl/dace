@@ -3,10 +3,11 @@
 
 from typing import Any
 
-from dace import SDFG
-from dace.libraries.standard.helper import collapse_to_elements, is_in_parallel_scope
+from dace import SDFG, dtypes
+from dace.libraries.standard.helper import collapse_to_elements
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -17,8 +18,8 @@ MAP_EXPANSION = {FillLibraryNode: "pure", CopyLibraryNode: "MappedTasklet"}
 
 
 def expands_to_map(node: Any, state: SDFGState) -> bool:
-    """Whether ``node`` is a fill, or a copy within one storage and of one rank, outside any parallel map."""
-    if type(node) not in MAP_EXPANSION or is_in_parallel_scope(node, state):
+    """Whether ``node`` is a fill, or a copy within one storage and of one rank."""
+    if type(node) not in MAP_EXPANSION:
         return False
     if isinstance(node, FillLibraryNode):
         return True
@@ -44,5 +45,11 @@ class ExpandFillCopy(ppl.Pass):
         """:returns: How many nodes were expanded, or ``None`` if none was."""
         found = [(n, s) for n, s in sdfg.all_nodes_recursive() if expands_to_map(n, s)]
         for node, state in found:
-            expand_in_place(node, state, MAP_EXPANSION[type(node)])
+            for entry in expand_in_place(node, state, MAP_EXPANSION[type(node)]):
+                # The expansion picks a schedule for where the node sits (one core inside a parallel map); the
+                # canonical form leaves every host map's schedule to specialization, so fusion sees equal schedules
+                if entry.map.schedule == dtypes.ScheduleType.Sequential and not is_devicelevel_gpu(
+                    state.sdfg, state, entry
+                ):
+                    entry.map.schedule = dtypes.ScheduleType.Default
         return len(found) or None

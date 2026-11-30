@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 from collections import defaultdict
 from collections.abc import Callable
@@ -25,6 +25,7 @@ from dace.transformation.dataflow import (
     UnsqueezeViewRemove,
 )
 from dace.transformation.passes import analysis as ap
+from dace.transformation.passes.scope_write_through import write_through_scope_copies
 from dace.transformation.transformation import SingleStateTransformation
 
 
@@ -258,6 +259,12 @@ class ArrayElimination(ppl.Pass):
                     reach = reachable[state]
                 if not any(other is not state and other in reach for other in accesses):
                     removable_data.add(s)
+
+            # A transient that only leaves its map scope through one copy into a slice becomes that slice
+            only_here = [name for name in removable_data if access_sets[name] == {state}]
+            for name in write_through_scope_copies(state, sdfg, only_here):
+                access_sets[name].discard(state)
+                result.add(name)
 
             # Find duplicate access nodes as an ordered list
             access_nodes: dict[str, list[nodes.AccessNode]] = defaultdict(list)

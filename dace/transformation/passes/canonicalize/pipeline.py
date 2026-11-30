@@ -20,7 +20,7 @@ from dace.transformation.dataflow.mapreduce import MapReduceFusion, MapWCRFusion
 from dace.transformation.dataflow.perf_loop_nesting import PerfLoopNesting
 from dace.transformation.dataflow.redundant_array import RedundantArray, RedundantMapReadCopy
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
-from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
+from dace.transformation.interstate.move_if_into_map import DistributeIfIntoMaps, MoveIfIntoMap
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
 from dace.transformation.passes import scalar_to_symbol
 from dace.transformation.passes.analysis import array_facts, canon_stats
@@ -1048,6 +1048,8 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
         (label, PatternApplyOnceEverywhere([TrivialMapElimination()])),
         (label, EmptyLoopElimination()),
         (label, PatternApplyOnceEverywhere([MoveIfIntoMap()])),
+        # A conditional of maps moves into them, so fusion joins them with the maps around it (velocity's ldeepatmo)
+        (label, DistributeIfIntoMaps()),
     ]
     s += rail(label)
     # A memset the control flow after it overwrites unread (velocity's zeta_value, swept level by level) goes before
@@ -1057,8 +1059,9 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     # A dump row nothing reads (``sink[where(ok, x, n)] += v``, ``sink[0:n]`` read back) loses its fill and its stores
     s += [(label, DropUnobservedRowWrites())]
     s += [(label, DeadFillElimination())]
-    # The fills and copies left are maps from here on, so fusion joins them with their producers and consumers
-    s += [(label, ExpandFillCopy())]
+    # The fills and copies left are maps from here on, inside parallel maps too, so fusion joins them with their
+    # producers and consumers (velocity's per-level accumulators); the cleanup merges the states they leave
+    s += [(label, ExpandFillCopy()), (label, StructuralCleanup())]
 
     s += [(FUSE, maximal_fusion(target, lambda: after_fusion_units(lift, lift_copy, target)))]
     return s
@@ -1098,7 +1101,7 @@ def build_stages(
     perfect_loop_nesting: bool = True,
     target: str = "cpu",
     lift: bool = True,
-    lift_copy: bool = True,
+    lift_copy: bool = False,
     semantic_lifting: bool = True,
     validate: bool = False,
     wavefront: bool = True,
@@ -1312,8 +1315,9 @@ class CanonicalizationPipeline(ppl.Pass):
     )
     lift_copy = properties.Property(
         dtype=bool,
-        default=True,
-        desc="Lift contiguous copy/zero-init maps to Copy/Fill library nodes (False keeps them as maps).",
+        default=False,
+        desc="Lift contiguous copy/zero-init maps to Copy/Fill library nodes. Off by default: a map fuses with its "
+        "producers and consumers and runs in parallel, a memset or memcpy does neither.",
     )
     semantic_lifting = properties.Property(
         dtype=bool,
@@ -1343,7 +1347,7 @@ class CanonicalizationPipeline(ppl.Pass):
         perfect_loop_nesting: bool = True,
         specialize_constants: dict[str, int] | None = None,
         lift: bool = True,
-        lift_copy: bool = True,
+        lift_copy: bool = False,
         semantic_lifting: bool = True,
         dump_dir: str | None = None,
         stages: Sequence[str] | None = None,
@@ -1485,7 +1489,7 @@ def canonicalize(
     perfect_loop_nesting: bool = True,
     specialize_constants: dict[str, int] | None = None,
     lift: bool = True,
-    lift_copy: bool = True,
+    lift_copy: bool = False,
     semantic_lifting: bool = True,
     dump_dir: str | None = None,
     stages: Sequence[str] | None = None,

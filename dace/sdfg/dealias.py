@@ -800,6 +800,7 @@ def _rebase_container(
     offset: subsets.Range | None,
     squeeze: list[int] | None,
     symbol_types: dict[str, dtypes.typeclass],
+    insert: dict[int, symbolic.SymbolicType] | None = None,
 ) -> None:
     """
     Restates container ``name`` as ``new_desc`` and subtracts the new container's origin from every
@@ -814,6 +815,8 @@ def _rebase_container(
     :param squeeze: The dimensions of the old container the new one does not have, or None if it
                     kept every one of them.
     :param symbol_types: The types of the symbols the offset and the new descriptor are written in.
+    :param insert: The dimensions of the new container the old one does not have, each at the one index every
+                   access of the old container lands on, or None if it adds none.
     :note: This function operates in-place.
     """
 
@@ -829,6 +832,11 @@ def _rebase_container(
                 if len(result.subset) == 0:
                     # Every dimension is gone: the container is a scalar, addressed as its only element
                     result.subset = subsets.Range.from_string("0")
+            if insert:
+                ranges = list(result.subset.ranges)
+                for dim in sorted(insert):
+                    ranges.insert(dim, (insert[dim], insert[dim], 1))
+                result.subset = subsets.Range(ranges)
             return result
 
         return rebase
@@ -836,11 +844,17 @@ def _rebase_container(
     passed_symbols = set(map(str, new_desc.free_symbols))
     if offset is not None:
         passed_symbols |= set(map(str, offset.free_symbols))
+    for index in (insert or {}).values():
+        passed_symbols |= set(map(str, symbolic.pystr_to_symbolic(index).free_symbols))
     _restate_container(sdfg, name, old_desc, new_desc, mover, passed_symbols, symbol_types)
 
 
 def rebase_connector(
-    node: nd.NestedSDFG, connector: str, offset: subsets.Range | None = None, squeeze: list[int] | None = None
+    node: nd.NestedSDFG,
+    connector: str,
+    offset: subsets.Range | None = None,
+    squeeze: list[int] | None = None,
+    insert: dict[int, symbolic.SymbolicType] | None = None,
 ) -> bool:
     """
     Restates a connector as the container it is now connected to, moving the memlets inside with it.
@@ -862,6 +876,9 @@ def rebase_connector(
                    index per dimension of the old container; None if the two share an origin.
     :param squeeze: The dimensions of the old container the new one does not have -- a copy of one
                     row of a matrix is a vector -- or None if it kept every one of them.
+    :param insert: The dimensions of the new container the old one does not have, each at the one
+                   index every access lands on -- a vector written into one row of a matrix -- or
+                   None if it adds none.
     :return: True if the connector was restated, False if it already describes the container it is
              connected to or cannot be restated this way.
     :note: This function operates in-place.
@@ -896,7 +913,7 @@ def rebase_connector(
         return False
     new_desc = copy.deepcopy(_as_container(outer_desc))
     new_desc.transient = False
-    if len(new_desc.shape) != len(old_desc.shape) - len(squeeze or []):
+    if len(new_desc.shape) != len(old_desc.shape) - len(squeeze or []) + len(insert or {}):
         # A container of a different rank is a reinterpretation, not a swap: leave it to integration
         return False
     if offset is not None and len(offset) != len(old_desc.shape):
@@ -908,6 +925,8 @@ def rebase_connector(
     passed_symbols = set(map(str, new_desc.free_symbols))
     if offset is not None:
         passed_symbols |= set(map(str, offset.free_symbols))
+    for index in (insert or {}).values():
+        passed_symbols |= set(map(str, symbolic.pystr_to_symbolic(index).free_symbols))
     if any(sym in sdfg.arrays or sym in sdfg.constants_prop for sym in passed_symbols):
         return False
     if any(sym in sdfg.symbols and str(node.symbol_mapping.get(sym, sym)) != sym for sym in passed_symbols):
@@ -918,7 +937,7 @@ def rebase_connector(
         if sym not in node.symbol_mapping:
             node.symbol_mapping[sym] = symbolic.pystr_to_symbolic(sym)
 
-    _rebase_container(sdfg, connector, old_desc, new_desc, offset, squeeze, symbol_types)
+    _rebase_container(sdfg, connector, old_desc, new_desc, offset, squeeze, symbol_types, insert)
     return True
 
 
