@@ -1022,6 +1022,9 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
         if dfg.in_degree(dst) > 0:
             facts = SymbolResolver().facts_at(dfg, dst)
             for x, y in itertools.combinations(dfg.in_edges(dst), 2):
+                # One node's writes are ordered by its own body; a map's iterations by the map check above
+                if x.src is y.src:
+                    continue
                 x, y = x.data.subset, y.data.subset
                 if subsets.intersects(x, y, facts) is symbolic.Truth.TRUE:
                     return dst

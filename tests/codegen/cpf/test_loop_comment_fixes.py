@@ -143,14 +143,23 @@ def any_per_row_code() -> str:
 
 # Reproducer: CPF loop comments: a loop is a reduction only where the accumulator does not move with its... (f71abf6b92)
 def test_only_the_loop_that_shares_the_accumulator_is_a_reduction():
-    """logical_any_per_row: the ``i`` loops write ``flag[i]`` and ``unset[i]``, one element per iteration (the exact
-    distribution splits the reset from the ``j`` nest); only the inner ``j`` loop reduces into them."""
-    reset, outer, inner = class_lines(any_per_row_code())
-    assert reset.startswith("// parallel -- independent: "), reset
+    """logical_any_per_row: the ``i`` loop writes ``flag[i]`` and ``unset[i]``, one element per iteration (the CPU form
+    keeps the reset fused with the ``j`` nest, as it no longer collapses ``i`` with ``j``); only the inner ``j`` loop
+    reduces into them."""
+    outer, inner = class_lines(any_per_row_code())
     assert outer.startswith("// parallel -- independent: "), outer
     assert inner.startswith(
         "// parallel -- reduction: && into unset and || into flag; the other accesses are independent"
     ), inner
+
+
+# Reproducer: a reset and a fold leaving one map exit for one element made the codegen emit atomics
+def test_a_fold_beside_its_reset_in_one_parallel_row_takes_no_atomic():
+    """logical_any_per_row: the ``i`` map writes ``flag[i] = 0`` and folds ``flag[i] ||= ...`` through its exit into
+    one access node. Each row is one thread's, so neither store is atomic."""
+    code = any_per_row_code()
+    assert "atomic" not in code, code
+    assert "flag[i] = flag[i] || 1;" in code, code
 
 
 # Reproducer: CPF loop comments: a loop is a reduction only where the accumulator does not move with its... (f71abf6b92)
@@ -397,6 +406,7 @@ if __name__ == "__main__":
     test_a_scatter_that_reads_its_own_array_asks_for_no_read_of_another_iterations_write()
     test_a_read_of_what_earlier_iterations_write_is_named_as_such()
     test_only_the_loop_that_shares_the_accumulator_is_a_reduction()
+    test_a_fold_beside_its_reset_in_one_parallel_row_takes_no_atomic()
     test_the_header_lists_every_reduction_of_a_loop()
     test_a_blas_zero_fill_is_a_library_loop_not_a_sequential_one()
     test_a_library_loop_counting_from_zero_is_not_a_zero_fill()
