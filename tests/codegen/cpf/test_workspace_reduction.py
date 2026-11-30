@@ -31,12 +31,11 @@ def cpf_ws_histogram(img: dace.uint16[H, W], out: dace.int64[B]):
 @dace.program
 def cpf_ws_histogram_2d(img: dace.uint16[H, W], out: dace.int64[B]):
     hist = np.zeros(B, np.int64)
-    for i in range(H):
-        for j in range(W):
-            b = img[i, j] - 0
-            if b > B - 1:
-                b = B - 1
-            hist[b] = hist[b] + 1
+    for i, j in dace.map[0:H, 0:W]:
+        b = img[i, j] - 0
+        if b > B - 1:
+            b = B - 1
+        hist[b] += 1
     out[:] = hist * 2
 
 
@@ -75,7 +74,9 @@ def test_a_workspace_histogram_reduces_into_per_thread_copies():
 
 
 # Reproducer: every pixel of a range-private chunk recovered its row and column with two 64-bit divisions, in the
-# pre-pass and again in the body, 0.40x numba (histogram_equalization, L recheck 927127)
+# pre-pass and again in the body, 0.40x numba (histogram_equalization, L recheck 927127). The CPU form keeps a loop
+# nest uncollapsed since 21aa5aa378 (a ``for i: for j:`` histogram chunks its rows and walks each row), so the chunk over
+# both axes comes from a two-dimensional map
 def test_a_range_private_chunk_steps_its_indices_without_dividing():
     sdfg, result = render_histogram(cpf_ws_histogram_2d)
     assert "range-private" in result.code, result.code
