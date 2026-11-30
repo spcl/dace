@@ -158,8 +158,12 @@ def contended_accumulator(state: SDFGState, entry: nodes.MapEntry) -> bool:
             continue
         for edge in state.in_edges(node) + state.out_edges(node):
             subset = edge.data.subset
-            if (edge.data.wcr and subset is not None and as_int(subset.num_elements()) == 1
-                    and not params & {str(s) for s in subset.free_symbols}):
+            if (
+                edge.data.wcr
+                and subset is not None
+                and as_int(subset.num_elements()) == 1
+                and not params & {str(s) for s in subset.free_symbols}
+            ):
                 return True
     return False
 
