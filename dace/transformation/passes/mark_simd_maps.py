@@ -6,7 +6,7 @@ from typing import Any
 
 import networkx as nx
 
-from dace import SDFG, dtypes, properties
+from dace import SDFG, dtypes, properties, symbolic
 from dace.frontend import operations
 from dace.sdfg import nodes
 from dace.sdfg.infer_types import map_scope_carries_dependency
@@ -43,6 +43,19 @@ def is_straight_line_map(state: SDFGState, entry: nodes.MapEntry) -> bool:
         if state.entry_node(dst) is None and state.sdfg.parent_nsdfg_node is None:
             return False
     return True
+
+
+def few_lanes(state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResolver) -> bool:
+    """Whether the innermost dimension of ``map_entry`` runs a ``SMALL`` symbolic count (``0:order + 1``): fewer trips
+    than a vector has lanes, unknown to the compiler, so a forced ``simd`` runs masked gathers where the compiler's
+    own cost model unrolls (WarpX's shape-factor taps: 1.25x slower with the clause)."""
+    trips = map_entry.map.range.size()[-1]
+    if not symbolic.issymbolic(trips):
+        return False
+    # Only a count over SMALL names needs the facts at the map, which cost a scope walk
+    if not {str(free) for free in symbolic.pystr_to_symbolic(trips).free_symbols} <= resolver.sdfg_small(state.sdfg):
+        return False
+    return symbolic.is_small_extent(trips, resolver.facts_at(state, map_entry))
 
 
 def map_body_is_leaf(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
@@ -208,7 +221,7 @@ class MarkSIMDMaps(ppl.Pass):
         for nsdfg in sdfg.all_sdfgs_recursive():
             for state in nsdfg.states():
                 candidates = [
-                    n for n in state.nodes() if isinstance(n, nodes.MapEntry) and self.map_takes_simd(state, n)
+                    n for n in state.nodes() if isinstance(n, nodes.MapEntry) and self.map_takes_simd(state, n, symbols)
                 ]
                 for entry in candidates:
                     # The clause vectorizes the loop it precedes, so a multidimensional map has to
@@ -236,9 +249,11 @@ class MarkSIMDMaps(ppl.Pass):
                     marked.add((nsdfg.cfg_id, entry.map.label))
         return marked or None
 
-    def map_takes_simd(self, state: SDFGState, map_entry: nodes.MapEntry) -> bool:
+    def map_takes_simd(self, state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResolver) -> bool:
         """Whether this map's innermost loop can carry the clause."""
         if map_entry.map.unroll:  # its own pragma, and an unrolled body is not a loop to vectorize
+            return False
+        if few_lanes(state, map_entry, resolver):
             return False
         if is_straight_line_map(state, map_entry) and not (
             state.entry_node(map_entry) is None and outside_every_map(state.sdfg)

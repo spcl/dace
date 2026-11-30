@@ -162,6 +162,27 @@ def test_outer_map_of_a_nest_is_not_marked():
     assert len(marked) == 1 and marked[0].map.params == ["j"]
 
 
+# Reproducer: WarpX field gather's shape-factor taps (``0:depos_order + 1``, depos_order SMALL) took a forced
+# ``simd reduction`` of masked gathers per particle, 1.25x slower than the compiler's own unrolled loop; a size of
+# the default scale keeps the clause
+@pytest.mark.parametrize("order_is_small", [True, False])
+def test_a_small_symbolic_inner_map_withholds_the_clause(order_is_small):
+    order = dace.symbol("order", dace.int64)
+
+    @dace.program
+    def taps(a: dace.float64[64, 8], b: dace.float64[64]):
+        for i in dace.map[0:64]:
+            for j in dace.map[0 : order + 1]:
+                b[i] += a[i, j]
+
+    sdfg = taps.to_sdfg(simplify=True)
+    if order_is_small:
+        sdfg.set_symbol_scale("order", dace.symbolic.Scale.SMALL)
+    mark(sdfg)
+    inner = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and n.map.params == ["j"]]
+    assert inner and all(n.map.omp_simd is not order_is_small for n in inner)
+
+
 def test_minmax_reduction_withholds_the_clause():
     """``min``/``max`` combine with a NaN-preserving compare vectorizers do not reliably fold."""
     sdfg = dace.SDFG("minmax_wcr_map")
@@ -464,6 +485,8 @@ if __name__ == "__main__":
     for map_extents in ((8, 12), (4, 6, 10)):
         test_the_marked_multidimensional_map_expands_in_order(map_extents)
     test_outer_map_of_a_nest_is_not_marked()
+    for small in (True, False):
+        test_a_small_symbolic_inner_map_withholds_the_clause(small)
     test_minmax_reduction_withholds_the_clause()
     test_custom_reduction_withholds_the_clause()
     for wcr_target in ("hist[i]", "hist[0]"):
