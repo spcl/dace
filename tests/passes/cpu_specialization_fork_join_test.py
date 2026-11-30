@@ -275,6 +275,34 @@ def test_library_node_over_a_data_segment_of_wide_rows_stays_parallel():
     assert node.schedule == dtypes.ScheduleType.CPU_Multicore
 
 
+# Reproducer: QE cegterg's Ritz-block GEMMs (an nbase x notcnv result over kdim plane waves, kdim read from npw once)
+# ran on one core in the Davidson loop: one small memlet, or a size read before the loop, made the node a segment
+@pytest.mark.parametrize("width", ["K", "M"])
+def test_library_node_with_one_small_segment_memlet_over_wide_rows_stays_parallel(width):
+    """``cnt`` rows of ``width`` into ``acc[0:cnt]``: wide work whether ``width`` is a size or read once before."""
+    sdfg = dace.SDFG(f"reduce_segment_rows_{width}")
+    sdfg.add_array("counts", [N], dace.int64)
+    sdfg.add_array("sizes", [1], dace.int64)
+    sdfg.add_array("rows", [N, M], dace.float64)
+    sdfg.add_array("acc", [N], dace.float64)
+    sdfg.add_symbol("cnt", dace.int64)
+    sdfg.add_symbol("K", dace.int64)
+    start = sdfg.add_state("read_size", is_start_block=True)
+    rows = loop(sdfg, "iterations", "N")
+    sdfg.add_edge(start, rows, dace.InterstateEdge(assignments={"K": "sizes[0]"}))
+    read = rows.add_state("read_count", is_start_block=True)
+    state = rows.add_state("body")
+    rows.add_edge(read, state, dace.InterstateEdge(assignments={"cnt": "counts[it]"}))
+    node = Reduce("reduce_sum", wcr="lambda a, b: a + b", axes=[1], identity=0.0)
+    node.schedule = dtypes.ScheduleType.CPU_Multicore
+    state.add_node(node)
+    state.add_edge(state.add_access("rows"), None, node, "_in", dace.Memlet(f"rows[0:cnt, 0:{width}]"))
+    state.add_edge(node, "_out", state.add_access("acc"), None, dace.Memlet("acc[0:cnt]"))
+    sdfg.validate()
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    assert node.schedule == dtypes.ScheduleType.CPU_Multicore
+
+
 def csr_row_sum_sdfg() -> dace.SDFG:
     """sgs_pcg's ``s = s - A_data[k] * y[j]`` over a CSR row: a map over ``b:e`` adding into ``s`` in a row loop."""
     sdfg = dace.SDFG("csr_row_sum")
@@ -924,6 +952,8 @@ if __name__ == "__main__":
     test_library_node_in_long_loop_stays_parallel()
     test_library_node_over_a_data_segment_in_a_loop_goes_sequential()
     test_library_node_over_a_data_segment_of_wide_rows_stays_parallel()
+    test_library_node_with_one_small_segment_memlet_over_wide_rows_stays_parallel("K")
+    test_library_node_with_one_small_segment_memlet_over_wide_rows_stays_parallel("M")
     test_a_data_segment_map_whose_body_is_wide_work_stays_parallel()
     test_a_data_segment_map_reducing_its_wide_body_stays_sequential()
     test_a_data_segment_times_a_wide_axis_stays_parallel_and_collapses()
