@@ -46,7 +46,7 @@ from dace.transformation.passes.lower_dynamic_thread_block_maps import scope_has
 from dace.transformation.passes.minimize_stride_permutation import (
     UndecidableStride,
     score_indexed_strides,
-    stride_difference_sign,
+    stride_score_sign,
 )
 
 #: What a block-tiled kernel's lane map is, for a CPF reader.
@@ -107,15 +107,16 @@ def strided_maps(state: SDFGState, kernel: nodes.MapEntry) -> list[tuple[SDFGSta
 
 
 def coalesced_by_the_kernel(state: SDFGState, kernel: nodes.MapEntry, inner: nodes.MapEntry) -> bool:
-    """Whether the kernel's thread axis (its last parameter) indexes a smaller unit stride in ``inner``'s body than
-    any parameter of ``inner`` does: adjacent threads already read adjacent elements, and striding ``inner`` across
+    """Whether the kernel's thread axis (its last parameter) would sit inside every parameter of ``inner``, or tie
+    with it, by the stride order of :func:`stride_score_sign` (GEMM's ``j`` and ``k`` both read a unit stride; ``k``
+    also reads ``B[k, j]`` a row apart): adjacent threads already read adjacent elements, and striding ``inner`` across
     the lanes would give every lane a strided row instead (a column sum ``ys[i, col]`` over ``i``, cegterg; vexx_k's
     ``sfac[a, g]`` over the atoms ``a``). Each thread then walks ``inner`` itself."""
     params = [kernel.map.params[-1], *inner.map.params]
     body = state.scope_subgraph(inner, include_entry=True, include_exit=True)
     scores = score_indexed_strides(body.edges(), state.sdfg, params)
     try:
-        return all(stride_difference_sign(scores[params[0]][0], scores[p][0]) < 0 for p in params[1:])
+        return all(stride_score_sign(scores[params[0]], scores[p]) <= 0 for p in params[1:])
     except UndecidableStride:
         return False
 

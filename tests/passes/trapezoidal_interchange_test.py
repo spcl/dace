@@ -140,6 +140,14 @@ def test_stride_comparison_uses_the_shape_contract():
         stride_difference_sign("N*M", "M + K")
 
 
+def test_two_strides_proven_equal_compare_as_a_tie_in_either_order():
+    """``1`` and ``Min(1, M)`` are equal for every extent ``M``: a tie both ways, not ``-1`` both ways."""
+    # Reproducer: logical_any_per_row's row map took ``Min(1, M)`` (``flag[i]``, ``a[i, j]``) against the column's
+    # ``1``; once the facts proved both orders, the sort's comparison order decided the nest and put the column outside
+    assert stride_difference_sign("1", "Min(1, Abs(M))") == 0
+    assert stride_difference_sign("Min(1, Abs(M))", "1") == 0
+
+
 if __name__ == "__main__":
     test_the_contiguous_parameter_ends_up_innermost()
     test_the_iteration_set_is_preserved(33, 4)
@@ -147,3 +155,4 @@ if __name__ == "__main__":
     test_a_slope_positive_by_the_sdfg_facts_records_no_runtime_assumption()
     test_a_slope_negative_by_the_sdfg_facts_is_refused()
     test_stride_comparison_uses_the_shape_contract()
+    test_two_strides_proven_equal_compare_as_a_tie_in_either_order()

@@ -156,14 +156,29 @@ def stride_difference_sign(a, b) -> int:
     extents = symbolic.contract_facts(
         as_basic(diff), positive=frozenset(sym.name for sym in as_basic(diff).free_symbols)
     )
-    # Non-STRICT: two scores that may coincide (``1`` vs ``LEN_2D`` at ``LEN_2D == 1``) impose no
-    # order, and reporting them as tied keeps the stable sort's current-order behaviour. A score is the
-    # ``Min`` of a parameter's home strides, which :func:`~dace.symbolic.provably_at_most` takes apart.
-    if symbolic.provably_le(left, right, extents):
-        return -1
-    if symbolic.provably_le(right, left, extents):
-        return 1
+    # Non-STRICT: ``1`` vs ``LEN_2D`` orders, though the two coincide at ``LEN_2D == 1``. Both orders proven make the
+    # scores equal (``1`` vs ``Min(1, M)``): a tie, which keeps the stable sort's current order, where answering
+    # ``-1`` both ways let the sort's comparison order decide. A score is the ``Min`` of a parameter's home strides,
+    # which :func:`~dace.symbolic.provably_at_most` takes apart.
+    at_most, at_least = (symbolic.provably_le(x, y, extents) for x, y in ((left, right), (right, left)))
+    if at_most != at_least:
+        return -1 if at_most else 1
+    if at_most:
+        return 0
     raise UndecidableStride(f"{a} vs {b}")
+
+
+def stride_score_sign(left: tuple[object, object, object], right: tuple[object, object, object]) -> int:
+    """``-1``/``0``/``1`` as the parameter scored ``left`` belongs inside / tied with / outside the one scored
+    ``right`` (scores of :func:`score_indexed_strides`): the smaller minimal home stride is inner, and equal minima
+    go to the smaller total; an undecided total leaves the tie. Raises :class:`UndecidableStride` if the minima
+    compare undecidably."""
+    if sign := stride_difference_sign(left[0], right[0]):
+        return sign
+    try:
+        return stride_difference_sign(left[1], right[1])
+    except UndecidableStride:
+        return 0
 
 
 def min_stride_order(edges, sdfg: SDFG, params: list[str]) -> list[int] | None:
@@ -181,13 +196,7 @@ def min_stride_order(edges, sdfg: SDFG, params: list[str]) -> list[int] | None:
     scores = score_indexed_strides(edges, sdfg, params)
 
     def compare(i: int, j: int) -> int:
-        left, right = scores[params[i]], scores[params[j]]
-        if sign := stride_difference_sign(left[0], right[0]):
-            return -sign
-        try:
-            return -stride_difference_sign(left[1], right[1])
-        except UndecidableStride:  # an undecided tie-break leaves the tie
-            return 0
+        return -stride_score_sign(scores[params[i]], scores[params[j]])
 
     try:
         return sorted(range(len(params)), key=functools.cmp_to_key(compare))
