@@ -137,6 +137,28 @@ def carried_scalar_program() -> dace.SDFG:
     return sdfg
 
 
+def shifted_guard_program() -> dace.SDFG:
+    """``for k: if c[k] == (1 << N) - 1: y += c[k]``, an accumulation whose guard reads ``<<``."""
+    sdfg = dace.SDFG("guarded_shift")
+    sdfg.add_array("y", [1], dace.int64)
+    sdfg.add_array("c", [K], dace.int64)
+    sdfg.add_symbol("N", dace.int64)
+    loop = LoopRegion("k_loop", "k < K", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    prep = loop.add_state("prep", is_start_block=True)
+    cond = ConditionalBlock("guard")
+    loop.add_node(cond)
+    loop.add_edge(prep, cond, dace.InterstateEdge())
+    branch = ControlFlowRegion("guard_body", sdfg=sdfg)
+    cond.add_branch(CodeBlock("c[k] == (1 << N) - 1"), branch)
+    state = branch.add_state("accumulate", is_start_block=True)
+    task = state.add_tasklet("accumulate", {"prior": None, "value": None}, {"out": None}, "out = prior + value")
+    state.add_edge(state.add_read("y"), None, task, "prior", dace.Memlet("y[0]"))
+    state.add_edge(state.add_read("c"), None, task, "value", dace.Memlet("c[k]"))
+    state.add_edge(task, "out", state.add_write("y"), None, dace.Memlet("y[0]"))
+    return sdfg
+
+
 def canonical(program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
@@ -215,6 +237,25 @@ def test_a_guarded_copy_of_the_coefficient_keeps_its_guard():
     assert np.allclose(b, want_b) and np.allclose(x, want_x)
 
 
+# Reproducer: nqueens' guard ``cols[d] == (1 << N) - 1`` crashed canonicalization: SymPy's Python printer raised on
+# DaCe's ``left_shift`` (canon-investigation C014, baseline afe7e0c53). The shift now prints as Python's ``<<``.
+def test_a_shifted_guard_masks_the_accumulation_with_the_shift_operator():
+    sdfg = shifted_guard_program()
+    sdfg.validate()
+
+    assert MaskGuardedAccumulation().apply_pass(sdfg, {}) is not None
+
+    assert not any(isinstance(block, ConditionalBlock) for block in sdfg.all_control_flow_blocks(recursive=True))
+    assert any(
+        "<<" in node.code.as_string
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.Tasklet)
+    )
+    y = np.zeros(1, np.int64)
+    sdfg(y=y, c=np.array([7, 3, 7], np.int64), K=3, N=3)
+    np.testing.assert_array_equal(y, [14])
+
+
 if __name__ == "__main__":
     test_an_indirect_read_whose_address_depends_on_the_guard_stays_guarded()
     test_an_address_symbol_assigned_inside_the_guard_stays_guarded()
@@ -222,3 +263,4 @@ if __name__ == "__main__":
     test_a_loop_carried_scalar_read_before_its_write_stays_guarded()
     test_a_body_that_assigns_symbols_keeps_its_guard()
     test_a_guarded_copy_of_the_coefficient_keeps_its_guard()
+    test_a_shifted_guard_masks_the_accumulation_with_the_shift_operator()

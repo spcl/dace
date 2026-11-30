@@ -2444,7 +2444,18 @@ globals().update(_CAST_CLASSES)
 _builtin_userfunctions.update(_CAST_CLASSES)
 
 
-class bitwise_and(DaceFunction):
+class PythonOperatorHead(DaceFunction):
+    """A DaCe head whose meaning is exactly one Python integer operator. SymPy's Python printer knows none of them
+    and refuses (``PrintMethodNotImplementedError``). ``python_operator`` names the operator, so a pass that renders a
+    predicate to tasklet code can spell it (nqueens' ``cols[d] == (1 << N) - 1``); Python's ``<<``, ``>>``, ``&``,
+    ``|``, ``^`` and ``~`` are exact on integers, so the spelling is the operator itself."""
+
+    python_operator = ""
+
+
+class bitwise_and(PythonOperatorHead):
+    python_operator = "&"
+
     def _eval_is_integer(self):
         # Python's bitwise operators take and return integers only, so printers may keep index type.
         return True
@@ -2465,7 +2476,9 @@ class bitwise_and(DaceFunction):
             return sympy.Integer(int(x) & int(y))
 
 
-class bitwise_or(DaceFunction):
+class bitwise_or(PythonOperatorHead):
+    python_operator = "|"
+
     def _eval_is_integer(self):
         # Python's bitwise operators take and return integers only, so printers may keep index type.
         return True
@@ -2483,7 +2496,9 @@ class bitwise_or(DaceFunction):
             return sympy.Integer(int(x) | int(y))
 
 
-class bitwise_xor(DaceFunction):
+class bitwise_xor(PythonOperatorHead):
+    python_operator = "^"
+
     def _eval_is_integer(self):
         # Python's bitwise operators take and return integers only, so printers may keep index type.
         return True
@@ -2501,7 +2516,9 @@ class bitwise_xor(DaceFunction):
             return sympy.Integer(int(x) ^ int(y))
 
 
-class bitwise_invert(DaceFunction):
+class bitwise_invert(PythonOperatorHead):
+    python_operator = "~"
+
     def _eval_is_integer(self):
         # Python's bitwise operators take and return integers only, so printers may keep index type.
         return True
@@ -2518,7 +2535,9 @@ class bitwise_invert(DaceFunction):
             return sympy.Integer(~int(x))
 
 
-class left_shift(DaceFunction):
+class left_shift(PythonOperatorHead):
+    python_operator = "<<"
+
     def _eval_is_integer(self):
         # Python's bitwise operators take and return integers only, so printers may keep index type.
         return True
@@ -2538,7 +2557,9 @@ class left_shift(DaceFunction):
             return x << y
 
 
-class right_shift(DaceFunction):
+class right_shift(PythonOperatorHead):
+    python_operator = ">>"
+
     def _eval_is_integer(self):
         # Python's bitwise operators take and return integers only, so printers may keep index type.
         return True

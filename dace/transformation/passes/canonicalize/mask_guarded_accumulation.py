@@ -257,6 +257,31 @@ def guard_element(predicate: sympy.Basic) -> tuple[tuple, sympy.Basic] | None:
     return found
 
 
+def operators_spelled(expr: sympy.Basic) -> sympy.Basic:
+    """``expr`` with every DaCe head that is one Python operator (:class:`~dace.symbolic.PythonOperatorHead`, e.g.
+    ``left_shift``) replaced by a symbol named by its Python spelling, innermost first, so SymPy's Python printer,
+    which knows none of these heads, prints them verbatim."""
+    if not expr.args:
+        return expr
+    args = [operators_spelled(arg) for arg in expr.args]
+    if not isinstance(expr, symbolic.PythonOperatorHead):
+        return expr.func(*args) if args != list(expr.args) else expr
+    operands = [f"({sympy.pycode(arg)})" for arg in args]
+    if len(operands) == 1:
+        return sympy.Symbol(f"({expr.python_operator}{operands[0]})")
+    return sympy.Symbol("(" + f" {expr.python_operator} ".join(operands) + ")")
+
+
+def python_spelling(predicate: sympy.Basic) -> str | None:
+    """``predicate`` as Python a tasklet can evaluate, or ``None`` where it has none: a ``math.`` or ``numpy.`` call,
+    or a function SymPy's Python printer refuses (an unsigned shift such as ``logical_left_shift``)."""
+    try:
+        source = sympy.pycode(operators_spelled(predicate))
+    except NotImplementedError:  # ``PrintMethodNotImplementedError``: no Python spelling of a DaCe function
+        return None
+    return None if "math." in source or "numpy." in source else source
+
+
 def mask_reads(state: SDFGState, coeff: tuple, predicate: str) -> None:
     """Route every read of the coefficient element in ``state`` through ``__out = __in if P else 0``."""
     sdfg = state.sdfg
@@ -346,9 +371,9 @@ class MaskGuardedAccumulation(ppl.Pass):
             return 0  # the body writes the coefficient array
         if set(assigned) & names_used(sdfg, cond):
             return 0  # a guard symbol is read elsewhere: dropping its assignment would leave it undefined
-        source = sympy.pycode(tested)
-        if "math." in source or "numpy." in source:
-            return 0  # a function the tasklet cannot spell
+        source = python_spelling(tested)
+        if source is None:
+            return 0
         for state in states:
             mask_reads(state, coeff, source)
         # prep -> branch body -> cond's successors
