@@ -3804,7 +3804,9 @@ def block_writes(block: ControlFlowBlock, name: str) -> bool:
 def reaches_entry_unwritten(block: ControlFlowBlock, name: str) -> bool:
     """Whether every path from the SDFG's entry to ``block`` runs the same blocks, none of which writes ``name``:
     the walk back from ``block`` reaches the entry through single predecessors, out of branches and plain regions,
-    and never through the body of a loop."""
+    and never through the body of a loop. A container no block of the SDFG writes is unwritten on every path."""
+    if not block_writes(block.sdfg, name):
+        return True
     current = block
     while True:
         region = current.parent_graph

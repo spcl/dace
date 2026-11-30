@@ -878,6 +878,10 @@ def omp_reduction_writes(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry
         if len(out_edges) != 1:
             continue
         oedge = out_edges[0]
+        # A write marked non-atomic lands on elements no other iteration of this map writes (an injective
+        # scatter, ``DecideCpuParallelAxes``): it needs no private copy
+        if oedge.data.wcr_nonatomic:
+            continue
         # Through the exits of enclosing sequential maps: a loop over a SMALL axis around this map
         # (``DecideCpuParallelAxes``) re-enters it per trip, and each trip is one reduction
         while (
