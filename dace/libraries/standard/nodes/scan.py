@@ -55,6 +55,7 @@ from dace.codegen.common import global_code_id, sym2cpp
 # CUB env is imported lazily inside ``ExpandCUDA.expansion`` to break the
 # ``dace.libraries.standard.nodes.scan`` <-> ``dace.libraries.sort.environments.cub``
 # circular import (cub.py pulls in standard.environments, which loads this module).
+from dace.libraries.standard import block_reduce
 from dace.libraries.standard.environments.cpu import CPU as CPUEnv
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, schedule_dispatch, single_core_expansion
 from dace.libraries.standard.pure_components import chain as chain_blocks
@@ -1714,6 +1715,93 @@ def block_operands(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG, nsdfg: 
     return spacing
 
 
+#: The fold of each scalar op, for :func:`~dace.libraries.standard.block_reduce.block_redop`.
+BLOCK_SCAN_FOLDS = {
+    ScanOp.SUM: dtypes.ReductionType.Sum,
+    ScanOp.PRODUCT: dtypes.ReductionType.Product,
+    ScanOp.MIN: dtypes.ReductionType.Min,
+    ScanOp.MAX: dtypes.ReductionType.Max,
+}
+
+
+def block_scan_code(ctype: str, element: str, pad: str, fold: str, seed: str, scan: str, m: str, store: str) -> str:
+    """C++ for one thread block scanning ``m`` elements through ``gpucub::BlockScan``, chunk by chunk, the carry
+    entering at ``seed``. The op and CUB's running prefix are local functor structs: the same text builds against the
+    DaCe runtime and in a standalone CPF unit, which declares no ``auto``.
+
+    :param ctype: the scanned element type, a value type or the local ``__bs_map_t``.
+    :param element: element ``__bs_g`` of the input, as C++.
+    :param pad: what a lane past the end scans; it feeds no output, so no op needs an identity.
+    :param fold: the op's result over ``__fold_l`` and ``__fold_r``.
+    :param seed: the carry entering the first chunk.
+    :param scan: ``InclusiveScan`` or ``ExclusiveScan``.
+    :param m: the element count, as C++.
+    :param store: the statement writing ``__bs_v`` to element ``__bs_g`` of the output.
+    """
+    return f"""{{
+    struct __bs_op_t {{
+        __device__ {ctype} operator()(const {ctype} &__fold_l, const {ctype} &__fold_r) const {{ return {fold}; }}
+    }};
+    // CUB's running prefix: called once per chunk with the chunk's total, returns the chunk's seed
+    struct __bs_carry_t {{
+        {ctype} run;
+        __device__ {ctype} operator()(const {ctype} &__bs_total) {{
+            const {ctype} __bs_seed = run;
+            run = __bs_op_t()(run, __bs_total);
+            return __bs_seed;
+        }}
+    }};
+    typedef gpucub::BlockScan<{ctype}, {BLOCK_COLLECTIVE_THREADS}> __bs_scan_t;
+    __shared__ typename __bs_scan_t::TempStorage __bs_storage;
+    __bs_carry_t __bs_carry{{{seed}}};
+    const long __bs_m = (long)({m});
+    for (long __bs_base = 0; __bs_base < __bs_m; __bs_base += {BLOCK_COLLECTIVE_THREADS}) {{
+        const long __bs_g = __bs_base + (long)threadIdx.x;
+        // every lane reaches the scan, in range or not: it carries a barrier
+        {ctype} __bs_v = (__bs_g < __bs_m) ? {element} : {pad};
+        __bs_scan_t(__bs_storage).{scan}(__bs_v, __bs_v, __bs_op_t(), __bs_carry);
+        if (__bs_g < __bs_m) {{ {store} }}
+        __syncthreads();  // before the next chunk reuses the storage
+    }}
+    __syncthreads();  // the postcondition holds for an empty range too
+}}"""
+
+
+def block_value_scan(
+    node: "Scan", ctype: str, src: str, si: str, dst: str, so: str, m: str, seed: str, exclusive: bool
+) -> str:
+    """:func:`block_scan_code` of a scalar op, ``src`` read ``si`` and ``dst`` written ``so`` apart."""
+    seed_value = "__bs_pad"
+    body = block_scan_code(
+        ctype,
+        f"({src})[__bs_g * ({si})]",
+        seed_value,
+        block_reduce.FOLDS[BLOCK_SCAN_FOLDS[node.op]].format(a="__fold_l", b="__fold_r"),
+        seed_value,
+        "ExclusiveScan" if exclusive else "InclusiveScan",
+        m,
+        f"({dst})[__bs_g * ({so})] = __bs_v;",
+    )
+    return f"{{\n    const {ctype} {seed_value} = {seed};\n{body}\n}}"
+
+
+def block_affine_scan(ctype: str, coef: str, sc: str, src: str, si: str, dst: str, so: str, m: str, seed: str) -> str:
+    """:func:`block_scan_code` of ``out[g] = c[g]*out[g-1] + d[g]`` from ``out[-1] = seed``, over affine maps
+    ``x -> a*x + b`` composed left to right. The carry enters as the constant map ``x -> seed``, so every prefix is
+    constant and its ``b`` is the value; a lane past the end is the identity map."""
+    body = block_scan_code(
+        "__bs_map_t",
+        f"__bs_map_t{{({coef})[__bs_g * ({sc})], ({src})[__bs_g * ({si})]}}",
+        f"__bs_map_t{{static_cast<{ctype}>(1), static_cast<{ctype}>(0)}}",
+        "__bs_map_t{__fold_r.a * __fold_l.a, __fold_r.a * __fold_l.b + __fold_r.b}",
+        f"__bs_map_t{{static_cast<{ctype}>(0), static_cast<{ctype}>({seed})}}",
+        "InclusiveScan",
+        m,
+        f"({dst})[__bs_g * ({so})] = __bs_v.b;",
+    )
+    return f"{{\n    struct __bs_map_t {{ {ctype} a; {ctype} b; }};\n{body}\n}}"
+
+
 def block_chain_call(node: "Scan", chain: int, ctype: str, spacing: dict[str, str], n_expr: str) -> str:
     """The collective scanning chain ``chain`` of a unit-stride ``node``, seeded as :func:`chain_seed` seeds the
     ``pure`` loop."""
@@ -1729,17 +1817,10 @@ def block_chain_call(node: "Scan", chain: int, ctype: str, spacing: dict[str, st
         seed = f"static_cast<{ctype}>({seed})"
     if node.op is ScanOp.AFFINE:
         coef = coef_connector(chain)
-        return (
-            f"::dace::cuda_scan::detail::block_affine_scan<{ctype}, {BLOCK_COLLECTIVE_THREADS}>("
-            f"{ptr[coef]}, {spacing[coef]}, {ptr[src]}, {spacing[src]}, {ptr[dst]}, {spacing[dst]}, "
-            f"(long)({n_expr}), {seed});"
+        return block_affine_scan(
+            ctype, ptr[coef], spacing[coef], ptr[src], spacing[src], ptr[dst], spacing[dst], n_expr, seed
         )
-    functor = f"::dace::cuda_scan::detail::Scan{node.op.value.capitalize()}<{ctype}>"
-    exclusive = "true" if node.exclusive else "false"
-    return (
-        f"::dace::cuda_scan::detail::block_scan<{ctype}, {functor}, {BLOCK_COLLECTIVE_THREADS}, {exclusive}>("
-        f"{ptr[src]}, {spacing[src]}, {ptr[dst]}, {spacing[dst]}, (long)({n_expr}), {functor}(), {seed});"
-    )
+    return block_value_scan(node, ctype, ptr[src], spacing[src], ptr[dst], spacing[dst], n_expr, seed, node.exclusive)
 
 
 def block_residue_classes(node: "Scan", ctype: str, spacing: dict[str, str], n_expr: str) -> str:
@@ -1761,18 +1842,11 @@ def block_residue_classes(node: "Scan", ctype: str, spacing: dict[str, str], n_e
     if node.op is ScanOp.AFFINE:
         coef = coef_connector()
         seed = f"static_cast<{ctype}>({ptr[init]}[{r} * {spacing[init]}])" if init in spacing else f"{ctype}(0)"
-        call = (
-            f"::dace::cuda_scan::detail::block_affine_scan<{ctype}, {BLOCK_COLLECTIVE_THREADS}>("
-            f"{at(coef)}, {step(coef)}, {at(src)}, {step(src)}, {at(dst)}, {step(dst)}, {count}, {seed});"
-        )
+        call = block_affine_scan(ctype, at(coef), step(coef), at(src), step(src), at(dst), step(dst), count, seed)
     else:
-        functor = f"::dace::cuda_scan::detail::Scan{node.op.value.capitalize()}<{ctype}>"
         identity = _OP_TO_IDENTITY_CPP[node.op]
         seed = f"static_cast<{ctype}>({identity})" if identity is not None else f"{ptr[src]}[{r} * {spacing[src]}]"
-        call = (
-            f"::dace::cuda_scan::detail::block_scan<{ctype}, {functor}, {BLOCK_COLLECTIVE_THREADS}, false>("
-            f"{at(src)}, {step(src)}, {at(dst)}, {step(dst)}, {count}, {functor}(), {seed});"
-        )
+        call = block_value_scan(node, ctype, at(src), step(src), at(dst), step(dst), count, seed, False)
     return f"for (long {r} = 0; {r} < {s} && {r} < (long)({n_expr}); ++{r}) {{\n    {call}\n}}"
 
 
@@ -1788,10 +1862,10 @@ class ExpandCUDABlock(ExpandTransformation):
     (``for i: for j: b[i, j] = b[i, j - 1] + a[i, j]``) becomes one host-issued ``DeviceScan``
     launch per row rather than one kernel. This expansion is what lets that row map be a kernel.
 
-    The emitted subgraph is a ``GPU_ThreadBlock`` map around calls to ``dace::cuda_scan::detail::block_scan``
-    (:file:`dace/runtime/include/dace/cuda/scan.cuh`, the collective the residue-class kernel is built from)
-    or, for ``op=AFFINE``, ``block_affine_scan`` (:file:`dace/runtime/include/dace/cuda/scan_affine.cuh`):
-    one per chain, or one per residue class of a strided scan, each entered with its seed. The map's
+    The emitted subgraph is a ``GPU_ThreadBlock`` map around inline ``gpucub::BlockScan`` collectives
+    (:func:`block_value_scan`, or :func:`block_affine_scan` for ``op=AFFINE``), written out rather than
+    called from the runtime headers so a standalone CPF unit renders them too: one per chain, or one per
+    residue class of a strided scan, each entered with its seed. The map's
     parameter is deliberately unused: the collective indexes threads through ``threadIdx`` the way
     CUB itself does, and the map is here to tell the code generator two things it can learn no
     other way -- that the enclosing device map runs one iteration per BLOCK rather than per thread,

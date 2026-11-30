@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A ``Gemm`` inside a GPU kernel runs on the kernel's thread block: shared-memory tiles, or one block reduction per
-element of C when K is long and C small."""
+"""A ``Gemm`` inside a GPU kernel runs on the kernel's thread block: code specialized to a literal small shape,
+shared-memory tiles, or one block reduction per element of C when K is long and C small."""
 
 import numpy as np
 import pytest
@@ -32,20 +32,26 @@ def gemm_per_block(name: str, m: int, n: int, k: int, trans_b: bool, alpha, beta
     return sdfg, state, node
 
 
+def block_code(sdfg: dace.SDFG) -> str:
+    """The one tasklet of the expanded block GEMM."""
+    sdfg.expand_library_nodes()
+    sdfg.validate()
+    (code,) = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
+    return code
+
+
 def test_a_gemm_in_a_kernel_lowers_to_tiles_or_per_element_reductions_on_the_block():
-    sdfg, state, node = gemm_per_block("gemm_block_lowering", 40, 56, 24, False, 1.0, 0.0)
+    sdfg, state, node = gemm_per_block("gemm_block_lowering", 40, 56, 80, False, 1.0, 0.0)
 
     assert in_kernel_block_implementation(node, state) == "CUDA (block strided)"
     node.implementation = "CUDA (block strided)"
-    sdfg.expand_library_nodes()
-    sdfg.validate()
+    code = block_code(sdfg)
     lanes = [
         n.map
         for n, _ in sdfg.all_nodes_recursive()
         if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.ScheduleType.GPU_ThreadBlock
     ]
     assert [lane.range.size()[0] for lane in lanes] == [256]
-    (code,) = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
     assert "__gsa" in code and "BlockReduce" in code
 
 
@@ -53,9 +59,12 @@ def test_a_gemm_in_a_kernel_lowers_to_tiles_or_per_element_reductions_on_the_blo
 @pytest.mark.parametrize(
     "m, n, k, trans_b, alpha, beta, dtype",
     [
-        pytest.param(40, 56, 24, True, 2.0, 0.5, dace.float64, id="tiles"),
+        pytest.param(40, 56, 80, True, 2.0, 0.5, dace.float64, id="tiles"),
         pytest.param(2, 3, 3000, False, 1.0, 0.0, dace.float64, id="per_element_reductions"),
-        pytest.param(33, 17, 20, False, 1.0, 0.0, dace.complex128, id="complex_tiles"),
+        pytest.param(33, 17, 80, False, 1.0, 0.0, dace.complex128, id="complex_tiles"),
+        pytest.param(16, 16, 16, False, 1.0, 0.0, dace.float64, id="small_one_element_per_lane"),
+        pytest.param(48, 40, 8, True, 2.0, 0.5, dace.float64, id="small_strips"),
+        pytest.param(5, 7, 3, False, 1.0, 1.0, dace.complex128, id="small_complex"),
     ],
 )
 def test_a_gemm_on_the_block_matches_numpy(m, n, k, trans_b, alpha, beta, dtype):
@@ -82,8 +91,24 @@ def test_a_gemm_on_the_block_matches_numpy(m, n, k, trans_b, alpha, beta, dtype)
     np.testing.assert_allclose(cupy.asnumpy(out), expected, rtol=1e-12)
 
 
+def test_a_small_literal_shape_gets_code_specialized_to_it():
+    """libxsmm's small GEMM: no run-time dispatch between tiles and reductions, no shared memory, the K loop
+    unrolled, and each lane accumulating a strip of C in registers (48x40 over 256 lanes: strips of 8 rows)."""
+    sdfg, _, node = gemm_per_block("gemm_small", 48, 40, 8, True, 2.0, 0.5)
+    node.implementation = "CUDA (block strided)"
+    code = block_code(sdfg)
+    assert "__shared__" not in code and "BlockReduce" not in code
+    assert "#pragma unroll" in code
+    assert "__gstrip[8];" in code
+    assert "__gw < 240; __gw += 256" in code
+
+
 if __name__ == "__main__":
     test_a_gemm_in_a_kernel_lowers_to_tiles_or_per_element_reductions_on_the_block()
-    test_a_gemm_on_the_block_matches_numpy(40, 56, 24, True, 2.0, 0.5, dace.float64)
+    test_a_small_literal_shape_gets_code_specialized_to_it()
+    test_a_gemm_on_the_block_matches_numpy(40, 56, 80, True, 2.0, 0.5, dace.float64)
     test_a_gemm_on_the_block_matches_numpy(2, 3, 3000, False, 1.0, 0.0, dace.float64)
-    test_a_gemm_on_the_block_matches_numpy(33, 17, 20, False, 1.0, 0.0, dace.complex128)
+    test_a_gemm_on_the_block_matches_numpy(33, 17, 80, False, 1.0, 0.0, dace.complex128)
+    test_a_gemm_on_the_block_matches_numpy(16, 16, 16, False, 1.0, 0.0, dace.float64)
+    test_a_gemm_on_the_block_matches_numpy(48, 40, 8, True, 2.0, 0.5, dace.float64)
+    test_a_gemm_on_the_block_matches_numpy(5, 7, 3, False, 1.0, 1.0, dace.complex128)

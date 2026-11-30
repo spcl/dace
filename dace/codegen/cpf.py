@@ -64,6 +64,7 @@ from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.fft.environments import fftw3
 from dace.libraries.linalg.environments import hptt, tblis
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
+from dace.libraries.standard import block_reduce
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.tileops.dispatch import FUNCTION_ISAS, ISA, isa_implementation, widest_function_isa
 from dace.libraries.tileops.nodes.tile_op import TileOp
@@ -332,6 +333,15 @@ RENDERABLE_BY_NODE: dict[str, tuple[str, ...]] = {
     # Where a C unit cannot include the tensor library (:func:`c_unit_includes`): transposes and one BLAS GEMM
     "TensorDot": ("TTGT",),
 }
+
+#: Per-node-type block collectives (one thread block runs the node) a kernel renders standalone: their expansions are
+#: thread-block maps, CUB block primitives and shape-specialized loops, no DaCe runtime. Kept when finalize chose them
+#: for a node inside a kernel (:func:`~dace.libraries.standard.block_reduce.in_kernel_block_implementation`). A family
+#: joins once its block expansion renders standalone in both device dialects
+#: (``tests/codegen/cpf/test_block_collectives_in_kernels.py``).
+RENDERABLE_BLOCK_BY_NODE: dict[str, tuple[str, ...]] = dict.fromkeys(
+    ("Reduce", "Scan", "FillLibraryNode", "CopyLibraryNode", "Gemm"), block_reduce.GPU_BLOCK_IMPLEMENTATIONS
+)
 
 #: Per-node-type implementations tried ahead of everything else when a DEVICE dialect renders a
 #: node that READS OR WRITES DEVICE MEMORY from host level. The criterion is the same one the two
@@ -628,7 +638,7 @@ def real_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
 def renderable_implementations(node: nodes.LibraryNode, state: SDFGState) -> tuple[str, ...]:
     """The implementations to try for ``node``, best first.
 
-    :seealso: :data:`RENDERABLE_BY_NODE_DEVICE`, :data:`RENDERABLE_BY_NODE`,
+    :seealso: :data:`RENDERABLE_BY_NODE_DEVICE`, :data:`RENDERABLE_BY_NODE`, :data:`RENDERABLE_BLOCK_BY_NODE`,
               :data:`RENDERABLE_IMPLEMENTATIONS`.
     """
     if isinstance(node, TileOp) and node.implementation in tile_functions.ISAS:
@@ -639,7 +649,10 @@ def renderable_implementations(node: nodes.LibraryNode, state: SDFGState) -> tup
         # cancelling search, ``std::sort``) and a vendor call is host code, so a ``__global__`` function
         # cannot call any of them (cp2k_grid_integrate's per-thread ``Scan`` reached ``scan_incl_product``).
         # Every tabled node has a loop expansion among the global ones, and loops are device code.
-        return RENDERABLE_IMPLEMENTATIONS
+        # Finalize gave a node at block level its block collective and the kernel one iteration per block
+        # (``release_kernel_block_size``): a per-thread loop there would run the whole node on every lane.
+        block = node.implementation in RENDERABLE_BLOCK_BY_NODE.get(type(node).__name__, ())
+        return ((node.implementation,) if block else ()) + RENDERABLE_IMPLEMENTATIONS
     preferred = RENDERABLE_BY_NODE.get(type(node).__name__, ())
     # A GEMM whose operands no leading dimension names (a view strided on both matrix axes) is one finalize already
     # gave the loop expansion; a vendor call in front of it would raise ``sAM or sAK should be 1`` on expansion.

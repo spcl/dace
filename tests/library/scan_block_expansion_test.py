@@ -79,15 +79,18 @@ def test_every_lane_reads_the_whole_range():
         assert param not in str(edge.data.subset), f"lane {param} narrows the scan range: {edge.data}"
 
 
-def test_expansion_calls_the_shared_collective():
-    """It must call the SAME collective the residue-class kernel uses, not a second copy."""
+def test_expansion_spells_the_collective_without_the_runtime():
+    """The collective is written out over ``gpucub::BlockScan``, so a standalone unit without the DaCe runtime
+    headers builds it too."""
     sdfg, state, node = build_scan_sdfg()
     node.implementation = "CUDA (block)"
     node.expand(state)
     tasklets = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.Tasklet)]
     assert len(tasklets) == 1
-    assert "::dace::cuda_scan::detail::block_scan<" in tasklets[0].code.as_string
-    assert f"{BLOCK_COLLECTIVE_THREADS}, false>" in tasklets[0].code.as_string
+    code = tasklets[0].code.as_string
+    assert f"gpucub::BlockScan<double, {BLOCK_COLLECTIVE_THREADS}>" in code
+    assert "InclusiveScan(" in code
+    assert "dace::" not in code
 
 
 def test_stride_reaches_the_collective():
@@ -133,21 +136,22 @@ def expanded_code(sdfg: dace.SDFG, state: dace.SDFGState, node: Scan) -> str:
 
 def test_an_exclusive_scan_is_the_exclusive_collective():
     sdfg, state, node = build_scan_sdfg(exclusive=True)
-    assert f"{BLOCK_COLLECTIVE_THREADS}, true>" in expanded_code(sdfg, state, node)
+    assert "ExclusiveScan(" in expanded_code(sdfg, state, node)
 
 
 def test_every_chain_is_one_collective_call():
     sdfg, state, node = build_scan_sdfg(chains=3)
     code = expanded_code(sdfg, state, node)
-    assert code.count("block_scan<") == 3
+    assert code.count("gpucub::BlockScan<") == 3
     assert all(f"__b_scan_out_{c}" in code for c in (1, 2))
 
 
 def test_an_affine_scan_is_the_affine_collective():
     sdfg, state, node = build_scan_sdfg(op=ScanOp.AFFINE)
-    assert "block_affine_scan<double, 256>(__b_scan_coef, 1, __b_scan_in, 1, __b_scan_out, 1" in expanded_code(
-        sdfg, state, node
-    )
+    code = expanded_code(sdfg, state, node)
+    assert "gpucub::BlockScan<__bs_map_t, 256>" in code
+    assert "__bs_map_t{(__b_scan_coef)[__bs_g * (1)], (__b_scan_in)[__bs_g * (1)]}" in code
+    assert "(__b_scan_out)[__bs_g * (1)] = __bs_v.b;" in code
 
 
 def test_a_seed_enters_the_collective():
@@ -155,7 +159,7 @@ def test_a_seed_enters_the_collective():
     sdfg.add_array("s", [1], dace.float64)
     node.add_in_connector("_scan_init")
     state.add_edge(state.add_read("s"), None, node, "_scan_init", dace.Memlet("s[0]"))
-    assert "static_cast<double>(__b_scan_init[0]));" in expanded_code(sdfg, state, node)
+    assert "__bs_pad = static_cast<double>(__b_scan_init[0]);" in expanded_code(sdfg, state, node)
 
 
 def test_an_unseeded_min_seeds_from_its_first_element():
@@ -170,7 +174,7 @@ def test_a_strided_scan_scans_every_residue_class():
     node.stride = 3
     code = expanded_code(sdfg, state, node)
     assert "for (long __bs_r = 0; __bs_r < (long)(3) && __bs_r < (long)(N); ++__bs_r)" in code
-    assert "(__b_scan_in + __bs_r * 1, (long)(3) * 1," in code
+    assert "(__b_scan_in + __bs_r * 1)[__bs_g * ((long)(3) * 1)]" in code
 
 
 def test_a_column_is_walked_at_its_stride():
@@ -182,7 +186,9 @@ def test_a_column_is_walked_at_its_stride():
     state.add_node(node)
     state.add_edge(state.add_read("a"), None, node, "_scan_in", dace.Memlet("a[0:N, 2]"))
     state.add_edge(node, "_scan_out", state.add_write("b"), None, dace.Memlet("b[2, 0:N]"))
-    assert "(__b_scan_in, ROWS, __b_scan_out, 1," in expanded_code(sdfg, state, node)
+    code = expanded_code(sdfg, state, node)
+    assert "(__b_scan_in)[__bs_g * (ROWS)]" in code
+    assert "(__b_scan_out)[__bs_g * (1)] = __bs_v;" in code
 
 
 def test_an_operand_over_two_dimensions_refuses():
@@ -198,7 +204,7 @@ def test_an_operand_over_two_dimensions_refuses():
 
 
 def test_the_collective_header_declares_the_function():
-    """The expansion names a symbol in scan.cuh; a rename there must break this, not the build."""
+    """The residue-class kernel in scan.cuh goes through the header's own block collective."""
     import pathlib
 
     header = pathlib.Path(dace.__file__).parent / "runtime" / "include" / "dace" / "cuda" / "scan.cuh"
@@ -213,7 +219,7 @@ if __name__ == "__main__":
     test_block_expansion_is_registered()
     test_expansion_emits_a_thread_block_map()
     test_every_lane_reads_the_whole_range()
-    test_expansion_calls_the_shared_collective()
+    test_expansion_spells_the_collective_without_the_runtime()
     test_stride_reaches_the_collective()
     for kwargs in (
         {"exclusive": True, "stride": 3},

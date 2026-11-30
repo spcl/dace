@@ -30,7 +30,7 @@ from dace.libraries.blas.nodes.matmul import (
     _matrix_subset_size,
 )
 from dace.libraries.standard.environments.cuda import CUDA
-from dace.symbolic import equal, equal_valued, symstr
+from dace.symbolic import equal, equal_valued, pystr_to_symbolic, symstr
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -466,15 +466,76 @@ for (long __gti = 0; __gti < __gm; __gti += {tile}) {{
 }}"""
 
 
+#: The largest extent of a small GEMM: libxsmm's bound, ``M``, ``N`` and ``K`` each at most 64.
+SMALL_GEMM_EXTENT = 64
+
+
+def small_gemm_shape(extents: tuple) -> tuple[int, int, int] | None:
+    """``(M, N, K)`` as integers when every extent is a literal no larger than :data:`SMALL_GEMM_EXTENT`."""
+    values = tuple(pystr_to_symbolic(extent) for extent in extents)
+    if not all(value.is_Integer and 0 < int(value) <= SMALL_GEMM_EXTENT for value in values):
+        return None
+    m, n, k = (int(value) for value in values)
+    return m, n, k
+
+
+def block_small_gemm_code(
+    ctypes: tuple[str, str, str], shape: tuple[int, int, int], at: tuple[str, str, str], result: str, lanes: int
+) -> str:
+    """C++ for ``C = result(sum_k A[i, k] * B[k, j])`` of a literal small shape by one block of ``lanes`` threads,
+    the libxsmm way: specialized to the shape, no run-time dispatch, register blocked.
+
+    Each work item is a column strip of ``rows`` consecutive elements of C, with ``rows`` the fewest that give every
+    lane at most one item; the lanes of a warp take neighbouring columns, so loads of B and stores of C coalesce. The
+    strip's accumulators stay in registers over the fully unrolled K loop, which loads each B element once for all
+    of them. No shared memory and no barrier inside: the operands are read straight from memory.
+
+    :param ctypes: The C types of A, B and the accumulator.
+    :param shape: ``M``, ``N`` and ``K``.
+    :param at: The offsets of ``A[__gi, __bri]``, ``B[__bri, __gj]`` and ``C[__gi, __gj]`` as C++, over the
+               pointers ``__a``, ``__b`` and ``__c``.
+    :param result: The value stored to C, over the accumulator ``__gacc``.
+    """
+    (_ctype_a, ctype_b, ctype), (m, n, k), (a_at, b_at, c_at) = ctypes, shape, at
+    rows = min(m, -(-m * n // lanes))
+    items = -(-m // rows) * n
+    return f"""{{
+for (long __gw = (long)threadIdx.x; __gw < {items}; __gw += {lanes}) {{
+    const long __gj = __gw % {n}, __gi0 = (__gw / {n}) * {rows};
+    {ctype} __gstrip[{rows}];
+    #pragma unroll
+    for (int __gr = 0; __gr < {rows}; ++__gr) __gstrip[__gr] = static_cast<{ctype}>(0);
+    #pragma unroll
+    for (long __bri = 0; __bri < {k}; ++__bri) {{
+        const {ctype_b} __gbk = __b[{b_at}];
+        #pragma unroll
+        for (int __gr = 0; __gr < {rows}; ++__gr) {{
+            const long __gi = __gi0 + __gr;
+            if (__gi < {m}) __gstrip[__gr] = __gstrip[__gr] + __a[{a_at}] * __gbk;
+        }}
+    }}
+    #pragma unroll
+    for (int __gr = 0; __gr < {rows}; ++__gr) {{
+        const long __gi = __gi0 + __gr;
+        if (__gi < {m}) {{
+            const {ctype} __gacc = __gstrip[__gr];
+            __c[{c_at}] = {result};
+        }}
+    }}
+}}
+}}"""
+
+
 @dace.library.expansion
 class ExpandGemmCUDABlock(ExpandTransformation):
-    """In-kernel GEMM by ONE thread block, chosen at run time by shape.
+    """In-kernel GEMM by ONE thread block, chosen by shape.
 
     CUB has no GEMM, and the device-wide vendor call cannot be issued from inside a kernel. When C has more
     elements than its square tiles have steps along K, the block computes C in square shared-memory tiles, one
     element per lane (:func:`block_tiled_gemm_code`); otherwise (a long K under a small C) each element of C is
-    one ``gpucub::BlockReduce`` over K (:func:`block_reduce_code`). A broadcast C or a runtime coefficient takes
-    the ``pure`` expansion instead: slower, never wrong.
+    one ``gpucub::BlockReduce`` over K (:func:`block_reduce_code`). A literal small shape takes neither: it gets code
+    specialized to that shape, register blocked (:func:`block_small_gemm_code`). A broadcast C or a runtime
+    coefficient takes the ``pure`` expansion instead: slower, never wrong.
     """
 
     runs_inside_kernel = True
@@ -559,6 +620,18 @@ class ExpandGemmCUDABlock(ExpandTransformation):
             f"if ({steps} <= (long)({symstr(M)}) * (long)({symstr(N)})) {{\n{tiled}\n}} else {{\n{per_element}\n}}\n"
             f"__syncthreads();"
         )
+        small = small_gemm_shape((M, N, K))
+        if small is not None:
+            code = (
+                block_small_gemm_code(
+                    (desc_a.dtype.base_type.ctype, desc_b.dtype.base_type.ctype, ctype),
+                    small,
+                    (a_at, b_at, c_at),
+                    result,
+                    BLOCK_COLLECTIVE_THREADS,
+                )
+                + "\n__syncthreads();"
+            )
 
         sdfg = dace.SDFG(node.label + "_block")
         sdfg.add_array("_a", shape_a, desc_a.dtype, strides=strides_a, storage=desc_a.storage)

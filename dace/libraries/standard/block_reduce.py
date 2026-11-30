@@ -249,17 +249,35 @@ def share_with_block(names: list[str], kernel: nodes.MapEntry, state: SDFGState)
     return True
 
 
-def holds_thread_block_maps(node: nodes.Node, state: SDFGState) -> bool:
-    """Whether the kernel around ``node`` already has thread-block maps of its own: a lane map beside them would
-    give the kernel a second block shape."""
-    from dace.transformation.helpers import gpu_map_has_explicit_threadblocks
+def is_lane_map(scope: nodes.Map) -> bool:
+    """Whether ``scope`` is a collective's lane map (:func:`add_block_lane_map`): one thread-block dimension of
+    :data:`BLOCK_COLLECTIVE_THREADS` lanes from zero."""
+    return (
+        scope.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+        and len(scope.range) == 1
+        and symbolic.equal_valued(0, scope.range[0][0])
+        and symbolic.equal_valued(BLOCK_COLLECTIVE_THREADS, scope.range.num_elements())
+    )
 
+
+def holds_thread_block_maps(node: nodes.Node, state: SDFGState) -> bool:
+    """Whether the kernel around ``node`` already has thread-block maps of its own, other than collectives' lane
+    maps: a lane map beside them would give the kernel a second block shape. Another lane map has the same one (a
+    block fill in one branch, a block copy in the other)."""
+    from dace.transformation.helpers import get_internal_scopes, scope_tree_recursive
+
+    block_schedules = (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_ThreadBlock_Dynamic)
     graph, inner = state, node
     while graph is not None:
         scope = graph.entry_node(inner)
         while scope is not None:
             if isinstance(scope, nodes.MapEntry) and scope.map.schedule == dtypes.ScheduleType.GPU_Device:
-                return gpu_map_has_explicit_threadblocks(graph, scope)
+                tree = scope_tree_recursive(graph, scope)
+                internal = get_internal_scopes(graph, scope, recursive_scope_tree=tree)
+                immediate = get_internal_scopes(graph, scope, immediate=True, recursive_scope_tree=tree)
+                return any(m.schedule in block_schedules and not is_lane_map(m) for _, m in internal) or any(
+                    m.schedule == dtypes.ScheduleType.Default for _, m in immediate
+                )
             scope = graph.entry_node(scope)
         inner, graph = graph.sdfg.parent_nsdfg_node, graph.sdfg.parent
     return False

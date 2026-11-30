@@ -44,7 +44,7 @@ def block_code(sdfg: dace.SDFG) -> str:
     """Expand by default and return the scan's code, asserting it is the block collective."""
     sdfg.expand_library_nodes()
     code = "\n".join(n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.Tasklet))
-    assert "block_scan<" in code or "block_affine_scan<" in code, f"not the block collective:\n{code}"
+    assert "gpucub::BlockScan<" in code, f"not the block collective:\n{code}"
     return code
 
 
@@ -69,7 +69,7 @@ def test_exclusive_sum():
         {"_scan_out": "b[i, 0:N]"},
         {"a": [R, N], "b": [R, N]},
     )
-    assert ", true>" in block_code(sdfg)
+    assert "ExclusiveScan(" in block_code(sdfg)
     a = data()
     out = run(sdfg, a=a, b=np.zeros_like(a))
     expected = np.concatenate([np.zeros((ROWS, 1)), np.cumsum(a, axis=1)[:, :-1]], axis=1)
@@ -135,7 +135,7 @@ def test_two_chains():
         {"_scan_out": "b[i, 0:N]", "_scan_out_1": "d[i, 0:N]"},
         {"a": [R, N], "b": [R, N], "c": [R, N], "d": [R, N]},
     )
-    assert block_code(sdfg).count("block_scan<") == 2
+    assert block_code(sdfg).count("gpucub::BlockScan<") == 2
     a, c = data(1), data(2)
     out = run(sdfg, a=a, b=np.zeros_like(a), c=c, d=np.zeros_like(c))
     assert np.allclose(out["b"], np.cumsum(a, axis=1))
@@ -155,7 +155,7 @@ def test_affine(seeded):
         {"_scan_out": "b[i, 0:N]"},
         {"c": [R, N], "d": [R, N], "b": [R, N], "s": [R]},
     )
-    assert "block_affine_scan<" in block_code(sdfg)
+    assert "struct __bs_map_t" in block_code(sdfg)
     c, d = 0.5 + 0.5 * data(4), data(5)
     s = np.linspace(1.0, 2.0, ROWS) if seeded else np.zeros(ROWS)
     out = run(sdfg, c=c, d=d, b=np.zeros_like(d), s=s)

@@ -1301,7 +1301,8 @@ class ExpandReduceCUDABlockStrided(pm.ExpandTransformation):
         insubset = dcpy(in_edge.data.subset)
         kept = insubset.squeeze()
         count = insubset.num_elements()
-        stride = in_desc.strides[kept[0]] * insubset[kept[0]][2]
+        # ``kept`` indexes the unsqueezed subset: ``[i, 0:N]`` keeps axis 1, which the squeezed one lacks
+        stride = in_desc.strides[kept[0]] * in_edge.data.subset[kept[0]][2]
         dtype = out_desc.dtype.base_type
         ctype = dtype.ctype
         identity = node.identity if node.identity is not None else dtypes.reduction_identity(dtype, redtype)
