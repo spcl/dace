@@ -113,6 +113,7 @@ from dace.sdfg.narrowing import as_basic
 from dace.sdfg.sdfg import memlets_in_ast
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState, SymbolResolver
 from dace.transformation import transformation
+from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
 from dace.transformation.passes.canonicalize.supply_num_threads import DTYPE as NUM_THREADS_DTYPE
 from dace.transformation.passes.cpu_specialization.hoist_parallel_region import (
     WORKSHARED,
@@ -1409,6 +1410,8 @@ class StripMineInterchange(HoistParallelRegion):
             # Narrowed BEFORE outlining, while the maps are still reachable from here: the outlining
             # moves these states into a nested SDFG and the node handles would go stale.
             cut_into_tiles(statement, TILE_SYMBOL, size)
+            for target in statement.targets:
+                mark_tile_owned_folds(statement, target)
             # The tile loop is the worksharing construct now; everything under it is one thread's.
             for entry in map_nest(statement.entry, statement.state.scope_children()):
                 entry.map.schedule = dtypes.ScheduleType.Sequential
@@ -1462,6 +1465,19 @@ class StripMineInterchange(HoistParallelRegion):
                 node.symbol_mapping[TILE_PARAM] = TILE_SYMBOL
                 if TILE_PARAM not in node.sdfg.symbols:
                     node.sdfg.add_symbol(TILE_PARAM, NUM_THREADS_DTYPE)
+
+
+def mark_tile_owned_folds(statement: Statement, target: Target) -> None:
+    """Mark non-atomic each fold in ``target``'s map into an element its cut parameter names: :func:`tile_local`
+    proved every such element is one tile's (a fold is read and written at one index), and one thread runs the tile
+    (ICON graupel's species sum ``rescaled[j] += ...`` inside the species loop, one stripe of ``j`` per tile)."""
+    states = [statement.state] if target.nested is None else list(target.nested.sdfg.states())
+    for state in states:
+        if target.owner not in state.nodes():
+            continue
+        for edge in state.scope_subgraph(target.owner).edges():
+            if edge.data.wcr is not None and owned_by_iteration(edge.data.subset, [target.param]):
+                edge.data.wcr_nonatomic = True
 
 
 def new_team_map(

@@ -1014,7 +1014,7 @@ def explicit_accumulating_copies(sdfg: SDFG) -> None:
     for nested in sdfg.all_sdfgs_recursive():
         for state in nested.states():
             for edge in list(state.edges()):
-                wcr = edge.data.wcr
+                wcr, nonatomic = edge.data.wcr, edge.data.wcr_nonatomic
                 if (
                     wcr is None
                     or not isinstance(edge.src, nodes.AccessNode)
@@ -1031,7 +1031,11 @@ def explicit_accumulating_copies(sdfg: SDFG) -> None:
                     tasklet = state.add_tasklet("accumulate", {"__inp": None}, {"__out": None}, "__out = __inp")
                     state.add_edge(edge.src, edge.src_conn, tasklet, "__inp", Memlet(data=edge.src.data, subset=source))
                     state.add_edge(
-                        tasklet, "__out", edge.dst, edge.dst_conn, Memlet(data=destination.data, subset=target, wcr=wcr)
+                        tasklet,
+                        "__out",
+                        edge.dst,
+                        edge.dst_conn,
+                        Memlet(data=destination.data, subset=target, wcr=wcr, wcr_nonatomic=nonatomic),
                     )
                     state.remove_edge(edge)
                 elif isinstance(edge.dst, nodes.ExitNode):
@@ -1040,6 +1044,7 @@ def explicit_accumulating_copies(sdfg: SDFG) -> None:
                     map_exit = memlet_utils.memlet_to_map(edge, state, nested)[1]
                     for written in state.in_edges(map_exit) + state.out_edges(map_exit):
                         written.data.wcr = wcr
+                        written.data.wcr_nonatomic = nonatomic
 
 
 def accumulate_into_scope_exit(
@@ -1063,7 +1068,7 @@ def accumulate_into_scope_exit(
         edge.dst,
         src_conn="__out",
         dst_conn=edge.dst_conn,
-        memlet=Memlet(data=destination, subset=written, wcr=edge.data.wcr),
+        memlet=Memlet(data=destination, subset=written, wcr=edge.data.wcr, wcr_nonatomic=edge.data.wcr_nonatomic),
     )
     state.remove_edge(edge)
 
