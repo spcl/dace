@@ -423,7 +423,9 @@ def descend_into_nested(
         bindings = view_bindings(inner_state)
         if bindings is None:
             return False
+        scope = inner_state.scope_dict()
         for inner_node in inner_state.nodes():
+            local = point_parameters(scope, inner_node, mapping)
             if isinstance(inner_node, nodes.NestedSDFG):
                 # A view handed down would need its binding composed into every access below; refused instead.
                 if any(
@@ -433,7 +435,7 @@ def descend_into_nested(
                 ):
                     return False
                 if inner_node.sdfg is None or not descend_into_nested(
-                    inner_state, inner_node, allowed, reads, writes, outer_name, mapping
+                    inner_state, inner_node, allowed, reads, writes, outer_name, local
                 ):
                     return False
                 continue
@@ -456,7 +458,7 @@ def descend_into_nested(
                 if subset is None:
                     return []  # index-less
                 _, indices = resolved(inner_node.data, index_expressions(subset), bindings, node.sdfg)
-                return rewritten(indices, mapping, INNER_SYMBOL)
+                return rewritten(indices, local, INNER_SYMBOL)
 
             # An edge into or out of a nested SDFG carries its union; the descent above records its accesses
             # element by element.
@@ -473,6 +475,33 @@ def descend_into_nested(
                         continue
                     reads.setdefault(name, []).append(element(edge, False))
     return True
+
+
+def point_parameters(
+    scope: dict[nodes.Node, nodes.MapEntry | None], node: nodes.Node, mapping: dict[str, Any]
+) -> dict[str, Any]:
+    """``mapping`` plus the parameter of every map around ``node`` that ranges over one point, as that point.
+
+    Such a parameter is no axis of its own: graupel's lane maps run ``for (__i1 = __i1_lane; ...)`` once per lane, and
+    read as a stand-in of their own, its accesses lost the column every tile owns.
+
+    :param scope: the state's scope dictionary.
+    :param node: the node the accesses are on.
+    :param mapping: ``symbol of the nested graph -> outermost expression``.
+    :returns: ``mapping`` with each such parameter mapped to its point, in the outermost symbols.
+    """
+    entries = []
+    entry = scope[node]
+    while entry is not None:
+        entries.append(entry)
+        entry = scope[entry]
+    local = dict(mapping)
+    # Outermost first: an inner map's point may name an outer map's parameter
+    for entry in reversed(entries):
+        for param, dimension in zip(entry.map.params, entry.map.range.ranges, strict=True):
+            if dimension[0] == dimension[1]:
+                local[param] = rewritten([dimension[0]], local, INNER_SYMBOL)[0]
+    return local
 
 
 def substituted(subset: subsets.Subset | None, substitution: dict[str, Any]) -> list[Any]:
@@ -1048,6 +1077,8 @@ def replicable(tasklet: nodes.Tasklet, state: SDFGState, private: set[str]) -> b
     """
     if tasklet.has_side_effects(state.sdfg):
         return False
+    if not tasklet.code.as_string.strip() and all(edge.data.is_empty() for edge in state.all_edges(tasklet)):
+        return True  # an ordering node the inliner left: it runs nothing
     outputs = state.out_edges(tasklet)
     return bool(outputs) and all(
         isinstance(edge.dst, nodes.AccessNode)

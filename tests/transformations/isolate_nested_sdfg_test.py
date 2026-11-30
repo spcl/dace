@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import dace
 from dace import nodes as dace_nodes
@@ -992,3 +992,61 @@ def test_a_write_the_post_state_reads_again_runs_only_before_the_isolated_node()
     sdfg(T=T, Y=Y, D=D, F=F)
     assert np.allclose(Y[1:9], D[1:9] + 1.0), "the copy ran again after the isolated node"
     assert np.allclose(F[1:9], T[1:9] + 1.0)
+
+
+# Reproducer: an access node written before the isolated node and again after it refused the split, so graupel's
+# species nest stayed nested and its level loop kept a team per map
+def test_a_node_written_before_and_after_the_isolated_node_takes_both_writes_in_order():
+    """``first`` writes ``P`` before the isolated node (an empty edge orders it before ``D``) and ``second`` writes
+    ``P`` again from the isolated node's output: the pre state takes a copy of ``P`` with ``first``'s write."""
+    import numpy as np
+
+    sdfg = dace.SDFG("written_before_and_after_isolated")
+    for name in "ACDP":
+        sdfg.add_array(name, shape=(10,), dtype=dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    p = state.add_access("P")
+    first = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
+    state.add_edge(state.add_read("A"), None, first, "A", dace.Memlet("A[0:10]"))
+    state.add_edge(first, "B", p, None, dace.Memlet("P[0:10]"))
+    d = state.add_access("D")
+    state.add_nedge(first, d, dace.Memlet())
+    isolated = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
+    state.add_edge(d, None, isolated, "A", dace.Memlet("D[0:10]"))
+    c = state.add_access("C")
+    state.add_edge(isolated, "B", c, None, dace.Memlet("C[0:10]"))
+    second = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
+    state.add_edge(c, None, second, "A", dace.Memlet("C[0:10]"))
+    state.add_edge(second, "B", p, None, dace.Memlet("P[0:10]"))
+    sdfg.validate()
+
+    pre, middle, post = isolate_nested_sdfg(state, isolated)
+
+    assert first in pre.nodes() and isolated in middle.nodes() and second in post.nodes()
+    assert [e.dst.data for e in pre.out_edges(first) if not e.data.is_empty()] == ["P"]
+    sdfg.validate()
+    A, D = np.random.rand(10), np.random.rand(10)
+    C, P = np.zeros(10), np.zeros(10)
+    sdfg(A=A, C=C, D=D, P=P)
+    assert np.allclose(P[1:9], D[1:9] + 2.0), "the write before the isolated node landed last"
+
+
+def test_an_ordering_edge_into_the_isolated_node_puts_its_source_in_the_pre_state():
+    """An empty edge from a tasklet (the inliner's ordering node) into the isolated node refused the split: its
+    source is no input, it only runs first."""
+    sdfg = dace.SDFG("ordering_edge_into_isolated")
+    for name in "AB":
+        sdfg.add_array(name, shape=(10,), dtype=dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    order = state.add_tasklet("order", {}, {}, "")
+    isolated = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
+    state.add_nedge(order, isolated, dace.Memlet())
+    state.add_edge(state.add_read("A"), None, isolated, "A", dace.Memlet("A[0:10]"))
+    state.add_edge(isolated, "B", state.add_write("B"), None, dace.Memlet("B[0:10]"))
+    sdfg.validate()
+
+    pre, middle, post = isolate_nested_sdfg(state, isolated)
+
+    assert order in pre.nodes() and isolated in middle.nodes()
+    assert not any(isinstance(e.src, dace_nodes.Tasklet) for e in middle.in_edges(isolated))
+    sdfg.validate()

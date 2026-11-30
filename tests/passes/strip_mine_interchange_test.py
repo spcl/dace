@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization import strip_mine_interchange as smi
@@ -446,3 +447,105 @@ def test_the_thread_count_reaches_a_map_two_nested_sdfgs_down():
     assert smi.THREADS_SYMBOL.name in inner.symbols and smi.THREADS_SYMBOL.name in middle.symbols
     assert str(inner_node.symbol_mapping[smi.THREADS_SYMBOL.name]) == smi.THREADS_SYMBOL.name
     assert str(outer_node.symbol_mapping[smi.THREADS_SYMBOL.name]) == smi.THREADS_SYMBOL.name
+
+
+def lane_carry(point: bool) -> tuple[dace.SDFG, "dace.sdfg.state.LoopRegion"]:
+    """``for k: map i: nested { map j in i:i+1 (point) or 0:N: nested { A[k, j] = A[k - 1, j] + 1 } }``: graupel's
+    lane maps, a nested map over one point of the column whose body is a nested SDFG reading the point by name."""
+    leaf = dace.SDFG("smi_lane_leaf")
+    leaf.add_array("A", [N, N], dace.float64)
+    for name in ("j", "k"):
+        leaf.add_symbol(name, dace.int64)
+    statement = leaf.add_state()
+    tasklet = statement.add_tasklet("lane", {"a"}, {"b"}, "b = a + 1")
+    statement.add_edge(statement.add_read("A"), None, tasklet, "a", dace.Memlet("A[k - 1, j]"))
+    statement.add_edge(tasklet, "b", statement.add_write("A"), None, dace.Memlet("A[k, j]"))
+    inner = dace.SDFG("smi_lane_inner")
+    inner.add_array("A", [N, N], dace.float64)
+    for name in ("i", "k"):
+        inner.add_symbol(name, dace.int64)
+    body = inner.add_state()
+    lane_entry, lane_exit = body.add_map("lane", dict(j="i" if point else "0:N"))
+    call = body.add_nested_sdfg(leaf, {"A"}, {"A"}, symbol_mapping=dict(j="j", k="k", N="N"))
+    body.add_memlet_path(body.add_read("A"), lane_entry, call, dst_conn="A", memlet=dace.Memlet("A[0:N, 0:N]"))
+    body.add_memlet_path(call, lane_exit, body.add_write("A"), src_conn="A", memlet=dace.Memlet("A[0:N, 0:N]"))
+    sdfg = dace.SDFG(f"smi_lane_carry_{point}")
+    sdfg.add_array("A", [N, N], dace.float64)
+    loop = dace.sdfg.state.LoopRegion("levels", "k < N", "k", "k = 1", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("level", is_start_block=True)
+    entry, exit_ = state.add_map("columns", dict(i="0:N"), schedule=dace.ScheduleType.CPU_Multicore)
+    nested = state.add_nested_sdfg(inner, {"A"}, {"A"}, symbol_mapping=dict(i="i", k="k", N="N"))
+    state.add_memlet_path(state.add_read("A"), entry, nested, dst_conn="A", memlet=dace.Memlet("A[0:N, 0:N]"))
+    state.add_memlet_path(nested, exit_, state.add_write("A"), src_conn="A", memlet=dace.Memlet("A[0:N, 0:N]"))
+    propagate_memlets_sdfg(sdfg)
+    sdfg.validate()
+    return sdfg, loop
+
+
+# Reproducer: a nested map over one point of the cut column read as an axis of its own, so graupel's level loop kept a
+# team per map instead of carrying the levels inside each column tile
+def test_a_nested_map_over_one_point_of_the_cut_column_is_that_column():
+    sdfg, loop = lane_carry(point=True)
+    cut = smi.tileable_maps(loop, sdfg)
+    assert cut is not None
+    # the store names the column every tile owns, not a stand-in of its own
+    assert {tuple(str(index) for index in write) for write in cut.writes["A"]} == {("k", str(smi.axis_symbol(0)))}
+
+
+def test_a_nested_map_over_the_whole_column_is_still_an_axis_of_its_own():
+    """Every lane of such a map writes every column: one tile would race another."""
+    sdfg, loop = lane_carry(point=False)
+    assert smi.tileable_maps(loop, sdfg) is None
+
+
+def species_levels() -> tuple[dace.SDFG, "dace.sdfg.state.LoopRegion"]:
+    """``for k: { map s in 0:6 (sequential): map j: q[k, s, j] = q[k - 1, s, j] + 1; map j: t[k, j] = q[k, 0, j] }``:
+    graupel's species map over its column maps inside the level loop."""
+    sdfg = dace.SDFG("smi_species_levels")
+    sdfg.add_array("q", [N, 6, N], dace.float64)
+    sdfg.add_array("t", [N, N], dace.float64)
+    loop = dace.sdfg.state.LoopRegion("levels", "k < N", "k", "k = 1", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("level", is_start_block=True)
+    species_entry, species_exit = state.add_map("species", dict(s="0:6"), schedule=dace.ScheduleType.Sequential)
+    column_entry, column_exit = state.add_map("columns", dict(j="0:N"), schedule=dace.ScheduleType.CPU_Multicore)
+    step = state.add_tasklet("step", {"a"}, {"b"}, "b = a + 1")
+    q_in, q_out = state.add_read("q"), state.add_access("q")
+    state.add_memlet_path(q_in, species_entry, column_entry, step, dst_conn="a", memlet=dace.Memlet("q[k - 1, s, j]"))
+    state.add_memlet_path(step, column_exit, species_exit, q_out, src_conn="b", memlet=dace.Memlet("q[k, s, j]"))
+    copy_entry, copy_exit = state.add_map("copy", dict(j="0:N"), schedule=dace.ScheduleType.CPU_Multicore)
+    take = state.add_tasklet("take", {"a"}, {"b"}, "b = a")
+    state.add_memlet_path(q_out, copy_entry, take, dst_conn="a", memlet=dace.Memlet("q[k, 0, j]"))
+    state.add_memlet_path(take, copy_exit, state.add_write("t"), src_conn="b", memlet=dace.Memlet("t[k, j]"))
+    propagate_memlets_sdfg(sdfg)
+    sdfg.validate()
+    return sdfg, loop
+
+
+# Reproducer: a sequential species map holding column maps refused the level loop's team (replication_free), so
+# graupel forked one team per map, per species, per level
+def test_a_small_sequential_map_over_column_maps_is_unfolded_and_the_levels_tiled():
+    sdfg, loop = species_levels()
+    smi.StripMineInterchange().apply_pass(sdfg, {})
+    assert is_tiled(sdfg)
+    q = np.random.rand(20, 6, 20)
+    t = np.zeros((20, 20))
+    want_q, want_t = q.copy(), t.copy()
+    for k in range(1, 20):
+        want_q[k] = want_q[k - 1] + 1
+        want_t[k] = want_q[k, 0]
+    sdfg(q=q, t=t, N=20)
+    assert np.allclose(q, want_q) and np.allclose(t, want_t)
+
+
+# Reproducer: the empty ordering tasklet the inliner leaves beside the maps read as a statement every tile repeats,
+# and refused graupel's level loop
+def test_an_ordering_tasklet_beside_the_maps_is_replicable():
+    sdfg = dace.SDFG("smi_ordering_tasklet")
+    sdfg.add_array("A", [N], dace.float64)
+    state = sdfg.add_state()
+    order = state.add_tasklet("order", {}, {}, "")
+    state.add_nedge(order, state.add_access("A"), dace.Memlet())
+    sdfg.validate()
+    assert smi.collect_replicated_reads(state, state.scope_children()[None], set(), {})

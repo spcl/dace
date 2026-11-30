@@ -124,7 +124,7 @@ from dace.sdfg import memlet_utils, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.narrowing import as_basic
-from dace.sdfg.propagation import propagate_subset
+from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_subset
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -140,6 +140,7 @@ from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis.loop_analysis import get_loop_stride
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import small_count, without_sequential_note
+from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import unfold_small_maps
 from dace.transformation.passes.loop_fission import LoopFission, _block_rw, _independent_block_groups
 
 #: The schedule whose maps become ``#pragma omp for`` once a ``CPU_Persistent`` scope encloses them.
@@ -524,6 +525,22 @@ def replication_free(loop: LoopRegion, resolver: SymbolResolver, memo: dict[node
             if not sequential_leaf_map(entry, block):
                 return False
     return worksharing
+
+
+def unfold_maps_over_teams(loop: LoopRegion) -> bool:
+    """Turn each small top-level map of ``loop``'s body that holds maps into a loop
+    (:func:`~dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps.unfold_small_maps`).
+
+    Sequential, such a map forks a team per iteration for the maps it holds, and :func:`replication_free` refuses
+    it; unfolded, those maps are statements of the body like the others (graupel's species maps inside its level
+    loop). The loop runs the same iterations in the same order either way.
+
+    :returns: whether a map was unfolded.
+    """
+    if not unfold_small_maps(loop, None, loop.sdfg.facts()):
+        return False
+    propagate_memlets_sdfg(loop.sdfg)
+    return True
 
 
 def offset_from(expr: Any, var: str) -> int | None:
@@ -1092,6 +1109,8 @@ class HoistParallelRegion(ppl.Pass):
         """
         # One resolver and verdict memo per candidate: both checks run before anything is rewritten.
         resolver, memo = SymbolResolver(), {}
+        if not replication_free(loop, resolver, memo) and unfold_maps_over_teams(loop):
+            resolver, memo = SymbolResolver(), {}
         if not (
             replication_free(loop, resolver, memo)
             and repairs_amortized(loop, resolver, memo)

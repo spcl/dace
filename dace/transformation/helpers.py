@@ -1272,6 +1272,8 @@ def isolate_nested_sdfg(
     #  belonging to the pre and post set, respectively, as well.
     middle_nodes: OrderedSet[nodes.Node] = OrderedSet((nsdfg_node,))
     for iedge in state.in_edges(nsdfg_node):
+        if iedge.data.is_empty():
+            continue  # an ordering edge: its source runs in the pre state
         if (not isinstance(iedge.src, nodes.AccessNode)) or isinstance(iedge.src.desc(state.sdfg), data.View):
             if test_if_applicable:
                 return False
@@ -1346,6 +1348,9 @@ def isolate_nested_sdfg(
     pre_nodes: OrderedSet[nodes.Node] = OrderedSet()
     to_visit: list[nodes.Node] = []
     for iedge in state.in_edges(nsdfg_node):
+        if iedge.data.is_empty():
+            to_visit.append(iedge.src)
+            continue
         input_node: nodes.AccessNode = iedge.src
         assert isinstance(input_node, nodes.AccessNode)
         if state.in_degree(input_node) != 0:
@@ -1406,6 +1411,18 @@ def isolate_nested_sdfg(
         for pnode in post_nodes.copy():
             for iedge in state.in_edges(pnode):
                 node: nodes.Node = iedge.src
+                if (
+                    node in pre_nodes
+                    and not isinstance(node, nodes.AccessNode)
+                    and iedge.data.wcr is None
+                    and isinstance(pnode, nodes.AccessNode)
+                    and not isinstance(pnode.desc(state.sdfg), data.View)
+                    and all(e.src in pre_nodes or e.src in forward_from_nsdfg for e in state.in_edges(pnode))
+                ):
+                    # Its other writers run after the isolated node, so this write lands first in either form: it writes
+                    # a copy of the node in the pre state (graupel's species limiter: ``sink = 0`` ahead of the nest)
+                    pre_nodes.add(pnode)
+                    continue
                 if node not in post_nodes:
                     if (not isinstance(node, nodes.AccessNode)) or isinstance(node.desc(state.sdfg), data.View):
                         if test_if_applicable:

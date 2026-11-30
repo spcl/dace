@@ -34,8 +34,8 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
-from dace.transformation.interstate import InlineMultistateSDFG
 from dace.transformation.interstate import move_loop_into_map as mlim
+from dace.transformation.passes.cpu_specialization.demote_level_maps import inline_into
 from dace.transformation.passes.minimize_stride_permutation import score_indexed_strides, score_to_float
 
 
@@ -58,9 +58,9 @@ def holds_maps(state: SDFGState, entry: nodes.MapEntry) -> bool:
     )
 
 
-def unfold_small_maps(loop: LoopRegion, axis: tuple, facts: symbolic.Facts) -> int:
-    """Turn every small top-level map of ``loop``'s body that lacks ``axis`` and holds maps into a loop, its nest
-    inlined; how many."""
+def unfold_small_maps(loop: LoopRegion, axis: tuple | None, facts: symbolic.Facts) -> int:
+    """Turn every small top-level map of ``loop``'s body that lacks ``axis`` (any, without one) and holds maps into a
+    loop, its nest inlined; how many."""
     unfolded = 0
     while True:
         found = next(
@@ -70,7 +70,7 @@ def unfold_small_maps(loop: LoopRegion, axis: tuple, facts: symbolic.Facts) -> i
                 for entry in state.nodes()
                 if isinstance(entry, nodes.MapEntry)
                 and state.entry_node(entry) is None
-                and mlim.axis_dim(entry, axis) is None
+                and (axis is None or mlim.axis_dim(entry, axis) is None)
                 and all(symbolic.is_small_extent(e - b + 1, facts) for b, e, s in entry.map.range)
                 and holds_maps(state, entry)
             ),
@@ -83,11 +83,11 @@ def unfold_small_maps(loop: LoopRegion, axis: tuple, facts: symbolic.Facts) -> i
         if len(entry.map.params) > 1:
             MapExpansion.apply_to(sdfg, map_entry=entry, verify=False)
         MapToForLoop.apply_to(sdfg, options={"keep_reductions_parallel": False}, map_entry=entry, verify=False)
-        # The loop's own nest is inlined already; a nest that was the map's body comes out here
+        # The loop's own nest is inlined already; a nest that was the map's body comes out here, widened to whole
+        # arrays where it reads one row (graupel's species nests read ``sx2x[iqx, 0:6, ivstart:nvec]``)
         for inner in list(loop.states()):
             for nest in [n for n in inner.nodes() if isinstance(n, nodes.NestedSDFG) and inner.entry_node(n) is None]:
-                if InlineMultistateSDFG.can_be_applied_to(inner.sdfg, nested_sdfg=nest):
-                    InlineMultistateSDFG.apply_to(inner.sdfg, nested_sdfg=nest, verify=False)
+                inline_into(nest)
         unfolded += 1
 
 
