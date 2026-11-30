@@ -724,6 +724,10 @@ for (int64_t __r = 0; __r < __pr; ++__r) {{
 """
 
 
+#: The element types the planned GEMM lowers.
+PLANNED_GEMM_TYPES: tuple[dtypes.typeclass, ...] = (dace.float32, dace.float64, dace.complex64, dace.complex128)
+
+
 @dace.library.expansion
 class ExpandGemmPlanned(ExpandTransformation):
     """OpenBLAS with a shape plan made at run time, the way a BLAS picks its kernel.
@@ -736,7 +740,7 @@ class ExpandGemmPlanned(ExpandTransformation):
       the result is too large to split).
     * Any other shape is one ``gemm`` split over the team by result tiles (:meth:`ExpandGemmOpenBLAS.team_call`).
 
-    Real types only.
+    Complex types pass their coefficients by pointer, as CBLAS takes them.
     """
 
     environments = [environments.openblas.OpenBLAS]
@@ -751,8 +755,9 @@ class ExpandGemmPlanned(ExpandTransformation):
         node.validate(sdfg, state)
         (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), _ = _get_matmul_operands(node, state, sdfg)
         dtype = adesc.dtype.base_type
-        if dtype not in (dace.float32, dace.float64):
-            raise ValueError("the planned GEMM supports real types only")
+        if dtype not in PLANNED_GEMM_TYPES:
+            raise ValueError(f"the planned GEMM does not support {dtype}")
+        is_complex = dtype in (dace.complex64, dace.complex128)
         scalars = _coeff_conn_descs(node, state, sdfg)
         prefix = to_blastype(dtype.type).lower()
         cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
@@ -762,40 +767,61 @@ class ExpandGemmPlanned(ExpandTransformation):
         # A runtime coefficient (``_alpha`` / ``_beta``) arrives by value and composes with the property
         alpha = f"(({ctype})({node.alpha}))" + (" * _alpha" if "_alpha" in scalars else "")
         beta = f"(({ctype})({node.beta}))" + (" * _beta" if "_beta" in scalars else "")
+        one, zero, coeffs, whole_alpha, whole_beta = f"({ctype})(1)", f"({ctype})(0)", "", alpha, beta
+        if is_complex:
+            coeffs = (
+                _cblas_coeff("__alpha", "_alpha", node.alpha, scalars.get("_alpha"), dtype)
+                + _cblas_coeff("__beta", "_beta", node.beta, scalars.get("_beta"), dtype)
+                + f"{ctype} __one = {ctype}(1);\n{ctype} __zero = {ctype}(0);\n"
+            )
+            alpha, beta, one, zero, whole_alpha, whole_beta = (
+                "__alpha",
+                "__beta",
+                "&__one",
+                "&__zero",
+                "&__alpha",
+                "&__beta",
+            )
         # Column-major views: the first operand is M x K (K x M when transposed), the second K x N (N x K).
         x_offset = "__k0" if opt["ta"] == "T" else "__k0 * __lda"
         y_offset = "__k0 * __ldb" if opt["tb"] == "T" else "__k0"
+        x_slice, y_slice = f"{opt['x']} + {x_offset}", f"{opt['y']} + {y_offset}"
+        if is_complex:
+            # An operand may arrive cast to another element type (``team_call``): step in bytes
+            x_slice = f"(const void *)((const char *)({opt['x']}) + (int64_t)({x_offset}) * {dtype.bytes})"
+            y_slice = f"(const void *)((const char *)({opt['y']}) + (int64_t)({y_offset}) * {dtype.bytes})"
         ta = "CblasNoTrans" if opt["ta"] == "N" else "CblasTrans"
         tb = "CblasNoTrans" if opt["tb"] == "N" else "CblasTrans"
         # ``X X^T`` (``ta`` N, ``tb`` T) is syrk NoTrans; ``X^T X`` (``ta`` T, ``tb`` N) is syrk Trans.
         gram = opt["ta"] != opt["tb"]
         syrk_trans = "CblasTrans" if opt["ta"] == "T" else "CblasNoTrans"
         keep = "" if node.beta == 0 and "_beta" not in scalars else f" + {beta} * _c[__i + __j * __ldc]"
-        whole = dict(opt, ta=ta, tb=tb, alpha=alpha, beta=beta)
-        code = f"""
+        whole = dict(opt, ta=ta, tb=tb, alpha=whole_alpha, beta=whole_beta)
+        code = f"""{coeffs}
 const int64_t __m = {opt["M"]}, __n = {opt["N"]}, __k = {opt["K"]};
 const int64_t __lda = {opt["lda"]}, __ldb = {opt["ldb"]}, __ldc = {opt["ldc"]};
 const int64_t __slices = __m * __n > {ExpandGemmPlanned.MAX_SPLIT_RESULT} ? 1
     : std::max<int64_t>(1, std::min<int64_t>(omp_get_max_threads(), __k / {ExpandGemmPlanned.MIN_SLICE}));
 const bool __gram = {"true" if gram else "false"} && (const void*){opt["x"]} == (const void*){opt["y"]} && __lda == __ldb && __m == __n;
 if (!__gram && __slices < 2) {{
-{ExpandGemmOpenBLAS.team_call(whole)}
+{ExpandGemmOpenBLAS.team_call(whole, dtype.bytes if is_complex else None)}
 }} else {{
-    // malloc, not a vector: the code is C as well as C++ (a CPF C unit keeps this expansion)
+    // malloc, not a vector: the code is C as well as C++ (a CPF C unit keeps this expansion). _Pragma, not a
+    // preprocessor line, so the connectors inline (an operand of another element type keeps its own pointer)
     {ctype}* __partial = ({ctype}*)malloc(sizeof({ctype}) * __slices * __m * __n);
-    #pragma omp parallel for schedule(static)
+    _Pragma("omp parallel for schedule(static)")
     for (int64_t __p = 0; __p < __slices; ++__p) {{
         const int64_t __k0 = __k * __p / __slices, __k1 = __k * (__p + 1) / __slices;
         {ctype}* __part = __partial + __p * __m * __n;
         if (__gram) {{
-            cblas_{prefix}syrk(CblasColMajor, CblasUpper, {syrk_trans}, __m, __k1 - __k0, ({ctype})(1), {opt["x"]} + {x_offset},
-                        __lda, ({ctype})(0), __part, __m);
+            cblas_{prefix}syrk(CblasColMajor, CblasUpper, {syrk_trans}, __m, __k1 - __k0, {one}, {x_slice},
+                        __lda, {zero}, __part, __m);
         }} else {{
-            cblas_{prefix}gemm(CblasColMajor, {ta}, {tb}, __m, __n, __k1 - __k0, ({ctype})(1), {opt["x"]} + {x_offset}, __lda,
-                         {opt["y"]} + {y_offset}, __ldb, ({ctype})(0), __part, __m);
+            cblas_{prefix}gemm(CblasColMajor, {ta}, {tb}, __m, __n, __k1 - __k0, {one}, {x_slice}, __lda,
+                         {y_slice}, __ldb, {zero}, __part, __m);
         }}
     }}
-    #pragma omp parallel for collapse(2) schedule(static)
+    _Pragma("omp parallel for collapse(2) schedule(static)")
     for (int64_t __j = 0; __j < __n; ++__j) {{
         for (int64_t __i = 0; __i < __m; ++__i) {{
             const int64_t __at = (__gram && __i > __j) ? __j + __i * __m : __i + __j * __m;

@@ -15,7 +15,7 @@ from dace.config import Config
 from dace.libraries.blas.environments import libxsmm, openblas
 from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 from dace.libraries.blas.nodes.dot import Dot
-from dace.libraries.blas.nodes.gemm import Gemm
+from dace.libraries.blas.nodes.gemm import PLANNED_GEMM_TYPES, Gemm
 from dace.libraries.blas.nodes.matmul import MatMul, _get_matmul_operands, _matrix_operand
 from dace.libraries.fft.environments import fftw3
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
@@ -224,12 +224,12 @@ def cpu_library_choice(
     # A batch of real products not known to be large: a LIBXSMM kernel per product.
     if isinstance(node, BatchedMatMul) and libxsmm_batched_product(node, state) and has_libxsmm:
         return "LIBXSMM"
-    # A top-level real GEMM takes OpenBLAS with a run-time shape plan (split-K, syrk for ``X.T @ X``).
+    # A top-level GEMM takes OpenBLAS with a run-time shape plan (split-K, syrk for ``X.T @ X``).
     if (
         not sequential
         and isinstance(node, Gemm)
         and "Planned" in impls
-        and gemm_dtype(node, state) in (dtypes.float32, dtypes.float64)
+        and gemm_dtype(node, state) in PLANNED_GEMM_TYPES
         and not ({"_alpha", "_beta"} & set(node.in_connectors))
         and openblas.OpenBLAS.is_installed()
     ):

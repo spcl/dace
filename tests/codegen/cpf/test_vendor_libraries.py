@@ -334,6 +334,35 @@ def test_a_small_product_over_a_long_k_splits_k_over_the_openmp_team(language):
     assert np.allclose(arguments["c"], a.T @ b, rtol=1e-10, atol=1e-10)
 
 
+@dace.program
+def vendor_tall_complex_product(c: dace.complex128[TI, TJ], a: dace.complex128[TK, TI], b: dace.complex128[TK, TJ]):
+    c[:] = a.T @ b
+
+
+# Reproducer: QE cegterg's complex Gramians (72 x 18 over 9171 plane waves) skipped the split-K plan, which was
+# real-only, and ran on one core
+@pytest.mark.parametrize("language", ["c++", "c"])
+def test_a_small_complex_product_over_a_long_k_splits_k_over_the_openmp_team(language):
+    if not OpenBLAS.is_installed():
+        pytest.skip("OpenBLAS is not installed here")
+    from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = vendor_tall_complex_product.to_sdfg(simplify=True)
+    sdfg.name = f"cpf_split_k_zgemm_{'c' if language == 'c' else 'cpp'}"
+    canonicalize(sdfg, target="cpu")
+    finalize_for_target(sdfg, "cpu")
+    rendering = render(sdfg, language=language, llm_friendly=True)
+    assert "__slices" in rendering.code, "the small complex result over a long K is not split along K"
+    library = build_standalone(rendering.code, sdfg.name, language=language)
+    rng = np.random.default_rng(4)
+    a = rng.standard_normal((40000, 12)) + 1j * rng.standard_normal((40000, 12))
+    b = rng.standard_normal((40000, 7)) + 1j * rng.standard_normal((40000, 7))
+    arguments = {"c": np.zeros((12, 7), dtype=np.complex128), "a": a, "b": b, "TI": 12, "TJ": 7, "TK": 40000}
+    call_standalone(library, rendering.sdfg, arguments, rendering.arguments)
+    assert np.allclose(arguments["c"], a.T @ b, rtol=1e-10, atol=1e-10)
+
+
 if __name__ == "__main__":
     for case in sorted(CASES):
         for lang in ("c++", "c"):
@@ -352,6 +381,8 @@ if __name__ == "__main__":
         test_a_top_level_gemm_splits_its_result_over_the_openmp_team(lang)
     for lang in ("c++", "c"):
         test_a_small_product_over_a_long_k_splits_k_over_the_openmp_team(lang)
+    for lang in ("c++", "c"):
+        test_a_small_complex_product_over_a_long_k_splits_k_over_the_openmp_team(lang)
 
 
 # Reproducer: CPF names LAPACKE on the link line: a distro packages it apart from OpenBLAS, so a unit ca... (8ec999547e)

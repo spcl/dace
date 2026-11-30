@@ -85,6 +85,25 @@ def test_a_square_product_is_one_call():
     assert np.allclose(c, a @ b, rtol=1e-12)
 
 
+# Reproducer: QE cegterg's complex Gramians (72 x 18 over 9171 plane waves) took the one-tile OpenBLAS call on one core
+@pytest.mark.parametrize("dtype", [dace.complex64, dace.complex128])
+@pytest.mark.parametrize("beta", [0.0, 1.0])
+def test_a_complex_tall_skinny_product_splits_k(dtype, beta):
+    sdfg = gemm_sdfg(f"planned_split_{dtype.to_string()}_{int(beta)}", dtype, True, beta, False)
+    code = sdfg.generate_code()[0].clean_code
+    assert "__slices" in code and "&__one" in code
+    rng = np.random.default_rng(4)
+    npdt = dtype.type
+
+    def draw(*shape):
+        return (rng.random(shape) + 1j * rng.random(shape)).astype(npdt)
+
+    a, b, c = draw(40000, 12), draw(40000, 7), draw(12, 7)
+    expected = a.T @ b + beta * c
+    sdfg(A=a, B=b, C=c, M=12, N=7, K=40000)
+    assert np.allclose(c, expected, rtol=1e-4 if dtype == dace.complex64 else 1e-11)
+
+
 if __name__ == "__main__":
     for dtype in [dace.float32, dace.float64]:
         for beta in [0.0, 0.5]:
@@ -92,3 +111,6 @@ if __name__ == "__main__":
     test_a_gramian_of_one_operand_is_symmetric()
     test_a_gramian_too_large_to_split_is_still_symmetric()
     test_a_square_product_is_one_call()
+    for dtype in [dace.complex64, dace.complex128]:
+        for beta in [0.0, 1.0]:
+            test_a_complex_tall_skinny_product_splits_k(dtype, beta)
