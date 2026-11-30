@@ -185,7 +185,7 @@ def test_loop_bound_with_indirect_array():
     inner_body = inner.add_state("inner_body", is_start_block=True)
     rd = inner_body.add_access("values")
     wr = inner_body.add_access("acc")
-    t = inner_body.add_tasklet("add", {"_v", "_a"}, {"_o"}, "_o = _v + _a")
+    t = inner_body.add_tasklet("add", {"_v": None, "_a": None}, {"_o": None}, "_o = _v + _a")
     inner_body.add_edge(rd, None, t, "_v", dace.Memlet("values[j]"))
     inner_body.add_edge(wr, None, t, "_a", dace.Memlet("acc[i]"))
     wr2 = inner_body.add_access("acc")
@@ -440,7 +440,7 @@ def test_zero_trip_loop_leaves_the_iterator_at_init():
     loop.add_state("body", is_start_block=True)
     after = sdfg.add_state("after")
     sdfg.add_edge(loop, after, dace.InterstateEdge())
-    t = after.add_tasklet("read", set(), {"_o"}, "_o = i")
+    t = after.add_tasklet("read", {}, {"_o": None}, "_o = i")
     after.add_edge(t, "_o", after.add_access("out"), None, dace.Memlet("out[0]"))
 
     UniqueLoopIterators().apply_pass(sdfg, None)
