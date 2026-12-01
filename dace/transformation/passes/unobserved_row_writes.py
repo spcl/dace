@@ -53,7 +53,11 @@ def observed_rows(sdfg: SDFG, name: str, bound: set[str]) -> Rows | None:
                 begin, end, _ = subset[0]
                 if rows is None:
                     rows = (begin, end)
-                elif not (symbolic.equal(rows[0], begin) is True and symbolic.equal(rows[1], end) is True):
+                # Row bounds are values, not lengths: a first row of 0 assumed positive makes the solver raise
+                elif not (
+                    symbolic.equal(rows[0], begin, is_length=False) is True
+                    and symbolic.equal(rows[1], end, is_length=False) is True
+                ):
                     return None
     return rows
 
