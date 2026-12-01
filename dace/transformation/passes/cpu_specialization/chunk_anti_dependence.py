@@ -58,6 +58,7 @@ from dace.sdfg import SDFG, nodes
 from dace.sdfg.narrowing import as_basic, as_expr, as_map_entry
 from dace.sdfg.state import ConditionalBlock, SDFGState
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.scope_write_through import copy_map_input
 
 #: The label suffix of the conditional that versions a symbolic-stride map on unit stride.
 UNIT_STRIDE_SUFFIX = "_unit_stride"
@@ -103,22 +104,15 @@ def _exact(bound):
 
 
 def copy_map_source(state: SDFGState, edge) -> tuple[nodes.Node, Any] | None:
-    """``(source access node, its edge into the map)`` when ``edge`` leaves a one-dimensional map whose body is one
-    copy tasklet (the snapshot copy as ``ExpandFillCopy`` leaves it: ``_out = _in``), else ``None``. The canonical
-    form keeps copies as maps; the chunked rewrite reads the snapshot window off the map's outer memlets."""
+    """``(source access node, its edge into the map)`` when ``edge`` leaves a one-dimensional copy map
+    (:func:`~dace.transformation.passes.scope_write_through.copy_map_input`), else ``None``. The canonical form keeps
+    copies as maps; the chunked rewrite reads the snapshot window off the map's outer memlets."""
     if not isinstance(edge.src, nodes.MapExit) or edge.data.wcr is not None:
         return None
-    entry = state.entry_node(edge.src)
-    body = state.scope_children()[entry]
-    tasklets = [n for n in body if isinstance(n, nodes.Tasklet)]
-    if len(entry.map.params) != 1 or len(body) != 2 or len(tasklets) != 1:
+    if len(state.entry_node(edge.src).map.params) != 1:
         return None
-    ins, outs = state.in_edges(entry), state.out_edges(edge.src)
-    if tasklets[0].code.as_string.strip() != "_out = _in" or len(ins) != 1 or len(outs) != 1:
-        return None
-    if not isinstance(ins[0].src, nodes.AccessNode) or ins[0].data.data != ins[0].src.data:
-        return None
-    return ins[0].src, ins[0]
+    feed = copy_map_input(state, edge.src)
+    return None if feed is None else (feed.src, feed)
 
 
 def clone_contents(src: SDFGState, dst: SDFGState, sdfg: SDFG) -> dict[nodes.Node, nodes.Node]:

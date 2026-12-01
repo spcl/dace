@@ -4,7 +4,8 @@ becomes that slice: every access inside the scope indexes the outer array, strid
 
 ``for jk: acc = zeros(NB, NP); acc += ...; zeta[:, jk, :] = acc`` then accumulates into ``zeta[:, jk, :]`` itself,
 with no per-iteration transient and no copy. A nested SDFG fed by the transient is restated over the outer array,
-its memlets indexed in the outer array's space.
+its memlets indexed in the outer array's space. The copy is a copy edge or, as canonicalize keeps copies, a copy map
+(:func:`copy_map_input`); folding it leaves the slice written out through the scope's exit as any other write.
 """
 
 from dataclasses import dataclass
@@ -14,6 +15,40 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.dealias import rebase_connector
 from dace.sdfg.graph import MultiConnectorEdge
+
+
+def copy_map_input(state: SDFGState, exit_node: nodes.MapExit) -> MultiConnectorEdge[Memlet] | None:
+    """The one edge into the copy map that ``exit_node`` closes, from an access node of the data it names, when the
+    map's body is one copy tasklet (``_out = _in``, as ``ExpandFillCopy`` leaves a copy) with one input and one
+    output; else ``None``."""
+    entry = state.entry_node(exit_node)
+    body = state.scope_children()[entry]
+    tasklets = [n for n in body if isinstance(n, nodes.Tasklet)]
+    if len(body) != 2 or len(tasklets) != 1 or tasklets[0].code.as_string.strip() != "_out = _in":
+        return None
+    ins, outs = state.in_edges(entry), state.out_edges(exit_node)
+    if len(ins) != 1 or len(outs) != 1 or outs[0].data.wcr is not None:
+        return None
+    if not isinstance(ins[0].src, nodes.AccessNode) or ins[0].data.data != ins[0].src.data:
+        return None
+    return ins[0]
+
+
+def copies_in_order(
+    state: SDFGState, entry: nodes.MapEntry, kept: list[int], shift: list[symbolic.SymbolicType]
+) -> bool:
+    """Whether the copy map ``entry`` copies element ``e`` of its source to ``e + shift`` in the kept dimensions
+    ``kept`` of its destination: each read index plus its shift is the write index of the matching kept dimension."""
+    (tasklet,) = [n for n in state.scope_children()[entry] if isinstance(n, nodes.Tasklet)]
+    (read,), (write,) = state.in_edges(tasklet), state.out_edges(tasklet)
+    read_at, write_at = read.data.get_src_subset(read, state), write.data.get_dst_subset(write, state)
+    if not isinstance(read_at, subsets.Range) or not isinstance(write_at, subsets.Range) or read_at.dims() != len(kept):
+        return False
+    return all(
+        symbolic.simplify(write_at.ranges[dim][0] - read_at.ranges[index][0] - offset) == 0
+        and symbolic.simplify(write_at.ranges[dim][1] - read_at.ranges[index][1] - offset) == 0
+        for index, (dim, offset) in enumerate(zip(kept, shift, strict=True))
+    )
 
 
 @dataclass
@@ -29,6 +64,8 @@ class ScopeCopy:
     kept: list[int]
     #: Where the copied part of the transient begins, per dimension.
     origin: list[symbolic.SymbolicType]
+    #: The copy map ``edge`` enters, when the copy is a map and not an edge into ``exit``.
+    copy_entry: nodes.MapEntry | None = None
 
 
 def lift(rng: subsets.Range, found: ScopeCopy) -> subsets.Range:
@@ -72,18 +109,31 @@ def scope_copy(state: SDFGState, sdfg: SDFG, name: str, anodes: list[nodes.Acces
     if not desc.transient or not isinstance(desc, data.Array) or isinstance(desc, data.View):
         return None
     leaving = [
-        e for n in anodes for e in state.out_edges(n) if isinstance(e.dst, nodes.MapExit) and not e.data.is_empty()
+        e
+        for n in anodes
+        for e in state.out_edges(n)
+        if isinstance(e.dst, (nodes.MapExit, nodes.MapEntry)) and not e.data.is_empty()
     ]
     if len(leaving) != 1:
         return None
     (edge,) = leaving
-    exit_node = edge.dst
+    # A copy map leaves through the exit its own exit writes into: it stands for an edge into that exit
+    copy_entry, into_exit = None, edge
+    if isinstance(edge.dst, nodes.MapEntry):
+        copy_entry = edge.dst
+        copy_exit = state.exit_node(copy_entry)
+        if copy_map_input(state, copy_exit) is not edge or not isinstance(
+            state.out_edges(copy_exit)[0].dst, nodes.MapExit
+        ):
+            return None
+        into_exit = state.out_edges(copy_exit)[0]
+    exit_node = into_exit.dst
     entry = state.entry_node(exit_node)
     # Every access node of the transient sits inside the scope, and only ``edge`` leaves it.
     inner = set(state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes())
-    if any(n not in inner for n in anodes):
+    if any(n not in inner for n in anodes) or (copy_entry is not None and copy_entry not in inner):
         return None
-    outs = [e for e in state.out_edges(exit_node) if e.src_conn == "OUT_" + edge.dst_conn[3:]]
+    outs = [e for e in state.out_edges(exit_node) if e.src_conn == "OUT_" + into_exit.dst_conn[3:]]
     if len(outs) != 1 or not isinstance(outs[0].dst, nodes.AccessNode) or outs[0].data.wcr is not None:
         return None
     target = outs[0].dst
@@ -92,7 +142,8 @@ def scope_copy(state: SDFGState, sdfg: SDFG, name: str, anodes: list[nodes.Acces
         return None
     if edge.data.wcr is not None:
         return None
-    whole, subset = edge.data.get_src_subset(edge, state), edge.data.get_dst_subset(edge, state)
+    whole = edge.data.get_src_subset(edge, state)
+    subset = into_exit.data.get_dst_subset(into_exit, state) if copy_entry else edge.data.get_dst_subset(edge, state)
     if not isinstance(whole, subsets.Range) or not isinstance(subset, subsets.Range):
         return None
     if any(rng[2] != 1 for rng in (*whole.ranges, *subset.ranges)):
@@ -104,8 +155,11 @@ def scope_copy(state: SDFGState, sdfg: SDFG, name: str, anodes: list[nodes.Acces
         return None
     if any(symbolic.simplify(subset.size()[dim] - extent) != 0 for dim, extent in zip(kept, desc.shape, strict=True)):
         return None
-    found = ScopeCopy(name, edge, exit_node, target, subset, kept, [rng[0] for rng in whole.ranges])
+    found = ScopeCopy(name, edge, exit_node, target, subset, kept, [rng[0] for rng in whole.ranges], copy_entry)
     if not distinct_per_iteration(found, entry):
+        return None
+    shift = [subset.ranges[dim][0] - origin for dim, origin in zip(kept, found.origin, strict=True)]
+    if copy_entry is not None and not copies_in_order(state, copy_entry, kept, shift):
         return None
     # The target is not read or written anywhere else inside the scope, nor read into it
     if any(isinstance(n, nodes.AccessNode) and n.data == target.data for n in inner):
@@ -159,8 +213,26 @@ def restatable(state: SDFGState, found: ScopeCopy, inner: set[nodes.Node]) -> bo
     return True
 
 
+def drop_copy_map(state: SDFGState, found: ScopeCopy) -> None:
+    """Replace the copy map of ``found`` by the edge it stands for: the transient straight into ``found.exit``."""
+    copy_exit = state.exit_node(found.copy_entry)
+    into_exit = state.out_edges(copy_exit)[0]
+    found.edge = state.add_edge(
+        found.edge.src,
+        found.edge.src_conn,
+        found.exit,
+        into_exit.dst_conn,
+        Memlet(data=found.target.data, subset=found.subset),
+    )
+    tasklet = next(n for n in state.scope_children()[found.copy_entry] if isinstance(n, nodes.Tasklet))
+    state.remove_nodes_from([found.copy_entry, tasklet, copy_exit])
+    found.copy_entry = None
+
+
 def write_through(state: SDFGState, sdfg: SDFG, found: ScopeCopy) -> None:
     """Replace the transient by the target slice inside the scope of ``found.exit``."""
+    if found.copy_entry is not None:
+        drop_copy_map(state, found)
     entry = state.entry_node(found.exit)
     inner = set(state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes())
     target = found.target.data
