@@ -54,6 +54,7 @@ from dace.transformation.passes.canonicalize.expand_constant_tables import Expan
 from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
 from dace.transformation.passes.canonicalize.fill_through_copies import FillThroughCopies
+from dace.transformation.passes.canonicalize.fold_identity_seed import FoldIdentitySeedIntoReduce
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.forward_copy_maps import ForwardCopyMaps
 from dace.transformation.passes.canonicalize.forward_offset_copies import ForwardOffsetCopies
@@ -303,6 +304,8 @@ class StructuralCleanup(ppl.Pass):
             SymbolDedup(),
             FoldScalarReadCopies(),
             walk_fuse,
+            # Fused into one state, a reduction seeded with its identity holds the identity itself
+            FoldIdentitySeedIntoReduce(),
             EmptyStateElimination(),
             DeadStateEliminationEverywhere(),
             RedundantOrderingEdgeElimination(),
