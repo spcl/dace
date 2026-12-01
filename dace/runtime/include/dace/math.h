@@ -1,4 +1,4 @@
-// Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 #ifndef __DACE_MATH_H
 #define __DACE_MATH_H
 
@@ -107,7 +107,7 @@ static DACE_CONSTEXPR DACE_HDFI int iround(const T& a) {
 }
 
 template <typename T, typename T2, std::enable_if_t<std::is_integral<T>::value && std::is_integral<T2>::value>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI T int_ceil(const T& numerator, const T2& denominator) {
+static DACE_CONSTEXPR DACE_HDFI T int_ceil(T numerator, T2 denominator) {
   // Quotient plus one when the remainder points the way of the exact quotient: no ``numerator + denominator``
   // sum to overflow (a grid split by INT_MAX), and the ceiling of a negative quotient too.
   return numerator / denominator +
@@ -115,7 +115,7 @@ static DACE_CONSTEXPR DACE_HDFI T int_ceil(const T& numerator, const T2& denomin
 }
 
 template <typename T, typename T2, std::enable_if_t<!(std::is_integral<T>::value && std::is_integral<T2>::value)>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI T int_ceil(const T& numerator, const T2& denominator) {
+static DACE_CONSTEXPR DACE_HDFI T int_ceil(T numerator, T2 denominator) {
   return (numerator + denominator - 1) / denominator;
 }
 
@@ -126,7 +126,7 @@ static DACE_HDFI float ceiling(float /*arg*/) { return FLT_MAX; }
 static DACE_HDFI double ceiling(double /*arg*/) { return DBL_MAX; }
 
 template <typename T, typename T2>
-static DACE_CONSTEXPR DACE_HDFI T int_floor(const T& numerator, const T2& denominator) {
+static DACE_CONSTEXPR DACE_HDFI T int_floor(T numerator, T2 denominator) {
   return numerator / denominator;
 }
 
@@ -413,7 +413,7 @@ static_assert(std::is_same_v<std::common_type_t<dace::float16, dace::float16>, d
 // Computes integer floor, rounding the remainder towards negative infinity.
 // https://stackoverflow.com/a/39304947
 template <typename T, std::enable_if_t<std::is_integral<T>::value && std::is_signed<T>::value>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI T int_floor_ni(const T& numerator, const T& denominator) {
+static DACE_CONSTEXPR DACE_HDFI T int_floor_ni(T numerator, T denominator) {
   // Not std::div: it is host-only, and nvcc silently drops it from device code.
   const T quotient = numerator / denominator;
   const T remainder = numerator % denominator;
@@ -421,7 +421,7 @@ static DACE_CONSTEXPR DACE_HDFI T int_floor_ni(const T& numerator, const T& deno
   return quotient - corr;
 }
 template <typename T, std::enable_if_t<std::is_integral<T>::value && std::is_unsigned<T>::value>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI T int_floor_ni(const T& numerator, const T& denominator) {
+static DACE_CONSTEXPR DACE_HDFI T int_floor_ni(T numerator, T denominator) {
   T quotient = numerator / denominator;
   T remainder = numerator % denominator;
   T corr = (remainder != 0 && ((remainder < 0) != (denominator < 0)));
@@ -433,7 +433,7 @@ static DACE_CONSTEXPR DACE_HDFI T int_floor_ni(const T& numerator, const T& deno
 // Integers never trap: ``x // 0`` and ``x % 0`` are 0, and ``MIN // -1`` wraps to ``MIN`` with
 // remainder 0, as NumPy answers.
 template <typename T, std::enable_if_t<std::is_integral<T>::value>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI void py_divmod(const T& numerator, const T& denominator, T& quotient, T& remainder) {
+static DACE_CONSTEXPR DACE_HDFI void py_divmod(T numerator, T denominator, T& quotient, T& remainder) {
   if (denominator == 0) {
     quotient = 0;
     remainder = 0;
@@ -462,7 +462,7 @@ static DACE_CONSTEXPR DACE_HDFI void py_divmod(const T& numerator, const T& deno
 // quotient is recovered from it and snapped to an integer. ``floor(a / b)`` is not: the division
 // rounds first (``1.0 // 0.1`` would be 10, ``5 % inf`` nan, ``1e300 % 7`` off by 1e283).
 template <typename T, std::enable_if_t<std::is_floating_point<T>::value>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI void py_divmod(const T& numerator, const T& denominator, T& quotient, T& remainder) {
+static DACE_CONSTEXPR DACE_HDFI void py_divmod(T numerator, T denominator, T& quotient, T& remainder) {
   // Divided before any comparison: under -fno-signed-zeros GCC substitutes +0 for a divisor known
   // to equal zero, so ``-5 // -0.`` would give -inf.
   const T ratio = numerator / denominator;
@@ -488,7 +488,7 @@ static DACE_CONSTEXPR DACE_HDFI void py_divmod(const T& numerator, const T& deno
 
 // Computes Python floor division (also NumPy floor_divide)
 template <typename T, std::enable_if_t<std::is_arithmetic<T>::value>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI T py_floor(const T& numerator, const T& denominator) {
+static DACE_CONSTEXPR DACE_HDFI T py_floor(T numerator, T denominator) {
   T quotient = 0;
   T remainder = 0;
   py_divmod(numerator, denominator, quotient, remainder);
@@ -525,7 +525,7 @@ static DACE_CONSTEXPR DACE_HDFI std::complex<double> np_float_pow(const std::com
 // NOTE: This is different than Python math.remainder and C remainder,
 // which are equaivalent to the IEEE remainder: num - round(num / den) * den
 template <typename T, std::enable_if_t<std::is_arithmetic<T>::value>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI T py_mod(const T& numerator, const T& denominator) {
+static DACE_CONSTEXPR DACE_HDFI T py_mod(T numerator, T denominator) {
   T quotient = 0;
   T remainder = 0;
   py_divmod(numerator, denominator, quotient, remainder);
@@ -546,11 +546,11 @@ static DACE_CONSTEXPR DACE_HDFI auto py_mod(const T1& numerator, const T2& denom
 
 // C modulus (CMod): truncating.
 template<typename T, std::enable_if_t<std::is_integral<T>::value>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI T c_mod(const T& numerator, const T& denominator) {
+static DACE_CONSTEXPR DACE_HDFI T c_mod(T numerator, T denominator) {
     return numerator % denominator;
 }
 template<typename T, std::enable_if_t<std::is_floating_point<T>::value>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI T c_mod(const T& numerator, const T& denominator) {
+static DACE_CONSTEXPR DACE_HDFI T c_mod(T numerator, T denominator) {
     return (T)std::fmod(numerator, denominator);
 }
 template<typename T1, typename T2, std::enable_if_t<!std::is_same<T1, T2>::value>* = nullptr>
@@ -573,18 +573,18 @@ static DACE_CONSTEXPR DACE_HDFI auto ftn_modulo(const T1& numerator, const T2& d
 
 // Computes C/C++ divmod (std::div)
 template <typename T, std::enable_if_t<std::is_integral<T>::value && std::is_signed<T>::value>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI void cpp_divmod(const T& numerator, const T& denominator, T& quotient, T& remainder) {
+static DACE_CONSTEXPR DACE_HDFI void cpp_divmod(T numerator, T denominator, T& quotient, T& remainder) {
   auto divresult = std::div(numerator, denominator);
   quotient = (T)divresult.quot;
   remainder = (T)divresult.rem;
 }
 template <typename T, std::enable_if_t<std::is_integral<T>::value && std::is_unsigned<T>::value>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI void cpp_divmod(const T& numerator, const T& denominator, T& quotient, T& remainder) {
+static DACE_CONSTEXPR DACE_HDFI void cpp_divmod(T numerator, T denominator, T& quotient, T& remainder) {
   quotient = numerator / denominator;
   remainder = numerator % denominator;
 }
 template <typename T, std::enable_if_t<std::is_floating_point<T>::value>* = nullptr>
-static DACE_CONSTEXPR DACE_HDFI void cpp_divmod(const T& numerator, const T& denominator, T& quotient, T& remainder) {
+static DACE_CONSTEXPR DACE_HDFI void cpp_divmod(T numerator, T denominator, T& quotient, T& remainder) {
   quotient = (T)std::floor(numerator / denominator);
   remainder = (T)std::fmod(numerator, denominator);
 }
