@@ -20,8 +20,8 @@ running it several times changes nothing. A tasklet that updates a shared contai
 (``b[i] -= s``, lu's ``A[i, j] -= s``) would apply once per lane, so it runs on lane 0 alone, between
 two ``__syncthreads()`` every lane reaches: the first keeps lane 0 from writing what other lanes still
 read, the second publishes the write. A kernel is left alone when its body outside the strided maps
-accumulates (a write-conflict-resolved memlet), holds a library node (its own lowering may need the
-block), when a strided map leaves a lane-private container other code reads afterwards (each lane
+accumulates (a write-conflict-resolved memlet other than an idempotent max, min, and, or), holds a library
+node (its own lowering may need the block), when a strided map leaves a lane-private container other code reads afterwards (each lane
 would hold only its own share of it), or when code outside the strided maps fills a per-thread buffer of
 runtime size (each lane would allocate and fill all of it).
 """
@@ -33,6 +33,7 @@ from ordered_set import OrderedSet
 from dace import SDFG, Memlet, SDFGState, cpf_lowering, data, dtypes, properties
 from dace import graphlib as nx
 from dace.cpf_lowering import LoopClass, Reason, reason_of
+from dace.frontend import operations
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.optionals import required
 from dace.sdfg import nodes
@@ -73,6 +74,16 @@ def lane_strided_hint(state: SDFGState, entry: nodes.MapEntry, spread: str = LAN
     spread += LANE_PARTIALS if reason_of(first[len(LoopClass.PARALLEL.prefix) :]) is Reason.REDUCTION else ""
     return f"{first}{cpf_lowering.SPREAD_OVER_THREADS}{spread}{newline}{notes}"
 
+
+#: Reductions that applying again with the same operand leaves unchanged.
+IDEMPOTENT_REDUCTIONS = (
+    dtypes.ReductionType.Min,
+    dtypes.ReductionType.Max,
+    dtypes.ReductionType.Logical_And,
+    dtypes.ReductionType.Logical_Or,
+    dtypes.ReductionType.Bitwise_And,
+    dtypes.ReductionType.Bitwise_Or,
+)
 
 #: Storage whose containers each lane holds its own copy of.
 LANE_PRIVATE_STORAGE = (dtypes.StorageType.Register, dtypes.StorageType.Default)
@@ -297,9 +308,13 @@ def updates_shared(node: nodes.Tasklet, state: SDFGState, private: LanePrivate) 
 def accumulates_outside(state: SDFGState, edges, skipped: set[nodes.Node]) -> bool:
     """Whether a write-conflict-resolved edge leaves a node outside the strided maps: every lane would add.
     In canonical form a WCR is ``tasklet -wcr-> MapExit* -wcr-> access node``, so a map exit only relays
-    the tasklet's write (checked where the tasklet is); any other source accumulates here."""
+    the tasklet's write (checked where the tasklet is); any other source accumulates here. An idempotent
+    reduction (``max``, ``min``, logical or bitwise ``and``/``or``) is not one: once per lane is once."""
     return any(
-        edge.data.wcr is not None and edge.src not in skipped and not isinstance(edge.src, nodes.MapExit)
+        edge.data.wcr is not None
+        and edge.src not in skipped
+        and not isinstance(edge.src, nodes.MapExit)
+        and operations.detect_reduction_type(edge.data.wcr) not in IDEMPOTENT_REDUCTIONS
         for edge in edges
     )
 

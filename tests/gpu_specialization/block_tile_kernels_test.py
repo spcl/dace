@@ -176,6 +176,28 @@ def blocked_columns(A: dace.float64[NB, M, N], B: dace.float64[NB, M, N]):
         B[jb, jk, jc] = 2.0 * A[jb, jk, jc]
 
 
+@dace.program
+def clip_levels(
+    w: dace.float64[K, N], d: dace.float64[K, N], clip: dace.int32[K, N], lev: dace.int32[K], vmax: dace.float64[1]
+):
+    """ICON velocity_tendencies' CFL clipping: a level loop that counts the clipped columns, then flags the level,
+    folds the largest CFL number into ``vmax`` and clips ``w``."""
+    for k in range(K):
+        count = 0
+        for j in range(N):
+            clip[k, j] = abs(w[k, j]) > 0.5 * d[k, j]
+            if clip[k, j] != 0:
+                count = count + 1
+        if count > 0:
+            for j in range(N):
+                if clip[k, j] != 0:
+                    lev[k] = 1
+                    v = w[k, j] / d[k, j]
+                    vmax[0] = max(vmax[0], abs(v))
+                    if v > 0.85:
+                        w[k, j] = 0.85 * d[k, j]
+
+
 def canonical_gpu(program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     canonicalize(sdfg, target="gpu")
@@ -307,6 +329,33 @@ def test_a_body_that_accumulates_outside_the_inner_map_keeps_one_thread_per_iter
     """Every lane runs what lies outside the strided maps; ``total += s`` there would add ``s`` once per lane."""
     sdfg = canonical_gpu(accumulate_outside)
     assert not maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
+
+
+# Reproducer: VT's cfl_clipping level kernel walked every column of its level in one thread
+def test_a_maximum_folded_outside_the_inner_maps_still_tiles_the_kernel():
+    """``vmax = max(vmax, row max)`` once per lane is once: a max (min, and, or) is idempotent."""
+    sdfg = canonical_gpu(clip_levels)
+    assert len(maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)) == 1
+
+
+@pytest.mark.gpu
+def test_a_maximum_folded_outside_the_inner_maps_matches_numpy():
+    cupy = pytest.importorskip("cupy")
+    rng = np.random.default_rng(7)
+    k, n = 37, 600
+    w, d = rng.uniform(-1.0, 1.0, (k, n)), rng.uniform(0.5, 2.0, (k, n))
+    w[3] = 0.0
+    clip = np.abs(w) > 0.5 * d
+    v = w / d
+    expected_w = np.where(clip & (v > 0.85), 0.85 * d, w)
+    clip_d, lev, vmax, w_d = cupy.zeros((k, n), np.int32), cupy.zeros(k, np.int32), cupy.zeros(1), cupy.asarray(w)
+
+    canonical_gpu(clip_levels)(w=w_d, d=cupy.asarray(d), clip=clip_d, lev=lev, vmax=vmax, K=k, N=n)
+
+    np.testing.assert_array_equal(cupy.asnumpy(clip_d), clip.astype(np.int32))
+    np.testing.assert_array_equal(cupy.asnumpy(lev), clip.any(axis=1).astype(np.int32))
+    np.testing.assert_allclose(cupy.asnumpy(vmax)[0], np.abs(v[clip]).max())
+    np.testing.assert_allclose(cupy.asnumpy(w_d), expected_w)
 
 
 def test_a_per_thread_scratch_read_after_the_inner_map_keeps_one_thread_per_iteration():
@@ -543,6 +592,8 @@ if __name__ == "__main__":
     test_a_dot_over_a_gathered_row_fuses_into_one_block_reduction()
     test_an_in_place_update_outside_the_inner_map_runs_on_lane_zero_between_barriers()
     test_a_body_that_accumulates_outside_the_inner_map_keeps_one_thread_per_iteration()
+    test_a_maximum_folded_outside_the_inner_maps_still_tiles_the_kernel()
+    test_a_maximum_folded_outside_the_inner_maps_matches_numpy()
     test_a_per_thread_scratch_read_after_the_inner_map_keeps_one_thread_per_iteration()
     test_a_per_thread_buffer_filled_outside_the_inner_map_keeps_one_thread_per_iteration()
     test_a_per_thread_buffer_only_the_inner_map_writes_is_strided_across_the_lanes()
