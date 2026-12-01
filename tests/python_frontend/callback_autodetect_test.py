@@ -1135,27 +1135,23 @@ def test_nested_callback_with_nested_arraylike_object():
     assert test
 
 
-seen_steps = []
+def test_symbol_arguments_reach_a_callback():
+    seen = []
 
-
-@dace_inhibitor
-def record_step(step):
-    seen_steps.append(int(step))
-
-
-def test_callback_takes_a_loop_symbol():
-    """Reproducer: a loop symbol or symbolic expression passed to a callback crashed the parse."""
+    @dace_inhibitor
+    def record(value):
+        seen.append(value)
 
     @dace.program
-    def callback_with_loop_symbols(A: dace.float32[20, 20], steps_count: int = 10):
-        for step in dace.nounroll(range(steps_count)):
-            record_step(step)
-        for i in range(steps_count):
-            record_step(i + 1)
+    def symbol_callback(a: dace.float64[N]):
+        for i in range(2):
+            record(i)
+        record(N)
+        record(N + 1)
 
-    seen_steps.clear()
-    callback_with_loop_symbols(np.zeros((20, 20), dtype=np.float32), 3)
-    assert seen_steps == [0, 1, 2, 1, 2, 3]
+    with pytest.warns(match="Automatically creating callback"):
+        symbol_callback(np.zeros(4))
+    assert seen == [0, 1, 4, 5]
 
 
 if __name__ == "__main__":
@@ -1206,4 +1202,4 @@ if __name__ == "__main__":
     test_callback_with_arraylike_object()
     test_callback_with_arraylike_object_typehints()
     test_nested_callback_with_nested_arraylike_object()
-    test_callback_takes_a_loop_symbol()
+    test_symbol_arguments_reach_a_callback()
