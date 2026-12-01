@@ -4722,6 +4722,26 @@ def test_a_read_node_only_the_first_map_ordered_stays_after_the_fused_map():
     assert np.allclose(ref["z"], res["z"]) and np.allclose(ref["b"], res["b"])
 
 
+@dace.program
+def last_value_of_a_constant_loop(a: dace.float64[20, 3], b: dace.float64[20], t: dace.float64[20]):
+    for i in dace.map[0:20]:
+        for k in range(3):
+            t[i] = a[i, k] * 2.0
+    for i in dace.map[0:20]:
+        b[i] = t[i] + 1.0
+
+
+# Reproducer: a nested SDFG producer whose write sits in a loop that runs three times did not count as defining the
+#  shared intermediate, so its consumer never fused (velocity's three-neighbour accumulation, ``for k in range(3)``)
+def test_a_write_in_a_loop_that_always_runs_defines_the_intermediate():
+    sdfg = last_value_of_a_constant_loop.to_sdfg(simplify=True)
+    assert sdfg.apply_transformations_repeated(MapFusionVertical) == 1
+    rng = np.random.default_rng(0)
+    a, b, t = rng.random((20, 3)), np.zeros(20), np.zeros(20)
+    sdfg(a=a, b=b, t=t)
+    assert np.allclose(t, a[:, 2] * 2.0) and np.allclose(b, a[:, 2] * 2.0 + 1.0)
+
+
 if __name__ == "__main__":
     test_map_fusion_refuses_a_nested_producer_updating_the_whole_intermediate_in_place()
     test_fusion_intrinsic_memlet_direction()
@@ -4798,3 +4818,4 @@ if __name__ == "__main__":
     test_an_ordering_edge_into_a_node_another_reader_shares_keeps_that_reader_after_the_fused_map()
     test_a_node_only_the_first_map_ordered_stays_in_the_enclosing_scope()
     test_a_read_node_only_the_first_map_ordered_stays_after_the_fused_map()
+    test_a_write_in_a_loop_that_always_runs_defines_the_intermediate()

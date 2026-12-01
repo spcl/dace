@@ -15,7 +15,7 @@ from dace import graphlib as nx
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes, propagation
 from dace.sdfg.analysis import cfg as cfg_analysis
-from dace.sdfg.state import LoopRegion, ReturnBlock, SymbolResolver
+from dace.sdfg.state import BreakBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock, SymbolResolver
 from dace.sdfg.type_inference import infer_expr_type
 from dace.transformation import helpers
 from dace.transformation.dataflow import map_fusion_helper as mfhelper
@@ -3209,33 +3209,61 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         A write only proves that a container is defined if that write really happens. A write
         inside a `ConditionalBlock` branch does not happen when the other branch is taken, and
         one inside a `LoopRegion` does not happen when the loop runs zero times, so neither may
-        be used as evidence. The criterion here is deliberately crude but sound: a state
-        qualifies only if it is a direct node of the SDFG's root region -- so that no
-        `ConditionalBlock` and no `LoopRegion` encloses it -- and it dominates every sink of
-        that root region, so that no interstate branch can reach the end of the SDFG around it.
-        A `ReturnBlock` anywhere disqualifies the whole SDFG, because a return nested inside a
-        region leaves before any later root level state runs. False refusals are acceptable
-        here, false accepts are not.
+        be used as evidence. A state qualifies if it dominates every sink of its region and that
+        region is the SDFG's root, or the body of a qualifying loop that provably runs at least
+        once (`runs_at_least_once`). A `ReturnBlock` anywhere disqualifies the whole SDFG,
+        because a return nested inside a region leaves before any later state runs. False
+        refusals are acceptable here, false accepts are not.
 
         :param inner_sdfg: The SDFG whose unconditionally executed states are wanted.
         """
         if any(isinstance(block, ReturnBlock) for block in inner_sdfg.all_control_flow_blocks()):
             return []
-        root_blocks = inner_sdfg.nodes()
+        return MapFusionVertical.always_reached_states(inner_sdfg)
 
-        # The single state body, by far the common case, needs no dominator computation.
+    @staticmethod
+    def always_reached_states(region: ControlFlowRegion) -> list[SDFGState]:
+        """The states of ``region`` that every pass through it reaches, entering the loops that run at least once."""
+        root_blocks = region.nodes()
         if len(root_blocks) == 1:
-            return [root_blocks[0]] if isinstance(root_blocks[0], SDFGState) else []
+            reached = root_blocks
+        else:
+            sinks = [block for block in root_blocks if region.out_degree(block) == 0]
+            if len(sinks) == 0:
+                return []
+            all_dominators = cfg_analysis.all_dominators(region)
+            reached = [
+                block for block in root_blocks if all(block is sink or block in all_dominators[sink] for sink in sinks)
+            ]
+        states: list[SDFGState] = []
+        for block in reached:
+            if isinstance(block, SDFGState):
+                states.append(block)
+            elif isinstance(block, LoopRegion) and MapFusionVertical.runs_at_least_once(block):
+                states += MapFusionVertical.always_reached_states(block)
+        return states
 
-        sinks = [block for block in root_blocks if inner_sdfg.out_degree(block) == 0]
-        if len(sinks) == 0:
-            return []
-        all_dominators = cfg_analysis.all_dominators(inner_sdfg)
-        return [
-            block
-            for block in root_blocks
-            if isinstance(block, SDFGState) and all(block is sink or block in all_dominators[sink] for sink in sinks)
+    @staticmethod
+    def runs_at_least_once(loop: LoopRegion) -> bool:
+        """Whether ``loop`` provably runs its body at least once on every entry: constant bounds a positive stride
+        reaches, and no break or continue inside (velocity's three-neighbour accumulation, ``for k in range(3)``)."""
+        from dace.transformation.passes.analysis import loop_analysis  # Avoid import cycle
+
+        if any(isinstance(block, (BreakBlock, ContinueBlock)) for block in loop.all_control_flow_blocks()):
+            return False
+        bounds = [
+            symbolic.simplify(bound)
+            for bound in (
+                loop_analysis.get_init_assignment(loop),
+                loop_analysis.get_loop_end(loop),
+                loop_analysis.get_loop_stride(loop),
+            )
+            if bound is not None
         ]
+        if len(bounds) != 3 or not all(bound.is_Integer for bound in bounds):
+            return False
+        begin, end, stride = (int(bound) for bound in bounds)
+        return stride > 0 and begin <= end
 
     def _updated_inner_strides_of_nested_sdfg(
         self,
