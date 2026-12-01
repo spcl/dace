@@ -6328,7 +6328,7 @@ class ProgramVisitor(ExtNodeVisitor):
 
         # Consider array dims (rhs expression)
         has_array_indirection = False
-        for dim, arrname in expr.arrdims.items():
+        for arrname in expr.arrdims.values():
             # Boolean arrays only allowed as lhs
             if isinstance(arrname, str) and self.sdfg.arrays[arrname].dtype == dtypes.bool:
                 raise IndexError(
