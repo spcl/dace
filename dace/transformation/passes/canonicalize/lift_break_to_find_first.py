@@ -222,6 +222,20 @@ def never_holds(
     return False
 
 
+SAFE_PREDICATE_CALLS = frozenset({"abs", "fabs", "min", "max", "sqrt", "sin", "cos", "exp", "log", "floor", "ceil"})
+DIV_PREDICATE_CALLS = frozenset({"int_floor", "int_ceil", "CMod", "FtnMod", "PyMod", "py_mod"})
+
+
+def is_nonzero_constant(node: ast.expr) -> bool:
+    """Whether ``node`` is a numeric literal constant other than zero."""
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+        and node.value != 0
+    )
+
+
 class PredicateBuilder(ast.NodeTransformer):
     """Rewrites the test over the loop's symbols into a Python predicate over FindFirst's connectors."""
 
@@ -252,9 +266,21 @@ class PredicateBuilder(ast.NodeTransformer):
         return node
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.expr:
-        # The search tests indices past the hit, where a divisor read from data may be zero and trap.
-        if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and not isinstance(node.right, ast.Constant):
-            raise ValueError("the test divides by a value that is not a constant")
+        # The search tests indices past the hit, where a divisor read from data or zero may trap.
+        if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and not is_nonzero_constant(node.right):
+            raise ValueError("the test divides by a value that is not a nonzero constant")
+        return self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> ast.expr:
+        name = node.func.id if isinstance(node.func, ast.Name) else (
+            node.func.attr if isinstance(node.func, ast.Attribute) else ""
+        )
+        if name in DIV_PREDICATE_CALLS:
+            if len(node.args) != 2 or not is_nonzero_constant(node.args[1]):
+                raise ValueError(f"the test calls {name} with a non-constant or zero divisor")
+            return self.generic_visit(node)
+        if name not in SAFE_PREDICATE_CALLS:
+            raise ValueError(f"the test calls {name or ast.unparse(node.func)}, which is not proven trap-free")
         return self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> ast.expr:

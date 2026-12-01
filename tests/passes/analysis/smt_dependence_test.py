@@ -311,6 +311,22 @@ def test_an_unknown_function_is_the_same_value_for_the_same_arguments():
     assert smt_dependence.prove_injective_write(f(N) + I, "i", 0, N, 1) is True
 
 
+def test_uninterpreted_function_in_guard_never_emits_witness():
+    """An uninterpreted function inside a branch guard must abstain instead of fabricating a witness."""
+    opaque = sp.Function("opaque")
+    guard = ((sp.Gt(opaque(I), 0), True),)
+    witness = smt_dependence.find_conflict_witness(
+        first=(sp.Integer(0),),
+        second=(sp.Integer(0),),
+        outer=(),
+        first_iters=(("i", 0, N - 1, 1),),
+        second_iters=(("i", 0, N - 1, 1),),
+        sizes={"N"},
+        guards=(guard, guard),
+    )
+    assert witness is None
+
+
 if __name__ == "__main__":
     test_injective_writes_are_proven()
     test_colliding_write_is_refused()

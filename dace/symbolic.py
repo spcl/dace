@@ -2802,7 +2802,11 @@ def sympy_intdiv_fix(expr):
     # ``floor(sin(x))`` matches ``floor(e / b)`` with ``b = 1`` and becomes ``int_floor(sin(x), 1)``,
     # which prints as a division by one -- the rounding silently dropped (spcl/dace#2524).
     b = sympy.Wild(
-        "b", properties=[lambda k: (k.is_Symbol or k.is_Integer or isinstance(k, (int_ceil, int_floor))) and k != 1]
+        "b",
+        properties=[
+            lambda k: (k.is_Symbol or k.is_Integer or isinstance(k, (int_ceil, int_floor, sympy.Max, sympy.Min)))
+            and k != 1
+        ],
     )
     c = sympy.Wild("c")
     d = sympy.Wild("d")

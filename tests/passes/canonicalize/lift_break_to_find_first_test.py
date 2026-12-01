@@ -363,6 +363,26 @@ def test_a_record_that_is_not_last_wins_is_refused(program):
     assert result is None and not find_firsts(sdfg)
 
 
+def test_predicate_builder_rejects_zero_divisors_and_unsafe_calls():
+    """Zero constant divisors and unverified/trapping calls inside the exit predicate are rejected."""
+    import ast
+    from types import SimpleNamespace
+
+    from dace.transformation.passes.canonicalize.lift_break_to_find_first import PredicateBuilder
+
+    sdfg = dace.SDFG("pred_safety")
+    sdfg.add_array("a", [N], dace.int64)
+    sdfg.add_array("b", [N], dace.int64)
+    for bad_expr in ("a[i] // 0 > 1", "a[i] % 0 == 0", "CMod(a[i], b[i]) == 0", "int_floor(a[i], 0) > 0", "ext_fn(a[i]) > 0"):
+        stub = SimpleNamespace(inputs={}, reads={}, symbols=set())
+        builder = PredicateBuilder(sdfg, "i", {}, stub)
+        with pytest.raises(ValueError):
+            builder.visit(ast.parse(bad_expr, mode="eval").body)
+    ok_stub = SimpleNamespace(inputs={}, reads={}, symbols=set())
+    ok_builder = PredicateBuilder(sdfg, "i", {}, ok_stub)
+    ok_builder.visit(ast.parse("CMod(a[i], 4) == 0 and abs(a[i]) > 1", mode="eval").body)
+
+
 if __name__ == "__main__":
     test_capture_finds_the_first_hit_and_runs_the_effect_once(17)
     test_capture_finds_the_first_hit_and_runs_the_effect_once(0)

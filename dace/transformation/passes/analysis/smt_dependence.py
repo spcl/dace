@@ -742,6 +742,35 @@ IterRange = tuple[str, Any, Any, Any]
 Guard = tuple[tuple[sp.Basic, bool], ...]
 
 
+INTERPRETED_GUARD_FUNCTIONS = (
+    sp.Min,
+    sp.Max,
+    sp.Mod,
+    sp.Abs,
+    sp.floor,
+    sp.ceiling,
+    sp.Piecewise,
+    sp.ITE,
+    symbolic.int_floor,
+    symbolic.int_ceil,
+    symbolic.CMod,
+    symbolic.IfExpr,
+    symbolic.Subscript,
+)
+
+
+def is_interpreted_guard(expr: sp.Basic) -> bool:
+    """Whether ``expr`` uses only interpreted operations (no uninterpreted ``fn_*`` or symbolic power)."""
+    for fn in expr.atoms(sp.Function):
+        if isinstance(fn, INTERPRETED_GUARD_FUNCTIONS) or type(fn).__name__ == "py_mod":
+            continue
+        return False
+    for power in expr.atoms(sp.Pow):
+        if not (power.exp.is_Integer and int(power.exp) >= 0):
+            return False
+    return True
+
+
 def is_plain_index(expr: sp.Basic) -> bool:
     """Whether ``expr`` is integer arithmetic over symbols: no array read, no opaque function."""
     return not expr.atoms(sp.Indexed, symbolic.Subscript, sp.Function) - expr.atoms(sp.Min, sp.Max, sp.Mod)
@@ -867,7 +896,7 @@ def find_conflict_witness(
     conditions = [sp.sympify(term[0]) for guard in (*guards, *(kill[3] for kill in kills)) for term in guard]
     if not _HAS_Z3 or len(first) != len(second) or not admissible(exprs, allowed):
         return None
-    if any({s.name for s in e.free_symbols} - allowed for e in conditions):
+    if any({s.name for s in e.free_symbols} - allowed or not is_interpreted_guard(e) for e in conditions):
         return None
     params = sorted({s.name for e in exprs + conditions for s in e.free_symbols} - iterators - sizes)
     sym_cache: dict[str, Any] = {}

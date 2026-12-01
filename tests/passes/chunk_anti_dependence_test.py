@@ -500,3 +500,26 @@ def test_the_full_pipeline_reaches_the_seam_rewrite(prog, offset):
     got = a.copy()
     sdfg(a=got, b=b, N=n, **({"K": offset} if prog is _shift_sym else {}))
     assert np.array_equal(got, want)
+
+
+def test_chunk_stride_never_zero_and_tiny_n_safe():
+    """Chunk stride is at least ``offset`` even for ``offset == 1`` and ``N == 2`` (1-iteration loop) or ``N <= K``."""
+    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.cpu_specialization import cpu_specialize
+    from dace.transformation.passes.cpu_specialization.chunk_anti_dependence import ChunkAntiDependence
+
+    stride = ChunkAntiDependence()._chunk_stride(0, 1)
+    assert int(stride.subs({"__dace_num_threads": 4})) >= 1
+
+    sdfg = canonicalize(_shift.to_sdfg(simplify=True), validate=True, validate_all=False, target="cpu")
+    cpu_specialize(sdfg)
+    for n in (0, 1, 2, 3, 7):
+        rng = np.random.default_rng(19 + n)
+        a = rng.random(max(n, 2))
+        b = rng.random(max(n, 2))
+        want = a.copy()
+        for idx in range(max(0, n - 1)):
+            want[idx] = want[idx + 1] + b[idx]
+        got = a.copy()
+        sdfg(a=got, b=b, N=n)
+        assert np.array_equal(got, want)

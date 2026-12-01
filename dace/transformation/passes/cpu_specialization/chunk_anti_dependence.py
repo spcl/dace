@@ -324,11 +324,8 @@ class ChunkAntiDependence(ppl.Pass):
         """
         threads = symbolic.pystr_to_symbolic(symbolic.NUM_THREADS_SYMBOL)
         per_thread = symbolic.int_ceil(symbolic.pystr_to_symbolic(str(extent)), threads)
-        return (
-            per_thread
-            if offset == 1
-            else symbolic.pystr_to_symbolic(f"Max({symbolic.symstr(per_thread)}, {symbolic.symstr(offset)})")
-        )
+        # Always clamp by ``offset`` (>= 1) so empty/1-iteration loops (extent == 0) never yield stride 0.
+        return symbolic.pystr_to_symbolic(f"Max({symbolic.symstr(per_thread)}, {symbolic.symstr(offset)})")
 
     def _redirect_to_seam(
         self, state: SDFGState, snap: str, seam: str, slot, base, union: subsets.Range, outer_entry
@@ -434,9 +431,11 @@ class ChunkAntiDependence(ppl.Pass):
         ``hi + 1 + m`` is read by iteration ``hi + 1 + m - offset``, so only the cells of iterations at or past ``lo``
         are copied: a range shorter than ``offset`` (none at all when ``hi < lo``) reads fewer, and the rest lie
         outside the array. A map spells the possibly empty range."""
-        if isinstance(offset, int):
+        if isinstance(offset, int) and symbolic.provably_le(
+            as_expr(lo), as_expr(hi), symbolic.contract_facts(as_expr(lo), as_expr(hi))
+        ):
             # Cells ``hi + 1 .. hi + offset`` are the reads of the last ``offset`` iterations, in bounds whenever the
-            # loop runs: one copy, no map
+            # loop provably runs at least once: one copy, no map.
             row = [(last_row, last_row, 1)] + ([(0, offset - 1, 1)] if offset != 1 else [])
             trailing = Memlet(
                 data=arr, subset=subsets.Range([(hi + 1, hi + offset, 1)]), other_subset=subsets.Range(row)
@@ -464,11 +463,14 @@ class ChunkAntiDependence(ppl.Pass):
         # ``Range.size`` builds a sympy ``ceiling`` that never matches a fresh ``int_ceil``
         # (both print as ``int_ceil`` in C++, so this costs nothing downstream).
         gather = subsets.Range([(lo + offset, hi, chunk)])
-        nchunks = gather.num_elements()
-        if offset != 1:
-            # The chunk size is a ``Max`` here, and sympy's ``ceiling`` over it reaches C++ as an integer division that
-            # rounds down; ``int_ceil`` is the count the tiled chunk map runs.
-            nchunks = symbolic.int_ceil(as_expr(_diff(hi, lo + offset - 1)), chunk)
+        # ``offset == 1`` uses ``gather`` directly on a strided memlet edge, so its ``nchunks`` must match
+        # ``gather.num_elements()`` syntactically for SDFG validation (``sympy_intdiv_fix`` prints ``ceiling(e / Max(..))``
+        # as ``int_ceil``). For ``offset != 1``, a mapped tasklet iterates ``0:nchunks`` with ``Max(0, int_ceil(...))``.
+        nchunks = (
+            gather.num_elements()
+            if offset == 1
+            else sympy.Max(0, symbolic.int_ceil(as_expr(_diff(hi, lo + offset - 1)), chunk))
+        )
         # The seam is sized by the THREAD COUNT, not by the chunk count it happens to produce:
         # ``nchunks`` is ``int_ceil(E, int_ceil(E, T))``, which is never above ``T`` and equals it
         # for any extent worth chunking. Sizing on ``T`` keeps the allocation one slot per thread
