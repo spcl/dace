@@ -242,7 +242,9 @@ def test_fused_diamond_loses_the_duplicate_map_fusion_carrier():
         for e in state.edges()
         if isinstance(e.src, nodes.AccessNode) and isinstance(e.dst, nodes.AccessNode)
     ]
-    assert copy_edges, "reference should still hold the AccessNode->AccessNode copy"
+    # A one-element copy inside a map is a copy tasklet in the canonical form (OneElementCopiesToTasklets)
+    copy_tasklets = [n for n in _tasklets(reference) if n.startswith("copy___map_fusion_t")]
+    assert copy_edges or copy_tasklets, "reference should still hold the copy of the carrier"
 
     cleaned = _canonicalize(_fuse_diamond.to_sdfg(simplify=False), with_reclaim=True)
     assert len([n for n in _transients(cleaned) if n.startswith("__map_fusion_t")]) == 1, _transients(cleaned)
@@ -253,6 +255,7 @@ def test_fused_diamond_loses_the_duplicate_map_fusion_carrier():
         for e in state.edges()
         if isinstance(e.src, nodes.AccessNode) and isinstance(e.dst, nodes.AccessNode)
     ]
+    assert not [n for n in _tasklets(cleaned) if n.startswith("copy___map_fusion_t")], _tasklets(cleaned)
     # The reclaim is a pure removal: it must not cost the fusion the diamond earned.
     assert _maps(cleaned) == _maps(reference), "reclaiming must not change the map structure"
 
