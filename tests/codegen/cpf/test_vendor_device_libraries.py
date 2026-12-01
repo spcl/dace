@@ -3,6 +3,7 @@
 contractions (``TensorDot``, ``Einsum``) and transposes (``TensorTranspose``, ``Transpose``) to cuTENSOR / hipTensor,
 CSR products (``CSRMV``, ``CSRMM``) to cuSPARSE / hipSPARSE. A CUDA GPU with the library runs the unit."""
 
+import contextlib
 import ctypes
 import ctypes.util
 import pathlib
@@ -15,6 +16,7 @@ import pytest
 from scipy.sparse import random as sparse_random
 
 import dace
+from dace.codegen import common
 from dace.codegen.cpf import Rendering, render
 from dace.libraries.blas.nodes.einsum import Einsum
 from dace.libraries.linalg.environments.cutensor import cuTensor
@@ -22,6 +24,7 @@ from dace.libraries.linalg.environments.hiptensor import hipTensor
 from dace.libraries.sparse import CSRMM, CSRMV
 from tests.codegen.cpf.conftest import entry_argtypes, render_gpu
 from tests.codegen.cpf.test_emission_cuda import nvcc_library
+from tests.codegen.cpf.test_emission_hip import doitgen
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -139,15 +142,28 @@ def test_a_device_tensordot_renders_as_the_tensor_library(language: str, tmp_pat
     np.testing.assert_allclose(out["c"], np.tensordot(a, b, axes=([1, 2], [1, 0])), rtol=1e-12)
 
 
+def no_gpu_toolchain() -> str:
+    raise RuntimeError("no GPU toolchain on this host")
+
+
+@pytest.mark.parametrize("program", [device_tensordot, doitgen], ids=["tensordot", "einsum"])
+@pytest.mark.parametrize("toolchain", [True, False], ids=["toolchain", "no_toolchain"])
 @pytest.mark.parametrize("language", ["cuda", "hip"])
-def test_a_device_tensordot_renders_as_the_tensor_library_on_a_host_without_it(language: str):
+def test_a_device_tensordot_renders_as_the_tensor_library_on_a_host_without_it(language: str, toolchain: bool, program):
     # Reproducer: canonicalize listed the tensor library only where the rendering host had it, so on a host without
-    # it (CI) TTGT expanded the contraction into transposes and a GEMM before CPF could pick the library call
+    # it (CI) TTGT expanded the contraction into transposes and a GEMM before CPF could pick the library call; and
+    # on a host without a GPU toolchain (CI) the einsum lift took the GEMM path, as no backend named a tensor library
+    probe = (
+        contextlib.nullcontext()
+        if toolchain
+        else mock.patch.object(common, "probe_gpu_backend", side_effect=no_gpu_toolchain)
+    )
     with (
+        probe,
         mock.patch.object(cuTensor, "is_installed", return_value=False),
         mock.patch.object(hipTensor, "is_installed", return_value=False),
     ):
-        rendering = render_gpu(device_tensordot, f"cpf_tensordot_hostless_{language}", language=language)
+        rendering = render_gpu(program, f"cpf_{program.name}_hostless_{language}_{toolchain}", language=language)
     family = FAMILIES[language][0]
     assert f"{family}Contract(" in rendering.code, rendering.code
     assert rendering.libraries == (family,), rendering.libraries

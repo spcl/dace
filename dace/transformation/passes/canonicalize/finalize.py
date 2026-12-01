@@ -9,7 +9,7 @@ from collections.abc import Callable
 
 import sympy
 
-from dace import SDFG, dtypes, symbolic
+from dace import SDFG, config, dtypes, symbolic
 from dace import data as dt
 from dace.config import Config
 from dace.libraries.blas.environments import libxsmm, openblas
@@ -109,8 +109,17 @@ def canonicalize_fast_library_priority(device: dtypes.DeviceType) -> list[str]:
     """The fast implementations canonicalize selects, in ``find_fast_library``'s order (the two pipelines are compared
     column against column), restricted to the libraries installed on this host."""
     if device == dtypes.DeviceType.GPU:
-        # ``pure`` is auto_optimize's fallback, not a forced pick.
-        prio = [impl for impl in find_fast_library(device) if impl != "pure"]
+        from dace.codegen.common import get_gpu_backend  # Avoid an import cycle
+
+        # The canonical form does not depend on the host: one without a GPU toolchain takes the CUDA row, whose
+        # names the HIP dialect renders as hipBLAS/hipTensor.
+        try:
+            backend = get_gpu_backend()
+        except RuntimeError:
+            backend = "cuda"
+        with config.set_temporary("compiler", "cuda", "backend", value=backend):
+            # ``pure`` is auto_optimize's fallback, not a forced pick.
+            prio = [impl for impl in find_fast_library(device) if impl != "pure"]
         # The canonical form does not depend on the host it is made on: a device contraction is the backend's tensor
         # library call (the judge images ship it) even where this host lacks it, which only auto_optimize's own
         # builds gate on. Without it, TTGT expanded here and the CPF unit lost the one contraction call.
@@ -823,11 +832,17 @@ def finalize_for_target(sdfg: SDFG, target: str = "cpu", validate: bool = False,
     """
     if target not in TARGET_DEVICE:
         raise ValueError(f"target must be one of {sorted(TARGET_DEVICE)}; got {target!r}")
+    from dace.frontend.common.einsum import CANONICAL_TENSOR_LIBRARY  # Avoid an import cycle
+
     device = TARGET_DEVICE[target]
-    with equalized(sdfg):
-        if specialize and device == dtypes.DeviceType.CPU:
-            unroll_short_loops(sdfg)  # the GPU path ran it before its offload
-        finalize_stages(sdfg, device, specialize)
+    token = CANONICAL_TENSOR_LIBRARY.set(True)
+    try:
+        with equalized(sdfg):
+            if specialize and device == dtypes.DeviceType.CPU:
+                unroll_short_loops(sdfg)  # the GPU path ran it before its offload
+            finalize_stages(sdfg, device, specialize)
+    finally:
+        CANONICAL_TENSOR_LIBRARY.reset(token)
     if validate:
         assert_no_nested_parallel_maps(sdfg, device)
         sdfg.validate()
