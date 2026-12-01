@@ -480,6 +480,35 @@ def test_a_pair_inside_an_enclosing_map_fuses_like_a_top_level_one():
     assert np.allclose(b, 2.0 * (a[:, :, 4] + a[:, :, 7]))
 
 
+@dace.program
+def any_per_row(a: dace.float64[N, M], flag: dace.int32[N], unset: dace.int32[N]):
+    for i in range(N):
+        flag[i] = 0
+        unset[i] = 1
+        for j in range(M):
+            if a[i, j] > 0:
+                flag[i] = 1
+                unset[i] = 0
+
+
+def test_a_row_reset_fuses_with_the_collapsed_nest_that_accumulates_into_it():
+    """The ``i`` nest collapsed to ``[i, j]`` inside the fusion rounds before the reset of ``flag[i]`` (an argument,
+    not a transient) fused in, so the reset ran as a pass of its own. The consumer splits at ``i`` and the two fuse
+    side by side: one row map, the reset before the accumulation."""
+    sdfg = any_per_row.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True)
+    top = [
+        n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and parent.entry_node(n) is None
+    ]
+    assert len(top) == 1 and len(top[0].map.params) == 1, [n.map for n in top]
+    a = np.random.default_rng(0).normal(size=(50, 7)) - 1.2
+    flag, unset = np.full(50, 7, np.int32), np.full(50, 7, np.int32)
+    sdfg(a=a, flag=flag, unset=unset, N=50, M=7)
+    expected = (a > 0).any(axis=1)
+    np.testing.assert_array_equal(flag, expected.astype(np.int32))
+    np.testing.assert_array_equal(unset, (~expected).astype(np.int32))
+
+
 if __name__ == "__main__":
     test_a_producer_over_more_axes_fuses_as_an_inner_map()
     test_the_fused_map_drops_a_thread_block_sized_for_the_split_axes()
@@ -499,3 +528,4 @@ if __name__ == "__main__":
     test_a_tap_gather_canonicalizes_to_no_per_particle_buffer()
     test_the_fused_tap_gather_matches_numpy_on_the_gpu()
     test_a_pair_inside_an_enclosing_map_fuses_like_a_top_level_one()
+    test_a_row_reset_fuses_with_the_collapsed_nest_that_accumulates_into_it()

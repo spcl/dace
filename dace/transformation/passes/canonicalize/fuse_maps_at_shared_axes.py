@@ -1,6 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Fuse a producer map and a consumer map where one iterates over a subset of the other's axes, or where the producer
-reads no data and takes the consumer's missing axes (recomputed per consumer iteration, index arithmetic only)."""
+reads no data and takes the consumer's missing axes (recomputed per consumer iteration, index arithmetic only). A
+consumer over more axes than its producer, such as a nest collapsed to ``[i, j]`` before the reset of its row
+accumulator fused in, splits at the shared axes and fuses with it, side by side when it only accumulates into the
+producer's output."""
 
 from typing import Any
 
@@ -12,6 +15,7 @@ from dace.sdfg.sdfg import forget_all_facts
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_fusion_helper import index_pairs, same_range
+from dace.transformation.dataflow.map_fusion_horizontal import MapFusionHorizontal
 from dace.transformation.dataflow.map_fusion_vertical import MapFusionVertical
 from dace.transformation.passes import analysis as ap
 
@@ -97,8 +101,6 @@ def candidates(
     sdict = state.scope_dict()
     found = []
     for node in state.data_nodes():
-        if not node.desc(state.sdfg).transient:
-            continue
         scope = sdict[node]
         for ie in state.in_edges(node):
             if not isinstance(ie.src, nodes.MapExit):
@@ -292,6 +294,25 @@ class FuseMapsAtSharedAxes(ppl.Pass):
             fusion.apply(state, sdfg)
             forget_all_facts(sdfg)
             return None
+        # A consumer that only accumulates into the producer's output (``flag[i] = 0`` then ``flag[i] ||= ...``) reads
+        # nothing of it: the two maps fuse side by side, the write ordered before the accumulation in each iteration
+        if split_consumer:
+            horizontal = MapFusionHorizontal()
+            horizontal.setup_match(
+                sdfg,
+                state.parent_graph.cfg_id,
+                state.block_id,
+                {
+                    MapFusionHorizontal.first_parallel_map_entry: first,
+                    MapFusionHorizontal.second_parallel_map_entry: second,
+                },
+                0,
+                override=True,
+            )
+            if horizontal.can_be_applied(state, 0, sdfg):
+                horizontal.apply(state, sdfg)
+                forget_all_facts(sdfg)
+                return None
         merged, merged_exit = sdutil.merge_maps(state, outer, state.exit_node(outer), inner, state.exit_node(inner))
         for edge in state.in_edges(merged):
             edge.data = boundary.get(("in", edge.src, edge.src_conn, edge.dst_conn), edge.data)
