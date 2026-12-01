@@ -1031,6 +1031,31 @@ def test_a_node_written_before_and_after_the_isolated_node_takes_both_writes_in_
     assert np.allclose(P[1:9], D[1:9] + 2.0), "the write before the isolated node landed last"
 
 
+# Reproducer: an empty edge from a code node into a node written after the isolated node only orders that code node
+# first; taken for a write, it put a copy of the node into the pre state (cloudsc: zac_mask, tendency_loc_t wrong)
+def test_an_empty_edge_into_a_node_written_after_the_isolated_node_is_no_write_before_it():
+    sdfg = dace.SDFG("empty_edge_into_node_written_after_isolated")
+    for name in "ACDP":
+        sdfg.add_array(name, shape=(10,), dtype=dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    p = state.add_access("P")
+    first = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
+    state.add_edge(state.add_read("A"), None, first, "A", dace.Memlet("A[0:10]"))
+    d = state.add_access("D")
+    state.add_edge(first, "B", d, None, dace.Memlet("D[0:10]"))
+    state.add_nedge(first, p, dace.Memlet())
+    isolated = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
+    state.add_edge(d, None, isolated, "A", dace.Memlet("D[0:10]"))
+    c = state.add_access("C")
+    state.add_edge(isolated, "B", c, None, dace.Memlet("C[0:10]"))
+    second = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
+    state.add_edge(c, None, second, "A", dace.Memlet("C[0:10]"))
+    state.add_edge(second, "B", p, None, dace.Memlet("P[0:10]"))
+    sdfg.validate()
+
+    assert isolate_nested_sdfg(state, isolated, test_if_applicable=True) is False
+
+
 def test_an_ordering_edge_into_the_isolated_node_puts_its_source_in_the_pre_state():
     """An empty edge from a tasklet (the inliner's ordering node) into the isolated node refused the split: its
     source is no input, it only runs first."""

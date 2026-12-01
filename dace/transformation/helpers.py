@@ -1422,6 +1422,7 @@ def isolate_nested_sdfg(
                 if (
                     node in pre_nodes
                     and not isinstance(node, nodes.AccessNode)
+                    and not iedge.data.is_empty()
                     and iedge.data.wcr is None
                     and isinstance(pnode, nodes.AccessNode)
                     and not isinstance(pnode.desc(state.sdfg), data.View)
