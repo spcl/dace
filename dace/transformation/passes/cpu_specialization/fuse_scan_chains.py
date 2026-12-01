@@ -10,10 +10,11 @@ barrier publishes the block totals, and each thread rescans its block from its o
 cache. Measured on s323's scan (32M doubles, four x86 cores): 42 ms with the buffer, 27 ms fused.
 
 The producer must be a one-dimensional map whose body is a chain of single-assignment Python tasklets (through
-scalar temporaries) writing one element of the buffer per iteration; every input is a point read of an array the
-chain does not write. The buffer must have no reader but the scan and no writer but the map. The scan must be a
-unit-stride, single-chain ``+``, ``*``, ``min`` or ``max`` scan outside any parallel scope (one that takes its
-parallel expansion), and a ``min`` / ``max`` scan must carry a seed or an identity. Anything else is left as it is.
+scalar temporaries, which several chain tasklets may share) writing one element of the buffer per iteration; every
+input is a point read of an array the chain does not write. The buffer must have no reader but the scan and no
+writer but the map. The scan must be a unit-stride, single-chain ``+``, ``*``, ``min`` or ``max`` scan outside any
+parallel scope (one that takes its parallel expansion), and a ``min`` / ``max`` scan must carry a seed or an
+identity. Anything else is left as it is.
 """
 
 import ast
@@ -120,7 +121,11 @@ def compose(
             reads[name] = name
         elif isinstance(source, nodes.AccessNode) and sdfg.arrays[source.data].total_size == 1:
             writers = state.in_edges(source)
-            if len(writers) != 1 or not isinstance(writers[0].src, nodes.Tasklet) or state.out_degree(source) != 1:
+            if len(writers) != 1 or not isinstance(writers[0].src, nodes.Tasklet):
+                return None
+            # A temporary several chain tasklets read is recomputed per reader; the whole map is replaced, so a
+            # reader outside the chain must still lie in the map
+            if any(state.entry_node(read.dst) is not entry for read in state.out_edges(source)):
                 return None
             inner = compose(state, writers[0].src, param, position, entry, sdfg)
             if inner is None:

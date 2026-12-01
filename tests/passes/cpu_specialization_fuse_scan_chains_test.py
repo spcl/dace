@@ -18,9 +18,10 @@ from dace.transformation.passes.cpu_specialization.fuse_scan_chains import FuseS
 N = dace.symbol("N")
 
 
-def chain_sdfg(name: str, op: ScanOp, seeded: bool, buffer_readers: int = 1) -> dace.SDFG:
+def chain_sdfg(name: str, op: ScanOp, seeded: bool, buffer_readers: int = 1, shared_read: bool = False) -> dace.SDFG:
     """``b[1:N] = scan(c[i]*d[i] + c[i]*e[i] for i in 1:N)``, seeded with ``b[0]`` when ``seeded``; the producer is a
-    map of two tasklets through a scalar temporary writing ``tmp[i - 1]``, as LoopToScan leaves it."""
+    map of two tasklets through a scalar temporary writing ``tmp[i - 1]``, as LoopToScan leaves it. With
+    ``shared_read`` both tasklets read ``c[i]`` from one scalar copy, as MergeDuplicateReads leaves it."""
     sdfg = dace.SDFG(name)
     for array in "cdeb":
         sdfg.add_array(array, [N], dace.float64)
@@ -31,12 +32,21 @@ def chain_sdfg(name: str, op: ScanOp, seeded: bool, buffer_readers: int = 1) -> 
     mult = state.add_tasklet("mult", {"x", "y"}, {"z"}, "z = x * y")
     add = state.add_tasklet("add", {"p", "x", "w"}, {"z"}, "z = p + x * w")
     c, d, e = state.add_read("c"), state.add_read("d"), state.add_read("e")
-    state.add_memlet_path(c, entry, mult, dst_conn="x", memlet=dace.Memlet("c[i]"))
+    if shared_read:
+        sdfg.add_scalar("c_read", dace.float64, transient=True)
+        load = state.add_tasklet("read_c", {"__in"}, {"__out"}, "__out = __in")
+        state.add_memlet_path(c, entry, load, dst_conn="__in", memlet=dace.Memlet("c[i]"))
+        c_read = state.add_access("c_read")
+        state.add_edge(load, "__out", c_read, None, dace.Memlet("c_read[0]"))
+        state.add_edge(c_read, None, mult, "x", dace.Memlet("c_read[0]"))
+        state.add_edge(c_read, None, add, "x", dace.Memlet("c_read[0]"))
+    else:
+        state.add_memlet_path(c, entry, mult, dst_conn="x", memlet=dace.Memlet("c[i]"))
+        state.add_memlet_path(c, entry, add, dst_conn="x", memlet=dace.Memlet("c[i]"))
     state.add_memlet_path(d, entry, mult, dst_conn="y", memlet=dace.Memlet("d[i]"))
     prod = state.add_access("prod")
     state.add_edge(mult, "z", prod, None, dace.Memlet("prod[0]"))
     state.add_edge(prod, None, add, "p", dace.Memlet("prod[0]"))
-    state.add_memlet_path(c, entry, add, dst_conn="x", memlet=dace.Memlet("c[i]"))
     state.add_memlet_path(e, entry, add, dst_conn="w", memlet=dace.Memlet("e[i]"))
     tmp = state.add_access("tmp")
     state.add_memlet_path(add, exit_node, tmp, src_conn="z", memlet=dace.Memlet("tmp[i - 1]"))
@@ -79,6 +89,21 @@ def test_a_seeded_producer_chain_fuses_into_one_scan_over_several_tiles(op: Scan
     b[0] = 1.5
     sdfg(c=c, d=d, e=e, b=b, N=n)
     np.testing.assert_allclose(b, reference(c, d, e, 1.5, op), rtol=1e-9)
+
+
+def test_a_chain_sharing_one_merged_read_still_fuses():
+    """A scalar temporary two chain tasklets read (MergeDuplicateReads' one ``c[i]`` copy) blocked the fusion."""
+    sdfg = chain_sdfg("fuse_merged_read", ScanOp.SUM, seeded=True, shared_read=True)
+    assert FuseScanChains().apply_pass(sdfg, {}) == 1
+    assert not any(isinstance(n, Scan) for n, parent in sdfg.all_nodes_recursive())
+    sdfg.validate()
+    n = 1000
+    rng = np.random.default_rng(2)
+    c, d, e = (rng.uniform(0.5, 1.0, n) for seed in range(3))
+    b = np.zeros(n)
+    b[0] = 1.5
+    sdfg(c=c, d=d, e=e, b=b, N=n)
+    np.testing.assert_allclose(b, reference(c, d, e, 1.5, ScanOp.SUM), rtol=1e-9)
 
 
 def test_an_unseeded_min_scan_without_identity_is_left_alone():
