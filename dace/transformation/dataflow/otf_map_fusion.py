@@ -22,6 +22,17 @@ from dace.transformation.dataflow.local_storage import InLocalStorage, OutLocalS
 from dace.transformation.dataflow.stream_transient import AccumulateTransient
 
 
+def invariant_axes(consumer: nodes.Map, read: subsets.Subset) -> list[str]:
+    """The parameters of ``consumer`` over more than one iteration that ``read`` does not name: along each, every
+    iteration reads the same elements, which a fused producer would compute again."""
+    named = {str(symbol) for symbol in read.free_symbols}
+    return [
+        param
+        for param, extent in zip(consumer.params, consumer.range.size())
+        if param not in named and symbolic.simplify(extent) != 1
+    ]
+
+
 def read_elsewhere(sdfg: SDFG, access_node: nodes.AccessNode) -> bool:
     """Whether the data ``access_node`` holds is read other than through ``access_node``.
 
@@ -56,6 +67,14 @@ class OTFMapFusion(transformation.SingleStateTransformation):
         category="Parameters",
         desc="Recompute each element of a window the second map reads (a stencil read through a nested SDFG), one "
         "copy of the first map's content per element.",
+    )
+    recompute_invariants = Property(
+        dtype=bool,
+        default=True,
+        category="Parameters",
+        desc="Fuse a producer whose element the second map reads at every iteration of one of its axes (the read "
+        "names no parameter of that axis), recomputing that element along the axis. Off, an element computed once "
+        "per such axis (what loop-invariant code motion hoisted) stays computed once.",
     )
 
     @classmethod
@@ -217,6 +236,8 @@ class OTFMapFusion(transformation.SingleStateTransformation):
                     return False
 
             consume_subset = tuple(memlet.subset.ranges)
+            if not self.recompute_invariants and invariant_axes(self.second_map_entry.map, memlet.subset):
+                return False
 
             produce_memlet = produce_memlets[memlet.data]
             produce_subset = tuple(produce_memlet.subset.ranges)

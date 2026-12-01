@@ -90,20 +90,24 @@ def conflict(left: tuple[set[str], set[str]] | None, right: tuple[set[str], set[
     return bool(left[1] & right[0] or right[1] & left[0])
 
 
-def guards_nothing(state: SDFGState, edge: MultiConnectorEdge[Memlet], facts: StateFacts) -> bool:
-    """Whether removing the ordering ``edge`` unorders no two nodes whose accesses conflict."""
+def lost_conflicts(
+    state: SDFGState, edge: MultiConnectorEdge[Memlet], facts: StateFacts
+) -> list[tuple[nodes.Node, nodes.Node]] | None:
+    """The ``(before, after)`` pairs of conflicting nodes that only the ordering ``edge`` keeps ordered, or ``None``
+    when the edge also keeps an endpoint in the state or in its scope."""
     if state.degree(edge.src) < 2 or state.degree(edge.dst) < 2:
-        return False  # the edge is all that keeps an endpoint in the state
+        return None  # the edge is all that keeps an endpoint in the state
     scope = state.scope_dict()
     if (state.in_degree(edge.dst) == 1 and scope[edge.dst] is not None) or (
         state.out_degree(edge.src) == 1 and scope[edge.src] is not None
     ):
-        return False  # the edge is all that keeps an endpoint in its scope
+        return None  # the edge is all that keeps an endpoint in its scope
     order = list(nx.topological_sort(state.nx))
     index = {n: i for i, n in enumerate(order)}
     full, without = reach_bits(state, order, index, None), reach_bits(state, order, index, edge)
     after = full[edge.dst] | (1 << index[edge.dst])
     source_bit = 1 << index[edge.src]
+    pairs: list[tuple[nodes.Node, nodes.Node]] = []
     for before in order:
         if before is not edge.src and not full[before] & source_bit:
             continue
@@ -112,9 +116,14 @@ def guards_nothing(state: SDFGState, edge: MultiConnectorEdge[Memlet], facts: St
             low = lost & -lost
             node = order[low.bit_length() - 1]
             if conflict(facts.accesses(before), facts.accesses(node)):
-                return False
+                pairs.append((before, node))
             lost ^= low
-    return True
+    return pairs
+
+
+def guards_nothing(state: SDFGState, edge: MultiConnectorEdge[Memlet], facts: StateFacts) -> bool:
+    """Whether removing the ordering ``edge`` unorders no two nodes whose accesses conflict."""
+    return lost_conflicts(state, edge, facts) == []
 
 
 def own_access(state: SDFGState, node: nodes.NestedSDFG, access: nodes.AccessNode, outgoing: bool) -> list:

@@ -659,8 +659,12 @@ def expand_gathered_dots(sdfg: SDFG) -> int:
 def recompute_fuse_for_gpu(sdfg: SDFG) -> int:
     """Fuse producer->consumer map chains into one map recomputing each intermediate in registers (``OTFMapFusion`` to
     fixpoint): on the device the intermediates' global-memory round trips bound the time."""
-    # The offload validates once at its end.
-    return sdfg.apply_transformations_repeated(OTFMapFusion, validate=False, validate_all=False)
+    # The offload validates once at its end. A producer the consumer reads at every iteration of one of its axes
+    # stays a map of its own: fused, it would undo what loop-invariant code motion hoisted (QE ``addusxx_g``'s phase
+    # ``eigqts(na)``, a sine and a cosine per atom, recomputed by every thread of every species).
+    return sdfg.apply_transformations_repeated(
+        OTFMapFusion, options={"recompute_invariants": False}, validate=False, validate_all=False
+    )
 
 
 def unroll_short_loops(sdfg: SDFG) -> None:

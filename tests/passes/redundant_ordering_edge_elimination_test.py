@@ -36,14 +36,16 @@ def build_chain(name: str) -> tuple[dace.SDFG, SDFGState]:
     return sdfg, state
 
 
-def build_two_chains(name: str) -> tuple[dace.SDFG, SDFGState]:
-    """Two independent chains, ``A -> t1 -> B`` and ``C -> t2 -> D``, in one state."""
+def build_two_chains(name: str, side_effects: bool = True) -> tuple[dace.SDFG, SDFGState]:
+    """Two independent chains, ``A -> t1 -> B`` and ``C -> t2 -> D``, in one state. With ``side_effects`` the two
+    tasklets do more than their memlets say, so an order between them is the only thing keeping it."""
     sdfg = dace.SDFG(name)
     for arr in ("A", "B", "C", "D"):
         sdfg.add_array(arr, [1], dace.float64)
     state = sdfg.add_state("main", is_start_block=True)
     t1 = state.add_tasklet("t1", {"inp": None}, {"out": None}, "out = inp + 1.0")
     t2 = state.add_tasklet("t2", {"inp": None}, {"out": None}, "out = inp * 2.0")
+    t1.side_effects = t2.side_effects = side_effects
     state.add_edge(state.add_access("A"), None, t1, "inp", dace.Memlet("A[0]"))
     state.add_edge(t1, "out", state.add_access("B"), None, dace.Memlet("B[0]"))
     state.add_edge(state.add_access("C"), None, t2, "inp", dace.Memlet("C[0]"))
@@ -88,6 +90,16 @@ def test_only_path_ordering_edge_is_kept():
 
     assert RedundantOrderingEdgeElimination().apply_pass(sdfg, {}) is None
     assert any(e is ordering for e in state.edges())
+    sdfg.validate()
+
+
+def test_ordering_edge_that_guards_nothing_is_removed():
+    """Between tasklets that do only what their memlets say and share no data, an order guards nothing."""
+    sdfg, state = build_two_chains("roee_unguarding", side_effects=False)
+    ordering = state.add_nedge(tasklet_named(state, "t1"), tasklet_named(state, "t2"), dace.Memlet())
+
+    assert RedundantOrderingEdgeElimination().apply_pass(sdfg, {}) == 1
+    assert all(e is not ordering for e in state.edges())
     sdfg.validate()
 
 
@@ -230,7 +242,7 @@ def test_removed_node_leaves_one_order_hub_that_dissolves_once_implied():
     every pair, the pass removes the hub."""
     sdfg = dace.SDFG("order_hub_dissolves")
     state = sdfg.add_state("main", is_start_block=True)
-    a1, a2, c1, c2, mid = (state.add_tasklet(n, {}, {}, "") for n in ("a1", "a2", "c1", "c2", "mid"))
+    a1, a2, c1, c2, mid = (state.add_tasklet(n, {}, {}, "", side_effects=True) for n in ("a1", "a2", "c1", "c2", "mid"))
     for src, dst in ((a1, mid), (a2, mid), (mid, c1), (mid, c2)):
         state.add_nedge(src, dst, dace.Memlet())
     state.remove_node(mid)
@@ -279,6 +291,7 @@ def test_nested_sdfg_ordering_edges_that_guard_nothing_are_removed():
 if __name__ == "__main__":
     test_redundant_ordering_edge_is_removed()
     test_only_path_ordering_edge_is_kept()
+    test_ordering_edge_that_guards_nothing_is_removed()
     test_parallel_ordering_edges_keep_the_first_inserted()
     test_scope_edge_is_kept_and_scopes_are_unchanged()
     test_ordering_edge_that_is_the_scopes_only_link_is_kept()

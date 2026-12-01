@@ -18,12 +18,22 @@ query or ``compiler.cuda.device_*``), keeps the thread-block reduction and atomi
 Runs after the offload and before the block size is chosen, which then sees the owner axes alone.
 """
 
+import copy
 from typing import Any
 
 import sympy
 
 from dace import SDFG, dtypes, properties, symbolic
 from dace.frontend.operations import detect_reduction_type
+from dace.libraries.standard.block_reduce import (
+    BLOCK_COLLECTIVE_THREADS,
+    FOLDS,
+    add_block_lane_map,
+    block_allreduce_code,
+    block_redop,
+    stride_over_lanes,
+)
+from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation import helpers as xfh
@@ -114,6 +124,8 @@ class OwnerAxesToThreads(ppl.Pass):
         if too_few_owners(count, SymbolResolver().facts_at(state, kernel), limits):
             return False
         names = {e.data.data for e in state.in_edges(state.exit_node(kernel)) if e.data.wcr is not None}
+        facts = SymbolResolver().facts_at(state, kernel)
+        by_block = not scatters and wide_reduction(sizes, owners, facts) and single_elements(state, kernel)
         split_off_reduced_axes(state, kernel, owners, scatters)
         # One thread runs every update of its elements, through the reduced loop and the kernel's exit. Not the edges
         # out of the reduced loop's exit: marked, they would read as distinct per reduced iteration, which they are not
@@ -122,7 +134,105 @@ class OwnerAxesToThreads(ppl.Pass):
             reduced_exit = isinstance(edge.src, nodes.MapExit) and edge.src is not exit_node
             if edge.data.wcr is not None and edge.data.data in names and not reduced_exit:
                 edge.data.wcr_nonatomic = True
+        if by_block:
+            reduce_across_block(state, kernel)
         return True
+
+
+def wide_reduction(sizes: dict[str, Any], owners: set[str], facts: symbolic.Facts) -> bool:
+    """Whether a reduced axis may span more iterations than a block has threads: neither small nor a number below
+    :data:`~dace.libraries.standard.block_reduce.BLOCK_COLLECTIVE_THREADS`."""
+    for param, size in sizes.items():
+        if param in owners or symbolic.is_small_extent(size, facts):
+            continue
+        upper = symbolic.numeric_bounds(sympy.sympify(size))[1] if symbolic.issymbolic(size) else size
+        if upper is None or upper >= BLOCK_COLLECTIVE_THREADS:
+            return True
+    return False
+
+
+def single_elements(state: SDFGState, kernel: nodes.MapEntry) -> bool:
+    """Whether every accumulation out of ``kernel`` updates one element per owner iteration, at a static index."""
+    return all(
+        not e.data.dynamic and e.data.subset.num_elements() == 1
+        for e in state.in_edges(state.exit_node(kernel))
+        if e.data.wcr is not None
+    )
+
+
+def reduce_across_block(state: SDFGState, kernel: nodes.MapEntry) -> bool:
+    """Run the reduced loop of a split ``kernel`` (one register accumulator per output, the loop between them) on
+    the lanes of one block per owner iteration: each lane folds a strided share into its own accumulator, the block
+    folds the lanes' partials (``gpucub::BlockReduce``), and lane 0 adds the total to the owned element. The owner
+    axes become the blocks, so no two blocks update one element. ``False`` leaves ``kernel`` as split."""
+    exit_node = state.exit_node(kernel)
+    inner = [n for n in state.scope_children()[kernel] if isinstance(n, nodes.MapEntry)]
+    if len(inner) != 1:
+        return False
+    inner_exit = state.exit_node(inner[0])
+    results = [e for e in state.in_edges(exit_node) if e.data.wcr is not None]
+    sdfg = state.sdfg
+    for edge in results:
+        acc = edge.src
+        if not (
+            isinstance(acc, nodes.AccessNode)
+            and sdfg.arrays[acc.data].storage is dtypes.StorageType.Register
+            and any(e.src is inner_exit for e in state.in_edges(acc))
+        ):
+            return False
+    lanes, lanes_exit = add_block_lane_map(state, f"{kernel.map.label}_lanes")
+    route_into(state, kernel, lanes)
+    stride_over_lanes(state, inner[0])
+    for edge in results:
+        acc = edge.src
+        dtype = sdfg.arrays[acc.data].dtype
+        ctype = dtype.ctype
+        fold = block_allreduce_code(
+            acc.data,
+            ctype,
+            BLOCK_COLLECTIVE_THREADS,
+            "__in",
+            block_redop(detect_reduction_type(edge.data.wcr), ctype),
+            "__total",
+        )
+        add = FOLDS[detect_reduction_type(edge.data.wcr)].format(a="*__bout", b="__total")
+        tasklet = state.add_tasklet(
+            f"{acc.data}_block_fold",
+            {"__in": dtype},
+            {"__bout": dtypes.pointer(dtype)},
+            f"{ctype} __total;\n{fold}\nif (threadIdx.x == 0) {{ *__bout = {add}; }}",
+            language=dtypes.Language.CPP,
+        )
+        written = copy.deepcopy(edge.data)
+        written.wcr, written.wcr_nonatomic, written.dynamic = None, False, True
+        state.remove_edge(edge)
+        state.add_edge(acc, None, tasklet, "__in", Memlet(data=acc.data, subset="0"))
+        conn = edge.dst_conn.removeprefix("IN_")
+        lanes_exit.add_in_connector(f"IN_{conn}")
+        lanes_exit.add_out_connector(f"OUT_{conn}")
+        state.add_edge(tasklet, "__bout", lanes_exit, f"IN_{conn}", written)
+        state.add_edge(lanes_exit, f"OUT_{conn}", exit_node, edge.dst_conn, copy.deepcopy(written))
+        # The block's lane 0 is the element's one writer: a plain update, past the kernel too
+        for out in state.out_edges_by_connector(exit_node, f"OUT_{conn}"):
+            for path_edge in state.memlet_tree(out):
+                path_edge.data.wcr, path_edge.data.wcr_nonatomic = None, False
+    return True
+
+
+def route_into(state: SDFGState, entry: nodes.MapEntry, inner: nodes.MapEntry) -> None:
+    """Pass every edge from ``entry`` into its scope through the nested scope entry ``inner``."""
+    for edge in list(state.out_edges(entry)):
+        state.remove_edge(edge)
+        if edge.src_conn is None:
+            state.add_nedge(entry, inner, Memlet())
+            state.add_edge(inner, None, edge.dst, edge.dst_conn, edge.data)
+            continue
+        name = edge.src_conn.removeprefix("OUT_")
+        if f"IN_{name}" not in inner.in_connectors:
+            inner.add_in_connector(f"IN_{name}")
+            inner.add_out_connector(f"OUT_{name}")
+            state.add_edge(entry, edge.src_conn, inner, f"IN_{name}", copy.deepcopy(edge.data))
+        state.add_edge(inner, f"OUT_{name}", edge.dst, edge.dst_conn, edge.data)
 
 
 __all__ = ["OwnerAxesToThreads", "owner_axes"]

@@ -50,6 +50,7 @@ from dace.transformation.passes.canonicalize.distribute_producer_consumer import
 from dace.transformation.passes.canonicalize.eliminate_copy_back import EliminateCopyBack
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
+from dace.transformation.passes.canonicalize.equality_guarded_axis import EqualityGuardedAxisToIndex
 from dace.transformation.passes.canonicalize.expand_constant_tables import ExpandConstantTables
 from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
@@ -1113,6 +1114,8 @@ def finish() -> Stages:
         # The terminal inlining and the folds above leave nests perfect that fusion saw imperfect (a selecting map
         # merged under its condition's prep)
         (FINISH, PatternApplyOnceEverywhere([MapCollapse()])),
+        # A map axis its body only runs where it equals a loaded value is that value (QE's ``ityp[na] == nt``)
+        (FINISH, EqualityGuardedAxisToIndex()),
         # Before the last array clean-up: the folds above give every reader of an element its own read
         (FINISH, MergeDuplicateReads()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
