@@ -117,8 +117,32 @@ def test_a_fill_a_loop_bound_read_may_see_is_kept():
     assert {"dump_fill", "dump_add"} <= tasklet_labels(sdfg)
 
 
+def test_a_table_an_interstate_edge_reads_is_kept():
+    """Reproducer: CloudSC's melting table ``iphase`` is read only by an interstate assignment
+    (``iphase_index = iphase[jm]``); its element writes were removed as unread and the branch read garbage."""
+    sdfg = dace.SDFG("subset_liveness_edge_read")
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_transient("table", [3], dace.int64)
+    sdfg.add_symbol("k", dace.int64)
+    init = sdfg.add_state("init", is_start_block=True)
+    init.add_mapped_tasklet(
+        "table_fill", {"t": "1:3"}, {}, "o = t", {"o": dace.Memlet("table[t]")}, external_edges=True
+    )
+    use = sdfg.add_state("use")
+    sdfg.add_edge(init, use, dace.InterstateEdge(assignments={"k": "table[2]"}))
+    tasklet = use.add_tasklet("store", {}, {"o"}, "o = k")
+    use.add_edge(tasklet, "o", use.add_write("out"), None, dace.Memlet("out[0]"))
+    sdfg.validate()
+    ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    assert "table_fill" in tasklet_labels(sdfg)
+    out = np.zeros(1)
+    sdfg(out=out)
+    assert out[0] == 2
+
+
 if __name__ == "__main__":
     test_a_fill_of_rows_no_later_read_sees_is_dead()
     test_a_fill_a_later_read_covers_is_kept()
     test_a_write_a_loop_body_reads_on_its_next_trip_is_kept()
     test_a_fill_a_loop_bound_read_may_see_is_kept()
+    test_a_table_an_interstate_edge_reads_is_kept()

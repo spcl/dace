@@ -765,8 +765,16 @@ def test_a_scatter_inside_a_map_is_dispatched_outside_the_map(repeat_first_index
     dispatchers = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
     assert len(dispatchers) == 1
     assert dispatchers[0].sdfg is sdfg, "the dispatcher must sit next to the hoisted guard, not in the wrapper"
-    parallel_maps = [n for n, _ in dispatchers[0].branches[1][1].all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
-    assert [len(m.map.params) for m in parallel_maps] == [2]
+    # One perfect nest over both axes: CPU canonicalization keeps the nest uncollapsed (MapCollapse runs for GPU only)
+    parallel_maps = [
+        (n, st) for n, st in dispatchers[0].branches[1][1].all_nodes_recursive() if isinstance(n, nodes.MapEntry)
+    ]
+    assert sum(len(m.map.params) for m, st in parallel_maps) == 2
+    outer = [(m, st) for m, st in parallel_maps if st.scope_dict()[m] is None]
+    assert len(outer) == 1
+    entry, state = outer[0]
+    inner = [n for n in state.scope_children()[entry] if isinstance(n, nodes.MapEntry)]
+    assert len(parallel_maps) == 1 or (len(inner) == 1 and len(state.scope_children()[entry]) == 2)
     sdfg(idx=idx, src=src, dst=dst, NB=3, NLEV=4, NP=5)
     assert np.allclose(dst, level_scatter_reference(idx, src, level_step=1))
 

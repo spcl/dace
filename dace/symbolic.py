@@ -5718,8 +5718,10 @@ def ask_equal(a: SymbolicType, b: SymbolicType, is_length: bool) -> bool | None:
     """
     facts = []
     if is_length:
+        # A literal's sign is known: asserting a 0 or negative one positive is inconsistent, and ``ask`` raises
         for arg in (a, b):
-            facts += [sympy.Q.integer(arg), sympy.Q.positive(arg)]
+            if not (isinstance(arg, (int, float)) or _is_sympy_number(arg)):
+                facts += [sympy.Q.integer(arg), sympy.Q.positive(arg)]
 
     with sympy.assuming(*facts):
         return sympy.ask(sympy.Q.is_true(sympy.Eq(a, b)))

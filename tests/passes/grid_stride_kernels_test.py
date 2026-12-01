@@ -165,6 +165,34 @@ def test_an_update_each_iteration_owns_is_not_contention():
     assert str(kernels(sdfg)[0].map.range) == before
 
 
+def test_a_per_thread_accumulator_inside_the_kernel_is_not_contention():
+    """gem: each thread sums ``natoms`` terms into its own ``acc`` (a one-element wcr at an inner map's
+    exit) and writes ``b[i]``; nothing the blocks share is updated, so the grid keeps its shape."""
+    sdfg = dace.SDFG("gs_private_acc")
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_array("b", [N], dace.float64)
+    sdfg.add_array("acc", [1], dace.float64, transient=True, storage=dtypes.StorageType.Register)
+    state = sdfg.add_state("s", is_start_block=True)
+    outer_e, outer_x = state.add_map("grid", {"bi": f"0:{N}:{BLOCK}"}, schedule=dtypes.ScheduleType.GPU_Device)
+    inner_e, inner_x = state.add_map(
+        "block", {"i": f"bi:Min({N} - 1, bi + {BLOCK - 1}) + 1"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock
+    )
+    terms_e, terms_x = state.add_map("terms", {"j": "0:4"}, schedule=dtypes.ScheduleType.Sequential)
+    term = state.add_tasklet("term", {"__in"}, {"__out"}, "__out = __in * j")
+    acc = state.add_access("acc")
+    state.add_memlet_path(
+        state.add_read("a"), outer_e, inner_e, terms_e, term, dst_conn="__in", memlet=dace.Memlet("a[i]")
+    )
+    state.add_memlet_path(term, terms_x, acc, src_conn="__out", memlet=dace.Memlet("acc[0]", wcr=SUM))
+    store = state.add_tasklet("store", {"__in"}, {"__out"}, "__out = __in")
+    state.add_edge(acc, None, store, "__in", dace.Memlet("acc[0]"))
+    state.add_memlet_path(store, inner_x, outer_x, state.add_write("b"), src_conn="__out", memlet=dace.Memlet("b[i]"))
+    sdfg.validate()
+    before = str(kernels(sdfg)[0].map.range)
+    assert GridStrideKernels().apply_pass(sdfg, {}) is None
+    assert str(kernels(sdfg)[0].map.range) == before
+
+
 def test_a_grid_smaller_than_the_device_keeps_its_own_shape():
     """A kernel that already fits the device once has nothing to fold, so nothing is folded."""
     small = DEVICE_GRID_BLOCKS * BLOCK // 2

@@ -41,7 +41,7 @@ import warnings
 from typing import Any
 
 import dace.symbolic
-from dace import SDFG, Memlet, subsets
+from dace import SDFG, Memlet, properties, subsets
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
@@ -140,7 +140,9 @@ def pays(cb: ConditionalBlock, loops: list[LoopRegion]) -> bool:
     return any(scatters_injectively(lp) for lp in loops)
 
 
-def match_guard(cb: ConditionalBlock) -> tuple[ConditionalBlock, CodeBlock, ControlFlowRegion] | None:
+def match_guard(
+    cb: ConditionalBlock, payoff: bool = False
+) -> tuple[ConditionalBlock, CodeBlock, ControlFlowRegion] | None:
     """Match ``cb`` as a guard over (loop-invariant prep then) a loop.
 
     :param cb: The conditional block to match.
@@ -156,7 +158,7 @@ def match_guard(cb: ConditionalBlock) -> tuple[ConditionalBlock, CodeBlock, Cont
     if order is None or not isinstance(order[-1], LoopRegion) or not order[-1].loop_variable:
         return None
     loop = order[-1]
-    if not pays(cb, [loop]):
+    if payoff and not pays(cb, [loop]):
         return None
     prep = order[:-1]
     if any(not isinstance(p, SDFGState) for p in prep):
@@ -444,7 +446,7 @@ def splice_empty_prep_states(parent: ControlFlowRegion, block: ControlFlowBlock)
 
 
 def match_imperfect(
-    cb: ConditionalBlock, use_index: dict[SDFG, tuple]
+    cb: ConditionalBlock, use_index: dict[SDFG, tuple], payoff: bool = False
 ) -> tuple[ConditionalBlock, CodeBlock, ControlFlowRegion] | None:
     """Match ``cb`` as a guard over a *heterogeneous* body: a linear chain of ``LoopRegion`` and bare ``SDFGState``
     blocks with at least one of each (a frontend imperfect nest, e.g. ``if c: { for j: body1 ; s }``).
@@ -474,7 +476,7 @@ def match_imperfect(
     states = [b for b in order if isinstance(b, SDFGState)]
     if not loops or not states:
         return None  # heterogeneous only; the pure cases are match_guard's job
-    if not pays(cb, loops):
+    if payoff and not pays(cb, loops):
         return None
     # Leave the existing ``[prep states..., exactly one trailing loop]``
     # fast path entirely to match_guard (it places prep *inside* that loop).
@@ -539,6 +541,7 @@ def _trivial_guarded_loop(state: SDFGState, cond: CodeBlock) -> LoopRegion:
     return triv
 
 
+@properties.make_properties
 @transformation.explicit_cf_compatible
 class MoveIfIntoLoop(ppl.Pass):
     """Push a loop-invariant guarding conditional into the loop body (fixpoint).
@@ -552,6 +555,16 @@ class MoveIfIntoLoop(ppl.Pass):
     """
 
     CATEGORY: str = "Canonicalization"
+
+    payoff = properties.Property(
+        dtype=bool,
+        default=False,
+        desc="Move a guard only where it can pay (:func:`pays`): canonicalization keeps a guard with no fusion partner whole",
+    )
+
+    def __init__(self, payoff: bool = False) -> None:
+        super().__init__()
+        self.payoff = payoff
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.CFG
@@ -575,7 +588,7 @@ class MoveIfIntoLoop(ppl.Pass):
             guards = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, ConditionalBlock)]
             moved = 0
             for cb in guards:
-                m = match_guard(cb)
+                m = match_guard(cb, self.payoff)
                 if m is not None:
                     self._move(*m)
                     moved += 1
@@ -583,7 +596,7 @@ class MoveIfIntoLoop(ppl.Pass):
                 # A move hoists the loops whole and adds no use of their counters, so one index serves the sweep
                 use_index: dict[SDFG, tuple] = {}
                 for cb in guards:
-                    m = match_imperfect(cb, use_index)
+                    m = match_imperfect(cb, use_index, self.payoff)
                     if m is not None:
                         self._move_imperfect(*m)
                         moved += 1

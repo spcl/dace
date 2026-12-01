@@ -148,23 +148,14 @@ def contended_accumulator(state: SDFGState, entry: nodes.MapEntry) -> bool:
     it is wide onto a single atomic target, and halving the grid halves the contention on it. A wcr
     that scatters over many addresses (``out[ix[i]] += ...``) contends with nothing in particular and
     is deliberately NOT matched: ``scatter_accum_dup`` has one and measured 1.01x, i.e. nothing.
-    Nor is a one-element wcr whose subset names a parameter of the kernel or of a map inside it
-    (``phi[i] += acc``): each iteration updates its own element, which no other block touches.
+    Only what the kernel writes out counts, at its own exit: an update each iteration owns
+    (``phi[i] += acc``) leaves it as the whole range ``phi``, and a per-thread accumulator inside it
+    (gem's ``acc_phi``) never leaves it; neither is an address the blocks share.
     """
-    scope = state.scope_subgraph(entry).nodes()
-    params = {p for node in scope if isinstance(node, nodes.MapEntry) for p in node.map.params}
-    for node in scope:
-        if not isinstance(node, nodes.MapExit):
-            continue
-        for edge in state.in_edges(node) + state.out_edges(node):
-            subset = edge.data.subset
-            if (
-                edge.data.wcr
-                and subset is not None
-                and as_int(subset.num_elements()) == 1
-                and not params & {str(s) for s in subset.free_symbols}
-            ):
-                return True
+    for edge in state.out_edges(state.exit_node(entry)):
+        subset = edge.data.subset
+        if edge.data.wcr and subset is not None and as_int(subset.num_elements()) == 1:
+            return True
     return False
 
 

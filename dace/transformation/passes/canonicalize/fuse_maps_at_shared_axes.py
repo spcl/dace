@@ -91,22 +91,23 @@ def reads_whole_outputs(state: SDFGState, producer: nodes.MapEntry, consumer: no
 def candidates(
     state: SDFGState, inner_axis: list | None = None
 ) -> list[tuple[nodes.MapEntry, nodes.AccessNode, nodes.MapEntry, list[str], bool]]:
-    """Top-level ``(producer entry, transient, consumer entry, shared axes, split consumer)`` tuples of ``state``, the
-    split consumers last: the shared axes are parameters of the map with more axes, the consumer when ``split
-    consumer``."""
+    """``(producer entry, transient, consumer entry, shared axes, split consumer)`` tuples of ``state`` whose three
+    nodes share one scope, the split consumers last: the shared axes are parameters of the map with more axes, the
+    consumer when ``split consumer``. A pair inside an enclosing map (velocity's level map) fuses like a top-level one."""
     sdict = state.scope_dict()
     found = []
     for node in state.data_nodes():
-        if sdict[node] is not None or not node.desc(state.sdfg).transient:
+        if not node.desc(state.sdfg).transient:
             continue
+        scope = sdict[node]
         for ie in state.in_edges(node):
             if not isinstance(ie.src, nodes.MapExit):
                 continue
             producer = state.entry_node(ie.src)
-            if sdict[producer] is not None:
+            if sdict[producer] is not scope:
                 continue
             for oe in state.out_edges(node):
-                if not isinstance(oe.dst, nodes.MapEntry) or sdict[oe.dst] is not None:
+                if not isinstance(oe.dst, nodes.MapEntry) or sdict[oe.dst] is not scope:
                     continue
                 pairs = index_pairs(state, ie, oe)
                 axes, split_axes = None, None
