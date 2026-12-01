@@ -75,6 +75,8 @@ def shared_carrier_connectors(
             elsewhere = Counter(n.data for st in state.sdfg.states() for n in st.data_nodes())
         if private and (required(elsewhere)[name] != 1 or not required(state.sdfg.arrays[required(name)]).transient):
             return None  # something else observes it: cannot be made internal
+        if not private and any(oe.data.data == name for oe in state.out_edges(drop)):
+            return None  # the merged node would publish keep's value and drop's update under one connector
         forward[e.dst_conn] = (produced[name], carrier, private)
     return forward
 

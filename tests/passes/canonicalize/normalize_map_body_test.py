@@ -764,6 +764,40 @@ def test_siblings_reading_one_element_through_connectors_of_their_own_take_it_on
     assert np.allclose(b, x + 1.0) and np.allclose(c, x * 2.0)
 
 
+# Reproducer: the consumer read the producer's published array and wrote its update back to it; merged, the one
+# connector both published and updated (cloudsc_monolith's zqxn, "cannot have more than one outgoing edge")
+def test_a_consumer_updating_the_array_the_producer_publishes_stays_apart():
+    sdfg = dace.SDFG("sibling_published_update")
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_array("q", [N], dace.float64)
+    state = sdfg.add_state("main", is_start_block=True)
+    me, mx = state.add_map("m", dict(i="0:N"))
+    producer = state.add_nested_sdfg(_scalar_body("produce", "x", "y", "o = v + 1.0"), {"x"}, {"y"})
+    # The consumer updates its input in place: one connector name for the read and the write
+    update = dace.SDFG("update")
+    update.add_array("y", [1], dace.float64)
+    body = update.add_state("body", is_start_block=True)
+    twice = body.add_tasklet("t", {"v"}, {"o"}, "o = v * 2.0")
+    body.add_edge(body.add_read("y"), None, twice, "v", dace.Memlet("y[0]"))
+    body.add_edge(twice, "o", body.add_write("y"), None, dace.Memlet("y[0]"))
+    consumer = state.add_nested_sdfg(update, {"y"}, {"y"})
+    carrier, q = state.add_access("q"), state.add_write("q")
+    state.add_memlet_path(state.add_read("a"), me, producer, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    state.add_edge(producer, "y", carrier, None, dace.Memlet("q[i]"))
+    state.add_edge(carrier, None, consumer, "y", dace.Memlet("q[i]"))
+    state.add_memlet_path(carrier, mx, q, memlet=dace.Memlet("q[i]"))
+    state.add_memlet_path(consumer, mx, q, src_conn="y", memlet=dace.Memlet("q[i]"))
+    convert_legacy_nested_sdfgs(sdfg)
+    sdfg.validate()
+
+    merged = NormalizeMapBody().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert merged is None
+    a, out = np.arange(4.0), np.zeros(4)
+    sdfg(a=a, q=out, N=4)
+    assert np.allclose(out, (a + 1.0) * 2.0)
+
+
 if __name__ == "__main__":
     test_merges_two_sibling_nsdfgs_into_one()
     test_all_tasklet_body_untouched()
@@ -784,3 +818,4 @@ if __name__ == "__main__":
     test_merge_siblings_renames_a_symbol_the_other_sibling_binds(True)
     test_merge_siblings_renames_a_symbol_the_other_sibling_binds(False)
     test_siblings_reading_one_element_through_connectors_of_their_own_take_it_once()
+    test_a_consumer_updating_the_array_the_producer_publishes_stays_apart()
