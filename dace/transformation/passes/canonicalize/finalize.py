@@ -4,7 +4,6 @@ once, at codegen) and the storage of transients. ``canonicalize(s); finalize_for
 ``auto_optimize(s)``.
 """
 
-import os
 from collections.abc import Callable
 
 import sympy
@@ -133,15 +132,14 @@ def canonicalize_fast_library_priority(device: dtypes.DeviceType) -> list[str]:
         prio.append("OpenBLAS")
     if fftw3.FFTW3.is_installed():
         prio.append("FFTW3")
-    if "HPTT_ROOT" in os.environ:
-        prio.append("HPTT")
+    # A transpose takes DaCe's own kernel (``CPU``, ``dace::ttranspose``); HPTT only when a node names it
     prio.append("TTGT")
     prio.append("CPU")
     return prio
 
 
 #: The fast lowerings canonicalize selects on the CPU when their library is present.
-CPU_FAST_IMPLEMENTATIONS = ("OpenBLAS", "FFTW3", "HPTT", "TTGT", "CPU")
+CPU_FAST_IMPLEMENTATIONS = ("OpenBLAS", "FFTW3", "TTGT", "CPU")
 
 
 class SilentPureLowering(RuntimeError):
@@ -220,7 +218,7 @@ def cpu_library_choice(
     node: nodes.LibraryNode, state: SDFGState, sequential: bool, impls: dict, has_libxsmm: bool
 ) -> str | None:
     """The CPU implementation ``node`` takes over its fast default, or ``None`` to keep that."""
-    # In a parallel region the in-thread transpose beats an HPTT plan per call.
+    # In a parallel region the transpose stays on its thread (cp2k_grid_integrate: 19 s with an HPTT plan per call)
     if sequential and isinstance(node, TensorTranspose):
         return "sequential"
     # In a parallel region a real GEMM is one small product per iteration: LIBXSMM, as OpenBLAS's per-call buffer

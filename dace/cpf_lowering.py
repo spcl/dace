@@ -1564,6 +1564,18 @@ static inline cpf_lowp_{name}_t<A...> cpf_lowp_{name}(const A &...a) {{
     }
 )
 
+#: The CPU TensorTranspose kernel, ``dace::ttranspose`` in ``dace/ttranspose.h``: a C++ unit carries the header's
+#: definitions whole (the kernel and its helpers), read from the header so the two cannot drift.
+TTRANSPOSE_HEADER = os.path.join(os.path.dirname(__file__), "runtime", "include", "dace", "ttranspose.h")
+with open(TTRANSPOSE_HEADER) as header:
+    TTRANSPOSE_TEXT = header.read()
+INLINE_DEFINITIONS["ttranspose"] = (
+    "#ifdef _OPENMP\n#include <omp.h>\n#endif\n"
+    + TTRANSPOSE_TEXT.partition("namespace dace {\n")[2].partition("}  // namespace dace")[0].strip()
+)
+#: The most axes the kernel takes (``TTRANSPOSE_MAX_RANK`` in the header); a higher rank keeps the pure map.
+TTRANSPOSE_MAX_RANK = 32
+
 #: ``std::<math>(`` in a host unit that holds a 16-bit float, respelled through :data:`LOW_PRECISION_MATH`'s wrappers.
 LOW_PRECISION_MATH_CALL: "re.Pattern" = re.compile(
     r"(?<![\w:.])(?:::)?std::(" + "|".join(LOW_PRECISION_MATH) + r")\s*\("
@@ -1596,6 +1608,7 @@ DEFINITION_DEPENDENCIES: dict[str, tuple[str, ...]] = {
 
 #: System headers each inline definition needs, beyond :data:`BASE_HEADERS`.
 DEFINITION_HEADERS: dict[str, tuple[str, ...]] = {
+    "ttranspose": ("<cstddef>",),
     "cpf_lowp_base": ("<type_traits>",),
     **{f"cpf_lowp_{name}": ("<cmath>", "<type_traits>", "<utility>") for name in LOW_PRECISION_MATH},
     "arg_pair": ("<complex>", "<limits>", "<type_traits>", "<utility>"),
@@ -4104,10 +4117,162 @@ C_INLINE_DEFINITIONS["find_first_chunk"] = (
     "}"
 )
 
+#: dace type name -> the C element type of the C spelling of ``ttranspose``, ``cpf_ttranspose_<name>``. A ``bool``
+#: transpose keeps the loops in C: its scaled sum is no C ``bool`` expression.
+C_TTRANSPOSE_TYPES: dict[str, str] = {
+    "int8": "int8_t",
+    "int16": "int16_t",
+    "int32": "int32_t",
+    "int64": "int64_t",
+    "uint8": "uint8_t",
+    "uint16": "uint16_t",
+    "uint32": "uint32_t",
+    "uint64": "uint64_t",
+    "float32": "float",
+    "float64": "double",
+    "complex64": "float _Complex",
+    "complex128": "double _Complex",
+}
+
+#: The C spelling of ``ttranspose``'s layout: the same axis merge, read and write axes, and work items.
+C_INLINE_DEFINITIONS["cpf_ttranspose_layout"] = f"""\
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+enum {{ CPF_TTRANSPOSE_MICRO = 8, CPF_TTRANSPOSE_MACRO = 64 }};
+typedef struct {{
+    int rank, read, write, n_outer;
+    int64_t extent[{TTRANSPOSE_MAX_RANK}], in[{TTRANSPOSE_MAX_RANK}], out[{TTRANSPOSE_MAX_RANK}];
+    int outer[{TTRANSPOSE_MAX_RANK}];
+    int64_t elements, read_tiles, write_tiles, items;
+}} cpf_ttranspose_layout_t;
+static inline cpf_ttranspose_layout_t cpf_ttranspose_layout(int ndim, const int64_t* shape, const int64_t* in_strides,
+                                                            const int64_t* out_strides) {{
+    cpf_ttranspose_layout_t l;
+    memset(&l, 0, sizeof l);
+    l.elements = 1;
+    l.read_tiles = 1;
+    l.write_tiles = 1;
+    for (int a = 0; a < ndim; ++a) {{
+        if (shape[a] <= 0) return l;
+        l.elements *= shape[a];
+        if (shape[a] == 1) continue;
+        const int last = l.rank - 1;
+        if (l.rank > 0 && l.in[last] == in_strides[a] * shape[a] && l.out[last] == out_strides[a] * shape[a]) {{
+            l.extent[last] *= shape[a];
+            l.in[last] = in_strides[a];
+            l.out[last] = out_strides[a];
+        }} else {{
+            l.extent[l.rank] = shape[a];
+            l.in[l.rank] = in_strides[a];
+            l.out[l.rank] = out_strides[a];
+            ++l.rank;
+        }}
+    }}
+    for (int a = 1; a < l.rank; ++a) {{
+        if (l.in[a] < l.in[l.read]) l.read = a;
+        if (l.out[a] < l.out[l.write]) l.write = a;
+    }}
+    for (int a = 0; a < l.rank; ++a) {{
+        if (a != l.read && a != l.write) l.outer[l.n_outer++] = a;
+    }}
+    int64_t outer_count = 1;
+    for (int k = 0; k < l.n_outer; ++k) outer_count *= l.extent[l.outer[k]];
+    if (l.rank == 0) {{
+        l.items = 1;
+    }} else if (l.read == l.write) {{
+        const int64_t chunk = (int64_t)CPF_TTRANSPOSE_MACRO * CPF_TTRANSPOSE_MACRO;
+        l.read_tiles = (l.extent[l.read] + chunk - 1) / chunk;
+        l.items = outer_count * l.read_tiles;
+    }} else {{
+        l.read_tiles = (l.extent[l.read] + CPF_TTRANSPOSE_MACRO - 1) / CPF_TTRANSPOSE_MACRO;
+        l.write_tiles = (l.extent[l.write] + CPF_TTRANSPOSE_MACRO - 1) / CPF_TTRANSPOSE_MACRO;
+        l.items = outer_count * l.read_tiles * l.write_tiles;
+    }}
+    return l;
+}}"""
+
+
+def c_ttranspose(name: str, ctype: str) -> str:
+    """``ttranspose`` (``dace/ttranspose.h``) in C over ``ctype``: the same tiles, copy chunks and threading rule."""
+    return f"""\
+static inline void cpf_ttranspose_row_{name}(const {ctype}* restrict src, {ctype}* restrict dst, int64_t count,
+                                             int64_t wi, int64_t wo, {ctype} alpha, {ctype} beta, bool overwrite) {{
+    if (overwrite) {{
+        for (int64_t w = 0; w < count; ++w) dst[w * wo] = ({ctype})(alpha * src[w * wi]);
+    }} else {{
+        for (int64_t w = 0; w < count; ++w) dst[w * wo] = ({ctype})(alpha * src[w * wi] + beta * dst[w * wo]);
+    }}
+}}
+static inline void cpf_ttranspose_item_{name}(const cpf_ttranspose_layout_t* l, int64_t item, const {ctype}* in,
+                                              {ctype}* out, {ctype} alpha, {ctype} beta, bool overwrite) {{
+    if (l->rank == 0) {{
+        *out = ({ctype})(overwrite ? alpha * *in : alpha * *in + beta * *out);
+        return;
+    }}
+    const int64_t tiles = l->read == l->write ? l->read_tiles : l->read_tiles * l->write_tiles;
+    int64_t tile = item % tiles, outer_index = item / tiles;
+    const {ctype}* src = in;
+    {ctype}* dst = out;
+    for (int k = l->n_outer - 1; k >= 0; --k) {{
+        const int a = l->outer[k];
+        const int64_t i = outer_index % l->extent[a];
+        outer_index /= l->extent[a];
+        src += i * l->in[a];
+        dst += i * l->out[a];
+    }}
+    if (l->read == l->write) {{
+        const int64_t chunk = (int64_t)CPF_TTRANSPOSE_MACRO * CPF_TTRANSPOSE_MACRO, start = tile * chunk;
+        const int64_t count = start + chunk < l->extent[l->read] ? chunk : l->extent[l->read] - start;
+        cpf_ttranspose_row_{name}(src + start * l->in[l->read], dst + start * l->out[l->read], count, l->in[l->read],
+                                  l->out[l->read], alpha, beta, overwrite);
+        return;
+    }}
+    const int64_t ri = l->in[l->read], ro = l->out[l->read], wi = l->in[l->write], wo = l->out[l->write];
+    const int64_t r0 = (tile / l->write_tiles) * CPF_TTRANSPOSE_MACRO, w0 = (tile % l->write_tiles) * CPF_TTRANSPOSE_MACRO;
+    const int64_t r1 = r0 + CPF_TTRANSPOSE_MACRO < l->extent[l->read] ? r0 + CPF_TTRANSPOSE_MACRO : l->extent[l->read];
+    const int64_t w1 = w0 + CPF_TTRANSPOSE_MACRO < l->extent[l->write] ? w0 + CPF_TTRANSPOSE_MACRO : l->extent[l->write];
+    for (int64_t wm = w0; wm < w1; wm += CPF_TTRANSPOSE_MICRO) {{
+        const int64_t width = wm + CPF_TTRANSPOSE_MICRO < w1 ? CPF_TTRANSPOSE_MICRO : w1 - wm;
+        for (int64_t rm = r0; rm < r1; rm += CPF_TTRANSPOSE_MICRO) {{
+            const int64_t height = rm + CPF_TTRANSPOSE_MICRO < r1 ? CPF_TTRANSPOSE_MICRO : r1 - rm;
+            const {ctype}* s = src + rm * ri + wm * wi;
+            {ctype}* d = dst + rm * ro + wm * wo;
+            if (width == CPF_TTRANSPOSE_MICRO && height == CPF_TTRANSPOSE_MICRO) {{
+                for (int64_t r = 0; r < CPF_TTRANSPOSE_MICRO; ++r)
+                    cpf_ttranspose_row_{name}(s + r * ri, d + r * ro, CPF_TTRANSPOSE_MICRO, wi, wo, alpha, beta, overwrite);
+            }} else {{
+                for (int64_t r = 0; r < height; ++r)
+                    cpf_ttranspose_row_{name}(s + r * ri, d + r * ro, width, wi, wo, alpha, beta, overwrite);
+            }}
+        }}
+    }}
+}}
+static inline void cpf_ttranspose_{name}(const {ctype}* in, {ctype}* out, int ndim, const int64_t* shape,
+                                         const int64_t* in_strides, const int64_t* out_strides, {ctype} alpha,
+                                         {ctype} beta) {{
+    const cpf_ttranspose_layout_t l = cpf_ttranspose_layout(ndim, shape, in_strides, out_strides);
+    const bool overwrite = beta == ({ctype})0;
+#ifdef _OPENMP
+    if (l.elements >= ((int64_t)1 << 18) && l.items > 1 && !omp_in_parallel()) {{
+        #pragma omp parallel for schedule(static)
+        for (int64_t item = 0; item < l.items; ++item) cpf_ttranspose_item_{name}(&l, item, in, out, alpha, beta, overwrite);
+        return;
+    }}
+#endif
+    for (int64_t item = 0; item < l.items; ++item) cpf_ttranspose_item_{name}(&l, item, in, out, alpha, beta, overwrite);
+}}"""
+
+
+C_INLINE_DEFINITIONS.update(
+    {f"cpf_ttranspose_{name}": c_ttranspose(name, ctype) for name, ctype in C_TTRANSPOSE_TYPES.items()}
+)
+
 #: Definitions each C definition calls, so a callee is defined before its caller.
 C_DEFINITION_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     helper: calls for helper, calls in C_TYPED_HELPER_DEPENDENCIES.items() if calls
 }
+C_DEFINITION_DEPENDENCIES.update({f"cpf_ttranspose_{name}": ("cpf_ttranspose_layout",) for name in C_TTRANSPOSE_TYPES})
 
 #: What the C dialect refuses, and why. Empty: every construct CPF reaches has a C spelling.
 C_UNSUPPORTED: dict[str, str] = {
@@ -4124,13 +4289,14 @@ C_UNSUPPORTED: dict[str, str] = {
 #: the scan itself need the element types the call site names (:func:`c_scan_identities`,
 #: :func:`c_scan`), the duplicate check needs its arrays' types (:func:`c_detect_collision`), and
 #: the find-first takes a predicate, which in C++ is a lambda and in C becomes a function of its own
-#: over the names the predicate reads (:func:`c_find_first`).
+#: over the names the predicate reads (:func:`c_find_first`). The transpose's C call names its element type
+#: (``cpf_ttranspose_<type>``), which the expansion writes itself.
 C_REWRITTEN_IN_NATIVE_CODE: frozenset[str] = frozenset(
     {"min_identity", "max_identity", "find_first_index", "detect_collision"}
     | {"scan_%s_%s" % (kind, operation) for kind in ("incl", "excl") for operation in SCAN_OPERATIONS}
     | {reduce_name(operation, parallel) for operation in REDUCE_OPERATIONS for parallel in (True, False)}
     | set(ARG_REDUCTION_CPP)
-    | {"cpf_atomic_max", "cpf_atomic_min"}
+    | {"cpf_atomic_max", "cpf_atomic_min", "ttranspose"}
 )
 
 #: Headers CPF's C output always includes. ``<stdbool.h>`` spells ``bool`` / ``true`` / ``false`` before C23, where

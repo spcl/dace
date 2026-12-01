@@ -26,9 +26,11 @@ import textwrap
 import numpy as np
 import pytest
 
+import dace
 from dace import cpf_lowering, symbolic
 from dace.codegen.common import sym2cpp
 from dace.cpf_lowering import Dialect
+from dace.libraries.linalg.nodes.ttranspose import ExpandCPU, TensorTranspose
 from tests.codegen.cpf.conftest import (
     UNQUALIFIED_RUNTIME_FUNCTIONS,
     assert_standalone,
@@ -541,6 +543,7 @@ NOT_CONSTEXPR = {
     **dict.fromkeys(
         cpf_lowering.ARG_REDUCTION_CPP, "declares OpenMP reductions over a pair struct and folds it per thread"
     ),
+    "ttranspose": "writes its output through a pointer",
     "cpf_atomic_max": "updates memory under an OpenMP atomic",
     "cpf_atomic_min": "updates memory under an OpenMP atomic",
     "scan_incl_sum": _SCAN_REASON,
@@ -694,6 +697,26 @@ def test_every_cpp_std_rename_has_a_c_form():
         assert name in cpf_lowering.C_TYPED_HELPER_SPECS, f"{name} must be emitted by CPF in C"
 
 
+def cpu_transpose_code(dtype_name: str) -> str:
+    """The C body of the CPU transpose over ``dtype_name`` elements."""
+    dtype = dace.dtypes.json_to_typeclass(dtype_name)
+    sdfg = dace.SDFG(f"ttranspose_{dtype_name}")
+    sdfg.add_array("a", (4, 5), dtype)
+    sdfg.add_array("b", (5, 4), dtype)
+    state = sdfg.add_state()
+    node = TensorTranspose("t", axes=[1, 0])
+    state.add_node(node)
+    state.add_edge(state.add_read("a"), None, node, "_inp_tensor", dace.Memlet("a[0:4, 0:5]"))
+    state.add_edge(node, "_out_tensor", state.add_write("b"), None, dace.Memlet("b[0:5, 0:4]"))
+    with cpf_lowering.dialect_scope(Dialect.STANDALONE_C):
+        return ExpandCPU.expansion(node, state, sdfg).code.as_string
+
+
+def test_the_kernel_rank_bound_is_the_headers():
+    """``cpf_lowering.TTRANSPOSE_MAX_RANK`` guards the expansion and sizes the C spelling: the header's own."""
+    assert f"TTRANSPOSE_MAX_RANK = {cpf_lowering.TTRANSPOSE_MAX_RANK};" in cpf_lowering.TTRANSPOSE_TEXT
+
+
 def test_every_c_definition_is_reachable():
     """No dead C definition: each one is named by a rename, a rewrite, a min/max, or another definition.
 
@@ -727,6 +750,9 @@ def test_every_c_definition_is_reachable():
     reachable |= set(cpf_lowering.C_NATIVE_RENAMES.values())
     # The literal printers spell every complex constant through its builder.
     reachable |= set(cpf_lowering.C_COMPLEX_BUILDERS.values())
+    # The CPU transpose names the C spelling of its element type.
+    for name in cpf_lowering.C_TTRANSPOSE_TYPES:
+        reachable |= cpf_lowering.helpers_used(cpu_transpose_code(name), Dialect.STANDALONE_C)
     # Every name must be reached from outside its own definition.
     unreachable = sorted(set(cpf_lowering.C_INLINE_DEFINITIONS) - reachable)
     assert not unreachable, f"{unreachable} are emitted by no lowering, so nothing ever exercises them"

@@ -232,6 +232,13 @@ class ExpandTransposeHPTT(ExpandTransformation):
 
 
 @dace.library.expansion
+class ExpandTransposeCPU(ExpandTransposeHPTT):
+    """The 2-D transpose as a ``TensorTranspose`` on DaCe's own CPU kernel (``dace::ttranspose``)."""
+
+    tensor_implementation = "CPU"
+
+
+@dace.library.expansion
 class ExpandTransposeCuTensor(ExpandTransposeHPTT):
     """The 2-D transpose of device memory as a ``TensorTranspose`` on cuTENSOR."""
 
@@ -520,6 +527,7 @@ class Transpose(dace.sdfg.nodes.LibraryNode):
         "MKL": ExpandTransposeMKL,
         "OpenBLAS": ExpandTransposeOpenBLAS,
         "HPTT": ExpandTransposeHPTT,
+        "CPU": ExpandTransposeCPU,
         "cuTENSOR": ExpandTransposeCuTensor,
         "hipTENSOR": ExpandTransposeHipTensor,
         "cuBLAS": ExpandTransposeCuBLAS,

@@ -2,7 +2,6 @@
 """Automatic optimization routines for SDFGs."""
 
 import itertools
-import os
 from collections.abc import Callable
 from typing import Any
 
@@ -458,12 +457,10 @@ def find_fast_library(device: dtypes.DeviceType) -> list[str]:
         # a tensor transpose/contraction or a threaded reduction falling through to ``pure`` under
         # auto_optimize while canonicalize took the fast form.
         #
-        # HPTT needs its own install (gated on HPTT_ROOT); TTGT is transpose+GEMM with no external
-        # dependency; ``CPU`` covers the Reduce / ArgReduce / OpenMP-5 Scan / radix sort /
-        # ScatterConflictCheck. ``apply_cpu_library_parallelism`` below still has the last word on the
-        # scope-dependent types, so a node nested in a parallel map keeps its sequential expansion.
-        if "HPTT_ROOT" in os.environ:
-            result.append("HPTT")
+        # TTGT is transpose+GEMM with no external dependency; ``CPU`` covers the Reduce / ArgReduce /
+        # OpenMP-5 Scan / radix sort / ScatterConflictCheck and the tensor transpose (``dace::ttranspose``;
+        # HPTT only when a node names it). ``apply_cpu_library_parallelism`` below still has the last word on
+        # the scope-dependent types, so a node nested in a parallel map keeps its sequential expansion.
         result.append("TTGT")
 
         return result + ["CPU", "pure"]

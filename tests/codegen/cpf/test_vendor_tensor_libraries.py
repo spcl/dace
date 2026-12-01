@@ -1,8 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """CPF lowers tensor operations to their libraries on the host, named on ``Rendering.libraries``: contractions to
-TBLIS, transposes to HPTT, the small products finalize inlines to LIBXSMM. A C++ unit carries DaCe's HPTT plan cache;
-a C unit declares HPTT's C interface itself (``hptt.h`` is C++) and calls LIBXSMM through a C spelling of DaCe's
-``SmallGemm`` wrapper.
+TBLIS, the small products finalize inlines to LIBXSMM. Transposes take DaCe's own kernel (``dace::ttranspose``), no
+library: a C++ unit carries the header's definition, a C unit its typed C spelling. A C unit calls LIBXSMM through a
+C spelling of DaCe's ``SmallGemm`` wrapper.
 
 A C unit includes TBLIS where this machine's TBLIS headers compile as strict C (:func:`~dace.codegen.cpf.c_unit_includes`;
 a runtime locking with POSIX spinlocks does not); otherwise an ``Einsum`` keeps ``specialize`` and a ``TensorDot``
@@ -17,7 +17,6 @@ from dace.codegen.cpf import c_unit_includes, render
 from dace.libraries.blas.environments.libxsmm import LIBXSMM
 from dace.libraries.blas.nodes.einsum import Einsum
 from dace.libraries.blas.nodes.gemm import Gemm
-from dace.libraries.linalg.environments.hptt import HPTT
 from dace.libraries.linalg.environments.tblis import TBLIS
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from tests.codegen.cpf.conftest import build_standalone, call_standalone
@@ -136,24 +135,27 @@ def permute_tensor(a: dace.float64[N, 6, 5], b: dace.float64[5, N, 6]):
     b[:] = np.transpose(a, (2, 0, 1))
 
 
-@pytest.mark.parametrize("program", [transpose_matrix, permute_tensor])
+@dace.program
+def complex_permute(a: dace.complex128[N, 6, 5], b: dace.complex128[5, N, 6]):
+    b[:] = np.transpose(a, (2, 0, 1))
+
+
+@pytest.mark.parametrize("program", [transpose_matrix, permute_tensor, complex_permute])
 @pytest.mark.parametrize("language", ["c++", "c"])
-def test_a_transpose_renders_as_hptt(program, language: str):
-    # Reproducer: a C form transposed in loops, hptt.h being C++ only
-    if not HPTT.is_installed():
-        pytest.skip("HPTT is not installed here; the ault judge image has it")
+def test_a_transpose_renders_as_dace_ttranspose(program, language: str):
+    # Reproducer: HPTT transposes ran 1.1-1.6x the loops at L (chebyshev_filter_subspace, max_filter, quatrex_rgf)
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = f"cpf_{program.name}_{'c' if language == 'c' else 'cpp'}"
     rendering = render(sdfg, language=language)
-    # C calls HPTT's C interface, C++ one cached plan per layout
-    call = "dTensorTranspose(" if language == "c" else "cpf_vendor::linalg::HpttTranspose<double>("
-    assert call in rendering.code, rendering.code
-    assert "hptt" in rendering.libraries, rendering.libraries
-    assert "omatcopy" not in rendering.code
+    element = "complex128" if program is complex_permute else "float64"
+    call = f"cpf_ttranspose_{element}(" if language == "c" else "ttranspose<"
+    assert call in rendering.code and rendering.libraries == (), rendering.code
+    assert "omatcopy" not in rendering.code and "Hptt" not in rendering.code
     rng = np.random.default_rng(2)
     a = rng.random((SIZE, *sdfg.arrays["a"].shape[1:]))
+    a = a + 1j * rng.random(a.shape) if program is complex_permute else a
     want = np.transpose(a) if program is transpose_matrix else np.transpose(a, (2, 0, 1))
-    arguments = {"a": a, "b": np.zeros(want.shape), "N": SIZE}
+    arguments = {"a": a, "b": np.zeros(want.shape, a.dtype), "N": SIZE}
     run(rendering, sdfg, arguments, language)
     np.testing.assert_array_equal(arguments["b"], want)
 
@@ -213,15 +215,18 @@ def in_parallel_map(name: str, node: dace.nodes.LibraryNode, implementation: str
     return sdfg
 
 
-def test_a_transpose_finalize_keeps_in_thread_stays_in_thread_inside_a_parallel_map():
+@pytest.mark.parametrize("language", ["c++", "c"])
+def test_a_transpose_finalize_keeps_in_thread_stays_in_thread_inside_a_parallel_map(language: str):
     # Reproducer: offering HPTT took finalize's in-thread transpose to an HPTT plan per iteration
-    sdfg = in_parallel_map("cpf_transpose_in_map", TensorTranspose("t", axes=[0, 2, 1]), "sequential")
-    rendering = render(sdfg, language="c++")
+    unit = "c" if language == "c" else "cpp"
+    sdfg = in_parallel_map(f"cpf_transpose_in_map_{unit}", TensorTranspose("t", axes=[0, 2, 1]), "sequential")
+    rendering = render(sdfg, language=language)
     assert "TensorTranspose(" not in rendering.code and rendering.libraries == (), rendering.code
+    assert ("cpf_ttranspose_float64(" if language == "c" else "ttranspose<") in rendering.code, rendering.code
     rng = np.random.default_rng(4)
     a = rng.random((SIZE, 4, 5))
     arguments = {"a": a, "x": np.zeros((SIZE, 5, 3)), "c": np.zeros((SIZE, 5, 4)), "N": SIZE}
-    run(rendering, sdfg, arguments, "c++")
+    run(rendering, sdfg, arguments, language)
     np.testing.assert_array_equal(arguments["c"], np.swapaxes(a, 1, 2))
 
 
@@ -248,9 +253,10 @@ if __name__ == "__main__":
         test_a_tensordot_renders_as_tblis_or_else_a_blas_gemm(lang)
         test_an_integer_tensordot_renders_without_blas(lang)
         test_a_boolean_tensordot_renders_without_blas(lang)
-        for prog in (transpose_matrix, permute_tensor):
-            test_a_transpose_renders_as_hptt(prog, lang)
+        for prog in (transpose_matrix, permute_tensor, complex_permute):
+            test_a_transpose_renders_as_dace_ttranspose(prog, lang)
         test_a_small_product_finalize_inlines_renders_as_libxsmm(lang)
-    test_a_transpose_finalize_keeps_in_thread_stays_in_thread_inside_a_parallel_map()
+    for lang in ("c++", "c"):
+        test_a_transpose_finalize_keeps_in_thread_stays_in_thread_inside_a_parallel_map(lang)
     for lang in ("c++", "c"):
         test_a_product_finalize_gave_libxsmm_inside_a_parallel_map_keeps_it(lang)

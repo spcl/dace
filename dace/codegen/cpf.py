@@ -63,7 +63,6 @@ from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.fft.environments import fftw3
 from dace.libraries.linalg.environments import hptt, tblis
-from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.tileops.dispatch import FUNCTION_ISAS, ISA, isa_implementation, widest_function_isa
@@ -336,6 +335,9 @@ RENDERABLE_BY_NODE: dict[str, tuple[str, ...]] = {
     "StateScan": ("CPU",),
     # Where a C unit cannot include the tensor library (:func:`c_unit_includes`): transposes and one BLAS GEMM
     "TensorDot": ("TTGT",),
+    # DaCe's own tiled transpose (``dace::ttranspose``), threaded only past a size where a team pays off
+    "TensorTranspose": ("CPU",),
+    "Transpose": ("CPU",),
 }
 
 #: Per-node-type block collectives (one thread block runs the node) a kernel renders standalone: their expansions are
@@ -393,13 +395,18 @@ RENDERABLE_BY_NODE_DEVICE: dict[str, tuple[str, ...]] = {
 #: with the toolkit (CUDA, ROCm) or are the one CPU BLAS the environment provides (OpenBLAS with its CBLAS and
 #: LAPACKE interfaces, FFTW3 for transforms), so the unit only adds them to its link line (:attr:`Rendering.link`).
 #: Tensor contractions (``Einsum`` past what BLAS serves, ``TensorDot``) go to TBLIS on the host, natively strided,
-#: in place of a loop nest; transposes to HPTT; the small products finalize gives LIBXSMM (or inlines as ``rowwise``)
+#: in place of a loop nest; transposes to DaCe's own kernel (``dace::ttranspose``, :data:`RENDERABLE_BY_NODE`), HPTT
+#: only when a node names it; the small products finalize gives LIBXSMM (or inlines as ``rowwise``)
 #: to LIBXSMM. MKL is not offered. A host-level node over device memory takes its device
 #: dialect's family; every other node, the host one.
 VENDOR_IMPLEMENTATIONS_HOST: tuple[str, ...] = ("OpenBLAS", "FFTW3", "TBLIS", "HPTT", "LIBXSMM")
-#: Node -> vendors it does not take although it has their expansion: a transpose goes to HPTT, the transpose
-#: library, not to ``cblas_domatcopy`` (an OpenBLAS extension) or the BLAS ``geam``.
-VENDOR_EXCLUDED_NODES: dict[str, frozenset[str]] = {"Transpose": frozenset({"OpenBLAS", "cuBLAS", "hipBLAS"})}
+#: Node -> vendors it does not take although it has their expansion. A host transpose goes to ``dace::ttranspose``,
+#: not to HPTT (each call a threaded library region: 1.1-1.6x the loops at L on chebyshev_filter_subspace,
+#: max_filter and quatrex_rgf), ``cblas_domatcopy`` (an OpenBLAS extension) or the BLAS ``geam``.
+VENDOR_EXCLUDED_NODES: dict[str, frozenset[str]] = {
+    "Transpose": frozenset({"OpenBLAS", "cuBLAS", "hipBLAS", "HPTT"}),
+    "TensorTranspose": frozenset({"HPTT"}),
+}
 VENDOR_IMPLEMENTATIONS_DEVICE: dict[cpf_lowering.Dialect, tuple[str, ...]] = {
     cpf_lowering.Dialect.STANDALONE_CUDA: ("cuBLAS", "cuSolverDn", "cuFFT", "cuTENSOR", "cuSPARSE"),
     cpf_lowering.Dialect.STANDALONE_HIP: ("hipBLAS", "hipSolverDn", "hipFFT", "hipTENSOR", "hipSPARSE"),
@@ -810,10 +817,8 @@ def force_renderable_expansions(sdfg: SDFG, provenance: dict[str, tuple[str, str
             # Only finalize picks ``rowwise`` and ``Planned`` (split-K), deliberately; the pin flag is not serialized,
             # so a reloaded SDFG loses it
             pinned = pinned or node.implementation in ("rowwise", "Planned")
-            # Finalize keeps a transpose inside a parallel region in-thread (its ``sequential`` is DaCe runtime, so the
-            # loops), and gives a small product there LIBXSMM: an HPTT plan or BLAS call per iteration is slower there
-            if isinstance(node, TensorTranspose) and node.implementation == "sequential":
-                renderable = tuple(impl for impl in renderable if impl != "HPTT")
+            # Finalize gives a small product inside a parallel region LIBXSMM: a BLAS call per iteration is slower
+            # there (its in-thread transpose is ``dace::ttranspose``, which stays on its thread there)
             pinned = pinned or node.implementation == "LIBXSMM" and "LIBXSMM" in renderable
             # A small batch finalize gave LIBXSMM in a unit that cannot call it: inline, not a BLAS call per element
             if (

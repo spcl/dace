@@ -179,14 +179,14 @@ def test_a_top_level_hptt_call_uses_the_openmp_team():
 
 
 def test_the_sequential_transpose_is_one_in_thread_loop():
-    """The single-core lowering a node inside a parallel region takes: the blocked in-thread kernel, no map and no
-    library call."""
+    """The lowering a node inside a parallel region takes: DaCe's tiled kernel, which stays on its thread there, no
+    map and no library call."""
     sdfg, state, node = transpose_sdfg("transpose_sequential", dace.float64)
     node.implementation = "sequential"
     sdfg.expand_library_nodes()
     assert not [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
     code = [n.code.as_string for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
-    assert any("dace::linalg::transpose_blocked<double, 3>" in c for c in code), code
+    assert any("dace::ttranspose<double>(" in c for c in code), code
     x = np.random.default_rng(2).random((4, 8, 3))
     y = np.zeros((3, 4, 8))
     sdfg(x=x, y=y)

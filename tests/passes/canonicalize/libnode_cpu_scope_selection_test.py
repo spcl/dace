@@ -1,8 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """On the CPU a library node a parallel region encloses takes its single-core lowering; at top level, the library."""
 
-import os
-
 import numpy as np
 import pytest
 
@@ -51,26 +49,28 @@ def test_a_transpose_inside_a_parallel_map_takes_the_in_thread_loop():
     np.testing.assert_allclose(y, np.transpose(x, (0, 3, 1, 2)))
 
 
-@pytest.mark.skipif("HPTT_ROOT" not in os.environ, reason="HPTT is not installed")
-def test_a_top_level_transpose_calls_hptt():
+def test_a_top_level_transpose_calls_dace_ttranspose():
+    """A top-level transpose takes DaCe's own kernel whether or not HPTT is installed: HPTT only when a node names it."""
     sdfg, node = transpose_sdfg(in_map=False)
     canonicalize_set_fast_implementations(sdfg, dtypes.DeviceType.CPU)
-    assert node.implementation == "HPTT"
+    assert node.implementation == "CPU"
     refuse_silent_pure(sdfg, dtypes.DeviceType.CPU)
+    x = np.random.default_rng(5).random((1, 4, 8, 3))
+    y = np.zeros((1, 3, 4, 8))
+    sdfg(x=x, y=y)
+    np.testing.assert_allclose(y, np.transpose(x, (0, 3, 1, 2)))
 
 
-def test_a_top_level_transpose_left_pure_is_refused(monkeypatch):
-    """Without HPTT a top-level transpose would silently run the serial loop: finalize refuses it, by name."""
-    monkeypatch.delenv("HPTT_ROOT", raising=False)
+def test_a_top_level_transpose_left_pure_is_refused():
+    """A top-level transpose left on the serial loop is refused, by name."""
     sdfg, node = transpose_sdfg(in_map=False)
     canonicalize_set_fast_implementations(sdfg, dtypes.DeviceType.CPU)
-    assert node.implementation == "pure"
-    with pytest.raises(SilentPureLowering, match="TensorTranspose 'transpose' .*HPTT"):
+    node.implementation = "pure"
+    with pytest.raises(SilentPureLowering, match="TensorTranspose 'transpose' .*CPU"):
         refuse_silent_pure(sdfg, dtypes.DeviceType.CPU)
 
 
-def test_a_transpose_in_a_parallel_map_is_not_refused(monkeypatch):
-    monkeypatch.delenv("HPTT_ROOT", raising=False)
+def test_a_transpose_in_a_parallel_map_is_not_refused():
     sdfg, _ = transpose_sdfg(in_map=True)
     canonicalize_set_fast_implementations(sdfg, dtypes.DeviceType.CPU)
     refuse_silent_pure(sdfg, dtypes.DeviceType.CPU)
@@ -78,5 +78,6 @@ def test_a_transpose_in_a_parallel_map_is_not_refused(monkeypatch):
 
 if __name__ == "__main__":
     test_a_transpose_inside_a_parallel_map_takes_the_in_thread_loop()
-    if "HPTT_ROOT" in os.environ:
-        test_a_top_level_transpose_calls_hptt()
+    test_a_top_level_transpose_calls_dace_ttranspose()
+    test_a_top_level_transpose_left_pure_is_refused()
+    test_a_transpose_in_a_parallel_map_is_not_refused()

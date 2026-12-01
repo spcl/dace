@@ -149,11 +149,13 @@ class ExpandCUDABlock(ExpandTransformation):
 
 
 @library.expansion
-class ExpandSequential(ExpandTransformation):
-    """One core's transpose for a node a parallel region encloses: ``dace::linalg::transpose_blocked`` tiles the
-    axis contiguous in the input with the one contiguous in the output, so both stream through cache lines (the
-    pure map walks the input order and scatters every write). A memlet whose rank differs from its container's
-    takes the pure map."""
+class ExpandCPU(ExpandTransformation):
+    """The CPU transpose: one call to ``dace::ttranspose`` (``dace/ttranspose.h``), which tiles the axis contiguous
+    in the input with the one contiguous in the output (a 64x64 macro tile of 8x8 micro tiles), copies along an axis
+    contiguous on both sides, and shares its tiles over the OpenMP team only for a large call outside a parallel
+    region. A CPF C unit calls the same kernel's C spelling, one function per element type. A memlet whose rank
+    differs from its container's, a rank past the kernel's, or a C element type without a spelling takes the pure
+    map."""
 
     environments = []
 
@@ -163,7 +165,13 @@ class ExpandSequential(ExpandTransformation):
 
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
         rank = len(inp_shape)
-        if rank != len(inp_tensor.strides) or len(out_shape) != len(out_tensor.strides) or rank < 2:
+        if (
+            rank != len(inp_tensor.strides)
+            or len(out_shape) != len(out_tensor.strides)
+            or not 1 <= rank <= cpf_lowering.TTRANSPOSE_MAX_RANK
+            or cpf_lowering.standalone_c()
+            and out_tensor.dtype.base_type.to_string() not in cpf_lowering.C_TTRANSPOSE_TYPES
+        ):
             return single_core_expansion(ExpandPure).expansion(node, parent_state, parent_sdfg)
         out_stride_of_input = [None] * rank
         for k, axis in enumerate(node.axes):
@@ -175,13 +183,18 @@ class ExpandSequential(ExpandTransformation):
             edge.dst_conn = inp
         for edge in parent_state.out_edges_by_connector(node, "_out_tensor"):
             edge.src_conn = out
-        listed = lambda values: ", ".join(f"int64_t({sym2cpp(v)})" for v in values)
+        listed = lambda values: ", ".join(f"(int64_t)({sym2cpp(v)})" for v in values)
+        alpha, beta = f"({ctype})({sym2cpp(node.alpha)})", f"({ctype})({sym2cpp(node.beta)})"
+        # A CPF C unit has no templates: it calls the kernel's C spelling for the element type
+        if cpf_lowering.standalone_c():
+            call = f"cpf_ttranspose_{out_tensor.dtype.base_type.to_string()}"
+        else:
+            call = f"dace::ttranspose<{ctype}>"
         code = f"""
             const int64_t __shape[{rank}] = {{{listed(inp_shape)}}};
             const int64_t __in_strides[{rank}] = {{{listed(inp_tensor.strides)}}};
             const int64_t __out_strides[{rank}] = {{{listed(out_stride_of_input)}}};
-            dace::linalg::transpose_blocked<{ctype}, {rank}>({inp}, {out}, __shape, __in_strides, __out_strides,
-                                                         {ctype}({sym2cpp(node.alpha)}), {ctype}({sym2cpp(node.beta)}));
+            {call}({inp}, {out}, {rank}, __shape, __in_strides, __out_strides, {alpha}, {beta});
         """
         return nodes.Tasklet(
             node.name,
@@ -557,7 +570,9 @@ class TensorTranspose(nodes.LibraryNode):
 
     implementations = {
         "pure": ExpandPure,
-        "sequential": ExpandSequential,
+        "CPU": ExpandCPU,
+        # Finalize's in-thread choice: the same kernel, which stays on its thread inside a parallel region
+        "sequential": ExpandCPU,
         "HPTT": ExpandHPTT,
         "cuTENSOR": ExpandCuTensor,
         "hipTENSOR": ExpandHipTensor,
