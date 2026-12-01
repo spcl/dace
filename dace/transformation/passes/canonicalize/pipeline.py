@@ -97,6 +97,7 @@ from dace.transformation.passes.canonicalize.normalize_floor_division import Nor
 from dace.transformation.passes.canonicalize.normalize_loop_and_map_origin import NormalizeLoopAndMapOrigin
 from dace.transformation.passes.canonicalize.normalize_map_body import NormalizeMapBody
 from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
+from dace.transformation.passes.canonicalize.one_element_copies_to_tasklets import OneElementCopiesToTasklets
 from dace.transformation.passes.canonicalize.perfect_loop_nesting import PerfectLoopNesting
 from dace.transformation.passes.canonicalize.prune_and_inline_nested_sdfgs import PruneAndInlineNestedSDFGs
 from dace.transformation.passes.canonicalize.prune_unreferenced_transients import PruneUnreferencedTransients
@@ -1096,6 +1097,8 @@ def finish() -> Stages:
         (FINISH, FoldScalarReadCopies(scopes=True)),
         # A staging copy sits in its readers' map scope, fed from the map entry, only once the terminal inlining has run
         (FINISH, PatternApplyOnceEverywhere([RedundantMapReadCopy()])),
+        # What the folds left of a one-element copy is a tasklet again
+        (FINISH, OneElementCopiesToTasklets()),
         # The terminal inlining and the folds above leave nests perfect that fusion saw imperfect (a selecting map
         # merged under its condition's prep)
         (FINISH, PatternApplyOnceEverywhere([MapCollapse()])),
