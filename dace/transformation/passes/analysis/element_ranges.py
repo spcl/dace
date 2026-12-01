@@ -447,7 +447,7 @@ def scatter_rows(state: SDFGState, edge: Any) -> list[Interval] | None:
         if live is not None and live[0] == 0:
             condition = f"(({live[1][0]}) <= ({row})) and (({row}) <= ({live[1][1]}))"
             if dre.guarded(store_state, condition):
-                found = [(lo, hi) for lo, hi in found if not dre.outside(lo, hi, live[1])]
+                found = [(lo, hi) for lo, hi in found if not dre.outside(lo, hi, live[1], owner.facts())]
         out += [i for i in found if i not in out]
     return out or None
 
