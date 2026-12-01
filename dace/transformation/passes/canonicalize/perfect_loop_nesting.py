@@ -292,7 +292,7 @@ class PerfectLoopNesting(ppl.Pass):
             changed = False
             if distribute_loops(sdfg):
                 changed = True
-            if MoveIfIntoLoop().apply_pass(sdfg, {}):
+            if MoveIfIntoLoop(payoff=True).apply_pass(sdfg, {}):
                 changed = True
             if eliminate_trivial_loops(sdfg, verdicts):
                 changed = True

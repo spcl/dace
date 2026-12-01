@@ -735,7 +735,7 @@ def normalize_statements(
     s += [(label, RerollUnrolledLoops())]
     s += [
         (label, DistributeProducerConsumerLoop()),
-        (label, MoveIfIntoLoop()),
+        (label, MoveIfIntoLoop(payoff=True)),
     ]
     if perfect_loop_nesting:
         s += [(label, PerfectLoopNesting(target=target))]
