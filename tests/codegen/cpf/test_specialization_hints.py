@@ -23,6 +23,7 @@ already has a target and would only be given noise.
 
 import re
 
+import numpy as np
 import pytest
 
 import dace
@@ -875,16 +876,17 @@ def test_a_conflict_only_under_a_branch_is_not_witnessed():
     assert not [line for line in rendered if line.startswith(f"// {PROVEN_PREFIX}")], rendered
 
 
-def test_a_triangular_solve_is_proven_through_its_row_copy():
-    """trisolv: each row reads ``x[0:i]``, which the earlier iterations wrote. The read is the inner product's operand
-    subset, every element of which the product reads, and the witness names that range."""
+def test_a_row_recurrence_is_proven_through_its_row_copy():
+    """Each row reads ``x[0:i]``, which the earlier iterations wrote. The read is the inner product's operand
+    subset, every element of which the product reads, and the witness names that range. (trisolv itself now lifts
+    to a ``TriangularSolve`` node, so the recurrence takes a square root to stay a loop.)"""
 
     @dace.program
-    def trisolv(L: dace.float64[N, N], x: dace.float64[N], b: dace.float64[N]):
+    def root_recurrence(L: dace.float64[N, N], x: dace.float64[N], b: dace.float64[N]):
         for i in range(N):
-            x[i] = (b[i] - L[i, :i] @ x[:i]) / L[i, i]
+            x[i] = np.sqrt(np.abs(b[i] - L[i, :i] @ x[:i]))
 
-    sdfg = trisolv.to_sdfg(simplify=True)
+    sdfg = root_recurrence.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, validate_all=False, target="cpu")
     AnnotateLoopKinds().apply_pass(sdfg, {})
     hints = [loop.specialization_hint.splitlines()[0] for loop in loops_of(sdfg)]
@@ -1338,7 +1340,7 @@ if __name__ == "__main__":
     test_writes_the_test_cannot_separate_are_proven_by_a_witness()
     test_a_distance_set_by_an_argument_stays_unknown()
     test_a_conflict_only_under_a_branch_is_not_witnessed()
-    test_a_triangular_solve_is_proven_through_its_row_copy()
+    test_a_row_recurrence_is_proven_through_its_row_copy()
     test_a_guarded_loop_names_its_guard_on_both_arms()
     test_a_map_resting_on_an_unknown_sign_is_versioned_on_it()
     test_a_map_resting_on_no_trap_assumes_nothing()
