@@ -355,15 +355,15 @@ def copies(state: SDFGState, node: nodes.AccessNode) -> tuple[list[Token], list[
 
 
 def kernel_level(state: SDFGState, node: nodes.Node) -> nodes.Node:
-    """``node``, or the outermost scope around it inside the kernel: a barrier inside a divergent scope deadlocks.
-    Every thread runs every iteration of a sequential map, so a barrier stays inside one."""
+    """``node``, or the outermost scope around it inside the kernel that some threads skip: a barrier inside a
+    divergent scope deadlocks. Every thread runs every iteration of a sequential map, so a barrier stays inside one,
+    unless a thread map (the one-thread map of a write conflict) around it makes only some threads run it."""
+    scopes = []
     scope = state.entry_node(node)
-    while scope is not None and scope.map.schedule not in (
-        dtypes.ScheduleType.GPU_Device,
-        dtypes.ScheduleType.Sequential,
-    ):
-        node, scope = scope, state.entry_node(scope)
-    return node
+    while scope is not None and scope.map.schedule != dtypes.ScheduleType.GPU_Device:
+        scopes.append(scope)
+        scope = state.entry_node(scope)
+    return next((s for s in reversed(scopes) if s.map.schedule != dtypes.ScheduleType.Sequential), node)
 
 
 def insert_barrier(state: SDFGState, before: list[nodes.Node], after: list[nodes.Node], scope: SyncScope) -> Sync:
