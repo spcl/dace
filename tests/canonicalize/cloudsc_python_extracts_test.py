@@ -36,7 +36,6 @@ Shapes covered:
 """
 
 import numpy as np
-import pytest
 
 import dace
 from dace.sdfg import nodes
@@ -129,11 +128,11 @@ def test_init_3d_inner_clv_elementwise_with_offset():
     z = np.zeros_like(pclv)
     ref = pclv + ptsphy * tt
     sdfg = _cloudsc_init_3d_clv.to_sdfg(simplify=True)
-    canonicalize(sdfg, target="gpu", validate=True)
+    canonicalize(sdfg, validate=True)
     sdfg.validate()
     sdfg(pclv=pclv.copy(), tendency_tmp_cld=tt.copy(), ztp1=z, ptsphy=ptsphy, M=mm, K=kk, L=ll)
     assert np.allclose(z, ref)
-    # The three axes are independent, so GPU canonicalization collapses the jm/jk/jl nest into ONE 3-D map.
+    # The three axes are independent, so the jm/jk/jl nest collapses into ONE 3-D map.
     assert nloops(sdfg) == 0, f"the elementwise init kept a LoopRegion: {nloops(sdfg)}"
     assert nmaps(sdfg) == 1, f"expected one collapsed map, got {nmaps(sdfg)}"
     params = [n.map.params for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
@@ -266,8 +265,7 @@ def _cloudsc_tidy_small_clv(
                     zqx[jm, jk, jl] = 0.0
 
 
-@pytest.mark.parametrize(("target", "map_dimensions"), [(None, [1, 1, 1]), ("gpu", [3])])
-def test_clv_phase_dispatched_three_branch(target, map_dimensions):
+def test_clv_phase_dispatched_three_branch():
     mm, kk, ll = 3, 5, 6
     rng = np.random.default_rng(2027)
     zqx = rng.uniform(0.0, 5e-7, (mm, kk, ll))
@@ -295,10 +293,7 @@ def test_clv_phase_dispatched_three_branch(target, map_dimensions):
 
     rzqx, rqv, rtq, rtt = oracle(zqx, qv, tq, tt)
     sdfg = _cloudsc_tidy_small_clv.to_sdfg(simplify=True)
-    if target is None:
-        canonicalize(sdfg, validate=True)
-    else:
-        canonicalize(sdfg, target=target, validate=True)
+    canonicalize(sdfg, validate=True)
     sdfg.validate()
     sx, sqv, stq, stt = zqx.copy(), qv.copy(), tq.copy(), tt.copy()
     sdfg(
@@ -319,9 +314,9 @@ def test_clv_phase_dispatched_three_branch(target, map_dimensions):
     # All three guards survive: the outer ``zqx < rlmin`` plus the two ``iphase[jm] ==`` arms. They
     # read per-iteration data, so hoisting or dropping one would change which cells are tidied.
     assert nconds(sdfg) == 3, f"a data-dependent guard was lost or hoisted away: {nconds(sdfg)} left"
-    # All three accumulators use WCR; CPU keeps the independent axes nested while GPU collapses them.
-    dimensions = sorted(len(n.map.params) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
-    assert dimensions == map_dimensions, f"unexpected target-specific axes: {dimensions}"
+    # The jm axis carries only the qv/tendency sums: it parallelizes as one map whose three accumulators reduce
+    # through write-conflict resolution, so no sequential loop is left.
+    assert nmaps(sdfg) == 1, f"expected the one map, got {nmaps(sdfg)}"
     assert nloops(sdfg) == 0, f"the jm accumulation must lift to a reduction; got {nloops(sdfg)} loops"
     reduced = {
         e.data.data for e, parent in sdfg.all_edges_recursive() if isinstance(e.data, dace.Memlet) and e.data.wcr
@@ -391,6 +386,5 @@ if __name__ == "__main__":
     test_init_loc_tendencies_2d_elementwise_multi_array()
     test_init_3d_inner_clv_elementwise_with_offset()
     test_tidy_small_cloud_water_guarded_multi_write()
-    test_clv_phase_dispatched_three_branch(None, [1, 1, 1])
-    test_clv_phase_dispatched_three_branch("gpu", [3])
+    test_clv_phase_dispatched_three_branch()
     test_2d_min_clamp_division_chain()

@@ -964,7 +964,7 @@ def derive_parallelism(
 
 
 def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = None) -> PhaseFixpoint:
-    """Maximal fusion: (FuseStates x FuseLoops x GPU MapCollapse x FuseMaps, single-state bodies inlined first) to a
+    """Maximal fusion: (FuseStates x FuseLoops x MapCollapse x FuseMaps, single-state bodies inlined first) to a
     fixpoint inside a fixpoint that re-permutes, interchanges and fuses conditions."""
 
     def inner_round() -> list[ppl.Pass]:
@@ -975,7 +975,7 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             FuseStates(aggressive_merges=True, order_array_seeds=True),
             # Loops next: two fused loops put their maps in one body
             FuseLoops(),
-            *([PatternApplyOnceEverywhere([MapCollapse()])] if target == "gpu" else []),
+            PatternApplyOnceEverywhere([MapCollapse()]),
             PatternApplyOnceEverywhere([DistributeTaskletIntoMap()]),
             DetachDisjointReads(),
             ppl.Pipeline(
@@ -1034,9 +1034,8 @@ def after_fusion_units(lift: bool, lift_copy: bool, target: str) -> list[ppl.Pas
         PruneEmptyConditionalBranches(),
         PatternApplyOnceEverywhere([RedundantArray()]),
         RematerializeDerivedTemporaries(),
+        PatternApplyOnceEverywhere([MapCollapse()]),
     ]
-    if target == "gpu":
-        units += [PatternApplyOnceEverywhere([MapCollapse()])]
     return units
 
 

@@ -164,8 +164,10 @@ def test_canonicalize_two_independent_fission_fuse_roundtrip():
     assert (nmaps(sdfg), nloops(sdfg)) == (1, 0), f"fission/fuse left {nmaps(sdfg)} maps, {nloops(sdfg)} loops"
 
 
-@pytest.mark.parametrize(("target", "dimensions"), [(None, [1, 1]), ("cpu", [1, 1]), ("gpu", [2])])
-def test_nested_map_collapse_is_target_specific(target, dimensions):
+@pytest.mark.parametrize("target", [None, "cpu", "gpu"])
+def test_nested_maps_collapse_on_every_target(target):
+    """The canonical form collapses a perfect map nest on every target; CPU codegen renders it as a nest again."""
+    dimensions = [2]
     sdfg = nested_maps.to_sdfg(simplify=False)
     if target is None:
         canonicalize(sdfg, validate=True)

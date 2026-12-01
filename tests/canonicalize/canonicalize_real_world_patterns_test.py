@@ -169,8 +169,8 @@ def _icon_solve_nonhydro_args(n, m, rng):
 def test_icon_solve_nonhydro_shape_structure():
     """Locked structural contract for the solve_nonhydro shape:
 
-    * The inner ``jk, jc`` bodies fully parallelize into three nests;
-      CPU canonicalization preserves the uncollapsed axes.
+    * The inner ``jk, jc`` body fully parallelises and each nest
+      collapses into one ``map[jk, jc]``: 3 collapsed inner Maps.
     * The outer ``jb`` stays a ``LoopRegion`` (1 surviving loop) -- it
       carries a per-iteration bound (``start = jb // 4``) that pins it
       sequential; no pass should turn it into a Map.
@@ -189,7 +189,7 @@ def test_icon_solve_nonhydro_shape_structure():
         sdfg, require_full_hoist=False
     )  # the specialization step hoists; canonicalize keeps guards pushed in
     sdfg.validate()
-    assert _nmaps(sdfg) == 4, f"unexpected inner map inventory after canonicalize: {_nmaps(sdfg)}"
+    assert _nmaps(sdfg) == 3, f"expected 3 collapsed inner maps after canonicalize, got {_nmaps(sdfg)}"
     assert _nloops(sdfg) == 1, (
         f"expected exactly 1 surviving LoopRegion (outer jb with per-iteration bound), got {_nloops(sdfg)}"
     )
@@ -299,7 +299,8 @@ def test_icon_velocity_advection_istep_shape_structure():
     as solve_nonhydro, with the guard around two of three inner
     siblings.
 
-    * Three inner ``jk, jc`` nests parallelize without collapsing their CPU axes: 6 Maps.
+    * Inner ``jk, jc`` bodies parallelise and each nest collapses into
+      one ``map[jk, jc]``: 3 collapsed Maps.
     * 2 surviving LoopRegions: the outer per-jb loop and (after the
       MLIU hoist) the per-jb loop carried inside the guarded branch
       that handles only the guarded siblings -- the always-on first
@@ -314,7 +315,7 @@ def test_icon_velocity_advection_istep_shape_structure():
         sdfg, require_full_hoist=False
     )  # the specialization step hoists; canonicalize keeps guards pushed in
     sdfg.validate()
-    assert _nmaps(sdfg) == 6, f"expected three uncollapsed inner nests, got {_nmaps(sdfg)}"
+    assert _nmaps(sdfg) == 3, f"expected 3 collapsed inner maps, got {_nmaps(sdfg)}"
     assert _nloops(sdfg) == 2, f"expected 2 surviving LoopRegions, got {_nloops(sdfg)}"
     # The invariant ``IF istep == 1`` guard is hoisted to the SDFG top level.
     top_conds = [c for c in sdfg.nodes() if isinstance(c, ConditionalBlock)]
@@ -470,7 +471,7 @@ def cloudsc_klev_plus_1_shape(
 
 
 def test_cloudsc_klev_plus_1_shape_structure():
-    """The headline cascade-up success case. After GPU canonicalize:
+    """The headline cascade-up success case. After canonicalize:
 
     * Both loops become Maps (clean parallelism), and -- being a
       fully-parallel ``jk``/``jl`` nest -- collapse into one ``map[jk,
@@ -492,7 +493,7 @@ def test_cloudsc_klev_plus_1_shape_structure():
     ``test_cloudsc_kidia_kfdia_promote_then_propagate``).
     """
     sdfg = cloudsc_klev_plus_1_shape.to_sdfg(simplify=True)
-    canonicalize(sdfg, target="gpu", validate=True)
+    canonicalize(sdfg, validate=True)
     sdfg.validate()
     assert _nmaps(sdfg) == 1, f"expected one collapsed 2D map, got {_nmaps(sdfg)}"
     assert _nloops(sdfg) == 0, f"no LoopRegion should remain, got {_nloops(sdfg)}"
@@ -546,14 +547,14 @@ def zqtmst_invariant_scalar_shape(arr: dace.float64[N, M], out: dace.float64[N, 
 
 def test_zqtmst_invariant_scalar_shape_structure():
     """The reciprocal ``zqtmst = 1 / ptsphy`` should be computed ONCE
-    at outer scope and reused. Canonical GPU shape: one collapsed 2D Map
+    at outer scope and reused. Canonical shape: one collapsed 2D Map
     (the fully-parallel ``jk``/``jl`` nest folds into a single
     ``map[jk, jl]``), no surviving LoopRegions, no per-iteration
     division. The reciprocal's tasklet must NOT live inside the map
     scope (the map scope's tasklet code must reference ``zqtmst`` as an
     input symbol or AccessNode read, not recompute it)."""
     sdfg = zqtmst_invariant_scalar_shape.to_sdfg(simplify=True)
-    canonicalize(sdfg, target="gpu", validate=True)
+    canonicalize(sdfg, validate=True)
     sdfg.validate()
     assert _nmaps(sdfg) == 1, f"expected one collapsed 2D map, got {_nmaps(sdfg)}"
     assert _nloops(sdfg) == 0, f"no LoopRegion should remain, got {_nloops(sdfg)}"
@@ -710,7 +711,7 @@ def test_cloudsc_nssopt_config_chain_shape_hoists_the_invariant_guard():
     assert len(top_level) == 1, f"the invariant ladder did not reach the top level: {sdfg.nodes()}"
     assert len(top_level[0].branches) == 3, f"the three-arm ladder lost an arm: {len(top_level[0].branches)}"
     assert _ncond_blocks(sdfg) == 1, "a per-iteration copy of the guard survived inside the nest"
-    assert _nmaps(sdfg) == 6, f"each arm must keep its own uncollapsed 2D nest; got {_nmaps(sdfg)}"
+    assert _nmaps(sdfg) == 3, f"each arm must keep its own collapsed 2D map; got {_nmaps(sdfg)}"
     assert _nloops(sdfg) == 0, f"no LoopRegion should remain, got {_nloops(sdfg)}"
 
 

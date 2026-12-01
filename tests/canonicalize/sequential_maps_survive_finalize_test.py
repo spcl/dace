@@ -17,9 +17,12 @@ which one it is, by NAME, not by count:
   gives one team level; nesting would oversubscribe, not speed anything up). The outer loop
   already carries the parallelism; the inner one is correctly ``Sequential`` by POLICY, not by
   dependence. This is the kernel that witnesses the policy.
-* ``fuse_move_ifs`` -- two independent nests fuse under one parallel outer map and one correctly
-  sequential inner map. The data-dependent guard still stands as a branch predicate rather than
-  being dropped by the fusion.
+* ``fuse_move_ifs`` used to witness the same policy, and since ``56c2a2ec3`` no longer does: its
+  two nests fuse into ONE flat map over both dimensions, so no second parallel region is left to
+  sequentialize. Its own policy test said in as many words that collapsing the two loops into one
+  map is a permitted outcome, so the case stays here pinning the OTHER half of that sentence --
+  one parallel region, no map nested in another map, and the data-dependent guard still standing
+  as a branch predicate rather than quietly dropped by the fusion.
 
 Each kernel gets a numeric test (canonicalize must stay value-preserving) and a structural test
 that would fail if the map inventory changes shape, if a future edit turns a genuinely serial map
@@ -281,24 +284,38 @@ def test_fuse_move_ifs_matches_reference_in_every_guard_regime():
 
 
 def test_fuse_move_ifs_fuses_to_one_parallel_region_and_keeps_the_guard_as_a_predicate():
-    """The two independent nests fuse under one parallel outer map. Their inner axis stays sequential by the
-    nested-parallelism rule, not by dependence, and no map re-enters a parallel scope. The fused form must retain
-    the data-dependent ``cond`` guard on the ``a`` write; folding it away would overwrite every row.
+    """``a[i, j] = src[i, j] * 2.0`` under ``if cond[i] > 0.0``, and an unconditional
+    ``b[i, j] = src[i, j] + 1.0``, have no cross-iteration dependence at all -- every ``(i, j)``
+    writes a distinct cell and reads only its own ``src`` element. Until ``56c2a2ec3`` the two
+    nests stayed apart and the guarded inner j-loop came out ``Sequential`` under a parallel
+    per-i map, by the nested-parallelism rule of ``DecideCpuParallelAxes.decide_map``: no second
+    ``CPU_Multicore`` region inside one that is already parallel. Sinking the
+    guard's condition prep with the guard made both nests perfect, they fuse, and ONE flat map
+    over both dimensions is what is left -- an outcome the previous pin named as permitted, and
+    the case ``tsvc_2_s1232`` below still witnesses the nested-parallelism rule itself.
+
+    What must hold for the fused form is pinned here instead, and neither half is weaker than the
+    map count it replaces. Nothing may be nested inside a parallel map that is parallel again --
+    that is the ``#pragma omp parallel for`` inside ``#pragma omp parallel for`` the previous pin
+    guarded against, asserted directly rather than inferred from a count of two. And the fusion
+    must not have bought its perfect nest by dropping the guard: the ``a`` write has to stay
+    behind a branch predicate that reads ``cond``, since a guard folded away would make the fused
+    map write ``a`` on every row.
+
+    ``K`` is declared ``positive=True``, so ``K > 0`` is proved at trace time: the b-nest is
+    already unguarded before canonicalize sees it, and this program has exactly one guard.
     """
     sdfg = canonicalized_for_cpu(fuse_move_ifs.to_sdfg(simplify=False))
     seq_maps = maps_with_schedule(sdfg, ScheduleType.Sequential)
     par_maps = maps_with_schedule(sdfg, ScheduleType.CPU_Multicore)
     assert len(par_maps) == 1, f"the two nests must fuse into exactly 1 parallel map, got {len(par_maps)}"
-    assert len(seq_maps) == 1, f"the inner axis must stay sequential under the parallel map, got {len(seq_maps)}"
+    assert not seq_maps, f"nothing is left to sequentialize once the nests fuse, got {len(seq_maps)}"
 
-    fused = par_maps[0][0]
-    ((inner, inner_state),) = seq_maps
-    assert fused in get_parent_map_and_loop_scopes(sdfg, inner, inner_state)
-    assert len(fused.map.params) == len(inner.map.params) == 1
-    for entry in (fused, inner):
-        ((begin, end, step),) = entry.map.range
-        assert (begin, str(end), step) == (0, "LEN_2D - 1", 1), (
-            f"each fused axis must span the full domain, got {entry.map.range}"
+    ((fused, fused_state),) = par_maps
+    assert len(fused.map.params) == 2, f"the fused map must cover both dimensions, got {fused.map.params}"
+    for begin, end, step in fused.map.range:
+        assert (begin, str(end)) == (0, "LEN_2D - 1"), (
+            f"the fused map must span the full 2D domain, got {fused.map.range}"
         )
 
     # Rule 1's actual subject, stated as itself: no map re-enters a parallel scope.

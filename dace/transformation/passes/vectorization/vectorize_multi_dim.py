@@ -1153,10 +1153,6 @@ class VectorizeMultiDim(ppl.Pipeline):
         # Taken AFTER the snapshot so a ``VectorizeUnsupported`` refusal hands the caller back
         # their input untouched.
         disable_openmp_sections(sdfg)
-        # A K-dim tile spans K map dims: collapse perfect nests while their schedules still agree (CPU
-        # canonicalization keeps nests uncollapsed, and the schedules assigned below differ per level)
-        if len(self._widths) >= 2:
-            sdfg.apply_transformations_repeated(MapCollapse, permissive=False, validate=False)
         # Give every map a concrete schedule before tiling so sequential and parallel reductions are told
         # apart. Idempotent; rerun after reduction lifts add library nodes.
         self._assign_default_schedules(sdfg)

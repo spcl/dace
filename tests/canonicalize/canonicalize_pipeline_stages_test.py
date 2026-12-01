@@ -161,9 +161,8 @@ def test_canonicalize_accumulator_reduction():
     assert np.allclose(out, ref) and np.allclose(out, a.sum())
 
 
-@pytest.mark.parametrize(("target", "expected_maps"), [("cpu", 2), ("gpu", 1)])
-def test_canonicalize_perfect_loop_nesting(target, expected_maps):
-    """The two sibling j-nests fuse with their shared i, whose nested maps collapse only on GPU."""
+def test_canonicalize_perfect_loop_nesting():
+    """The two sibling j-nests fuse with their shared i into one collapsed 2D map."""
     rng = np.random.default_rng(42)
     n, m = 14, 10
     a = rng.random((n, m))
@@ -171,8 +170,8 @@ def test_canonicalize_perfect_loop_nesting(target, expected_maps):
     copy.deepcopy(perfect_nest.to_sdfg(simplify=True))(a=a.copy(), b=ref_b, c=ref_c, N=n, M=m)
 
     sdfg = perfect_nest.to_sdfg(simplify=True)
-    canonicalize(sdfg, target=target, validate=True)
-    assert nmaps(sdfg) == expected_maps, f"unexpected maps after fusing the j-nests: {nmaps(sdfg)}"
+    canonicalize(sdfg, validate=True)
+    assert nmaps(sdfg) == 1, f"the two j-nests must fuse into one map, got {nmaps(sdfg)}"
     assert nloops(sdfg) == 0
     out_b, out_c = np.zeros((n, m)), np.zeros((n, m))
     sdfg(a=a.copy(), b=out_b, c=out_c, N=n, M=m)

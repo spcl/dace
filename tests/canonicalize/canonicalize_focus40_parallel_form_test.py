@@ -148,13 +148,13 @@ EXPECTED: dict[str, Form] = {
         1, 0, 0, (), None, "two independent elementwise loops (b from d * e, then a from b * c) that fuse into one map"
     ),
     "s2275_d_single": Form(
-        1,
-        1,
+        2,
+        0,
         0,
         (),
         None,
-        "the inner 2D update and per-row statement share the independent row axis; fusion preserves the element axis "
-        "as a sequential inner map under one parallel row map, without a carried dependence",
+        "the inner 2D update and the per-row 1D statement are both elementwise, so distribution leaves "
+        "two parallel maps and nothing carried",
     ),
     "s231_d_single": Form(
         1,
@@ -376,12 +376,16 @@ EXPECTED: dict[str, Form] = {
     ),
     "fuse_move_ifs": Form(
         1,
-        1,
+        0,
         0,
         (),
         None,
-        "both guards remain predicates after fusion; CPU preserves the independent element axis as a Sequential map "
-        "under the single parallel row region rather than collapsing it into the outer map",
+        "sinking both guards to the innermost position gives the two nests one iteration space; what "
+        "survives is predicated parallel work, not a sequential guard around it. ONE map, not two plus "
+        "a Sequential inner: once cond[i] > 0 and K > 0 are both predicates rather than nests, the "
+        "a-nest and the b-nest have the same (i, j) domain and fuse, so there is no second parallel "
+        "region left to enter and nothing for the nested-parallelism rule to sequentialize. "
+        "test_fuse_move_ifs_fuses_both_guarded_nests_into_one_predicated_map pins that shape by name",
     ),
     "fuse_stencil_through_transient": Form(
         1,
@@ -600,16 +604,21 @@ def fuse_move_ifs_inputs(k: int) -> tuple[dict, dict, dict]:
     return arrays, {"LEN_2D": tsvc_2_5.SIZES["LEN_2D"], "K": k}, reference
 
 
-def test_fuse_move_ifs_fuses_both_guarded_nests_into_one_parallel_region():
-    """Both stores keep their predicates in one parallel row region with a sequential inner element map."""
+def test_fuse_move_ifs_fuses_both_guarded_nests_into_one_predicated_map():
+    """Both guards become predicates of ONE flat (i, j) map -- neither nest nor guard stays control flow.
+
+    :data:`EXPECTED`'s ``(1, 0, 0)`` is a count, and a count cannot tell the fused nest apart from a
+    lost one: dropping the ``K > 0`` nest entirely would also leave one parallel map and no
+    sequential map. This pins the shape that makes the count the right one, so a regression to the
+    pre-fusion ``(2, 1, 0)`` and a regression that loses a guard both go red here and not only in
+    the table.
+    """
     sdfg = canonical_sdfg("fuse_move_ifs")
-    entries = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nd.MapEntry)]
-    assert len(entries) == 2, f"the fused CPU nest must contain both axes, got {len(entries)} maps"
-    assert sum(n.map.schedule == dace.ScheduleType.CPU_Multicore for n in entries) == 1
-    assert sum(n.map.schedule == dace.ScheduleType.Sequential for n in entries) == 1
-    for entry in entries:
-        assert len(entry.map.params) == 1
-        assert str(entry.map.range) == "0:LEN_2D", f"each axis must cover the whole square, got {entry.map.range}"
+    maps = [n.map for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nd.MapEntry)]
+    assert len(maps) == 1, f"the two guarded nests must share one iteration space, got {len(maps)} maps"
+    fused = maps[0]
+    assert len(fused.params) == 2, f"the fused map must span i and j together, got {fused.params}"
+    assert str(fused.range) == "0:LEN_2D, 0:LEN_2D", f"the fused map must cover the whole square, got {fused.range}"
 
     # The row guard is staged once: a scalar filled from ``cond`` by a tasklet or a copy (an interstate symbol becomes one, as it shapes
     # neither an iteration domain nor an access), or an interstate assignment from ``cond``.

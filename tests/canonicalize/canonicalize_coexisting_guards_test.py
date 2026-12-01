@@ -5,9 +5,8 @@
 index-dependent guards on the same N x M iteration space. The guards
 must survive, each still depending on its own map index (so neither can
 be hoisted past the map that defines that index), and the result must be
-value-preserving. The two nests fuse; CPU preserves their nested maps and
-GPU collapses them to ``map[i, j]`` carrying both ``if i: A`` and
-``if j: B``. ``ConditionFusion`` then folds
+value-preserving. The two nests fuse and collapse to ``map[i, j]``
+carrying both ``if i: A`` and ``if j: B``. ``ConditionFusion`` then folds
 the two now-consecutive guards into ONE ``ConditionalBlock`` whose
 branches are their cross product.
 """
@@ -77,9 +76,9 @@ def _oracle(a, n, m):
     return eA, eB
 
 
-@pytest.mark.parametrize(("target", "expected_maps"), [("cpu", 2), ("gpu", 1)])
+@pytest.mark.parametrize(("target", "expected_maps"), [("cpu", 1), ("gpu", 1)])
 def test_coexisting_index_guards_fuse_by_target(target, expected_maps):
-    """Cross-nest fusion keeps two nested maps on CPU and collapses them on GPU. Each guard still depends on its own
+    """Cross-nest fusion collapses the two map nests into one 2D map on every target. Each guard still depends on its own
     map index, no guard is hoisted to SDFG top level, and the result is value-preserving.
 
     Achieved by running ``UniqueLoopIterators`` with the post-value
