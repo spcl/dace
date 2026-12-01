@@ -215,6 +215,34 @@ def test_the_collective_header_declares_the_function():
     assert "block_inclusive_scan_strided<T, Op, BLOCK>(in + k * seg.pitch, out + k * seg.pitch" in text
 
 
+def scan_per_block(storage: dtypes.StorageType) -> tuple[dace.SDFGState, Scan]:
+    """``map k (GPU_Device) { rank = scan(a[k]); b[k] = rank }``, ``rank`` a transient in ``storage``."""
+    sdfg = dace.SDFG(f"scan_per_block_{storage.name}")
+    sdfg.add_array("a", [ROWS, N], dace.int64, dtypes.StorageType.GPU_Global)
+    sdfg.add_array("b", [ROWS, N], dace.int64, dtypes.StorageType.GPU_Global)
+    sdfg.add_array("rank", [N], dace.int64, storage, transient=True)
+    state = sdfg.add_state()
+    entry, leave = state.add_map("rows", {"k": "0:ROWS"}, schedule=dtypes.ScheduleType.GPU_Device)
+    node = Scan("scan", exclusive=True)
+    rank = state.add_access("rank")
+    state.add_memlet_path(state.add_read("a"), entry, node, dst_conn="_scan_in", memlet=dace.Memlet("a[k, 0:N]"))
+    state.add_edge(node, "_scan_out", rank, None, dace.Memlet("rank[0:N]"))
+    state.add_memlet_path(rank, leave, state.add_write("b"), memlet=dace.Memlet("rank[0:N] -> [k, 0:N]"))
+    return state, node
+
+
+@pytest.mark.parametrize(
+    "storage, block", [(dtypes.StorageType.Register, False), (dtypes.StorageType.GPU_Global, True)]
+)
+def test_a_scan_into_a_thread_private_array_is_no_block_collective(storage, block):
+    # Reproducer: QE vexx's ijh counter (``pairs``) scanned into each thread's own ``new``-ed array through one
+    # BlockScan: lane t filled only element t of its copy, the rest stayed garbage and indexed out of bounds.
+    from dace.libraries.standard.block_reduce import in_kernel_block_implementation
+
+    state, node = scan_per_block(storage)
+    assert (in_kernel_block_implementation(node, state) is not None) == block
+
+
 if __name__ == "__main__":
     test_block_expansion_is_registered()
     test_expansion_emits_a_thread_block_map()
@@ -238,4 +266,6 @@ if __name__ == "__main__":
     test_a_column_is_walked_at_its_stride()
     test_an_operand_over_two_dimensions_refuses()
     test_the_collective_header_declares_the_function()
+    test_a_scan_into_a_thread_private_array_is_no_block_collective(dtypes.StorageType.Register, False)
+    test_a_scan_into_a_thread_private_array_is_no_block_collective(dtypes.StorageType.GPU_Global, True)
     print("ok")

@@ -218,11 +218,12 @@ def test_an_offloaded_scan_gets_its_device_lowering():
 
     from dace.libraries.standard.block_reduce import in_kernel_block_implementation
 
-    # Device-wide, or inside the kernel the map around it became, on that kernel's thread block
+    # Device-wide, or inside the kernel the map around it became, on that kernel's thread block; as
+    # ``finalize`` asks, the scan's thread-private output moves where the block's lanes share it
     lowerings = [
         node.implementation
         if node.schedule == dtypes.ScheduleType.GPU_Device
-        else in_kernel_block_implementation(node, state)
+        else in_kernel_block_implementation(node, state, share_private_outputs=True)
         for node, state in sdfg.all_nodes_recursive()
         if type(node).__name__ == "Scan"
     ]

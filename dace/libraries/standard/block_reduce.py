@@ -202,6 +202,7 @@ def lane_map_nodes() -> tuple[type, ...]:
     from dace.libraries.standard.nodes.cshift import CShift
     from dace.libraries.standard.nodes.fill import FillLibraryNode
     from dace.libraries.standard.nodes.merge_node import MergeLibraryNode
+    from dace.libraries.standard.nodes.scan import Scan
     from dace.libraries.standard.nodes.state_scan import StateScan
 
     return (
@@ -210,6 +211,7 @@ def lane_map_nodes() -> tuple[type, ...]:
         CShift,
         FillLibraryNode,
         MergeLibraryNode,
+        Scan,
         StateScan,
         TensorDot,
         TensorTranspose,
@@ -228,17 +230,22 @@ def whole_array_nodes() -> tuple[type, ...]:
 
 def thread_private_outputs(node: nodes.Node, state: SDFGState) -> list[str]:
     """The transients ``node`` writes that each thread holds a copy of, not in shared or global memory: lanes
-    splitting a thread's own copy would each fill only their share of it."""
+    splitting a thread's own copy would each fill only their share of it. A view is judged by the array it views."""
+    from dace.sdfg.utils import get_last_view_node
+
     arrays = state.sdfg.arrays
-    return list(
-        dict.fromkeys(
-            e.data.data
-            for e in state.out_edges(node)
-            if not e.data.is_empty()
-            and arrays[e.data.data].transient
-            and arrays[e.data.data].storage not in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.GPU_Global)
-        )
-    )
+    names = []
+    for edge in state.out_edges(node):
+        if edge.data.is_empty():
+            continue
+        name = edge.data.data
+        if isinstance(arrays[name], data.View) and isinstance(edge.dst, nodes.AccessNode):
+            viewed = get_last_view_node(state, edge.dst)
+            name = viewed.data if viewed is not None else name
+        desc = arrays[name]
+        if desc.transient and desc.storage not in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.GPU_Global):
+            names.append(name)
+    return list(dict.fromkeys(names))
 
 
 def share_with_block(names: list[str], kernel: nodes.MapEntry, state: SDFGState) -> bool:
