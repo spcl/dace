@@ -63,14 +63,17 @@ def transpose_graph(storage: dtypes.StorageType) -> dace.SDFG:
 def test_the_cholesky_triangle_is_zeroed_on_the_device(implementation):
     sdfg = cholesky_graph(dtypes.StorageType.GPU_Global, implementation)
     sdfg.validate()
-    zeroing = [schedule for label, schedule in map_schedules(sdfg) if label.startswith("_uzero_")]
-    assert zeroing and all(s == dtypes.ScheduleType.GPU_Device for s in zeroing), map_schedules(sdfg)
+    zeroing = [(label, schedule) for label, schedule in map_schedules(sdfg) if label.startswith("_zero_")]
+    # The inner map runs sequentially inside the kernel of the outer one
+    assert zeroing == [("_zero_", dtypes.ScheduleType.GPU_Device), ("_zero__inner", dtypes.ScheduleType.Sequential)]
 
 
 def test_a_host_cholesky_keeps_the_default_schedule():
     sdfg = cholesky_graph(dtypes.StorageType.Default, "OpenBLAS")
-    schedules = map_schedules(sdfg)
-    assert schedules and all(s == dtypes.ScheduleType.Default for _, s in schedules), schedules
+    assert map_schedules(sdfg) == [
+        ("_zero_", dtypes.ScheduleType.Default),
+        ("_zero__inner", dtypes.ScheduleType.Sequential),
+    ]
 
 
 def test_a_device_tensor_transpose_maps_on_the_device():

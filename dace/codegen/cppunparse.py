@@ -1818,6 +1818,12 @@ class CPPUnparser:
             if t.func.id in _CTYPE_NAMES and len(t.args) == 1:
                 self.write(self.typecast(t.func.id, self.render(t.args[0])))
                 return
+            # ``dace.complex128(re, im)`` (the pure DFT's twiddle) constructs a complex: C++ keeps the constructor for
+            # the unit's type rename, C calls its builder
+            if t.func.id in cpf_lowering.C_COMPLEX_BUILDERS and len(t.args) == 2:
+                builder = cpf_lowering.C_COMPLEX_BUILDERS[t.func.id] if cpf_lowering.standalone_c() else t.func.id
+                self.write("%s(%s)" % (builder, ", ".join(self.render(arg) for arg in t.args)))
+                return
             # A runtime function the module rewrite already namespaced (``math.sqrt`` arrives here
             # as ``dace::math::sqrt``), or one of the unqualified runtime globals (``reciprocal``,
             # ``int_ceil``). A name with no lowering comes back as the same call this would have

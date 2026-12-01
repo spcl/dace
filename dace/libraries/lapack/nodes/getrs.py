@@ -105,6 +105,7 @@ class ExpandGetrsGPUSolver(ExpandTransformation):
 
         # NOTE: In the case where the RHS is only a single vector (1D array),
         # cuSOLVER still expects ldb to be the "number of rows"
+        nrhs = rows_rhs
         if len(desc_rhs.shape) == 1:
             stride_rhs = rows_rhs
             rhs_count = 1
@@ -243,7 +244,7 @@ class Getrs(dace.sdfg.nodes.LibraryNode):
         stride_rhs = desc_rhs.strides[sqdims2[0]]
         shape_rhs = squeezed2.size()
         rows_rhs = shape_rhs[0]
-        if len(desc_rhs.shape) < 2:
+        if len(shape_rhs) < 2:
             cols_rhs = 1
         else:
             cols_rhs = shape_rhs[1]

@@ -380,7 +380,7 @@ class ExpandBatchedMatMulCUDABlock(ExpandTransformation):
         for name, operand in zip(("_a", "_b", "_c"), operands):
             desc, shape, strides = operand[1:4]
             sdfg.add_array(name, shape, desc.dtype, strides=strides, storage=desc.storage)
-        if block.vector_types(sdfg):
+        if block.lanes_unsupported(node, sdfg):
             return ExpandBatchedMatMulPure.expansion(node, parent_state, parent_sdfg)
         shape_a, shape_b, shape_c = (sdfg.arrays[name].shape for name in ("_a", "_b", "_c"))
         batch = [(f"__b{i}", extent) for i, extent in enumerate(shape_c[:-2])]

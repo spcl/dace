@@ -3780,6 +3780,7 @@ class LoopLift:
 
         # Add NestedSDFG node
         declare_lifted_symbols(nsdfg, sdfg, self.loop, lift_ctx)
+        read_set, write_set = dict.fromkeys(sorted(read_set)), dict.fromkeys(sorted(write_set))
         cnode = body.add_nested_sdfg(nsdfg, read_set, write_set)
         passed_on: dict[str, dtypes.typeclass] = {}
         if sdfg.parent:

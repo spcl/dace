@@ -109,7 +109,7 @@ def freshen_copied_loops(sdfg: dace.SDFG, copies: list[LoopRegion]) -> bool:
 
 
 def exit_value(loop: LoopRegion) -> symbolic.SymbolicType | None:
-    """The iterator value after a counted loop: one step past the last value it takes."""
+    """The iterator value after a counted loop: one step past the last value it takes, ``init`` if it runs no iteration."""
     end = loop_analysis.get_loop_end(loop)
     if end is None:
         return None

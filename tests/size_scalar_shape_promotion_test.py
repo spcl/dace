@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.newast import ProgramVisitor
 
 N = dace.symbol("N")
@@ -383,6 +384,45 @@ def test_a_size_promoted_in_one_branch_is_not_reused_in_a_sibling():
         assert out[0] == expected
 
 
+def test_a_size_read_through_views_reads_the_array_behind_them():
+
+    @dace.program
+    def size_through_views(sizes: dace.int64[2, 5], out: dace.float64[1]):
+        column = sizes[:, 1:5:2]
+        row = column[1, :]
+        out[0] = np.sum(np.ones(row[1:2], dace.float64))
+
+    sdfg = size_through_views.to_sdfg(simplify=False)
+    reads = [v for e in sdfg.all_interstate_edges() for k, v in e.data.assignments.items() if k.startswith("__sym_")]
+    assert reads == ["sizes[1, 3]"]
+
+    out = np.zeros(1)
+    sizes = np.zeros((2, 5), dtype=np.int64)
+    sizes[1, 3] = 4
+    sdfg(sizes=sizes, out=out)
+    assert out[0] == 4.0
+
+
+def test_a_returned_array_sized_by_a_promoted_size_is_refused():
+
+    @dace.program
+    def returned_creation(n: dace.int64):
+        return np.ones(n, dace.float64)
+
+    @dace.program
+    def returned_local(n: dace.int64):
+        local = np.ones(n, dace.float64)
+        return local + 1.0, 2.0
+
+    @dace.program
+    def returned_by_a_callee(n: dace.int64, out: dace.float64[1]):
+        out[0] = np.sum(returned_creation(n))
+
+    for program in (returned_creation, returned_local, returned_by_a_callee):
+        with pytest.raises(DaceSyntaxError, match="Data-dependent shape"):
+            program.to_sdfg(simplify=False)
+
+
 if __name__ == "__main__":
     test_a_loop_storing_through_a_slice_by_a_size_keeps_its_shape_version()
     test_a_loop_drops_the_shape_version_of_a_size_it_assigns_without_a_ctx()
@@ -406,3 +446,5 @@ if __name__ == "__main__":
 
     test_a_size_symbol_another_program_declared_as_a_float_still_sizes_an_array()
     test_a_size_promoted_in_one_branch_is_not_reused_in_a_sibling()
+    test_a_size_read_through_views_reads_the_array_behind_them()
+    test_a_returned_array_sized_by_a_promoted_size_is_refused()

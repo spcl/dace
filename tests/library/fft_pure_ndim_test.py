@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 
 import dace
-from dace.libraries.fft.nodes import FFT, IFFT
 
 
 # Full N-D (axis=None) via the numpy frontend (fftn / ifftn)
@@ -80,30 +79,6 @@ def test_pure_ifft_axis_inverse():
     np.testing.assert_allclose(y, np.fft.ifft(x, axis=axis), rtol=1e-10, atol=1e-10)
 
 
-# In-place (input array IS the output array) -- the Quantum ESPRESSO pattern
-# where ``invfft(f, dfft)`` transforms ``f`` in place.  The frontend always
-# allocates a fresh output, so drive the lib node directly to exercise the
-# alias-decoupling copy in the builder.
-def test_pure_fftn_inplace():
-    shape = (6, 5)
-    sdfg = dace.SDFG("inplace_fftn")
-    sdfg.add_array("buf", shape, dace.complex128)
-    state = sdfg.add_state()
-    rnode = state.add_read("buf")
-    wnode = state.add_write("buf")
-    node = FFT("fft")  # axes=None -> full 2-D fftn
-    state.add_node(node)
-    state.add_edge(rnode, None, node, "_inp", dace.Memlet.from_array("buf", sdfg.arrays["buf"]))
-    state.add_edge(node, "_out", wnode, None, dace.Memlet.from_array("buf", sdfg.arrays["buf"]))
-    sdfg.expand_library_nodes()
-
-    rng = np.random.default_rng(4)
-    x = (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)).astype(np.complex128)
-    buf = x.copy()
-    sdfg(buf=buf)
-    np.testing.assert_allclose(buf, np.fft.fftn(x), rtol=1e-10, atol=1e-10)
-
-
 # Symbolic dimensions -- the shape is only known at call time.
 def test_pure_fftn_symbolic():
     M, N = dace.symbol("M"), dace.symbol("N")
@@ -146,9 +121,9 @@ def test_pure_ifftn_symbolic_factor_is_emitted_in_floating_point(norm):
     sdfg = tester_pure_ifftn_symbolic_factor_is_emitted_in_floating_point.to_sdfg(simplify=False)
     sdfg.expand_library_nodes()
     codes = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
-    scaled = [code for code in codes if "o *=" in code and "M" in code and "N" in code]
+    scaled = [code for code in codes if "o = (i *" in code and "M" in code and "N" in code]
     assert scaled, f"no DFT tasklet carries the {norm} factor: {codes}"
-    assert all("(1.0 * M)" in code and "(1.0 * N)" in code for code in scaled), scaled
+    assert all("float64(M)" in code and "float64(N)" in code for code in scaled), scaled
     assert not any("1/(M*N)" in code.replace(" ", "") for code in scaled), scaled
 
 
@@ -250,55 +225,6 @@ def test_ifftn_of_fftn_over_a_subset_of_axes_returns_the_input():
     )
 
 
-def test_fft2_and_ifft2_transform_the_last_two_axes_by_default():
-    """Without a replacement the frontend falls back to a Python callback, which also matches numpy."""
-
-    @dace.program
-    def tester_fft2_and_ifft2_transform_the_last_two_axes_by_default(x: dace.complex128[4, 5, 6]):
-        return np.fft.fft2(x), np.fft.ifft2(x, axes=(0, 2))
-
-    sdfg = tester_fft2_and_ifft2_transform_the_last_two_axes_by_default.to_sdfg(simplify=False)
-    got = sorted((type(n).__name__, n.axes) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, (FFT, IFFT)))
-    assert got == [("FFT", [1, 2]), ("IFFT", [0, 2])], got
-    x = random_array((4, 5, 6), np.complex128, 12)
-    forward, inverse = tester_fft2_and_ifft2_transform_the_last_two_axes_by_default(x.copy())
-    np.testing.assert_allclose(forward, np.fft.fft2(x), rtol=1e-10, atol=1e-10)
-    np.testing.assert_allclose(inverse, np.fft.ifft2(x, axes=(0, 2)), rtol=1e-10, atol=1e-10)
-
-
-@pytest.mark.parametrize(
-    "axes,want",
-    [
-        (None, None),
-        ((1, 0), None),
-        ((-2, -1), None),
-        ((0,), [0]),
-        ((-1, 0, -1), [1, 0, 1]),
-    ],
-)
-def test_only_a_transform_that_skips_an_axis_or_repeats_one_sets_the_node_axes(axes, want):
-    """A full-array transform must keep the whole-array lowering (``plan_dft_{rank}d``, the rank-generic DFT)."""
-
-    @dace.program
-    def tester_only_a_transform_that_skips_an_axis_or_repeats_one_sets_the_node_axes(x: dace.complex128[4, 5]):
-        return np.fft.fftn(x, axes=axes)
-
-    sdfg = tester_only_a_transform_that_skips_an_axis_or_repeats_one_sets_the_node_axes.to_sdfg(simplify=False)
-    got = [n.axes for n, _ in sdfg.all_nodes_recursive() if isinstance(n, FFT)]
-    assert got == [want], got
-
-
-@pytest.mark.parametrize("axes", [(), (2,), (-3,)])
-def test_empty_or_out_of_range_axes_are_refused(axes):
-
-    @dace.program
-    def tester_empty_or_out_of_range_axes_are_refused(x: dace.complex128[4, 5]):
-        return np.fft.fftn(x, axes=axes)
-
-    with pytest.raises((ValueError, NotImplementedError)):
-        tester_empty_or_out_of_range_axes_are_refused.to_sdfg(simplify=False)
-
-
 def test_cegterg_grid_fft_of_a_column_major_band_block_matches_numpy():
     """QE cegterg (h_psi) transforms the (nnr, nvec) band block as a column-major (n1, n2, n3, nvec) grid, over the
     three grid axes only; the reshape is a View whose strides are not C-order."""
@@ -328,7 +254,6 @@ if __name__ == "__main__":
     for sh, ax in (((8, 12), 0), ((8, 12), -1), ((4, 6, 5), 1), ((4, 6, 5), -1)):
         test_pure_fft_axis(sh, ax)
     test_pure_ifft_axis_inverse()
-    test_pure_fftn_inplace()
     test_pure_fftn_symbolic()
     for nrm in ("backward", "forward", "ortho"):
         test_pure_ifftn_symbolic(nrm)

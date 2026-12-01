@@ -15,6 +15,7 @@ import os
 
 import dace.library
 from dace.libraries.blas.environments.openblas import spack_install_prefix
+from dace.libraries.fft.environments.plans import FFTPlans
 
 #: Environment variables that may name an FFTW install prefix (``include`` + ``lib`` under it).
 FFTW_ENV_VARS = ("FFTW_ROOT", "FFTW_DIR", "FFTW3_DIR", "FFTW_HOME")
@@ -135,13 +136,12 @@ class FFTW3:
     cmake_link_flags: list[str] = []
     cmake_files: list[str] = []
 
-    # Header forwarded into the codegen unit; complex types come from
-    # ``<complex.h>`` and FFTW's own ``fftw_complex`` typedef.
-    headers = ["fftw3.h", "omp.h"]
-    state_fields: list[str] = []
+    # The state struct, whose plan caches name fftw_plan, is also written into a GPU backend file
+    headers = {"frame": ["fftw3.h", "omp.h"], "cuda": ["fftw3.h"]}
+    state_fields = ["dace::fft::PlanCache<fftw_plan> fftw_plans;", "dace::fft::PlanCache<fftwf_plan> fftwf_plans;"]
     init_code = ""
     finalize_code = ""
-    dependencies: list[str] = []
+    dependencies = [FFTPlans]
 
     @staticmethod
     def cmake_includes():

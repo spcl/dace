@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 
 import dace.library
@@ -149,6 +149,7 @@ class Potrf(dace.sdfg.nodes.LibraryNode):
         BLOCK_LAPACK: ExpandPotrfBlock,
     }
     default_implementation = None
+    matrix_connectors = ("_xin",)
 
     # Object fields
     n = dace.properties.SymbolicProperty(allow_none=True, default=None, category="Semantics")

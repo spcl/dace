@@ -1,3 +1,4 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import argparse
 
 import numpy as np
@@ -102,7 +103,8 @@ def blas_gemv_graph(rows, cols, beta=0):
 
 def gemv_tasklet_code(sdfg):
     sdfg.expand_library_nodes()
-    codes = [n.code.as_string for st in sdfg.states() for n in st.nodes() if isinstance(n, dace.sdfg.nodes.Tasklet)]
+    # The expansion nests the call in an SDFG that updates ``_y`` in place
+    codes = [n.code.as_string for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.sdfg.nodes.Tasklet)]
     assert len(codes) == 1, f"expected a single gemv tasklet, got {len(codes)}"
     return codes[0]
 
