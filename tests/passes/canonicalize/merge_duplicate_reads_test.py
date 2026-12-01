@@ -148,8 +148,7 @@ def test_a_reader_copying_the_element_is_the_merged_read():
     t = state.add_access("t")
     state.add_edge(copy_tasklet, "__out", t, None, dace.Memlet("t[0]"))
     r2 = next(n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label == "r2")
-    reads_of_r2 = [e for e in state.in_edges(r2)]
-    state.remove_edge(reads_of_r2[0])
+    state.remove_edge(state.in_edges(r2)[0])
     state.add_edge(t, None, r2, "x", dace.Memlet("t[0]"))
     sdfg.validate()
     assert MergeDuplicateReads().apply_pass(sdfg, {}) == 1
