@@ -177,6 +177,50 @@ def test_a_fill_of_the_whole_array_stays_whole():
     assert sdfg.to_json() == before
 
 
+def test_a_map_computing_the_whole_array_runs_over_the_read_columns_alone():
+    # Reproducer: tmp[i, j] = 2 * a[i, j] over all four columns, out[i] = tmp[i, 0]: the whole-array rule kept the
+    # three dead columns, which then ran as an inner map of the fused kernel
+    @dace.program
+    def dead_columns(a: dace.float64[N, 4], out: dace.float64[N]):
+        tmp = np.empty((N, 4), dtype=np.float64)
+        for i, j in dace.map[0:N, 0:4]:
+            tmp[i, j] = a[i, j] * 2.0
+        for i in dace.map[0:N]:
+            out[i] = tmp[i, 0]
+
+    sdfg = dead_columns.to_sdfg(simplify=True)
+    assert DeadRowElimination().apply_pass(sdfg, {}) == 1
+    entry = next(
+        n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and len(n.map.params) == 2
+    )
+    assert str(entry.map.range[1][0]) == "0" and str(entry.map.range[1][1]) == "0"
+    a = np.random.rand(7, 4)
+    out = np.zeros(7)
+    sdfg(a=a, out=out, N=7)
+    assert np.allclose(out, 2.0 * a[:, 0])
+
+
+def test_a_map_runs_over_a_symbolic_read_half_alone():
+    # Reproducer: out[0:N // 2] = tmp[0:N // 2] left tmp's producer over 0:N, since N - N // 2 > 0 only holds for a
+    # positive extent N, which sympy does not derive through the floor
+    @dace.program
+    def read_half(a: dace.float64[N], out: dace.float64[N]):
+        tmp = np.empty_like(a)
+        for i in dace.map[0:N]:
+            tmp[i] = a[i] * 2.0
+        for i in dace.map[0 : N // 2]:
+            out[i] = tmp[i]
+
+    sdfg = read_half.to_sdfg(simplify=True)
+    assert DeadRowElimination().apply_pass(sdfg, {}) == 1
+    ends = sorted(str(n.map.range[0][1]) for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+    assert ends == ["int_floor(N, 2) - 1"] * 2
+    a = np.random.rand(7)
+    out = np.zeros(7)
+    sdfg(a=a, out=out, N=7)
+    assert np.allclose(out[:3], 2.0 * a[:3]) and np.allclose(out[3:], 0.0)
+
+
 @pytest.mark.parametrize("through", ["assignment", "condition"])
 def test_a_row_an_interstate_edge_reads_is_kept(through: str):
     """``t[N] = 7; c[0:N] = t[0:N]``, then ``k = t[N]`` on an interstate edge or ``if t[N] > 0`` reads row ``N``
@@ -232,6 +276,8 @@ if __name__ == "__main__":
     test_a_map_into_rows_all_read_or_a_non_transient_is_kept()
     test_a_fill_node_fills_the_live_rows_alone()
     test_a_fill_of_the_whole_array_stays_whole()
+    test_a_map_computing_the_whole_array_runs_over_the_read_columns_alone()
+    test_a_map_runs_over_a_symbolic_read_half_alone()
     test_a_row_an_interstate_edge_reads_is_kept("assignment")
     test_a_row_an_interstate_edge_reads_is_kept("condition")
     test_a_store_state_at_two_rows_is_left_unguarded()

@@ -13,8 +13,9 @@ Where ``[lo, hi]`` lies strictly inside the axis's extent:
 
 * a write whose rows all lie outside ``[lo, hi]`` (the dump row's fill) is removed;
 * a map whose only write is into part of the array at an affine row ``a * p + b`` of its parameter ``p`` (``a > 0``)
-  runs ``p`` over the live rows alone, and a fill library node of part of the array fills the live rows alone; a write
-  over the whole array stays whole, since it defines the array (adi's ``np.zeros`` fills fuse into one map);
+  runs ``p`` over the live rows alone, and a fill library node of part of the array fills the live rows alone; a fill
+  over the whole array stays whole, since it defines the array (adi's ``np.zeros`` fills fuse into one map), while a
+  map computing the whole array from its inputs shrinks;
 * a nested SDFG's state that only stores into the array at one row ``r`` read at run time is guarded by
   ``lo <= r <= hi``: the select ``where(ok, x, n)`` becomes the guard ``if ok`` on the store.
 
@@ -38,22 +39,60 @@ from dace.transformation.passes.dead_fill_elimination import Reads, control_read
 Rows = tuple[Any, Any]
 
 
-def positive(expr: Any) -> bool:
-    """Whether ``expr`` simplifies to a positive constant."""
+def lower_bound(expr: Any, sizes: frozenset[str]) -> sympy.Expr | None:
+    """A bound ``expr`` never falls below: each ``floor(x / c)`` and ``ceiling(x / c)`` (``c`` a positive integer)
+    becomes the bound on the side that lowers ``expr``, and each size symbol (an array extent) a positive integer;
+    ``None`` when a rounding is not of that form."""
+    expr = sympy.expand(symbolic.relax_int_floor(sympy.sympify(expr)))
+    for term in expr.atoms(sympy.floor, sympy.ceiling):
+        numerator, denominator = term.args[0].as_numer_denom()
+        scale = expr.coeff(term)
+        if not denominator.is_Integer or denominator <= 0 or not scale.is_Number or term.args[0].has(sympy.floor):
+            return None
+        rounding_up = isinstance(term, sympy.ceiling)
+        low = (numerator + (0 if rounding_up else 1 - denominator)) / denominator
+        high = (numerator + (denominator - 1 if rounding_up else 0)) / denominator
+        expr = sympy.expand(expr.subs(term, low if scale > 0 else high))
+    named = {s: sympy.Symbol(s.name, integer=True, positive=True) for s in expr.free_symbols if s.name in sizes}
+    return expr.xreplace(named)
+
+
+def positive(expr: Any, sizes: frozenset[str] = frozenset()) -> bool:
+    """Whether ``expr`` is provably positive: a positive constant, or positive for all positive ``sizes``."""
     value = symbolic.simplify(expr)
-    return not symbolic.issymbolic(value) and value > 0
+    if not symbolic.issymbolic(value):
+        return value > 0
+    bound = lower_bound(value, sizes)
+    return bound is not None and bound.is_positive is True
 
 
-def at_least(expr: Any, other: Any) -> bool:
-    """Whether ``expr >= other`` provably: their difference simplifies to a non-negative constant."""
+def at_least(expr: Any, other: Any, sizes: frozenset[str] = frozenset()) -> bool:
+    """Whether ``expr >= other`` provably: their difference is a non-negative constant, or non-negative for all
+    positive ``sizes``."""
     value = symbolic.simplify(expr - other)
-    return not symbolic.issymbolic(value) and value >= 0
+    if not symbolic.issymbolic(value):
+        return value >= 0
+    bound = lower_bound(value, sizes)
+    return bound is not None and bound.is_nonnegative is True
 
 
-def hull(rows: Rows, begin: Any, end: Any) -> Rows | None:
+def size_symbols(sdfg: SDFG, bound: set[str]) -> frozenset[str]:
+    """The symbols of ``sdfg``'s array extents that nothing rebinds: positive integers by assumption."""
+    return (
+        frozenset(
+            str(s)
+            for desc in sdfg.arrays.values()
+            for extent in desc.shape
+            for s in symbolic.free_symbols_and_functions(extent)
+        )
+        - bound
+    )
+
+
+def hull(rows: Rows, begin: Any, end: Any, sizes: frozenset[str]) -> Rows | None:
     """The smallest range holding ``rows`` and ``[begin, end]``, or ``None`` when the bounds do not compare."""
-    lo = rows[0] if at_least(begin, rows[0]) else begin if at_least(rows[0], begin) else None
-    hi = rows[1] if at_least(rows[1], end) else end if at_least(end, rows[1]) else None
+    lo = rows[0] if at_least(begin, rows[0], sizes) else begin if at_least(rows[0], begin, sizes) else None
+    hi = rows[1] if at_least(rows[1], end, sizes) else end if at_least(end, rows[1], sizes) else None
     return None if lo is None or hi is None else (lo, hi)
 
 
@@ -83,21 +122,22 @@ def read_subsets(sdfg: SDFG, name: str, bound: set[str]) -> list[subsets.Range] 
 def live_rows(sdfg: SDFG, name: str, bound: set[str]) -> tuple[int, Rows] | None:
     """The first axis of ``name`` whose read hull lies strictly inside its extent, with that hull; else ``None``."""
     desc = sdfg.arrays[name]
+    sizes = size_symbols(sdfg, bound)
     reads = read_subsets(sdfg, name, bound)
     if not reads:
         return None
     for axis, extent in enumerate(desc.shape):
         rows: Rows | None = (reads[0][axis][0], reads[0][axis][1])
         for subset in reads[1:]:
-            rows = hull(rows, subset[axis][0], subset[axis][1]) if rows is not None else None
-        if rows is not None and (positive(rows[0]) or positive(extent - 1 - rows[1])):
+            rows = hull(rows, subset[axis][0], subset[axis][1], sizes) if rows is not None else None
+        if rows is not None and (positive(rows[0], sizes) or positive(extent - 1 - rows[1], sizes)):
             return axis, rows
     return None
 
 
-def outside(begin: Any, end: Any, rows: Rows) -> bool:
-    """Whether ``[begin, end]`` provably misses ``rows``: a positive constant gap on either side."""
-    return positive(begin - rows[1]) or positive(rows[0] - end)
+def outside(begin: Any, end: Any, rows: Rows, sizes: frozenset[str]) -> bool:
+    """Whether ``[begin, end]`` provably misses ``rows``: a positive gap on either side."""
+    return positive(begin - rows[1], sizes) or positive(rows[0] - end, sizes)
 
 
 def single_row_store_state(state: SDFGState, name: str, axis: int) -> Any | None:
@@ -226,7 +266,12 @@ def shrink_map(sdfg: SDFG, state: SDFGState, edge: Any, axis: int, rows: Rows, b
     scope = state.scope_subgraph(entry)
     if any(isinstance(n, nodes.Tasklet) and n.has_side_effects(sdfg) for n in scope.nodes()):
         return False
-    if any(not isinstance(n, (nodes.Tasklet, nodes.MapEntry, nodes.MapExit)) for n in scope.nodes()):
+    # The map exit has this one write, so a transient inside the scope is the scope's own (``tmp_slice``)
+    if any(
+        not isinstance(n, (nodes.Tasklet, nodes.MapEntry, nodes.MapExit))
+        and not (isinstance(n, nodes.AccessNode) and n.desc(sdfg).transient)
+        for n in scope.nodes()
+    ):
         return False
     subset = inner.data.get_dst_subset(inner, state)
     if not isinstance(subset, subsets.Range) or subset[axis][0] != subset[axis][1]:
@@ -249,8 +294,9 @@ def shrink_map(sdfg: SDFG, state: SDFGState, edge: Any, axis: int, rows: Rows, b
         return False
     first = rows[0] - offset if scale == 1 else symbolic.int_ceil(rows[0] - offset, scale)
     last = rows[1] - offset if scale == 1 else symbolic.int_floor(rows[1] - offset, scale)
-    new_begin = begin if at_least(begin, first) else first if at_least(first, begin) else None
-    new_end = end if at_least(last, end) else last if at_least(end, last) else None
+    sizes = size_symbols(sdfg, bound)
+    new_begin = begin if at_least(begin, first, sizes) else first if at_least(first, begin, sizes) else None
+    new_end = end if at_least(last, end, sizes) else last if at_least(end, last, sizes) else None
     if new_begin is None or new_end is None:
         return False
     if (
@@ -274,14 +320,22 @@ def shrink_map(sdfg: SDFG, state: SDFGState, edge: Any, axis: int, rows: Rows, b
     return True
 
 
-def shrink_fill(state: SDFGState, edge: Any, axis: int, rows: Rows) -> bool:
+def computes(state: SDFGState, edge: Any) -> bool:
+    """Whether ``edge`` leaves a map whose one tasklet reads data, as opposed to a fill of constants."""
+    if not isinstance(edge.src, nodes.MapExit) or state.in_degree(edge.src) != 1:
+        return False
+    source = state.in_edges(edge.src)[0].src
+    return isinstance(source, nodes.Tasklet) and any(not e.data.is_empty() for e in state.in_edges(source))
+
+
+def shrink_fill(state: SDFGState, edge: Any, axis: int, rows: Rows, sizes: frozenset[str]) -> bool:
     """Fill the live ``rows`` alone of the fill library node ``edge`` comes from; whether the fill changed."""
     subset = edge.data.get_dst_subset(edge, state)
     if not isinstance(subset, subsets.Range) or subset[axis][2] != 1:
         return False
     begin, end, _ = subset[axis]
-    new_begin = begin if at_least(begin, rows[0]) else rows[0] if at_least(rows[0], begin) else None
-    new_end = end if at_least(rows[1], end) else rows[1] if at_least(end, rows[1]) else None
+    new_begin = begin if at_least(begin, rows[0], sizes) else rows[0] if at_least(rows[0], begin, sizes) else None
+    new_end = end if at_least(rows[1], end, sizes) else rows[1] if at_least(end, rows[1], sizes) else None
     if new_begin is None or new_end is None:
         return False
     if (
@@ -346,12 +400,16 @@ class DeadRowElimination(ppl.Pass):
         subset = edge.data.get_dst_subset(edge, state)
         if edge.data.dynamic or not isinstance(subset, subsets.Range):
             return 0
-        if outside(subset[axis][0], subset[axis][1], rows):
+        sizes = size_symbols(sdfg, bound)
+        if outside(subset[axis][0], subset[axis][1], rows, sizes):
             remove_write(state, edge)
             return 1
-        # A write over the whole container is its definition, which fusion and memset lowering keep whole
-        if subset.covers(subsets.Range.from_array(sdfg.arrays[edge.dst.data]), sdfg.facts()):
+        # A fill of the whole container is its definition, which fusion and memset lowering keep whole (adi's
+        # np.zeros); a map computing the whole container from its inputs shrinks like any other write
+        if subset.covers(subsets.Range.from_array(sdfg.arrays[edge.dst.data]), sdfg.facts()) and not computes(
+            state, edge
+        ):
             return 0
         if isinstance(edge.src, FillLibraryNode):
-            return int(shrink_fill(state, edge, axis, rows))
+            return int(shrink_fill(state, edge, axis, rows, sizes))
         return int(shrink_map(sdfg, state, edge, axis, rows, bound))
