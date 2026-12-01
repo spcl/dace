@@ -13,6 +13,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes.canonicalize.fold_scalar_read_copies import reachable
 from dace.transformation.passes.canonicalize.route_ordering_through_data import (
     StateFacts,
     blocking_ordering_edges,
@@ -116,6 +117,16 @@ def outermost(scope: dict[nodes.Node, nodes.Node | None], node: nodes.Node) -> n
     return node
 
 
+def ordered_points(state: SDFGState, node: nodes.Node) -> list[nodes.Node]:
+    """The nodes an ordering edge must reach to order ``node``: a written access node is written by its producers,
+    and an edge into the access node alone leaves them free (``t = w`` ran before ``a = s + t`` read the old ``t``)."""
+    if isinstance(node, nodes.AccessNode):
+        producers = [edge.src for edge in state.in_edges(node) if not edge.data.is_empty()]
+        if producers:
+            return producers
+    return [node]
+
+
 def drop_unguarding_edges(state: SDFGState) -> int:
     """Remove each ordering edge between pure dataflow nodes (:func:`pure_dataflow`) that orders no conflicting pair
     another path does not, and move one that does onto the pairs it orders: from its source straight to each
@@ -135,8 +146,13 @@ def drop_unguarding_edges(state: SDFGState) -> int:
         if pairs is None:
             continue
         scope = state.scope_dict()
-        targets = list(dict.fromkeys(outermost(scope, node) for _, node in pairs))
+        targets = list(
+            dict.fromkeys(outermost(scope, point) for before, node in pairs for point in ordered_points(state, node))
+        )
         if pairs and (scope[edge.src] is not None or edge.dst in targets or edge.src in targets):
+            continue
+        # A writer already ordered before the source would close a cycle: the edge stays
+        if pairs and any(target in reachable(state, edge.src, forward=False) for target in targets):
             continue
         state.remove_edge(edge)
         for target in targets:
@@ -210,8 +226,9 @@ def reduce_state(state: SDFGState) -> int:
 
 @transformation.explicit_cf_compatible
 class RedundantOrderingEdgeElimination(ppl.Pass):
-    """Remove ordering (empty-memlet) edges implied by another path in the same state, nested SDFGs' ordering
-    edges that guard nothing, and those between pure dataflow nodes that guard nothing."""
+    """Remove ordering (empty-memlet) edges implied by another path in the same state, and nested SDFGs' ordering
+    edges that guard nothing. The GPU offload also drops those between pure dataflow nodes
+    (:func:`drop_unguarding_edges`): canonicalization keeps them, loop distribution groups statements by them."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -232,5 +249,4 @@ class RedundantOrderingEdgeElimination(ppl.Pass):
         for nested in sdfg.all_sdfgs_recursive():
             for state in nested.states():
                 count += dissolve_hubs(state) + drop_unguarded_nest_edges(state) + reduce_state(state)
-                count += drop_unguarding_edges(state)
         return count or None

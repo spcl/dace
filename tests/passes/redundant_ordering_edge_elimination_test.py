@@ -4,10 +4,14 @@
 import numpy as np
 
 import dace
+from dace import graphlib as nx
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import RedundantOrderingEdgeElimination
+from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import (
+    RedundantOrderingEdgeElimination,
+    drop_unguarding_edges,
+)
 
 
 def scope_ids(state: SDFGState) -> dict[int, int | None]:
@@ -98,8 +102,31 @@ def test_ordering_edge_that_guards_nothing_is_removed():
     sdfg, state = build_two_chains("roee_unguarding", side_effects=False)
     ordering = state.add_nedge(tasklet_named(state, "t1"), tasklet_named(state, "t2"), dace.Memlet())
 
-    assert RedundantOrderingEdgeElimination().apply_pass(sdfg, {}) == 1
+    # Canonicalization keeps it (loop distribution groups statements by it); the GPU offload drops it
+    assert RedundantOrderingEdgeElimination().apply_pass(sdfg, {}) is None
+    assert drop_unguarding_edges(state) == 1
     assert all(e is not ordering for e in state.edges())
+    sdfg.validate()
+
+
+def test_a_moved_ordering_edge_orders_the_writer_of_the_access_node():
+    # Reproducer: remat_over_the_limit's ``t = x`` ran before ``a = s + t`` read the old ``t``
+    sdfg = dace.SDFG("roee_writer")
+    for name in ("a", "b", "t", "x"):
+        sdfg.add_array(name, [1], dace.float64, transient=name in ("t", "x"))
+    state = sdfg.add_state()
+    read = state.add_tasklet("read", {"inp": None}, {"out": None}, "out = inp + 1.0")
+    state.add_edge(state.add_access("t"), None, read, "inp", dace.Memlet("t[0]"))
+    state.add_edge(read, "out", state.add_access("a"), None, dace.Memlet("a[0]"))
+    produce = state.add_tasklet("produce", {"inp": None}, {"out": None}, "out = inp * 2.0")
+    x = state.add_access("x")
+    state.add_edge(state.add_access("b"), None, produce, "inp", dace.Memlet("b[0]"))
+    state.add_edge(produce, "out", x, None, dace.Memlet("x[0]"))
+    state.add_edge(x, None, state.add_access("t"), None, dace.Memlet("x[0]"))
+    state.add_nedge(read, x, dace.Memlet())
+    sdfg.validate()
+    drop_unguarding_edges(state)
+    assert nx.has_path(state.nx, read, x), "the copy into t is no longer ordered after the read of t"
     sdfg.validate()
 
 
@@ -292,6 +319,7 @@ if __name__ == "__main__":
     test_redundant_ordering_edge_is_removed()
     test_only_path_ordering_edge_is_kept()
     test_ordering_edge_that_guards_nothing_is_removed()
+    test_a_moved_ordering_edge_orders_the_writer_of_the_access_node()
     test_parallel_ordering_edges_keep_the_first_inserted()
     test_scope_edge_is_kept_and_scopes_are_unchanged()
     test_ordering_edge_that_is_the_scopes_only_link_is_kept()

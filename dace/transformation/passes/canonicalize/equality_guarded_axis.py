@@ -216,6 +216,12 @@ class EqualityGuardedAxisToIndex(ppl.Pass):
             move_blocks(inner, region, inner.start_block)
             in_range = ConditionalBlock(f"{param}_in_range", inner)
             in_range.add_branch(CodeBlock(f"({low} <= {param}) and ({param} <= {high})"), region)
+            # The check reads the axis bounds: their symbols (QE's ``NTYP``) enter the nest
+            for name, bound in symbolic.symlist([low, high]).items():
+                if name not in nsdfg.symbol_mapping:
+                    nsdfg.symbol_mapping[name] = bound
+                    if name not in inner.symbols:
+                        inner.add_symbol(name, bound.dtype)
             head = inner.add_state(f"{param}_bind", is_start_block=True)
             inner.add_node(in_range)
             inner.add_edge(head, in_range, InterstateEdge(assignments={param: value}))

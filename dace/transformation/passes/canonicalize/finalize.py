@@ -45,6 +45,7 @@ from dace.transformation.passes.canonicalize.hoist_loop_range_calls import Hoist
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
 from dace.transformation.passes.canonicalize.pipeline import DeadStateEliminationEverywhere, run_structural_cleanup
+from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import drop_unguarding_edges
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
 from dace.transformation.passes.canonicalize.skew_loop_into_diagonal_map import SkewLoopIntoDiagonalMap
 from dace.transformation.passes.canonicalize.split_map_local_transients import SplitMapLocalTransients
@@ -702,6 +703,10 @@ def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = Fal
         unroll_short_loops(sdfg)
     # Inside the function: a caller's passes since canonicalize leave the pipeline's own cleanup stale.
     run_structural_cleanup(sdfg)
+    # Scalar work a state fusion ordered before a kernel's arrays stays host work (gem's hoisted ``neg_kappa``)
+    for nested in sdfg.all_sdfgs_recursive():
+        for state in nested.states():
+            drop_unguarding_edges(state)
     if specialize:
         specialize_before_offload(sdfg)
     # Before the offload decides what a kernel can own: a buffer sized per iteration by data is allocated by the host.
