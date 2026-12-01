@@ -11,9 +11,9 @@ import sympy
 import dace
 from dace import Memlet, config, dtypes, symbolic
 from dace import data as dt
+from dace.libraries.blas.environments import intel_mkl as mkl
 
 # Environments
-from dace.libraries.blas.environments import intel_mkl as mkl
 from dace.libraries.blas.environments import openblas
 from dace.libraries.fft.environments import fftw3
 from dace.libraries.linalg.environments import cutensor, hiptensor

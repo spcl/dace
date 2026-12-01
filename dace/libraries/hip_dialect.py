@@ -1,9 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """HIP as a dialect of the CUDA libraries.
 
-The GPU library expansions are written against cuBLAS, cuSOLVER and cuTENSOR. hipBLAS, hipSOLVER and hipTensor mirror
-those name for name, so a HIP expansion is the CUDA expansion with its code renamed through the tables below, applied
-in order.
+The GPU library expansions are written against cuBLAS, cuSOLVER, cuTENSOR and cuFFT. hipBLAS, hipSOLVER, hipTensor
+and hipFFT mirror those name for name, so a HIP expansion is the CUDA expansion with its code renamed through the
+tables below, applied in order.
 """
 
 import ctypes.util
@@ -49,6 +49,14 @@ TENSOR = (
     ("cutensor", "hiptensor"),
     ("CUTENSOR_", "HIPTENSOR_"),
 ) + RUNTIME
+
+#: cuFFT to hipFFT: a prefix swap, except the inverse direction.
+FFT = (
+    ("CUFFT_INVERSE", "HIPFFT_BACKWARD"),
+    ("cufft", "hipfft"),
+    ("CUFFT_", "HIPFFT_"),
+    ("cuFFT", "hipFFT"),
+)
 
 #: The GPU BLAS each GPU solver implementation pairs with, for the transposes around a solver call.
 GPU_SOLVER_BLAS = {"cuSolverDn": "cuBLAS", "hipSolverDn": "hipBLAS"}
@@ -112,15 +120,24 @@ def find_rocm_library(name: str) -> str | None:
 
 
 def to_hip(code: str, names) -> str:
-    """``code`` with every CUDA name of ``names`` replaced by its HIP counterpart."""
+    """``code`` with every CUDA name of ``names`` replaced by its HIP counterpart.
+
+    :param code: The CUDA code.
+    :param names: ``(CUDA, HIP)`` pairs, exceptions before prefixes.
+    :return: The HIP code.
+    """
     for cuda, hip in names:
         code = code.replace(cuda, hip)
     return code
 
 
 def rename_code(result, names, environments: dict[str, str] | None = None) -> None:
-    """Renames the C++ code of ``result``, a tasklet or an SDFG, recursively, and retargets the environments its
-    tasklets name through ``environments`` (CUDA class path to HIP class path)."""
+    """Renames the C++ code of a tasklet or, recursively, an SDFG to HIP.
+
+    :param result: The tasklet or SDFG.
+    :param names: ``(CUDA, HIP)`` pairs.
+    :param environments: CUDA to HIP environment class paths, to retarget the environments the tasklets name.
+    """
     if isinstance(result, nodes.NestedSDFG):
         result = result.sdfg
     found = [result] if isinstance(result, nodes.Tasklet) else [node for node, _ in result.all_nodes_recursive()]
@@ -133,7 +150,13 @@ def rename_code(result, names, environments: dict[str, str] | None = None) -> No
 
 
 def hip_expansion(cuda_expansion: type[ExpandTransformation], environment: type, names) -> type[ExpandTransformation]:
-    """The HIP expansion of ``cuda_expansion``: same graph, code renamed through ``names``, linked to ``environment``."""
+    """The HIP expansion of a CUDA one: the same graph with its code renamed.
+
+    :param cuda_expansion: The CUDA expansion.
+    :param environment: The HIP environment to link.
+    :param names: ``(CUDA, HIP)`` pairs.
+    :return: The HIP expansion.
+    """
 
     # The CUDA expansion tags the tasklets it builds with its own environments, which link the CUDA library
     retarget = {env.full_class_path(): environment.full_class_path() for env in cuda_expansion.environments}

@@ -39,7 +39,7 @@ class ExpandAxpyVectorized(ExpandTransformation):
         y_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_y")).data.data]
         res_outer = parent_sdfg.arrays[next(parent_state.out_edges_by_connector(node, "_res")).data.data]
 
-        a = node.a
+        a, scale_inputs = blas_helpers.scale_term(node, "alpha", node.a)
         n = node.n / x_outer.dtype.veclen
 
         axpy_sdfg = dace.SDFG("axpy")
@@ -55,6 +55,7 @@ class ExpandAxpyVectorized(ExpandTransformation):
         axpy_sdfg.add_datadesc("_x", x_inner)
         axpy_sdfg.add_datadesc("_y", y_inner)
         axpy_sdfg.add_datadesc("_res", res_inner)
+        blas_helpers.add_scale_scalars(axpy_sdfg, node, parent_state, parent_sdfg)
 
         x_in = axpy_state.add_read("_x")
         y_in = axpy_state.add_read("_y")
@@ -63,7 +64,7 @@ class ExpandAxpyVectorized(ExpandTransformation):
         vec_map_entry, vec_map_exit = axpy_state.add_map("axpy", {"i": f"0:{n}"}, schedule=schedule)
 
         axpy_tasklet = axpy_state.add_tasklet(
-            "axpy", ["x_conn", "y_conn"], ["z_conn"], f"z_conn = {a} * x_conn + y_conn"
+            "axpy", ["x_conn", "y_conn", *scale_inputs], ["z_conn"], f"z_conn = {a} * x_conn + y_conn"
         )
 
         # Access container either as an array or as a stream
@@ -76,6 +77,11 @@ class ExpandAxpyVectorized(ExpandTransformation):
         axpy_state.add_memlet_path(
             y_in, vec_map_entry, axpy_tasklet, dst_conn="y_conn", memlet=dace.Memlet(f"_y[{index}]")
         )
+
+        for connector, memlet in scale_inputs.items():
+            axpy_state.add_memlet_path(
+                axpy_state.add_read(memlet.data), vec_map_entry, axpy_tasklet, dst_conn=connector, memlet=memlet
+            )
 
         index = "0" if isinstance(res_inner, dt.Stream) else "i"
         axpy_state.add_memlet_path(
@@ -124,7 +130,7 @@ class ExpandAxpyOpenBLAS(ExpandTransformation):
         sx, sy = _axpy_strides(node, parent_sdfg, parent_state)
         prefix = func.lower()
         n = node.n
-        a = node.a
+        a = blas_helpers.scale_text(node, "alpha", node.a)
         if dtype in (dace.complex64, dace.complex128):
             code = f"""
             {dtype.ctype} __alpha = {dtype.ctype}({a});
@@ -161,6 +167,9 @@ class ExpandAxpyGPUBLAS(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         x_outer = parent_sdfg.arrays[next(parent_state.in_edges_by_connector(node, "_x")).data.data]
         dtype = x_outer.dtype.base_type
+        # A wired scale may live on either side of the bus; the pure expansion reads it where it is
+        if "_alpha" in node.in_connectors:
+            return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
         try:
             func, _, _ = blas_helpers.cublas_type_metadata(dtype)
         except TypeError as ex:
@@ -202,7 +211,7 @@ class ExpandAxpyCUDABlock(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
-        if block.vector_types(sdfg):
+        if block.lanes_unsupported(node, sdfg):
             return ExpandAxpyVectorized.expansion(node, parent_state, parent_sdfg, **kwargs)
         dtype = sdfg.arrays["_res"].dtype
         store = (
@@ -232,6 +241,7 @@ class Axpy(dace.sdfg.nodes.LibraryNode):
         "CUDA (block strided)": ExpandAxpyCUDABlock,
     }
     default_implementation = None
+    matrix_connectors: tuple[str, ...] = ()
 
     # Object fields
     a = dace.properties.SymbolicProperty(allow_none=False, default=dace.symbolic.symbol("a"), category="Semantics")
@@ -239,7 +249,7 @@ class Axpy(dace.sdfg.nodes.LibraryNode):
 
     def __init__(self, name, a=None, n=None, *args, **kwargs):
         super().__init__(name, *args, inputs=OrderedSet(("_x", "_y")), outputs={"_res"}, **kwargs)
-        self.a = dace.symbolic.symbol("a") if a is None else a
+        self.a = dace.symbolic.symbol("a") if a is None else blas_helpers.real_scale(a)
         self.n = n or dace.symbolic.symbol("n")
 
     def compare(self, other):
@@ -251,7 +261,7 @@ class Axpy(dace.sdfg.nodes.LibraryNode):
 
     def validate(self, sdfg, state):
 
-        in_edges = state.in_edges(self)
+        in_edges = blas_helpers.data_in_edges(self, state)
         if len(in_edges) != 2:
             raise ValueError("Expected exactly two inputs to axpy")
 
@@ -287,8 +297,9 @@ def axpy_libnode(pv: "ProgramVisitor", sdfg: SDFG, state: SDFGState, a, x, y, re
     x_in, y_in = (state.add_read(name) for name in (x, y))
     res = state.add_write(result)
 
-    libnode = Axpy("axpy", a=a)
+    libnode = Axpy("axpy")
     state.add_node(libnode)
+    libnode.a = blas_helpers.connect_scale(sdfg, state, libnode, "alpha", a)
 
     # Connect nodes
     state.add_edge(x_in, None, libnode, "_x", mm.Memlet(x))

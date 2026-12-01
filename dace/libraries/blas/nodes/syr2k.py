@@ -113,7 +113,7 @@ class ExpandSyr2kCUDABlock(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
-        if block.vector_types(sdfg):
+        if block.lanes_unsupported(node, sdfg):
             return ExpandSyr2kPure.expansion(node, parent_state, parent_sdfg)
         dtype = sdfg.arrays["_Cout"].dtype
         n = sdfg.arrays["_Cin"].shape[0]
@@ -145,6 +145,7 @@ class Syr2k(nodes.LibraryNode):
         "CUDA (block strided)": ExpandSyr2kCUDABlock,
     }
     default_implementation = None
+    matrix_connectors = ("_A", "_B", "_Cin", "_Cout")
 
     uplo = properties.Property(dtype=bool, default=False, desc="Update the upper triangle of C instead of the lower.")
     transA = properties.Property(dtype=bool, default=False, desc="Contract the rows of _A and _B instead of columns.")

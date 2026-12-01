@@ -54,48 +54,60 @@ def idft_explicit(_inp, _out, N: dace.compiletime, factor: dace.compiletime):
 # N-dimensional native DFT (separable, rank-generic)
 
 
-class FloatingPrinter(sympy.printing.str.StrPrinter):
-    """Prints a factor so C evaluates it in floating point: every symbol and every number is a double.
+INTEGRAL_OPERATIONS = (
+    sympy.floor,
+    sympy.ceiling,
+    sympy.Mod,
+    dace.symbolic.int_floor,
+    dace.symbolic.int_ceil,
+    dace.symbolic.CMod,
+)
 
-    ``1/(M*N)`` and ``sqrt(M)`` over integer symbols are integer division and an integer root in C.
+
+def in_floating_point(factor: dace.symbolic.SymbolicType) -> sympy.Basic:
+    """``factor`` with every symbol cast to ``float64`` and every number a float, so ``1/(M*N)`` and
+    ``sqrt(M)`` over integer symbols print as floating-point operations.
+
+    :param factor: The factor.
+    :return: The floating-point expression.
     """
-
-    def _print_Symbol(self, expr):
-        return f"(1.0 * {expr.name})"
-
-    def _print_Rational(self, expr):
-        return f"({expr.p}.0 / {expr.q}.0)"
-
-    def _print_Integer(self, expr):
-        # The node's factor property keeps ``1/14`` unevaluated, a ``Pow`` of an integer
-        return f"{expr.p}.0"
-
-    def _print_Pow(self, expr, rational=False):
-        # ``pow``, not ``**``: the text lands in Python and C++ tasklets alike
-        return f"pow({self._print(expr.base)}, {self._print(expr.exp)})"
-
-
-def floating_text(factor: dace.symbolic.SymbolicType) -> str:
-    """``factor`` as tasklet text C evaluates in floating point."""
-    return FloatingPrinter().doprint(dace.symbolic.pystr_to_symbolic(factor))
+    value = dace.symbolic.pystr_to_symbolic(factor)
+    # An integer operation keeps its integer operands, and casts as a whole: ``floor(N / 2)`` is not ``N / 2.0``
+    rounded = value.atoms(*INTEGRAL_OPERATIONS)
+    outermost = [atom for atom in rounded if not any(atom != other and other.has(atom) for other in rounded)]
+    masked = {atom: sympy.Dummy() for atom in outermost}
+    casted = value.xreplace(masked)
+    casted = casted.xreplace({s: dace.symbolic.float64(s) for s in casted.free_symbols - set(masked.values())})
+    return casted.xreplace({dummy: dace.symbolic.float64(atom) for atom, dummy in masked.items()}).evalf()
 
 
 def is_unit(factor: dace.symbolic.SymbolicType) -> bool:
-    """Whether ``factor`` is the number one, as ``1`` or ``1.0``."""
+    """Whether ``factor`` is one, as ``1`` or ``1.0``.
+
+    :param factor: The factor.
+    :return: True if the factor is one.
+    """
     value = dace.symbolic.pystr_to_symbolic(factor)
     return bool(value.is_Number) and float(value) == 1.0
 
 
 def complex_of(element: dace.typeclass) -> dace.typeclass:
-    """The complex type numpy's FFTs compute ``element`` in: ``complex64`` for half and single precision, its own
-    type for a complex one, ``complex128`` otherwise (double precision, integers and booleans)."""
+    """The complex type numpy's FFTs compute ``element`` in.
+
+    :param element: The input element type.
+    :return: ``complex64`` for half and single precision, the type itself if complex, else ``complex128``.
+    """
     if element in (dace.complex64, dace.complex128):
         return element
     return dace.complex64 if element in (dace.float16, dace.float32) else dace.complex128
 
 
 def real_of(complex_type: dace.typeclass) -> dace.typeclass:
-    """The real type with ``complex_type``'s precision; a real type is its own."""
+    """The real type of ``complex_type``'s precision; a real type is its own.
+
+    :param complex_type: The complex type.
+    :return: The real type.
+    """
     return {dace.complex64: dace.float32, dace.complex128: dace.float64}.get(complex_type, complex_type)
 
 
@@ -116,7 +128,17 @@ def add_elementwise_state(
     language: dace.Language = dace.Language.Python,
     schedule: dace.ScheduleType = dace.ScheduleType.Default,
 ) -> dace.SDFGState:
-    """Append (or start with, for ``after=None``) a state running ``o = <code of i>`` over ``ranges``."""
+    """Appends a state running ``code`` (``o`` of ``i``) over ``ranges``.
+
+    :param after: The state to append after, ``None`` to start the SDFG.
+    :param src: The input array (connector ``i``).
+    :param dst: The output array (connector ``o``).
+    :param ranges: The map ranges.
+    :param src_index: The input subset.
+    :param dst_index: The output subset.
+    :param code: The tasklet code.
+    :return: The new state.
+    """
     state = sdfg.add_state(label) if after is None else sdfg.add_state_after(after, label)
     state.add_mapped_tasklet(
         label,
@@ -131,54 +153,124 @@ def add_elementwise_state(
     return state
 
 
+def add_copy_state(
+    sdfg: dace.SDFG, after: dace.SDFGState, label: str, src: str, dst: str, subset: str
+) -> dace.SDFGState:
+    """Appends a state copying ``subset`` of ``src`` into the same subset of ``dst``, a memlet between access nodes.
+
+    :return: The new state.
+    """
+    state = sdfg.add_state_after(after, label)
+    state.add_nedge(
+        state.add_read(src), state.add_write(dst), dace.Memlet(data=src, subset=subset, other_subset=subset)
+    )
+    return state
+
+
+def add_twiddle_state(
+    sdfg: dace.SDFG,
+    after: dace.SDFGState,
+    length,
+    axis: int,
+    element: dace.typeclass,
+    inverse: bool,
+    storage: dace.StorageType,
+) -> tuple[str, dace.SDFGState]:
+    """Appends a state filling the ``length`` twiddle factors ``exp(-+2 pi i m / length)``, so a DFT
+    pass evaluates ``length`` sines and cosines, not two per term.
+
+    :param length: The transform length.
+    :param axis: The transformed axis, which names the table.
+    :param element: The complex element type.
+    :param inverse: The sign of the exponent.
+    :param storage: The storage of the table.
+    :return: The table's name and the new state.
+    """
+
+    name = sdfg.add_transient(f"__twiddle{axis}", [length], element, storage=storage, find_new_name=True)[0]
+    real = real_of(element).to_string()
+    sign = "" if inverse else "-"
+    angle = f"{2.0 * math.pi!r} * float64(__m) / float64({dace.symbolic.symstr(length)})"
+    state = sdfg.add_state_after(after, f"twiddle_axis{axis}")
+    state.add_mapped_tasklet(
+        "twiddle",
+        {"__m": f"0:{dace.symbolic.symstr(length)}"},
+        {},
+        f"o = dace.{element.to_string()}({real}(math.cos({angle})), {real}({sign}math.sin({angle})))",
+        {"o": dace.Memlet(data=name, subset="__m")},
+        external_edges=True,
+    )
+    return name, state
+
+
 def add_dft_axis_state(
     sdfg: dace.SDFG, after: dace.SDFGState, src: str, dst: str, shape: Sequence, axis: int, inverse: bool, factor
 ) -> dace.SDFGState:
-    """Append a state doing a batched 1-D DFT of ``src`` along ``axis`` into ``dst``, scaled by ``factor``.
+    """Appends a batched 1-D DFT of ``src`` along ``axis`` into ``dst``, scaled by ``factor``.
 
-    Each output element sums its whole input line in its own tasklet: no accumulation across threads, so no complex
-    atomics, which the GPU backends do not provide. All other axes are batch dimensions.
+    Each output element sums its input line in a sequential inner map.
+
+    :param shape: The shape of both arrays.
+    :param axis: The transformed axis; the others are batch dimensions.
+    :param inverse: Whether the transform is the inverse one.
+    :param factor: The scaling factor.
+    :return: The new state.
     """
-    from dace.codegen.targets.cpp import sym2cpp  # avoid import loop
 
     ndim = len(shape)
-    length = sym2cpp(shape[axis])
+    length = dace.symbolic.symstr(shape[axis])
     element = sdfg.arrays[dst].dtype
-    real = "float" if element == dace.complex64 else "double"
-    line = [f"__i{d}" for d in range(ndim)]
-    line[axis] = f"0:{dace.symbolic.symstr(shape[axis])}"
-    # Divide by a FLOATING denominator: ``1/(M*N)`` over integer symbols is C integer division, i.e. zero. In the
-    # element's own precision: ``complex64 * double`` multiplies to zero.
-    scale = "" if is_unit(factor) else f"o *= {real}({floating_text(factor)});"
+    real = real_of(element).to_string()
+    # A FLOATING factor in the element's precision: ``1/(M*N)`` over integer symbols is C integer division, i.e. zero,
+    # and ``complex64 * double`` has no operator.
+    scale = "" if is_unit(factor) else f" * {real}({dace.symbolic.symstr(in_floating_point(factor))})"
+    index = ", ".join(f"__i{d}" for d in range(ndim))
     if dace.symbolic.equal_valued(1, shape[axis]):
-        # A one-point DFT is a (scaled) copy: the one-element memlet binds a value, which has no subscript
-        index = ", ".join(f"__i{d}" for d in range(ndim))
+        # A one-point DFT is a (scaled) copy
         ranges = index_ranges(shape, "__i")
-        code = f"o = i;\n{scale}"
-        return add_elementwise_state(
-            sdfg, after, f"dft_axis{axis}", src, dst, ranges, index, index, code, dace.Language.CPP
-        )
-    # ``sum`` is copy-initialized from a real zero: the direct initialization ``T sum(0, 0)`` has no C spelling, and
-    # the C dialect of CPF renders this text as written.
-    # The angle's integer part is reduced modulo the length first, as an FFT's twiddle factors are
-    code = f"""
-{element.ctype} sum = {real}(0);
-for (long long __n = 0; __n < {length}; ++__n) {{
-    const {real} angle = {real}(2.0 * {math.pi!r}) * {real}((__i{axis} * __n) % {length}) / {real}({length});
-    sum += {element.ctype}(cos(angle), {"" if inverse else "-"}sin(angle)) * inp[__n * ({sym2cpp(sdfg.arrays[src].strides[axis])})];
-}}
-o = sum;
-{scale}
-"""
+        if not scale:
+            return add_copy_state(sdfg, after, f"dft_axis{axis}", src, dst, ", ".join(ranges.values()))
+        return add_elementwise_state(sdfg, after, f"dft_axis{axis}", src, dst, ranges, index, index, f"o = i{scale}")
+    twiddles, after = add_twiddle_state(sdfg, after, shape[axis], axis, element, inverse, sdfg.arrays[dst].storage)
+    # Each output sums its line in a sequential inner map into its own accumulator, so no complex atomics are needed.
+    # The exponent is reduced modulo the length, as an FFT's twiddle factors are: one table entry per residue.
+    acc = sdfg.add_scalar("__dft_sum", element, transient=True, find_new_name=True)[0]
+    term_line = [f"__i{d}" for d in range(ndim)]
+    term_line[axis] = "__n"
     state = sdfg.add_state_after(after, f"dft_axis{axis}")
-    state.add_mapped_tasklet(
-        "dft",
-        index_ranges(shape, "__i"),
-        {"inp": dace.Memlet(data=src, subset=", ".join(line))},
-        code,
-        {"o": dace.Memlet(data=dst, subset=", ".join(f"__i{d}" for d in range(ndim)))},
-        language=dace.Language.CPP,
-        external_edges=True,
+    outer_entry, outer_exit = state.add_map(f"dft_axis{axis}", index_ranges(shape, "__i"))
+    inner_entry, inner_exit = state.add_map(
+        f"dft_axis{axis}_terms", {"__n": f"0:{length}"}, schedule=dace.ScheduleType.Sequential
+    )
+    zero = state.add_tasklet("dft_zero", {}, {"o"}, f"o = dace.{element.to_string()}(0)")
+    term = state.add_tasklet("dft_term", {"tw", "inp"}, {"o"}, "o = tw * inp")
+    scale_sum = state.add_tasklet("dft_scale", {"i"}, {"o"}, f"o = i{scale}")
+    zeroed, summed = state.add_access(acc), state.add_access(acc)
+    state.add_nedge(outer_entry, zero, dace.Memlet())
+    state.add_edge(zero, "o", zeroed, None, dace.Memlet(data=acc, subset="0"))
+    state.add_nedge(zeroed, inner_entry, dace.Memlet())
+    state.add_memlet_path(
+        state.add_read(src),
+        outer_entry,
+        inner_entry,
+        term,
+        dst_conn="inp",
+        memlet=dace.Memlet(data=src, subset=", ".join(term_line)),
+    )
+    state.add_memlet_path(
+        state.add_read(twiddles),
+        outer_entry,
+        inner_entry,
+        term,
+        dst_conn="tw",
+        memlet=dace.Memlet(data=twiddles, subset=f"(__i{axis} * __n) % ({length})"),
+    )
+    state.add_memlet_path(
+        term, inner_exit, summed, src_conn="o", memlet=dace.Memlet(data=acc, subset="0", wcr="lambda a, b: a + b")
+    )
+    state.add_edge(summed, None, scale_sum, "i", dace.Memlet(data=acc, subset="0"))
+    state.add_memlet_path(
+        scale_sum, outer_exit, state.add_write(dst), src_conn="o", memlet=dace.Memlet(data=dst, subset=index)
     )
     return state
 
@@ -186,8 +278,12 @@ o = sum;
 def add_dft_passes(
     sdfg: dace.SDFG, state: dace.SDFGState, src: str, dst: str, shape: Sequence, axes: list[int], inverse: bool, factor
 ) -> dace.SDFGState:
-    """One batched 1-D DFT per entry of ``axes``, from ``src`` into ``dst``; passes between them alternate
-    between ``__ping`` and ``__pong``, and ``factor`` scales the last one."""
+    """Appends one batched 1-D DFT per axis, alternating between ``__ping`` and ``__pong``.
+
+    :param axes: The transformed axes, in order.
+    :param factor: The scaling factor, applied by the last pass.
+    :return: The last state.
+    """
     current = src
     for position, axis in enumerate(axes):
         last = position == len(axes) - 1
@@ -200,14 +296,19 @@ def add_dft_passes(
 
 
 def dft_nd_sdfg(indesc, outdesc, factor, inverse, axes, half_spectrum=False, name="dft_nd"):
-    """Build a native (library-free) N-D / axis-batched DFT as a nested SDFG.
+    """A library-free N-D DFT: one batched 1-D DFT per transformed axis; the other axes are batch dimensions.
 
-    Separable: a sequence of batched 1-D DFTs, one per entry of ``axes`` (every axis when ``None``); unlisted axes
-    are batch dimensions. The input is cast to the complex type on the way in, so real inputs work. With
-    ``half_spectrum`` the complex side keeps only the non-negative frequencies of the last transformed axis:
-    the forward transform computes the full spectrum and keeps its first half, the inverse one restores the
-    negative frequencies as the conjugates of the positive ones (numpy's ``irfftn``) and keeps the real part.
-    ``factor`` carries any normalization.
+    A real input is cast to complex. With ``half_spectrum`` the forward transform keeps the first half of the spectrum,
+    and the inverse one restores the negative frequencies as conjugates and keeps the real part (``irfftn``).
+
+    :param indesc: The input descriptor.
+    :param outdesc: The output descriptor.
+    :param factor: The scaling factor.
+    :param inverse: Whether the transform is the inverse one.
+    :param axes: The transformed axes, ``None`` for all.
+    :param half_spectrum: Keep only the non-negative frequencies of the last axis.
+    :param name: The SDFG name.
+    :return: The SDFG.
     """
     ndim = len(indesc.shape)
     axes = normalize_fft_axes(ndim, axes)
@@ -244,17 +345,8 @@ def dft_nd_sdfg(indesc, outdesc, factor, inverse, axes, half_spectrum=False, nam
     if not inverse:
         sdfg.add_transient("__spectrum", indesc.shape, complex_type, storage=storage)
         state = add_dft_passes(sdfg, state, "__ping", "__spectrum", indesc.shape, axes, inverse, factor)
-        out_index = ", ".join(f"__c{d}" for d in range(ndim))
-        add_elementwise_state(
-            sdfg,
-            state,
-            "keep_half",
-            "__spectrum",
-            "_out",
-            index_ranges(outdesc.shape, "__c"),
-            out_index,
-            out_index,
-            "o = i",
+        add_copy_state(
+            sdfg, state, "keep_half", "__spectrum", "_out", ", ".join(index_ranges(outdesc.shape, "__c").values())
         )
         return sdfg
     # Inverse: the axes before the last one are complex transforms over the half spectrum.
@@ -271,9 +363,7 @@ def dft_nd_sdfg(indesc, outdesc, factor, inverse, axes, half_spectrum=False, nam
     ranges = index_ranges(outdesc.shape, "__c")
     index = [f"__c{d}" for d in range(ndim)]
     ranges[f"__c{last}"] = f"0:{kept}"
-    state = add_elementwise_state(
-        sdfg, state, "positive_frequencies", half, "__spectrum", ranges, ", ".join(index), ", ".join(index), "o = i"
-    )
+    state = add_copy_state(sdfg, state, "positive_frequencies", half, "__spectrum", ", ".join(ranges.values()))
     ranges[f"__c{last}"] = f"{kept}:{length}"
     mirrored = list(index)
     mirrored[last] = f"{dace.symbolic.symstr(length)} - __c{last}"
@@ -286,8 +376,7 @@ def dft_nd_sdfg(indesc, outdesc, factor, inverse, axes, half_spectrum=False, nam
         ranges,
         ", ".join(mirrored),
         ", ".join(index),
-        f"o = {complex_type.ctype}(i.real(), -i.imag());",
-        dace.Language.CPP,
+        f"o = dace.{complex_type.to_string()}(i.real, -i.imag)",
     )
     sdfg.add_transient("__signal", outdesc.shape, complex_type, storage=storage)
     state = add_dft_passes(sdfg, state, "__spectrum", "__signal", outdesc.shape, [last], inverse, factor)
@@ -300,7 +389,6 @@ def dft_nd_sdfg(indesc, outdesc, factor, inverse, axes, half_spectrum=False, nam
         index_ranges(outdesc.shape, "__c"),
         ", ".join(index),
         ", ".join(index),
-        "o = i.real();",
-        dace.Language.CPP,
+        "o = i.real",
     )
     return sdfg

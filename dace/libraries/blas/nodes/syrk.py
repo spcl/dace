@@ -6,10 +6,9 @@ from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries.blas import blas_helpers, block, gpu_dialect, vendor
 from dace.libraries.blas.blas_helpers import operand
-from dace.libraries.blas.nodes.symv import symmetric_element
+from dace.libraries.blas.nodes.symv import stored_and_mirrored, symmetric_element
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.sdfg import nodes
-from dace.symbolic import equal_valued
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -25,14 +24,7 @@ class ExpandSyrkPure(ExpandTransformation):
         k = sdfg.arrays["_A"].shape[0 if node.transA else 1]
         sdfg.add_transient("_product", [n, n], sdfg.arrays["_Cin"].dtype, sdfg.arrays["_Cin"].storage)
         init = sdfg.add_state(f"{node.label}_init")
-        init.add_mapped_tasklet(
-            "zero",
-            {"__i": f"0:{n}", "__j": f"0:{n}"},
-            {},
-            "__out = 0",
-            {"__out": dace.Memlet("_product[__i, __j]")},
-            external_edges=True,
-        )
+        blas_helpers.add_fill(init, "_product")
         # A @ A^T multiplies rows i and j of A; A^T @ A its columns
         ai, aj = ("_A[__k, __i]", "_A[__k, __j]") if node.transA else ("_A[__i, __k]", "_A[__j, __k]")
         product = sdfg.add_state_after(init, f"{node.label}_product")
@@ -44,16 +36,26 @@ class ExpandSyrkPure(ExpandTransformation):
             {"__out": dace.Memlet("_product[__i, __j]", wcr="lambda a, b: a + b")},
             external_edges=True,
         )
-        # As in BLAS, only the referenced triangle of C is updated, and beta == 0 does not read it
-        scaled_c = "" if equal_valued(0, node.beta) else f" + ({node.beta}) * __c"
-        update = sdfg.add_state_after(product, f"{node.label}_update")
-        update.add_mapped_tasklet(
+        # As in BLAS, only the referenced triangle of C is updated, and beta == 0 does not read it: C is copied, then
+        # the triangle overwritten
+        alpha, alpha_inputs = blas_helpers.scale_term(node, "alpha", node.alpha)
+        beta, beta_inputs = blas_helpers.scale_term(node, "beta", node.beta)
+        zero = blas_helpers.is_literal_scale(node, "beta", node.beta, 0)
+        keep = sdfg.add_state_after(product, f"{node.label}_keep")
+        whole = f"0:{n}, 0:{n}"
+        keep.add_nedge(
+            keep.add_read("_Cin"), keep.add_write("_Cout"), mm.Memlet(data="_Cin", subset=whole, other_subset=whole)
+        )
+        update = sdfg.add_state_after(keep, f"{node.label}_update")
+        blas_helpers.add_nested_mapped_tasklet(
+            update,
             "update",
-            {"__i": f"0:{n}", "__j": f"0:{n}"},
-            {"__c": dace.Memlet("_Cin[__i, __j]"), "__p": dace.Memlet("_product[__i, __j]")},
-            f"__out = ({node.alpha}) * __p{scaled_c} if {symmetric_element(node.uplo, '__i', '__j')} else __c",
+            {"__i": f"0:{n}"},
+            {"__j": stored_and_mirrored(node.uplo, False, "__i", n)[0]},
+            {"__p": dace.Memlet("_product[__i, __j]"), **alpha_inputs}
+            | ({} if zero else {"__c": dace.Memlet("_Cin[__i, __j]"), **beta_inputs}),
+            f"__out = {alpha} * __p" + ("" if zero else f" + {beta} * __c"),
             {"__out": dace.Memlet("_Cout[__i, __j]")},
-            external_edges=True,
         )
         return sdfg
 
@@ -73,7 +75,8 @@ def syrk_call(node, state, sdfg, environment=None) -> SDFG:
     if environment is not None:
         # In column-major order a row-major A reads as A^T and C as C^T: the transposition and the triangle flip
         gpu = gpu_dialect.gpu_call(a.desc.dtype)
-        scalars, arg = gpu_dialect.scalar_pointers(gpu, a.desc.dtype, alpha=node.alpha, beta=node.beta)
+        values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
+        scalars, arg = gpu_dialect.scalar_pointers(gpu, a.desc.dtype, **values)
         upper, trans = node.uplo != layout.row_major, node.transA != layout.row_major
         call = (
             f"{gpu.routine('syrk')}({gpu_dialect.HANDLE}, {gpu_dialect.fill(upper)}, {gpu_dialect.op(trans)}, {sym2cpp(c.shape[0])}, {sym2cpp(k)}, "
@@ -81,7 +84,8 @@ def syrk_call(node, state, sdfg, environment=None) -> SDFG:
         )
         code = gpu_dialect.call_code(gpu, environment, node, scalars, call)
         return blas_helpers.in_place_call(node, state, sdfg, "_Cin", "_Cout", code)
-    scalars, arg = blas_helpers.scalar_arguments(a.desc.dtype, alpha=node.alpha, beta=node.beta)
+    values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
+    scalars, arg = blas_helpers.scalar_arguments(a.desc.dtype, **values)
     order = "CblasRowMajor" if layout.row_major else "CblasColMajor"
     uplo = "CblasUpper" if node.uplo else "CblasLower"
     trans = "CblasTrans" if node.transA else "CblasNoTrans"
@@ -104,7 +108,7 @@ class ExpandSyrkCUDABlock(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         node.validate(parent_sdfg, parent_state)
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
-        if block.vector_types(sdfg):
+        if block.lanes_unsupported(node, sdfg):
             return ExpandSyrkPure.expansion(node, parent_state, parent_sdfg)
         dtype = sdfg.arrays["_Cout"].dtype
         n = sdfg.arrays["_Cin"].shape[0]
@@ -135,6 +139,7 @@ class Syrk(nodes.LibraryNode):
         "CUDA (block strided)": ExpandSyrkCUDABlock,
     }
     default_implementation = None
+    matrix_connectors = ("_A", "_Cin", "_Cout")
 
     uplo = properties.Property(dtype=bool, default=False, desc="Update the upper triangle of C instead of the lower.")
     transA = properties.Property(dtype=bool, default=False, desc="Compute _A^T @ _A instead of _A @ _A^T.")
@@ -143,23 +148,28 @@ class Syrk(nodes.LibraryNode):
 
     def __init__(self, name, uplo=False, transA=False, alpha=1, beta=0, **kwargs):
         super().__init__(name, inputs=["_A", "_Cin"], outputs=["_Cout"], **kwargs)
-        self.uplo, self.transA, self.alpha, self.beta = uplo, transA, alpha, beta
+        self.uplo, self.transA = uplo, transA
+        self.alpha, self.beta = blas_helpers.real_scale(alpha), blas_helpers.real_scale(beta)
 
     def validate(self, sdfg, state):
         blas_helpers.require_one_dtype(self, state, sdfg, "_A", "_Cin", "_Cout")
+        blas_helpers.reject_overlapping_output(self, state, "_Cout", accumulator="_Cin")
         a, cin, cout = (operand(self, state, sdfg, c).shape for c in ("_A", "_Cin", "_Cout"))
         if len(a) != 2:
             raise ValueError(f"{self.label}: _A must be a matrix")
         n = a[1] if self.transA else a[0]
-        if not cin == cout == [n, n]:
+        if not blas_helpers.extents_agree(cin, cout, [n, n]):
             raise ValueError(f"{self.label}: _Cin and _Cout must be {n} x {n} matrices")
 
 
 @oprepo.replaces("dace.libraries.blas.syrk")
 @oprepo.replaces("dace.libraries.blas.Syrk")
 def syrk_libnode(pv, sdfg: SDFG, state: SDFGState, A, C, result=None, uplo=False, transA=False, alpha=1, beta=0):
+    """Adds a :class:`Syrk` writing ``alpha * A @ A^T + beta * C`` to ``result``, by default ``C``."""
     result = result if result is not None else C
-    node = Syrk("syrk", uplo=uplo, transA=transA, alpha=alpha, beta=beta)
+    node = Syrk("syrk", uplo=uplo, transA=transA)
+    node.alpha = blas_helpers.connect_scale(sdfg, state, node, "alpha", alpha)
+    node.beta = blas_helpers.connect_scale(sdfg, state, node, "beta", beta)
     for name, connector in ((A, "_A"), (C, "_Cin")):
         state.add_edge(state.add_read(name), None, node, connector, mm.Memlet(name))
     state.add_edge(node, "_Cout", state.add_write(result), None, mm.Memlet(result))

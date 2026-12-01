@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 
 import numpy as np
@@ -22,6 +22,7 @@ from dace.libraries.standard.helper import (
     host_accessible_info_storage,
     scratch_storage,
 )
+from dace.libraries.standard.nodes.fill import node as fill
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -166,8 +167,17 @@ def _make_sdfg_getrs(node, parent_state, parent_sdfg, implementation):
         bin_name = "_aout"
         bout = state.add_access("_aout")
 
-    # The identity is written into the operand's own storage. When that storage is on the device, the map must
-    # run as a kernel because a host map over ``GPU_Global`` memory is invalid (quatrex_rgf's GPU inverse).
+    # The identity: a zero fill, then ones on the diagonal
+    zero = sdfg.add_state_before(state, f"{node.label}_zero")
+    zero_fill = fill.FillLibraryNode(f"{node.label}_zero", value=0)
+    zero.add_edge(
+        zero_fill,
+        fill.FillLibraryNode.OUTPUT_CONNECTOR_NAME,
+        zero.add_write(bin_name),
+        None,
+        Memlet.from_array(bin_name, sdfg.arrays[bin_name]),
+    )
+    # Over device storage the diagonal map is a kernel: a host map over GPU_Global memory is invalid (quatrex_rgf)
     eye_schedule = (
         dace.dtypes.ScheduleType.GPU_Device
         if operand_storage in GPU_RESIDENT_STORAGES
@@ -175,11 +185,10 @@ def _make_sdfg_getrs(node, parent_state, parent_sdfg, implementation):
     )
     _, _, mx = state.add_mapped_tasklet(
         "_eye_",
-        dict(__i0=f"0:{n}", __i1=f"0:{n}"),
+        dict(__i=f"0:{n}"),
         {},
-        "_out = (__i0 == __i1) ? 1 : 0;",
-        dict(_out=Memlet.simple(bin_name, "__i0, __i1")),
-        language=dace.dtypes.Language.CPP,
+        "_out = 1",
+        dict(_out=Memlet.simple(bin_name, "__i, __i")),
         schedule=eye_schedule,
         external_edges=True,
     )

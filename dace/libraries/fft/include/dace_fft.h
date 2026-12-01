@@ -14,12 +14,6 @@ namespace dace {
 
 namespace fft {
 
-// Vendor planners are not thread-safe; plans are made under this one lock.
-static inline std::mutex& PlannerMutex() {
-  static std::mutex mutex;
-  return mutex;
-}
-
 // Keeps the library defining `symbol` loaded for the rest of the process. FFTW's init_threads registers solvers of its
 // threads library in the core library's process-wide planner; unloading the program that loaded the threads library
 // would leave them dangling for the next plan of any program while the core library stays loaded.
@@ -31,13 +25,13 @@ inline int PinLibraryOf(void* symbol) {
   return 0;
 }
 
-// Vendor plans keyed by everything a plan depends on: made once, destroyed when the program unloads.
+// Vendor plans keyed by everything a plan depends on. A program-state field: made once per program, destroyed with it.
 template <typename Plan>
 class PlanCache {
  public:
   using Destroy = void (*)(Plan);
 
-  explicit PlanCache(Destroy destroy) : destroy_(destroy) {}
+  PlanCache() = default;
   PlanCache(PlanCache const&) = delete;
   PlanCache& operator=(PlanCache const&) = delete;
 
@@ -45,10 +39,12 @@ class PlanCache {
     for (std::pair<const std::vector<long long>, Plan>& entry : plans_) destroy_(entry.second);
   }
 
-  // The plan for `key`, made by `make()` on first use.
+  // The plan for `key`, made by `make()` on first use. `destroy` is taken here, not at construction, so a program
+  // links only the planner of the precision it uses. Vendor planners are not thread-safe: plans are made under a lock.
   template <typename Make>
-  Plan Get(std::vector<long long> const& key, Make make) {
-    std::lock_guard<std::mutex> lock(PlannerMutex());
+  Plan Get(std::vector<long long> const& key, Destroy destroy, Make make) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    destroy_ = destroy;
     typename std::map<std::vector<long long>, Plan>::iterator found = plans_.find(key);
     if (found != plans_.end()) return found->second;
     Plan plan = make();
@@ -57,18 +53,19 @@ class PlanCache {
   }
 
  private:
-  Destroy destroy_;
+  std::mutex mutex_;
+  Destroy destroy_ = nullptr;
   std::map<std::vector<long long>, Plan> plans_;
 };
 
 namespace {
 
-// This program's cache of `Plan`s. Internal linkage: a function-template static with external linkage is one object
-// per process, shared by every loaded program, and two programs may bind the same planner symbols to different
-// libraries (FFTW3, or MKL's FFTW3 interface once MKL is loaded), so a plan one made would reach the other.
+// A unit without program state (DaCe's CPF) keeps its plans here. Internal linkage: a function-template static with
+// external linkage is one object per process, shared by every loaded program, and two programs may bind the same
+// planner symbols to different libraries (FFTW3, or MKL's FFTW3 interface once MKL is loaded).
 template <typename Plan>
-PlanCache<Plan>& Plans(typename PlanCache<Plan>::Destroy destroy) {
-  static PlanCache<Plan> cache(destroy);
+PlanCache<Plan>& Plans() {
+  static PlanCache<Plan> cache;
   return cache;
 }
 

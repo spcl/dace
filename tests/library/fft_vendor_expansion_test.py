@@ -18,7 +18,7 @@ from dace import dtypes
 from dace.codegen.common import get_gpu_backend
 from dace.libraries.fft.environments.fftw3 import FFTW3
 from dace.libraries.fft.nodes import FFT, IFFT
-from dace.libraries.fft.nodes.fft import Transform, gpu_fft_layout
+from dace.libraries.fft.nodes.fft import FFTTransform, gpu_fft_layout
 from dace.transformation.auto.auto_optimize import find_fast_library
 from dace.transformation.passes.canonicalize.finalize import canonicalize_set_fast_implementations
 
@@ -295,7 +295,7 @@ C_ORDER = [90, 18, 3, 1]
 def plan(src, out):
     """The forward ``fftn`` plan over axes (0, 1, 2) as (lengths, in stride, in distance, out stride, out distance,
     batch), or ``None``."""
-    layout = gpu_fft_layout(Transform(src, out, [0, 1, 2], inverse=False, half_spectrum=False))
+    layout = gpu_fft_layout(FFTTransform(src, out, [0, 1, 2], inverse=False, half_spectrum=False))
     if layout is None:
         return None
     return (layout.lengths, layout.in_stride, layout.in_distance, layout.out_stride, layout.out_distance, layout.batch)

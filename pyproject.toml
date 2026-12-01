@@ -1,3 +1,4 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 [build-system]
 requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
@@ -133,6 +134,7 @@ dace = [
     "external/cub/LICENSE.TXT",
     "runtime/include/**/*",
     "libraries/**/include/**/*",
+    "libraries/**/*.cmake",
     "viewer/webclient/dist/*.js",
     "viewer/webclient/external_libs/**/*",
     "viewer/webclient/*.css",

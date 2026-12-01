@@ -69,11 +69,11 @@ def test_a_threaded_companion_library_is_linked_ahead_of_its_base(tmp_path):
 def test_a_threaded_fftw_plans_for_the_team(monkeypatch, threaded):
     from dace import data
     from dace.libraries.fft.environments import fftw3
-    from dace.libraries.fft.nodes.fft import Transform, fftw3_call
+    from dace.libraries.fft.nodes.fft import FFTTransform, fftw3_call
 
     monkeypatch.setattr(fftw3, "threaded", lambda double: threaded)
     desc = data.Array(dace.complex128, [64])
-    code = fftw3_call(Transform(desc, desc, [0], inverse=False, half_spectrum=False)).code.as_string
+    code = fftw3_call(FFTTransform(desc, desc, [0], inverse=False, half_spectrum=False)).code.as_string
     assert ("fftw_plan_with_nthreads(__threads)" in code) == threaded
     assert ("__threads = omp_in_parallel() ? 1 : " in code) == threaded
     assert ("omp_get_max_threads()" in code) == threaded
@@ -84,11 +84,11 @@ def test_a_threaded_fftw_plans_for_the_team(monkeypatch, threaded):
 def test_a_threaded_fftw_plans_one_thread_per_share_of_points(monkeypatch, batch, threads):
     from dace import data
     from dace.libraries.fft.environments import fftw3
-    from dace.libraries.fft.nodes.fft import Transform, fftw3_call
+    from dace.libraries.fft.nodes.fft import FFTTransform, fftw3_call
 
     monkeypatch.setattr(fftw3, "threaded", lambda double: True)
     desc = data.Array(dace.complex128, [batch, 1024])
-    code = fftw3_call(Transform(desc, desc, [1], inverse=False, half_spectrum=False)).code.as_string
+    code = fftw3_call(FFTTransform(desc, desc, [1], inverse=False, half_spectrum=False)).code.as_string
     line = next(line for line in code.splitlines() if "const int __threads =" in line)
     # The emitted count, outside a parallel region on a 128-thread team
     program = (

@@ -11,7 +11,7 @@ CUDA and HIP both provide.
 from collections.abc import Sequence
 
 from dace import SDFG, SDFGState, dtypes, symbolic
-from dace.libraries.blas.blas_helpers import scalar_arguments
+from dace.libraries.blas.blas_helpers import SCALE_CONNECTORS, scalar_arguments
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, add_lane_tasklet
 from dace.sdfg import nodes
 
@@ -120,3 +120,9 @@ def block_sdfg(
 def vector_types(sdfg: SDFG) -> bool:
     """Whether an array of ``sdfg`` holds vector elements, which the scalar lanes do not address."""
     return any(desc.dtype.veclen > 1 for desc in sdfg.arrays.values())
+
+
+def lanes_unsupported(node: nodes.LibraryNode, sdfg: SDFG) -> bool:
+    """Whether the lanes cannot run ``node``: an array holds vector elements, or a scale is wired as a connector,
+    which the coefficients do not read."""
+    return vector_types(sdfg) or any(c in node.in_connectors for c in SCALE_CONNECTORS)

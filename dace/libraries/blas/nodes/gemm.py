@@ -16,9 +16,12 @@ from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers, environments
 from dace.libraries.blas.blas_helpers import (
+    blas_prefix,
     check_access,
     dtype_to_cudadatatype,
     matrix_view,
+    packed_unit_extent,
+    reject_overlapping_output,
     stepped_strides,
     to_blastype,
     to_cublas_computetype,
@@ -693,7 +696,12 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
     @staticmethod
     def expansion(node, state, sdfg):
         node.validate(sdfg, state)
-        (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), _ = _get_matmul_operands(node, state, sdfg)
+        adata, bdata, cdata = _get_matmul_operands(node, state, sdfg)
+        adesc, bdesc = adata[1], bdata[1]
+        # BLAS has no such type, or writes along one unit stride and a dense copy would have to read back C for beta
+        cshape, cstrides = _matrix_operand(cdata)[2:]
+        if blas_prefix(adesc.dtype.base_type) is None or 1 not in packed_unit_extent(cshape, cstrides)[-2:]:
+            return ExpandGemmPure.make_sdfg(node, state, sdfg)
         dtype = adesc.dtype.base_type
         func = to_blastype(dtype.type).lower() + "gemm"
         alpha = f"{dtype.ctype}({node.alpha})"
@@ -738,13 +746,13 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
         else:
             code += ExpandGemmOpenBLAS.team_call(opt, dtype.bytes if is_complex else None)
 
-        tasklet = dace.sdfg.nodes.Tasklet(
-            node.name,
-            node.in_connectors,
-            node.out_connectors,
-            code,
-            language=dace.dtypes.Language.CPP,
-        )
+        # Pointers even for one element, whose memlet would bind a value; a wired scale stays a value
+        inputs = {
+            connector: ctype if connector in blas_helpers.SCALE_CONNECTORS else dtypes.pointer(dtype)
+            for connector, ctype in node.in_connectors.items()
+        }
+        outputs = {connector: dtypes.pointer(dtype) for connector in node.out_connectors}
+        tasklet = dace.sdfg.nodes.Tasklet(node.name, inputs, outputs, code, language=dace.dtypes.Language.CPP)
         return tasklet
 
     #: The smallest tile side :meth:`team_call` gives a thread.
@@ -1483,6 +1491,7 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
         out_edges = state.out_edges(self)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from matrix-matrix product")
+        reject_overlapping_output(self, state, "_c", accumulator="_c")
         out_memlet = out_edges[0].data
         # Function is symmetric, edge order does not matter
         if len(size0) != 2 or len(size1) != 2:

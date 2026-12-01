@@ -67,7 +67,7 @@ def _get_matmul_operands(node, state, sdfg, name_lhs="_a", name_rhs="_b", name_o
             squeezed_size = squeezed.size()
             outer_array = sdfg.data(dace.sdfg.find_input_arraynode(state, edge).data)
             strides = stepped_strides(outer_array, edge.data.subset)
-            squeezed_strides = [s for i, s in enumerate(strides) if i in squeezed_dims]
+            squeezed_strides = [s for i, s in enumerate(strides) if i in squeezed_dims] or [1]
             res = edge, outer_array, size, strides, squeezed_size, squeezed_strides
             if edge.dst_conn == name_lhs:
                 res_lhs = res
@@ -80,7 +80,7 @@ def _get_matmul_operands(node, state, sdfg, name_lhs="_a", name_rhs="_b", name_o
             squeezed_size = squeezed.size()
             outer_array = sdfg.data(dace.sdfg.find_output_arraynode(state, edge).data)
             strides = stepped_strides(outer_array, edge.data.subset)
-            squeezed_strides = [s for i, s in enumerate(strides) if i in squeezed_dims]
+            squeezed_strides = [s for i, s in enumerate(strides) if i in squeezed_dims] or [1]
             res_out = edge, outer_array, size, strides, squeezed_size, squeezed_strides
     for res, name in ((res_lhs, name_lhs), (res_rhs, name_rhs), (res_out, name_out)):
         if res is None:
@@ -185,7 +185,7 @@ def _get_batchmm_opts(a_shape, a_strides, b_shape, b_strides, c_shape, c_strides
 
 def densify_matrix_operands(node: dace.nodes.LibraryNode, state: dace.SDFGState, sdfg: dace.SDFG) -> None:
     """Copy every input whose matrix view has no unit stride into a dense transient read by ``node`` instead. BLAS
-    needs one unit stride, and a copy made before lowering does not survive: simplify turns a copy of a slice such as
+    needs one unit stride, and a copy made before lowering does not survive: simplify turns a copy of a slice such
     ``w[:, :, 1, 2]`` back into a view of it."""
     lhs, rhs, _ = _get_matmul_operands(node, state, sdfg)
     for operand in (lhs, rhs):
@@ -276,15 +276,20 @@ def specialization(a, b, c) -> str | None:
     size_a, size_b, size_c = a[4], b[4], c[4]
     # A degenerate operand dimension is squeezed with a unit batch, so also check the output
     is_batched = len(size_a) >= 3 or len(size_b) >= 3 or (len(size_c) >= 3 and (len(a[2]) >= 3 or len(b[2]) >= 3))
-    if is_gemm_shape(a, b, c):
+    # Squeezing a unit dimension makes a matrix look like a vector: only a one-element result is a dot product
+    rank_a, rank_b = len(size_a), len(size_b)
+    squeezed = rank_a == rank_b == 1 and not all(symbolic.equal_valued(1, extent) for extent in size_c)
+    if squeezed:
+        rank_a, rank_b = len(a[2]), len(b[2])
+    if (squeezed and rank_a == rank_b == 2) or is_gemm_shape(a, b, c):
         return "gemm"
     if is_batched and len(size_a) >= 2 and len(size_b) >= 2:
         return "batched"
-    if len(size_a) == 2 and len(size_b) == 1:
+    if rank_a == 2 and rank_b == 1:
         return "gemv"
-    if len(size_a) == 1 and len(size_b) == 2:
+    if rank_a == 1 and rank_b == 2:
         return "gemvt"
-    if len(size_a) == 1 and len(size_b) == 1:
+    if rank_a == 1 and rank_b == 1:
         return "dot"
     return None
 
@@ -373,6 +378,8 @@ class SpecializeMatMul(dace.transformation.transformation.ExpandTransformation):
             # Vector and vector -> dot product
             from dace.libraries.blas.nodes.dot import Dot
 
+            if not (symbolic.equal_valued(1, node.alpha) and symbolic.equal_valued(0, node.beta)):
+                raise NotImplementedError(f"{node.label}: Dot takes no alpha or beta")
             # Rename inputs to match dot naming
             a[0].dst_conn = "_x"
             b[0].dst_conn = "_y"

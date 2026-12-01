@@ -201,9 +201,8 @@ class ExpandDotOpenBLAS(ExpandTransformation):
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
 
-        # A conjugated (?dotc) complex dot is not modelled by this cblas_?dot emission; route it
-        # to the pure conj expansion rather than silently emit an unconjugated ?dotu.
-        if node.conjugate and desc_x.dtype.is_complex():
+        # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
+        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
 
         try:
@@ -222,7 +221,9 @@ class ExpandDotOpenBLAS(ExpandTransformation):
         n = n or node.n or sz
         if veclen != 1:
             n /= veclen
-        code = f"_result = cblas_{func}({sym2cpp(n)}, _x, {sym2cpp(stride_x)}, _y, {sym2cpp(stride_y)});"
+        # C++ text: a symbolic length or stride prints ``Lb**3`` otherwise
+        n, stride_x, stride_y = sym2cpp(n), sym2cpp(stride_x), sym2cpp(stride_y)
+        code = f"_result = cblas_{func}({n}, _x, {stride_x}, _y, {stride_y});"
         # The return type is scalar in cblas_?dot signature
         tasklet = dace.sdfg.nodes.Tasklet(
             node.name, node.in_connectors, {"_result": dtype}, code, language=dace.dtypes.Language.CPP
@@ -255,9 +256,8 @@ class ExpandDotGPUBLAS(ExpandTransformation):
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
 
-        # Conjugated (?dotc) complex dot is not emitted here; use the pure conj expansion
-        # rather than a silently unconjugated cublas ?dotu.
-        if node.conjugate and desc_x.dtype.is_complex():
+        # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
+        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
 
         try:
@@ -317,6 +317,8 @@ ExpandDotHipBLAS = hip_dialect.hip_expansion(ExpandDotCuBLAS, environments.hipbl
 
 @dace.library.node
 class Dot(dace.sdfg.nodes.LibraryNode):
+    """BLAS dot product of ``_x`` and ``_y``, conjugating ``_x`` if ``conjugate``."""
+
     # Global properties
     implementations = {
         "pure": ExpandDotPure,

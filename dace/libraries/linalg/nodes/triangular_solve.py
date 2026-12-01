@@ -235,6 +235,7 @@ class TriangularSolve(dace.sdfg.nodes.LibraryNode):
         "hipBLAS": ExpandTriangularSolveHipBLAS,
     }
     default_implementation = "pure"
+    matrix_connectors: tuple[str, ...] = ()
 
     lower = dace.properties.Property(dtype=bool, default=False, desc="read the lower triangle of A")
     trans = dace.properties.Property(dtype=int, default=0, desc="0: A x = b, 1: A^T x = b, 2: A^H x = b")
