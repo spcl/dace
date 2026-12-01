@@ -156,6 +156,45 @@ def test_a_dead_copy_takes_its_source_read_along():
     assert a not in state.nodes() and state.in_degree(b) == 0
 
 
+# Reproducer: a map wrote its last level of a transient out to an access node no later read sees; removing that
+#  write left the outer access node without edges, and validation failed with "Isolated node" (vadv under canonicalize)
+def test_a_dead_write_out_of_a_map_takes_its_outer_access_node_along():
+    sdfg = dace.SDFG("subset_liveness_dead_map_write")
+    sdfg.add_array("b", [N], dace.float64)
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_array("c", [N], dace.float64)
+    sdfg.add_transient("t", [N, 2], dace.float64)
+    init = sdfg.add_state("init", is_start_block=True)
+    init.add_mapped_tasklet(
+        "seed", {"i": "0:N"}, {"x": dace.Memlet("b[i]")}, "y = x", {"y": dace.Memlet("t[i, 0]")}, external_edges=True
+    )
+    state = sdfg.add_state_after(init, "use")
+    entry, exit_node = state.add_map("level", {"i": "0:N"})
+    first = state.add_tasklet("first", {"x"}, {"y"}, "y = x + 1")
+    second = state.add_tasklet("second", {"x"}, {"y"}, "y = x - 1")
+    inner, outer = state.add_access("t"), state.add_access("t")
+    state.add_memlet_path(state.add_read("t"), entry, first, dst_conn="x", memlet=dace.Memlet("t[i, 0]"))
+    state.add_edge(first, "y", inner, None, dace.Memlet("t[i, 1]"))
+    state.add_memlet_path(inner, second, dst_conn="x", memlet=dace.Memlet("t[i, 1]"))
+    state.add_memlet_path(second, exit_node, state.add_write("a"), src_conn="y", memlet=dace.Memlet("a[i]"))
+    # A same-container copy out of the map, its subset on the destination side (as the frontend writes it)
+    state.add_memlet_path(inner, exit_node, outer, memlet=dace.Memlet("[i, 1] -> t[i, 1]"))
+    state.in_edges(outer)[0].data = dace.Memlet("[0:N, 1] -> t[0:N, 1]")
+    # A later read of level 0 keeps the container live, so only the write of level 1 is dead
+    after = sdfg.add_state_after(state, "after")
+    after.add_mapped_tasklet(
+        "back", {"i": "0:N"}, {"x": dace.Memlet("t[i, 0]")}, "y = x", {"y": dace.Memlet("c[i]")}, external_edges=True
+    )
+    sdfg.validate()
+    ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    assert outer not in state.nodes(), [(str(e.src), str(e.data)) for e in state.in_edges(outer)]
+    b = np.random.default_rng(4).random(7)
+    a, c = np.zeros(7), np.zeros(7)
+    sdfg(a=a, b=b, c=c, N=7)
+    assert np.allclose(a, b) and np.allclose(c, b)
+
+
 if __name__ == "__main__":
     test_a_fill_of_rows_no_later_read_sees_is_dead()
     test_a_fill_a_later_read_covers_is_kept()
@@ -163,3 +202,4 @@ if __name__ == "__main__":
     test_a_fill_a_loop_bound_read_may_see_is_kept()
     test_a_table_an_interstate_edge_reads_is_kept()
     test_a_dead_copy_takes_its_source_read_along()
+    test_a_dead_write_out_of_a_map_takes_its_outer_access_node_along()
