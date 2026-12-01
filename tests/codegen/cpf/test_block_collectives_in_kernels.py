@@ -71,7 +71,13 @@ def row_fill_sdfg(name: str) -> dace.SDFG:
     node.implementation = "CUDA (block)"
     entry, exit_node = state.add_map("rows", {"i": "0:M"}, schedule=dace.dtypes.ScheduleType.GPU_Device)
     state.add_nedge(entry, node, dace.Memlet())
-    state.add_memlet_path(node, exit_node, state.add_write("b"), src_conn="_fill_out", memlet=dace.Memlet("b[i, 0:N]"))
+    state.add_memlet_path(
+        node,
+        exit_node,
+        state.add_write("b"),
+        src_conn=FillLibraryNode.OUTPUT_CONNECTOR_NAME,
+        memlet=dace.Memlet("b[i, 0:N]"),
+    )
     return sdfg
 
 

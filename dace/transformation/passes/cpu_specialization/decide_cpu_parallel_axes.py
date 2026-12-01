@@ -904,6 +904,14 @@ class DecideCpuParallelAxes(ppl.Pass):
             (condition, copy.deepcopy(body), "stripes"),
             (None, copy.deepcopy(body), "per_thread_copies"),
         )
+        # The versions are exclusive, but a pass reading per-state transients (BoundMaskedMaps) would see one
+        # name in two states: the copied version gets its own transients
+        local = [name for name, desc in inner.arrays.items() if desc.transient]
+        renamed = {
+            name: inner.add_datadesc(f"{name}_copies", copy.deepcopy(inner.arrays[name]), find_new_name=True)
+            for name in local
+        }
+        shared.start_block.replace_dict(renamed)
         for region, share in ((striped, None), (shared, share_out_reduced_axes)):
             version = region.start_block
             top = next(n for n in version.nodes() if isinstance(n, nodes.MapEntry) and version.entry_node(n) is None)

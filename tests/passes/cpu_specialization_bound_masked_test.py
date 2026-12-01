@@ -94,6 +94,7 @@ def expected_force(x, counts, neigh):
     return out
 
 
+# Reproducer: a versioned fold shared its transients between versions and hid the slot table behind a nested SDFG (ebaeca7e75)
 def test_absorbed_keeps_one_masked_slot():
     sdfg = specialized(absorbed_force, "bound_masked_absorbed")
     assert len(bounded(sdfg)) == 1

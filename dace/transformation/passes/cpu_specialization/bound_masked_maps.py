@@ -29,7 +29,7 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, data, dtypes, symbolic
+from dace import SDFG, data, dtypes, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.sdfg import nodes
@@ -141,9 +141,12 @@ class SDFGFacts:
         return self.sums[wcr]
 
     def is_index_table(self, name: str) -> bool:
-        """Whether transient ``name`` is written only by a map assigning ``name[i] = i``, as ``np.arange`` is."""
+        """Whether transient ``name`` is written only by a map assigning ``name[i] = i``, as ``np.arange`` is, or is a
+        nested SDFG's read-only argument passing such a table in whole (a versioned map's body)."""
         writes = [(state, edge) for state, node in self.accesses[name] for edge in state.in_edges(node)]
-        if len(writes) != 1 or not self.sdfg.arrays[name].transient:
+        if not self.sdfg.arrays[name].transient:
+            return not writes and self.passed_index_table(name)
+        if len(writes) != 1:
             return False
         state, edge = writes[0]
         if not isinstance(edge.src, nodes.MapExit) or len(edge.src.map.params) != 1 or state.in_degree(edge.src) != 1:
@@ -154,6 +157,18 @@ class SDFGFacts:
             return False
         polynomial = index_polynomial(parsed[1], param)
         return polynomial is not None and sympy.expand(polynomial) == sympy.Symbol(param)
+
+    def passed_index_table(self, name: str) -> bool:
+        """Whether argument ``name`` is an index table of the parent SDFG passed in whole."""
+        node, parent = self.sdfg.parent_nsdfg_node, self.sdfg.parent
+        if node is None or parent is None:
+            return False
+        outer = [e for e in parent.in_edges(node) if e.dst_conn == name and not e.data.is_empty()]
+        if len(outer) != 1 or not isinstance(outer[0].src, nodes.AccessNode):
+            return False
+        memlet, table = outer[0].data, parent.sdfg.arrays[outer[0].data.data]
+        whole = memlet.subset == subsets.Range.from_array(table) and self.sdfg.arrays[name].shape == table.shape
+        return whole and SDFGFacts(parent.sdfg).is_index_table(memlet.data)
 
 
 def compared_names(tasklet: nodes.Tasklet, code: ast.expr) -> tuple[str, str] | None:
@@ -371,7 +386,9 @@ def masks_in(state: SDFGState, facts: SDFGFacts) -> list[tuple[nodes.Tasklet, no
         while entry is not None:
             slot = next((p for p in entry.map.params if reads_slot(state, facts, node, slot_name, p)), None)
             if slot is not None:
-                found.append((node, entry, count, slot))
+                # The slot map must run in order: a parallel one (a fold's shared-out version) keeps every slot
+                if entry.map.schedule == dtypes.ScheduleType.Sequential:
+                    found.append((node, entry, count, slot))
                 break
             entry = scopes[entry]
     return found
