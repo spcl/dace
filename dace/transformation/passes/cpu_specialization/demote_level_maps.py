@@ -42,7 +42,8 @@ from dace.transformation.passes.loop_fission import LoopFission, _independent_bl
 from dace.transformation.passes.minimize_stride_permutation import (
     NO_HOME_SCORE,
     UndecidableStride,
-    score_indexed_strides,
+    access_begins,
+    score_accesses,
     stride_difference_sign,
 )
 
@@ -146,8 +147,8 @@ def level_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
     homed = False
     for owner, state, entry in planes:
         outer = entry.map.params[0]
-        for edge in state.scope_subgraph(entry, include_entry=True, include_exit=True).edges():
-            scores = score_indexed_strides([edge], owner, [param, outer])
+        for access in access_begins(state.scope_subgraph(entry, include_entry=True, include_exit=True).edges(), owner):
+            scores = score_accesses([access], [param, outer])
             level, plane = scores[param][0], scores[outer][0]
             if level is NO_HOME_SCORE:
                 continue
@@ -178,7 +179,8 @@ def row_moves_along_level(owner: SDFG, state: SDFGState, entry: nodes.MapEntry, 
         if desc is None or edge.data.subset is None:
             continue
         dims = [d for d, r in enumerate(edge.data.subset.ndrange()) if r == row and d < len(desc.strides)]
-        level = score_indexed_strides([edge], owner, [param])[param][0]
+        own = [access for access in access_begins([edge], owner) if access[1] is edge.data]
+        level = score_accesses(own, [param])[param][0]
         if not dims or level is NO_HOME_SCORE:
             continue
         try:
@@ -205,8 +207,8 @@ def plane_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
         if not writes_its_plane(state, entry):
             return False
         inner = entry.map.params[-1]
-        for edge in state.scope_subgraph(entry, include_entry=True, include_exit=True).edges():
-            scores = score_indexed_strides([edge], owner, [param, inner])
+        for access in access_begins(state.scope_subgraph(entry, include_entry=True, include_exit=True).edges(), owner):
+            scores = score_accesses([access], [param, inner])
             level, plane = scores[param][0], scores[inner][0]
             if plane is NO_HOME_SCORE:
                 continue
