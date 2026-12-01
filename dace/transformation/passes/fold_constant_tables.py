@@ -167,7 +167,13 @@ def copied_table_element(state: SDFGState, name: str, tables: OrderedSet[str]) -
     if not writes:
         return False, None
     edge = writes[0]
-    if len(writes) != 1 or not isinstance(edge.src, nodes.AccessNode) or edge.src.data not in tables:
+    if len(writes) != 1:
+        return True, None
+    # The canonical form spells a one-element copy as a ``__out = __in`` tasklet
+    if isinstance(edge.src, nodes.Tasklet) and edge.src.code.as_string.strip() == "__out = __in":
+        feeds = state.in_edges(edge.src)
+        edge = feeds[0] if len(feeds) == 1 else edge
+    if not isinstance(edge.src, nodes.AccessNode) or edge.src.data not in tables:
         return True, None
     # The memlet may name either end: the table's element is the source subset.
     read = edge.data.get_src_subset(edge, state)

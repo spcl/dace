@@ -160,7 +160,7 @@ def test_a_two_dimensional_literal_table_becomes_a_constant_of_its_shape():
     assert np.array_equal(out, expected)
 
 
-def melt_species_loop(named_by_destination: bool) -> dace.SDFG:
+def melt_species_loop(named_by_destination: bool, as_tasklet: bool = False) -> dace.SDFG:
     """CloudSC's melt loop: ``for jm in range(5): if iphase[jm] == 2: q[imelt[jm]] += 1``, the guard read through a
     copy into a scalar, its memlet naming the table or the scalar; ``imelt`` names vapour's partner ``-99``, which only
     a dead branch reads."""
@@ -177,7 +177,12 @@ def melt_species_loop(named_by_destination: bool) -> dace.SDFG:
     copy = (
         dace.Memlet(data="phase", subset="0", other_subset="jm") if named_by_destination else dace.Memlet("iphase[jm]")
     )
-    read.add_nedge(read.add_read("iphase"), read.add_write("phase"), copy)
+    if as_tasklet:
+        load = read.add_tasklet("copy_iphase", {"__in"}, {"__out"}, "__out = __in")
+        read.add_edge(read.add_read("iphase"), None, load, "__in", dace.Memlet("iphase[jm]"))
+        read.add_edge(load, "__out", read.add_write("phase"), None, dace.Memlet("phase[0]"))
+    else:
+        read.add_nedge(read.add_read("iphase"), read.add_write("phase"), copy)
     melts = ConditionalBlock("melts")
     loop.add_node(melts)
     loop.add_edge(read, melts, dace.InterstateEdge())
@@ -198,6 +203,18 @@ def melt_species_loop(named_by_destination: bool) -> dace.SDFG:
 @pytest.mark.parametrize("named_by_destination", [False, True])
 def test_an_unrolled_copy_whose_table_guard_is_false_goes_with_its_out_of_bounds_index(named_by_destination: bool):
     sdfg = melt_species_loop(named_by_destination)
+    unroll_short_loops(sdfg)
+    run_structural_cleanup(sdfg)
+    sdfg.validate()
+    q = np.zeros(5)
+    sdfg(q=q)
+    assert np.array_equal(q, [0.0, 0.0, 2.0, 0.0, 0.0])
+
+
+# Reproducer: since one-element copies are canonical tasklets, the guard's scalar came from ``__out = __in`` and
+# nothing folded it; cloudsc_monolith's CPU finalize failed again at ``zsolqa[__i0_lane, -99, 4, __i1_lane]``
+def test_a_table_guard_read_through_a_copy_tasklet_folds():
+    sdfg = melt_species_loop(False, as_tasklet=True)
     unroll_short_loops(sdfg)
     run_structural_cleanup(sdfg)
     sdfg.validate()
@@ -253,3 +270,4 @@ if __name__ == "__main__":
     test_an_unrolled_copy_whose_table_guard_is_false_goes_with_its_out_of_bounds_index(False)
     test_an_unrolled_copy_whose_table_guard_is_false_goes_with_its_out_of_bounds_index(True)
     test_a_nested_copy_whose_guard_folds_false_is_pruned_with_its_out_of_bounds_index()
+    test_a_table_guard_read_through_a_copy_tasklet_folds()
