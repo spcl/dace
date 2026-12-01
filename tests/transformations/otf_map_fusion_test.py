@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import math
 
 import numpy as np
@@ -389,11 +389,13 @@ def undefined_subset(A: dace.float64[10], B: dace.float64[10]):
             b = a + 1
 
     for i in dace.map[5:10]:
+        # Reads tmp[i] too: dead dataflow elimination drops a producer no read overlaps before the transformation runs
         with dace.tasklet:
             a << tmp[i - 5]
+            c << tmp[i]
             b >> B[i]
 
-            b = a
+            b = a + c
 
 
 def test_undefined_subset():
