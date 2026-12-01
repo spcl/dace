@@ -65,6 +65,7 @@ from dace.transformation.passes.canonicalize.fuse_elementwise_into_gemv import F
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
 from dace.transformation.passes.canonicalize.hoist_iv_updates import HoistInductionVariableUpdates
+from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
 from dace.transformation.passes.canonicalize.in_bounds_facts import DeclareInBoundsExtents, declare_in_bounds_extents
 from dace.transformation.passes.canonicalize.indicator_product_to_scatter import IndicatorProductToScatter
 from dace.transformation.passes.canonicalize.induction_variable_substitution import (
@@ -734,6 +735,9 @@ def normalize_statements(
     # The round splits an if/else storing two elements per arm into one chain per element: each is a select now
     s += [(label, SelectSameElementStores())]
     s += [(label, MaterializeLoopExitSymbols()), (label, CascadeInterstateEdgeAssignmentsUp())]
+    # Out of the loops, then to the start: an if/else that only assigns symbols is one assignment, and every
+    # straight-line assignment runs first (VT's block bounds, ``cfl_w_limit``), so no state stands between the maps
+    s += [(label, HoistSymbolAssignments())]
     # Again after the round: an unrolled body indexed through a strength-reduced counter shows its ``a[4*i + c]``
     # copies only once induction-variable substitution has closed the counter.
     s += [(label, RerollUnrolledLoops())]
@@ -856,6 +860,8 @@ def derive_parallelism(
     s: Stages = [(label, SymbolSSA())]
     # SSA leaves one definition per name, which is when propagation can substitute it (``j = j_0 + 1`` into ``b[j]``)
     s += [(label, PropagateSymbols())]
+    # SSA leaves single definitions, which the hoist moves to the start before the loops are judged
+    s += [(label, HoistSymbolAssignments())]
     # Before demotion: the anti-dependence proof reads a guard's symbols (``A[P]`` under ``P > i`` reads ahead), which
     # a demoted guard turns into opaque scalar reads.
     s += [(label, BreakAntiDependence(forward_reads=True)), (label, BreakAntiDependence())]
@@ -1215,6 +1221,7 @@ SETTLED_UNITS: tuple[type[ppl.Pass], ...] = (
     PruneAndInlineNestedSDFGs,
     PropagateAndPrune,
     SymbolDedup,
+    HoistSymbolAssignments,
     PrivatizeScalars,
     PrivatizeScalarsAndArrays,
 )
