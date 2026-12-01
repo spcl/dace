@@ -48,7 +48,8 @@ def write_subset_is_injective(write_subset: subsets.Range, params: list[str], no
             if varying:
                 return False
             continue
-        if len(varying) != 1:
+        # A select (``IfExpr`` over a comparison) in the index has no slope to read
+        if len(varying) != 1 or as_basic(begin).has(sympy.core.relational.Relational):
             continue
         slope = sympy.diff(begin, loop_syms[varying[0]])
         if all((f.is_number and f != 0) or (f.is_Symbol and str(f) in nonzero) for f in sympy.Mul.make_args(slope)):
