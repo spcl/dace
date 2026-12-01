@@ -309,7 +309,19 @@ def large_body(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Facts) -
             return True
         if isinstance(node, nodes.MapEntry) and not small_count(node.map.range.num_elements(), facts):
             return True
-    return False
+    return nested_loop_work(state, entry, facts)
+
+
+def nested_loop_work(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Facts) -> bool:
+    """Whether a nested SDFG in ``entry``'s body runs a loop whose trips are not provably few (cloudsc's level loops
+    over ``klev``): large work per iteration that :func:`pinned_inner_trips`, counting maps, does not see."""
+    body = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
+    return any(
+        isinstance(region, LoopRegion) and not short_loop(region, facts)
+        for nest in body
+        if isinstance(nest, nodes.NestedSDFG)
+        for region in nest.sdfg.all_control_flow_regions(recursive=True)
+    )
 
 
 def share_out_past_leading_segments(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Facts) -> None:
@@ -976,7 +988,8 @@ class DecideCpuParallelAxes(ppl.Pass):
         reason = sequential_reason(state, node, count, facts)
         if reason is None:
             node.map.schedule = dtypes.ScheduleType.CPU_Multicore
-            set_parallel_work_guard(state, node, count)
+            # Loops the count cannot see pay for the fork at any trip count: no runtime work threshold
+            set_parallel_work_guard(state, node, None if nested_loop_work(state, node, facts) else count)
             mark_owned_folds_nonatomic(state, node)
             # A scatter distinct along every axis (one block of QE's blocked G loop each) needs no atomic either
             if not reshaped:

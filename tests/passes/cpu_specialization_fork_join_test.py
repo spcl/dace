@@ -951,6 +951,33 @@ def test_a_short_map_over_a_short_pinned_inner_map_goes_sequential():
     assert schedules(sdfg)["outer"] == dtypes.ScheduleType.Sequential
 
 
+# Reproducer: cloudsc_monolith's one block map carried ``if(nblocks >= 256)``: the work guard counted the blocks only,
+# not the level loops over ``klev`` in its nested body, so small block counts ran the whole kernel on one thread.
+def test_a_nested_body_with_a_symbolic_loop_needs_no_work_guard():
+    """A map over ``N`` whose nested body loops over ``M``: each iteration is large work, so no runtime threshold."""
+    inner = dace.SDFG("block_body")
+    inner.add_symbol("M", dace.int64)
+    inner.add_array("row", [M], dace.float64)
+    loop = LoopRegion("levels", "k < M", "k", "k = 0", "k = k + 1")
+    inner.add_node(loop, is_start_block=True)
+    body = loop.add_state("level", is_start_block=True)
+    tasklet = body.add_tasklet("set", {}, {"out"}, "out = 1.0")
+    body.add_edge(tasklet, "out", body.add_write("row"), None, dace.Memlet("row[k]"))
+
+    sdfg = dace.SDFG("guard_nested_loop")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("a", [N, M], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("blocks", {"i": "0:N"})
+    nest = state.add_nested_sdfg(inner, {}, {"row": None}, {"M": "M"})
+    state.add_nedge(entry, nest, dace.Memlet())
+    state.add_memlet_path(nest, exit_node, state.add_write("a"), src_conn="row", memlet=dace.Memlet("a[i, 0:M]"))
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    assert entry.map.schedule == dtypes.ScheduleType.CPU_Multicore
+    assert entry.map.omp_parallel_if is None, entry.map.omp_parallel_if
+
+
 if __name__ == "__main__":
     test_map_of_at_most_one_trip_by_the_sdfg_facts_is_released()
     test_map_below_break_even_goes_sequential()
@@ -999,3 +1026,4 @@ if __name__ == "__main__":
     test_a_short_map_over_a_pinned_inner_map_counts_the_whole_nest()
     test_a_runtime_guard_does_not_read_the_maps_own_iterator()
     test_a_short_map_over_a_short_pinned_inner_map_goes_sequential()
+    test_a_nested_body_with_a_symbolic_loop_needs_no_work_guard()
