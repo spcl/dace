@@ -3,6 +3,7 @@
 
 Each test renders a few-line program the way the bench does and checks the line the finding is about."""
 
+import re
 from unittest import mock
 
 import numpy as np
@@ -310,10 +311,11 @@ def test_a_launch_per_trip_note_gives_its_grid_in_blocks_of_threads():
 
 
 def test_a_copy_names_its_source_and_destination():
-    """Finding 14: the stencil copy said ``copy: write one buffer into another``."""
+    """Finding 14: the stencil copy said ``copy: write one buffer into another``. The copy now renders as a parallel
+    loop, whose statement shows source and destination, so no copy comment is needed."""
     code = bench_c(time_stencil, "cpf_review2_stencil_copy")
-    assert "// copy: b[1:N - 1] into a[1:N - 1]" in code, code
     assert "write one buffer into another" not in code, code
+    assert re.search(r"a\[\((\w+) \+ 1\)\] = b\[\(\1 \+ 1\)\];", code), code
 
 
 @dace.program
