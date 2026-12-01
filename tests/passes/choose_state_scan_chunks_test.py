@@ -2,9 +2,11 @@
 """ChooseStateScanChunks gives a top-level StateScan the chunk count of the target machine, built from the node's own
 symbols."""
 
+import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 
 import numpy as np
 
@@ -63,7 +65,13 @@ def test_a_same_named_int32_symbol_built_first_does_not_retype_the_chunk_count()
         "t.test_the_chunk_count_keeps_the_dtype_of_the_extent_it_reads()"
     )
     root = pathlib.Path(__file__).resolve().parents[2]
-    done = subprocess.run([sys.executable, "-c", script], cwd=root, capture_output=True, text=True, check=False)
+    # Its own build folder: built beside the in-process test on another xdist worker, the same SDFG name would rewrite
+    #  the library that worker has loaded (the worker crashed on ault, 12-01)
+    with tempfile.TemporaryDirectory() as build:
+        env = {**os.environ, "DACE_default_build_folder": build}
+        done = subprocess.run(
+            [sys.executable, "-c", script], cwd=root, env=env, capture_output=True, text=True, check=False
+        )
     assert done.returncode == 0, done.stderr[-2000:]
 
 
