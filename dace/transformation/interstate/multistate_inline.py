@@ -249,8 +249,8 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         # - read full subsets
         # - not use views inside
         for edge in state.in_edges(nested_sdfg):
-            if edge.data.is_empty() and edge.dst_conn is None:
-                continue  # an ordering edge: isolating the nested SDFG runs its source first
+            if helpers.ordering_edge(state, edge):
+                continue  # isolating the nested SDFG runs its source first
             if edge.data.data is None:
                 return False
 

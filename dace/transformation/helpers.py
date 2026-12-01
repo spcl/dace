@@ -1230,6 +1230,14 @@ def state_fission(
     return first_state
 
 
+def ordering_edge(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
+    """Whether ``edge`` into a nested SDFG only orders its source first: an empty edge from code, or from an access
+    node something writes. An access node nothing writes orders nothing and would be left isolated."""
+    if not edge.data.is_empty() or edge.dst_conn is not None:
+        return False
+    return not isinstance(edge.src, nodes.AccessNode) or state.in_degree(edge.src) > 0
+
+
 def isolate_nested_sdfg(
     state: SDFGState,
     nsdfg_node: nodes.NestedSDFG | nodes.LibraryNode,
@@ -1272,8 +1280,8 @@ def isolate_nested_sdfg(
     #  belonging to the pre and post set, respectively, as well.
     middle_nodes: OrderedSet[nodes.Node] = OrderedSet((nsdfg_node,))
     for iedge in state.in_edges(nsdfg_node):
-        if iedge.data.is_empty():
-            continue  # an ordering edge: its source runs in the pre state
+        if ordering_edge(state, iedge):
+            continue  # its source runs in the pre state
         if (not isinstance(iedge.src, nodes.AccessNode)) or isinstance(iedge.src.desc(state.sdfg), data.View):
             if test_if_applicable:
                 return False
@@ -1348,7 +1356,7 @@ def isolate_nested_sdfg(
     pre_nodes: OrderedSet[nodes.Node] = OrderedSet()
     to_visit: list[nodes.Node] = []
     for iedge in state.in_edges(nsdfg_node):
-        if iedge.data.is_empty():
+        if ordering_edge(state, iedge):
             to_visit.append(iedge.src)
             continue
         input_node: nodes.AccessNode = iedge.src

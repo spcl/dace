@@ -1050,3 +1050,42 @@ def test_an_ordering_edge_into_the_isolated_node_puts_its_source_in_the_pre_stat
     assert order in pre.nodes() and isolated in middle.nodes()
     assert not any(isinstance(e.src, dace_nodes.Tasklet) for e in middle.in_edges(isolated))
     sdfg.validate()
+
+
+# Reproducer: an ordering edge from an access node put that node alone into the pre state, an isolated node that
+# failed validation (cloudsc: pfsqrf in UnaryOp_1034's pre state)
+def test_an_ordering_edge_from_an_access_node_leaves_no_isolated_node():
+    sdfg = dace.SDFG("ordering_edge_from_access_node")
+    for name in "ABE":
+        sdfg.add_array(name, shape=(10,), dtype=dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    isolated = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
+    state.add_nedge(state.add_access("E"), isolated, dace.Memlet())
+    state.add_edge(state.add_read("A"), None, isolated, "A", dace.Memlet("A[0:10]"))
+    state.add_edge(isolated, "B", state.add_write("B"), None, dace.Memlet("B[0:10]"))
+    sdfg.validate()
+
+    if isolate_nested_sdfg(state, isolated, test_if_applicable=True):
+        isolate_nested_sdfg(state, isolated)
+    sdfg.validate()
+
+
+def test_an_ordering_edge_from_a_written_access_node_runs_its_writer_first():
+    """The written node goes to the pre state with its writer: it keeps an edge there."""
+    sdfg = dace.SDFG("ordering_edge_from_written_node")
+    for name in "ABE":
+        sdfg.add_array(name, shape=(10,), dtype=dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    e = state.add_access("E")
+    fill = state.add_tasklet("fill", {}, {"o"}, "o = 1.0")
+    state.add_edge(fill, "o", e, None, dace.Memlet("E[0]"))
+    isolated = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
+    state.add_nedge(e, isolated, dace.Memlet())
+    state.add_edge(state.add_read("A"), None, isolated, "A", dace.Memlet("A[0:10]"))
+    state.add_edge(isolated, "B", state.add_write("B"), None, dace.Memlet("B[0:10]"))
+    sdfg.validate()
+
+    pre, middle, post = isolate_nested_sdfg(state, isolated)
+
+    assert fill in pre.nodes() and isolated in middle.nodes()
+    sdfg.validate()
