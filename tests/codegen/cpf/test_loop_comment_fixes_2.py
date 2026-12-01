@@ -83,9 +83,10 @@ def owned_sum(pos: dace.float64[N], apos: dace.float64[M], phi: dace.float64[N])
 
 def test_a_kernel_whose_accumulation_each_thread_owns_claims_no_block_fold():
     """A/A gem: the kernel said ``grid-stride reduction ... BlockReduce ... one atomic`` over ``phi[i] += acc``,
-    which each thread owns and the emitted code updates with neither."""
+    which each thread owns and the emitted code updates with neither. The kernel is one thread per ``i`` (grid-stride
+    or not, def591c973); its line names no fold either way."""
     device = render_gpu(owned_sum, "cpf_review2_owned", "hip").device_code
-    kernel = next(line for line in comment_above(device, "__global__") if "kernel: grid-stride" in line)
+    (kernel,) = [line for line in comment_above(device, "__global__") if "kernel:" in line]
     assert "BlockReduce" not in kernel and "atomic" not in kernel, kernel
     assert "gpucub::BlockReduce" not in device and "atomic" not in device.replace(kernel, ""), device
 
