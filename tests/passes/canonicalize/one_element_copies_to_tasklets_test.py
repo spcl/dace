@@ -52,6 +52,18 @@ def test_a_scalar_copy_from_a_map_entry_becomes_a_copy_tasklet():
     np.testing.assert_array_equal(u, y + 1.0)
 
 
+def test_a_copy_outside_every_map_stays_a_copy():
+    """A reduction's ``priv_r = r[0]`` and ``r[0] = priv_r`` became tasklets, each a one-thread GPU kernel."""
+    sdfg = dace.SDFG("top_level_copy")
+    sdfg.add_array("r", [1], dace.float64)
+    sdfg.add_scalar("priv_r", dace.float64, transient=True)
+    state = sdfg.add_state()
+    state.add_nedge(state.add_read("r"), state.add_access("priv_r"), dace.Memlet("r[0]", other_subset="0"))
+    sdfg.validate()
+    assert OneElementCopiesToTasklets().apply_pass(sdfg, {}) is None
+    assert len(access_copies(sdfg)) == 1
+
+
 @dace.program
 def guard_prep_beside_row_work(y: dace.float64[N], s: dace.float64[N], a: dace.float64[N, M], c: dace.float64[N, M]):
     for i in range(N):
@@ -79,4 +91,5 @@ def test_canonicalization_leaves_no_one_element_access_copy():
 
 if __name__ == "__main__":
     test_a_scalar_copy_from_a_map_entry_becomes_a_copy_tasklet()
+    test_a_copy_outside_every_map_stays_a_copy()
     test_canonicalization_leaves_no_one_element_access_copy()

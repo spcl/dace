@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A copy of one element is a tasklet in the canonical form: ``__out = __in``.
+"""A copy of one element inside a map is a tasklet in the canonical form: ``__out = __in``.
 
 :class:`~dace.transformation.passes.canonicalize.eliminate_trivial_tasklets.EliminateTrivialTasklets` turns copy
 tasklets into access-node copies so the scalar folds can remove the copied scalar. A copy no fold removed (a scalar
@@ -47,7 +47,9 @@ def to_tasklet(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> None:
 
 @transformation.explicit_cf_compatible
 class OneElementCopiesToTasklets(ppl.Pass):
-    """Turn every one-element access-node copy into a copy tasklet; see the module docstring."""
+    """Turn every one-element access-node copy inside a map into a copy tasklet; see the module docstring. A copy
+    outside every map moves no dataflow between scopes and stays a copy (on the GPU a device copy, not a one-thread
+    kernel)."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -61,7 +63,9 @@ class OneElementCopiesToTasklets(ppl.Pass):
         converted = 0
         for nested in sdfg.all_sdfgs_recursive():
             for state in nested.states():
-                for edge in [e for e in state.edges() if one_element_copy(nested, state, e)]:
+                scope = state.scope_dict()
+                inside = [e for e in state.edges() if scope[e.dst] is not None]
+                for edge in [e for e in inside if one_element_copy(nested, state, e)]:
                     to_tasklet(state, edge)
                     converted += 1
         return converted or None
