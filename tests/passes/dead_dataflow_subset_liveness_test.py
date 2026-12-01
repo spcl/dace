@@ -140,9 +140,26 @@ def test_a_table_an_interstate_edge_reads_is_kept():
     assert out[0] == 2
 
 
+# Reproducer: removing a dead copy left its source access node without edges, and validation failed with
+#  "Isolated node" (redundant_copy_test.py::test_out_failure_no_overlap under simplify)
+def test_a_dead_copy_takes_its_source_read_along():
+    sdfg = dace.SDFG("subset_liveness_dead_copy")
+    sdfg.add_array("a", [5, 5, 5], dace.float32)
+    sdfg.add_transient("b", [8, 8], dace.float32)
+    sdfg.add_array("c", [5, 5, 5, 5], dace.float32)
+    state = sdfg.add_state()
+    a, b, c = state.add_access("a"), state.add_access("b"), state.add_access("c")
+    state.add_nedge(a, b, dace.Memlet.simple("a", "0, 0:3, 2:5", other_subset_str="5:8, 5:8"))
+    state.add_nedge(b, c, dace.Memlet.simple("b", "0:3, 2", other_subset_str="1, 2, 0:3, 4"))
+    ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    assert a not in state.nodes() and state.in_degree(b) == 0
+
+
 if __name__ == "__main__":
     test_a_fill_of_rows_no_later_read_sees_is_dead()
     test_a_fill_a_later_read_covers_is_kept()
     test_a_write_a_loop_body_reads_on_its_next_trip_is_kept()
     test_a_fill_a_loop_bound_read_may_see_is_kept()
     test_a_table_an_interstate_edge_reads_is_kept()
+    test_a_dead_copy_takes_its_source_read_along()

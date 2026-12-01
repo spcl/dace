@@ -480,6 +480,9 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                     continue
                 state.remove_memlet_path(edge, remove_orphans=False)
                 removed.append(edge)
+                # A copy's source read nothing else: left without edges it would be an isolated node
+                if isinstance(source, nodes.AccessNode) and state.degree(source) == 0:
+                    state.remove_node(source)
         return removed
 
     @staticmethod

@@ -327,7 +327,8 @@ def test_out_failure_no_overlap():
     state.add_nedge(B, C, dace.Memlet.simple("B", "0:3, 2", other_subset_str="1, 2, 0:3, 4"))
 
     sdfg.validate()
-    sdfg.simplify()
+    # Not simplify(): dead dataflow elimination drops the write of B, which no read of B overlaps
+    sdfg.apply_transformations_repeated([RedundantArray, RedundantSecondArray])
     assert len(state.nodes()) == 3
     assert B in state.nodes()
 
