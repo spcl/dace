@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests LoopLocalMemoryReduction transformation."""
 
 import copy
@@ -390,9 +390,11 @@ def test_constant_index2():
         a = dace.define_local([32], dace.float64)
         a[3] = 3
         a[5] = 5
+        a[7] = 7
 
         for i in range(2, 32):
-            b[i] = a[5] + a[3]
+            # The next iteration reads a[7]: dead dataflow elimination drops an unread a[7] before the pass sees it
+            b[i] = a[5] + a[3] + a[7]
             a[7] = c[i] * 2
 
     sdfg = tester.to_sdfg(simplify=True)
