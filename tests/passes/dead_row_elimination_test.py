@@ -15,10 +15,10 @@ N = dace.symbol("N")
 M = dace.symbol("M")
 
 
-def dump_row_sdfg(read_rows: str = "0:N") -> dace.SDFG:
+def dump_row_sdfg(read_rows: str = "0:N", second_row: str | None = None) -> dace.SDFG:
     """``sink = zeros(N + 1, 4); sink[0:N] = c; sink[pos[i]] += v[i]; c = sink[read_rows]``, the row read into a
     symbol of the scatter's nested body (``pos = where(ok, x, N)``)."""
-    sdfg = dace.SDFG(f"dump_row_{read_rows.replace(':', '_').replace(' ', '').replace('+', 'p')}")
+    sdfg = dace.SDFG(f"dump_row_{read_rows.replace(':', '_').replace(' ', '').replace('+', 'p')}_{second_row is None}")
     sdfg.add_array("pos", [M], dace.int64)
     sdfg.add_array("v", [M, 4], dace.float64)
     sdfg.add_array("c", [N + 1, 4], dace.float64)
@@ -42,6 +42,10 @@ def dump_row_sdfg(read_rows: str = "0:N") -> dace.SDFG:
     store.add_memlet_path(
         tasklet, exit_, store.add_write("s"), src_conn="b", memlet=dace.Memlet("s[r, t]", wcr="lambda x, y: x + y")
     )
+    if second_row is not None:
+        # A second store of the same state, at another row
+        second = store.add_tasklet("put", {}, {"b"}, "b = 1.0")
+        store.add_edge(second, "b", store.add_write("s"), None, dace.Memlet(f"s[{second_row}, 0]"))
     state = sdfg.add_state_after(state, "scatter")
     outer_entry, outer_exit = state.add_map("scatter", {"i": "0:M"})
     nested = state.add_nested_sdfg(body, {"p", "vv"}, {"s"}, symbol_mapping={"i": "i", "M": "M", "N": "N"})
@@ -212,6 +216,15 @@ def test_a_row_an_interstate_edge_reads_is_kept(through: str):
     assert out[0] == 7.0
 
 
+def test_a_store_state_at_two_rows_is_left_unguarded():
+    # Reproducer: comparing the store rows r and 0 as lengths (both positive) made sympy raise "Inconsistent
+    # assumptions", the bug class extended ead9510dba fixed in DropUnobservedRowWrites
+    sdfg = dump_row_sdfg(second_row="0")
+    assert DeadRowElimination().apply_pass(sdfg, {}) == 1  # the dump row's fill alone
+    body = next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
+    assert not any(isinstance(b, ConditionalBlock) for b in body.nodes())
+
+
 if __name__ == "__main__":
     test_a_dump_row_nobody_reads_loses_its_fill_and_its_stores()
     test_a_dump_row_that_is_read_keeps_its_writes()
@@ -221,3 +234,4 @@ if __name__ == "__main__":
     test_a_fill_of_the_whole_array_stays_whole()
     test_a_row_an_interstate_edge_reads_is_kept("assignment")
     test_a_row_an_interstate_edge_reads_is_kept("condition")
+    test_a_store_state_at_two_rows_is_left_unguarded()

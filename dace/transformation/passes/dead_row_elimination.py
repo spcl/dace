@@ -114,7 +114,7 @@ def single_row_store_state(state: SDFGState, name: str, axis: int) -> Any | None
             subset = edge.data.get_dst_subset(edge, state)
             if not isinstance(subset, subsets.Range) or subset[axis][0] != subset[axis][1]:
                 return None
-            if row is not None and symbolic.equal(row, subset[axis][0]) is not True:
+            if row is not None and symbolic.equal(row, subset[axis][0], is_length=False) is not True:
                 return None
             row = subset[axis][0]
     return row
@@ -253,7 +253,10 @@ def shrink_map(sdfg: SDFG, state: SDFGState, edge: Any, axis: int, rows: Rows, b
     new_end = end if at_least(last, end) else last if at_least(end, last) else None
     if new_begin is None or new_end is None:
         return False
-    if symbolic.equal(new_begin, begin) is True and symbolic.equal(new_end, end) is True:
+    if (
+        symbolic.equal(new_begin, begin, is_length=False) is True
+        and symbolic.equal(new_end, end, is_length=False) is True
+    ):
         return False
     ranges = list(entry.map.range.ranges)
     ranges[position] = (new_begin, new_end, 1)
@@ -281,7 +284,10 @@ def shrink_fill(state: SDFGState, edge: Any, axis: int, rows: Rows) -> bool:
     new_end = end if at_least(rows[1], end) else rows[1] if at_least(end, rows[1]) else None
     if new_begin is None or new_end is None:
         return False
-    if symbolic.equal(new_begin, begin) is True and symbolic.equal(new_end, end) is True:
+    if (
+        symbolic.equal(new_begin, begin, is_length=False) is True
+        and symbolic.equal(new_end, end, is_length=False) is True
+    ):
         return False
     dims = list(subset.ranges)
     dims[axis] = (new_begin, new_end, 1)
