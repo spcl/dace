@@ -34,6 +34,7 @@ from dace.sdfg.utils import THREAD_CAPACITY
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import array_facts
+from dace.transformation.passes.scope_write_through import copy_map_input
 from dace.utils import prod
 
 Interval = tuple[Any, Any]
@@ -104,6 +105,14 @@ def nonzero_trips(size: Any, nonempty: set[str]) -> bool:
     return bool(size.is_number and size > 0) or str(size) in nonempty
 
 
+def copy_map_edge(state: SDFGState, edge: Any) -> bool:
+    """Whether ``edge`` feeds or leaves a copy map (:func:`copy_map_input`): its outer memlet is exactly the elements
+    the copy accesses, as a copy edge's is."""
+    if isinstance(edge.dst, nodes.MapEntry):
+        return copy_map_input(state, state.exit_node(edge.dst)) is edge
+    return isinstance(edge.src, nodes.MapExit) and copy_map_input(state, edge.src) is not None
+
+
 def state_relations(
     state: SDFGState, ranges: dict[str, Interval], nonempty: set[str], assigned: set[str]
 ) -> list[symbolic.Relation]:
@@ -137,7 +146,9 @@ def state_relations(
             if edge.data.is_empty() or edge.data.dynamic or not runs(scopes[node]):
                 continue
             other = edge.dst if edge.src is node else edge.src
-            if isinstance(other, (nodes.NestedSDFG, nodes.EntryNode, nodes.ExitNode)):
+            if isinstance(other, (nodes.NestedSDFG, nodes.EntryNode, nodes.ExitNode)) and not copy_map_edge(
+                state, edge
+            ):
                 continue
             memlet = edge.data
             subset = memlet.get_src_subset(edge, state) if edge.src is node else memlet.get_dst_subset(edge, state)
