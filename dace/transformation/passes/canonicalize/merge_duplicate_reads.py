@@ -64,13 +64,18 @@ def reads_precede_writes(
 
 
 def merge(sdfg: SDFG, state: SDFGState, reads: list[MultiConnectorEdge[Memlet]]) -> None:
-    """Copy the element ``reads`` share into a fresh scalar once and point every reader at the scalar."""
+    """Copy the element ``reads`` share into a fresh scalar once, by a tasklet, and point every reader at the scalar.
+
+    A tasklet, not an access-node copy: a single-element copy stays a tasklet in the canonical form."""
     first = reads[0]
     desc = sdfg.arrays[first.data.data]
     name = sdfg.add_scalar(f"{first.data.data}_read", desc.dtype, transient=True, find_new_name=True)[0]
     scalar = state.add_access(name)
-    copied = Memlet(data=first.data.data, subset=copy.deepcopy(first.data.subset), other_subset="0")
-    state.add_edge(first.src, first.src_conn, scalar, None, copied)
+    load = state.add_tasklet(f"read_{first.data.data}", {"__in"}, {"__out"}, "__out = __in")
+    state.add_edge(
+        first.src, first.src_conn, load, "__in", Memlet(data=first.data.data, subset=copy.deepcopy(first.data.subset))
+    )
+    state.add_edge(load, "__out", scalar, None, Memlet(data=name, subset="0"))
     for edge in reads:
         state.add_edge(scalar, None, edge.dst, edge.dst_conn, Memlet(data=name, subset="0"))
         state.remove_edge(edge)
