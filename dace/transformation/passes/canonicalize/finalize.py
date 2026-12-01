@@ -724,6 +724,11 @@ def specialize_before_offload(sdfg: SDFG) -> None:
     from dace.transformation.passes.unroll_small_maps import UnrollSmallMaps
 
     UnrollSmallMaps().apply_pass(sdfg, {})
+    # Before the offload reads a map around work that leaves it beside an inner map as one row kernel (or a loop of
+    # launches): one kernel per part, the inner nest collapsed
+    from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import FissionImperfectKernels
+
+    FissionImperfectKernels().apply_pass(sdfg, {})
     # Before the offload makes a level map the kernel: its planes, along the contiguous axis, are the threads.
     if demote_uncoalesced_level_maps(sdfg):
         # The level loops are new to the launch rule: one that can run inside its planes makes the nest one launch.
