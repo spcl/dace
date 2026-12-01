@@ -111,6 +111,18 @@ SAFE_LOAD_NODES = (
     ast.Sub,
     ast.Mult,
     ast.USub,
+    # Comparisons and boolean operators trap on nothing either (a guard flag: ``levelmask[jk] != 0 or ...``)
+    ast.Compare,
+    ast.Eq,
+    ast.NotEq,
+    ast.Lt,
+    ast.LtE,
+    ast.Gt,
+    ast.GtE,
+    ast.BoolOp,
+    ast.And,
+    ast.Or,
+    ast.Not,
 )
 
 

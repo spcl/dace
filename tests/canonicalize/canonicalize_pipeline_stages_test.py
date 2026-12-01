@@ -21,8 +21,9 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.move_map_invariant_if_up import hoist_invariant_guards
 from dace.transformation.passes.canonicalize import canonicalize
@@ -317,6 +318,58 @@ def test_then_if_changed_reports_a_rewrite_of_an_unwatched_unit():
     assert not ran
 
 
+def guarded_level_columns() -> dace.SDFG:
+    """dace-fortran's shape of ICON velocity tendencies' extra-diffusion level loop: ``for jk: if flag != 0:
+    {c = lm[jk] != 0 or lm[jk + 1] != 0; if c: for je: out[jk, je] += 2 * a[jk, je]}``."""
+    sdfg = dace.SDFG("guarded_level_columns")
+    for name in ("N", "M", "flag", "c"):
+        sdfg.add_symbol(name, dace.int32)
+    sdfg.add_array("out", ["N", "M"], dace.float64)
+    sdfg.add_array("a", ["N", "M"], dace.float64)
+    sdfg.add_array("lm", ["N + 1"], dace.int32)
+    loop = LoopRegion("levels", "jk < N", "jk", "jk = 0", "jk = jk + 1", sdfg=sdfg)
+    sdfg.add_node(loop, is_start_block=True)
+    outer = ConditionalBlock("lextra", sdfg=sdfg)
+    loop.add_node(outer, is_start_block=True)
+    branch = ControlFlowRegion("lextra_body")
+    load = branch.add_state("block_0", is_start_block=True)
+    inner = ConditionalBlock("levelmask", sdfg=sdfg)
+    branch.add_node(inner)
+    branch.add_edge(load, inner, dace.InterstateEdge(assignments={"c": "(lm[jk] != 0) or (lm[jk + 1] != 0)"}))
+    body = ControlFlowRegion("levelmask_body")
+    state = body.add_state("cols", is_start_block=True)
+    inner.add_branch(CodeBlock("c"), body)
+    outer.add_branch(CodeBlock("flag != 0"), branch)
+    sdfg.reset_cfg_list()
+    state.add_mapped_tasklet(
+        "col",
+        {"je": "0:M"},
+        {"x": Memlet("a[jk, je]"), "y": Memlet("out[jk, je]")},
+        "z = y + 2 * x",
+        {"z": Memlet("out[jk, je]")},
+        external_edges=True,
+    )
+    return sdfg
+
+
+# Reproducer: a level loop whose column map sat behind a config guard and a compared guard flag stayed a 1-D map over
+# the levels with every thread walking all columns (velocity tendencies on A100: 72% of the time in one such kernel)
+def test_a_column_map_behind_nested_guards_joins_its_level_map():
+    sdfg = guarded_level_columns()
+    canonicalize(sdfg, target="gpu", validate=True, validate_all=False)
+    maps = [n.map.params for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert len(maps) == 1 and len(maps[0]) == 2, maps
+    rng = np.random.default_rng(1)
+    a, out = rng.random((7, 5)), rng.random((7, 5))
+    lm = rng.integers(0, 2, 8).astype(np.int32)
+    ref = out.copy()
+    for jk in range(7):
+        if lm[jk] or lm[jk + 1]:
+            ref[jk] += 2 * a[jk]
+    sdfg(out=out, a=a, lm=lm, flag=1, N=7, M=5)
+    assert np.allclose(out, ref)
+
+
 if __name__ == "__main__":
     test_propagate_and_prune_leaves_a_graph_with_nothing_to_fold_and_reports_no_change()
     test_propagate_and_prune_folds_a_constant_bound_symbol_into_the_memlet()
@@ -330,3 +383,4 @@ if __name__ == "__main__":
     test_canonicalize_guarded_two_stencils(0)
     test_canonicalize_stage_units_leave_validation_to_the_pipeline()
     test_then_if_changed_reports_a_rewrite_of_an_unwatched_unit()
+    test_a_column_map_behind_nested_guards_joins_its_level_map()
