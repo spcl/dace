@@ -34,7 +34,7 @@ from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import rname
 from dace.properties import CodeBlock
-from dace.sdfg import SDFG, nodes
+from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion
 from dace.sdfg.utils import dynamic_map_inputs
 from dace.utils import find_new_name
@@ -263,6 +263,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         # Per-native-tasklet cache: id(node) -> {connector_name: cpp_access}. An entry means the
         # connector is accessed directly (scalar index / base pointer) instead of via a copy-in/out.
         self._cpp_inline: dict[int, dict[str, str]] = {}
+        # Writing tasklet -> (scalar name, C++ type) for declarations fused into brace-free writes.
+        self.const_scalar_definitions: dict[int, tuple[str, str]] = {}
 
     def emit_interstate_variable_declaration(self, name, dtype, callsite_stream, sdfg):
         """LoopRegion counters are declared inside their own ``for``-init clause in the readable
@@ -380,6 +382,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         # Anything with copy-in/out temporaries, code->code locals, or a multi-
         # statement / native body keeps its own ``{ ... }`` scope (a bare local
         # declaration would otherwise leak into the enclosing map body).
+        definition = self.const_scalar_definitions.pop(id(node), None)
         if not has_locals and self._single_statement_body(node):
             # unparse_tasklet already baked a ``////__DACE:...`` provenance tag into
             # the statement line; strip it so the ``// <label>`` comment lands
@@ -389,8 +392,17 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             # whatever token the caller writes next (e.g. the map's closing brace).
             line = re.sub(r"[ \t]*////__(DACE:|CODEGEN;).*", "", inner_body).strip()
             if line:
+                if definition is not None:
+                    name, ctype = definition
+                    if re.match(r"%s\s*=[^=]" % re.escape(name), line):
+                        line = "const %s %s" % (ctype, line)
+                    else:
+                        callsite_stream.write("%s %s;" % (ctype, name), cfg, state_id, node)
                 callsite_stream.write("%s  // %s\n" % (line, node.label), cfg, state_id, node)
                 return
+        if definition is not None:
+            name, ctype = definition
+            callsite_stream.write("%s %s;" % (ctype, name), cfg, state_id, node)
         callsite_stream.write("{  // %s" % node.label, cfg, state_id, node)
         callsite_stream.write(inner_body, cfg, state_id, node)
         callsite_stream.write(postamble)
@@ -639,6 +651,59 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             return None
         return format_index_access(ptrname, fnname, indices, extra)
 
+    def const_scalar_writer(self, sdfg, dfg, node, nodedesc, declaration_stream, allocation_stream):
+        """Return the tasklet whose brace-free write can define this scalar, or ``None``.
+
+        One non-WCR write and only direct tasklet neighbors in one state and scope make the definition
+        dominate every use and keep it visible to them. Other shapes retain the eager declaration.
+        """
+        if type(nodedesc) is not dt.Scalar or "." in node.data:
+            return None
+        if (
+            not nodedesc.transient
+            or nodedesc.lifetime != dtypes.AllocationLifetime.Scope
+            or nodedesc.storage
+            not in (dtypes.StorageType.Register, dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap)
+            or node.setzero
+            or declaration_stream is not allocation_stream
+            or node.data in sdfg.constants_prop
+            or not isinstance(dfg, SDFGState)
+        ):
+            return None
+        state: SDFGState = dfg
+        name = node.data
+        if any(
+            isinstance(other_node, nodes.AccessNode) and other_node.root_data == name and other_state is not state
+            for other_node, other_state in sdfg.all_nodes_recursive()
+        ):
+            return None
+        if any(name in (edge.data.free_symbols | edge.data.read_symbols()) for edge in sdfg.all_interstate_edges()):
+            return None
+        if any(
+            name in region.used_symbols(all_symbols=True, with_contents=False)
+            for region in sdfg.all_control_flow_regions()
+        ):
+            return None
+        access_nodes = [access for access in state.data_nodes() if access.data == name]
+        writes = [edge for access in access_nodes for edge in state.in_edges(access) if not edge.data.is_empty()]
+        if len(writes) != 1 or writes[0].data.wcr is not None:
+            return None
+        writer = writes[0].src
+        if not isinstance(writer, nodes.Tasklet) or state.out_degree(writer) != 1:
+            return None
+        scope_dict = state.scope_dict()
+        scope = scope_dict[writer]
+        for access in access_nodes:
+            if scope_dict[access] is not scope:
+                return None
+            if state.in_degree(access) == 0 and state.out_degree(access) > 0:
+                return None
+            for edge in state.all_edges(access):
+                neighbor = edge.dst if edge.src is access else edge.src
+                if not isinstance(neighbor, nodes.Tasklet) or scope_dict[neighbor] is not scope:
+                    return None
+        return writer
+
     def allocate_array(
         self,
         sdfg,
@@ -652,18 +717,25 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         allocation_stream,
         allocate_nested_data: bool = True,
     ):
-        super().allocate_array(
-            sdfg,
-            cfg,
-            dfg,
-            state_id,
-            node,
-            nodedesc,
-            function_stream,
-            declaration_stream,
-            allocation_stream,
-            allocate_nested_data,
-        )
+        writer = self.const_scalar_writer(sdfg, dfg, node, nodedesc, declaration_stream, allocation_stream)
+        if writer is None:
+            super().allocate_array(
+                sdfg,
+                cfg,
+                dfg,
+                state_id,
+                node,
+                nodedesc,
+                function_stream,
+                declaration_stream,
+                allocation_stream,
+                allocate_nested_data,
+            )
+        else:
+            name = self.ptr(node.data, nodedesc, sdfg)
+            if not self._dispatcher.defined_vars.has(name):
+                self.const_scalar_definitions[id(writer)] = (name, nodedesc.dtype.ctype)
+                self._dispatcher.defined_vars.add(name, DefinedType.Scalar, nodedesc.dtype.ctype)
         # heap_alloc_stmt (invoked inside super) may have registered an
         # <array>_size() helper for the allocation count; flush it to the function
         # stream, mirroring the _idx flush in _generate_Tasklet.

@@ -190,6 +190,14 @@ def assert_declared_in_readers_scope(code, names):
         )
 
 
+def test_single_use_scalars_are_const_initialized():
+    """A connector-free single write is its scalar's ``const`` declaration, not a mutable declare/assign pair."""
+    _sdfg, code = _gen(const_chain_sdfg, "experimental_readable", "const_chain_binding")
+    for name in ("p2", "p3"):
+        assert re.search(r"^\s*const double %s = .*;\s*(?://.*)?$" % name, code, re.MULTILINE), code
+        assert not re.search(r"^\s*double %s;$" % name, code, re.MULTILINE), code
+
+
 def test_chain_scalar_stays_in_scope_of_its_readers():
     """A scalar whose producing tasklet needs its own ``{ }`` block must NOT be declared inside that
     block -- the readers live in the enclosing scope ("'p1' was not declared in this scope")."""
@@ -246,5 +254,6 @@ def test_constexpr_table_passed_through_two_nested_sdfg_levels():
 if __name__ == "__main__":
     test_array_constexpr_partial_zerofill()
     test_scalar_constant_subscript_lowered_to_bare_name()
+    test_single_use_scalars_are_const_initialized()
     test_chain_scalar_stays_in_scope_of_its_readers()
     test_constexpr_table_passed_through_two_nested_sdfg_levels()

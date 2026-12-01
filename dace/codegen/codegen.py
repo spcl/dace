@@ -344,12 +344,11 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
         # Normalize length-one transients before copy lowering and connector inlining. Signature arrays
         # stay unchanged and GPU kernel outputs keep their array representation and storage.
-        if config.Config.get_bool("compiler", "cpu", "codegen_params", "scalarize_length_one_arrays"):
-            from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
+        from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 
-            ConvertLengthOneArraysToScalars(skip_gpu_outputs=True).apply_pass(sdfg, {})
-            infer_types.infer_connector_types(sdfg)
-            infer_types.set_default_schedule_and_storage_types(sdfg, None)
+        ConvertLengthOneArraysToScalars(skip_gpu_outputs=True).apply_pass(sdfg, {})
+        infer_types.infer_connector_types(sdfg)
+        infer_types.set_default_schedule_and_storage_types(sdfg, None)
         # GPU preprocessing, before the inlining below freezes accesses into tasklet code. Kernel outputs
         # are widened back to length-1 arrays (a by-value Scalar cannot live in device memory), and in-kernel
         # arrays are lifted out of their kernels.

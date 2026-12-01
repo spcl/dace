@@ -2,14 +2,11 @@
 """Read-only scalar argument binding in the readable CPU generator."""
 
 import numpy as np
-import pytest
 
 import dace
-from dace.config import set_temporary
 from tests.codegen.readable.common import EXPERIMENTAL, LEGACY, generated_code, run_isolated, use_implementation
 
 N = dace.symbol("N")
-ABI_KEY = ("compiler", "cpu", "codegen_params", "const_scalar_abi")
 BY_REF = "const double& "
 BY_VALUE = "const double "
 
@@ -42,9 +39,9 @@ def scalar_argument_sdfg(name: str) -> dace.SDFG:
     return sdfg
 
 
-def generate(implementation: str, abi: str, sdfg: dace.SDFG | None = None) -> str:
-    sdfg = sdfg if sdfg is not None else scalar_argument_sdfg(f"abi_{implementation}_{abi}")
-    with use_implementation(implementation), set_temporary(*ABI_KEY, value=abi):
+def generate(implementation: str, sdfg: dace.SDFG | None = None) -> str:
+    sdfg = sdfg if sdfg is not None else scalar_argument_sdfg(f"abi_{implementation}")
+    with use_implementation(implementation):
         return generated_code(sdfg)
 
 
@@ -54,29 +51,22 @@ def scalar_declaration(code: str) -> str:
     )
 
 
-def test_readable_scalar_abi_default_and_by_value():
-    assert dace.Config.get(*ABI_KEY) == "by_ref"
-    assert BY_REF in scalar_declaration(generate(EXPERIMENTAL, "by_ref"))
-    declaration = scalar_declaration(generate(EXPERIMENTAL, "by_value"))
+def test_readable_scalar_abi_is_const_by_value():
+    declaration = scalar_declaration(generate(EXPERIMENTAL))
     assert BY_VALUE in declaration and BY_REF not in declaration
 
 
-def test_legacy_scalar_abi_is_unchanged_by_the_flag():
-    sdfg = scalar_argument_sdfg("legacy_scalar_abi")
-    by_ref = generate(LEGACY, "by_ref", sdfg)
-    by_value = generate(LEGACY, "by_value", sdfg)
-    assert by_ref == by_value
-    assert BY_REF in scalar_declaration(by_ref)
+def test_legacy_scalar_abi_remains_const_by_reference():
+    assert BY_REF in scalar_declaration(generate(LEGACY))
 
 
-@pytest.mark.parametrize("abi", ["by_ref", "by_value"])
-def test_scalar_abi_variants_match_legacy(abi: str):
+def test_readable_scalar_abi_matches_legacy():
 
     def run(implementation: str):
 
         def build_and_run():
-            with use_implementation(implementation), set_temporary(*ABI_KEY, value=abi):
-                compiled = scalar_argument_sdfg(f"abi_run_{implementation}_{abi}").compile()
+            with use_implementation(implementation):
+                compiled = scalar_argument_sdfg(f"abi_run_{implementation}").compile()
             output = np.arange(16, dtype=np.float64)
             compiled(o=output, N=16)
             return {"o": output}
@@ -90,7 +80,6 @@ def test_scalar_abi_variants_match_legacy(abi: str):
 
 
 if __name__ == "__main__":
-    test_readable_scalar_abi_default_and_by_value()
-    test_legacy_scalar_abi_is_unchanged_by_the_flag()
-    for abi in ("by_ref", "by_value"):
-        test_scalar_abi_variants_match_legacy(abi)
+    test_readable_scalar_abi_is_const_by_value()
+    test_legacy_scalar_abi_remains_const_by_reference()
+    test_readable_scalar_abi_matches_legacy()

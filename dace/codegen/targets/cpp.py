@@ -58,10 +58,7 @@ def mangle_dace_state_struct_name(sdfg: SDFG | str) -> str:
 
 def const_scalar_by_value() -> bool:
     """Whether readable codegen binds read-only scalars by value instead of by legacy reference."""
-    return (
-        Config.get("compiler", "cpu", "implementation") == "experimental_readable"
-        and Config.get("compiler", "cpu", "codegen_params", "const_scalar_abi") == "by_value"
-    )
+    return Config.get("compiler", "cpu", "implementation") == "experimental_readable"
 
 
 def copy_expr(
