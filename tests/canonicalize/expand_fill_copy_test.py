@@ -177,9 +177,35 @@ def test_a_per_level_accumulator_fuses_into_one_map_per_level():
     assert np.allclose(out, np.einsum("knj,nj->kj", a, w))
 
 
+def test_a_copy_edge_becomes_a_map_and_a_one_element_copy_stays():
+    """The frontend's ``b[1:N] = a[0:N - 1]`` is a copy edge, which no fusion joins: it becomes a copy map. A copy of
+    one element stays an edge, the scalar folds' to remove."""
+    sdfg = dace.SDFG("copy_edges")
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_array("b", [N], dace.float64)
+    sdfg.add_array("c", [1], dace.float64)
+    state = sdfg.add_state()
+    a = state.add_read("a")
+    state.add_nedge(a, state.add_write("b"), dace.Memlet("a[0:N - 1]", other_subset="1:N"))
+    state.add_nedge(a, state.add_write("c"), dace.Memlet("a[0]", other_subset="0"))
+    sdfg.validate()
+    assert ExpandFillCopy().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert len([n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]) == 1
+    arrays = [n for n in state.data_nodes() if not isinstance(n.desc(sdfg), dace.data.View)]
+    copies = [e for n in arrays for e in state.out_edges(n) if e.dst in arrays]
+    assert [(e.src.data, e.dst.data) for e in copies] == [("a", "c")], copies
+    x = np.arange(6.0)
+    b, c = np.zeros(6), np.zeros(1)
+    sdfg(a=x, b=b, c=c, N=6)
+    np.testing.assert_array_equal(b[1:], x[:-1])
+    assert c[0] == x[0]
+
+
 if __name__ == "__main__":
     test_fill_expands_and_fuses_with_its_reader()
     test_copy_expands_and_fuses_producer_and_consumer()
     test_rank_changing_copy_stays_a_library_call()
     test_fill_inside_a_parallel_map_becomes_a_map()
     test_a_per_level_accumulator_fuses_into_one_map_per_level()
+    test_a_copy_edge_becomes_a_map_and_a_one_element_copy_stays()
