@@ -88,6 +88,7 @@ from dace.transformation.passes.canonicalize.loop_to_transpose import LoopToTran
 from dace.transformation.passes.canonicalize.loop_to_triangular_solve import LoopToTriangularSolve
 from dace.transformation.passes.canonicalize.mask_guarded_accumulation import MaskGuardedAccumulation
 from dace.transformation.passes.canonicalize.materialize_loop_exit_symbols import MaterializeLoopExitSymbols
+from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
@@ -1096,6 +1097,8 @@ def finish() -> Stages:
         (FINISH, FoldScalarReadCopies(scopes=True)),
         # A staging copy sits in its readers' map scope, fed from the map entry, only once the terminal inlining has run
         (FINISH, PatternApplyOnceEverywhere([RedundantMapReadCopy()])),
+        # Before the last array clean-up: the folds above give every reader of an element its own read
+        (FINISH, MergeDuplicateReads()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
     ]
     return s
