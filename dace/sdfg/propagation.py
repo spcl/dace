@@ -1482,11 +1482,12 @@ def propagate_memlets_nested_sdfg(
 
         symbols = SymbolResolver()
     outer_symbols = symbols.defined_at(parent_state, nsdfg_node)
-    # The nest sees an outer symbol only through its mapping; a same-named symbol it assigns itself is its own
+    # The nest sees an outer symbol through its mapping or an inherited constant; a same-named symbol it owns is its own
     visible = {
         str(s) for value in nsdfg_node.symbol_mapping.values() for s in symbolic.pystr_to_symbolic(value).free_symbols
     }
-    visible |= sdfg.constants.keys()
+    visible |= parent_sdfg.constants.keys()
+    visible.difference_update(sdfg.constants_prop)
 
     # Collect contributions from top-level CFG blocks. Plain states contribute
     # directly, while control-flow regions aggregate their child blocks via

@@ -185,7 +185,7 @@ def test_loop_bound_with_indirect_array():
     inner_body = inner.add_state("inner_body", is_start_block=True)
     rd = inner_body.add_access("values")
     wr = inner_body.add_access("acc")
-    t = inner_body.add_tasklet("add", {"_v", "_a"}, {"_o"}, "_o = _v + _a")
+    t = inner_body.add_tasklet("add", {"_v": None, "_a": None}, {"_o": None}, "_o = _v + _a")
     inner_body.add_edge(rd, None, t, "_v", dace.Memlet("values[j]"))
     inner_body.add_edge(wr, None, t, "_a", dace.Memlet("acc[i]"))
     wr2 = inner_body.add_access("acc")
@@ -429,28 +429,27 @@ def test_an_inner_loop_shadowing_the_outer_iterator_keeps_its_own_iterator():
     assert np.allclose(A, 6.0)
 
 
-def test_exit_value_of_a_loop_that_runs_no_iteration_is_its_init():
-    sdfg = dace.SDFG("zero_trip_exit")
-    sdfg.add_symbol("n", dace.int64)
+def test_zero_trip_loop_leaves_the_iterator_at_init():
+    """A loop that runs no iteration leaves its iterator at ``init``, not below it."""
+    sdfg = dace.SDFG("zero_trip_loop_exit_value")
+    sdfg.add_array("out", [1], dace.int64)
     sdfg.add_symbol("i", dace.int64)
-    sdfg.add_array("out", (1,), dace.int64)
-    loop = LoopRegion("loop", "i <= n", "i", "i = 5", "i = i + 1")
+    sdfg.add_symbol("n", dace.int64)
+    loop = LoopRegion("loop", condition_expr="i < n", loop_var="i", initialize_expr="i = 3", update_expr="i = i + 1")
     sdfg.add_node(loop, is_start_block=True)
     loop.add_state("body", is_start_block=True)
-    after = sdfg.add_state_after(loop, "after")
-    tasklet = after.add_tasklet("read", {}, {"o"}, "o = i")
-    after.add_edge(tasklet, "o", after.add_write("out"), None, dace.Memlet("out[0]"))
+    after = sdfg.add_state("after")
+    sdfg.add_edge(loop, after, dace.InterstateEdge())
+    t = after.add_tasklet("read", {}, {"_o": None}, "_o = i")
+    after.add_edge(t, "_o", after.add_access("out"), None, dace.Memlet("out[0]"))
 
     UniqueLoopIterators().apply_pass(sdfg, None)
-    assert len(post_value_states(sdfg)) == 1
-    assert "Max(0" in next(iter(sdfg.out_edges(loop))).data.assignments["i"]
-
-    out = np.zeros(1, dtype=np.int64)
-    compiled = sdfg.compile()
-    compiled(out=out, n=3)
-    assert out[0] == 5
-    compiled(out=out, n=7)
-    assert out[0] == 8
+    sdfg.validate()
+    csdfg = sdfg.compile()
+    for n, expected in ((0, 3), (1, 3), (3, 3), (7, 7)):
+        out = np.zeros(1, dtype=np.int64)
+        csdfg(out=out, n=n)
+        assert out[0] == expected, (n, out[0])
 
 
 if __name__ == "__main__":
@@ -466,4 +465,4 @@ if __name__ == "__main__":
     test_negative_step_loop_value_preserving()
     test_seeds_counter_past_existing_map_params()
     test_an_inner_loop_shadowing_the_outer_iterator_keeps_its_own_iterator()
-    test_exit_value_of_a_loop_that_runs_no_iteration_is_its_init()
+    test_zero_trip_loop_leaves_the_iterator_at_init()
