@@ -1007,8 +1007,9 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
     )
     blocker, expired = None, False
     pairs = [(w, o) for w in sites if w.access.write for o in sites if o.access.array == w.access.array]
-    # Then by the element: the witness must not follow the order a pass left the edges in
-    pairs.sort(key=lambda pair: (pair[1].access.write, tuple(str(i) for i in pair[1].access.index)))
+    # Reads first, the write's own elements first among them (the iterators' names differ between sites), then by the
+    # elements: the witness must not follow the order a pass left the edges in
+    pairs.sort(key=lambda pair: (pair[1].access.write, site_text(pair[1]) != site_text(pair[0]), site_text(pair[1])))
     for write, other in pairs:
         for first, second in ((write, other), (other, write)):
             if first.guard is None or second.guard is None:
