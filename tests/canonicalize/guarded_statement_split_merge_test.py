@@ -35,6 +35,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.interstate.move_map_invariant_if_up import hoist_invariant_guards
 from dace.transformation.passes import canonicalize
+from dace.transformation.passes.scope_write_through import copy_map_input
 
 N = dace.symbol("N")
 
@@ -74,6 +75,15 @@ def guarded_forward_read_war(cond: dace.int32, a: dace.float64[N], d: dace.float
 def _top_map_entries(sdfg: dace.SDFG):
     """Top-level (non-nested) MapEntry nodes across every state."""
     return [n for st in sdfg.states() for n in st.nodes() if isinstance(n, nodes.MapEntry) and st.entry_node(n) is None]
+
+
+def _compute_map_entries(sdfg: dace.SDFG):
+    """Top-level MapEntry nodes that are not copy maps (a snapshot copy is a map of its own in the canonical form)."""
+    return [n for st in sdfg.states() for n in _top_map_entries_of(st) if copy_map_input(st, st.exit_node(n)) is None]
+
+
+def _top_map_entries_of(state):
+    return [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and state.entry_node(n) is None]
 
 
 def _conditional_blocks(sdfg: dace.SDFG):
@@ -166,9 +176,9 @@ def test_guarded_forward_read_war_splits_and_merges(canon):
         sdfg, require_full_hoist=False
     )  # the specialization step hoists; canonicalize keeps guards pushed in
 
-    # The WAR is snapshot-broken so the body fissions, then re-fuses: one map,
+    # The WAR is snapshot-broken so the body fissions, then re-fuses: one map beside the snapshot's copy map,
     # one merged guard hoisted out.
-    assert len(_top_map_entries(sdfg)) == 1, "the split WAR body must re-fuse into one map"
+    assert len(_compute_map_entries(sdfg)) == 1, "the split WAR body must re-fuse into one map"
     assert len(_conditional_blocks(sdfg)) == 1, "the replicated guards must merge into one"
     assert _guard_over_a_map(sdfg), "the map-invariant guard must hoist out"
 

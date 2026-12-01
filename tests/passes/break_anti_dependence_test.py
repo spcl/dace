@@ -85,6 +85,28 @@ def test_break_anti_dependence_read_behind_refused():
     assert np.allclose(out, ref)
 
 
+def test_a_read_past_every_written_index_needs_no_snapshot():
+    """Reproducer: ``a[i] = a[i + N // 2] + b[i]`` for ``i < N // 2`` reads only what no iteration writes, so there
+    is no anti-dependence to break; the pass snapshotted ``a`` anyway (an extra copy map once copies became maps)."""
+
+    @dace.program
+    def read_past(a: dace.float64[N], b: dace.float64[N]):
+        for i in range(N // 2):
+            a[i] = a[i + N // 2] + b[i]
+
+    sdfg = read_past.to_sdfg(simplify=True)
+    assert BreakAntiDependence().apply_pass(sdfg, {}) is None
+    _l2m(sdfg)
+    assert _nmaps(sdfg) == 1 and _nloops(sdfg) == 0
+    a = np.arange(1, 10, dtype=np.float64)
+    b = np.arange(9, dtype=np.float64) * 0.5
+    ref = a.copy()
+    ref[:4] = a[4:8] + b[:4]
+    out = a.copy()
+    sdfg(a=out, b=b.copy(), N=9)
+    assert np.allclose(out, ref)
+
+
 def test_break_anti_dependence_out_of_place_noop():
     """An out-of-place shifted read ``c[i] = a[i+1] + b[i]`` is already parallel
     (distinct arrays); the pass leaves it alone."""
@@ -833,6 +855,8 @@ if __name__ == "__main__":
     test_smt_fallback_refuses_the_same_shape_without_the_guard()
     test_smt_fallback_refuses_when_the_indirection_array_is_written_in_the_loop()
     test_an_offset_array_the_loop_rewrites_is_not_renamed()
+    test_a_read_past_every_written_index_needs_no_snapshot()
+    test_a_versioned_loop_takes_the_loops_nested_in_it_along()
 
 
 def test_a_versioned_loop_takes_the_loops_nested_in_it_along():

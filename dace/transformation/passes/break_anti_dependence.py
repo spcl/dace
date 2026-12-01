@@ -426,6 +426,8 @@ class BreakAntiDependence(ppl.Pass):
             # location. Not a carried anti-dependence, so not our case -- but it is an alias, which
             # ``'none'`` would deny to callers who need to know.
             return ("invariant", None)
+        if loop is not None and self.beyond_every_trip(loop, carried_offset, facts):
+            return ("none", None)
         if as_basic(carried_offset).is_number:
             if carried_offset > 0:
                 return ("WAR", None)
@@ -485,6 +487,17 @@ class BreakAntiDependence(ppl.Pass):
             if arr is not None:
                 return ("WAR_indirected", arr)
         return ("complex", None)
+
+    def beyond_every_trip(self, loop: LoopRegion, offset, facts: symbolic.Facts | None) -> bool:
+        """Whether an iteration-time ``offset`` spans more than ``loop``'s whole unit-stride range: the access it
+        reaches is one no iteration makes (``a[i] = a[i + N // 2]`` for ``i < N // 2``), so it never aliases."""
+        start, end, stride = _smt_loop_bounds(loop)
+        if start is None or end is None or stride is None or symbolic.simplify(stride - 1) != 0:
+            return False
+        if facts is None:
+            facts = self.offset_facts(loop, None)
+        span = symbolic.simplify(end - start)
+        return any(provably_nonnegative_offset(symbolic.simplify(o - span - 1), facts) for o in (offset, -offset))
 
     def _smt_dep_class(
         self,
