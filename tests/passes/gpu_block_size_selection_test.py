@@ -14,6 +14,7 @@ from dace.transformation.passes.gpu_block_size_selection import (
     domain_matched_block,
     pick_gpu_block_size,
     select_gpu_device_block_size,
+    unit_stride_counts,
 )
 
 N = dace.symbol("N")
@@ -392,6 +393,31 @@ def test_pass_is_idempotent():
     assert device_maps(sdfg)[0].gpu_block_size == block_2d()
 
 
+# Reproducer: a kernel whose body is a nested SDFG (ICON velocity tendencies through dace-fortran) hid its accesses
+# from the count, so the last parameter (the level, strided in a Fortran array) became threadIdx.x and every warp
+# load was uncoalesced
+def test_a_nested_body_decides_the_unit_stride_parameter():
+    inner = dace.SDFG("unit_stride_nested_body")
+    inner.add_array("a", [N, M], dace.float64, strides=[1, N])
+    inner.add_array("b", [N, M], dace.float64, strides=[1, N])
+    body = inner.add_state()
+    task = body.add_tasklet("scale", {"x"}, {"y"}, "y = 2 * x")
+    body.add_edge(body.add_read("a"), None, task, "x", dace.Memlet("a[jc, jk]"))
+    body.add_edge(task, "y", body.add_write("b"), None, dace.Memlet("b[jc, jk]"))
+
+    sdfg = dace.SDFG("unit_stride_nested_kernel")
+    sdfg.add_array("a", [N, M], dace.float64, strides=[1, N])
+    sdfg.add_array("b", [N, M], dace.float64, strides=[1, N])
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("cols", {"jc": "0:N", "jk": "0:M"}, schedule=dtypes.ScheduleType.GPU_Device)
+    nested = state.add_nested_sdfg(inner, {"a": None}, {"b": None}, symbol_mapping={"jc": "jc", "jk": "jk", "N": "N"})
+    state.add_memlet_path(state.add_read("a"), entry, nested, dst_conn="a", memlet=dace.Memlet("a[0:N, 0:M]"))
+    state.add_memlet_path(nested, exit_node, state.add_write("b"), src_conn="b", memlet=dace.Memlet("b[0:N, 0:M]"))
+    sdfg.validate()
+    # CUDA order: x is the last parameter (jk), y is jc; both accesses index jc at unit stride
+    assert unit_stride_counts(sdfg, state, entry) == [0, 2]
+
+
 if __name__ == "__main__":
     test_pick_block_size_1d()
     test_pick_block_size_2d_square_symbolic()
@@ -421,4 +447,5 @@ if __name__ == "__main__":
     test_tree_reduction_wcr_map_gets_deep_block()
     test_wcr_map_uses_default_block_when_tree_reduction_off()
     test_experimental_codegen_gets_deep_block_with_the_flag_off()
+    test_a_nested_body_decides_the_unit_stride_parameter()
     print("OK")

@@ -137,23 +137,53 @@ def domain_matched_block(
 
 def unit_stride_counts(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) -> list[int]:
     """Per map parameter, in CUDA ``x, y, z`` order, how many accesses in the map's scope it indexes at unit
-    stride: alone, with coefficient one, on the array's stride-1 dimension."""
-    from dace import symbolic
+    stride: alone, with coefficient one, on the array's stride-1 dimension. Accesses inside a nested SDFG in the
+    scope count too, its symbols read through the symbol mapping, so a body the frontend left nested still decides."""
 
     params = list(map_entry.map.params)[::-1]
     counts = [0] * len(params)
-    for edge in state.scope_subgraph(map_entry, include_entry=False, include_exit=False).edges():
+    scope = state.scope_subgraph(map_entry, include_entry=False, include_exit=False)
+    count_unit_stride_hits(sdfg, scope.nodes(), scope.edges(), {}, params, counts)
+    return counts
+
+
+def by_name(expr: Any, outer: dict[str, Any]) -> Any:
+    """``expr`` with every free symbol named in ``outer`` replaced by its value. By name: a symbol's identity also
+    carries its dtype, which a nested SDFG's symbol may not share with the enclosing one."""
+    repl = {free: outer[str(free)] for free in expr.free_symbols if str(free) in outer}
+    return expr.subs(repl, simultaneous=True) if repl else expr
+
+
+def count_unit_stride_hits(
+    sdfg: SDFG, scope_nodes: list, edges: list, outer: dict[str, Any], params: list[str], counts: list[int]
+) -> None:
+    """Add to ``counts`` the accesses of ``edges`` (in ``sdfg``) that each of ``params`` indexes at unit stride,
+    after substituting ``outer`` (nested symbol name to enclosing expression); recurse into the nested SDFGs among
+    ``scope_nodes``."""
+    from dace import symbolic
+
+    for edge in edges:
         if edge.data.data is None or edge.data.subset is None or edge.data.data not in sdfg.arrays:
             continue
         strides = sdfg.arrays[edge.data.data].strides
         for dim, stride in enumerate(strides):
             if symbolic.simplify(stride) != 1 or dim >= len(edge.data.subset.ranges):
                 continue
-            begin = symbolic.pystr_to_symbolic(edge.data.subset.ranges[dim][0])
+            begin = by_name(symbolic.pystr_to_symbolic(edge.data.subset.ranges[dim][0]), outer)
+            free = {str(symbol): symbol for symbol in begin.free_symbols}
             for axis, param in enumerate(params):
-                if symbolic.simplify(begin.diff(symbolic.symbol(param))) == 1:
+                if param in free and symbolic.simplify(begin.diff(free[param])) == 1:
                     counts[axis] += 1
-    return counts
+    for node in scope_nodes:
+        if not isinstance(node, nodes.NestedSDFG):
+            continue
+        mapping = {
+            name: by_name(symbolic.pystr_to_symbolic(value), outer) for name, value in node.symbol_mapping.items()
+        }
+        states = list(node.sdfg.states())
+        inner_nodes = [inner for state in states for inner in state.nodes()]
+        inner_edges = [edge for state in states for edge in state.edges()]
+        count_unit_stride_hits(node.sdfg, inner_nodes, inner_edges, mapping, params, counts)
 
 
 def pick_gpu_block_size(
