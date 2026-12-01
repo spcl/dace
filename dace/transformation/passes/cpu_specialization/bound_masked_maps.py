@@ -16,6 +16,9 @@ masked slot adds to the same ``a`` and ``a + z + z == a + z``: the first masked 
 What runs is a subset of the original iterations in their order, plus one read of the count at an index the mask
 reads. A dropped iteration repeats the kept one's flags; its slot-dependent work is dead, and the compile flags keep
 no such flags (``-fno-trapping-math``). Anything the interpretation cannot speak for refuses.
+
+A row tile (canonical form: rows innermost, ``[slot, row]`` per tile) reads the count per row: its slot range stops
+after the largest count of the tile, so every row of the tile still keeps its first masked slot.
 """
 
 import ast
@@ -165,20 +168,35 @@ def compared_names(tasklet: nodes.Tasklet, code: ast.expr) -> tuple[str, str] | 
     return left.id, right.id
 
 
+def copied_read(state: SDFGState, edge) -> Any:
+    """The read behind ``edge``: through a scalar a one-element copy tasklet (``__out = __in``) wrote, the copy's."""
+    source = edge.src
+    if not isinstance(source, nodes.AccessNode) or state.in_degree(source) != 1:
+        return edge
+    copy_edge = state.in_edges(source)[0]
+    parsed = statement(copy_edge.src)
+    if parsed is None or not isinstance(parsed[1], ast.Name) or len(copy_edge.src.in_connectors) != 1:
+        return edge
+    inner = [e for e in state.in_edges(copy_edge.src) if e.dst_conn == parsed[1].id and not e.data.is_empty()]
+    return inner[0] if len(inner) == 1 else edge
+
+
 def reads_slot(state: SDFGState, facts: SDFGFacts, tasklet: nodes.Tasklet, name: str, slot: str) -> bool:
-    """Whether ``name`` is ``slot``, directly or read from an index table."""
+    """Whether ``name`` is ``slot``, directly or read from an index table (perhaps through a one-element copy)."""
     if name == slot:
         return True
-    read = [e.data for e in state.in_edges(tasklet) if e.dst_conn == name and not e.data.is_empty()]
+    read = [copied_read(state, e).data for e in state.in_edges(tasklet) if e.dst_conn == name and not e.data.is_empty()]
     return bool(read) and str(read[0].subset) == slot and facts.is_index_table(read[0].data)
 
 
 class MaskedBody:
     """Interprets the body of ``entry``'s map on masked slots, collecting what it adds to writes leaving the map."""
 
-    def __init__(self, facts: SDFGFacts, state: SDFGState, entry: nodes.MapEntry, mask: nodes.Tasklet) -> None:
+    def __init__(
+        self, facts: SDFGFacts, state: SDFGState, entry: nodes.MapEntry, mask: nodes.Tasklet, slot: str
+    ) -> None:
         self.facts, self.sdfg, self.state, self.mask = facts, facts.sdfg, state, mask
-        self.slot = entry.map.params[0]
+        self.slot = slot
         self.scope = state.scope_subgraph(entry, include_entry=False, include_exit=False)
         self.members = set(self.scope.nodes())
         self.locals = {n.data for n in self.members if isinstance(n, nodes.AccessNode)}
@@ -246,9 +264,12 @@ class MaskedBody:
         return bool(self.leaving) and all(value is ABSORBED or value == 0 for value in self.leaving)
 
 
-def count_read(state: SDFGState, entry: nodes.MapEntry, mask: nodes.Tasklet, count: str) -> tuple[Any, Memlet] | None:
-    """The edge that brings the count into ``entry``'s map and its read, when the read can move up to the map."""
-    leaf = next(e for e in state.in_edges(mask) if e.dst_conn == count)
+def count_read(
+    state: SDFGState, entry: nodes.MapEntry, mask: nodes.Tasklet, count: str, slot: str
+) -> tuple[Any, Memlet] | None:
+    """The edge that brings the count into ``entry``'s map and its read, when the read can move up to the map: the
+    read may name ``entry``'s other parameters (the rows of a row tile), not ``slot``."""
+    leaf = copied_read(state, next(e for e in state.in_edges(mask) if e.dst_conn == count))
     if leaf.data.is_empty() or leaf.data.subset.num_elements() != 1:
         return None
     if state.sdfg.arrays[leaf.data.data].dtype not in dtypes.INTEGER_TYPES:
@@ -256,7 +277,7 @@ def count_read(state: SDFGState, entry: nodes.MapEntry, mask: nodes.Tasklet, cou
     path = state.memlet_path(leaf)
     entering = next((i for i, edge in enumerate(path) if edge.dst is entry), None)
     used = leaf.data.subset.free_symbols
-    if entering is None or used & {entry.map.params[0]}:
+    if entering is None or used & {slot}:
         return None
     # A map between ``entry`` and the mask: its iterator is not defined at ``entry``
     if any(isinstance(e.dst, nodes.MapEntry) and used & set(e.dst.map.params) for e in path[entering + 1 :]):
@@ -265,15 +286,16 @@ def count_read(state: SDFGState, entry: nodes.MapEntry, mask: nodes.Tasklet, cou
 
 
 def analyze(
-    facts: SDFGFacts, state: SDFGState, mask: nodes.Tasklet, entry: nodes.MapEntry, count: str
-) -> tuple[SDFGState, nodes.MapEntry, Any, Memlet] | None:
-    """What :func:`apply` needs to stop ``entry``'s map after the first slot ``mask`` kills, if that is sound."""
-    step = entry.map.range[0][2]
-    read = None if step != 1 or sdutil.has_dynamic_map_inputs(state, entry) else count_read(state, entry, mask, count)
+    facts: SDFGFacts, state: SDFGState, mask: nodes.Tasklet, entry: nodes.MapEntry, count: str, slot: str
+) -> tuple[SDFGState, nodes.MapEntry, str, Any, Memlet] | None:
+    """What :func:`apply` needs to stop ``entry``'s ``slot`` range after the first slot ``mask`` kills, if sound."""
+    step = entry.map.range[entry.map.params.index(slot)][2]
+    dynamic = sdutil.has_dynamic_map_inputs(state, entry)
+    read = None if step != 1 or dynamic else count_read(state, entry, mask, count, slot)
     if read is None:
         return None
     outer, memlet = read
-    body = MaskedBody(facts, state, entry, mask)
+    body = MaskedBody(facts, state, entry, mask, slot)
     try:
         body.interpret()
     except Refusal:
@@ -282,22 +304,61 @@ def analyze(
         return None
     if any(node not in body.members for name in body.locals for _, node in facts.accesses[name]):
         return None
-    return state, entry, outer, memlet
+    return state, entry, slot, outer, memlet
 
 
-def apply(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry, outer: Any, memlet: Memlet) -> None:
-    begin, end, step = entry.map.range[0]
+def largest_count(
+    sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry, outer: Any, memlet: Memlet, rows: list[str], begin: Any
+) -> nodes.AccessNode:
+    """A scalar holding the largest count ``memlet`` reads over ``entry``'s ``rows`` (at least ``begin``), computed
+    by a sequential max-reduction map beside ``entry``: the slot bound of a row tile."""
+    dtype = sdfg.arrays[memlet.data].dtype
+    name = sdfg.add_scalar(f"{memlet.data}_max", dtype, transient=True, find_new_name=True)[0]
+    init = state.add_tasklet(f"init_{name}", {}, {"__out"}, f"__out = {begin}")
+    if isinstance(outer.src, nodes.MapEntry):
+        state.add_nedge(outer.src, init, Memlet())
+    first = state.add_access(name)
+    state.add_edge(init, "__out", first, None, Memlet(data=name, subset="0"))
+    ranges = {row: entry.map.range[entry.map.params.index(row)] for row in rows}
+    red_entry, red_exit = state.add_map(f"{name}_rows", ranges, schedule=dtypes.ScheduleType.Sequential)
+    state.add_nedge(first, red_entry, Memlet())
+    load = state.add_tasklet(f"read_{memlet.data}", {"__in"}, {"__out"}, "__out = __in")
+    state.add_memlet_path(
+        outer.src,
+        red_entry,
+        load,
+        src_conn=outer.src_conn,
+        dst_conn="__in",
+        memlet=Memlet(data=memlet.data, subset=copy.deepcopy(memlet.subset)),
+    )
+    largest = state.add_access(name)
+    state.add_memlet_path(
+        load, red_exit, largest, src_conn="__out", memlet=Memlet(data=name, subset="0", wcr="lambda a, b: max(a, b)")
+    )
+    return largest
+
+
+def apply(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry, slot: str, outer: Any, memlet: Memlet) -> None:
+    index = entry.map.params.index(slot)
+    begin, end, step = entry.map.range[index]
     dtype = sdfg.arrays[memlet.data].dtype
     name = sdfg.find_new_symbol(f"__count_{memlet.data}")
-    entry.map.range[0] = (begin, sympy.Min(end, sympy.Max(symbolic.symbol(name, dtype), begin)), step)
+    entry.map.range[index] = (begin, sympy.Min(end, sympy.Max(symbolic.symbol(name, dtype), begin)), step)
     entry.add_in_connector(name, dtype)
+    # A row tile's count names its rows: the slot range stops after the largest count of the tile
+    rows = [param for param in entry.map.params if param in memlet.subset.free_symbols]
+    if rows:
+        largest = largest_count(sdfg, state, entry, outer, memlet, rows, begin)
+        state.add_edge(largest, None, entry, name, Memlet(data=largest.data, subset="0"))
+        return
     state.add_edge(
         outer.src, outer.src_conn, entry, name, Memlet(data=memlet.data, subset=copy.deepcopy(memlet.subset))
     )
 
 
-def masks_in(state: SDFGState, facts: SDFGFacts) -> list[tuple[nodes.Tasklet, nodes.MapEntry, str]]:
-    """The ``slot < count`` tasklets of ``state``, with the map that owns ``slot`` and the count's connector."""
+def masks_in(state: SDFGState, facts: SDFGFacts) -> list[tuple[nodes.Tasklet, nodes.MapEntry, str, str]]:
+    """The ``slot < count`` tasklets of ``state``, with the map that owns ``slot``, the count's connector and the
+    slot parameter."""
     compares = [
         (node, names)
         for node in state.nodes()
@@ -308,8 +369,9 @@ def masks_in(state: SDFGState, facts: SDFGFacts) -> list[tuple[nodes.Tasklet, no
     for node, (slot_name, count) in compares:
         entry = scopes[node]
         while entry is not None:
-            if len(entry.map.params) == 1 and reads_slot(state, facts, node, slot_name, entry.map.params[0]):
-                found.append((node, entry, count))
+            slot = next((p for p in entry.map.params if reads_slot(state, facts, node, slot_name, p)), None)
+            if slot is not None:
+                found.append((node, entry, count, slot))
                 break
             entry = scopes[entry]
     return found
@@ -332,8 +394,8 @@ class BoundMaskedMaps(ppl.Pass):
             facts = SDFGFacts(nested)
             plans = {}
             for state in nested.states():
-                for mask, entry, count in masks_in(state, facts):
-                    if entry not in plans and (plan := analyze(facts, state, mask, entry, count)) is not None:
+                for mask, entry, count, slot in masks_in(state, facts):
+                    if entry not in plans and (plan := analyze(facts, state, mask, entry, count, slot)) is not None:
                         plans[entry] = plan
             for plan in plans.values():
                 apply(nested, *plan)
