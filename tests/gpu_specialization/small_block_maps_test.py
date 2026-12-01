@@ -12,7 +12,11 @@ from dace.sdfg.utils import specialize_symbols
 from dace.transformation.helpers import small_dimension_params
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.cpu_specialization.demote_level_maps import rejoin_block_maps
+from dace.transformation.passes.cpu_specialization.demote_level_maps import (
+    host_code_moves_data,
+    rejoin_block_maps,
+    small_maps,
+)
 
 N = dace.symbol("N")
 
@@ -267,6 +271,38 @@ def test_a_host_block_map_around_one_kernel_map_becomes_one_kernel():
     sdfg.validate()
 
 
+def atom_phases() -> tuple[dace.SDFG, dace.nodes.MapEntry]:
+    """newdxx_g's phase loop as the offload sees it: a map over the atoms (declared small) whose inner map reduces a
+    3-vector dot product into a scalar the atom's own tasklet then reads."""
+    sdfg = dace.SDFG("atom_phases")
+    sdfg.add_symbol("NB", dace.int64)
+    sdfg.set_symbol_scale("NB", symbolic.Scale.SMALL)
+    sdfg.add_array("tau", [NB, 3], dace.float64)
+    sdfg.add_array("out", [NB], dace.float64)
+    sdfg.add_scalar("arg", dace.float64, transient=True)
+    state = sdfg.add_state()
+    outer_entry, outer_exit = state.add_map("atoms", {"na": "0:NB"})
+    inner_entry, inner_exit = state.add_map("coordinates", {"k": "0:3"})
+    dot = state.add_tasklet("dot", {"t"}, {"a"}, "a = t")
+    phase = state.add_tasklet("phase", {"a"}, {"o"}, "o = cos(a)")
+    arg = state.add_access("arg")
+    state.add_memlet_path(
+        state.add_read("tau"), outer_entry, inner_entry, dot, dst_conn="t", memlet=dace.Memlet("tau[na, k]")
+    )
+    state.add_memlet_path(dot, inner_exit, arg, src_conn="a", memlet=dace.Memlet("arg[0]", wcr="lambda x, y: x + y"))
+    state.add_edge(arg, None, phase, "a", dace.Memlet("arg[0]"))
+    state.add_memlet_path(phase, outer_exit, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[na]"))
+    sdfg.validate()
+    return sdfg, outer_entry
+
+
+def test_a_small_map_whose_code_reads_an_inner_maps_result_stays_one_kernel():
+    # Kept on the host, the atom's tasklet would copy the scalar the inner kernel reduced on the GPU back each atom
+    sdfg, atoms = atom_phases()
+    assert host_code_moves_data(sdfg.start_state, sdfg.start_state.scope_children()[atoms])
+    assert small_maps(sdfg) == []
+
+
 if __name__ == "__main__":
     test_a_block_index_read_through_an_approximated_bound_is_found()
     test_a_block_dimension_of_a_map_without_inner_maps_stays_in_the_one_kernel()
@@ -283,3 +319,4 @@ if __name__ == "__main__":
     test_a_single_baked_block_matches_numpy()
     test_sixteen_baked_blocks_match_numpy()
     test_a_block_map_the_caller_made_sequential_matches_numpy()
+    test_a_small_map_whose_code_reads_an_inner_maps_result_stays_one_kernel()

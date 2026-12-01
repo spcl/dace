@@ -1470,8 +1470,8 @@ class OffloadToAccelerator(ppl.Pass):
                         cpu_set.add(data_name)
                         return
                     raise RuntimeError(
-                        "GPU->CPU inside a map: an inner sequential map still runs as a kernel, so data "
-                        "under a GPU map has to stay on the GPU"
+                        f"GPU->CPU inside a map ({data_name}): an inner sequential map still runs as a kernel, so "
+                        "data under a GPU map has to stay on the GPU"
                     )
 
             elif data_name in cpu_set:  # has already been accessed on CPU

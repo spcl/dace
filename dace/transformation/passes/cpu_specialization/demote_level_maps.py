@@ -327,6 +327,21 @@ def holds_maps(state: SDFGState, entry: nodes.MapEntry) -> bool:
     return False
 
 
+def host_code_moves_data(state: SDFGState, children: list[nodes.Node]) -> bool:
+    """Whether a tasklet among ``children`` (one scope level of ``state``) reads or writes a data container: kept on
+    the host, it moves that container over the bus each iteration.
+
+    A kernel launched from a host loop works on device data; a tasklet beside it runs on the CPU and copies what it
+    reads in and what it writes out per iteration (newdxx_g's atom loop read a scalar its inner kernel had reduced on
+    the device), which costs more than the few threads of a small kernel save. A tasklet over symbols alone moves
+    nothing; a library node is a call issued on device data, and a nested SDFG's code the offload launches itself."""
+    return any(
+        isinstance(node, nodes.Tasklet)
+        and any(edge.data.data is not None for edge in (*state.in_edges(node), *state.out_edges(node)))
+        for node in children
+    )
+
+
 def split_out(state: SDFGState, entry: nodes.MapEntry, outer: list[str]) -> nodes.MapEntry:
     """Split the dimensions ``outer`` of ``entry`` out as a map around the rest; return the outer map's entry."""
     order = outer + [param for param in entry.map.params if param not in outer]
@@ -363,7 +378,9 @@ def small_maps(sdfg: SDFG) -> list[nodes.MapEntry]:
     or symbols declared ``SMALL``), or when its every parameter is a block index
     (:func:`~dace.transformation.helpers.small_dimension_params`). A map whose
     parameters are only partly block indices (ICON's ``jb`` x ``jk`` around a map over ``jc``) splits them out as a map
-    around the rest. A map with no map inside is never one: the whole nest is the kernel. Such a map whose body is one
+    around the rest. A map with no map inside is never one: the whole nest is the kernel; nor is one whose own code
+    reads or writes data outside its inner maps (:func:`host_code_moves_data`): kept on the device, the nest moves no
+    data over the bus. Such a map whose body is one
     perfectly nested map collapses with it into one map, which the offload launches once. A
     symbolic extent of default scale (CloudSC's ``NBLOCKS``) stays the grid, and a small map with no map inside stays
     the kernel: its iterations are all the parallelism there is."""
@@ -375,7 +392,7 @@ def small_maps(sdfg: SDFG) -> list[nodes.MapEntry]:
                 continue
             # A map with no map inside is all parallelism: the offload makes the whole nest one kernel. Splitting its
             # block axis out (ICON's ``jb`` x ``jk`` x ``jc``) would launch a kernel per block from a host loop.
-            if not holds_maps(state, entry):
+            if not holds_maps(state, entry) or host_code_moves_data(state, state.scope_children()[entry]):
                 continue
             sizes = [symbolic.pystr_to_symbolic(size) for size in entry.map.range.size()]
             blocks = small_dimension_params(state, entry, set(facts.small))
