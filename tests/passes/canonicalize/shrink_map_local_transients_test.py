@@ -373,6 +373,89 @@ def test_a_dimension_spelled_two_ways_is_shared():
     assert shared is not None and all(kept is not None for kept in shared), shared
 
 
+def lane_scratch_sdfg(name: str, variant: str = "private") -> dace.SDFG:
+    """``b[l] = 2 * a[l] + 1`` per lane of ``map[l]``, through ``s[l]`` of a ``(n,)`` transient the map hands to its
+    nested body, which writes and then reads it (graupel's ``fnew``). ``variant``: ``cross_lane`` reads ``s[(l + 1) %
+    n]``, ``written_before`` fills ``s`` before the map, ``read_after`` copies ``s`` to ``c`` after it, ``in_a_loop``
+    repeats the map and adds the value ``s`` held before."""
+    body = dace.SDFG(f"{name}_body")
+    for symbol in ("l", "n"):
+        body.add_symbol(symbol, dace.int64)
+    for array in ("a", "b", "s"):
+        body.add_array(array, ["n"], dace.float64)
+    store = body.add_state("store")
+    carried = variant == "in_a_loop"
+    inputs = {"x": None, "z": None} if carried else {"x": None}
+    tasklet = store.add_tasklet("store", inputs, {"y": None}, "y = x * 2.0 + z" if carried else "y = x * 2.0")
+    store.add_edge(store.add_read("a"), None, tasklet, "x", dace.Memlet("a[l]"))
+    if carried:
+        store.add_edge(store.add_read("s"), None, tasklet, "z", dace.Memlet("s[l]"))
+    store.add_edge(tasklet, "y", store.add_write("s"), None, dace.Memlet("s[l]"))
+    load = body.add_state_after(store, "load")
+    read = "s[(l + 1) % n]" if variant == "cross_lane" else "s[l]"
+    tasklet = load.add_tasklet("load", {"x": None}, {"y": None}, "y = x + 1.0")
+    load.add_edge(load.add_read("s"), None, tasklet, "x", dace.Memlet(read))
+    load.add_edge(tasklet, "y", load.add_write("b"), None, dace.Memlet("b[l]"))
+
+    sdfg = dace.SDFG(name)
+    for array in ("a", "b", "c"):
+        sdfg.add_array(array, ["n"], dace.float64)
+    sdfg.add_transient("s", ["n"], dace.float64)
+    if variant == "in_a_loop":
+        loop = dace.sdfg.state.LoopRegion("repeat", "t < 2", "t", "t = 0", "t = t + 1")
+        sdfg.add_node(loop, is_start_block=True)
+        state = loop.add_state("lanes", is_start_block=True)
+    else:
+        state = sdfg.add_state("lanes")
+    entry, exit_node = state.add_map("lanes", {"l": "0:n"})
+    nested = state.add_nested_sdfg(
+        body, {"a": None, "s": None}, {"b": None, "s": None}, symbol_mapping={"l": "l", "n": "n"}
+    )
+    scratch_in = state.add_access("s")
+    if variant == "written_before":
+        state.add_mapped_tasklet(
+            "fill",
+            {"l": "0:n"},
+            {},
+            "y = 5.0",
+            {"y": dace.Memlet("s[l]")},
+            external_edges=True,
+            output_nodes={"s": scratch_in},
+        )
+    state.add_memlet_path(state.add_read("a"), entry, nested, dst_conn="a", memlet=dace.Memlet("a[l]"))
+    outer_read = "s[0:n]" if variant == "cross_lane" else "s[l]"
+    state.add_memlet_path(scratch_in, entry, nested, dst_conn="s", memlet=dace.Memlet(outer_read))
+    state.add_memlet_path(nested, exit_node, state.add_write("b"), src_conn="b", memlet=dace.Memlet("b[l]"))
+    scratch_out = state.add_access("s")
+    state.add_memlet_path(nested, exit_node, scratch_out, src_conn="s", memlet=dace.Memlet("s[l]"))
+    if variant == "read_after":
+        state.add_nedge(scratch_out, state.add_write("c"), dace.Memlet("s[0:n]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: graupel_substep_sedimentation kept fnew, on, fin_0 as (KLON,) arrays its lane map only indexes per lane
+def test_a_lane_private_scratch_of_a_nested_body_becomes_one_element_of_the_body():
+    sdfg = lane_scratch_sdfg("lane_scratch")
+    assert ShrinkMapLocalTransients().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    body = next(sd for sd in sdfg.all_sdfgs_recursive() if sd is not sdfg)
+    assert "s" not in sdfg.arrays
+    assert body.arrays["s"].transient and tuple(body.arrays["s"].shape) == (1,)
+    nested = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.sdfg.nodes.NestedSDFG))
+    assert "s" not in nested.in_connectors and "s" not in nested.out_connectors
+    a, b = np.arange(7.0), np.zeros(7)
+    sdfg(a=a, b=b, c=np.zeros(7), n=7)
+    np.testing.assert_array_equal(b, 2 * a + 1)
+
+
+@pytest.mark.parametrize("variant", ["cross_lane", "written_before", "read_after", "in_a_loop"])
+def test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays(variant: str):
+    sdfg = lane_scratch_sdfg(f"lane_scratch_{variant}", variant)
+    ShrinkMapLocalTransients().apply_pass(sdfg, {})
+    assert "s" in sdfg.arrays and tuple(str(d) for d in sdfg.arrays["s"].shape) == ("n",)
+
+
 if __name__ == "__main__":
     test_map_body_local_transient_shrinks_to_the_box_it_names()
     test_finalize_leaves_no_symbolically_sized_stack_array()
@@ -389,3 +472,8 @@ if __name__ == "__main__":
     test_a_column_major_row_scratch_read_through_a_view_keeps_its_extent()
     test_one_box_spelled_two_ways_is_one_box()
     test_a_dimension_spelled_two_ways_is_shared()
+    test_a_lane_private_scratch_of_a_nested_body_becomes_one_element_of_the_body()
+    test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("cross_lane")
+    test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("written_before")
+    test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("read_after")
+    test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("in_a_loop")

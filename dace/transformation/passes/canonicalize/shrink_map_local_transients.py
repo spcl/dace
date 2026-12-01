@@ -1,5 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Shrink a transient that only ever lives inside one map body down to the box that body touches."""
+"""Shrink a transient that only ever lives inside one map body down to the box that body touches.
+
+A transient a map only hands to the nested SDFG of its body, one element per iteration (``on[lane]`` under
+``map[lane]``), is private to each iteration: it moves into that nested SDFG as a one-element transient."""
 
 import re
 from typing import Any
@@ -9,6 +12,7 @@ from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
@@ -249,6 +253,100 @@ def names_the_box(inner: subsets.Range, mapping: dict[str, Any], box: subsets.Ra
     return True
 
 
+def in_a_loop(sdfg: SDFG, state: SDFGState) -> bool:
+    """Whether ``state`` sits in a loop of ``sdfg``."""
+    block = state.parent_graph
+    while block is not None and block is not sdfg:
+        if isinstance(block, LoopRegion):
+            return True
+        block = block.parent_graph
+    return False
+
+
+#: The state, the edges binding a transient to a nested SDFG, that nested SDFG, its connector, and the edges inside.
+LaneBinding = tuple[SDFGState, list[gr.MultiConnectorEdge[Memlet]], nodes.NestedSDFG, str, list[gr.MultiConnectorEdge]]
+
+
+def lane_private_binding(sdfg: SDFG, uses: Uses, name: str, code: dict[int, str]) -> LaneBinding | None:
+    """How ``name`` is bound to the nested SDFG of one top-level map, when that is its only use: one element per
+    iteration, indexed by every map parameter, not written before the map in a loop and not read after it."""
+    if len(uses.get(name, ())) != 1:
+        return None
+    ((state, _, nodes_here),) = uses[name]
+    sdict = state.scope_dict()
+    bound: list[gr.MultiConnectorEdge[Memlet]] = []
+    for node in nodes_here:
+        if sdict[node] is not None or (state.in_degree(node) > 0 and state.out_degree(node) > 0):
+            return None
+        for edge in state.all_edges(node):
+            if edge.data.is_empty():
+                return None
+            for inner in state.memlet_tree(edge).leaves():
+                # Straight from the map into the body: a nested map would split the iterations further
+                if (inner.src is not edge.dst) if edge.src is node else (inner.dst is not edge.src):
+                    return None
+                bound.append(inner)
+    nests = list(dict.fromkeys(e.dst if isinstance(e.dst, nodes.NestedSDFG) else e.src for e in bound))
+    if len(nests) != 1 or not isinstance(nests[0], nodes.NestedSDFG):
+        return None
+    nest = nests[0]
+    entry = sdict[nest]
+    connectors = list(dict.fromkeys(e.dst_conn if e.dst is nest else e.src_conn for e in bound))
+    if not isinstance(entry, nodes.MapEntry) or sdict[entry] is not None or len(connectors) != 1:
+        return None
+    # A value read from outside may come from an earlier iteration of a loop around the map
+    if any(e.dst is nest for e in bound) and in_a_loop(sdfg, state):
+        return None
+    params = entry.map.params
+    for edge in bound:
+        memlet = edge.data
+        if memlet.data != name or memlet.wcr is not None or not isinstance(memlet.subset, subsets.Range):
+            return None
+        index = [str(b) for b, e, _ in memlet.subset.ranges if b == e]
+        if len(index) != len(memlet.subset.ranges) or sorted(index) != sorted(params):
+            return None
+    (inner,) = connectors
+    if named_in_text(nest.sdfg, inner, code):
+        return None
+    edges: list[gr.MultiConnectorEdge] = []
+    for inner_state in nest.sdfg.states():
+        if named_by_other_side(inner_state, inner):
+            return None
+        for edge in inner_state.edges():
+            if edge.data.data != inner:
+                continue
+            if any(isinstance(n, nodes.NestedSDFG) for n in (edge.src, edge.dst)) or edge.data.wcr is not None:
+                return None
+            if not isinstance(edge.data.subset, subsets.Range) or not box_is_invariant(nest.sdfg, edge.data.subset):
+                return None
+            if not names_the_box(edge.data.subset, nest.symbol_mapping, bound[0].data.subset):
+                return None
+            edges.append(edge)
+    return state, bound, nest, inner, edges
+
+
+def localize(sdfg: SDFG, name: str, binding: LaneBinding) -> None:
+    """Move ``name`` into the nested SDFG of ``binding`` as a one-element transient."""
+    state, bound, nest, inner, edges = binding
+    desc = nest.sdfg.arrays[inner]
+    nest.sdfg.remove_data(inner, validate=False)
+    nest.sdfg.add_transient(inner, [1], desc.dtype, storage=dtypes.StorageType.Register)
+    for edge in edges:
+        edge.data.subset = subsets.Range([(0, 0, 1)])
+    for edge in bound:
+        sdutil.remove_edge_and_dangling_path(state, edge)
+    for conns, remove in (
+        (nest.in_connectors, nest.remove_in_connector),
+        (nest.out_connectors, nest.remove_out_connector),
+    ):
+        if inner in conns:
+            remove(inner)
+    for node in [n for n in state.data_nodes() if n.data == name]:
+        if state.degree(node) == 0:
+            state.remove_node(node)
+    sdfg.remove_data(name, validate=False)
+
+
 def shrinks_the_buffer(desc: data.Array, size: tuple[Any, ...]) -> bool:
     """Whether a descriptor of extent ``size`` is provably smaller than ``desc``."""
     smaller = desc.total_size
@@ -279,7 +377,11 @@ class ShrinkMapLocalTransients(ppl.Pass):
             for name, desc in list(sd.arrays.items()):
                 if not self.is_candidate(sd, name, desc):
                     continue
-                if self.shrink_to_one_box(sd, uses, name, desc, code) or self.shrink_shared_dimensions(
+                binding = lane_private_binding(sd, uses, name, code)
+                if binding is not None:
+                    localize(sd, name, binding)
+                    shrunk += 1
+                elif self.shrink_to_one_box(sd, uses, name, desc, code) or self.shrink_shared_dimensions(
                     sd, uses, name, desc, code
                 ):
                     shrunk += 1
