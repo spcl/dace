@@ -29,14 +29,21 @@ from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads im
 
 
 def imperfect(state: SDFGState, entry: nodes.MapEntry) -> bool:
-    """Whether ``entry``'s top-level map holds an inner map and, beside it, a tasklet that writes out of the map."""
+    """Whether ``entry``'s top-level map holds an inner map and, beside it, a tasklet that writes out of the map and
+    reads nothing an inner map computes: fission would store such a result (a row sum) to an ``[N]`` buffer between
+    kernels, where one kernel with a block per row keeps it on chip."""
     if state.entry_node(entry) is not None or entry.map.schedule != dtypes.ScheduleType.Default:
         return False
     children = state.scope_children()[entry]
-    if not any(isinstance(n, nodes.MapEntry) for n in children):
+    inner_exits = [state.exit_node(n) for n in children if isinstance(n, nodes.MapEntry)]
+    if not inner_exits:
         return False
     exit_node = state.exit_node(entry)
-    return any(isinstance(n, nodes.Tasklet) and any(e.dst is exit_node for e in state.out_edges(n)) for n in children)
+    members = set(children)
+    leaving = [
+        n for n in children if isinstance(n, nodes.Tasklet) and any(e.dst is exit_node for e in state.out_edges(n))
+    ]
+    return bool(leaving) and not any(reaches(state, x, n, members) for x in inner_exits for n in leaving)
 
 
 def reaches(state: SDFGState, start: nodes.Node, target: nodes.Node, members: set[nodes.Node]) -> bool:
