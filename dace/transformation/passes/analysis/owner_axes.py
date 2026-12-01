@@ -10,6 +10,7 @@ kernel's threads (:mod:`~dace.transformation.passes.gpu_specialization.owner_axe
 classification here.
 """
 
+import itertools
 from typing import Any
 
 import sympy
@@ -193,9 +194,30 @@ def injective_scatters(
     ]
 
 
-def owned_by_iteration(subset: subsets.Subset, params: list[str]) -> bool:
+def row_major_distinct(index: sympy.Expr, names: list[str], ranges: dict[str, Any]) -> bool:
+    """Whether the linear ``index`` in the parameters ``names`` takes a distinct value for every point of their
+    ``ranges`` (``(begin, end, step)`` each): the strides nest, each one the stride below times that axis's extent
+    (a row-major flattening, ``(i * NH + j) * NH + k``), the smallest one positive. Any other form is not proven."""
+    if any(name not in ranges or ranges[name][2] != 1 for name in names):
+        return False
+    symbols = {name: next(s for s in index.free_symbols if str(s) == name) for name in names}
+    strides = {name: sympy.diff(index, symbol) for name, symbol in symbols.items()}
+    rest = sympy.expand(index - sum(strides[name] * symbols[name] for name in names))
+    if any(str(s) in names for expr in [rest, *strides.values()] for s in expr.free_symbols):
+        return False
+    extents = {name: symbolic.simplify(ranges[name][1] - ranges[name][0] + 1) for name in names}
+    return any(
+        strides[order[0]].is_positive
+        and all(symbolic.simplify(strides[b] - strides[a] * extents[a]) == 0 for a, b in zip(order, order[1:]))
+        for order in itertools.permutations(names)
+    )
+
+
+def owned_by_iteration(subset: subsets.Subset, params: list[str], ranges: dict[str, Any] | None = None) -> bool:
     """Whether ``subset`` is one element, distinct per iteration of the map over ``params``: every parameter is, plus
-    a term free of parameters, the index of a dimension of its own, and the other dimensions name no parameter."""
+    a term free of parameters, the index of a dimension of its own, and the other dimensions name no parameter. One
+    dimension may name several parameters when ``ranges`` (``param -> (begin, end, step)``) show it a row-major
+    flattening of them (:func:`row_major_distinct`)."""
     owners: list[str] = []
     for begin, end, step in subset.ndrange():
         if symbolic.simplify(begin - end) != 0:
@@ -204,8 +226,12 @@ def owned_by_iteration(subset: subsets.Subset, params: list[str]) -> bool:
         named = [s for s in index.free_symbols if str(s) in params]
         if not named:
             continue
-        rest = symbolic.simplify(index - named[0])
-        if len(named) != 1 or any(str(s) in params for s in rest.free_symbols):
-            return False
-        owners.append(str(named[0]))
+        if len(named) > 1:
+            if ranges is None or not row_major_distinct(index, [str(s) for s in named], ranges):
+                return False
+        else:
+            rest = symbolic.simplify(index - named[0])
+            if any(str(s) in params for s in rest.free_symbols):
+                return False
+        owners.extend(str(s) for s in named)
     return sorted(owners) == sorted(params)

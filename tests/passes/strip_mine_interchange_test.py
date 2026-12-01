@@ -13,9 +13,12 @@ import numpy as np
 import pytest
 
 import dace
+from dace import dtypes
 from dace.sdfg.propagation import propagate_memlets_sdfg
+from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.cpu_specialization import strip_mine_interchange as smi
 
 N = dace.symbol("N")
@@ -549,3 +552,49 @@ def test_an_ordering_tasklet_beside_the_maps_is_replicable():
     state.add_nedge(order, state.add_access("A"), dace.Memlet())
     sdfg.validate()
     assert smi.collect_replicated_reads(state, state.scope_children()[None], set(), {})
+
+
+def column_fold_in_nested_sdfg() -> dace.SDFG:
+    """A sequential loop over ``it`` around a map over ``j`` whose nested SDFG folds ``x[j, it]`` into ``tmp[j]``."""
+    k = dace.symbol("K")
+    sdfg = dace.SDFG("smi_nested_column_fold")
+    sdfg.add_array("x", [N, k], dace.float64)
+    sdfg.add_array("tmp", [N], dace.float64)
+    loop = LoopRegion("sweep", "it < K", "it", "it = 0", "it = it + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("fold", is_start_block=True)
+    inner = dace.SDFG("inner")
+    inner.add_array("a", [N, k], dace.float64)
+    inner.add_array("o", [N], dace.float64)
+    inner_state = inner.add_state()
+    task = inner_state.add_tasklet("f", {"v"}, {"r"}, "r = v")
+    inner_state.add_edge(inner_state.add_read("a"), None, task, "v", dace.Memlet("a[j, it]"))
+    inner_state.add_edge(task, "r", inner_state.add_write("o"), None, dace.Memlet("o[j]", wcr="lambda p, q: p + q"))
+    entry, exit_node = state.add_map("cols", {"j": "0:N"}, schedule=dtypes.ScheduleType.CPU_Multicore)
+    nested = state.add_nested_sdfg(inner, {"a"}, {"o"}, symbol_mapping={"j": "j", "it": "it", "N": "N", "K": "K"})
+    state.add_memlet_path(state.add_read("x"), entry, nested, dst_conn="a", memlet=dace.Memlet("x[j, it]"))
+    state.add_memlet_path(
+        nested, exit_node, state.add_write("tmp"), src_conn="o", memlet=dace.Memlet("tmp[j]", wcr="lambda p, q: p + q")
+    )
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: a fold a nested SDFG writes inside the tiled map kept its atomic: the owned-fold mark stopped at the
+# nested SDFG node (QE vexx_k's ``tmp[j] += ...`` under the tile loop)
+def test_a_fold_a_nested_sdfg_writes_into_the_tile_s_own_column_needs_no_atomic():
+    sdfg = column_fold_in_nested_sdfg()
+    SupplyNumThreads().apply_pass(sdfg, {})
+    assert smi.StripMineInterchange().apply_pass(sdfg, {})
+    code = emitted(sdfg)
+    assert "__dace_tile" in code and "atomic" not in code, code
+    rng = np.random.default_rng(0)
+    x = rng.random((37, 5))
+    tmp = rng.random(37)
+    expected = tmp + x.sum(axis=1)
+    sdfg(x=x, tmp=tmp, N=37, K=5)
+    np.testing.assert_allclose(tmp, expected, rtol=1e-12)
+
+
+if __name__ == "__main__":
+    test_a_fold_a_nested_sdfg_writes_into_the_tile_s_own_column_needs_no_atomic()

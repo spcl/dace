@@ -65,7 +65,10 @@ def owner_axes(
     scatters = injective_scatters(state, kernel, indexing)
     scattered = {name for _, _, name in scatters}
     owners = sorted(indexing)
-    if not all(e.data.data in scattered if e.data.dynamic else owned_by_iteration(e.data.subset, owners) for e in wcr):
+    ranges = dict(zip(kernel.map.params, kernel.map.range.ndrange()))
+    if not all(
+        e.data.data in scattered if e.data.dynamic else owned_by_iteration(e.data.subset, owners, ranges) for e in wcr
+    ):
         return None
     reads, writes = scope_accesses(state, kernel, state.exit_node(kernel))
     read, written = {name for name, _ in reads}, {name for name, _ in writes}

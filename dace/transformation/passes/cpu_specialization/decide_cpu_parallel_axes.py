@@ -564,7 +564,9 @@ def mark_owned_folds_nonatomic(state: SDFGState, entry: nodes.MapEntry) -> None:
         for edge in state.in_edges(exit_node)
         if not edge.data.is_empty()
         and edge.data.wcr is not None
-        and owned_by_iteration(edge.data.subset, entry.map.params)
+        and owned_by_iteration(
+            edge.data.subset, entry.map.params, dict(zip(entry.map.params, entry.map.range.ndrange()))
+        )
     ]
     names = {edge.data.data for edge in owned}
     if not names:
@@ -734,6 +736,7 @@ def stripe_inside_reduced_axes(
     from dace.transformation.dataflow import MapCollapse, MapDimShuffle, MapExpansion, StripMining
 
     sdfg, params, schedule = state.sdfg, entry.map.params, entry.map.schedule
+    ranges = dict(zip(params, entry.map.range.ndrange()))
     tile = stripe_tile(state, entry, axis)
     StripMining.apply_to(sdfg, map_entry=entry, options={"dim_idx": params.index(axis), "tile_size": tile}, save=False)
     stripes = state.entry_node(entry)
@@ -760,7 +763,7 @@ def stripe_inside_reduced_axes(
     owned = [
         edge
         for edge in state.scope_subgraph(stripes, include_entry=False, include_exit=False).edges()
-        if edge.data.wcr is not None and owned_by_iteration(edge.data.subset, sorted(indexing))
+        if edge.data.wcr is not None and owned_by_iteration(edge.data.subset, sorted(indexing), ranges)
     ]
     names = {edge.data.data for edge in owned}
     for edge in owned + state.out_edges(state.exit_node(stripes)):

@@ -411,6 +411,46 @@ def test_only_an_element_per_iteration_counts_as_owned():
     assert not owned_by_iteration(dace.subsets.Range.from_string("i, 0:4"), ["i"]), "a row, not an element"
 
 
+# Reproducer: a fold into a row-major flattened ``out[(i * NH + j) * NH + k]`` kept its atomic in the stripes, as the
+# one dimension names three axes (QE vexx_k's ``arr66[i * nh^2 + j * nh + k] += ...``)
+def test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic():
+    na, nh, mb = (dace.symbol(name, dtype=dace.int64, positive=True) for name in ("NA", "NH", "MB"))
+    sdfg = dace.SDFG("cpu_reduction_axes_flattened")
+    sdfg.add_array("a", [na, nh, nh, mb], dace.float64)
+    sdfg.add_array("b", [na, mb], dace.float64)
+    sdfg.add_array("out", [na * nh * nh], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "flat_fold",
+        {"i": "0:NA", "j": "0:NH", "k": "0:NH", "l": "0:MB"},
+        {"x": dace.Memlet("a[i, j, k, l]"), "y": dace.Memlet("b[i, l]")},
+        "o = x * y",
+        {"o": dace.Memlet("out[(i * NH + j) * NH + k]", wcr="lambda p, q: p + q")},
+        schedule=dtypes.ScheduleType.CPU_Multicore,
+        external_edges=True,
+    )
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
+    stripes = [
+        edge
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and node.map.params[0].startswith("tile")
+        for edge in state.scope_subgraph(node, include_entry=False, include_exit=False).edges()
+        if edge.data.wcr is not None
+    ]
+    assert stripes and all(edge.data.wcr_nonatomic for edge in stripes), "the striped fold has one writer per element"
+    rng = np.random.default_rng(20261201)
+    a, b, out = rng.random((3, 4, 4, 5)), rng.random((3, 5)), rng.random(48)
+    expected = out + np.einsum("ijkl,il->ijk", a, b).reshape(-1)
+    sdfg(a=a, b=b, out=out, NA=3, NH=4, MB=5)
+    np.testing.assert_allclose(out, expected, rtol=1e-12)
+
+
+def test_a_flattened_index_is_owned_only_when_the_strides_nest():
+    ranges = {"i": (0, 2, 1), "j": (0, 3, 1)}
+    assert owned_by_iteration(dace.subsets.Range.from_string("4 * i + j"), ["i", "j"], ranges)
+    assert not owned_by_iteration(dace.subsets.Range.from_string("3 * i + j"), ["i", "j"], ranges), "rows overlap"
+    assert not owned_by_iteration(dace.subsets.Range.from_string("4 * i + j"), ["i", "j"]), "extents unknown"
+
+
 if __name__ == "__main__":
     test_the_reduced_axis_becomes_an_inner_sequential_loop_and_the_write_needs_no_atomic()
     test_every_indexing_axis_is_shared_out_in_one_collapsed_map()
@@ -424,3 +464,5 @@ if __name__ == "__main__":
     test_a_guarded_fold_inside_the_column_stripes_needs_no_atomic()
     test_only_an_element_per_iteration_counts_as_owned()
     test_stripes_beside_a_second_indexing_axis_collapse_with_it()
+    test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic()
+    test_a_flattened_index_is_owned_only_when_the_strides_nest()

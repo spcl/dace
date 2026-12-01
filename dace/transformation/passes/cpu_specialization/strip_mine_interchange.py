@@ -1588,6 +1588,9 @@ def mark_tile_owned_folds(statement: Statement, target: Target) -> None:
         for edge in state.scope_subgraph(target.owner).edges():
             if edge.data.wcr is not None and owned_by_iteration(edge.data.subset, [target.param]):
                 edge.data.wcr_nonatomic = True
+                # A fold written from a nested SDFG inside the map is the same element: its inner stores too
+                if isinstance(edge.src, nodes.NestedSDFG) and edge.src_conn is not None:
+                    mark_stores_nonatomic(edge.src.sdfg, {edge.src_conn}, list(edge.src.sdfg.states()))
 
 
 def new_team_map(
