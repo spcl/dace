@@ -1,18 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A transient nothing names any more is removed; one that is still named survives.
-
-The stages at the tail of the canonicalization recipe delete a temporary's last reader without
-deleting its descriptor, and the reclaimer that would collect it (``ArrayElimination``) both runs
-earlier and skips ``Scalar`` outright. What is left is invisible to codegen but not to a re-run,
-so the recipe ends with :class:`PruneUnreferencedTransients`.
-
-The dangerous direction is deleting a descriptor something still names, so the cases below pin
-the ways a name survives without an access node: a C++ tasklet body, whose free symbols the AST
-walker cannot see at all, and an interstate-edge assignment.
-"""
+"""Descriptor liveness across code strings, control flow, and nested SDFGs."""
 
 import numpy as np
-import pytest
 
 import dace
 from dace import dtypes
@@ -176,7 +165,6 @@ def test_a_name_a_branch_condition_uses_is_kept():
 
 
 def test_a_name_only_the_init_code_uses_is_kept():
-    """``init_code`` maps a location to a CodeBlock, whose text the dict's own ``str`` does not show."""
     sdfg = one_map_sdfg("prune_init_code")
     sdfg.arrays["orphan"].lifetime = dtypes.AllocationLifetime.Persistent
     sdfg.set_init_code("__state->__0_orphan = 0.0;  // orphan")
@@ -184,6 +172,20 @@ def test_a_name_only_the_init_code_uses_is_kept():
     assert "orphan" in sdfg.arrays
 
 
+def test_a_name_only_the_global_code_uses_is_kept():
+    sdfg = one_map_sdfg("prune_global_code")
+    sdfg.set_global_code("void use_orphan() { orphan = 0.0; }")
+    assert prune(sdfg) == set()
+    assert "orphan" in sdfg.arrays
+
+
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    test_an_unreferenced_transient_is_removed()
+    test_a_live_transient_is_kept()
+    test_a_name_only_a_cpp_tasklet_uses_is_kept()
+    test_a_name_an_interstate_assignment_uses_is_kept()
+    test_pruning_is_recursive_through_nested_sdfgs()
+    test_the_pipeline_leaves_no_unreferenced_transient()
     test_a_name_a_branch_condition_uses_is_kept()
+    test_a_name_only_the_init_code_uses_is_kept()
+    test_a_name_only_the_global_code_uses_is_kept()

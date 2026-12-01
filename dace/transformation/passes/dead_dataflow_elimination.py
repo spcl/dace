@@ -37,6 +37,40 @@ def refresh_enclosing_reads(
         block = block.parent_graph
 
 
+def accesses_may_overlap(
+    sdfg: SDFG, state: SDFGState, writer: nodes.AccessNode, reader: nodes.AccessNode, facts: symbolic.Facts
+) -> bool:
+    """Whether a reader may observe any element written through a sibling access node."""
+    write_edges = [e for e in state.in_edges(writer) if not e.data.is_empty()]
+    read_edges = [e for e in state.out_edges(reader) if not e.data.is_empty()]
+    if not write_edges or not read_edges:
+        return True
+    for edge in write_edges + read_edges:
+        for leaf in state.memlet_tree(edge).leaves():
+            if leaf.data.dynamic:
+                return True
+            if isinstance(leaf.src, nodes.Tasklet) and isinstance(
+                infer_types.infer_out_connector_type(sdfg, state, leaf.src, leaf.src_conn), dtypes.pointer
+            ):
+                return True
+            if isinstance(leaf.dst, nodes.Tasklet) and isinstance(
+                infer_types.infer_in_connector_type(sdfg, state, leaf.dst, leaf.dst_conn), dtypes.pointer
+            ):
+                return True
+    writes = [e.data.get_dst_subset(e, state) for e in write_edges]
+    reads = [e.data.get_src_subset(e, state) for e in read_edges]
+    return any(
+        write is None
+        or read is None
+        or not isinstance(write, subsets.Range)
+        or not isinstance(read, subsets.Range)
+        or write.dims() != read.dims()
+        or subsets.intersects(write, read, facts) is not symbolic.Truth.FALSE
+        for write in writes
+        for read in reads
+    )
+
+
 def keep_scope_order(state: SDFGState, entered: OrderedSet[tuple[nodes.Node, nodes.Node]]) -> None:
     """Orders each live scope entry after the source of a removed path into it by an empty edge, where nothing else
     does and something writes the source: CloudSC's dead first ``zratio`` read ``zsinksum`` inside a live map, the only
@@ -226,6 +260,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
             )
         except KeyError:
             return None
+        facts = sdfg.facts()
         for state in reversed(state_order):
             while True:
                 # Analysis
@@ -255,7 +290,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
 
                 # Propagate deadness backwards within a state
                 for node in sdutil.dfs_topological_sort(state, reverse=True):
-                    if self._is_node_dead(node, sdfg, state, dead_nodes, no_longer_used, access_sets[state]):
+                    if self._is_node_dead(node, sdfg, state, dead_nodes, no_longer_used, access_sets[state], facts):
                         dead_nodes.append(node)
 
                 # Scope exit nodes are only dead if their corresponding entry nodes are
@@ -555,6 +590,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         dead_nodes: set[nodes.Node],
         no_longer_used: set[str],
         access_set: tuple[set[str], set[str]],
+        facts: symbolic.Facts,
     ) -> bool:
         # Conditions for dead node:
         # * All successors are dead
@@ -663,8 +699,8 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                     ):
                         return False
 
-            # Same-data access nodes exchange values through the DESCRIPTOR, not an edge, so
-            # out-edges alone cannot decide deadness: only a proven full overwrite hides this write.
+            # Same-data access nodes exchange values through the descriptor, so only overlapping reads
+            # without a proven full overwrite preserve this write.
             if node.data in access_set[0]:
                 readers = [
                     o
@@ -674,6 +710,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                     and o not in dead_nodes
                     and any(not e.data.is_empty() for e in state.out_edges(o))
                     and not any(ap.writes_whole_array(state, e, desc) for e in state.in_edges(o))
+                    and accesses_may_overlap(sdfg, state, node, o, facts)
                 ]
                 # An upstream reader runs BEFORE this write and cannot observe it.
                 upstream = sdutil.find_upstream_nodes(node, state) if readers else ()

@@ -1,9 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`FindAccessStates` -- in particular that data referenced by a
-control-flow-region condition (not only by an AccessNode or an interstate edge) is
-recorded as live in the states the region governs. Without that, a consumer such
-as ``ArrayElimination`` would treat a data-dependent bound as unused and drop it,
-leaving a dangling reference in the condition."""
+"""Descriptor liveness in control-flow metadata and interstate edges."""
 
 import dace
 from dace.sdfg.state import LoopRegion
@@ -32,8 +28,6 @@ def test_condition_referenced_array_marked_live_in_region():
 
 
 def test_interstate_referenced_data_still_marked_live():
-    """Regression for the pre-existing interstate-edge branch: an array read in an
-    interstate-edge assignment stays recorded on both endpoint states."""
     sdfg = dace.SDFG("iedge_data")
     sdfg.add_array("arr", [N], dace.int64)
     sdfg.add_symbol("x", dace.int64)
@@ -46,6 +40,5 @@ def test_interstate_referenced_data_still_marked_live():
 
 
 if __name__ == "__main__":
-    import pytest
-
-    pytest.main([__file__, "-v"])
+    test_condition_referenced_array_marked_live_in_region()
+    test_interstate_referenced_data_still_marked_live()

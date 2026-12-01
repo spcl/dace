@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import itertools
 from collections import defaultdict, deque
@@ -373,26 +373,16 @@ class FindAccessStates(ppl.Pass):
                 for anode in state.data_nodes():
                     result[anode.data].add(state)
 
-            # Edges that read from arrays add to both ends' access sets
             anames = sdfg.arrays.keys()
+            # Array reads on edges belong to both endpoint states.
             for e in sdfg.all_interstate_edges():
                 fsyms = sorted(e.data.free_symbols & anames)
                 for access in fsyms:
                     result[access].update((e.src, e.dst))
 
-            # Data referenced in a control-flow-region condition/meta codeblock
-            # (a loop bound/condition/update, a branch or while condition) is read
-            # every time the region is entered even without an AccessNode, so it is
-            # live throughout the region. Record it in every state the region
-            # governs -- otherwise a consumer (dead-data elimination, allocation
-            # scoping) treats a data-dependent loop bound as unused and drops it,
-            # leaving a dangling reference in the condition. Interstate-edge reads
-            # are handled above; this closes the codeblock gap (mirrors the
-            # condition scan in :class:`FindSingleUseData`).
             for cfr in sdfg.all_control_flow_regions():
+                # Region metadata reads stay live throughout the region.
                 cond_data = cfr.used_symbols(all_symbols=True, with_contents=False) & anames
-                if not cond_data:
-                    continue
                 region_states = set(cfr.states())
                 for access in cond_data:
                     result[access].update(region_states)

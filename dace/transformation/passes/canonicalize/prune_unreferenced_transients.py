@@ -30,8 +30,7 @@ def code_text(block: Any) -> str:
 def referenced_names(sdfg: SDFG) -> set[str]:
     """Names that anything in ``sdfg`` itself (not its children) still refers to."""
     used: set[str] = set()
-    # ``init_code`` and ``exit_code`` map a location to a CodeBlock: the blocks, not the dict, hold the text.
-    text: list = [*sdfg.init_code.values(), *sdfg.exit_code.values()]
+    text: list[Any] = [*sdfg.global_code.values(), *sdfg.init_code.values(), *sdfg.exit_code.values()]
     for state in sdfg.states():
         for node in state.nodes():
             if isinstance(node, nodes.AccessNode):

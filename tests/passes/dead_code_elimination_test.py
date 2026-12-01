@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Various tests for dead code elimination passes."""
 
 import typing
@@ -793,6 +793,52 @@ def test_dde_removes_an_initializer_the_second_write_fully_covers():
     assert not any(isinstance(n, nodes.Tasklet) and n.label == "init" for n in state.nodes())
 
 
+def write_then_read_transient_element(read_index: int) -> tuple[dace.SDFG, dace.SDFGState, nodes.AccessNode]:
+    sdfg = dace.SDFG(f"dde_read_element_{read_index}")
+    sdfg.add_transient("T", [2], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    state = sdfg.add_state()
+
+    first = state.add_tasklet("first", {}, {"o"}, "o = 10.0")
+    first_write = state.add_access("T")
+    state.add_edge(first, "o", first_write, None, dace.Memlet("T[0]"))
+
+    second = state.add_tasklet("second", {}, {"o"}, "o = 20.0")
+    second_write = state.add_access("T")
+    state.add_edge(second, "o", second_write, None, dace.Memlet("T[1]"))
+    state.add_nedge(first_write, second, dace.Memlet())
+
+    copy = state.add_tasklet("copy", {"inp"}, {"o"}, "o = inp")
+    state.add_edge(second_write, None, copy, "inp", dace.Memlet(f"T[{read_index}]"))
+    state.add_edge(copy, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
+    sdfg.validate()
+    return sdfg, state, first_write
+
+
+def test_dde_removes_a_write_disjoint_from_the_only_read():
+    sdfg, state, first_write = write_then_read_transient_element(1)
+    Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+
+    assert first_write not in state.nodes()
+    assert not any(isinstance(n, nodes.Tasklet) and n.label == "first" for n in state.nodes())
+    sdfg.validate()
+    out = np.zeros(1)
+    sdfg(out=out)
+    assert out[0] == 20.0
+
+
+def test_dde_keeps_a_write_that_overlaps_the_read():
+    sdfg, state, first_write = write_then_read_transient_element(0)
+    Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+
+    assert first_write in state.nodes()
+    assert any(isinstance(n, nodes.Tasklet) and n.label == "first" for n in state.nodes())
+    sdfg.validate()
+    out = np.zeros(1)
+    sdfg(out=out)
+    assert out[0] == 10.0
+
+
 def _init_then_reduce(identity) -> tuple[dace.SDFG, dace.SDFGState, nodes.AccessNode]:
     """``s = 0`` then ``Reduce(s <- sum(A))``, read back through a second ``s`` access node.
 
@@ -1323,6 +1369,8 @@ if __name__ == "__main__":
     test_dde_loop_condition()
     test_dde_keeps_an_initializer_the_second_write_does_not_cover()
     test_dde_removes_an_initializer_the_second_write_fully_covers()
+    test_dde_removes_a_write_disjoint_from_the_only_read()
+    test_dde_keeps_a_write_that_overlaps_the_read()
     test_dde_keeps_an_ordering_edge_whose_producer_is_live()
     test_dde_removes_a_dead_transient_whose_ordering_edge_ends_in_an_unused_global_sink()
     test_dde_keeps_a_copy_that_a_write_through_a_view_does_not_cover()

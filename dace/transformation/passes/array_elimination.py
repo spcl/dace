@@ -30,27 +30,7 @@ from dace.transformation.transformation import SingleStateTransformation
 
 
 def _state_has_read_write_sibling_carrier(state: SDFGState, exclude_data: str) -> bool:
-    """Return whether ``state`` contains a container (other than ``exclude_data``)
-    with both a read-only source AccessNode (``in_degree == 0`` and
-    ``out_degree > 0``) AND a write-only sink AccessNode (``in_degree > 0`` and
-    ``out_degree == 0``). Such a container is read AND written in the same state
-    -- a write-after-read (WAR) carrier whose read-before-write ordering is
-    enforced implicitly by the surrounding dataflow; folding sibling AccessNodes
-    of other containers can break that ordering.
-
-    Both TRANSIENT (per-iteration scalar carriers, e.g. s254/s255's ``x``) and
-    NON-TRANSIENT (an argument read then updated in place -- e.g. the anti-dep
-    snapshot of s212 ``a[i]=a[i]*c[i]; b[i]+=a[i+1]*d[i]``, where ``a`` is a
-    read-only source into the snapshot copy + the b-read AND a write-only sink
-    of the in-place update) carriers are checked: eliminating ``a``'s snapshot
-    because it looks like a redundant copy would redirect the b-read back to the
-    updated ``a`` and miscompile.
-
-    :param state: The state to scan.
-    :param exclude_data: The data name currently being considered for merge
-                         -- skipped because we want to check OTHER containers.
-    :returns: ``True`` if such a sibling carrier exists.
-    """
+    """Whether another container has distinct source and sink nodes whose implicit order a merge could lose."""
     by_name: dict[str, list[nodes.AccessNode]] = defaultdict(list)
     for n in state.nodes():
         if not isinstance(n, nodes.AccessNode):
@@ -70,14 +50,7 @@ def _state_has_read_write_sibling_carrier(state: SDFGState, exclude_data: str) -
 
 
 def _is_war_carrier(state: SDFGState, data_name: str) -> bool:
-    """True iff ``data_name`` is READ and WRITTEN in ``state`` through distinct AccessNodes:
-    a read-only source (``in_degree == 0`` and ``out_degree > 0``) AND a write-only sink
-    (``in_degree > 0`` and ``out_degree == 0``). Removing a redundant COPY of such a container
-    -- redirecting the copy's readers back to it -- is UNSOUND: it exposes those reads to the
-    in-place write, a write-after-read on the copy's source. This is the anti-dependence
-    snapshot of s212 (``a[i]=a[i]*c[i]; b[i]+=a[i+1]*d[i]``): ``a`` is a read-only source (into
-    the ``a->a_split_snap`` copy and the ``b`` read) AND a write-only sink (the in-place update),
-    so folding ``a_split_snap`` back onto ``a`` would make ``b`` read the updated ``a``."""
+    """Whether ``data_name`` has distinct read-only and write-only access nodes in ``state``."""
     anodes = [n for n in state.nodes() if isinstance(n, nodes.AccessNode) and n.data == data_name]
     has_read_only = any(state.in_degree(n) == 0 and state.out_degree(n) > 0 for n in anodes)
     has_write_only = any(state.in_degree(n) > 0 and state.out_degree(n) == 0 for n in anodes)
@@ -96,13 +69,7 @@ def _ordered_before(state: SDFGState, sources: list[nodes.Node], targets: list[n
 
 
 def _copy_fold_races(state: SDFGState, source: str, copy: nodes.AccessNode, first: bool) -> bool:
-    """True iff folding ``copy`` onto ``source`` (a WAR carrier) could reorder a read past a write.
-
-    ``first`` (``copy`` is removed, its writers write ``source``): every old-value reader of ``source``
-    must precede ``copy``'s writers. Otherwise (``copy`` is removed, its readers read ``source``):
-    every reader of ``copy`` must precede every write of ``source``. A one-element copy always races: it is the
-    delay line (``t = s; s = f(...)``) that keeps a carried scalar out of the enclosing loop.
-    """
+    """Whether folding ``copy`` onto ``source`` could reorder a read past a write."""
     if not _is_war_carrier(state, source):
         return False
     if state.sdfg.arrays[copy.data].total_size == 1:
@@ -116,20 +83,7 @@ def _copy_fold_races(state: SDFGState, source: str, copy: nodes.AccessNode, firs
 
 
 def _view_fold_breaks_anti_dependence(state: SDFGState, view: nodes.AccessNode) -> bool:
-    """True iff folding ``view`` into the container it views would reorder a read past a write.
-
-    ``RemoveSliceView`` detaches a view's data edges and re-attaches them to the node it views,
-    where they land AFTER whatever that node already carries -- in particular after an empty
-    ordering edge that fences a store into the same container. Codegen walks a state in
-    depth-first topological order, so the re-appended read chain gets emitted behind the store it
-    used to precede, and a write-after-read silently becomes a read-after-write.
-
-    Refuse when both halves of that hazard are present: the view chain is fenced by an ordering
-    edge leaving it, and the container at its root is a WAR carrier in this state (read through a
-    read-only source AccessNode AND written through a write-only sink AccessNode). Reduced from
-    HPCAgent-Bench ``daubechies_dwt2d``:
-    ``block = out[:]; out[:, 0:4] = 2*block[:, 0::2] + 3*block[:, 1::2]``.
-    """
+    """Whether moving a fenced view's edges onto its WAR-carrier root could reorder a read past a write."""
     if not isinstance(state.sdfg.arrays.get(view.data), data.View):
         return False
     chain = sdutil.get_all_view_nodes(state, view)
@@ -147,10 +101,7 @@ def _view_fold_breaks_anti_dependence(state: SDFGState, view: nodes.AccessNode) 
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class ArrayElimination(ppl.Pass):
-    """
-    Merges and removes arrays and their corresponding accesses. This includes redundant array copies, unnecessary views,
-    and duplicate access nodes.
-    """
+    """Merge duplicate accesses and eliminate redundant arrays, copies, and views."""
 
     CATEGORY: str = "Simplification"
 
@@ -196,15 +147,7 @@ class ArrayElimination(ppl.Pass):
         return [ap.StateReachability, ap.FindAccessStates]
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> set[str] | None:
-        """
-        Removes redundant arrays and access nodes.
-
-        :param sdfg: The SDFG to modify.
-        :param pipeline_results: If in the context of a ``Pipeline``, a dictionary that is populated with prior Pass
-                                 results as ``{Pass subclass name: returned object from pass}``. If not run in a
-                                 pipeline, an empty dictionary is expected.
-        :return: A set of removed data descriptor names, or None if nothing changed.
-        """
+        """Remove redundant arrays and access nodes, returning the affected descriptor names."""
         result: set[str] = set()
         for sd in sdfg.all_sdfgs_recursive() if self.nested else [sdfg]:
             self._eliminate_in_sdfg(sd, pipeline_results, result)
@@ -220,9 +163,7 @@ class ArrayElimination(ppl.Pass):
             state_order = list(cfg.blockorder_topological_sort(sdfg, recursive=True, ignore_nonstate_blocks=True))
         except KeyError:
             return
-        # The SDFG-wide facts (``SDFG.facts()``, a walk of every interstate edge and descriptor) each redundant-copy
-        # probe resolves are shared by the whole sweep: merging access nodes touches no symbol, descriptor or
-        # interstate edge, and every applied transformation drops them (``_apply_forgetting_facts``).
+        # Applies invalidate the facts shared by probes in this sweep.
         with memoize_facts(sdfg):
             self._eliminate_in_states(sdfg, state_order, access_sets, reachable, result)
 
@@ -307,9 +248,7 @@ class ArrayElimination(ppl.Pass):
         access_nodes: dict[str, list[nodes.AccessNode]],
         condition: Callable[[nodes.AccessNode], bool],
     ):
-        """
-        Merges access nodes that follow the same conditions together to the first access node.
-        """
+        """Merge accesses satisfying ``condition`` into the first matching node."""
         removed_nodes: set[nodes.AccessNode] = set()
         for data_container in access_nodes.keys():
             nodeset = access_nodes[data_container]
@@ -325,19 +264,7 @@ class ArrayElimination(ppl.Pass):
                 if first_node is None:
                     continue
 
-                # For non-transient data containers, refuse to fold separate
-                # source AccessNodes (``in_degree == 0``) when the same
-                # container is ALSO written in this state (some AccessNode
-                # with ``in_degree > 0``). The topological ordering that
-                # keeps each source's downstream reader after the in-state
-                # write is only enforced by the presence of distinct
-                # predecessor-less nodes; folding the sources frees codegen
-                # to reorder a downstream read past the write, and for
-                # non-transient externally-observable storage that reorder
-                # produces a stale value. Symmetric refusal for sink-merge
-                # of a container that is also read in the state. Transients
-                # are skipped because the frontend keeps their reads/writes
-                # threaded through proper dataflow edges.
+                # Merging non-transient accesses can lose their implicit read-before-write order.
                 desc = state.sdfg.arrays.get(data_container)
                 if desc is not None and not desc.transient:
                     if state.in_degree(first_node) == 0 and any(state.in_degree(n) > 0 for n in nodeset):
@@ -345,29 +272,8 @@ class ArrayElimination(ppl.Pass):
                     if state.out_degree(first_node) == 0 and any(state.out_degree(n) > 0 for n in nodeset):
                         continue
 
-                # Sibling-carrier guard: source-merging a read-only container
-                # ``X`` collapses the topological order that kept ``X``'s
-                # distinct source AccessNodes in separate dataflow chains.
-                # When a SIBLING transient ``Y`` has both a read-only source
-                # (``in_degree == 0``) AND a write-only sink (``out_degree
-                # == 0``) in the same state -- i.e. ``Y`` is a per-iteration
-                # carrier with a compute chain reading it and a seed-write
-                # chain writing the next iteration's value -- the
-                # implicit ordering between ``X``'s readers is what kept
-                # ``Y``'s read in the compute chain BEFORE the seed-write.
-                # Folding ``X``'s sources frees codegen to schedule ``Y``'s
-                # seed-write before the compute's read, so the compute reads
-                # the NEW value of ``Y`` instead of the carried old value.
-                # Pinned by TSVC s254/s255 (``a[i] = (b[i] + x) * 0.5; x =
-                # b[i]`` where ``b`` is read-only, ``x`` is the carried
-                # scalar). Symmetric guard for sink-merge.
-                #
-                # The non-transient guard above catches the case where the
-                # CARRIER is the same container as the one being merged
-                # (``acc[c]`` in s243); this guard catches the orthogonal
-                # case where the carrier is a DIFFERENT transient.
-                # Sources that all feed one consumer (the bounds of a dynamic map range) already order every
-                # reader behind all of them, so folding them changes no order.
+                # Distinct readers can indirectly order a sibling carrier's read before its write. A shared consumer
+                # already imposes that order, so only independent consumers need the guard.
                 if state.in_degree(first_node) == 0 and len(nodeset) >= 2:
                     consumers = {e.dst for node in nodeset for e in state.out_edges(node)}
                     if len(consumers) > 1 and _state_has_read_write_sibling_carrier(state, data_container):
@@ -421,9 +327,7 @@ class ArrayElimination(ppl.Pass):
         return removed_nodes
 
     def remove_redundant_views(self, sdfg: SDFG, state: SDFGState, access_nodes: dict[str, list[nodes.AccessNode]]):
-        """
-        Removes access nodes that contain views, which can be represented normally by memlets. For example, slices.
-        """
+        """Remove slice views representable by memlets."""
         removed_nodes: set[nodes.AccessNode] = set()
         xforms = [RemoveSliceView()]
         state_id = state.block_id
@@ -449,11 +353,7 @@ class ArrayElimination(ppl.Pass):
     def remove_redundant_copies(
         self, sdfg: SDFG, state: SDFGState, removable_data: set[str], access_nodes: dict[str, list[nodes.AccessNode]]
     ):
-        """
-        Removes access nodes that represent redundant copies and/or views.
-        """
-        # Every probe resolves the facts at its node, whose SDFG-wide part (``SDFG.facts()``, a walk of every
-        # interstate edge and descriptor) only an apply changes: share it between probes, drop it after each apply.
+        """Remove redundant copies and views."""
         with memoize_facts(sdfg):
             return self._remove_redundant_copies(sdfg, state, removable_data, access_nodes)
 
