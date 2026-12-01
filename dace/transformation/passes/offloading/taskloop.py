@@ -4,7 +4,7 @@ ICON's shape: an ``nblks`` map over one nested SDFG of ``nproma``/``nlev`` maps.
 
 from collections.abc import Callable
 
-from dace import dtypes, symbolic
+from dace import data, dtypes, subsets, symbolic
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.narrowing import as_basic
@@ -83,9 +83,19 @@ def few_iterations_of_large_work(node: nodes.LibraryNode, state: SDFGState) -> b
     )
 
 
+def along_small_axes(subset: subsets.Subset, desc: data.Data, facts: symbolic.Facts) -> bool:
+    """Whether every axis ``subset`` spans more than one element of is a ``SMALL`` axis of ``desc``, and some axis is:
+    an access is in bounds, so a run read from data (ICON's ``start_blk:end_blk``) is no longer than ``nblks``."""
+    lengths = subset.size()
+    if len(lengths) != len(desc.shape):
+        return False
+    spans = [extent for length, extent in zip(lengths, desc.shape) if symbolic.pystr_to_symbolic(length) != 1]
+    return bool(spans) and all(symbolic.is_small(extent, facts) for extent in spans)
+
+
 def small_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
     """Whether ``node`` has an in-kernel lowering and every memlet of it moves a subset, or one of a container, whose
-    size names ``SMALL`` symbols only or is a literal, and some size names one."""
+    size names ``SMALL`` symbols only or is a literal, or a subset along ``SMALL`` axes only, and some size names one."""
     arrays = state.sdfg.arrays
     owned = any(not e.data.is_empty() and has_literal_capacity(arrays[e.data.data]) for e in state.all_edges(node))
     # ``specialize`` becomes a node that has such a lowering
@@ -101,7 +111,7 @@ def small_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
             named = True
             continue
         sizes = [edge.data.subset.num_elements(), desc.total_size]
-        small = [symbolic.is_small(size, facts) for size in sizes]
+        small = [symbolic.is_small(size, facts) for size in sizes] + [along_small_axes(edge.data.subset, desc, facts)]
         if not any(small) and not symbolic.pystr_to_symbolic(sizes[0]).is_number:
             return False
         named = named or any(small)

@@ -198,6 +198,13 @@ def clip_levels(
                         w[k, j] = 0.85 * d[k, j]
 
 
+@dace.program
+def any_over_blocks(m: dace.int32[NB, K], out: dace.int32[K], first: dace.int64, last: dace.int64):
+    """ICON's ``levelmask(jk) = ANY(levmask(i_startblk:i_endblk, jk))``: per level, a run along the ``nblks`` axis."""
+    for k in dace.map[0:K]:
+        out[k] = np.max(m[first:last, k])
+
+
 def canonical_gpu(program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     canonicalize(sdfg, target="gpu")
@@ -356,6 +363,33 @@ def test_a_maximum_folded_outside_the_inner_maps_matches_numpy():
     np.testing.assert_array_equal(cupy.asnumpy(lev), clip.any(axis=1).astype(np.int32))
     np.testing.assert_allclose(cupy.asnumpy(vmax)[0], np.abs(v[clip]).max())
     np.testing.assert_allclose(cupy.asnumpy(w_d), expected_w)
+
+
+def small_block_reduction() -> dace.SDFG:
+    sdfg = any_over_blocks.to_sdfg(simplify=True)
+    sdfg.set_symbol_scale("NB", dace.symbolic.Scale.SMALL)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu")
+    return sdfg
+
+
+# Reproducer: VT's levelmask kernel ran a 256-lane block reduction per level over its two blocks
+def test_a_reduction_along_a_small_axis_is_each_threads_loop():
+    """The run lies along ``NB``: a block of lanes would idle over a handful of elements, so a thread per level folds
+    them itself."""
+    sdfg = small_block_reduction()
+    assert [node.implementation for node in library_nodes(sdfg).values()] == ["pure"]
+    assert not maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
+
+
+@pytest.mark.gpu
+def test_a_reduction_along_a_small_axis_matches_numpy():
+    cupy = pytest.importorskip("cupy")
+    m = np.random.default_rng(3).integers(0, 2, (2, 90)).astype(np.int32)
+    out = cupy.zeros(90, np.int32)
+    small_block_reduction()(m=cupy.asarray(m), out=out, first=0, last=2, K=90, NB=2)
+    np.testing.assert_array_equal(cupy.asnumpy(out), m.max(axis=0))
 
 
 def test_a_per_thread_scratch_read_after_the_inner_map_keeps_one_thread_per_iteration():
@@ -594,6 +628,8 @@ if __name__ == "__main__":
     test_a_body_that_accumulates_outside_the_inner_map_keeps_one_thread_per_iteration()
     test_a_maximum_folded_outside_the_inner_maps_still_tiles_the_kernel()
     test_a_maximum_folded_outside_the_inner_maps_matches_numpy()
+    test_a_reduction_along_a_small_axis_is_each_threads_loop()
+    test_a_reduction_along_a_small_axis_matches_numpy()
     test_a_per_thread_scratch_read_after_the_inner_map_keeps_one_thread_per_iteration()
     test_a_per_thread_buffer_filled_outside_the_inner_map_keeps_one_thread_per_iteration()
     test_a_per_thread_buffer_only_the_inner_map_writes_is_strided_across_the_lanes()
