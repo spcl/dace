@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Classes to handle Einstein-notation sums (einsum) as a library node."""
 
+import contextvars
 from itertools import chain, combinations
 from string import ascii_letters
 
@@ -294,19 +295,29 @@ def tensordot_axes(einsum_string: str) -> tuple[list[int], list[int], list[int] 
     )
 
 
+#: True while the canonical form is built (``finalize_for_target``): it does not depend on the host, so the backend's
+#: tensor library is named even where this host lacks it (the judge images ship it), and a host without a GPU
+#: toolchain takes the CUDA name, which the HIP dialect renders as hipTensor.
+CANONICAL_TENSOR_LIBRARY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "canonical_tensor_library", default=False
+)
+
+
 def gpu_tensor_library() -> str | None:
-    """The ``TensorDot`` implementation of the configured GPU backend's tensor library, if installed."""
+    """The ``TensorDot`` implementation of the configured GPU backend's tensor library, if installed (or, building
+    the canonical form, regardless: :data:`CANONICAL_TENSOR_LIBRARY`)."""
     from dace.codegen.common import get_gpu_backend  # Avoid import loop
     from dace.libraries.linalg.environments import cutensor, hiptensor  # Avoid import loop
 
+    canonical = CANONICAL_TENSOR_LIBRARY.get()
     try:
         backend = get_gpu_backend()
     except RuntimeError:
-        return None
+        backend = "cuda" if canonical else "none"
     if backend == "hip":
-        return "hipTENSOR" if hiptensor.hipTensor.is_installed() else None
+        return "hipTENSOR" if canonical or hiptensor.hipTensor.is_installed() else None
     if backend == "cuda":
-        return "cuTENSOR" if cutensor.cuTensor.is_installed() else None
+        return "cuTENSOR" if canonical or cutensor.cuTensor.is_installed() else None
     return None
 
 

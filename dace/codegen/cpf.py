@@ -638,7 +638,9 @@ BLAS_TYPES: tuple[dtypes.typeclass, ...] = (dtypes.float32, dtypes.float64, dtyp
 
 
 def operands_of_types(node: nodes.LibraryNode, state: SDFGState, types: tuple[dtypes.typeclass, ...]) -> bool:
-    """Whether every operand of ``node`` has one of ``types``."""
+    """Whether every operand of ``node`` has one of ``types``; a node outside ``state`` has none to refuse."""
+    if node not in state.nodes():
+        return True
     return all(
         state.sdfg.arrays[edge.data.data].dtype.base_type in types
         for edge in state.all_edges(node)

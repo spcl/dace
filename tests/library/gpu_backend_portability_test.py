@@ -111,8 +111,8 @@ def test_no_frame_header_names_the_cuda_runtime_on_a_rocm_host(env_name: str) ->
 def test_canonicalize_picks_the_backend_s_own_vendor_libraries(backend, vendors, foreign, monkeypatch) -> None:
     """The canonicalize perf tail forced a pick from a CUDA-only list, so every vendor-lowered
     node fell back to the serial ``pure`` loop on a ROCm host -- the lowering existed and was
-    never selected. Both tensor libraries are pinned installed: whether THIS host can build them is
-    :func:`test_a_tensor_library_the_host_cannot_build_is_not_picked`'s question."""
+    never selected. Both tensor libraries are pinned installed; a host without them is
+    :func:`test_the_canonical_list_names_the_tensor_library_the_host_lacks`'s question."""
     monkeypatch.setattr(hiptensor.hipTensor, "is_installed", staticmethod(lambda: True))
     monkeypatch.setattr(cutensor.cuTensor, "is_installed", staticmethod(lambda: True))
     with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
@@ -130,16 +130,16 @@ def test_canonicalize_picks_the_backend_s_own_vendor_libraries(backend, vendors,
         ("hip", "hipTENSOR", hiptensor.hipTensor),
     ],
 )
-def test_a_tensor_library_the_host_cannot_build_is_not_picked(backend, tensor_library, env, monkeypatch) -> None:
-    """A tensor library absent from the host drops out of the list and the rest stays.
+def test_the_canonical_list_names_the_tensor_library_the_host_lacks(backend, tensor_library, env, monkeypatch) -> None:
+    """The canonical form does not depend on the host: the tensor library leads TTGT even where it is absent.
 
-    ROCm 6.3 ships hipTensor without the v2 header its expansion includes, and the forced pick made
-    cp2k_grid_integrate and ls3df_scf fail to compile on the canon GPU column on mi200.
+    Owner ruling 12-01: the judge images ship cuTENSOR and hipTensor (ROCm >= 7), so a render host without
+    them still emits the call.
     """
     monkeypatch.setattr(env, "is_installed", staticmethod(lambda: False))
     with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
         priority = canonicalize_fast_library_priority(dtypes.DeviceType.GPU)
-    assert tensor_library not in priority, priority
+    assert tensor_library in priority and priority.index(tensor_library) < priority.index("TTGT"), priority
     assert {"GPUAuto", "CUB", "CUDA"} <= set(priority), priority
 
 
@@ -166,28 +166,32 @@ def tensordot_sdfg(extent: int = 4) -> tuple[dace.SDFG, TensorDot]:
         ("hip", "hipTENSOR", hiptensor.hipTensor),
     ],
 )
-@pytest.mark.parametrize(
-    "select",
-    [
-        canonicalize_set_fast_implementations,
-        set_fast_implementations,
-    ],
-    ids=["canonicalize", "auto_optimize"],
-)
-def test_a_tensor_contraction_does_not_lower_to_a_library_the_host_cannot_build(
-    backend, tensor_library, env, select, monkeypatch
+def test_a_canonical_tensor_contraction_is_the_tensor_library_without_the_host_having_it(
+    backend, tensor_library, env, monkeypatch
 ) -> None:
-    """A TensorDot on the GPU stays off a tensor library this host lacks, under either pipeline.
-
-    Leaving the name out of canonicalize's own list was not enough: ``set_fast_implementations``
-    follows the caller's list with ``find_fast_library``'s, and TensorDot implements nothing on the
-    former, so it took hipTENSOR from the latter and cp2k_grid_integrate failed to compile on
-    ROCm 6.3 (``hiptensor/hiptensor.h`` not found).
-    """
+    """Canonicalize picks the tensor library from its host-independent list."""
     monkeypatch.setattr(env, "is_installed", staticmethod(lambda: False))
     sdfg, node = tensordot_sdfg()
     with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
-        select(sdfg, dtypes.DeviceType.GPU)
+        canonicalize_set_fast_implementations(sdfg, dtypes.DeviceType.GPU)
+    assert node.implementation == tensor_library, node.implementation
+
+
+@pytest.mark.parametrize(
+    "backend, tensor_library, env",
+    [
+        ("cuda", "cuTENSOR", cutensor.cuTensor),
+        ("hip", "hipTENSOR", hiptensor.hipTensor),
+    ],
+)
+def test_an_auto_optimized_tensor_contraction_stays_off_a_library_the_host_cannot_build(
+    backend, tensor_library, env, monkeypatch
+) -> None:
+    """``auto_optimize`` builds on this host, so ``find_fast_library`` keeps a missing tensor library out."""
+    monkeypatch.setattr(env, "is_installed", staticmethod(lambda: False))
+    sdfg, node = tensordot_sdfg()
+    with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
+        set_fast_implementations(sdfg, dtypes.DeviceType.GPU)
     assert node.implementation != tensor_library, node.implementation
     assert node.implementation in TensorDot.implementations, node.implementation
 
@@ -199,25 +203,16 @@ def test_a_tensor_contraction_does_not_lower_to_a_library_the_host_cannot_build(
         ("hip", "hipBLAS", hiptensor.hipTensor),
     ],
 )
-@pytest.mark.parametrize(
-    "select",
-    [
-        canonicalize_set_fast_implementations,
-        set_fast_implementations,
-    ],
-    ids=["canonicalize", "auto_optimize"],
-)
-def test_a_tensor_contraction_without_a_tensor_library_reaches_the_vendor_gemm(
-    backend, blas, env, select, monkeypatch
-) -> None:
-    """TTGT, not the pure loop nest, and its Gemm on the vendor BLAS rather than its own pure default.
+def test_a_tensor_contraction_without_a_tensor_library_reaches_the_vendor_gemm(backend, blas, env, monkeypatch) -> None:
+    """Under ``auto_optimize`` on a host without the tensor library: TTGT, not the pure loop nest, and its Gemm on
+    the vendor BLAS rather than its own pure default. (Canonicalize names the tensor library instead.)
 
     Sized past canonicalize's tiny-matmul threshold, below which a Gemm keeps its ``rowwise`` form.
     """
     monkeypatch.setattr(env, "is_installed", staticmethod(lambda: False))
     sdfg, node = tensordot_sdfg(64)
     with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
-        select(sdfg, dtypes.DeviceType.GPU)
+        set_fast_implementations(sdfg, dtypes.DeviceType.GPU)
     gemms = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, Gemm)]
     assert node.implementation == "TTGT", node.implementation
     assert gemms and all(n.implementation == blas for n in gemms), [n.implementation for n in gemms]

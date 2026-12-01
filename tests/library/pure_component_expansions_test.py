@@ -231,6 +231,7 @@ def test_a_duplicate_index_is_flagged_by_the_pure_check():
     assert run_conflict(conflict_sdfg("pure", True), INDICES["a duplicate"]) == 1
 
 
+# Reproducer: TTGT element-type check read edges of a node outside the state, KeyError (fbcd26e340)
 @pytest.mark.parametrize("node_type", [ArgReduce, Scan, ScatterConflictCheck])
 def test_speed_driven_choices_keep_the_cpp_lowerings(node_type):
     node = node_type("node")

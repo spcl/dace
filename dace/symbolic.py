@@ -2309,6 +2309,10 @@ class AND(DaceFunction):
 
 
 class IfExpr(DaceFunction):
+    # A value, never an operator. SymPy's default asks every argument, and a relational predicate answers None:
+    # ``-(a + IfExpr(x >= t, ...))`` then read as non-real, and comparing it raised ``TypeError``
+    is_commutative = True
+
     @classmethod
     def eval(cls, x, y, z):
         """
@@ -2379,6 +2383,8 @@ class ITE(DaceFunction):
     :class:`~dace.transformation.passes.vectorization.lower_ite_to_fp_factor.LowerITEToFpFactor`
     rewrites them to the FP-factor form when the vectorizer asks.
     """
+
+    is_commutative = True  # a value, as :class:`IfExpr`
 
     nargs = 3
 

@@ -122,11 +122,18 @@ def score_indexed_strides(edges, sdfg, var_names) -> dict[str, tuple[object, obj
               over all accesses (repeated contiguous accesses weigh more);
               ``abs_offset_sum`` accumulates the absolute constant offsets.
     """
+    return score_accesses(access_begins(edges, sdfg), var_names)
+
+
+def score_accesses(accesses, var_names) -> dict[str, tuple[object, object, object]]:
+    """:func:`score_indexed_strides` over ``(descriptor, memlet, begins)`` accesses (:func:`access_begins`). A test that
+    compares two variables on ONE access scores the accesses one at a time: an edge into a nested SDFG stands for every
+    access of its body."""
     var_set = set(var_names)
     min_stride: dict[str, object] = dict.fromkeys(var_set, NO_HOME_SCORE)
     total_stride: dict[str, object] = dict.fromkeys(var_set, sympy.S.Zero)
     offset_sum: dict[str, object] = dict.fromkeys(var_set, sympy.S.Zero)
-    for desc, memlet, begins in access_begins(edges, sdfg):
+    for desc, memlet, begins in accesses:
         for index_expr, stride in zip(begins, desc.strides):
             # The expression may carry the map parameter as a plain sympy
             # ``Symbol`` while ``pystr_to_symbolic`` returns a DaCe ``symbol``.
