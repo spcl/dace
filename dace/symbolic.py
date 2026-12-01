@@ -2321,6 +2321,8 @@ class IfExpr(DaceFunction):
         """
         if x.is_Boolean:
             return y if x else z
+        if y == z:
+            return y
 
     def _eval_is_real(self):
         if self.args[1].is_real is True and self.args[2].is_real is True:
