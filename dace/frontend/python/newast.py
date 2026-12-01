@@ -1220,7 +1220,7 @@ class DefinedNames(collections.abc.Mapping):
         sdfg_name = pv.variables.get(name)
         if sdfg_name in pv.sdfg.symbols:
             return pv.sdfg.symbols[sdfg_name]
-        if "." in name and name in arrays and name in pv.variables.values():
+        if isinstance(name, str) and "." in name and name in arrays and name in pv.variables.values():
             return arrays[name]
         if sdfg_name in arrays:
             return arrays[sdfg_name]
@@ -1349,6 +1349,7 @@ class ProgramVisitor(ExtNodeVisitor):
         #: and so had to materialize. A read of one is fine; a write through it cannot reach
         #: the source, and dropping that write silently is the quieter of the two miscompiles.
         self.detached_reshapes: dict[str, str] = {}
+        self.size_symbols: list[str] = []  # Symbols read from a size-1 descriptor on an interstate edge
         self.nested_closure_arrays: dict[str, tuple[Any, data.Data]] = {}
         self.annotated_types: dict[str, data.Data] = annotated_types or {}
 
@@ -1522,6 +1523,9 @@ class ProgramVisitor(ExtNodeVisitor):
         for arrname, arr in self.sdfg.arrays.items():
             # Return values become non-transient (accessible by the outside)
             if arrname.startswith("__return"):
+                # The caller sizes a return value before the interstate edge assigning the symbol runs
+                if any(str(s) in self.size_symbols for s in arr.free_symbols):
+                    raise DaceSyntaxError(self, self.program_ast, f"Data-dependent shape {arr.shape} is not allowed.")
                 arr.transient = False
                 self.outputs[arrname] = (None, Memlet.from_array(arrname, arr), [])
 
@@ -3463,7 +3467,9 @@ class ProgramVisitor(ExtNodeVisitor):
                     defer_extent_equalities(self.sdfg, unproven)
                     unproven = []
 
-                if indirect_indices or boolarr or len(ssize) != len(osize) or unproven or op:
+                # A copy cannot convert: a tasklet casts each element, as numpy does
+                converts = self.sdfg.arrays[target_name].dtype != self.sdfg.arrays[op_name].dtype
+                if indirect_indices or boolarr or len(ssize) != len(osize) or unproven or op or converts:
                     # NumPy strips leading size-1 axes off a stored value (``a[:, 0:1, :] = b`` with ``b`` of shape
                     # ``(1, 1, n)``); the stripped axes are read at their start
                     op_size = op_subset.size()
@@ -6354,12 +6360,8 @@ class ProgramVisitor(ExtNodeVisitor):
         # We also check the type of the slice attribute of the node
         # in order to distinguish between A[0] and A[0:1], which are semantically different in numpy
         # (the former is an index, the latter is a slice).
-        # We also check the type of the slice attribute of the node
-        # in order to distinguish between A[0] and A[0:1], which are semantically different in numpy
-        # (the former is an index, the latter is a slice).
         # A[1:2, 1:2] has index-shaped ranges but non-empty slice_dims forces the slice path (stays 2-D).
         is_index = range_is_index(expr.subset) and not isinstance(node.slice, ast.Slice) and not expr.slice_dims
-        other_subset = copy.deepcopy(expr.subset)
         other_subset = copy.deepcopy(expr.subset)
         strides = list(arrobj.strides)
 
@@ -6371,15 +6373,9 @@ class ProgramVisitor(ExtNodeVisitor):
             for i in new_axes:
                 strides.insert(i, 1)
         length = len(other_subset)
-        # Squeeze only scalar-index dims; a length-1 slice keeps its axis. Shift slice_dims past inserted new axes.
-        keep = set(new_axes)
-        for dim in expr.slice_dims or []:
-            shifted = dim
-            for inserted in sorted(new_axes):
-                if inserted <= shifted:
-                    shifted += 1
-            keep.add(shifted)
-        nsqz = other_subset.squeeze(ignore_indices=sorted(keep))
+        # Squeeze only scalar-index dims; a length-1 slice keeps its axis. slice_dims count the axes before new_axes.
+        subset_axes = [i for i in range(length) if i not in new_axes]
+        nsqz = other_subset.squeeze(ignore_indices=new_axes + [subset_axes[dim] for dim in expr.slice_dims])
         sqz = [i for i in range(length) if i not in nsqz]
         for i in reversed(sqz):
             strides.pop(i)
@@ -6667,9 +6663,19 @@ class ProgramVisitor(ExtNodeVisitor):
             while isinstance(region, FunctionCallRegion):
                 region = region.parent_graph
             self.shape_promotions[scalar] = (sym, region)
+        if version and key is None:
+            self.size_symbols.append(str(sym))
         edge = state.parent_graph.in_edges(state)[0]
-        # A Scalar reads by name; a size-1 array needs the subscript, or the assignment takes its pointer.
-        rhs = scalar if isinstance(desc, data.Scalar) else f"{scalar}[{', '.join(['0'] * len(desc.shape))}]"
+        # A Scalar reads by name; a size-1 array needs the subscript, or the assignment takes its pointer. Only an
+        # access node binds a view, so an edge reads the array behind it.
+        rhs = scalar
+        if not isinstance(desc, data.Scalar):
+            subset = subsets.Range([(0, 0, 1)] * len(desc.shape))
+            source = scalar
+            while source in self.views:
+                source, memlet = self.views[source]
+                subset = memlet.subset.compose(subset)
+            rhs = f"{source}[{', '.join(map(str, subset.min_element()))}]"
         edge.data.assignments = {str(sym): rhs}
         # One read that may see another value (a loop iteration after a rebind) spoils the symbol for good.
         known = self.symbolic_scalar_values.get(scalar)

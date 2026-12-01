@@ -408,7 +408,7 @@ class ExpandReducePureSequentialDim(pm.ExpandTransformation):
         )
 
         # Add identity tasklet for reduction
-        t = nstate.add_tasklet("identity", {_ACC: None, _IN: None}, {_OUT}, f"{_OUT} = {_IN}")
+        t = nstate.add_tasklet("identity", {_ACC: None, _IN: None}, {_OUT: None}, f"{_OUT} = {_IN}")
 
         # Connect everything
         r = nstate.add_read("_in")
@@ -1824,7 +1824,9 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                     "__o_out = __b_in",
                 )
             else:
-                id = nstate.add_tasklet("identity", {"__a_in": None, "__b_in": None}, {"__o_out"}, "__o_out = __b_in")
+                id = nstate.add_tasklet(
+                    "identity", {"__a_in": None, "__b_in": None}, {"__o_out": None}, "__o_out = __b_in"
+                )
 
             if vectorize:
                 # add a vec_reduce tasklet
@@ -2039,10 +2041,12 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                     schedule=dtypes.ScheduleType.Sequential,
                 )
 
-            id = real_state.add_tasklet("identity", {"__a_in": None, "__b_in": None}, {"__o_out"}, "__o_out = __b_in")
+            id = real_state.add_tasklet(
+                "identity", {"__a_in": None, "__b_in": None}, {"__o_out": None}, "__o_out = __b_in"
+            )
             # tasklet for reducing partial results to shared memory
             id_smem = real_state.add_tasklet(
-                "identity_smem", {"__a_in": None, "__b_in": None}, {"__o_out"}, "__o_out = __b_in"
+                "identity_smem", {"__a_in": None, "__b_in": None}, {"__o_out": None}, "__o_out = __b_in"
             )
 
             # Connect everything
