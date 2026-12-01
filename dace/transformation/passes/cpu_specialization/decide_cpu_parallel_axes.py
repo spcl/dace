@@ -687,6 +687,9 @@ def stripe_inside_reduced_axes(
             save=False,
         )
         inner = next(e.dst for e in state.out_edges(entry) if isinstance(e.dst, nodes.MapEntry))
+        # The strip-mined map is the tile loop (``Sequential``), the stripes map unscheduled: both take ``schedule``
+        # below, and MapCollapse joins only equal schedules
+        entry.map.schedule = stripes.map.schedule
         stripes, _ = MapCollapse.apply_to(sdfg, outer_map_entry=stripes, inner_map_entry=entry, save=False)
     stripes.map.schedule = schedule
     stripes.map.collapse = len(indexing)

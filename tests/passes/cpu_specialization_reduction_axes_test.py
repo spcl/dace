@@ -228,6 +228,34 @@ def test_a_contiguous_indexing_axis_is_shared_out_in_stripes_walked_inside_the_r
     np.testing.assert_allclose(m, np.abs(h).max(axis=0))
 
 
+# Reproducer: the stripes map and the striped map took different schedules, so their collapse refused and the pass
+# raised (gather_columns, a fold over t collapsed with its j and i maps on every target since c7debe6ca8)
+def test_stripes_beside_a_second_indexing_axis_collapse_with_it():
+    """``out[j, i] += h[t, j, i]`` over ``(t, j, i)``: ``j`` and ``i`` index the write, ``i`` contiguous. ``i`` is
+    cut into stripes, which collapse with ``j`` into the shared-out map around the walk over ``t``."""
+    sdfg = dace.SDFG("cpu_reduction_axes_stripes_and_rows")
+    sdfg.add_symbol(symbolic.NUM_THREADS_SYMBOL, dace.int64)
+    sdfg.add_array("h", [2, N, 3 * N], dace.float64)
+    sdfg.add_array("out", [N, 3 * N], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "fold",
+        {"t": "0:2", "j": f"0:{N}", "i": f"0:{3 * N}"},
+        {"v": dace.Memlet("h[t, j, i]")},
+        "o = v",
+        {"o": dace.Memlet("out[j, i]", wcr="lambda x, y: x + y")},
+        schedule=dtypes.ScheduleType.CPU_Multicore,
+        external_edges=True,
+    )
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
+    entries = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
+    shared = [e for e in entries if e.map.schedule == dtypes.ScheduleType.CPU_Multicore]
+    assert len(shared) == 1 and len(shared[0].map.params) == 2, [(e.map.params, e.map.schedule) for e in entries]
+    h = np.random.default_rng(12).standard_normal((2, N, 3 * N))
+    out = np.zeros((N, 3 * N))
+    sdfg(h=h, out=out)
+    np.testing.assert_allclose(out, h.sum(axis=0))
+
+
 npoints, dim, nclusters, niter = (
     dace.symbol(name, dace.int64, positive=True) for name in ("npoints", "dim", "nclusters", "niter")
 )
@@ -379,3 +407,4 @@ if __name__ == "__main__":
     test_a_column_sum_beside_a_row_read_is_striped_along_the_columns()
     test_a_guarded_fold_inside_the_column_stripes_needs_no_atomic()
     test_only_an_element_per_iteration_counts_as_owned()
+    test_stripes_beside_a_second_indexing_axis_collapse_with_it()
