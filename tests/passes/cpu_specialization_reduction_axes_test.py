@@ -196,6 +196,21 @@ def test_an_output_the_reduced_walk_reads_keeps_accumulating_in_memory():
     assert not [n for n, d in sdfg.arrays.items() if d.transient and d.storage == dtypes.StorageType.Register]
 
 
+def versions(sdfg: dace.SDFG) -> dict[str, list[tuple[list[str], dtypes.ScheduleType]]]:
+    """The maps of each version :meth:`DecideCpuParallelAxes.version_stripes` made, outermost first."""
+    found: dict[str, list[tuple[list[str], dtypes.ScheduleType]]] = {}
+    for node, state in sdfg.all_nodes_recursive():
+        if isinstance(node, nodes.MapEntry) and state.parent_graph.label in ("stripes", "per_thread_copies"):
+            depth = len([e for e in [state.entry_node(node)] if e is not None])
+            found.setdefault(state.parent_graph.label, []).append((depth, node.map.params, node.map.schedule))
+    return {
+        label: [(params, schedule) for _, params, schedule in sorted(maps, key=lambda m: m[0])]
+        for label, maps in found.items()
+    }
+
+
+# The stripes pay only when the indexing axis is long: the shape is versioned on the stripe count, the other version
+# sharing out the reduced axis with a copy of the output per thread (kmeans' clusters, a short axis)
 def test_a_contiguous_indexing_axis_is_shared_out_in_stripes_walked_inside_the_reduced_axis():
     """rayleigh_ritz_rotation's column argmax: ``m[j] = max_i |h[i, j]|`` shares out ``j``, the contiguous axis.
     Whole, each thread walks one column down ``i`` at stride ``N``; in stripes of ``j`` it walks ``i`` outside and
@@ -213,14 +228,16 @@ def test_a_contiguous_indexing_axis_is_shared_out_in_stripes_walked_inside_the_r
         schedule=dtypes.ScheduleType.CPU_Multicore,
         external_edges=True,
     )
+    # As canonicalize leaves it: a fold into a whole small array may take OpenMP's array reduction
+    sdfg.openmp_array_reductions = True
     assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
-    entries = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
-    schedules = sorted((len(e.map.params), e.map.schedule) for e in entries)
-    assert schedules == [(1, dtypes.ScheduleType.CPU_Multicore), (2, dtypes.ScheduleType.Sequential)], schedules
-    inner = next(e for e in entries if e.map.schedule == dtypes.ScheduleType.Sequential)
-    assert inner.map.params == ["i", "j"], inner.map.params
+    assert versions(sdfg) == {
+        "stripes": [(["tile_j"], dtypes.ScheduleType.CPU_Multicore), (["i", "j"], dtypes.ScheduleType.Sequential)],
+        "per_thread_copies": [(["i"], dtypes.ScheduleType.CPU_Multicore), (["j"], dtypes.ScheduleType.Sequential)],
+    }, versions(sdfg)
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
-    assert "atomic" not in code, "each stripe is one iteration's own"
+    assert "atomic" not in code, "each stripe is one iteration's own, and each thread folds into its own copy"
+    assert "reduction(max:m[0:192])" in code, code
 
     h = np.random.default_rng(11).standard_normal((N, 3 * N))
     m = np.zeros(3 * N)
@@ -335,12 +352,11 @@ def test_a_column_sum_beside_a_row_read_is_striped_along_the_columns():
         and any(e.data.data == "counts" and e.data.wcr is not None for e in owner.in_edges(owner.exit_node(node)))
     ]
     assert folds, "counts is folded into one cluster at a time inside a map"
-    for node, owner in folds:
-        outer = owner.entry_node(node)
-        assert outer.map.schedule == dtypes.ScheduleType.CPU_Multicore, (
-            "the points are shared out and every thread walks whole rows of onehot, no column"
-        )
-        assert outer.map.range.size() == [npoints], outer.map.range
+    # Collapsed to [points, clusters], the fold is versioned on the stripe count: with a few clusters the points are
+    # shared out, every thread walking whole rows of onehot into its own copy of counts
+    shared = [owner.entry_node(node) for node, owner in folds if owner.parent_graph.label == "per_thread_copies"]
+    assert len(shared) == 1 and shared[0].map.schedule == dtypes.ScheduleType.CPU_Multicore, folds
+    assert shared[0].map.range.size() == [npoints], shared[0].map.range
 
     rng = np.random.default_rng(20261130)
     X, centroids = rng.random((300, 5)), rng.random((4, 5))
