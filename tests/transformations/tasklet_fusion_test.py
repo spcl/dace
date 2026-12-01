@@ -318,8 +318,8 @@ def test_transient_in_different_state():
     assert not applied
 
 
-def test_external_empty_inputs_survive_fusion():
-    sdfg = dace.SDFG("tasklet_fusion_external_empty_inputs")
+def make_fusion_ordering_sdfg(token_dependencies: bool):
+    sdfg = dace.SDFG("tasklet_fusion_ordering")
     sdfg.add_array("A", (1,), datatype)
     sdfg.add_array("B", (1,), datatype)
     sdfg.add_array("tmp", (1,), datatype, transient=True)
@@ -329,38 +329,69 @@ def test_external_empty_inputs_survive_fusion():
     b = state.add_write("B")
     tmp = state.add_access("tmp")
     ordering = state.add_write("ordering")
-    t1 = state.add_tasklet("first", {"a": datatype}, {"tmp": datatype}, "tmp = a + 1")
+    t1 = state.add_tasklet("first", {"a": datatype}, {"tmp_out": datatype}, "tmp_out = a + 1")
     t2 = state.add_tasklet("second", {"value": datatype}, {"b": datatype}, "b = value * 2")
     state.add_edge(a, None, t1, "a", dace.Memlet("A[0]"))
-    state.add_edge(t1, "tmp", tmp, None, dace.Memlet("tmp[0]"))
+    state.add_edge(t1, "tmp_out", tmp, None, dace.Memlet("tmp[0]"))
     state.add_edge(tmp, None, t2, "value", dace.Memlet("tmp[0]"))
     state.add_edge(t2, "b", b, None, dace.Memlet("B[0]"))
     dependencies = []
+    tokens = []
     for i, target in enumerate((t1, t2, t2)):
         dependency = state.add_tasklet(f"order{i}", {}, {"out": datatype}, f"out = {i}")
         dependencies.append(dependency)
         state.add_edge(dependency, "out", ordering, None, dace.Memlet(f"ordering[{i}]"))
-        state.add_edge(dependency, None, target, None, dace.Memlet())
+        if token_dependencies:
+            tokens.append(state.add_dependency(dependency, target))
+        else:
+            state.add_edge(dependency, None, target, None, dace.Memlet())
+    return sdfg, state, dependencies, tokens
 
-    with pytest.warns(FutureWarning, match="use a Token"):
-        assert sdfg.apply_transformations(TaskletFusion) == 1
 
+def check_fused_ordering_sdfg(sdfg, state, dependencies):
+    assert sdfg.apply_transformations(TaskletFusion) == 1
     fused = next(
         node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet) and node.label == "first_fused_second"
     )
     assert len([node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet)]) == 4
-    assert tmp not in state.nodes()
     assert "value" not in fused.in_connectors
-    empty_inputs = [edge for edge in state.in_edges(fused) if edge.data.is_empty()]
-    assert [edge.src for edge in empty_inputs] == dependencies
-    assert all(edge.dst_conn is None for edge in empty_inputs)
     A = np.array([2], dtype=np_datatype)
     B = np.empty(1, dtype=np_datatype)
     ordering_values = np.empty(3, dtype=np_datatype)
-    with pytest.warns(FutureWarning, match="use a Token"):
-        sdfg(A=A, B=B, ordering=ordering_values)
+    sdfg(A=A, B=B, ordering=ordering_values)
     assert np.allclose(B, [6])
     assert np.allclose(ordering_values, [0, 1, 2])
+    return fused
+
+
+def test_legacy_empty_inputs_become_token_pairs():
+    sdfg, state, dependencies, _ = make_fusion_ordering_sdfg(False)
+
+    fused = check_fused_ordering_sdfg(sdfg, state, dependencies)
+
+    tokens = [node for node in state.data_nodes() if isinstance(sdfg.arrays[node.data], dace.data.NonMaterial)]
+    assert len(tokens) == 3
+    for dependency in dependencies:
+        assert sum(state.in_edges(token)[0].src is dependency and state.out_edges(token)[0].dst is fused for token in tokens) == 1
+    assert not any(edge.data.is_empty() for edge in state.in_edges(fused))
+
+
+def test_existing_token_pairs_survive_fusion():
+    sdfg, state, dependencies, tokens = make_fusion_ordering_sdfg(True)
+    for index, token in enumerate(tokens):
+        edge = state.out_edges(token)[0]
+        connector = f"ordering_{index}"
+        edge.dst.add_in_connector(connector, datatype)
+        edge.dst_conn = connector
+    sdfg.validate()
+
+    fused = check_fused_ordering_sdfg(sdfg, state, dependencies)
+
+    for dependency, token in zip(dependencies, tokens):
+        assert token in state.nodes()
+        assert token.data in sdfg.arrays
+        assert state.in_edges(token)[0].src is dependency
+        assert state.out_edges(token)[0].dst is fused
 
 
 def test_additional_intermediate_producer_prevents_fusion():
@@ -374,7 +405,7 @@ def test_additional_intermediate_producer_prevents_fusion():
     consumer = state.add_tasklet("consumer", {"value": datatype}, {"b": datatype}, "b = value * 2")
     for producer in producers:
         state.add_edge(producer, "out", tmp, None, dace.Memlet("tmp[0]"))
-    state.add_edge(producers[0], None, producers[1], None, dace.Memlet())
+    state.add_dependency(producers[0], producers[1])
     state.add_edge(tmp, None, consumer, "value", dace.Memlet("tmp[0]"))
     state.add_edge(consumer, "b", b, None, dace.Memlet("B[0]"))
 
@@ -383,8 +414,7 @@ def test_additional_intermediate_producer_prevents_fusion():
     assert producers[1] in state.nodes()
     assert consumer in state.nodes()
     B = np.empty(1, dtype=np_datatype)
-    with pytest.warns(FutureWarning, match="use a Token"):
-        sdfg(B=B)
+    sdfg(B=B)
     assert np.allclose(B, [4])
 
 
@@ -399,5 +429,6 @@ if __name__ == "__main__":
     test_none_connector()
     test_intermediate_transients()
     test_transient_in_different_state()
-    test_external_empty_inputs_survive_fusion()
+    test_legacy_empty_inputs_become_token_pairs()
+    test_existing_token_pairs_survive_fusion()
     test_additional_intermediate_producer_prevents_fusion()

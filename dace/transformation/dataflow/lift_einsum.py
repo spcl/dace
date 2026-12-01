@@ -1,4 +1,4 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
 
 import ast
 
@@ -170,4 +170,4 @@ class LiftEinsum(xf.SingleStateTransformation):
             state.add_edge(einsum, connectors[e.src_conn], e.dst, e.dst_conn, e.data)
 
         # Remove old scope
-        state.remove_nodes_and_edges_from(scope.nodes())
+        state.remove_nodes_from(scope.nodes())

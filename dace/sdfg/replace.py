@@ -282,10 +282,6 @@ def replace_properties_dict(
         elif isinstance(propclass, properties.DataProperty):
             if propval in repl:
                 setattr(node, pname, repl[propval])
-        elif isinstance(node, data.Token) and pname == "of" and propval in repl:
-            new_name = repl[propval]
-            if dtypes.validate_name(new_name):
-                node.of = new_name
         elif isinstance(propclass, properties.RangeProperty):
             # A Range is mutable: substitute in place, which keeps its tile sizes.
             propval.replace(symrepl)
@@ -328,10 +324,6 @@ def replace_datadesc_names(sdfg: "dace.SDFG", repl: dict[str, str]):
             if aname in sdfg.constants_prop:
                 sdfg.constants_prop[repl[aname]] = sdfg.constants_prop[aname]
                 del sdfg.constants_prop[aname]
-
-    for desc in sdfg.arrays.values():
-        if isinstance(desc, data.Token) and desc.of in repl and dtypes.validate_name(repl[desc.of]):
-            desc.of = repl[desc.of]
 
     for cf in sdfg.all_control_flow_regions():
         # Replace in interstate edges

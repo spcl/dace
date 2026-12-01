@@ -12,7 +12,7 @@ def test_remove_node_with_a_stale_start_block_index():
     third = sdfg.add_state_after(second, "third")
     sdfg._start_block = 7
 
-    sdfg.remove_node_and_edges(third)
+    sdfg.remove_node(third)
 
     assert sdfg.start_block is first
     sdfg.validate()

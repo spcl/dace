@@ -215,7 +215,7 @@ class GPUPersistentKernel(SubgraphTransformation):
 
         # remove the now nested nodes from the outer sdfg and make sure the
         # launch state is properly connected to remaining states
-        sdfg.remove_nodes_and_edges_from(subgraph.nodes())
+        sdfg.remove_nodes_from(subgraph.nodes())
         other_states = sdfg.nodes()
 
         if entry_state_out is not None and len(sdfg.edges_between(entry_state_out, launch_state)) == 0:

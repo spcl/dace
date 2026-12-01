@@ -129,7 +129,7 @@ def test_nonblocking_alltoall_alltoallv_bcast():
     # In place: the output is the input
     for edge in list(start.in_edges(bcast)):
         if edge.dst_conn == "_inbuffer":
-            start.remove_node_and_edges(edge.src)
+            start.remove_node(edge.src)
             start.add_edge(start.add_read("outbuf"), None, bcast, "_inbuffer", Memlet("outbuf[0:n]"))
     del sdfg.arrays["inbuf"]
     bcast_program = _compile_in_turn(sdfg)
@@ -161,7 +161,7 @@ def test_nonblocking_restrictions():
     start = sdfg.start_state
     node = next(node for node in start.nodes() if isinstance(node, comm.Allreduce))
     for edge in list(start.in_edges(node)):
-        start.remove_node_and_edges(edge.src)
+        start.remove_node(edge.src)
     start.add_edge(start.add_read("matrix"), None, node, "_inbuffer", Memlet("matrix[0:n, 0]"))
     with pytest.raises(ValueError, match="contiguous"):
         sdfg.expand_library_nodes()
@@ -170,7 +170,7 @@ def test_nonblocking_restrictions():
     start = sdfg.start_state
     for node in list(start.nodes()):
         if isinstance(node, dace.nodes.AccessNode) and node.data == "request":
-            start.remove_node(node, preserve_dependencies=False)
+            start.remove_node(node)
     with pytest.raises(ValueError, match="no _request output"):
         sdfg.expand_library_nodes()
 
@@ -185,7 +185,7 @@ def test_nonblocking_nccl_packs_strided_buffers():
     sdfg.add_array("matrix", ["n", "n"], dace.float64, storage=gpu)
     start = sdfg.start_state
     for edge in list(start.in_edges(node)):
-        start.remove_node_and_edges(edge.src)
+        start.remove_node(edge.src)
     start.add_edge(start.add_read("matrix"), None, node, "_inbuffer", Memlet("matrix[0:n, 0]"))
     code = _expanded_code(sdfg)
     assert "ncclAllReduce(" in code

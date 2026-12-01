@@ -1,4 +1,4 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 from collections import defaultdict
 from typing import Any
@@ -184,8 +184,7 @@ class ReferenceToView(ppl.Pass):
                 for e in edges_to_remove:
                     state.remove_memlet_path(e)
                 for n in nodes_to_remove:
-                    if n in state.nodes() and not isinstance(n, (nodes.EntryNode, nodes.ExitNode)):
-                        state.remove_node(n)
+                    state.remove_node(n)
                 for e in edges_to_add:
                     if len(state.edges_between(e[0], e[2])) == 0:
                         state.add_edge(*e)

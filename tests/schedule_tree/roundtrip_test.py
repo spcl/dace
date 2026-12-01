@@ -815,7 +815,7 @@ def test_reference_set_from_tasklet():
     _write_tasklet(state, "out = inp + 1", {"inp": "ref[0]"}, "B[0]")
     # Reuse the reference access node for the read
     read_edge = next(e for e in state.edges() if e.dst_conn == "inp")
-    state.remove_node_and_edges(read_edge.src)
+    state.remove_node(read_edge.src)
     state.add_edge(ref, None, read_edge.dst, "inp", dace.Memlet("ref[0]"))
 
     new_sdfg = _roundtrip_and_compare(sdfg, tn.RefSetNode, dict(A=np.random.rand(20), B=np.zeros(1)))

@@ -1,4 +1,4 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
 from scipy import ndimage
 
@@ -122,7 +122,7 @@ def test_constant_transient_double_nested_scalar():
 
     # modify cst to be a dace constant: the python frontend adds an assignment tasklet
     assign_state = sdfg.node(0)
-    sdfg.remove_node_and_edges(assign_state)
+    sdfg.remove_node(assign_state)
 
     sdfg.add_constant("cst", 1.0, sdfg.arrays["cst"])
 

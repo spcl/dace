@@ -523,10 +523,16 @@ def nest_state_subgraph(
     # Preserve ordering across the subgraph boundary even when data edges also connect the nested SDFG.
     for edge in inputs:
         if edge.data.data is None:
-            state.add_edge(edge.src, edge.src_conn, nested_sdfg, None, copy.deepcopy(edge.data))
+            if isinstance(edge.src, nodes.CodeNode):
+                state.add_dependency(edge.src, nested_sdfg)
+            else:
+                state.add_edge(edge.src, edge.src_conn, nested_sdfg, None, copy.deepcopy(edge.data))
     for edge in outputs:
         if edge.data.data is None:
-            state.add_edge(nested_sdfg, None, edge.dst, edge.dst_conn, copy.deepcopy(edge.data))
+            if isinstance(edge.dst, nodes.CodeNode):
+                state.add_dependency(nested_sdfg, edge.dst)
+            else:
+                state.add_edge(nested_sdfg, None, edge.dst, edge.dst_conn, copy.deepcopy(edge.data))
 
     # Remove subgraph nodes from graph
     state.remove_nodes_and_edges_from(subgraph.nodes())

@@ -194,7 +194,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             graph.add_edge(ie.src, body, ie.data)
         for oe in graph.out_edges(self.loop):
             graph.add_edge(body, oe.dst, oe.data)
-        graph.remove_node_and_edges(self.loop)
+        graph.remove_node(self.loop)
 
         if itervar in nsdfg.symbol_mapping:
             del nsdfg.symbol_mapping[itervar]

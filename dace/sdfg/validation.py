@@ -262,6 +262,7 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
     """
     # Avoid import loop
     from dace import data as dt
+    from dace.sdfg import nodes as nd
     from dace.sdfg.scope import is_devicelevel_gpu
     from dace.sdfg.state import ConditionalBlock
 
@@ -364,21 +365,6 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
                 )
             references.add(id(desc))
 
-            if isinstance(desc, dt.Token) and desc.of is not None:
-                target = sdfg.arrays.get(desc.of)
-                if target is None:
-                    raise InvalidSDFGError(
-                        f'Token "{name}" orders unknown data container "{desc.of}"',
-                        sdfg,
-                        None,
-                    )
-                if isinstance(target, dt.NonMaterial):
-                    raise InvalidSDFGError(
-                        f'Token "{name}" cannot order non-materialized container "{desc.of}"',
-                        sdfg,
-                        None,
-                    )
-
             # Check for UndefinedSymbol in transient data shape (needed for memory allocation)
             if desc.transient:
                 # Check dimensions
@@ -438,6 +424,20 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
                     sdfg,
                     None,
                 )
+
+        token_nodes: dict[str, nd.AccessNode] = {}
+        for state in sdfg.states():
+            for node in state.data_nodes():
+                if not isinstance(sdfg.arrays[node.data], dt.NonMaterial):
+                    continue
+                if node.data in token_nodes:
+                    raise InvalidSDFGNodeError(
+                        f'Token "{node.data}" is reused; create a fresh token for every dependency pair',
+                        state.parent_graph,
+                        state.parent_graph.node_id(state),
+                        state.node_id(node),
+                    )
+                token_nodes[node.data] = node
 
         # Check if SDFG is located within a GPU kernel
         context["in_gpu"] = is_devicelevel_gpu(sdfg, None, None)
@@ -537,8 +537,8 @@ def _is_scalar(edge: "gr.MultiConnectorEdge[Memlet]", memlet_path: list["gr.Mult
 
 def _validate_memlet_tree_roots(state: "dace.sdfg.SDFGState", state_id: int):
     """
-    Checks that every non-empty memlet tree is rooted at an AccessNode, and that an empty memlet between two code
-    nodes uses no connector.
+    Checks that every non-empty memlet tree is rooted at an AccessNode, and that no semantic code-to-code ordering
+    uses an empty memlet.
 
     :param state: The state to check.
     :param state_id: The index of the state, for error reporting.
@@ -573,67 +573,58 @@ def _validate_memlet_tree_roots(state: "dace.sdfg.SDFGState", state_id: int):
             )
 
 
-def token_write_dominates_state(state: "dace.sdfg.SDFGState", token_name: str) -> bool:
-    from dace.sdfg import utils as sdutil
-    from dace.sdfg.state import SDFGState
-
-    current = state
-    region = state.parent_graph
-    while region is not None:
-        dominators = sdutil.immediate_dominators(region.nx, region.start_block)
-        while current in dominators:
-            predecessor = dominators[current]
-            if predecessor is current:
-                break
-            if isinstance(predecessor, SDFGState):
-                for token_node in predecessor.data_nodes():
-                    if token_node.data != token_name:
-                        continue
-                    if any(edge.data.data == token_name for edge in predecessor.in_edges(token_node)):
-                        return True
-            current = predecessor
-        current = region
-        region = region.parent_graph
-    return False
-
-
 def validate_token_memlets(
     sdfg: "dace.sdfg.SDFG",
     state: "dace.sdfg.SDFGState",
     state_id: int,
 ) -> None:
-    """Validates token memlets and their local write-before-read ordering."""
+    """Validates the local write/read pair represented by each token.
+
+    :param sdfg: SDFG that owns the token descriptors.
+    :param state: Dataflow state to validate.
+    :param state_id: Index of the state, for error reporting.
+    :raises InvalidSDFGNodeError: If a token does not form a local producer/consumer pair.
+    :raises InvalidSDFGEdgeError: If a token memlet has invalid indexing or semantics.
+    """
     from dace import data as dt
     from dace import subsets as sbs
     from dace.sdfg import nodes as nd
-    from dace.sdfg import utils as sdutil
+    from dace.sdfg.state import StateSubgraphView  # Avoid import loop
 
     token_names = {name: None for name, desc in sdfg.arrays.items() if isinstance(desc, dt.NonMaterial)}
     token_nodes = [node for node in state.nodes() if isinstance(node, nd.AccessNode) and node.data in token_names]
-    writes = {node: None for node in token_nodes if any(edge.data.data == node.data for edge in state.in_edges(node))}
-    reads = [node for node in token_nodes if any(edge.data.data == node.data for edge in state.out_edges(node))]
-
-    if reads:
-        virtual_root = object()
-        graph = nx.DiGraph()
-        graph.add_nodes_from(state.nodes())
-        graph.add_edges_from((edge.src, edge.dst) for edge in state.edges())
-        graph.add_node(virtual_root)
-        graph.add_edges_from((virtual_root, node) for node in state.source_nodes())
-        dominators = sdutil.immediate_dominators(graph, virtual_root)
-
-        for read in reads:
-            current = read
-            while current is not virtual_root and current not in writes:
-                current = dominators[current]
-            if current is not virtual_root or token_write_dominates_state(state, read.data):
-                continue
-            nid = state.node_id(read)
+    structural_nodes = [node for node in state.nodes() if node not in token_nodes]
+    scope = StateSubgraphView(state, structural_nodes).scope_dict() if token_nodes else {}
+    for node in token_nodes:
+        incoming = list(state.in_edges(node))
+        outgoing = list(state.out_edges(node))
+        if (
+            len(incoming) != 1
+            or len(outgoing) != 1
+            or incoming[0].data.data != node.data
+            or outgoing[0].data.data != node.data
+        ):
             raise InvalidSDFGNodeError(
-                f'Token "{read.data}" is read without a dominating write in state "{state.label}"',
+                f'Token "{node.data}" must have exactly one incoming write and one outgoing read',
                 state.parent_graph,
                 state_id,
-                nid,
+                state.node_id(node),
+            )
+        write = incoming[0]
+        read = outgoing[0]
+        if not isinstance(write.src, nd.CodeNode) or not isinstance(read.dst, nd.CodeNode):
+            raise InvalidSDFGNodeError(
+                f'Token "{node.data}" must connect two code nodes',
+                state.parent_graph,
+                state_id,
+                state.node_id(node),
+            )
+        if scope[write.src] != scope[read.dst]:
+            raise InvalidSDFGNodeError(
+                f'Token "{node.data}" cannot cross a scope boundary',
+                state.parent_graph,
+                state_id,
+                state.node_id(node),
             )
 
     for eid, edge in enumerate(state.edges()):
@@ -1127,10 +1118,12 @@ def validate_state(
                 )
             if isinstance(src_node, nd.CodeNode) and isinstance(dst_node, nd.CodeNode):
                 if scope[src_node] == scope[dst_node]:
-                    warnings.warn(
-                        f'Empty memlet from "{src_node}" to "{dst_node}" in state "{state.label}" appears '
-                        "to be an ordering edge; use a Token for ordering intent.",
-                        FutureWarning,
+                    raise InvalidSDFGEdgeError(
+                        f'Empty memlet from "{src_node}" to "{dst_node}" is an ordering edge; '
+                        "use a non-material token pair instead",
+                        state.parent_graph,
+                        state_id,
+                        eid,
                     )
 
         # Check memlet subset validity with respect to source/destination nodes

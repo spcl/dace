@@ -653,6 +653,8 @@ class StateFusionExtended(transformation.MultiStateTransformation):
             if node not in first_state.nodes():
                 first_state.add_node(node)
 
+        # Add every node before wiring hazards: dependency token pairs require both endpoints in the state.
+        for node in second_state.nodes():
             # Wire the recorded happens-before edges onto every second-state source leading to the hazard node
             for kind, first_nodes, second_nodes in self._connections_to_make:
                 if node not in second_nodes or (kind == "waw" and node in seeded):
@@ -669,10 +671,16 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                                     continue
                                 target = i if isinstance(k, nodes.LibraryNode) else k
                                 if not first_state.edges_between(j, target):
-                                    first_state.add_nedge(j, target, memlet.Memlet())
+                                    if isinstance(j, nodes.CodeNode) and isinstance(target, nodes.CodeNode):
+                                        first_state.add_dependency(j, target)
+                                    else:
+                                        first_state.add_nedge(j, target, memlet.Memlet())
                         continue
                     for j in first_nodes:
-                        first_state.add_nedge(j, i, memlet.Memlet())
+                        if isinstance(j, nodes.CodeNode) and isinstance(i, nodes.CodeNode):
+                            first_state.add_dependency(j, i)
+                        else:
+                            first_state.add_nedge(j, i, memlet.Memlet())
         for src, src_conn, dst, dst_conn, data in second_state.edges():
             first_state.add_edge(src, src_conn, dst, dst_conn, data)
 

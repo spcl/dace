@@ -10,7 +10,7 @@ def build_war_sdfg() -> dace.SDFG:
     sdfg = dace.SDFG("token_codegen_war")
     sdfg.add_array("A", [1], dace.int32)
     sdfg.add_array("B", [1], dace.int32)
-    token = dace.data.Token(of="A", reason=dace.data.TokenReason.WAR)
+    token = dace.data.Token()
     sdfg.add_datadesc("ordering_token", token)
     state = sdfg.add_state("war")
 

@@ -671,8 +671,6 @@ class RedundantArray(pm.SingleStateTransformation):
                         new_memlet.data = out_array.data
                     new_memlet.dst_subset = b_subset
                     graph.add_edge(e.src, e.src_conn, out_array, e.dst_conn, new_memlet)
-                    graph.remove_edge(e)
-                graph.remove_edge(e1)
                 graph.remove_node(in_array)
                 try:
                     if in_array.data in sdfg.arrays:
@@ -814,7 +812,6 @@ class RedundantArray(pm.SingleStateTransformation):
                     inner_desc.strides = out_desc.strides
 
         # Finally, remove in_array node
-        graph.remove_edge(e1)
         graph.remove_node(in_array)
         try:
             if in_array.data in sdfg.arrays:
@@ -1248,7 +1245,6 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                     inner_desc.strides = out_desc.strides
 
         # Finally, remove out_array node
-        graph.remove_edge(e1)
         graph.remove_node(out_array)
         if out_array.data in sdfg.arrays:
             try:
@@ -1385,7 +1381,6 @@ class SqueezeViewRemove(pm.SingleStateTransformation):
         # Redirect original edge to point to data
         state.remove_edge(vedge)
         state.add_edge(in_array, vedge.src_conn, vedge.dst, vedge.dst_conn, vedge.data)
-        state.remove_edge(aedge)
 
         # Remove node and descriptor
         state.remove_node(out_array)
@@ -1478,7 +1473,6 @@ class UnsqueezeViewRemove(pm.SingleStateTransformation):
         # Redirect original edge to point to data
         state.remove_edge(vedge)
         state.add_edge(vedge.src, vedge.src_conn, out_array, vedge.dst_conn, vedge.data)
-        state.remove_edge(aedge)
 
         # Remove node and descriptor
         state.remove_node(in_array)
@@ -1659,7 +1653,6 @@ class RedundantReadSlice(pm.SingleStateTransformation):
             graph.add_edge(in_array, e2.src_conn, e2.dst, e2.dst_conn, e2.data)
 
         # Finally, remove out_array node
-        graph.remove_edge(e1)
         graph.remove_node(out_array)
         if out_array.data in sdfg.arrays:
             try:
@@ -1809,7 +1802,6 @@ class RedundantWriteSlice(pm.SingleStateTransformation):
             graph.add_edge(e2.src, e2.src_conn, out_array, e2.dst_conn, e2.data)
 
         # Finally, remove in_array node
-        graph.remove_edge(e1)
         graph.remove_node(in_array)
         if in_array.data in sdfg.arrays:
             try:
@@ -1980,7 +1972,6 @@ class RemoveSliceView(pm.SingleStateTransformation):
                 state.add_edge(edge.src, edge.src_conn, view_edge.dst, view_edge.dst_conn, edge.data)
 
         # Remove view node
-        state.remove_edge(view_edge)
         state.remove_node(self.view)
 
 
@@ -2022,7 +2013,7 @@ class RemoveIntermediateWrite(pm.SingleStateTransformation):
         outer_write = state.add_access(self.write.data)
         for edge in state.in_edges(self.write):
             state.add_memlet_path(edge.src, self.map_exit, outer_write, memlet=edge.data, src_conn=edge.src_conn)
-        state.remove_node_and_edges(self.write)
+        state.remove_node(self.write)
 
         if scope_dict[entry_node] is not None:
             exit_node = state.exit_node(scope_dict[entry_node])

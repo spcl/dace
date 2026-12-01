@@ -258,23 +258,23 @@ def make_ordering_sdfg(expression: str):
     tasklet = state.add_tasklet("ordered", {"inp": None}, {"out": None}, expression)
     state.add_edge(input_access, None, tasklet, "inp", dace.Memlet("input[0]"))
     state.add_edge(tasklet, "out", output_access, None, dace.Memlet("output[0]"))
-    state.add_edge(before, None, tasklet, None, dace.Memlet(None))
-    state.add_edge(tasklet, None, after, None, dace.Memlet(None))
+    before_token = state.add_dependency(before, tasklet)
+    after_token = state.add_dependency(tasklet, after)
     sdfg.validate()
-    return sdfg, state, input_access, output_access, before, after
+    return sdfg, state, input_access, output_access, before, after, before_token, after_token
 
 
 @pytest.mark.parametrize(
     ("expression", "input_tasklet_index", "expected_empty_input_sources"),
     [
-        ("out = inp + 1.0 + 2.0", 0, ["before"]),
-        ("out = dace.float64(S) + inp", 1, ["before", "input"]),
+        ("out = inp + 1.0 + 2.0", 0, []),
+        ("out = dace.float64(S) + inp", 1, ["input"]),
     ],
 )
 def test_ordering_edges_survive_alongside_data_connections(
     expression: str, input_tasklet_index: int, expected_empty_input_sources: list[str]
 ):
-    sdfg, state, input_access, output_access, before, after = make_ordering_sdfg(expression)
+    sdfg, state, input_access, output_access, before, after, before_token, after_token = make_ordering_sdfg(expression)
 
     SplitTasklets().apply_pass(sdfg, {})
     sdfg.validate()
@@ -290,7 +290,12 @@ def test_ordering_edges_survive_alongside_data_connections(
         if edge.data.is_empty()
     )
     assert empty_input_sources == expected_empty_input_sources
-    assert len([edge for edge in state.edges_between(last, after) if edge.data.is_empty()]) == 1
+    assert before_token in state.nodes()
+    assert state.in_edges(before_token)[0].src is before
+    assert state.out_edges(before_token)[0].dst is first
+    assert after_token in state.nodes()
+    assert state.in_edges(after_token)[0].src is last
+    assert state.out_edges(after_token)[0].dst is after
 
     input_edges = [
         edge
@@ -298,7 +303,7 @@ def test_ordering_edges_survive_alongside_data_connections(
         if not edge.data.is_empty() and edge.src == input_access
     ]
     assert [(edge.src, edge.dst_conn, edge.data.data) for edge in input_edges] == [(input_access, "inp", "input")]
-    output_edges = [edge for edge in state.out_edges(last) if not edge.data.is_empty()]
+    output_edges = [edge for edge in state.out_edges(last) if edge.dst is output_access]
     assert [(edge.dst, edge.src_conn, edge.data.data) for edge in output_edges] == [(output_access, "out", "output")]
 
 
@@ -391,5 +396,5 @@ if __name__ == "__main__":
         test_single_tasklet_split(expression_str)
     for expression_strs in example_double_expressions:
         test_double_tasklet_split(expression_strs)
-    test_ordering_edges_survive_alongside_data_connections("out = inp + 1.0 + 2.0", 0, ["before"])
-    test_ordering_edges_survive_alongside_data_connections("out = dace.float64(S) + inp", 1, ["before", "input"])
+    test_ordering_edges_survive_alongside_data_connections("out = inp + 1.0 + 2.0", 0, [])
+    test_ordering_edges_survive_alongside_data_connections("out = dace.float64(S) + inp", 1, ["input"])

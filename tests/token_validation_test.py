@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-import warnings
+import json
 
 import pytest
 
@@ -7,14 +7,12 @@ import dace
 from dace import data as dt
 from dace import subsets as sbs
 from dace.memlet import Memlet
-from dace.sdfg.state import LoopRegion
 from dace.sdfg.validation import InvalidSDFGError
 
 
 def make_token_graph(name, reader_code="pass", writer_code="pass"):
     sdfg = dace.SDFG(name)
-    sdfg.add_array("A", [1], dace.int32)
-    sdfg.add_datadesc("token", dt.Token(of="A", reason=dt.TokenReason.WAR))
+    sdfg.add_datadesc("token", dt.Token())
     state = sdfg.add_state("state")
     writer = state.add_tasklet("writer", {}, {"__token": dace.int32}, writer_code)
     reader = state.add_tasklet("reader", {"__token": dace.int32}, {}, reader_code)
@@ -24,19 +22,88 @@ def make_token_graph(name, reader_code="pass", writer_code="pass"):
     return sdfg, state, token
 
 
-def test_unused_token_descriptor_targets_are_validated():
-    missing = dace.SDFG("token_missing_target")
-    missing.add_datadesc("token", dt.Token(of="missing", reason=dt.TokenReason.WAR))
-    missing.add_state("state")
-    with pytest.raises(InvalidSDFGError, match="unknown data container"):
-        missing.validate()
+def assert_dependency_pair(state, producer, consumer):
+    incoming = [edge for edge in state.in_edges(consumer) if edge.data.data and edge.data.data.startswith("__dep_")]
+    assert len(incoming) == 1
+    token = incoming[0].src
+    assert token in state.data_nodes()
+    assert isinstance(token.desc(state.sdfg), dt.NonMaterial)
+    assert state.in_edges(token)[0].src is producer
+    assert state.out_edges(token)[0] is incoming[0]
+    assert len(state.in_edges(token)) == len(state.out_edges(token)) == 1
+    assert all(edge.src_conn is None and edge.dst_conn is None for edge in state.all_edges(token))
+    return token
 
-    nonmaterial = dace.SDFG("token_nonmaterial_target")
-    nonmaterial.add_datadesc("target", dt.Token())
-    nonmaterial.add_datadesc("token", dt.Token(of="target"))
-    nonmaterial.add_state("state")
-    with pytest.raises(InvalidSDFGError, match="cannot order non-materialized"):
-        nonmaterial.validate()
+
+def test_unused_token_descriptor_is_valid():
+    unused = dace.SDFG("unused_token")
+    unused.add_datadesc("token", dt.Token())
+    unused.add_state("state")
+    unused.validate()
+
+
+def test_add_dependency_creates_fresh_unnamed_pairs():
+    sdfg = dace.SDFG("fresh_token_pairs")
+    sdfg.add_datadesc("__dep_0", dt.Token())
+    state = sdfg.add_state("state")
+    first = state.add_tasklet("first", {}, {}, "pass")
+    middle = state.add_tasklet("middle", {}, {}, "pass")
+    last = state.add_tasklet("last", {}, {}, "pass")
+
+    token = state.add_dependency(first, middle)
+    second_token = state.add_dependency(middle, last)
+
+    assert token.data == "__dep_1"
+    assert second_token.data == "__dep_2"
+    assert assert_dependency_pair(state, first, middle) is token
+    assert assert_dependency_pair(state, middle, last) is second_token
+    assert token is not second_token
+    assert state.in_edges(token)[0].data is not state.out_edges(token)[0].data
+    assert state.in_edges(token)[0].data.subset is not state.out_edges(token)[0].data.subset
+    assert token.data not in sdfg.arglist()
+    sdfg.validate()
+
+
+def test_dependency_pairs_survive_json_roundtrip():
+    serialized = dace.SDFG("token_pair_roundtrip")
+    state = serialized.add_state("state")
+    producer = state.add_tasklet("producer", {}, {}, "pass")
+    consumer = state.add_tasklet("consumer", {}, {}, "pass")
+    state.add_dependency(producer, consumer)
+
+    restored = dace.SDFG.from_json(json.loads(json.dumps(serialized.to_json())))
+
+    restored_state = restored.nodes()[0]
+    restored_producer = next(node for node in restored_state.nodes() if node.label == "producer")
+    restored_consumer = next(node for node in restored_state.nodes() if node.label == "consumer")
+    restored_token = assert_dependency_pair(restored_state, restored_producer, restored_consumer)
+    assert restored_token.data == "__dep_0"
+    restored.validate()
+
+
+def test_legacy_dependency_deserialization_creates_pair_and_keeps_scope_wiring():
+    legacy = dace.SDFG("legacy_token_migration")
+    state = legacy.add_state("state")
+    entry, exit_node = state.add_map("map", {"i": "0:1"})
+    producer = state.add_tasklet("producer", {}, {}, "pass")
+    consumer = state.add_tasklet("consumer", {}, {}, "pass")
+    state.add_nedge(entry, producer, Memlet())
+    state.add_nedge(entry, consumer, Memlet())
+    legacy_edge = state.add_nedge(producer, consumer, Memlet())
+    state.add_nedge(producer, exit_node, Memlet())
+    state.add_nedge(consumer, exit_node, Memlet())
+
+    restored = dace.SDFG.from_json(legacy.to_json())
+
+    restored_state = restored.nodes()[0]
+    restored_producer = next(node for node in restored_state.nodes() if node.label == "producer")
+    restored_consumer = next(node for node in restored_state.nodes() if node.label == "consumer")
+    assert_dependency_pair(restored_state, restored_producer, restored_consumer)
+    assert legacy_edge not in restored_state.edges()
+    remaining_empty = [edge for edge in restored_state.edges() if edge.data.is_empty()]
+    assert len(remaining_empty) == 4
+    assert all(isinstance(edge.src, dace.nodes.EntryNode) or isinstance(edge.dst, dace.nodes.ExitNode) for edge in remaining_empty)
+    restored.validate()
 
 
 def test_token_memlets_require_whole_zero_index():
@@ -75,116 +142,99 @@ def test_token_connector_names_are_checked_lexically():
     valid.validate()
 
 
-def test_token_reads_require_dominating_writes_regardless_of_node_order():
-    for reverse_order in (False, True):
-        sdfg = dace.SDFG(f"token_dominance_{reverse_order}")
-        sdfg.add_datadesc("token", dt.Token())
-        state = sdfg.add_state("state")
-        writer = state.add_tasklet("writer", {}, {"__write": dace.int32}, "pass")
-        written_token = state.add_access("token")
-        state.add_edge(writer, "__write", written_token, None, Memlet("token[0]"))
-        reader = state.add_tasklet("reader", {"__read": dace.int32}, {}, "pass")
-        read_token = state.add_access("token")
-        state.add_edge(read_token, None, reader, "__read", Memlet("token[0]"))
-        if reverse_order:
-            state._nodes.move_to_end(written_token, last=False)
-            state._nodes.move_to_end(writer, last=False)
+def test_each_token_access_requires_exactly_one_write_and_read():
+    extra_read, state, token = make_token_graph("token_extra_read")
+    extra = state.add_tasklet("extra", {}, {}, "pass")
+    state.add_nedge(token, extra, Memlet("token[0]"))
+    with pytest.raises(InvalidSDFGError, match="exactly one incoming write and one outgoing read"):
+        extra_read.validate()
 
-        with pytest.raises(InvalidSDFGError, match="without a dominating write"):
-            sdfg.validate()
+    missing_write = dace.SDFG("token_missing_write")
+    missing_write.add_datadesc("token", dt.Token())
+    missing_state = missing_write.add_state("state")
+    reader = missing_state.add_tasklet("reader", {}, {}, "pass")
+    missing_token = missing_state.add_access("token")
+    missing_state.add_nedge(missing_token, reader, Memlet("token[0]"))
+    with pytest.raises(InvalidSDFGError, match="exactly one incoming write and one outgoing read"):
+        missing_write.validate()
 
 
-def test_token_write_in_preceding_state_initializes_read():
-    sdfg = dace.SDFG("token_across_states")
-    sdfg.add_datadesc("token", dt.Token())
-    write_state = sdfg.add_state("write", is_start_block=True)
-    writer = write_state.add_tasklet("writer", {}, {"__token": dace.int32}, "pass")
-    written_token = write_state.add_access("token")
-    write_state.add_edge(writer, "__token", written_token, None, Memlet("token[0]"))
-    read_state = sdfg.add_state("read")
-    read_token = read_state.add_access("token")
-    reader = read_state.add_tasklet("reader", {"__token": dace.int32}, {}, "pass")
-    read_state.add_edge(read_token, None, reader, "__token", Memlet("token[0]"))
-    sdfg.add_edge(write_state, read_state, dace.InterstateEdge())
-    sdfg.validate()
+def test_token_descriptor_cannot_be_reused_across_access_nodes_or_states():
+    same_state = dace.SDFG("token_reused_in_state")
+    same_state.add_datadesc("token", dt.Token())
+    state = same_state.add_state("state")
+    for index in range(2):
+        writer = state.add_tasklet(f"writer_{index}", {}, {}, "pass")
+        reader = state.add_tasklet(f"reader_{index}", {}, {}, "pass")
+        token = state.add_access("token")
+        state.add_nedge(writer, token, Memlet("token[0]"))
+        state.add_nedge(token, reader, Memlet("token[0]"))
+    with pytest.raises(InvalidSDFGError, match="is reused"):
+        same_state.validate()
+
+    across_states = dace.SDFG("token_reused_across_states")
+    across_states.add_datadesc("token", dt.Token())
+    for index in range(2):
+        state = across_states.add_state(f"state_{index}")
+        writer = state.add_tasklet(f"writer_{index}", {}, {}, "pass")
+        reader = state.add_tasklet(f"reader_{index}", {}, {}, "pass")
+        token = state.add_access("token")
+        state.add_nedge(writer, token, Memlet("token[0]"))
+        state.add_nedge(token, reader, Memlet("token[0]"))
+    with pytest.raises(InvalidSDFGError, match="is reused"):
+        across_states.validate()
 
 
-def test_token_write_on_sibling_branch_does_not_initialize_read():
-    sdfg = dace.SDFG("token_sibling_branch")
-    sdfg.add_datadesc("token", dt.Token())
-    start = sdfg.add_state("start")
-    write_state = sdfg.add_state("write")
-    read_state = sdfg.add_state("read")
-    writer = write_state.add_tasklet("writer", {}, {"__token": dace.int32}, "pass")
-    written_token = write_state.add_access("token")
-    write_state.add_edge(writer, "__token", written_token, None, Memlet("token[0]"))
-    read_token = read_state.add_access("token")
-    reader = read_state.add_tasklet("reader", {"__token": dace.int32}, {}, "pass")
-    read_state.add_edge(read_token, None, reader, "__token", Memlet("token[0]"))
-    sdfg.add_edge(start, write_state, dace.InterstateEdge())
-    sdfg.add_edge(start, read_state, dace.InterstateEdge())
+def test_dependency_pairs_stay_inside_their_scope():
+    valid = dace.SDFG("token_inside_map")
+    state = valid.add_state("state")
+    entry, exit_node = state.add_map("map", {"i": "0:1"})
+    producer = state.add_tasklet("producer", {}, {}, "pass")
+    consumer = state.add_tasklet("consumer", {}, {}, "pass")
+    state.add_nedge(entry, producer, Memlet())
+    state.add_nedge(entry, consumer, Memlet())
+    state.add_dependency(producer, consumer)
+    state.add_nedge(producer, exit_node, Memlet())
+    state.add_nedge(consumer, exit_node, Memlet())
+    valid.validate()
 
-    with pytest.raises(InvalidSDFGError, match="without a dominating write"):
-        sdfg.validate()
+    invalid = dace.SDFG("token_crossing_map")
+    state = invalid.add_state("state")
+    entry, exit_node = state.add_map("map", {"i": "0:1"})
+    inside = state.add_tasklet("inside", {}, {}, "pass")
+    outside = state.add_tasklet("outside", {}, {}, "pass")
+    state.add_nedge(entry, inside, Memlet())
+    state.add_nedge(inside, exit_node, Memlet())
+    with pytest.raises(ValueError, match="cannot cross scope boundaries"):
+        state.add_dependency(inside, outside)
 
-
-def test_token_write_before_region_initializes_nested_read():
-    sdfg = dace.SDFG("token_write_before_region")
-    sdfg.add_datadesc("token", dt.Token())
-    write_state = sdfg.add_state("write", is_start_block=True)
-    writer = write_state.add_tasklet("writer", {}, {"__token": dace.int32}, "pass")
-    written_token = write_state.add_access("token")
-    write_state.add_edge(writer, "__token", written_token, None, Memlet("token[0]"))
-
-    loop = LoopRegion("loop", "i < 1", "i", "i = 0", "i = i + 1")
-    sdfg.add_node(loop)
-    read_state = loop.add_state("read", is_start_block=True)
-    read_token = read_state.add_access("token")
-    reader = read_state.add_tasklet("reader", {"__token": dace.int32}, {}, "pass")
-    read_state.add_edge(read_token, None, reader, "__token", Memlet("token[0]"))
-    sdfg.add_edge(write_state, loop, dace.InterstateEdge())
-    sdfg.validate()
+    invalid.add_datadesc("token", dt.Token())
+    token = state.add_access("token")
+    state.add_nedge(inside, token, Memlet("token[0]"))
+    state.add_nedge(token, outside, Memlet("token[0]"))
+    with pytest.raises(InvalidSDFGError, match="cannot cross a scope boundary"):
+        invalid.validate()
 
 
-def test_token_write_inside_zero_trip_loop_does_not_initialize_later_read():
-    sdfg = dace.SDFG("token_write_inside_zero_trip_loop")
-    sdfg.add_datadesc("token", dt.Token())
-    loop = LoopRegion("loop", "i < 0", "i", "i = 0", "i = i + 1")
-    sdfg.add_node(loop, is_start_block=True)
-    write_state = loop.add_state("write", is_start_block=True)
-    writer = write_state.add_tasklet("writer", {}, {"__token": dace.int32}, "pass")
-    written_token = write_state.add_access("token")
-    write_state.add_edge(writer, "__token", written_token, None, Memlet("token[0]"))
-
-    read_state = sdfg.add_state("read")
-    read_token = read_state.add_access("token")
-    reader = read_state.add_tasklet("reader", {"__token": dace.int32}, {}, "pass")
-    read_state.add_edge(read_token, None, reader, "__token", Memlet("token[0]"))
-    sdfg.add_edge(loop, read_state, dace.InterstateEdge())
-    with pytest.raises(InvalidSDFGError, match="without a dominating write"):
-        sdfg.validate()
-
-
-def test_empty_code_ordering_memlet_warns():
-    sdfg = dace.SDFG("empty_ordering_warning")
+def test_empty_code_ordering_memlet_is_invalid():
+    sdfg = dace.SDFG("empty_ordering_error")
     state = sdfg.add_state("state")
     writer = state.add_tasklet("writer", {}, {}, "pass")
     reader = state.add_tasklet("reader", {}, {}, "pass")
     state.add_nedge(writer, reader, Memlet())
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    with pytest.raises(InvalidSDFGError, match="use a non-material token pair"):
         sdfg.validate()
-    assert any(issubclass(item.category, FutureWarning) and "use a Token" in str(item.message) for item in caught)
 
 
 if __name__ == "__main__":
-    test_unused_token_descriptor_targets_are_validated()
+    test_unused_token_descriptor_is_valid()
+    test_add_dependency_creates_fresh_unnamed_pairs()
+    test_dependency_pairs_survive_json_roundtrip()
+    test_legacy_dependency_deserialization_creates_pair_and_keeps_scope_wiring()
     test_token_memlets_require_whole_zero_index()
     test_token_reindexing_and_wcr_are_rejected()
     test_token_connector_names_are_checked_lexically()
-    test_token_reads_require_dominating_writes_regardless_of_node_order()
-    test_token_write_in_preceding_state_initializes_read()
-    test_token_write_on_sibling_branch_does_not_initialize_read()
-    test_token_write_before_region_initializes_nested_read()
-    test_token_write_inside_zero_trip_loop_does_not_initialize_later_read()
-    test_empty_code_ordering_memlet_warns()
+    test_each_token_access_requires_exactly_one_write_and_read()
+    test_token_descriptor_cannot_be_reused_across_access_nodes_or_states()
+    test_dependency_pairs_stay_inside_their_scope()
+    test_empty_code_ordering_memlet_is_invalid()

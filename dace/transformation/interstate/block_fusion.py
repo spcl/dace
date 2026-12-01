@@ -1,4 +1,4 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
 
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, ControlFlowRegion, SDFGState
@@ -94,9 +94,9 @@ class BlockFusion(transformation.MultiStateTransformation):
                 graph.add_edge(ie.src, self.second_block, ie.data)
             if first_is_start:
                 graph.start_block = self.second_block.block_id
-            graph.remove_node_and_edges(self.first_block)
+            graph.remove_node(self.first_block)
         else:
             # We remove the second block and let the first one remain.
             for oe in graph.out_edges(self.second_block):
                 graph.add_edge(self.first_block, oe.dst, oe.data)
-            graph.remove_node_and_edges(self.second_block)
+            graph.remove_node(self.second_block)

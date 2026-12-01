@@ -1,4 +1,4 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 import unittest
 
 import dace
@@ -43,7 +43,7 @@ class TestOrderedGraphs(unittest.TestCase):
         self.assertEqual(len(edges), 2)
         self.assertEqual(edges[0].data, "abc")
         self.assertEqual(edges[1].data, "ghi")
-        g.remove_node_and_edges(7)
+        g.remove_node(7)
         self.assertEqual(g.number_of_nodes(), 4)
         self.assertEqual(g.number_of_edges(), 1)
         self.assertEqual(len(edges[0]), 3)
@@ -81,7 +81,7 @@ class TestOrderedGraphs(unittest.TestCase):
         self.assertEqual(edges[0], e0)
         self.assertEqual(edges[1], e1)
         self.assertEqual(edges[2], e3)
-        g.remove_node_and_edges(4)
+        g.remove_node(4)
         self.assertEqual(g.number_of_nodes(), 2)
         self.assertEqual(g.number_of_edges(), 3)
         self.assertEqual(g.in_degree(3), 3)

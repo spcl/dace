@@ -1,4 +1,4 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
 """Eliminates trivial loop"""
 
 from dace import sdfg as sd
@@ -61,6 +61,6 @@ class TrivialLoopElimination(transformation.MultiStateTransformation):
             graph.add_edge(e.src, e.dst, e.data)
 
         # Remove loop and if necessary also the loop variable.
-        graph.remove_node_and_edges(self.loop)
+        graph.remove_node(self.loop)
         if itervar in sdfg.symbols and helpers.is_symbol_unused(sdfg, itervar):
             sdfg.remove_symbol(itervar)

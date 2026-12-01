@@ -3,7 +3,7 @@
 
 from typing import TYPE_CHECKING
 
-from dace import dtypes, library, nodes, properties
+from dace import data, dtypes, library, nodes, properties
 from dace.libraries.standard.helper import CPU_RESIDENT_STORAGES, CURRENT_STREAM_NAME
 from dace.libraries.standard.nodes.copy.common import INPUT_CONNECTOR_NAME, OUTPUT_CONNECTOR_NAME
 
@@ -93,7 +93,13 @@ class CopyLibraryNode(nodes.LibraryNode):
         out_name = oe.src_conn
 
         reserved = {INPUT_CONNECTOR_NAME, CURRENT_STREAM_NAME}
-        extra = [ie.dst_conn for ie in state.in_edges(self) if ie.dst_conn not in reserved and not ie.data.is_empty()]
+        extra = [
+            ie.dst_conn
+            for ie in state.in_edges(self)
+            if ie.dst_conn not in reserved
+            and not ie.data.is_empty()
+            and not isinstance(sdfg.arrays[ie.data.data], data.NonMaterial)
+        ]
         if extra:
             raise ValueError(
                 f"{type(self).__name__} does not accept dynamic input connectors; got {extra}. "

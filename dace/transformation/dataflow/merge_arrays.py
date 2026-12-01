@@ -1,4 +1,4 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 from dace.sdfg import SDFGState, nodes, utils
 from dace.sdfg.graph import OrderedDiGraph
 from dace.sdfg.propagation import propagate_memlet
@@ -106,7 +106,7 @@ class InMergeArrays(transformation.SingleStateTransformation):
                     inner_edge._src_conn = "OUT_" + result_connector
 
         # Remove other nodes from state
-        graph.remove_nodes_and_edges_from({e.src for e in source_edges})
+        graph.remove_nodes_from({e.src for e in source_edges})
 
         # Remove connectors from scope entry
         for c in connectors_to_remove:
@@ -216,7 +216,7 @@ class OutMergeArrays(transformation.SingleStateTransformation):
                     inner_edge.dst_conn = "IN_" + result_connector
 
         # Remove other nodes from state
-        graph.remove_nodes_and_edges_from({e.dst for e in dst_edges})
+        graph.remove_nodes_from({e.dst for e in dst_edges})
 
         # Remove connectors from scope entry
         for c in connectors_to_remove:

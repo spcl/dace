@@ -182,7 +182,7 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
                 _add_connector(state.out_edges(node), True)
                 _add_connector(state.in_edges(state.exit_node(node)), False)
 
-                state.remove_nodes_and_edges_from(body)
+                state.remove_nodes_from(body)
                 dealias.integrate_nested_sdfg(nsdfg.sdfg)
 
         # Wrap all states in the nested SDFGs with the conditional block
@@ -265,7 +265,7 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
             graph.add_edge(copy_mapping[sink], dst_state, InterstateEdge())
 
         # Remove the conditional block
-        graph.remove_node_and_edges(self.cond_block)
+        graph.remove_node(self.cond_block)
 
         # Set the parent references of nested SDFGs
         set_nested_sdfg_parent_references(graph)

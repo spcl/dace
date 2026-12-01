@@ -1,4 +1,4 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests the use of Reference data descriptors."""
 
 import json
@@ -801,29 +801,6 @@ def test_ref2view_reconnection():
     assert np.allclose(B, ref)
 
 
-def test_ref2view_splices_reference_source_ordering_edges():
-    sdfg = dace.SDFG("reference_source_ordering")
-    sdfg.add_array("A", [1], dace.float64)
-    sdfg.add_reference("ref", [1], dace.float64)
-
-    state = sdfg.add_state()
-    before = state.add_tasklet("before", {}, {}, "pass")
-    source = state.add_read("A")
-    after = state.add_tasklet("after", {}, {}, "pass")
-    reference = state.add_access("ref")
-    state.add_nedge(before, source, dace.Memlet())
-    state.add_nedge(source, after, dace.Memlet())
-    state.add_edge(source, None, reference, "set", dace.Memlet("A[0]"))
-
-    result = Pipeline([ReferenceToView()]).apply_pass(sdfg, {})
-
-    assert result["ReferenceToView"] == {"ref"}
-    assert source not in state.nodes()
-    dependencies = state.edges_between(before, after)
-    assert len(dependencies) == 1
-    assert dependencies[0].data.is_empty()
-
-
 if __name__ == "__main__":
     test_frontend_reference()
     test_type_annotation_reference()
@@ -854,5 +831,4 @@ if __name__ == "__main__":
     test_ref2view_refset_in_scope(True, False)
     test_ref2view_refset_in_scope(True, True)
     test_ref2view_reconnection()
-    test_ref2view_splices_reference_source_ordering_edges()
     test_modified_symbols_between_control_flow_blocks()

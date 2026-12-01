@@ -636,7 +636,6 @@ class StateFusion(transformation.MultiStateTransformation):
 
         # Redirect edges and remove second state
         sdutil.change_edge_src(graph, second_state, first_state)
-        sdutil.change_edge_dest(graph, second_state, first_state)
         graph.remove_node(second_state)
         if graph.start_block == second_state:
             graph.start_block = graph.node_id(first_state)

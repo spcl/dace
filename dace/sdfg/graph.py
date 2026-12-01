@@ -22,17 +22,6 @@ class EdgeNotFoundError(Exception):
     pass
 
 
-class NodeRemovalError(RuntimeError):
-    """Raised when dependency-preserving removal encounters unsupported edges.
-
-    All offending edges are available in :attr:`edges`, in graph insertion order.
-    """
-
-    def __init__(self, message: str, edges: Iterable["Edge[Any]"] = ()) -> None:
-        self.edges: list[Edge[Any]] = list(edges)
-        super().__init__(message)
-
-
 T = TypeVar("T")
 NodeT = TypeVar("NodeT")
 EdgeT = TypeVar("EdgeT")
@@ -260,80 +249,32 @@ class Graph(Generic[NodeT, EdgeT]):
         Returns the added edge."""
         raise self._not_implemented_error()
 
-    def remove_node(self, node: NodeT, preserve_dependencies: bool = True) -> None:
-        """Removes a node, preserving dependencies when the graph supports splicing.
-
-        :param node: Node to remove.
-        :param preserve_dependencies: Whether to reconnect rather than discard incident dependencies.
-        :raises NodeRemovalError: If dependencies cannot be preserved by this graph type.
-        :raises NodeNotFoundError: If dependency preservation is requested for a missing node.
-        """
+    def remove_node(self, node: NodeT):
+        """Removes the specified node."""
         raise self._not_implemented_error()
 
-    def remove_nodes_from(self, node_list: Sequence[NodeT], preserve_dependencies: bool = True) -> None:
-        """Removes nodes, preflighting missing nodes and dependencies that cannot be preserved.
-
-        Internal edges are removed, duplicate nodes are ignored, and unsupported dangling edges
-        abort the operation before mutation. SDFG states override this to splice ordering chains.
-
-        :param node_list: Nodes to remove.
-        :param preserve_dependencies: Whether to reconnect rather than discard incident dependencies.
-        """
-        requested = dict.fromkeys(node_list)
-        if not preserve_dependencies:
-            for node in requested:
-                self.remove_node(node, preserve_dependencies=False)
-            return
-
-        present_nodes = self.nodes()
-        present = dict.fromkeys(present_nodes)
-        missing = [node for node in requested if node not in present]
-        if missing:
-            raise NodeNotFoundError(missing[0])
-        nodes = dict.fromkeys(node for node in present_nodes if node in requested)
-
-        graph_edges = list(self.edges())
-        dangling = [edge for edge in graph_edges if (edge.src in nodes) != (edge.dst in nodes)]
-        if dangling:
-            raise NodeRemovalError(
-                f"Removing {len(nodes)} node(s) would implicitly delete {len(dangling)} edge(s) with exactly one "
-                "endpoint in the removed set. Remove or rewire them explicitly, or use remove_nodes_and_edges_from. "
-                f"Offending edges: {'; '.join(repr(edge) for edge in dangling[:5])}",
-                edges=dangling,
-            )
-
-        internal = [edge for edge in graph_edges if edge.src in nodes and edge.dst in nodes]
-        for edge in internal:
-            self.remove_edge(edge)
-        for node in nodes:
+    def remove_nodes_from(self, node_list: Sequence[NodeT]):
+        """Removes the nodes specified in an iterable."""
+        for node in node_list:
             self.remove_node(node)
 
     def remove_node_and_edges(self, node: NodeT) -> None:
-        """Removes a node and all incident edges without preserving dependencies.
+        """Removes a node without preserving its incident edges.
+
+        This explicit alias documents that incident edges may be discarded. Concrete graph implementations retain
+        their normal removal and cleanup behavior.
 
         :param node: Node to remove.
         """
-        raise self._not_implemented_error()
+        self.remove_node(node)
 
     def remove_nodes_and_edges_from(self, node_list: Sequence[NodeT]) -> None:
-        """Removes nodes and incident edges without preserving dependencies.
+        """Removes nodes without preserving their incident edges.
 
-        :param node_list: Nodes to remove in the given order.
+        :param node_list: Nodes to remove.
         """
         for node in node_list:
             self.remove_node_and_edges(node)
-
-    def isolate_node(self, node: NodeT) -> None:
-        """Removes every incident edge while keeping the node in the graph.
-
-        :param node: Node to isolate.
-        :raises NodeNotFoundError: If the node is not in the graph.
-        """
-        if node not in dict.fromkeys(self.nodes()):
-            raise NodeNotFoundError(node)
-        incident_edges = [edge for edge in self.edges() if edge.src == node or edge.dst == node]
-        for edge in incident_edges:
-            self.remove_edge(edge)
 
     def remove_edge(self, edge: Edge[EdgeT]):
         """Removes the specified Edge object."""
@@ -586,10 +527,10 @@ class SubgraphView(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
     def add_edge(self, source, destination, data):
         raise PermissionError
 
-    def remove_node(self, node, preserve_dependencies: bool = True):
+    def remove_node(self, node):
         raise PermissionError
 
-    def remove_nodes_from(self, node_list, preserve_dependencies: bool = True):
+    def remove_nodes_from(self, node_list):
         raise PermissionError
 
     def remove_edge(self, edge):
@@ -636,8 +577,8 @@ class DiGraph(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
     def _from_nx(edge):
         return Edge(edge[0], edge[1], edge[2]["data"])
 
-    def edges(self) -> list[Edge[EdgeT]]:
-        return [self._from_nx(edge) for edge in self._nx.edges(data=True)]
+    def edges(self):
+        return [DiGraph._from_nx(e) for e in self._nx.edges()]
 
     def in_edges(self, node):
         return [DiGraph._from_nx(e) for e in self._nx.in_edges(node, True)]
@@ -651,28 +592,11 @@ class DiGraph(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
     def add_edge(self, source, destination, data):
         return self._nx.add_edge(source, destination, data=data)
 
-    def remove_node(self, node: NodeT, preserve_dependencies: bool = True) -> None:
-        if preserve_dependencies:
-            if node not in self._nx:
-                raise NodeNotFoundError(node)
-            incident_edges = [edge for edge in self.edges() if edge.src == node or edge.dst == node]
-            if incident_edges:
-                raise NodeRemovalError(
-                    f"Removing node '{node}' cannot preserve {len(incident_edges)} connected edge(s). "
-                    "Remove or rewire them explicitly, or set preserve_dependencies=False.",
-                    edges=incident_edges,
-                )
-        DiGraph.remove_node_and_edges(self, node)
-
-    def remove_node_and_edges(self, node: NodeT) -> None:
-        """Removes a node and all incident edges without preserving dependencies.
-
-        :param node: Node to remove.
-        """
+    def remove_node(self, node):
         self._nx.remove_node(node)
 
     def remove_edge(self, edge):
-        self._nx.remove_edge(edge.src, edge.dst)
+        self._nx.remove_edge(edge[0], edge[1])
 
     def in_degree(self, node):
         return self._nx.in_degree(node)
@@ -715,15 +639,12 @@ class MultiDiGraph(DiGraph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
     def _from_nx(edge) -> MultiEdge[EdgeT]:
         return MultiEdge(edge[0], edge[1], edge[3]["data"], edge[2])
 
-    def edges(self) -> list[MultiEdge[EdgeT]]:
-        return [self._from_nx(edge) for edge in self._nx.edges(keys=True, data=True)]
-
     def add_edge(self, source: NodeT, destination: NodeT, data: EdgeT):
         key = self._nx.add_edge(source, destination, data=data)
         return source, destination, data, key
 
     def remove_edge(self, edge: MultiEdge[EdgeT]):
-        self._nx.remove_edge(edge.src, edge.dst, edge.key)
+        self._nx.remove_edge(edge[0], edge[1], edge.key)
 
     def is_multigraph(self) -> bool:
         return True
@@ -742,7 +663,7 @@ class MultiDiConnectorGraph(MultiDiGraph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
         return source, src_connector, destination, dst_connector, data, key
 
     def remove_edge(self, edge: MultiConnectorEdge[EdgeT]):
-        self._nx.remove_edge(edge.src, edge.dst, edge.key)
+        self._nx.remove_edge(edge[0], edge[1], edge.key)
 
     def is_multigraph(self) -> bool:
         return True
@@ -819,33 +740,16 @@ class OrderedDiGraph(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
         self._nx.add_edge(src, dst, data=data)
         return edge
 
-    def remove_node(self, node: NodeT, preserve_dependencies: bool = True) -> None:
-        if preserve_dependencies:
-            if node not in self._nodes:
-                raise NodeNotFoundError(node)
-            incident_edges = [edge for edge in self.edges() if edge.src == node or edge.dst == node]
-            if incident_edges:
-                raise NodeRemovalError(
-                    f"Removing node '{node}' cannot preserve {len(incident_edges)} connected edge(s). "
-                    "Remove or rewire them explicitly, or set preserve_dependencies=False.",
-                    edges=incident_edges,
-                )
-        OrderedDiGraph.remove_node_and_edges(self, node)
-
-    def remove_node_and_edges(self, node: NodeT) -> None:
-        """Removes a node and all incident edges, ignoring a missing node.
-
-        :param node: Node to remove.
-        """
-        if node not in self._nodes:
-            return
-        incident_edges = [edge for edge in self.edges() if edge.src == node or edge.dst == node]
-        for edge in incident_edges:
-            self.remove_edge(edge)
-        del self._nodes[node]
-        self._node_indices = None
-        self._node_list = None
-        self._nx.remove_node(node)
+    def remove_node(self, node: NodeT):
+        try:
+            for edge in self.all_edges(node):
+                self.remove_edge(edge)
+            del self._nodes[node]
+            self._node_indices = None
+            self._node_list = None
+            self._nx.remove_node(node)
+        except KeyError:
+            pass
 
     def remove_edge(self, edge: Edge[EdgeT]):
         src = edge.src

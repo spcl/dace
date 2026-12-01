@@ -1340,7 +1340,10 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             for sink in sinks:
                 for source in sources:
                     if not state.edges_between(sink, source):
-                        state.add_nedge(sink, source, Memlet())
+                        if isinstance(sink, nodes.CodeNode) and isinstance(source, nodes.CodeNode):
+                            state.add_dependency(sink, source)
+                        else:
+                            state.add_nedge(sink, source, Memlet())
 
     def _flush_pending_assignments(self, label: str) -> None:
         """

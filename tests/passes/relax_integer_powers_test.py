@@ -363,7 +363,7 @@ def test_a_nested_argument_with_no_access_node_is_relaxed_like_its_outer_descrip
     mid_state = middle.add_state()
     inner_node = mid_state.add_nested_sdfg(leaf, {"y"}, {}, symbol_mapping={"N": "N"})
     mid_state.add_edge(mid_state.add_read("y"), None, inner_node, "y", dace.Memlet("y[0:N, 0:N, 0:N]"))
-    mid_state.remove_node_and_edges(next(n for n in mid_state.data_nodes() if n.data == "y"))
+    mid_state.remove_node(next(n for n in mid_state.data_nodes() if n.data == "y"))
     outer = holder("outer")
     state = outer.add_state()
     nsdfg = state.add_nested_sdfg(middle, {"y"}, {}, symbol_mapping={"N": "N"})

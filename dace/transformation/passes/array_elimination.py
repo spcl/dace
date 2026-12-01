@@ -1,4 +1,4 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
 from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
@@ -179,7 +179,7 @@ class ArrayElimination(ppl.Pass):
                         else:
                             state.add_edge(first_node, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
                     # Remove merged node and associated edges
-                    state.remove_node_and_edges(node)
+                    state.remove_node(node)
                     removed_nodes.add(node)
                 access_nodes[data_container] = [n for n in nodeset if n not in removed_nodes]
         return removed_nodes

@@ -1096,7 +1096,7 @@ class LoopToMap(xf.MultiStateTransformation):
         for e in graph.out_edges(self.loop):
             graph.add_edge(body, e.dst, e.data)
         # Delete the loop and connected edges.
-        graph.remove_node_and_edges(self.loop)
+        graph.remove_node(self.loop)
 
         # Remove any variable this turned into a free symbol. Guard both branches with ``in
         # sdfg.symbols`` -- the array-descriptor-symbol propagation above may have cleared them.
