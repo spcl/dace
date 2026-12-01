@@ -201,8 +201,8 @@ def test_a_map_computing_the_whole_array_runs_over_the_read_columns_alone():
 
 
 def test_a_map_runs_over_a_symbolic_read_half_alone():
-    # Reproducer: out[0:N // 2] = tmp[0:N // 2] left tmp's producer over 0:N, since N - N // 2 > 0 only holds for a
-    # positive extent N, which sympy does not derive through the floor
+    # Reproducer: out[0:N // 2] = tmp[0:N // 2] left tmp's producer over 0:N: N // 2 - 1 <= N - 1 holds for a
+    # nonnegative extent N (the canonical contract), which sympy does not derive through the floor
     @dace.program
     def read_half(a: dace.float64[N], out: dace.float64[N]):
         tmp = np.empty_like(a)
