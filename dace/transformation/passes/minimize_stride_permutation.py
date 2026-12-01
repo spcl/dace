@@ -30,6 +30,7 @@ gracefully on nests it cannot fully reorder.
 """
 
 import functools
+from collections.abc import Iterator
 
 import sympy
 
@@ -65,6 +66,41 @@ def score_to_float(value: object) -> float:
         return float("inf")
 
 
+def by_name(expr: object, outer: dict[str, object]) -> object:
+    """``expr`` with every free symbol named in ``outer`` replaced by its value. By name: a symbol's identity also
+    carries its dtype, which a nested SDFG's symbol need not share with the enclosing one."""
+    repl = {free: outer[str(free)] for free in as_basic(expr).free_symbols if str(free) in outer}
+    return as_basic(expr).subs(repl, simultaneous=True) if repl else expr
+
+
+def access_begins(
+    edges, sdfg: SDFG, nested_nodes=(), outer: dict[str, object] | None = None
+) -> Iterator[tuple[dt.Array, object, list[object]]]:
+    """Every array access of ``edges`` as ``(descriptor, memlet, per-axis start index)``, then the accesses inside
+    each nested SDFG at an edge's end or in ``nested_nodes``, their symbols written in the enclosing names through
+    the symbol mapping. A body the frontend left nested (indirect reads through index tables) shows its strides
+    this way; its own boundary memlets often cover whole arrays and say nothing."""
+    outer = outer or {}
+    nested: dict[nodes.NestedSDFG, None] = dict.fromkeys(nested_nodes)
+    for edge in edges:
+        for node in (edge.src, edge.dst):
+            if isinstance(node, nodes.NestedSDFG):
+                nested[node] = None
+        memlet = edge.data
+        if memlet is None or memlet.data is None:
+            continue
+        desc = sdfg.arrays.get(memlet.data)
+        if not isinstance(desc, dt.Array) or memlet.subset is None or len(memlet.subset) != len(desc.strides):
+            continue
+        # A subset bound may be a SymExpr (main and approximate expressions): its main one is the index
+        begins = [by_name(as_expr(pystr_to_symbolic(rng[0])), outer) for rng in memlet.subset.ndrange()]
+        yield desc, memlet, begins
+    for node in nested:
+        mapping = {name: by_name(pystr_to_symbolic(value), outer) for name, value in node.symbol_mapping.items()}
+        inner_edges = [edge for state in node.sdfg.states() for edge in state.edges()]
+        yield from access_begins(inner_edges, node.sdfg, (), mapping)
+
+
 def score_indexed_strides(edges, sdfg, var_names) -> dict[str, tuple[object, object, object]]:
     """Score how each name in ``var_names`` indexes arrays across ``edges``.
 
@@ -90,19 +126,8 @@ def score_indexed_strides(edges, sdfg, var_names) -> dict[str, tuple[object, obj
     min_stride: dict[str, object] = dict.fromkeys(var_set, NO_HOME_SCORE)
     total_stride: dict[str, object] = dict.fromkeys(var_set, sympy.S.Zero)
     offset_sum: dict[str, object] = dict.fromkeys(var_set, sympy.S.Zero)
-    for edge in edges:
-        memlet = edge.data
-        if memlet is None or memlet.data is None:
-            continue
-        desc = sdfg.arrays.get(memlet.data)
-        if not isinstance(desc, dt.Array):
-            continue
-        subset = memlet.subset
-        if subset is None or len(subset) != len(desc.strides):
-            continue
-        for rng, stride in zip(subset.ndrange(), desc.strides):
-            # A subset bound may be a SymExpr (main and approximate expressions): its main one is the index
-            index_expr = as_expr(pystr_to_symbolic(rng[0]))
+    for desc, memlet, begins in access_begins(edges, sdfg):
+        for index_expr, stride in zip(begins, desc.strides):
             # The expression may carry the map parameter as a plain sympy
             # ``Symbol`` while ``pystr_to_symbolic`` returns a DaCe ``symbol``.
             # Coefficient extraction is object-sensitive, so resolve each name to

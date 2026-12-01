@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for the ``MinimizeStridePermutation`` canonicalization pass.
 
 The pass permutes perfectly-nested, single-parameter map dimensions so the
@@ -463,6 +463,40 @@ def test_pure_einsum_map_is_emitted_in_min_stride_order():
     assert np.allclose(sdfg(a=a, b=b), np.einsum("ijk,kij->ij", a, b))
 
 
+# Reproducer: a map whose body is a nested SDFG reading through whole-array boundary memlets (ICON velocity
+# tendencies through dace-fortran) gave the pass no stride information, so the level stayed innermost on
+# column-major arrays and the GPU kernel put it on threadIdx.x
+def test_a_nested_body_decides_the_order_on_column_major_arrays():
+    inner = dace.SDFG("stride_nested_body")
+    inner.add_array("a", [N, M], dace.float64, strides=[1, N])
+    inner.add_array("b", [N, M], dace.float64, strides=[1, N])
+    body = inner.add_state()
+    task = body.add_tasklet("scale", {"x"}, {"y"}, "y = 2 * x")
+    body.add_edge(body.add_read("a"), None, task, "x", dace.Memlet("a[jc, jk]"))
+    body.add_edge(task, "y", body.add_write("b"), None, dace.Memlet("b[jc, jk]"))
+
+    sdfg = dace.SDFG("stride_nested_kernel")
+    sdfg.add_array("a", [N, M], dace.float64, strides=[1, N])
+    sdfg.add_array("b", [N, M], dace.float64, strides=[1, N])
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("cols", {"jc": "0:N", "jk": "0:M"})
+    nested = state.add_nested_sdfg(inner, {"a": None}, {"b": None}, symbol_mapping={"jc": "jc", "jk": "jk", "N": "N"})
+    state.add_memlet_path(state.add_read("a"), entry, nested, dst_conn="a", memlet=dace.Memlet("a[0:N, 0:M]"))
+    state.add_memlet_path(nested, exit_node, state.add_write("b"), src_conn="b", memlet=dace.Memlet("b[0:N, 0:M]"))
+    sdfg.validate()
+
+    MinimizeStridePermutation().apply_pass(sdfg, {})
+    sdfg.validate()
+    scopes = state.scope_dict()
+    entries = [n for n in state.nodes() if isinstance(n, nodes.MapEntry)]
+    innermost = [e for e in entries if not any(scopes[o] is e for o in entries)]
+    assert [p for e in innermost for p in e.map.params][-1] == "jc"
+    a = np.asfortranarray(np.random.default_rng(3).random((5, 4)))
+    b = np.asfortranarray(np.zeros((5, 4)))
+    sdfg(a=a, b=b, N=5, M=4)
+    assert np.allclose(b, 2 * a)
+
+
 if __name__ == "__main__":
     test_integer_dims_two_level_reordered()
     test_integer_dims_already_canonical_is_noop()
@@ -481,3 +515,4 @@ if __name__ == "__main__":
     test_equal_strides_keep_the_order_whatever_the_offsets()
     test_equal_minimal_strides_go_by_their_total()
     test_pure_einsum_map_is_emitted_in_min_stride_order()
+    test_a_nested_body_decides_the_order_on_column_major_arrays()

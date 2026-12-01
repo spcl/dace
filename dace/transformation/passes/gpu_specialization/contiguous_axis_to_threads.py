@@ -35,7 +35,7 @@ dimension of the device-memory accesses in its body, and no outer parameter may 
 import copy
 from typing import Any
 
-from dace import SDFG, Memlet, SDFGState, data, dtypes, properties, symbolic
+from dace import SDFG, Memlet, SDFGState, dtypes, properties, symbolic
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
@@ -44,6 +44,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.helpers import isolate_small_map_axes, redirect_edge, small_map_axes
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import statically_narrower_than_warp
+from dace.transformation.passes.minimize_stride_permutation import access_begins
 
 SERIAL_OR_DEVICE = (dtypes.ScheduleType.Sequential, dtypes.ScheduleType.Default, dtypes.ScheduleType.GPU_Device)
 SINKABLE_STORAGE = (dtypes.StorageType.Register, dtypes.StorageType.Default)
@@ -53,16 +54,14 @@ def unit_stride_param(state: SDFGState, sdfg: SDFG, outer: nodes.MapEntry, inner
     outer_params = OrderedSet(outer.map.params)
     inner_params = OrderedSet(inner.map.params)
     found = OrderedSet()
-    for edge in state.scope_subgraph(inner).edges():
-        if edge.data.is_empty():
-            continue
-        desc = sdfg.arrays[required(edge.data.data)]
-        if not isinstance(desc, data.Array) or desc.storage == dtypes.StorageType.Register:
+    # Accesses inside a nested body count too: its boundary memlets often cover whole arrays
+    for desc, memlet, begins in access_begins(state.scope_subgraph(inner).edges(), sdfg):
+        if desc.storage == dtypes.StorageType.Register:
             continue
         for dim, stride in enumerate(desc.strides):
             if stride != 1:
                 continue
-            names = OrderedSet(str(s) for s in symbolic.symlist(required(edge.data.subset)[dim]))
+            names = OrderedSet(str(s) for s in symbolic.symlist(begins[dim]))
             if names & outer_params:
                 return None
             found |= names & inner_params
