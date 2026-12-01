@@ -195,6 +195,23 @@ def test_a_dead_write_out_of_a_map_takes_its_outer_access_node_along():
     assert np.allclose(a, b) and np.allclose(c, b)
 
 
+# Reproducer: the transient source of a dead copy, removed with it, was still visited as a write target afterwards
+# (KeyError in in_edges; canonicalize of cloudsc_monolith)
+def test_a_transient_source_removed_with_its_dead_copy_is_not_visited():
+    sdfg = dace.SDFG("subset_liveness_dead_transient_source")
+    sdfg.add_array("a", [8], dace.float32)
+    sdfg.add_transient("b", [8], dace.float32)
+    sdfg.add_transient("t", [8], dace.float32)
+    first = sdfg.add_state()
+    first.add_nedge(first.add_read("a"), first.add_write("t"), dace.Memlet("a[0:8] -> [0:8]"))
+    state = sdfg.add_state_after(first)
+    b, t = state.add_access("b"), state.add_access("t")
+    state.add_nedge(t, b, dace.Memlet("t[0:4] -> [0:4]"))
+    ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    assert t not in state.nodes()
+
+
 if __name__ == "__main__":
     test_a_fill_of_rows_no_later_read_sees_is_dead()
     test_a_fill_a_later_read_covers_is_kept()
@@ -203,3 +220,4 @@ if __name__ == "__main__":
     test_a_table_an_interstate_edge_reads_is_kept()
     test_a_dead_copy_takes_its_source_read_along()
     test_a_dead_write_out_of_a_map_takes_its_outer_access_node_along()
+    test_a_transient_source_removed_with_its_dead_copy_is_not_visited()

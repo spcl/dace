@@ -445,9 +445,11 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         bound: set[str] | None = None
         edge_reads: set[str] | None = None
         later: dict[str, list[subsets.Range] | None] = {}
+        # Copy sources removed with their copy below, which this loop may not reach yet
+        dropped: dict[nodes.AccessNode, None] = {}
         for node in list(state.data_nodes()):
             desc = sdfg.arrays[node.data]
-            if type(desc) is not data.Array or not desc.transient or node.data in PROTECTED_NAMES:
+            if node in dropped or type(desc) is not data.Array or not desc.transient or node.data in PROTECTED_NAMES:
                 continue
             if not self.remove_persistent_memory and desc.lifetime in (
                 dtypes.AllocationLifetime.Persistent,
@@ -484,6 +486,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                 # would be an isolated node
                 if isinstance(source, nodes.AccessNode) and state.degree(source) == 0:
                     state.remove_node(source)
+                    dropped[source] = None
                 if state.degree(node) == 0:
                     state.remove_node(node)
                     break
