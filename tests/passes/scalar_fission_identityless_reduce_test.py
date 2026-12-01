@@ -102,9 +102,12 @@ def vsumr(a: dace.float64[N], sum_out: dace.float64[1]):
 def test_a_canonicalized_sum_keeps_the_initializer_its_reduce_accumulates_into():
     sdfg = vsumr.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
-    outputs = reduce_outputs(sdfg)
-    assert outputs, "the loop was expected to become a Reduce"
-    assert set(outputs) <= set(zero_writes(sdfg)), (outputs, zero_writes(sdfg))
+    reduces = [node for node, parent in sdfg.all_nodes_recursive() if isinstance(node, Reduce)]
+    assert reduces, "the loop was expected to become a Reduce"
+    # The sum starts at zero: its 0 seed folds into ``identity`` (FoldIdentitySeedIntoReduce), else the
+    # initializer stays on the container it accumulates into
+    unseeded = [out for node, out in zip(reduces, reduce_outputs(sdfg)) if node.identity != 0]
+    assert set(unseeded) <= set(zero_writes(sdfg)), (unseeded, zero_writes(sdfg))
     a = np.random.default_rng(0).standard_normal(37)
     out = np.zeros(1)
     for _ in range(3):
