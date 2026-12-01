@@ -881,12 +881,19 @@ def splice_blas_update(
     state.add_edge(node, "_Cout", state.add_write(output), None, full_memlet(sdfg, output))
 
 
+def inner_level(block: ControlFlowBlock) -> bool:
+    """Whether ``block`` is a loop, or a state holding a map: the next level of a nest."""
+    if isinstance(block, SDFGState):
+        return any(isinstance(n, nodes.MapEntry) for n in block.nodes())
+    return isinstance(block, LoopRegion)
+
+
 def outer_loop_candidates(sdfg: SDFG) -> list[tuple[ControlFlowRegion, LoopRegion]]:
-    """Every ``(parent, loop)`` whose ``loop`` directly contains another loop: the outer loop of a nest, nested
-    SDFGs included."""
+    """Every ``(parent, loop)`` whose ``loop`` directly contains another loop or a map: the outer loop of a nest,
+    nested SDFGs included. A map counts once a copy loop it read through is forwarded away (``ForwardCopyMaps``)."""
     return [
         (region, block)
         for region in sdfg.all_control_flow_regions(recursive=True)
         for block in region.nodes()
-        if isinstance(block, LoopRegion) and any(isinstance(b, LoopRegion) for b in block.nodes())
+        if isinstance(block, LoopRegion) and any(inner_level(b) for b in block.nodes())
     ]

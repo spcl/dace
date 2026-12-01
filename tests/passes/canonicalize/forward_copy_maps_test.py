@@ -1,10 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """``ForwardCopyMaps``: a transposed column copy (nbody's ``x.T``) read element by element is read from the column; a
-reader that also writes the column keeps the copy."""
+reader that also writes the column keeps the copy. A clamped halo gather (hotspot's ``padded``) is read from its source
+at the clamped index, in its own state and in later ones."""
 
 import copy
 
 import numpy as np
+import pytest
 
 import dace
 from dace.sdfg import nodes
@@ -93,6 +95,127 @@ def test_a_reader_that_writes_the_column_keeps_the_copy():
     assert np.allclose(new_pos, ref_pos) and np.allclose(out, ref_out)
 
 
+def halo_sdfg(name: str, body: str = "copy", in_place: bool = False) -> dace.SDFG:
+    """``padded[i, j] = T[clamp(i - 1), clamp(j - 1)]`` by a two-map nest (``body``: a one-element ``copy`` node, or a
+    tasklet with that code); ``out = padded`` centre plus west in the same state, ``out += north + south`` in the next
+    (``in_place``: the next state writes ``T``)."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("T", [N, N], dace.float64)
+    sdfg.add_array("out", [N, N], dace.float64)
+    sdfg.add_transient("padded", [N + 2, N + 2], dace.float64)
+    sdfg.add_scalar("element", dace.float64, transient=True)
+    first = sdfg.add_state("pad")
+    source, padded = first.add_read("T"), first.add_access("padded")
+    outer, outer_exit = first.add_map("rows", {"i": "0:N+2"})
+    inner, inner_exit = first.add_map("cols", {"j": "0:N+2"})
+    clamped = "min(max(i - 1, 0), N - 1), min(max(j - 1, 0), N - 1)"
+    if body == "copy":
+        mid, out_conn, in_conn = first.add_access("element"), None, None
+        read, write = dace.Memlet(data="T", subset=clamped, other_subset="0"), dace.Memlet("padded[i, j]")
+    else:
+        mid, out_conn, in_conn = first.add_tasklet("pad", {"v"}, {"o"}, body), "o", "v"
+        read, write = dace.Memlet(f"T[{clamped}]"), dace.Memlet("padded[i, j]")
+    first.add_memlet_path(source, outer, inner, mid, memlet=read, dst_conn=in_conn)
+    first.add_memlet_path(mid, inner_exit, outer_exit, padded, memlet=write, src_conn=out_conn)
+    out = first.add_access("out")
+    first.add_mapped_tasklet(
+        "centre",
+        {"i": "0:N", "j": "0:N"},
+        {"c": dace.Memlet("padded[i + 1, j + 1]"), "w": dace.Memlet("padded[i + 1, j]")},
+        "o = c + w",
+        {"o": dace.Memlet("out[i, j]")},
+        external_edges=True,
+        input_nodes={"padded": padded},
+        output_nodes={"out": out},
+    )
+    second = sdfg.add_state_after(first, "stencil")
+    target = "T" if in_place else "out"
+    second.add_mapped_tasklet(
+        "north_south",
+        {"i": "0:N", "j": "0:N"},
+        {
+            "n": dace.Memlet("padded[i, j + 1]"),
+            "s": dace.Memlet("padded[i + 2, j + 1]"),
+            "x": dace.Memlet(f"{target}[i, j]"),
+        },
+        "o = x + n + s",
+        {"o": dace.Memlet(f"{target}[i, j]")},
+        external_edges=True,
+    )
+    sdfg.validate()
+    return sdfg
+
+
+def halo_reference(t: np.ndarray, in_place: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    padded = np.pad(t, 1, mode="edge")
+    out = padded[1:-1, 1:-1] + padded[1:-1, :-2]
+    north_south = padded[:-2, 1:-1] + padded[2:, 1:-1]
+    return (t + north_south, out) if in_place else (t, out + north_south)
+
+
+def run_halo(sdfg: dace.SDFG, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    t, out = t.copy(), np.zeros_like(t)
+    sdfg(T=t, out=out, N=t.shape[0])
+    return t, out
+
+
+# Reproducer: hotspot's clamped halo gather kept a padded (N+2)^2 copy and a second map per stencil
+def test_a_clamped_halo_gather_is_read_from_its_source_in_every_state():
+    sdfg = halo_sdfg("halo_gather")
+    assert ForwardCopyMaps().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert "padded" not in sdfg.arrays
+    assert not any(isinstance(n, nodes.MapEntry) and n.map.label in ("rows", "cols") for n in sdfg.start_block.nodes())
+    reads = [str(e.data.subset) for st in sdfg.states() for e in st.edges() if isinstance(e.dst, nodes.Tasklet)]
+    # The reader's map ranges drop the clamps that cannot bind
+    assert "i, j" in reads and "Max(0, i - 1), j" in reads and "Min(N - 1, i + 1), j" in reads
+    t = np.random.default_rng(5).random((6, 6))
+    new_t, out = run_halo(sdfg, t)
+    ref_t, ref_out = halo_reference(t)
+    assert np.allclose(out, ref_out) and np.allclose(new_t, ref_t)
+
+
+def test_a_halo_gather_through_an_identity_tasklet_is_forwarded():
+    sdfg = halo_sdfg("halo_gather_tasklet", body="o = v")
+    assert ForwardCopyMaps().apply_pass(sdfg, {}) == 1
+    assert "padded" not in sdfg.arrays
+    t = np.random.default_rng(6).random((5, 5))
+    assert all(np.allclose(a, b) for a, b in zip(run_halo(sdfg, t), halo_reference(t)))
+
+
+@pytest.mark.parametrize(
+    "body, in_place",
+    [
+        ("o = v", True),  # a later state writes the source: its old values are gone
+        ("o = 2.0 * v", False),  # not a copy
+        ("o = math.sqrt(v) * math.exp(v)", False),  # an expensive producer stays materialized
+    ],
+)
+def test_a_halo_gather_the_readers_cannot_recompute_is_kept(body: str, in_place: bool):
+    sdfg = halo_sdfg(f"halo_kept_{len(body)}_{in_place}", body=body, in_place=in_place)
+    reference = copy.deepcopy(sdfg)
+    reference.name += "_reference"
+    assert ForwardCopyMaps().apply_pass(sdfg, {}) is None
+    assert "padded" in sdfg.arrays
+    t = np.random.default_rng(7).random((5, 5))
+    assert all(np.allclose(a, b) for a, b in zip(run_halo(sdfg, t), run_halo(reference, t)))
+
+
+def test_a_halo_gather_written_with_wcr_is_kept():
+    sdfg = halo_sdfg("halo_wcr", body="o = v")
+    for edge in sdfg.start_block.edges():
+        if edge.data.data == "padded" and isinstance(edge.src, nodes.Tasklet):
+            edge.data.wcr = "lambda a, b: a + b"
+    assert ForwardCopyMaps().apply_pass(sdfg, {}) is None
+    assert "padded" in sdfg.arrays
+
+
 if __name__ == "__main__":
     test_a_transposed_column_copy_is_read_from_the_column()
     test_a_reader_that_writes_the_column_keeps_the_copy()
+    test_a_clamped_halo_gather_is_read_from_its_source_in_every_state()
+    test_a_halo_gather_through_an_identity_tasklet_is_forwarded()
+    test_a_halo_gather_the_readers_cannot_recompute_is_kept("o = v", True)
+    test_a_halo_gather_the_readers_cannot_recompute_is_kept("o = 2.0 * v", False)
+    test_a_halo_gather_the_readers_cannot_recompute_is_kept("o = math.sqrt(v) * math.exp(v)", False)
+    test_a_halo_gather_written_with_wcr_is_kept()
