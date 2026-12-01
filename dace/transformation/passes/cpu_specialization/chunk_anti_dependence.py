@@ -102,6 +102,25 @@ def _exact(bound):
     return bound.expr if isinstance(bound, symbolic.SymExpr) else bound
 
 
+def copy_map_source(state: SDFGState, edge) -> tuple[nodes.Node, Any] | None:
+    """``(source access node, its edge into the map)`` when ``edge`` leaves a one-dimensional map whose body is one
+    copy tasklet (the snapshot copy as ``ExpandFillCopy`` leaves it: ``_out = _in``), else ``None``. The canonical
+    form keeps copies as maps; the chunked rewrite reads the snapshot window off the map's outer memlets."""
+    if not isinstance(edge.src, nodes.MapExit) or edge.data.wcr is not None:
+        return None
+    entry = state.entry_node(edge.src)
+    body = state.scope_children()[entry]
+    tasklets = [n for n in body if isinstance(n, nodes.Tasklet)]
+    if len(entry.map.params) != 1 or len(body) != 2 or len(tasklets) != 1:
+        return None
+    ins, outs = state.in_edges(entry), state.out_edges(edge.src)
+    if tasklets[0].code.as_string.strip() != "_out = _in" or len(ins) != 1 or len(outs) != 1:
+        return None
+    if not isinstance(ins[0].src, nodes.AccessNode) or ins[0].data.data != ins[0].src.data:
+        return None
+    return ins[0].src, ins[0]
+
+
 def clone_contents(src: SDFGState, dst: SDFGState, sdfg: SDFG) -> dict[nodes.Node, nodes.Node]:
     """Copy every node and edge of ``src`` into the empty state ``dst``, privatizing the temporaries.
 
@@ -199,8 +218,10 @@ class ChunkAntiDependence(ppl.Pass):
             if copy_at is None or not out_edges:
                 continue
             copy_state, copy_edge = copy_at
-            src = copy_edge.src
-            if not isinstance(src, nodes.AccessNode) or copy_edge.src_conn is not None:
+            src, src_conn = copy_edge.src, copy_edge.src_conn
+            if (mapped := copy_map_source(copy_state, copy_edge)) is not None:
+                src, src_conn = mapped[0], mapped[1].src_conn
+            if not isinstance(src, nodes.AccessNode) or src_conn is not None:
                 continue
             arr = src.data
             if len(sdfg.arrays[arr].shape) != 1:
@@ -219,7 +240,10 @@ class ChunkAntiDependence(ppl.Pass):
                 continue
             if not isinstance(me, nodes.MapEntry) or state.entry_node(me) is not None:
                 continue
-            if not self.only_computation(state, me, snap_node):
+            copy_map = ()
+            if copy_state is state and isinstance(copy_edge.src, nodes.MapExit):
+                copy_map = (state.entry_node(copy_edge.src), copy_edge.src)
+            if not self.only_computation(state, me, snap_node, copy_map):
                 continue
             if me.map.schedule not in _CPU_SCHEDULES or is_devicelevel_gpu(sdfg, state, me):
                 continue
@@ -235,10 +259,13 @@ class ChunkAntiDependence(ppl.Pass):
         return None
 
     @staticmethod
-    def only_computation(state: SDFGState, me: nodes.MapEntry, snap_node: nodes.AccessNode) -> bool:
+    def only_computation(
+        state: SDFGState, me: nodes.MapEntry, snap_node: nodes.AccessNode, copy_map: tuple[nodes.Node, ...] = ()
+    ) -> bool:
         """Whether ``me``'s map is all ``state`` computes: the rewrite runs the state three times, prologue, chunks
-        and seam iterations, so any other statement there would run three times over its whole range."""
-        core = OrderedSet([me, state.exit_node(me), snap_node])
+        and seam iterations, so any other statement there would run three times over its whole range. The snapshot's
+        ``copy_map`` (entry and exit) counts with it: the rewrite drops it first."""
+        core = OrderedSet([me, state.exit_node(me), snap_node, *copy_map])
         return all(
             node in core
             or isinstance(node, nodes.AccessNode)
@@ -392,9 +419,16 @@ class ChunkAntiDependence(ppl.Pass):
 
     @staticmethod
     def _drop_copy(copy_state: SDFGState, copy_edge, snap_node: nodes.AccessNode) -> None:
-        """Remove the snapshot copy, its source if nothing else uses it, and its target if it is not ``snap_node``."""
+        """Remove the snapshot copy (an edge, or a copy map), its source if nothing else uses it, and its target if it is
+        not ``snap_node``."""
         src, written = copy_edge.src, copy_edge.dst
-        copy_state.remove_edge(copy_edge)
+        mapped = copy_map_source(copy_state, copy_edge)
+        if mapped is not None:
+            exit_node = copy_edge.src
+            src = mapped[0]
+            copy_state.remove_nodes_from(copy_state.scope_subgraph(copy_state.entry_node(exit_node)).nodes())
+        else:
+            copy_state.remove_edge(copy_edge)
         if copy_state.degree(src) == 0:
             copy_state.remove_node(src)
         if written is not snap_node:
