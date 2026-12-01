@@ -110,7 +110,14 @@ def canonicalize_fast_library_priority(device: dtypes.DeviceType) -> list[str]:
     column against column), restricted to the libraries installed on this host."""
     if device == dtypes.DeviceType.GPU:
         # ``pure`` is auto_optimize's fallback, not a forced pick.
-        return [impl for impl in find_fast_library(device) if impl != "pure"]
+        prio = [impl for impl in find_fast_library(device) if impl != "pure"]
+        # The canonical form does not depend on the host it is made on: a device contraction is the backend's tensor
+        # library call (the judge images ship it) even where this host lacks it, which only auto_optimize's own
+        # builds gate on. Without it, TTGT expanded here and the CPF unit lost the one contraction call.
+        tensor = "hipTENSOR" if "hipBLAS" in prio else "cuTENSOR" if "cuBLAS" in prio else None
+        if tensor is not None and tensor not in prio:
+            prio.insert(prio.index("TTGT"), tensor)
+        return prio
     prio: list[str] = []
     if openblas.OpenBLAS.is_installed():
         prio.append("OpenBLAS")

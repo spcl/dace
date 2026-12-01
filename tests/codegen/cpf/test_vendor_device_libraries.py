@@ -8,6 +8,7 @@ import ctypes.util
 import pathlib
 import shutil
 import subprocess
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -17,6 +18,7 @@ import dace
 from dace.codegen.cpf import Rendering, render
 from dace.libraries.blas.nodes.einsum import Einsum
 from dace.libraries.linalg.environments.cutensor import cuTensor
+from dace.libraries.linalg.environments.hiptensor import hipTensor
 from dace.libraries.sparse import CSRMM, CSRMV
 from tests.codegen.cpf.conftest import entry_argtypes, render_gpu
 from tests.codegen.cpf.test_emission_cuda import nvcc_library
@@ -135,6 +137,20 @@ def test_a_device_tensordot_renders_as_the_tensor_library(language: str, tmp_pat
     a, b = rng.random((SIZE, 6, 5)), rng.random((5, 6, SIZE))
     out = run_on_device(rendering, tmp_path, {"a": a, "b": b, "c": np.zeros((SIZE, SIZE)), "N": SIZE})
     np.testing.assert_allclose(out["c"], np.tensordot(a, b, axes=([1, 2], [1, 0])), rtol=1e-12)
+
+
+@pytest.mark.parametrize("language", ["cuda", "hip"])
+def test_a_device_tensordot_renders_as_the_tensor_library_on_a_host_without_it(language: str):
+    # Reproducer: canonicalize listed the tensor library only where the rendering host had it, so on a host without
+    # it (CI) TTGT expanded the contraction into transposes and a GEMM before CPF could pick the library call
+    with (
+        mock.patch.object(cuTensor, "is_installed", return_value=False),
+        mock.patch.object(hipTensor, "is_installed", return_value=False),
+    ):
+        rendering = render_gpu(device_tensordot, f"cpf_tensordot_hostless_{language}", language=language)
+    family = FAMILIES[language][0]
+    assert f"{family}Contract(" in rendering.code, rendering.code
+    assert rendering.libraries == (family,), rendering.libraries
 
 
 @pytest.mark.parametrize("language", ["cuda", "hip"])

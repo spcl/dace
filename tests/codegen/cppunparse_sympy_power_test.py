@@ -34,17 +34,24 @@ def test_fractional_exponent_is_real_in_standalone_dialects():
 
 
 def test_negative_power_of_an_integer_is_real():
-    # Python's ``int ** -k`` is a float; an integer reciprocal truncates it to zero (the inverse FFT's ``N**(-3)``)
-    expected = {
+    # Python's ``int ** -k`` is a float; an integer reciprocal truncates it to zero (the inverse FFT's ``N**(-3)``).
+    # A float exponent outside -1.0/0.0/1.0/2.0 stays libm ``pow`` in the standalone dialects, one rounding as in
+    # Python (``test_float_literal_power``); it is real there too.
+    reciprocal = {
         cpf_lowering.Dialect.RUNTIME: "reciprocal(dace::math::ipow(dace::float64(neg_pow_n), 3))",
         cpf_lowering.Dialect.STANDALONE: "(1 / (ipow(double(neg_pow_n), 3)))",
         cpf_lowering.Dialect.STANDALONE_C: "(1 / (cpf_ipow_float64(((double)(neg_pow_n)), 3)))",
     }
-    for dialect, unparsed in expected.items():
-        with cpf_lowering.dialect_scope(dialect):
-            for source in ("neg_pow_n ** -3", "neg_pow_n ** (-3.0)"):
+    float_exponent = {
+        cpf_lowering.Dialect.RUNTIME: reciprocal[cpf_lowering.Dialect.RUNTIME],
+        cpf_lowering.Dialect.STANDALONE: "std::pow(neg_pow_n, -3.0)",
+        cpf_lowering.Dialect.STANDALONE_C: "pow(neg_pow_n, -3.0)",
+    }
+    symbols = {"neg_pow_n": dace.int64}
+    for source, expected in (("neg_pow_n ** -3", reciprocal), ("neg_pow_n ** (-3.0)", float_exponent)):
+        for dialect, unparsed in expected.items():
+            with cpf_lowering.dialect_scope(dialect):
                 tree = ast.parse(source, mode="eval").body
-                symbols = {"neg_pow_n": dace.int64}
                 assert cppunparse.cppunparse(tree, expr_semicolon=False, defined_symbols=symbols) == unparsed
 
 
