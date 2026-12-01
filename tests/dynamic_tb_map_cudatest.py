@@ -1,14 +1,10 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import numpy as np
 import pytest
 import scipy
 
 import dace
-
-# All tests in this file rely on the GPU_ThreadBlock_Dynamic schedule, which is
-# only supported by the legacy CUDA codegen.
-pytestmark = pytest.mark.old_gpu_codegen_only
 
 W = dace.symbol("W")
 H = dace.symbol("H")
@@ -352,7 +348,6 @@ def test_dynamic_map_with_step(fine_grained: bool):
 
 
 @pytest.mark.gpu
-@pytest.mark.old_gpu_codegen_only  # uses GPU_ThreadBlock_Dynamic schedule (not supported by experimental codegen)
 def test_dynamic_multidim_map():
 
     @dace.program
@@ -400,7 +395,6 @@ def test_dynamic_nested_map():
 
 
 @pytest.mark.gpu
-@pytest.mark.old_gpu_codegen_only  # uses GPU_ThreadBlock_Dynamic schedule (not supported by experimental codegen)
 def test_dynamic_default_schedule():
     N = dace.symbol("N")
 
