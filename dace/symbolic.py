@@ -2319,8 +2319,12 @@ class IfExpr(DaceFunction):
         :param z: If false return this.
         :return: Return value (literal or symbolic).
         """
-        if x.is_Boolean:
-            return y if x else z
+        # Only a LITERAL predicate picks an arm: a symbolic one (``Not(p)``) is a truthy Python object, which picked
+        # ``y`` -- ``(a if not p else b)`` became ``a``
+        if x is sympy.true:
+            return y
+        if x is sympy.false:
+            return z
         if y == z:
             return y
 
