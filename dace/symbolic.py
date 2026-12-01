@@ -4186,7 +4186,12 @@ def simplify_under(expr: SymbolicType, facts: Facts) -> SymbolicType:
     # The slack rewrite turns most bounds into the shapes sympy returns unchanged; skip the call for those.
     under = rewritten.xreplace(assumed)
     if not (_is_simplify_fixed_point(under) or _is_product_simplify_fixed_point(under)):
-        under = sympy.simplify(under)
+        # sympy's relational simplify differentiates its sides, and a side holding a comparison inside a function
+        # (CloudSC's ``IfExpr(OR(ztp1[...] >= rtt, ...), 1.0, f)``) fails there: such an expression stays as written
+        try:
+            under = sympy.simplify(under)
+        except (AttributeError, TypeError, ValueError):
+            pass
     result = under.xreplace(facts.slacks)
     # A renamed outer symbol (its name holds ':') or a variable of the facts has no name inside the scope: keep the
     # expression as it was
