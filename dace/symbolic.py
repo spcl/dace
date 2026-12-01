@@ -4973,6 +4973,12 @@ def integral_index_expression(expr, rational_is_integer_division: bool = False) 
         if isinstance(node, ROUNDING_INDEX_OPS) or (isinstance(node, sympy.Function) and node.is_integer):
             traversal.skip()  # an integer-valued call such as ``int64(x)``: its argument need not be integral
             continue
+        if isinstance(node, IfExpr):
+            # The predicate is no value of the expression; the arms are
+            traversal.skip()
+            if not all(integral_index_expression(arm, rational_is_integer_division) for arm in node.args[1:]):
+                return False
+            continue
         if isinstance(node, (symbol, TypedConstant)):
             if (symbol_dtype(node) if isinstance(node, symbol) else node.dtype) not in dtypes.INTEGER_TYPES:
                 return False
