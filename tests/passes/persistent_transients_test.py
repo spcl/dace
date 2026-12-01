@@ -204,6 +204,42 @@ def test_a_single_host_or_zeroed_device_element_is_not_promoted():
         assert sdfg.arrays["buf"].lifetime == dace.AllocationLifetime.Scope
 
 
+def kernel_reading_device_buffer(name: str, host_access: bool) -> dace.SDFG:
+    """A loop over ``i`` around a ``GPU_Device`` map whose body reads ``buf[j]`` through an access node inside the
+    kernel, copied in from ``a`` there or, with ``host_access``, outside every map."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("a", [N], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("out", [N], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_transient("buf", [N], dace.float64, storage=dace.StorageType.GPU_Global)
+    loop = LoopRegion("loop", "i < 3", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    entry, exit_node = body.add_map("kernel", {"j": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
+    inside = body.add_access("buf")
+    tasklet = body.add_tasklet("t", {"x"}, {"y"}, "y = x + 1.0")
+    source = body.add_read("buf") if host_access else body.add_read("a")
+    body.add_memlet_path(source, entry, inside, memlet=dace.Memlet(f"{source.data}[j]"))
+    body.add_edge(inside, None, tasklet, "x", dace.Memlet("buf[j]"))
+    body.add_memlet_path(tasklet, exit_node, body.add_write("out"), src_conn="y", memlet=dace.Memlet("out[j]"))
+    if host_access:
+        body.add_nedge(body.add_read("a"), source, dace.Memlet("a[0:N]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: VT's cfl_clipping, a device array a host copy and a kernel share, was allocated once per block
+def test_a_device_buffer_a_host_access_shares_with_a_kernel_is_promoted():
+    """The host allocates the buffer its access outside the kernel needs; the kernel reads that one buffer."""
+    sdfg = kernel_reading_device_buffer("persist_device_shared_with_kernel", host_access=True)
+    assert MakeTransientsPersistent().apply_pass(sdfg, {})[sdfg.cfg_id] == {"buf"}
+
+
+def test_a_device_buffer_only_a_kernel_accesses_is_not_promoted():
+    """Every access inside the kernel: the buffer may be each thread's own."""
+    sdfg = kernel_reading_device_buffer("persist_device_kernel_only", host_access=False)
+    assert MakeTransientsPersistent().apply_pass(sdfg, {}) is None
+
+
 if __name__ == "__main__":
     test_free_symbol_sized_transient_is_promoted()
     test_the_auto_optimize_helper_delegates()
@@ -216,3 +252,5 @@ if __name__ == "__main__":
     test_a_buffer_under_a_parallel_map_is_not_promoted()
     test_a_single_device_element_is_promoted()
     test_a_single_host_or_zeroed_device_element_is_not_promoted()
+    test_a_device_buffer_a_host_access_shares_with_a_kernel_is_promoted()
+    test_a_device_buffer_only_a_kernel_accesses_is_not_promoted()

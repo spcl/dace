@@ -168,6 +168,9 @@ class MakeTransientsPersistent(ppl.Pass):
         """The names in ``nsdfg`` that every one of their access nodes allows promoting."""
         persistent: set[str] = set()
         refused: set[str] = set()
+        # Device arrays accessed inside a parallel map, and those also accessed outside every map
+        in_kernel: set[str] = set()
+        unscoped: set[str] = set()
         for state in nsdfg.states():
             for dnode in state.data_nodes():
                 if dnode.data in refused:
@@ -205,7 +208,13 @@ class MakeTransientsPersistent(ppl.Pass):
                         only_sequential_maps_around(state, dnode)
                         or not (self.toplevel_only or desc.lifetime == dtypes.AllocationLifetime.Scope)
                     ):
-                        refused.add(dnode.data)
-                        continue
+                        if desc.storage != dtypes.StorageType.GPU_Global:
+                            refused.add(dnode.data)
+                            continue
+                        in_kernel.add(dnode.data)
+                else:
+                    unscoped.add(dnode.data)
                 persistent.add(dnode.data)
-        return persistent - refused
+        # The host allocates a device array an access outside every map shares, once per execution of the SDFG, and
+        # the kernels share that buffer; one only kernels access may be a buffer per thread.
+        return persistent - refused - (in_kernel - unscoped)
