@@ -731,6 +731,8 @@ def normalize_statements(
             PhaseFixpoint("statements", statement_round, NORMALIZE_ROUNDS, drivers=NORMALIZE_DRIVERS),
         )
     ]
+    # The round splits an if/else storing two elements per arm into one chain per element: each is a select now
+    s += [(label, SelectSameElementStores())]
     s += [(label, MaterializeLoopExitSymbols()), (label, CascadeInterstateEdgeAssignmentsUp())]
     # Again after the round: an unrolled body indexed through a strength-reduced counter shows its ``a[4*i + c]``
     # copies only once induction-variable substitution has closed the counter.

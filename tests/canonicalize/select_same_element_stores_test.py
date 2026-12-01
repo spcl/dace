@@ -48,6 +48,37 @@ def test_a_lone_guarded_store_is_left_to_the_masked_lifts():
     assert SelectSameElementStores().apply_pass(sdfg, {}) is None
 
 
+@dace.program
+def abs_and_square(a: dace.float64[NC], out: dace.float64[NC], sq: dace.float64[NC]):
+    for i in dace.map[0:NC]:
+        if a[i] > 0:
+            out[i] = a[i]
+            sq[i] = a[i] * a[i]
+        else:
+            out[i] = -a[i]
+            sq[i] = 0.0
+
+
+def test_an_if_else_whose_arm_copies_the_element_is_a_select_after_canonicalize():
+    # Reproducer: the copy tasklet of ``out[i] = a[i]`` was gone by the select pass (an arm without a tasklet), and
+    # the two-store arms split into one chain per element only after it ran: the map body stayed a nested SDFG
+    # holding two conditional blocks
+    from dace.sdfg import nodes
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = abs_and_square.to_sdfg(simplify=True)
+    sdfg.name = "select_abs_and_square"
+    canonicalize(sdfg, target="cpu")
+    assert not any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks(recursive=True)), sdfg
+    assert not any(isinstance(n, nodes.NestedSDFG) for n, parent in sdfg.all_nodes_recursive())
+    rng = np.random.default_rng(3)
+    a = rng.normal(size=64)
+    out, sq = np.zeros(64), np.zeros(64)
+    sdfg(a=a, out=out, sq=sq, NC=64)
+    assert_matches({"out": np.abs(a), "sq": np.where(a > 0, a * a, 0.0)}, {"out": out, "sq": sq})
+
+
 if __name__ == "__main__":
     test_an_if_else_if_chain_storing_one_element_is_one_select()
     test_a_lone_guarded_store_is_left_to_the_masked_lifts()
+    test_an_if_else_whose_arm_copies_the_element_is_a_select_after_canonicalize()

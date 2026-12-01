@@ -54,13 +54,18 @@ def nested_chain(region: ControlFlowRegion) -> list[Arm] | None:
 
 
 def arm_store(sdfg: SDFG, state: SDFGState) -> tuple[nodes.AccessNode, Any] | None:
-    """The one element store of ``state``: its sink access node, written by one tasklet, and the edge; every other
-    write goes to a transient scalar no other state names."""
+    """The one element store of ``state``: its sink access node, written by one tasklet or copied from one element,
+    and the edge; every other write goes to a transient scalar no other state names."""
     stores = [n for n in state.data_nodes() if state.in_degree(n) > 0 and state.out_degree(n) == 0]
     if len(stores) != 1 or state.in_degree(stores[0]) != 1:
         return None
     edge = state.in_edges(stores[0])[0]
-    if not isinstance(edge.src, nodes.Tasklet) or edge.data.wcr is not None or edge.data.subset.num_elements() != 1:
+    if not isinstance(edge.src, (nodes.Tasklet, nodes.AccessNode)) or edge.data.wcr is not None:
+        return None
+    if edge.data.get_dst_subset(edge, state).num_elements() != 1:
+        return None
+    # A copy into the element (``out[i] = a[i]`` once its copy tasklet is gone) stores the one element it reads
+    if isinstance(edge.src, nodes.AccessNode) and edge.data.get_src_subset(edge, state).num_elements() != 1:
         return None
     for n in state.data_nodes():
         if n is stores[0] or state.in_degree(n) == 0:
@@ -129,9 +134,11 @@ class SelectSameElementStores(ppl.Pass):
         if any(f is None for f in found):
             return 0
         stores = [f for f in found if f is not None]
-        name, element = stores[0][0].data, str(stores[0][1].data.subset)
-        if any(n.data != name or str(e.data.subset) != element for n, e in stores):
+        name = stores[0][0].data
+        written = [str(e.data.get_dst_subset(e, state)) for (n, e), (cond, state) in zip(stores, arms)]
+        if any(n.data != name for n, e in stores) or len(set(written)) != 1:
             return 0
+        element = written[0]
         if not safe_unguarded(sdfg, arms):
             return 0
         has_else = arms[-1][0] is None
@@ -152,6 +159,11 @@ class SelectSameElementStores(ppl.Pass):
             for e in state.edges():
                 if e.dst is not store:
                     merged.add_edge(copies[e.src], e.src_conn, copies[e.dst], e.dst_conn, copy.deepcopy(e.data))
+            if isinstance(edge.src, nodes.AccessNode):
+                # The copied element feeds the select itself: no copy edge into a register scalar
+                source = Memlet(data=edge.src.data, subset=copy.deepcopy(edge.data.get_src_subset(edge, state)))
+                merged.add_edge(copies[edge.src], None, select, f"__v{index}", source)
+                continue
             value, desc = sdfg.add_scalar(
                 f"__select_{name}_{index}",
                 dtype,
@@ -164,7 +176,7 @@ class SelectSameElementStores(ppl.Pass):
             merged.add_edge(access, None, select, f"__v{index}", Memlet(f"{value}[0]"))
         if not has_else:
             merged.add_edge(merged.add_read(name), None, select, "__old", Memlet(f"{name}[{element}]"))
-        merged.add_edge(select, "__o", merged.add_write(name), None, copy.deepcopy(stores[0][1].data))
+        merged.add_edge(select, "__o", merged.add_write(name), None, Memlet(data=name, subset=element))
         for e in parent.in_edges(block):
             parent.add_edge(e.src, merged, copy.deepcopy(e.data))
         for e in parent.out_edges(block):
