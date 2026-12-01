@@ -16,7 +16,9 @@ the same statements to the same cells: moved into whole lanes it only grows each
 
 The CPU gate: the lane axis is not small, and the loop variable strides no wider than the lane parameter, so the
 innermost axis of every map stays innermost. Runs while schedules are still ``Default``, so inference makes the lane
-map the parallel one and every map inside it sequential.
+map the parallel one and every map inside it sequential. The whole body is tried first, as on the GPU, when another
+axis of its maps is at least as contiguous as the lanes: CLOUDSC over blocks becomes one parallel region, each thread
+running a block through every statement and level.
 
 The GPU gate (``target='gpu'``, before the offload): the lanes are every axis the maps share, so each thread owns a
 column and runs the whole loop over it, one launch instead of one per map and trip. The lanes must not all be small
@@ -41,14 +43,8 @@ from dace.transformation.passes.minimize_stride_permutation import score_indexed
 
 def lane_axis_of(loop: LoopRegion) -> tuple | None:
     """The range most of ``loop``'s top-level maps span, or ``None`` without two maps."""
-    facts = mlim.LaneFacts(mlim.lane_maps(loop), mlim.OrderedSet(), [])
-    if len(facts.lanes) < 2:
-        return None
-    mlim.gather_axis_lanes(facts)
-    if not facts.lanes:
-        return None
-    entry = facts.lanes[0][1]
-    return entry.map.range[facts.dims[entry][0]]
+    maps = mlim.lane_maps(loop)
+    return mlim.common_axis(maps) if len(maps) >= 2 else None
 
 
 def holds_maps(state: SDFGState, entry: nodes.MapEntry) -> bool:
@@ -112,6 +108,13 @@ def loop_strides_no_wider(itervar: str, facts: mlim.LaneFacts, sdfg: SDFG) -> bo
     # The summed stride grows with the number of accesses, and each lane map names its parameter apart: compared, it
     # refused cloudsc_monolith's level loop, whose iterator and lanes both index with stride 64 at the narrowest
     return all(costs[itervar][0] <= costs[p][0] for p in lanes)
+
+
+def lanes_stay_outer(facts: mlim.LaneFacts, sdfg: SDFG) -> bool:
+    """Whether another axis of the lane maps is at least as contiguous as every lane parameter: the lanes become the
+    threads and that axis stays inside each of them for SIMD."""
+    costs, lanes, inner = stride_costs(None, facts, sdfg)
+    return bool(inner) and min(costs[p][0] for p in inner) <= min(costs[p][0] for p in lanes)
 
 
 def lanes_coalesce(itervar: str | None, facts: mlim.LaneFacts, sdfg: SDFG) -> bool:
@@ -212,7 +215,7 @@ class InterchangeLoopsIntoLaneMaps(ppl.Pass):
         return self.interchange(loop, loop.loop_variable)
 
     def try_body(self, sdfg: SDFG) -> bool:
-        """GPU: the whole body of ``sdfg`` becomes one kernel over the lanes all its maps share (module docstring)."""
+        """The whole body of ``sdfg`` becomes one map over the lanes all its maps share (module docstring)."""
         if not any(isinstance(block, AbstractControlFlowRegion) for block in sdfg.nodes()):
             return False
         # The body would take its time-step loops into the lanes too
@@ -257,6 +260,8 @@ class InterchangeLoopsIntoLaneMaps(ppl.Pass):
             return False
         if self.target == "gpu":
             return lanes_coalesce(itervar, lanes, sdfg)
+        if itervar is None:
+            return lanes_stay_outer(lanes, sdfg)
         return loop_strides_no_wider(itervar, lanes, sdfg)
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
@@ -264,7 +269,7 @@ class InterchangeLoopsIntoLaneMaps(ppl.Pass):
 
         :returns: The number of interchanged loops, or ``None`` if none.
         """
-        applied = 1 if self.target == "gpu" and self.try_body(sdfg) else 0
+        applied = 1 if self.try_body(sdfg) else 0
         tried: set[str] = set()
         while True:
             loop = next(

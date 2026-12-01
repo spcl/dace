@@ -4,6 +4,8 @@
 import numpy as np
 
 import dace
+from dace import nodes
+from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import (
     InterchangeLoopsIntoLaneMaps,
@@ -170,9 +172,64 @@ def test_stencil_time_steps_stay_outside_the_lanes():
     assert InterchangeLoopsIntoLaneMaps().apply_pass(sdfg, {}) is None
 
 
+def weight_table_body() -> dace.SDFG:
+    inner = dace.SDFG("weight")
+    inner.add_array("w", [1], dace.float64)
+    body = inner.add_state("set", is_start_block=True)
+    body.add_edge(body.add_tasklet("set", {}, {"o"}, "o = 3.0"), "o", body.add_write("w"), None, dace.Memlet("w[0]"))
+    return inner
+
+
+# Reproducer: cloudsc_monolith kept one parallel region per prologue and epilogue statement around its block map:
+# the whole body moved into the lanes on GPU only, and a small table map without the lane axis ahead of every block
+# map left no lane axis to try
+def test_the_whole_body_becomes_one_block_map():
+    sdfg = level_sweep()
+    sdfg.add_transient("w", [4], dace.float64)
+    loop = sdfg.start_block
+    table = sdfg.add_state_before(loop, "table", is_start_block=True)
+    entry, exit_node = table.add_map("table", {"v": "0:4"})
+    nest = table.add_nested_sdfg(weight_table_body(), set(), {"w"})
+    table.add_nedge(entry, nest, dace.Memlet())
+    table.add_memlet_path(nest, exit_node, table.add_write("w"), src_conn="w", memlet=dace.Memlet("w[v]"))
+    final = sdfg.add_state_after(loop, "final")
+    final.add_mapped_tasklet(
+        "final",
+        {"b": "0:NB"},
+        {"x": dace.Memlet("s[b]"), "c": dace.Memlet("w[3]")},
+        "y = c * x",
+        {"y": dace.Memlet("s[b]")},
+        external_edges=True,
+    )
+    convert_legacy_nested_sdfgs(sdfg)
+    # The table first among the blocks, as cloudsc_monolith's species table is
+    edges = list(sdfg.edges())
+    for block in (table, loop, final):
+        sdfg.remove_node(block)
+    for block in (table, loop, final):
+        sdfg.add_node(block, is_start_block=block is table)
+    for edge in edges:
+        sdfg.add_edge(edge.src, edge.dst, edge.data)
+    sdfg.validate()
+    assert InterchangeLoopsIntoLaneMaps().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    (state,) = sdfg.nodes()
+    (lanes,) = [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and state.entry_node(n) is None]
+    assert str(lanes.map.range) == "0:NB"
+    rng = np.random.default_rng(1)
+    q, s = rng.random((8, 6, 5)), rng.random(8)
+    ref_q, ref_s = q.copy(), s.copy()
+    for k in range(1, 6):
+        ref_q[:, k, :] += 2 * ref_q[:, k - 1, :]
+        ref_s += ref_q[:, k, 0]
+    sdfg(q=q, s=s, NB=8, NK=6, NL=5)
+    assert np.allclose(q, ref_q) and np.allclose(s, 3.0 * ref_s)
+
+
 if __name__ == "__main__":
     test_level_loop_moves_into_one_block_map()
     test_a_lane_parameter_named_apart_does_not_refuse_the_loop()
     test_a_time_step_loop_stays_outside()
     test_a_loop_whose_iterator_bounds_an_inner_loop_indexes_its_cells()
     test_stencil_time_steps_stay_outside_the_lanes()
+    test_the_whole_body_becomes_one_block_map()

@@ -607,15 +607,20 @@ def share_lane_axes(facts: LaneFacts) -> None:
         facts.dims[entry] = tuple(facts.dims[entry][j] for j in order)
 
 
-def gather_axis_lanes(facts: LaneFacts) -> str | None:
-    """Re-gather ``facts.lanes`` around the one range most of the body's top-level maps span: a map spanning it is a
-    lane, a map without it that holds maps is transparent and its maps are gathered in turn. Why not, or ``None``."""
+def common_axis(maps: list[tuple[SDFGState, nodes.MapEntry]]) -> tuple:
+    """The one range most of ``maps`` span."""
     counts: dict[str, tuple[int, tuple]] = {}
-    for owner, entry in facts.lanes:
+    for owner, entry in maps:
         for r in OrderedSet(str(r) for r in entry.map.range):
             seen, axis = counts.get(r, (0, None))
             counts[r] = (seen + 1, axis or next(q for q in entry.map.range if str(q) == r))
-    axis = max(counts.values(), key=lambda c: c[0])[1]
+    return max(counts.values(), key=lambda c: c[0])[1]
+
+
+def gather_axis_lanes(facts: LaneFacts) -> str | None:
+    """Re-gather ``facts.lanes`` around the one range most of the body's top-level maps span: a map spanning it is a
+    lane, a map without it that holds maps is transparent and its maps are gathered in turn. Why not, or ``None``."""
+    axis = common_axis(facts.lanes)
     pending, facts.lanes = list(facts.lanes), []
     while pending:
         state, entry = pending.pop(0)
