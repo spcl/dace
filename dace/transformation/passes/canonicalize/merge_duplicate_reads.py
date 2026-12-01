@@ -6,10 +6,11 @@ Fusion joins maps that each read ``A[i, j]``, so the fused body reads the elemen
 ``zqx_l`` four times). :class:`~dace.transformation.dataflow.DeduplicateAccess` buffers overlapping stencil windows and
 checks no write, so it does not fit here."""
 
+import ast
 import copy
 from typing import Any
 
-from dace import SDFG, Memlet, data, symbolic
+from dace import SDFG, Memlet, data, dtypes, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
@@ -63,10 +64,43 @@ def reads_precede_writes(
     return True
 
 
+def copied_scalar(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> nodes.AccessNode | None:
+    """The transient scalar ``edge``'s reader copies the element into, when the reader is a copy tasklet
+    (``out = in``) whose one output is that scalar, of the element's type, written nowhere else in ``state``."""
+    tasklet = edge.dst
+    code = tasklet.code.code if tasklet.code.language == dtypes.Language.Python else None
+    if not isinstance(code, list) or len(code) != 1 or not isinstance(code[0], ast.Assign):
+        return None
+    target, value = code[0].targets, code[0].value
+    if len(target) != 1 or not isinstance(target[0], ast.Name) or not isinstance(value, ast.Name):
+        return None
+    if value.id != edge.dst_conn or len(tasklet.in_connectors) != 1 or state.out_degree(tasklet) != 1:
+        return None
+    out = state.out_edges(tasklet)[0]
+    scalar = out.dst
+    if out.src_conn != target[0].id or not isinstance(scalar, nodes.AccessNode) or state.in_degree(scalar) != 1:
+        return None
+    desc = sdfg.arrays[scalar.data]
+    if not desc.transient or desc.total_size != 1 or desc.dtype != sdfg.arrays[edge.data.data].dtype:
+        return None
+    return scalar
+
+
 def merge(sdfg: SDFG, state: SDFGState, reads: list[MultiConnectorEdge[Memlet]]) -> None:
     """Copy the element ``reads`` share into a fresh scalar once, by a tasklet, and point every reader at the scalar.
+    A reader that already copies the element into a scalar (a guard's ``y_index = y[i]``) is that copy: the others
+    read its scalar, so no copy of a copy is left.
 
     A tasklet, not an access-node copy: a single-element copy stays a tasklet in the canonical form."""
+    for edge in reads:
+        scalar = copied_scalar(sdfg, state, edge)
+        if scalar is None:
+            continue
+        for other in reads:
+            if other is not edge:
+                state.add_edge(scalar, None, other.dst, other.dst_conn, Memlet(data=scalar.data, subset="0"))
+                state.remove_edge(other)
+        return
     first = reads[0]
     desc = sdfg.arrays[first.data.data]
     name = sdfg.add_scalar(f"{first.data.data}_read", desc.dtype, transient=True, find_new_name=True)[0]

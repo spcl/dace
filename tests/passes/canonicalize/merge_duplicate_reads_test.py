@@ -138,6 +138,29 @@ def test_reads_merge_into_one_scalar():
     assert np.allclose(B, A + 1) and np.allclose(C, A + 1)
 
 
+def test_a_reader_copying_the_element_is_the_merged_read():
+    """``t = A[i]`` (a guard's prep) beside ``B[i] = A[i] + 1``: the other reader reads ``t``; a fresh load would
+    leave ``t`` a copy of a copy."""
+    sdfg, state, entry = two_readers()
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    copy_tasklet = state.add_tasklet("copy_a", {"__in"}, {"__out"}, "__out = __in")
+    state.add_edge(entry, "OUT_A", copy_tasklet, "__in", dace.Memlet("A[i]"))
+    t = state.add_access("t")
+    state.add_edge(copy_tasklet, "__out", t, None, dace.Memlet("t[0]"))
+    r2 = next(n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label == "r2")
+    reads_of_r2 = [e for e in state.in_edges(r2)]
+    state.remove_edge(reads_of_r2[0])
+    state.add_edge(t, None, r2, "x", dace.Memlet("t[0]"))
+    sdfg.validate()
+    assert MergeDuplicateReads().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert "A_read" not in sdfg.arrays
+    assert sum(isinstance(n, nodes.Tasklet) and n.code.as_string.strip() == "__out = __in" for n in state.nodes()) == 1
+    A, B, C = np.random.rand(5), np.zeros(5), np.zeros(5)
+    sdfg(A=A, B=B, C=C, N=5)
+    assert np.allclose(B, A + 1) and np.allclose(C, A + 1)
+
+
 def test_read_after_a_write_of_the_element_stays():
     sdfg, state, entry = two_readers()
     r1, r2 = (node for node in state.nodes() if isinstance(node, nodes.Tasklet))
@@ -170,6 +193,7 @@ def test_dynamic_reads_stay():
 
 
 if __name__ == "__main__":
+    test_a_reader_copying_the_element_is_the_merged_read()
     test_fused_element_rewrites_read_each_element_once()
     test_stencil_center_is_read_once()
     test_element_read_by_both_selects_is_read_once()
