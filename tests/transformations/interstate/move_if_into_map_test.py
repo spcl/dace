@@ -14,6 +14,7 @@ from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.dataflow import MapCollapse
 from dace.transformation.interstate import InlineSDFG, MoveIfIntoMap
+from dace.transformation.interstate.move_if_into_map import GuardMatch
 
 N, M = 6, 5
 
@@ -298,6 +299,22 @@ def test_a_refused_shape_leaves_the_graph_untouched(build):
     assert sdfg.to_json() == before
 
 
+def test_a_body_reading_the_guards_data_from_the_entry_refuses_the_move():
+    """vexx_k's shape: the map body reads ``y`` straight from the map entry, so once nested it already has a ``y``
+    connector; the guard's own path into it would be a second edge on that connector."""
+    sdfg = dace.SDFG("guard_data_in_body")
+    sdfg.add_array("y", [10], dace.float64)
+    sdfg.add_array("b", [10], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("body", {"i": "0:10"})
+    tasklet = state.add_tasklet("scale", {"v"}, {"w"}, "w = 2 * v")
+    state.add_memlet_path(state.add_read("y"), entry, tasklet, dst_conn="v", memlet=dace.Memlet("y[i]"))
+    state.add_memlet_path(tasklet, exit_, state.add_write("b"), src_conn="w", memlet=dace.Memlet("b[i]"))
+    match = GuardMatch(sdfg, state, [], {"y"}, set(), set(), set())
+    assert not MoveIfIntoMap.fits(match, entry)
+    assert MoveIfIntoMap.fits(GuardMatch(sdfg, state, [], {"flag"}, set(), set(), set()), entry)
+
+
 if __name__ == "__main__":
     test_a_flag_guard_moves_into_the_inner_map()
     test_a_guard_on_the_outer_parameter_is_evaluated_per_inner_iteration()
@@ -310,3 +327,4 @@ if __name__ == "__main__":
     test_a_refused_shape_leaves_the_graph_untouched(lambda: move_if_else_branch.to_sdfg(simplify=False))
     test_a_refused_shape_leaves_the_graph_untouched(lambda: move_if_no_inner_map.to_sdfg(simplify=False))
     test_a_refused_shape_leaves_the_graph_untouched(two_predecessor_guard)
+    test_a_body_reading_the_guards_data_from_the_entry_refuses_the_move()

@@ -139,7 +139,10 @@ class MoveIfIntoMap(transformation.MultiStateTransformation):
         """Whether the guard's names can enter the body of ``entry`` without clashing with names already there."""
         state = match.branch_state
         scope = state.scope_subgraph(entry, include_entry=False, include_exit=False)
-        names = {e.data.data for e in scope.edges() if e.data.data is not None}
+        # The body's boundary edges too: a body node reading straight from the entry already holds the name as a
+        # connector once the body is nested, and the guard's own path into it would be a second edge on it.
+        edges = (*scope.edges(), *state.out_edges(entry), *state.in_edges(state.exit_node(entry)))
+        names = {e.data.data for e in edges if e.data.data is not None}
         symbols = set(scope.free_symbols)
         for node in scope.nodes():
             if isinstance(node, NestedSDFG):
