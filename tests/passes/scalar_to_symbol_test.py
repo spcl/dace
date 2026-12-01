@@ -987,8 +987,13 @@ def test_abs_complex_guard_compiles_and_runs():
     # (``double m; m = abs(z); if (m < 2.0)``). Assert the property, not one of the two shapes.
     lines = [line.strip() for c in codegen.generate_code(sdfg) for line in c.clean_code.splitlines()]
     inline = any("Abs(" in line and "<" in line for line in lines)
-    bound = next((m.group(1) for m in (re.match(r"(\w+)\s*=\s*[aA]bs\(", line) for line in lines) if m), None)
-    real_typed = bound is not None and any(re.match(rf"(double|float)\s+{bound}\s*;", line) for line in lines)
+    # ``m = abs(z)`` after ``double m;``, or one declaration ``const double m = abs(z);``
+    binds = [re.match(r"(?:(?:const\s+)?(double|float)\s+)?(\w+)\s*=\s*[aA]bs\(", line) for line in lines]
+    bound = next((m.group(2) for m in binds if m), None)
+    real_typed = bound is not None and (
+        any(m.group(1) is not None for m in binds if m and m.group(2) == bound)
+        or any(re.match(rf"(double|float)\s+{bound}\s*;", line) for line in lines)
+    )
     compared = bound is not None and any(f"{bound} <" in line for line in lines)
     assert inline or (real_typed and compared), (
         f"the complex magnitude must be compared as a real; got bound={bound!r} in:\n" + "\n".join(lines)

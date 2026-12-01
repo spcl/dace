@@ -11,10 +11,11 @@ import copy
 from typing import Any
 
 from dace import SDFG, dtypes, properties
+from dace import symbolic as dace_symbolic
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.tasklet_utils import integer_division
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -94,6 +95,42 @@ def safe_unguarded(sdfg: SDFG, arms: list[Arm]) -> bool:
     return True
 
 
+def iteration_invariant(sdfg: SDFG, block: ConditionalBlock, arms: list[Arm]) -> bool:
+    """Whether ``block`` sits in a loop or map body and no condition changes from one iteration to the next: the guard
+    then hoists out whole (``MoveLoopInvariantIfUp``, ``MoveMapInvariantIfUp``), which beats a select per element."""
+    tested = {str(s) for cond, state in arms if cond is not None for s in cond.get_free_symbols()}
+    assigned = {k: None for e in sdfg.all_interstate_edges() for k in e.data.assignments}
+    iterating = False
+    region = block.parent_graph
+    while region is not None and region is not sdfg:
+        if isinstance(region, LoopRegion):
+            iterating = True
+            inner = {k for e in region.all_interstate_edges() for k in e.data.assignments}
+            if str(region.loop_variable) in tested or tested & inner:
+                return False
+        region = region.parent_graph
+    node = sdfg.parent_nsdfg_node
+    state = sdfg.parent
+    if node is not None and isinstance(state, SDFGState):
+        scope = state.entry_node(node)
+        params: set[str] = set()
+        while scope is not None:
+            iterating = True
+            if isinstance(scope, nodes.MapEntry):
+                params |= {str(p) for p in scope.map.params}
+            scope = state.entry_node(scope)
+        for name in tested:
+            if name in assigned:
+                return False  # defined in the body: assume it reads per-iteration data
+            outer = node.symbol_mapping.get(name)
+            if (
+                outer is not None
+                and {str(x) for x in dace_symbolic.pystr_to_symbolic(str(outer)).free_symbols} & params
+            ):
+                return False
+    return iterating
+
+
 def select_code(conds: list[CodeBlock | None], has_else: bool) -> str:
     """``__o = __v0 if (c0) else (__v1 if (c1) else __old)``; the last value is the ``else`` arm's when there is one."""
     tail = f"__v{len(conds) - 1}" if has_else else "__old"
@@ -139,7 +176,11 @@ class SelectSameElementStores(ppl.Pass):
         if any(n.data != name for n, e in stores) or len(set(written)) != 1:
             return 0
         element = written[0]
-        if not safe_unguarded(sdfg, arms):
+        # An arm reading the stored container carries a recurrence (``out[i] = out[i-1] + d`` or ``out[i-1]``): the
+        # scan and conditional-reduction lifts match it in branch form
+        if any(n.data == name and state.out_degree(n) > 0 for cond, state in arms for n in state.data_nodes()):
+            return 0
+        if not safe_unguarded(sdfg, arms) or iteration_invariant(sdfg, block, arms):
             return 0
         has_else = arms[-1][0] is None
         parent = block.parent_graph
