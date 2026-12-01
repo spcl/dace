@@ -1,7 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """CPF lowers tensor operations to their libraries on the host, named on ``Rendering.libraries``: contractions to
-TBLIS, transposes to HPTT, the small products finalize inlines to LIBXSMM. A C unit declares HPTT's C interface
-itself (``hptt.h`` is C++) and calls LIBXSMM through a C spelling of DaCe's ``SmallGemm`` wrapper.
+TBLIS, transposes to HPTT, the small products finalize inlines to LIBXSMM. A C++ unit carries DaCe's HPTT plan cache;
+a C unit declares HPTT's C interface itself (``hptt.h`` is C++) and calls LIBXSMM through a C spelling of DaCe's
+``SmallGemm`` wrapper.
 
 A C unit includes TBLIS where this machine's TBLIS headers compile as strict C (:func:`~dace.codegen.cpf.c_unit_includes`;
 a runtime locking with POSIX spinlocks does not); otherwise an ``Einsum`` keeps ``specialize`` and a ``TensorDot``
@@ -144,7 +145,9 @@ def test_a_transpose_renders_as_hptt(program, language: str):
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = f"cpf_{program.name}_{'c' if language == 'c' else 'cpp'}"
     rendering = render(sdfg, language=language)
-    assert "dTensorTranspose(" in rendering.code, rendering.code
+    # C calls HPTT's C interface, C++ one cached plan per layout
+    call = "dTensorTranspose(" if language == "c" else "cpf_vendor::linalg::HpttTranspose<double>("
+    assert call in rendering.code, rendering.code
     assert "hptt" in rendering.libraries, rendering.libraries
     assert "omatcopy" not in rendering.code
     rng = np.random.default_rng(2)

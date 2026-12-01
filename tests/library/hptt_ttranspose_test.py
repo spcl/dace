@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The HPTT expansion of TensorTranspose calls the entry point of its element type with that type's signature."""
+"""The HPTT expansion of TensorTranspose: a C unit calls the C entry point of its element type with that type's
+signature, C++ code one plan per layout from DaCe's plan cache (``dace_hptt.h``)."""
 
 import os
 
@@ -7,6 +8,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace import cpf_lowering
 from dace.libraries.linalg import TensorTranspose
 from dace.libraries.linalg.nodes.ttranspose import ExpandHPTT
 
@@ -21,7 +23,13 @@ from dace.libraries.linalg.nodes.ttranspose import ExpandHPTT
 def test_an_hptt_call_matches_the_signature_of_its_type(dtype, call):
     """HPTT's complex entry points take ``conjA`` right after ``alpha``; without it the input pointer lands on the
     ``conjA`` bool and the call does not compile."""
-    sdfg = dace.SDFG(f"hptt_call_{dtype.to_string()}")
+    sdfg, state, node = matrix_transpose_sdfg(f"hptt_call_{dtype.to_string()}", dtype)
+    with cpf_lowering.dialect_scope(cpf_lowering.Dialect.STANDALONE_C):
+        assert call in ExpandHPTT.expansion(node, state, sdfg).code.as_string
+
+
+def matrix_transpose_sdfg(name: str, dtype) -> tuple[dace.SDFG, dace.SDFGState, TensorTranspose]:
+    sdfg = dace.SDFG(name)
     sdfg.add_array("x", (4, 8), dtype)
     sdfg.add_array("y", (8, 4), dtype)
     state = sdfg.add_state(is_start_block=True)
@@ -29,7 +37,50 @@ def test_an_hptt_call_matches_the_signature_of_its_type(dtype, call):
     state.add_node(node)
     state.add_edge(state.add_read("x"), None, node, "_inp_tensor", dace.Memlet("x[0:4, 0:8]"))
     state.add_edge(node, "_out_tensor", state.add_write("y"), None, dace.Memlet("y[0:8, 0:4]"))
-    assert call in ExpandHPTT.expansion(node, state, sdfg).code.as_string
+    return sdfg, state, node
+
+
+def test_a_cpp_hptt_call_takes_its_plan_from_the_cache():
+    # Reproducer: every call planned anew through ?TensorTranspose (chebyshev_filter_subspace 1.21x, max_filter
+    # 1.11x at L on ault25)
+    sdfg, state, node = matrix_transpose_sdfg("hptt_cached", dace.float64)
+    code = ExpandHPTT.expansion(node, state, sdfg).code.as_string
+    assert "dace::linalg::HpttTranspose<double>(perm, 2, double(1), _inp_tensor" in code, code
+    assert "TensorTranspose(perm" not in code
+
+
+def two_transposes(name: str) -> dace.SDFG:
+    """``y1 = x1^T`` then ``y2 = x2^T``: two calls of one layout, so the second reuses the first's plan."""
+    sdfg = dace.SDFG(name)
+    for i in (1, 2):
+        sdfg.add_array(f"x{i}", (5, 7), dace.float64)
+        sdfg.add_array(f"y{i}", (7, 5), dace.float64)
+    previous = None
+    for i in (1, 2):
+        state = sdfg.add_state(f"transpose{i}", is_start_block=previous is None)
+        if previous is not None:
+            sdfg.add_edge(previous, state, dace.InterstateEdge())
+        node = TensorTranspose(f"transpose{i}", axes=[1, 0])
+        node.implementation = "HPTT"
+        state.add_node(node)
+        state.add_edge(state.add_read(f"x{i}"), None, node, "_inp_tensor", dace.Memlet(f"x{i}[0:5, 0:7]"))
+        state.add_edge(node, "_out_tensor", state.add_write(f"y{i}"), None, dace.Memlet(f"y{i}[0:7, 0:5]"))
+        previous = state
+    return sdfg
+
+
+@pytest.mark.skipif("HPTT_ROOT" not in os.environ, reason="HPTT is not installed")
+def test_a_cached_plan_transposes_the_operands_of_each_call():
+    """A cached plan holds the addresses it was made with: each call points it at its own operands, the second
+    transpose and every later run included."""
+    compiled = two_transposes("hptt_plan_reuse").compile()
+    rng = np.random.default_rng(6)
+    for _ in range(3):
+        x1, x2 = rng.random((5, 7)), rng.random((5, 7))
+        y1, y2 = np.zeros((7, 5)), np.zeros((7, 5))
+        compiled(x1=x1, x2=x2, y1=y1, y2=y2)
+        np.testing.assert_array_equal(y1, x1.T)
+        np.testing.assert_array_equal(y2, x2.T)
 
 
 def test_hptt_inside_an_sdfg_that_names_its_output_out_tensor_validates():
@@ -217,8 +268,10 @@ if __name__ == "__main__":
     test_an_hptt_call_matches_the_signature_of_its_type(
         dace.complex128, "zTensorTranspose(perm, 2, 1, false, (const double _Complex*)(_inp_tensor)"
     )
+    test_a_cpp_hptt_call_takes_its_plan_from_the_cache()
     if "HPTT_ROOT" in os.environ:
         test_a_complex_hptt_transpose_compiles_and_matches_numpy()
+        test_a_cached_plan_transposes_the_operands_of_each_call()
     test_a_top_level_hptt_call_uses_the_openmp_team()
     test_the_sequential_transpose_is_one_in_thread_loop()
     test_the_sequential_transpose_writes_a_slice_of_a_larger_output()

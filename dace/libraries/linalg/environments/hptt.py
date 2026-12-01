@@ -14,7 +14,8 @@ class HPTT:
     cmake_link_flags = []
     cmake_files = []
 
-    headers = ["hptt.h"]
+    # The plan cache the C++ calls go through; it includes hptt.h
+    headers = ["../include/dace_hptt.h"]
     state_fields = []
     init_code = ""
     finalize_code = ""

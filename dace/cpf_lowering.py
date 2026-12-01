@@ -5001,11 +5001,13 @@ VENDOR_LIBRARIES: dict[str, VendorLibrary] = {
         families=("libxsmm", "blas"),
         c_definitions=LIBXSMM_C_DEFINITIONS,
     ),
-    # ``hptt.h`` is C++ throughout; a C unit declares the library's C interface itself
+    # ``hptt.h`` is C++ throughout; a C unit declares the library's C interface itself, a C++ unit carries the plan
+    # cache its calls go through
     "HPTT": VendorLibrary(
         (),
         lambda code: root_link("HPTT_ROOT", ("-lhptt",)),
         cxx_headers=("<hptt.h>",),
+        wrapper="libraries/linalg/include/dace_hptt.h",
         families=("hptt",),
         c_definitions=HPTT_C_DECLARATIONS,
     ),
@@ -5057,7 +5059,8 @@ VENDOR_NAMESPACE = "cpf_vendor"
 #: A qualified name into one of the wrappers' namespaces, as an expansion or a state field spells it.
 #: ``linalg`` only for the tensor-library wrappers' names: the namespace also holds runtime the unit may not name.
 VENDOR_QUALIFIED: "re.Pattern" = re.compile(
-    r"(?<![\w:])(?:::)?dace::(blas|lapack|fft|sparse|linalg(?=::(?:Check(?:Cu|Hip)TensorError|(?:Cu|Hip)TensorHandle)\b))::"
+    r"(?<![\w:])(?:::)?dace::(blas|lapack|fft|sparse|linalg(?=::(?:Check(?:Cu|Hip)TensorError|(?:Cu|Hip)TensorHandle"
+    r"|HpttTranspose)\b))::"
 )
 
 
@@ -5178,7 +5181,8 @@ VENDOR_FAMILIES: tuple[tuple[str, "re.Pattern"], ...] = (
     ("fftw", re.compile(r"\bfftwf?_\w+\s*\(")),
     ("tblis", re.compile(r"\btblis_\w+\s*\(")),
     ("libxsmm", re.compile(r"\blibxsmm_\w+\s*\(")),
-    ("hptt", re.compile(r"\b[sdcz]TensorTranspose\s*\(")),
+    # ``HpttTranspose``: a C++ unit's calls through DaCe's plan cache (``dace_hptt.h``)
+    ("hptt", re.compile(r"\b(?:[sdcz]TensorTranspose\s*\(|HpttTranspose\b)")),
     ("cublas", re.compile(r"\bcublas\w+\s*\(")),
     ("cusolver", re.compile(r"\bcusolverDn\w+\s*\(")),
     ("cufft", re.compile(r"\bcufft\w+\s*\(")),
@@ -5202,7 +5206,7 @@ VENDOR_NAMES: dict[str, "re.Pattern"] = {
     "tblis": re.compile(r"\btblis_\w+"),
     # ``cpf_small_?gemm``: a C unit's calls into the C spelling of DaCe's wrapper
     "libxsmm": re.compile(r"\b(?:libxsmm_|LIBXSMM_|cpf_small_[sd]gemm)\w*"),
-    "hptt": re.compile(r"\b[sdcz]TensorTranspose\b"),
+    "hptt": re.compile(r"\b(?:[sdcz]TensorTranspose|HpttTranspose)\b"),
     "cublas": re.compile(r"\b(?:cublas|CUBLAS_)\w+"),
     "cusolver": re.compile(r"\b(?:cusolver|CUSOLVER_)\w+"),
     "cufft": re.compile(r"\b(?:cufft|CUFFT_)\w+"),

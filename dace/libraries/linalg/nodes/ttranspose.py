@@ -9,7 +9,7 @@ from typing import Any
 import sympy
 
 import dace
-from dace import dtypes, library, nodes, properties, symbolic
+from dace import cpf_lowering, dtypes, library, nodes, properties, symbolic
 from dace.codegen.common import global_code_id
 from dace.data import core as datacore
 from dace.libraries.blas import blas_helpers
@@ -233,15 +233,21 @@ class ExpandHPTT(ExpandTransformation):
             edge.dst_conn = inp
         for edge in parent_state.out_edges_by_connector(node, "_out_tensor"):
             edge.src_conn = out
-        # C-style casts: the call is C and C++ (a C unit declares HPTT's C interface itself)
-        inp_arg = f"(const {ctype}*)({inp})" if ctype else inp
-        out_arg = f"({ctype}*)({out})" if ctype else out
+        if cpf_lowering.standalone_c():
+            # C has no plan object: HPTT's C interface (which a C unit declares itself) plans on every call
+            inp_arg = f"(const {ctype}*)({inp})" if ctype else inp
+            out_arg = f"({ctype}*)({out})" if ctype else out
+            call = f"{dchar}TensorTranspose(perm, {len(inp_shape)}, {alpha}, {conj_a}{inp_arg}, size, outer_inp, {beta}, {out_arg}, outer_out, omp_get_max_threads(), 1);"
+        else:
+            # One plan per layout, reused (``dace_hptt.h``): planning per call cost chebyshev_filter_subspace 21%
+            element = inp_tensor.dtype.ctype
+            call = f"dace::linalg::HpttTranspose<{element}>(perm, {len(inp_shape)}, {element}({alpha}), {inp}, size, outer_inp, {element}({beta}), {out}, outer_out, omp_get_max_threads());"
         code = f"""
             int perm[{len(inp_shape)}] = {{{axes}}};
             int size[{len(inp_shape)}] = {{{shape}}};
             int outer_inp[{len(inp_shape)}] = {{{",".join(sym2cpp(s) for s in outer_inp)}}};
             int outer_out[{len(inp_shape)}] = {{{",".join(sym2cpp(s) for s in outer_out)}}};
-            {dchar}TensorTranspose(perm, {len(inp_shape)}, {alpha}, {conj_a}{inp_arg}, size, outer_inp, {beta}, {out_arg}, outer_out, omp_get_max_threads(), 1);
+            {call}
         """
 
         return nodes.Tasklet(
