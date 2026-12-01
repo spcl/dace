@@ -153,7 +153,12 @@ def injective_scatter_params(
             if prove_disjoint_write_ranges(lo, hi, p, p_begin, p_end, p_step) is True:
                 axes.add(p)
         found = axes if found is None else found & axes
-    return found or set()
+    if found:
+        return found
+    # Rows confined to segments of the iteration space own their updates as well (cp2k_trs4's block rows)
+    from dace.transformation.passes.analysis.element_ranges import segment_owned_params
+
+    return segment_owned_params(state, edge, {**inner_ranges, **own_ranges}) & set(own_ranges)
 
 
 def injective_connector_offset(state: SDFGState, nsdfg: nodes.NestedSDFG, name: str) -> Any:

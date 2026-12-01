@@ -98,6 +98,7 @@ from dace.transformation.passes.cpu_specialization.recompute_oversized_intermedi
     RecomputeIntermediates,
 )
 from dace.transformation.passes.cpu_specialization.split_invariant_map_nests import SplitInvariantMapNests
+from dace.transformation.passes.cpu_specialization.split_segment_scatters import SplitSegmentScatters
 from dace.transformation.passes.cpu_specialization.unroll_straight_line_maps import UnrollStraightLineMaps
 from dace.transformation.passes.privatize_scatter_reduction import PrivatizeScatterReduction
 from dace.transformation.passes.specialize_small_gemms import SpecializeSmallGemms
@@ -129,6 +130,8 @@ def cpu_specialize(sdfg: SDFG) -> SDFG:
     # of one. The CPU maps' schedules are decided first, before inference would pin every nested map
     # ``Sequential``; inference then resolves the rest (library nodes, storage), so this stage's
     # output states its verdicts outright instead of leaving half of them implicit in a codegen rule.
+    # A scatter whose rows segments of its iteration space own splits into them: the segments share out, no atomics
+    SplitSegmentScatters().apply_pass(sdfg, {})
     DecideCpuParallelAxes().apply_pass(sdfg, {})
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
     # Small loops of an iteration's own values unrolled, their buffers scalars: the enclosing loop vectorizes

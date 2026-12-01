@@ -1551,7 +1551,12 @@ def injectively_owned_folds(cut: Cut) -> set[str]:
                     outer = [e for e in statement.state.out_edges(target.nested) if e.src_conn == name]
                     owns = len(outer) == 1 and sole_store(states, statement.state.memlet_path(outer[0]))
                     name = outer[0].data.data if outer else None
-                owns = owns and target.param in injective_scatter_params(state, target.owner, edge)
+                # DecideCpuParallelAxes marks the edge out of a one-axis map it proved owns the scatter (a segment
+                # of cp2k_trs4's block rows); index buffers shared since then no longer show the proof
+                decided = target.owner.map.params == [target.param] and any(
+                    e.src is state.exit_node(target.owner) and e.data.wcr_nonatomic for e in path
+                )
+                owns = owns and (decided or target.param in injective_scatter_params(state, target.owner, edge))
                 found.setdefault(str(name), []).append(owns)
     return {name for name, owns in found.items() if name in cut.folds and owns == [True]}
 
