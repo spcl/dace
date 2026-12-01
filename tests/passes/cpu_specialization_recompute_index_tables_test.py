@@ -6,6 +6,7 @@ import numpy as np
 import dace
 from dace import dtypes
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
+from dace.transformation.passes.cpu_specialization.recompute_index_tables import RecomputeIndexTables
 
 N = dace.symbol("N")
 T = dace.symbol("T")
@@ -67,6 +68,26 @@ def test_a_table_whose_input_is_rewritten_in_the_state_stays():
     assert "X" in sdfg.arrays
 
 
+def test_a_table_a_map_exit_only_orders_is_left_alone():
+    # Reproducer: cp2k_density_matrix_trs4's CPU finalize raised TypeError ('NoneType' object is not subscriptable)
+    # on its diag_rows table, whose one access node's one in-edge is an empty ordering edge out of a map exit
+    sdfg = dace.SDFG("table_ordered_only")
+    sdfg.add_array("out", [T], dace.int64)
+    sdfg.add_array("X", [T], dace.int64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("fill", {"i": "0:T"})
+    iota = state.add_tasklet("iota", {}, {"o"}, "o = i")
+    state.add_nedge(entry, iota, dace.Memlet())
+    state.add_memlet_path(iota, exit_, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[i]"))
+    table = state.add_access("X")
+    state.add_nedge(exit_, table, dace.Memlet())
+    sdfg.validate()
+    before = sdfg.to_json()
+    assert RecomputeIndexTables().apply_pass(sdfg, {}) is None
+    assert sdfg.to_json() == before
+
+
 if __name__ == "__main__":
     test_an_index_table_is_recomputed_at_its_gather()
     test_a_table_whose_input_is_rewritten_in_the_state_stays()
+    test_a_table_a_map_exit_only_orders_is_left_alone()

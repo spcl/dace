@@ -54,7 +54,8 @@ class Table:
         if sum(1 for st in sdfg.states() for n in st.data_nodes() if n.data == self.node.data) != 1:
             return False
         exit_edge = state.in_edges(self.node)[0]
-        if not isinstance(exit_edge.src, nodes.MapExit) or exit_edge.data.wcr is not None:
+        # An empty edge only orders the table after the map: the map does not write it
+        if not isinstance(exit_edge.src, nodes.MapExit) or exit_edge.data.wcr is not None or exit_edge.data.is_empty():
             return False
         self.exit_edge, self.exit = exit_edge, exit_edge.src
         self.entry = state.entry_node(self.exit)
