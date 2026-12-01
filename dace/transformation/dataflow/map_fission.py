@@ -1225,6 +1225,21 @@ class MapFission(transformation.SingleStateTransformation):
                                     e.data.subset = propagate_subset(
                                         [e.data], parent.arrays[e.data.data], outer_map.params, outer_map.range, facts
                                     ).subset
+                                # Likewise the other side of a copy that names ``node.data`` (``t[0] <- y[i]``)
+                                other = e.src if e.dst is node else e.dst
+                                if (
+                                    e.data.data == node.data
+                                    and e.data.other_subset is not None
+                                    and isinstance(other, nodes.AccessNode)
+                                    and set(outer_map.params) & set(map(str, e.data.other_subset.free_symbols))
+                                ):
+                                    e.data.other_subset = propagate_subset(
+                                        [mm.Memlet(data=other.data, subset=e.data.other_subset)],
+                                        parent.arrays[other.data],
+                                        outer_map.params,
+                                        outer_map.range,
+                                        facts,
+                                    ).subset
                             else:
                                 map_ranges = [(idx, idx, 1) for idx in squeezed_idx]
                             if e.data.data == node.data:

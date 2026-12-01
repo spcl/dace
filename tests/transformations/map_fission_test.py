@@ -1697,6 +1697,35 @@ def test_mapfission_refuses_a_column_map_with_one_inner_map_and_a_copy_beside_it
     assert not MapFission.can_be_applied_to(sdfg, map_entry=column_entry)
 
 
+def test_a_copy_into_a_widened_scalar_named_by_the_scalar_spans_the_iterations():
+    """``t[0] <- y[i]`` (the memlet names the destination) feeding a row statement and a column map: the copy lands
+    between the fissioned maps with ``t`` widened, and its other subset named the removed ``i``."""
+    sdfg = dace.SDFG("fission_scalar_named_copy")
+    rows, cols = dace.symbol("rows"), dace.symbol("cols")
+    for name, shape in (("y", [rows]), ("s", [rows]), ("c", [rows, cols])):
+        sdfg.add_array(name, shape, dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("rows", {"i": "0:rows"})
+    t = state.add_access("t")
+    state.add_memlet_path(state.add_read("y"), entry, t, memlet=dace.Memlet(data="t", subset="0", other_subset="i"))
+    inc = state.add_tasklet("inc", {"x"}, {"o"}, "o = x + 1.0")
+    state.add_edge(t, None, inc, "x", dace.Memlet("t[0]"))
+    state.add_memlet_path(inc, exit_node, state.add_write("s"), src_conn="o", memlet=dace.Memlet("s[i]"))
+    col_entry, col_exit = state.add_map("cols", {"j": "0:cols"})
+    mul = state.add_tasklet("mul", {"x"}, {"o"}, "o = x * j")
+    state.add_memlet_path(t, col_entry, mul, dst_conn="x", memlet=dace.Memlet("t[0]"))
+    state.add_memlet_path(mul, col_exit, exit_node, state.add_write("c"), src_conn="o", memlet=dace.Memlet("c[i, j]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(MapFission) == 1
+    sdfg.validate()
+    y, s, c = np.arange(4.0), np.zeros(4), np.zeros((4, 3))
+    sdfg(y=y, s=s, c=c, rows=4, cols=3)
+    assert np.allclose(s, y + 1.0)
+    assert np.allclose(c, y[:, None] * np.arange(3))
+
+
 if __name__ == "__main__":
     test_subgraph()
     test_nested_sdfg()
@@ -1749,3 +1778,4 @@ if __name__ == "__main__":
     test_a_copy_between_two_widened_transients_spans_the_iterations()
     test_a_copy_between_two_connector_arrays_is_corrected_for_each_end()
     test_mapfission_refuses_a_column_map_with_one_inner_map_and_a_copy_beside_it()
+    test_a_copy_into_a_widened_scalar_named_by_the_scalar_spans_the_iterations()
