@@ -773,6 +773,50 @@ def test_refuse_side_effecting_body():
     assert LoopToStreamCompaction().apply_pass(marked, {}) is None
 
 
+def guarded_count() -> dace.SDFG:
+    """``c = 0; for i: clip[i] = b[i] > 0.5; f = clip[i] != 0; if f: c = c + 1``, as the Fortran frontend writes ICON's
+    ``clip_count``: the guard a symbol the edge into it assigns from data."""
+    sdfg = dace.SDFG("guarded_count")
+    sdfg.add_array("b", [N], dace.float64)
+    sdfg.add_array("clip", [N], dace.int32, transient=True)
+    sdfg.add_array("cout", [1], dace.int64)
+    sdfg.add_symbol("c", dace.int64)
+    sdfg.add_symbol("f", dace.bool)
+    init = sdfg.add_state("init", is_start_block=True)
+    loop = LoopRegion("count", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(init, loop, dace.InterstateEdge(assignments={"c": "0"}))
+    body = loop.add_state("body", is_start_block=True)
+    tasklet = body.add_tasklet("test", {"x"}, {"y"}, "y = x > 0.5")
+    body.add_edge(body.add_read("b"), None, tasklet, "x", dace.Memlet("b[i]"))
+    body.add_edge(tasklet, "y", body.add_write("clip"), None, dace.Memlet("clip[i]"))
+    guard = ConditionalBlock("guard")
+    loop.add_node(guard)
+    loop.add_edge(body, guard, dace.InterstateEdge(assignments={"f": "clip[i] != 0"}))
+    taken = ControlFlowRegion("taken", sdfg=sdfg)
+    first = taken.add_state("bump", is_start_block=True)
+    taken.add_edge(first, taken.add_state("bumped"), dace.InterstateEdge(assignments={"c": "c + 1"}))
+    guard.add_branch(CodeBlock("f"), taken)
+    publish = sdfg.add_state("publish")
+    sdfg.add_edge(loop, publish, dace.InterstateEdge())
+    store = publish.add_tasklet("store", {}, {"y"}, "y = c")
+    publish.add_edge(store, "y", publish.add_write("cout"), None, dace.Memlet("cout[0]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: VT's clip_count became a mask, a scan and a Reduce library node no GPU kernel tiles
+def test_refuse_a_count_the_cursor_indexes_nothing_with():
+    """Nothing is appended: the count is a guarded sum, which the reduction lifts take without a mask."""
+    sdfg = guarded_count()
+    assert LoopToStreamCompaction().apply_pass(sdfg, {}) is None
+    canonicalize(sdfg, validate=True)
+    assert not lifted(sdfg)
+    b, cout = np.random.default_rng(5).random(97), np.zeros(1, np.int64)
+    sdfg(b=b, cout=cout, N=97)
+    assert int(cout[0]) == int((b > 0.5).sum())
+
+
 def test_refuse_pinned_sequential_loop():
     """``pinned_sequential`` is a directive from an earlier pass, not an obstacle to work around."""
     sdfg = s341_kernel.to_sdfg(simplify=True)

@@ -126,6 +126,10 @@ class LoopToStreamCompaction(ppl.Pass):
             return None  # not exactly one nest-invariant cursor bump inside the guard
         cursor_name, step = cursor
 
+        through_cursor = self.cursor_accesses(loop, cursor_name, sdfg)[:2]
+        if not any(through_cursor):
+            return None  # the cursor indexes nothing: a guarded count is a sum, which the reduction lifts take
+
         if not self.cursor_is_isolated(levels, cursor_name, cond_str):
             return None  # the cursor reaches the bounds / preamble / guard -> mask is not computable
 
