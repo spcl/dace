@@ -71,7 +71,8 @@ def branch_map(region: ControlFlowRegion) -> tuple[SDFGState, nodes.MapEntry] | 
 
 def fusion_partner(block: ConditionalBlock, rng, reads: set[str], writes: set[str]) -> bool:
     """Whether a state of ``block``'s region holds a top-level map over ``rng`` (up to parameter names) that writes
-    one of ``reads`` or reads one of ``writes``: computing both branches pays only when the merged map fuses."""
+    one of ``reads`` or reads one of ``writes``: computing both branches pays when the merged map fuses, or when it
+    perfects a nest (:func:`perfects_nest`)."""
     for st in block.parent_graph.nodes():
         if not isinstance(st, SDFGState):
             continue
@@ -83,6 +84,23 @@ def fusion_partner(block: ConditionalBlock, rng, reads: set[str], writes: set[st
             if ins & writes or outs & reads:
                 return True
     return False
+
+
+def perfects_nest(block: ConditionalBlock, cond_names: set[str]) -> bool:
+    """Whether ``block`` is the only work of a nested SDFG that is a map's body, besides states computing what its
+    condition reads: the merged map then makes the nest perfect, so it collapses with the map around it
+    (``for i: if c[i]: for j: A else: for j: B`` gives ``[i, j]``)."""
+    sdfg, parent = block.sdfg, block.parent_graph
+    if parent is not sdfg or sdfg.parent_nsdfg_node is None:
+        return False
+    for other in parent.nodes():
+        if other is block:
+            continue
+        if not isinstance(other, SDFGState):
+            return False
+        if any(other.in_degree(n) > 0 and n.data not in cond_names for n in other.data_nodes()):
+            return False
+    return isinstance(sdfg.parent.entry_node(sdfg.parent_nsdfg_node), nodes.MapEntry)
 
 
 def map_accesses(state: SDFGState, entry: nodes.MapEntry) -> set[tuple[str, str]]:
@@ -183,7 +201,7 @@ def merge_match(sdfg: SDFG, block: ConditionalBlock, arrays: set[str]) -> Branch
     if any(outs_t[k][1] != outs_f[k][1] for k in outs_t):
         return None
     reads = {e.data.data for st, en in ((state, entry), (other, entry_f)) for e in st.in_edges(en) if e.data.data}
-    if not fusion_partner(block, entry.map.range, reads, set(outs_t)):
+    if not perfects_nest(block, cond_names) and not fusion_partner(block, entry.map.range, reads, set(outs_t)):
         return None
     if not safe_unguarded(block, [found_t, found_f]):
         return None

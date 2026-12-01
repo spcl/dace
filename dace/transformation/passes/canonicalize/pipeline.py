@@ -1096,6 +1096,9 @@ def finish() -> Stages:
         (FINISH, FoldScalarReadCopies(scopes=True)),
         # A staging copy sits in its readers' map scope, fed from the map entry, only once the terminal inlining has run
         (FINISH, PatternApplyOnceEverywhere([RedundantMapReadCopy()])),
+        # The terminal inlining and the folds above leave nests perfect that fusion saw imperfect (a selecting map
+        # merged under its condition's prep)
+        (FINISH, PatternApplyOnceEverywhere([MapCollapse()])),
         # Before the last array clean-up: the folds above give every reader of an element its own read
         (FINISH, MergeDuplicateReads()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),

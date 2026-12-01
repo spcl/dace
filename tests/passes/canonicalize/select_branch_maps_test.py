@@ -3,6 +3,7 @@
 becomes one map selecting per element, which then fuses with its producer."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.properties import CodeBlock
@@ -228,6 +229,34 @@ def test_a_gather_the_guard_protects_stays_a_branch():
     assert np.array_equal(out, 2.0 * A)
 
 
+@dace.program
+def row_branch(y: dace.float64[N], a: dace.float64[N, M], c: dace.float64[N, M]):
+    for i in range(N):
+        if y[i] > 0.0:
+            for j in range(M):
+                c[i, j] = a[i, j] * 2.0
+        else:
+            for j in range(M):
+                c[i, j] = 0.0
+
+
+@pytest.mark.parametrize("target", ["cpu", "gpu"])
+def test_a_row_branch_of_two_maps_becomes_one_two_dimensional_map(target: str):
+    """An if/else that is a map's whole body pays without a fusion partner: the merge perfects the nest, which
+    collapses to ``[i, j]`` (an ``[i]`` kernel with a sequential ``j`` before)."""
+    sdfg = row_branch.to_sdfg(simplify=True)
+    canonicalize(sdfg, target=target, validate=True)
+    dims = sorted(len(n.map.params) for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+    assert dims == [2], dims
+    if target == "gpu":
+        return
+    y = np.array([1.0, -1.0, 2.0, 0.0])
+    a = np.arange(12.0).reshape(4, 3).copy()
+    c = np.full((4, 3), 7.0)
+    sdfg(y=y, a=a, c=c, N=4, M=3)
+    np.testing.assert_array_equal(c, np.where(y[:, None] > 0.0, 2.0 * a, 0.0))
+
+
 if __name__ == "__main__":
     test_a_branch_the_guard_protects_stays_a_branch()
     test_branch_maps_without_a_fusion_partner_stay_apart()
@@ -238,3 +267,5 @@ if __name__ == "__main__":
     test_an_arm_behind_an_interstate_condition_stays_a_branch()
     test_a_one_element_array_condition_keeps_a_valid_select()
     test_a_gather_the_guard_protects_stays_a_branch()
+    test_a_row_branch_of_two_maps_becomes_one_two_dimensional_map("cpu")
+    test_a_row_branch_of_two_maps_becomes_one_two_dimensional_map("gpu")
