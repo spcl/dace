@@ -446,6 +446,36 @@ class OffloadToAccelerator(ppl.Pass):
             dst.data for src, dst in accumulations if src in written and isinstance(dst, nodes.AccessNode)
         )
 
+    def scalars_staging_device_data(self, sdfg: SDFG, gpu_written: OrderedSet[str]) -> OrderedSet[str]:
+        """Scalars only device code uses whose every write copies device data into them.
+
+        On the host such a scalar costs a copy back and a by-value kernel argument, and that copy
+        is asynchronous: the launch reads the host value before any synchronization says it arrived
+        (ICON VT's ABI staging of ``p_diag_max_vcfl_dyn``). On the device the copy stays there.
+        """
+        host, device = self.data_sides(sdfg)[:2]
+        sources: dict[str, OrderedSet[str]] = {}
+        for state in sdfg.states():
+            for node in state.data_nodes():
+                if node.data in sdfg.arrays:
+                    sources.setdefault(node.data, OrderedSet()).update(
+                        edge.src.data if isinstance(edge.src, nodes.AccessNode) else "" for edge in state.in_edges(node)
+                    )
+
+        def on_device(name: str) -> bool:
+            return name in gpu_written or (
+                name in sdfg.arrays and sdfg.arrays[name].storage is dtypes.StorageType.GPU_Global
+            )
+
+        return OrderedSet(
+            name
+            for name in device - host
+            if isinstance(sdfg.arrays[name], data.Scalar)
+            and sdfg.arrays[name].transient
+            and sources.get(name)
+            and all(on_device(source) for source in sources[name])
+        )
+
     def refuse_by_value_scalars_the_device_writes(self, sdfg: SDFG) -> None:
         """Raise if a Scalar a kernel writes would reach that kernel BY VALUE.
 
@@ -689,7 +719,9 @@ class OffloadToAccelerator(ppl.Pass):
             )
             gpu_written = self.data_written_by_device_code(sdfg)
 
-            to_len1_arrays = (all_scalars & gpu_written) - attempted
+            to_len1_arrays = (
+                (all_scalars & gpu_written) | self.scalars_staging_device_data(sdfg, gpu_written)
+            ) - attempted
             # ``__return`` stays by reference: the caller reads the result back through it.
             to_scalars = {
                 name for name in (all_len1arrays - gpu_written) - attempted if not name.startswith("__return")
