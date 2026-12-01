@@ -14,6 +14,7 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
 K = dace.symbol("K")
+M = dace.symbol("M")
 
 
 @dace.program
@@ -64,6 +65,52 @@ def indirect_read_program(index_on_edge: bool = False) -> dace.SDFG:
     state.add_edge(state.add_read("X"), None, task, "value", dace.Memlet(data="X", subset=subsets.Range(bounds)))
     state.add_edge(task, "out", state.add_write("y"), None, dace.Memlet("y[0]"))
     return sdfg
+
+
+def loaded_index_program(columns) -> dace.SDFG:
+    """``kk = idx[m]; if d[kk] > 0: y[0] -= d[kk] * X[0, kk]`` with ``X`` holding ``columns`` columns and ``d``
+    holding ``K`` entries: the guard reads ``d`` at the loaded index ``kk``, assigned before it (QE's ``ikb``)."""
+    sdfg = dace.SDFG(f"guarded_loaded_index_{columns}")
+    sdfg.add_array("y", [1], dace.float64)
+    sdfg.add_array("X", [1, columns], dace.float64)
+    sdfg.add_array("d", [K], dace.float64)
+    sdfg.add_array("idx", [M], dace.int64)
+    loop = LoopRegion("m_loop", "m < M", "m", "m = 0", "m = m + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    load = loop.add_state("load", is_start_block=True)
+    prep = loop.add_state("prep")
+    loop.add_edge(load, prep, dace.InterstateEdge(assignments={"kk": "idx[m]"}))
+    cond = ConditionalBlock("guard")
+    loop.add_node(cond)
+    loop.add_edge(prep, cond, dace.InterstateEdge())
+    branch = ControlFlowRegion("guard_body", sdfg=sdfg)
+    cond.add_branch(CodeBlock("d[kk] > 0"), branch)
+    state = branch.add_state("update", is_start_block=True)
+    task = state.add_tasklet(
+        "update", {"prior": None, "coeff": None, "value": None}, {"out": None}, "out = prior - coeff * value"
+    )
+    state.add_edge(state.add_read("y"), None, task, "prior", dace.Memlet("y[0]"))
+    state.add_edge(state.add_read("d"), None, task, "coeff", dace.Memlet("d[kk]"))
+    state.add_edge(state.add_read("X"), None, task, "value", dace.Memlet("X[0, kk]"))
+    state.add_edge(task, "out", state.add_write("y"), None, dace.Memlet("y[0]"))
+    sdfg.add_symbol("kk", dace.int64)
+    return sdfg
+
+
+def test_a_read_at_the_guards_loaded_index_in_an_equal_extent_needs_no_guard():
+    """Access-checked: the guard reads ``d[kk]`` on every path, so ``kk`` indexes ``X``'s ``K`` columns in range."""
+    sdfg = loaded_index_program(K)
+    assert MaskGuardedAccumulation().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    y, x, d = np.array([1.0]), np.arange(1.0, 5.0).reshape(1, 4).copy(), np.array([0.0, 2.0, -1.0, 3.0])
+    idx = np.array([0, 1, 2, 3, 1], dtype=np.int64)
+    sdfg(y=y, X=x, d=d, idx=idx, K=4, M=5)
+    assert np.isclose(y[0], 1.0 - sum(d[k] * x[0, k] for k in idx if d[k] > 0))
+
+
+def test_a_read_at_the_guards_loaded_index_in_another_extent_stays_guarded():
+    """``X`` holds ``N`` columns: ``d[kk]`` in range says nothing about ``X[0, kk]``."""
+    assert MaskGuardedAccumulation().apply_pass(loaded_index_program(N), {}) is None
 
 
 def live_out_scalar_program() -> dace.SDFG:
@@ -257,6 +304,8 @@ def test_a_shifted_guard_masks_the_accumulation_with_the_shift_operator():
 
 
 if __name__ == "__main__":
+    test_a_read_at_the_guards_loaded_index_in_an_equal_extent_needs_no_guard()
+    test_a_read_at_the_guards_loaded_index_in_another_extent_stays_guarded()
     test_an_indirect_read_whose_address_depends_on_the_guard_stays_guarded()
     test_an_address_symbol_assigned_inside_the_guard_stays_guarded()
     test_a_guarded_store_to_a_live_out_scalar_stays_guarded()

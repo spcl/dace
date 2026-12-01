@@ -206,15 +206,59 @@ def loaded_symbols(sdfg: SDFG) -> set[str]:
     }
 
 
-def vanishes(state: SDFGState, coeff: tuple, staged: dict[str, sympy.Basic], loaded: set[str]) -> bool:
+def access_checked(
+    state: SDFGState,
+    edge,
+    read_subset,
+    coeff: tuple,
+    assigned: dict[str, sympy.Basic],
+    loaded: set[str],
+    written: set[str],
+) -> bool:
+    """Whether the read ``edge`` makes needs no guard although a loaded symbol indexes it: the branch never writes the
+    data, and each index naming a loaded symbol is an index of the guard's own element in a dimension of the same
+    extent. The guard reads that element on every path, so the index is in range there and here (an access-checked
+    read: QE ``vkb[ig, ikb]`` beside the guard's ``deexx[ikb]``)."""
+    arrays = state.sdfg.arrays
+    if edge.data.data in written or coeff[0] not in arrays:
+        return False
+    guard_extents = arrays[coeff[0]].shape
+    shape = arrays[edge.data.data].shape
+    for (begin, end, step), extent in zip(read_subset.ndrange(), shape):
+        index = symbolic.pystr_to_symbolic(begin)
+        if not {str(f) for f in index.free_symbols} & loaded:
+            continue
+        if symbolic.simplify(symbolic.pystr_to_symbolic(end) - index) != 0:
+            return False
+        index = index.xreplace({f: assigned[str(f)] for f in index.free_symbols if str(f) in assigned})
+        if not any(
+            symbolic.simplify(index - guard_index) == 0 and symbolic.equal(extent, guard_extent) is True
+            for guard_index, guard_extent in zip(coeff[1], guard_extents)
+        ):
+            return False
+    return True
+
+
+def vanishes(
+    state: SDFGState,
+    coeff: tuple,
+    staged: dict[str, sympy.Basic],
+    loaded: set[str],
+    assigned: dict[str, sympy.Basic] | None = None,
+    written: set[str] | None = None,
+) -> bool:
     """Whether every store in ``state`` leaves its element as it was when the coefficient element is zero, through
-    an index no array read gives: a masked scatter lifts to nothing and writes a zero where the guard skipped."""
+    an index no array read gives: a masked scatter lifts to nothing and writes a zero where the guard skipped. A read
+    at a loaded index is speculated only when it is access-checked (:func:`access_checked`)."""
     for edge in state.edges():
         if not isinstance(edge.src, nodes.AccessNode) or edge.data.is_empty():
             continue
         read_subset = edge.data.get_src_subset(edge, state)
         expressions = [bound for dimension in read_subset.ndrange() for bound in dimension]
-        if edge.data.dynamic or {str(s) for expr in expressions for s in expr.free_symbols} & loaded:
+        indirect = {str(s) for expr in expressions for s in expr.free_symbols} & loaded
+        if edge.data.dynamic or (
+            indirect and not access_checked(state, edge, read_subset, coeff, assigned or {}, loaded, written or set())
+        ):
             return False  # speculating an indirect read may evaluate an address the guard prevents
         if any(str(read.args[0]) == coeff[0] for expr in expressions for read in expr.atoms(symbolic.Subscript)):
             return False
@@ -365,7 +409,8 @@ class MaskGuardedAccumulation(ppl.Pass):
             return 0
         staged = staged_values(states, coeff)
         loaded = loaded_symbols(sdfg)
-        if not all(vanishes(state, coeff, staged, loaded) for state in states):
+        written = {n.data for state in states for n in state.data_nodes() if state.in_degree(n)}
+        if not all(vanishes(state, coeff, staged, loaded, assigned, written) for state in states):
             return 0
         if any(node.data == coeff[0] and state.in_degree(node) for state in states for node in state.data_nodes()):
             return 0  # the body writes the coefficient array
