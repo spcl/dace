@@ -1,9 +1,10 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A test for the MapToForLoop transformation."""
 
 import numpy as np
 
 import dace
+from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow import MapExpansion, MapToForLoop
 
@@ -87,6 +88,35 @@ def test_lowering_one_map_never_rebuilds_the_cfg_list(monkeypatch):
     sdfg.validate()
 
 
+def test_an_access_node_inside_the_map_is_not_copied_into_itself():
+    # Reproducer: CloudSC's GPU offload left ``zlcust -> zlcust`` after lowering; the lane move narrowed one side only
+    sdfg = dace.SDFG("written_then_read_in_map")
+    sdfg.add_array("A", [5], dace.float64)
+    sdfg.add_array("B", [5], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:5"})
+    write = state.add_tasklet("w", {}, {"o"}, "o = i * 2.0")
+    read = state.add_tasklet("r", {"x"}, {"y"}, "y = x + 1.0")
+    inner = state.add_access("A")
+    state.add_nedge(entry, write, dace.Memlet())
+    state.add_edge(write, "o", inner, None, dace.Memlet("A[i]"))
+    state.add_edge(inner, None, read, "x", dace.Memlet("A[i]"))
+    state.add_memlet_path(inner, exit_node, state.add_access("A"), memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(read, exit_node, state.add_access("B"), src_conn="y", memlet=dace.Memlet("B[i]"))
+    sdfg.validate()
+    assert sdfg.apply_transformations(MapToForLoop) == 1
+    sdfg.validate()
+    for body in (s for g in sdfg.all_sdfgs_recursive() for s in g.states()):
+        assert not any(
+            isinstance(e.src, nodes.AccessNode) and isinstance(e.dst, nodes.AccessNode) and e.src.data == e.dst.data
+            for e in body.edges()
+        )
+    A, B = np.zeros(5), np.zeros(5)
+    sdfg(A=A, B=B)
+    assert np.allclose(A, np.arange(5) * 2.0) and np.allclose(B, np.arange(5) * 2.0 + 1.0)
+
+
 if __name__ == "__main__":
     test_map2for_overlap()
     test_map2for_scalar_dynamic_range()
+    test_an_access_node_inside_the_map_is_not_copied_into_itself()

@@ -89,12 +89,13 @@ def copied_scalar(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge[Memlet]
 def merge(sdfg: SDFG, state: SDFGState, reads: list[MultiConnectorEdge[Memlet]]) -> None:
     """Copy the element ``reads`` share into a fresh scalar once, by a tasklet, and point every reader at the scalar.
     A reader that already copies the element into a scalar (a guard's ``y_index = y[i]``) is that copy: the others
-    read its scalar, so no copy of a copy is left.
+    read its scalar, so no copy of a copy is left. A copy that another reader reaches is not reused: that reader
+    would read the copy's scalar in a cycle.
 
     A tasklet, not an access-node copy: a single-element copy stays a tasklet in the canonical form."""
     for edge in reads:
         scalar = copied_scalar(sdfg, state, edge)
-        if scalar is None:
+        if scalar is None or any(edge.dst in reachable(state, other.dst) for other in reads if other is not edge):
             continue
         for other in reads:
             if other is not edge:

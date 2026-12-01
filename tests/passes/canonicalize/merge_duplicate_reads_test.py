@@ -160,6 +160,27 @@ def test_a_reader_copying_the_element_is_the_merged_read():
     assert np.allclose(B, A + 1) and np.allclose(C, A + 1)
 
 
+def test_a_copy_ordered_after_another_reader_is_not_the_merged_read():
+    # Reproducer: CloudSC's GPU offload pointed a reader at a copy ordered after it, a cycle (State should be acyclic)
+    sdfg, state, entry = two_readers()
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    copy_tasklet = state.add_tasklet("copy_a", {"__in"}, {"__out"}, "__out = __in")
+    state.add_edge(entry, "OUT_A", copy_tasklet, "__in", dace.Memlet("A[i]"))
+    t = state.add_access("t")
+    state.add_edge(copy_tasklet, "__out", t, None, dace.Memlet("t[0]"))
+    r1, r2 = (n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label in ("r1", "r2"))
+    state.remove_edge(state.in_edges(r2)[0])
+    state.add_edge(t, None, r2, "x", dace.Memlet("t[0]"))
+    state.add_nedge(r1, copy_tasklet, dace.Memlet())
+    sdfg.validate()
+    assert MergeDuplicateReads().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert duplicate_reads(sdfg) == 0
+    A, B, C = np.random.rand(5), np.zeros(5), np.zeros(5)
+    sdfg(A=A, B=B, C=C, N=5)
+    assert np.allclose(B, A + 1) and np.allclose(C, A + 1)
+
+
 def test_read_after_a_write_of_the_element_stays():
     sdfg, state, entry = two_readers()
     r1, r2 = (node for node in state.nodes() if isinstance(node, nodes.Tasklet))
@@ -193,6 +214,7 @@ def test_dynamic_reads_stay():
 
 if __name__ == "__main__":
     test_a_reader_copying_the_element_is_the_merged_read()
+    test_a_copy_ordered_after_another_reader_is_not_the_merged_read()
     test_fused_element_rewrites_read_each_element_once()
     test_stencil_center_is_read_once()
     test_element_read_by_both_selects_is_read_once()

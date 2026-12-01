@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """This module contains classes that implement a map->for loop transformation."""
 
 import copy
@@ -297,21 +297,35 @@ class MapToForLoop(transformation.SingleStateTransformation):
         # store as object field for external access
         self.loop_region = loop_region
         # Skip map in input edges
+        skipped = []
         for edge in nstate.out_edges(map_entry):
             src_node = nstate.memlet_path(edge)[0].src
-            nstate.add_edge(src_node, None, edge.dst, edge.dst_conn, edge.data)
+            skipped.append(nstate.add_edge(src_node, None, edge.dst, edge.dst_conn, edge.data))
             nstate.remove_edge(edge)
 
         # Skip map in output edges
         for edge in nstate.in_edges(map_exit):
             dst_node = nstate.memlet_path(edge)[-1].dst
-            nstate.add_edge(edge.src, edge.src_conn, dst_node, None, edge.data)
+            skipped.append(nstate.add_edge(edge.src, edge.src_conn, dst_node, None, edge.data))
             nstate.remove_edge(edge)
 
         # Remove nodes from dynamic map range
         nstate.remove_nodes_from([e.src for e in dace.sdfg.dynamic_map_inputs(nstate, map_entry)])
         # Remove scope nodes
         nstate.remove_nodes_from([map_entry, map_exit])
+
+        # An access node right inside the map now copies its container into itself, a no-op that later narrowing
+        # turns into a copy between subsets of different shapes: the boundary node goes, the inner one stays
+        for edge in skipped:
+            src, dst = edge.src, edge.dst
+            if not (isinstance(src, nodes.AccessNode) and isinstance(dst, nodes.AccessNode) and src.data == dst.data):
+                continue
+            if edge.data.other_subset is not None and edge.data.other_subset != edge.data.subset:
+                continue
+            if nstate.in_degree(src) == 0 and nstate.out_degree(src) == 1:
+                nstate.remove_node(src)
+            elif nstate.out_degree(dst) == 0 and nstate.in_degree(dst) == 1:
+                nstate.remove_node(dst)
 
         # create object field for external nsdfg access
         self.nsdfg = nsdfg
