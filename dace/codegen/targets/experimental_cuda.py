@@ -262,8 +262,8 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
 
         if not self._in_device_code:
             state = cfg.state(state_id)
-            scope_exit = dfg_scope.sink_nodes()[0]
-            assert isinstance(scope_exit, nodes.MapExit)
+            # The entry names its exit: a write that ends inside the scope is a sink of the scope view too
+            scope_exit = state.exit_node(scope_entry)
             scope_entry_stream = CodeIOStream()
             scope_exit_stream = CodeIOStream()
 
