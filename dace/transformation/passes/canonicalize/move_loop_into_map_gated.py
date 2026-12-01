@@ -14,6 +14,7 @@ from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap, a
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.minimize_stride_permutation import score_indexed_strides, score_to_float
 from dace.transformation.passes.parallelization_prep import DEFAULT_UNROLL_LIMIT, _constant_trip_count
+from dace.transformation.passes.scope_write_through import copy_map_input
 
 
 def stride_costs(loop: LoopRegion, sdfg: SDFG) -> tuple[tuple[float, float], tuple[float, float]] | None:
@@ -55,15 +56,20 @@ def slices_on_plain_lanes(loop: LoopRegion) -> bool:
     """GPU: whether ``loop``'s body, refused by the plain lane analysis, passes the analysis over every shared axis
     with the lanes the plain one would take: every top-level map spans the lanes in all its dimensions, so the thread
     grid is the same, and only the code outside the maps covers a slice per lane along the other dimensions. A map
-    keeping a dimension inside its lane would shrink the grid, and a view would alias across it: both refuse."""
+    keeping a dimension inside its lane would shrink the grid, and a view would alias across it: both refuse. A copy
+    map counts as code outside the maps."""
     sdfg = loop.sdfg
     if analyze_lanes(loop, sdfg).refusal is None:
         return False
     facts = analyze_lanes(loop, sdfg, axis=True, shared=True)
     if facts.refusal is not None or facts.transparent:
         return False
-    # Over the lane maps: each must take every dimension as a lane
-    if any(len(facts.dims[entry]) != len(entry.map.range) for state, entry in facts.lanes):
+    # Over the lane maps: each must take every dimension as a lane; a copy map (the reseed copy, a map in the canonical
+    # form) is code outside the maps and may keep its other dimensions inside its lane
+    if any(
+        len(facts.dims[entry]) != len(entry.map.range) and copy_map_input(state, state.exit_node(entry)) is None
+        for state, entry in facts.lanes
+    ):
         return False
     # Over the containers each state of the body accesses: none may be a view
     return not any(isinstance(node.desc(sdfg), data.View) for state in loop.states() for node in state.data_nodes())
