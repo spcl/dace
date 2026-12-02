@@ -832,6 +832,13 @@ def test_symbol_casts_use_each_dialect_type_spelling():
         assert float32_cast in value and float64_cast in value
 
 
+def test_a_cpp_cast_of_a_literal_in_a_tile_node_is_no_python_name():
+    from dace.codegen.python.dialects import triton
+    from dace.codegen.python.kernel import scalar
+
+    assert scalar("int64_t(0)", triton.Triton()) == "0"
+
+
 @dace.program
 def scalar_guarded(x: dace.float64[1], a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
     for i in range(N):
@@ -1058,6 +1065,7 @@ if __name__ == "__main__":
         test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialect)
     test_a_triton_launch_converts_a_numpy_float32_scalar_to_a_python_number()
     test_symbol_casts_use_each_dialect_type_spelling()
+    test_a_cpp_cast_of_a_literal_in_a_tile_node_is_no_python_name()
     test_a_tile_node_writing_a_tile_into_one_global_element_is_refused()
     test_a_nested_warp_tile_is_refused_before_python_tile_kernel_selection()
     test_a_scatter_combined_by_a_max_leaves_the_map_untiled()

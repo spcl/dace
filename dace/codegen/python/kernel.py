@@ -500,7 +500,8 @@ def scalar(text: str, dialect: Dialect) -> str:
             value = ast.unparse(node.args[0])
             return ast.parse(dialect.cast(value, dtypes.TYPECLASS_BY_NAME[node.func.id]), mode="eval").body
 
-    tree = ast.parse(expr(symbolic.pystr_to_symbolic(text)), mode="eval")
+    # A C++ cast of a literal (``int64_t(0)``) types nothing the tile node does not type itself
+    tree = ast.parse(expr(symbolic.pystr_to_symbolic(CPP_CAST.sub("(", text))), mode="eval")
     return ast.unparse(Casts().visit(tree))
 
 
