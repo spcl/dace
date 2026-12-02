@@ -55,10 +55,11 @@ def total(a: dace.float64[N], out: dace.float64[N]):
 
 
 @dace.program
-def conditional_stores(cond: dace.float64[N], src: dace.float64[N], a: dace.float64[N], b: dace.float64[N]):
+def conditional_updates(cond: dace.float64[N], src: dace.float64[N], a: dace.float64[N], b: dace.float64[N]):
+    # The first arm reads what it stores, so the branch stays a branch (no select) and renders as a nested body
     for i in dace.map[0:N]:
         if cond[i] > 0.0:
-            a[i] = src[i] * 2.0
+            a[i] = a[i] * 2.0
         else:
             b[i] = src[i] + 1.0
 
@@ -258,9 +259,9 @@ def test_a_nested_body_function_is_not_declared_inline_twice_in_a_cuda_unit():
     the device spelling is prefixed to that header, so ``inline`` must be left out or nvcc rejects the
     unit with "duplicate specifier in declaration".
     """
-    name = "cpf_cuda_conditional_stores"
+    name = "cpf_cuda_conditional_updates"
 
-    rendering = render_gpu(conditional_stores, name, language="cuda")
+    rendering = render_gpu(conditional_updates, name, language="cuda")
 
     assert_standalone_units(rendering, name)
     code = rendering.device_code

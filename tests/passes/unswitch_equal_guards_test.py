@@ -156,21 +156,22 @@ def test_guards_reading_the_same_unwritten_element_unswitch_out_of_a_loop():
 def test_equal_invariant_guards_unswitch_out_of_a_map():
     sdfg = equal_guards_in_map.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
-    sdfg.validate()
+    # Canonicalize hoists invariant guards above their maps itself (owner ruling 12-02, r4): nothing is left to move
+    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is None
     guard = next(b for b in sdfg.nodes() if isinstance(b, ConditionalBlock))
-    maps = [sum(isinstance(n, nodes.MapEntry) for n, _ in arm.all_nodes_recursive()) for _, arm in guard.branches]
+    maps = [
+        sum(isinstance(n, nodes.MapEntry) for n, parent in arm.all_nodes_recursive()) for cond, arm in guard.branches
+    ]
     assert maps == [1, 1]
     assert_same_outputs(sdfg, equal_guards_in_map)
 
 
 def test_guards_not_provably_equal_unswitch_apart():
     """Distribution gives each guard a map of its own: each unswitches alone, and the two unequal conditions are
-    never merged into one guard."""
+    never merged into one guard. Canonicalize hoists both itself (owner ruling 12-02, r4)."""
     sdfg = unequal_guards_in_map.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 2
-    sdfg.validate()
+    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is None
     guards = [b for b in sdfg.nodes() if isinstance(b, ConditionalBlock)]
     assert sorted(guard.branches[0][0].as_string for guard in guards) == ["(C > 0)", "(C > 1)"]
     assert_same_outputs(sdfg, unequal_guards_in_map, values=(2, 1, 0))
