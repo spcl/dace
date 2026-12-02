@@ -215,8 +215,8 @@ def tile_extent(extent) -> int:
 
 
 def is_host_value(desc: data.Data) -> bool:
-    """Whether ``desc`` is a host scalar, which a kernel that reads it takes by value."""
-    return isinstance(desc, data.Scalar) and desc.storage not in CUPY_STORAGES and not is_register(desc)
+    """Whether ``desc``, which enters a kernel from outside, is one element in host memory: a kernel takes it by value."""
+    return desc.total_size == 1 and desc.storage not in CUPY_STORAGES
 
 
 def is_register(desc: data.Data) -> bool:

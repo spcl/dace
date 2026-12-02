@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Triton: a kernel takes pointers, a tile is a ``tl.tensor`` over ``tl.arange`` lanes."""
 
+import ast
+
 from dace import dtypes
 from dace.codegen.python.kernel import Dialect, Element
 
@@ -67,6 +69,14 @@ def triton_scalar(value):
 """
 
 
+def is_constant(text: str) -> bool:
+    """Whether ``text`` is a number literal."""
+    try:
+        return isinstance(ast.literal_eval(text), (int, float))
+    except (ValueError, SyntaxError):
+        return False
+
+
 class Triton(Dialect):
     imports = IMPORTS
     decorator = "@triton.jit"
@@ -111,7 +121,11 @@ class Triton(Dialect):
         return f"tl.cast({value}, {self.cast_type(dtype)})"
 
     def full(self, widths: list[int], value: str, dtype: dtypes.typeclass) -> str:
-        return f"tl.full({list(widths)}, {value}, {self.cast_type(dtype)})"
+        if dtype == dtypes.bool_ or is_constant(value):
+            return f"tl.full({list(widths)}, {value}, {self.cast_type(dtype)})"
+        # A lane-invariant value computed from tiles is a tile already, which ``tl.full`` refuses; a sum with zeros
+        # broadcasts a scalar and a tile alike
+        return f"tl.cast({value} + tl.zeros({list(widths)}, {self.cast_type(dtype)}), {self.cast_type(dtype)})"
 
     def dot(self, a: str, b: str) -> str:
         return f"tl.dot({a}, {b})"

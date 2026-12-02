@@ -10,7 +10,7 @@ import numpy as np
 import dace
 from dace.codegen.python.dialects.triton import Triton
 from dace.codegen.python.emit import kernel_containers
-from dace.codegen.python.kernel import KernelAccesses, scalar
+from dace.codegen.python.kernel import KernelAccesses, is_host_value, scalar
 
 N = dace.symbol("N", dtype=dace.int64)
 
@@ -76,6 +76,22 @@ def test_a_global_array_only_a_kernel_accesses_is_left_to_the_host_to_allocate()
     assert kernel_containers(sdfg) == {"local"}
 
 
+def test_a_host_array_of_one_element_a_kernel_reads_is_taken_by_value():
+    scalar_value = dace.data.Scalar(dace.float64, storage=dace.StorageType.Default, transient=True)
+    host = dace.data.Array(dace.float64, [1], storage=dace.StorageType.Default, transient=True)
+    device = dace.data.Array(dace.float64, [1], storage=dace.StorageType.GPU_Global, transient=True)
+    row = dace.data.Array(dace.float64, [4], storage=dace.StorageType.CPU_Heap, transient=True)
+
+    assert is_host_value(scalar_value) and is_host_value(host)
+    assert not is_host_value(device) and not is_host_value(row)
+
+
+def test_a_tile_broadcast_takes_a_scalar_or_a_tile_value():
+    """A lane-invariant value computed from tiles is a tile already, which ``tl.full`` refuses."""
+    assert Triton().full([512], "x", dace.float32) == "tl.cast(x + tl.zeros([512], tl.float32), tl.float32)"
+    assert Triton().full([512], "(0.0)", dace.float32) == "tl.full([512], (0.0), tl.float32)"
+
+
 def test_an_abort_guard_in_a_kernel_calls_the_dialect_abort():
     """A precondition guard of the vectorizer is a tasklet ``if <condition>: abort()``, and ``abort`` is a host function."""
     emitter = Triton().emitter_type(dace.SDFG("kernel"), Triton())
@@ -105,5 +121,7 @@ if __name__ == "__main__":
     test_the_builtin_extremum_of_two_values_in_a_kernel_tasklet_is_the_dialect_one()
     test_the_select_of_a_scalar_tasklet_in_a_kernel_is_the_dialect_select()
     test_a_global_array_only_a_kernel_accesses_is_left_to_the_host_to_allocate()
+    test_a_host_array_of_one_element_a_kernel_reads_is_taken_by_value()
+    test_a_tile_broadcast_takes_a_scalar_or_a_tile_value()
     test_an_abort_guard_in_a_kernel_calls_the_dialect_abort()
     test_a_tasklet_casts_with_the_c_type_names_it_was_written_with()
