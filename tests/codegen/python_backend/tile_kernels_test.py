@@ -70,7 +70,7 @@ SPELLINGS = {
     "invariant": {
         "triton": [
             "tl.store(a + (0 + 0 * tl.arange(0, 512)) * 1, ",
-            ", TritonPointer(c), triton_scalar(t[0]))",
+            ", TritonPointer(c), TritonPointer(cupy.asarray(t)))",
         ],
         "cutile": ["ct.scatter(a, (0 + 0 * ct.arange(512, dtype=ct.int32),), ", ", c, t[0],)"],
         "tilelang": ["a[(0 + 0 * lane0) * 1] = "],
