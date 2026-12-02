@@ -128,6 +128,14 @@ def test_a_select_over_a_tile_condition_widens_its_scalar_result():
     assert tuple(sdfg.arrays["s"].shape) == (4,)
 
 
+def test_the_math_functions_the_host_binds_are_the_dialect_ones_in_a_kernel():
+    """The host function binds ``sqrt`` to NumPy's, which Triton rejects as a kernel function."""
+    emitter = Triton().emitter_type(dace.SDFG("kernel"), Triton())
+    emitter.line("x = sqrt(y) + tl.exp(z) + tan(w)")
+
+    assert emitter.lines == ["x = tl.sqrt(y) + tl.exp(z) + libdevice.tan(w)"]
+
+
 def test_an_abort_guard_in_a_kernel_calls_the_dialect_abort():
     """A precondition guard of the vectorizer is a tasklet ``if <condition>: abort()``, and ``abort`` is a host function."""
     emitter = Triton().emitter_type(dace.SDFG("kernel"), Triton())
@@ -161,5 +169,6 @@ if __name__ == "__main__":
     test_a_tile_broadcast_takes_a_scalar_or_a_tile_value()
     test_a_global_scalar_only_kernels_access_becomes_a_register_unless_it_accumulates()
     test_a_select_over_a_tile_condition_widens_its_scalar_result()
+    test_the_math_functions_the_host_binds_are_the_dialect_ones_in_a_kernel()
     test_an_abort_guard_in_a_kernel_calls_the_dialect_abort()
     test_a_tasklet_casts_with_the_c_type_names_it_was_written_with()

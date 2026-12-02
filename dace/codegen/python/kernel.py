@@ -43,7 +43,23 @@ from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import LoopRegion, SDFGState
 
 #: The prelude functions SymPy prints, which a kernel calls under the dialect's own name.
-HELPERS = ("int_floor", "int_ceil", "ipow", "Min", "Max", "Abs", "py_mod", "c_mod", "abort")
+HELPERS = (
+    "int_floor",
+    "int_ceil",
+    "ipow",
+    "Min",
+    "Max",
+    "Abs",
+    "py_mod",
+    "c_mod",
+    "abort",
+    "sqrt",
+    "exp",
+    "log",
+    "sin",
+    "cos",
+    "tan",
+)
 #: The other spellings of a helper: the C++ runtime's name of the floored division, which vectorizer bounds carry,
 #: SymPy's and the frontends' names of the floored modulo, and Fortran's truncating MOD.
 HELPER_ALIASES = {
@@ -54,7 +70,7 @@ HELPER_ALIASES = {
     "CMod": "c_mod",
     "FtnMod": "c_mod",
 }
-HELPER_CALL = re.compile(rf"\b({'|'.join((*HELPERS, *HELPER_ALIASES))})\(")
+HELPER_CALL = re.compile(rf"(?<![\w.])({'|'.join((*HELPERS, *HELPER_ALIASES))})\(")
 #: The lane index ``__l<k>`` of a per-lane expression of a tile node.
 LANE = re.compile(r"__l(\d+)")
 #: A C++ function-style cast, ``double(x)``: the statement casts its result to the output type anyway.
