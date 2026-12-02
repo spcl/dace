@@ -1259,8 +1259,8 @@ class StateFusionExtended(StateFusion):
             source_node = first_state.in_degree(node) == 0
 
             # If not source node, try to connect every memlet-intersecting candidate
-            # A second-state source read that only an ordering edge keeps from being a source here
-            held_read = not source_node and second_state.in_degree(node) == 0
+            # A second-state read that only ordering edges keep from being a source, here or in its own state
+            held_read = not source_node and all(e.data.is_empty() for e in second_state.in_edges(node))
             if held_read and node.data in bound and not nx.has_path(first_state._nx, bound[node.data], node):
                 # Every source read of one container reads its value at the state boundary: the instance a sibling read
                 # already took, also when this one is held behind an ordering edge; one its holder follows would close a

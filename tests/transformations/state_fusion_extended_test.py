@@ -2616,6 +2616,68 @@ def test_a_read_inside_a_scope_is_ordered_after_the_first_state_write_or_not_fus
             assert nx.has_path(state.nx, writer, reader), "the read of beta inside the map runs before its write"
 
 
+def build_read_held_by_an_ordering_edge_inside_the_second_state() -> SDFG:
+    """``first``: ``X = P; X = X + Q``; ``second``: ``Z = 2 * X``, ``W = 0`` and, behind ``W = 0`` through an
+    in-state ordering edge, ``W = 3 * X`` (bicg_solvers' ``p = 0; p = r``)."""
+    sdfg = SDFG("sfx_read_held_in_second_state")
+    for name in ("P", "Q", "X", "Z", "W"):
+        sdfg.add_array(name, [4], dtypes.float64)
+    first = sdfg.add_state("first", is_start_block=True)
+    x1 = first.add_access("X")
+    first.add_mapped_tasklet(
+        "w1",
+        {"i": "0:4"},
+        {"a": Memlet("P[i]")},
+        "b = a",
+        {"b": Memlet("X[i]")},
+        output_nodes={"X": x1},
+        external_edges=True,
+    )
+    first.add_mapped_tasklet(
+        "w2",
+        {"i": "0:4"},
+        {"a": Memlet("X[i]"), "c": Memlet("Q[i]")},
+        "b = a + c",
+        {"b": Memlet("X[i]")},
+        input_nodes={"X": x1},
+        external_edges=True,
+    )
+    second = sdfg.add_state_after(first, "second")
+    second.add_mapped_tasklet(
+        "u1", {"i": "0:4"}, {"a": Memlet("X[i]")}, "b = 2 * a", {"b": Memlet("Z[i]")}, external_edges=True
+    )
+    w0 = second.add_access("W")
+    second.add_mapped_tasklet(
+        "u2", {"i": "0:4"}, {}, "b = 0", {"b": Memlet("W[i]")}, output_nodes={"W": w0}, external_edges=True
+    )
+    held = second.add_access("X")
+    second.add_nedge(w0, held, Memlet())
+    second.add_mapped_tasklet(
+        "u3",
+        {"i": "0:4"},
+        {"a": Memlet("X[i]")},
+        "b = 3 * a",
+        {"b": Memlet("W[i]")},
+        input_nodes={"X": held},
+        external_edges=True,
+    )
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_read_held_by_an_ordering_edge_in_its_own_state_reads_the_last_instance():
+    """The read of ``X`` an in-state ordering edge holds behind ``W = 0`` reads ``X`` at the state boundary, the
+    instance ``Z = 2 * X`` took, not the ``X`` before ``X = X + Q``, which made ``W = 3 * P``."""
+    sdfg = build_read_held_by_an_ordering_edge_inside_the_second_state()
+    fused = copy.deepcopy(sdfg)
+    assert fused.apply_transformations_repeated(StateFusionExtended) == 1
+    arrays = dict(P=np.arange(4.0), Q=np.ones(4), X=np.zeros(4), Z=np.zeros(4), W=np.zeros(4))
+    ref = _run(sdfg, "ref", **arrays)
+    out = _run(fused, "fused", **arrays)
+    for name in arrays:
+        np.testing.assert_array_equal(out[name], ref[name])
+
+
 if __name__ == "__main__":
     test_aggressive_fusion_orders_only_the_first_writer_the_overwrite_overlaps()
     test_a_read_after_the_overwrite_follows_every_first_writer_it_overlaps()
@@ -2676,3 +2738,4 @@ if __name__ == "__main__":
     test_a_held_read_and_its_duplicate_read_the_same_instance()
     test_a_held_read_whose_holder_follows_the_bound_instance_fuses_without_a_cycle()
     test_a_read_inside_a_scope_is_ordered_after_the_first_state_write_or_not_fused()
+    test_a_read_held_by_an_ordering_edge_in_its_own_state_reads_the_last_instance()
