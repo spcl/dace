@@ -145,6 +145,25 @@ def test_a_numpy_float64_cast_stays_strong():
     assert dace.float64 in array_dtypes(numpy_float64_cast_scale)
 
 
+@dace.program
+def where_clamp_in_branch(vnew: dace.float32[N], out: dace.float32[N]):
+    vnewc = vnew.copy()
+    eosvmin = 1e-09
+    if eosvmin != 0.0:
+        vnewc = np.where(vnewc < eosvmin, eosvmin, vnewc)
+    out[:] = vnewc
+
+
+def test_where_with_a_python_value_branch_keeps_the_array_type():
+    """lulesh at float32: a Python float bound to a name is weak in ``np.where`` too, so the clamped array stays
+    float32 and rebinding it inside the ``if`` is allowed."""
+    vnew = np.array([-1.0, 1e-12, 2.0, 3.0], dtype=np.float32)
+    out = np.zeros(4, dtype=np.float32)
+    where_clamp_in_branch(vnew=vnew, out=out, N=4)
+    assert np.allclose(out, np.where(vnew < 1e-09, np.float32(1e-09), vnew))
+    assert dace.float64 not in array_dtypes(where_clamp_in_branch)
+
+
 if __name__ == "__main__":
     test_a_python_value_keeps_the_array_float32()
     test_a_numpy_scalar_stays_strong()
@@ -155,3 +174,4 @@ if __name__ == "__main__":
     test_a_python_value_computes_what_numpy_computes()
     test_a_python_float_cast_is_a_python_value()
     test_a_numpy_float64_cast_stays_strong()
+    test_where_with_a_python_value_branch_keeps_the_array_type()

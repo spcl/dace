@@ -1,10 +1,9 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Contains replacements for filtering functions. This module includes functions from both
 NumPy's Indexing Routines and Sorting, Searching, and Counting Functions.
 """
 
-from collections.abc import Mapping
 from numbers import Number
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, nodes, subsets, symbolic
@@ -13,20 +12,23 @@ from dace.frontend.python.replacements.utils import ProgramVisitor, broadcast_to
 
 
 def branch_argument(
-    operand, arr: data.Data | None, symbols: Mapping[str, dtypes.typeclass]
+    visitor: ProgramVisitor, sdfg: SDFG, operand, arr: data.Data | None
 ) -> data.Data | Number | dtypes.typeclass:
-    """One ``numpy.where`` branch as ``result_type`` weighs it: the array; a Python number as itself, a weak operand
-    (NEP 50: ``where(c, x, 1.0)`` keeps ``x``'s float type); else the scalar's dtype.
+    """One ``numpy.where`` branch as ``result_type`` weighs it: the array, or a Python number of its kind when the
+    container holds a Python value; a Python number as itself, a weak operand (NEP 50: ``where(c, x, 1.0)`` keeps
+    ``x``'s float type); else the scalar's dtype.
 
     A symbolic scalar (``2 * N``) reaches here as a sympy expression, whose Python ``type()`` --
     ``sympy.Mul`` and friends -- is in no dtype map.
     """
+    from dace.frontend.python.replacements.operators import typing_operand
+
     if arr is not None:
-        return arr
+        return typing_operand(visitor, sdfg, operand)
     if isinstance(operand, Number):
         return operand
     if symbolic.issymbolic(operand):
-        return symbolic.symtype(operand, symbols)
+        return symbolic.symtype(operand, visitor.symbol_types())
     return dtypes.dtype_to_typeclass(type(operand))
 
 
@@ -102,8 +104,8 @@ def _array_array_where(
     # Implicit Python coversion implemented as casting
     arguments = [
         cond_arr,
-        branch_argument(left_operand, left_arr, visitor.symbol_types()),
-        branch_argument(right_operand, right_arr, visitor.symbol_types()),
+        branch_argument(visitor, sdfg, left_operand, left_arr),
+        branch_argument(visitor, sdfg, right_operand, right_arr),
     ]
     tasklet_args = [
         "__incond",
