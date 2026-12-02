@@ -114,6 +114,13 @@ def test_range_protecting_guard_is_refused():
     assert arm_accesses_are_in_range_unguarded(cond) is False, "the guard IS the bounds check here"
 
 
+def test_nonaffine_index_is_refused_not_crashed():
+    """A ``b[i % 4]`` arm index is not affine in ``i``: corners cannot bound it, so the proof refuses it
+    (spgemm_hash crashed with a sympy PolynomialError on ``py_mod``)."""
+    cond = _guarded_map("i % 4", "i")
+    assert arm_accesses_are_in_range_unguarded(cond) is False
+
+
 def test_data_dependent_guard_with_oob_arm_is_refused():
     """``if c[i] < 0`` hides the load ``a[i + 1]``: if-conversion would run it on every lane and
     lane ``i = N-1`` reads ``a[N]``. The guard's data dependence must not skip the range proof."""

@@ -244,7 +244,7 @@ def arm_accesses_are_in_range_unguarded(cb: ConditionalBlock, reads_only: bool =
                 for (begin, end, _step), extent in zip(memlet.subset.ndrange(), desc.shape):
                     for expr, bound, low in ((begin, None, True), (end, extent - 1, False)):
                         expr = symbolic.pystr_to_symbolic(str(expr))
-                        if any(sympy.degree(expr, s) > 1 for s in syms if s in expr.free_symbols):
+                        if any(symbolic.affine_coefficients(expr, s) is None for s in syms if s in expr.free_symbols):
                             return False  # corners do not bound a non-affine index
                         for corner in corners:
                             at = expr.subs({symbolic.pystr_to_symbolic(k): v for k, v in corner.items()})
