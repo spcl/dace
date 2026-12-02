@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Resident blocks: the residency arithmetic, and where the device limits come from."""
 
+import os
+
 import pytest
 
 import dace
@@ -69,6 +71,18 @@ def test_the_query_reads_the_visible_device():
     print("device limits", found)
 
 
+@pytest.mark.gpu
+def test_a_process_that_asked_the_device_forks_children_that_use_the_gpu():
+    """Reproducer (velocity GPU e2e): the query made a GPU context in the compiling process, so the harness child that
+    ran the compiled program after ``fork`` died with SIGSEGV at its first GPU call."""
+    assert rb.query_device() is not None
+    runtime = dace.codegen.common.get_gpu_runtime()
+    pid = os.fork()
+    if pid == 0:
+        os._exit(runtime.library[f"{runtime.backend}Free"](None))
+    assert os.waitpid(pid, 0)[1] == 0
+
+
 if __name__ == "__main__":
     test_resident_blocks_divide_the_threads_of_a_multiprocessor(256, 228 * 8)
     test_resident_blocks_divide_the_threads_of_a_multiprocessor(128, 228 * 16)
@@ -77,3 +91,4 @@ if __name__ == "__main__":
     test_an_unreported_block_limit_does_not_bind()
     test_a_block_wider_than_a_multiprocessor_holds_still_gets_one_per_multiprocessor()
     test_the_query_reads_the_visible_device()
+    test_a_process_that_asked_the_device_forks_children_that_use_the_gpu()

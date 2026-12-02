@@ -3,11 +3,12 @@
 
 A grid of that many blocks fills the device once: a grid-strided kernel launches no more, and a buffer with one
 slot per block is sized by it. The device is the one visible when the SDFG is compiled, asked through the GPU
-runtime's attribute query (microseconds, so a pass asks once per run and hands the limits down); compiling without
+runtime's attribute query in a child process (a pass asks once per run and hands the limits down); compiling without
 one needs the ``compiler.cuda.device_*`` configuration to describe it.
 """
 
-import ctypes
+import subprocess
+import sys
 from dataclasses import dataclass
 
 from dace.config import Config
@@ -15,6 +16,18 @@ from dace.config import Config
 #: ``(multiprocessors, threads per multiprocessor, blocks per multiprocessor)`` attribute ids of each runtime: the
 #: ``cudaDeviceAttr`` values, and the ``hipDeviceAttribute_t`` ones (fixed since ROCm 5).
 ATTRIBUTES = {"cuda": (16, 39, 106), "hip": (63, 57, 25)}
+
+#: Prints each attribute of device 0, or nothing on the first failing query: ``argv`` is the runtime library, the
+#: backend and the attribute ids.
+QUERY = """
+import ctypes, sys
+get = ctypes.CDLL(sys.argv[1])[sys.argv[2] + "DeviceGetAttribute"]
+for attribute in sys.argv[3:]:
+    value = ctypes.c_int(0)
+    if get(ctypes.byref(value), ctypes.c_int(int(attribute)), ctypes.c_int(0)) != 0:
+        break
+    print(value.value)
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,13 +64,15 @@ def query_device() -> DeviceLimits | None:
     # ``hipDeviceGetAttribute``. No visible GPU of the target's backend, so no limits.
     if runtime.backend != backend:
         return None
-    get = getattr(runtime.library, f"{backend}DeviceGetAttribute")
-    values = []
-    for attribute in ATTRIBUTES[backend]:
-        value = ctypes.c_int(0)
-        if get(ctypes.byref(value), ctypes.c_int(attribute), ctypes.c_int(0)) != 0:
-            return None
-        values.append(value.value)
+    # A child process asks: a GPU context in the compiling process breaks every child it forks later (CUDA and HIP do
+    # not survive ``fork``), such as a test harness running the compiled program in a forked child
+    attributes = [str(attribute) for attribute in ATTRIBUTES[backend]]
+    query = subprocess.run(
+        [sys.executable, "-I", "-c", QUERY, runtime.path, backend, *attributes], capture_output=True, text=True
+    )
+    values = [int(value) for value in query.stdout.split()]
+    if query.returncode != 0 or len(values) != len(attributes):
+        return None
     multiprocessors, threads, blocks = values
     # HIP derives its block limit as resident threads over the WIDEST block (2048 / 1024 = 2 on CDNA), which is no
     # limit on narrower blocks: on HIP the threads bound residency alone.
