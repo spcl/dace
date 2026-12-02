@@ -87,6 +87,7 @@ def fills(sdfg: dace.SDFG) -> int:
 lift_forms = pytest.mark.parametrize("lifted", [True, False], ids=["fill-node", "fill-map"])
 
 
+# Reproducer: quatrex_rgf: the loop rule dropped only a FillLibraryNode, so a fill left a map (lift_copy off) survived
 @lift_forms
 def test_a_workspace_tiled_every_iteration_loses_its_fill_and_the_loop_maps(lifted: bool):
     sdfg = prepared(sweeps, lifted)
