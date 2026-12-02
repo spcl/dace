@@ -177,7 +177,10 @@ def construct_of(lines: list[str], index: int, function: str) -> str:
             continue  # a continuation line of a longer comment
         title, colon, text = stripped[3:].partition(":")
         title = title.strip()
-        if colon and title and ";" not in title and not title.startswith(("alt", "cpf")):
+        # A comment on the block that holds the loop titles it even without a colon (``// discrete Fourier
+        # transform``); without this, the search went on to the title of an earlier, closed block.
+        opens_block = n + 1 < index and lines[n + 1].strip() == "{" and indent_of(lines[n + 1]) == indent_of(line)
+        if (colon or opens_block) and title and ";" not in title and not title.startswith(("alt", "cpf")):
             return title
     if not function:
         return "the code above"
@@ -237,7 +240,8 @@ def added_comment(lines: list[str], index: int, parent: str, function: str) -> s
     return library_comment(lines, index, construct)
 
 
-ZERO_FILL = re.compile(r"=\s*0(?:\.0*f?)?\s*;")
+#: A store of zero, not a comparison with it (``__empty || __key[k] == 0;``).
+ZERO_FILL = re.compile(r"(?<![=!<>])=\s*0(?:\.0*f?)?\s*;")
 
 
 def library_comment(lines: list[str], index: int, construct: str) -> str:
@@ -597,14 +601,19 @@ PRIVATE_NOTE = re.compile(r"; private per iteration: ([\w, ]+)")
 def drop_inner_privates(code: str) -> str:
     """``code`` with each ``private per iteration`` name dropped from a loop comment when the loop body declares it:
     the note names a buffer declared before the loop that every iteration shares (cloudsc_solver_carry named ``arr60``,
-    declared in an inner block)."""
+    declared in an inner block); and when the code does not hold it, because a later pass or the code generator folded
+    it away (a test's ``A_slice_div_A_slice``, inlined into its tasklet). A state buffer counts as held under its
+    ``__state->__0_<name>`` spelling."""
     lines = code.splitlines()
+    text = "\n".join(line for line in lines if not line.lstrip().startswith("//"))
+    present = OrderedSet(re.sub(r"^__\d+_", "", name) for name in IDENTIFIER.findall(text))
     for number, line in enumerate(lines):
         note = PRIVATE_NOTE.search(line) if CLASS_LINE.match(line) else None
         if note is None:
             continue
         body = loop_body(lines, number + 1)
-        kept = [n.strip() for n in note.group(1).split(",") if not declared(n.strip(), body)]
+        names = [n.strip() for n in note.group(1).split(",")]
+        kept = [n for n in names if n in present and not declared(n, body)]
         replacement = f"; private per iteration: {', '.join(kept)}" if kept else ""
         lines[number] = line[: note.start()] + replacement + line[note.end() :]
     return "\n".join(lines) + ("\n" if code.endswith("\n") else "")

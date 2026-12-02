@@ -3,12 +3,14 @@
 and the audit run on representative renderings."""
 
 import dace
+from dace.codegen import cpf_summary
 from dace.codegen.cpf import render
 from dace.cpf_lowering import LoopClass, Reason
 from dace.sdfg.state import LoopRegion
 from tests.codegen.cpf import loop_comment_check
 from tests.codegen.cpf.conftest import render_gpu
-from tests.codegen.cpf.test_loop_comment_fixes_2 import comment_above, spmv
+from tests.codegen.cpf.test_loop_comment_fixes import rendered
+from tests.codegen.cpf.test_loop_comment_fixes_2 import bench_c, comment_above, dot, spmv
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -84,6 +86,54 @@ def rows(a: dace.float64[N, M], b: dace.float64[N, M], w: dace.float64[M]):
                 b[i, j] = b[i, j] + acc * a[i, j]
 
 
+def test_representative_renderings_pass_the_comment_audit():
+    """Every loop comment of a reduction, a CSR row loop and a helper-calling row nest agrees with its code."""
+    for program in (dot, spmv, rows):
+        code = bench_c(program, f"cpf_audit_{program.name}")
+        assert loop_comment_check.check(code, program.name) == [], code
+        device = render_gpu(program, f"cpf_audit_{program.name}_gpu", "cuda").device_code
+        assert loop_comment_check.check(device, program.name) == [], device
+
+
+@dace.program
+def lower(A: dace.float64[N, N]):
+    for i in range(N):
+        for j in range(i):
+            A[i, j] = A[i, j] / A[j, j]
+
+
+def test_a_private_buffer_the_code_folded_away_is_not_named():
+    """Cholesky's row loop said ``private per iteration: A_index, A_index_0, A_slice_div_A_slice``; the last one,
+    the quotient's scalar, was folded into its statement and appears nowhere in the code."""
+    code = rendered(lower, "cpf_audit_lower")
+    (line,) = [line for line in code.splitlines() if "private per iteration" in line and "//   " not in line]
+    assert line.endswith("private per iteration: A_index, A_index_0"), line
+    assert loop_comment_check.check(code) == []
+
+
+def test_a_library_loop_takes_the_title_of_the_block_that_holds_it():
+    """QE vloc_psi: the FFT plan's extent check ``__empty = __empty || __key[k] == 0`` was labelled ``library loop
+    (scatter conflict check zero fill)``: the title of an earlier, closed block, and a comparison read as a store."""
+    code = (
+        "void f(int* flags, long long* key) {\n"
+        "    // scatter conflict check: detect indices written more than once.\n"
+        "    {\n"
+        "        for (int k = 0; k < 4; ++k)\n"
+        "        flags[k] = 0;\n"
+        "    }\n"
+        "    // discrete Fourier transform\n"
+        "    {\n"
+        "        bool empty = false;\n"
+        "        for (int k = 0; k < 3; ++k)\n"
+        "        empty = empty || key[k] == 0;\n"
+        "    }\n"
+        "}"
+    )
+    commented = cpf_summary.comment_every_loop(code)
+    assert "// library loop (scatter conflict check zero fill): not a tuning target" in commented, commented
+    assert "// library loop (discrete Fourier transform): not a tuning target" in commented, commented
+
+
 def test_the_audit_flags_a_wrong_helper_counter_and_a_mask_that_is_not_there():
     """The checker itself: it finds the two wrong claims these fixes removed."""
     helper = (
@@ -122,4 +172,7 @@ if __name__ == "__main__":
     test_a_loop_in_a_helper_names_the_counter_the_helper_receives()
     test_a_loop_in_a_thread_team_says_every_thread_runs_it()
     test_a_thread_block_that_fills_its_block_claims_no_masked_threads()
+    test_representative_renderings_pass_the_comment_audit()
+    test_a_private_buffer_the_code_folded_away_is_not_named()
+    test_a_library_loop_takes_the_title_of_the_block_that_holds_it()
     test_the_audit_flags_a_wrong_helper_counter_and_a_mask_that_is_not_there()
