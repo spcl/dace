@@ -407,6 +407,9 @@ def _symbol_has_external_consumer(sdfg: dace.SDFG, sym_name: str, skip_cb: Condi
     # every nested SDFG's states too.
     for sd in sdfg.all_sdfgs_recursive():
         for state in sd.states():
+            # Memlet subsets and map ranges read it too (``counts[trans_index]``)
+            if sym_name in state.free_symbols:
+                return True
             for n in state.nodes():
                 if isinstance(n, dace.nodes.Tasklet):
                     code = n.code.as_string if isinstance(n.code, CodeBlock) else str(n.code)

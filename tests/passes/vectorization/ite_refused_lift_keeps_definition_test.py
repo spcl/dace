@@ -126,7 +126,27 @@ def test_the_public_pass_leaves_a_validating_sdfg_when_the_lift_refuses():
     assert defined, "the refused lift deleted the only definition of the guard the ITE text still names"
 
 
+def test_lift_keeps_a_definition_a_memlet_still_reads():
+    """``w[kk]`` indexes by the lifted symbol: dropping ``kk``'s definition leaves the memlet naming a symbol
+    nothing defines ("Missing symbols on nested SDFG: ['trans_index']", csv_tokenize and utf8_validate)."""
+    sdfg = dace.SDFG("memlet_reads_lifted_symbol")
+    sdfg.add_array("w", [8], dace.float64)
+    sdfg.add_array("idx", [8], dace.int64)
+    sdfg.add_symbol("kk", dace.int64)
+    entry = sdfg.add_state("entry", is_start_block=True)
+    body = sdfg.add_state("body")
+    sdfg.add_edge(entry, body, dace.InterstateEdge(assignments={"kk": "idx[0]"}))
+    tasklet = body.add_tasklet("store", {}, {"_o"}, "_o = 1.0")
+    body.add_edge(tasklet, "_o", body.add_write("w"), None, dace.Memlet("w[kk]"))
+
+    assert SameWriteSetIfElseToITECFG()._lift_interstate_cond_to_tasklet(sdfg, body, "kk", "0") is not None
+
+    assert "kk" in sdfg.edges()[0].data.assignments, "the lift deleted a symbol the memlet w[kk] still reads"
+    assert "kk" in sdfg.symbols
+
+
 if __name__ == "__main__":
+    test_lift_keeps_a_definition_a_memlet_still_reads()
     test_refused_scalar_lift_keeps_the_definition()
     test_refused_compound_keeps_every_component_definition()
     test_committed_compound_still_drops_its_components()
