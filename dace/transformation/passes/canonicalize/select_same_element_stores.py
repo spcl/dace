@@ -5,6 +5,10 @@
 value, and one store keeps the value of the first arm whose condition holds, or the old value when no arm runs and
 the chain has no ``else``. The store is then unconditional, so statement distribution and the loop lift see a plain
 statement instead of a branch.
+
+Arms storing different elements (``if c[i] < 0: b[i] = A else: a[i] = B``) get one select per element, each keeping
+the old value where its arm does not run, so the loop stays one map (owner ruling 12-02). An arm may read what
+another arm stores (ordered before that store), never what it stores itself.
 """
 
 import copy
@@ -143,12 +147,17 @@ def iteration_invariant(sdfg: SDFG, block: ConditionalBlock, arms: list[Arm]) ->
     return iterating
 
 
-def select_code(conds: list[CodeBlock | None], has_else: bool) -> str:
-    """``__o = __v0 if (c0) else (__v1 if (c1) else __old)``; the last value is the ``else`` arm's when there is one."""
-    tail = f"__v{len(conds) - 1}" if has_else else "__old"
+def select_code(conds: list[CodeBlock | None], has_else: bool, storing: list[int] | None = None) -> str:
+    """``__o = __v0 if (c0) else (__v1 if (c1) else __old)``; the last value is the ``else`` arm's when there is one.
+    With ``storing``, an arm not in it keeps the old value (``__old``) instead of storing its ``__v``."""
+
+    def value(index: int) -> str:
+        return f"__v{index}" if storing is None or index in storing else "__old"
+
+    tail = value(len(conds) - 1) if has_else else "__old"
     tested = conds[:-1] if has_else else conds
     for index in reversed(range(len(tested))):
-        tail = f"(__v{index} if ({tested[index].as_string}) else {tail})"
+        tail = f"({value(index)} if ({tested[index].as_string}) else {tail})"
     return f"__o = {tail}"
 
 
@@ -183,43 +192,62 @@ class SelectSameElementStores(ppl.Pass):
         if any(f is None for f in found):
             return 0
         stores = [f for f in found if f is not None]
-        name = stores[0][0].data
-        written = [str(e.data.get_dst_subset(e, state)) for (n, e), (cond, state) in zip(stores, arms)]
-        if any(n.data != name for n, e in stores) or len(set(written)) != 1:
+        # The element each arm stores, in first-seen order: one select per element
+        targets: dict[tuple[str, str], list[int]] = {}
+        for index, ((n, e), (cond, state)) in enumerate(zip(stores, arms)):
+            targets.setdefault((n.data, str(e.data.get_dst_subset(e, state))), []).append(index)
+        names = [name for name, element in targets]
+        if len(set(names)) != len(names):
             return 0
-        element = written[0]
-        # An arm reading the stored container carries a recurrence (``out[i] = out[i-1] + d`` or ``out[i-1]``): the
-        # scan and conditional-reduction lifts match it in branch form
-        if any(n.data == name and state.out_degree(n) > 0 for cond, state in arms for n in state.data_nodes()):
+        reads = [{n.data for n in state.data_nodes() if state.out_degree(n) > 0} for cond, state in arms]
+        if len(targets) == 1:
+            # An arm reading the stored container carries a recurrence (``out[i] = out[i-1] + d`` or ``out[i-1]``):
+            # the scan and conditional-reduction lifts match it in branch form
+            if any(names[0] in read for read in reads):
+                return 0
+        elif any(store.data in read for (store, e), read in zip(stores, reads)):
+            # Arms storing different elements (owner ruling 12-02, r3) may read what another arm stores, never their own
             return 0
         if not safe_unguarded(sdfg, block, arms) or iteration_invariant(sdfg, block, arms):
             return 0
         has_else = arms[-1][0] is None
         parent = block.parent_graph
         merged = parent.add_state(f"{block.label}_select", is_start_block=parent.start_block is block)
-        select = merged.add_tasklet(
-            f"select_{name}",
-            {f"__v{i}": None for i in range(len(arms))} | ({} if has_else else {"__old": None}),
-            {"__o": None},
-            select_code([cond for cond, state in arms], has_else),
-        )
-        dtype = sdfg.arrays[name].dtype
+        conds = [cond for cond, state in arms]
+        selects: dict[str, nodes.Tasklet] = {}
+        for (name, element), storing in targets.items():
+            keeps_old = not has_else or len(storing) != len(arms)
+            selects[name] = merged.add_tasklet(
+                f"select_{name}",
+                {f"__v{i}": None for i in storing} | ({"__old": None} if keeps_old else {}),
+                {"__o": None},
+                select_code(conds, has_else, None if len(targets) == 1 else storing),
+            )
+            if keeps_old:
+                merged.add_edge(merged.add_read(name), None, selects[name], "__old", Memlet(f"{name}[{element}]"))
+            merged.add_edge(selects[name], "__o", merged.add_write(name), None, Memlet(data=name, subset=element))
         for index, (cond, state) in enumerate(arms):
             store, edge = stores[index]
+            select = selects[store.data]
             copies = {n: copy.deepcopy(n) for n in state.nodes() if n is not store}
             for n in copies.values():
                 merged.add_node(n)
             for e in state.edges():
                 if e.dst is not store:
                     merged.add_edge(copies[e.src], e.src_conn, copies[e.dst], e.dst_conn, copy.deepcopy(e.data))
+            # What this arm reads of another arm's element it reads before that element's select overwrites it
+            for n in copies.values():
+                if isinstance(n, nodes.AccessNode) and n.data in selects and selects[n.data] is not select:
+                    for e in merged.out_edges(n):
+                        merged.add_nedge(e.dst, selects[n.data], Memlet())
             if isinstance(edge.src, nodes.AccessNode):
                 # The copied element feeds the select itself: no copy edge into a register scalar
                 source = Memlet(data=edge.src.data, subset=copy.deepcopy(edge.data.get_src_subset(edge, state)))
                 merged.add_edge(copies[edge.src], None, select, f"__v{index}", source)
                 continue
             value, desc = sdfg.add_scalar(
-                f"__select_{name}_{index}",
-                dtype,
+                f"__select_{store.data}_{index}",
+                sdfg.arrays[store.data].dtype,
                 transient=True,
                 storage=dtypes.StorageType.Register,
                 find_new_name=True,
@@ -227,9 +255,6 @@ class SelectSameElementStores(ppl.Pass):
             access = merged.add_access(value)
             merged.add_edge(copies[edge.src], edge.src_conn, access, None, Memlet(f"{value}[0]"))
             merged.add_edge(access, None, select, f"__v{index}", Memlet(f"{value}[0]"))
-        if not has_else:
-            merged.add_edge(merged.add_read(name), None, select, "__old", Memlet(f"{name}[{element}]"))
-        merged.add_edge(select, "__o", merged.add_write(name), None, Memlet(data=name, subset=element))
         for e in parent.in_edges(block):
             parent.add_edge(e.src, merged, copy.deepcopy(e.data))
         for e in parent.out_edges(block):

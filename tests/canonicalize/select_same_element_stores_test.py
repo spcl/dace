@@ -132,9 +132,65 @@ def test_an_if_else_whose_guard_keeps_a_read_in_range_stays_a_branch():
     assert_matches({"a": np.append(b[1:], c[-1])}, {"a": a})
 
 
+@dace.program
+def arms_store_apart(
+    a: dace.float64[NC], b: dace.float64[NC], c: dace.float64[NC], d: dace.float64[NC], e: dace.float64[NC]
+):
+    for i in range(NC):
+        if c[i] < 0.0:
+            b[i] = a[i] + d[i] * d[i]
+        else:
+            a[i] = c[i] + d[i] * e[i]
+
+
+@dace.program
+def arm_recurs_on_its_store(a: dace.float64[NC], b: dace.float64[NC], c: dace.float64[NC]):
+    for i in range(1, NC):
+        if c[i] < 0.0:
+            b[i] = b[i - 1] + 1.0
+        else:
+            a[i] = c[i]
+
+
+def test_an_if_else_storing_different_arrays_is_one_map_of_selects():
+    """Reproducer (tsvc s1161, s253): the arms store ``b[i]`` and ``a[i]``, so the chain was refused as not one
+    element; statement distribution then split it into two guarded maps, each a nested SDFG loading ``c[i]``, that
+    never fused. Owner ruling 12-02: one map, each arm a masked store (the old value where it does not run)."""
+    from dace.sdfg import nodes
+
+    sdfg = select_form(arms_store_apart)
+    assert not any(isinstance(n, nodes.NestedSDFG) for n, parent in sdfg.all_nodes_recursive())
+    assert sum(isinstance(n, nodes.MapEntry) for n, parent in sdfg.all_nodes_recursive()) == 1
+    rng = np.random.default_rng(6)
+    a, c, d, e = (rng.normal(size=40) for index in range(4))
+    b = rng.normal(size=40)
+    expected_a, expected_b = a.copy(), b.copy()
+    negative = c < 0.0
+    expected_b[negative] = a[negative] + d[negative] ** 2
+    expected_a[~negative] = c[~negative] + d[~negative] * e[~negative]
+    sdfg(a=a, b=b, c=c, d=d, e=e, NC=40)
+    assert_matches({"a": expected_a, "b": expected_b}, {"a": a, "b": b})
+
+
+def test_an_arm_reading_its_own_store_keeps_the_branch():
+    sdfg = select_form(arm_recurs_on_its_store)
+    rng = np.random.default_rng(7)
+    a, b, c = rng.normal(size=30), rng.normal(size=30), rng.normal(size=30)
+    expected_a, expected_b = a.copy(), b.copy()
+    for i in range(1, 30):
+        if c[i] < 0.0:
+            expected_b[i] = expected_b[i - 1] + 1.0
+        else:
+            expected_a[i] = c[i]
+    sdfg(a=a, b=b, c=c, NC=30)
+    assert_matches({"a": expected_a, "b": expected_b}, {"a": a, "b": b})
+
+
 if __name__ == "__main__":
     test_an_if_else_if_chain_storing_one_element_is_one_select()
     test_a_lone_guarded_store_is_left_to_the_masked_lifts()
     test_an_if_else_whose_arm_copies_the_element_is_a_select_after_canonicalize()
     test_an_if_else_on_the_map_index_reading_in_range_is_a_select()
     test_an_if_else_whose_guard_keeps_a_read_in_range_stays_a_branch()
+    test_an_if_else_storing_different_arrays_is_one_map_of_selects()
+    test_an_arm_reading_its_own_store_keeps_the_branch()
