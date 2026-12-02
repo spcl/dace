@@ -1,15 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Loop unroll transformation"""
 
-import ast
 import copy
 
 from dace import data, dtypes, subsets, symbolic
 from dace import sdfg as sd
-from dace.frontend.python.astutils import ASTFindReplace
 from dace.ordered import OrderedSet
 from dace.properties import Property, make_properties
-from dace.sdfg import SDFG, InterstateEdge, nodes
+from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.nodes import NestedSDFG
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowRegion, LoopRegion, SDFGState
@@ -266,45 +264,13 @@ class LoopUnroll(xf.MultiStateTransformation):
             new_block.replace_dict({loop.loop_variable: value})
             iteration_region.add_node(new_block, is_start_block=(block is loop.start_block))
 
-        for edge in loop.edges():
-            src = block_map[edge.src]
-            dst = block_map[edge.dst]
-            # Replace conditions in subgraph edges
-            data = copy.deepcopy(edge.data)
-            iteration_region.add_edge(src, dst, data)
-
-        # A raw str() on a symbolic expression can misrender it (e.g. an operator-function like
-        # ``__right_shift`` prints as its sympy class name, not the operator) -- symstr renders
-        # the DaCe-printable form, so the substituted code stays parseable either way.
+        # symstr, not str(): a raw str() prints e.g. ``>>`` as ``__right_shift``. Nested regions and nested-SDFG
+        # symbol mappings were substituted by ``replace_dict`` above.
         value_str = symbolic.symstr(value)
-
-        # Replace occurences of the loop variables on all interstate edges
-        for edge, parent_graph in iteration_region.all_edges_recursive():  # Recursion needed for nested SDFGs
-            if isinstance(edge.data, InterstateEdge):
-                src = edge.src
-                dst = edge.dst
-                assert src in parent_graph.nodes()
-                assert dst in parent_graph.nodes()
-                if not edge.data.is_unconditional():
-                    ASTFindReplace({loop.loop_variable: value_str}).visit(edge.data.condition)
-
-                new_assignments = dict()
-                for k, v in edge.data.assignments.items():
-                    k_ast = ast.parse(k)
-                    v_ast = ast.parse(v)
-                    ASTFindReplace({loop.loop_variable: value_str}).visit(k_ast)
-                    ASTFindReplace({loop.loop_variable: value_str}).visit(v_ast)
-                    new_assignments[ast.unparse(k_ast)] = ast.unparse(v_ast)
-                edge.data.assignments = new_assignments
-
-        for node in iteration_region.all_nodes_recursive():
-            if isinstance(node, NestedSDFG):
-                if loop.loop_variable in node.symbol_mapping:
-                    node.symbol_mapping[loop.loop_variable] = ASTFindReplace({loop.loop_variable: value_str}).visit(
-                        node.symbol_mapping[loop.loop_variable]
-                    )
-                if loop.loop_variable in node.symbol_mapping:
-                    del node.symbol_mapping[loop.loop_variable]
+        for edge in loop.edges():
+            data = copy.deepcopy(edge.data)
+            data.replace_dict({loop.loop_variable: value_str})
+            iteration_region.add_edge(block_map[edge.src], block_map[edge.dst], data)
 
         # ``ensure_unique_name``: the label is derived from the loop label + iterate value, which is
         # NOT unique when several sibling loops share a label (e.g. many deepcopies of one inner loop
