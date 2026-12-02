@@ -21,6 +21,7 @@ from dace.transformation.dataflow.perf_loop_nesting import PerfLoopNesting
 from dace.transformation.dataflow.redundant_array import RedundantArray, RedundantMapReadCopy
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
 from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
+from dace.transformation.interstate.move_map_invariant_if_up import MoveMapInvariantIfUp
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
 from dace.transformation.passes import scalar_to_symbol
 from dace.transformation.passes.analysis import array_facts, canon_stats
@@ -519,6 +520,8 @@ INGEST = "ingest"
 CLEANUP = "cleanup"
 #: The terminal bookkeeping.
 FINISH = "finish"
+#: Map-invariant guards leave their maps, after fusion.
+HOIST_GUARDS = "hoist_guards"
 
 #: Round cap of the statement fixpoint; another round only when invariant motion changed the graph.
 NORMALIZE_ROUNDS = 3
@@ -1098,6 +1101,9 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
 def finish() -> Stages:
     """The terminal bookkeeping: late dead stores, symbols, derived annotations, guards, hints, and views."""
     s: Stages = [(FINISH, StructuralCleanup()), (FINISH, SinkLastOnlyScanStore())]
+    # A guard fusion left alone in a map body that reads no map parameter goes above the map, one clean map per branch
+    # (owner ruling 12-02, r4); after fusion, so moving ifs into maps still joins them with their producers first
+    s += [(HOIST_GUARDS, MoveMapInvariantIfUp()), *rail(HOIST_GUARDS)]
     s += [
         (FINISH, OptionalArrayInference()),
         (FINISH, ConvertLengthOneArraysToScalars(single_element=True)),
