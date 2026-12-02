@@ -4,13 +4,13 @@
 Every complex container becomes a float container with a trailing dimension of 2 (index 0 the real part, 1 the
 imaginary part): ``complex64[..]`` is ``float32[.., 2]``, a complex scalar ``float[2]``. That is the interleaved layout
 NumPy and CuPy store complex arrays in, so a caller's buffer is reinterpreted, never copied. Every memlet on such a
-container takes the whole trailing range ``0:2``, except at a tasklet: there a complex element is one connector per
-component (``c_re`` reads ``c[.., 0]``), and a complex window ``w`` indexed as ``w[i]`` is read as ``w[i, 0]``,
-``w[i, 1]``. Tasklet bodies become float arithmetic on the components, then ``SplitTasklets`` gives each component
-its own tasklet and the vectorizer splits those into operations; a pair scalar is split into two scalars where the
-vectorizer's buffer split applies. A complex sum WCR becomes one sum per component, a complex matrix product four real
-ones. Anything else complex refuses the whole SDFG, which stays unchanged. The component index stays the last one, so
-a split re/im layout would only change the descriptors and the component memlets, not the code rewrite.
+container takes the whole trailing range ``0:2``, tasklet connectors included: a tasklet ``r = c[0]`` reads one part of
+an element into a float scalar, a tasklet ``o[0] = p``, ``o[1] = q`` writes an element from two, and a complex window
+``w`` indexed as ``w[i]`` is read as ``w[i, 0]``, ``w[i, 1]``. Between them the tasklet bodies become float arithmetic
+on the parts, which ``SplitTasklets`` splits into one tasklet per part and the vectorizer into operations; there a pair
+is a ``(widths..., 2)`` tile, split and joined by the tile DSL. A complex sum WCR sums both parts, a complex matrix
+product becomes four real ones. Anything else complex refuses the whole SDFG, which stays unchanged. The part index
+stays the last one, so a split re/im layout would only change the descriptors and the memlets, not the code rewrite.
 """
 
 import ast
@@ -472,8 +472,12 @@ def lower_tasklet(
     windows: OrderedSet,
     inputs: dict[str, tuple[str, str]],
     outputs: dict[str, tuple[str, str]],
+    scalars: OrderedSet,
 ) -> None:
-    """Give ``node`` its float body; each complex element connector becomes one connector and edge per component."""
+    """Give ``node`` its float body. A complex element input reaches it through a tasklet per part (``r = c[0]``), a
+    complex output leaves it through a join tasklet (``o[0] = p``, ``o[1] = q``); both move the whole pair ``0:2``.
+    A complex scalar of ``scalars`` is read, also through scopes, and written by its access node per part instead, so
+    the pair splits into two scalars."""
     node.code = nodes.CodeBlock(code, dtypes.Language.Python)
     for edge in state.in_edges(node):
         if edge.dst_conn in windows:
@@ -481,46 +485,52 @@ def lower_tasklet(
     used = names_in(ast.parse(code))
     for edge in [e for e in state.in_edges(node) if e.dst_conn in inputs]:
         node.remove_in_connector(edge.dst_conn)
+        real = edge_component_type(state, edge)
+        source, source_conn = edge.src, edge.src_conn
         for part, conn in enumerate(inputs[edge.dst_conn]):
-            # A component the body does not read is not connected; the real one stays if neither is read
+            # A part the body does not read is not extracted; the real one stays if neither is read
             if conn not in used and (part == 1 or inputs[edge.dst_conn][1] in used):
                 continue
-            node.add_in_connector(conn, edge_component_type(state, edge))
-            state.add_edge(edge.src, edge.src_conn, node, conn, component_memlet(edge.data, part))
+            node.add_in_connector(conn, real)
+            origin = state.memlet_path(edge)[0].src
+            if isinstance(origin, nodes.AccessNode) and origin.data in scalars:
+                state.add_edge(edge.src, edge.src_conn, node, conn, component_memlet(edge.data, part))
+                continue
+            extract = state.add_tasklet(
+                f"{node.label}_{conn}", {"x": dtypes.pointer(real)}, {"r": real}, f"r = x[{part}]"
+            )
+            state.add_edge(source, source_conn, extract, "x", copy.deepcopy(edge.data))
+            value = part_scalar(state, conn, real)
+            state.add_edge(extract, "r", value, None, Memlet(value.data))
+            state.add_edge(value, None, node, conn, Memlet(value.data))
         state.remove_edge(edge)
     for edge in [e for e in state.out_edges(node) if e.src_conn in outputs]:
         node.remove_out_connector(edge.src_conn)
-        path = state.memlet_path(edge)
-        for part, conn in enumerate(outputs[edge.src_conn]):
-            node.add_out_connector(conn, edge_component_type(state, edge))
-            write_component(state, node, conn, path, part)
-        remove_path(state, path)
+        real = edge_component_type(state, edge)
+        if isinstance(edge.dst, nodes.AccessNode) and edge.dst.data in scalars:
+            for part, conn in enumerate(outputs[edge.src_conn]):
+                node.add_out_connector(conn, real)
+                state.add_edge(node, conn, edge.dst, edge.dst_conn, component_memlet(edge.data, part))
+            state.remove_edge(edge)
+            continue
+        join = state.add_tasklet(
+            f"{node.label}_{edge.src_conn}", {"p": real, "q": real}, {"o": dtypes.pointer(real)}, "o[0] = p\no[1] = q"
+        )
+        for conn, part in zip(outputs[edge.src_conn], ("p", "q")):
+            value = part_scalar(state, conn, real)
+            node.add_out_connector(conn, real)
+            state.add_edge(node, conn, value, None, Memlet(value.data))
+            state.add_edge(value, None, join, part, Memlet(value.data))
+        state.add_edge(join, "o", edge.dst, edge.dst_conn, edge.data)
+        state.remove_edge(edge)
 
 
-def write_component(state: SDFGState, node: nodes.Tasklet, conn: str, path: list, part: int) -> None:
-    """Write the component ``part`` from ``conn`` along ``path``, through scope exit connectors of its own: the scope
-    passes take one edge per exit connector."""
-    src, src_conn = node, conn
-    for hop in path:
-        dst, dst_conn = hop.dst, hop.dst_conn
-        if isinstance(dst, nodes.ExitNode):
-            base = fresh_connector(f"{dst_conn[3:]}_{('re', 'im')[part]}", OrderedSet(dst.out_connectors))
-            dst.add_in_connector(f"IN_{base}")
-            dst.add_out_connector(f"OUT_{base}")
-            dst_conn = f"IN_{base}"
-        state.add_edge(src, src_conn, dst, dst_conn, component_memlet(hop.data, part))
-        src, src_conn = dst, (f"OUT_{base}" if isinstance(dst, nodes.ExitNode) else None)
-
-
-def remove_path(state: SDFGState, path: list) -> None:
-    """Remove the write along ``path``, and each scope exit connector no other write uses any more."""
-    state.remove_edge(path[0])
-    for hop in path[1:]:
-        if list(state.in_edges_by_connector(hop.src, f"IN_{hop.src_conn[4:]}")):
-            return
-        state.remove_edge(hop)
-        hop.src.remove_in_connector(f"IN_{hop.src_conn[4:]}")
-        hop.src.remove_out_connector(hop.src_conn)
+def part_scalar(state: SDFGState, name: str, real: dtypes.typeclass) -> nodes.AccessNode:
+    """A new register scalar for one part of a complex value."""
+    added = state.sdfg.add_scalar(
+        f"{name}_value", real, transient=True, storage=dtypes.StorageType.Register, find_new_name=True
+    )
+    return state.add_access(added[0])
 
 
 def edge_component_type(state: SDFGState, edge) -> dtypes.typeclass:
@@ -604,9 +614,8 @@ class ComplexToRealPairs(ppl.Pass):
             warnings.warn(f"ComplexToRealPairs: {sdfg.name} left complex: no float form for {refusal}")
             return None
         scalars = {
-            (nested, name): isinstance(nested.arrays[name], data.Scalar) and nested.arrays[name].transient
+            nested: OrderedSet(name for name in names if isinstance(nested.arrays[name], data.Scalar))
             for nested, names in changes.containers.items()
-            for name in names
         }
         for nested, names in changes.containers.items():
             for state in nested.states():
@@ -614,14 +623,17 @@ class ComplexToRealPairs(ppl.Pass):
             for name in names:
                 nested.arrays[name] = pair_descriptor(nested.arrays[name])
         for node, state, code, windows, inputs, outputs in changes.tasklets:
-            lower_tasklet(state, node, code, windows, inputs, outputs)
+            lower_tasklet(state, node, code, windows, inputs, outputs, scalars[state.sdfg])
         for node, state in changes.products:
             lower_product(state, node)
-        # One tasklet per output, so each computes one component; the vectorizer splits them into operations
+        # One tasklet per output, so each computes one part; the vectorizer splits them into operations
         SplitTasklets(split_operations=False).apply_pass(sdfg, {})
-        # A tile kernel holds a register as one value: each complex scalar's pair becomes two scalars where it can
-        for nested, names in changes.containers.items():
-            for name in names:
-                if scalars[nested, name]:
-                    split_constant_indexed_buffer(nested, name, scopes=True)
+        # A complex scalar read and written per part becomes two scalars where it can; a split can enable another
+        changed = True
+        while changed:
+            changed = False
+            for nested, names in scalars.items():
+                for name in names:
+                    if name in nested.arrays and nested.arrays[name].transient:
+                        changed |= split_constant_indexed_buffer(nested, name, scopes=True, nested=True)
         return OrderedSet(changes.containers[sdfg]) or None

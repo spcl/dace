@@ -16,6 +16,7 @@ from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
 
 N = dace.symbol("N")
+R = dace.symbol("R")
 
 
 def triton_program(program: dace.frontend.python.parser.DaceProgram) -> dace.SDFG:
@@ -54,6 +55,21 @@ def elementwise(
 
 
 @dace.program
+def square_plus_i(a: dace.complex64[N], b: dace.complex64[N]):
+    for i in dace.map[0:N]:
+        b[i] = a[i] * a[i] + 1j
+
+
+@dace.program
+def folded_row_sums(a: dace.complex128[R, N], out: dace.complex128[R]):
+    for r in dace.map[0:R]:
+        acc = 0j
+        for i in range(N):
+            acc += a[r, i] * a[r, i]
+        out[r % 2] += acc * (1 + 1j)
+
+
+@dace.program
 def complex_sum(a: dace.complex128[N], b: dace.complex128[N], total: dace.complex128[1]):
     for i in dace.map[0:N]:
         total[0] += a[i] * np.conj(b[i])
@@ -88,6 +104,104 @@ def test_complex_elementwise_ops_run_as_float_pair_tiles_and_match_numpy():
     np.testing.assert_allclose(product.get(), a * b, rtol=1e-12)
     np.testing.assert_allclose(mixed.get(), np.conj(a) + b / a - np.exp(b) * (1 - 2j), rtol=1e-12)
     np.testing.assert_allclose(norm.get(), np.abs(a) + a.real - b.imag, rtol=1e-12)
+
+
+@pytest.mark.gpu
+@pytest.mark.tile
+@pytest.mark.triton
+def test_a_complex_tile_is_loaded_and_stored_whole_as_a_pair_tile():
+    """A complex element stays one ``[..., 0:2]`` connector: the tile kernel loads ``a`` as ``[T, 2]`` tiles, never
+    one part at a time, splits them into their parts and joins the parts it stores as one ``[T, 2]`` tile."""
+    import cupy
+
+    n = 70
+    a, b = random_complex((n,), np.complex64, 8), cupy.zeros(n, np.complex64)
+
+    with (
+        dace.config.set_temporary("compiler", "backend", value="python"),
+        dace.config.set_temporary("compiler", "python", "tile_dialect", value="triton"),
+    ):
+        compiled = triton_program(square_plus_i).compile()
+        compiled(a=cupy.asarray(a), b=b, N=n)
+    source = compiled.path.read_text()
+    kernel = source[source.index("\ndef kernel_") :]
+
+    # Every load and store moves the two parts as the last axis of the tile
+    moves = [line for line in kernel.splitlines() if "tl.load(a + " in line or "tl.store(b + " in line]
+    assert moves and all("tl.arange(0, 2)[None, :]" in line for line in moves)
+    assert "tl.split(" in kernel and "tl.join(" in kernel
+    np.testing.assert_allclose(b.get(), a * a + 1j, rtol=1e-5)
+
+
+@pytest.mark.parametrize("dialect", ["cutile", "tilelang"])
+def test_a_tile_dsl_without_split_and_join_refuses_a_pair_tile(dialect: str):
+    sdfg = triton_program(square_plus_i)
+
+    with (
+        dace.config.set_temporary("compiler", "backend", value="python"),
+        dace.config.set_temporary("compiler", "python", "tile_dialect", value=dialect),
+        pytest.raises(dace.codegen.exceptions.CodegenError, match="moves a pair tile, which this tile DSL cannot"),
+    ):
+        sdfg.compile()
+
+
+@pytest.mark.gpu
+@pytest.mark.tile
+@pytest.mark.triton
+def test_a_complex_element_a_kernel_adds_outside_its_tiles_is_added_part_by_part():
+    """Outside a tile, a kernel stores or adds a complex element's two parts one by one, as the join tasklet that
+    assembles it writes them."""
+    import cupy
+
+    a, out = random_complex((3, 37), np.complex128, 11), cupy.ones(3, np.complex128)
+
+    run_triton(triton_program(folded_row_sums), a=cupy.asarray(a), out=out, R=3, N=37)
+
+    rows = (a * a).sum(1) * (1 + 1j)
+    np.testing.assert_allclose(out.get(), [1 + rows[0] + rows[2], 1 + rows[1], 1], rtol=1e-12)
+
+
+def element_buffer_program() -> dace.SDFG:
+    """``element[0] = a[i] * 2; b[i] = element[0] + 1j``: a complex buffer of one element in the map."""
+    sdfg = dace.SDFG("complex_element_buffer")
+    for name in "ab":
+        sdfg.add_array(name, [N], dace.complex128, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("element", [1], dace.complex128, transient=True, storage=dace.StorageType.Register)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("rows", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
+    element = state.add_access("element")
+    double = state.add_tasklet("double", {"x"}, {"y"}, "y = x * 2")
+    shift = state.add_tasklet("shift", {"x"}, {"y"}, "y = x + 1j")
+    state.add_memlet_path(state.add_read("a"), entry, double, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    state.add_edge(double, "y", element, None, dace.Memlet("element[0]"))
+    state.add_edge(element, None, shift, "x", dace.Memlet("element[0]"))
+    state.add_memlet_path(shift, exit_node, state.add_write("b"), src_conn="y", memlet=dace.Memlet("b[i]"))
+    return sdfg
+
+
+@pytest.mark.gpu
+@pytest.mark.tile
+@pytest.mark.triton
+def test_a_complex_buffer_of_one_element_widens_to_a_pair_tile():
+    """The float pair of a one-element complex buffer, which every memlet takes whole, is one value per lane: it
+    widens to a ``[T, 2]`` pair tile."""
+    import cupy
+
+    n = 70
+    a, b = random_complex((n,), np.complex128, 10), cupy.zeros(n, np.complex128)
+
+    sdfg = element_buffer_program()
+    VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+    shapes = [
+        tuple(desc.shape)
+        for nested in sdfg.all_sdfgs_recursive()
+        for name, desc in nested.arrays.items()
+        if name == "element"
+    ]
+    assert shapes and all(len(shape) == 2 and shape[0] != 1 and shape[1] == 2 for shape in shapes)
+    run_triton(sdfg, a=cupy.asarray(a), b=b, N=n)
+
+    np.testing.assert_allclose(b.get(), a * 2 + 1j, rtol=1e-12)
 
 
 @pytest.mark.gpu
@@ -158,6 +272,11 @@ def test_a_complex_power_is_refused_and_leaves_the_sdfg_unchanged():
 
 if __name__ == "__main__":
     test_complex_elementwise_ops_run_as_float_pair_tiles_and_match_numpy()
+    test_a_complex_tile_is_loaded_and_stored_whole_as_a_pair_tile()
+    test_a_complex_buffer_of_one_element_widens_to_a_pair_tile()
+    test_a_complex_element_a_kernel_adds_outside_its_tiles_is_added_part_by_part()
+    test_a_tile_dsl_without_split_and_join_refuses_a_pair_tile("cutile")
+    test_a_tile_dsl_without_split_and_join_refuses_a_pair_tile("tilelang")
     test_a_complex_sum_reduction_accumulates_both_components()
     test_a_complex_matmul_runs_as_four_real_products()
     test_a_gemm_adds_the_c_it_reads_from_another_array()

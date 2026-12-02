@@ -82,6 +82,7 @@ class Triton(Dialect):
     imports = IMPORTS
     decorator = "@triton.jit"
     narrows_doubles = True
+    pairs = True
     module = "tl"
     functions = {
         "int_floor": "tile_int_floor",

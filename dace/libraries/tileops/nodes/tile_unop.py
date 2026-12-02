@@ -31,7 +31,7 @@ from dace.libraries.tileops.operands import (
     scalar_operand_ref,
     validate_elementwise,
 )
-from dace.libraries.tileops.ops import CAST_OPS, UNARY_OPS
+from dace.libraries.tileops.ops import CAST_OPS, PAIR_OPS, UNARY_OPS
 from dace.libraries.tileops.validation import promotion_ok
 from dace.optionals import required
 from dace.sdfg import nodes
@@ -188,6 +188,8 @@ class TileUnop(TileOp):
         self, state: dace.SDFGState, sdfg: dace.SDFG, lowering: TileLowering = SEQUENTIAL
     ) -> nodes.Tasklet:
         self.validate(sdfg, state)
+        if self.op in PAIR_OPS:
+            raise NotImplementedError(f"{self.label}: only a tile DSL splits pair tiles")
         operand = self.operands()[0]
         in_edges = connected_edges(state, self)
         out_ctype = edge_ctype(sdfg, output_edge(state, self, "_c"))

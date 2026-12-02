@@ -53,6 +53,7 @@ ANY GATHER dim → whole-subset kind GATHER. Non-GATHER dims fold into the gathe
 (structured dims contribute affine sub-exprs; no separate index tile).
 """
 
+import ast
 import enum
 import re
 from collections.abc import Sequence
@@ -1213,6 +1214,48 @@ def _holds_one_value(desc: dt.Data) -> bool:
         except Exception:  # noqa: BLE001 -- symbolic simplification may refuse
             return False
     return False
+
+
+def pair_window(desc: dt.Data, window: Subset) -> bool:
+    """Whether ``window`` takes the whole trailing size-2 dim of ``desc`` (a float pair, a complex number), which a tile
+    keeps whole after its lanes."""
+    ranges = as_range(window).ranges
+    if not isinstance(desc, dt.Array) or len(ranges) < 2 or len(ranges) != len(desc.shape):
+        return False
+    begin, end, step = ranges[-1]
+    return all(symbolic.equal(a, b) is True for a, b in ((desc.shape[-1], 2), (begin, 0), (end, 1), (step, 1)))
+
+
+def indexes_connector(node: nodes.Node, conn: str | None) -> bool:
+    """Whether ``node``, if a tasklet, subscripts its connector ``conn`` in its body."""
+    if not isinstance(node, nodes.Tasklet):
+        return True
+    return node.language is dtypes.Language.Python and any(
+        isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == conn
+        for n in ast.walk(ast.parse(node.code.as_string))
+    )
+
+
+def pair_buffer(sdfg: SDFG, name: str) -> bool:
+    """Whether the transient ``name`` holds one float pair (a complex number), shape ``(1..., 2)``, which every memlet
+    takes whole and every tasklet indexes: per lane it widens to a ``(widths..., 2)`` pair tile."""
+    desc = sdfg.arrays[name]
+    if not (isinstance(desc, dt.Array) and desc.transient and len(desc.shape) >= 1 and desc.shape[-1] == 2):
+        return False
+    if any(symbolic.equal(extent, 1) is not True for extent in desc.shape[:-1]):
+        return False
+    for state in sdfg.states():
+        for edge in state.edges():
+            ends = [n for n in (edge.src, edge.dst) if isinstance(n, nodes.AccessNode) and n.data == name]
+            if not ends or edge.data.is_empty():
+                continue
+            # A copy that leaves this end implicit takes all of it
+            subset = edge.data.subset if edge.data.data == name else edge.data.other_subset
+            if subset is not None and tuple(subset.size()) != tuple(desc.shape):
+                return False
+            if not (indexes_connector(edge.src, edge.src_conn) and indexes_connector(edge.dst, edge.dst_conn)):
+                return False
+    return True
 
 
 def data_is_lane_indexed(inner_sdfg: SDFG, name: str, iter_vars: Sequence[str]) -> bool:

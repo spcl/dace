@@ -1037,7 +1037,8 @@ class MoveArrayOutOfKernel(ppl.Pass):
 
             python_backend = Config.get("compiler", "backend") == "python"
             # A CUDA Tile block owns one whole tile, not one slice per ordinary GPU thread. A tile kernel of the Python
-            # backend owns its tiles and buffers the same way, but takes any other array from outside.
+            # backend owns its tiles and buffers the same way, but takes any other array from outside: one of a size
+            # known only at run time too.
             candidates = [
                 (name, desc, owner, kernels)
                 for name, desc, owner, kernels in candidates
@@ -1045,6 +1046,7 @@ class MoveArrayOutOfKernel(ppl.Pass):
                 and not (
                     python_backend
                     and desc.storage in KERNEL_STORAGES
+                    and not symbolic.issymbolic(desc.total_size, owner.constants)
                     and any(holds_tile_ops(state.sdfg, state, entry) for entry, state in kernels)
                 )
             ]

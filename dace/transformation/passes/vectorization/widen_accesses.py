@@ -58,6 +58,7 @@ from dace.transformation.passes.vectorization.utils.tile_access import (
     build_symbol_definition_map,
     classify_tile_access,
     data_is_lane_indexed,
+    pair_buffer,
 )
 
 
@@ -486,7 +487,9 @@ class WidenAccesses(ppl.Pass):
                     # broadcast; propagate lane-dep only when this edge's source subset is lane-dependent. Exception: a
                     # full copy of a scalar-like lane-dep transient is per-lane and must widen with its source.
                     src_desc = inner_sdfg.arrays.get(src_name)
-                    src_is_scalar_like = src_desc is not None and src_desc.transient and self._is_widenable(src_desc)
+                    src_is_scalar_like = (
+                        src_desc is not None and src_desc.transient and self.widenable(inner_sdfg, src_name)
+                    )
                     if not src_is_scalar_like:
                         lane_dep_read = edge_lane_dep.get(id(edge))
                         if lane_dep_read is None:
@@ -509,7 +512,7 @@ class WidenAccesses(ppl.Pass):
                         continue  # index/address symbol -> stays scalar
                     if self._is_narrowed_constant_transient(inner_sdfg, dst_name, narrowed):
                         continue  # narrowed compile-time constant -> stays a Scalar broadcast
-                    if not self._is_widenable(desc):
+                    if not self.widenable(inner_sdfg, dst_name):
                         raise self._unwidenable_lane_dep_error(dst_name, desc)
                     if dst_name not in lane_dep_transients:
                         lane_dep_transients.add(dst_name)
@@ -540,7 +543,7 @@ class WidenAccesses(ppl.Pass):
                                 continue  # index/address symbol -> stays scalar
                             if self._is_narrowed_constant_transient(inner_sdfg, nm, narrowed):
                                 continue  # narrowed compile-time constant -> stays a Scalar broadcast
-                            if not self._is_widenable(desc):
+                            if not self.widenable(inner_sdfg, nm):
                                 raise self._unwidenable_lane_dep_error(nm, desc)
                             if nm not in lane_dep_transients:
                                 lane_dep_transients.add(nm)
@@ -651,6 +654,10 @@ class WidenAccesses(ppl.Pass):
                 return False
         return False
 
+    def widenable(self, inner_sdfg: SDFG, name: str) -> bool:
+        """Whether the transient ``name`` widens to a tile: one value, or one float pair to a pair tile."""
+        return self._is_widenable(inner_sdfg.arrays[name]) or pair_buffer(inner_sdfg, name)
+
     @staticmethod
     def _unwidenable_lane_dep_error(name: str, desc: dd.Data) -> NotImplementedError:
         # Build the refusal for a lane-dependent transient we cannot widen.
@@ -722,14 +729,16 @@ class WidenAccesses(ppl.Pass):
     ) -> bool:
         # Swap descriptor to ``Array(widths)`` + rewrite touching memlets.
         desc = inner_sdfg.arrays.get(name)
-        if desc is None or not desc.transient or not self._is_widenable(desc):
+        if desc is None or not desc.transient or not self.widenable(inner_sdfg, name):
             return False
         widths = self.body_widths if widths is None else widths
-        target_subset = ", ".join(f"0:{w}" for w in widths)
+        # A float pair keeps its two parts after the lanes
+        shape = (*widths, 2) if pair_buffer(inner_sdfg, name) else tuple(widths)
+        target_subset = ", ".join(f"0:{w}" for w in shape)
         target_range = subsets.Range.from_string(target_subset)
         inner_sdfg.arrays[name] = dd.Array(
             dtype=desc.dtype,
-            shape=widths,
+            shape=shape,
             transient=True,
             storage=desc.storage,
         )

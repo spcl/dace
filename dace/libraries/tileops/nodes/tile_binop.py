@@ -28,8 +28,9 @@ from dace.libraries.tileops.operands import (
     output_edge,
     validate_elementwise,
 )
-from dace.libraries.tileops.ops import BINARY_OPS
-from dace.libraries.tileops.validation import promotion_ok
+from dace.libraries.tileops.ops import BINARY_OPS, PAIR_OPS
+from dace.libraries.tileops.validation import is_tile_shape, promotion_ok
+from dace.optionals import required
 from dace.sdfg import nodes
 from dace.tile_functions import TileFunction
 
@@ -166,6 +167,11 @@ class TileBinop(TileOp):
         return [Operand("_a", self.kind_a, self.expr_a), Operand("_b", self.kind_b, self.expr_b)]
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState) -> None:
+        if self.op == "pair_join":
+            # A join makes the pair tile ``(widths..., 2)`` of its two operand tiles
+            if not is_tile_shape(sdfg.arrays[required(output_edge(state, self, "_c").data.data)], (*self.widths, 2)):
+                raise NotImplementedError(f"{self.label}: a join writes a pair tile of shape {(*self.widths, 2)}")
+            return
         # A comparison compares a tile operand at its own dtype and stores the ``bool`` it answers, which every numeric
         # output holds: ``b_index > 0.0`` into an int8 mask narrows nothing, so its operands are not promoted.
         validate_elementwise(
@@ -190,6 +196,8 @@ class TileBinop(TileOp):
         self, state: dace.SDFGState, sdfg: dace.SDFG, lowering: TileLowering = SEQUENTIAL
     ) -> nodes.Tasklet:
         self.validate(sdfg, state)
+        if self.op in PAIR_OPS:
+            raise NotImplementedError(f"{self.label}: only a tile DSL joins pair tiles")
         operands = self.operands()
         out_ctype = edge_ctype(sdfg, output_edge(state, self, "_c"))
         lanes = LaneOperands.of(self, state, sdfg, operands, out_ctype)

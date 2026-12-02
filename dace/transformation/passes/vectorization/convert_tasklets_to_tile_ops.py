@@ -1305,6 +1305,47 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         inner_state.remove_node(tasklet)
         return True
 
+    def pair_tile_input(self, inner_state: SDFGState, tasklet: Tasklet, conn: str) -> bool:
+        """Whether ``conn`` of ``tasklet`` reads a whole pair tile ``(widths..., 2)``."""
+        edge = data_in_edges(inner_state, tasklet).get(conn)
+        if edge is None or edge.data.data is None:
+            return False
+        shape = (*self.body_widths, 2)
+        desc = inner_state.sdfg.arrays[edge.data.data]
+        return tuple(desc.shape) == shape and tuple(edge.data.subset.size()) == shape
+
+    def detect_pair_part(self, inner_state: SDFGState, tasklet: Tasklet) -> tuple[str, str, str] | None:
+        """``r = x[0]`` or ``r = x[1]`` on a pair tile ``x``: its first or second part."""
+        if len(tasklet.in_connectors) != 1 or len(tasklet.out_connectors) != 1:
+            return None
+        out_conn, a_conn = next(iter(tasklet.out_connectors)), next(iter(tasklet.in_connectors))
+        body = stripped_tasklet_body(tasklet)
+        for part, op in enumerate(("pair_first", "pair_second")):
+            if body == f"{out_conn} = {a_conn}[{part}]" and self.pair_tile_input(inner_state, tasklet, a_conn):
+                return out_conn, a_conn, op
+        return None
+
+    def detect_pair_join(self, tasklet: Tasklet) -> BinopMatch | None:
+        """``o[0] = p`` then ``o[1] = q``: the pair tile of the tiles ``p`` and ``q``."""
+        if len(tasklet.in_connectors) != 2 or len(tasklet.out_connectors) != 1:
+            return None
+        out_conn = next(iter(tasklet.out_connectors))
+        statements = ast.parse(stripped_tasklet_body(tasklet)).body
+        parts: list[str] = []
+        for part, statement in enumerate(statements):
+            if not (
+                isinstance(statement, ast.Assign)
+                and len(statement.targets) == 1
+                and ast.unparse(statement.targets[0]) == f"{out_conn}[{part}]"
+                and isinstance(statement.value, ast.Name)
+                and statement.value.id in tasklet.in_connectors
+            ):
+                return None
+            parts.append(statement.value.id)
+        if len(parts) != 2:
+            return None
+        return BinopMatch(out_conn, parts[0], parts[1], "pair_join")
+
     def _convert_one(self, inner_state: SDFGState, tasklet: Tasklet, iter_vars: tuple[str, ...]) -> bool:
         # Only Python tasklets carry the scalar op shapes; CPP tasklets are lowered tile loops or intrinsics
         # and re-parsing them misreads a ``<`` loop bound as a comparison.
@@ -1316,6 +1357,13 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         cond_write = self._detect_conditional_write(tasklet)
         if cond_write is not None:
             return self._convert_conditional_write(inner_state, tasklet, cond_write, iter_vars)
+        # The parts of a pair tile and the join of two tiles into one (``ComplexToRealPairs``)
+        pair_part = self.detect_pair_part(inner_state, tasklet)
+        if pair_part is not None:
+            return self._convert_unop(inner_state, tasklet, pair_part)
+        pair_join = self.detect_pair_join(tasklet)
+        if pair_join is not None:
+            return self._convert_binop(inner_state, tasklet, pair_join)
         # Per-lane gather ``_out = _arr[_idx]`` (the frontend ``x[idx[i]]`` indirection) --
         # detect FIRST among the 2-in shapes: the ``_arr[_idx]`` subscript is unambiguous vs
         # every arithmetic op form, and it lowers to a TileGather gather, not a binop.

@@ -97,6 +97,8 @@ BINARY_OPS = {
     "atan2": call_op("std::atan2", "{f[atan2]}({a}, {b})"),
     "hypot": call_op("std::hypot", "{f[sqrt]}({a} * {a} + {b} * {b})"),
     "fmod": call_op("std::fmod", "{f[fmod]}({a}, {b})"),
+    # The pair tile ``(widths..., 2)`` of two tiles, a complex number as its two float parts; tile DSLs only
+    "pair_join": call_op("pair_join", "{f[join]}({a}, {b})"),
 }
 
 #: ``std::`` rather than ``dace::math::``, whose ``abs`` only has overloads for ``typeless_nan`` and unsigned integers.
@@ -120,7 +122,13 @@ UNARY_OPS = {
     "tanh": std_call("tanh", "t"),
     # numpy>=2 ``sign``, ``(0 < x) - (x < 0)``; the runtime defines the template at global scope under this name.
     "sign_numpy_2": UnaryOp("sign_numpy_2(", ")", python="{f[where]}({a} > 0, 1, {f[where]}({a} < 0, -1, 0))"),
+    # The parts of a pair tile ``(widths..., 2)``; tile DSLs only
+    "pair_first": UnaryOp("pair_first(", ")", python="{f[split]}({a})[0]"),
+    "pair_second": UnaryOp("pair_second(", ")", python="{f[split]}({a})[1]"),
 }
+
+#: The ops on pair tiles, a trailing size-2 dim after the lanes, which only a tile DSL with ``split`` and ``join`` has.
+PAIR_OPS = ("pair_first", "pair_second", "pair_join")
 
 #: A unary op named after a dtype is the explicit conversion to it, spelled as the ``dace::<dtype>(x)`` cast function
 #: the C++ codegen lowers a bare ``float64(x)`` to. It is the one op that may narrow.

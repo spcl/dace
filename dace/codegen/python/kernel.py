@@ -119,6 +119,8 @@ class Dialect:
     body_depth = 1
     #: Whether a double scalar argument arrives as a single-precision one (Triton types every Python float so).
     narrows_doubles = False
+    #: Whether the DSL splits a pair tile ``(widths..., 2)`` into its two parts and joins two tiles into one.
+    pairs = False
 
     @property
     def emitter_type(self) -> type["KernelEmitter"]:
@@ -383,6 +385,8 @@ class KernelEmitter(Emitter):
 
     def write(self, sdfg, edge) -> None:
         name, desc = edge.data.data, sdfg.arrays[edge.data.data]
+        if self.is_window(sdfg, edge):
+            return  # the body stored the window element by element
         if is_register(desc):
             value = edge.src_conn if edge.data.wcr is None else combined(edge.data.wcr, name, edge.src_conn)
             # At the register's own type: a DSL fixes a loop-carried value's type at its first assignment
@@ -403,12 +407,22 @@ class KernelEmitter(Emitter):
             raise CodegenError(f"Python backend: tasklet {node.label!r} is {node.language.name}, not Python")
         # A connector over several elements of a global array is a window the body indexes: a gather or an
         # indirection. Its subscripts are loads of the array.
-        windows = {e.dst_conn: (e.data.data, e.data.subset) for e in state.in_edges(node) if self.is_window(sdfg, e)}
+        windows = {
+            e.dst_conn: (e.data.data, e.data.subset, False) for e in state.in_edges(node) if self.is_window(sdfg, e)
+        }
+        # An output window (a complex element's two parts) is stored, or added to, element by element in the body
+        windows |= {
+            e.src_conn: (e.data.data, e.data.subset, accumulates(e.data))
+            for e in state.out_edges(node)
+            if self.is_window(sdfg, e)
+        }
         # An inlined connector reads its array in the body, which the kernel spells as the dialect does
         return self.accesses(sdfg, super().body(sdfg, state, node), windows)
 
     def is_window(self, sdfg, edge) -> bool:
-        if edge.dst_conn is None or edge.data.is_empty() or edge.data.subset.num_elements() == 1:
+        if (edge.dst_conn is None and edge.src_conn is None) or edge.data.is_empty():
+            return False
+        if edge.data.subset.num_elements() == 1:
             return False
         desc = sdfg.arrays[edge.data.data]
         return not (is_register(desc) or edge.data.data in self.values)
@@ -564,8 +578,10 @@ class KernelAccesses(ast.NodeTransformer):
             node.targets = [self.visit(target) for target in node.targets]
             return node
         name, desc = found
-        store = self.dialect.store(name, self.offset(node.targets[0], desc), ast.unparse(node.value), None)
-        return ast.parse(store, mode="exec").body[0]
+        target = node.targets[0].value.id
+        store = self.dialect.atomic_add if target in self.windows and self.windows[target][2] else self.dialect.store
+        text = store(name, self.offset(node.targets[0], desc), ast.unparse(node.value), None)
+        return ast.parse(text, mode="exec").body[0]
 
 
 def per_lane(text: str, dialect: Dialect, widths: list[int]) -> str:
@@ -608,6 +624,21 @@ class TileStatement:
         self.emitter, self.dialect, self.sdfg, self.state, self.node = emitter, emitter.dialect, sdfg, state, node
         self.inputs = {e.dst_conn: e for e in state.in_edges(node) if not e.data.is_empty()}
         self.outputs = {e.src_conn: e for e in state.out_edges(node) if not e.data.is_empty()}
+        if self.pairs() and not self.dialect.pairs:
+            raise CodegenError(f"Python backend: {node.label!r} moves a pair tile, which this tile DSL cannot split")
+
+    def pairs(self) -> bool:
+        """Whether the node reads or writes a pair tile ``(widths..., 2)``: a complex number as its two float parts."""
+        shape = [*self.node.widths, 2]
+        edges = [*self.inputs.values(), *self.outputs.values()]
+        return any(
+            is_register(self.sdfg.arrays[e.data.data]) and list(self.sdfg.arrays[e.data.data].shape) == shape
+            for e in edges
+        )
+
+    def lanes(self) -> list[int]:
+        """The widths of the lanes of the node; a pair tile has its two parts after them."""
+        return [*self.node.widths, 2] if self.pairs() else list(self.node.widths)
 
     def emit(self) -> None:
         node = self.node
@@ -669,10 +700,15 @@ class TileStatement:
     def operand(self, conn: str, kind: str, text: str | None) -> str:
         return f"({scalar(text, self.dialect)})" if kind == SYMBOL else self.input(conn)
 
-    def masked(self, value: str, zero: str = "0") -> str:
+    def masked(self, value: str, zero: str = "0", pair: bool = False) -> str:
+        """``value``, a tile or with ``pair`` a pair tile, where the lanes are active, else ``zero``."""
         if not getattr(self.node, "has_mask", False):
             return value
-        return self.dialect.select(self.input("_mask"), value, zero)
+        return self.dialect.select(self.pair_mask() if pair else self.input("_mask"), value, zero)
+
+    def pair_mask(self) -> str:
+        """The ``_mask`` of the lanes, which both parts of a pair take."""
+        return f"{self.input('_mask')}[{', '.join([':'] * len(self.node.widths))}, None]"
 
     def elementwise(self) -> tuple[str, str]:
         node = self.node
@@ -698,17 +734,18 @@ class TileStatement:
             return out, value
         if all(o.kind != TILE for o in node.operands()):
             value = self.dialect.full(node.widths, value, self.sdfg.arrays[self.outputs[out].data.data].dtype)
-        return out, self.masked(value)
+        # The store of a joined pair tile masks its lanes
+        return out, value if isinstance(node, TileBinop) and node.op == "pair_join" else self.masked(value)
 
     def lane_mask(self) -> str | None:
         """The lanes in range: ``_mask`` and the ``lane_bounds`` of a tile at the end of its map."""
-        widths = self.node.widths
+        widths = self.lanes()
         terms = [
             f"({self.dialect.lane(widths, k)} < ({scalar(b, self.dialect)}))"
             for k, b in enumerate(self.node.lane_bounds)
         ]
         if getattr(self.node, "has_mask", False):
-            terms.append(self.input("_mask"))
+            terms.append(self.pair_mask() if self.pairs() else self.input("_mask"))
         return " & ".join(terms) or None
 
     def offsets(self, name: str, subset) -> Element:
@@ -716,7 +753,7 @@ class TileStatement:
         than 1 are the lanes of the tile, in order. A one-wide tile dim has no such dim; its lane, always 0, is added
         to the last index for the shape."""
         desc = self.sdfg.arrays[name]
-        widths, lane, indices = self.node.widths, 0, []
+        widths, lane, indices = self.lanes(), 0, []
         for (begin, end, step), offset in zip(subset.ndrange(), desc.offset):
             index = expr(begin + offset)
             if (end - begin + 1) != 1:
@@ -737,7 +774,7 @@ class TileStatement:
         src, dst = source.data.data, target.data.data
         src_register, dst_register = is_register(self.sdfg.arrays[src]), is_register(self.sdfg.arrays[dst])
         if src_register and dst_register:
-            self.emitter.line(f"{dst} = {self.masked(src)}")
+            self.emitter.line(f"{dst} = {self.masked(src, pair=self.pairs())}")
         elif dst_register:
             offsets = self.offsets(src, source.data.subset)
             self.emitter.line(

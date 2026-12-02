@@ -624,7 +624,7 @@ def lane_dep_transients_widened(sdfg: SDFG, K: int, widths: tuple[int, ...]) -> 
     bridge). Per user example 2026-06-12: all non-scalar non-gather dims widened.
     """
     import dace.data as data
-    from dace.transformation.passes.vectorization.utils.tile_access import data_is_lane_indexed
+    from dace.transformation.passes.vectorization.utils.tile_access import data_is_lane_indexed, pair_buffer
 
     for _state, nsdfg_node, map_entry, map_widths in _tile_tagged_bodies(sdfg, widths):
         inner_sdfg = nsdfg_node.sdfg
@@ -642,7 +642,8 @@ def lane_dep_transients_widened(sdfg: SDFG, K: int, widths: tuple[int, ...]) -> 
             if not isinstance(desc, data.Array):
                 continue
             shape = tuple(desc.shape)
-            if shape == map_widths:
+            # A float pair keeps its two parts after the lanes
+            if shape in (map_widths, (*map_widths, 2)) or pair_buffer(inner_sdfg, name):
                 continue
             try:
                 if all(bool(dace.symbolic.simplify(s - 1) == 0) for s in shape):

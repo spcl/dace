@@ -14,7 +14,8 @@ Only exact cases are split: a transient ``Array`` of constant shape (at most :da
 accesses are all access nodes connected to tasklets or to other access nodes, every edge naming constant elements
 of it and, for a range, a matching range of the other array (the same extents once unit dimensions are dropped).
 Anything else -- a map, nested SDFG or library node neighbour, a WCR, an ordering edge, an interstate read -- leaves
-the buffer as it is.
+the buffer as it is. With ``nested``, a nested SDFG that takes the whole buffer through a connector is split with it:
+the connector becomes one per element, and the buffer it names inside is split the same way.
 """
 
 from itertools import product
@@ -24,6 +25,7 @@ import sympy
 
 from dace import data, properties, subsets
 from dace.memlet import Memlet
+from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState, nodes, propagation
 from dace.sdfg.narrowing import as_expr
 from dace.transformation import pass_pipeline as ppl
@@ -84,10 +86,12 @@ def _other_elements(other: subsets.Range, count: int) -> list[subsets.Range] | N
     return [subsets.Range(pick) for pick in picks]
 
 
-def buffer_accesses(sdfg: SDFG, name: str, scopes: bool = False) -> list[tuple[SDFGState, nodes.AccessNode]] | None:
+def buffer_accesses(
+    sdfg: SDFG, name: str, scopes: bool = False, nested: bool = False
+) -> list[tuple[SDFGState, nodes.AccessNode]] | None:
     """Every access node of ``name`` in ``sdfg``, or ``None`` if an access is not splittable (see the module).
     ``scopes`` also admits accumulations (WCR), ordering edges and the edges of map exits and entries
-    (:func:`scope_edge_ok`)."""
+    (:func:`scope_edge_ok`); ``nested`` the connectors of nested SDFGs (:func:`connector_splits`)."""
     if name in {str(s) for e in sdfg.all_interstate_edges() for s in e.data.free_symbols}:
         return None
     found = []
@@ -99,6 +103,10 @@ def buffer_accesses(sdfg: SDFG, name: str, scopes: bool = False) -> list[tuple[S
                 other = edge.dst if edge.src is node else edge.src
                 if scopes and (edge.data.is_empty() or isinstance(other, (nodes.MapEntry, nodes.MapExit))):
                     if not scope_edge_ok(state, edge, node):
+                        return None
+                    continue
+                if nested and isinstance(other, nodes.NestedSDFG):
+                    if not connector_splits(sdfg, edge, node, scopes):
                         return None
                     continue
                 if not isinstance(other, (nodes.Tasklet, nodes.AccessNode)):
@@ -114,10 +122,13 @@ def buffer_accesses(sdfg: SDFG, name: str, scopes: bool = False) -> list[tuple[S
 
 
 def scope_edge_ok(state: SDFGState, edge, node: nodes.AccessNode) -> bool:
-    """An ordering edge; a map exit writing one constant element through a connector of its own; or the buffer
-    copied out through a map exit into one access node."""
+    """An ordering edge; a map exit writing one constant element through a connector of its own; the buffer
+    copied out through a map exit into one access node; or read into a map whose every read in it is one constant
+    element (:func:`entry_reads`)."""
     if edge.data.is_empty():
         return True
+    if isinstance(edge.dst, nodes.MapEntry):
+        return entry_reads(state, edge, node.data) is not None
     if isinstance(edge.src, nodes.MapExit):
         element = _constant_ranges(edge.data.subset if edge.data.data == node.data else None)
         if element is None or len(_elements(element)) != 1:
@@ -132,6 +143,35 @@ def scope_edge_ok(state: SDFGState, edge, node: nodes.AccessNode) -> bool:
             and isinstance(outer[0].dst, nodes.AccessNode)
         )
     return False
+
+
+def entry_reads(state: SDFGState, edge, name: str) -> list[tuple[int, ...]] | None:
+    """The one constant element of ``name`` each edge out of the map entry ``edge`` enters through reads, or
+    ``None`` if one reads another way."""
+    conn = "OUT_" + edge.dst_conn[3:]
+    elements = []
+    for inner in state.out_edges_by_connector(edge.dst, conn):
+        element = _constant_ranges(inner.data.subset if inner.data.data == name else None)
+        if element is None or len(_elements(element)) != 1 or isinstance(inner.dst, nodes.EntryNode):
+            return None
+        elements.extend(_elements(element))
+    return elements
+
+
+def connector_splits(sdfg: SDFG, edge, node: nodes.AccessNode, scopes: bool) -> bool:
+    """Whether ``edge`` moves the whole buffer of ``node`` through a connector of a nested SDFG whose own buffer of
+    that name, of the same shape, splits too."""
+    nsdfg = edge.dst if edge.src is node else edge.src
+    conn = edge.dst_conn if edge.src is node else edge.src_conn
+    inner = nsdfg.sdfg.arrays[conn]
+    shape = [as_expr(extent) for extent in sdfg.arrays[node.data].shape]
+    whole = [(0, int(extent) - 1, 1) for extent in shape]
+    if edge.data.wcr is not None or _constant_ranges(_side(edge.data, node.data)[0]) != whole:
+        return False
+    if not isinstance(inner, data.Array) or [as_expr(extent) for extent in inner.shape] != shape:
+        return False
+    accesses = buffer_accesses(nsdfg.sdfg, conn, scopes, True)
+    return bool(accesses) and SplitConstantIndexedBuffers.plan_edges(nsdfg.sdfg, conn, accesses) is not None
 
 
 def _side(memlet: Memlet, name: str) -> tuple[subsets.Range | None, subsets.Range | None]:
@@ -187,6 +227,9 @@ class SplitConstantIndexedBuffers(ppl.Pass):
                 if ranges is None:
                     return None
                 elements = _elements(ranges)
+                if isinstance(edge.src, nodes.NestedSDFG) or isinstance(edge.dst, (nodes.NestedSDFG, nodes.MapEntry)):
+                    plan.append((state, edge, elements, None))
+                    continue
                 if isinstance(edge.src, (nodes.Tasklet, nodes.MapExit)) or isinstance(edge.dst, nodes.Tasklet):
                     if len(elements) != 1:
                         return None
@@ -204,22 +247,32 @@ class SplitConstantIndexedBuffers(ppl.Pass):
         return split_constant_indexed_buffer(sdfg, name, desc, self.scopes)
 
 
-def split_constant_indexed_buffer(sdfg: SDFG, name: str, desc: data.Data | None = None, scopes: bool = False) -> bool:
+def split_constant_indexed_buffer(
+    sdfg: SDFG, name: str, desc: data.Data | None = None, scopes: bool = False, nested: bool = False
+) -> bool:
     """Split the buffer ``name`` of ``sdfg`` into one scalar per element if it qualifies (see the module)."""
     desc = sdfg.arrays[name] if desc is None else desc
     if not isinstance(desc, data.Array) or isinstance(desc, data.View) or not desc.transient:
         return False
+    return split_buffer(sdfg, name, desc, scopes, nested) is not None
+
+
+def split_buffer(
+    sdfg: SDFG, name: str, desc: data.Array, scopes: bool, nested: bool
+) -> dict[tuple[int, ...], str] | None:
+    """Split the buffer ``name`` of ``sdfg``, a transient or the connector of a nested SDFG, into one scalar per
+    element if it qualifies; return the scalar of each element, or ``None``."""
     shape = [as_expr(s) for s in desc.shape]
     if not all(isinstance(s, sympy.Integer) for s in shape) or len(shape) == 0:
-        return False
+        return None
     if int(sympy.prod(shape)) <= 1 or int(sympy.prod(shape)) > MAX_ELEMENTS:
-        return False
-    accesses = buffer_accesses(sdfg, name, scopes)
+        return None
+    accesses = buffer_accesses(sdfg, name, scopes, nested)
     if not accesses:
-        return False
+        return None
     plan = SplitConstantIndexedBuffers.plan_edges(sdfg, name, accesses)
     if plan is None:
-        return False
+        return None
     scalars: dict[tuple[int, ...], str] = {}
 
     def scalar(element: tuple[int, ...]) -> str:
@@ -228,7 +281,7 @@ def split_constant_indexed_buffer(sdfg: SDFG, name: str, desc: data.Data | None 
                 f"{name}_{'_'.join(map(str, element))}",
                 desc.dtype,
                 storage=desc.storage,
-                transient=True,
+                transient=desc.transient,
                 find_new_name=True,
             )[0]
         return scalars[element]
@@ -244,6 +297,16 @@ def split_constant_indexed_buffer(sdfg: SDFG, name: str, desc: data.Data | None 
 
     def element_memlet(old: Memlet, element: tuple[int, ...]) -> Memlet:
         return Memlet(data=scalar(element), subset="0", wcr=old.wcr, wcr_nonatomic=old.wcr_nonatomic)
+
+    # The buffer each nested SDFG connector names inside, split once: its scalars are the new connectors
+    inner_scalars: dict[tuple[int, str], dict[tuple[int, ...], str]] = {}
+
+    def connector_scalars(nsdfg: nodes.NestedSDFG, conn: str) -> dict[tuple[int, ...], str]:
+        key = (id(nsdfg), conn)
+        if key not in inner_scalars:
+            inner = nsdfg.sdfg
+            inner_scalars[key] = required(split_buffer(inner, conn, inner.arrays[conn], scopes, True))
+        return inner_scalars[key]
 
     # The scope of each original node, read before any edge moves: an element nothing reads keeps it below
     scope_of = {id(node): state.scope_dict()[node] for state, node in accesses}
@@ -283,6 +346,47 @@ def split_constant_indexed_buffer(sdfg: SDFG, name: str, desc: data.Data | None 
             edge.dst.remove_in_connector(edge.dst_conn)
             edge.dst.remove_out_connector(outer.src_conn)
             continue
+        if isinstance(edge.dst, nodes.MapEntry):
+            # Read into the map: one connector pair per element, each read in the map from its own
+            entry, inner_edges = edge.dst, list(state.out_edges_by_connector(edge.dst, "OUT_" + edge.dst_conn[3:]))
+            conns: dict[tuple[int, ...], str] = {}
+            for inner, element in zip(inner_edges, required(entry_reads(state, edge, name))):
+                if element not in conns:
+                    conns[element] = entry.next_connector(scalar(element))
+                    entry.add_in_connector("IN_" + conns[element])
+                    entry.add_out_connector("OUT_" + conns[element])
+                    state.add_edge(
+                        element_node(state, node, element),
+                        None,
+                        entry,
+                        "IN_" + conns[element],
+                        element_memlet(edge.data, element),
+                    )
+                memlet = element_memlet(inner.data, element)
+                state.add_edge(entry, "OUT_" + conns[element], inner.dst, inner.dst_conn, memlet)
+                state.remove_edge(inner)
+            state.remove_edge(edge)
+            entry.remove_in_connector(edge.dst_conn)
+            entry.remove_out_connector("OUT_" + edge.dst_conn[3:])
+            continue
+        nsdfg = edge.dst if on_src else edge.src
+        if isinstance(nsdfg, nodes.NestedSDFG):
+            # One connector per element, named after the scalar the nested SDFG splits its buffer into
+            conn = edge.dst_conn if on_src else edge.src_conn
+            for element, inner_name in connector_scalars(nsdfg, conn).items():
+                piece = element_node(state, node, element)
+                if on_src:
+                    nsdfg.add_in_connector(inner_name)
+                    state.add_edge(piece, None, nsdfg, inner_name, element_memlet(edge.data, element))
+                else:
+                    nsdfg.add_out_connector(inner_name)
+                    state.add_edge(nsdfg, inner_name, piece, None, element_memlet(edge.data, element))
+            state.remove_edge(edge)
+            if on_src:
+                nsdfg.remove_in_connector(conn)
+            else:
+                nsdfg.remove_out_connector(conn)
+            continue
         for index, element in enumerate(elements):
             piece = element_node(state, node, element)
             if others is None:
@@ -316,4 +420,4 @@ def split_constant_indexed_buffer(sdfg: SDFG, name: str, desc: data.Data | None 
     for state, node in accesses:
         state.remove_node(node)
     del sdfg.arrays[name]
-    return True
+    return scalars

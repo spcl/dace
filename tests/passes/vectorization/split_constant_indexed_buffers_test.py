@@ -5,7 +5,10 @@ import numpy as np
 
 import dace
 from dace.sdfg import nodes
-from dace.transformation.passes.vectorization.split_constant_indexed_buffers import SplitConstantIndexedBuffers
+from dace.transformation.passes.vectorization.split_constant_indexed_buffers import (
+    SplitConstantIndexedBuffers,
+    split_constant_indexed_buffer,
+)
 
 
 def buffer_copied_out(name: str) -> dace.SDFG:
@@ -54,6 +57,56 @@ def test_a_buffer_read_at_a_symbolic_index_is_left_alone():
     assert "B" in sdfg.arrays
 
 
+def buffer_into_a_nested_map(name: str) -> dace.SDFG:
+    """``B[0] = a[0] * 2; B[1] = a[1] + 1``, then a nested SDFG takes ``B`` whole and its map reads ``B[0]`` and
+    ``B[1]`` at every iteration: ``out[i] = B[0] * i + B[1]``. A complex scalar's pair crosses QE ``newdxx_g`` so."""
+    inner = dace.SDFG(f"{name}_inner")
+    inner.add_symbol("n", dace.int64)
+    inner.add_array("pair", [2], dace.float64)
+    inner.add_array("result", ["n"], dace.float64)
+    body = inner.add_state()
+    entry, exit_node = body.add_map("lines", {"i": "0:n"})
+    line = body.add_tasklet("line", {"slope", "offset"}, {"y"}, "y = slope * i + offset")
+    pair = body.add_read("pair")
+    body.add_memlet_path(pair, entry, line, dst_conn="slope", memlet=dace.Memlet("pair[0]"))
+    body.add_memlet_path(pair, entry, line, dst_conn="offset", memlet=dace.Memlet("pair[1]"))
+    body.add_memlet_path(line, exit_node, body.add_write("result"), src_conn="y", memlet=dace.Memlet("result[i]"))
+
+    sdfg = dace.SDFG(name)
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_array("a", [2], dace.float64)
+    sdfg.add_array("out", ["n"], dace.float64)
+    sdfg.add_array("B", [2], dace.float64, transient=True)
+    state = sdfg.add_state()
+    buffer = state.add_access("B")
+    for index, code in enumerate(("y = x * 2.0", "y = x + 1.0")):
+        tasklet = state.add_tasklet(f"t{index}", {"x"}, {"y"}, code)
+        state.add_edge(state.add_read("a"), None, tasklet, "x", dace.Memlet(f"a[{index}]"))
+        state.add_edge(tasklet, "y", buffer, None, dace.Memlet(f"B[{index}]"))
+    nested = state.add_nested_sdfg(inner, {"pair"}, {"result"}, {"n": "n"})
+    state.add_edge(buffer, None, nested, "pair", dace.Memlet("B[0:2]"))
+    state.add_edge(nested, "result", state.add_write("out"), None, dace.Memlet("out[0:n]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_buffer_a_nested_map_reads_by_element_splits_with_its_connector():
+    sdfg = buffer_into_a_nested_map("split_buffer_into_nested_map")
+    assert not split_constant_indexed_buffer(sdfg, "B", scopes=True)  # without nested: the nested SDFG refuses
+
+    assert split_constant_indexed_buffer(sdfg, "B", scopes=True, nested=True)
+    sdfg.validate()
+    (nested,) = [node for node in sdfg.start_block.nodes() if isinstance(node, nodes.NestedSDFG)]
+    assert "B" not in sdfg.arrays and "pair" not in nested.sdfg.arrays
+    assert all(isinstance(nested.sdfg.arrays[conn], dace.data.Scalar) for conn in nested.in_connectors)
+    assert len(nested.in_connectors) == 2
+
+    out = np.zeros(5)
+    sdfg(a=np.array([3.0, 5.0]), out=out, n=5)
+    np.testing.assert_array_equal(out, 6.0 * np.arange(5) + 6.0)
+
+
 if __name__ == "__main__":
     test_a_buffer_copied_out_by_range_becomes_one_scalar_per_element()
     test_a_buffer_read_at_a_symbolic_index_is_left_alone()
+    test_a_buffer_a_nested_map_reads_by_element_splits_with_its_connector()

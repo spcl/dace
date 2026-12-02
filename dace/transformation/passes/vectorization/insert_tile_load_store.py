@@ -60,6 +60,7 @@ from dace.transformation.passes.vectorization.utils.tile_access import (
     TileAccess,
     build_symbol_definition_map,
     classify_tile_access,
+    pair_window,
 )
 
 
@@ -226,6 +227,7 @@ def stages_as_masked_copy(
     gather_dims: tuple[int, ...],
     src_kind: str,
     stores: bool,
+    pair: bool = False,
 ) -> bool:
     """Whether a tile access is a copy of ``window`` onto the tile, so that :class:`MaskedCopyLibraryNode` is its node.
 
@@ -234,7 +236,7 @@ def stages_as_masked_copy(
     each step of the window is the stride coefficient of its tile dim, no lane shares an element or reads through an
     index tile, and the window has the extents of the tile, and the storage of the array is one a masked copy moves a
     tile from or to. Every other access (a gather, a replicated, transposed or broadcast one) is a
-    :class:`TileGather` or :class:`TileScatter`.
+    :class:`TileGather` or :class:`TileScatter`. A ``pair`` window has a whole trailing pair dim after the lanes.
     """
     if src_kind != "Tile" or gather_dims or tuple(tile_shape) != tuple(widths) or all(w == 1 for w in widths):
         return False
@@ -245,16 +247,19 @@ def stages_as_masked_copy(
         return False
     if any(equal(factor, 1) is not True for factor in replicate_factor_per_dim or ()):
         return False
-    ndim = len(desc.shape)
-    if len(window.ranges) != ndim:
+    ranges, strides = window.ranges, desc.strides
+    if pair:
+        ranges, strides = ranges[:-1], strides[:-1]
+    ndim = len(ranges)
+    if len(window.ranges) != len(desc.shape):
         return False
     tile_dims = list(dims) if dims else list(range(ndim - len(widths), ndim))
     if tile_dims != sorted(tile_dims):
         return False
     coefficients = list(dim_strides) if dim_strides else [1] * len(widths)
-    if any(equal(window.ranges[dim][2], coefficient) is not True for dim, coefficient in zip(tile_dims, coefficients)):
+    if any(equal(ranges[dim][2], coefficient) is not True for dim, coefficient in zip(tile_dims, coefficients)):
         return False
-    window_extents = collapse_shape_and_strides(window, desc.strides)[0]
+    window_extents = collapse_shape_and_strides(subsets.Range(ranges), strides)[0]
     tile_extents = [w for w in widths if w != 1]
     return len(window_extents) == len(tile_extents) and all(
         equal(a, b) is True for a, b in zip(window_extents, tile_extents)
@@ -275,6 +280,7 @@ def stage_tile_load(
     mask_an: AccessNode | None = None,
     dst_shape: tuple[Any, ...] | None = None,
     src_kind: str = "Tile",
+    pair: bool = False,
 ) -> tuple[str, MaskedCopyLibraryNode | TileGather]:
     """Stage a tile-shaped access on ``an`` through a fresh `(widths,)` Array transient.
 
@@ -302,6 +308,7 @@ def stage_tile_load(
     :param src_kind: ``TileGather`` source-operand kind. ``"Tile"`` (default) is the per-lane
         indexed read; ``"Scalar"`` broadcasts a volume-1 source across every lane (``tile <-
         a[0]``). ``"Symbol"`` has no ``_src`` connector and is not staged from an AccessNode.
+    :param pair: Whether the window takes a whole trailing pair dim (:func:`pair_window`), a ``(widths..., 2)`` tile.
     :returns: ``(bridge_name, load_node)`` -- staged transient name + the load node.
     :raises ValueError: When ``gather_dims`` non-empty and ``set(gather_dims) != set(idx_sources)``.
     """
@@ -315,7 +322,7 @@ def stage_tile_load(
     sdfg = state.sdfg
     desc = sdfg.arrays[an.data]
     dtype = desc.dtype
-    bridge_shape = tuple(dst_shape) if dst_shape is not None else tuple(widths)
+    bridge_shape = tuple(dst_shape) if dst_shape is not None else tuple(widths) + ((2,) if pair else ())
     # A ``ONE``-marked (collapsed) descriptor dim needs the ``ONE`` constant on
     # the SDFG; ``ONE == 1`` so the broadcast dim is genuinely length-1.
     if any(has_one_marker(s) for s in bridge_shape) and "ONE" not in sdfg.constants_prop:
@@ -335,7 +342,7 @@ def stage_tile_load(
     if stages_as_masked_copy(
         desc,
         src_subset.subset,
-        bridge_shape,
+        bridge_shape[: len(widths)] if pair else bridge_shape,
         widths,
         dim_strides,
         src_dims,
@@ -343,8 +350,11 @@ def stage_tile_load(
         gather_dims,
         src_kind,
         False,
+        pair,
     ):
         load = MaskedCopyLibraryNode(f"load_{bridge_name}", widths=widths, has_mask=has_mask_wired)
+    elif pair:
+        raise VectorizeUnsupported(f"{an.data}{src_subset.subset}: a pair tile moves as a copy of its window only")
     else:
         load = TileGather(
             name=f"load_{bridge_name}",
@@ -388,6 +398,7 @@ def stage_tile_store(
     idx_sources: dict[int, AccessNode] | None = None,
     mask_an: AccessNode | None = None,
     wcr: str | None = None,
+    pair: bool = False,
 ) -> tuple[str, MaskedCopyLibraryNode | TileScatter]:
     """Stage a tile-shaped WRITE to ``an`` through a fresh ``(widths,)`` Array transient.
 
@@ -404,6 +415,7 @@ def stage_tile_store(
     :param gather_dims: Sorted tuple of scattering tile dims (empty for structured full-tile-window case).
     :param idx_sources: ``{d: AccessNode}`` for each ``d in gather_dims``. Required when ``gather_dims`` non-empty.
     :param wcr: The sum a scatter-add combines its lanes with, which the scatter applies atomically.
+    :param pair: Whether the window takes a whole trailing pair dim (:func:`pair_window`), a ``(widths..., 2)`` tile.
     :returns: ``(bridge_name, store_node)`` -- staged transient name + the store node.
     :raises ValueError: When ``gather_dims`` non-empty and ``set(gather_dims) != set(idx_sources)``.
     """
@@ -417,15 +429,18 @@ def stage_tile_store(
     sdfg = state.sdfg
     desc = sdfg.arrays[an.data]
     dtype = desc.dtype
+    shape = tuple(widths) + ((2,) if pair else ())
     bridge_name, _ = sdfg.add_array(
-        name_hint, shape=widths, dtype=dtype, transient=True, storage=dtypes.StorageType.Register, find_new_name=True
+        name_hint, shape=shape, dtype=dtype, transient=True, storage=dtypes.StorageType.Register, find_new_name=True
     )
     bridge_an = state.add_access(bridge_name)
     has_mask_wired = mask_an is not None
     if stages_as_masked_copy(
-        desc, dst_subset.subset, widths, widths, dim_strides, dst_dims, None, gather_dims, "Tile", True
+        desc, dst_subset.subset, widths, widths, dim_strides, dst_dims, None, gather_dims, "Tile", True, pair
     ):
         store = MaskedCopyLibraryNode(f"store_{bridge_name}", widths=widths, has_mask=has_mask_wired)
+    elif pair:
+        raise VectorizeUnsupported(f"{an.data}{dst_subset.subset}: a pair tile moves as a copy of its window only")
     else:
         store = TileScatter(
             name=f"store_{bridge_name}",
@@ -437,7 +452,7 @@ def stage_tile_store(
             wcr=wcr,
         )
     state.add_node(store)
-    src_subset_str = ", ".join(f"0:{w}" for w in widths)
+    src_subset_str = ", ".join(f"0:{w}" for w in shape)
     state.add_edge(bridge_an, None, store, store.INPUT_CONNECTOR_NAME, Memlet(f"{bridge_name}[{src_subset_str}]"))
     for d in gather_dims:
         idx_an = required(idx_sources)[d]
@@ -713,6 +728,7 @@ class InsertTileLoadStore(ppl.Pass):
                     replicate_factor_per_dim=replicate,
                     src_dims=_s_src_dims,
                     mask_an=self._mask_an(inner_state, mask_name),
+                    pair=pair_window(desc, src_subset_memlet.subset),
                 )
                 self._rewire_consumers_to_bridge(inner_state, an, bridge_name, s_edges, iter_vars=iter_vars)
                 staged += 1
@@ -873,6 +889,7 @@ class InsertTileLoadStore(ppl.Pass):
             dim_strides=dim_strides_w,
             dst_dims=store_dst_dims,
             mask_an=self._mask_an(inner_state, mask_name),
+            pair=pair_window(desc, dst_subset_memlet.subset),
         )
         self._rewire_producers_to_bridge(
             inner_state, an, bridge_name, w_edges, lane_widths(self.body_widths, iter_vars)
