@@ -264,10 +264,12 @@ def test_one_extent_in_two_floor_spellings_fuses_through_the_pipeline():
     assert np.allclose(b, 2.0 * (a + 1.0))
 
 
-def test_a_smaller_floor_keeps_the_intermediate():
-    """The consumer runs over a third, the producer over a half: no renaming pairs the two ranges."""
+def test_a_smaller_floor_drops_the_unread_tail_and_fuses():
+    """The consumer runs over a third, the producer over a half: no renaming pairs the two ranges, but nothing reads
+    the producer's tail past the third, so it goes and the two maps fuse over the third (owner ruling 12-02, Q16)."""
     sdfg = canon_cpu(canon_fusion_other_floor)
-    assert transients_of_size(sdfg, (H - 1) // 2 + 1) != []
+    assert transients_of_size(sdfg, (H - 1) // 2 + 1) == []
+    assert sum(isinstance(n, dace.nodes.MapEntry) for n, parent in sdfg.all_nodes_recursive()) == 1
     a = np.random.default_rng(9).random(5)
     b = np.zeros(3)
     sdfg(A=a, B=b, H=9)
@@ -284,4 +286,4 @@ if __name__ == "__main__":
     test_an_intermediate_updated_after_its_reader_fuses_into_one_map()
     test_an_intermediate_overwritten_after_its_reader_keeps_its_values()
     test_one_extent_in_two_floor_spellings_fuses_through_the_pipeline()
-    test_a_smaller_floor_keeps_the_intermediate()
+    test_a_smaller_floor_drops_the_unread_tail_and_fuses()
