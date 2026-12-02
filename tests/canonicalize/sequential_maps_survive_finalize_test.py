@@ -185,10 +185,11 @@ def test_ext_war_unit_sequential_maps_are_single_iteration_seams():
     """The WAR is real, so something here must be Sequential -- but not a MAP: the chunk interior
     that actually carries the order (iteration i reads a[i+1], which only i+1 overwrites) is a
     ``LoopRegion`` inside the parallel per-chunk map, not a Map, so it never appears in this
-    inventory at all. The two Sequential MAPS that remain are ``chunk_anti_dependence.py``'s
-    documented boundary points (dace/transformation/passes/cpu_specialization/
-    chunk_anti_dependence.py:23-26): the prologue ``map i in [lo, lo]`` and each chunk's last
-    element ``map i in [e(t), e(t)]``. Both ranges are PROVABLY exactly one iteration for every
+    inventory at all. The three Sequential MAPS that remain are ``chunk_anti_dependence.py``'s
+    boundary points: the prologue ``map i in [lo, lo]``, each chunk's last element
+    ``map i in [e(t), e(t)]``, and the trailing copy of the cells past the last iteration, a map
+    because ``lo <= hi`` is not provable from ``LEN_1D`` alone (empty when the loop is). All three
+    ranges are PROVABLY exactly one iteration for every
     N this loop ever runs with (N >= 2, since ``range(N - 1)`` must be non-empty to reach the
     body at all) -- a Sequential schedule over a domain of one point is correct by construction,
     not a missed parallelization. Widening either range without keeping it singleton would put a
@@ -197,7 +198,7 @@ def test_ext_war_unit_sequential_maps_are_single_iteration_seams():
     sdfg = canonicalized_for_cpu(ext_war_unit.to_sdfg(simplify=False))
     seq_maps = maps_with_schedule(sdfg, ScheduleType.Sequential)
     par_maps = maps_with_schedule(sdfg, ScheduleType.CPU_Multicore)
-    assert len(seq_maps) == 2, f"expected exactly 2 boundary seam maps, got {len(seq_maps)}"
+    assert len(seq_maps) == 3, f"expected exactly 3 boundary seam maps, got {len(seq_maps)}"
     assert len(par_maps) == 2, f"expected exactly 2 chunk-parallel maps, got {len(par_maps)}"
 
     for map_entry, _state in seq_maps:
@@ -207,8 +208,8 @@ def test_ext_war_unit_sequential_maps_are_single_iteration_seams():
                 f"seam map {map_entry.map.label} must be exactly one iteration at LEN_1D={n}, got {size}"
             )
 
-    # One seam (the per-chunk finisher) is nested inside a chunk-parallel map; the other (the
-    # i=0 prologue) runs once before the parallel region, at top level -- both are singleton
+    # One seam (the per-chunk finisher) is nested inside a chunk-parallel map; the others (the
+    # i=0 prologue and the trailing copy) run once at top level -- all are singleton
     # regardless of nesting, which is the property this test protects.
     nested = [get_parent_map_and_loop_scopes(sdfg, n, s) for n, s in seq_maps]
     assert sum(1 for scopes in nested if scopes) == 1, (

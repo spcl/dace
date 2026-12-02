@@ -126,14 +126,14 @@ EXPECTED: dict[str, Form] = {
     ),
     "s1244_d_single": Form(
         2,
-        2,
+        3,
         1,
         (),
         None,
         "d[i] = a[i] + a[i + 1] reads the a its own loop writes one AHEAD -- an anti dependence, not a "
         "recurrence -- so snapshotting a lets both statements share one parallel map. On the CPU that "
         "snapshot is the per-chunk seam rather than a copy of the whole array, which is the same "
-        "residual loop plus two Sequential maps ext_war_unit shows",
+        "residual loop plus three Sequential seam maps ext_war_unit shows",
     ),
     "s13110_d_single": Form(
         0,
@@ -358,12 +358,13 @@ EXPECTED: dict[str, Form] = {
     ),
     "ext_war_unit": Form(
         2,
-        2,
+        3,
         1,
         (),
         None,
         "a[i] = a[i + 1] + b[i] is a pure anti dependence, which lifts once a is snapshotted; the "
-        "residual loop and the two Sequential maps are that snapshot's chunked copy, not the kernel",
+        "residual loop and the three Sequential seam maps (prologue, chunk finisher, trailing copy) are that "
+        "snapshot's chunked copy, not the kernel",
     ),
     "fuse_diamond": Form(
         1,
