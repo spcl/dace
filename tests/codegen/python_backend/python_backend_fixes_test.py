@@ -9,6 +9,7 @@ import numpy as np
 
 import dace
 from dace.codegen.python.dialects.triton import Triton
+from dace.codegen.python.emit import kernel_containers
 from dace.codegen.python.kernel import KernelAccesses, scalar
 
 N = dace.symbol("N", dtype=dace.int64)
@@ -60,6 +61,21 @@ def test_the_select_of_a_scalar_tasklet_in_a_kernel_is_the_dialect_select():
     assert ast.unparse(tree) == "x = tl.where(c, a, 0.0)"
 
 
+def test_a_global_array_only_a_kernel_accesses_is_left_to_the_host_to_allocate():
+    sdfg = dace.SDFG("kernel_buffers")
+    sdfg.add_array("a", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_scalar("shared", dace.float64, storage=dace.StorageType.GPU_Global, transient=True)
+    sdfg.add_scalar("local", dace.float64, storage=dace.StorageType.Register, transient=True)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("kernel", {"i": "0:8"}, schedule=dace.ScheduleType.GPU_Device)
+    tasklet = state.add_tasklet("copy", {"x"}, {"y", "z"}, "y = x\nz = x")
+    state.add_memlet_path(state.add_read("a"), entry, tasklet, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    state.add_edge(tasklet, "y", state.add_write("shared"), None, dace.Memlet("shared[0]"))
+    state.add_edge(tasklet, "z", state.add_write("local"), None, dace.Memlet("local[0]"))
+
+    assert kernel_containers(sdfg) == {"local"}
+
+
 def test_an_abort_guard_in_a_kernel_calls_the_dialect_abort():
     """A precondition guard of the vectorizer is a tasklet ``if <condition>: abort()``, and ``abort`` is a host function."""
     emitter = Triton().emitter_type(dace.SDFG("kernel"), Triton())
@@ -88,5 +104,6 @@ if __name__ == "__main__":
     test_a_dace_type_cast_in_a_kernel_tasklet_is_the_dialect_cast()
     test_the_builtin_extremum_of_two_values_in_a_kernel_tasklet_is_the_dialect_one()
     test_the_select_of_a_scalar_tasklet_in_a_kernel_is_the_dialect_select()
+    test_a_global_array_only_a_kernel_accesses_is_left_to_the_host_to_allocate()
     test_an_abort_guard_in_a_kernel_calls_the_dialect_abort()
     test_a_tasklet_casts_with_the_c_type_names_it_was_written_with()
