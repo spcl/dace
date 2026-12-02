@@ -7,6 +7,8 @@ from collections.abc import Iterator
 import numpy as np
 
 import dace
+from dace.codegen.python.dialects.triton import Triton
+from dace.codegen.python.kernel import scalar
 
 N = dace.symbol("N", dtype=dace.int64)
 
@@ -32,5 +34,12 @@ def test_a_symbolic_shift_of_a_loop_iterator_runs():
     assert out.tolist() == [64, 32, 16, 8]
 
 
+def test_a_sized_c_type_cast_in_a_kernel_scalar_is_the_dialect_cast():
+    """A zero of the index type reaches a kernel as ``int64_t(0)``, which is C++, not Triton."""
+    assert scalar("int64_t(0)", Triton()) == "tl.cast(0, tl.int64)"
+    assert scalar("int64(0)", Triton()) == "tl.cast(0, tl.int64)"
+
+
 if __name__ == "__main__":
     test_a_symbolic_shift_of_a_loop_iterator_runs()
+    test_a_sized_c_type_cast_in_a_kernel_scalar_is_the_dialect_cast()

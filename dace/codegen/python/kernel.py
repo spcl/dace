@@ -58,6 +58,8 @@ HELPER_CALL = re.compile(rf"\b({'|'.join((*HELPERS, *HELPER_ALIASES))})\(")
 #: The lane index ``__l<k>`` of a per-lane expression of a tile node.
 LANE = re.compile(r"__l(\d+)")
 #: A C++ function-style cast, ``double(x)``: the statement casts its result to the output type anyway.
+#: The dtype each sized C type name spells, as ``int64_t`` does ``int64``.
+C_TYPECLASSES = {dtype.ctype: dtype for dtype in dtypes.TYPECLASS_BY_NAME.values() if dtype.ctype.endswith("_t")}
 CPP_CAST = re.compile(r"\b(?:double|float|bool|char|short|int|long|unsigned|u?int(?:8|16|32|64)_t|dace::\w+)\s*\(")
 #: What a masked lane of a reduction contributes.
 IDENTITIES = {"+": "0", "*": "1", "min": "float('inf')", "max": "float('-inf')"}
@@ -512,12 +514,14 @@ def scalar(text: str, dialect: Dialect) -> str:
     class Casts(ast.NodeTransformer):
         def visit_Call(self, node: ast.Call) -> ast.AST:
             self.generic_visit(node)
-            if not (isinstance(node.func, ast.Name) and node.func.id in ops.CAST_OPS):
+            # A cast is spelled by the dace type name (``int64(x)``) or the C one (``int64_t(x)``)
+            if not (isinstance(node.func, ast.Name) and node.func.id in ops.CAST_OPS | C_TYPECLASSES):
                 return node
             if len(node.args) != 1 or node.keywords:
                 raise CodegenError(f"Python backend: invalid dtype cast {ast.unparse(node)!r}")
             value = ast.unparse(node.args[0])
-            return ast.parse(dialect.cast(value, dtypes.TYPECLASS_BY_NAME[node.func.id]), mode="eval").body
+            dtype = dtypes.TYPECLASS_BY_NAME.get(node.func.id) or C_TYPECLASSES[node.func.id]
+            return ast.parse(dialect.cast(value, dtype), mode="eval").body
 
     # A C++ cast of a literal (``int64_t(0)``) types nothing the tile node does not type itself
     tree = ast.parse(expr(symbolic.pystr_to_symbolic(CPP_CAST.sub("(", text))), mode="eval")
