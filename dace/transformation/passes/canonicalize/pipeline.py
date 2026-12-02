@@ -114,6 +114,7 @@ from dace.transformation.passes.canonicalize.route_ordering_through_data import 
 from dace.transformation.passes.canonicalize.segment_confined_loops import SegmentConfinedLoops
 from dace.transformation.passes.canonicalize.select_branch_maps import SelectBranchMaps
 from dace.transformation.passes.canonicalize.select_same_element_stores import SelectSameElementStores
+from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
 from dace.transformation.passes.canonicalize.sink_last_only_scan_store import SinkLastOnlyScanStore
 from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFlatIterators
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
@@ -1095,6 +1096,8 @@ def finish() -> Stages:
     s: Stages = [(FINISH, StructuralCleanup()), (FINISH, SinkLastOnlyScanStore())]
     s += [
         (FINISH, OptionalArrayInference()),
+        # A fusion temporary whose other elements died is one element per iteration: a scalar, once shrunk
+        (FINISH, ShrinkMapLocalTransients()),
         (FINISH, ConvertLengthOneArraysToScalars(single_element=True)),
         (FINISH, DeadFillElimination()),
         (FINISH, PruneUnreferencedTransients()),

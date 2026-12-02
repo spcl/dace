@@ -456,6 +456,32 @@ def test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays(variant: st
     assert "s" in sdfg.arrays and tuple(str(d) for d in sdfg.arrays["s"].shape) == ("n",)
 
 
+def test_a_fusion_temporary_whose_other_element_died_is_a_canonical_scalar():
+    """Reproducer: fusion keeps ``tmp[i, 0:2]`` as a ``(1, 2)`` temporary, the dead write of ``tmp[i, 1]`` goes, and
+    the canonical form kept the ``(1, 2)`` buffer for one element: the shrink ran only in the target finalize."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    M = dace.symbol("M", dace.int64)
+
+    @dace.program
+    def half_used(a: dace.float64[M], b: dace.float64[M]):
+        tmp = dace.define_local([M, 2], dace.float64)
+        for i in dace.map[0:M]:
+            tmp[i, 0] = a[i] + 1
+            tmp[i, 1] = a[i] - 1
+        for i in dace.map[0:M]:
+            b[i] = tmp[i, 0] * 2
+
+    sdfg = half_used.to_sdfg()
+    canonicalize(sdfg)
+    transients = {name: desc for sd in sdfg.all_sdfgs_recursive() for name, desc in sd.arrays.items() if desc.transient}
+    assert all(isinstance(desc, dace.data.Scalar) for desc in transients.values()), transients
+    a = np.arange(5.0)
+    b = np.zeros(5)
+    sdfg(a=a, b=b, M=5)
+    assert np.allclose(b, (a + 1) * 2)
+
+
 if __name__ == "__main__":
     test_map_body_local_transient_shrinks_to_the_box_it_names()
     test_finalize_leaves_no_symbolically_sized_stack_array()
@@ -477,3 +503,4 @@ if __name__ == "__main__":
     test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("written_before")
     test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("read_after")
     test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("in_a_loop")
+    test_a_fusion_temporary_whose_other_element_died_is_a_canonical_scalar()
