@@ -1395,6 +1395,18 @@ class RedundantSecondArray(pm.SingleStateTransformation):
         in_desc = sdfg.arrays[in_array.data]
         out_desc = sdfg.arrays[out_array.data]
 
+        # Mirror of RedundantArray: nested SDFGs reading the removed container read the one behind it
+        to_widen = list(
+            dict.fromkeys(
+                leaf.dst
+                for e in graph.out_edges(out_array)
+                for leaf in graph.memlet_tree(e).leaves()
+                if isinstance(leaf.dst, nodes.NestedSDFG)
+                and leaf.dst_conn in leaf.dst.sdfg.arrays
+                and not leaf.dst.sdfg.arrays[leaf.dst_conn].is_equivalent(in_desc)
+            )
+        )
+
         # We assume the following pattern: A -- e1 --> B -- e2 --> others
 
         # 1. Get edge e1 and extract subsets for arrays A and B
@@ -1498,6 +1510,15 @@ class RedundantSecondArray(pm.SingleStateTransformation):
             e1._dst_conn = "views"
             return out_array
 
+        # The edge into a nested SDFG names the image of the WHOLE removed array: the window its connector described
+        whole_image = None
+        if to_widen:
+            whole = subsets.Range.from_array(out_desc)
+            whole.offset(b1_subset, negative=True)
+            if b_dims_to_pop:
+                whole = pop_dims(whole, b_dims_to_pop)[0]
+            whole_image = compose_and_push_back(aset, whole, a_dims_to_pop, popped)
+
         # 2. Iterate over the e2 edges and traverse the memlet tree; an ordering edge writes nothing, so it takes no WCR
         for e2 in graph.out_edges(out_array):
             path = graph.memlet_tree(e2)
@@ -1528,6 +1549,8 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                 if path.downwards:
                     e3.data.data = in_array.data
                     e3.data.subset = a3_subset
+                    if whole_image is not None and e3.dst in to_widen:
+                        e3.data.subset = copy.deepcopy(whole_image)
                     # NOTE: This fixes the following case:
                     # A ----> A[subset] ----> ... -----> Tasklet
                     # Tasklet is not data, so it doesn't have an other subset.
@@ -1578,6 +1601,10 @@ class RedundantSecondArray(pm.SingleStateTransformation):
         # If first node is now isolated, remove it
         if len(graph.all_edges(in_array)) == 0:
             graph.remove_node(in_array)
+
+        for nsdfg_node in to_widen:
+            dealias.widen_windowed_connectors(nsdfg_node.sdfg)
+            dealias.integrate_nested_sdfg(nsdfg_node.sdfg)
 
 
 def _connector_describes_view(
