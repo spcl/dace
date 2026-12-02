@@ -1,0 +1,131 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Reproducers for Triton backend failures of the SC A100 Triton tournament: each program was refused or miscompiled
+by the tile pipeline, and runs as NumPy does."""
+
+import contextlib
+from collections.abc import Iterator
+
+import numpy as np
+import pytest
+
+import dace
+from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
+from dace.transformation.passes.vectorization.config import VectorizeConfig
+from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.tile,
+    pytest.mark.triton,
+    # Triton's own code generator builds an ast.AnnAssign Python 3.14 deprecates; not this backend's code
+    pytest.mark.filterwarnings("ignore:AnnAssign.__init__ missing:DeprecationWarning"),
+]
+
+N, NPT, R = dace.symbol("N"), dace.symbol("NPT"), dace.symbol("R")
+
+
+@contextlib.contextmanager
+def triton_backend() -> Iterator[None]:
+    with (
+        dace.config.set_temporary("compiler", "backend", value="python"),
+        dace.config.set_temporary("compiler", "python", "tile_dialect", value="triton"),
+    ):
+        yield
+
+
+def tile_program_sdfg(program, positive: tuple[str, ...] = (), **canonicalize_args) -> dace.SDFG:
+    """``program`` as the tournament builds it: canonical, on the GPU, vectorized into tile programs."""
+    sdfg = program.to_sdfg(simplify=True)
+    for name in positive:
+        sdfg.set_symbol_assumptions(name, frozenset({dace.symbolic.Predicate.POSITIVE}))
+    canonicalize(sdfg, target="gpu", **canonicalize_args)
+    offload_to_gpu(sdfg, tile_programs=True)
+    VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+    return sdfg
+
+
+@dace.program
+def index_where_positive(a: dace.float64[N], out: dace.int32[N]):
+    for i in dace.map[0:N]:
+        if a[i] > 0.0:
+            out[i] = i
+        else:
+            out[i] = -1
+
+
+def test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile():
+    import cupy
+
+    a = np.random.default_rng(1).standard_normal(1000)
+    out = cupy.zeros(1000, np.int32)
+
+    with triton_backend():
+        tile_program_sdfg(index_where_positive).compile()(a=cupy.asarray(a), out=out, N=1000)
+
+    assert np.array_equal(out.get(), np.where(a > 0.0, np.arange(1000), -1))
+
+
+@dace.program
+def binned_means(data: dace.float64[N], radius: dace.float64[N], res: dace.float64[NPT]):
+    rmax = radius.max()
+    scaled = np.floor(radius * NPT / rmax).astype(np.int64)
+    bin_id = np.clip(scaled, -1, NPT)
+    valid = (bin_id >= 0) & (bin_id < NPT)
+    slot = np.where(valid, bin_id, 0)
+    values = np.where(valid, data, 0.0)
+    hits = np.where(valid, 1.0, 0.0)
+    sums = np.zeros(NPT, dtype=data.dtype)
+    counts = np.zeros(NPT, dtype=data.dtype)
+    for i in range(slot.shape[0]):
+        sums[slot[i]] = sums[slot[i]] + values[i]
+    for i in range(slot.shape[0]):
+        counts[slot[i]] = counts[slot[i]] + hits[i]
+    res[:] = sums / counts
+
+
+def test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark():
+    """A binning loop writes ``sums[slot]`` through a symbol of its nested body: the split admits the map, and nesting
+    the body makes the shared gate refuse it, so the stride pass meets a ``__tile_main`` map it will not stride."""
+    sdfg = tile_program_sdfg(binned_means)
+
+    assert not [
+        node.map.label
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry)
+        and node.map.label.endswith("__tile_main")
+        and node.map.range[-1][2] == 1
+    ]
+
+
+@dace.program
+def edge_padded_conv(
+    in_grid: dace.float64[N, N], out_grid: dace.float64[N, N], w_box: dace.float64[2 * R + 1, 2 * R + 1]
+):
+    padded = np.empty((N + 2 * R, N + 2 * R), dtype=in_grid.dtype)
+    padded[R : R + N, R : R + N] = in_grid
+    for k in range(R):
+        padded[R : R + N, k] = in_grid[:, 0]
+        padded[R : R + N, R + N + k] = in_grid[:, N - 1]
+    for k in range(R):
+        padded[k, :] = padded[R, :]
+        padded[R + N + k, :] = padded[R + N - 1, :]
+    for i in range(N):
+        for j in range(N):
+            acc = 0.0
+            for di in range(2 * R + 1):
+                for dj in range(2 * R + 1):
+                    acc = acc + w_box[di, dj] * padded[i + di, j + dj]
+            out_grid[i, j] = acc
+
+
+def test_a_map_body_of_one_pass_through_array_is_not_nested():
+    """The border rows of the padded array are copied by a map whose body is the access node of ``padded`` alone;
+    nesting it left an isolated access node, which staging refuses."""
+    tile_program_sdfg(edge_padded_conv, positive=("N", "R"), nonnegative_symbols=["N", "R"])
+
+
+if __name__ == "__main__":
+    test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
+    test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
+    test_a_map_body_of_one_pass_through_array_is_not_nested()
