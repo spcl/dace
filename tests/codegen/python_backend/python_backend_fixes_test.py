@@ -12,6 +12,9 @@ from dace.codegen.python.dialects.triton import Triton
 from dace.codegen.python.emit import kernel_containers
 from dace.codegen.python.kernel import KernelAccesses, is_host_value, scalar
 from dace.codegen.python.prepare import demote_kernel_scalars
+from dace.libraries.tileops import TileITE
+from dace.libraries.tileops.kinds import SYMBOL, TILE
+from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import ConvertTaskletsToTileOps
 
 N = dace.symbol("N", dtype=dace.int64)
 
@@ -111,6 +114,20 @@ def test_a_global_scalar_only_kernels_access_becomes_a_register_unless_it_accumu
     assert sdfg.arrays["total"].storage is dace.StorageType.GPU_Global
 
 
+def test_a_select_over_a_tile_condition_widens_its_scalar_result():
+    sdfg = dace.SDFG("select_of_a_tile_condition")
+    sdfg.add_array("cond", [4], dace.bool_, transient=True, storage=dace.StorageType.Register)
+    sdfg.add_scalar("s", dace.float64, transient=True, storage=dace.StorageType.Register)
+    state = sdfg.add_state()
+    ite = TileITE("select", widths=(4,), kind_t=SYMBOL, kind_e=SYMBOL, expr_t="2.0", expr_e="3.0", kind_mask=TILE)
+    state.add_node(ite)
+    state.add_edge(state.add_access("cond"), None, ite, "_mask", dace.Memlet("cond[0:4]"))
+    out = state.add_edge(ite, "_o", state.add_access("s"), None, dace.Memlet("s[0]"))
+
+    assert ConvertTaskletsToTileOps(widths=(4,))._ensure_output_widened(state, out, ite)
+    assert tuple(sdfg.arrays["s"].shape) == (4,)
+
+
 def test_an_abort_guard_in_a_kernel_calls_the_dialect_abort():
     """A precondition guard of the vectorizer is a tasklet ``if <condition>: abort()``, and ``abort`` is a host function."""
     emitter = Triton().emitter_type(dace.SDFG("kernel"), Triton())
@@ -143,5 +160,6 @@ if __name__ == "__main__":
     test_a_host_array_of_one_element_a_kernel_reads_is_taken_by_value()
     test_a_tile_broadcast_takes_a_scalar_or_a_tile_value()
     test_a_global_scalar_only_kernels_access_becomes_a_register_unless_it_accumulates()
+    test_a_select_over_a_tile_condition_widens_its_scalar_result()
     test_an_abort_guard_in_a_kernel_calls_the_dialect_abort()
     test_a_tasklet_casts_with_the_c_type_names_it_was_written_with()

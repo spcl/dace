@@ -28,6 +28,7 @@ from dace.libraries.tileops import (
     TileScatter,
     TileUnop,
 )
+from dace.libraries.tileops.kinds import TILE
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg import SDFG
@@ -1964,7 +1965,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
                 # The gating predicate (``_mask``) is always tile-shape by construction and
                 # carries no data-operand kind -- counting it here widens a Scalar/Symbol-only
                 # op (e.g. a masked constant broadcast) just because it happens to be masked.
-                if e.dst_conn == "_mask":
+                # A select's ``_mask`` is its condition, an operand: a tile condition makes a tile result.
+                if e.dst_conn == "_mask" and not (isinstance(lib_node, TileITE) and lib_node.kind_mask == TILE):
                     continue
                 if not isinstance(e.src, AccessNode):
                     continue
