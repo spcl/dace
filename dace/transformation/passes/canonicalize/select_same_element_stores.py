@@ -197,7 +197,7 @@ class SelectSameElementStores(ppl.Pass):
         for index, ((n, e), (cond, state)) in enumerate(zip(stores, arms)):
             targets.setdefault((n.data, str(e.data.get_dst_subset(e, state))), []).append(index)
         names = [name for name, element in targets]
-        targets_by_name = dict(targets)
+        targets_by_name = dict(targets.keys())
         if len(set(names)) != len(names):
             return 0
         reads = [{n.data for n in state.data_nodes() if state.out_degree(n) > 0} for cond, state in arms]
