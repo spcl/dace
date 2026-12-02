@@ -28,6 +28,8 @@ SIGNATURE = re.compile(r"^(?![\s/#}])[^;=]*?\b(\w+)\s*\(([^()]*)\)\s*(\{)?\s*$")
 IDENT = re.compile(r"\b[A-Za-z_]\w*\b")
 OMP_FOR = re.compile(r"^\s*#pragma omp (?:parallel )?for\b")
 OMP_TEAM = re.compile(r"^\s*#pragma omp parallel\b(?! for)")
+#: A map counter a range-privatized chunk loop derives from its linear counter (``const int64_t i = 0 + 1 * __rp0_c0;``).
+CHUNK_COUNTER = re.compile(r"^\s*const [\w:]+ (\w+) = .*\b__rp\d+_c\d")
 DECLARATION = re.compile(r"^\s*(?:const )?[\w:<>]+[\s*&]+(\w+)\s*(?:=|;|\[)")
 SUMMARY = re.compile(r"^//   (parallel|unknown|sequential): (.*)$")
 #: The names the summary gives loop-free constructs: a scan (``scan``, ``scan2``) or a statement.
@@ -171,6 +173,9 @@ def scan(lines: list[str], function: Function, names: set[str]) -> None:
             continue
         construct, counter = construct_of(line)
         function.locals.update(DECLARATION.findall(code))
+        chunk = CHUNK_COUNTER.match(line)
+        if chunk:
+            stack.append(Scope(depth, "omp", chunk.group(1)))
         if construct and pending:
             ends = enclosing_end if construct == "thread" else block_end
             function.claims.append(Claim(*pending, construct, counter, no, ends(lines, no, function.end), list(stack)))
