@@ -45,6 +45,8 @@ KNOWN_FUNCTIONS: dict[str, Callable[[list[dtypes.typeclass]], dtypes.typeclass]]
     "PyMod": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "CMod": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "PyFloor": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
+    # ``dace::math::ipow(T a, unsigned b)`` returns T
+    "ipow": lambda arg_types: arg_types[0],
 }
 
 _cmpops = {

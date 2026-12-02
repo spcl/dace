@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import unittest
 
@@ -398,5 +398,14 @@ def test_infinity_and_nan_are_typed_as_float():
     assert type_inference.infer_expr_type("True", {}) == dtypes.bool_
 
 
+def test_ipow_bound_keeps_the_base_width():
+    """examinimd's tile map ``0:4*ipow(cells_per_dim, 3)`` (int64 size) declared its iterate ``int``, and GCC
+    rejected the ``omp for`` loop's int64 increment."""
+    assert type_inference.infer_expr_type("ipow(N, 3)", {"N": dtypes.int64}) == dtypes.int64
+    bound_type = type_inference.infer_iteration_symbol_type(0, "4*ipow(N, 3) - 1", symbols={"N": dtypes.int64})
+    assert bound_type == dtypes.int64
+
+
 if __name__ == "__main__":
+    test_ipow_bound_keeps_the_base_width()
     unittest.main()
