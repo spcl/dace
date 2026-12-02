@@ -4275,6 +4275,16 @@ class ProgramVisitor(ExtNodeVisitor):
                     target = ast.parse(f"{name}[:]").body[0].value
                     target = ast.copy_location(target, node_target)
                     assert isinstance(target, ast.Subscript)
+                elif (
+                    isinstance(result, str)
+                    and result in self.sdfg.arrays
+                    and self.sdfg.arrays[result].transient
+                    and self.rebinds_like_python(true_name, true_array)
+                ):
+                    # Python rebinds the name: ``U = U * sign`` with a float64 ``sign`` makes ``U`` float64
+                    self.variables[name] = result
+                    defined_vars[name] = result
+                    continue
                 else:
                     raise DaceSyntaxError(self, target, f'Cannot reassign value to variable "{name}"')
 
@@ -6526,6 +6536,22 @@ class ProgramVisitor(ExtNodeVisitor):
             if arithmetic is not None and self.value_holds_here(arithmetic[0], promoted[1], arithmetic[1]):
                 proven[promoted[0]] = arithmetic[0]
         return proven
+
+    def rebinds_like_python(self, container: str, desc: data.Data) -> bool:
+        """Whether a name holding the transient ``container`` can rebind to another container, as Python rebinds it:
+        every access to ``container`` so far lies inside the region the assignment is in, so no earlier loop
+        iteration or enclosing region still reads the old binding."""
+        if not desc.transient or container in self.views:
+            return False
+        for state in self.sdfg.states():
+            if not any(isinstance(node, nodes.AccessNode) and node.data == container for node in state.nodes()):
+                continue
+            region = state.parent_graph
+            while region is not self.cfg_target and region is not self.sdfg:
+                region = region.parent_graph
+            if region is not self.cfg_target:
+                return False
+        return True
 
     def holds_python_value(self, operand) -> bool:
         """Whether ``operand`` is a Python value under NEP 50: a Python number (not a NumPy scalar), a symbolic
