@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for :class:`WavefrontSkew`. Classical 2-D wavefront pattern (TSVC s2111)."""
 
+import os
 import pathlib
 import sys
 import tempfile
@@ -253,7 +254,10 @@ def test_wavefront_skew_runtime_guard_traps_on_violation(tmp_path):
     # died on that TypeError before ever reaching the guarded call.
     script = tmp_path / "wavefront_guard_child.py"
     script.write_text(src)
-    res = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=120)
+    # The child imports the dace under test, not whichever one the interpreter has installed
+    tree = os.path.dirname(os.path.dirname(os.path.abspath(dace.__file__)))
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([tree, os.environ.get("PYTHONPATH", "")]))
+    res = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=120, env=env)
     ctx = f"(rc={res.returncode}, stdout={res.stdout!r}, stderr={res.stderr[-400:]!r})"
     # Non-vacuity: without BUILT any child failure -- an import error, a skew that did not apply --
     # would satisfy the returncode check and the test could never fail.

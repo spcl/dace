@@ -305,7 +305,11 @@ def test_tiled_wavefront_is_deterministic_under_a_randomised_hash_seed():
             fh.write(src)
         sigs = []
         for seed in ("0", "1"):
-            env = dict(os.environ, PYTHONHASHSEED=seed)
+            # The child imports the dace under test, not whichever one the interpreter has installed
+            tree = os.path.dirname(os.path.dirname(os.path.abspath(dace.__file__)))
+            env = dict(
+                os.environ, PYTHONHASHSEED=seed, PYTHONPATH=os.pathsep.join([tree, os.environ.get("PYTHONPATH", "")])
+            )
             res = subprocess.run([sys.executable, script], capture_output=True, timeout=600, env=env)
             lines = [l for l in res.stdout.decode().splitlines() if l.startswith("SIG")]
             assert lines, f"child with PYTHONHASHSEED={seed} produced no signature: {res.stderr[-500:]!r}"
