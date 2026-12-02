@@ -2804,8 +2804,9 @@ def sympy_intdiv_fix(expr):
     b = sympy.Wild(
         "b",
         properties=[
-            lambda k: (k.is_Symbol or k.is_Integer or isinstance(k, (int_ceil, int_floor, sympy.Max, sympy.Min)))
-            and k != 1
+            lambda k: (
+                (k.is_Symbol or k.is_Integer or isinstance(k, (int_ceil, int_floor, sympy.Max, sympy.Min))) and k != 1
+            )
         ],
     )
     c = sympy.Wild("c")

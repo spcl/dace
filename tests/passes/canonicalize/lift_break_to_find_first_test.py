@@ -373,7 +373,13 @@ def test_predicate_builder_rejects_zero_divisors_and_unsafe_calls():
     sdfg = dace.SDFG("pred_safety")
     sdfg.add_array("a", [N], dace.int64)
     sdfg.add_array("b", [N], dace.int64)
-    for bad_expr in ("a[i] // 0 > 1", "a[i] % 0 == 0", "CMod(a[i], b[i]) == 0", "int_floor(a[i], 0) > 0", "ext_fn(a[i]) > 0"):
+    for bad_expr in (
+        "a[i] // 0 > 1",
+        "a[i] % 0 == 0",
+        "CMod(a[i], b[i]) == 0",
+        "int_floor(a[i], 0) > 0",
+        "ext_fn(a[i]) > 0",
+    ):
         stub = SimpleNamespace(inputs={}, reads={}, symbols=set())
         builder = PredicateBuilder(sdfg, "i", {}, stub)
         with pytest.raises(ValueError):

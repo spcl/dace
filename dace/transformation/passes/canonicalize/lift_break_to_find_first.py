@@ -272,8 +272,10 @@ class PredicateBuilder(ast.NodeTransformer):
         return self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> ast.expr:
-        name = node.func.id if isinstance(node.func, ast.Name) else (
-            node.func.attr if isinstance(node.func, ast.Attribute) else ""
+        name = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
         )
         if name in DIV_PREDICATE_CALLS:
             if len(node.args) != 2 or not is_nonzero_constant(node.args[1]):
