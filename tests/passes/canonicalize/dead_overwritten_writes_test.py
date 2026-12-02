@@ -4,7 +4,11 @@
 import numpy as np
 
 import dace
+from dace.memlet import Memlet
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.canonicalize.dead_overwritten_writes import DeadOverwrittenWrites
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 
 N = dace.symbol("N")
 
@@ -243,6 +247,44 @@ def test_a_zeroing_a_diagonal_write_only_bounds_stays():
     assert np.allclose(aa, np.eye(5))
 
 
+def nest_updates_then_store() -> dace.SDFG:
+    """``x[0] += 1; y[0] = x[0]`` in a nested SDFG (``x`` in and out, ``y`` out), then ``x[0] = 5`` overwriting ``x``,
+    in one state; ``y`` stays live, so the nest does."""
+    inner = dace.SDFG("bump")
+    inner.add_array("x", [1], dace.float64)
+    inner.add_array("y", [1], dace.float64)
+    body = inner.add_state()
+    t = body.add_tasklet("bump", {"i"}, {"o", "p"}, "o = i + 1\np = i + 1")
+    body.add_edge(body.add_read("x"), None, t, "i", Memlet("x[0]"))
+    body.add_edge(t, "o", body.add_write("x"), None, Memlet("x[0]"))
+    body.add_edge(t, "p", body.add_write("y"), None, Memlet("y[0]"))
+    sdfg = dace.SDFG("nest_then_store")
+    sdfg.add_array("x", [1], dace.float64)
+    sdfg.add_array("y", [1], dace.float64)
+    state = sdfg.add_state()
+    nest = state.add_nested_sdfg(inner, {"x": None}, {"x": None, "y": None})
+    written = state.add_access("x")
+    state.add_edge(state.add_read("x"), None, nest, "x", Memlet("x[0]"))
+    state.add_edge(nest, "x", written, None, Memlet("x[0]"))
+    state.add_edge(nest, "y", state.add_write("y"), None, Memlet("y[0]"))
+    store = state.add_tasklet("store", {}, {"o"}, "o = 5.0")
+    state.add_nedge(written, store, Memlet())
+    state.add_edge(store, "o", state.add_write("x"), None, Memlet("x[0]"))
+    return sdfg
+
+
+def test_a_nested_sdfg_write_stays_though_covered():
+    """Reproducer (CloudSC zfrzmax): the covered write came from a nested SDFG; once moved, dead-dataflow elimination
+    dropped the nest's output connector while the nest still wrote the container it now had as input only."""
+    sdfg = nest_updates_then_store()
+    ppl.Pipeline([DeadOverwrittenWrites(), DeadDataflowElimination()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    x = np.zeros(1)
+    y = np.zeros(1)
+    sdfg(x=x, y=y)
+    assert x[0] == 5.0 and y[0] == 1.0
+
+
 if __name__ == "__main__":
     test_a_write_two_later_writes_cover_goes()
     test_a_write_left_partly_visible_stays()
@@ -254,3 +296,4 @@ if __name__ == "__main__":
     test_an_argument_write_later_writes_cover_goes()
     test_an_argument_read_between_its_writes_keeps_both()
     test_a_zeroing_a_diagonal_write_only_bounds_stays()
+    test_a_nested_sdfg_write_stays_though_covered()

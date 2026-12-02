@@ -46,7 +46,12 @@ def overwriter(state: SDFGState, written: nodes.AccessNode) -> nodes.AccessNode 
     name = written.data
     if any(not edge.data.is_empty() for edge in state.out_edges(written)):
         return None
-    writes = [edge.data.get_dst_subset(edge, state) for edge in state.in_edges(written) if not edge.data.is_empty()]
+    incoming = [edge for edge in state.in_edges(written) if not edge.data.is_empty()]
+    # A nested SDFG's write goes only with the nest's own stores, which this rule does not reach: dropping its output
+    # connector alone leaves the nest writing a container it was given as input only (CloudSC's zfrzmax)
+    if any(isinstance(state.memlet_path(edge)[0].src, nodes.NestedSDFG) for edge in incoming):
+        return None
+    writes = [edge.data.get_dst_subset(edge, state) for edge in incoming]
     if not writes or any(subset is None for subset in writes):
         return None
     after = reachable(state, written)
