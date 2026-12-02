@@ -927,7 +927,13 @@ def test_a_cpp_cast_of_a_literal_in_a_tile_node_is_no_python_name():
 
     # The C++ spelling becomes the dialect cast of the same type, not a call of an undefined name
     assert scalar("int64_t(0)", triton.Triton()) == "tl.cast(0, tl.int64)"
-    assert scalar("dace::int64(0)", triton.Triton()) == "0"
+    assert scalar("dace::int64(0)", triton.Triton()) == "tl.cast(0, tl.int64)"
+    # Every C int and float spelling is a cast of its type
+    assert scalar("int(N)", triton.Triton()) == "tl.cast(N, tl.int32)"
+    assert scalar("long(N)", triton.Triton()) == "tl.cast(N, tl.int64)"
+    assert scalar("unsigned(N)", triton.Triton()) == "tl.cast(N, tl.uint32)"
+    assert scalar("double(N)", triton.Triton()) == "tl.cast(N, tl.float64)"
+    assert scalar("dace::float32(N)", triton.Triton()) == "tl.cast(N, tl.float32)"
 
 
 @dace.program

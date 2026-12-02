@@ -81,7 +81,14 @@ MAX_GRID_AXES = 3
 C_TYPECLASSES = {
     dtype.ctype: dtype
     for dtype in dtypes.TYPECLASS_BY_NAME.values()
-    if dtype.ctype.endswith("_t") or dtype.ctype in ("double", "float")
+    if dtype.ctype.endswith("_t") or dtype.ctype in ("double", "float", "bool")
+} | {
+    # The C base types on the LP64 targets the backend runs on
+    "char": dtypes.int8,
+    "short": dtypes.int16,
+    "int": dtypes.int32,
+    "unsigned": dtypes.uint32,
+    "long": dtypes.int64,
 }
 CPP_CAST = re.compile(r"\b(?:double|float|bool|char|short|int|long|unsigned|u?int(?:8|16|32|64)_t|dace::\w+)\s*\(")
 #: What a masked lane of a reduction contributes.
@@ -606,10 +613,14 @@ def scalar(text: str, dialect: Dialect) -> str:
             dtype = dtypes.TYPECLASS_BY_NAME.get(node.func.id) or C_TYPECLASSES[node.func.id]
             return ast.parse(dialect.cast(value, dtype), mode="eval").body
 
-    # A C++ cast the dialect has no spelling for (``dace::float64(x)``, ``unsigned(x)``) is dropped: the tile node types
-    # its operands itself. A known one (``int64_t(0)``) becomes the dialect cast below.
+    # A C++ cast of a known int or float type (``int64_t(0)``, ``int(x)``, ``dace::float64(x)``) becomes the dialect
+    # cast below; any other one is dropped: the tile node types its operands itself.
     def drop_unknown(match: re.Match) -> str:
-        return match.group(0) if match.group(0)[:-1].strip() in C_TYPECLASSES else "("
+        name = match.group(0)[:-1].strip()
+        if name in C_TYPECLASSES:
+            return match.group(0)
+        name = name.removeprefix("dace::")
+        return f"{name}(" if name in dtypes.TYPECLASS_BY_NAME else "("
 
     tree = ast.parse(expr(symbolic.pystr_to_symbolic(CPP_CAST.sub(drop_unknown, text))), mode="eval")
     return ast.unparse(Casts().visit(tree))
