@@ -113,6 +113,21 @@ def in_sequential_specialization_arm(block) -> bool:
     return False
 
 
+def is_own_fallback_arm(conditional: ControlFlowBlock | None, block: ControlFlowBlock | None) -> bool:
+    """Whether ``block`` sits at the top level of a branch of ``conditional`` that holds a pinned fallback loop.
+
+    Narrower than :func:`in_sequential_specialization_arm`, which is also true for every block nested deeper in
+    the arm (the fallback loop's own body and the conditionals inside it): only ``conditional`` itself owns this
+    arm, so only its entry location must not be taken from the arm.
+    """
+    if not isinstance(conditional, ConditionalBlock) or block is None:
+        return False
+    return any(
+        block.parent_graph is branch and any(isinstance(b, LoopRegion) and b.pinned_sequential for b in branch.nodes())
+        for _, branch in conditional.branches
+    )
+
+
 def runs_on_every_path(block) -> bool:
     """Whether ``block`` runs on every path through its SDFG: no conditional around it, only loops that provably
     iterate, and no conditional edge, break, continue or return on the way."""
@@ -1993,6 +2008,12 @@ class OffloadToAccelerator(ppl.Pass):
         # placed for its one real arm, and the fall-through arm copies whatever the taken arm leaves elsewhere.
         children = [child for child in IR.next if child.block not in self._fallthrough_entries]
         if len(children) != 1:
+            return
+        # Unless that one real arm is the conditional's own sequential fallback: the arm copies in and out inside
+        # itself (:func:`in_sequential_specialization_arm`), so its host use is no entry location. Taken as one, the
+        # copies sat around the conditional and ran on every execution, the arm taken or not (qe_vexx_k's
+        # ``if okvan and tqr`` scatter: ``rhoc`` to the host and back once per band pair, about 0.9 GB per call).
+        if is_own_fallback_arm(IR.block, children[0].block):
             return
 
         # Behavior 2:
