@@ -824,18 +824,18 @@ HOST, DEVICE = dace.StorageType.Default, dace.StorageType.GPU_Global
 STORAGES = [HOST, pytest.param(DEVICE, marks=pytest.mark.gpu)]
 
 
-def run_wired(sdfg: dace.SDFG, storage: dace.StorageType, **arrays: np.ndarray) -> dict[str, np.ndarray]:
-    """Run ``sdfg`` on ``arrays`` in ``storage``, and return the arrays as NumPy."""
+def run_wired(sdfg: dace.SDFG, storage: dace.StorageType, **arrays: np.ndarray | int) -> dict[str, np.ndarray]:
+    """Run ``sdfg`` on ``arrays`` in ``storage`` (an integer is a symbol), and return the arrays as NumPy."""
     if storage is dace.StorageType.Default:
         with python_backend():
             sdfg(**arrays)
         return arrays
     import cupy
 
-    device = {name: cupy.asarray(value) for name, value in arrays.items()}
+    device = {name: value if isinstance(value, int) else cupy.asarray(value) for name, value in arrays.items()}
     with python_backend():
         sdfg(**device)
-    return {name: value.get() for name, value in device.items()}
+    return {name: value.get() for name, value in device.items() if not isinstance(value, int)}
 
 
 # Reproducer: the Python backend refused a Transpose node: "tasklet '_Transpose_' is CPP, not Python"
@@ -932,6 +932,27 @@ def test_an_eigh_reads_the_named_triangle_and_matches_numpy(storage, lower):
     assert np.allclose(full @ out["v"], out["v"] * out["w"])
 
 
+# Reproducer: an inverse FFT with factor 1 / N emitted `reciprocal(N)`, which no Python scope defines
+@pytest.mark.parametrize("storage", STORAGES)
+def test_an_inverse_fft_scaled_by_a_symbolic_reciprocal_runs(storage):
+    node = IFFT("ifft")
+    node.factor = 1 / N
+    sdfg = wired_sdfg(
+        node,
+        {"x": ([8], dace.complex128), "y": ([8], dace.complex128)},
+        {"_inp": "x[0:8]"},
+        {"_out": "y[0:8]"},
+        storage,
+    )
+    sdfg.add_symbol("N", dace.int64)
+    x = rng_matrix(8) + 1j * rng_matrix(8)[::-1]
+
+    out = run_wired(sdfg, storage, x=x, y=np.zeros(8, dtype=complex), N=8)
+
+    assert "reciprocal" not in function_source(sdfg)
+    assert np.allclose(out["y"], np.fft.ifftn(x))
+
+
 if __name__ == "__main__":
     test_a_matrix_product_is_one_numpy_matmul()
     test_a_matrix_vector_product_matches_numpy()
@@ -999,3 +1020,4 @@ if __name__ == "__main__":
         test_a_half_spectrum_fft_pair_matches_numpy_rfft(storage)
         for lower in [True, False]:
             test_an_eigh_reads_the_named_triangle_and_matches_numpy(storage, lower)
+        test_an_inverse_fft_scaled_by_a_symbolic_reciprocal_runs(storage)

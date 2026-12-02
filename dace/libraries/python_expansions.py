@@ -16,6 +16,7 @@ import numpy as np
 
 from dace import dtypes, library, symbolic
 from dace.codegen.python import CUPY_STORAGES
+from dace.codegen.python.emit import expr
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.blas.nodes.axpy import Axpy
 from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
@@ -102,7 +103,7 @@ class Operands:
 
     def coefficient(self, value, conn: str | None = None) -> str:
         """A ``value`` property, times the runtime scalar of ``conn`` when it is connected."""
-        text = symbolic.symstr(value, cpp_mode=False)
+        text = expr(value)
         return f"({text}) * {conn}" if conn in self.inputs else text
 
     def single(self, conn: str) -> bool:

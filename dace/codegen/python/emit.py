@@ -170,9 +170,26 @@ def binary_extrema(code: str) -> str:
     return ast.unparse(BinaryExtrema().visit(ast.parse(code, mode="eval")))
 
 
+class Reciprocals(ast.NodeTransformer):
+    """``reciprocal(x)``, the printer's spelling of a negative power, is ``1.0 / x``: no Python scope defines it."""
+
+    def visit_Call(self, node: ast.Call) -> ast.expr:
+        self.generic_visit(node)
+        if not (isinstance(node.func, ast.Name) and node.func.id == "reciprocal") or len(node.args) != 1:
+            return node
+        return ast.BinOp(ast.Constant(1.0), ast.Div(), node.args[0])
+
+
+def reciprocals(code: str) -> str:
+    """``code`` with every ``reciprocal(x)`` as ``1.0 / x``."""
+    if "reciprocal(" not in code:
+        return code
+    return ast.unparse(ast.fix_missing_locations(Reciprocals().visit(ast.parse(code, mode="eval"))))
+
+
 def expr(value) -> str:
     """A symbolic expression as Python."""
-    return c_modulo(binary_extrema(symbolic.symstr(value, cpp_mode=False)))
+    return c_modulo(binary_extrema(reciprocals(symbolic.symstr(value, cpp_mode=False))))
 
 
 def starts(desc: data.Data, subset: subsets.Subset) -> list[str]:
