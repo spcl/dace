@@ -851,8 +851,10 @@ def guarded_gather(a: dace.float64[N], idx: dace.int64[N], out: dace.float64[N])
 
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_a_compaction_stores_only_the_lanes_its_guard_keeps(dialect: str):
-    """The guard keeps ``packed[rank[i]]`` in range, so it stays on the store as a mask: a rejected lane, whose rank is
-    the next kept lane's slot, writes nothing."""
+    """The guard keeps ``packed[rank[i]]`` in range, so it stays on the store: a rejected lane, whose rank is the next
+    kept lane's slot, writes nothing, and the slots past the count stay untouched. GPU offload chunks the compaction
+    (one thread per block), so the guard is a branch in the write kernel; its block offsets are a ``Scan``, never a
+    C++ tasklet the Python backend refuses."""
     import cupy
 
     rng = np.random.default_rng(10)
@@ -866,7 +868,7 @@ def test_a_compaction_stores_only_the_lanes_its_guard_keeps(dialect: str):
 
     assert count.get()[0] == kept.sum()
     assert np.array_equal(packed.get()[: kept.sum()], (src * weight)[kept])
-    assert "_cond_expr" in kernel_source(compiled)
+    assert not packed.get()[kept.sum() :].any()
 
 
 def test_a_guard_a_read_needs_leaves_the_map_untiled():

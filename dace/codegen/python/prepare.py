@@ -36,7 +36,8 @@ def require_python_tasklets(sdfg: SDFG) -> None:
 
 
 def expand_library_nodes(sdfg: SDFG) -> None:
-    """Expand every library node, one level at a time, by its ``CuPy`` expansion where it has one."""
+    """Expand every library node, one level at a time, by its ``CuPy`` expansion where it has one, else its
+    ``pure`` one."""
     # Avoid import loop
     from dace.libraries.python_expansions import IMPLEMENTATION
 
@@ -52,6 +53,9 @@ def expand_library_nodes(sdfg: SDFG) -> None:
         for node, state in pending:
             if IMPLEMENTATION in node.implementations:
                 node.implementation = IMPLEMENTATION
+            elif "pure" in node.implementations:
+                # Pure expansions are SDFG components with Python tasklets; the default may be C++
+                node.implementation = "pure"
             node.expand(state)
 
 

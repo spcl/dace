@@ -32,7 +32,6 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.cpu_specialization.fuse_scan_chains import expose_symbols
 
 #: Iterations one block covers. A block's guard reads are re-read by phase 3 from cache when the block's inputs fit
 #: in L2 at a few arrays of eight bytes.
@@ -392,27 +391,21 @@ class ChunkStreamCompaction(ppl.Pass):
         return count_node
 
     def offset_phase(self, state, sdfg, m, blocks, counts, starts, count_node):
-        """Phase 2: every block's first rank and the total, in order."""
-        # Plain integer arithmetic: tasklet text reaches every dialect as written, and CPF's C has no ``int_ceil``.
-        nblocks = f"(({sym2cpp(m.length)}) + {self.block - 1}) / {self.block}"
+        """Phase 2: every block's first rank, an exclusive ``Scan`` of the counts, and the total."""
         del blocks
-        code = (
-            f"long long running = 0;\n"
-            f"for (long long b = 0; b < {nblocks}; ++b) {{ s[b] = running; running += c[b]; }}\n"
-            f"t = running;"
-        )
-        expose_symbols(state, [sym2cpp(m.length)])
-        tasklet = state.add_tasklet(
-            "compaction_starts",
-            {"c": dtypes.pointer(sdfg.arrays[counts].dtype)},
-            {"s": dtypes.pointer(sdfg.arrays[starts].dtype), "t": sdfg.arrays[m.total_node.data].dtype},
-            code,
-            language=dtypes.Language.CPP,
-        )
-        state.add_edge(count_node, None, tasklet, "c", mm.Memlet.from_array(counts, sdfg.arrays[counts]))
+        scan = Scan("compaction_starts", op=ScanOp.SUM, exclusive=True)
+        state.add_node(scan)
+        state.add_edge(count_node, None, scan, INPUT_CONNECTOR_NAME, mm.Memlet.from_array(counts, sdfg.arrays[counts]))
         starts_node = state.add_access(starts)
-        state.add_edge(tasklet, "s", starts_node, None, mm.Memlet.from_array(starts, sdfg.arrays[starts]))
-        state.add_edge(tasklet, "t", m.total_node, None, mm.Memlet(f"{m.total_node.data}[0]"))
+        state.add_edge(
+            scan, OUTPUT_CONNECTOR_NAME, starts_node, None, mm.Memlet.from_array(starts, sdfg.arrays[starts])
+        )
+        # The total is the last block's start plus its count, as a Python tasklet every backend takes.
+        last = sdfg.arrays[counts].shape[0] - 1
+        total = state.add_tasklet("compaction_total", {"s": None, "c": None}, {"t": None}, "t = s + c")
+        state.add_edge(starts_node, None, total, "s", mm.Memlet(data=starts, subset=subsets.Range([(last, last, 1)])))
+        state.add_edge(count_node, None, total, "c", mm.Memlet(data=counts, subset=subsets.Range([(last, last, 1)])))
+        state.add_edge(total, "t", m.total_node, None, mm.Memlet(f"{m.total_node.data}[0]"))
         return starts_node
 
     def write_phase(
