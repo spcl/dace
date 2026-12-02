@@ -291,6 +291,14 @@ def _solve(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, op_a: str, op_b: st
         if not isinstance(op, str) or not op in sdfg.arrays.keys():
             raise SyntaxError
 
+    # numpy solves in the operands' common type; the Solve node takes one type, so the other operand is cast
+    from dace.frontend.python.replacements.array_manipulation import _datatype_converter
+
+    common = dtypes.dtype_to_typeclass(np.result_type(sdfg.arrays[op_a].dtype.type, sdfg.arrays[op_b].dtype.type).type)
+    op_a, op_b = (
+        op if sdfg.arrays[op].dtype == common else _datatype_converter(sdfg, state, op, common, pv.get_target_name())[0]
+        for op in (op_a, op_b)
+    )
     b_arr = sdfg.arrays[op_b]
     out_arr = pv.add_temp_transient(b_arr.shape, b_arr.dtype, storage=b_arr.storage)
 

@@ -395,6 +395,26 @@ def test_solve_of_one_right_hand_side(shape):
     assert np.allclose(out, np.linalg.solve(a, b))
 
 
+@dace.program
+def solve_mixed(a: dace.float64[4, 4], b: dace.float32[4]):
+    return np.linalg.solve(a, b)
+
+
+@pytest.mark.lapack
+def test_solve_of_mixed_operand_types_solves_in_the_common_type():
+    """``np.linalg.solve`` of a float64 matrix and a float32 right-hand side solves in float64, as numpy does; the
+    Solve node takes one type, and the mismatch failed validation (raman_fitting at float32)."""
+    sdfg = solve_mixed.to_sdfg()
+    sdfg.validate()
+    rng = np.random.default_rng(0)
+    a = rng.random((4, 4)) + 4 * np.eye(4)
+    b = rng.random(4).astype(np.float32)
+    result = sdfg(a=a, b=b)
+    expected = np.linalg.solve(a, b)
+    assert result.dtype == expected.dtype == np.float64
+    assert np.allclose(result, expected)
+
+
 ###############################################################################
 
 if __name__ == "__main__":
@@ -408,3 +428,4 @@ if __name__ == "__main__":
     test_solve("cuSolverDn", np.float64, 4, [[5, 5, 5], [5, 5, 5], [1, 3, 0], [2, 0, 1], [0, 2], [1, 2]])
     test_solve_of_one_right_hand_side((4,))
     test_solve_of_one_right_hand_side((4, 1))
+    test_solve_of_mixed_operand_types_solves_in_the_common_type()
