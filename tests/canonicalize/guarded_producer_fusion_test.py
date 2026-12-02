@@ -4,11 +4,11 @@
 Canonicalization pushes ``if K > 0`` into every statement loop, so a producer ``t[i] = ...`` and its consumer
 ``c[i] = t[i] ...`` become two maps whose bodies each hold the guard. The producer's write is conditional (a dynamic
 memlet), which vertical fusion refuses unless every reader runs under a provably equal guard; then
-``NormalizeMapBody`` sequences the two bodies into one nested SDFG and ``MergeGuards`` folds the guards.
+``NormalizeMapBody`` sequences the two bodies, ``MergeGuards`` folds the guards, and the one guard, which no
+iteration changes, goes above the map (owner ruling 12-02, r4).
 """
 
 import numpy as np
-import pytest
 
 import dace
 from dace.sdfg import nodes
@@ -49,7 +49,7 @@ def top_maps(sdfg: dace.SDFG) -> list[nodes.MapEntry]:
 
 
 def nested_sdfgs(sdfg: dace.SDFG) -> int:
-    return sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
+    return sum(1 for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
 
 
 def conditional_blocks(sdfg: dace.SDFG) -> int:
@@ -60,8 +60,9 @@ def test_equally_guarded_producer_fuses_into_its_readers_as_one_guarded_body():
     sdfg = guarded_chain.to_sdfg(simplify=False)
     canonicalize(sdfg, validate=True)
     assert len(top_maps(sdfg)) == 1, "the producer and both readers share the guard: one map"
-    assert nested_sdfgs(sdfg) == 1, "the fused body is one nested SDFG, not one per statement"
+    assert nested_sdfgs(sdfg) == 0, "the guard sits above the fused map: no nested SDFG in its body"
     assert conditional_blocks(sdfg) == 1, "the three equal guards fold into one"
+    assert any(isinstance(b, ConditionalBlock) for b in sdfg.nodes()), "the one guard is above the map"
 
     n = 16
     a = np.random.default_rng(0).random(n)
@@ -86,4 +87,5 @@ def test_differently_guarded_producer_stays_apart():
 
 
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    test_equally_guarded_producer_fuses_into_its_readers_as_one_guarded_body()
+    test_differently_guarded_producer_stays_apart()
