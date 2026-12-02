@@ -1211,9 +1211,24 @@ class StateFusionExtended(StateFusion):
                         # connections unhonoured.)
                         if i is not node and not nx.has_path(second_state._nx, i, node):
                             continue
+                        # A source read that feeds a Reduce on the way: the Reduce counts data inputs only, so the
+                        # order lands on it and the read stays plain (InlineSDFG refuses an ordered read from a map
+                        # entry beside a library node: a seeded ``s = 5; s += a[i, :]`` body stayed nested)
+                        targets = [i]
+                        if i is not node and isinstance(i, nodes.AccessNode):
+                            from dace.libraries.standard.nodes.reduce import Reduce
+
+                            reduces = [
+                                e.dst
+                                for e in second_state.out_edges(i)
+                                if isinstance(e.dst, Reduce) and nx.has_path(second_state._nx, e.dst, node)
+                            ]
+                            if reduces and len(reduces) == second_state.out_degree(i):
+                                targets = list(dict.fromkeys(reduces))
                         for j in first_nodes:
                             if j in first_state._nodes:
-                                first_state.add_nedge(j, i, memlet.Memlet())
+                                for target in targets:
+                                    first_state.add_nedge(j, target, memlet.Memlet())
         for src, src_conn, dst, dst_conn, data in second_state.edges():
             first_state.add_edge(src, src_conn, dst, dst_conn, data)
 
