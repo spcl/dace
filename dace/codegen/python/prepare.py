@@ -8,6 +8,7 @@ from dace.sdfg import infer_types, nodes
 from dace.sdfg.state import ControlFlowRegion
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
+from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.passes.unique_names import UniqueNames
 
@@ -71,6 +72,12 @@ def prepare(sdfg: SDFG) -> None:
     require_structured(sdfg)
     require_python_tasklets(sdfg)
     inline_host_nested_sdfgs(sdfg, validate=False)
+    # A tile kernel allocates nothing: its arrays live on the host, one slice per program
+    mover = MoveArrayOutOfKernel()
+    mover.raise_on_unsupported = False
+    if mover.apply_pass(sdfg, {}) is not None:
+        infer_types.infer_connector_types(sdfg)
+        infer_types.set_default_schedule_and_storage_types(sdfg, None)
     InlineTaskletConnectors().apply_pass(sdfg, {})
     UniqueNames().apply_pass(sdfg, {})
     sdfg.validate()

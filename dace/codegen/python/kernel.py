@@ -261,6 +261,10 @@ class KernelEmitter(Emitter):
             desc = sdfg.arrays[name]
             if not desc.transient:
                 continue
+            if desc.storage is dtypes.StorageType.GPU_Global:
+                # A global array the host allocates, which the kernel reaches through an access node of its body
+                self.arrays.add(name)
+                continue
             produced = any(
                 not e.data.is_empty()
                 for n in scope_nodes.data_nodes()
@@ -362,6 +366,8 @@ class KernelEmitter(Emitter):
     def move(self, sdfg, src: str, src_subset, dst: str, dst_subset, memlet) -> None:
         """Copy ``src`` to ``dst``: a register rebinds, one global element moves by a dialect load or store."""
         src_desc, dst_desc = sdfg.arrays[src], sdfg.arrays[dst]
+        if src == dst and src_subset == dst_subset:
+            return  # an access node of the body names an array the kernel already holds
         if (is_register(src_desc) or src in self.values) and is_register(dst_desc):
             # A copy out of a sequential map in the kernel that resolves a conflict folds into its target
             self.line(f"{dst} = {src}" if memlet.wcr is None else f"{dst} = {combined(memlet.wcr, dst, src)}")

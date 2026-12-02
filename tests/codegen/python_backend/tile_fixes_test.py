@@ -3,6 +3,7 @@
 by the tile pipeline, and runs as NumPy does."""
 
 import contextlib
+import types
 from collections.abc import Iterator
 
 import numpy as np
@@ -149,8 +150,49 @@ def test_a_symbolic_shift_in_a_kernel_is_the_shift_operator():
     assert np.allclose(out.get(), expected)
 
 
+@dace.program
+def stencil_3d(in_grid: dace.float64[N, N, N], out_grid: dace.float64[N, N, N], w_dist: dace.float64[R + 1]):
+    padded = np.empty((N + R + R, N + R + R, N + R + R), in_grid.dtype)
+    for i1 in range(N + R + R):
+        s1 = min(max(i1 - R, 0), N - 1)
+        for i2 in range(N + R + R):
+            s2 = min(max(i2 - R, 0), N - 1)
+            for i3 in range(N + R + R):
+                s3 = min(max(i3 - R, 0), N - 1)
+                padded[i1, i2, i3] = in_grid[s1, s2, s3]
+    comp = w_dist[-1] * padded[R : R + N, R : R + N, R : R + N]
+    for r in range(1, R + 1):
+        w = w_dist[r - 1]
+        comp[:] = comp + w * padded[R - r : R + N - r, R : R + N, R : R + N]
+        comp[:] = comp + w * padded[R + r : R + N + r, R : R + N, R : R + N]
+        comp[:] = comp + w * padded[R : R + N, R - r : R + N - r, R : R + N]
+        comp[:] = comp + w * padded[R : R + N, R + r : R + N + r, R : R + N]
+        comp[:] = comp + w * padded[R : R + N, R : R + N, R - r : R + N - r]
+        comp[:] = comp + w * padded[R : R + N, R : R + N, R + r : R + N + r]
+    out_grid[:] = comp * in_grid
+
+
+def test_a_buffer_only_a_kernel_uses_is_allocated_by_the_host():
+    """``comp`` and ``padded`` are global transients that kernels fill and read; no kernel can allocate them."""
+    import cupy
+
+    in_grid = np.random.default_rng(8).random((12, 12, 12))
+    w_dist = np.array([0.5, 0.25, 2.0])
+    expected = np.zeros_like(in_grid)
+    # NumPy runs the program text with the symbols bound to their sizes
+    types.FunctionType(stencil_3d.f.__code__, {**stencil_3d.f.__globals__, "N": 12, "R": 2})(in_grid, expected, w_dist)
+    out = cupy.zeros_like(cupy.asarray(in_grid))
+
+    with triton_backend():
+        sdfg = tile_program_sdfg(stencil_3d, positive=("N", "R"), nonnegative_symbols=["N", "R"])
+        sdfg.compile()(in_grid=cupy.asarray(in_grid), out_grid=out, w_dist=cupy.asarray(w_dist), N=12, R=2)
+
+    assert np.allclose(out.get(), expected)
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
     test_a_map_body_of_one_pass_through_array_is_not_nested()
     test_a_symbolic_shift_in_a_kernel_is_the_shift_operator()
+    test_a_buffer_only_a_kernel_uses_is_allocated_by_the_host()
