@@ -18,7 +18,7 @@ from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.graph import Edge
-from dace.sdfg.propagation import align_memlet
+from dace.sdfg.propagation import align_memlet, propagate_memlet
 from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -1664,7 +1664,23 @@ def writes_whole_array(state: SDFGState, edge: Edge[Memlet], desc: dt.Data) -> b
         into_view = [e for e in state.in_edges(edge.src) if not e.data.is_empty()]
         if not into_view or not all(writes_whole_array(state, e, view) for e in into_view):
             return False
+    # A map exit's subset is the hull of every write joining it (a ring of boundary writes spans the whole grid):
+    # one write, propagated alone through its maps, must cover the extent.
+    if isinstance(edge.src, nd.ExitNode):
+        return any(
+            covers_full_extent(propagated_alone(state, leaf).subset, desc)
+            for leaf in state.memlet_tree(edge).leaves()
+            if not leaf.data.is_empty()
+        )
     return covers_full_extent(edge.data.get_dst_subset(edge, state), desc)
+
+
+def propagated_alone(state: SDFGState, leaf: Edge[Memlet]) -> Memlet:
+    """The memlet of ``leaf`` propagated out of every scope it leaves, without the other writes joining it."""
+    memlet = leaf.data
+    for hop in state.memlet_path(leaf)[1:]:
+        memlet = propagate_memlet(state, memlet, hop.src, union_inner_edges=False)
+    return memlet
 
 
 def fully_overwritten_arrays(sdfg: SDFG) -> set[str]:
