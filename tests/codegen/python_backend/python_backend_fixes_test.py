@@ -43,12 +43,19 @@ def test_a_sized_c_type_cast_in_a_kernel_scalar_is_the_dialect_cast():
 
 def test_a_dace_type_cast_in_a_kernel_tasklet_is_the_dialect_cast():
     """A tasklet converts with ``dace.float32(x)``, and a kernel has no ``dace`` module."""
-    tree = KernelAccesses(dace.SDFG("kernel"), Triton()).visit(ast.parse("x = dace.float32(y) + 1"))
+    tree = KernelAccesses(dace.SDFG("kernel"), Triton()).visit(ast.parse("x = dace.float32(y) + double(z)"))
 
-    assert ast.unparse(tree) == "x = tl.cast(y, tl.float32) + 1"
+    assert ast.unparse(tree) == "x = tl.cast(y, tl.float32) + tl.cast(z, tl.float64)"
+
+
+def test_the_builtin_extremum_of_two_values_in_a_kernel_tasklet_is_the_dialect_one():
+    tree = KernelAccesses(dace.SDFG("kernel"), Triton()).visit(ast.parse("x = max(y, min(z, 1.0))"))
+
+    assert ast.unparse(tree) == "x = Max(y, Min(z, 1.0))"
 
 
 if __name__ == "__main__":
     test_a_symbolic_shift_of_a_loop_iterator_runs()
     test_a_sized_c_type_cast_in_a_kernel_scalar_is_the_dialect_cast()
     test_a_dace_type_cast_in_a_kernel_tasklet_is_the_dialect_cast()
+    test_the_builtin_extremum_of_two_values_in_a_kernel_tasklet_is_the_dialect_one()

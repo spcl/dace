@@ -60,8 +60,12 @@ LANE = re.compile(r"__l(\d+)")
 #: A C++ function-style cast, ``double(x)``: the statement casts its result to the output type anyway.
 #: The axes of a kernel launch
 MAX_GRID_AXES = 3
-#: The dtype each sized C type name spells, as ``int64_t`` does ``int64``.
-C_TYPECLASSES = {dtype.ctype: dtype for dtype in dtypes.TYPECLASS_BY_NAME.values() if dtype.ctype.endswith("_t")}
+#: The dtype each sized or floating C type name spells, as ``int64_t`` does ``int64``.
+C_TYPECLASSES = {
+    dtype.ctype: dtype
+    for dtype in dtypes.TYPECLASS_BY_NAME.values()
+    if dtype.ctype.endswith("_t") or dtype.ctype in ("double", "float")
+}
 CPP_CAST = re.compile(r"\b(?:double|float|bool|char|short|int|long|unsigned|u?int(?:8|16|32|64)_t|dace::\w+)\s*\(")
 #: What a masked lane of a reduction contributes.
 IDENTITIES = {"+": "0", "*": "1", "min": "float('inf')", "max": "float('-inf')"}
@@ -484,13 +488,19 @@ class KernelAccesses(ast.NodeTransformer):
     def visit_Call(self, node: ast.Call) -> ast.AST:
         self.generic_visit(node)
         func = node.func
-        # ``dace.float32(x)`` is the explicit conversion; a kernel has no ``dace`` module, so the dialect casts
-        if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "dace"):
+        # A tensor has no builtin extremum
+        if isinstance(func, ast.Name) and func.id in ("min", "max") and len(node.args) == 2:
+            return ast.Call(ast.Name(func.id.capitalize(), ast.Load()), node.args, [])
+        # ``dace.float32(x)`` and ``double(x)`` are the explicit conversion; a kernel has neither the module nor C
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "dace":
+            dtype = dtypes.TYPECLASS_BY_NAME.get(func.attr)
+        elif isinstance(func, ast.Name):
+            dtype = C_TYPECLASSES.get(func.id)
+        else:
+            dtype = None
+        if dtype is None or len(node.args) != 1 or node.keywords:
             return node
-        if func.attr not in dtypes.TYPECLASS_BY_NAME or len(node.args) != 1 or node.keywords:
-            return node
-        value = ast.unparse(node.args[0])
-        return ast.parse(self.dialect.cast(value, dtypes.TYPECLASS_BY_NAME[func.attr]), mode="eval").body
+        return ast.parse(self.dialect.cast(ast.unparse(node.args[0]), dtype), mode="eval").body
 
     def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
         found = self.container(node)
