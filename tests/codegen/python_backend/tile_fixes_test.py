@@ -22,7 +22,7 @@ pytestmark = [
     pytest.mark.filterwarnings("ignore:AnnAssign.__init__ missing:DeprecationWarning"),
 ]
 
-N, NPT = dace.symbol("N"), dace.symbol("NPT")
+N, NPT, R = dace.symbol("N"), dace.symbol("NPT"), dace.symbol("R")
 
 
 @contextlib.contextmanager
@@ -34,9 +34,11 @@ def triton_backend() -> Iterator[None]:
         yield
 
 
-def tile_program_sdfg(program, **canonicalize_args) -> dace.SDFG:
+def tile_program_sdfg(program, positive: tuple[str, ...] = (), **canonicalize_args) -> dace.SDFG:
     """``program`` as the tournament builds it: canonical, on the GPU, vectorized into tile programs."""
     sdfg = program.to_sdfg(simplify=True)
+    for name in positive:
+        sdfg.set_symbol_assumptions(name, frozenset({dace.symbolic.Predicate.POSITIVE}))
     canonicalize(sdfg, target="gpu", **canonicalize_args)
     offload_to_gpu(sdfg, tile_programs=True)
     VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
@@ -96,6 +98,34 @@ def test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark():
     ]
 
 
+@dace.program
+def edge_padded_conv(
+    in_grid: dace.float64[N, N], out_grid: dace.float64[N, N], w_box: dace.float64[2 * R + 1, 2 * R + 1]
+):
+    padded = np.empty((N + 2 * R, N + 2 * R), dtype=in_grid.dtype)
+    padded[R : R + N, R : R + N] = in_grid
+    for k in range(R):
+        padded[R : R + N, k] = in_grid[:, 0]
+        padded[R : R + N, R + N + k] = in_grid[:, N - 1]
+    for k in range(R):
+        padded[k, :] = padded[R, :]
+        padded[R + N + k, :] = padded[R + N - 1, :]
+    for i in range(N):
+        for j in range(N):
+            acc = 0.0
+            for di in range(2 * R + 1):
+                for dj in range(2 * R + 1):
+                    acc = acc + w_box[di, dj] * padded[i + di, j + dj]
+            out_grid[i, j] = acc
+
+
+def test_a_map_body_of_one_pass_through_array_is_not_nested():
+    """The border rows of the padded array are copied by a map whose body is the access node of ``padded`` alone;
+    nesting it left an isolated access node, which staging refuses."""
+    tile_program_sdfg(edge_padded_conv, positive=("N", "R"), nonnegative_symbols=["N", "R"])
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
+    test_a_map_body_of_one_pass_through_array_is_not_nested()

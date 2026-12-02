@@ -183,7 +183,11 @@ class NestInnermostMapBodyIntoNSDFG(ppl.Pass):
                 for node in g.all_nodes_between(n, required(g.exit_node(n)))
                 if not isinstance(node, (dace.nodes.MapEntry, dace.nodes.MapExit))
             )
-            if not body_nodes:
+            # A body that is access nodes with no edge between them computes and copies nothing; nesting it would
+            # leave an isolated access node inside the new nested SDFG
+            if all(isinstance(node, dace.nodes.AccessNode) for node in body_nodes) and not any(
+                edge.dst in body_nodes for node in body_nodes for edge in g.out_edges(node)
+            ):
                 continue
             selected.append((g, n, body_nodes))
 
