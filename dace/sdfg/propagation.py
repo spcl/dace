@@ -1636,7 +1636,10 @@ def propagate_memlets_nested_sdfg(
                                 break
                         if fallback_desc is None:
                             continue
-                        fallback_subset = subsets.Range.from_array(fallback_desc)
+                        # The nest's descriptor is shaped by its own symbols; out here they read through the mapping
+                        widened = Memlet(data=connector, subset=subsets.Range.from_array(fallback_desc))
+                        widened.replace(nsdfg_node.symbol_mapping)
+                        fallback_subset = widened.subset
                         for i, rng in enumerate(subset):
                             fall_back = False
                             for item in rng:
