@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Drop a write to a transient that later writes in its state overwrite whole before anything reads it.
+"""Drop a write that later writes in its state overwrite whole before anything reads it.
 
 ``tmp[:] = a * 3; tmp[1:] = a[1:] + 1; tmp[0] = 7.0; b[:] = tmp`` keeps the first map once state fusion has put the
 three statements in one state: its access node of ``tmp`` passes nothing on (only ordering edges leave it), and the
@@ -7,7 +7,8 @@ access node after it takes ``tmp[1:N]`` and ``tmp[0]``, which together cover ``t
 :class:`~dace.transformation.passes.dead_fill_elimination.DeadFillElimination` drops such a write only when it is a
 fill overwritten by one map.
 
-The write into access node ``w`` of transient ``X`` is dead when, in its state:
+The write into access node ``w`` of array ``X`` (a transient or a program argument, which DaCe takes for unaliased) is
+dead when, in its state:
 
 * ``w`` passes no data on: every edge out of it is an empty ordering edge;
 * one access node ``k`` of ``X`` reachable from ``w`` takes writes, none of them WCR, dynamic or from a library node
@@ -201,12 +202,15 @@ def dead_overwritten_writes(sdfg: SDFG, state: SDFGState) -> int:
     moved = 0
     for written in list(state.data_nodes()):
         desc = sdfg.arrays[written.data]
-        if not desc.transient or isinstance(desc, data.View) or type(desc) is not data.Array:
+        # A program argument too: the later writes are the ones the caller sees, and DaCe arguments do not alias
+        if isinstance(desc, data.View) or type(desc) is not data.Array:
             continue
         if overwriter(state, written) is None:
             continue
         name = written.data
-        dead = sdfg.add_datadesc(f"{name}_overwritten", desc.clone(), find_new_name=True)
+        clone = desc.clone()
+        clone.transient = True
+        dead = sdfg.add_datadesc(f"{name}_overwritten", clone, find_new_name=True)
         for edge in state.in_edges(written):
             for tree_edge in state.memlet_tree(edge):
                 if tree_edge.data.data == name:

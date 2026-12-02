@@ -84,6 +84,29 @@ def body_overwritten_but_one(a: dace.float64[N, 4], b: dace.float64[N, 4]):
         b[i] = t
 
 
+@dace.program
+def argument_zeroed_then_written(a: dace.float64[N], out: dace.float64[N]):
+    out[:] = 0.0
+    for i in dace.map[0:N]:
+        out[i] = a[i] * 2.0
+
+
+@dace.program
+def argument_written_four_times(a: dace.float64[N], b: dace.float64[N], out: dace.float64[N]):
+    for i in range(N):
+        out[i] = a[i]
+        out[i] = b[i] * 2.0
+    out[0:N] = a
+    out[:] = b
+
+
+@dace.program
+def argument_read_between_writes(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N], out: dace.float64[N]):
+    out[:] = a
+    c[:] = out + 1.0
+    out[:] = b
+
+
 def test_a_write_two_later_writes_cover_goes():
     """Reproducer: ``tmp[:] = a * 3`` stayed, a whole map, though ``tmp[1:]`` and ``tmp[0]`` overwrite it unread."""
     sdfg = overwritten_by_two_writes.to_sdfg()
@@ -176,6 +199,32 @@ def test_a_map_body_write_left_partly_visible_stays():
     assert np.allclose(b, expected)
 
 
+def test_an_argument_write_later_writes_cover_goes():
+    """Reproducer: ``out[:] = 0`` ahead of a map writing every ``out[i]`` stayed, a whole map: the access-node rule
+    took only transients, though the caller sees the later writes alone and DaCe arguments do not alias."""
+    for prog in (argument_zeroed_then_written, argument_written_four_times):
+        sdfg = prog.to_sdfg()
+        canonicalize(sdfg)
+        assert map_count(sdfg) == 1, prog.name
+    a = np.random.default_rng(0).random(6)
+    b = np.random.default_rng(1).random(6)
+    out = np.zeros(6)
+    sdfg(a=a, b=b, out=out, N=6)
+    assert np.allclose(out, b)
+
+
+def test_an_argument_read_between_its_writes_keeps_both():
+    sdfg = argument_read_between_writes.to_sdfg()
+    canonicalize(sdfg)
+    a = np.random.default_rng(0).random(6)
+    b = np.random.default_rng(1).random(6)
+    c = np.zeros(6)
+    out = np.zeros(6)
+    sdfg(a=a, b=b, c=c, out=out, N=6)
+    assert np.allclose(c, a + 1.0)
+    assert np.allclose(out, b)
+
+
 if __name__ == "__main__":
     test_a_write_two_later_writes_cover_goes()
     test_a_write_left_partly_visible_stays()
@@ -184,3 +233,5 @@ if __name__ == "__main__":
     test_a_seed_a_reduce_folds_onto_stays()
     test_a_map_body_write_its_later_writes_cover_goes()
     test_a_map_body_write_left_partly_visible_stays()
+    test_an_argument_write_later_writes_cover_goes()
+    test_an_argument_read_between_its_writes_keeps_both()
