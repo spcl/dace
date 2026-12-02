@@ -16,6 +16,8 @@ Where ``[lo, hi]`` lies strictly inside the axis's extent:
   runs ``p`` over the live rows alone, and a fill library node of part of the array fills the live rows alone; a fill
   over the whole array stays whole, since it defines the array (adi's ``np.zeros`` fills fuse into one map), while a
   map computing the whole array from its inputs shrinks;
+* a nested SDFG's store into the array at rows that all miss ``[lo, hi]`` is removed (``t[i, 1]`` written in both
+  branches of a map body's ``if`` while only ``t[:, 0]`` is read), when the nest passes that axis whole;
 * a nested SDFG's state that only stores into the array at one row ``r`` read at run time is guarded by
   ``lo <= r <= hi``: the select ``where(ok, x, n)`` becomes the guard ``if ok`` on the store.
 
@@ -225,6 +227,45 @@ def guard_nested_stores(state: SDFGState, nested: nodes.NestedSDFG, inner: str, 
     return count
 
 
+def drop_dead_nested_rows(
+    state: SDFGState, entry: Any, nested: nodes.NestedSDFG, inner: str, axis: int, rows: Rows
+) -> int:
+    """Remove each store inside ``nested`` into ``inner`` whose rows along ``axis`` all miss ``rows``; how many.
+
+    The nest passes the array along ``axis`` whole (its subset there starts at 0, the inner extent is the outer one),
+    so an inner row is the outer row; it reads nothing of ``inner``, so a removed store is seen by no one."""
+    if nested.sdfg is None or not spelled_alike(nested, rows):
+        return 0
+    if any(e.dst_conn == inner for e in state.in_edges(nested)):
+        return 0
+    outer = entry.data.subset
+    inner_desc = nested.sdfg.arrays.get(inner)
+    outer_desc = state.sdfg.arrays[entry.data.data]
+    if not isinstance(outer, subsets.Range) or inner_desc is None or len(inner_desc.shape) != len(outer_desc.shape):
+        return 0
+    if symbolic.equal(outer[axis][0], 0, is_length=False) is not True:
+        return 0
+    if symbolic.equal(inner_desc.shape[axis], outer_desc.shape[axis]) is not True:
+        return 0
+    facts = nested.sdfg.facts()
+    dead = []
+    for inner_state in nested.sdfg.states():
+        for node in inner_state.data_nodes():
+            if node.data != inner:
+                continue
+            if inner_state.out_degree(node) > 0:
+                return 0  # the nested SDFG reads what it writes
+            for edge in inner_state.in_edges(node):
+                if edge.data.is_empty() or edge.data.wcr is not None:
+                    continue
+                subset = edge.data.get_dst_subset(edge, inner_state)
+                if isinstance(subset, subsets.Range) and outside(subset[axis][0], subset[axis][1], rows, facts):
+                    dead.append((inner_state, edge))
+    for inner_state, edge in dead:
+        remove_write(inner_state, edge)
+    return len(dead)
+
+
 def remove_write(state: SDFGState, edge: Any) -> None:
     """Remove the write ``edge`` ends, and the tasklet and map that only produced it."""
     source = state.memlet_path(edge)[0].src
@@ -396,7 +437,8 @@ class DeadRowElimination(ppl.Pass):
             return 0
         source = state.memlet_path(edge)[0]
         if isinstance(source.src, nodes.NestedSDFG):
-            return guard_nested_stores(state, source.src, source.src_conn, axis, rows)
+            dropped = drop_dead_nested_rows(state, source, source.src, source.src_conn, axis, rows)
+            return dropped + guard_nested_stores(state, source.src, source.src_conn, axis, rows)
         subset = edge.data.get_dst_subset(edge, state)
         if edge.data.dynamic or not isinstance(subset, subsets.Range):
             return 0

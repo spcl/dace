@@ -269,6 +269,62 @@ def test_a_store_state_at_two_rows_is_left_unguarded():
     assert not any(isinstance(b, ConditionalBlock) for b in body.nodes())
 
 
+@dace.program
+def branch_writes_a_dead_column(a: dace.float64[N], b: dace.float64[N]):
+    t = np.empty((N, 2))
+    for i in dace.map[0:N]:
+        if a[i] > 0:
+            t[i, 0] = a[i] * 2
+            t[i, 1] = a[i] * 3
+        else:
+            t[i, 0] = a[i]
+            t[i, 1] = -a[i]
+    b[:] = t[:, 0] + 1
+
+
+@dace.program
+def branch_reads_its_dead_column(a: dace.float64[N], b: dace.float64[N]):
+    t = np.empty((N, 2))
+    for i in dace.map[0:N]:
+        if a[i] > 0:
+            t[i, 1] = a[i] * 3
+            t[i, 0] = t[i, 1] * 2
+        else:
+            t[i, 1] = -a[i]
+            t[i, 0] = t[i, 1]
+    b[:] = t[:, 0] + 1
+
+
+def tasklet_codes(sdfg: dace.SDFG) -> list[str]:
+    return [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.Tasklet)]
+
+
+def test_a_dead_column_a_nested_branch_stores_goes():
+    """Reproducer: a map body's ``if`` stores ``t[i, 1]`` in both branches while only ``t[:, 0]`` is read; the
+    nested SDFG's stores stayed because only a single-row store state was handled (by a guard)."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = branch_writes_a_dead_column.to_sdfg()
+    canonicalize(sdfg)
+    codes = tasklet_codes(sdfg)
+    assert not any("dace.float64(3)" in code or "- __in" in code for code in codes), codes
+    a = np.random.default_rng(0).random(6) - 0.5
+    b = np.zeros(6)
+    sdfg(a=a, b=b, N=6)
+    assert np.allclose(b, np.where(a > 0, 2 * a, a) + 1)
+
+
+def test_a_column_the_nest_reads_keeps_its_stores():
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = branch_reads_its_dead_column.to_sdfg()
+    canonicalize(sdfg)
+    a = np.random.default_rng(0).random(6) - 0.5
+    b = np.zeros(6)
+    sdfg(a=a, b=b, N=6)
+    assert np.allclose(b, np.where(a > 0, 6 * a, -a) + 1)
+
+
 if __name__ == "__main__":
     test_a_dump_row_nobody_reads_loses_its_fill_and_its_stores()
     test_a_dump_row_that_is_read_keeps_its_writes()
@@ -281,3 +337,5 @@ if __name__ == "__main__":
     test_a_row_an_interstate_edge_reads_is_kept("assignment")
     test_a_row_an_interstate_edge_reads_is_kept("condition")
     test_a_store_state_at_two_rows_is_left_unguarded()
+    test_a_dead_column_a_nested_branch_stores_goes()
+    test_a_column_the_nest_reads_keeps_its_stores()
