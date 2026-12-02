@@ -226,6 +226,8 @@ class OffloadToAccelerator(ppl.Pass):
         self.assign_schedules(sdfg)
         if self.isolate_host_library_nodes(sdfg):
             self.cache_scopes(sdfg)
+        if self.read_launch_ranges_on_host(sdfg):
+            self.cache_scopes(sdfg)
 
         # Read before any copy is placed: the staging below renames the accesses this looks at.
         self._no_copy_in_needed = self.overwritten_before_any_read(sdfg)
@@ -239,6 +241,62 @@ class OffloadToAccelerator(ppl.Pass):
         register_kernel_local_transients(sdfg)
 
         return self.device_resident(sdfg) or None
+
+    def read_launch_ranges_on_host(self, sdfg: SDFG) -> bool:
+        """Read an element a host-launched kernel's range takes from data on the edge into its state, as a symbol.
+
+        The launcher evaluates the range for the grid and the empty-grid guard, so a dynamic range connector is a host
+        read of data a kernel may read too (QE newdxx's ``dace.map[0:nh_type[nt], 0:G]``). As an interstate read it
+        takes the path every host read of device data takes: a host copy filled once at entry when no kernel writes
+        the data, and a copy back before the read when one does. A kernel under a host map keeps its connector: its
+        range may name the outer iterators.
+
+        :returns: whether any range was hoisted.
+        """
+        hoisted = False
+        for state, entry in self.kernel_maps(sdfg):
+            if self._cached_scopes[state][entry] is not None:
+                continue
+            owner = state.sdfg
+            for connector in [edge.dst_conn for edge in sdutil.dynamic_map_inputs(state, entry)]:
+                # The split below moves the map into a state of its own
+                state = next(block for block in owner.states() if entry in block.nodes())
+                edge = next(edge for edge in state.in_edges(entry) if edge.dst_conn == connector)
+                name = edge.data.data
+                desc = owner.arrays[name]
+                if isinstance(desc, data.Stream) or edge.data.subset.num_elements() != 1:
+                    continue
+                if self.written_before(state, entry, name):
+                    # What writes the data before the kernel runs in a state before the read
+                    state = isolate_map(state, entry)
+                    edge = next(edge for edge in state.in_edges(entry) if edge.dst_conn == connector)
+                    if self.written_before(state, entry, name):
+                        continue
+                if not isinstance(edge.src, nodes.AccessNode):
+                    continue
+                symbol = owner.find_new_symbol(connector)
+                owner.add_symbol(symbol, desc.dtype)
+                state.remove_edge(edge)
+                entry.remove_in_connector(connector)
+                if state.degree(edge.src) == 0:
+                    state.remove_node(edge.src)
+                if symbol != connector:
+                    state.scope_subgraph(entry).replace(connector, symbol)
+                read = name if isinstance(desc, data.Scalar) else f"{name}[{edge.data.subset}]"
+                region = state.parent_graph
+                region.add_state_before(
+                    state, f"range_{symbol}", is_start_block=region.start_block is state, assignments={symbol: read}
+                )
+                hoisted = True
+        return hoisted
+
+    @staticmethod
+    def written_before(state: SDFGState, entry: nodes.MapEntry, name: str) -> bool:
+        """Whether ``state`` writes ``name`` upstream of ``entry``."""
+        upstream = sdutil.find_upstream_nodes(node_to_start=entry, state=state, seen=set())
+        return any(
+            isinstance(node, nodes.AccessNode) and node.data == name and state.in_degree(node) > 0 for node in upstream
+        )
 
     def lift_accumulating_copies(self, sdfg: SDFG) -> bool:
         """Turn a top-level copy with a WCR into the map it is: no transfer accumulates, a kernel does.
