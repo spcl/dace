@@ -1054,8 +1054,16 @@ def flat_symbolic_scratch() -> dace.SDFG:
     return sdfg
 
 
+def clamped_scratch() -> dace.SDFG:
+    sdfg = kernel_with_internal_transient()
+    sdfg.arrays["buf"].set_shape(new_shape=[sympy.Max(0, dace.symbol("i", dace.int64) + 1)])
+    sdfg.arrays["buf"].storage = REGISTER
+    return sdfg
+
+
 CODEGEN_CASES = {
     "flat": (flat_symbolic_scratch, "buf", "NX"),
+    "clamped": (clamped_scratch, "buf", "Max"),
     "nested": (lambda: kernel_with_scratch_below_a_nested_sdfg(REGISTER), "tmp", "NZ"),
 }
 
@@ -1076,7 +1084,19 @@ def test_code_generation_moves_a_symbolic_scratch_out_of_the_kernel(case):
         f"{name} is not allocated on the device"
     )
     assert "aligned_new_array" not in host
+    assert not re.search(r"aligned_new_array|\bnew\s+[\w:]+\s*\[", device), "the kernel allocates on the heap"
     assert not re.search(rf"Copy\w*\([^;]*\b{name}\b", device), f"the kernel copies {name} onto itself"
+
+
+def test_a_scratch_sized_by_a_count_is_allocated_by_the_host_not_the_kernel():
+    """lavamd's ``pointers[PPB * (n + 1)]``: the kernel allocates nothing; the host allocates the buffer once, sized by the
+    largest count (the host heap holds only that count's one-element fold)."""
+    objects = kernel_with_a_scaled_count(declare_positive=True).generate_code()
+    host = "\n".join(obj.clean_code for obj in objects)
+    (device,) = [obj.clean_code for obj in objects if obj.title == "CUDA"]
+
+    assert not re.search(r"aligned_new_array|\bnew\s+[\w:]+\s*\[", device), "the kernel allocates on the heap"
+    assert re.search(r"(cuda|hip)Malloc\(\(void\*\*\)&(__state->__\d+_)?buf\b", host), "buf is not on the device"
 
 
 def kernel_computing_the_size_of_its_scratch() -> dace.SDFG:
@@ -1115,6 +1135,44 @@ def test_a_scratch_sized_by_the_kernel_parameter_is_one_slice_of_its_largest_siz
     assert lift(sdfg) == 1
 
     assert sdfg.arrays["buf"].storage == GLOBAL and [str(d) for d in sdfg.arrays["buf"].shape] == ["128", "128"]
+    sdfg.validate()
+
+
+def test_a_scratch_clamped_at_zero_by_the_kernel_parameter_is_one_slice_of_its_largest_size():
+    """cp2k_grid_integrate's ``Max(0, i + 1)``: the clamp's slope is a ``Heaviside`` of no known sign, yet the extent
+    still grows with ``i``."""
+    sdfg = kernel_with_internal_transient()
+    sdfg.arrays["buf"].set_shape(new_shape=[sympy.Max(0, dace.symbol("i", dace.int64) + 1)])
+    sdfg.arrays["buf"].storage = REGISTER
+
+    assert lift(sdfg) == 1
+
+    assert sdfg.arrays["buf"].storage == GLOBAL and [str(d) for d in sdfg.arrays["buf"].shape] == ["128", "128"]
+    sdfg.validate()
+
+
+def kernel_with_a_scaled_count(declare_positive: bool) -> dace.SDFG:
+    """``kernel_with_a_per_thread_count`` with ``buf[PPB * (n + 1)]``; ``PPB`` is a free symbol of no registered
+    name, positive only if the SDFG's facts say so (lavamd's ``particles_per_box``)."""
+    sdfg = kernel_with_a_per_thread_count(extent="PPB * (n + 1)")
+    nest = next(n for n in sdfg.start_state.nodes() if isinstance(n, dace.nodes.NestedSDFG))
+    nest.symbol_mapping["PPB"] = "PPB"
+    sdfg.add_symbol("PPB", nest.sdfg.symbols["PPB"])
+    if declare_positive:
+        for declaring in (sdfg, nest.sdfg):
+            declaring.set_symbol_assumptions("PPB", frozenset({dace.symbolic.Predicate.POSITIVE}))
+    return sdfg
+
+
+def test_an_extent_scaled_by_a_symbol_declared_positive_is_sized_by_the_maximum_count():
+    """The extent grows with the count ``n`` the thread reads only if the factor is known not to be negative: the
+    SDFG's facts say so for a declared symbol, nothing for an undeclared one."""
+    undeclared = kernel_with_a_scaled_count(declare_positive=False)
+    assert lift(undeclared) is None
+
+    sdfg = kernel_with_a_scaled_count(declare_positive=True)
+    assert lift(sdfg) == 1
+    assert "n_max" in sdfg.symbols
     sdfg.validate()
 
 
@@ -1587,11 +1645,15 @@ if __name__ == "__main__":
     test_a_symbolic_per_thread_array_is_moved_out_of_any_kernel(dtypes.ScheduleType.GPU_Persistent)
     test_code_generation_moves_a_symbolic_scratch_out_of_the_kernel("flat")
     test_code_generation_moves_a_symbolic_scratch_out_of_the_kernel("nested")
+    test_code_generation_moves_a_symbolic_scratch_out_of_the_kernel("clamped")
+    test_a_scratch_sized_by_a_count_is_allocated_by_the_host_not_the_kernel()
     test_a_scratch_the_kernel_sizes_stays_where_it_is()
     test_a_scratch_sized_by_the_kernel_parameter_is_one_slice_of_its_largest_size()
     test_a_symbolic_per_thread_array_moved_by_code_generation_computes_the_right_values()
     test_a_kernel_level_access_above_a_per_thread_scratch_is_refused()
     test_an_extent_a_thread_reads_is_sized_by_its_maximum_over_the_kernel()
+    test_an_extent_scaled_by_a_symbol_declared_positive_is_sized_by_the_maximum_count()
+    test_a_scratch_clamped_at_zero_by_the_kernel_parameter_is_one_slice_of_its_largest_size()
     test_an_extent_a_thread_reads_through_an_index_it_reads_is_folded_through_both_reads()
     test_an_extent_read_below_a_nest_whose_edge_names_one_element_is_folded_at_the_index_the_nest_reads()
     test_an_extent_shrinking_with_a_count_a_thread_reads_is_not_sized_by_its_maximum()

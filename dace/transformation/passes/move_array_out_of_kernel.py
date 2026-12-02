@@ -128,6 +128,12 @@ def make_levels(sdfg: SDFG, state: SDFGState, entries: list[nodes.MapEntry]) -> 
     return levels
 
 
+def slope_of(extent: symbolic.SymbolicType, param: sympy.Symbol) -> symbolic.SymbolicType:
+    """``d extent / d param``, each ``Heaviside`` (what differentiating ``Max(0, p + 1)`` leaves) a fresh non-negative
+    symbol, so the slope of a clamped extent still has a sign."""
+    return sympy.diff(extent, param).replace(sympy.Heaviside, lambda *args: sympy.Dummy(nonnegative=True))
+
+
 def bound_by_levels(desc: dt.Array, levels: list[Level]) -> None:
     """Size every extent of ``desc`` that grows (shrinks) with a parameter of ``levels`` by that parameter's last
     (first) value, so one slice per iteration holds what any iteration needs (``tmp[i + 1]`` under ``map[0:N]``
@@ -139,7 +145,7 @@ def bound_by_levels(desc: dt.Array, levels: list[Level]) -> None:
         for param, first, last in zip(level.entry.map.params, rng.min_element(), rng.max_element(), strict=True):
             for k, extent in enumerate(shape):
                 found = next((s for s in extent.free_symbols if str(s) == param), None)
-                slope = sympy.diff(extent, found) if found is not None else None
+                slope = slope_of(extent, found) if found is not None else None
                 if slope is not None and slope.is_nonnegative:
                     shape[k] = extent.subs(found, last)
                 elif slope is not None and slope.is_nonpositive:
@@ -527,12 +533,16 @@ def extent_bounds(desc: dt.Array, hierarchy: list[SDFG], kernel: Scope) -> list[
     kernel_sdfg = state.sdfg
     result = []
     taken = OrderedSet((*kernel_sdfg.arrays, *kernel_sdfg.symbols))
+    facts = hierarchy[0].facts()
     for sym in sorted({str(s) for d in desc.shape for s in symbolic.pystr_to_symbolic(d).free_symbols}):
         if not any(assigns_symbol(sdfg, sym) for sdfg in hierarchy[:-1]):
             continue
         # The maximum of ``sym`` bounds only an extent that grows with it
         for extent in map(symbolic.pystr_to_symbolic, desc.shape):
-            if any(str(s) == sym and not sympy.diff(extent, s).is_nonnegative for s in extent.free_symbols):
+            if any(
+                str(s) == sym and not symbolic.provably_nonnegative(sympy.diff(extent, s), facts)
+                for s in extent.free_symbols
+            ):
                 return None
         read = kernel_assigned_read(hierarchy, sym)
         located = read and read_in_kernel_sdfg(hierarchy, *read)
