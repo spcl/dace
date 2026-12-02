@@ -3,7 +3,7 @@
 and the audit run on representative renderings."""
 
 import dace
-from dace import cpf_lowering
+from dace import cpf_lowering, tile_functions
 from dace.codegen import cpf_summary
 from dace.codegen.cpf import render
 from dace.cpf_lowering import LoopClass, Reason
@@ -149,11 +149,16 @@ def test_a_range_privatized_2d_map_says_it_runs_as_one_loop():
 def test_the_runtime_search_helper_has_no_unanalyzed_program_loops():
     """TSVC s481 (C++): the early-exit search ``find_first_index``, a runtime helper CPF inlines, had its
     ``#pragma omp parallel for`` chunk loop and its ``omp simd`` loop commented ``unknown -- not analyzed for
-    dependences``, as if a pass had skipped a program loop."""
+    dependences``, as if a pass had skipped a program loop; so had the lane loop of every scalar tile function."""
     helper = cpf_lowering.INLINE_DEFINITIONS["find_first_index"]
     commented = cpf_summary.comment_every_loop(helper)
     assert "not analyzed" not in commented, commented
     assert "// parallel -- implementation loop of function find_first_index: the team's threads split" in commented
+    assert loop_comment_check.check(commented) == []
+    # The scalar tile functions a vectorized kernel calls on a target without vector registers, likewise
+    tile = tile_functions.definition("tile_binop_f64x8_add_scalar")[0]
+    commented = cpf_summary.comment_every_loop(tile)
+    assert "// parallel -- implementation loop of function tile_binop_f64x8_add_scalar: vectorized" in commented
     assert loop_comment_check.check(commented) == []
 
 

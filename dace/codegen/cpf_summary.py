@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 import sympy
 
-from dace import symbolic
+from dace import symbolic, tile_functions
 from dace.cpf_lowering import INLINE_DEFINITIONS, KIND_EXTRAS, LoopClass, Reason, kind_line, reason_of
 from dace.ordered import OrderedSet
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import PARALLEL
@@ -125,9 +125,19 @@ def loops_of(code: str) -> list[Loop]:
         elif name and covered:
             covered -= 1
             names.unique(name)
-        elif stripped.startswith("for (int64_t ") and not function.startswith("cpf_") and not name.startswith("_"):
+        elif stripped.startswith("for (int64_t ") and not supplied(function) and not name.startswith("_"):
             found.append(Loop(names.unique(name), LoopClass.UNKNOWN, "no comment: not analyzed"))
     return found
+
+
+def supplied(function: str) -> bool:
+    """Whether ``function`` is code the renderer supplies, whose loops no pass classes: a ``cpf_`` helper, a runtime
+    definition it inlines (``find_first_index``) or a tile function (``tile_binop_f64x8_add_scalar``)."""
+    return (
+        function.startswith("cpf_")
+        or function in INLINE_DEFINITIONS
+        or tile_functions.TileFunction.parse(function) is not None
+    )
 
 
 class Names:
@@ -221,12 +231,7 @@ def added_comment(lines: list[str], index: int, parent: str, function: str) -> s
         return f"{LoopClass.SEQUENTIAL.prefix}{Reason.TILE.value}: its tiles run in order; the loops inside class the iterations of each tile"
     if tiles(line, parent):
         return f"{LoopClass.SEQUENTIAL.prefix}{Reason.INNER_TILE.value}{parent}: runs one tile of its range in order"
-    if (
-        line.strip().startswith("for (int64_t ")
-        and not function.startswith("cpf_")
-        and function not in INLINE_DEFINITIONS
-        and not loop_counter(line).startswith("_")
-    ):
+    if line.strip().startswith("for (int64_t ") and not supplied(function) and not loop_counter(line).startswith("_"):
         # A program loop no pass labelled: open, as the header has always counted it.
         return (
             f"{LoopClass.UNKNOWN.prefix}not analyzed for dependences: no pass classed this loop; parallel if no iteration writes an "
