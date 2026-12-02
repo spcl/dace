@@ -458,6 +458,23 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         if has_dyn_inputs:
             callsite_stream.write("}", cfg, state_id, scope_entry)
 
+    def define_dynamic_range_inputs(
+        self, sdfg: SDFG, cfg: ControlFlowRegion, state_id: int, scope_entry: nodes.MapEntry, stream: CodeIOStream
+    ) -> None:
+        """Define the kernel map's dynamic range connectors in ``stream``: the launcher reads them for its grid and
+        guard, and the kernel for its bounds. A connector named as its data is in scope already, and a stream is a
+        launcher parameter."""
+        for e in dace.sdfg.dynamic_map_inputs(cfg.state(state_id), scope_entry):
+            if e.data.data != e.dst_conn and sdfg.arrays[e.data.data].dtype != dtypes.gpuStream_t:
+                stream.write(
+                    self._cpu_codegen.memlet_definition(
+                        sdfg, e.data, False, e.dst_conn, e.dst.in_connectors[e.dst_conn]
+                    ),
+                    cfg,
+                    state_id,
+                    scope_entry,
+                )
+
     def generate_kernel_wrapper(
         self,
         sdfg: SDFG,
@@ -496,19 +513,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
 
         self._localcode.write("{", cfg, state_id, scope_entry)
 
-        # The grid and the guard below read the map's dynamic range connectors, so define them here
-        state = cfg.state(state_id)
-        for e in dace.sdfg.dynamic_map_inputs(state, scope_entry):
-            # The stream is a launcher parameter, and a connector named as its data is already in scope
-            if e.data.data != e.dst_conn and sdfg.arrays[e.data.data].dtype != dtypes.gpuStream_t:
-                self._localcode.write(
-                    self._cpu_codegen.memlet_definition(
-                        sdfg, e.data, False, e.dst_conn, e.dst.in_connectors[e.dst_conn]
-                    ),
-                    cfg,
-                    state_id,
-                    scope_entry,
-                )
+        self.define_dynamic_range_inputs(sdfg, cfg, state_id, scope_entry, self._localcode)
 
         # Skip launches on empty or negative-sized grids that we can't prove non-empty statically.
         facts = SymbolResolver().facts_at(cfg.state(state_id), scope_entry)

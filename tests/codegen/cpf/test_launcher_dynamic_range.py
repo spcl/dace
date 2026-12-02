@@ -1,10 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A kernel whose map range is read from data: the launcher defines the range connector before it reads it."""
 
+import pathlib
 import re
+import tempfile
+
+import pytest
 
 import dace
 from tests.codegen.cpf.conftest import render_gpu
+from tests.codegen.cpf.test_emission_cuda import nvcc_library
 
 N = dace.symbol("N")
 
@@ -25,5 +30,14 @@ def test_a_launcher_defines_the_dynamic_range_connector_before_its_empty_grid_gu
     assert f"({name}, 64)) <= 0" in launcher[definition.end() :]
 
 
+@pytest.mark.gpu
+def test_a_data_range_kernel_builds_with_nvcc():
+    name = "cpf_cuda_data_range_build"
+    rendering = render_gpu(data_range_kernel, name, language="cuda")
+    with tempfile.TemporaryDirectory() as directory:
+        assert nvcc_library(rendering, pathlib.Path(directory), name).exists()
+
+
 if __name__ == "__main__":
     test_a_launcher_defines_the_dynamic_range_connector_before_its_empty_grid_guard()
+    test_a_data_range_kernel_builds_with_nvcc()

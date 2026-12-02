@@ -323,6 +323,7 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
 
             kernel_spec = self._current_kernel_spec
             kernel_entry_node = kernel_spec.kernel_map_entry  # == dfg_scope.source_nodes()[0]
+            self.codegen.define_dynamic_range_inputs(sdfg, cfg, state_id, kernel_entry_node, callsite_stream)
 
             for var_name, expr in kernel_index_definitions(
                 kernel_spec.kernel_map,
