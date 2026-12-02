@@ -119,11 +119,11 @@ def test_an_abort_guard_in_a_kernel_calls_the_dialect_abort():
     assert emitter.lines == ["tile_abort()"]
 
 
-def test_a_tasklet_casts_with_the_c_type_names_it_was_written_with():
+def test_a_tasklet_casts_and_selects_with_the_names_it_was_written_with():
     sdfg = dace.SDFG("c_casts")
     sdfg.add_array("out", [2], dace.float64)
     state = sdfg.add_state()
-    tasklet = state.add_tasklet("cast", {}, {"a", "b"}, "a = double(3)\nb = int64_t(2.5)")
+    tasklet = state.add_tasklet("cast", {}, {"a", "b"}, "a = double(3)\nb = ITE(a > 1, int64_t(2.5), 0)")
     state.add_edge(tasklet, "a", state.add_write("out"), None, dace.Memlet("out[0]"))
     state.add_edge(tasklet, "b", state.add_write("out"), None, dace.Memlet("out[1]"))
     out = np.zeros(2)

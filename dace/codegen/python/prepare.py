@@ -65,7 +65,7 @@ def demote_kernel_scalars(sdfg: SDFG) -> None:
     """Make the global scalars only kernels access registers: each program holds its own value, which a tile makes one
     per lane. A scalar the programs accumulate into stays in memory."""
     accumulated = {
-        e.data.data for e, _ in sdfg.all_edges_recursive() if isinstance(e.data, Memlet) and e.data.wcr is not None
+        e.data.data for e, owner in sdfg.all_edges_recursive() if isinstance(e.data, Memlet) and e.data.wcr is not None
     }
     for name in kernel_only_containers(sdfg) - accumulated:
         desc = sdfg.arrays[name]

@@ -87,6 +87,10 @@ uint8_t, uint16_t, uint64_t = np.uint8, np.uint16, np.uint64
 inf, nan = math.inf, math.nan
 
 
+def ITE(condition, then, otherwise):
+    return then if condition else otherwise
+
+
 def abort():
     raise RuntimeError("an assumption of the program does not hold")
 """
