@@ -2,6 +2,7 @@
 """Tests the PromoteConstantTransients pass."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.sdfg import nodes as nd
@@ -981,6 +982,41 @@ def test_a_value_computed_from_constants_is_promoted_and_computes_the_same():
     assert out[0] == 8.0
 
 
+def complex_accumulator_read_in_a_kernel() -> dace.SDFG:
+    """qe_regterg's ``__inl15_acc = 0`` (complex128), read by a kernel."""
+    sdfg = dace.SDFG("complex_accumulator_read_in_a_kernel")
+    sdfg.add_array("A", [16], dace.complex128)
+    sdfg.add_scalar("acc", dace.complex128, transient=True)
+    init = sdfg.add_state("init")
+    zero = init.add_tasklet("zero", {}, {"out"}, "out = 1 + 2j")
+    init.add_edge(zero, "out", init.add_write("acc"), None, dace.Memlet("acc[0]"))
+    use = sdfg.add_state_after(init, "use")
+    entry, exit_ = use.add_map("m", dict(i="0:16"))
+    add = use.add_tasklet("add", {"a", "c"}, {"o"}, "o = a + c")
+    use.add_memlet_path(use.add_read("A"), entry, add, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    use.add_memlet_path(use.add_read("acc"), entry, add, dst_conn="c", memlet=dace.Memlet("acc[0]"))
+    use.add_memlet_path(add, exit_, use.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]"))
+    return sdfg
+
+
+def test_a_complex_transient_is_not_promoted():
+    """A complex ``constexpr`` is ill-formed on the GPU: ``thrust::complex`` has no constexpr constructor, and
+    hipcc refused ``constexpr dace::complex128 __inl15_acc = dace::complex128(0.0, 0.0)``."""
+    sdfg = complex_accumulator_read_in_a_kernel()
+    assert _run(sdfg) is None
+    assert "acc" not in sdfg.constants
+
+
+@pytest.mark.gpu
+def test_a_complex_accumulator_compiles_into_a_kernel():
+    sdfg = complex_accumulator_read_in_a_kernel()
+    sdfg.apply_gpu_transformations()
+    A = np.zeros(16, np.complex128)
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+        sdfg(A=A)
+    assert np.all(A == 1 + 2j)
+
+
 if __name__ == "__main__":
     test_scalar_constant_single_write()
     test_array_full_constant_write()
@@ -1013,3 +1049,5 @@ if __name__ == "__main__":
     test_a_promoted_column_major_table_is_emitted_in_its_memory_order()
     test_a_promoted_negative_zero_keeps_its_sign()
     test_a_value_computed_from_constants_is_promoted_and_computes_the_same()
+    test_a_complex_transient_is_not_promoted()
+    test_a_complex_accumulator_compiles_into_a_kernel()

@@ -95,13 +95,15 @@ def pointer_read(edge: MultiConnectorEdge) -> bool:
 
 
 def is_candidate(desc: dt.Data) -> bool:
-    """A scope-lifetime host transient scalar or array of constant shape."""
+    """A scope-lifetime host transient scalar or array of constant shape and non-complex type."""
     return (
         type(desc) in (dt.Scalar, dt.Array)
         and desc.transient
         and desc.lifetime == dtypes.AllocationLifetime.Scope
         and dtypes.can_access(dtypes.ScheduleType.CPU_Multicore, desc.storage)
         and all(to_int(d) is not None for d in desc.shape)
+        # thrust::complex (dace::complex* under CUDA/HIP) has no constexpr constructor
+        and desc.dtype not in (dtypes.complex64, dtypes.complex128)
     )
 
 
