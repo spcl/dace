@@ -55,10 +55,11 @@ def tile_minimum(a, b):
 
 
 class TritonPointer:
-    __slots__ = ("pointer", "dtype")
+    __slots__ = ("array", "pointer", "dtype")
 
     def __init__(self, array):
-        self.pointer, self.dtype = array.data.ptr, array.dtype
+        # The array stays alive with its pointer: a temporary copy would hand its memory to the next one
+        self.array, self.pointer, self.dtype = array, array.data.ptr, array.dtype
 
     def data_ptr(self):
         return self.pointer
