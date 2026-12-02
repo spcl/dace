@@ -8,6 +8,7 @@ import pytest
 
 import dace
 from dace.codegen import cpf
+from dace.codegen.python.prepare import require_python_tasklets
 from dace.transformation.dataflow.map_fusion_vertical import MapFusionVertical
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -108,6 +109,15 @@ def test_a_kernel_storing_its_reduced_operand_matches_numpy_on_the_gpu():
     assert np.allclose(cupy.asnumpy(out), (S * E[:, None]).sum(axis=0))
 
 
+# Reproducer: the Python (Triton) backend refused a block fold: "tasklet 'contrib_block_fold' is CPP, not Python"
+def test_a_tile_program_keeps_the_per_owner_loop_instead_of_a_cpp_block_fold():
+    sdfg = box_sums.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg, tile_programs=True)
+    assert not folds(sdfg)
+    require_python_tasklets(sdfg)
+
+
 if __name__ == "__main__":
     test_a_block_fold_into_a_two_dimensional_output_reads_its_whole_accumulator()
     test_a_kernel_storing_its_reduced_operand_keeps_the_per_thread_loop()
@@ -115,3 +125,4 @@ if __name__ == "__main__":
     test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(False)
     test_a_block_fold_into_a_two_dimensional_output_matches_numpy_on_the_gpu()
     test_a_kernel_storing_its_reduced_operand_matches_numpy_on_the_gpu()
+    test_a_tile_program_keeps_the_per_owner_loop_instead_of_a_cpp_block_fold()

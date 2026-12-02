@@ -98,6 +98,13 @@ class OwnerAxesToThreads(ppl.Pass):
 
     CATEGORY: str = "Device Specialization"
 
+    tile_programs = properties.Property(
+        dtype=bool,
+        default=False,
+        desc="The kernels are tile programs: a thread block's collective (``gpucub::BlockReduce``) has no tile form, "
+        "so a wide reduction stays a per-owner loop.",
+    )
+
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Scopes | ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Descriptors
 
@@ -141,7 +148,7 @@ class OwnerAxesToThreads(ppl.Pass):
             reduced_exit = isinstance(edge.src, nodes.MapExit) and edge.src is not exit_node
             if edge.data.wcr is not None and edge.data.data in names and not reduced_exit:
                 edge.data.wcr_nonatomic = True
-        if by_block:
+        if by_block and not self.tile_programs:
             reduce_across_block(state, kernel)
         return True
 

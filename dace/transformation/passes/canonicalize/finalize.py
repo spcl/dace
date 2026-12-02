@@ -767,7 +767,9 @@ def specialize_after_offload(sdfg: SDFG, tile_programs: bool) -> None:
     if not tile_programs:
         PromoteWarpTiles().apply_pass(sdfg, {})
     # Before the block size, which then sees a kernel whose threads own its accumulations over their axes alone
-    OwnerAxesToThreads().apply_pass(sdfg, {})
+    owner_axes_to_threads = OwnerAxesToThreads()
+    owner_axes_to_threads.tile_programs = tile_programs
+    owner_axes_to_threads.apply_pass(sdfg, {})
     select_gpu_device_block_size(sdfg)
     # Sized by the block just chosen: a scatter kernel covers enough elements per block for its private copy
     if not tile_programs:
