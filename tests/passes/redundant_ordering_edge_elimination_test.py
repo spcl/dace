@@ -315,6 +315,50 @@ def test_nested_sdfg_ordering_edges_that_guard_nothing_are_removed():
     assert sorted(e.dst.label for e in state.out_edges(nest) if e.data.is_empty()) == ["other", "overwrite"]
 
 
+def test_a_moved_ordering_edge_skips_a_library_node_already_ordered():
+    # Reproducer (E1 GPU canon, banded_mmt): the moved edge reached the Transpose the copy map's output already
+    # feeds, a second input the node's validation rejects
+    from dace.libraries.linalg.nodes.transpose import Transpose
+
+    sdfg = dace.SDFG("roee_transpose")
+    sdfg.add_array("R", [2, 2], dace.float64)
+    sdfg.add_array("T", [2, 2], dace.float64)
+    sdfg.add_transient("X", [2, 2], dace.float64)
+    state = sdfg.add_state()
+    zeroed = state.add_access("X")
+    state.add_mapped_tasklet(
+        "zero",
+        {"i": "0:2", "j": "0:2"},
+        {},
+        "o = 0.0",
+        {"o": dace.Memlet("X[i, j]")},
+        output_nodes={"X": zeroed},
+        external_edges=True,
+    )
+    r = state.add_access("R")
+    state.add_nedge(zeroed, r, dace.Memlet())
+    copied = state.add_access("X")
+    state.add_mapped_tasklet(
+        "copy",
+        {"i": "0:2", "j": "0:2"},
+        {"v": dace.Memlet("R[i, j]")},
+        "o = v",
+        {"o": dace.Memlet("X[i, j]")},
+        input_nodes={"R": r},
+        output_nodes={"X": copied},
+        external_edges=True,
+    )
+    transpose = Transpose("tr", dtype=dace.float64)
+    state.add_node(transpose)
+    state.add_edge(copied, None, transpose, "_inp", dace.Memlet("X[0:2, 0:2]"))
+    state.add_edge(transpose, "_out", state.add_access("T"), None, dace.Memlet("T[0:2, 0:2]"))
+    sdfg.validate()
+    assert drop_unguarding_edges(state) == 1
+    assert state.in_degree(transpose) == 1
+    assert nx.has_path(state.nx, zeroed, copied), "the zero fill is no longer ordered before the copy"
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_redundant_ordering_edge_is_removed()
     test_only_path_ordering_edge_is_kept()
@@ -331,3 +375,4 @@ if __name__ == "__main__":
     test_pipeline_kernel_is_still_correct()
     test_removed_node_leaves_one_order_hub_that_dissolves_once_implied()
     test_nested_sdfg_ordering_edges_that_guard_nothing_are_removed()
+    test_a_moved_ordering_edge_skips_a_library_node_already_ordered()

@@ -155,8 +155,13 @@ def drop_unguarding_edges(state: SDFGState) -> int:
         if pairs and any(target in reachable(state, edge.src, forward=False) for target in targets):
             continue
         state.remove_edge(edge)
+        # A target the source or another target already reaches needs no edge (a library node takes no extra input)
+        still_ordered = reachable(state, edge.src) if targets else set()
         for target in targets:
-            state.add_nedge(edge.src, target, Memlet())
+            still_ordered |= reachable(state, target)
+        for target in targets:
+            if target not in still_ordered:
+                state.add_nedge(edge.src, target, Memlet())
         changed += 1
     return changed
 
