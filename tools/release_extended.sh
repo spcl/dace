@@ -11,10 +11,11 @@
 # Versions are dace-extended's own line: each release bumps the patch (1.0.0, 1.0.1, ...); --upstream-release bumps
 # the minor and resets the patch (1.1.0) when spcl/dace has made a release since. Each release's notes name the
 # upstream DaCe version (dace/version.py at the released commit) it builds on.
-#   tools/release_extended.sh [--upstream-release] [--allow-running] [--outdir DIR] [--dry-run]
+#   tools/release_extended.sh [--upstream-release] [--allow-running] [--skip-ci] [--outdir DIR] [--dry-run]
 #     --upstream-release  the release follows a new spcl/dace release: bump the minor, not the patch
 #     --allow-running  also take spcl/dace workflows still running on the head (never a failed one)
 #     --outdir DIR     keep the wheel and sdist in DIR (default: a temporary folder)
+#     --skip-ci        release without the CI gate (GitHub Actions down); the notes say CI did not run
 #     --dry-run        gate, next tag, release commit, build + twine check, notes; push and upload nothing
 # A head that already has a release is left alone. Dependents move their pins to the newest PyPI release themselves.
 set -euo pipefail
@@ -24,15 +25,17 @@ UPSTREAM="spcl/dace"
 die() { echo "release_extended.sh: $*" >&2; exit 1; }
 dry=0
 running=0
+skipci=0
 upstream=0
 outdir=""
 while (($#)); do
     case "$1" in
         --dry-run) dry=1 ;;
         --allow-running) running=1 ;;
+        --skip-ci) skipci=1 ;;
         --upstream-release) upstream=1 ;;
         --outdir) outdir="$2"; shift ;;
-        *) echo "usage: $0 [--upstream-release] [--allow-running] [--outdir DIR] [--dry-run]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--upstream-release] [--allow-running] [--skip-ci] [--outdir DIR] [--dry-run]" >&2; exit 2 ;;
     esac
     shift
 done
@@ -64,15 +67,19 @@ done < <(git -C "${src}" tag -l 'extended-v*' | sort -V)
 
 [[ -z "${current}" ]] || { echo "${sha:0:9} is already ${FORK} ${current}, nothing to release"; exit 0; }
 
-runs="$(gh run list -R "${UPSTREAM}" -c "${sha}" -L 100 --json workflowName,status,conclusion)"
-[[ "$(jq length <<<"${runs}")" -gt 0 ]] || die "no ${UPSTREAM} CI run on ${sha:0:9}"
-open="$(jq -r --argjson running "${running}" '.[]
-    | select((.status != "completed" and $running == 0)
-        or (.status == "completed" and .conclusion != "success" and .conclusion != "skipped"))
-    | "  \(.workflowName): \(.status) \(.conclusion)"' <<<"${runs}")"
-[[ -z "${open}" ]] || die "${UPSTREAM} CI on ${sha:0:9} is not green:"$'\n'"${open}"
-unfinished="$(jq '[.[] | select(.status != "completed")] | length' <<<"${runs}")"
-echo "CI: $(jq length <<<"${runs}") ${UPSTREAM} workflows, none failed, ${unfinished} still running"
+if ((skipci)); then
+    echo "CI: gate skipped (--skip-ci); ${UPSTREAM} CI has not run on ${sha:0:9}"
+else
+    runs="$(gh run list -R "${UPSTREAM}" -c "${sha}" -L 100 --json workflowName,status,conclusion)"
+    [[ "$(jq length <<<"${runs}")" -gt 0 ]] || die "no ${UPSTREAM} CI run on ${sha:0:9}"
+    open="$(jq -r --argjson running "${running}" '.[]
+        | select((.status != "completed" and $running == 0)
+            or (.status == "completed" and .conclusion != "success" and .conclusion != "skipped"))
+        | "  \(.workflowName): \(.status) \(.conclusion)"' <<<"${runs}")"
+    [[ -z "${open}" ]] || die "${UPSTREAM} CI on ${sha:0:9} is not green:"$'\n'"${open}"
+    unfinished="$(jq '[.[] | select(.status != "completed")] | length' <<<"${runs}")"
+    echo "CI: $(jq length <<<"${runs}") ${UPSTREAM} workflows, none failed, ${unfinished} still running"
+fi
 
 if [[ -z "${last}" ]]; then
     version="1.0.0"
@@ -140,6 +147,9 @@ notes="${work}/notes.md"
     echo "built on upstream DaCe ${base} (dace-extended ${version%.*}.x follows DaCe ${base}),"
     echo "on PyPI as [\`dace-extended\`](https://pypi.org/project/dace-extended/${version}/). The import name stays \`dace\`."
     echo "The release commit \`${release:0:9}\` changes only the package metadata (name, version, the released commit as \`dace.__commit__\`, Python >=3.12, the alloy extra)."
+    if ((skipci)); then
+        echo "Released without the CI gate: GitHub Actions created no run on \`${sha:0:9}\` (outage)."
+    fi
     echo
     echo '```'
     echo "pip install dace-extended==${version}"
