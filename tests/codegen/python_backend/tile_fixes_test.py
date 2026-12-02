@@ -339,6 +339,31 @@ def test_a_runtime_sized_buffer_of_a_tile_kernel_is_moved_out_of_it():
     assert np.allclose(out.get(), 2 * a @ a.sum(0), rtol=1e-13, atol=0.0)
 
 
+@dace.program
+def rows_reversed_through_buffer(a: dace.float64[R, N], out: dace.float64[R]):
+    for r in dace.map[0:R]:
+        buffer = np.empty(N, dace.float64)
+        for i in dace.map[0:N]:
+            buffer[i] = a[r, i] * 2.0
+        total = 0.0
+        for i in range(N):
+            total += buffer[i] * buffer[N - 1 - i]
+        out[r] = total
+
+
+def test_a_reversed_read_of_a_moved_buffer_steps_along_its_own_dim():
+    """Moved out of the kernel, the buffer gains the program dim in front: the gather that reads it reversed must
+    step its lanes along the buffer's dim, now the second, not the program dim it was named by before."""
+    import cupy
+
+    a, out = np.random.default_rng(12).random((3, 37)), cupy.zeros(3)
+
+    with triton_backend():
+        tile_program_sdfg(rows_reversed_through_buffer).compile()(a=cupy.asarray(a), out=out, R=3, N=37)
+
+    assert np.allclose(out.get(), (4 * a * a[:, ::-1]).sum(1), rtol=1e-13, atol=0.0)
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -351,3 +376,4 @@ if __name__ == "__main__":
     test_a_constant_stored_from_a_staged_register_is_not_broadcast_twice()
     test_a_buffer_only_a_kernel_uses_is_allocated_by_the_host()
     test_a_runtime_sized_buffer_of_a_tile_kernel_is_moved_out_of_it()
+    test_a_reversed_read_of_a_moved_buffer_steps_along_its_own_dim()
