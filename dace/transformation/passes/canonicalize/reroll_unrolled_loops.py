@@ -312,38 +312,33 @@ class RerollUnrolledLoops(ppl.Pass):
     def apply_pass(self, sdfg: dace.SDFG, _: dict[str, Any]) -> int | None:
         """Re-roll every matching unrolled loop in ``sdfg`` and its nested SDFGs."""
         total = 0
-        max_iters = 1 + sum(
-            1
-            for sd in sdfg.all_sdfgs_recursive()
-            for r in sd.all_control_flow_regions(recursive=True)
-            if isinstance(r, LoopRegion)
-        )
+        # The recursive walk enters nested SDFGs, so it visits every loop once.
+        max_iters = 1 + sum(1 for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion))
         for _ in range(max_iters):
             rerolled = 0
-            for sd in sdfg.all_sdfgs_recursive():
-                for cfg in list(sd.all_control_flow_regions(recursive=True)):
-                    if not isinstance(cfg, LoopRegion) or not cfg.loop_variable:
-                        continue
-                    # One stride read per loop
-                    step, undo = unrolled_step(cfg)
-                    if step is None or step < 2:
-                        continue
-                    # The step rewrite rebuilds the bound from the start and the end; a loop without both is left.
-                    if loop_analysis.get_loop_end(cfg) is None or loop_analysis.get_init_assignment(cfg) is None:
-                        if undo is not None:
-                            undo.restore()
-                        continue
-                    if undo is not None and len(cfg.nodes()) > 1:
-                        # Fusing the unscaled body's states cannot be undone, so a copy decides whether any matcher
-                        # accepts the fused body before the real body is fused.
-                        if not self.rerolls_fused_copy(cfg, step):
-                            undo.restore()
-                            continue
-                        fuse_body_states(cfg)
-                    if self.reroll(cfg, step):
-                        rerolled += 1
-                    elif undo is not None:
+            for cfg in list(sdfg.all_control_flow_regions(recursive=True)):
+                if not isinstance(cfg, LoopRegion) or not cfg.loop_variable:
+                    continue
+                # One stride read per loop
+                step, undo = unrolled_step(cfg)
+                if step is None or step < 2:
+                    continue
+                # The step rewrite rebuilds the bound from the start and the end; a loop without both is left.
+                if loop_analysis.get_loop_end(cfg) is None or loop_analysis.get_init_assignment(cfg) is None:
+                    if undo is not None:
                         undo.restore()
+                    continue
+                if undo is not None and len(cfg.nodes()) > 1:
+                    # Fusing the unscaled body's states cannot be undone, so a copy decides whether any matcher
+                    # accepts the fused body before the real body is fused.
+                    if not self.rerolls_fused_copy(cfg, step):
+                        undo.restore()
+                        continue
+                    fuse_body_states(cfg)
+                if self.reroll(cfg, step):
+                    rerolled += 1
+                elif undo is not None:
+                    undo.restore()
             if rerolled == 0:
                 break
             total += rerolled

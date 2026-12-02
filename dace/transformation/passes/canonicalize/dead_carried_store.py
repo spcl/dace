@@ -249,8 +249,7 @@ class DeadCarriedStoreElimination(ppl.Pass):
         count = 0
         for loop in [
             b
-            for g in sdfg.all_sdfgs_recursive()
-            for b in g.all_control_flow_regions(recursive=True)
+            for b in sdfg.all_control_flow_regions(recursive=True)  # enters nested SDFGs: every loop once
             if isinstance(b, LoopRegion)
         ]:
             stride = loop_analysis.get_loop_stride(loop)
