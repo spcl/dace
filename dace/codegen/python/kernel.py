@@ -435,6 +435,16 @@ class KernelAccesses(ast.NodeTransformer):
             return ast.Name(id=name, ctx=node.ctx)
         return ast.parse(self.dialect.load(name, self.offset(node, desc), None, desc.dtype), mode="eval").body
 
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        # ``dace.int64(x)``: the explicit conversion a tasklet spells, which the DSL spells its own way
+        func = node.func
+        is_cast = isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "dace"
+        if not (is_cast and func.attr in dtypes.TYPECLASS_BY_NAME and len(node.args) == 1 and not node.keywords):
+            return node
+        cast = self.dialect.cast(ast.unparse(node.args[0]), dtypes.TYPECLASS_BY_NAME[func.attr])
+        return ast.parse(cast, mode="eval").body
+
     def visit_Assign(self, node: ast.Assign) -> ast.AST:
         node.value = self.visit(node.value)
         found = self.container(node.targets[0]) if len(node.targets) == 1 else None

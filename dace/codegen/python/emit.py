@@ -90,6 +90,24 @@ class Modulos(ast.NodeTransformer):
         return node
 
 
+class MaskedWrites(ast.NodeTransformer):
+    """``out = IT(cond, value)``, the write-only ternary of the vectorizer, is the guarded statement ``if cond: ...``."""
+
+    def visit_Assign(self, node: ast.Assign) -> ast.stmt:
+        call = node.value
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "IT":
+            guarded = ast.Assign(targets=node.targets, value=call.args[1])
+            return ast.If(test=call.args[0], body=[guarded], orelse=[])
+        return node
+
+
+def masked_writes(code: str) -> str:
+    """``code`` with every masked write ``IT(cond, value)`` as a guarded assignment."""
+    if "IT(" not in code:
+        return code
+    return ast.unparse(ast.fix_missing_locations(MaskedWrites().visit(ast.parse(code))))
+
+
 def c_modulo(code: str) -> str:
     """``code`` with C's truncating ``%``, the one every SDFG text means."""
     if "%" not in code:
@@ -487,7 +505,7 @@ class Emitter:
         return f"{name}[{slices(desc, subset)}]"
 
     def body(self, sdfg: SDFG, node: nodes.Tasklet) -> str:
-        return c_modulo(node.code.as_string)
+        return masked_writes(c_modulo(node.code.as_string))
 
     def tasklet(self, sdfg: SDFG, state: SDFGState, node: nodes.Tasklet) -> None:
         body = self.body(sdfg, node)

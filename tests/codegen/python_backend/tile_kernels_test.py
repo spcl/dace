@@ -622,6 +622,50 @@ def test_a_gpu_map_without_tile_ops_runs_one_program_per_iteration(dialect: str)
     assert np.array_equal(out.get(), 2.0 * np.arange(8))
 
 
+def scalar_gpu_map(code: str, dynamic_out: bool = False) -> dace.SDFG:
+    """``out[i] = <code>(a[i])`` as a GPU map the vectorizer never saw, so no tile node is in its body."""
+    sdfg = dace.SDFG("scalar_gpu_map")
+    sdfg.add_array("a", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("out", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    _, _, exit_node = state.add_mapped_tasklet(
+        "scalar",
+        {"i": "0:8"},
+        {"x": dace.Memlet("a[i]")},
+        code,
+        {"o": dace.Memlet("out[i]", dynamic=dynamic_out)},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    return sdfg
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_scalar_kernel_spells_a_dace_dtype_call_as_the_dialect_cast(dialect: str):
+    import cupy
+
+    x = cupy.arange(8, dtype=np.float64) + 0.75
+    out = cupy.zeros(8)
+
+    with tile_backend(dialect):
+        scalar_gpu_map("o = dace.int64(x * 2.0)").compile()(a=x, out=out)
+
+    assert np.array_equal(out.get(), np.floor((np.arange(8) + 0.75) * 2.0))
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_masked_write_in_a_scalar_kernel_leaves_the_other_elements(dialect: str):
+    import cupy
+
+    x = cupy.arange(8, dtype=np.float64)
+    out = cupy.full(8, -1.0)
+
+    with tile_backend(dialect):
+        scalar_gpu_map("o = IT(x > 3.0, x)", dynamic_out=True).compile()(a=x, out=out)
+
+    assert np.array_equal(out.get(), np.where(np.arange(8) > 3, np.arange(8), -1.0))
+
+
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialect: str):
     """``j < i`` gives each lane its own trip count, so the map keeps no tile node and each program runs one row."""
@@ -979,6 +1023,8 @@ if __name__ == "__main__":
         test_a_two_dim_expression_gather_reaches_every_dialect_as_tile_iotas(dialect)
         test_a_two_dim_tile_kernel_masks_an_extent_its_tiles_do_not_divide(dialect)
         test_a_gpu_map_without_tile_ops_runs_one_program_per_iteration(dialect)
+        test_a_scalar_kernel_spells_a_dace_dtype_call_as_the_dialect_cast(dialect)
+        test_a_masked_write_in_a_scalar_kernel_leaves_the_other_elements(dialect)
         test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialect)
     test_a_triton_launch_converts_a_numpy_float32_scalar_to_a_python_number()
     test_symbol_casts_use_each_dialect_type_spelling()
