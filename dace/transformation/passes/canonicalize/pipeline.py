@@ -45,6 +45,7 @@ from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import
 from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseNoOpCast
 from dace.transformation.passes.canonicalize.constant_store_to_logical_reduction import ConstantStoreToLogicalReduction
 from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
+from dace.transformation.passes.canonicalize.dead_overwritten_writes import DeadOverwrittenWrites
 from dace.transformation.passes.canonicalize.distribute_if_into_maps import DistributeIfIntoMaps
 from dace.transformation.passes.canonicalize.distribute_producer_consumer import DistributeProducerConsumerLoop
 from dace.transformation.passes.canonicalize.eliminate_copy_back import EliminateCopyBack
@@ -1083,6 +1084,8 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     # Rows nothing reads (``sink[where(ok, x, n)] += v``, ``sink[0:n]`` read back) lose their fills and stores
     s += [(label, DeadRowElimination())]
     s += [(label, DeadFillElimination())]
+    # Any write the next writes of its state overwrite whole, unread (``tmp[:] = f(a); tmp[1:] = g(a); tmp[0] = c``)
+    s += [(label, ppl.Pipeline([DeadOverwrittenWrites(), DeadDataflowElimination()]))]
     # The fills and copies left are maps from here on, inside parallel maps too, so fusion joins them with their
     # producers and consumers (velocity's per-level accumulators); the cleanup merges the states they leave
     s += [(label, ExpandFillCopy()), (label, StructuralCleanup())]
