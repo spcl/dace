@@ -570,7 +570,9 @@ class Emitter:
         # An empty map launches nothing; cuTile refuses a grid of zero programs
         with self.block(f"if {' and '.join(f'{size} > 0' for size in grid)}:"):
             values = [f"{s}[0]" if s in kernel.values else s for s in symbols]
-            self.line(dialect.launch(name, grid, arrays, values))
+            # A double the dialect narrows as a scalar argument goes to the device as an array of one
+            device = [f"cupy.asarray({a})" if a in kernel.doubles else a for a in arrays]
+            self.line(dialect.launch(name, grid, device, values))
 
     def read(self, sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> str:
         """The value or view an edge brings into a connector."""

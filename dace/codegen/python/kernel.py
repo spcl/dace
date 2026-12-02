@@ -116,6 +116,8 @@ class Dialect:
     functions: dict[str, str] = {}
     #: The indentation of the kernel body: one under the ``def``, more under a launch context.
     body_depth = 1
+    #: Whether a double scalar argument arrives as a single-precision one (Triton types every Python float so).
+    narrows_doubles = False
 
     @property
     def emitter_type(self) -> type["KernelEmitter"]:
@@ -243,7 +245,7 @@ def is_register(desc: data.Data) -> bool:
 class KernelEmitter(Emitter):
     """Writes the kernel of one tile map in a :class:`Dialect`."""
 
-    __slots__ = ("dialect", "arrays", "values")
+    __slots__ = ("dialect", "arrays", "values", "doubles")
 
     def __init__(self, sdfg: SDFG, dialect: Dialect):
         super().__init__(sdfg)
@@ -252,6 +254,8 @@ class KernelEmitter(Emitter):
         self.arrays: set[str] = set()
         #: The host scalars the kernel reads, which it takes by value as a CUDA kernel does.
         self.values: set[str] = set()
+        #: The double host scalars a dialect that narrows them as arguments takes as one-element arrays.
+        self.doubles: set[str] = set()
 
     def line(self, text: str) -> None:
         for part in text.split("\n"):
@@ -281,6 +285,9 @@ class KernelEmitter(Emitter):
                 self.arrays.add(name)
             elif name in written:
                 raise CodegenError(f"Python backend: a tile kernel writes the host scalar {name!r}")
+            elif self.dialect.narrows_doubles and sdfg.arrays[name].dtype == dtypes.float64:
+                self.arrays.add(name)
+                self.doubles.add(name)
             else:
                 self.values.add(name)
         self.depth = self.dialect.body_depth

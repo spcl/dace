@@ -249,11 +249,31 @@ def test_a_four_dim_map_launches_a_grid_of_three_axes():
     assert np.allclose(b.get(), 2.0 * a + 1.0)
 
 
+@dace.program
+def scaled(x: dace.float64[N], alpha: dace.float64, out: dace.float64[N]):
+    out[:] = alpha * x
+
+
+def test_a_double_scalar_reaches_a_kernel_in_double_precision():
+    """Triton types a Python float argument as single precision, so the kernel takes a double by a one-element array."""
+    import cupy
+
+    x = np.random.default_rng(12).random(1000)
+    alpha = 0.1 + 1e-12
+    out = cupy.zeros(1000)
+
+    with triton_backend():
+        tile_program_sdfg(scaled).compile()(x=cupy.asarray(x), alpha=alpha, out=out, N=1000)
+
+    assert np.allclose(out.get(), alpha * x, rtol=1e-14, atol=0.0)
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
     test_a_map_body_of_one_pass_through_array_is_not_nested()
     test_a_symbolic_shift_in_a_kernel_is_the_shift_operator()
     test_a_four_dim_map_launches_a_grid_of_three_axes()
+    test_a_double_scalar_reaches_a_kernel_in_double_precision()
     test_a_constant_stored_from_a_staged_register_is_not_broadcast_twice()
     test_a_buffer_only_a_kernel_uses_is_allocated_by_the_host()

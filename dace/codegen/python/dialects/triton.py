@@ -80,6 +80,7 @@ def is_constant(text: str) -> bool:
 class Triton(Dialect):
     imports = IMPORTS
     decorator = "@triton.jit"
+    narrows_doubles = True
     module = "tl"
     functions = {
         "int_floor": "tile_int_floor",
