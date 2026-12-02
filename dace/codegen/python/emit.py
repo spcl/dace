@@ -72,6 +72,14 @@ Mod = PyMod = FtnModulo = py_mod
 
 Min, Max, Abs = min, max, abs
 sqrt, exp, log, sin, cos, tan = np.sqrt, np.exp, np.log, np.sin, np.cos, np.tan
+left_shift, right_shift, bitwise_and, bitwise_or, bitwise_xor, bitwise_invert = (
+    np.left_shift,
+    np.right_shift,
+    np.bitwise_and,
+    np.bitwise_or,
+    np.bitwise_xor,
+    np.invert,
+)
 inf, nan = math.inf, math.nan
 
 
