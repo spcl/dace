@@ -26,6 +26,7 @@ from dace.libraries.blas.nodes.gemv import Gemv
 from dace.libraries.blas.nodes.ger import Ger
 from dace.libraries.fft.nodes.fft import FFT, IFFT, normalize_fft_axes
 from dace.libraries.linalg.nodes.cholesky import Cholesky
+from dace.libraries.linalg.nodes.eigh import Eigh
 from dace.libraries.linalg.nodes.lu import LU, LUSolve
 from dace.libraries.linalg.nodes.solve import Solve
 from dace.libraries.linalg.nodes.tensordot import TensorDot
@@ -220,6 +221,11 @@ def einsum(o: Operands) -> str:
 def cholesky(o: Operands) -> str:
     factor = f"{o.xp}.linalg.cholesky({o['_a']})"
     return o.store("_b", factor if o.node.lower else f"{factor}.conj().T")
+
+
+def eigh(o: Operands) -> str:
+    code = f"__w, __v = {o.xp}.linalg.eigh({o['_a']}, UPLO={'L' if o.node.lower else 'U'!r})"
+    return "\n".join([code, *(o.store(conn, f"__{conn[1]}") for conn in ("_w", "_v") if conn in o.outputs)])
 
 
 def triangular_solve(o: Operands) -> str:
@@ -512,6 +518,7 @@ for node_type, body in (
     (BatchedMatMul, batched_matmul),
     (Einsum, einsum),
     (Cholesky, cholesky),
+    (Eigh, eigh),
     (Solve, solve),
     (TriangularSolve, triangular_solve),
     (LU, lu),

@@ -16,6 +16,7 @@ from dace.libraries.blas.nodes.einsum import Einsum
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.ger import Ger
 from dace.libraries.fft.nodes.fft import FFT, IFFT
+from dace.libraries.linalg.nodes.eigh import Eigh
 from dace.libraries.linalg.nodes.tensordot import TensorDot
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
@@ -913,6 +914,24 @@ def test_a_half_spectrum_fft_pair_matches_numpy_rfft(storage):
     assert np.allclose(z, x * x.size)
 
 
+# Reproducer: the Python backend refused an Eigh node: "tasklet 'syevd' is CPP, not Python"
+@pytest.mark.parametrize("storage", STORAGES)
+@pytest.mark.parametrize("lower", [True, False])
+def test_an_eigh_reads_the_named_triangle_and_matches_numpy(storage, lower):
+    arrays = {"a": ([6, 6], dace.float64), "w": ([6], dace.float64), "v": ([6, 6], dace.float64)}
+    reads, writes = {"_a": "a[0:6, 0:6]"}, {"_w": "w[0:6]", "_v": "v[0:6, 0:6]"}
+    sdfg = wired_sdfg(Eigh("eigh", lower=lower), arrays, reads, writes, storage)
+    a = rng_matrix(6, 6)
+    # Only the named triangle counts: the other one holds garbage
+    triangle = np.tril(a) if lower else np.triu(a)
+    garbage = np.triu(a, 1) * 100 if lower else np.tril(a, -1) * 100
+    out = run_wired(sdfg, storage, a=triangle + garbage, w=np.zeros(6), v=np.zeros((6, 6)))
+
+    full = triangle + triangle.T - np.diag(np.diag(a))
+    assert np.allclose(out["w"], np.linalg.eigvalsh(full))
+    assert np.allclose(full @ out["v"], out["v"] * out["w"])
+
+
 if __name__ == "__main__":
     test_a_matrix_product_is_one_numpy_matmul()
     test_a_matrix_vector_product_matches_numpy()
@@ -978,3 +997,5 @@ if __name__ == "__main__":
         for axes in [None, [1]]:
             test_a_forward_and_an_inverse_fft_match_numpy(storage, axes)
         test_a_half_spectrum_fft_pair_matches_numpy_rfft(storage)
+        for lower in [True, False]:
+            test_an_eigh_reads_the_named_triangle_and_matches_numpy(storage, lower)
