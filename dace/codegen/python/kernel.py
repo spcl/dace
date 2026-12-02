@@ -58,6 +58,8 @@ HELPER_CALL = re.compile(rf"\b({'|'.join((*HELPERS, *HELPER_ALIASES))})\(")
 #: The lane index ``__l<k>`` of a per-lane expression of a tile node.
 LANE = re.compile(r"__l(\d+)")
 #: A C++ function-style cast, ``double(x)``: the statement casts its result to the output type anyway.
+#: The axes of a kernel launch
+MAX_GRID_AXES = 3
 #: The dtype each sized C type name spells, as ``int64_t`` does ``int64``.
 C_TYPECLASSES = {dtype.ctype: dtype for dtype in dtypes.TYPECLASS_BY_NAME.values() if dtype.ctype.endswith("_t")}
 CPP_CAST = re.compile(r"\b(?:double|float|bool|char|short|int|long|unsigned|u?int(?:8|16|32|64)_t|dace::\w+)\s*\(")
@@ -184,6 +186,11 @@ def scope_tile_ops(state: SDFGState, entry: nodes.MapEntry) -> Iterator[TileOp]:
                     yield nested
 
 
+def tiles(begin, end, step) -> str:
+    """The number of programs a map dim of this range launches."""
+    return f"int_ceil({expr(end - begin + 1)}, {expr(step)})"
+
+
 def holds_tile_ops(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> bool:
     """Whether the scope of ``entry``, nested SDFGs included, holds a BLOCK tile node."""
     groups = {node.group for node in scope_tile_ops(state, entry)}
@@ -279,8 +286,16 @@ class KernelEmitter(Emitter):
             else:
                 self.allocate(name, desc)
         params = list(entry.map.params)
-        for axis, (param, (begin, _, step)) in enumerate(zip(reversed(params), reversed(entry.map.range))):
-            self.line(f"{param} = {expr(begin)} + {self.dialect.program_id(axis)} * {expr(step)}")
+        # A launch has three axes: the outer map dims share the last one, the first of them fastest
+        fused = self.dialect.program_id(MAX_GRID_AXES - 1)
+        for axis, (param, (begin, end, step)) in enumerate(zip(reversed(params), reversed(entry.map.range))):
+            if axis < MAX_GRID_AXES - 1 or len(params) <= MAX_GRID_AXES:
+                self.line(f"{param} = {expr(begin)} + {self.dialect.program_id(axis)} * {expr(step)}")
+            elif axis < len(params) - 1:
+                self.line(f"{param} = {expr(begin)} + ({fused} % {tiles(begin, end, step)}) * {expr(step)}")
+                fused = f"({fused} // {tiles(begin, end, step)})"
+            else:
+                self.line(f"{param} = {expr(begin)} + {fused} * {expr(step)}")
         self.scope(sdfg, state, scope, order, entry)
         names, assigned = self.bindings()
         # The grid is the map range, which a dialect may compute in the kernel

@@ -540,12 +540,17 @@ class Emitter:
 
     def tile_kernel(self, sdfg: SDFG, state: SDFGState, scope: dict, order: list, entry: nodes.MapEntry) -> None:
         """Write the map at ``entry`` as a kernel of the tile dialect and launch it, one program per iteration."""
+        # Avoid import loop
+        from dace.codegen.python.kernel import MAX_GRID_AXES, tiles
+
         dialect = tile_dialect()
         # Labels repeat; the SDFG, state and node ids do not, as the CUDA generator names its kernels
         name = f"kernel_{entry.map.label}_{sdfg.cfg_id}_{state.block_id}_{state.node_id(entry)}"
         kernel = dialect.emitter_type(sdfg, dialect)
         arrays, symbols = kernel.kernel(sdfg, state, scope, order, entry)
-        grid = [f"int_ceil({expr(end - begin + 1)}, {expr(step)})" for begin, end, step in reversed(entry.map.range)]
+        grid = [tiles(begin, end, step) for begin, end, step in reversed(entry.map.range)]
+        if len(grid) > MAX_GRID_AXES:
+            grid[MAX_GRID_AXES - 1 :] = [" * ".join(f"({size})" for size in grid[MAX_GRID_AXES - 1 :])]
         self.kernels.append(dialect.define(name, kernel, arrays, symbols, grid))
         # An empty map launches nothing; cuTile refuses a grid of zero programs
         with self.block(f"if {' and '.join(f'{size} > 0' for size in grid)}:"):
