@@ -210,6 +210,24 @@ def test_the_audit_flags_a_wrong_helper_counter_and_a_mask_that_is_not_there():
     assert loop_comment_check.check(kernel) == []
     (issue,) = loop_comment_check.check(kernel.replace("if (j >= 0) {", "{"))
     assert "'trailing threads masked', but no if tests a thread index" in issue, issue
+    # An atomic in a helper called below a comment line still counts (aliased_connectors' scatter_twice)
+    scatter = (
+        "static inline void add(double* out, int64_t i) {\n"
+        "    #pragma omp atomic update\n"
+        "    out[i] = out[i] + 1.0;\n"
+        "}\n"
+        "void g(double* out) {\n"
+        "    // parallel -- reduction: + into out\n"
+        "    #pragma omp parallel for\n"
+        "    for (int64_t i = 0; i < 4; i += 1) {\n"
+        "        // a note\n"
+        "        add(&out[0], i);\n"
+        "    }\n"
+        "}\n"
+    )
+    assert loop_comment_check.check(scatter) == []
+    (issue,) = loop_comment_check.check(scatter.replace("    #pragma omp atomic update\n", ""))
+    assert "a reduction into out under '#pragma omp parallel for', with no clause or atomic" in issue, issue
 
 
 if __name__ == "__main__":

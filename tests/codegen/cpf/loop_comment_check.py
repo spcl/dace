@@ -302,7 +302,7 @@ def with_callees(body: str, texts: dict[str, str]) -> str:
     pending = [body]
     while pending:
         text = pending.pop()
-        for callee in re.findall(r"\b(\w+)\(", code_part(text)):
+        for callee in re.findall(r"\b(\w+)\(", "\n".join(map(code_part, text.splitlines()))):
             if callee in texts and callee not in seen:
                 seen.add(callee)
                 pending.append(texts[callee])
