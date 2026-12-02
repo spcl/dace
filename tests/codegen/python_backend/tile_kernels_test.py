@@ -667,6 +667,35 @@ def test_a_masked_write_in_a_scalar_kernel_leaves_the_other_elements(dialect: st
 
 
 @pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_scalar_kernel_tasklet_indexes_a_window_of_a_global_array(dialect: str):
+    """An indirection tasklet reads ``tbl[0:16, j]`` as one connector and indexes it, so each program loads one."""
+    import cupy
+
+    sdfg = dace.SDFG("window_gather")
+    sdfg.add_array("tbl", [16, 2], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("ind", [8], dace.int64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("out", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "gather",
+        {"i": "0:8"},
+        {"t": dace.Memlet("tbl[0:16, 1]"), "k": dace.Memlet("ind[i]")},
+        "o = t[k]",
+        {"o": dace.Memlet("out[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    tbl = np.random.default_rng(11).random((16, 2))
+    ind = np.array([3, 0, 15, 7, 7, 1, 9, 12])
+    out = cupy.zeros(8)
+
+    with tile_backend(dialect):
+        sdfg.compile()(tbl=cupy.asarray(tbl), ind=cupy.asarray(ind), out=out)
+
+    assert np.array_equal(out.get(), tbl[ind, 1])
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
 def test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialect: str):
     """``j < i`` gives each lane its own trip count, so the map keeps no tile node and each program runs one row."""
     import cupy
@@ -1023,6 +1052,7 @@ if __name__ == "__main__":
         test_a_two_dim_expression_gather_reaches_every_dialect_as_tile_iotas(dialect)
         test_a_two_dim_tile_kernel_masks_an_extent_its_tiles_do_not_divide(dialect)
         test_a_gpu_map_without_tile_ops_runs_one_program_per_iteration(dialect)
+        test_a_scalar_kernel_tasklet_indexes_a_window_of_a_global_array(dialect)
         test_a_scalar_kernel_spells_a_dace_dtype_call_as_the_dialect_cast(dialect)
         test_a_masked_write_in_a_scalar_kernel_leaves_the_other_elements(dialect)
         test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialect)

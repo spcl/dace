@@ -504,11 +504,11 @@ class Emitter:
             return f"{name}[0]"
         return f"{name}[{slices(desc, subset)}]"
 
-    def body(self, sdfg: SDFG, node: nodes.Tasklet) -> str:
+    def body(self, sdfg: SDFG, state: SDFGState, node: nodes.Tasklet) -> str:
         return masked_writes(c_modulo(node.code.as_string))
 
     def tasklet(self, sdfg: SDFG, state: SDFGState, node: nodes.Tasklet) -> None:
-        body = self.body(sdfg, node)
+        body = self.body(sdfg, state, node)
         used = used_names(body)
         for edge in state.in_edges(node):
             if edge.dst_conn in used and edge.data.data is not None:
