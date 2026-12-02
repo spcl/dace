@@ -3136,7 +3136,8 @@ class PythonOpToSympyConverter(ast.NodeTransformer):
         return self.generic_visit(node)
 
     def _convert_boolop_to_ifexpr(self, node: ast.AST):
-        if isinstance(node, ast.Compare):
+        # SymPy cannot add a ``Not`` either (``run + (not taken)``, a mask summed into a count)
+        if isinstance(node, ast.Compare) or isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             return ast.copy_location(
                 ast.Call(
                     func=ast.Name(id="IfExpr", ctx=ast.Load),
