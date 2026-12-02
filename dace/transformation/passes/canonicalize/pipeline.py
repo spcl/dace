@@ -60,6 +60,7 @@ from dace.transformation.passes.canonicalize.fill_through_copies import FillThro
 from dace.transformation.passes.canonicalize.fold_identity_seed import FoldIdentitySeedIntoReduce
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.forward_copy_maps import ForwardCopyMaps
+from dace.transformation.passes.canonicalize.forward_map_sum_to_element import ForwardMapSumToElement
 from dace.transformation.passes.canonicalize.forward_offset_copies import ForwardOffsetCopies
 from dace.transformation.passes.canonicalize.forward_scalar_accumulator import ForwardScalarAccumulator
 from dace.transformation.passes.canonicalize.forward_store_to_load import ForwardStoreToLoad
@@ -1053,6 +1054,8 @@ def after_fusion_units(lift: bool, lift_copy: bool, target: str) -> list[ppl.Pas
         PruneEmptyConditionalBranches(),
         PatternApplyOnceEverywhere([RedundantArray()]),
         RematerializeDerivedTemporaries(),
+        # A map sum staged in a zero-seeded scalar and added to one element sums into it: the outer map collapses
+        ForwardMapSumToElement(),
         PatternApplyOnceEverywhere([MapCollapse()]),
     ]
     return units

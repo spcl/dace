@@ -70,6 +70,11 @@ def staged_row_sum(A: dace.float64[M, K], C: dace.float64[M]):
         C[i] = acc
 
 
+@dace.program
+def calls_staged_product(A: dace.float64[M, K], B: dace.float64[N, K], C: dace.float64[M, N]):
+    staged_product(A, B, C)
+
+
 def operands(m: int, n: int, k: int, dtype: type) -> tuple[np.ndarray, np.ndarray]:
     rng = np.random.default_rng(0)
     a, b = rng.standard_normal((m, k)), rng.standard_normal((n, k))
@@ -151,6 +156,20 @@ def test_a_plain_row_sum_keeps_its_register_scalar():
     assert "acc" in sdfg.arrays
 
 
+def test_a_staged_product_inside_a_nested_sdfg_forwards():
+    """Reproducer: the pass paired a nested SDFG's loop with its parent's descriptors and raised ``KeyError: 'acc'``
+    (the GPU canonicalization of a map whose body sums in a staged scalar)."""
+    outer = calls_staged_product.to_sdfg(simplify=False)
+    inner = next(n.sdfg for n, parent in outer.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
+    inner.simplify()
+    assert ForwardScalarAccumulator().apply_pass(outer, {}) == 1
+    assert not any(name.startswith("acc") for name in inner.arrays)
+    a, b = operands(5, 4, 3, np.float64)
+    c = np.zeros((5, 4))
+    outer(A=a, B=b, C=c, M=5, N=4, K=3)
+    assert np.allclose(c, a @ b.T)
+
+
 if __name__ == "__main__":
     test_a_product_staged_in_a_scalar_lifts_like_the_direct_spelling()
     test_a_staged_conjugate_overlap_lifts_to_one_einsum()
@@ -159,3 +178,4 @@ if __name__ == "__main__":
     test_an_output_the_loop_reads_keeps_its_staged_sum()
     test_a_staged_sum_read_after_the_copy_stays_staged()
     test_a_plain_row_sum_keeps_its_register_scalar()
+    test_a_staged_product_inside_a_nested_sdfg_forwards()

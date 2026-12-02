@@ -10,17 +10,22 @@ A copy-out that scales the scalar and adds a term ``C[idx] = a * acc + g`` (``a`
 the loop writes) becomes ``acc = c; C[idx] = a * acc + g; for l: C[idx] = C[idx] + a * (A(l) * B(l))``: QE's
 gamma-point overlap ``2 * acc - A[i, 0] * B[j, 0]``.
 
+A zero seed added to the element ``acc = 0; for l: acc = acc + A(l) * B(l); C[idx] = C[idx] + acc`` becomes
+``for l: C[idx] = C[idx] + A(l) * B(l)``: the copy-out is the identity on ``C[idx]``, so neither a fill nor a
+staged update stays behind.
+
 The rewrite keeps every value: ``acc`` is a transient scalar that only the three blocks touch, the loop never
 accesses ``C``, ``idx`` reads nothing the loop assigns, and ``acc`` and ``C`` share a dtype, so the loop leaves the
 same value in ``C[idx]`` (``c`` when it runs no trip).
 """
 
+import ast
 import copy
 from typing import Any
 
 import sympy
 
-from dace import SDFG, InterstateEdge, Memlet, data, subsets, symbolic
+from dace import SDFG, InterstateEdge, Memlet, data, dtypes, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState
@@ -141,6 +146,36 @@ def affine_out(sdfg: SDFG, state: SDFGState, scalar: str) -> tuple[str, subsets.
     if not slope.is_Number or slope == 0 or sympy.expand(value - slope * ACC).has(ACC):
         return None
     return target, edge.data.subset, slope
+
+
+def stores_zero(state: SDFGState) -> bool:
+    """Whether the one tasklet of the constant store ``state`` writes 0."""
+    tasklet = next(n for n in state.nodes() if isinstance(n, nodes.Tasklet))
+    code = tasklet.code.code if tasklet.code.language == dtypes.Language.Python else []
+    if len(code) != 1 or not isinstance(code[0], ast.Assign):
+        return False
+    try:
+        return ast.literal_eval(code[0].value) == 0
+    except ValueError:
+        return False
+
+
+def adds_to_itself(sdfg: SDFG, state: SDFGState, scalar: str) -> bool:
+    """Whether ``state`` is ``C[e] = C[e] + scalar``: it reads one element, the one it writes, and adds the scalar to
+    it through copies and scalar temporaries."""
+    sinks = [n for n in state.data_nodes() if state.out_degree(n) == 0]
+    reads = [n for n in state.data_nodes() if state.in_degree(n) == 0 and n.data != scalar]
+    if len(sinks) != 1 or state.in_degree(sinks[0]) != 1 or len(reads) != 1 or reads[0].data != sinks[0].data:
+        return False
+    write = state.in_edges(sinks[0])[0]
+    if state.out_degree(reads[0]) != 1 or state.out_edges(reads[0])[0].data.src_subset != write.data.subset:
+        return False
+    tasklets = [n for n in state.nodes() if isinstance(n, nodes.Tasklet)]
+    if sum(not is_copy_tasklet(t) for t in tasklets) != 1:
+        return False  # one sum, the rest copies: a leaf is the element itself
+    leaves: list[sympy.Symbol] = []
+    value = value_of(sdfg, state, write, scalar, leaves)
+    return value is not None and len(leaves) == 1 and sympy.expand(value - ACC - leaves[0]) == 0
 
 
 def scale_terms(state: SDFGState, scalar: str, slope: sympy.Basic) -> None:
@@ -272,9 +307,9 @@ class ForwardScalarAccumulator(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         forwarded = 0
-        for sd in sdfg.all_sdfgs_recursive():
-            for loop in [r for r in sd.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]:
-                forwarded += self.forward(sd, loop)
+        # The recursive walk enters nested SDFGs: each loop reads the descriptors of its own SDFG.
+        for loop in [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]:
+            forwarded += self.forward(loop.sdfg, loop)
         return forwarded or None
 
     def forward(self, sdfg: SDFG, loop: LoopRegion) -> int:
@@ -316,6 +351,15 @@ class ForwardScalarAccumulator(ppl.Pass):
             return 0  # the element moves with the loop
         if sdfg.arrays[scalar].dtype != sdfg.arrays[target].dtype:
             return 0  # a narrower or wider accumulator rounds differently
+        if slope == 1 and stores_zero(init) and adds_to_itself(sdfg, out, scalar):
+            # ``acc = 0; loop; C[e] = C[e] + acc``: the loop adds its terms to ``C[e]`` itself, nothing to fill
+            for state in body:
+                retarget(state, scalar, target, element)
+            init.remove_nodes_from(list(init.nodes()))
+            out.remove_nodes_from(list(out.nodes()))
+            if not any(n.data == scalar for s in sdfg.states() for n in s.data_nodes()):
+                sdfg.remove_data(scalar, validate=False)
+            return 1
         if slope is not None:
             return self.forward_affine(region, init, loop, out, body, scalar, target, element, slope)
         for state in (init, *body):
