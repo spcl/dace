@@ -7,7 +7,8 @@ from dace.codegen.cpf import render
 from dace.cpf_lowering import LoopClass, Reason
 from dace.sdfg.state import LoopRegion
 from tests.codegen.cpf import loop_comment_check
-from tests.codegen.cpf.test_loop_comment_fixes_2 import comment_above
+from tests.codegen.cpf.conftest import render_gpu
+from tests.codegen.cpf.test_loop_comment_fixes_2 import comment_above, spmv
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -59,6 +60,30 @@ def test_a_loop_in_a_thread_team_says_every_thread_runs_it():
     assert loop_comment_check.check(code) == []
 
 
+def test_a_thread_block_that_fills_its_block_claims_no_masked_threads():
+    """SpMV: the block tile ``int j = threadIdx.x`` runs exactly the block's 256 lanes, so no guard masks a
+    thread, yet its line said ``trailing threads masked``; a thread-block map shorter than its block keeps it."""
+    device = render_gpu(spmv, "cpf_audit_spmv_lanes", "cuda").device_code
+    (block,) = comment_above(device, "int j = threadIdx.x")
+    assert block.endswith("thread block: one iteration per thread"), block
+    assert loop_comment_check.check(device) == []
+    device = render_gpu(rows, "cpf_audit_rows_lanes", "cuda").device_code
+    masked = [line for line in device.splitlines() if "thread block: one iteration per thread" in line]
+    assert masked and all(line.endswith(", trailing threads masked") for line in masked), device
+    assert loop_comment_check.check(device) == []
+
+
+@dace.program
+def rows(a: dace.float64[N, M], b: dace.float64[N, M], w: dace.float64[M]):
+    for i in dace.map[0:N]:
+        for t in range(3):
+            acc = 0.0
+            for j in range(M):
+                acc += a[i, j] * w[j]
+            for j in range(M):
+                b[i, j] = b[i, j] + acc * a[i, j]
+
+
 def test_the_audit_flags_a_wrong_helper_counter_and_a_mask_that_is_not_there():
     """The checker itself: it finds the two wrong claims these fixes removed."""
     helper = (
@@ -96,4 +121,5 @@ def test_the_audit_flags_a_wrong_helper_counter_and_a_mask_that_is_not_there():
 if __name__ == "__main__":
     test_a_loop_in_a_helper_names_the_counter_the_helper_receives()
     test_a_loop_in_a_thread_team_says_every_thread_runs_it()
+    test_a_thread_block_that_fills_its_block_claims_no_masked_threads()
     test_the_audit_flags_a_wrong_helper_counter_and_a_mask_that_is_not_there()

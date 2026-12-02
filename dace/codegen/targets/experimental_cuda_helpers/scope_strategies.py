@@ -212,11 +212,12 @@ def block_fold_note(
     return "; ".join(dict.fromkeys(folds))
 
 
-def kernel_hint(state: SDFGState, entry: nodes.MapEntry, block_dims: list, fold: str = "") -> str:
+def kernel_hint(state: SDFGState, entry: nodes.MapEntry, block_dims: list, fold: str = "", masked: bool = True) -> str:
     """The comment of a kernel: ONE class line, the class and reason of the loop the kernel runs (the program loop's
     own line when the kernel map carries it, else the line its accesses give it, a reduction where it accumulates),
     then how the launch grid maps that loop's iterations to threads, then ``fold`` (:func:`block_fold_note`). A pass
-    that shaped the kernel (grid-stride) wrote the mapping itself."""
+    that shaped the kernel (grid-stride) wrote the mapping itself. ``masked``: whether a per-thread kernel guards the
+    threads past its range."""
     first, notes = class_line_and_notes(entry.specialization_hint)
     tail = f"; {fold}" if fold else ""
     if cpf_lowering.KERNEL_MAPPING in first:
@@ -243,12 +244,12 @@ def kernel_hint(state: SDFGState, entry: nodes.MapEntry, block_dims: list, fold:
     elif block is not None:
         mapping = (
             f"one GPU thread per iteration of {', '.join(block.map.params)} (the launch grid), {threads} per "
-            "thread block, trailing threads masked"
+            f"thread block{TRAILING_MASKED if masks_trailing_threads(block.map, block_dims) else ''}"
         )
     else:
         mapping = (
             f"one GPU thread per iteration of {', '.join(entry.map.params)} (the launch grid), blocks of {threads} "
-            "threads, trailing threads masked"
+            f"threads{TRAILING_MASKED if masked else ''}"
         )
     return "\n".join(filter(None, (f"{first}{cpf_lowering.KERNEL_MAPPING}{mapping}{tail}", notes)))
 
@@ -267,17 +268,34 @@ def threads_inside(state: SDFGState, entry: nodes.MapEntry) -> bool:
 
 
 #: How a thread-block map spreads its iterations, appended to the class line of the program loop it runs.
-THREAD_BLOCK_MAPPING = "one iteration per thread, trailing threads masked"
+THREAD_BLOCK_MAPPING = "one iteration per thread"
+#: What a mapping adds when an ``if`` skips the threads past the loop's range.
+TRAILING_MASKED = ", trailing threads masked"
 
 
-def thread_block_hint(entry: nodes.MapEntry) -> str:
+def exact_block_dim(start, end, step, block_dim) -> bool:
+    """Whether a thread-block map dimension ``start:end+1:step`` takes exactly the ``block_dim`` threads of its block
+    dimension, so no thread falls past its end and no guard masks one."""
+    return start + block_dim * step - 1 == end
+
+
+def masks_trailing_threads(scope_map: nodes.Map, block_dims: list) -> bool:
+    """Whether the thread-block map ``scope_map`` guards the threads past its range, as
+    :meth:`ThreadBlockScopeGenerator.generate` emits the guard."""
+    map_range = subsets.Range(scope_map.range[::-1])
+    bounds = zip(map_range.min_element(), map_range.max_element(), map_range, block_dims)
+    return len(map_range) > 3 or not all(exact_block_dim(lo, hi, rng[2], dim) for lo, hi, rng, dim in bounds)
+
+
+def thread_block_hint(entry: nodes.MapEntry, block_dims: list) -> str:
     """The comment of a thread-block map: ONE class line, the class and reason of the program loop it runs when it
     carries one, then how its threads share that loop out."""
     first, notes = class_line_and_notes(entry.specialization_hint)
+    mapping = THREAD_BLOCK_MAPPING + (TRAILING_MASKED if masks_trailing_threads(entry.map, block_dims) else "")
     if first:
-        first = f"{first}{cpf_lowering.THREAD_BLOCK_MAPPING}{THREAD_BLOCK_MAPPING}"
+        first = f"{first}{cpf_lowering.THREAD_BLOCK_MAPPING}{mapping}"
     else:
-        first = f"{LoopClass.PARALLEL.prefix}{Reason.THREAD_BLOCK.value}: {THREAD_BLOCK_MAPPING}"
+        first = f"{LoopClass.PARALLEL.prefix}{Reason.THREAD_BLOCK.value}: {mapping}"
     return "\n".join(filter(None, (first, notes)))
 
 
@@ -293,7 +311,11 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
             return
         state, spec = cfg.state(state_id), self._current_kernel_spec
         fold = block_fold_note(cfg.sdfg, state, node, spec.block_dims, spec.per_thread, self.codegen._frame)
-        hint = cpf_lowering.hint_comment(kernel_hint(state, node, spec.block_dims, fold))
+        masked = any(
+            " < " in condition
+            for condition in kernel_grid_conditions(node.map, spec.block_dims, spec.chiplets, spec.grid_folded)
+        )
+        hint = cpf_lowering.hint_comment(kernel_hint(state, node, spec.block_dims, fold, masked))
         if hint:
             callsite_stream.write(hint.rstrip("\n"), cfg, state_id, node)
 
@@ -432,7 +454,7 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
         self, node: nodes.MapEntry, cfg: ControlFlowRegion, state_id: int, callsite_stream: CodeIOStream
     ):
         """Explain the thread block ahead of it in a CPF rendering (:func:`thread_block_hint`)."""
-        hint = cpf_lowering.hint_comment(thread_block_hint(node))
+        hint = cpf_lowering.hint_comment(thread_block_hint(node, self._current_kernel_spec.block_dims))
         if hint:
             callsite_stream.write(hint.rstrip("\n"), cfg, state_id, node)
 
@@ -491,10 +513,7 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
                     condition += f"{var_name} >= {sym2cpp(start)}"
 
                 # Special case: block size is exactly the range of the map (0:b)
-                if dim >= 3:
-                    skipcond = False
-                else:
-                    skipcond = symbolic_index_bounds[dim].subs({symbolic_indices[dim]: start}) == end
+                skipcond = dim < 3 and exact_block_dim(start, end, map_range[dim][2], kernel_block_dims[dim])
 
                 if dim >= 3 or (not skipcond and (symbolic_index_bounds[dim] < end) != True):
                     if len(condition) > 0:
