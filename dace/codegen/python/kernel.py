@@ -330,11 +330,7 @@ class KernelEmitter(Emitter):
             raise CodegenError(f"Python backend: tasklet {node.label!r} is {node.language.name}, not Python")
         # A connector over several elements of a global array is a window the body indexes: a gather or an
         # indirection. Its subscripts are loads of the array.
-        windows = {
-            e.dst_conn: (e.data.data, e.data.subset)
-            for e in state.in_edges(node)
-            if self.is_window(sdfg, e)
-        }
+        windows = {e.dst_conn: (e.data.data, e.data.subset) for e in state.in_edges(node) if self.is_window(sdfg, e)}
         # An inlined connector reads its array in the body, which the kernel spells as the dialect does
         return self.accesses(sdfg, super().body(sdfg, state, node), windows)
 
