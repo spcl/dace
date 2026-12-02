@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 from dace import cpf_lowering, dtypes, properties
 from dace.codegen.common import unparse_interstate_edge
 from dace.codegen.prettycode import CodeIOStream
-from dace.sdfg import nodes
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.graph import Edge
 from dace.sdfg.sdfg import SDFG, InterstateEdge
@@ -116,21 +115,13 @@ def nested_loop_hint(loop: LoopRegion) -> str | None:
         or cpf_lowering.SPREAD_OVER_THREADS in first
     ):
         return text
-    parallel = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent, *dtypes.GPU_SCHEDULES)
-    sdfg = loop.sdfg
-    while sdfg.parent_nsdfg_node is not None:
-        state = sdfg.parent
-        scope = state.entry_node(sdfg.parent_nsdfg_node)
-        while scope is not None:
-            if isinstance(scope, nodes.MapEntry) and scope.map.schedule in parallel:
-                if scope.map.schedule in dtypes.GPU_SCHEDULES:
-                    reason = f"inside GPU kernel loop {scope.map.params[0]}: each thread runs these iterations in order"
-                else:
-                    reason = f"inside parallel loop {scope.map.params[0]}"
-                return f"{first}{cpf_lowering.NOT_PARALLELIZED}{reason}{newline}{notes}"
-            scope = state.entry_node(scope)
-        sdfg = sdfg.parent_sdfg
-    return text
+    # Avoid import loop
+    from dace.codegen.targets.experimental_cpu import enclosing_parallel_map, nested_reason
+
+    found = enclosing_parallel_map(loop.sdfg, None, None)
+    if found is None:
+        return text
+    return f"{first}{cpf_lowering.NOT_PARALLELIZED}{nested_reason(*found)}{newline}{notes}"
 
 
 def _loop_region_to_code(

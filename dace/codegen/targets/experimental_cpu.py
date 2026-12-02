@@ -131,21 +131,42 @@ THREAD_ZERO_NOWAIT = (
 )
 
 
-def enclosing_parallel_map(sdfg: SDFG, state: SDFGState, node: nodes.MapEntry) -> nodes.MapEntry | None:
+def enclosing_parallel_map(
+    sdfg: SDFG, state: SDFGState | None, node: nodes.Node | None
+) -> tuple[nodes.MapEntry, str] | None:
     """The nearest map around ``node`` that runs in parallel (a thread team's loop, a GPU kernel or thread-level map),
-    looking through the nested SDFGs that hold it; ``None`` if there is none."""
+    looking through the nested SDFGs that hold it (from ``sdfg``'s own holder when ``state`` is ``None``), and the name
+    its counter has where ``node`` is: the symbol each nested SDFG on the way maps it to, "" when one maps it to none
+    (the helper function of that SDFG has no such name); ``None`` if there is none."""
     parallel = (dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent, *dtypes.GPU_SCHEDULES)
-    scope: nodes.Node | None = node
+    scope = state.entry_node(node) if state is not None else None
+    holders: list[nodes.NestedSDFG] = []
     while True:
-        scope = state.entry_node(scope)
         while scope is None:
             holder = sdfg.parent_nsdfg_node
             if holder is None:
                 return None
+            holders.append(holder)
             state, sdfg = sdfg.parent, sdfg.parent_sdfg
             scope = state.entry_node(holder)
         if isinstance(scope, nodes.MapEntry) and scope.map.schedule in parallel:
-            return scope
+            name = scope.map.params[0]
+            for holder in reversed(holders):
+                name = next((inner for inner, outer in holder.symbol_mapping.items() if str(outer) == name), "")
+            return scope, name
+        scope = state.entry_node(scope)
+
+
+def nested_reason(outer: nodes.MapEntry, name: str) -> str:
+    """Why a loop inside the parallel map ``outer``, whose counter is called ``name`` there
+    (:func:`enclosing_parallel_map`), runs in order: a thread team runs its body on every thread, and a map
+    counter the loop's function does not have is named as the calling function's."""
+    if outer.map.schedule == dtypes.ScheduleType.CPU_Persistent:
+        return "inside a thread team: each thread of the team runs these iterations in order"
+    where = name or f"{outer.map.params[0]} of the calling function"
+    if outer.map.schedule in dtypes.GPU_SCHEDULES:
+        return f"inside GPU kernel loop {where}: each thread runs these iterations in order"
+    return f"{NESTED_REASON} {where}"
 
 
 def map_hint(node: nodes.MapEntry) -> str:
@@ -571,12 +592,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         ):
             return text
         note = cpf_lowering.VECTORIZED_ONLY if simd else cpf_lowering.NOT_PARALLELIZED
-        outer = enclosing_parallel_map(sdfg, state, node)
+        found = enclosing_parallel_map(sdfg, state, node)
         if cpf_lowering.NOT_PARALLELIZED in first:
-            if outer is not None and first.endswith(NESTED_REASON):
-                first = f"{first} {outer.map.params[0]}"
+            if found is not None and first.endswith(NESTED_REASON):
+                first = first.removesuffix(NESTED_REASON) + nested_reason(*found)
             return f"{first.replace(cpf_lowering.NOT_PARALLELIZED, note)}{newline}{notes}"
-        if outer is None:
+        if found is None:
             if state.entry_node(node) is None and any(
                 isinstance(child, nodes.MapEntry) and child.map.schedule == dtypes.ScheduleType.CPU_Multicore
                 for child in state.scope_children()[node]
@@ -584,10 +605,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 reason = "generated as sequential (small dimension): the loop inside it shares out the threads"
             else:
                 reason = "generated as sequential: no thread pragma or kernel was chosen for it"
-        elif outer.map.schedule in dtypes.GPU_SCHEDULES:
-            reason = f"inside GPU kernel loop {outer.map.params[0]}: each thread runs these iterations in order"
         else:
-            reason = f"{NESTED_REASON} {outer.map.params[0]}"
+            reason = nested_reason(*found)
         return f"{first}{note}{reason}{newline}{notes}"
 
     def thread_zero_block(self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry) -> bool:
