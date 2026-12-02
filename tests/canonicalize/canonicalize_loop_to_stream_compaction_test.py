@@ -69,8 +69,11 @@ def omp_parallel_for(sdfg: dace.SDFG) -> int:
 
 
 def nest_claimed(sdfg: dace.SDFG, levels: int) -> bool:
-    """True iff ``mask`` carries one dimension per nest level -- the whole-nest claim."""
-    return any(len(sdfg.arrays[name].shape) == levels for name in sdfg.arrays if name.startswith(MASK_PREFIX))
+    """True iff ``mask`` carries one dimension per outer level of the nest and no phase re-enters under a loop --
+    the whole-nest claim; the innermost level is walked in order per outer iteration."""
+    dims = max(1, levels - 1)
+    shaped = any(len(sdfg.arrays[name].shape) == dims for name in sdfg.arrays if name.startswith(MASK_PREFIX))
+    return shaped and not phases_under_a_loop(sdfg)
 
 
 def phases_under_a_loop(sdfg: dace.SDFG) -> bool:
@@ -229,10 +232,11 @@ def test_s342_cursor_on_the_read_side():
 def test_s343_lifts_the_whole_nest():
     """The cursor is carried across BOTH levels, so the nest is claimed whole.
 
-    ``mask`` / ``rank`` carry one dimension per level and nothing re-enters a phase, so the
+    ``mask`` / ``rank`` carry one dimension per outer level and nothing re-enters a phase, so the
     kernel costs three passes instead of three per outer iteration -- and the extents stay
     SYMBOLIC, which the per-level shape is what buys: a linearized ``mask[M*i + j]`` would
     leave ``LoopToMap`` unable to prove ``|M| >= 1`` and refuse both the probe and phase 1.
+    The innermost level is walked in order per outer iteration, so no buffer spans the whole nest.
     """
     sdfg = build(s343_kernel)
     assert lifted(sdfg)
@@ -275,16 +279,15 @@ def test_s343_static_extents_lift_the_whole_nest():
     ``total`` is a ``Reduce`` over the shaped mask, so the cursor the nest leaves behind counts
     every taken iteration of BOTH levels.
 
-    A literal extent is also a size the CPU specialization reads, and the two phases land on opposite sides of
-    small: the mask phase is the 24x24 nest (576 iterations) and the scatter phase the 24-iteration cursor sweep,
-    so exactly one of them keeps a parallel region.
+    A literal extent is also a size the CPU specialization reads: both phases map over the 24-iteration outer level
+    (the innermost level runs in order inside each), below small, so neither keeps a parallel region.
     """
     sdfg = build(s343_static_kernel)
     assert lifted(sdfg)
     assert nest_claimed(sdfg, 2)
     assert not phases_under_a_loop(sdfg)
     assert num_maps(sdfg) >= 2
-    assert omp_parallel_for(build(s343_static_kernel)) == 1
+    assert omp_parallel_for(build(s343_static_kernel)) == 0
 
     rng = np.random.default_rng(3431)
     for scale in (1.0, -1.0, 0.25):

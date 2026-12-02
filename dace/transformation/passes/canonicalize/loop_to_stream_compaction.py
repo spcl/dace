@@ -43,7 +43,8 @@ COUNT_DTYPE = dtypes.int64
 NARROW_COUNT_DTYPE = dtypes.int32
 NARROW_COUNT_LIMIT = 2**31 - 1
 
-#: Element type of the predicate mask.
+#: Element type of the predicate mask of a single loop; a nest's mask counts the inner loop's taken iterations at the
+#: rank's width.
 MASK_DTYPE = dtypes.int8
 
 
@@ -576,9 +577,12 @@ class LoopToStreamCompaction(ppl.Pass):
         # Read before anything is added: the phase copies rename each level's iterator, and a
         # rename must carry the dtype the ORIGINAL level declares, level by level.
         iterator_dtypes = [self.iterator_dtype(level.loop, sdfg, resolver) for level in m.levels]
-        shape = self.rank_shape(m)
+        # A nest's buffers span its outer levels only: an iteration space-long mask (dbcsr's block pairs) outgrows
+        # the device; each outer iteration walks the innermost level in order from its own rank.
+        shape = self.rank_shape(m)[: max(1, len(m.levels) - 1)]
+        mask_dtype = count_dtype if len(m.levels) > 1 else MASK_DTYPE
         targets = frozenset(self.cursor_accesses(root, m.cursor, sdfg)[0])
-        mask_name, _ = sdfg.add_array(MASK_PREFIX + root.label, shape, MASK_DTYPE, transient=True, find_new_name=True)
+        mask_name = sdfg.add_array(MASK_PREFIX + root.label, shape, mask_dtype, transient=True, find_new_name=True)[0]
         idx_name, _ = sdfg.add_array(IDX_PREFIX + root.label, shape, count_dtype, transient=True, find_new_name=True)
         total_name, _ = sdfg.add_scalar(TOTAL_PREFIX + root.label, count_dtype, transient=True, find_new_name=True)
         base_sym = BASE_PREFIX + root.label
@@ -675,9 +679,24 @@ class LoopToStreamCompaction(ppl.Pass):
         for block in [b for b in inner.nodes() if b is not store and self.reaches(inner, guard, b)]:
             inner.remove_node(block)
         index = self.nest_index(m.levels, loops, iterator_dtypes)
-        tasklet = store.add_tasklet(root.label + "_mask", {}, {"__out"}, f"__out = ({cond_str})")
-        write = store.add_write(mask_name)
-        store.add_edge(tasklet, "__out", write, None, mm.Memlet(data=mask_name, subset=self.point_subset(index)))
+        if len(loops) == 1:
+            tasklet = store.add_tasklet(root.label + "_mask", {}, {"__out"}, f"__out = ({cond_str})")
+            write = store.add_write(mask_name)
+            store.add_edge(tasklet, "__out", write, None, mm.Memlet(data=mask_name, subset=self.point_subset(index)))
+            return
+        # A nest's mask counts the innermost level's taken iterations, from zero on entry to that level.
+        point = self.point_subset(index[:-1])
+        outer = loops[-2]
+        zero = outer.add_state_before(inner, root.label + "_zero", is_start_block=outer.start_block is inner)
+        init = zero.add_tasklet(root.label + "_zero", {}, {"__out"}, "__out = 0")
+        zero.add_edge(
+            init, "__out", zero.add_write(mask_name), None, mm.Memlet(data=mask_name, subset=copy.deepcopy(point))
+        )
+        tasklet = store.add_tasklet(root.label + "_mask", {"__in"}, {"__out"}, f"__out = __in + ({cond_str})")
+        store.add_edge(
+            store.add_read(mask_name), None, tasklet, "__in", mm.Memlet(data=mask_name, subset=copy.deepcopy(point))
+        )
+        store.add_edge(tasklet, "__out", store.add_write(mask_name), None, mm.Memlet(data=mask_name, subset=point))
 
     def build_scatter_loop(
         self,
@@ -687,19 +706,20 @@ class LoopToStreamCompaction(ppl.Pass):
         base_sym: str,
         iterator_dtypes: list[dtypes.typeclass],
     ) -> None:
-        """Phase 3: the nest verbatim, with the cursor rebound from the scan on the guard's in-edge."""
+        """Phase 3: the nest verbatim, with the cursor rebound from the scan on the guard's in-edge; in a nest, on the
+        innermost loop's in-edge, which the guard's own bump then carries through that loop."""
         loops, guard = self.clone_path(m, root)
         for loop, dtype in zip(loops, iterator_dtypes):
             self.rename_iterator(loop, m.sdfg, loop.label, dtype)
-        inner = loops[-1]
+        inner, target = (loops[-1], guard) if len(loops) == 1 else (loops[-2], loops[-1])
         # An interstate assignment IS text
-        index = ", ".join(symbolic.symstr(comp) for comp in self.nest_index(m.levels, loops, iterator_dtypes))
-        binding = f"({base_sym}) + ({symbolic.symstr(m.step)}) * {idx_name}[{index}]"
-        edges = inner.in_edges(guard)
+        index = self.nest_index(m.levels, loops, iterator_dtypes)[: max(1, len(loops) - 1)]
+        binding = f"({base_sym}) + ({symbolic.symstr(m.step)}) * {idx_name}[{', '.join(map(symbolic.symstr, index))}]"
+        edges = inner.in_edges(target)
         if not edges:
             # No preamble: the guard is the body's first block, so there is no edge to bind on.
             bind = inner.add_state(root.label + "_bind", is_start_block=True)
-            inner.add_edge(bind, guard, dace.InterstateEdge(assignments={m.cursor: binding}))
+            inner.add_edge(bind, target, dace.InterstateEdge(assignments={m.cursor: binding}))
             return
         for edge in edges:
             edge.data.assignments[m.cursor] = binding
