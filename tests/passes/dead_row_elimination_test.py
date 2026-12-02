@@ -325,6 +325,30 @@ def test_a_column_the_nest_reads_keeps_its_stores():
     assert np.allclose(b, np.where(a > 0, 6 * a, -a) + 1)
 
 
+@dace.program
+def nest_reads_one_column(a: dace.float64[N, 4], b: dace.float64[N]):
+    t = np.empty((N, 4))
+    for i in dace.map[0:N]:
+        for j in range(4):
+            t[i, j] = a[i, j] * (j + 1)
+    b[:] = t[:, 2]
+
+
+def test_a_collapsed_nest_runs_over_the_read_column_alone():
+    """Reproducer: the row rule ran before fusion and collapse, when ``t[i, j]`` was a loop inside a map; the
+    collapsed map then computed all four columns of ``t`` though only ``t[:, 2]`` is read."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = nest_reads_one_column.to_sdfg()
+    canonicalize(sdfg)
+    entries = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert sum(entry.map.range.num_elements() for entry in entries) == N, [e.map.range for e in entries]
+    a = np.random.default_rng(0).random((6, 4))
+    b = np.zeros(6)
+    sdfg(a=a, b=b, N=6)
+    assert np.allclose(b, a[:, 2] * 3)
+
+
 if __name__ == "__main__":
     test_a_dump_row_nobody_reads_loses_its_fill_and_its_stores()
     test_a_dump_row_that_is_read_keeps_its_writes()
@@ -339,3 +363,4 @@ if __name__ == "__main__":
     test_a_store_state_at_two_rows_is_left_unguarded()
     test_a_dead_column_a_nested_branch_stores_goes()
     test_a_column_the_nest_reads_keeps_its_stores()
+    test_a_collapsed_nest_runs_over_the_read_column_alone()

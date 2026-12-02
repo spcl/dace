@@ -1122,6 +1122,8 @@ def finish() -> Stages:
         # The terminal inlining and the folds above leave nests perfect that fusion saw imperfect (a selecting map
         # merged under its condition's prep)
         (FINISH, PatternApplyOnceEverywhere([MapCollapse()])),
+        # Collapsed, a nest writing whole rows nothing reads is one map whose row axis shrinks
+        (FINISH, DeadRowElimination()),
         # A map axis its body only runs where it equals a loaded value is that value (QE's ``ityp[na] == nt``)
         (FINISH, EqualityGuardedAxisToIndex()),
         # Before the last array clean-up: the folds above give every reader of an element its own read
