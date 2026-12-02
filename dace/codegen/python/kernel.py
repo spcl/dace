@@ -11,6 +11,7 @@ import ast
 import re
 import textwrap
 from collections.abc import Iterator
+from collections.abc import Set as AbstractSet
 from typing import NamedTuple
 
 from dace import SDFG, data, dtypes, symbolic
@@ -267,7 +268,7 @@ class KernelEmitter(Emitter):
 
     def accesses(self, sdfg: SDFG, code: str, windows: dict | None = None) -> str:
         """``code`` with its global elements read and written by the loads and stores of the dialect."""
-        tree = KernelAccesses(sdfg, self.dialect, windows or {}, self.values).visit(ast.parse(code))
+        tree = KernelAccesses(sdfg, self.dialect, self.values, windows or {}).visit(ast.parse(code))
         return ast.unparse(ast.fix_missing_locations(tree))
 
     def allocate(self, name: str, desc: data.Data) -> None:
@@ -487,8 +488,10 @@ def element_at(desc: data.Data, indices: list[str]) -> Element:
 class KernelAccesses(ast.NodeTransformer):
     """A tasklet body in a kernel: a register scalar is a value, a global element is a dialect load or store."""
 
-    def __init__(self, sdfg: SDFG, dialect: Dialect, windows: dict, values: set[str] = frozenset()):
-        self.sdfg, self.dialect, self.windows, self.values = sdfg, dialect, windows, values
+    def __init__(
+        self, sdfg: SDFG, dialect: Dialect, values: AbstractSet[str] = frozenset(), windows: dict | None = None
+    ):
+        self.sdfg, self.dialect, self.values, self.windows = sdfg, dialect, values, windows or {}
 
     def container(self, node: ast.AST) -> tuple[str, data.Data] | None:
         if not (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)):
@@ -544,16 +547,6 @@ class KernelAccesses(ast.NodeTransformer):
             return ast.Name(id=name, ctx=node.ctx)
         return ast.parse(self.dialect.load(name, self.offset(node, desc), None, desc.dtype), mode="eval").body
 
-    def visit_Call(self, node: ast.Call) -> ast.AST:
-        self.generic_visit(node)
-        # ``dace.int64(x)``: the explicit conversion a tasklet spells, which the DSL spells its own way
-        func = node.func
-        is_cast = isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "dace"
-        if not (is_cast and func.attr in dtypes.TYPECLASS_BY_NAME and len(node.args) == 1 and not node.keywords):
-            return node
-        cast = self.dialect.cast(ast.unparse(node.args[0]), dtypes.TYPECLASS_BY_NAME[func.attr])
-        return ast.parse(cast, mode="eval").body
-
     def visit_Assign(self, node: ast.Assign) -> ast.AST:
         node.value = self.visit(node.value)
         found = self.container(node.targets[0]) if len(node.targets) == 1 else None
@@ -590,8 +583,12 @@ def scalar(text: str, dialect: Dialect) -> str:
             dtype = dtypes.TYPECLASS_BY_NAME.get(node.func.id) or C_TYPECLASSES[node.func.id]
             return ast.parse(dialect.cast(value, dtype), mode="eval").body
 
-    # A C++ cast of a literal (``int64_t(0)``) types nothing the tile node does not type itself
-    tree = ast.parse(expr(symbolic.pystr_to_symbolic(CPP_CAST.sub("(", text))), mode="eval")
+    # A C++ cast the dialect has no spelling for (``dace::float64(x)``, ``unsigned(x)``) is dropped: the tile node types
+    # its operands itself. A known one (``int64_t(0)``) becomes the dialect cast below.
+    def drop_unknown(match: re.Match) -> str:
+        return match.group(0) if match.group(0)[:-1].strip() in C_TYPECLASSES else "("
+
+    tree = ast.parse(expr(symbolic.pystr_to_symbolic(CPP_CAST.sub(drop_unknown, text))), mode="eval")
     return ast.unparse(Casts().visit(tree))
 
 

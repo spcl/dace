@@ -923,7 +923,9 @@ def test_a_cpp_cast_of_a_literal_in_a_tile_node_is_no_python_name():
     from dace.codegen.python.dialects import triton
     from dace.codegen.python.kernel import scalar
 
-    assert scalar("int64_t(0)", triton.Triton()) == "0"
+    # The C++ spelling becomes the dialect cast of the same type, not a call of an undefined name
+    assert scalar("int64_t(0)", triton.Triton()) == "tl.cast(0, tl.int64)"
+    assert scalar("dace::int64(0)", triton.Triton()) == "0"
 
 
 @dace.program
