@@ -3,11 +3,12 @@
 SDFGs are produced through the DaCe Python frontend."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize import canonicalize
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.parallelization_prep import ShortLoopUnroll
 
 M = dace.symbol("M")
@@ -153,8 +154,85 @@ def test_short_loop_unroll_at_most_doubles_the_program() -> None:
     assert all(np.allclose(got, ref) for got, ref in zip((A, B, C), want))
 
 
+KLON = dace.symbol("KLON", dtype=dace.int64, positive=True)
+
+
+@dace.program
+def species_sum(
+    zlcust: dace.float64[5, KLON],
+    zdqs: dace.float64[KLON],
+    zevaplimmix: dace.float64[KLON],
+    zlfinalsum: dace.float64[KLON],
+    zsolqa: dace.float64[5, 5, KLON],
+    llfall: dace.int32[5],
+    iphase: dace.int32[5],
+):
+    """CloudSC's subsidence-forcing species loop: one accumulation into zlfinalsum per iteration."""
+    for jm in range(5):
+        if llfall[jm] == 0:
+            if iphase[jm] > 0:
+                zlfinal = np.maximum(0.0, zlcust[jm, :] - zdqs)
+                zevap = np.minimum(zlcust[jm, :] - zlfinal, zevaplimmix)
+                zlfinal_left = zlcust[jm, :] - zevap
+                zlfinalsum[:] = zlfinalsum + zlfinal_left
+                zsolqa[jm, jm, :] = zsolqa[jm, jm, :] + zlcust[jm, :]
+                zsolqa[jm, 4, :] = zsolqa[jm, 4, :] + zevap
+                zsolqa[4, jm, :] = zsolqa[4, jm, :] - zevap
+
+
+def species_inputs(n: int) -> dict:
+    rng = np.random.default_rng(0)
+    return dict(
+        zlcust=rng.random((5, n)),
+        zdqs=rng.random(n) * 0.3,
+        zevaplimmix=rng.random(n),
+        zlfinalsum=rng.random(n),
+        zsolqa=rng.random((5, 5, n)),
+        llfall=np.zeros(5, np.int32),
+        iphase=np.ones(5, np.int32),
+        KLON=n,
+    )
+
+
+def offloaded_species_sdfg() -> dace.SDFG:
+    sdfg = species_sum.to_sdfg(simplify=True)
+    sdfg.name = "species_sum_gpu"
+    canonicalize(sdfg, target="gpu", validate=True, nonnegative_symbols=[])
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, target="gpu")
+    return sdfg
+
+
+def test_unrolled_copies_own_their_map_private_transients() -> None:
+    """The five unrolled species kernels each get their own per-thread accumulator. They used to share one, which
+    the offload then placed in global memory, one slot written by every thread of five kernels."""
+    sdfg = offloaded_species_sdfg()
+    for name, desc in sdfg.arrays.items():
+        if "_wcr_priv" not in name:
+            continue
+        assert desc.storage is not dace.StorageType.GPU_Global, f"{name} is thread-private yet in global memory"
+
+
+@pytest.mark.gpu
+def test_unrolled_species_loop_runs_on_the_gpu() -> None:
+    import cupy
+
+    n = 1000
+    ins = species_inputs(n)
+    ref = {k: v.copy() if isinstance(v, np.ndarray) else v for k, v in ins.items()}
+    base = species_sum.to_sdfg(simplify=True)
+    base.name = "species_sum_ref"
+    base(**ref)
+    got = {k: cupy.asarray(v) if isinstance(v, np.ndarray) else v for k, v in ins.items()}
+    offloaded_species_sdfg()(**got)
+    for name in ("zlfinalsum", "zsolqa"):
+        assert np.allclose(cupy.asnumpy(got[name]), ref[name], rtol=1e-12)
+
+
 if __name__ == "__main__":
     test_short_loop_unroll_gate_on_trip_count()
     test_short_loop_unroll_branchy_and_straightline_value_preserving()
     test_the_canonical_form_keeps_a_short_loop_and_the_cpu_finalize_unrolls_it()
     test_short_loop_unroll_at_most_doubles_the_program()
+    test_unrolled_copies_own_their_map_private_transients()
+    test_unrolled_species_loop_runs_on_the_gpu()

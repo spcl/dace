@@ -17,27 +17,39 @@ from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
 
 
-def loop_local_view_names(loop: LoopRegion, sdfg: SDFG) -> OrderedSet:
-    """Views only ``loop`` binds, so each unrolled copy can own one.
+def loop_local_names(loop: LoopRegion, sdfg: SDFG) -> OrderedSet:
+    """Descriptors only ``loop`` binds, so each unrolled copy can own one.
 
     Codegen emits a View's binding once per allocation scope, so copies sharing a descriptor all use
-    the first one's binding. A view an outer block also names must keep its own.
+    the first one's binding. A transient every access of which sits inside a map is private to one map
+    iteration: copies sharing it make one allocation scope spanning several kernels, which a GPU
+    offload then places in global memory shared by all threads (CloudSC's ``_wcr_priv`` accumulator).
+    A descriptor an outer block also names must keep its own.
 
     :param loop: The loop about to be unrolled.
     :param sdfg: The SDFG holding ``loop``.
-    :returns: The view names safe to uniquify per unrolled copy.
+    :returns: The descriptor names safe to uniquify per unrolled copy.
     """
     body = set(loop.states())
     names = OrderedSet()
+    outside_map = set()
     for state in body:
         for node in state.data_nodes():
-            if isinstance(sdfg.arrays[node.data], data.View):
+            desc = sdfg.arrays[node.data]
+            if isinstance(desc, data.View) or desc.transient:
                 names.add(node.data)
+            if not isinstance(desc, data.View) and state.entry_node(node) is None:
+                outside_map.add(node.data)
+    names.difference_update(outside_map)
     for state in sdfg.states():
         if state in body:
             continue
         for node in state.data_nodes():
             names.discard(node.data)
+    inside = set(loop.all_interstate_edges())
+    for edge in sdfg.all_interstate_edges():
+        if edge not in inside:
+            names.difference_update(str(sym) for sym in edge.data.free_symbols)
     return names
 
 
@@ -127,7 +139,7 @@ class LoopUnroll(xf.MultiStateTransformation):
 
         # Create states for loop subgraph
         # A state is returned as a replacement when the loop body is empty
-        local_views = loop_local_view_names(self.loop, sdfg)
+        local_names = loop_local_names(self.loop, sdfg)
         unrolled_iterations: list[ControlFlowRegion | SDFGState] = []
         for position, i in enumerate(offsets):
             # Instantiate loop contents as a new control flow region with iterate value.
@@ -136,9 +148,9 @@ class LoopUnroll(xf.MultiStateTransformation):
             # and is just as unsafe to embed in a name as a symbolic iterate value would be.
             current_index = start + i
             iteration_region = self.instantiate_loop_iteration(graph, self.loop, current_index, position)
-            if position > 0 and local_views:
+            if position > 0 and local_names:
                 # Copy 0 keeps the originals; later copies need one binding each.
-                repl = {v: sdfg.add_datadesc(v, sdfg.arrays[v].clone(), find_new_name=True) for v in local_views}
+                repl = {v: sdfg.add_datadesc(v, sdfg.arrays[v].clone(), find_new_name=True) for v in local_names}
                 iteration_region.replace_dict(repl)
             iteration_region.replace_dict({self.loop.loop_variable: current_index}, replace_keys=True)
             iteration_region.replace_meta_accesses({self.loop.loop_variable: symbolic.symstr(current_index)})
