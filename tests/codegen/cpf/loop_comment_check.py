@@ -291,8 +291,21 @@ def gpu_issues(where: str, claim: Claim, body: str) -> list[str]:
     return issues
 
 
+def with_callees(body: str, texts: dict[str, str]) -> str:
+    """``body`` and the text of every function it calls, through their calls too."""
+    seen: set[str] = set()
+    pending = [body]
+    while pending:
+        text = pending.pop()
+        for callee in re.findall(r"\b(\w+)\(", code_part(text)):
+            if callee in texts and callee not in seen:
+                seen.add(callee)
+                pending.append(texts[callee])
+    return "\n".join([body, *(texts[callee] for callee in seen)])
+
+
 def claim_issues(
-    name: str, lines: list[str], function: Function, claim: Claim, paths: list[dict[str, str]]
+    name: str, lines: list[str], function: Function, claim: Claim, paths: list[dict[str, str]], texts: dict[str, str]
 ) -> list[str]:
     where = f"{name}:{claim.line + 1} ({function.name}: {claim.counter or claim.construct})"
     issues = []
@@ -309,21 +322,36 @@ def claim_issues(
     )
     for path in paths:
         issues += nesting_issues(where, function, claim, path)
-    issues += shape_issues(where, lines, claim)
+    issues += shape_issues(where, lines, claim, texts)
     return issues + gpu_issues(where, claim, "\n".join(lines[claim.start : claim.end + 1]))
 
 
-def shape_issues(where: str, lines: list[str], claim: Claim) -> list[str]:
+def shape_issues(where: str, lines: list[str], claim: Claim, texts: dict[str, str]) -> list[str]:
     """Notes about the construct's own shape: its pragmas, its nest, its privates, its fork and its atomics."""
     issues = []
     head = "\n".join(lines[claim.line + 1 : claim.start])
     body = "\n".join(lines[claim.start : claim.end + 1])
+    reached = with_callees(body, texts)
     counters = [match.group(1) for match in map(FOR.match, body.splitlines()) if match]
     simd = "#pragma omp simd" in head or "#pragma omp parallel for simd" in head
     if "vectorized (omp simd)" in claim.text and not simd:
         issues.append(f"{where}: says vectorized (omp simd), but no simd pragma precedes the loop")
     if "not parallelized" in claim.text and "#pragma omp simd" in head:
         issues.append(f"{where}: says not parallelized over an omp simd loop (vectorized)")
+    if claim.kind != "parallel" and re.search(r"#pragma omp (?:parallel for )?simd", head):
+        issues.append(f"{where}: a {claim.kind} loop under an omp simd pragma")
+    reduced = re.search(r"reduction: \S+ into (\w+)", claim.text)
+    pragma = re.search(r"#pragma omp (?:parallel )?for\b.*", head)
+    if (
+        reduced
+        and pragma
+        and "reduction" not in pragma.group(0)
+        and "atomic" not in reached
+        and "private" not in claim.text
+    ):
+        issues.append(
+            f"{where}: a reduction into {reduced.group(1)} under '{pragma.group(0)}', with no clause or atomic"
+        )
     nest = re.search(r"the (\d+) nested loops over ([\w, ]+) are all parallel", claim.text)
     if nest and claim.construct == "for":
         names = [name.strip() for name in nest.group(2).split(",")]
@@ -343,7 +371,7 @@ def shape_issues(where: str, lines: list[str], claim: Claim) -> list[str]:
     if "fork a thread team once per iteration" in claim.text and "#pragma omp parallel" not in body:
         issues.append(f"{where}: says its loops fork a team per iteration, but no omp parallel is inside it")
     atomic = re.search(r"atomic update: iterations may add into an element of (\w+)", claim.text)
-    if atomic and "atomic" not in "\n".join(lines[claim.start : claim.end + 1]).lower():
+    if atomic and "atomic" not in reached.lower():
         issues.append(f"{where}: an atomic update of {atomic.group(1)}, but the code has no atomic")
     lanes = re.search(r"lane t of the block's (\d+) takes iterations", claim.text)
     if lanes and claim.construct == "for" and f"+= {lanes.group(1)})" not in lines[claim.start]:
@@ -401,10 +429,11 @@ def check(code: str, name: str = "rendering") -> list[str]:
             claim = Claim(k, comment.group(1), comment.group(2), "kernel", "", function.start, function.end, [])
             function.claims.append(claim)
     contexts = call_contexts(by_name)
+    texts = {function.name: "\n".join(lines[function.start : function.end + 1]) for function in functions}
     issues = []
     for function in functions:
         for claim in function.claims:
-            issues += claim_issues(name, lines, function, claim, contexts[function.name])
+            issues += claim_issues(name, lines, function, claim, contexts[function.name], texts)
     issues += summary_issues(name, lines, [claim for function in functions for claim in function.claims])
     return list(dict.fromkeys(issues))
 
