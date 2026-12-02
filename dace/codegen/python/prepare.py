@@ -1,8 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Lower an SDFG to the form the Python emitter takes."""
 
-from dace import SDFG, dtypes
+from dace import SDFG, Memlet, data, dtypes
 from dace.codegen.exceptions import CodegenError
+from dace.codegen.python.emit import kernel_only_containers
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.sdfg import infer_types, nodes
 from dace.sdfg.state import ControlFlowRegion
@@ -60,6 +61,18 @@ def expand_library_nodes(sdfg: SDFG) -> None:
             node.expand(state)
 
 
+def demote_kernel_scalars(sdfg: SDFG) -> None:
+    """Make the global scalars only kernels access registers: each program holds its own value, which a tile makes one
+    per lane. A scalar the programs accumulate into stays in memory."""
+    accumulated = {
+        e.data.data for e, _ in sdfg.all_edges_recursive() if isinstance(e.data, Memlet) and e.data.wcr is not None
+    }
+    for name in kernel_only_containers(sdfg) - accumulated:
+        desc = sdfg.arrays[name]
+        if isinstance(desc, data.Scalar) and desc.transient and desc.storage is dtypes.StorageType.GPU_Global:
+            desc.storage = dtypes.StorageType.Register
+
+
 def prepare(sdfg: SDFG) -> None:
     """Expand, raise, flatten and rename ``sdfg`` in place so every name of it lives in one Python namespace."""
     # Avoid import loop
@@ -78,6 +91,7 @@ def prepare(sdfg: SDFG) -> None:
     if mover.apply_pass(sdfg, {}) is not None:
         infer_types.infer_connector_types(sdfg)
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
+    demote_kernel_scalars(sdfg)
     InlineTaskletConnectors().apply_pass(sdfg, {})
     UniqueNames().apply_pass(sdfg, {})
     sdfg.validate()

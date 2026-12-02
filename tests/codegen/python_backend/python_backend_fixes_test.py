@@ -11,6 +11,7 @@ import dace
 from dace.codegen.python.dialects.triton import Triton
 from dace.codegen.python.emit import kernel_containers
 from dace.codegen.python.kernel import KernelAccesses, is_host_value, scalar
+from dace.codegen.python.prepare import demote_kernel_scalars
 
 N = dace.symbol("N", dtype=dace.int64)
 
@@ -92,6 +93,24 @@ def test_a_tile_broadcast_takes_a_scalar_or_a_tile_value():
     assert Triton().full([512], "(0.0)", dace.float32) == "tl.full([512], (0.0), tl.float32)"
 
 
+def test_a_global_scalar_only_kernels_access_becomes_a_register_unless_it_accumulates():
+    sdfg = dace.SDFG("kernel_scalars")
+    sdfg.add_array("a", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    for name in ("shared", "total"):
+        sdfg.add_scalar(name, dace.float64, storage=dace.StorageType.GPU_Global, transient=True)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("kernel", {"i": "0:8"}, schedule=dace.ScheduleType.GPU_Device)
+    tasklet = state.add_tasklet("copy", {"x"}, {"y", "z"}, "y = x\nz = x")
+    state.add_memlet_path(state.add_read("a"), entry, tasklet, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    state.add_edge(tasklet, "y", state.add_write("shared"), None, dace.Memlet("shared[0]"))
+    state.add_edge(tasklet, "z", state.add_write("total"), None, dace.Memlet("total[0]", wcr="lambda a, b: a + b"))
+
+    demote_kernel_scalars(sdfg)
+
+    assert sdfg.arrays["shared"].storage is dace.StorageType.Register
+    assert sdfg.arrays["total"].storage is dace.StorageType.GPU_Global
+
+
 def test_an_abort_guard_in_a_kernel_calls_the_dialect_abort():
     """A precondition guard of the vectorizer is a tasklet ``if <condition>: abort()``, and ``abort`` is a host function."""
     emitter = Triton().emitter_type(dace.SDFG("kernel"), Triton())
@@ -123,5 +142,6 @@ if __name__ == "__main__":
     test_a_global_array_only_a_kernel_accesses_is_left_to_the_host_to_allocate()
     test_a_host_array_of_one_element_a_kernel_reads_is_taken_by_value()
     test_a_tile_broadcast_takes_a_scalar_or_a_tile_value()
+    test_a_global_scalar_only_kernels_access_becomes_a_register_unless_it_accumulates()
     test_an_abort_guard_in_a_kernel_calls_the_dialect_abort()
     test_a_tasklet_casts_with_the_c_type_names_it_was_written_with()

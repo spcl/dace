@@ -270,9 +270,8 @@ def block_order(region: ControlFlowRegion, block: ControlFlowBlock) -> int:
     return position
 
 
-def kernel_containers(sdfg: SDFG) -> set[str]:
-    """The containers of ``sdfg`` that only GPU scopes access and a kernel can hold itself: the tile kernels hold them,
-    the host never does. A global array is the host's to allocate."""
+def kernel_only_containers(sdfg: SDFG) -> set[str]:
+    """The containers of ``sdfg`` that only GPU scopes access: the host never does."""
     inside, outside = set(), set()
     for state in sdfg.states():
         scope = state.scope_dict()
@@ -281,7 +280,14 @@ def kernel_containers(sdfg: SDFG) -> set[str]:
             while parent is not None and parent.map.schedule not in dtypes.GPU_SCHEDULES:
                 parent = scope[parent]
             (inside if parent is not None else outside).add(node.data)
-    return {name for name in inside - outside if sdfg.arrays[name].storage is not dtypes.StorageType.GPU_Global}
+    return inside - outside
+
+
+def kernel_containers(sdfg: SDFG) -> set[str]:
+    """The containers only GPU scopes access that a tile kernel holds itself: a global array is the host's to allocate."""
+    return {
+        name for name in kernel_only_containers(sdfg) if sdfg.arrays[name].storage is not dtypes.StorageType.GPU_Global
+    }
 
 
 def is_view(sdfg: SDFG, node: nodes.Node) -> bool:
