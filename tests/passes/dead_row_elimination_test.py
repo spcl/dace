@@ -399,6 +399,31 @@ def test_a_recurrence_column_read_after_the_loop_stays():
     assert np.allclose(c[0], np.prod(a))
 
 
+@dace.program
+def scratch_row_read_at_its_end(a: dace.float64[N, N], out: dace.float64[N]):
+    for i in range(N):
+        tmp = np.empty([N], dtype=np.float64)
+        for j in range(N):
+            tmp[j] = a[i, j] * 2.0
+        out[i] = tmp[N - 1]
+
+
+def test_a_scratch_row_read_at_one_element_computes_that_element_alone():
+    """Reproducer (tsvc s257 shape): the inner map wrote all of ``tmp`` though only ``tmp[N - 1]`` is read: the row
+    rule shrank top-level maps only, and asked ``N - 1 >= 0`` of rows that a read of ``tmp[N - 1]`` already bounds."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = scratch_row_read_at_its_end.to_sdfg()
+    canonicalize(sdfg)
+    entries = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert sum(entry.map.range.num_elements() for entry in entries) == N, [e.map.range for e in entries]
+    assert all(desc.total_size == 1 for desc in sdfg.arrays.values() if desc.transient)
+    a = np.random.default_rng(0).random((6, 6))
+    out = np.zeros(6)
+    sdfg(a=a, out=out, N=6)
+    assert np.allclose(out, a[:, -1] * 2.0)
+
+
 if __name__ == "__main__":
     test_a_dump_row_nobody_reads_loses_its_fill_and_its_stores()
     test_a_dump_row_that_is_read_keeps_its_writes()
@@ -416,3 +441,4 @@ if __name__ == "__main__":
     test_a_collapsed_nest_runs_over_the_read_column_alone()
     test_a_column_only_its_own_recurrence_reads_goes()
     test_a_recurrence_column_read_after_the_loop_stays()
+    test_a_scratch_row_read_at_one_element_computes_that_element_alone()
