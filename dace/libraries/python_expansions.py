@@ -24,9 +24,12 @@ from dace.libraries.blas.nodes.einsum import Einsum
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.gemv import Gemv
 from dace.libraries.blas.nodes.ger import Ger
+from dace.libraries.fft.nodes.fft import FFT, IFFT, normalize_fft_axes
 from dace.libraries.linalg.nodes.cholesky import Cholesky
 from dace.libraries.linalg.nodes.lu import LU, LUSolve
 from dace.libraries.linalg.nodes.solve import Solve
+from dace.libraries.linalg.nodes.tensordot import TensorDot
+from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
@@ -292,6 +295,38 @@ def tensor_transpose(o: Operands) -> str:
     return f'{o.xp}.copyto(_out_tensor, {value}, casting="unsafe")'
 
 
+def transpose(o: Operands) -> str:
+    # Extent-1 dims drop on both sides, so a row or a column transposes as itself
+    return o.store("_out", f"{o['_inp']}.T")
+
+
+def tensor_dot(o: Operands) -> str:
+    # The axes name the dims of the operands as wired, so the operands keep their extent-1 dims
+    node = o.node
+    axes = f"({list(node.left_axes)}, {list(node.right_axes)})"
+    value = f"{o.xp}.tensordot(_left_tensor, _right_tensor, axes={axes})"
+    if node.permutation:
+        value = f"{o.xp}.transpose({value}, {list(node.permutation)})"
+    if o.single("_out_tensor"):
+        return f"_out_tensor = {value}"
+    return f'{o.xp}.copyto(_out_tensor, {value}, casting="unsafe")'
+
+
+def fourier_transform(o: Operands) -> str:
+    # The node's factor scales the transform; the inverse is unnormalized, so it undoes the library's 1 / n
+    node = o.node
+    axes = normalize_fft_axes(o.inputs["_inp"].data.subset.dims(), node.axes)
+    fft, factor = f"{o.xp}.fft", o.coefficient(node.factor)
+    if isinstance(node, IFFT):
+        name = "irfftn" if node.half_spectrum else "ifftn"
+        value = f"{factor} * np.prod(__s) * {fft}.{name}(_inp, s=__s, axes={axes})"
+        code = f"__s = ({', '.join(f'_out.shape[{a}]' for a in axes)},)\n"
+    else:
+        value = f"{factor} * {fft}.{'rfftn' if node.half_spectrum else 'fftn'}(_inp, axes={axes})"
+        code = ""
+    return code + f'{o.xp}.copyto(_out, {value}, casting="unsafe")'
+
+
 def scatter_conflict_check(o: Operands) -> str:
     # The flag is a host value whatever side the indices live on
     indices = o[ScatterConflictCheck.INPUT_CONNECTOR_NAME]
@@ -483,6 +518,10 @@ for node_type, body in (
     (Reduce, reduce),
     (FillLibraryNode, fill),
     (TensorTranspose, tensor_transpose),
+    (Transpose, transpose),
+    (TensorDot, tensor_dot),
+    (FFT, fourier_transform),
+    (IFFT, fourier_transform),
 ):
     register(node_type, body, Operands)
 register(CopyLibraryNode, copy, CrossDeviceOperands)

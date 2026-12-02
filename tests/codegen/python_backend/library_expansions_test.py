@@ -15,6 +15,9 @@ from dace.libraries.blas.nodes.dot import Dot
 from dace.libraries.blas.nodes.einsum import Einsum
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.ger import Ger
+from dace.libraries.fft.nodes.fft import FFT, IFFT
+from dace.libraries.linalg.nodes.tensordot import TensorDot
+from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.libraries.python_expansions import Operands, register
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
@@ -816,6 +819,100 @@ def test_a_scan_of_one_element_is_that_element():
     assert y[0] == 4.0
 
 
+HOST, DEVICE = dace.StorageType.Default, dace.StorageType.GPU_Global
+STORAGES = [HOST, pytest.param(DEVICE, marks=pytest.mark.gpu)]
+
+
+def run_wired(sdfg: dace.SDFG, storage: dace.StorageType, **arrays: np.ndarray) -> dict[str, np.ndarray]:
+    """Run ``sdfg`` on ``arrays`` in ``storage``, and return the arrays as NumPy."""
+    if storage is dace.StorageType.Default:
+        with python_backend():
+            sdfg(**arrays)
+        return arrays
+    import cupy
+
+    device = {name: cupy.asarray(value) for name, value in arrays.items()}
+    with python_backend():
+        sdfg(**device)
+    return {name: value.get() for name, value in device.items()}
+
+
+# Reproducer: the Python backend refused a Transpose node: "tasklet '_Transpose_' is CPP, not Python"
+@pytest.mark.parametrize("storage", STORAGES)
+@pytest.mark.parametrize("shape", [(3, 5), (37, 45)])
+def test_a_matrix_transpose_of_a_non_square_or_non_tile_multiple_matrix_matches_numpy(storage, shape):
+    node = Transpose("_Transpose_", dace.float64)
+    m, n = shape
+    arrays = {"a": ([m, n], dace.float64), "b": ([n, m], dace.float64)}
+    sdfg = wired_sdfg(node, arrays, {"_inp": f"a[0:{m}, 0:{n}]"}, {"_out": f"b[0:{n}, 0:{m}]"}, storage)
+    a = rng_matrix(m, n)
+
+    out = run_wired(sdfg, storage, a=a, b=np.zeros((n, m)))
+
+    assert np.array_equal(out["b"], a.T)
+
+
+# Reproducer: the Python backend refused a TensorDot node: "tasklet '_TensorDot_' is CPP, not Python"
+@pytest.mark.parametrize("storage", STORAGES)
+@pytest.mark.parametrize("permutation", [None, [2, 0, 1]])
+def test_a_tensor_dot_contracts_non_square_tensors_like_numpy(storage, permutation):
+    node = TensorDot("_TensorDot_", left_axes=[1], right_axes=[0], permutation=permutation)
+    out_shape = [3, 5, 7] if permutation is None else [7, 3, 5]
+    arrays = {"a": ([3, 37, 5], dace.float64), "b": ([37, 7], dace.float64), "c": (out_shape, dace.float64)}
+    reads = {"_left_tensor": "a[0:3, 0:37, 0:5]", "_right_tensor": "b[0:37, 0:7]"}
+    writes = {"_out_tensor": "c[" + ", ".join(f"0:{s}" for s in out_shape) + "]"}
+    sdfg = wired_sdfg(node, arrays, reads, writes, storage)
+    a, b = rng_matrix(3, 37, 5), rng_matrix(37, 7)
+
+    out = run_wired(sdfg, storage, a=a, b=b, c=np.zeros(out_shape))
+
+    expected = np.tensordot(a, b, axes=([1], [0]))
+    assert np.allclose(out["c"], expected if permutation is None else expected.transpose(permutation))
+
+
+# Reproducer: the Python backend refused an FFT node: "tasklet 'cufft_fft' is CPP, not Python"
+@pytest.mark.parametrize("storage", STORAGES)
+@pytest.mark.parametrize("axes", [None, [1]])
+def test_a_forward_and_an_inverse_fft_match_numpy(storage, axes):
+    shape = [6, 10]
+    arrays = {"x": (shape, dace.complex128), "y": (shape, dace.complex128)}
+    reads, writes = {"_inp": "x[0:6, 0:10]"}, {"_out": "y[0:6, 0:10]"}
+    x = rng_matrix(*shape) + 1j * rng_matrix(*shape)[::-1]
+    points = int(np.prod([shape[a] for a in (axes if axes is not None else [0, 1])]))
+    # The inverse node is unnormalized
+    for node_type, expected in ((FFT, np.fft.fftn(x, axes=axes)), (IFFT, np.fft.ifftn(x, axes=axes) * points)):
+        sdfg = wired_sdfg(node_type("fft", axes=axes), arrays, reads, writes, storage)
+
+        out = run_wired(sdfg, storage, x=x.copy(), y=np.zeros(shape, dtype=complex))
+
+        assert np.allclose(out["y"], expected)
+
+
+@pytest.mark.parametrize("storage", STORAGES)
+def test_a_half_spectrum_fft_pair_matches_numpy_rfft(storage):
+    arrays = {"x": ([5, 12], dace.float64), "y": ([5, 7], dace.complex128), "z": ([5, 12], dace.float64)}
+    forward = wired_sdfg(
+        FFT("rfft", half_spectrum=True),
+        {k: arrays[k] for k in "xy"},
+        {"_inp": "x[0:5, 0:12]"},
+        {"_out": "y[0:5, 0:7]"},
+        storage,
+    )
+    x = rng_matrix(5, 12)
+    y = run_wired(forward, storage, x=x, y=np.zeros((5, 7), dtype=complex))["y"]
+    assert np.allclose(y, np.fft.rfftn(x))
+
+    inverse = wired_sdfg(
+        IFFT("irfft", half_spectrum=True),
+        {k: arrays[k] for k in "yz"},
+        {"_inp": "y[0:5, 0:7]"},
+        {"_out": "z[0:5, 0:12]"},
+        storage,
+    )
+    z = run_wired(inverse, storage, y=y, z=np.zeros((5, 12)))["z"]
+    assert np.allclose(z, x * x.size)
+
+
 if __name__ == "__main__":
     test_a_matrix_product_is_one_numpy_matmul()
     test_a_matrix_vector_product_matches_numpy()
@@ -873,3 +970,11 @@ if __name__ == "__main__":
     ]:
         test_a_scan_starts_from_the_value_the_cpp_expansions_start_from(op, identity, expected)
     test_a_scan_of_one_element_is_that_element()
+    for storage in (HOST, DEVICE):
+        for shape in [(3, 5), (37, 45)]:
+            test_a_matrix_transpose_of_a_non_square_or_non_tile_multiple_matrix_matches_numpy(storage, shape)
+        for permutation in [None, [2, 0, 1]]:
+            test_a_tensor_dot_contracts_non_square_tensors_like_numpy(storage, permutation)
+        for axes in [None, [1]]:
+            test_a_forward_and_an_inverse_fft_match_numpy(storage, axes)
+        test_a_half_spectrum_fft_pair_matches_numpy_rfft(storage)
