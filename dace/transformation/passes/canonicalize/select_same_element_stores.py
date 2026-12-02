@@ -99,10 +99,10 @@ def safe_unguarded(sdfg: SDFG, block: ConditionalBlock, arms: list[Arm]) -> bool
             if facts is None:
                 facts = SymbolResolver().facts_at(block)
             shape = sdfg.arrays[e.src.data].shape
-            for (begin, end, _step), extent in zip(subset.ndrange(), shape):
-                if not dace_symbolic.provably_nonnegative(begin, facts):
+            for bounds, extent in zip(subset.ndrange(), shape):
+                if not dace_symbolic.provably_nonnegative(bounds[0], facts):
                     return False
-                if not dace_symbolic.provably_nonnegative(extent - 1 - end, facts):
+                if not dace_symbolic.provably_nonnegative(extent - 1 - bounds[1], facts):
                     return False
     return True
 
