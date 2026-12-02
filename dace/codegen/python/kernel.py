@@ -481,6 +481,17 @@ class KernelAccesses(ast.NodeTransformer):
             at.append(expr(begin) if end == begin else f"{expr(begin)} + ({next(free)}) * {expr(step)}")
         return element_at(desc, at)
 
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        func = node.func
+        # ``dace.float32(x)`` is the explicit conversion; a kernel has no ``dace`` module, so the dialect casts
+        if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "dace"):
+            return node
+        if func.attr not in dtypes.TYPECLASS_BY_NAME or len(node.args) != 1 or node.keywords:
+            return node
+        value = ast.unparse(node.args[0])
+        return ast.parse(self.dialect.cast(value, dtypes.TYPECLASS_BY_NAME[func.attr]), mode="eval").body
+
     def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
         found = self.container(node)
         if found is None:

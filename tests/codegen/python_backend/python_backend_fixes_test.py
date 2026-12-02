@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Reproducers for Python and Triton backend failures found by the SC A100 Triton tournament."""
 
+import ast
 import contextlib
 from collections.abc import Iterator
 
@@ -8,7 +9,7 @@ import numpy as np
 
 import dace
 from dace.codegen.python.dialects.triton import Triton
-from dace.codegen.python.kernel import scalar
+from dace.codegen.python.kernel import KernelAccesses, scalar
 
 N = dace.symbol("N", dtype=dace.int64)
 
@@ -40,6 +41,14 @@ def test_a_sized_c_type_cast_in_a_kernel_scalar_is_the_dialect_cast():
     assert scalar("int64(0)", Triton()) == "tl.cast(0, tl.int64)"
 
 
+def test_a_dace_type_cast_in_a_kernel_tasklet_is_the_dialect_cast():
+    """A tasklet converts with ``dace.float32(x)``, and a kernel has no ``dace`` module."""
+    tree = KernelAccesses(dace.SDFG("kernel"), Triton()).visit(ast.parse("x = dace.float32(y) + 1"))
+
+    assert ast.unparse(tree) == "x = tl.cast(y, tl.float32) + 1"
+
+
 if __name__ == "__main__":
     test_a_symbolic_shift_of_a_loop_iterator_runs()
     test_a_sized_c_type_cast_in_a_kernel_scalar_is_the_dialect_cast()
+    test_a_dace_type_cast_in_a_kernel_tasklet_is_the_dialect_cast()
