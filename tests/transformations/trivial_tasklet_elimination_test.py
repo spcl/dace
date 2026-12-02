@@ -1,7 +1,10 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import numpy as np
+
 import dace
 from dace.sdfg import nodes
 from dace.transformation.dataflow.trivial_tasklet_elimination import TrivialTaskletElimination
+from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 
 N = 10
 
@@ -217,6 +220,34 @@ def test_trivial_tasklet_map_source_preserves_offset_subset():
     )
 
 
+def test_trivial_tasklet_copy_at_map_exit_keeps_its_direction():
+    """``a[6 + k, i] = a[5, i]`` through ``a -> copy -> MapExit`` (conv_2d's bottom padding rows): the spliced memlet
+    names ``a`` at both ends, so the ``omp simd`` split of the map, which rebuilds it, reads ``subset`` as the source."""
+    sdfg = dace.SDFG("trivial_tasklet_copy_at_map_exit_keeps_its_direction")
+    sdfg.add_array("a", [8, 64], dace.float64)
+    state = sdfg.add_state()
+    me, mx = state.add_map("m", dict(k="0:2", i="0:64"), schedule=dace.ScheduleType.CPU_Multicore)
+    inner = state.add_access("a")
+    top = state.add_tasklet("top", {"inp"}, {"out"}, "out = inp")
+    bottom = state.add_tasklet("bottom", {"inp"}, {"out"}, "out = inp")
+    state.add_memlet_path(state.add_read("a"), me, top, dst_conn="inp", memlet=dace.Memlet("a[2, i]"))
+    state.add_edge(top, "out", inner, None, dace.Memlet("a[k, i]"))
+    state.add_edge(inner, None, bottom, "inp", dace.Memlet("a[5, i]"))
+    mx.add_in_connector("IN_a")
+    mx.add_out_connector("OUT_a")
+    state.add_edge(inner, None, mx, "IN_a", dace.Memlet("a[k, i]"))
+    state.add_edge(bottom, "out", mx, "IN_a", dace.Memlet("a[6 + k, i]"))
+    state.add_edge(mx, "OUT_a", state.add_write("a"), None, dace.Memlet("a[0:8, 0:64]"))
+    sdfg.validate()
+    assert EliminateTrivialTasklets().apply_pass(sdfg, {}) == 2
+    a = np.arange(512.0).reshape(8, 64)
+    ref = a.copy()
+    ref[0:2] = ref[2]
+    ref[6:8] = ref[5]
+    sdfg(a=a)
+    assert np.array_equal(a, ref), a
+
+
 if __name__ == "__main__":
     test_trivial_tasklet()
     test_trivial_tasklet_with_map()
@@ -224,3 +255,4 @@ if __name__ == "__main__":
     test_trivial_tasklet_direct_cast_not_eliminated()
     test_trivial_tasklet_direct_same_dtype_eliminated()
     test_trivial_tasklet_map_source_preserves_offset_subset()
+    test_trivial_tasklet_copy_at_map_exit_keeps_its_direction()

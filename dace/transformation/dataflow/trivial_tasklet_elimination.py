@@ -164,15 +164,16 @@ class TrivialTaskletElimination(transformation.SingleStateTransformation):
         out_edge = graph.edges_between(tasklet, write)[0]
         graph.remove_edge(in_edge)
         graph.remove_edge(out_edge)
-        if self.expr_index == 1 or (self.expr_index == 0 and self.read.data == self.write.data):
+        if self.expr_index == 1 or self.read.data == out_edge.data.data:
             # expr_index == 1 -- source is a MapEntry: the surviving edge leaves the
             # map's ``OUT_<read>`` connector, so its memlet must keep the read-side
             # data and subset (e.g. an offset access ``a[i + k]``) and carry the write
             # subset in ``other_subset``. Reusing the write memlet here would strand the
             # read offset in ``other_subset`` and drop it when the map is re-lowered.
             #
-            # expr_index == 0 self-copy (``read.data == write.data``, e.g. the transpose
-            # ``corr[i, j] -> corr[j, i]`` in correlation's symmetrize): the merged edge's
+            # Self-copy (the read names what the write names, e.g. the transpose ``corr[i, j] -> corr[j, i]``
+            # in correlation's symmetrize, or conv_2d's ``padded[R + N + k] = padded[R + N - 1]`` into a
+            # MapExit, which ``add_memlet_path`` re-orients when the map is split): the merged edge's
             # data name matches BOTH endpoints, so ``Memlet.try_initialize`` defaults
             # ``_is_data_src = True`` and treats ``subset`` as the SOURCE. Reusing the
             # WRITE memlet (whose ``subset`` is the destination) would read the destination
