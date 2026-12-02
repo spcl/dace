@@ -2269,14 +2269,14 @@ class OR(DaceFunction):
         :param y: Second operand.
         :return: Return value (literal or symbolic).
         """
+        # Only a literal operand folds: Python's ``or`` on symbolic booleans returns ``x`` (``(not p) or (not q)`` was
+        # ``not p``). A literal one short-circuits: ``True or p`` is True, ``False or p`` is ``p``.
         if x is sympy.true or y is sympy.true:
             return sympy.true
         if x is sympy.false:
             return y
         if y is sympy.false:
             return x
-        # Nothing else folds: Python's ``x or y`` on two symbolic booleans is ``x`` whenever ``x`` is
-        # truthy, which dropped a disjunct -- ``(not p) or (not q)`` became ``not p``.
 
     def _eval_is_boolean(self):
         return True
@@ -2295,14 +2295,14 @@ class AND(DaceFunction):
         :param y: Second operand.
         :return: Return value (literal or symbolic).
         """
+        # Only a literal operand folds: Python's ``and`` on symbolic booleans returns ``y`` (``(not p) and (not q)``
+        # was ``not q``). A literal one short-circuits: ``False and p`` is False, ``True and p`` is ``p``.
         if x is sympy.false or y is sympy.false:
             return sympy.false
         if x is sympy.true:
             return y
         if y is sympy.true:
             return x
-        # Nothing else folds: Python's ``x and y`` on two symbolic booleans is ``y`` whenever ``x`` is
-        # truthy, which dropped a conjunct -- ``(not p) and (not q)`` became ``not q``.
 
     def _eval_is_boolean(self):
         return True
@@ -2323,12 +2323,9 @@ class IfExpr(DaceFunction):
         :param z: If false return this.
         :return: Return value (literal or symbolic).
         """
-        # Only a LITERAL predicate picks an arm: a symbolic one (``Not(p)``) is a truthy Python object, which picked
-        # ``y`` -- ``(a if not p else b)`` became ``a``
-        if x is sympy.true:
-            return y
-        if x is sympy.false:
-            return z
+        # Only a literal predicate picks an arm: a symbolic one is truthy, so ``(a if not p else b)`` was ``a``
+        if isinstance(x, sympy.logic.boolalg.BooleanAtom):
+            return y if x else z
         if y == z:
             return y
 
