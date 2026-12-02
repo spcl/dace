@@ -508,6 +508,98 @@ def test_a_scratch_row_read_at_its_first_element_is_a_canonical_scalar():
     assert np.allclose(out, 2.0 * a[:, 0])
 
 
+def block_scratch_sdfg(name: str, variant: str = "private") -> dace.SDFG:
+    """``b[i] = 2 * a[i] + 1`` per block ``i`` of ``map[i]``, through the block's ``(m, n)`` slice ``s[i, 0:m, 0:n]``
+    of a ``(nb, m, n)`` transient the map hands to its nested body (cloudsc_monolith's temporaries). ``variant``:
+    ``read_after`` copies ``s`` to ``c`` after the map, ``gpu`` makes the block map a kernel, ``other_block`` reads
+    block ``0`` in the body, ``widened`` stores through a one-trip map ``b = i`` and binds the whole array (a
+    propagation that could not narrow the memlet), ``copy`` copies the block onto itself inside a map, the copy's
+    ``other_subset`` naming ``s`` again beyond the map exit."""
+    read = "0" if variant == "other_block" else "i"
+    widened = variant == "widened"
+    body = dace.SDFG(f"{name}_body")
+    for symbol in ("i", "nb", "m", "n"):
+        body.add_symbol(symbol, dace.int64)
+    for array in ("a", "b", "s"):
+        body.add_array(array, ["nb", "m", "n"], dace.float64)
+    store = body.add_state("store")
+    store.add_mapped_tasklet(
+        "store",
+        {"b": "i", "k": "0:m", "j": "0:n"} if widened else {"k": "0:m", "j": "0:n"},
+        {"x": dace.Memlet("a[i, k, j]")},
+        "y = x * 2.0",
+        {"y": dace.Memlet("s[b, k, j]" if widened else "s[i, k, j]")},
+        external_edges=True,
+    )
+    if variant == "copy":
+        copy = body.add_state_after(store, "copy")
+        entry, exit_node = copy.add_map("copy", {"b": "i", "k": "0:m", "j": "0:n"})
+        inside = copy.add_access("s")
+        copy.add_memlet_path(copy.add_read("s"), entry, inside, memlet=dace.Memlet("s[b, k, j]"))
+        moved = dace.Memlet(data="s", subset="b, k, j", other_subset="b, k, j")
+        copy.add_memlet_path(inside, exit_node, copy.add_write("s"), memlet=moved)
+        store = copy
+    load = body.add_state_after(store, "load")
+    load.add_mapped_tasklet(
+        "load",
+        {"k": "0:m", "j": "0:n"},
+        {"x": dace.Memlet(f"s[{read}, k, j]")},
+        "y = x + 1.0",
+        {"y": dace.Memlet("b[i, k, j]")},
+        external_edges=True,
+    )
+
+    sdfg = dace.SDFG(name)
+    for array in ("a", "b", "c"):
+        sdfg.add_array(array, ["nb", "m", "n"], dace.float64)
+    sdfg.add_transient("s", ["nb", "m", "n"], dace.float64)
+    state = sdfg.add_state("blocks")
+    schedule = dace.ScheduleType.GPU_Device if variant == "gpu" else dace.ScheduleType.Default
+    entry, exit_node = state.add_map("blocks", {"i": "0:nb"}, schedule=schedule)
+    nested = state.add_nested_sdfg(
+        body, {"a": None}, {"b": None, "s": None}, symbol_mapping={"i": "i", "nb": "nb", "m": "m", "n": "n"}
+    )
+    state.add_memlet_path(state.add_read("a"), entry, nested, dst_conn="a", memlet=dace.Memlet("a[i, 0:m, 0:n]"))
+    state.add_memlet_path(nested, exit_node, state.add_write("b"), src_conn="b", memlet=dace.Memlet("b[i, 0:m, 0:n]"))
+    scratch = state.add_access("s")
+    written = "s[0:nb, 0:m, 0:n]" if widened else "s[i, 0:m, 0:n]"
+    state.add_memlet_path(nested, exit_node, scratch, src_conn="s", memlet=dace.Memlet(written))
+    if variant == "read_after":
+        state.add_nedge(scratch, state.add_write("c"), dace.Memlet("s[0:nb, 0:m, 0:n]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer: cloudsc_monolith allocated every temporary over all blocks (``zqx[nblocks, 5, klev, 64]``) though each
+# iteration of its one block map touches only its own block: the workspace streamed GBs through memory
+@pytest.mark.parametrize("variant", ["private", "widened", "copy"])
+def test_a_block_slice_scratch_of_a_nested_body_becomes_a_transient_of_the_body(variant: str):
+    sdfg = block_scratch_sdfg(f"block_scratch_{variant}", variant)
+    assert ShrinkMapLocalTransients().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    body = next(sd for sd in sdfg.all_sdfgs_recursive() if sd is not sdfg)
+    assert "s" not in sdfg.arrays
+    assert body.arrays["s"].transient and tuple(str(d) for d in body.arrays["s"].shape) == ("1", "m", "n")
+    for state in body.states():
+        for edge in state.edges():
+            named = [edge.data.subset] if edge.data.data == "s" else []
+            if edge.data.other_subset is not None and edge.data.data == "s":
+                named.append(edge.data.other_subset)
+            assert all(str(subset.ranges[0][0]) == "0" for subset in named), edge.data
+    nested = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.sdfg.nodes.NestedSDFG))
+    assert "s" not in nested.out_connectors
+    a, b = np.random.default_rng(7).random((3, 4, 5)), np.zeros((3, 4, 5))
+    sdfg(a=a, b=b, c=np.zeros((3, 4, 5)), nb=3, m=4, n=5)
+    np.testing.assert_allclose(b, 2 * a + 1)
+
+
+@pytest.mark.parametrize("variant", ["read_after", "gpu", "other_block"])
+def test_a_block_slice_scratch_shared_live_after_or_in_a_kernel_stays(variant: str):
+    sdfg = block_scratch_sdfg(f"block_scratch_{variant}", variant)
+    ShrinkMapLocalTransients().apply_pass(sdfg, {})
+    assert "s" in sdfg.arrays and tuple(str(d) for d in sdfg.arrays["s"].shape) == ("nb", "m", "n")
+
+
 if __name__ == "__main__":
     test_map_body_local_transient_shrinks_to_the_box_it_names()
     test_finalize_leaves_no_symbolically_sized_stack_array()
@@ -531,3 +623,9 @@ if __name__ == "__main__":
     test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("in_a_loop")
     test_a_fusion_temporary_whose_other_element_died_is_a_canonical_scalar()
     test_a_scratch_row_read_at_its_first_element_is_a_canonical_scalar()
+    test_a_block_slice_scratch_of_a_nested_body_becomes_a_transient_of_the_body("private")
+    test_a_block_slice_scratch_of_a_nested_body_becomes_a_transient_of_the_body("widened")
+    test_a_block_slice_scratch_of_a_nested_body_becomes_a_transient_of_the_body("copy")
+    test_a_block_slice_scratch_shared_live_after_or_in_a_kernel_stays("read_after")
+    test_a_block_slice_scratch_shared_live_after_or_in_a_kernel_stays("gpu")
+    test_a_block_slice_scratch_shared_live_after_or_in_a_kernel_stays("other_block")
