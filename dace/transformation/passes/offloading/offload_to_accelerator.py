@@ -22,6 +22,7 @@ from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.memlet_utils import can_memlet_be_turned_into_a_map, memlet_to_map
 from dace.sdfg.narrowing import as_expr
+from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -219,6 +220,8 @@ class OffloadToAccelerator(ppl.Pass):
 
         # step 1: set schedule of maps and library nodes -> heuristic only!
         self.find_taskloops(sdfg)
+        if self.perform_host_map_accumulations(sdfg):
+            self.cache_scopes(sdfg)
         if self.isolate_small_kernel_axes(sdfg):
             self.cache_scopes(sdfg)
         if self.fission_kernels_over_maps(sdfg):
@@ -313,6 +316,57 @@ class OffloadToAccelerator(ppl.Pass):
                     memlet_to_map(edge, state, sdfg)
                     lifted = True
         return lifted
+
+    def perform_host_map_accumulations(self, sdfg: SDFG) -> bool:
+        """Give each single-element accumulation a host map's body hands its exit a tasklet that performs it.
+
+        Without one the accumulation is a host read-modify-write that no node performs, and of device data no copy
+        can lower it; a tasklet is host work the size-1 wrapping takes into a kernel, like any other.
+
+        :returns: whether any state changed.
+        """
+        changed = False
+        host_entries = self._taskloops | self._host_map_entries
+        for state in sdfg.states():
+            for entry in self._cached_scope_children[state]:
+                if entry not in host_entries:
+                    continue
+                exit_node = state.exit_node(entry)
+                for edge in list(state.in_edges(exit_node)):
+                    if edge.data.wcr is None or edge.data.is_empty() or not isinstance(edge.src, nodes.AccessNode):
+                        continue
+                    outer = state.memlet_path(edge)[-1].dst
+                    if not isinstance(outer, nodes.AccessNode):
+                        continue
+                    # A side the memlet does not name is the whole of its container
+                    src_subset = edge.data.get_src_subset(edge, state) or subsets.Range.from_array(
+                        edge.src.desc(state.sdfg)
+                    )
+                    dst_subset = edge.data.get_dst_subset(edge, state) or subsets.Range.from_array(
+                        outer.desc(state.sdfg)
+                    )
+                    # shortcut: one element only, the shape the frontend's scalar reductions take; a wider one
+                    # would need a mapped tasklet
+                    if src_subset.num_elements_exact() != 1 or dst_subset.num_elements_exact() != 1:
+                        continue
+                    tasklet = state.add_tasklet(f"accumulate_{edge.src.data}", {"__inp"}, {"__out"}, "__out = __inp")
+                    state.add_edge(
+                        edge.src,
+                        edge.src_conn,
+                        tasklet,
+                        "__inp",
+                        Memlet(data=edge.src.data, subset=deepcopy(src_subset)),
+                    )
+                    written = Memlet(data=outer.data, subset=deepcopy(dst_subset), wcr=edge.data.wcr)
+                    written.wcr_nonatomic = edge.data.wcr_nonatomic
+                    written.dynamic = edge.data.dynamic
+                    state.add_edge(tasklet, "__out", exit_node, edge.dst_conn, written)
+                    state.remove_edge(edge)
+                    # The boundary memlet named the access node the path now no longer starts at
+                    for outside in state.out_edges_by_connector(exit_node, "OUT_" + edge.dst_conn[len("IN_") :]):
+                        outside.data = propagate_memlet(state, written, exit_node, False)
+                    changed = True
+        return changed
 
     @staticmethod
     def fill_device_constants(sdfg: SDFG) -> None:
