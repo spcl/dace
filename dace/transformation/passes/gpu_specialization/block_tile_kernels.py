@@ -43,6 +43,7 @@ from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.warp_tiling import WarpTiling
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
+from dace.transformation.passes.length_one_array_scalar_conversion import control_flow_reads
 from dace.transformation.passes.lower_dynamic_thread_block_maps import scope_has_dynamic_map
 from dace.transformation.passes.minimize_stride_permutation import (
     UndecidableStride,
@@ -193,7 +194,10 @@ def fills_per_lane_buffer(state: SDFGState, kernel: nodes.MapEntry, strided) -> 
 
 
 def reads_outside(sdfg: SDFG, name: str, inner: set[nodes.Node]) -> bool:
-    """Whether any node of ``sdfg`` outside ``inner`` reads ``name``."""
+    """Whether any node of ``sdfg`` outside ``inner``, or its control flow (spgemm_hash's ``held = table[slot]``),
+    reads ``name``."""
+    if name in control_flow_reads(sdfg):
+        return True
     return any(
         isinstance(node, nodes.AccessNode) and node.data == name and node not in inner and state.out_degree(node) > 0
         for state in sdfg.states()
