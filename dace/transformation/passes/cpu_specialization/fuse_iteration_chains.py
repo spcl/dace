@@ -110,7 +110,8 @@ def item_dims(state: SDFGState, item: Item) -> list[Dim] | None:
 
 def item_accesses(state: SDFGState, item: Item, rng: Dim) -> list[Access] | None:
     """The accesses of ``item`` with the element each one indexes along the dimension iterating ``rng``; ``None``
-    unless exactly one dimension iterates it and no access accumulates. A tasklet runs once per iteration."""
+    unless exactly one dimension iterates it and every accumulation is into the iteration's own element. A tasklet
+    runs once per iteration."""
     if isinstance(item, nodes.Tasklet):
         return [(e.data.data, CONSTANT, True) for e in state.out_edges(item) if not e.data.is_empty()]
     dims = item_dims(state, item)
@@ -127,9 +128,13 @@ def item_accesses(state: SDFGState, item: Item, rng: Dim) -> list[Access] | None
             for edge in edges:
                 if edge.data.is_empty():
                     continue
+                element = element_dim(edge.data.subset, param)
                 if edge.data.wcr is not None:
-                    return None
-                found.append((edge.data.data, element_dim(edge.data.subset, param), written))
+                    # An accumulation into the iteration's own element reads and writes only that element
+                    if not written or element is None:
+                        return None
+                    found.append((edge.data.data, element, False))
+                found.append((edge.data.data, element, written))
         return found
     ranges, src, dst = MapFission._copy_indices(state, item)
     param = ranges[axis][0]
