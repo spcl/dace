@@ -48,7 +48,7 @@ from dace.transformation.helpers import replicate_scope
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     check_tile_widths,
     is_vectorizable_map,
-    map_tile_widths,
+    record_tile_widths,
 )
 from dace.transformation.passes.vectorization.utils.pass_invariants import assert_invariant, no_memlet_dim_mismatch
 
@@ -264,14 +264,13 @@ class SplitMapForTileRemainder(ppl.Pass):
             if not map_entry.map.label.endswith(TILE_MAIN_MARKER):
                 map_entry.map.label = map_entry.map.label + TILE_MAIN_MARKER
             return True
-        # A CONSTANT dim shorter than its width can never fill a tile. MarkTileDims leaves such a
-        # map scalar on this path, so marking it here as a whole-map remainder would strand a
-        # marked map the tile passes then skip; leave it whole and untiled, agreeing with
-        # MarkTileDims.
+        # A CONSTANT dim shorter than its (power-of-two) width leaves the interior empty: the whole map is the
+        # remainder, one masked tile along that dim.
         if any(
             self.trip_class(lb, ub, W, facts) == "below" for (lb, ub, _), W in zip(map_entry.map.range[-K:], widths)
         ):
-            return False
+            self._mark_tail(map_entry)
+            return True
         for d, W in zip(tiled_dims, widths):
             lb, ub, step = map_entry.map.range[d]
             if self.provably_divisible(lb, ub, W, facts):
@@ -324,7 +323,7 @@ class SplitMapForTileRemainder(ppl.Pass):
         # Safe: the comprehension is fully evaluated before the first ``_split`` mutates anything.
         scan_cache: dict[int, Any] = {}
         eligible = [
-            (n, g, map_tile_widths(g, n, tuple(self.widths)))
+            (n, g, record_tile_widths(g, n, tuple(self.widths)))
             for n, g in sdfg.all_nodes_recursive()
             if isinstance(n, MapEntry)
             and isinstance(g, dace.SDFGState)

@@ -1437,6 +1437,15 @@ class Map:
         "parallelism: a map is independent whether or not this is set.",
         serialize_if=lambda m: m.proven_parallel,
     )
+    tile_widths = ListProperty(
+        element_type=int,
+        default=None,
+        allow_none=True,
+        category="Scheduling",
+        desc="Tile widths of the innermost params, innermost last, the tile vectorizer chose from the map's extents "
+        "before it split or strided the map; every later vectorization pass reads them instead of recomputing",
+        serialize_if=lambda m: m.tile_widths is not None,
+    )
 
     gpu_block_private = DictProperty(
         key_type=str,

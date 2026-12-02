@@ -743,9 +743,14 @@ def lane_varying_interstate_guard(sdfg: SDFG, widths: tuple[int, ...]) -> tuple[
     dataflow (an ITE tasklet writing a scalar the widener widens per lane).
 
     :param sdfg: the SDFG after widening.
-    :param widths: tile widths; a descriptor whose last dim is one of them is a per-lane buffer.
+    :param widths: tile widths; a descriptor whose last dim is one of them, or one of a map's narrower
+        ``tile_widths`` above 1, is a per-lane buffer.
     :returns: the first offending block with its error string, or ``None`` when the invariant holds.
     """
+    narrowed = (
+        w for n, parent in sdfg.all_nodes_recursive() if isinstance(n, MapEntry) for w in n.map.tile_widths or ()
+    )
+    widths = (*widths, *(w for w in narrowed if w > 1))
     bindings: dict[SDFG, dict[str, set[str]]] = {}
     for block in sdfg.all_control_flow_blocks(recursive=True):
         if not isinstance(block, ConditionalBlock):

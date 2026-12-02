@@ -21,7 +21,7 @@ from dace.transformation.passes.vectorization.split_map_for_tile_remainder impor
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     check_tile_widths,
     is_vectorizable_map,
-    map_tile_widths,
+    record_tile_widths,
 )
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
     assert_invariant,
@@ -129,7 +129,7 @@ class StrideMapByTileWidths(ppl.Pass):
             if n.map.label.endswith(TILE_K1_TAIL_MARKER):
                 map_widths = (1,)
             else:
-                map_widths = map_tile_widths(g, n, tuple(self.widths))
+                map_widths = record_tile_widths(g, n, tuple(self.widths))
             if not map_widths:
                 continue
             if self._stride_one(n, map_widths):

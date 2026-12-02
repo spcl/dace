@@ -645,8 +645,9 @@ class TileStatement:
             self.bind(name, value)
             return
         # A node writing a global array stores its lanes; every lane of a lane-invariant output, which validation
-        # requires of a one-element one, stores its one value
-        if not isinstance(self.node, (TileBinop, TileUnop, TileFMA, TileITE)):
+        # requires of a one-element one, stores its one value. A broadcast gather is one (a one-lane tile's copy)
+        broadcast = isinstance(self.node, TileGather) and self.node.src_kind in (SCALAR, SYMBOL)
+        if not (broadcast or isinstance(self.node, (TileBinop, TileUnop, TileFMA, TileITE))):
             raise CodegenError(f"Python backend: {self.node.label!r} writes the global array {name!r} directly")
         if edge.data.subset.num_elements() != 1:
             at = self.offsets(name, edge.data.subset)
@@ -705,15 +706,20 @@ class TileStatement:
 
     def offsets(self, name: str, subset) -> Element:
         """The elements of the lanes of a window ``subset`` of the global array ``name``: the dims of extent other
-        than 1 are the lanes of the tile, in order."""
+        than 1 are the lanes of the tile, in order. A one-wide tile dim has no such dim; its lane, always 0, is added
+        to the last index for the shape."""
         desc = self.sdfg.arrays[name]
         widths, lane, indices = self.node.widths, 0, []
         for (begin, end, step), offset in zip(subset.ndrange(), desc.offset):
             index = expr(begin + offset)
             if (end - begin + 1) != 1:
+                while widths[lane] == 1 and lane + 1 < len(widths):
+                    lane += 1
                 index = f"{index} + {self.dialect.lane(widths, lane)}" + ("" if step == 1 else f" * {expr(step)}")
                 lane += 1
             indices.append(index)
+        if len(widths) > 1 and indices:
+            indices[-1] += "".join(f" + {self.dialect.lane(widths, d)}" for d in range(len(widths)) if widths[d] == 1)
         return Element(indices, [expr(stride) for stride in desc.strides], tile=True)
 
     def masked_copy(self) -> None:

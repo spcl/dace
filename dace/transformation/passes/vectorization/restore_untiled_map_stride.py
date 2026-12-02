@@ -105,23 +105,25 @@ class RestoreUntiledMapStride(ppl.Pass):
         """
         return list(state.scope_subgraph(map_entry, include_entry=False, include_exit=False).nodes())
 
-    def body_was_widened(self, scope: list[dace.nodes.Node]) -> bool:
+    def body_was_widened(self, scope: list[dace.nodes.Node], widths: tuple[int, ...]) -> bool:
         """Did the widener already give this body per-lane buffers?
 
         A widened body carries the iteration mask, or a transient whose innermost extent is the
-        tile width. Either one means the step is load-bearing and must not be taken away.
+        tile width (its whole tile shape when that width is 1, which any one-element dim has). Either one means the
+        step is load-bearing and must not be taken away.
 
         :param scope: The map scope's nodes.
+        :param widths: The map's tile widths.
         :returns: ``True`` when a per-lane artifact is present.
         """
-        width = self.widths[-1]
+        tile = [str(w) for w in (widths if widths[-1] == 1 else widths[-1:])]
         for node in scope:
             if isinstance(node, TileMaskGen):
                 return True
             if not isinstance(node, dace.nodes.NestedSDFG):
                 continue
             for desc in node.sdfg.arrays.values():
-                if len(desc.shape) >= 1 and str(desc.shape[-1]) == str(width):
+                if len(desc.shape) >= len(tile) and [str(d) for d in desc.shape[-len(tile) :]] == tile:
                     return True
         return False
 
@@ -149,7 +151,8 @@ class RestoreUntiledMapStride(ppl.Pass):
             if not isinstance(node, MapEntry) or not isinstance(graph, dace.SDFGState):
                 continue
             widths = map_tile_widths(graph, node, tuple(self.widths))
-            if not self.steps_match_widths(node, widths):
+            # A map of width-1 dims only was never strided
+            if not self.steps_match_widths(node, widths) or all(w == 1 for w in widths):
                 continue
             scope = self.scope_nodes(graph, node)
             # A map whose scope holds a tile node WAS tiled, whatever any predicate would say about its body now.
@@ -162,7 +165,7 @@ class RestoreUntiledMapStride(ppl.Pass):
                 for inner, _ in n.sdfg.all_nodes_recursive()
             ):
                 continue
-            if self.body_was_widened(scope):
+            if self.body_was_widened(scope, widths):
                 raise VectorizeUnsupported(
                     f"map {node.map.label!r} steps by {widths} over a body the "
                     f"emitters widened but never lowered to tile ops; the stride cannot be "

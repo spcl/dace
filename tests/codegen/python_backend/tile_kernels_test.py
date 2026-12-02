@@ -69,10 +69,10 @@ SPELLINGS = {
     },
     "invariant": {
         "triton": [
-            "tl.store(a + (0 + 0 * tl.arange(0, 512)) * 1, ",
+            "tl.store(a + (0 + 0 * tl.arange(0, 1)) * 1, ",
             ", TritonPointer(c), TritonPointer(cupy.asarray(t)))",
         ],
-        "cutile": ["ct.scatter(a, (0 + 0 * ct.arange(512, dtype=ct.int32),), ", ", c, t[0],)"],
+        "cutile": ["ct.scatter(a, (0 + 0 * ct.arange(1, dtype=ct.int32),), ", ", c, t[0],)"],
         "tilelang": ["a[(0 + 0 * lane0) * 1] = "],
     },
     "scatter_add": {
@@ -547,9 +547,11 @@ def test_a_lane_invariant_tile_node_stores_the_one_global_element_it_writes(dial
 
 
 def test_a_tile_node_writing_a_tile_into_one_global_element_is_refused():
-    """The store above stores one value from every lane, which holds only for a node without a tile operand."""
+    """The store above stores one value from every lane, which holds only for a node without a tile operand. The
+    size-one map's tile is one lane wide, so the node is widened to make its tile more than the one element."""
     sdfg = canonical_tile_sdfg(carried_product)
-    global_output_binop(sdfg).kind_a = TILE
+    node = global_output_binop(sdfg)
+    node.kind_a, node.widths = TILE, (4,)
 
     with tile_backend("triton"), pytest.raises(InvalidSDFGNodeError, match="output-kind rule violated"):
         sdfg.compile()

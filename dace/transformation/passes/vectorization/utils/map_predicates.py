@@ -14,10 +14,11 @@ from typing import Any
 import sympy
 
 import dace
-from dace import SDFGState, subsets, symbolic
+from dace import SDFGState, subsets, symbolic, symbolic_facts
 from dace import data as dt
 from dace.optionals import required
-from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.sdfg.narrowing import as_expr
+from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
 from dace.transformation.passes.analysis import map_scope
 from dace.transformation.passes.vectorization.utils.injectivity import scatter_write_is_injective
 from dace.transformation.passes.vectorization.utils.tasklets import LANE_ID_MATERIALISER_PREFIX
@@ -455,12 +456,42 @@ def tiled_param_count(state: SDFGState, map_entry: dace.nodes.MapEntry, K: int) 
 
 
 def map_tile_widths(state: SDFGState, map_entry: dace.nodes.MapEntry, widths: tuple[int, ...]) -> tuple[int, ...]:
-    """The tile widths of ``map_entry``'s tiled params: the innermost ``widths`` its
-    :func:`tiled_param_count` keeps (empty when the map stays scalar or has fewer params than widths)."""
+    """The tile widths of ``map_entry``'s tiled params: the ones :func:`record_tile_widths` stored on the map, else the
+    innermost ``widths`` its :func:`tiled_param_count` keeps, each narrowed to the extent of its dim
+    (:func:`extent_tile_width`); empty when the map stays scalar or has fewer params than widths."""
+    if map_entry.map.tile_widths is not None:
+        return tuple(map_entry.map.tile_widths)
     if len(map_entry.map.params) < len(widths):
         return ()
     count = tiled_param_count(state, map_entry, len(widths))
-    return tuple(widths[len(widths) - count :])
+    if count == 0:
+        return ()
+    extents = [symbolic.simplify(ub - lb + 1) for lb, ub, step in map_entry.map.range[-count:]]
+    constant = all(sympy.sympify(as_expr(extent)).is_number for extent in extents)
+    facts = symbolic.Facts.none() if constant else SymbolResolver().facts_at(state, map_entry)
+    return tuple(extent_tile_width(extent, w, facts) for extent, w in zip(extents, widths[-count:], strict=True))
+
+
+def record_tile_widths(state: SDFGState, map_entry: dace.nodes.MapEntry, widths: tuple[int, ...]) -> tuple[int, ...]:
+    """Store :func:`map_tile_widths` on ``map_entry``, so the passes after a split or stride of the map read the
+    widths its original extents gave, not ones recomputed from narrowed ranges."""
+    map_widths = map_tile_widths(state, map_entry, widths)
+    map_entry.map.tile_widths = list(map_widths)
+    return map_widths
+
+
+def extent_tile_width(extent: sympy.Expr, width: int, facts: symbolic.Facts) -> int:
+    """The tile width of a dim of ``extent`` iterations: the least power of two not below a provable bound of the
+    extent (1 for one iteration, 4 for three), a ``SMALL`` extent bounded by
+    :data:`~dace.symbolic_facts.SMALL_CONSTANT_EXTENT`, and never above ``width``."""
+    lanes = 1
+    while lanes < width:
+        if symbolic.provably_le(extent, sympy.Integer(lanes), facts):
+            return lanes
+        lanes *= 2
+    if symbolic.is_small(extent, facts):
+        return min(width, 1 << (symbolic_facts.SMALL_CONSTANT_EXTENT - 1).bit_length())
+    return width
 
 
 def check_tile_widths(owner: str, widths: tuple[int, ...] | list[int]) -> None:

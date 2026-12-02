@@ -12,11 +12,10 @@ masking -- or, under ``scalar_postamble``, by the scalar remainder loop. So:
    depend on an outer-loop iterator -- undefined at entry -- and is unnecessary
    because the mask/remainder already handle ``trip < W`` correctly.)
 2. A static trip == W is classified, no guard.
-3. A static trip < W is NOT classified: a constant extent below the vector
-   width can never fill a tile even at runtime, so the map stays scalar
-   instead of paying the interior/remainder split + mask machinery for a
-   width-8 tile on an extent-3 axis (gem). ``SplitMapForTileRemainder``
-   agrees: its constant-below-width class leaves the map whole and unmarked.
+3. A static trip < W is classified at the least power of two covering it
+   (4 for 4 or 3 under width 8): one tile, masked only when the power of two
+   exceeds the trip. ``SplitMapForTileRemainder`` agrees: it leaves no empty
+   interior, a power-of-two trip is the whole mask-free interior.
 4. End to end, a symbolic-trip kernel run with ``N < W`` produces CORRECT
    results (no trap) for BOTH the masking path (``full_mask``) and the scalar
    remainder path (``scalar_postamble``).
@@ -89,32 +88,27 @@ def test_mark_tile_dims_no_guard_for_static_trip_at_or_above_width():
     assert not _guard_states(sdfg)
 
 
-def test_mark_tile_dims_skips_constant_trip_below_width():
-    """Static trip < W: NOT spec'd. A constant extent below the vector width can never fill a
-    tile even at runtime, so the map stays scalar instead of paying the split + mask machinery
-    for a width-8 tile on an extent-3 axis (gem). A symbolic trip stays tiled (the masked tail
-    handles a runtime short trip); see ``test_mark_tile_dims_no_guard_for_symbolic_trip``."""
-    sdfg = _build_inner_map_sdfg("static_trip_below_w", 4)
+@pytest.mark.parametrize("trip", [4, 3])
+def test_mark_tile_dims_tiles_a_constant_trip_below_width_one_power_of_two_wide(trip):
+    """Static trip < W: spec'd at the least power of two covering the trip, one tile instead of a width-8 tile on
+    a short axis. A symbolic trip keeps the width; see ``test_mark_tile_dims_no_guard_for_symbolic_trip``."""
+    sdfg = _build_inner_map_sdfg(f"static_trip_{trip}_below_w", trip)
     res = MarkTileDims(widths=(8,)).apply_pass(sdfg, {})
-    assert res is None, "a constant trip < W must stay scalar, not masked-tile"
+    assert res is not None and [spec.widths for spec in res.values()] == [(4,)]
     assert not _guard_states(sdfg)
 
 
-def test_split_map_agrees_a_constant_trip_below_width_stays_untiled():
-    """SplitMapForTileRemainder must leave the same map whole and unmarked, or the two passes
-    disagree about which maps are tiled and a strided map ends up with a scalar body."""
-    from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
-        REGION_MARKERS,
-        SplitMapForTileRemainder,
-    )
+def test_split_map_agrees_a_power_of_two_trip_below_width_is_the_whole_interior():
+    """SplitMapForTileRemainder narrows the width with MarkTileDims: a trip of 4 under width 8 is one mask-free
+    width-4 interior, its range untouched, or the two passes disagree about the tiles."""
+    from dace.libraries.tileops.alignment import TILE_MAIN_MARKER
+    from dace.transformation.passes.vectorization.split_map_for_tile_remainder import SplitMapForTileRemainder
 
     sdfg = _build_inner_map_sdfg("static_trip_below_w_split", 4)
-    assert SplitMapForTileRemainder(widths=(8,), tail_mode="masked").apply_pass(sdfg, {}) is None
+    assert SplitMapForTileRemainder(widths=(8,), tail_mode="masked").apply_pass(sdfg, {}) == 1
     (state,) = sdfg.states()
     (map_entry,) = (n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry))
-    assert not map_entry.map.label.endswith(REGION_MARKERS), (
-        f"the below-width map must stay whole, got {map_entry.map.label!r}"
-    )
+    assert map_entry.map.label.endswith(TILE_MAIN_MARKER) and map_entry.map.tile_widths == [4]
     assert [(r[0], r[1], r[2]) for r in map_entry.map.range.ranges] == [(0, 3, 1)], "the map range must be untouched"
 
 
@@ -152,4 +146,11 @@ def test_symbolic_trip_below_width_runs_correctly(strat, isa, n):
 
 
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    test_mark_tile_dims_no_guard_for_symbolic_trip()
+    test_mark_tile_dims_no_guard_for_static_trip_at_or_above_width()
+    test_mark_tile_dims_tiles_a_constant_trip_below_width_one_power_of_two_wide(4)
+    test_mark_tile_dims_tiles_a_constant_trip_below_width_one_power_of_two_wide(3)
+    test_split_map_agrees_a_power_of_two_trip_below_width_is_the_whole_interior()
+    for n in (3, 5, 7):
+        test_symbolic_trip_below_width_runs_correctly(RemainderStrategy.FULL_MASK, HOST_ISA, n)
+        test_symbolic_trip_below_width_runs_correctly(RemainderStrategy.SCALAR_POSTAMBLE, ISA.SCALAR, n)

@@ -107,13 +107,22 @@ def test_K1_divisible_stays_one_region():
     assert boundary == 0
 
 
-@pytest.mark.parametrize("tail_mode", ["masked", "scalar"])
-def test_K1_extent_below_the_width_stays_whole_and_unmarked(tail_mode):
-    """A 1-element map under width 8 has no interior: left whole and scalar (ecf86b6ea), never a ``0:-1`` map."""
-    sdfg, state, me = _build_kernel(K=1, bounds=(1,), widths=(8,))
+@pytest.mark.parametrize(
+    "extent,tail_mode,expected",
+    [
+        (1, "masked", ("k__tile_main", "0", [1])),
+        (1, "scalar", ("k__tile_main", "0", [1])),
+        (3, "masked", ("k", "0:3", [4])),
+        (3, "scalar", ("k__scalar_tail", "0:3", [4])),
+    ],
+)
+def test_K1_extent_below_the_width_is_one_whole_tile(extent, tail_mode, expected):
+    """A map shorter than width 8 is one tile of the least power of two covering it, never a ``0:-1`` interior
+    (ecf86b6ea): one element a mask-free width-1 interior, three elements the whole map as the width-4 remainder."""
+    sdfg, state, me = _build_kernel(K=1, bounds=(extent,), widths=(8,))
     SplitMapForTileRemainder(widths=(8,), tail_mode=tail_mode).apply_pass(sdfg, {})
     entries = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, MapEntry)]
-    assert [(e.map.label, str(e.map.range)) for e in entries] == [("k", "0")]
+    assert [(e.map.label, str(e.map.range), e.map.tile_widths) for e in entries] == [expected]
 
 
 def test_K2_both_non_divisible_produces_3_regions():
@@ -300,6 +309,10 @@ def test_level_loop_writing_state_array_matches_numpy_with_a_remainder() -> None
 if __name__ == "__main__":
     test_K1_non_divisible_produces_2_regions()
     test_K1_divisible_stays_one_region()
+    test_K1_extent_below_the_width_is_one_whole_tile(1, "masked", ("k__tile_main", "0", [1]))
+    test_K1_extent_below_the_width_is_one_whole_tile(1, "scalar", ("k__tile_main", "0", [1]))
+    test_K1_extent_below_the_width_is_one_whole_tile(3, "masked", ("k", "0:3", [4]))
+    test_K1_extent_below_the_width_is_one_whole_tile(3, "scalar", ("k__scalar_tail", "0:3", [4]))
     test_K2_both_non_divisible_produces_3_regions()
     test_K2_one_dim_divisible_one_not_produces_2_regions()
     test_K3_all_non_divisible_produces_4_regions()

@@ -474,6 +474,11 @@ class InsertTileLoadStore(ppl.Pass):
         default=(8,),
         desc="Per-dim tile widths, innermost-last; length in {1, 2, 3}.",
     )
+    body_widths = properties.Property(
+        dtype=tuple,
+        default=(8,),
+        desc="Widths of the map whose body is being staged (map_tile_widths), narrower than ``widths`` on a short dim.",
+    )
     as_tile_iota = properties.Property(
         dtype=bool,
         default=False,
@@ -488,6 +493,7 @@ class InsertTileLoadStore(ppl.Pass):
         super().__init__()
         check_tile_widths("InsertTileLoadStore", widths)
         self.widths = tuple(widths)
+        self.body_widths = self.widths
         self.as_tile_iota = as_tile_iota
 
     def modifies(self) -> ppl.Modifies:
@@ -516,7 +522,7 @@ class InsertTileLoadStore(ppl.Pass):
             # downstream of a tile-input tasklet to tile-shape (W,). Recursive BFS so multi-hop
             # scalar chains all resize, else ConvertTaskletsToTileOps emits a Tile-kind output
             # only on the first chain link.
-            self._resize_scalar_chain_downstream_of_tiles(inner_state, lane_widths(self.widths, iter_vars))
+            self._resize_scalar_chain_downstream_of_tiles(inner_state, lane_widths(self.body_widths, iter_vars))
             staged += self._stage_writes_in_state(inner_state, inner_sdfg, iter_vars, mask_name)
         return staged
 
@@ -617,7 +623,7 @@ class InsertTileLoadStore(ppl.Pass):
                     bridge_name, _ = stage_tile_load(
                         inner_state,
                         an,
-                        widths=lane_widths(self.widths, iter_vars),
+                        widths=lane_widths(self.body_widths, iter_vars),
                         src_subset=src_subset_memlet,
                         name_hint=f"{an.data}_gather",
                         dim_strides=_g_strides,
@@ -672,7 +678,7 @@ class InsertTileLoadStore(ppl.Pass):
                         bridge_name, _ = stage_tile_load(
                             inner_state,
                             an,
-                            widths=lane_widths(self.widths, iter_vars),
+                            widths=lane_widths(self.body_widths, iter_vars),
                             src_subset=Memlet(data=an.data, subset=const_sub),
                             name_hint=f"{an.data}_bcast",
                             src_kind="Scalar",
@@ -700,7 +706,7 @@ class InsertTileLoadStore(ppl.Pass):
                 bridge_name, _ = stage_tile_load(
                     inner_state,
                     an,
-                    widths=lane_widths(self.widths, iter_vars),
+                    widths=lane_widths(self.body_widths, iter_vars),
                     src_subset=src_subset_memlet,
                     name_hint=f"{an.data}_tile",
                     dim_strides=dim_strides,
@@ -836,7 +842,7 @@ class InsertTileLoadStore(ppl.Pass):
             bridge_name, scatter_store = stage_tile_store(
                 inner_state,
                 an,
-                widths=lane_widths(self.widths, iter_vars),
+                widths=lane_widths(self.body_widths, iter_vars),
                 dst_subset=dst_subset_memlet,
                 name_hint=f"{an.data}_scatter_out",
                 dim_strides=scatter_strides,
@@ -846,7 +852,9 @@ class InsertTileLoadStore(ppl.Pass):
                 mask_an=self._mask_an(inner_state, mask_name),
                 wcr=w_edges[0].data.wcr if is_scatter_add(inner_state, w_edges[0]) else None,
             )
-            self._rewire_producers_to_bridge(inner_state, an, bridge_name, w_edges, lane_widths(self.widths, iter_vars))
+            self._rewire_producers_to_bridge(
+                inner_state, an, bridge_name, w_edges, lane_widths(self.body_widths, iter_vars)
+            )
             return 1
         # Structured tile store: LINEAR / AFFINE / REPLICATE / MODULAR.
         dst_subset_memlet = an_side_memlet(w_edges[0], an, inner_sdfg, inner_state)
@@ -859,14 +867,16 @@ class InsertTileLoadStore(ppl.Pass):
         bridge_name, structured_store = stage_tile_store(
             inner_state,
             an,
-            widths=lane_widths(self.widths, iter_vars),
+            widths=lane_widths(self.body_widths, iter_vars),
             dst_subset=dst_subset_memlet,
             name_hint=f"{an.data}_tile_out",
             dim_strides=dim_strides_w,
             dst_dims=store_dst_dims,
             mask_an=self._mask_an(inner_state, mask_name),
         )
-        self._rewire_producers_to_bridge(inner_state, an, bridge_name, w_edges, lane_widths(self.widths, iter_vars))
+        self._rewire_producers_to_bridge(
+            inner_state, an, bridge_name, w_edges, lane_widths(self.body_widths, iter_vars)
+        )
         return 1
 
     def _pad_to_tile_dims(
@@ -880,7 +890,7 @@ class InsertTileLoadStore(ppl.Pass):
         from collections import defaultdict
 
         K = len(iter_vars)
-        widths = lane_widths(self.widths, iter_vars)
+        widths = lane_widths(self.body_widths, iter_vars)
         ndim = len(src_arr_strides) if src_arr_strides is not None else None
 
         def _stride_is_one(s: symbolic.SymbolicType | int) -> bool:
@@ -1007,7 +1017,7 @@ class InsertTileLoadStore(ppl.Pass):
         # generalised to K tile dims.
         from dace.symbolic import ONE
 
-        widths = lane_widths(self.widths, iter_vars)
+        widths = lane_widths(self.body_widths, iter_vars)
         K = len(iter_vars)
         arr_name = str(sub.args[0])
         idx_exprs = list(sub.args[1:])
@@ -1124,7 +1134,7 @@ class InsertTileLoadStore(ppl.Pass):
                     inner_state,
                     begin_str,
                     iter_vars,
-                    lane_widths(self.widths, iter_vars),
+                    lane_widths(self.body_widths, iter_vars),
                     name_hint=name_hint,
                     as_tile_iota=self.as_tile_iota,
                 )
@@ -1341,7 +1351,7 @@ class InsertTileLoadStore(ppl.Pass):
         if consumer_desc.transient is True:
             return False
         K = len(iter_vars)
-        widths = lane_widths(self.widths, iter_vars)
+        widths = lane_widths(self.body_widths, iter_vars)
         consumer_shape = tuple(consumer_desc.shape)
         D = len(consumer_shape)
         if D < K:
@@ -1435,7 +1445,7 @@ class InsertTileLoadStore(ppl.Pass):
         strides, replicate, dst_dims = self._pad_to_tile_dims(
             record, iter_vars, src_arr_strides=tuple(desc.strides) if desc.strides else None
         )
-        widths = lane_widths(self.widths, iter_vars)
+        widths = lane_widths(self.body_widths, iter_vars)
         mask_name = self._find_inner_mask_name(sdfg)
         mask_an = self._find_mask_producer_an(inner_state, mask_name) if mask_name else None
         label = f"store_{bridge_an.data}_to_{consumer_an.data}"
@@ -1462,7 +1472,7 @@ class InsertTileLoadStore(ppl.Pass):
         from dace.sdfg.nodes import Tasklet
 
         sdfg = inner_state.sdfg
-        widths = tuple(self.widths) if widths is None else widths
+        widths = self.body_widths if widths is None else widths
         target_shape = (widths[0],) if len(widths) == 1 else tuple(widths)
         target_subset = ", ".join(f"0:{w}" for w in widths)
 
@@ -1583,8 +1593,9 @@ class InsertTileLoadStore(ppl.Pass):
         """
         total = 0
         for _state, nsdfg_node, map_entry in tile_body_nsdfgs(sdfg, self.widths):
+            self.body_widths = map_tile_widths(_state, map_entry, self.widths)
             params = map_entry.map.params
-            iter_vars = tuple(params[len(params) - len(map_tile_widths(_state, map_entry, self.widths)) :])
+            iter_vars = tuple(params[len(params) - len(self.body_widths) :])
             try:
                 total += self._stage_inner_body(_state, nsdfg_node.sdfg, iter_vars)
             except VectorizeUnsupported as unsupported:
@@ -1592,6 +1603,8 @@ class InsertTileLoadStore(ppl.Pass):
                 raise VectorizeUnsupported(
                     str(unsupported), unsupported.maps or (map_entry.map.label,)
                 ) from unsupported
+            finally:
+                self.body_widths = self.widths
             # Audit the design 3.8.3 lib-node-boundary invariant on every touched
             # body state: loud failure surfaces stale ``other_subset`` at staging
             # time, not as ``StopIteration`` in codegen's strided-copy shape inference.

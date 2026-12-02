@@ -181,11 +181,17 @@ class WidenAccesses(ppl.Pass):
         default=(8,),
         desc="Per-dim tile widths, innermost-last; length in {1, 2, 3}.",
     )
+    body_widths = properties.Property(
+        dtype=tuple,
+        default=(8,),
+        desc="Widths of the map whose body is being widened (map_tile_widths), narrower than ``widths`` on a short dim.",
+    )
 
     def __init__(self, widths: tuple[int, ...] = (8,)) -> None:
         super().__init__()
         check_tile_widths("WidenAccesses", widths)
         self.widths = tuple(widths)
+        self.body_widths = self.widths
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Descriptors | ppl.Modifies.Memlets
@@ -253,7 +259,7 @@ class WidenAccesses(ppl.Pass):
         sym_defs: dict[str, Any] | None = None,
     ) -> subsets.Range | None:
         # Widen LINEAR/AFFINE/REPLICATE/MODULAR single-element dims of a subset.
-        widths = lane_widths(self.widths, iter_vars)
+        widths = lane_widths(self.body_widths, iter_vars)
         K = len(iter_vars)
         if sub is None:
             return None
@@ -661,7 +667,7 @@ class WidenAccesses(ppl.Pass):
     ) -> int:
         # Seed per-lane symbols + iedge assignments (via :func:`emit_per_lane_symbol_fanout`) for every Bypass-form
         # gather memlet on a non-transient AN (begin is a bare interstate symbol from ``__sym = idx[i]``).
-        widths = lane_widths(self.widths, iter_vars)
+        widths = lane_widths(self.body_widths, iter_vars)
         seeded = 0
         # Fanout adds interstate assignments, so both caches are dropped after every success.
         scan_cache: dict[int, Any] = {}
@@ -718,7 +724,7 @@ class WidenAccesses(ppl.Pass):
         desc = inner_sdfg.arrays.get(name)
         if desc is None or not desc.transient or not self._is_widenable(desc):
             return False
-        widths = tuple(self.widths) if widths is None else widths
+        widths = self.body_widths if widths is None else widths
         target_subset = ", ".join(f"0:{w}" for w in widths)
         target_range = subsets.Range.from_string(target_subset)
         inner_sdfg.arrays[name] = dd.Array(
@@ -869,6 +875,7 @@ class WidenAccesses(ppl.Pass):
         total = 0
         for state, nsdfg_node, map_entry in tile_body_nsdfgs(sdfg, self.widths):
             map_widths = map_tile_widths(state, map_entry, self.widths)
+            self.body_widths = map_widths
             K = len(map_widths)
             iter_vars = tuple(map_entry.map.params[len(map_entry.map.params) - K :])
             inner_sdfg = nsdfg_node.sdfg
@@ -911,6 +918,7 @@ class WidenAccesses(ppl.Pass):
             # InsertTileLoadStore/materialiser consume them. Pass per-iter-var ub
             # for the remainder OOB-clamp.
             total += self._seed_per_lane_symbols(inner_sdfg, iter_vars, iter_var_ubs=iter_var_ubs)
+        self.body_widths = self.widths
         # Post-conditions (always run).
         assert_invariant(
             no_memlet_dim_mismatch(sdfg), "WidenAccesses", "memlet subset and other_subset have matching dimensionality"

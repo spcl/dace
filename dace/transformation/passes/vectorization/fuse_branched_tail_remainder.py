@@ -36,6 +36,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import MASKED_TAIL_MARKER, SCALAR_TAIL_MARKER
+from dace.transformation.passes.vectorization.utils.map_predicates import map_tile_widths
 
 #: Tail markers this pass folds into the ``else`` arm. ``__masked_tail`` is a tile body placed as
 #: is; ``__scalar_tail`` is a step-1 body that needs the lane loop around it.
@@ -210,7 +211,7 @@ class FuseBranchedTailRemainder(ppl.Pass):
         ):
             return False
 
-        W = int(self.widths[-1])
+        W = map_tile_widths(state, main_entry, tuple(self.widths))[-1]
         tiled_param = main_entry.map.params[-1]
         main_ranges = list(main_entry.map.range.ranges)
         rem_ranges = list(rem_entry.map.range.ranges)

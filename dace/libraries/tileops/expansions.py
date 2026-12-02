@@ -36,7 +36,17 @@ class ExpandTilePure(ExpandTransformation):
 
     @classmethod
     def expansion(cls, node: nodes.LibraryNode, parent_state: dace.SDFGState, parent_sdfg: dace.SDFG) -> nodes.Tasklet:
-        return node.pure_tasklet(parent_state, parent_sdfg)
+        tasklet = node.pure_tasklet(parent_state, parent_sdfg)
+        if all(width == 1 for width in node.widths):
+            # A one-lane tile moves single elements, which codegen passes by value; the lane loop indexes them
+            code = tasklet.code.as_string
+            for edge in (*parent_state.in_edges(node), *parent_state.out_edges(node)):
+                conn = edge.dst_conn if edge.dst is node else edge.src_conn
+                if edge.data.is_empty() or not re.search(rf"\b{conn}\[", code):
+                    continue
+                connectors = tasklet.in_connectors if edge.dst is node else tasklet.out_connectors
+                connectors[conn] = dtypes.pointer(parent_sdfg.arrays[edge.data.data].dtype)
+        return tasklet
 
 
 class ExpandTileIsa(ExpandTransformation):
