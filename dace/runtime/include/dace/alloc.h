@@ -8,9 +8,9 @@
 
 #include "types.h"
 
-// Device-callable on CUDA (which provides device-side ``operator new[]``),
-// host-only on HIP and other runtimes (which do not).
-#if defined(__CUDACC__)
+// Device-callable on CUDA and HIP, both of which provide device-side ``operator new[]`` (HIP only the
+// unaligned one, so HIP device code takes the plain branch below); host-only on other runtimes.
+#if defined(__CUDACC__) || defined(__HIPCC__)
     #define DACE_ALLOC_ATTR DACE_HDFI
 #else
     #define DACE_ALLOC_ATTR DACE_HFI
@@ -29,7 +29,7 @@ namespace dace
     template <typename T>
     DACE_ALLOC_ATTR T *aligned_new_array(std::size_t size, std::size_t alignment)
     {
-#if defined(__cpp_aligned_new)
+#if defined(__cpp_aligned_new) && !defined(__HIP_DEVICE_COMPILE__)
         // Compiler supports aligned new (C++17 feature)
         if constexpr (std::is_trivially_destructible<T>::value) {
     #if defined(DACE_MIMALLOC) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
@@ -49,7 +49,7 @@ namespace dace
     template <typename T>
     DACE_ALLOC_ATTR void aligned_delete_array(T *ptr, std::size_t alignment)
     {
-#if defined(__cpp_aligned_new)
+#if defined(__cpp_aligned_new) && !defined(__HIP_DEVICE_COMPILE__)
         // Compiler supports aligned new (C++17 feature)
         if constexpr (std::is_trivially_destructible<T>::value) {
     #if defined(DACE_MIMALLOC) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
