@@ -496,6 +496,20 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
 
         self._localcode.write("{", cfg, state_id, scope_entry)
 
+        # The grid and the guard below read the map's dynamic range connectors, so define them here
+        state = cfg.state(state_id)
+        for e in dace.sdfg.dynamic_map_inputs(state, scope_entry):
+            # The stream is a launcher parameter, and a connector named as its data is already in scope
+            if e.data.data != e.dst_conn and sdfg.arrays[e.data.data].dtype != dtypes.gpuStream_t:
+                self._localcode.write(
+                    self._cpu_codegen.memlet_definition(
+                        sdfg, e.data, False, e.dst_conn, e.dst.in_connectors[e.dst_conn]
+                    ),
+                    cfg,
+                    state_id,
+                    scope_entry,
+                )
+
         # Skip launches on empty or negative-sized grids that we can't prove non-empty statically.
         facts = SymbolResolver().facts_at(cfg.state(state_id), scope_entry)
         single_dimchecks = [

@@ -17,6 +17,7 @@ infers as int64. Any sugared range therefore reports int64 no matter how its bou
 declared, which is exactly why a guessed int64 looks right almost everywhere.
 """
 
+import numpy as np
 import sympy
 
 import dace
@@ -28,6 +29,7 @@ from dace.transformation.passes.canonicalize.hoist_loop_range_calls import (
     HoistLoopRangeCalls,
     contains_call,
 )
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 
 def chunked_map_sdfg(
@@ -159,9 +161,36 @@ def test_a_stride_naming_an_enclosing_map_parameter_stays_in_the_range():
     assert not [name for name in sdfg.symbols if name.startswith(RANGE_SYMBOL_PREFIX)]
 
 
+M = dace.symbol("M")
+
+
+@dace.program
+def data_stride_map(out: dace.float64[8, M], n: dace.int64[2]):
+    for i, j in dace.map[0 : n[0] : dace.math.ceiling(n[1] / 2), 0:M]:
+        out[i, j] = i + j
+
+
+def test_a_stride_read_from_data_stays_in_the_range_and_canonicalizes():
+    sdfg = data_stride_map.to_sdfg()
+    entry = next(n for st in sdfg.states() for n in st.nodes() if isinstance(n, nodes.MapEntry))
+    assert contains_call(entry.map.range[0][2])
+
+    # The stride names a dynamic range connector, which exists only inside the map
+    assert HoistLoopRangeCalls().apply_pass(sdfg, {}) is None
+    canonicalize(sdfg, validate=True, target="cpu")
+
+    out = np.zeros((8, 4))
+    sdfg(out=out, n=np.array([8, 4], dtype=np.int64), M=4)
+    expected = np.zeros((8, 4))
+    for i in range(0, 8, 2):
+        expected[i] = i + np.arange(4)
+    np.testing.assert_array_equal(out, expected)
+
+
 if __name__ == "__main__":
     test_chunked_stride_over_int32_extents_is_bound_at_the_extents_width()
     test_chunked_stride_over_int64_extents_is_bound_at_the_extents_width()
     test_a_stride_over_mixed_width_extents_takes_the_wider_one()
     test_a_stride_without_a_call_is_left_alone()
     test_a_stride_naming_an_enclosing_map_parameter_stays_in_the_range()
+    test_a_stride_read_from_data_stays_in_the_range_and_canonicalizes()
