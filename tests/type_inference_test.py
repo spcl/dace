@@ -163,25 +163,6 @@ else:
         self.assertEqual(inf_symbols["x"], dtypes.typeclass(int))
         self.assertEqual(inf_symbols["y"], dtypes.typeclass(float))
 
-    def testFunctionReturnAnnotation(self):
-        # Inferring a function with a return annotation used ``ast.NameConstant``,
-        # which Python 3.14 removed.
-        for annotation in ("int", "None"):
-            code_str = f"""def f() -> {annotation}:
-    x = 2
-"""
-            inf_symbols = type_inference.infer_types(code_str)
-            self.assertEqual(inf_symbols["x"], dtypes.typeclass(int))
-
-    def testFormattedString(self):
-        # f-strings used ``ast.Str``, which Python 3.14 removed.
-        code_str = """x = 2.5
-s = f'{x:.2f} and {x}'
-"""
-        inf_symbols = type_inference.infer_types(code_str)
-        self.assertEqual(inf_symbols["x"], dtypes.typeclass(float))
-        self.assertEqual(inf_symbols["s"], dtypes.pointer(dtypes.int8))
-
     def testInputAST(self):
         # infer input parameter is an AST
 

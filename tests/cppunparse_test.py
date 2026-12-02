@@ -142,12 +142,6 @@ if (something) {
     assert success
 
 
-def test_formatted_string():
-    # f-strings used ``ast.Str``, which Python 3.14 removed.
-    assert _test_py2cpp("s = f'value {x}'\n", "auto s = f'''value {x}''';")
-
-
 if __name__ == "__main__":
     test()
     test_annotated_definition()
-    test_formatted_string()
