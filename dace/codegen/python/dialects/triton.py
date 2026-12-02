@@ -33,6 +33,11 @@ def tile_c_mod(a, b):
 
 
 @triton.jit
+def tile_abort():
+    tl.device_assert(False, "an assumption of the program does not hold")
+
+
+@triton.jit
 def tile_multiply(a, b):
     return a * b
 
@@ -71,6 +76,7 @@ class Triton(Dialect):
         "int_ceil": "tile_int_ceil",
         "py_mod": "tile_py_mod",
         "c_mod": "tile_c_mod",
+        "abort": "tile_abort",
         "Min": "tl.minimum",
         "Max": "tl.maximum",
         "Abs": "tl.abs",

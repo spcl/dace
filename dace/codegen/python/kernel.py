@@ -43,7 +43,7 @@ from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import LoopRegion, SDFGState
 
 #: The prelude functions SymPy prints, which a kernel calls under the dialect's own name.
-HELPERS = ("int_floor", "int_ceil", "ipow", "Min", "Max", "Abs", "py_mod", "c_mod")
+HELPERS = ("int_floor", "int_ceil", "ipow", "Min", "Max", "Abs", "py_mod", "c_mod", "abort")
 #: The other spellings of a helper: the C++ runtime's name of the floored division, which vectorizer bounds carry,
 #: SymPy's and the frontends' names of the floored modulo, and Fortran's truncating MOD.
 HELPER_ALIASES = {
