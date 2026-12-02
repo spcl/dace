@@ -29,6 +29,7 @@ def gpu_specialize_offloaded(sdfg: SDFG) -> SDFG:
     from dace.transformation.passes.gpu_specialization.column_lane_kernels import ColumnLaneKernels
     from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import ContiguousAxisToThreads
     from dace.transformation.passes.gpu_specialization.dynamic_row_kernels import DynamicRowKernels
+    from dace.transformation.passes.gpu_specialization.kernel_loops_to_threads import KernelLoopsToThreads
     from dace.transformation.passes.gpu_specialization.promote_host_maps_to_kernels import PromoteHostMapsToKernels
     from dace.transformation.passes.gpu_specialization.sequentialize_nested_device_scopes import (
         SequentializeNestedDeviceScopes,
@@ -45,6 +46,9 @@ def gpu_specialize_offloaded(sdfg: SDFG) -> SDFG:
             node.expand(state)
     # A host map that only launches device work is the kernel; everything below resolves its nesting.
     PromoteHostMapsToKernels().apply_pass(sdfg, {})
+    # A kernel whose threads each walk a parallel loop alone (a level loop moved into its plane kernel) gives the
+    # loop's iterations to the threads.
+    KernelLoopsToThreads().apply_pass(sdfg, {})
     # For ``map JK { work; map JL }``, ContiguousAxisToThreads makes JL a thread dimension. It runs first
     # because SequentializeNestedDeviceScopes would otherwise pin JL sequential.
     ContiguousAxisToThreads().apply_pass(sdfg, {})
