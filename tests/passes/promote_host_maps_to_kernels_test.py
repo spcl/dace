@@ -38,7 +38,9 @@ def host_map_relaunching_a_gather() -> tuple[dace.SDFG, dace.nodes.MapEntry]:
     g = state.add_access("g")
     state.add_edge(nest, "o", g, None, dace.Memlet("g[0]"))
     state.add_edge(g, None, add, "x", dace.Memlet("g[0]"))
-    state.add_memlet_path(add, exit_node, state.add_write("out"), src_conn="y", memlet=dace.Memlet("out[i]", wcr="lambda p, q: p + q"))
+    state.add_memlet_path(
+        add, exit_node, state.add_write("out"), src_conn="y", memlet=dace.Memlet("out[i]", wcr="lambda p, q: p + q")
+    )
 
     sdfg = dace.SDFG("promote_register_argument")
     sdfg.add_array("a", [N], dace.float64, storage=dace.StorageType.GPU_Global)
