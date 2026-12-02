@@ -488,6 +488,8 @@ class KernelAccesses(ast.NodeTransformer):
     def visit_Call(self, node: ast.Call) -> ast.AST:
         self.generic_visit(node)
         func = node.func
+        if isinstance(func, ast.Name) and func.id == "ITE" and len(node.args) == 3:
+            return ast.Call(ast.parse(self.dialect["where"], mode="eval").body, node.args, [])
         # A tensor has no builtin extremum
         if isinstance(func, ast.Name) and func.id in ("min", "max") and len(node.args) == 2:
             return ast.Call(ast.Name(func.id.capitalize(), ast.Load()), node.args, [])

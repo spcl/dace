@@ -54,6 +54,12 @@ def test_the_builtin_extremum_of_two_values_in_a_kernel_tasklet_is_the_dialect_o
     assert ast.unparse(tree) == "x = Max(y, Min(z, 1.0))"
 
 
+def test_the_select_of_a_scalar_tasklet_in_a_kernel_is_the_dialect_select():
+    tree = KernelAccesses(dace.SDFG("kernel"), Triton()).visit(ast.parse("x = ITE(c, a, 0.0)"))
+
+    assert ast.unparse(tree) == "x = tl.where(c, a, 0.0)"
+
+
 def test_an_abort_guard_in_a_kernel_calls_the_dialect_abort():
     """A precondition guard of the vectorizer is a tasklet ``if <condition>: abort()``, and ``abort`` is a host function."""
     emitter = Triton().emitter_type(dace.SDFG("kernel"), Triton())
@@ -81,5 +87,6 @@ if __name__ == "__main__":
     test_a_sized_c_type_cast_in_a_kernel_scalar_is_the_dialect_cast()
     test_a_dace_type_cast_in_a_kernel_tasklet_is_the_dialect_cast()
     test_the_builtin_extremum_of_two_values_in_a_kernel_tasklet_is_the_dialect_one()
+    test_the_select_of_a_scalar_tasklet_in_a_kernel_is_the_dialect_select()
     test_an_abort_guard_in_a_kernel_calls_the_dialect_abort()
     test_a_tasklet_casts_with_the_c_type_names_it_was_written_with()
