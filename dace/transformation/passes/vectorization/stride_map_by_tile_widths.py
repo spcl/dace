@@ -11,6 +11,7 @@ from typing import Any
 
 import dace
 from dace import properties, subsets, symbolic
+from dace.libraries.tileops.alignment import TILE_MAIN_MARKER
 from dace.sdfg.nodes import MapEntry
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.vectorization.split_map_for_tile_remainder import (
@@ -113,11 +114,16 @@ class StrideMapByTileWidths(ppl.Pass):
         for n, g in list(sdfg.all_nodes_recursive()):
             if not isinstance(n, MapEntry) or not isinstance(g, dace.SDFGState):
                 continue
-            if specs is not None and n not in specs:
+            tileable = (specs is None or n in specs) and is_vectorizable_map(
+                g, n, len(self.widths), scan_cache=scan_cache
+            )
+            if not tileable and n.map.label.endswith(TILE_MAIN_MARKER):
+                # The split marked it from the map it was; nesting its body since made it untileable, so it stays a
+                # step-1 loop and is no mask-free tile interior
+                n.map.label = n.map.label.removesuffix(TILE_MAIN_MARKER)
+            if not tileable:
                 continue
             if n.map.label.endswith(SCALAR_TAIL_MARKER):  # scalar_postamble tail: keep step 1
-                continue
-            if not is_vectorizable_map(g, n, len(self.widths), scan_cache=scan_cache):
                 continue
             # ``__tile_k1_tail`` maps = K=1 widths=(1,): stride stays 1 (a per-element single-lane loop).
             if n.map.label.endswith(TILE_K1_TAIL_MARKER):

@@ -22,7 +22,7 @@ pytestmark = [
     pytest.mark.filterwarnings("ignore:AnnAssign.__init__ missing:DeprecationWarning"),
 ]
 
-N = dace.symbol("N")
+N, NPT = dace.symbol("N"), dace.symbol("NPT")
 
 
 @contextlib.contextmanager
@@ -64,5 +64,38 @@ def test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile():
     assert np.array_equal(out.get(), np.where(a > 0.0, np.arange(1000), -1))
 
 
+@dace.program
+def binned_means(data: dace.float64[N], radius: dace.float64[N], res: dace.float64[NPT]):
+    rmax = radius.max()
+    scaled = np.floor(radius * NPT / rmax).astype(np.int64)
+    bin_id = np.clip(scaled, -1, NPT)
+    valid = (bin_id >= 0) & (bin_id < NPT)
+    slot = np.where(valid, bin_id, 0)
+    values = np.where(valid, data, 0.0)
+    hits = np.where(valid, 1.0, 0.0)
+    sums = np.zeros(NPT, dtype=data.dtype)
+    counts = np.zeros(NPT, dtype=data.dtype)
+    for i in range(slot.shape[0]):
+        sums[slot[i]] = sums[slot[i]] + values[i]
+    for i in range(slot.shape[0]):
+        counts[slot[i]] = counts[slot[i]] + hits[i]
+    res[:] = sums / counts
+
+
+def test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark():
+    """A binning loop writes ``sums[slot]`` through a symbol of its nested body: the split admits the map, and nesting
+    the body makes the shared gate refuse it, so the stride pass meets a ``__tile_main`` map it will not stride."""
+    sdfg = tile_program_sdfg(binned_means)
+
+    assert not [
+        node.map.label
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry)
+        and node.map.label.endswith("__tile_main")
+        and node.map.range[-1][2] == 1
+    ]
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
+    test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
