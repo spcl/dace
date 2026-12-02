@@ -197,6 +197,7 @@ class SelectSameElementStores(ppl.Pass):
         for index, ((n, e), (cond, state)) in enumerate(zip(stores, arms)):
             targets.setdefault((n.data, str(e.data.get_dst_subset(e, state))), []).append(index)
         names = [name for name, element in targets]
+        targets_by_name = dict(targets)
         if len(set(names)) != len(names):
             return 0
         reads = [{n.data for n in state.data_nodes() if state.out_degree(n) > 0} for cond, state in arms]
@@ -207,6 +208,16 @@ class SelectSameElementStores(ppl.Pass):
                 return 0
         elif any(store.data in read for (store, e), read in zip(stores, reads)):
             # Arms storing different elements (owner ruling 12-02, r3) may read what another arm stores, never their own
+            return 0
+        elif any(
+            n.data in targets_by_name and str(e.data.get_src_subset(e, state)) != targets_by_name[n.data]
+            for cond, state in arms
+            for n in state.data_nodes()
+            for e in state.out_edges(n)
+            if not e.data.is_empty()
+        ):
+            # Another element of a stored array (s161: ``c[i]`` beside ``c[i + 1]``) crosses iterations: statement
+            # splitting orders that dependence in branch form
             return 0
         if not safe_unguarded(sdfg, block, arms) or iteration_invariant(sdfg, block, arms):
             return 0
