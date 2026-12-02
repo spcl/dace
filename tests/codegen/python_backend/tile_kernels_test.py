@@ -696,6 +696,33 @@ def test_a_scalar_kernel_tasklet_indexes_a_window_of_a_global_array(dialect: str
 
 
 @pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_map_bounded_by_the_minimum_of_three_symbols_runs_every_iteration(dialect: str):
+    """A tile DSL takes two operands in ``minimum``, so ``Min(N, M, K)`` is nested."""
+    import cupy
+
+    sdfg = dace.SDFG("min3_bound")
+    sdfg.add_array("a", [16], dace.float64, storage=dace.StorageType.GPU_Global)
+    for symbol in "NMK":
+        sdfg.add_symbol(symbol, dace.int64)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "fill",
+        {"i": "0:Min(N, M, K)"},
+        {},
+        "o = 1.0",
+        {"o": dace.Memlet("a[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    out = cupy.zeros(16)
+
+    with tile_backend(dialect):
+        sdfg.compile()(a=out, N=9, M=12, K=7)
+
+    assert np.array_equal(out.get(), np.arange(16) < 7)
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
 def test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialect: str):
     """``j < i`` gives each lane its own trip count, so the map keeps no tile node and each program runs one row."""
     import cupy
@@ -1059,6 +1086,7 @@ if __name__ == "__main__":
         test_a_two_dim_expression_gather_reaches_every_dialect_as_tile_iotas(dialect)
         test_a_two_dim_tile_kernel_masks_an_extent_its_tiles_do_not_divide(dialect)
         test_a_gpu_map_without_tile_ops_runs_one_program_per_iteration(dialect)
+        test_a_map_bounded_by_the_minimum_of_three_symbols_runs_every_iteration(dialect)
         test_a_scalar_kernel_tasklet_indexes_a_window_of_a_global_array(dialect)
         test_a_scalar_kernel_spells_a_dace_dtype_call_as_the_dialect_cast(dialect)
         test_a_masked_write_in_a_scalar_kernel_leaves_the_other_elements(dialect)

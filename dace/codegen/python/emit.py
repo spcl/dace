@@ -115,9 +115,29 @@ def c_modulo(code: str) -> str:
     return ast.unparse(Modulos().visit(ast.parse(code)))
 
 
+class BinaryExtrema(ast.NodeTransformer):
+    """``Max(a, b, c)`` is ``Max(Max(a, b), c)``: a tile DSL takes two operands, as C++'s ``max`` does."""
+
+    def visit_Call(self, node: ast.Call) -> ast.expr:
+        self.generic_visit(node)
+        if not (isinstance(node.func, ast.Name) and node.func.id in ("Max", "Min")) or len(node.args) < 3:
+            return node
+        folded = node.args[0]
+        for argument in node.args[1:]:
+            folded = ast.Call(node.func, [folded, argument], [])
+        return folded
+
+
+def binary_extrema(code: str) -> str:
+    """``code`` with every ``Max`` and ``Min`` of more than two operands folded into two-operand calls."""
+    if "Max(" not in code and "Min(" not in code:
+        return code
+    return ast.unparse(BinaryExtrema().visit(ast.parse(code, mode="eval")))
+
+
 def expr(value) -> str:
     """A symbolic expression as Python."""
-    return c_modulo(symbolic.symstr(value, cpp_mode=False))
+    return c_modulo(binary_extrema(symbolic.symstr(value, cpp_mode=False)))
 
 
 def starts(desc: data.Data, subset: subsets.Subset) -> list[str]:
