@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 
 import dace
-from dace.sdfg.state import LoopRegion
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.parallelization_prep import ShortLoopUnroll
@@ -213,6 +214,54 @@ def test_unrolled_copies_own_their_map_private_transients() -> None:
         assert desc.storage is not dace.StorageType.GPU_Global, f"{name} is thread-private yet in global memory"
 
 
+def loop_carried_sdfg() -> dace.SDFG:
+    """``for k in range(5): (k == 0: tmp[i] = a[i]); out[i] += tmp[i]``: ``tmp`` is named only inside maps of the
+    loop body, yet iteration 0 writes what iterations 1 to 4 read."""
+    sdfg = dace.SDFG("loop_carried_map_private")
+    sdfg.add_array("a", [8], dace.float64)
+    sdfg.add_array("out", [8], dace.float64)
+    sdfg.add_transient("tmp", [8], dace.float64)
+    loop = LoopRegion("rounds", "k < 5", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    guard = ConditionalBlock("first_round")
+    loop.add_node(guard, is_start_block=True)
+    first = ControlFlowRegion("first")
+    guard.add_branch(CodeBlock("k == 0"), first)
+    fill = first.add_state("fill", is_start_block=True)
+    use = loop.add_state("use")
+    loop.add_edge(guard, use, dace.InterstateEdge())
+
+    entry, exit_node = fill.add_map("fill_map", dict(i="0:8"))
+    task = fill.add_tasklet("copy", {"x"}, {"y"}, "y = x")
+    fill.add_memlet_path(fill.add_read("a"), entry, task, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    held = fill.add_access("tmp")
+    fill.add_edge(task, "y", held, None, dace.Memlet("tmp[i]"))
+    fill.add_nedge(held, exit_node, dace.Memlet())
+
+    entry, exit_node = use.add_map("use_map", dict(i="0:8"))
+    task = use.add_tasklet("add", {"t", "o"}, {"r"}, "r = o + t")
+    held = use.add_access("tmp")
+    use.add_nedge(entry, held, dace.Memlet())
+    use.add_edge(held, None, task, "t", dace.Memlet("tmp[i]"))
+    use.add_memlet_path(use.add_read("out"), entry, task, dst_conn="o", memlet=dace.Memlet("out[i]"))
+    use.add_memlet_path(task, exit_node, use.add_write("out"), src_conn="r", memlet=dace.Memlet("out[i]"))
+    return sdfg
+
+
+def test_a_transient_carried_between_iterations_is_not_cloned_per_unrolled_copy():
+    """Iteration 0 fills ``tmp`` and the others read it, so every unrolled copy must keep the one array."""
+    from dace.transformation.interstate.loop_unroll import LoopUnroll
+
+    sdfg = loop_carried_sdfg()
+    loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion))
+    LoopUnroll().apply_to(sdfg=sdfg, loop=loop, annotate=False, verify=False)
+    assert [name for name in sdfg.arrays if name.startswith("tmp")] == ["tmp"]
+    a = np.random.default_rng(5).random(8)
+    out = np.ones(8)
+    sdfg(a=a, out=out)
+    assert np.allclose(out, 1.0 + 5 * a)
+
+
 @pytest.mark.gpu
 def test_unrolled_species_loop_runs_on_the_gpu() -> None:
     import cupy
@@ -235,4 +284,5 @@ if __name__ == "__main__":
     test_the_canonical_form_keeps_a_short_loop_and_the_cpu_finalize_unrolls_it()
     test_short_loop_unroll_at_most_doubles_the_program()
     test_unrolled_copies_own_their_map_private_transients()
+    test_a_transient_carried_between_iterations_is_not_cloned_per_unrolled_copy()
     test_unrolled_species_loop_runs_on_the_gpu()

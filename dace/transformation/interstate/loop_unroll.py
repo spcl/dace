@@ -4,17 +4,35 @@
 import ast
 import copy
 
-from dace import data, dtypes, symbolic
+from dace import data, dtypes, subsets, symbolic
 from dace import sdfg as sd
 from dace.frontend.python.astutils import ASTFindReplace
 from dace.ordered import OrderedSet
 from dace.properties import Property, make_properties
-from dace.sdfg import SDFG, InterstateEdge
+from dace.sdfg import SDFG, InterstateEdge, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.nodes import NestedSDFG
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
+
+
+def written_before_read(state: SDFGState, node: nodes.AccessNode) -> bool:
+    """Whether ``node`` holds a value its own iteration wrote: every data edge out of it is covered by a plain
+    (non-WCR) write into it, so no value of an earlier iteration can reach it."""
+    writes = [e for e in state.in_edges(node) if not e.data.is_empty()]
+    if not writes or any(e.data.wcr is not None for e in writes):
+        return False
+    desc = state.sdfg.arrays[node.data]
+    facts = state.sdfg.facts()
+    written = [e.data.subset if e.data.data == node.data else e.data.other_subset for e in writes]
+    for edge in (e for e in state.out_edges(node) if not e.data.is_empty()):
+        # A memlet naming the other container leaves its side of this one in ``other_subset``; none means all of it
+        read = edge.data.subset if edge.data.data == node.data else edge.data.other_subset
+        read = read if read is not None else subsets.Range.from_array(desc)
+        if not any(w is not None and w.covers_precise(read, facts) for w in written):
+            return False
+    return True
 
 
 def loop_local_names(loop: LoopRegion, sdfg: SDFG) -> OrderedSet:
@@ -24,7 +42,8 @@ def loop_local_names(loop: LoopRegion, sdfg: SDFG) -> OrderedSet:
     the first one's binding. A transient every access of which sits inside a map is private to one map
     iteration: copies sharing it make one allocation scope spanning several kernels, which a GPU
     offload then places in global memory shared by all threads (CloudSC's ``_wcr_priv`` accumulator).
-    A descriptor an outer block also names must keep its own.
+    A descriptor an outer block also names must keep its own, and so must one an iteration reads before it
+    writes: its value is carried from the previous iteration, which a clone would not hold.
 
     :param loop: The loop about to be unrolled.
     :param sdfg: The SDFG holding ``loop``.
@@ -38,7 +57,9 @@ def loop_local_names(loop: LoopRegion, sdfg: SDFG) -> OrderedSet:
             desc = sdfg.arrays[node.data]
             if isinstance(desc, data.View) or desc.transient:
                 names.add(node.data)
-            if not isinstance(desc, data.View) and state.entry_node(node) is None:
+            if not isinstance(desc, data.View) and (
+                state.entry_node(node) is None or not written_before_read(state, node)
+            ):
                 outside_map.add(node.data)
     names.difference_update(outside_map)
     for state in sdfg.states():
