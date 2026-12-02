@@ -628,7 +628,7 @@ def scalar_gpu_map(code: str, dynamic_out: bool = False) -> dace.SDFG:
     sdfg.add_array("a", [8], dace.float64, storage=dace.StorageType.GPU_Global)
     sdfg.add_array("out", [8], dace.float64, storage=dace.StorageType.GPU_Global)
     state = sdfg.add_state()
-    _, _, exit_node = state.add_mapped_tasklet(
+    state.add_mapped_tasklet(
         "scalar",
         {"i": "0:8"},
         {"x": dace.Memlet("a[i]")},
