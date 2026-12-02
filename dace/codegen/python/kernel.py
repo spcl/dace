@@ -232,9 +232,9 @@ class KernelEmitter(Emitter):
         # A scalar is a value in a kernel; an interstate read of a global element is a load as in a tasklet body
         return self.accesses(sdfg, c_modulo(text))
 
-    def accesses(self, sdfg: SDFG, code: str) -> str:
+    def accesses(self, sdfg: SDFG, code: str, windows: dict | None = None) -> str:
         """``code`` with its global elements read and written by the loads and stores of the dialect."""
-        tree = KernelAccesses(sdfg, self.dialect).visit(ast.parse(code))
+        tree = KernelAccesses(sdfg, self.dialect, windows or {}).visit(ast.parse(code))
         return ast.unparse(ast.fix_missing_locations(tree))
 
     def allocate(self, name: str, desc: data.Data) -> None:
@@ -256,9 +256,22 @@ class KernelEmitter(Emitter):
                 self.values.add(name)
         self.depth = self.dialect.body_depth
         # The registers of the map scope itself; a nested SDFG's states allocate their own
-        for name in sorted({n.data for n in state.scope_subgraph(entry).data_nodes()} - self.allocated):
-            if sdfg.arrays[name].transient:
-                self.allocate(name, sdfg.arrays[name])
+        scope_nodes = state.scope_subgraph(entry)
+        for name in sorted({n.data for n in scope_nodes.data_nodes()} - self.allocated):
+            desc = sdfg.arrays[name]
+            if not desc.transient:
+                continue
+            produced = any(
+                not e.data.is_empty()
+                for n in scope_nodes.data_nodes()
+                if n.data == name
+                for e in scope_nodes.in_edges(n)
+            )
+            if isinstance(desc, data.Scalar) and not produced and name not in self.values:
+                # Read by the scope and written by none of it: a value an earlier state of the host computed
+                self.values.add(name)
+            else:
+                self.allocate(name, desc)
         params = list(entry.map.params)
         for axis, (param, (begin, _, step)) in enumerate(zip(reversed(params), reversed(entry.map.range))):
             self.line(f"{param} = {expr(begin)} + {self.dialect.program_id(axis)} * {expr(step)}")
@@ -304,7 +317,7 @@ class KernelEmitter(Emitter):
 
     def read(self, sdfg, state, edge) -> str:
         name, desc = edge.data.data, sdfg.arrays[edge.data.data]
-        if is_register(desc) or name in self.values:
+        if is_register(desc) or name in self.values or self.is_window(sdfg, edge):
             return name
         return self.dialect.load(name, self.element_offset(desc, edge.data.subset), None, desc.dtype)
 
@@ -325,11 +338,20 @@ class KernelEmitter(Emitter):
             raise CodegenError("Python backend: outside tile nodes a tile kernel moves one global element at a time")
         return element_at(desc, [expr(begin) for begin, _, _ in subset.ndrange()])
 
-    def body(self, sdfg, node) -> str:
+    def body(self, sdfg, state, node) -> str:
         if node.language is not dtypes.Language.Python:
             raise CodegenError(f"Python backend: tasklet {node.label!r} is {node.language.name}, not Python")
+        # A connector over several elements of a global array is a window the body indexes: a gather or an
+        # indirection. Its subscripts are loads of the array.
+        windows = {e.dst_conn: (e.data.data, e.data.subset) for e in state.in_edges(node) if self.is_window(sdfg, e)}
         # An inlined connector reads its array in the body, which the kernel spells as the dialect does
-        return self.accesses(sdfg, super().body(sdfg, node))
+        return self.accesses(sdfg, super().body(sdfg, state, node), windows)
+
+    def is_window(self, sdfg, edge) -> bool:
+        if edge.dst_conn is None or edge.data.is_empty() or edge.data.subset.num_elements() == 1:
+            return False
+        desc = sdfg.arrays[edge.data.data]
+        return not (is_register(desc) or edge.data.data in self.values)
 
     def copy(self, sdfg, state, edge) -> None:
         path = state.memlet_path(edge)
@@ -411,18 +433,30 @@ def element_at(desc: data.Data, indices: list[str]) -> Element:
 class KernelAccesses(ast.NodeTransformer):
     """A tasklet body in a kernel: a register scalar is a value, a global element is a dialect load or store."""
 
-    def __init__(self, sdfg: SDFG, dialect: Dialect):
-        self.sdfg, self.dialect = sdfg, dialect
+    def __init__(self, sdfg: SDFG, dialect: Dialect, windows: dict):
+        self.sdfg, self.dialect, self.windows = sdfg, dialect, windows
 
     def container(self, node: ast.AST) -> tuple[str, data.Data] | None:
-        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in self.sdfg.arrays:
+        if not (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)):
+            return None
+        if node.value.id in self.windows:
+            name = self.windows[node.value.id][0]
+            return name, self.sdfg.arrays[name]
+        if node.value.id in self.sdfg.arrays:
             return node.value.id, self.sdfg.arrays[node.value.id]
         return None
 
     def offset(self, node: ast.Subscript, desc: data.Data) -> Element:
         index = node.slice
-        indices = index.elts if isinstance(index, ast.Tuple) else [index]
-        return element_at(desc, [ast.unparse(self.visit(i)) for i in indices])
+        indices = [ast.unparse(self.visit(i)) for i in (index.elts if isinstance(index, ast.Tuple) else [index])]
+        if node.value.id not in self.windows:
+            return element_at(desc, indices)
+        # The window's own indices run over its dims of more than one element, each from its begin by its step
+        free = iter(indices)
+        at = []
+        for begin, end, step in self.windows[node.value.id][1].ndrange():
+            at.append(expr(begin) if end == begin else f"{expr(begin)} + ({next(free)}) * {expr(step)}")
+        return element_at(desc, at)
 
     def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
         found = self.container(node)
@@ -434,6 +468,16 @@ class KernelAccesses(ast.NodeTransformer):
                 raise CodegenError(f"Python backend: a kernel tasklet indexes the register tile {name!r}")
             return ast.Name(id=name, ctx=node.ctx)
         return ast.parse(self.dialect.load(name, self.offset(node, desc), None, desc.dtype), mode="eval").body
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        # ``dace.int64(x)``: the explicit conversion a tasklet spells, which the DSL spells its own way
+        func = node.func
+        is_cast = isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "dace"
+        if not (is_cast and func.attr in dtypes.TYPECLASS_BY_NAME and len(node.args) == 1 and not node.keywords):
+            return node
+        cast = self.dialect.cast(ast.unparse(node.args[0]), dtypes.TYPECLASS_BY_NAME[func.attr])
+        return ast.parse(cast, mode="eval").body
 
     def visit_Assign(self, node: ast.Assign) -> ast.AST:
         node.value = self.visit(node.value)
@@ -469,7 +513,8 @@ def scalar(text: str, dialect: Dialect) -> str:
             value = ast.unparse(node.args[0])
             return ast.parse(dialect.cast(value, dtypes.TYPECLASS_BY_NAME[node.func.id]), mode="eval").body
 
-    tree = ast.parse(expr(symbolic.pystr_to_symbolic(text)), mode="eval")
+    # A C++ cast of a literal (``int64_t(0)``) types nothing the tile node does not type itself
+    tree = ast.parse(expr(symbolic.pystr_to_symbolic(CPP_CAST.sub("(", text))), mode="eval")
     return ast.unparse(Casts().visit(tree))
 
 

@@ -90,6 +90,24 @@ class Modulos(ast.NodeTransformer):
         return node
 
 
+class MaskedWrites(ast.NodeTransformer):
+    """``out = IT(cond, value)``, the write-only ternary of the vectorizer, is the guarded statement ``if cond: ...``."""
+
+    def visit_Assign(self, node: ast.Assign) -> ast.stmt:
+        call = node.value
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "IT":
+            guarded = ast.Assign(targets=node.targets, value=call.args[1])
+            return ast.If(test=call.args[0], body=[guarded], orelse=[])
+        return node
+
+
+def masked_writes(code: str) -> str:
+    """``code`` with every masked write ``IT(cond, value)`` as a guarded assignment."""
+    if "IT(" not in code:
+        return code
+    return ast.unparse(ast.fix_missing_locations(MaskedWrites().visit(ast.parse(code))))
+
+
 def c_modulo(code: str) -> str:
     """``code`` with C's truncating ``%``, the one every SDFG text means."""
     if "%" not in code:
@@ -97,9 +115,29 @@ def c_modulo(code: str) -> str:
     return ast.unparse(Modulos().visit(ast.parse(code)))
 
 
+class BinaryExtrema(ast.NodeTransformer):
+    """``Max(a, b, c)`` is ``Max(Max(a, b), c)``: a tile DSL takes two operands, as C++'s ``max`` does."""
+
+    def visit_Call(self, node: ast.Call) -> ast.expr:
+        self.generic_visit(node)
+        if not (isinstance(node.func, ast.Name) and node.func.id in ("Max", "Min")) or len(node.args) < 3:
+            return node
+        folded = node.args[0]
+        for argument in node.args[1:]:
+            folded = ast.Call(node.func, [folded, argument], [])
+        return folded
+
+
+def binary_extrema(code: str) -> str:
+    """``code`` with every ``Max`` and ``Min`` of more than two operands folded into two-operand calls."""
+    if "Max(" not in code and "Min(" not in code:
+        return code
+    return ast.unparse(BinaryExtrema().visit(ast.parse(code, mode="eval")))
+
+
 def expr(value) -> str:
     """A symbolic expression as Python."""
-    return c_modulo(symbolic.symstr(value, cpp_mode=False))
+    return c_modulo(binary_extrema(symbolic.symstr(value, cpp_mode=False)))
 
 
 def starts(desc: data.Data, subset: subsets.Subset) -> list[str]:
@@ -374,7 +412,19 @@ class Emitter:
         if loop.init_statement is not None:
             self.line(self.code(sdfg, loop.init_statement.as_string))
         update = [self.code(sdfg, loop.update_statement.as_string)] if loop.update_statement is not None else []
-        check = f"if not ({self.code(sdfg, loop.loop_condition.as_string)}):"
+        condition = self.code(sdfg, loop.loop_condition.as_string)
+        if not loop.inverted and not any(
+            isinstance(b, (BreakBlock, ContinueBlock)) for b in loop.all_control_flow_blocks(recursive=True)
+        ):
+            # A tile DSL has no ``break``; with no jump in the body the test belongs to the ``while``
+            self.loops.append([])
+            with self.block(f"while {condition}:"):
+                self.region(sdfg, loop)
+                for text in update:
+                    self.line(text)
+            self.loops.pop()
+            return
+        check = f"if not ({condition}):"
         self.loops.append(update + ([check, "    break"] if loop.inverted else []))
         with self.block("while True:"):
             if not loop.inverted:
@@ -463,14 +513,6 @@ class Emitter:
 
     def tile_kernel(self, sdfg: SDFG, state: SDFGState, scope: dict, order: list, entry: nodes.MapEntry) -> None:
         """Write the map at ``entry`` as a kernel of the tile dialect and launch it, one program per iteration."""
-        # Avoid import loop
-        from dace.codegen.python.kernel import holds_tile_ops
-
-        if not holds_tile_ops(sdfg, state, entry):
-            raise CodegenError(
-                f"Python backend: GPU map {entry.map.label!r} holds no tile ops; vectorize with "
-                "VectorizeMultiDim(device=GPU, tile_group=BLOCK) first"
-            )
         dialect = tile_dialect()
         # Labels repeat; the SDFG, state and node ids do not, as the CUDA generator names its kernels
         name = f"kernel_{entry.map.label}_{sdfg.cfg_id}_{state.block_id}_{state.node_id(entry)}"
@@ -494,11 +536,11 @@ class Emitter:
             return f"{name}[0]"
         return f"{name}[{slices(desc, subset)}]"
 
-    def body(self, sdfg: SDFG, node: nodes.Tasklet) -> str:
-        return c_modulo(node.code.as_string)
+    def body(self, sdfg: SDFG, state: SDFGState, node: nodes.Tasklet) -> str:
+        return masked_writes(c_modulo(node.code.as_string))
 
     def tasklet(self, sdfg: SDFG, state: SDFGState, node: nodes.Tasklet) -> None:
-        body = self.body(sdfg, node)
+        body = self.body(sdfg, state, node)
         used = used_names(body)
         for edge in state.in_edges(node):
             if edge.dst_conn in used and edge.data.data is not None:

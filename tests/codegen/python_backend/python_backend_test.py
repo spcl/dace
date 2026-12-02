@@ -214,22 +214,25 @@ def test_a_cpp_tasklet_is_refused():
         sdfg.compile()
 
 
-def test_a_gpu_map_without_tile_ops_is_refused():
-    sdfg = dace.SDFG("gpu_map")
-    sdfg.add_array("A", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+def test_a_masked_write_is_a_guarded_assignment():
+    sdfg = dace.SDFG("masked_write")
+    sdfg.add_array("a", [8], dace.float64)
+    sdfg.add_array("out", [8], dace.float64)
     state = sdfg.add_state()
     state.add_mapped_tasklet(
-        "fill",
+        "masked",
         {"i": "0:8"},
-        {},
-        "o = 1.0",
-        {"o": dace.Memlet("A[i]")},
-        schedule=dace.ScheduleType.GPU_Device,
+        {"x": dace.Memlet("a[i]")},
+        "o = IT(x > 3.0, x)",
+        {"o": dace.Memlet("out[i]", dynamic=True)},
         external_edges=True,
     )
+    a, out = np.arange(8.0), np.full(8, -1.0)
 
-    with python_backend(), pytest.raises(CodegenError, match="holds no tile ops"):
-        sdfg.compile()
+    with python_backend():
+        sdfg(a=a, out=out)
+
+    assert np.array_equal(out, np.where(a > 3, a, -1.0))
 
 
 def strided_sum_sdfg(assign_step: bool) -> dace.SDFG:
@@ -548,13 +551,13 @@ if __name__ == "__main__":
     test_an_in_out_connector_of_a_nested_sdfg_binds_once()
     test_a_rebuild_of_equal_size_runs_the_new_code()
     test_a_cpp_tasklet_is_refused()
-    test_a_gpu_map_without_tile_ops_is_refused()
     test_a_symbol_only_the_step_of_a_library_input_names_is_an_argument()
     test_a_step_the_program_assigns_is_no_argument()
     test_positional_arguments_bind_in_the_order_of_the_program_signature()
     test_a_constant_sizes_a_transient_and_reaches_a_tasklet()
     test_python_modulo_floors_and_c_modulo_truncates_a_negative_dividend()
     test_a_symbolic_modulo_bound_keeps_its_rounding()
+    test_a_masked_write_is_a_guarded_assignment()
     test_a_percent_in_interstate_code_and_in_a_tasklet_truncates_as_in_c()
     test_the_c_modulo_of_two_integers_is_an_exact_integer()
     test_an_infinite_constant_seeds_a_tasklet()

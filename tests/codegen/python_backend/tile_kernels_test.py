@@ -598,13 +598,202 @@ def test_a_lane_uniform_loop_runs_inside_the_tile_kernel(dialect: str):
     assert "in range(1, N):" in kernel_source(compiled)
 
 
-def test_a_loop_bounded_by_the_tiled_param_leaves_the_map_untiled():
-    """``j < i`` gives each lane its own trip count, so the map keeps no tile node and the backend refuses it."""
-    sdfg = vectorized_gpu_sdfg(triangular_rows, tile_programs=True)
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_gpu_map_without_tile_ops_runs_one_program_per_iteration(dialect: str):
+    import cupy
 
+    sdfg = dace.SDFG("gpu_map")
+    sdfg.add_array("A", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "fill",
+        {"i": "0:8"},
+        {},
+        "o = 2.0 * i",
+        {"o": dace.Memlet("A[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    out = cupy.zeros(8)
+
+    with tile_backend(dialect):
+        sdfg.compile()(A=out)
+
+    assert np.array_equal(out.get(), 2.0 * np.arange(8))
+
+
+def scalar_gpu_map(code: str, dynamic_out: bool = False) -> dace.SDFG:
+    """``out[i] = <code>(a[i])`` as a GPU map the vectorizer never saw, so no tile node is in its body."""
+    sdfg = dace.SDFG("scalar_gpu_map")
+    sdfg.add_array("a", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("out", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "scalar",
+        {"i": "0:8"},
+        {"x": dace.Memlet("a[i]")},
+        code,
+        {"o": dace.Memlet("out[i]", dynamic=dynamic_out)},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    return sdfg
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_scalar_kernel_spells_a_dace_dtype_call_as_the_dialect_cast(dialect: str):
+    import cupy
+
+    x = cupy.arange(8, dtype=np.float64) + 0.75
+    out = cupy.zeros(8)
+
+    with tile_backend(dialect):
+        scalar_gpu_map("o = dace.int64(x * 2.0)").compile()(a=x, out=out)
+
+    assert np.array_equal(out.get(), np.floor((np.arange(8) + 0.75) * 2.0))
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_masked_write_in_a_scalar_kernel_leaves_the_other_elements(dialect: str):
+    import cupy
+
+    x = cupy.arange(8, dtype=np.float64)
+    out = cupy.full(8, -1.0)
+
+    with tile_backend(dialect):
+        scalar_gpu_map("o = IT(x > 3.0, x)", dynamic_out=True).compile()(a=x, out=out)
+
+    assert np.array_equal(out.get(), np.where(np.arange(8) > 3, np.arange(8), -1.0))
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_scalar_kernel_tasklet_indexes_a_window_of_a_global_array(dialect: str):
+    """An indirection tasklet reads ``tbl[0:16, j]`` as one connector and indexes it, so each program loads one."""
+    import cupy
+
+    sdfg = dace.SDFG("window_gather")
+    sdfg.add_array("tbl", [16, 2], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("ind", [8], dace.int64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("out", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "gather",
+        {"i": "0:8"},
+        {"t": dace.Memlet("tbl[0:16, 1]"), "k": dace.Memlet("ind[i]")},
+        "o = t[k]",
+        {"o": dace.Memlet("out[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    tbl = np.random.default_rng(11).random((16, 2))
+    ind = np.array([3, 0, 15, 7, 7, 1, 9, 12])
+    out = cupy.zeros(8)
+
+    with tile_backend(dialect):
+        sdfg.compile()(tbl=cupy.asarray(tbl), ind=cupy.asarray(ind), out=out)
+
+    assert np.array_equal(out.get(), tbl[ind, 1])
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_map_bounded_by_the_minimum_of_three_symbols_runs_every_iteration(dialect: str):
+    """A tile DSL takes two operands in ``minimum``, so ``Min(N, M, K)`` is nested."""
+    import cupy
+
+    sdfg = dace.SDFG("min3_bound")
+    sdfg.add_array("a", [16], dace.float64, storage=dace.StorageType.GPU_Global)
+    for symbol in "NMK":
+        sdfg.add_symbol(symbol, dace.int64)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "fill",
+        {"i": "0:Min(N, M, K)"},
+        {},
+        "o = 1.0",
+        {"o": dace.Memlet("a[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    out = cupy.zeros(16)
+
+    with tile_backend(dialect):
+        sdfg.compile()(a=out, N=9, M=12, K=7)
+
+    assert np.array_equal(out.get(), np.arange(16) < 7)
+
+
+@dace.program
+def doubling_until_large(a: dace.float64[N], out: dace.float64[N]):
+    for i in dace.map[0:N]:
+        x = a[i]
+        while x < 100.0:
+            x = x * 2.0
+        out[i] = x
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_while_loop_in_a_kernel_is_a_while_with_its_test(dialect: str):
+    """A tile DSL has no ``break``, so the test of a loop without a jump is the test of the ``while``."""
+    import cupy
+
+    a = np.array([1.0, 3.0, 99.0, 150.0, 0.5, 7.0, 64.0, 2.0])
+    out = cupy.zeros(8)
+    sdfg = vectorized_gpu_sdfg(doubling_until_large, tile_programs=True)
+
+    with tile_backend(dialect):
+        compiled = sdfg.compile()
+        compiled(a=cupy.asarray(a), out=out, N=8)
+
+    expected = a.copy()
+    while (expected < 100.0).any():
+        expected = np.where(expected < 100.0, expected * 2.0, expected)
+    assert np.array_equal(out.get(), expected)
+    assert "while True" not in kernel_source(compiled)
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_kernel_takes_a_scalar_an_earlier_state_computed_by_value(dialect: str):
+    """The scalar is read from an access node inside the kernel scope that nothing in the kernel writes."""
+    import cupy
+
+    sdfg = dace.SDFG("host_scalar_in_kernel")
+    sdfg.add_array("a", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("out", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_scalar("alpha", dace.float64, transient=True, storage=dace.StorageType.Register)
+    first = sdfg.add_state()
+    produce = first.add_tasklet("produce", {}, {"o"}, "o = 3.0")
+    first.add_edge(produce, "o", first.add_access("alpha"), None, dace.Memlet("alpha[0]"))
+    state = sdfg.add_state_after(first)
+    entry, exit_node = state.add_map("scale", {"i": "0:8"}, schedule=dace.ScheduleType.GPU_Device)
+    tasklet = state.add_tasklet("scale", {"x", "s"}, {"o"}, "o = x * s")
+    state.add_memlet_path(state.add_access("a"), entry, tasklet, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    alpha = state.add_access("alpha")
+    state.add_nedge(entry, alpha, dace.Memlet())
+    state.add_edge(alpha, None, tasklet, "s", dace.Memlet("alpha[0]"))
+    state.add_memlet_path(tasklet, exit_node, state.add_access("out"), src_conn="o", memlet=dace.Memlet("out[i]"))
+    a = np.arange(8.0)
+    out = cupy.zeros(8)
+
+    with tile_backend(dialect):
+        sdfg.compile()(a=cupy.asarray(a), out=out)
+
+    assert np.array_equal(out.get(), 3.0 * a)
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialect: str):
+    """``j < i`` gives each lane its own trip count, so the map keeps no tile node and each program runs one row."""
+    import cupy
+
+    sdfg = vectorized_gpu_sdfg(triangular_rows, tile_programs=True)
     assert not any(isinstance(node, TileOp) for node, _ in sdfg.all_nodes_recursive())
-    with tile_backend("triton"), pytest.raises(CodegenError, match="holds no tile ops"):
-        sdfg.compile()
+
+    a = np.random.default_rng(10).random((12, 12))
+    device_out = cupy.zeros(12)
+    with tile_backend(dialect):
+        sdfg.compile()(A=cupy.asarray(a), out=device_out, N=12, M=12)
+
+    assert np.allclose(device_out.get(), np.tril(a.T, -1).sum(axis=1))
 
 
 @dace.program
@@ -726,6 +915,13 @@ def test_symbol_casts_use_each_dialect_type_spelling():
 
         assert "dace.float32" not in value and "dace.float64" not in value
         assert float32_cast in value and float64_cast in value
+
+
+def test_a_cpp_cast_of_a_literal_in_a_tile_node_is_no_python_name():
+    from dace.codegen.python.dialects import triton
+    from dace.codegen.python.kernel import scalar
+
+    assert scalar("int64_t(0)", triton.Triton()) == "0"
 
 
 @dace.program
@@ -947,11 +1143,19 @@ if __name__ == "__main__":
         test_a_row_value_reaches_every_column_of_a_two_dim_tile(dialect)
         test_a_two_dim_expression_gather_reaches_every_dialect_as_tile_iotas(dialect)
         test_a_two_dim_tile_kernel_masks_an_extent_its_tiles_do_not_divide(dialect)
+        test_a_gpu_map_without_tile_ops_runs_one_program_per_iteration(dialect)
+        test_a_kernel_takes_a_scalar_an_earlier_state_computed_by_value(dialect)
+        test_a_while_loop_in_a_kernel_is_a_while_with_its_test(dialect)
+        test_a_map_bounded_by_the_minimum_of_three_symbols_runs_every_iteration(dialect)
+        test_a_scalar_kernel_tasklet_indexes_a_window_of_a_global_array(dialect)
+        test_a_scalar_kernel_spells_a_dace_dtype_call_as_the_dialect_cast(dialect)
+        test_a_masked_write_in_a_scalar_kernel_leaves_the_other_elements(dialect)
+        test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialect)
     test_a_triton_launch_converts_a_numpy_float32_scalar_to_a_python_number()
     test_symbol_casts_use_each_dialect_type_spelling()
+    test_a_cpp_cast_of_a_literal_in_a_tile_node_is_no_python_name()
     test_a_tile_node_writing_a_tile_into_one_global_element_is_refused()
     test_a_nested_warp_tile_is_refused_before_python_tile_kernel_selection()
-    test_a_loop_bounded_by_the_tiled_param_leaves_the_map_untiled()
     test_a_scatter_combined_by_a_max_leaves_the_map_untiled()
     test_a_guard_a_read_needs_leaves_the_map_untiled()
     test_a_two_dim_tile_without_masked_remainder_still_rejects_a_non_divisible_extent(
