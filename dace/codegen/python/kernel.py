@@ -267,7 +267,7 @@ class KernelEmitter(Emitter):
 
     def accesses(self, sdfg: SDFG, code: str, windows: dict | None = None) -> str:
         """``code`` with its global elements read and written by the loads and stores of the dialect."""
-        tree = KernelAccesses(sdfg, self.dialect, windows or {}).visit(ast.parse(code))
+        tree = KernelAccesses(sdfg, self.dialect, windows or {}, self.values).visit(ast.parse(code))
         return ast.unparse(ast.fix_missing_locations(tree))
 
     def allocate(self, name: str, desc: data.Data) -> None:
@@ -487,8 +487,8 @@ def element_at(desc: data.Data, indices: list[str]) -> Element:
 class KernelAccesses(ast.NodeTransformer):
     """A tasklet body in a kernel: a register scalar is a value, a global element is a dialect load or store."""
 
-    def __init__(self, sdfg: SDFG, dialect: Dialect, windows: dict):
-        self.sdfg, self.dialect, self.windows = sdfg, dialect, windows
+    def __init__(self, sdfg: SDFG, dialect: Dialect, windows: dict, values: set[str] = frozenset()):
+        self.sdfg, self.dialect, self.windows, self.values = sdfg, dialect, windows, values
 
     def container(self, node: ast.AST) -> tuple[str, data.Data] | None:
         if not (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)):
@@ -536,6 +536,8 @@ class KernelAccesses(ast.NodeTransformer):
         if found is None:
             return self.generic_visit(node)
         name, desc = found
+        if name in self.values:
+            return ast.Name(id=name, ctx=node.ctx)  # a host scalar the kernel takes by value
         if is_register(desc):
             if desc.total_size != 1:
                 raise CodegenError(f"Python backend: a kernel tasklet indexes the register tile {name!r}")

@@ -136,6 +136,14 @@ def test_the_math_functions_the_host_binds_are_the_dialect_ones_in_a_kernel():
     assert emitter.lines == ["x = tl.sqrt(y) + tl.exp(z) + libdevice.tan(w)"]
 
 
+def test_a_host_scalar_a_kernel_takes_by_value_is_read_as_a_value_in_a_tasklet():
+    sdfg = dace.SDFG("kernel")
+    sdfg.add_scalar("alpha", dace.float32, storage=dace.StorageType.Default)
+    tree = KernelAccesses(sdfg, Triton(), {"alpha"}).visit(ast.parse("x = alpha[0] * y"))
+
+    assert ast.unparse(tree) == "x = alpha * y"
+
+
 def test_an_abort_guard_in_a_kernel_calls_the_dialect_abort():
     """A precondition guard of the vectorizer is a tasklet ``if <condition>: abort()``, and ``abort`` is a host function."""
     emitter = Triton().emitter_type(dace.SDFG("kernel"), Triton())
@@ -170,5 +178,6 @@ if __name__ == "__main__":
     test_a_global_scalar_only_kernels_access_becomes_a_register_unless_it_accumulates()
     test_a_select_over_a_tile_condition_widens_its_scalar_result()
     test_the_math_functions_the_host_binds_are_the_dialect_ones_in_a_kernel()
+    test_a_host_scalar_a_kernel_takes_by_value_is_read_as_a_value_in_a_tasklet()
     test_an_abort_guard_in_a_kernel_calls_the_dialect_abort()
     test_a_tasklet_casts_with_the_c_type_names_it_was_written_with()
