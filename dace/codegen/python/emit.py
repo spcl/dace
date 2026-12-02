@@ -412,7 +412,19 @@ class Emitter:
         if loop.init_statement is not None:
             self.line(self.code(sdfg, loop.init_statement.as_string))
         update = [self.code(sdfg, loop.update_statement.as_string)] if loop.update_statement is not None else []
-        check = f"if not ({self.code(sdfg, loop.loop_condition.as_string)}):"
+        condition = self.code(sdfg, loop.loop_condition.as_string)
+        if not loop.inverted and not any(
+            isinstance(b, (BreakBlock, ContinueBlock)) for b in loop.all_control_flow_blocks(recursive=True)
+        ):
+            # A tile DSL has no ``break``; with no jump in the body the test belongs to the ``while``
+            self.loops.append([])
+            with self.block(f"while {condition}:"):
+                self.region(sdfg, loop)
+                for text in update:
+                    self.line(text)
+            self.loops.pop()
+            return
+        check = f"if not ({condition}):"
         self.loops.append(update + ([check, "    break"] if loop.inverted else []))
         with self.block("while True:"):
             if not loop.inverted:

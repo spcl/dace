@@ -722,6 +722,35 @@ def test_a_map_bounded_by_the_minimum_of_three_symbols_runs_every_iteration(dial
     assert np.array_equal(out.get(), np.arange(16) < 7)
 
 
+@dace.program
+def doubling_until_large(a: dace.float64[N], out: dace.float64[N]):
+    for i in dace.map[0:N]:
+        x = a[i]
+        while x < 100.0:
+            x = x * 2.0
+        out[i] = x
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_while_loop_in_a_kernel_is_a_while_with_its_test(dialect: str):
+    """A tile DSL has no ``break``, so the test of a loop without a jump is the test of the ``while``."""
+    import cupy
+
+    a = np.array([1.0, 3.0, 99.0, 150.0, 0.5, 7.0, 64.0, 2.0])
+    out = cupy.zeros(8)
+    sdfg = vectorized_gpu_sdfg(doubling_until_large, tile_programs=True)
+
+    with tile_backend(dialect):
+        compiled = sdfg.compile()
+        compiled(a=cupy.asarray(a), out=out, N=8)
+
+    expected = a.copy()
+    while (expected < 100.0).any():
+        expected = np.where(expected < 100.0, expected * 2.0, expected)
+    assert np.array_equal(out.get(), expected)
+    assert "while True" not in kernel_source(compiled)
+
+
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialect: str):
     """``j < i`` gives each lane its own trip count, so the map keeps no tile node and each program runs one row."""
@@ -1086,6 +1115,7 @@ if __name__ == "__main__":
         test_a_two_dim_expression_gather_reaches_every_dialect_as_tile_iotas(dialect)
         test_a_two_dim_tile_kernel_masks_an_extent_its_tiles_do_not_divide(dialect)
         test_a_gpu_map_without_tile_ops_runs_one_program_per_iteration(dialect)
+        test_a_while_loop_in_a_kernel_is_a_while_with_its_test(dialect)
         test_a_map_bounded_by_the_minimum_of_three_symbols_runs_every_iteration(dialect)
         test_a_scalar_kernel_tasklet_indexes_a_window_of_a_global_array(dialect)
         test_a_scalar_kernel_spells_a_dace_dtype_call_as_the_dialect_cast(dialect)
