@@ -287,6 +287,32 @@ def test_two_double_scalars_reach_a_kernel_as_two_arrays():
     assert np.allclose(out.get(), alpha * x + beta, rtol=1e-14, atol=0.0)
 
 
+@dace.program
+def reflected(a: dace.float64[N], norm: dace.float64[1], out: dace.float64[N]):
+    for k in range(N):
+        if a[k] >= 0.0:
+            sign = 1.0 + 1e-12
+        else:
+            sign = -1.0
+        out[k] = a[k] + sign * norm[0]
+
+
+def test_a_double_the_host_selects_reaches_a_kernel_register_in_double_precision():
+    """The host sets each branch's sign; the kernel copies it into a register and selects between them."""
+    import cupy
+
+    a = np.random.default_rng(14).standard_normal(16)
+    out = cupy.zeros(16)
+
+    with triton_backend():
+        tile_program_sdfg(reflected, positive=("N",)).compile()(
+            a=cupy.asarray(a), norm=cupy.asarray(np.array([3.0])), out=out, N=16
+        )
+
+    sign = np.where(a >= 0.0, 1.0 + 1e-12, -1.0)
+    assert np.allclose(out.get(), a + sign * 3.0, rtol=1e-13, atol=0.0)
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -295,5 +321,6 @@ if __name__ == "__main__":
     test_a_four_dim_map_launches_a_grid_of_three_axes()
     test_a_double_scalar_reaches_a_kernel_in_double_precision()
     test_two_double_scalars_reach_a_kernel_as_two_arrays()
+    test_a_double_the_host_selects_reaches_a_kernel_register_in_double_precision()
     test_a_constant_stored_from_a_staged_register_is_not_broadcast_twice()
     test_a_buffer_only_a_kernel_uses_is_allocated_by_the_host()

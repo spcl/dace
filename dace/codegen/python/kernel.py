@@ -291,6 +291,10 @@ class KernelEmitter(Emitter):
             else:
                 self.values.add(name)
         self.depth = self.dialect.body_depth
+        # A double host scalar a register holds is read from its array once
+        for name in sorted(self.doubles):
+            if is_register(sdfg.arrays[name]):
+                self.line(f"{name} = {self.dialect.load(name, Element(['0'], ['1']), None, dtypes.float64)}")
         # The registers of the map scope itself; a nested SDFG's states allocate their own
         scope_nodes = state.scope_subgraph(entry)
         for name in sorted({n.data for n in scope_nodes.data_nodes()} - self.allocated):
