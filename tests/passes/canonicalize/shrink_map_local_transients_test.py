@@ -482,6 +482,32 @@ def test_a_fusion_temporary_whose_other_element_died_is_a_canonical_scalar():
     assert np.allclose(b, (a + 1) * 2)
 
 
+def test_a_scratch_row_read_at_its_first_element_is_a_canonical_scalar():
+    """Reproducer: dead-row elimination cut the row loop to ``j = 0``, but the one-iteration map stayed and its
+    parameter still indexed the ``(1, M)`` fusion temporary, so the shrink saw no fixed box and the buffer stayed."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    M = dace.symbol("M", dace.int64)
+
+    @dace.program
+    def first_of_row(a: dace.float64[M, M], out: dace.float64[M]):
+        tmp = np.zeros([M, M], dtype=np.float64)
+        for i in dace.map[0:M]:
+            for j in range(M):
+                tmp[i, j] = a[i, j] * 2.0
+        for i in dace.map[0:M]:
+            out[i] = tmp[i, 0]
+
+    sdfg = first_of_row.to_sdfg()
+    canonicalize(sdfg)
+    transients = {name: desc for sd in sdfg.all_sdfgs_recursive() for name, desc in sd.arrays.items() if desc.transient}
+    assert all(isinstance(desc, dace.data.Scalar) for desc in transients.values()), transients
+    a = np.random.default_rng(6).random((5, 5))
+    out = np.zeros(5)
+    sdfg(a=a, out=out, M=5)
+    assert np.allclose(out, 2.0 * a[:, 0])
+
+
 if __name__ == "__main__":
     test_map_body_local_transient_shrinks_to_the_box_it_names()
     test_finalize_leaves_no_symbolically_sized_stack_array()
@@ -504,3 +530,4 @@ if __name__ == "__main__":
     test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("read_after")
     test_a_scratch_shared_across_lanes_or_live_outside_the_map_stays("in_a_loop")
     test_a_fusion_temporary_whose_other_element_died_is_a_canonical_scalar()
+    test_a_scratch_row_read_at_its_first_element_is_a_canonical_scalar()

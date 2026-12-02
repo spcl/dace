@@ -1122,6 +1122,8 @@ def finish() -> Stages:
         (FINISH, PatternApplyOnceEverywhere([MapCollapse()])),
         # Collapsed, a nest writing whole rows nothing reads is one map whose row axis shrinks
         (FINISH, DeadRowElimination()),
+        # A row cut to the one element read leaves a one-iteration map whose parameter still indexes the temporary
+        (FINISH, PatternApplyOnceEverywhere([TrivialMapElimination()])),
         # A map-local temporary whose other elements died (a fusion temporary, a scratch row read at one element) is
         # one element per iteration: a scalar, once shrunk
         (FINISH, ShrinkMapLocalTransients()),
