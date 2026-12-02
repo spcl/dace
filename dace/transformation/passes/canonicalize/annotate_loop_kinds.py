@@ -1007,6 +1007,8 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
         SolverFacts(loop, SymbolResolver().facts_at(loop), loop_varying_symbols(loop)) if computed or fixed else None
     )
     blocker, expired = None, False
+    # One budget for every query of this loop: a loop of hard pairs stops at the first that exhausts it
+    end = smt_dependence.spent_units() + smt_dependence.WITNESS_RLIMIT
     pairs = [(w, o) for w in sites if w.access.write for o in sites if o.access.array == w.access.array]
     # Reads first, the write's own elements first among them (the iterators' names differ between sites), then by the
     # elements: the witness must not follow the order a pass left the edges in
@@ -1030,6 +1032,9 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
                 for site in sites
                 if write.access.array in scratch and site.access.write and site.access.array == write.access.array
             )
+            left = end - smt_dependence.spent_units()
+            if left <= 0:
+                return Search(blocker=blocker, guard=guard, expired=True)
             with canon_stats.timed("z3", loop):
                 found = smt_dependence.find_conflict_witness(
                     first.access.index,
@@ -1037,6 +1042,7 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
                     first.iters,
                     second.iters,
                     sizes,
+                    rlimit=left,
                     outer=tuple(outer),
                     shape=array_extent(loop.sdfg, first.access.array, len(first.access.index)),
                     fixed=fixed,

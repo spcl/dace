@@ -39,12 +39,25 @@ def has_z3() -> bool:
 # budget; the largest oracle query measured on CloudSC ParallelizeLoops used 505 units.
 DEFAULT_RLIMIT = 50_000_000
 
+# The witness search's units for one loop, over all its queries. A unit is no fixed time: the tiled GPU nests of QE
+# cegterg spend 50M units in 40-200 s, and three such queries per loop stalled the render. Every decided witness
+# query measured there and on CloudSC used under 100K units.
+WITNESS_RLIMIT = 10_000_000
+
 
 def bounded_solver(rlimit: int = DEFAULT_RLIMIT) -> Any:
     """A z3 solver limited to ``rlimit`` resource units, with no wall-clock limit."""
     solver = required(z3).Solver()
     solver.set("rlimit", rlimit)
     return solver
+
+
+def spent_units() -> int:
+    """The resource units z3 has counted in this process so far: a fresh solver reports its context's counter, which
+    every solver's ``rlimit`` is measured from; 0 without z3."""
+    if not _HAS_Z3:
+        return 0
+    return int(required(z3).Solver().statistics().get_key_value("rlimit count"))
 
 
 def _z3_int(expr):
@@ -981,6 +994,10 @@ def find_conflict_witness(
         selects(axiom, named)
         if not named:
             domain.append(axiom)
+    # ``rlimit`` covers this query and the checks of the witness it finds; z3 reads 0 as no limit
+    if rlimit <= 0:
+        return BudgetExpired()
+    end = spent_units() + rlimit
     solver = bounded_solver(rlimit)
     domain += in_bounds
     solver.add(*domain, *conflict, *(required(z3).Int(name) >= 1 for name in sorted(sizes)))
@@ -994,9 +1011,9 @@ def find_conflict_witness(
         return None
     model = solver.model()
     if (params or quantified) and not conflicts_for_every(
-        domain, conflict, model, params, sizes, rlimit, quantified, universal
+        domain, conflict, model, params, sizes, end - spent_units(), quantified, universal
     ):
-        if quantified and conflicts_for_every(domain, conflict, model, params, sizes, rlimit):
+        if quantified and conflicts_for_every(domain, conflict, model, params, sizes, end - spent_units()):
             return NeedsComputed(
                 ", ".join(
                     f"{k}={v}"
@@ -1086,7 +1103,10 @@ def conflicts_for_every(
 ) -> bool:
     """Whether, with the sizes of ``model``, every value of ``params`` and every content of ``arrays`` that satisfies
     ``premises``, under which the loops run in bounds (``domain`` holds for some pair of iterations, the carrying loop
-    running at least twice), also has iterations that ``conflict``."""
+    running at least twice), also has iterations that ``conflict``. No units left (``rlimit`` at most 0, which z3
+    would read as no limit) shows nothing."""
+    if rlimit <= 0:
+        return False
     z3m = required(z3)
     variables = {str(v): v for v in z3m.z3util.get_vars(z3m.And(*domain, *conflict))}
     names = set(variables)
