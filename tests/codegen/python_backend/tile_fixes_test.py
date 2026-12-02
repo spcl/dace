@@ -190,9 +190,51 @@ def test_a_buffer_only_a_kernel_uses_is_allocated_by_the_host():
     assert np.allclose(out.get(), expected)
 
 
+@dace.program
+def row_sweeps(alpha: dace.float64, imgIn: dace.float64[W, H], imgOut: dace.float64[W, H]):
+    """The row sweeps of Deriche's recursive filter: a forward and a backward one over every row."""
+    k = (1.0 - np.exp(-alpha)) * (1.0 - np.exp(-alpha)) / (1.0 + 2.0 * alpha * np.exp(-alpha) - np.exp(2.0 * alpha))
+    a1 = k
+    a2 = k * np.exp(-alpha) * (alpha - 1.0)
+    a3 = k * np.exp(-alpha) * (alpha + 1.0)
+    a4 = -k * np.exp(-2.0 * alpha)
+    b1 = 2.0 ** (-alpha)
+    b2 = -np.exp(-2.0 * alpha)
+    y1 = np.empty_like(imgIn)
+    y1[:, 0] = a1 * imgIn[:, 0]
+    y1[:, 1] = a1 * imgIn[:, 1] + a2 * imgIn[:, 0] + b1 * y1[:, 0]
+    for j in range(2, H):
+        y1[:, j] = a1 * imgIn[:, j] + a2 * imgIn[:, j - 1] + b1 * y1[:, j - 1] + b2 * y1[:, j - 2]
+    y2 = np.empty_like(imgIn)
+    y2[:, -1] = 0.0
+    y2[:, -2] = a3 * imgIn[:, -1]
+    for j in range(H - 3, -1, -1):
+        y2[:, j] = a3 * imgIn[:, j + 1] + a4 * imgIn[:, j + 2] + b1 * y2[:, j + 1] + b2 * y2[:, j + 2]
+    imgOut[:] = 1 * (y1 + y2)
+
+
+def test_a_constant_stored_from_a_staged_register_is_not_broadcast_twice():
+    """A register a constant broadcast widened to a tile is stored as it is; a second broadcast of a tile is no Triton program."""
+    import cupy
+
+    img = np.random.default_rng(7).random((64, 40))
+    expected = np.zeros_like(img)
+    # NumPy runs the program text with the symbols bound to their sizes
+    types.FunctionType(row_sweeps.f.__code__, {**row_sweeps.f.__globals__, "H": 40, "W": 64})(0.7, img, expected)
+    out = cupy.zeros_like(cupy.asarray(img))
+
+    with triton_backend():
+        tile_program_sdfg(row_sweeps, positive=("W", "H")).compile()(
+            alpha=0.7, imgIn=cupy.asarray(img), imgOut=out, W=64, H=40
+        )
+
+    assert np.allclose(out.get(), expected)
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
     test_a_map_body_of_one_pass_through_array_is_not_nested()
     test_a_symbolic_shift_in_a_kernel_is_the_shift_operator()
+    test_a_constant_stored_from_a_staged_register_is_not_broadcast_twice()
     test_a_buffer_only_a_kernel_uses_is_allocated_by_the_host()

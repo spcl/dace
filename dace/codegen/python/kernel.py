@@ -706,8 +706,10 @@ class TileStatement:
 
     def broadcast_source(self, name: str, subset, dtype: dtypes.typeclass) -> str:
         """The one element ``subset`` of ``name`` names, in every lane."""
-        if is_register(self.sdfg.arrays[name]):
-            return self.dialect.full(self.node.widths, name, dtype)
+        desc = self.sdfg.arrays[name]
+        if is_register(desc):
+            # A register a constant broadcast widened to a tile already holds the value in every lane
+            return self.dialect.full(self.node.widths, name, dtype) if desc.total_size == 1 else name
         return self.dialect.load(name, self.broadcast_element(name, subset), None, self.sdfg.arrays[name].dtype)
 
     def broadcast_element(self, name: str, subset) -> Element:
