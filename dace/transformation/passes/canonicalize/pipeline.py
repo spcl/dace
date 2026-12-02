@@ -1103,6 +1103,8 @@ def finish() -> Stages:
         (FINISH, ShrinkMapLocalTransients()),
         (FINISH, ConvertLengthOneArraysToScalars(single_element=True)),
         (FINISH, DeadFillElimination()),
+        # Fusion put writes in one map body that the body's later writes overwrite
+        (FINISH, ppl.Pipeline([DeadOverwrittenWrites(), DeadDataflowElimination()])),
         (FINISH, PruneUnreferencedTransients()),
         (FINISH, InlineControlFlowRegions()),
         (FINISH, AssumeSymbolConstraints()),

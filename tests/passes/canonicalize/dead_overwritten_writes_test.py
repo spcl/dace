@@ -64,6 +64,26 @@ def seeded_row_sum(x: dace.float64[N, N], out: dace.float64[N, N]):
             out[i, j] = x[i, j] / sm[i]
 
 
+@dace.program
+def body_overwritten_by_halves(a: dace.float64[N, 4], b: dace.float64[N, 4]):
+    for i in dace.map[0:N]:
+        t = np.empty(4)
+        t[:] = a[i] * 2
+        t[0:2] = a[i, 0:2] + 1
+        t[2:4] = a[i, 2:4] - 1
+        b[i] = t
+
+
+@dace.program
+def body_overwritten_but_one(a: dace.float64[N, 4], b: dace.float64[N, 4]):
+    for i in dace.map[0:N]:
+        t = np.empty(4)
+        t[:] = a[i] * 2
+        t[0:2] = a[i, 0:2] + 1
+        t[2:3] = a[i, 2:3] - 1
+        b[i] = t
+
+
 def test_a_write_two_later_writes_cover_goes():
     """Reproducer: ``tmp[:] = a * 3`` stayed, a whole map, though ``tmp[1:]`` and ``tmp[0]`` overwrite it unread."""
     sdfg = overwritten_by_two_writes.to_sdfg()
@@ -120,9 +140,47 @@ def test_a_seed_a_reduce_folds_onto_stays():
     np.testing.assert_allclose(out, x / (1.0 + x.sum(axis=1, keepdims=True)), rtol=1e-12)
 
 
+def body_maps(sdfg: dace.SDFG) -> int:
+    return sum(
+        isinstance(node, dace.nodes.MapEntry) and state.entry_node(node) is not None
+        for nested in sdfg.all_sdfgs_recursive()
+        for state in nested.states()
+        for node in state.nodes()
+    )
+
+
+def test_a_map_body_write_its_later_writes_cover_goes():
+    """Reproducer: fusion forwards ``t`` into ``b``, so the three writes reach the body's exit with no access node
+    between them, and ``t[:] = a[i] * 2`` stayed an inner map though ``t[0:2]`` and ``t[2:4]`` overwrite it."""
+    sdfg = body_overwritten_by_halves.to_sdfg()
+    canonicalize(sdfg)
+    assert body_maps(sdfg) == 1
+    a = np.random.default_rng(1).random((5, 4))
+    b = np.zeros((5, 4))
+    sdfg(a=a, b=b, N=5)
+    expected = a * 2
+    expected[:, 0:2] = a[:, 0:2] + 1
+    expected[:, 2:4] = a[:, 2:4] - 1
+    assert np.allclose(b, expected)
+
+
+def test_a_map_body_write_left_partly_visible_stays():
+    sdfg = body_overwritten_but_one.to_sdfg()
+    canonicalize(sdfg)
+    a = np.random.default_rng(1).random((5, 4))
+    b = np.zeros((5, 4))
+    sdfg(a=a, b=b, N=5)
+    expected = a * 2
+    expected[:, 0:2] = a[:, 0:2] + 1
+    expected[:, 2:3] = a[:, 2:3] - 1
+    assert np.allclose(b, expected)
+
+
 if __name__ == "__main__":
     test_a_write_two_later_writes_cover_goes()
     test_a_write_left_partly_visible_stays()
     test_a_write_read_before_the_overwrite_stays()
     test_a_write_an_accumulation_reads_stays()
     test_a_seed_a_reduce_folds_onto_stays()
+    test_a_map_body_write_its_later_writes_cover_goes()
+    test_a_map_body_write_left_partly_visible_stays()
