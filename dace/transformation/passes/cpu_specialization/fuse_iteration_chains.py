@@ -241,8 +241,8 @@ def element_marks(accesses: list[Access], local: OrderedSet[str]) -> dict[str, t
     marked :data:`CONSTANT`: only tasklets write it, and it must be ``local``, so each iteration has its own."""
     marks: dict[str, tuple] = {}
     for data, element, is_write in accesses:
-        if is_write and (element is CONSTANT) != (marks.get(data, element) is CONSTANT):
-            return None
+        if is_write and (element is None or (element is CONSTANT) != (marks.get(data, element) is CONSTANT)):
+            return None  # a write that is not the iteration's own element is every iteration's
         if is_write:
             marks.setdefault(data, element)
     for data, element, is_write in accesses:
