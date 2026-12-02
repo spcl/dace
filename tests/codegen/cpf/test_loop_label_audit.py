@@ -321,6 +321,26 @@ def test_every_unknown_reason_says_what_failed_when_it_is_parallel_and_what_goes
         assert "dst_subset" not in reason and "Min(" not in reason, (kind, reason)
 
 
+@dace.program
+def guard_on_computed_flag(a: dace.float64[N, M], flag: dace.int32[2]):
+    for k in range(1, M):
+        flag[0] = flag[1] + k
+        if flag[0] == 0:
+            for i in dace.map[0:N]:
+                a[i, k] = a[i, k - 1] * 2.0
+        else:
+            for i in dace.map[0:N]:
+                a[i, k] = a[i, k - 1] + 1.0
+
+
+# Reproducer: CloudSC level loop lost its proven ztp1 recurrence once a hoisted guard copied its map into both branches
+def test_an_access_in_both_branches_of_a_computed_guard_still_proves_the_dependence():
+    """cloudsc: the hoisted ``llfall[0] == 0`` guard copied the map reading ``ztp1[jl, jk - 2]`` into the if and the
+    else; each copy alone may not run, but one of them always does."""
+    hint = loop_hint(annotated(guard_on_computed_flag, "cpf_audit_both_branches"))
+    assert hint.startswith("sequential -- proven dependence on a["), hint
+
+
 if __name__ == "__main__":
     test_a_tiled_wavefront_names_only_counters_the_rendering_declares()
     test_a_one_trip_map_in_a_team_is_labelled_thread_zeros_block()
@@ -334,3 +354,4 @@ if __name__ == "__main__":
     test_a_time_loop_around_a_skewed_nest_keeps_its_proven_recurrence()
     test_a_skewed_seidel_renders_unique_counters_and_a_proven_header()
     test_every_unknown_reason_says_what_failed_when_it_is_parallel_and_what_goes_wrong_otherwise()
+    test_an_access_in_both_branches_of_a_computed_guard_still_proves_the_dependence()

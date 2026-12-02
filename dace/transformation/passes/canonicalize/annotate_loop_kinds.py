@@ -989,6 +989,7 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
     mapping = {name: sympy.sympify(value) for name, value in loop.sdfg.constants.items()}
     sites: list[Site] = []
     region_sites(loop, arrays, mapping, (counter,), sites)
+    sites = merged_branches(sites)
     guard = guard_reading_written(loop, sites)
     sites = [site._replace(guard=input_guard(loop, site.guard)) for site in sites]
     scratch = {site.access.array for site in sites if is_scratch(loop.sdfg, site.access.array)}
@@ -1053,6 +1054,32 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
             elif found is not None:
                 return Search(conflict_label(first, second, found, counter[0]))
     return Search(blocker=blocker, guard=guard, expired=expired)
+
+
+def merged_branches(sites: list[Site]) -> list[Site]:
+    """``sites`` with every pair that differs only in the sign of one branch condition merged into one site without
+    that condition: an access copied into both branches of an if/else (a hoisted guard) happens either way, even when
+    the condition reads computed values the solver cannot take."""
+    merged = list(sites)
+    changed = True
+    # Each round merges disjoint pairs; nested branches (``if/elif/else``) take one round per level.
+    while changed:
+        changed = False
+        seen: dict[tuple, int] = {}
+        kept: list[Site | None] = list(merged)
+        for position, site in enumerate(merged):
+            for dropped, (term, holds) in enumerate(site.guard or ()):
+                rest = site.guard[:dropped] + site.guard[dropped + 1 :]
+                key = (site.access, site.iters, rest, dropped, term)
+                other = seen.pop(key + (not holds,), None)
+                if other is not None and kept[other] is merged[other]:
+                    kept[other] = merged[other]._replace(guard=rest)
+                    kept[position] = None
+                    changed = True
+                    break
+                seen[key + (holds,)] = position
+        merged = [site for site in kept if site is not None]
+    return merged
 
 
 def guard_reading_written(loop: LoopRegion, sites: list[Site]) -> str | None:
