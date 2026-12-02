@@ -3,6 +3,7 @@
 the loop then privatizes it; a fill any read can observe stays (quatrex_rgf's energy loop stayed sequential)."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.libraries.standard.nodes import FillLibraryNode
@@ -11,7 +12,7 @@ from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
-from dace.transformation.passes.dead_fill_elimination import DeadFillElimination
+from dace.transformation.passes.dead_fill_elimination import DeadFillElimination, fill_map_entry
 from dace.transformation.passes.simplify import SimplifyPass
 
 NE, NB, BS = dace.symbol("NE"), dace.symbol("NB"), dace.symbol("BS")
@@ -62,20 +63,33 @@ def accumulated(a: dace.float64[NE, BS], out: dace.float64[NE, BS]):
         out[e, :] = w[:]
 
 
-def prepared(program) -> dace.SDFG:
-    """Simplified, with the zero-fill maps turned into the ``FillLibraryNode`` canonicalization makes of them."""
+def prepared(program, lifted: bool = True) -> dace.SDFG:
+    """Simplified; ``lifted`` turns the zero-fill maps into ``FillLibraryNode``s, else they stay maps (canonicalization
+    keeps them maps unless ``lift_copy`` is on)."""
     sdfg = program.to_sdfg(simplify=False)
     SimplifyPass().apply_pass(sdfg, {})
-    AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
+    if lifted:
+        AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
     return sdfg
 
 
 def fills(sdfg: dace.SDFG) -> int:
-    return sum(1 for node, _ in sdfg.all_nodes_recursive() if isinstance(node, FillLibraryNode))
+    """The fill nodes and the fill maps."""
+    return sum(
+        1
+        for state in sdfg.states()
+        for node in state.nodes()
+        if isinstance(node, FillLibraryNode)
+        or (isinstance(node, dace.nodes.AccessNode) and fill_map_entry(state, node))
+    )
 
 
-def test_a_workspace_tiled_every_iteration_loses_its_fill_and_the_loop_maps():
-    sdfg = prepared(sweeps)
+lift_forms = pytest.mark.parametrize("lifted", [True, False], ids=["fill-node", "fill-map"])
+
+
+@lift_forms
+def test_a_workspace_tiled_every_iteration_loses_its_fill_and_the_loop_maps(lifted: bool):
+    sdfg = prepared(sweeps, lifted)
     reference = dace.SDFG.from_json(sdfg.to_json())
     reference.name = "sweeps_reference"
     assert fills(sdfg) == 1
@@ -93,34 +107,38 @@ def test_a_workspace_tiled_every_iteration_loses_its_fill_and_the_loop_maps():
     assert np.allclose(got, want)
 
 
-def test_a_fill_an_unwritten_row_shows_stays():
+@lift_forms
+def test_a_fill_an_unwritten_row_shows_stays(lifted: bool):
     """Row 0 is never written in the loop: its zeros reach ``out``."""
-    sdfg = prepared(partial_rows)
+    sdfg = prepared(partial_rows, lifted)
     assert fills(sdfg) == 1
     assert DeadFillElimination().apply_pass(sdfg, {}) is None
     assert fills(sdfg) == 1
 
 
-def test_a_fill_the_first_iteration_reads_stays():
-    sdfg = prepared(read_first)
+@lift_forms
+def test_a_fill_the_first_iteration_reads_stays(lifted: bool):
+    sdfg = prepared(read_first, lifted)
     assert fills(sdfg) == 1
     assert DeadFillElimination().apply_pass(sdfg, {}) is None
     assert fills(sdfg) == 1
 
 
-def test_a_fill_read_after_the_loop_stays():
+@lift_forms
+def test_a_fill_read_after_the_loop_stays(lifted: bool):
     """A zero-trip loop leaves the fill as the result."""
-    sdfg = prepared(read_after)
+    sdfg = prepared(read_after, lifted)
     assert fills(sdfg) == 1
     assert DeadFillElimination().apply_pass(sdfg, {}) is None
     assert fills(sdfg) == 1
 
 
 # Reproducer: LoopToMap carried analysis: an ordering edge does not order a read after its state's stores (d77bb4b596)
-def test_a_fill_read_first_behind_an_ordering_edge_stays():
+@lift_forms
+def test_a_fill_read_first_behind_an_ordering_edge_stays(lifted: bool):
     """cloudsc's ``zcldtopdist`` accumulates over the levels: an empty edge into the access node that reads it orders
     that read after an unrelated map, not after the write of ``w`` later in the same state."""
-    sdfg = prepared(accumulated)
+    sdfg = prepared(accumulated, lifted)
     (state,) = [
         s
         for s in sdfg.states()
@@ -135,8 +153,9 @@ def test_a_fill_read_first_behind_an_ordering_edge_stays():
 
 
 if __name__ == "__main__":
-    test_a_workspace_tiled_every_iteration_loses_its_fill_and_the_loop_maps()
-    test_a_fill_an_unwritten_row_shows_stays()
-    test_a_fill_the_first_iteration_reads_stays()
-    test_a_fill_read_after_the_loop_stays()
-    test_a_fill_read_first_behind_an_ordering_edge_stays()
+    for lifted in (True, False):
+        test_a_workspace_tiled_every_iteration_loses_its_fill_and_the_loop_maps(lifted)
+        test_a_fill_an_unwritten_row_shows_stays(lifted)
+        test_a_fill_the_first_iteration_reads_stays(lifted)
+        test_a_fill_read_after_the_loop_stays(lifted)
+        test_a_fill_read_first_behind_an_ordering_edge_stays(lifted)

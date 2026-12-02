@@ -376,6 +376,33 @@ def drop_fill(state: SDFGState, fill: FillLibraryNode, zeroed: nodes.AccessNode)
     state.remove_node(zeroed)
 
 
+def fill_map_entry(state: SDFGState, zeroed: nodes.AccessNode) -> nodes.MapEntry | None:
+    """The entry of the top-level map that alone writes ``zeroed`` and reads nothing (``np.zeros`` lowered as a map),
+    or ``None``."""
+    producers = state.in_edges(zeroed)
+    if len(producers) != 1 or not isinstance(producers[0].src, nodes.MapExit):
+        return None
+    exit_node = producers[0].src
+    entry = state.entry_node(exit_node)
+    if state.entry_node(entry) is not None or len(state.out_edges(exit_node)) != 1:
+        return None
+    if any(not edge.data.is_empty() for edge in state.in_edges(entry)):
+        return None
+    if any(
+        isinstance(n, nodes.CodeNode) and n.has_side_effects(state.sdfg) for n in state.scope_subgraph(entry).nodes()
+    ):
+        return None
+    return entry
+
+
+def drop_fill_producer(state: SDFGState, producer: FillLibraryNode | nodes.MapExit, zeroed: nodes.AccessNode) -> None:
+    """Remove the fill or fill map writing ``zeroed``, and ``zeroed``."""
+    if isinstance(producer, FillLibraryNode):
+        drop_fill(state, producer, zeroed)
+    else:
+        narrow_fill_map(state, state.entry_node(producer), zeroed, (-1, ()))
+
+
 def blocks_within(block: ControlFlowBlock) -> Iterator[ControlFlowBlock]:
     """``block`` and every block nested in it, through regions, loops and branches."""
     yield block
@@ -611,8 +638,8 @@ def tiles_every_iteration(loop: LoopRegion, name: str, desc: data.Data) -> bool:
 
 def dead_loop_fills(
     sdfg: SDFG, loop: LoopRegion, candidates: set[str]
-) -> list[tuple[SDFGState, nodes.AccessNode, FillLibraryNode]]:
-    """The fills outside ``loop`` of the ``candidates`` (filled transients ``loop`` accesses) whose values no
+) -> list[tuple[SDFGState, nodes.AccessNode, FillLibraryNode | nodes.MapExit]]:
+    """The fills and fill maps outside ``loop`` of the ``candidates`` (filled transients ``loop`` accesses) whose values no
     iteration and nothing after the loop observes."""
     from dace.transformation.interstate.loop_to_map import (  # Avoid import loop
         carried_local_transients,
@@ -628,22 +655,22 @@ def dead_loop_fills(
             if node.data in candidates:
                 outside.setdefault(node.data, []).append((state, node))
     # Every access outside the loop must be a lone constant fill: checked first, before the loop-wide analyses.
-    filled: dict[str, list[tuple[SDFGState, nodes.AccessNode, FillLibraryNode]]] = {}
+    filled: dict[str, list[tuple[SDFGState, nodes.AccessNode, FillLibraryNode | nodes.MapExit]]] = {}
     for name in sorted(outside):
         if isinstance(sdfg.arrays[name], data.View):
             continue
         fills = []
         for state, node in outside[name]:
             producers = state.in_edges(node)
-            if (
-                state.out_degree(node) != 0
-                or len(producers) != 1
-                or not isinstance(producers[0].src, FillLibraryNode)
-                or state.in_degree(producers[0].src) != 0
-                or state.out_degree(producers[0].src) != 1
-            ):
+            if state.out_degree(node) != 0 or len(producers) != 1:
                 break
-            fills.append((state, node, producers[0].src))
+            producer = producers[0].src
+            if isinstance(producer, FillLibraryNode):
+                if state.in_degree(producer) != 0 or state.out_degree(producer) != 1:
+                    break
+            elif fill_map_entry(state, node) is None:
+                break
+            fills.append((state, node, producer))
         else:
             if fills:
                 filled[name] = fills
@@ -708,12 +735,14 @@ class DeadFillElimination(ppl.Pass):
                         removed += 1
             # Only a filled transient can have a dead fill: the loop analyses run where one exists.
             filled = {
-                edge.dst.data
+                node.data
                 for state in sd.states()
-                for node in state.nodes()
-                if isinstance(node, FillLibraryNode)
-                for edge in state.out_edges(node)
-                if isinstance(edge.dst, nodes.AccessNode) and sd.arrays[edge.dst.data].transient
+                for node in state.data_nodes()
+                if sd.arrays[node.data].transient
+                and (
+                    any(isinstance(edge.src, FillLibraryNode) for edge in state.in_edges(node))
+                    or fill_map_entry(state, node) is not None
+                )
             }
             if not filled:
                 continue
@@ -727,7 +756,7 @@ class DeadFillElimination(ppl.Pass):
                 }
                 if not candidates:
                     continue
-                for state, node, fill in dead_loop_fills(sd, loop, candidates):
-                    drop_fill(state, fill, node)
+                for state, node, producer in dead_loop_fills(sd, loop, candidates):
+                    drop_fill_producer(state, producer, node)
                     removed += 1
         return removed or None
