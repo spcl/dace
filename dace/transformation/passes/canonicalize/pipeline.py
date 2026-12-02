@@ -1099,6 +1099,8 @@ def finish() -> Stages:
     s: Stages = [(FINISH, StructuralCleanup()), (FINISH, SinkLastOnlyScanStore())]
     s += [
         (FINISH, OptionalArrayInference()),
+        # A fusion temporary whose other elements died is one element per iteration: a scalar, once shrunk
+        (FINISH, ShrinkMapLocalTransients()),
         (FINISH, ConvertLengthOneArraysToScalars(single_element=True)),
         (FINISH, DeadFillElimination()),
         # Fusion put writes in one map body that the body's later writes overwrite
@@ -1122,10 +1124,6 @@ def finish() -> Stages:
         (FINISH, PatternApplyOnceEverywhere([MapCollapse()])),
         # Collapsed, a nest writing whole rows nothing reads is one map whose row axis shrinks
         (FINISH, DeadRowElimination()),
-        # A map-local temporary whose other elements died (a fusion temporary, a scratch row read at one element) is
-        # one element per iteration: a scalar, once shrunk
-        (FINISH, ShrinkMapLocalTransients()),
-        (FINISH, ConvertLengthOneArraysToScalars(single_element=True)),
         # A map axis its body only runs where it equals a loaded value is that value (QE's ``ityp[na] == nt``)
         (FINISH, EqualityGuardedAxisToIndex()),
         # Before the last array clean-up: the folds above give every reader of an element its own read
