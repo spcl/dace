@@ -59,6 +59,47 @@ def test_row_work_beside_a_column_map_computes_the_same_values():
     np.testing.assert_allclose(cp.asnumpy(c), np.where(y[:, None] > 0.0, 2.0 * a, 5.0))
 
 
+def inner_map_fed_only_by_prep() -> dace.SDFG:
+    sdfg = dace.SDFG("fission_inner_map_fed_only_by_prep")
+    sdfg.add_array("r", [N], dace.float64)
+    sdfg.add_array("c", [N, M], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state()
+    outer, outer_exit = state.add_map("rows", {"i": "0:N"})
+    inner, inner_exit = state.add_map("cols", {"j": "0:M"})
+    # Row work that leaves the map, reading nothing
+    leave = state.add_tasklet("leave", {}, {"o": None}, "o = 2.0 * i")
+    state.add_nedge(outer, leave, dace.Memlet())
+    state.add_memlet_path(leave, outer_exit, state.add_write("r"), src_conn="o", memlet=dace.Memlet("r[i]"))
+    # The inner map's only link to the row map is the prep it reads
+    prep = state.add_tasklet("prep", {}, {"o": None}, "o = 1.0 * i")
+    state.add_nedge(outer, prep, dace.Memlet())
+    scalar = state.add_access("s")
+    state.add_edge(prep, "o", scalar, None, dace.Memlet("s[0]"))
+    body = state.add_tasklet("body", {"v": None}, {"o": None}, "o = v + j")
+    state.add_memlet_path(scalar, inner, body, dst_conn="v", memlet=dace.Memlet("s[0]"))
+    state.add_memlet_path(
+        body, inner_exit, outer_exit, state.add_write("c"), src_conn="o", memlet=dace.Memlet("c[i, j]")
+    )
+    return sdfg
+
+
+def test_an_inner_map_fed_only_by_sunk_prep_stays_in_its_row_map():
+    # Reproducer (E1 GPU canon, stockham_fft): sinking the prep cut the inner map's only edge from the row map, so
+    # it left the scope, fission isolated its output and the offload hit StopIteration walking the memlet tree
+    from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import FissionImperfectKernels
+
+    sdfg = inner_map_fed_only_by_prep()
+    sdfg.validate()
+    assert FissionImperfectKernels().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    r, c = np.zeros(5), np.zeros((5, 4))
+    sdfg(r=r, c=c, N=5, M=4)
+    np.testing.assert_allclose(r, 2.0 * np.arange(5))
+    np.testing.assert_allclose(c, np.arange(5)[:, None] + np.arange(4)[None, :])
+
+
 if __name__ == "__main__":
     test_row_work_beside_a_column_map_becomes_two_kernels()
     test_row_work_beside_a_column_map_computes_the_same_values()
+    test_an_inner_map_fed_only_by_sunk_prep_stays_in_its_row_map()

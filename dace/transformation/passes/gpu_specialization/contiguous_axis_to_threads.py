@@ -195,6 +195,9 @@ def sink_node(state: SDFGState, node: nodes.Node, ends: tuple[nodes.Node, ...], 
                 inner.remove_in_connector(edge.dst_conn)
                 inner.remove_out_connector("OUT_" + conn)
             state.remove_edge(edge)
+    # The sunk node may have been the inner map's only link to the outer one: keep the inner map in its scope
+    if not state.edges_between(outer, inner):
+        state.add_nedge(outer, inner, Memlet())
 
 
 @properties.make_properties
