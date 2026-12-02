@@ -61,8 +61,9 @@ def device_capable(node: nodes.Node, state: SDFGState, owned: bool, memo: dict[A
         if isinstance(desc, data.Scalar) and state.in_degree(node) == 0:
             # A kernel takes a scalar it only reads by value, wherever it lives
             return True
-        if owned and not desc.transient and desc.storage == dtypes.StorageType.Default:
-            # A nested SDFG's argument has no storage of its own: it is the caller's array, checked out there.
+        if owned and not desc.transient and desc.storage in (dtypes.StorageType.Default, dtypes.StorageType.Register):
+            # A nested SDFG's argument has no storage of its own: it is the caller's array, checked out there. A scalar
+            # argument may say Register (icon_velocity_tendencies' gather results): still the caller's.
             return True
         return (
             desc.storage in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
