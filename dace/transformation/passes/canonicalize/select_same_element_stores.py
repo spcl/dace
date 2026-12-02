@@ -14,7 +14,7 @@ another arm stores (ordered before that store), never what it stores itself.
 import copy
 from typing import Any
 
-from dace import SDFG, dtypes, properties
+from dace import SDFG, dtypes, properties, subsets
 from dace import symbolic as dace_symbolic
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -58,6 +58,12 @@ def nested_chain(region: ControlFlowRegion) -> list[Arm] | None:
     return chain_arms(blocks[0])
 
 
+def read_subset(edge: Any, state: SDFGState) -> subsets.Subset:
+    """The subset ``edge`` reads; a copy memlet naming its destination only reads the same subset it writes."""
+    src = edge.data.get_src_subset(edge, state)
+    return src if src is not None else edge.data.get_dst_subset(edge, state)
+
+
 def arm_store(sdfg: SDFG, state: SDFGState) -> tuple[nodes.AccessNode, Any] | None:
     """The one element store of ``state``: its sink access node, written by one tasklet or copied from one element,
     and the edge; every other write goes to a transient scalar no other state names."""
@@ -70,7 +76,7 @@ def arm_store(sdfg: SDFG, state: SDFGState) -> tuple[nodes.AccessNode, Any] | No
     if edge.data.get_dst_subset(edge, state).num_elements() != 1:
         return None
     # A copy into the element (``out[i] = a[i]`` once its copy tasklet is gone) stores the one element it reads
-    if isinstance(edge.src, nodes.AccessNode) and edge.data.get_src_subset(edge, state).num_elements() != 1:
+    if isinstance(edge.src, nodes.AccessNode) and read_subset(edge, state).num_elements() != 1:
         return None
     for n in state.data_nodes():
         if n is stores[0] or state.in_degree(n) == 0:
@@ -97,7 +103,7 @@ def safe_unguarded(sdfg: SDFG, block: ConditionalBlock, arms: list[Arm]) -> bool
         for e in state.edges():
             if not isinstance(e.src, nodes.AccessNode) or e.data.is_empty():
                 continue
-            subset = e.data.get_src_subset(e, state)
+            subset = read_subset(e, state)
             if not {str(s) for s in subset.free_symbols} & tested:
                 continue
             if facts is None:
@@ -210,7 +216,7 @@ class SelectSameElementStores(ppl.Pass):
             # Arms storing different elements (owner ruling 12-02, r3) may read what another arm stores, never their own
             return 0
         elif any(
-            n.data in targets_by_name and str(e.data.get_src_subset(e, state)) != targets_by_name[n.data]
+            n.data in targets_by_name and str(read_subset(e, state)) != targets_by_name[n.data]
             for cond, state in arms
             for n in state.data_nodes()
             for e in state.out_edges(n)
@@ -253,7 +259,7 @@ class SelectSameElementStores(ppl.Pass):
                         merged.add_nedge(e.dst, selects[n.data], Memlet())
             if isinstance(edge.src, nodes.AccessNode):
                 # The copied element feeds the select itself: no copy edge into a register scalar
-                source = Memlet(data=edge.src.data, subset=copy.deepcopy(edge.data.get_src_subset(edge, state)))
+                source = Memlet(data=edge.src.data, subset=copy.deepcopy(read_subset(edge, state)))
                 merged.add_edge(copies[edge.src], None, select, f"__v{index}", source)
                 continue
             value, desc = sdfg.add_scalar(

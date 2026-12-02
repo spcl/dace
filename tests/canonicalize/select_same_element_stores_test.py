@@ -5,7 +5,8 @@
 import numpy as np
 
 import dace
-from dace.sdfg.state import ConditionalBlock
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.passes.canonicalize.select_same_element_stores import SelectSameElementStores
 from tests.codegen.cpf.conftest import assert_matches
 
@@ -186,6 +187,49 @@ def test_an_arm_reading_its_own_store_keeps_the_branch():
     assert_matches({"a": expected_a, "b": expected_b}, {"a": a, "b": b})
 
 
+def scalar_copy_chain() -> dace.SDFG:
+    sdfg = dace.SDFG("select_scalar_copy_chain")
+    sdfg.add_array("x", [1], dace.float64)
+    sdfg.add_array("y", [1], dace.float64)
+    sdfg.add_scalar("df", dace.float64, transient=True)
+    sdfg.add_scalar("e", dace.float64, transient=True)
+    sdfg.add_symbol("n", dace.int64)
+    first = sdfg.add_state("double_x", is_start_block=True)
+    twice = first.add_tasklet("twice", {"v": None}, {"o": None}, "o = 2.0 * v")
+    first.add_edge(first.add_read("x"), None, twice, "v", dace.Memlet("x[0]"))
+    first.add_edge(twice, "o", first.add_write("df"), None, dace.Memlet("df[0]"))
+    chain = ConditionalBlock("pick")
+    sdfg.add_node(chain)
+    sdfg.add_edge(first, chain, dace.InterstateEdge())
+    copy_arm = ControlFlowRegion("copy_arm", sdfg=sdfg)
+    copy_state = copy_arm.add_state("copy_df", is_start_block=True)
+    # The memlet names the destination only: the copy reads the same subset of ``df``
+    copy_state.add_nedge(copy_state.add_read("df"), copy_state.add_write("e"), dace.Memlet("e[0]"))
+    chain.add_branch(CodeBlock("n > 0"), copy_arm)
+    fill_arm = ControlFlowRegion("fill_arm", sdfg=sdfg)
+    fill_state = fill_arm.add_state("fill_e", is_start_block=True)
+    fill = fill_state.add_tasklet("fill", {}, {"o": None}, "o = -1.0")
+    fill_state.add_edge(fill, "o", fill_state.add_write("e"), None, dace.Memlet("e[0]"))
+    chain.add_branch(None, fill_arm)
+    last = sdfg.add_state("store_y")
+    sdfg.add_edge(chain, last, dace.InterstateEdge())
+    last.add_nedge(last.add_read("e"), last.add_write("y"), dace.Memlet("y[0]"))
+    return sdfg
+
+
+def test_an_arm_copying_a_scalar_through_a_destination_memlet_is_a_select():
+    # Reproducer (E1 canon, distribution_search): the copy ``df -> e`` names only ``e``, so its source subset is
+    # None and the pass raised AttributeError reading its size
+    sdfg = scalar_copy_chain()
+    sdfg.validate()
+    assert SelectSameElementStores().apply_pass(sdfg, {}) == 1
+    assert not any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks()), sdfg
+    for n, want in ((1, 6.0), (0, -1.0)):
+        y = np.zeros(1)
+        sdfg(x=np.array([3.0]), y=y, n=n)
+        assert_matches({"y": np.array([want])}, {"y": y})
+
+
 if __name__ == "__main__":
     test_an_if_else_if_chain_storing_one_element_is_one_select()
     test_a_lone_guarded_store_is_left_to_the_masked_lifts()
@@ -194,3 +238,4 @@ if __name__ == "__main__":
     test_an_if_else_whose_guard_keeps_a_read_in_range_stays_a_branch()
     test_an_if_else_storing_different_arrays_is_one_map_of_selects()
     test_an_arm_reading_its_own_store_keeps_the_branch()
+    test_an_arm_copying_a_scalar_through_a_destination_memlet_is_a_select()
