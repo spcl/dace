@@ -147,15 +147,14 @@ notes="${work}/notes.md"
     echo "built on upstream DaCe ${base} (dace-extended ${version%.*}.x follows DaCe ${base}),"
     echo "on PyPI as [\`dace-extended\`](https://pypi.org/project/dace-extended/${version}/). The import name stays \`dace\`."
     echo "The release commit \`${release:0:9}\` changes only the package metadata (name, version, the released commit as \`dace.__commit__\`, Python >=3.12, the alloy extra)."
-    if ((skipci)); then
-        echo "Released without the CI gate: GitHub Actions created no run on \`${sha:0:9}\` (outage)."
-    fi
     echo
     echo '```'
     echo "pip install dace-extended==${version}"
     echo '```'
     echo
-    if ((unfinished == 0)); then
+    if ((skipci)); then
+        echo "Released without the CI gate: GitHub Actions created no ${UPSTREAM} CI run on \`${sha:0:9}\` (outage)."
+    elif ((unfinished == 0)); then
         echo "Every ${UPSTREAM} CI workflow passed on \`${sha:0:9}\`."
     else
         echo "No ${UPSTREAM} CI workflow failed on \`${sha:0:9}\`; workflows still running at release time: ${unfinished}."
