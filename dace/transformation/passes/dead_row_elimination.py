@@ -188,13 +188,12 @@ def live_rows(sdfg: SDFG, name: str, bound: set[str]) -> tuple[int, Rows] | None
 
 
 def inside(rows: Rows, extent: Any, facts: symbolic.Facts) -> bool:
-    """Whether ``rows`` lie strictly inside ``[0, extent - 1]``: a positive gap at one end, or both ends provably
-    within it and one spelled apart from the extent's (``N // 2 - 1`` vs ``N - 1``: equal only when ``N`` is 0 or 1,
-    where shrinking to the hull changes nothing)."""
+    """Whether ``rows`` lie strictly inside ``[0, extent - 1]``: a positive gap at one end, or one end spelled apart from
+    the extent's (``N // 2 - 1`` vs ``N - 1``: equal only when ``N`` is 0 or 1, where shrinking to the hull changes
+    nothing). The rows are the hull of reads, which are in bounds by the program's contract, so ``[N - 1, N - 1]`` is
+    inside ``[0, N - 1]`` though ``N - 1 >= 0`` needs ``N >= 1``: a read of row ``N - 1`` says so."""
     if positive(rows[0], facts) or positive(extent - 1 - rows[1], facts):
         return True
-    if not (at_least(rows[0], 0, facts) and at_least(extent - 1, rows[1], facts)):
-        return False
     return (
         symbolic.equal(rows[0], 0, is_length=False) is not True
         or symbolic.equal(rows[1], extent - 1, is_length=False) is not True
@@ -357,12 +356,9 @@ def shrink_map(sdfg: SDFG, state: SDFGState, edge: Any, axis: int, rows: Rows, b
     :returns: whether the map range changed.
     """
     exit_node = edge.src
-    if (
-        not isinstance(exit_node, nodes.MapExit)
-        or state.out_degree(exit_node) != 1
-        or state.in_degree(exit_node) != 1
-        or state.entry_node(state.entry_node(exit_node)) is not None
-    ):
+    # A map nested in another may shrink too (a scratch row ``tmp[j]`` under ``map[i]``): the live rows name no symbol a
+    # scope rebinds (``live_rows``), so they mean the same at every level
+    if not isinstance(exit_node, nodes.MapExit) or state.out_degree(exit_node) != 1 or state.in_degree(exit_node) != 1:
         return False
     entry = state.entry_node(exit_node)
     inner = state.in_edges(exit_node)[0]
@@ -402,6 +398,12 @@ def shrink_map(sdfg: SDFG, state: SDFGState, edge: Any, axis: int, rows: Rows, b
     facts = sdfg.facts()
     new_begin = begin if at_least(begin, first, facts) else first if at_least(first, begin, facts) else None
     new_end = end if at_least(last, end, facts) else last if at_least(end, last, facts) else None
+    # A map writing the whole axis holds the live rows by the reads' in-bounds contract: they are its new range
+    extent = sdfg.arrays[edge.dst.data].shape[axis]
+    if new_begin is None and symbolic.equal(scale * begin + offset, 0, is_length=False) is True:
+        new_begin = first
+    if new_end is None and symbolic.equal(scale * end + offset, extent - 1, is_length=False) is True:
+        new_end = last
     if new_begin is None or new_end is None:
         return False
     if (
