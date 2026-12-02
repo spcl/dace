@@ -38,6 +38,13 @@ def python_backend() -> Iterator[None]:
         yield
 
 
+@contextlib.contextmanager
+def cupy_calls() -> Iterator[None]:
+    """The Python backend with a tile dialect other than Triton, whose GPU library nodes run as CuPy calls."""
+    with dace.config.set_temporary("compiler", "python", "tile_dialect", value="cutile"):
+        yield
+
+
 def function_source(sdfg: dace.SDFG) -> str:
     with python_backend():
         compiled = sdfg.compile()
@@ -177,11 +184,12 @@ def test_a_gemm_on_gpu_arrays_runs_in_cupy():
     a, b, c = rng_matrix(8, 8), rng_matrix(8, 8), rng_matrix(8, 8)
     c_gpu = cupy.asarray(c)
 
-    with python_backend():
+    with cupy_calls(), python_backend():
         gpu_gemm_sdfg()(A=cupy.asarray(a), B=cupy.asarray(b), C=c_gpu)
 
     assert np.allclose(c_gpu.get(), 2 * a @ b.T + 0.5 * c)
-    assert "cupy.copyto(_c, " in function_source(gpu_gemm_sdfg())
+    with cupy_calls():
+        assert "cupy.copyto(_c, " in function_source(gpu_gemm_sdfg())
 
 
 def round_trip_sdfg() -> dace.SDFG:
@@ -209,11 +217,12 @@ def round_trip_sdfg() -> dace.SDFG:
 def test_host_arrays_cross_to_the_gpu_and_back_around_a_cupy_call():
     a, b = rng_matrix(4, 4), np.zeros((4, 4))
 
-    with python_backend():
+    with cupy_calls(), python_backend():
         round_trip_sdfg()(A=a, I=np.eye(4), B=b)
 
     assert np.allclose(b, 2 * a)
-    source = function_source(round_trip_sdfg())
+    with cupy_calls():
+        source = function_source(round_trip_sdfg())
     assert "cupy.asarray(A[" in source and "cupy.asnumpy(gB[" in source and "cupy.copyto(" in source
 
 

@@ -122,8 +122,13 @@ class Operands:
         return f'{self.xp}.copyto({self.squeezed(conn, self.outputs[conn])}, {value}, casting="unsafe")'
 
 
-def register(node_type: type, body: Callable[[Operands], str], operands_type: type[Operands]) -> None:
-    """Register ``body``, the code of the tasklet a node of ``node_type`` expands to, as its ``CuPy`` expansion."""
+def register(
+    node_type: type,
+    body: Callable[[Operands], str],
+    operands_type: type[Operands],
+    implementation: str = IMPLEMENTATION,
+) -> None:
+    """Register ``body``, the code of the tasklet a node of ``node_type`` expands to, as its ``implementation``."""
 
     def expansion(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG) -> nodes.Tasklet:
         operands = operands_type(node, state, sdfg)
@@ -144,9 +149,9 @@ def register(node_type: type, body: Callable[[Operands], str], operands_type: ty
         outputs = {conn: operands.connector_type(operands.outputs.get(conn)) for conn in node.out_connectors}
         return nodes.Tasklet(node.label, inputs, outputs, code, language=dtypes.Language.Python)
 
-    name = f"Expand{node_type.__name__}{IMPLEMENTATION}"
+    name = f"Expand{node_type.__name__}{implementation}"
     members = {"environments": [], "expansion": staticmethod(expansion)}
-    library.register_expansion(node_type, IMPLEMENTATION)(type(name, (ExpandTransformation,), members))
+    library.register_expansion(node_type, implementation)(type(name, (ExpandTransformation,), members))
 
 
 def read_output(state: SDFGState, node: nodes.LibraryNode, edge: MultiConnectorEdge[Memlet], conn: str) -> None:
