@@ -214,24 +214,6 @@ def test_a_cpp_tasklet_is_refused():
         sdfg.compile()
 
 
-def test_a_gpu_map_without_tile_ops_is_refused():
-    sdfg = dace.SDFG("gpu_map")
-    sdfg.add_array("A", [8], dace.float64, storage=dace.StorageType.GPU_Global)
-    state = sdfg.add_state()
-    state.add_mapped_tasklet(
-        "fill",
-        {"i": "0:8"},
-        {},
-        "o = 1.0",
-        {"o": dace.Memlet("A[i]")},
-        schedule=dace.ScheduleType.GPU_Device,
-        external_edges=True,
-    )
-
-    with python_backend(), pytest.raises(CodegenError, match="holds no tile ops"):
-        sdfg.compile()
-
-
 def strided_sum_sdfg(assign_step: bool) -> dace.SDFG:
     """``out[0] = sum(a[0:inc*(N-1)+1:inc])`` through a ``Reduce`` node, whose input memlet alone names ``inc``; with
     ``assign_step``, a state before it assigns ``inc = 2``."""
@@ -548,7 +530,6 @@ if __name__ == "__main__":
     test_an_in_out_connector_of_a_nested_sdfg_binds_once()
     test_a_rebuild_of_equal_size_runs_the_new_code()
     test_a_cpp_tasklet_is_refused()
-    test_a_gpu_map_without_tile_ops_is_refused()
     test_a_symbol_only_the_step_of_a_library_input_names_is_an_argument()
     test_a_step_the_program_assigns_is_no_argument()
     test_positional_arguments_bind_in_the_order_of_the_program_signature()

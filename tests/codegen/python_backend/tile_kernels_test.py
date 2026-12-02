@@ -598,13 +598,44 @@ def test_a_lane_uniform_loop_runs_inside_the_tile_kernel(dialect: str):
     assert "in range(1, N):" in kernel_source(compiled)
 
 
-def test_a_loop_bounded_by_the_tiled_param_leaves_the_map_untiled():
-    """``j < i`` gives each lane its own trip count, so the map keeps no tile node and the backend refuses it."""
-    sdfg = vectorized_gpu_sdfg(triangular_rows, tile_programs=True)
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_gpu_map_without_tile_ops_runs_one_program_per_iteration(dialect: str):
+    import cupy
 
+    sdfg = dace.SDFG("gpu_map")
+    sdfg.add_array("A", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "fill",
+        {"i": "0:8"},
+        {},
+        "o = 2.0 * i",
+        {"o": dace.Memlet("A[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    out = cupy.zeros(8)
+
+    with tile_backend(dialect):
+        sdfg.compile()(A=out)
+
+    assert np.array_equal(out.get(), 2.0 * np.arange(8))
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialect: str):
+    """``j < i`` gives each lane its own trip count, so the map keeps no tile node and each program runs one row."""
+    import cupy
+
+    sdfg = vectorized_gpu_sdfg(triangular_rows, tile_programs=True)
     assert not any(isinstance(node, TileOp) for node, _ in sdfg.all_nodes_recursive())
-    with tile_backend("triton"), pytest.raises(CodegenError, match="holds no tile ops"):
-        sdfg.compile()
+
+    a = np.random.default_rng(10).random((12, 12))
+    device_out = cupy.zeros(12)
+    with tile_backend(dialect):
+        sdfg.compile()(A=cupy.asarray(a), out=device_out, N=12, M=12)
+
+    assert np.allclose(device_out.get(), np.tril(a.T, -1).sum(axis=1))
 
 
 @dace.program
@@ -947,11 +978,12 @@ if __name__ == "__main__":
         test_a_row_value_reaches_every_column_of_a_two_dim_tile(dialect)
         test_a_two_dim_expression_gather_reaches_every_dialect_as_tile_iotas(dialect)
         test_a_two_dim_tile_kernel_masks_an_extent_its_tiles_do_not_divide(dialect)
+        test_a_gpu_map_without_tile_ops_runs_one_program_per_iteration(dialect)
+        test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialect)
     test_a_triton_launch_converts_a_numpy_float32_scalar_to_a_python_number()
     test_symbol_casts_use_each_dialect_type_spelling()
     test_a_tile_node_writing_a_tile_into_one_global_element_is_refused()
     test_a_nested_warp_tile_is_refused_before_python_tile_kernel_selection()
-    test_a_loop_bounded_by_the_tiled_param_leaves_the_map_untiled()
     test_a_scatter_combined_by_a_max_leaves_the_map_untiled()
     test_a_guard_a_read_needs_leaves_the_map_untiled()
     test_a_two_dim_tile_without_masked_remainder_still_rejects_a_non_divisible_extent(

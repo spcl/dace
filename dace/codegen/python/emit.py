@@ -463,14 +463,6 @@ class Emitter:
 
     def tile_kernel(self, sdfg: SDFG, state: SDFGState, scope: dict, order: list, entry: nodes.MapEntry) -> None:
         """Write the map at ``entry`` as a kernel of the tile dialect and launch it, one program per iteration."""
-        # Avoid import loop
-        from dace.codegen.python.kernel import holds_tile_ops
-
-        if not holds_tile_ops(sdfg, state, entry):
-            raise CodegenError(
-                f"Python backend: GPU map {entry.map.label!r} holds no tile ops; vectorize with "
-                "VectorizeMultiDim(device=GPU, tile_group=BLOCK) first"
-            )
         dialect = tile_dialect()
         # Labels repeat; the SDFG, state and node ids do not, as the CUDA generator names its kernels
         name = f"kernel_{entry.map.label}_{sdfg.cfg_id}_{state.block_id}_{state.node_id(entry)}"
