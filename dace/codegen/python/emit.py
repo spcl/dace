@@ -80,6 +80,10 @@ left_shift, right_shift, bitwise_and, bitwise_or, bitwise_xor, bitwise_invert = 
     np.bitwise_xor,
     np.invert,
 )
+# The C++ spellings of a cast, which a tasklet body keeps
+double = np.float64
+int8_t, int16_t, int64_t = np.int8, np.int16, np.int64
+uint8_t, uint16_t, uint64_t = np.uint8, np.uint16, np.uint64
 inf, nan = math.inf, math.nan
 
 
