@@ -448,6 +448,79 @@ def test_two_output_fill_one_read_not_overwritten_is_kept():
     assert np.array_equal(out0, a) and np.array_equal(out1, np.zeros(9))
 
 
+@dace.program
+def zeros_then_row_recurrence(a: dace.float64[N, N], out: dace.float64[N]):
+    t = np.zeros([N, N], dtype=np.float64)
+    for i in range(1, N):
+        for j in range(N):
+            t[i, j] = t[i - 1, j] + a[i, j]
+    out[:] = t[N - 1, :]
+
+
+@dace.program
+def zeros_then_row_update_in_place(a: dace.float64[N, N], out: dace.float64[N]):
+    t = np.zeros([N, N], dtype=np.float64)
+    for i in range(1, N):
+        for j in range(N):
+            t[i, j] = t[i, j] + t[i - 1, j] + a[i, j]
+    out[:] = t[N - 1, :]
+
+
+@dace.program
+def zeros_then_recurrence_short_of_the_end(a: dace.float64[N, N], out: dace.float64[N]):
+    t = np.zeros([N, N], dtype=np.float64)
+    for i in range(1, N - 1):
+        for j in range(N):
+            t[i, j] = t[i - 1, j] + a[i, j]
+    out[:] = t[N - 1, :] + t[N - 2, :]
+
+
+def fill_map_rows(sdfg: dace.SDFG) -> list[str]:
+    return [
+        str(state.out_edges(state.exit_node(n))[0].data.subset)
+        for n, state in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.MapEntry) and "full" in n.label
+    ]
+
+
+def test_a_fill_a_row_recurrence_overwrites_shrinks_to_its_first_row():
+    """Reproducer: ``np.zeros((N, N))`` ahead of ``t[i] = t[i - 1] + a[i]`` for ``i`` in ``1 .. N - 1`` zeroed all N
+    rows, though each row from 1 on is written one iteration before anything reads it: only row 0 shows the fill."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = zeros_then_row_recurrence.to_sdfg()
+    canonicalize(sdfg)
+    assert fill_map_rows(sdfg) == ["0, 0:N"]
+    a = np.random.default_rng(0).random((7, 7))
+    out = np.full(7, np.nan)
+    sdfg(a=a, out=out, N=7)
+    assert np.allclose(out, a[1:].sum(axis=0))
+
+
+def test_a_fill_a_recurrence_reads_at_the_written_row_stays_whole():
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = zeros_then_row_update_in_place.to_sdfg()
+    canonicalize(sdfg)
+    assert fill_map_rows(sdfg) == ["0:N, 0:N"]
+    a = np.random.default_rng(1).random((7, 7))
+    out = np.full(7, np.nan)
+    sdfg(a=a, out=out, N=7)
+    assert np.allclose(out, a[1:].sum(axis=0))
+
+
+def test_a_fill_a_recurrence_stops_short_of_stays_whole():
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = zeros_then_recurrence_short_of_the_end.to_sdfg()
+    canonicalize(sdfg)
+    assert fill_map_rows(sdfg) == ["0:N, 0:N"]
+    a = np.random.default_rng(2).random((7, 7))
+    out = np.full(7, np.nan)
+    sdfg(a=a, out=out, N=7)
+    assert np.allclose(out, a[1:6].sum(axis=0))
+
+
 if __name__ == "__main__":
     test_two_output_fill_all_reads_overwritten_is_dropped()
     test_two_output_fill_one_read_not_overwritten_is_kept()
@@ -649,3 +722,6 @@ def test_memset_of_an_argument_kept_inside_a_nested_sdfg():
     out = np.full(17, np.nan)
     sdfg(b=b, out=out, N=17)
     assert np.array_equal(out, b)
+    test_a_fill_a_row_recurrence_overwrites_shrinks_to_its_first_row()
+    test_a_fill_a_recurrence_reads_at_the_written_row_stays_whole()
+    test_a_fill_a_recurrence_stops_short_of_stays_whole()

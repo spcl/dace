@@ -141,11 +141,13 @@ def covers_every_element(
     desc: data.Array,
     fixed: Fixed | None = None,
     reads: Reads | None = None,
+    reading_other_rows: bool = False,
 ) -> bool:
     """Whether ``written``'s only writer is a map storing each element of ``desc`` exactly once, unread.
 
     With ``fixed``, each axis it names holds that one index instead, and the rest is covered once. Without, given
-    ``reads``, every element read suffices.
+    ``reads``, every element read suffices. ``reading_other_rows`` lets the map read ``desc`` where the caller has
+    shown it reads other rows than the ``fixed`` one (:func:`recurrence_leaves`).
     """
     fixed = fixed or {}
     reads = None if fixed else reads
@@ -192,7 +194,7 @@ def covers_every_element(
     # still a map whose iterations outnumber the elements -- kept, not reasoned about.
     if len(seen) + independent_axes != len(desc.shape) - len(fixed) or len(entry.map.params) != len(seen):
         return False
-    if any(e.data.data == written.data for e in state.in_edges(entry)):
+    if not reading_other_rows and any(e.data.data == written.data for e in state.in_edges(entry)):
         return False
     extents = [extent for axis, extent in enumerate(desc.shape) if axis not in fixed]
     if all(symbolic.simplify(b) == 0 and symbolic.simplify(e + 1 - n) == 0 for (b, e, _), n in zip(box, extents)):
@@ -339,6 +341,9 @@ def dead_part_of_fill_map(
                 break
         if dead is None and not others and overwritten_after(state, zeroed.data, desc, reads):
             dead = (zeroed, (-1, ()))
+        if dead is None and not others:
+            left = recurrence_leaves(state, zeroed.data, desc)
+            dead = None if left is None else (zeroed, left)
         if dead is None or (len(out_edges) > 1 and dead[1][0] != -1):
             return None
         result = dead
@@ -367,6 +372,7 @@ def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.Acces
     entry.map.range[entry.map.params.index(str(param))] = (kept[0] - offset, kept[1] - offset, 1)
     outer = state.out_edges(exit_node)[0]
     outer.data.subset[axis] = kept
+    outer.data.volume = outer.data.subset.num_elements()
 
 
 def drop_fill(state: SDFGState, fill: FillLibraryNode, zeroed: nodes.AccessNode) -> None:
@@ -499,6 +505,74 @@ def overwritten_by_loop(loop: LoopRegion, name: str, desc: data.Array) -> bool:
             return True
         block = unconditional_successor(loop, block, name)
     return False
+
+
+def recurrence_leaves(state: SDFGState, name: str, desc: data.Array) -> tuple[int, tuple] | None:
+    """What of ``name`` a recurrence loop right after ``state`` does not overwrite before reading it.
+
+    ``t = np.zeros((N, N)); for v in range(1, N): t[v, :] = t[v - 1, :] + a[v, :]``: iteration ``v`` writes row
+    ``v + c`` whole and reads ``name`` only at rows ``v + d`` with ``d < c``, so each row from ``b + c`` on is written
+    one iteration or more before anything reads it, and only rows ``0 .. b + c - 1`` show the fill. The loop is the
+    first block after ``state`` touching ``name``, runs ``b .. e`` at unit stride with ``e + c`` the axis' last index,
+    has no jump, and its control flow does not read ``name``. Returns :func:`copy_leaves`' form, or ``None``.
+    """
+    graph = state.parent_graph
+    loop = unconditional_successor(graph, state, name)
+    while loop is not None and not touches(loop, name):
+        loop = unconditional_successor(graph, loop, name)
+    if not isinstance(loop, LoopRegion) or not loop.loop_variable or loop_analysis.loop_jumps(loop):
+        return None
+    if any(isinstance(b, ReturnBlock) or name in control_reads(b) for b in blocks_within(loop)):
+        return None
+    start, end = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
+    if start is None or end is None or loop_analysis.get_loop_stride(loop) != 1:
+        return None
+    index = symbolic.pystr_to_symbolic(loop.loop_variable)
+    states = [b for b in blocks_within(loop) if isinstance(b, SDFGState)]
+    reads: list[Range] = []
+    for inner in states:
+        for node in inner.data_nodes():
+            if node.data != name:
+                continue
+            if any(e.data.wcr is not None for e in inner.in_edges(node)):
+                return None
+            for edge in inner.out_edges(node):
+                if edge.data.is_empty():
+                    continue
+                subset = edge.data.get_src_subset(edge, inner)
+                if not isinstance(subset, Range) or edge.data.dynamic:
+                    return None
+                reads.append(subset)
+    # The body's chain from its start runs every iteration: one of its blocks must write row ``v + c`` whole
+    block = loop.start_block
+    while block is not None:
+        if isinstance(block, SDFGState):
+            for written in [n for n in block.data_nodes() if n.data == name and block.in_degree(n) > 0]:
+                for axis in range(len(desc.shape)):
+                    subset = block.in_edges(written)[0].data.get_dst_subset(block.in_edges(written)[0], block)
+                    if subset is None or len(subset.ranges) != len(desc.shape):
+                        continue
+                    offset = symbolic.simplify(subset.ranges[axis][0] - index)
+                    if not offset.is_Integer or not covers_every_element(
+                        block, written, desc, {axis: index + offset}, reading_other_rows=True
+                    ):
+                        continue
+                    if symbolic.simplify(end + offset + 1 - desc.shape[axis]) != 0:
+                        continue
+                    if all(read_before(subset_read, axis, index, offset) for subset_read in reads):
+                        kept_end = symbolic.simplify(start + offset - 1)
+                        return (-1, ()) if kept_end == -1 else (axis, (0, kept_end, 1))
+        block = unconditional_successor(loop, block, name)
+    return None
+
+
+def read_before(subset: Range, axis: int, index: Any, offset: Any) -> bool:
+    """Whether ``subset`` reads ``axis`` at one row ``index + d`` with ``d`` a number below ``offset``."""
+    begin, end = subset.ranges[axis][0], subset.ranges[axis][1]
+    if begin != end:
+        return False
+    distance = symbolic.simplify(begin - index)
+    return bool(distance.is_Integer and distance < offset)
 
 
 def overwritten_from(
