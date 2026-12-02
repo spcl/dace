@@ -2,6 +2,7 @@
 """``IfExpr``, ``OR`` and ``AND`` fold only on literal booleans; symbolic predicates keep every operand."""
 
 import pytest
+import sympy
 
 import dace
 from dace import symbolic
@@ -26,6 +27,14 @@ def test_literal_booleans_still_fold():
     assert symbolic.pystr_to_symbolic("(a if (0 > 0) else b)") == symbolic.pystr_to_symbolic("b")
 
 
+def test_a_literal_operand_short_circuits():
+    p = symbolic.pystr_to_symbolic("p")
+    assert symbolic.OR(sympy.true, p) == sympy.true
+    assert symbolic.OR(sympy.false, p) == p
+    assert symbolic.AND(sympy.false, p) == sympy.false
+    assert symbolic.AND(p, sympy.true) == p
+
+
 def test_an_interstate_edge_reads_every_operand():
     edge = dace.InterstateEdge(assignments={"f": "(1 if (not x) else b)"})
     assert {"x", "b"} <= set(edge.read_symbols())
@@ -36,4 +45,5 @@ if __name__ == "__main__":
     test_a_symbolic_predicate_keeps_both_arms("(x > 0) and (not y)")
     test_symbolic_or_and_keep_both_operands()
     test_literal_booleans_still_fold()
+    test_a_literal_operand_short_circuits()
     test_an_interstate_edge_reads_every_operand()

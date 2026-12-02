@@ -1309,9 +1309,14 @@ class OR(sympy.Function):
         :param y: Second operand.
         :return: Return value (literal or symbolic).
         """
-        # Only literals fold: Python's ``or`` on symbolic booleans returns ``x`` (``(not p) or (not q)`` was ``not p``)
-        if isinstance(x, sympy.logic.boolalg.BooleanAtom) and isinstance(y, sympy.logic.boolalg.BooleanAtom):
-            return x or y
+        # Only a literal operand folds: Python's ``or`` on symbolic booleans returns ``x`` (``(not p) or (not q)`` was
+        # ``not p``). A literal one short-circuits: ``True or p`` is True, ``False or p`` is ``p``.
+        if x is sympy.true or y is sympy.true:
+            return sympy.true
+        if x is sympy.false:
+            return y
+        if y is sympy.false:
+            return x
 
     def _eval_is_boolean(self):
         return True
@@ -1327,9 +1332,14 @@ class AND(sympy.Function):
         :param y: Second operand.
         :return: Return value (literal or symbolic).
         """
-        # Only literals fold: Python's ``and`` on symbolic booleans returns ``y`` (``(not p) and (not q)`` was ``not q``)
-        if isinstance(x, sympy.logic.boolalg.BooleanAtom) and isinstance(y, sympy.logic.boolalg.BooleanAtom):
-            return x and y
+        # Only a literal operand folds: Python's ``and`` on symbolic booleans returns ``y`` (``(not p) and (not q)``
+        # was ``not q``). A literal one short-circuits: ``False and p`` is False, ``True and p`` is ``p``.
+        if x is sympy.false or y is sympy.false:
+            return sympy.false
+        if x is sympy.true:
+            return y
+        if y is sympy.true:
+            return x
 
     def _eval_is_boolean(self):
         return True
