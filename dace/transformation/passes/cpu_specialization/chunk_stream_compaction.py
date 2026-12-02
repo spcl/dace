@@ -400,6 +400,10 @@ class ChunkStreamCompaction(ppl.Pass):
         state.add_edge(
             scan, OUTPUT_CONNECTOR_NAME, starts_node, None, mm.Memlet.from_array(starts, sdfg.arrays[starts])
         )
+        # On the CPU a scan of a few block counts is one sequential loop; GPU offload keeps the node for its device
+        # (or CuPy) expansion
+        if self.schedule in dtypes.CPU_SCHEDULES:
+            scan.expand(state, "pure")
         # The total is the last block's start plus its count, as a Python tasklet every backend takes.
         last = sdfg.arrays[counts].shape[0] - 1
         total = state.add_tasklet("compaction_total", {"s": None, "c": None}, {"t": None}, "t = s + c")
