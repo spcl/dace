@@ -489,6 +489,17 @@ class OffloadToAccelerator(ppl.Pass):
                     through_the_exit |= get_data_used_by_outgoing_access_nodes(
                         sdfg, state, node, include_scalars=True, ordering=False, through_copies=False
                     )
+                    # A kernel inside a host map writes through that map's exit (mg_vcycle's sum into a scalar)
+                    for edge in state.out_edges(node):
+                        if isinstance(edge.dst, nodes.MapExit) and not edge.data.is_empty():
+                            through_the_exit |= get_data_used_by_outgoing_access_nodes(
+                                sdfg,
+                                state,
+                                state.memlet_path(edge)[-1].dst,
+                                include_scalars=True,
+                                ordering=False,
+                                through_copies=False,
+                            )
                 if not isinstance(node, nodes.AccessNode) or node.data not in sdfg.arrays:
                     continue
                 kernel = enclosing_kernel(scopes, node)

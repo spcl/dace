@@ -1260,6 +1260,60 @@ def test_a_scalar_a_kernel_writes_and_a_later_state_reads_is_device_resident():
     assert not by_value, f"a kernel takes a scalar it writes by value: {by_value}"
 
 
+def kernel_in_a_host_map_summing_into_a_scalar() -> dace.SDFG:
+    """mg_vcycle's restriction stencil: a host map over two offsets around a kernel that sums into ``acc``."""
+    sdfg = dace.SDFG("kernel_in_a_host_map_summing_into_a_scalar")
+    sdfg.add_array("A", [2, 2], dace.float64)
+    sdfg.add_array("B", [1], dace.float64)
+    sdfg.add_scalar("acc", dace.float64, transient=True)
+    init = sdfg.add_state("init")
+    zero = init.add_tasklet("zero", {}, {"o"}, "o = 0.0")
+    init.add_edge(zero, "o", init.add_write("acc"), None, dace.Memlet("acc[0]"))
+    body = sdfg.add_state_after(init, "sum")
+    outer_entry, outer_exit = body.add_map("outer", dict(i="0:2"), schedule=dtypes.ScheduleType.Sequential)
+    inner_entry, inner_exit = body.add_map("inner", dict(j="0:2"))
+    term = body.add_tasklet("term", {"a"}, {"o"}, "o = a")
+    body.add_memlet_path(
+        body.add_read("A"), outer_entry, inner_entry, term, dst_conn="a", memlet=dace.Memlet("A[i, j]")
+    )
+    body.add_memlet_path(
+        term,
+        inner_exit,
+        outer_exit,
+        body.add_write("acc"),
+        src_conn="o",
+        memlet=dace.Memlet("acc[0]", wcr="lambda x, y: x + y"),
+    )
+    out = sdfg.add_state_after(body, "out")
+    copy = out.add_tasklet("copy", {"a"}, {"o"}, "o = a")
+    out.add_edge(out.add_read("acc"), None, copy, "a", dace.Memlet("acc[0]"))
+    out.add_edge(copy, "o", out.add_write("B"), None, dace.Memlet("B[0]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_kernel_inside_a_host_map_writes_its_scalar_on_the_device():
+    """The kernel's sum left through the host map's exit, which the write analysis did not follow: ``acc`` stayed
+    a host scalar the kernel took by value, and hipcc/nvcc refused ``reduce_atomic(acc + 0, ...)``."""
+    sdfg = kernel_in_a_host_map_summing_into_a_scalar()
+    sdfg.apply_gpu_transformations(validate=False, simplify=False)
+    sdfg.validate()
+    resident = [
+        name for name, desc in sdfg.arrays.items() if name.startswith("acc") and desc.storage in GPU_RESIDENT_STORAGES
+    ]
+    assert resident, f"acc has no device copy: {[(n, d.storage.name) for n, d in sdfg.arrays.items()]}"
+
+
+@pytest.mark.gpu
+def test_a_kernel_inside_a_host_map_sums_into_its_scalar():
+    sdfg = kernel_in_a_host_map_summing_into_a_scalar()
+    sdfg.apply_gpu_transformations()
+    A = np.arange(4.0).reshape(2, 2)
+    B = np.zeros(1)
+    sdfg(A=A, B=B)
+    assert B[0] == A.sum()
+
+
 def test_apply_gpu_storage_leaves_every_scalar_on_the_host():
     """A non-transient scalar stays host-resident even when device code writes it.
 
@@ -1691,6 +1745,8 @@ if __name__ == "__main__":
     test_a_host_copy_out_of_a_kernel_output_is_not_a_kernel_write()
     test_an_access_node_a_code_node_outside_writes_stays_out_of_the_wrapped_group()
     test_a_scalar_a_kernel_writes_and_a_later_state_reads_is_device_resident()
+    test_a_kernel_inside_a_host_map_writes_its_scalar_on_the_device()
+    test_a_kernel_inside_a_host_map_sums_into_its_scalar()
     test_apply_gpu_storage_leaves_every_scalar_on_the_host()
     test_a_read_only_array_both_sides_read_is_copied_exactly_once()
     test_a_host_only_array_is_staged_once_each_way_and_not_wrapped()
