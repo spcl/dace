@@ -11,6 +11,7 @@ from tests.codegen.cpf import loop_comment_check
 from tests.codegen.cpf.conftest import render_gpu
 from tests.codegen.cpf.test_loop_comment_fixes import rendered
 from tests.codegen.cpf.test_loop_comment_fixes_2 import bench_c, comment_above, dot, spmv
+from tests.codegen.cpf.test_workspace_reduction import cpf_ws_histogram_2d, render_histogram
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -134,6 +135,15 @@ def test_a_library_loop_takes_the_title_of_the_block_that_holds_it():
     assert "// library loop (discrete Fourier transform): not a tuning target" in commented, commented
 
 
+def test_a_range_privatized_2d_map_says_it_runs_as_one_loop():
+    """A 2D histogram: the range-private chunk loop ``for (__rp0_k ...)`` steps ``i`` and ``j`` itself, yet its comment
+    said "the 2 nested loops over i, j are all parallel", and no nested loop follows."""
+    code = render_histogram(cpf_ws_histogram_2d)[1].code
+    (line,) = comment_above(code, "for (int64_t __rp0_k = __rp0_first;")[1:]
+    assert line == "// the 2 parallel loops over i, j run as one loop over __rp0_k, which steps i, j", line
+    assert loop_comment_check.check(code) == []
+
+
 def test_the_audit_flags_a_wrong_helper_counter_and_a_mask_that_is_not_there():
     """The checker itself: it finds the two wrong claims these fixes removed."""
     helper = (
@@ -175,4 +185,5 @@ if __name__ == "__main__":
     test_representative_renderings_pass_the_comment_audit()
     test_a_private_buffer_the_code_folded_away_is_not_named()
     test_a_library_loop_takes_the_title_of_the_block_that_holds_it()
+    test_a_range_privatized_2d_map_says_it_runs_as_one_loop()
     test_the_audit_flags_a_wrong_helper_counter_and_a_mask_that_is_not_there()

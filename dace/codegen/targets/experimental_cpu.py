@@ -65,6 +65,8 @@ RANGE_PRIVATE_NOTE = (
     "; each thread holds a private copy of only the rows its chunk writes (range-private, see the lowering above), "
     "or updates the shared rows atomically where those rows are too spread, combined after the loop"
 )
+#: What a multi-dimensional range-privatized map's loop says in place of :data:`MAP_DIMENSIONS`.
+COLLAPSED_DIMENSIONS = "the {count} parallel loops over {params} run as one loop over {counter}, which steps {params}"
 
 
 def with_private_copies(text: str, header: CodeIOStream) -> str:
@@ -566,6 +568,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if plan is not None and plan["standalone"]:
             first, newline, notes = text.partition("\n")
             text = f"{first}{RANGE_PRIVATE_NOTE}{newline}{notes}"
+            # The chunk loop runs the map's dimensions as one linear counter, not as nested loops
+            nest = MAP_DIMENSIONS.format(count=len(node.map.params), params=", ".join(node.map.params))
+            collapsed = COLLAPSED_DIMENSIONS.format(
+                count=len(node.map.params), params=", ".join(node.map.params), counter=f"{plan['prefix']}_k"
+            )
+            text = text.replace(nest, collapsed)
             head = f"for (int64_t {plan['prefix']}_k = {plan['prefix']}_first;"
             lead, sep, rest = body.partition(head)
             body = sep + rest
