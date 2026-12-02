@@ -78,7 +78,63 @@ def test_an_if_else_whose_arm_copies_the_element_is_a_select_after_canonicalize(
     assert_matches({"out": np.abs(a), "sq": np.where(a > 0, a * a, 0.0)}, {"out": out, "sq": sq})
 
 
+K = dace.symbol("K")
+
+
+@dace.program
+def stride_pick(a: dace.float64[NC], b: dace.float64[NC], c: dace.float64[NC]):
+    for i in dace.map[0:NC]:
+        if (i % K) == 0:
+            a[i] = b[i] * 2.0
+        else:
+            a[i] = c[i]
+
+
+@dace.program
+def guarded_next(a: dace.float64[NC], b: dace.float64[NC], c: dace.float64[NC]):
+    for i in dace.map[0:NC]:
+        if i < NC - 1:
+            a[i] = b[i + 1]
+        else:
+            a[i] = c[i]
+
+
+def select_form(prog: dace.frontend.python.parser.DaceProgram) -> dace.SDFG:
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = prog.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    return sdfg
+
+
+def test_an_if_else_on_the_map_index_reading_in_range_is_a_select():
+    """Reproducer: ``b[i]`` is indexed by the tested ``i``, so the chain was taken for one whose guard keeps the read
+    in range, though ``map[0:NC]`` alone does; the body stayed a nested SDFG holding the branch."""
+    from dace.sdfg import nodes
+
+    sdfg = select_form(stride_pick)
+    assert not any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks(recursive=True)), sdfg
+    assert not any(isinstance(n, nodes.NestedSDFG) for n, parent in sdfg.all_nodes_recursive())
+    rng = np.random.default_rng(4)
+    b, c = rng.normal(size=30), rng.normal(size=30)
+    a = np.zeros(30)
+    sdfg(a=a, b=b, c=c, NC=30, K=4)
+    assert_matches({"a": np.where(np.arange(30) % 4 == 0, 2.0 * b, c)}, {"a": a})
+
+
+def test_an_if_else_whose_guard_keeps_a_read_in_range_stays_a_branch():
+    sdfg = select_form(guarded_next)
+    assert any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks(recursive=True)), sdfg
+    rng = np.random.default_rng(5)
+    b, c = rng.normal(size=30), rng.normal(size=30)
+    a = np.zeros(30)
+    sdfg(a=a, b=b, c=c, NC=30)
+    assert_matches({"a": np.append(b[1:], c[-1])}, {"a": a})
+
+
 if __name__ == "__main__":
     test_an_if_else_if_chain_storing_one_element_is_one_select()
     test_a_lone_guarded_store_is_left_to_the_masked_lifts()
     test_an_if_else_whose_arm_copies_the_element_is_a_select_after_canonicalize()
+    test_an_if_else_on_the_map_index_reading_in_range_is_a_select()
+    test_an_if_else_whose_guard_keeps_a_read_in_range_stays_a_branch()

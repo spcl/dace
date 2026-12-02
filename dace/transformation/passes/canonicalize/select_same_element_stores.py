@@ -15,7 +15,7 @@ from dace import symbolic as dace_symbolic
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.sdfg.tasklet_utils import integer_division
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -79,18 +79,30 @@ def arm_store(sdfg: SDFG, state: SDFGState) -> tuple[nodes.AccessNode, Any] | No
     return stores[0], edge
 
 
-def safe_unguarded(sdfg: SDFG, arms: list[Arm]) -> bool:
+def safe_unguarded(sdfg: SDFG, block: ConditionalBlock, arms: list[Arm]) -> bool:
     """Whether every arm may run on every path: no integer division (a guard can keep a divisor from zero), conditions
-    over symbols only, and no read indexed by a symbol a condition tests (a guard can keep that index in range)."""
+    over symbols only, and every read indexed by a symbol a condition tests provably in range without the guard (a
+    guard can be what keeps it in range; ``b[i]`` under ``map[i=0:N]`` is in range whatever ``i % K`` is)."""
     tested = {str(s) for cond, state in arms if cond is not None for s in cond.get_free_symbols()}
     if tested & set(sdfg.arrays):
         return False
+    facts: dace_symbolic.Facts | None = None
     for cond, state in arms:
         if any(isinstance(n, nodes.Tasklet) and integer_division(state, n) for n in state.nodes()):
             return False
         for e in state.edges():
-            if isinstance(e.src, nodes.AccessNode) and not e.data.is_empty():
-                if {str(s) for s in e.data.subset.free_symbols} & tested:
+            if not isinstance(e.src, nodes.AccessNode) or e.data.is_empty():
+                continue
+            subset = e.data.get_src_subset(e, state)
+            if not {str(s) for s in subset.free_symbols} & tested:
+                continue
+            if facts is None:
+                facts = SymbolResolver().facts_at(block)
+            shape = sdfg.arrays[e.src.data].shape
+            for (begin, end, _step), extent in zip(subset.ndrange(), shape):
+                if not dace_symbolic.provably_nonnegative(begin, facts):
+                    return False
+                if not dace_symbolic.provably_nonnegative(extent - 1 - end, facts):
                     return False
     return True
 
@@ -180,7 +192,7 @@ class SelectSameElementStores(ppl.Pass):
         # scan and conditional-reduction lifts match it in branch form
         if any(n.data == name and state.out_degree(n) > 0 for cond, state in arms for n in state.data_nodes()):
             return 0
-        if not safe_unguarded(sdfg, arms) or iteration_invariant(sdfg, block, arms):
+        if not safe_unguarded(sdfg, block, arms) or iteration_invariant(sdfg, block, arms):
             return 0
         has_else = arms[-1][0] is None
         parent = block.parent_graph
