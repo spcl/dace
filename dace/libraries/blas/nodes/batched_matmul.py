@@ -14,6 +14,8 @@ from dace.libraries.blas import block, environments, gpu_dialect
 from dace.libraries.blas.blas_helpers import (
     check_access,
     check_one_device,
+    data_in_edges,
+    data_out_edges,
     dtype_to_cudadatatype,
     get_gemm_opts,
     packed_unit_extent,
@@ -1005,7 +1007,7 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
         """The rank of each product: 2 for matrices; 1 for a ``[B, M]`` output, a stack of matrix-vector products
         whose ``_b`` is a stack ``[B, K]`` (or one ``[K]``) of vectors; 0 for a ``[B]`` output, a stack of dots
         whose ``_a`` and ``_b`` are both vectors."""
-        return min(2, len(state.out_edges(self)[0].data.subset) - 1)
+        return min(2, len(data_out_edges(self, state)[0].data.subset) - 1)
 
     def as_matrices(self, state, lhs, rhs, out):
         """The ``_get_matmul_operands`` tuples with every vector read as the matrix it multiplies as: ``_b`` and the
@@ -1035,10 +1037,10 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
 
     def validate(self, sdfg, state):
         gathered = gathered_operands(self)
-        in_edges = [edge for edge in state.in_edges(self) if edge.dst_conn not in gathered.values()]
+        in_edges = [edge for edge in data_in_edges(self, state) if edge.dst_conn not in gathered.values()]
         if len(in_edges) != 2:
             raise ValueError("Expected exactly two inputs to batched matrix-matrix product")
-        out_edges = state.out_edges(self)
+        out_edges = data_out_edges(self, state)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from batched matrix-matrix product")
         out_memlet = out_edges[0].data

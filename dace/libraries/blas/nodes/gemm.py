@@ -1488,7 +1488,7 @@ class Gemm(dace.sdfg.nodes.LibraryNode):
         if self.transB:
             size1 = list(reversed(size1))
 
-        out_edges = state.out_edges(self)
+        out_edges = blas_helpers.data_out_edges(self, state)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from matrix-matrix product")
         reject_overlapping_output(self, state, "_c", accumulator="_c")

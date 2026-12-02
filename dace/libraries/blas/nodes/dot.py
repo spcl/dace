@@ -357,10 +357,10 @@ class Dot(dace.sdfg.nodes.LibraryNode):
         :return: A three-tuple (x, y, res) of the three data descriptors in the
                  parent SDFG.
         """
-        in_edges = state.in_edges(self)
+        in_edges = blas_helpers.data_in_edges(self, state)
         if len(in_edges) != 2:
             raise ValueError("Expected exactly two inputs to dot product")
-        out_edges = state.out_edges(self)
+        out_edges = blas_helpers.data_out_edges(self, state)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from dot product")
         out_memlet = out_edges[0].data

@@ -266,7 +266,7 @@ class Axpy(dace.sdfg.nodes.LibraryNode):
             raise ValueError("Expected exactly two inputs to axpy")
 
         in_memlets = [in_edges[0].data, in_edges[1].data]
-        out_edges = state.out_edges(self)
+        out_edges = blas_helpers.data_out_edges(self, state)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from axpy")
 

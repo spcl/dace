@@ -542,7 +542,7 @@ class Gemv(dace.sdfg.nodes.LibraryNode):
         if symbolic.inequal_symbols(a_cols, size_x[0]):
             raise ValueError(f"Columns of A ({a_cols}) don't match size of x ({size_x[0]}).")
 
-        out_edges = state.out_edges(self)
+        out_edges = blas_helpers.data_out_edges(self, state)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from matrix-vector product")
         blas_helpers.reject_overlapping_output(self, state, "_y", accumulator="_y")

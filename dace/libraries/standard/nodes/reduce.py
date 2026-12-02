@@ -2265,5 +2265,5 @@ class Reduce(dace.sdfg.nodes.LibraryNode):
     def validate(self, sdfg, state):
         if sum(1 for e in state.in_edges(self) if not e.data.is_empty()) != 1:
             raise ValueError("Reduce node must have one input")
-        if len(state.out_edges(self)) != 1:
+        if sum(1 for e in state.out_edges(self) if not e.data.is_empty()) != 1:
             raise ValueError("Reduce node must have one output")

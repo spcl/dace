@@ -200,7 +200,7 @@ class Ger(LibraryNode):
         if size_a[0] != size_x[0] or size_a[1] != size_y[0]:
             raise ValueError("Input vectors x and y (outer product) must match with the matrix A dimensions.")
 
-        out_edges = state.out_edges(self)
+        out_edges = blas_helpers.data_out_edges(self, state)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from ger rank 1 operation.")
         blas_helpers.reject_overlapping_output(self, state, "_res", accumulator="_A")

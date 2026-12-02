@@ -95,7 +95,10 @@ class ExpandTransposePure(ExpandTransformation):
         """
         if scope.is_devicelevel_gpu(parent_sdfg, parent_state, node):
             return dace.dtypes.ScheduleType.Sequential
-        operands = [parent_state.in_edges(node)[0].data.data, parent_state.out_edges(node)[0].data.data]
+        operands = [
+            blas_helpers.data_in_edges(node, parent_state)[0].data.data,
+            blas_helpers.data_out_edges(node, parent_state)[0].data.data,
+        ]
         if any(parent_sdfg.arrays[name].storage in GPU_RESIDENT_STORAGES for name in operands):
             return dace.dtypes.ScheduleType.GPU_Device
         return dace.dtypes.ScheduleType.Default
@@ -215,8 +218,8 @@ class ExpandTransposeHPTT(ExpandTransformation):
         from dace.libraries.linalg.nodes.ttranspose import TensorTranspose  # Avoid import loop
 
         node.validate(sdfg, state)
-        in_types = {sdfg.arrays[e.data.data].dtype for e in state.in_edges(node) if not e.data.is_empty()}
-        out_types = {sdfg.arrays[e.data.data].dtype for e in state.out_edges(node) if not e.data.is_empty()}
+        in_types = {sdfg.arrays[e.data.data].dtype for e in blas_helpers.data_in_edges(node, state)}
+        out_types = {sdfg.arrays[e.data.data].dtype for e in blas_helpers.data_out_edges(node, state)}
         if _is_single_element(node, state, sdfg) or in_types != out_types:
             return ExpandTransposePure.make_sdfg(node, state, sdfg)
         nested = ExpandTransposePure.make_sdfg(node, state, sdfg)
@@ -548,13 +551,13 @@ class Transpose(dace.sdfg.nodes.LibraryNode):
         return "_out = _inp"
 
     def validate(self, sdfg, state):
-        in_edges = state.in_edges(self)
+        in_edges = blas_helpers.data_in_edges(self, state)
         if len(in_edges) != 1:
             raise ValueError("Expected exactly one input to transpose operation")
         for _, _, _, dst_conn, memlet in state.in_edges(self):
             if dst_conn == "_inp":
                 in_size, _ = blas_helpers.matrix_view(memlet.subset)
-        out_edges = state.out_edges(self)
+        out_edges = blas_helpers.data_out_edges(self, state)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from transpose operation")
         out_memlet = out_edges[0].data

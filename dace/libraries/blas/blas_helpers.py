@@ -491,8 +491,13 @@ def scales(node: nodes.LibraryNode, **values: Any) -> dict[str, Any]:
 
 
 def data_in_edges(node: nodes.LibraryNode, state: "dace.SDFGState") -> list:
-    """The input edges of ``node`` that carry operands, not scales."""
-    return [edge for edge in state.in_edges(node) if edge.dst_conn not in SCALE_CONNECTORS]
+    """The input edges of ``node`` that carry operands, not scales or ordering (empty memlets)."""
+    return [edge for edge in state.in_edges(node) if edge.dst_conn not in SCALE_CONNECTORS and not edge.data.is_empty()]
+
+
+def data_out_edges(node: nodes.LibraryNode, state: "dace.SDFGState") -> list:
+    """The output edges of ``node`` that carry results, not ordering (empty memlets)."""
+    return [edge for edge in state.out_edges(node) if not edge.data.is_empty()]
 
 
 def add_scale_scalars(nsdfg: "dace.SDFG", node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG") -> None:
