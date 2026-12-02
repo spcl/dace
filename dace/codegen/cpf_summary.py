@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import sympy
 
 from dace import symbolic
-from dace.cpf_lowering import KIND_EXTRAS, LoopClass, Reason, kind_line, reason_of
+from dace.cpf_lowering import INLINE_DEFINITIONS, KIND_EXTRAS, LoopClass, Reason, kind_line, reason_of
 from dace.ordered import OrderedSet
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import PARALLEL
 
@@ -224,6 +224,7 @@ def added_comment(lines: list[str], index: int, parent: str, function: str) -> s
     if (
         line.strip().startswith("for (int64_t ")
         and not function.startswith("cpf_")
+        and function not in INLINE_DEFINITIONS
         and not loop_counter(line).startswith("_")
     ):
         # A program loop no pass labelled: open, as the header has always counted it.

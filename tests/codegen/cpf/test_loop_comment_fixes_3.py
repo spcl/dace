@@ -3,6 +3,7 @@
 and the audit run on representative renderings."""
 
 import dace
+from dace import cpf_lowering
 from dace.codegen import cpf_summary
 from dace.codegen.cpf import render
 from dace.cpf_lowering import LoopClass, Reason
@@ -144,6 +145,17 @@ def test_a_range_privatized_2d_map_says_it_runs_as_one_loop():
     assert loop_comment_check.check(code) == []
 
 
+def test_the_runtime_search_helper_has_no_unanalyzed_program_loops():
+    """TSVC s481 (C++): the early-exit search ``find_first_index``, a runtime helper CPF inlines, had its
+    ``#pragma omp parallel for`` chunk loop and its ``omp simd`` loop commented ``unknown -- not analyzed for
+    dependences``, as if a pass had skipped a program loop."""
+    helper = cpf_lowering.INLINE_DEFINITIONS["find_first_index"]
+    commented = cpf_summary.comment_every_loop(helper)
+    assert "not analyzed" not in commented, commented
+    assert "// parallel -- implementation loop of function find_first_index: the team's threads split" in commented
+    assert loop_comment_check.check(commented) == []
+
+
 def test_the_audit_flags_a_wrong_helper_counter_and_a_mask_that_is_not_there():
     """The checker itself: it finds the two wrong claims these fixes removed."""
     helper = (
@@ -186,4 +198,5 @@ if __name__ == "__main__":
     test_a_private_buffer_the_code_folded_away_is_not_named()
     test_a_library_loop_takes_the_title_of_the_block_that_holds_it()
     test_a_range_privatized_2d_map_says_it_runs_as_one_loop()
+    test_the_runtime_search_helper_has_no_unanalyzed_program_loops()
     test_the_audit_flags_a_wrong_helper_counter_and_a_mask_that_is_not_there()

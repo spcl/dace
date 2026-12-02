@@ -21,7 +21,7 @@ import dataclasses
 import re
 import sys
 
-FOR = re.compile(r"^\s*for \((?:(?:const )?[\w:]+ )?(\w+) = ")
+FOR = re.compile(r"^\s*for \((?:(?:const )?[\w:]+(?: [\w:]+)* )?(\w+) = ")
 CLASS = re.compile(r"^\s*// (parallel|sequential|unknown) --(.*)$")
 THREAD_DECL = re.compile(r"^\s*(?:const )?[\w:]+ (\w+) = .*\b(?:threadIdx|blockIdx)\b")
 SIGNATURE = re.compile(r"^(?![\s/#}])[^;=]*?\b(\w+)\s*\(([^()]*)\)\s*(\{)?\s*$")
@@ -30,6 +30,8 @@ OMP_FOR = re.compile(r"^\s*#pragma omp (?:parallel )?for\b")
 OMP_TEAM = re.compile(r"^\s*#pragma omp parallel\b(?! for)")
 DECLARATION = re.compile(r"^\s*(?:const )?[\w:<>]+[\s*&]+(\w+)\s*(?:=|;|\[)")
 SUMMARY = re.compile(r"^//   (parallel|unknown|sequential): (.*)$")
+#: The names the summary gives loop-free constructs: a scan (``scan``, ``scan2``) or a statement.
+CONSTRUCT_NAME = re.compile(r"scan\d*|statement")
 CALLER = " of the calling function"
 
 #: A visible name's kind: a counter of an omp loop, a GPU thread or block index, or an ordinary name.
@@ -370,7 +372,7 @@ def summary_issues(name: str, lines: list[str], claims: list[Claim]) -> list[str
             continue
         listed = match.group(2).split(",") if match.group(1) == "parallel" else match.group(2).split(",")[:1]
         for loop in (item.strip() for item in listed):
-            if not re.fullmatch(r"\w+", loop) or (loop not in classes and re.search(rf"\b{loop}\(", code)):
+            if not re.fullmatch(r"\w+", loop) or CONSTRUCT_NAME.fullmatch(loop) or re.search(rf"\b{loop}\(", code):
                 continue
             if loop not in classes:
                 issues.append(
