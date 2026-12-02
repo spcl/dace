@@ -90,7 +90,7 @@ def shares_out_batch(node, state, sdfg) -> bool:
     if libnode_is_sequential(node, state, sdfg) or not libnode_runs_multicore(node):
         return False
     (_, _, shape_a, strides_a, _, _), (_, _, shape_b, strides_b, _, _), _ = _get_matmul_operands(node, state, sdfg)
-    cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
+    cdesc = sdfg.arrays[data_out_edges(node, state)[0].data.data]
     bopt = _get_batchmm_opts(shape_a, strides_a, shape_b, strides_b, cdesc.shape, cdesc.strides)
     return bool(bopt) and not is_small_extent(bopt["b"], sdfg.facts())
 
@@ -163,7 +163,7 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
             (edge_b, outer_array_b, shape_b, strides_b, _, _),
             cdata,
         ) = _get_matmul_operands(node, parent_state, parent_sdfg)
-        outedge = parent_state.out_edges(node)[0]
+        outedge = data_out_edges(node, parent_state)[0]
         cdesc = parent_sdfg.arrays[outedge.data.data]
         bopt = _get_batchmm_opts(shape_a, strides_a, shape_b, strides_b, cdesc.shape, cdesc.strides)
 
@@ -421,7 +421,7 @@ class ExpandBatchedMatMulMKL(ExpandTransformation):
         (_, adesc, ashape, astrides, _, _), (_, bdesc, bshape, bstrides, _, _), _ = _get_matmul_operands(
             node, state, sdfg
         )
-        cdesc: dt.Array = sdfg.arrays[state.out_edges(node)[0].data.data]
+        cdesc: dt.Array = sdfg.arrays[data_out_edges(node, state)[0].data.data]
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)
         dtype = cdesc.dtype.base_type
         func = to_blastype(dtype.type).lower() + "gemm"
@@ -513,7 +513,7 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
         (_, adesc, ashape, astrides, _, _), (_, bdesc, bshape, bstrides, _, _), cdata = _get_matmul_operands(
             node, state, sdfg
         )
-        cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
+        cdesc = sdfg.arrays[data_out_edges(node, state)[0].data.data]
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)
         dtype = cdesc.dtype.base_type
         func = to_blastype(dtype.type).lower() + "gemm"
@@ -615,7 +615,7 @@ class ExpandBatchedMatMulLIBXSMM(ExpandTransformation):
             return ExpandBatchedMatMulPure.expansion(node, state, sdfg)
         refuse_broadcast_batches(node, state, sdfg)
         (_, adesc, _, _, _, _), (_, bdesc, _, _, _, _), _ = _get_matmul_operands(node, state, sdfg)
-        cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
+        cdesc = sdfg.arrays[data_out_edges(node, state)[0].data.data]
         dtype = cdesc.dtype.base_type
         if dtype not in (dace.float32, dace.float64):
             return ExpandBatchedMatMulOpenBLAS.expansion(node, state, sdfg)

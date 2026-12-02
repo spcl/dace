@@ -10,7 +10,7 @@ import dace.sdfg.nodes
 from dace import SDFG, Memlet, SDFGState, symbolic
 from dace.libraries import hip_dialect
 from dace.libraries.blas import environments as blas_environments
-from dace.libraries.blas.blas_helpers import stepped_strides
+from dace.libraries.blas.blas_helpers import data_in_edges, data_out_edges, stepped_strides
 from dace.libraries.lapack import Getrf, Getrs, environments
 from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
@@ -384,10 +384,10 @@ class Solve(dace.sdfg.nodes.LibraryNode):
                   out_shape, out_dtype, out_strides, n, rhs, storage).
         """
 
-        in_edges = state.in_edges(self)
+        in_edges = data_in_edges(self, state)
         if len(in_edges) != 2:
             raise ValueError("Expected exactly two inputs to solve")
-        out_edges = state.out_edges(self)
+        out_edges = data_out_edges(self, state)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from solve")
 

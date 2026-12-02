@@ -9,7 +9,7 @@ import dace.properties
 import dace.sdfg.nodes
 from dace import Memlet
 from dace.libraries.blas import environments as blas_environments
-from dace.libraries.blas.blas_helpers import stepped_strides
+from dace.libraries.blas.blas_helpers import data_in_edges, data_out_edges, stepped_strides
 from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack import environments
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
@@ -345,11 +345,11 @@ class Inv(dace.sdfg.nodes.LibraryNode):
                  descriptors in the parent SDFG.
         """
 
-        in_edges = state.in_edges(self)
+        in_edges = data_in_edges(self, state)
         if len(in_edges) != 1:
             raise ValueError("Expected exactly one input to inv")
         in_memlet = in_edges[0].data
-        out_edges = state.out_edges(self)
+        out_edges = data_out_edges(self, state)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from inv")
         out_memlet = out_edges[0].data

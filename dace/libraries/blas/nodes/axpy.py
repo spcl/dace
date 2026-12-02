@@ -94,7 +94,7 @@ class ExpandAxpyVectorized(ExpandTransformation):
 def _axpy_strides(node, parent_sdfg, parent_state):
     """Extract the leading-dim strides from the ``_x`` and ``_y`` memlets."""
     sx = sy = None
-    for e in parent_state.in_edges(node):
+    for e in blas_helpers.data_in_edges(node, parent_state):
         sq = copy.deepcopy(e.data.subset)
         dims = sq.squeeze()
         desc = parent_sdfg.arrays[e.data.data]

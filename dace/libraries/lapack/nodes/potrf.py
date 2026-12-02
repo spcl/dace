@@ -164,11 +164,11 @@ class Potrf(dace.sdfg.nodes.LibraryNode):
         :return: A two-tuple (x, res) of the two data descriptors in the
                  parent SDFG.
         """
-        in_edges = state.in_edges(self)
+        in_edges = blas_helpers.data_in_edges(self, state)
         if len(in_edges) != 1:
             raise ValueError("Expected exactly one input to potrf")
         in_memlets = [in_edges[0].data]
-        out_edges = state.out_edges(self)
+        out_edges = blas_helpers.data_out_edges(self, state)
         if len(out_edges) != 2:
             raise ValueError("Expected exactly two outputs from potrf product")
         out_memlet = out_edges[0].data

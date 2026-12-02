@@ -258,7 +258,12 @@ class GetrfNoPivot(dace.sdfg.nodes.LibraryNode):
         """
         ins = [e for e in state.in_edges(self) if e.dst_conn == OPERAND]
         outs = [e for e in state.out_edges(self) if e.src_conn == OPERAND]
-        if len(ins) != 1 or len(outs) != 1 or len(state.in_edges(self)) != 1 or len(state.out_edges(self)) != 1:
+        if (
+            len(ins) != 1
+            or len(outs) != 1
+            or len(blas_helpers.data_in_edges(self, state)) != 1
+            or len(blas_helpers.data_out_edges(self, state)) != 1
+        ):
             raise ValueError("getrf_nopivot takes exactly one in/out operand _x")
         (inp,), (out,) = ins, outs
         if inp.data.data != out.data.data or inp.data.subset != out.data.subset:

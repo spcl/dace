@@ -100,7 +100,7 @@ class ExpandReducePure(pm.ExpandTransformation):
         default = (dtypes.ScheduleType.Default, dtypes.ScheduleType.Default)
         if scope.is_devicelevel_gpu(sdfg, state, node):
             return dtypes.ScheduleType.Sequential, dtypes.ScheduleType.Sequential
-        operands = [node.input_edge(state).data.data, state.out_edges(node)[0].data.data]
+        operands = [node.input_edge(state).data.data, node.output_edge(state).data.data]
         if any(sdfg.arrays[name].storage in GPU_RESIDENT_STORAGES for name in operands):
             return dtypes.ScheduleType.GPU_Device, dtypes.ScheduleType.Sequential
         return default
@@ -148,7 +148,7 @@ class ExpandReducePure(pm.ExpandTransformation):
         node.validate(sdfg, state)
         outer_schedule, inner_schedule = ExpandReducePure.map_schedules(node, state, sdfg)
         inedge: graph.MultiConnectorEdge = node.input_edge(state)
-        outedge: graph.MultiConnectorEdge = state.out_edges(node)[0]
+        outedge: graph.MultiConnectorEdge = node.output_edge(state)
         insubset = dcpy(inedge.data.subset)
         isqdim = insubset.squeeze()
         outsubset = dcpy(outedge.data.subset)
@@ -319,7 +319,7 @@ class ExpandReducePureSequentialDim(pm.ExpandTransformation):
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         node.validate(sdfg, state)
         inedge: graph.MultiConnectorEdge = node.input_edge(state)
-        outedge: graph.MultiConnectorEdge = state.out_edges(node)[0]
+        outedge: graph.MultiConnectorEdge = node.output_edge(state)
         insubset = dcpy(inedge.data.subset)
         isqdim = insubset.squeeze()
         input_data = sdfg.arrays[inedge.data.data]
@@ -439,7 +439,7 @@ def stage_gpu_reduction_output(node: "Reduce", state: SDFGState, sdfg: SDFG):
     scalar reduced over every axis -- reaches codegen as an illegal copy. Reduce into a one-element
     GPU_Global transient instead and let the edge out of it lower to the device-to-host copy.
     """
-    outedge = state.out_edges(node)[0]
+    outedge = node.output_edge(state)
     desc = sdfg.arrays[outedge.data.data]
     if desc.storage in (dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared):
         return
@@ -656,7 +656,7 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         node.validate(sdfg, state)
         inedge: graph.MultiConnectorEdge = node.input_edge(state)
-        outedge: graph.MultiConnectorEdge = state.out_edges(node)[0]
+        outedge: graph.MultiConnectorEdge = node.output_edge(state)
         insubset = dcpy(inedge.data.subset)
         isqdim = insubset.squeeze()
         input_dims = len(inedge.data.subset)
@@ -864,7 +864,7 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
 
         node.validate(sdfg, state)
         input_edge: graph.MultiConnectorEdge = node.input_edge(state)
-        output_edge: graph.MultiConnectorEdge = state.out_edges(node)[0]
+        output_edge: graph.MultiConnectorEdge = node.output_edge(state)
         insubset = dcpy(input_edge.data.subset)
         isqdim = insubset.squeeze()
         input_dims = len(input_edge.data.subset)
@@ -1133,7 +1133,7 @@ class ExpandReduceCUDABlock(pm.ExpandTransformation):
 
         node.validate(sdfg, state)
         input_edge: graph.MultiConnectorEdge = node.input_edge(state)
-        output_edge: graph.MultiConnectorEdge = state.out_edges(node)[0]
+        output_edge: graph.MultiConnectorEdge = node.output_edge(state)
         input_dims = len(input_edge.data.subset)
         input_data = sdfg.arrays[input_edge.data.data]
         output_data = sdfg.arrays[output_edge.data.data]
@@ -1246,12 +1246,12 @@ def block_strided_refusal(node: "Reduce", state: SDFGState, sdfg: SDFG) -> str |
         return "a Custom WCR is not supported."
     if redtype in ExpandReduceCUDABlock._SPECIAL_RTYPES:
         return f"{redtype} is not supported."
-    if state.out_edges(node)[0].data.subset.num_elements() != 1:
+    if node.output_edge(state).data.subset.num_elements() != 1:
         return "only a full reduction to a scalar."
     kept = dcpy(node.input_edge(state).data.subset).squeeze()
     if len(kept) != 1:
         return f"the reduced region is not a single 1-D run (kept axes: {kept})."
-    dtype = sdfg.arrays[state.out_edges(node)[0].data.data].dtype.base_type
+    dtype = sdfg.arrays[node.output_edge(state).data.data].dtype.base_type
     if dtypes.reduction_identity(dtype, redtype) is None:
         return f"{redtype} has no neutral value to pad the final partial chunk with."
     return None
@@ -1294,7 +1294,7 @@ class ExpandReduceCUDABlockStrided(pm.ExpandTransformation):
         if reason is not None:
             raise NotImplementedError(f"Reduce(CUDA (block strided)): {reason}")
         in_edge = node.input_edge(state)
-        out_edge = state.out_edges(node)[0]
+        out_edge = node.output_edge(state)
         in_desc = sdfg.arrays[in_edge.data.data]
         out_desc = sdfg.arrays[out_edge.data.data]
         redtype = detect_reduction_type(node.wcr)
@@ -1370,7 +1370,7 @@ class ExpandReduceCUDABlockAtomic(pm.ExpandTransformation):
 
         node.validate(sdfg, state)
         input_edge: graph.MultiConnectorEdge = node.input_edge(state)
-        output_edge: graph.MultiConnectorEdge = state.out_edges(node)[0]
+        output_edge: graph.MultiConnectorEdge = node.output_edge(state)
         input_dims = len(input_edge.data.subset)
         input_data = sdfg.arrays[input_edge.data.data]
         output_data = sdfg.arrays[output_edge.data.data]
@@ -1528,7 +1528,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
         node.validate(sdfg, state)
         inedge: graph.MultiConnectorEdge = node.input_edge(state)
-        outedge: graph.MultiConnectorEdge = state.out_edges(node)[0]
+        outedge: graph.MultiConnectorEdge = node.output_edge(state)
         insubset = dcpy(inedge.data.subset)
         isqdim = insubset.squeeze()
         raw_input_data = sdfg.arrays[inedge.data.data]
@@ -2248,6 +2248,11 @@ class Reduce(dace.sdfg.nodes.LibraryNode):
     def input_edge(self, state) -> graph.MultiConnectorEdge:
         """The one edge carrying the reduced data in; an ordering edge (empty memlet) beside it carries none."""
         (edge,) = [e for e in state.in_edges(self) if not e.data.is_empty()]
+        return edge
+
+    def output_edge(self, state) -> graph.MultiConnectorEdge:
+        """The one edge carrying the result out; an ordering edge (empty memlet) beside it carries none."""
+        (edge,) = [e for e in state.out_edges(self) if not e.data.is_empty()]
         return edge
 
     def scalar_code(self, state) -> str | None:

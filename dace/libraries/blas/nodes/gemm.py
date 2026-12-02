@@ -713,7 +713,7 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
         if isinstance(node.beta, complex):
             beta = f"{dtype.ctype}({node.beta.real}, {node.beta.imag})"
 
-        cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
+        cdesc = sdfg.arrays[blas_helpers.data_out_edges(node, state)[0].data.data]
 
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)
 
@@ -841,7 +841,7 @@ class ExpandGemmPlanned(ExpandTransformation):
         is_complex = dtype in (dace.complex64, dace.complex128)
         scalars = _coeff_conn_descs(node, state, sdfg)
         prefix = to_blastype(dtype.type).lower()
-        cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
+        cdesc = sdfg.arrays[blas_helpers.data_out_edges(node, state)[0].data.data]
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)
         opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, "1", "0", dtype.ctype, prefix + "gemm")
         ctype = dtype.ctype
@@ -937,7 +937,7 @@ class ExpandGemmLIBXSMM(ExpandTransformation):
         if dtype not in (dace.float32, dace.float64):
             return ExpandGemmOpenBLAS.expansion(node, state, sdfg)
         func = to_blastype(dtype.type).lower() + "gemm"
-        cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
+        cdesc = sdfg.arrays[blas_helpers.data_out_edges(node, state)[0].data.data]
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)
         opt = _get_codegen_gemm_opts(
             node,

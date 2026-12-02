@@ -267,10 +267,10 @@ class Gearbox(dace.sdfg.nodes.LibraryNode):
                 raise ValueError(f"Invalid size parameter for {self}: {size}")
         except TypeError:
             pass  # Not a constant
-        in_edge = state.in_edges(self)
+        in_edge = [e for e in state.in_edges(self) if not e.data.is_empty()]
         if len(in_edge) != 1:
             raise ValueError(f"Expected only one input edge, found {len(in_edge)} edges.")
-        out_edge = state.out_edges(self)
+        out_edge = [e for e in state.out_edges(self) if not e.data.is_empty()]
         if len(out_edge) != 1:
             raise ValueError(f"Expected only one output edge, found {len(out_edge)} edges.")
         in_edge = in_edge[0]

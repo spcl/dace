@@ -184,11 +184,11 @@ class Getrf(dace.sdfg.nodes.LibraryNode):
         :return: A three-tuple (x, ipiv, res) of the three data descriptors in the
                  parent SDFG.
         """
-        in_edges = state.in_edges(self)
+        in_edges = blas_helpers.data_in_edges(self, state)
         if len(in_edges) != 1:
             raise ValueError("Expected exactly one input to getrf")
         in_memlets = [in_edges[0].data]
-        out_edges = state.out_edges(self)
+        out_edges = blas_helpers.data_out_edges(self, state)
         if len(out_edges) != 3:
             raise ValueError("Expected exactly three outputs from getrf product")
         out_memlet = out_edges[0].data

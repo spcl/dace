@@ -196,7 +196,7 @@ class Getrs(dace.sdfg.nodes.LibraryNode):
         :return: A four-tuple (a, rhs, ipiv, res) of the data descriptors in the
                  parent SDFG.
         """
-        in_edges = state.in_edges(self)
+        in_edges = blas_helpers.data_in_edges(self, state)
         if len(in_edges) != 3:
             raise ValueError("Expected exactly three inputs to getrs")
         in_memlets = [None] * 2
@@ -205,7 +205,7 @@ class Getrs(dace.sdfg.nodes.LibraryNode):
                 in_memlets[0] = data
             elif conn == "_rhs_in":
                 in_memlets[1] = data
-        out_edges = state.out_edges(self)
+        out_edges = blas_helpers.data_out_edges(self, state)
         if len(out_edges) != 2:
             raise ValueError("Expected exactly two outputs from getrs")
         out_memlets = out_edges[0].data

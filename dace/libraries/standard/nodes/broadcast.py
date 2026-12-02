@@ -70,8 +70,8 @@ class Broadcast(nodes.LibraryNode):
 
         :raises ValueError: if the shapes cannot broadcast under the selected rule.
         """
-        in_edges = state.in_edges(self)
-        out_edges = state.out_edges(self)
+        in_edges = [e for e in state.in_edges(self) if not e.data.is_empty()]
+        out_edges = [e for e in state.out_edges(self) if not e.data.is_empty()]
         if len(in_edges) != 1 or in_edges[0].dst_conn != "_src":
             raise ValueError("Broadcast requires a `_src` input")
         if len(out_edges) != 1 or out_edges[0].src_conn != "_dst":
