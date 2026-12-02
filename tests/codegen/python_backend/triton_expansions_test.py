@@ -218,6 +218,32 @@ def test_a_batched_product_of_transposed_operands_matches_numpy(dace_type, np_ty
 
 
 @pytest.mark.parametrize("dace_type, np_type, tolerance", FLOAT_TYPES)
+def test_one_matrix_multiplies_every_row_of_a_stack_into_a_strided_output(dace_type, np_type, tolerance):
+    rows, queues, width = 6, 5, 21
+    arrays = {
+        "A": ([rows, queues, 1, width], dace_type),
+        "C": ([width, width], dace_type),
+        # Every other plane of the output: its batch dims do not collapse into one
+        "R": ([rows, 2 * queues, 1, width], dace_type),
+    }
+    reads = {"_a": f"A[0:{rows}, 0:{queues}, 0:1, 0:{width}]", "_b": f"C[0:{width}, 0:{width}]"}
+    sdfg = wired(
+        "stack_times_matrix",
+        BatchedMatMul("batched"),
+        arrays,
+        reads,
+        {"_c": f"R[0:{rows}, 0:{2 * queues}:2, 0:1, 0:{width}]"},
+    )
+    rng = np.random.default_rng(9)
+    a, c = matrix(rng, np_type, rows, queues, 1, width), matrix(rng, np_type, width, width)
+
+    out = launch(sdfg, A=a, C=c, R=np.zeros((rows, 2 * queues, 1, width), np_type))
+
+    np.testing.assert_allclose(out["R"][:, ::2], a @ c, rtol=tolerance, atol=tolerance)
+    assert not out["R"][:, 1::2].any()
+
+
+@pytest.mark.parametrize("dace_type, np_type, tolerance", FLOAT_TYPES)
 def test_a_rank_one_update_and_an_axpy_match_numpy(dace_type, np_type, tolerance):
     m, n = 35, 70
     rng = np.random.default_rng(7)
@@ -286,6 +312,7 @@ if __name__ == "__main__":
         test_a_transposed_gemv_matches_numpy(dace_type, np_type, tolerance)
         test_a_dot_of_strided_vectors_matches_numpy(dace_type, np_type, tolerance)
         test_a_batched_product_of_transposed_operands_matches_numpy(dace_type, np_type, tolerance)
+        test_one_matrix_multiplies_every_row_of_a_stack_into_a_strided_output(dace_type, np_type, tolerance)
         test_a_rank_one_update_and_an_axpy_match_numpy(dace_type, np_type, tolerance)
     test_a_gemm_with_beta_zero_ignores_what_the_output_holds()
     test_a_gemm_of_integers_falls_back_to_the_cupy_call()

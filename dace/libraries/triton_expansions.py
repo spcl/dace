@@ -38,8 +38,8 @@ SOURCES: dict[str, str] = {
 def kernel_blas_matmul(a, b, c, M, N, K, sab, sam, sak, sbb, sbk, sbn, scb, scm, scn, co,
                        ACC: tl.constexpr, BETA: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
     tiles_n = tl.cdiv(N, BN)
-    pid = tl.program_id(0)
-    batch = tl.program_id(1)
+    batch = tl.program_id(0) // (tl.cdiv(M, BM) * tiles_n)
+    pid = tl.program_id(0) % (tl.cdiv(M, BM) * tiles_n)
     rm = (pid // tiles_n) * BM + tl.arange(0, BM)
     rn = (pid % tiles_n) * BN + tl.arange(0, BN)
     acc = tl.zeros([BM, BN], dtype=ACC)
@@ -59,20 +59,37 @@ def kernel_blas_matmul(a, b, c, M, N, K, sab, sam, sak, sbb, sbk, sbn, scb, scm,
 
 
 def launch_matmul(a, b, c, alpha, beta, use_beta):
-    """``c = alpha * a @ b + beta * c`` over matrices, or over stacks of them (batch, rows, columns)."""
-    if a.ndim == 2:
-        a, b, c = a[None], b[None], c[None]
-    batch, m, k = a.shape
-    n = b.shape[2]
+    """``c = alpha * a @ b + beta * c`` over matrices, or over stacks of them: ``a`` and ``c`` carry the batch dims
+    ``b`` may lack."""
+    m, k = a.shape[-2:]
+    n = b.shape[-1]
+    batch = int(np.prod(a.shape[:-2]))
     if m == 0 or n == 0 or batch == 0:
         return
+    a3 = a.reshape(batch, m, k)
+    b3 = b[None] if b.ndim == 2 else b.reshape(batch, k, n)
+    c3 = c.view()
+    copied = False
+    try:
+        c3.shape = (batch, m, n)
+    except AttributeError:
+        copied = True
+        c3 = cupy.empty((batch, m, n), dtype=c.dtype)
+        if use_beta:
+            c3[...] = c.reshape(batch, m, n)
     wide = c.dtype == np.float64
     tile = (32, 32, 16) if wide else (64, 64, 32)
-    steps = [s // x.itemsize for x in (a, b, c) for s in x.strides]
-    grid = (triton.cdiv(m, tile[0]) * triton.cdiv(n, tile[1]), batch)
+    sa, sb, sc = ([s // x.itemsize for s in x.strides] for x in (a3, b3, c3))
+    if b.ndim == 2:
+        sb[0] = 0
+    steps = [*sa, *sb, *sc]
+    grid = (batch * triton.cdiv(m, tile[0]) * triton.cdiv(n, tile[1]),)
     kernel_blas_matmul[grid](
-        TritonPointer(a), TritonPointer(b), TritonPointer(c), m, n, k, *steps, TritonPointer(cupy.asarray([alpha, beta], dtype=c.dtype)),
-        ACC=tl.float64 if wide else tl.float32, BETA=use_beta, BM=tile[0], BN=tile[1], BK=tile[2])''',
+        TritonPointer(a3), TritonPointer(b3), TritonPointer(c3), m, n, k, *steps,
+        TritonPointer(cupy.asarray([alpha, beta], dtype=c.dtype)),
+        ACC=tl.float64 if wide else tl.float32, BETA=use_beta, BM=tile[0], BN=tile[1], BK=tile[2])
+    if copied:
+        cupy.copyto(c, c3.reshape(c.shape))''',
     "launch_gemv": '''\
 @triton.jit
 def kernel_blas_gemv(a, x, y, M, K, sam, sak, sx, sy, co,
@@ -251,14 +268,12 @@ def scalar(o: Operands, value, conn: str | None = None) -> str:
     return f"float({o.coefficient(value, conn)})"
 
 
-def product(o: Operands, rank: int, use_beta: bool) -> str:
+def product(o: Operands, use_beta: bool) -> str:
     node = o.node
     extra = set(node.in_connectors) - {"_a", "_b", "_c", "_alpha", "_beta"}
     if extra:
         raise NotImplementedError(f"{node.label}: connectors {sorted(extra)} are not a plain product")
     require_gpu_floats(o, "_a", "_b", "_c")
-    for conn in ("_a", "_b", "_c"):
-        require_rank(o, conn, rank)
     a, b = "_a", "_b"
     if node.transA:
         a += ".swapaxes(-1, -2)"
@@ -270,12 +285,24 @@ def product(o: Operands, rank: int, use_beta: bool) -> str:
 
 
 def gemm(o: Operands) -> str:
-    return product(o, 2, accumulates_in_place(o, "_c"))
+    for conn in ("_a", "_b", "_c"):
+        require_rank(o, conn, 2)
+    return product(o, accumulates_in_place(o, "_c"))
 
 
 def batched_matmul(o: Operands) -> str:
     # The batched node has no ``_c`` input: a beta other than zero scales the output in place
-    return product(o, 3, symbolic.symstr(o.node.beta, cpp_mode=False) not in ("0", "0.0"))
+    dims = {conn: o.inputs[conn].data.subset.dims() for conn in ("_a", "_b")}
+    dims["_c"] = o.outputs["_c"].data.subset.dims()
+    # A stack of matrix products: the right operand is one matrix or a stack as deep as the left one
+    if (
+        o.node.vector_rank(o.state) != 2
+        or dims["_a"] < 3
+        or dims["_c"] != dims["_a"]
+        or dims["_b"] not in (2, dims["_a"])
+    ):
+        raise NotImplementedError(f"{o.node.label}: not a stack of matrix products")
+    return product(o, symbolic.symstr(o.node.beta, cpp_mode=False) not in ("0", "0.0"))
 
 
 def gemv(o: Operands) -> str:
