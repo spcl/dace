@@ -81,14 +81,26 @@ def owned_sum(pos: dace.float64[N], apos: dace.float64[M], phi: dace.float64[N])
             phi[i] += np.exp(-abs(pos[i] - apos[j]))
 
 
-def test_a_kernel_whose_accumulation_each_thread_owns_claims_no_block_fold():
+def test_a_kernel_whose_accumulation_each_block_owns_claims_no_atomic():
     """A/A gem: the kernel said ``grid-stride reduction ... BlockReduce ... one atomic`` over ``phi[i] += acc``,
-    which each thread owns and the emitted code updates with neither. The kernel is one thread per ``i`` (grid-stride
-    or not, def591c973); its line names no fold either way."""
+    which the emitted code updated with neither. Since the ``j`` sum collapses into the ``i`` map (ForwardMapSumToElement),
+    one block owns each ``phi[i]``: its lanes stride ``j`` into partials that one block reduction folds, and lane 0
+    adds the total. The comments claim exactly that, and no atomic."""
     device = render_gpu(owned_sum, "cpf_review2_owned", "hip").device_code
     (kernel,) = [line for line in comment_above(device, "__global__") if "kernel:" in line]
-    assert "BlockReduce" not in kernel and "atomic" not in kernel, kernel
-    assert "gpucub::BlockReduce" not in device and "atomic" not in device.replace(kernel, ""), device
+    assert "kernel: one thread block per iteration of i" in kernel and "atomic" not in kernel, kernel
+    assert "atomic" not in device, device
+    assert "gpucub::BlockReduce" in device, device
+    lines = [line.strip() for line in device.splitlines()]
+    (at,) = [
+        n for n, line in enumerate(lines) if line.startswith("// parallel -- reduction") and "lane-strided" in line
+    ]
+    strided = lines[at]
+    # The comment heads the strided loop: only its accumulator's load sits between them
+    assert any(line.startswith("for (int64_t k = j; k < M; k += 256)") for line in lines[at + 1 : at + 4]), lines[at:]
+    assert strided.startswith("// parallel -- reduction: + into"), strided
+    assert "lane-strided" in strided and "a block reduction then combines the lanes' partials" in strided, strided
+    assert "not parallelized" not in strided, strided
 
 
 def test_a_block_per_row_kernel_has_one_line_per_kernel_and_per_thread_block():

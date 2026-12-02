@@ -98,8 +98,8 @@ class ForwardMapSumToElement(ppl.Pass):
         inner_entry = state.entry_node(inner_exit)
         scope = state.scope_dict()
         outer_entry = scope[summed]
-        if scope[inner_entry] is not outer_entry:
-            return False
+        if outer_entry is None or scope[inner_entry] is not outer_entry:
+            return False  # only an outer map gains: its body becomes the inner map, and the two collapse
         # The seed: one other access node of the scalar, ordering the map and feeding nothing else.
         seeded = [n for n in state.data_nodes() if n.data == name and n is not summed and scope[n] is outer_entry]
         if len(seeded) != 1 or any(not e.data.is_empty() for e in state.out_edges(seeded[0])):
@@ -116,20 +116,17 @@ class ForwardMapSumToElement(ppl.Pass):
         if write.data.wcr is not None or read.data.wcr is not None:
             return False
         # The outer scope reads ``target`` only for the merge and writes it only by it.
-        if outer_entry is not None:
-            if read.src is not outer_entry:
-                return False
-            if not isinstance(write.dst, nodes.MapExit) or state.entry_node(write.dst) is not outer_entry:
-                return False
-            inside = state.scope_subgraph(outer_entry, include_entry=False, include_exit=False)
-            others = [
-                e
-                for e in inside.edges()
-                if e is not read and e is not write and not e.data.is_empty() and e.data.data == target
-            ]
-            if others or any(isinstance(n, nodes.AccessNode) and n.data == target for n in inside.nodes()):
-                return False
-        elif not (isinstance(read.src, nodes.AccessNode) and isinstance(write.dst, nodes.AccessNode)):
+        if read.src is not outer_entry:
+            return False
+        if not isinstance(write.dst, nodes.MapExit) or state.entry_node(write.dst) is not outer_entry:
+            return False
+        inside = state.scope_subgraph(outer_entry, include_entry=False, include_exit=False)
+        others = [
+            e
+            for e in inside.edges()
+            if e is not read and e is not write and not e.data.is_empty() and e.data.data == target
+        ]
+        if others or any(isinstance(n, nodes.AccessNode) and n.data == target for n in inside.nodes()):
             return False
         if any(n.data == name for s in sdfg.states() for n in s.data_nodes() if n not in (summed, seeded[0])):
             return False
@@ -212,8 +209,6 @@ class ForwardMapSumToElement(ppl.Pass):
                     state.remove_node(e.src)
             src.remove_out_connector(read.src_conn)
             src.remove_in_connector(in_conn)
-        elif isinstance(src, nodes.AccessNode) and state.degree(src) == 0:
-            state.remove_node(src)
 
 
 explicit_cf_compatible(ForwardMapSumToElement)

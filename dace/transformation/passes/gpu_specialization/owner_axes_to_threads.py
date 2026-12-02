@@ -43,7 +43,11 @@ from dace.transformation.passes.analysis.owner_axes import (
     owned_by_iteration,
     reduction_output_params,
 )
-from dace.transformation.passes.gpu_specialization.block_tile_kernels import is_kernel
+from dace.transformation.passes.gpu_specialization.block_tile_kernels import (
+    BLOCK_TILE_HINT,
+    is_kernel,
+    lane_strided_hint,
+)
 from dace.transformation.passes.gpu_specialization.resident_blocks import DeviceLimits, device_limits
 from dace.transformation.passes.split_reduced_axes import split_off_reduced_axes
 
@@ -186,6 +190,9 @@ def reduce_across_block(state: SDFGState, kernel: nodes.MapEntry) -> bool:
     lanes, lanes_exit = add_block_lane_map(state, f"{kernel.map.label}_lanes")
     route_into(state, kernel, lanes)
     stride_over_lanes(state, inner[0])
+    # The comments say what the code does: the block's lanes split one owner iteration, each into its own partial
+    lanes.specialization_hint = BLOCK_TILE_HINT
+    inner[0].specialization_hint = lane_strided_hint(state, inner[0])
     for edge in results:
         acc = edge.src
         dtype = sdfg.arrays[acc.data].dtype
