@@ -1064,7 +1064,7 @@ class ScalarToSymbolPromotion(passes.Pass):
             # If the scalar is already a symbol (e.g., as part of an array size),
             # do not re-add the symbol
             if scalar not in sdfg.symbols:
-                sdfg.add_symbol(scalar, desc.dtype)
+                sdfg.add_symbol(scalar, dtypes.symbol_type_of_scalar(desc.dtype))
                 if desc.transient:
                     new_local_symbols.add(scalar)
         # A scalar argument its caller declared nonnegative carries that contract on as a symbol

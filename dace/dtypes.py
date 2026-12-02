@@ -575,6 +575,14 @@ def reduction_identity(dtype: typeclass, red: ReductionType) -> Any:
     return _VALUE_GENERATORS[red](dtype)
 
 
+def symbol_type_of_scalar(dtype: typeclass) -> typeclass:
+    """The type of a symbol that takes a scalar's value. An unsigned integer of at most 32 bits widens to ``int64``,
+    which holds every such value: a symbol meets signed loop bounds in ``Min``/``Max``, which refuse a mixed-sign pair."""
+    if dtype in (uint8, uint16, uint32):
+        return int64
+    return dtype
+
+
 def result_type_of(lhs, *rhs):
     """
     Returns the largest between two or more types (dace.types.typeclass)
