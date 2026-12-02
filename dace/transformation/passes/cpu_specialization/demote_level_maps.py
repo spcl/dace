@@ -27,7 +27,8 @@ once per level.
 from collections.abc import Callable
 from typing import NamedTuple
 
-from dace import SDFG, dtypes, symbolic
+from dace import SDFG, cpf_lowering, dtypes, symbolic
+from dace.cpf_lowering import LoopClass
 from dace.sdfg import nodes
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.symbolic_facts import is_small_extent
@@ -38,6 +39,7 @@ from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.helpers import small_dimension_params
 from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
 from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
+from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
 from dace.transformation.passes.loop_fission import LoopFission, _independent_block_groups
 from dace.transformation.passes.minimize_stride_permutation import (
     NO_HOME_SCORE,
@@ -276,6 +278,26 @@ def inline_into(nested: nodes.NestedSDFG) -> None:
         InlineMultistateSDFG.apply_to(sdfg, nested_sdfg=nested, verify=False, save=False)
 
 
+#: Why a demoted level loop runs in order, after its proof: on a CPU the plane loops inside take the threads.
+CPU_DEMOTED_REASON = (
+    "its levels run in order so the plane loops inside, along the more contiguous axis, use the threads"
+)
+#: On a GPU the plane maps inside are the kernels, launched once per level.
+GPU_DEMOTED_REASON = "its levels run in order on the host; the plane kernels inside launch once per level"
+
+
+def demoted_hint(state: SDFGState, entry: nodes.MapEntry, reason: str) -> str:
+    """The hint of the loop ``entry`` is demoted to: the map's proof (its own class line, else the one its accesses
+    give it), then why the loop runs in order. A demoted map stays parallel; the analysis of the loop would no
+    longer see the per-iteration scope its transients had and call it unknown."""
+    hint = entry.specialization_hint or ""
+    if not hint.startswith(LoopClass.PARALLEL.prefix):
+        hint = parallel_hint(state, entry, [])
+    first, newline, notes = hint.partition("\n")
+    first = first.split(cpf_lowering.NOT_PARALLELIZED)[0]
+    return f"{first}{cpf_lowering.NOT_PARALLELIZED}{reason}{newline}{notes}"
+
+
 def demote(sdfg: SDFG, entry: nodes.MapEntry) -> LoopRegion:
     """Turn the map of ``entry`` into a loop (:class:`~dace.transformation.dataflow.map_for_loop.MapToForLoop`)."""
     state = next(s for s in sdfg.states() if entry in s.nodes())
@@ -296,7 +318,7 @@ def demote_strided_level_maps(sdfg: SDFG) -> int:
     :param sdfg: the SDFG to rewrite.
     :returns: how many maps were demoted.
     """
-    return demote_level_maps(sdfg, level_is_more_contiguous)
+    return demote_level_maps(sdfg, level_is_more_contiguous, CPU_DEMOTED_REASON)
 
 
 def demote_uncoalesced_level_maps(sdfg: SDFG) -> int:
@@ -307,7 +329,7 @@ def demote_uncoalesced_level_maps(sdfg: SDFG) -> int:
     :param sdfg: the SDFG to rewrite.
     :returns: how many maps were demoted.
     """
-    return demote_level_maps(sdfg, plane_is_more_contiguous, relift_planeless=True)
+    return demote_level_maps(sdfg, plane_is_more_contiguous, GPU_DEMOTED_REASON, relift_planeless=True)
 
 
 #: Why a map over a small extent runs sequentially on the host, for a CPF reader.
@@ -441,7 +463,9 @@ def rejoin_block_maps(sdfg: SDFG) -> int:
     return collapsed
 
 
-def demote_level_maps(sdfg: SDFG, pays: Callable[[str, list[Plane]], bool], relift_planeless: bool = False) -> int:
+def demote_level_maps(
+    sdfg: SDFG, pays: Callable[[str, list[Plane]], bool], reason: str, relift_planeless: bool = False
+) -> int:
     """Demote every top-level level map of ``sdfg``'s own states for which ``pays(param, planes)`` holds.
 
     :param relift_planeless: Lift a group the distribution leaves without plane maps back to a map over the levels.
@@ -462,10 +486,11 @@ def demote_level_maps(sdfg: SDFG, pays: Callable[[str, list[Plane]], bool], reli
             ):
                 nested = [n for n in state.scope_children()[entry] if isinstance(n, nodes.NestedSDFG)]
                 labels = {plane.map.label for _, _, plane in level.planes}
-                candidates.append((entry, nested, level.distribute, labels))
+                candidates.append((entry, nested, level.distribute, labels, demoted_hint(state, entry, reason)))
     # By node, not by state: inlining one body moves the rest of its state's dataflow into a fresh state.
-    for entry, nested, distribute, labels in candidates:
+    for entry, nested, distribute, labels, hint in candidates:
         loop = demote(sdfg, entry)
+        loop.specialization_hint = hint
         for node in nested:
             inline_into(node)
         # The planes were sequential only because the level map enclosed them; at the top level of the loop body the
@@ -482,6 +507,14 @@ def demote_level_maps(sdfg: SDFG, pays: Callable[[str, list[Plane]], bool], reli
             parent = loop.parent_graph
             before = set(parent.nodes())
             LoopFission.fission(loop)
+            # The groups split one proven map: each keeps its proof
+            for group in parent.nodes():
+                if (
+                    isinstance(group, LoopRegion)
+                    and (group is loop or group not in before)
+                    and not group.specialization_hint
+                ):
+                    group.specialization_hint = hint
             if relift_planeless:
                 relift_planeless_groups(sdfg, [b for b in parent.nodes() if b is loop or b not in before])
     return len(candidates)
