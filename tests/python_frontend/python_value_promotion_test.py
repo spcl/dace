@@ -60,6 +60,21 @@ def adaptive_pool_bounds(x: dace.float32[N, D], y: dace.float32[N]):
         y[lo:hi] = x[lo:hi, 0]
 
 
+@dace.program
+def python_float_cast_update(r: dace.float32[N], p: dace.float32[N]):
+    rs = float(r @ r) + 1.0
+    for it in range(3):
+        rs_new = float(r @ r)
+        p = r + rs_new / rs * p
+        rs = rs_new + 1.0
+    r[:] = p
+
+
+@dace.program
+def numpy_float64_cast_scale(r: dace.float32[N], y: dace.float64[N]):
+    y[:] = np.float64(r[0]) * r
+
+
 def test_a_python_value_keeps_the_array_float32():
     assert array_dtypes(python_value_scale) == {dace.float32}
 
@@ -106,6 +121,30 @@ def test_a_python_value_computes_what_numpy_computes():
     assert np.allclose(y, expected, rtol=1e-6), y
 
 
+def test_a_python_float_cast_is_a_python_value():
+    """``float(r @ r)`` is a Python float, weak under NEP 50: ``p = r + rs_new / rs * p`` keeps a float32 ``p``
+    float32, so the reassignment is not refused (poisson_cg_3d, lulesh, ls3df_scf at float32)."""
+    sdfg = python_float_cast_update.to_sdfg(simplify=False)
+    # the Python floats themselves are doubles (length-1 holders); every N-element array stays float32
+    assert {desc.dtype for desc in sdfg.arrays.values() if desc.shape == (N,)} == {dace.float32}
+    rng = np.random.default_rng(0)
+    r = rng.random(5).astype(np.float32)
+    expected = r.copy()
+    p = r.copy()
+    rs = float(r @ r) + 1.0
+    for it in range(3):
+        rs_new = float(r @ r)
+        p = r + rs_new / rs * p
+        rs = rs_new + 1.0
+    assert p.dtype == np.float32
+    python_float_cast_update(r=expected, p=r.copy(), N=5)
+    assert np.allclose(expected, p, rtol=1e-5), (expected, p)
+
+
+def test_a_numpy_float64_cast_stays_strong():
+    assert dace.float64 in array_dtypes(numpy_float64_cast_scale)
+
+
 if __name__ == "__main__":
     test_a_python_value_keeps_the_array_float32()
     test_a_numpy_scalar_stays_strong()
@@ -114,3 +153,5 @@ if __name__ == "__main__":
     test_numpy_math_of_a_symbolic_quotient_is_typed()
     test_math_sqrt_of_an_integer_is_not_truncated()
     test_a_python_value_computes_what_numpy_computes()
+    test_a_python_float_cast_is_a_python_value()
+    test_a_numpy_float64_cast_stays_strong()

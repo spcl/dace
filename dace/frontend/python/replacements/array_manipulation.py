@@ -1086,6 +1086,11 @@ def _ndarray_T(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str) -> st
 ###############################################################################
 
 
+#: The Python builtin casts: ``float(x)`` is a Python value, weak under NEP 50 (``float(r @ r) * p`` keeps a float32
+#: ``p`` float32); ``numpy.float64(x)`` and ``dace.float64(x)`` stay strong NumPy scalars.
+PYTHON_CASTS = ("bool", "int", "float", "complex")
+
+
 def _make_datatype_converter(typeclass: str):
     if typeclass == "bool":
         dtype = dtypes.bool
@@ -1096,11 +1101,21 @@ def _make_datatype_converter(typeclass: str):
         # names (bfloat16 / float8_e4m3fn / float8_e5m2) alike.
         dtype = dtypes.dtype_to_typeclass(np.dtype(typeclass).type)
 
-    @oprepo.replaces(typeclass)
     @oprepo.replaces(f"dace.{typeclass}")
     @oprepo.replaces(f"numpy.{typeclass}")
     def _converter(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arg: UfuncInput):
         return _datatype_converter(sdfg, state, arg, dtype=dtype, name_hint=pv.get_target_name())
+
+    @oprepo.replaces(typeclass)
+    def bare_converter(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arg: UfuncInput):
+        results = _datatype_converter(sdfg, state, arg, dtype=dtype, name_hint=pv.get_target_name())
+        if typeclass in PYTHON_CASTS:
+            pv.weak_scalars.update(
+                name
+                for name in results
+                if isinstance(sdfg.arrays[name], data.Scalar) or sdfg.arrays[name].shape == (1,)
+            )
+        return results
 
 
 for typeclass in dtypes.TYPECLASS_STRINGS:

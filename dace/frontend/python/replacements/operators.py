@@ -543,7 +543,8 @@ def _array_array_binop(
             external_edges=True,
         )
 
-    return out_operand
+    # arithmetic over two Python values (``float(a) / float(b)``, each a length-1 array) is a Python value
+    return mark_python_value(visitor, out_operand, left_operand, right_operand)
 
 
 def _array_const_binop(
@@ -628,7 +629,7 @@ def _array_const_binop(
             external_edges=True,
         )
 
-    return out_operand
+    return mark_python_value(visitor, out_operand, left_operand, right_operand)
 
 
 def _array_sym_binop(
@@ -713,7 +714,7 @@ def _array_sym_binop(
             external_edges=True,
         )
 
-    return out_operand
+    return mark_python_value(visitor, out_operand, left_operand, right_operand)
 
 
 def _scalar_scalar_binop(
