@@ -1396,16 +1396,15 @@ class RedundantSecondArray(pm.SingleStateTransformation):
         out_desc = sdfg.arrays[out_array.data]
 
         # Mirror of RedundantArray: nested SDFGs reading the removed container read the one behind it
-        to_widen = list(
-            dict.fromkeys(
-                leaf.dst
-                for e in graph.out_edges(out_array)
-                for leaf in graph.memlet_tree(e).leaves()
-                if isinstance(leaf.dst, nodes.NestedSDFG)
-                and leaf.dst_conn in leaf.dst.sdfg.arrays
-                and not leaf.dst.sdfg.arrays[leaf.dst_conn].is_equivalent(in_desc)
-            )
-        )
+        to_widen: dict[nodes.NestedSDFG, list[str]] = {}
+        for e in graph.out_edges(out_array):
+            for leaf in graph.memlet_tree(e).leaves():
+                if (
+                    isinstance(leaf.dst, nodes.NestedSDFG)
+                    and leaf.dst_conn in leaf.dst.sdfg.arrays
+                    and not leaf.dst.sdfg.arrays[leaf.dst_conn].is_equivalent(in_desc)
+                ):
+                    to_widen.setdefault(leaf.dst, []).append(leaf.dst_conn)
 
         # We assume the following pattern: A -- e1 --> B -- e2 --> others
 
@@ -1602,7 +1601,15 @@ class RedundantSecondArray(pm.SingleStateTransformation):
         if len(graph.all_edges(in_array)) == 0:
             graph.remove_node(in_array)
 
-        for nsdfg_node in to_widen:
+        # Avoid import loop
+        from dace.transformation.passes.scalar_promotion import promote_scalar_to_array
+
+        for nsdfg_node, conns in to_widen.items():
+            # A Scalar has no window to widen: it becomes a length-1 array first, so no view is left behind
+            for conn in conns:
+                if isinstance(nsdfg_node.sdfg.arrays[conn], data.Scalar):
+                    promote_scalar_to_array(nsdfg_node.sdfg, conn)
+                    nsdfg_node.in_connectors[conn] = dtypes.typeclass(None)
             dealias.widen_windowed_connectors(nsdfg_node.sdfg)
             dealias.integrate_nested_sdfg(nsdfg_node.sdfg)
 
