@@ -72,6 +72,12 @@ def positive(expr: Any, facts: symbolic.Facts | None = None) -> bool:
 def at_least(expr: Any, other: Any, facts: symbolic.Facts | None = None) -> bool:
     """Whether ``expr >= other`` provably: their difference is a non-negative constant, or non-negative under
     ``facts``."""
+    expr = sympy.sympify(expr)
+    # A Min is at least ``other`` when every argument is, a Max when one is: sympy cannot decide it through the sum
+    if isinstance(expr, sympy.Min):
+        return all(at_least(arg, other, facts) for arg in expr.args)
+    if isinstance(expr, sympy.Max):
+        return any(at_least(arg, other, facts) for arg in expr.args)
     value = symbolic.simplify(expr - other)
     if not symbolic.issymbolic(value):
         return value >= 0
@@ -189,15 +195,14 @@ def live_rows(sdfg: SDFG, name: str, bound: set[str]) -> tuple[int, Rows] | None
 
 def inside(rows: Rows, extent: Any, facts: symbolic.Facts) -> bool:
     """Whether ``rows`` lie strictly inside ``[0, extent - 1]``: a positive gap at one end, or one end spelled apart from
-    the extent's (``N // 2 - 1`` vs ``N - 1``: equal only when ``N`` is 0 or 1, where shrinking to the hull changes
-    nothing). The rows are the hull of reads, which are in bounds by the program's contract, so ``[N - 1, N - 1]`` is
-    inside ``[0, N - 1]`` though ``N - 1 >= 0`` needs ``N >= 1``: a read of row ``N - 1`` says so."""
+    the extent's and not put there by the facts (``N // 2 - 1`` vs ``N - 1``: equal only when ``N`` is 0 or 1, where
+    shrinking to the hull changes nothing; ``Min(H - 1, Max(0, H + r - 1))`` is ``H - 1`` for ``H >= 1``, ``r >= 0``, and
+    a range respelled so would only keep fusion from matching it). The rows are the hull of reads, which are in bounds
+    by the program's contract, so ``[N - 1, N - 1]`` is inside ``[0, N - 1]`` though ``N - 1 >= 0`` needs ``N >= 1``: a
+    read of row ``N - 1`` says so."""
     if positive(rows[0], facts) or positive(extent - 1 - rows[1], facts):
         return True
-    return (
-        symbolic.equal(rows[0], 0, is_length=False) is not True
-        or symbolic.equal(rows[1], extent - 1, is_length=False) is not True
-    )
+    return not (at_least(0, rows[0], facts) and at_least(rows[1], extent - 1, facts))
 
 
 def outside(begin: Any, end: Any, rows: Rows, facts: symbolic.Facts) -> bool:

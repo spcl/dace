@@ -424,6 +424,32 @@ def test_a_scratch_row_read_at_one_element_computes_that_element_alone():
     assert np.allclose(out, a[:, -1] * 2.0)
 
 
+def clamped_hull_read() -> dace.SDFG:
+    """``sink[i] = a[i]`` over ``0:N``, read at the hull of two clamped windows that facts make all of ``0:N``."""
+    sdfg = dace.SDFG("clamped_hull_read")
+    sdfg.add_symbol("r", dace.int64)
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_array("c", [N], dace.float64)
+    sdfg.add_array("sink", [N], dace.float64, transient=True)
+    sdfg.set_symbol_assumptions("N", frozenset({dace.symbolic.Predicate.POSITIVE}))
+    sdfg.set_symbol_assumptions("r", frozenset({dace.symbolic.Predicate.NONNEGATIVE}))
+    state = sdfg.add_state("fill", is_start_block=True)
+    state.add_mapped_tasklet(
+        "copy", {"i": "0:N"}, {"x": dace.Memlet("a[i]")}, "o = x", {"o": dace.Memlet("sink[i]")}, external_edges=True
+    )
+    state = sdfg.add_state_after(state, "back")
+    rows = "Min(N - 1, Max(0, -r)):Min(N - 1, Max(0, N + r - 1)) + 1"
+    state.add_nedge(state.add_read("sink"), state.add_write("c"), dace.Memlet(f"sink[{rows}] -> [{rows}]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_clamped_reads_that_cover_the_whole_array_leave_the_map_range_as_written():
+    sdfg = clamped_hull_read()
+    assert DeadRowElimination().apply_pass(sdfg, {}) is None
+    assert map_range(sdfg) == "0:N"
+
+
 if __name__ == "__main__":
     test_a_dump_row_nobody_reads_loses_its_fill_and_its_stores()
     test_a_dump_row_that_is_read_keeps_its_writes()
@@ -442,3 +468,4 @@ if __name__ == "__main__":
     test_a_column_only_its_own_recurrence_reads_goes()
     test_a_recurrence_column_read_after_the_loop_stays()
     test_a_scratch_row_read_at_one_element_computes_that_element_alone()
+    test_clamped_reads_that_cover_the_whole_array_leave_the_map_range_as_written()
