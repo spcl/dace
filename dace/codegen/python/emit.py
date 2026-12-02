@@ -88,13 +88,32 @@ def abort():
 """
 
 
+#: The bit operators SymPy prints as functions; a kernel has no such functions, so the text uses the operators.
+BIT_OPERATORS = {
+    "left_shift": ast.LShift,
+    "right_shift": ast.RShift,
+    "bitwise_and": ast.BitAnd,
+    "bitwise_or": ast.BitOr,
+    "bitwise_xor": ast.BitXor,
+}
+
+
 class Modulos(ast.NodeTransformer):
-    """DaCe text spells C's truncating modulo ``%`` and the floored one ``Mod``; Python's ``%`` floors."""
+    """DaCe text spells C's truncating modulo ``%`` and the floored one ``Mod``; Python's ``%`` floors. It spells a bit
+    operator as a call."""
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.expr:
         self.generic_visit(node)
         if isinstance(node.op, ast.Mod):
             return ast.Call(ast.Name("c_mod", ast.Load()), [node.left, node.right], [])
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.expr:
+        self.generic_visit(node)
+        if isinstance(node.func, ast.Name) and len(node.args) == 2 and node.func.id in BIT_OPERATORS:
+            return ast.BinOp(node.args[0], BIT_OPERATORS[node.func.id](), node.args[1])
+        if isinstance(node.func, ast.Name) and len(node.args) == 1 and node.func.id == "bitwise_invert":
+            return ast.UnaryOp(ast.Invert(), node.args[0])
         return node
 
 
@@ -117,8 +136,8 @@ def masked_writes(code: str) -> str:
 
 
 def c_modulo(code: str) -> str:
-    """``code`` with C's truncating ``%``, the one every SDFG text means."""
-    if "%" not in code:
+    """``code`` with C's truncating ``%``, the one every SDFG text means, and the bit operators as operators."""
+    if "%" not in code and "bitwise_" not in code and "_shift(" not in code:
         return code
     return ast.unparse(Modulos().visit(ast.parse(code)))
 

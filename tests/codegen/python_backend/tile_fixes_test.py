@@ -22,7 +22,7 @@ pytestmark = [
     pytest.mark.filterwarnings("ignore:AnnAssign.__init__ missing:DeprecationWarning"),
 ]
 
-N, NPT, R = dace.symbol("N"), dace.symbol("NPT"), dace.symbol("R")
+H, N, NPT, R, W = (dace.symbol(name) for name in ["H", "N", "NPT", "R", "W"])
 
 
 @contextlib.contextmanager
@@ -125,7 +125,32 @@ def test_a_map_body_of_one_pass_through_array_is_not_nested():
     tile_program_sdfg(edge_padded_conv, positive=("N", "R"), nonnegative_symbols=["N", "R"])
 
 
+@dace.program
+def shifted_square_copies(a: dace.float64[N, N], out: dace.float64[N, N]):
+    for lvl in range(3):
+        s = N >> lvl
+        out[:s, :s] = a[:s, :s] * 2.0
+
+
+def test_a_symbolic_shift_in_a_kernel_is_the_shift_operator():
+    """SymPy prints ``N >> lvl`` as ``right_shift(N, lvl)``, which is no Triton function."""
+    import cupy
+
+    a = np.random.default_rng(9).random((64, 64))
+    expected = np.zeros_like(a)
+    for lvl in range(3):
+        s = 64 >> lvl
+        expected[:s, :s] = a[:s, :s] * 2.0
+    out = cupy.zeros_like(cupy.asarray(a))
+
+    with triton_backend():
+        tile_program_sdfg(shifted_square_copies, positive=("N",)).compile()(a=cupy.asarray(a), out=out, N=64)
+
+    assert np.allclose(out.get(), expected)
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
     test_a_map_body_of_one_pass_through_array_is_not_nested()
+    test_a_symbolic_shift_in_a_kernel_is_the_shift_operator()
