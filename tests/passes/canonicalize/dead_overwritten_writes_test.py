@@ -107,6 +107,14 @@ def argument_read_between_writes(a: dace.float64[N], b: dace.float64[N], c: dace
     out[:] = b
 
 
+@dace.program
+def zeroed_then_diagonal(aa: dace.float64[N, N]):
+    for i in range(N):
+        for j in range(N):
+            aa[j, i] = 0.0
+        aa[i, i] = 1.0
+
+
 def test_a_write_two_later_writes_cover_goes():
     """Reproducer: ``tmp[:] = a * 3`` stayed, a whole map, though ``tmp[1:]`` and ``tmp[0]`` overwrite it unread."""
     sdfg = overwritten_by_two_writes.to_sdfg()
@@ -225,6 +233,16 @@ def test_an_argument_read_between_its_writes_keeps_both():
     assert np.allclose(out, b)
 
 
+def test_a_zeroing_a_diagonal_write_only_bounds_stays():
+    """Reproducer (tsvc s2102): the diagonal map's propagated memlet ``aa[0:N, 0:N]`` was taken for what it writes, so
+    the zeroing looked overwritten and went; the result was the old matrix with ones on the diagonal."""
+    sdfg = zeroed_then_diagonal.to_sdfg()
+    canonicalize(sdfg)
+    aa = np.random.default_rng(0).random((5, 5))
+    sdfg(aa=aa, N=5)
+    assert np.allclose(aa, np.eye(5))
+
+
 if __name__ == "__main__":
     test_a_write_two_later_writes_cover_goes()
     test_a_write_left_partly_visible_stays()
@@ -235,3 +253,4 @@ if __name__ == "__main__":
     test_a_map_body_write_left_partly_visible_stays()
     test_an_argument_write_later_writes_cover_goes()
     test_an_argument_read_between_its_writes_keeps_both()
+    test_a_zeroing_a_diagonal_write_only_bounds_stays()

@@ -61,8 +61,18 @@ def overwriter(state: SDFGState, written: nodes.AccessNode) -> nodes.AccessNode 
         # A library node may read its output with no edge saying so: a Reduce without identity folds onto it
         if any(isinstance(state.memlet_path(edge)[0].src, nodes.LibraryNode) for edge in edges):
             continue
-        cover = [edge.data.get_dst_subset(edge, state) for edge in edges]
-        if not all(subsets_cover(cover, subset, symbolic.Facts.none()) for subset in writes):
+        # What the writes cover for sure: a map's propagated memlet only bounds them (``aa[i, i]`` under ``map[i]``
+        # propagates to ``aa[0:N, 0:N]``), so a map counts by its leaf memlets (``exact_writes``)
+        cover: list[subsets.Range] = []
+        for edge in edges:
+            if isinstance(edge.src, nodes.MapExit):
+                boxes = exact_writes(state, edge.src, name)
+                cover += boxes or []
+            elif isinstance(edge.src, (nodes.Tasklet, nodes.AccessNode)):
+                subset = edge.data.get_dst_subset(edge, state)
+                if isinstance(subset, subsets.Range):
+                    cover.append(subset)
+        if not cover or not all(subsets_cover(cover, subset, symbolic.Facts.none()) for subset in writes):
             continue
         later = reachable(state, node)
         if all(other is node or other in before or other in later for other in others):
