@@ -93,8 +93,9 @@ def materialise_lane_id_index_tile(
     widths: tuple[int, ...],
     name_hint: str = "_sym_tile",
     as_tile_iota: bool = False,
+    dtype: "dace.typeclass" = dace.int64,
 ) -> "dace.nodes.AccessNode":
-    """Mint a per-lane int64 tile = ``expr`` evaluated at ``(iter_var_k -> iter_var_k + __l_k)``
+    """Mint a per-lane tile of ``dtype`` (an index tile: int64) = ``expr`` evaluated at ``(iter_var_k -> iter_var_k + __l_k)``
     for each tile dim ``k`` -- i.e. the function is EXPANDED INSIDE per lane, not widened as if
     contiguous.
 
@@ -103,10 +104,11 @@ def materialise_lane_id_index_tile(
     K=2, expr ``"2 * ii + jj"`` -> ``_tile[l0, l1] = 2*(ii+l0) + (jj+l1)``.
 
     By default a ``constexpr``-bounded CPP lane loop fills the tile. Tile programs request a ``TileIota`` instead,
-    which their Python backend can emit directly. Shared by :meth:`ConvertTaskletsToTileOps._materialise_lane_id_tile`
+    which their Python backend can emit directly. Shared by :meth:`ConvertTaskletsToTileOps.materialise_lane_id_tile`
     (lane-id symbol operands) and :meth:`InsertTileLoadStore._stage_index_via_tileops` (non-affine gather indices).
 
     :param as_tile_iota: Emit a ``TileIota`` producer instead of a CPP lane-loop tasklet.
+    :param dtype: The tile's element type; a consumer that is no gather names its own result type here.
     :returns: the ``AccessNode`` (wired as the producer's output) holding the
         ``(W_0, .., W_{K-1})`` index tile. Consumers MUST read THIS node so the scheduler orders
         the fill before the gather -- a fresh ``add_access`` of the same array is an unproduced
@@ -123,13 +125,12 @@ def materialise_lane_id_index_tile(
     parsed = symbolic.pystr_to_symbolic(expr)
     subs = {symbolic.symbol(v): symbolic.symbol(v) + symbolic.symbol(f"__l{k}") for k, v in enumerate(iter_vars)}
     body_expr = sym2cpp(parsed.subs(subs))
-    # int64 by the never-narrow index rule -- this tile IS an index tile, and the gather that
-    # consumes it must not see a narrowed offset. The C++ cast below reads the descriptor rather
-    # than repeating the spelling, so the two can never disagree.
+    # int64 by default (the never-narrow index rule): a gather that consumes the tile must not see a narrowed offset.
+    # The C++ cast below reads the descriptor rather than repeating the spelling, so the two can never disagree.
     arr_name, index_desc = sdfg.add_array(
         name_hint,
         shape=widths,
-        dtype=dace.int64,
+        dtype=dtype,
         transient=True,
         storage=dtypes.StorageType.Register,
         find_new_name=True,

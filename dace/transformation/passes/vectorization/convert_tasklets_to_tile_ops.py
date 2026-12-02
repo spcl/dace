@@ -476,15 +476,17 @@ class ConvertTaskletsToTileOps(ppl.Pass):
                         f"would broadcast lane 0 across the tile"
                     )
             return "Symbol", expr, None
-        an_name = self._materialise_lane_id_tile(inner_state, expr, iter_vars)
+        an_name = self.materialise_lane_id_tile(inner_state, expr, iter_vars)
         return "Tile", None, an_name
 
-    def _materialise_lane_id_tile(self, inner_state: SDFGState, expr: str, iter_vars: tuple[str, ...]) -> str:
-        # Mint a per-lane int64 tile = ``expr`` at ``(iter_var_k -> iter_var_k + __l_k)``.
+    def materialise_lane_id_tile(
+        self, inner_state: SDFGState, expr: str, iter_vars: tuple[str, ...], dtype: dace.typeclass = dace.int64
+    ) -> str:
+        # Mint a per-lane tile of ``dtype`` (an index: int64) = ``expr`` at ``(iter_var_k -> iter_var_k + __l_k)``.
         from dace.transformation.passes.vectorization.utils.tasklets import materialise_lane_id_index_tile
 
         return materialise_lane_id_index_tile(
-            inner_state, expr, iter_vars, tuple(self.body_widths), as_tile_iota=self.as_tile_iota
+            inner_state, expr, iter_vars, tuple(self.body_widths), as_tile_iota=self.as_tile_iota, dtype=dtype
         ).data
 
     def _find_mask_an(self, inner_state: SDFGState) -> AccessNode | None:
@@ -1670,11 +1672,12 @@ class ConvertTaskletsToTileOps(ppl.Pass):
     def _materialise_symbol_to_tile(
         self, inner_state: SDFGState, expr: str, iter_vars: tuple[str, ...], out_edge: MultiConnectorEdge[Memlet]
     ) -> AccessNode:
-        # Materialise a Symbol / literal expr as a FULL-TILE transient (design 7.5): lane-id-dependent (references an
-        # iter_var) -> :meth:`_materialise_lane_id_tile` (int64); loop-invariant -> OUTPUT-edge-dtype transient +
-        # constant-fill broadcast.
+        # Materialise a Symbol / literal expr as a FULL-TILE transient (design 7.5), in the OUTPUT-edge dtype: the
+        # explicit narrowing of an int64 lane index into an int32 result is the tile's own cast. Lane-id-dependent
+        # (references an iter_var) -> :meth:`materialise_lane_id_tile`; loop-invariant -> constant-fill broadcast.
         if self._is_lane_id_dependent(expr, iter_vars):
-            an_name = self._materialise_lane_id_tile(inner_state, expr, iter_vars)
+            out_desc = inner_state.sdfg.arrays[out_edge.data.data]
+            an_name = self.materialise_lane_id_tile(inner_state, expr, iter_vars, out_desc.dtype)
         else:
             an_name = self._materialise_invariant_to_tile(inner_state, expr, out_edge)
         existing = next((n for n in inner_state.nodes() if isinstance(n, AccessNode) and n.data == an_name), None)
@@ -1869,7 +1872,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         self, inner_state: SDFGState, tasklet: Tasklet, detected: SymbolBinopMatch, iter_vars: tuple[str, ...]
     ) -> bool:
         # Emit a TileBinop whose second operand is a Symbol expr: loop-invariant -> ``kind=Symbol`` + ``expr_*`` (no
-        # connector, broadcast at expansion); lane-id-dependent -> per-lane tile (:meth:`_materialise_lane_id_tile`),
+        # connector, broadcast at expansion); lane-id-dependent -> per-lane tile (:meth:`materialise_lane_id_tile`),
         # ``kind=Tile``.
         out_conn, a_conn, op, symbol_side, symbol_expr = detected
         in_edges = data_in_edges(inner_state, tasklet)
