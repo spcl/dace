@@ -10,6 +10,7 @@ from dace.cpf_lowering import LoopClass, Reason
 from dace.sdfg.state import LoopRegion
 from tests.codegen.cpf import loop_comment_check
 from tests.codegen.cpf.conftest import render_gpu
+from tests.codegen.cpf.test_emission_hip import dfa_counts
 from tests.codegen.cpf.test_loop_comment_fixes import rendered
 from tests.codegen.cpf.test_loop_comment_fixes_2 import bench_c, comment_above, dot, spmv
 from tests.codegen.cpf.test_workspace_reduction import cpf_ws_histogram_2d, render_histogram
@@ -156,6 +157,15 @@ def test_the_runtime_search_helper_has_no_unanalyzed_program_loops():
     assert loop_comment_check.check(commented) == []
 
 
+def test_a_device_scan_step_names_the_private_data_its_kernel_holds():
+    """The device StateScan of a DFA: the compose kernel's thread block said ``private per iteration: scan_starts``,
+    the name its nested step function gives the kernel's ``scan_ends``; the kernel has no ``scan_starts``."""
+    device = render_gpu(dfa_counts, "cpf_audit_dfa_scan", "hip").device_code
+    lines = [line for line in device.splitlines() if "thread block: one iteration per thread" in line]
+    assert lines and not any("scan_starts" in line for line in lines), device
+    assert loop_comment_check.check(device) == []
+
+
 def test_the_audit_flags_a_wrong_helper_counter_and_a_mask_that_is_not_there():
     """The checker itself: it finds the two wrong claims these fixes removed."""
     helper = (
@@ -199,4 +209,5 @@ if __name__ == "__main__":
     test_a_library_loop_takes_the_title_of_the_block_that_holds_it()
     test_a_range_privatized_2d_map_says_it_runs_as_one_loop()
     test_the_runtime_search_helper_has_no_unanalyzed_program_loops()
+    test_a_device_scan_step_names_the_private_data_its_kernel_holds()
     test_the_audit_flags_a_wrong_helper_counter_and_a_mask_that_is_not_there()

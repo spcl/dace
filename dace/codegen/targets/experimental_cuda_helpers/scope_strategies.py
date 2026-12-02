@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 
 from dace import cpf_lowering, dtypes, subsets, symbolic
 from dace.codegen import common
+from dace.codegen.cpf_summary import PRIVATE_NOTE
 from dace.codegen.dispatcher import DefinedType, TargetDispatcher
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.targets.cpp import sym2cpp
@@ -176,12 +177,20 @@ def drain_block_reductions(
         stream.write(drain_gpu_block_reduction(red, f"{label}_{i}", covered), cfg, state_id, scope_entry)
 
 
-def class_line_and_notes(hint: str | None) -> tuple[str, str]:
-    """``hint`` split into its ``parallel`` class line ("" when it has none) and the lines that follow."""
+def class_line_and_notes(hint: str | None, sdfg: SDFG) -> tuple[str, str]:
+    """``hint`` split into its ``parallel`` class line ("" when it has none) and the lines that follow; its ``private
+    per iteration`` list keeps the data ``sdfg``, the map's own SDFG, holds (a pass that moved the map out of a nested
+    SDFG left the nested names, which the kernel does not have)."""
     lines = (hint or "").split("\n")
-    if lines[0].startswith(LoopClass.PARALLEL.prefix):
-        return lines[0], "\n".join(lines[1:])
-    return "", "\n".join(filter(None, lines))
+    if not lines[0].startswith(LoopClass.PARALLEL.prefix):
+        return "", "\n".join(filter(None, lines))
+    first = lines[0]
+    private = PRIVATE_NOTE.search(first)
+    if private is not None:
+        held = [name for name in map(str.strip, private.group(1).split(",")) if name in sdfg.arrays]
+        kept = f"; private per iteration: {', '.join(held)}" if held else ""
+        first = first[: private.start()] + kept + first[private.end() :]
+    return first, "\n".join(lines[1:])
 
 
 def block_fold_note(
@@ -218,7 +227,7 @@ def kernel_hint(state: SDFGState, entry: nodes.MapEntry, block_dims: list, fold:
     then how the launch grid maps that loop's iterations to threads, then ``fold`` (:func:`block_fold_note`). A pass
     that shaped the kernel (grid-stride) wrote the mapping itself. ``masked``: whether a per-thread kernel guards the
     threads past its range."""
-    first, notes = class_line_and_notes(entry.specialization_hint)
+    first, notes = class_line_and_notes(entry.specialization_hint, state.sdfg)
     tail = f"; {fold}" if fold else ""
     if cpf_lowering.KERNEL_MAPPING in first:
         return "\n".join(filter(None, (f"{first}{tail}", notes)))
@@ -287,10 +296,10 @@ def masks_trailing_threads(scope_map: nodes.Map, block_dims: list) -> bool:
     return len(map_range) > 3 or not all(exact_block_dim(lo, hi, rng[2], dim) for lo, hi, rng, dim in bounds)
 
 
-def thread_block_hint(entry: nodes.MapEntry, block_dims: list) -> str:
+def thread_block_hint(sdfg: SDFG, entry: nodes.MapEntry, block_dims: list) -> str:
     """The comment of a thread-block map: ONE class line, the class and reason of the program loop it runs when it
     carries one, then how its threads share that loop out."""
-    first, notes = class_line_and_notes(entry.specialization_hint)
+    first, notes = class_line_and_notes(entry.specialization_hint, sdfg)
     mapping = THREAD_BLOCK_MAPPING + (TRAILING_MASKED if masks_trailing_threads(entry.map, block_dims) else "")
     if first:
         first = f"{first}{cpf_lowering.THREAD_BLOCK_MAPPING}{mapping}"
@@ -454,7 +463,7 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
         self, node: nodes.MapEntry, cfg: ControlFlowRegion, state_id: int, callsite_stream: CodeIOStream
     ):
         """Explain the thread block ahead of it in a CPF rendering (:func:`thread_block_hint`)."""
-        hint = cpf_lowering.hint_comment(thread_block_hint(node, self._current_kernel_spec.block_dims))
+        hint = cpf_lowering.hint_comment(thread_block_hint(cfg.sdfg, node, self._current_kernel_spec.block_dims))
         if hint:
             callsite_stream.write(hint.rstrip("\n"), cfg, state_id, node)
 
