@@ -15,6 +15,7 @@ import dace
 from dace.codegen.cpf import EntrySignature, render
 from dace.libraries.blas.environments.openblas import OpenBLAS
 from dace.libraries.fft.environments.fftw3 import FFTW3
+from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.gpu_specialization.bind_default_stream import DEFAULT_STREAM, DropExitStreamSync
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import stream_sync_code
 from dace.transformation.passes.workspace_carving import CarveTransientsFromWorkspace, DemotePersistentTransients
@@ -192,6 +193,41 @@ def test_a_constant_the_kernel_and_the_entry_share_is_defined_once():
         line for line in rendering.code.splitlines() if line.startswith(("constexpr ", "[[maybe_unused]] static"))
     ]
     assert definitions and len(definitions) == len(set(definitions)), rendering.code
+
+
+def host_loop_around_a_kernel_sdfg() -> dace.SDFG:
+    """A sequential host map whose body is a nested SDFG launching a kernel per trip of its own loop: the loop keeps
+    the nest from being inlined, so it becomes a host function the entry calls."""
+    inner = dace.SDFG("cpf_nb_nested_launch_inner")
+    inner.add_array("a", [N, N, N], dace.float64, storage=dace.StorageType.GPU_Global)
+    inner.add_symbol("i", dace.int64)
+    loop = LoopRegion("levels", "k < N", "k", "k = 0", "k = k + 1")
+    inner.add_node(loop, is_start_block=True)
+    loop.add_state("launch", is_start_block=True).add_mapped_tasklet(
+        "twice",
+        {"j": "0:N"},
+        {"x": dace.Memlet("a[i, k, j]")},
+        "y = 2 * x",
+        {"y": dace.Memlet("a[i, k, j]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    sdfg = dace.SDFG("cpf_nb_nested_launch")
+    sdfg.add_array("a", [N, N, N], dace.float64, storage=dace.StorageType.GPU_Global)
+    outer = sdfg.add_state("outer")
+    entry, exit_node = outer.add_map("rows", {"i": "0:N"}, schedule=dace.ScheduleType.Sequential)
+    nest = outer.add_nested_sdfg(inner, {"a"}, {"a"}, {"i": "i", "N": "N"})
+    whole = dace.Memlet("a[0:N, 0:N, 0:N]")
+    outer.add_memlet_path(outer.add_read("a"), entry, nest, dst_conn="a", memlet=whole)
+    outer.add_memlet_path(nest, exit_node, outer.add_write("a"), src_conn="a", memlet=dace.Memlet.from_memlet(whole))
+    return sdfg
+
+
+@pytest.mark.parametrize("language", ["cuda", "hip"])
+def test_a_host_function_launching_a_kernel_takes_no_state_the_unit_does_not_declare(language: str):
+    """icon_velocity_tendencies: the nest took ``<name>_state_t *__state`` although the lean unit emits no struct."""
+    rendering = render(host_loop_around_a_kernel_sdfg(), language=language, no_boilerplate=True, check_compiles=False)
+    assert "__state" not in rendering.code, rendering.code
 
 
 BANNER = "/* DaCe AUTO-GENERATED FILE. DO NOT MODIFY */\n"

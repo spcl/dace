@@ -102,6 +102,9 @@ def block_allreduce_code(idstr: str, ctype: str, lanes: int, value_expr: str, re
     memory: the barrier after the store makes it visible, and the one after the read keeps a second
     collective from reusing the temporary storage unfenced. Every thread must reach this code.
 
+    The broadcast slot is CUB's ``Uninitialized`` storage, as for its own temporary storage: a ``__shared__``
+    variable of a type with a constructor (``std::complex``) is refused by nvcc and hipcc alike (qe_vexx_k).
+
     :param idstr: Unique suffix for the emitted type and shared-storage names.
     :param ctype: The value's C type.
     :param lanes: Threads in the block; must match the enclosing thread-block map.
@@ -112,7 +115,8 @@ def block_allreduce_code(idstr: str, ctype: str, lanes: int, value_expr: str, re
     return f"""{{
     typedef gpucub::BlockReduce<{ctype}, {lanes}> BlockReduceT_{idstr};
     __shared__ typename BlockReduceT_{idstr}::TempStorage tmp_{idstr};
-    __shared__ {ctype} bcast_{idstr};
+    __shared__ gpucub::Uninitialized<{ctype}> bcast_slot_{idstr};
+    {ctype} &bcast_{idstr} = bcast_slot_{idstr}.Alias();
     {ctype} __brtot_{idstr} = BlockReduceT_{idstr}(tmp_{idstr}).Reduce(({value_expr}), {redop});
     if (threadIdx.x == 0) bcast_{idstr} = __brtot_{idstr};
     __syncthreads();

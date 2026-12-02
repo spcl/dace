@@ -17,7 +17,7 @@ import pytest
 import dace
 from dace.libraries.fft.nodes.fft import FFT
 from dace.libraries.lapack.block import BLOCK_LAPACK
-from dace.libraries.standard.block_reduce import release_kernel_block_size
+from dace.libraries.standard.block_reduce import block_allreduce_code, block_redop, release_kernel_block_size
 from dace.libraries.standard.nodes.argminmax import ArgMax
 from dace.libraries.tileops.dispatch import TileGroup
 from tests.gpu_device_compile import device_compile
@@ -115,6 +115,31 @@ def test_an_in_kernel_block_lowering_compiles_for_hip(family: str):
             assert build.output.is_file()
 
 
+@pytest.mark.skipif(shutil.which("hipcc") is None, reason="needs hipcc")
+def test_a_block_allreduce_of_complex_values_compiles_for_hip():
+    """The total is broadcast through shared memory, which hipcc refuses for a ``__shared__ std::complex`` (a
+    type with a constructor): qe_vexx_k's lane-strided complex sums never built."""
+    if not has_hipcub():
+        pytest.skip("needs hipCUB")
+    ctype = "std::complex<double>"
+    fold = block_allreduce_code(
+        "z", ctype, 256, "x[threadIdx.x]", block_redop(dace.dtypes.ReductionType.Sum, ctype), "total[0]"
+    )
+    unit = f"""#include <complex>
+#include <dace/cuda/gpucub.cuh>
+__global__ void __launch_bounds__(256) complex_total(const {ctype} *x, {ctype} *total) {fold}
+"""
+    for arch in ARCHS:
+        with (
+            tempfile.TemporaryDirectory() as out_dir,
+            dace.config.set_temporary("compiler", "cuda", "backend", value="hip"),
+            dace.config.set_temporary("compiler", "cuda", "hip_arch", value=arch),
+        ):
+            build = device_compile(unit, Path(out_dir))
+            assert build.result.returncode == 0, f"{arch}:\n{build.result.stderr}"
+
+
 if __name__ == "__main__":
     for name in FAMILIES:
         test_an_in_kernel_block_lowering_compiles_for_hip(name)
+    test_a_block_allreduce_of_complex_values_compiles_for_hip()

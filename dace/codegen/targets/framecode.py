@@ -1655,6 +1655,13 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             all_code.write(callsite_stream.getvalue())
             all_code.write(footer_stream.getvalue())
             generated_code = all_code.getvalue()
+            if cpf_lowering.no_boilerplate() and cpf_lowering.device() and not self.statestruct:
+                # A host nested function was given the state pointer before the struct was known to stay empty;
+                # without boilerplate an empty struct is not emitted, so neither is that parameter or its argument.
+                generated_header, generated_code = (
+                    drop_state_parameter(text, mangle_dace_state_struct_name(sdfg))
+                    for text in (generated_header, generated_code)
+                )
         else:
             generated_header = global_stream.getvalue()
             generated_code = callsite_stream.getvalue()
@@ -1691,6 +1698,17 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
 
         # Return the generated global and local code strings
         return (generated_header, clean_code, self._dispatcher.used_targets, self._dispatcher.used_environments)
+
+
+def drop_state_parameter(code: str, state_struct: str) -> str:
+    """``code`` without the state pointer its nested functions take (``<struct> *__state``) and pass (``__state``).
+
+    :param code: generated code whose state struct is not emitted.
+    :param state_struct: the mangled state struct name.
+    :returns: the code with every such parameter and argument removed.
+    """
+    code = re.sub(rf"\b{re.escape(state_struct)} \*__state(, |(?=\)))", "", code)
+    return re.sub(r"(?<=\()__state(, |(?=\)))", "", code)
 
 
 def scope_allocation_repeats_per_iteration(state: SDFGState) -> bool:
