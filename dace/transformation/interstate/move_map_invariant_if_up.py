@@ -207,10 +207,11 @@ def _condition_invariant(
 
     def written_in_body(conn: str) -> bool:
         # A container the map body itself writes (a demoted guard staged in from ``cond[i]``) holds a value per
-        # element, however plainly the connector's own memlet reads it.
+        # element, however plainly the connector's own memlet reads it. One the state writes beside the map (a copy
+        # into it) is not there above the state, where the hoisted guard would read it.
         for e in state.in_edges_by_connector(ns, conn):
             source = state.memlet_path(e)[0].src
-            if isinstance(source, AccessNode) and state.entry_node(source) is not None and state.in_degree(source) > 0:
+            if isinstance(source, AccessNode) and state.in_degree(source) > 0:
                 return True
         return False
 

@@ -560,6 +560,42 @@ def test_guard_on_a_value_the_map_body_stages_is_not_hoisted():
     assert np.array_equal(b, (a > 0).astype(np.float64))
 
 
+def test_guard_on_a_value_the_state_copies_in_beside_the_map_is_not_hoisted():
+    """``c = b[1]`` copied in the map's own state, ``map i: if c < 0: b[i] = -b[i]``: the guard above the state would
+    read ``c`` before the copy, and the pass moved the copy into the branch (qe_regterg's pivot sign)."""
+    from dace.properties import CodeBlock
+    from dace.sdfg.state import ControlFlowRegion
+
+    body = dace.SDFG("guarded_body_copy")
+    body.add_scalar("c", dace.float64)
+    body.add_array("b", [N], dace.float64)
+    body.add_symbol("i", dace.int64)
+    guard = ConditionalBlock("guard")
+    body.add_node(guard, is_start_block=True)
+    region = ControlFlowRegion("then", sdfg=body)
+    guard.add_branch(CodeBlock("c < 0.0"), region)
+    st = region.add_state("negate", is_start_block=True)
+    t = st.add_tasklet("neg", {"x"}, {"o"}, "o = -x")
+    st.add_edge(st.add_read("b"), None, t, "x", dace.Memlet("b[i]"))
+    st.add_edge(t, "o", st.add_write("b"), None, dace.Memlet("b[i]"))
+
+    sdfg = dace.SDFG("guard_on_a_value_copied_in")
+    sdfg.add_array("b", [N], dace.float64)
+    sdfg.add_scalar("c", dace.float64, transient=True)
+    state = sdfg.add_state()
+    source = state.add_read("b")
+    copied = state.add_access("c")
+    state.add_nedge(source, copied, dace.Memlet("b[1] -> [0]"))
+    me, mx = state.add_map("m", dict(i=f"0:{N}"))
+    node = state.add_nested_sdfg(body, {"c", "b"}, {"b"}, symbol_mapping={"i": "i"})
+    state.add_memlet_path(copied, me, node, dst_conn="c", memlet=dace.Memlet("c[0]"))
+    state.add_memlet_path(source, me, node, dst_conn="b", memlet=dace.Memlet("b[0:N]", dynamic=True))
+    state.add_memlet_path(node, mx, state.add_write("b"), src_conn="b", memlet=dace.Memlet("b[0:N]", dynamic=True))
+    sdfg.validate()
+
+    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) is None
+
+
 def test_apply_to_map_hoists_only_the_given_maps_guard():
     """Two maps under liftable guards in one state: ``apply_to_map`` lifts the first one's guard, not the other's."""
 
@@ -615,4 +651,5 @@ if __name__ == "__main__":
     test_swapped_symbols_resolve_simultaneously()
     test_maps_writing_one_access_node_are_not_split_off()
     test_guard_on_a_value_the_map_body_stages_is_not_hoisted()
+    test_guard_on_a_value_the_state_copies_in_beside_the_map_is_not_hoisted()
     test_apply_to_map_hoists_only_the_given_maps_guard()
