@@ -183,10 +183,13 @@ class NestInnermostMapBodyIntoNSDFG(ppl.Pass):
                 for node in g.all_nodes_between(n, required(g.exit_node(n)))
                 if not isinstance(node, (dace.nodes.MapEntry, dace.nodes.MapExit))
             )
-            # A body that is access nodes with no edge between them computes and copies nothing; nesting it would
-            # leave an isolated access node inside the new nested SDFG
-            if all(isinstance(node, dace.nodes.AccessNode) for node in body_nodes) and not any(
-                edge.dst in body_nodes for node in body_nodes for edge in g.out_edges(node)
+            # A body of unconnected access nodes whose every edge names the node's own array (a copy inside one array,
+            # conv_2d's border rows) is left as it is: nesting it leaves an isolated access node, which staging refuses.
+            # A body the map entry feeds from another container (a copy into the array) is nested.
+            if (
+                all(isinstance(node, dace.nodes.AccessNode) for node in body_nodes)
+                and not any(edge.dst in body_nodes for node in body_nodes for edge in g.out_edges(node))
+                and all(e.data.is_empty() or e.data.data == node.data for node in body_nodes for e in g.all_edges(node))
             ):
                 continue
             selected.append((g, n, body_nodes))
