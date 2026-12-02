@@ -174,7 +174,8 @@ def gemm(o: Operands) -> str:
     node = o.node
     value = f"{o.coefficient(node.alpha, '_alpha')} * ({transposed(o['_a'], node.transA)} @ {transposed(o['_b'], node.transB)})"
     if "_c" in node.in_connectors:
-        value += f" + {o.coefficient(node.beta, '_beta')} * {o['_c']}"
+        # The read of the in-out ``_c`` is renamed ``_c_in`` (``register``); its source may be another array
+        value += f" + {o.coefficient(node.beta, '_beta')} * {o.squeezed('_c_in', o.inputs['_c'])}"
     return o.store("_c", value)
 
 

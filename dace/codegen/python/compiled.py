@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from dace import SDFG, symbolic
+from dace import SDFG, data, symbolic
 from dace.codegen.python import CUPY_STORAGES, arguments
 
 
@@ -15,6 +15,24 @@ def cupy_module():
     import cupy
 
     return cupy
+
+
+def float_pairs(value: Any, desc: data.Data) -> Any:
+    """A complex array passed for the float pairs ``ComplexToRealPairs`` made of it: the same buffer, viewed as its
+    components along a trailing dimension of 2."""
+    if not isinstance(desc, data.Array) or desc.dtype.is_complex() or not isinstance(value, array_types()):
+        return value
+    if value.dtype.kind != "c" or np.finfo(value.dtype).dtype != desc.dtype.as_numpy_dtype():
+        return value
+    return value[..., None].view(np.finfo(value.dtype).dtype)
+
+
+def array_types() -> tuple[type, ...]:
+    """NumPy's array type, and CuPy's when CuPy is installed."""
+    try:
+        return (np.ndarray, cupy_module().ndarray)
+    except ImportError:
+        return (np.ndarray,)
 
 
 class PythonCompiledSDFG:
@@ -62,7 +80,7 @@ class PythonCompiledSDFG:
         missing = [name for name in arglist if name not in kwargs]
         if missing:
             raise TypeError(f"{self.sdfg.name}: missing arguments {missing}")
-        self.function(**{name: kwargs[name] for name in arglist})
+        self.function(**{name: float_pairs(kwargs[name], desc) for name, desc in arglist.items()})
         values = [kwargs[name] for name in returns]
         if not values:
             return None

@@ -1,0 +1,627 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""``ComplexToRealPairs``: complex data as float pairs, for tile DSLs without a complex type (Triton).
+
+Every complex container becomes a float container with a trailing dimension of 2 (index 0 the real part, 1 the
+imaginary part): ``complex64[..]`` is ``float32[.., 2]``, a complex scalar ``float[2]``. That is the interleaved layout
+NumPy and CuPy store complex arrays in, so a caller's buffer is reinterpreted, never copied. Every memlet on such a
+container takes the whole trailing range ``0:2``, except at a tasklet: there a complex element is one connector per
+component (``c_re`` reads ``c[.., 0]``), and a complex window ``w`` indexed as ``w[i]`` is read as ``w[i, 0]``,
+``w[i, 1]``. Tasklet bodies become float arithmetic on the components, then ``SplitTasklets`` gives each component
+its own tasklet and the vectorizer splits those into operations; a pair scalar is split into two scalars where the
+vectorizer's buffer split applies. A complex sum WCR becomes one sum per component, a complex matrix product four real
+ones. Anything else complex refuses the whole SDFG, which stays unchanged. The component index stays the last one, so
+a split re/im layout would only change the descriptors and the component memlets, not the code rewrite.
+"""
+
+import ast
+import copy
+import operator
+import warnings
+from collections.abc import Iterator
+
+from dace import SDFG, data, dtypes, subsets
+from dace.frontend.operations import detect_reduction_type
+from dace.libraries.blas.nodes.gemm import Gemm
+from dace.libraries.blas.nodes.matmul import MatMul
+from dace.memlet import Memlet
+from dace.ordered import OrderedSet
+from dace.sdfg import nodes
+from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation import transformation
+from dace.transformation.passes.split_tasklets import SplitTasklets
+from dace.transformation.passes.vectorization.split_constant_indexed_buffers import split_constant_indexed_buffer
+
+#: The float type of each component of a complex type.
+COMPONENT_TYPES = {dtypes.complex64: dtypes.float32, dtypes.complex128: dtypes.float64}
+
+CONJUGATES = frozenset({"conj", "conjugate", "np.conj", "np.conjugate", "numpy.conj", "numpy.conjugate"})
+REALS = frozenset({"real", "np.real", "numpy.real"})
+IMAGS = frozenset({"imag", "np.imag", "numpy.imag"})
+ABSOLUTES = frozenset({"abs", "Abs", "np.abs", "np.absolute", "numpy.abs", "numpy.absolute"})
+EXPONENTIALS = frozenset({"exp", "np.exp", "numpy.exp", "cmath.exp"})
+COMPLEX_CASTS = frozenset(
+    {"complex", "dace.complex64", "dace.complex128", "np.complex64", "np.complex128", "numpy.complex64"}
+    | {"numpy.complex128"}
+)
+
+Pair = tuple[ast.expr, ast.expr]
+
+#: The operators folded over two numbers.
+FOLDED = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
+
+
+class Refused(Exception):
+    """Something complex the pass has no float form for; the SDFG stays unchanged."""
+
+
+def is_complex(desc: data.Data) -> bool:
+    return desc.dtype in COMPONENT_TYPES
+
+
+def constant(value: float) -> ast.expr:
+    return ast.Constant(value)
+
+
+def component(base: ast.expr, index: list[ast.expr], part: int) -> ast.expr:
+    """``base[index..., part]``: one component of an element of a pair container."""
+    elements = [*index, constant(part)]
+    return ast.Subscript(base, elements[0] if len(elements) == 1 else ast.Tuple(elements, ast.Load()), ast.Load())
+
+
+def binary(left: ast.expr, op: ast.operator, right: ast.expr) -> ast.expr:
+    """``left op right``, folded when both are numbers: a statement of constants alone splits into a tasklet with no
+    input."""
+    function = FOLDED.get(type(op))
+    numbers = isinstance(left, ast.Constant) and isinstance(right, ast.Constant)
+    if numbers and function is not None and not (isinstance(op, ast.Div) and right.value == 0):
+        return ast.Constant(function(left.value, right.value))
+    return ast.BinOp(left, op, right)
+
+
+def negated(value: ast.expr) -> ast.expr:
+    if isinstance(value, ast.Constant):
+        return ast.Constant(-value.value)
+    return ast.UnaryOp(ast.USub(), value)
+
+
+def call(name: str, *args: ast.expr) -> ast.expr:
+    return ast.Call(ast.parse(name, mode="eval").body, list(args), [])
+
+
+def names_in(node: ast.AST) -> OrderedSet:
+    return OrderedSet(n.id for n in ast.walk(node) if isinstance(n, ast.Name))
+
+
+class TaskletRewrite:
+    """The float form of one tasklet body: a complex element connector is read as its two component connectors, a
+    complex window ``w[i]`` as ``w[i, 0]``, ``w[i, 1]``, and a complex output is written as two outputs."""
+
+    def __init__(
+        self,
+        inputs: dict[str, tuple[str, str]],
+        windows: OrderedSet,
+        outputs: dict[str, tuple[str, str]],
+        reals: OrderedSet,
+    ):
+        #: The value of each complex name: an input connector, or a local the body assigned a complex value.
+        self.pairs: dict[str, Pair] = {c: (ast.Name(re), ast.Name(im)) for c, (re, im) in inputs.items()}
+        self.windows = windows
+        self.outputs = outputs
+        #: The connectors that keep a real value: real inputs and real outputs.
+        self.reals = reals
+        self.statements: list[ast.stmt] = []
+        self.taken: OrderedSet = OrderedSet()
+
+    def fresh(self) -> str:
+        """A local name for a complex local of the body."""
+        return fresh_connector("cplx", self.taken)
+
+    def rewrite(self, code: str) -> str:
+        tree = ast.parse(code)
+        self.taken = names_in(tree) | OrderedSet(self.pairs) | OrderedSet(n for o in self.outputs.values() for n in o)
+        for statement in tree.body:
+            self.statement(statement)
+        return "\n".join(ast.unparse(ast.fix_missing_locations(s)) for s in self.statements)
+
+    def assign(self, name: str, value: ast.expr) -> None:
+        self.statements.append(ast.Assign([ast.Name(name, ast.Store())], value))
+
+    def statement(self, node: ast.stmt) -> None:
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            node = ast.Assign([node.target], ast.BinOp(ast.Name(node.target.id), node.op, node.value))
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
+            if names_in(node) & (OrderedSet(self.pairs) | self.windows | OrderedSet(self.outputs)):
+                raise Refused(f"statement {ast.unparse(node)!r}")
+            self.statements.append(node)
+            return
+        name = node.targets[0].id
+        value = self.value(node.value)
+        if name in self.outputs:
+            pair = value if isinstance(value, tuple) else (value, constant(0.0))
+            self.assign(self.outputs[name][0], pair[0])
+            self.assign(self.outputs[name][1], pair[1])
+        elif name in self.reals or name in self.windows:
+            if isinstance(value, tuple) or name in self.windows:
+                raise Refused(f"a complex value assigned to {name!r}")
+            self.assign(name, value)
+        elif isinstance(value, tuple):
+            local = self.fresh()
+            self.assign(f"{local}_re", value[0])
+            self.assign(f"{local}_im", value[1])
+            self.pairs[name] = (ast.Name(f"{local}_re"), ast.Name(f"{local}_im"))
+        elif name in self.pairs:
+            raise Refused(f"local {name!r} is complex and real")
+        else:
+            self.assign(name, value)
+
+    def real(self, node: ast.expr) -> ast.expr:
+        value = self.value(node)
+        if isinstance(value, tuple):
+            raise Refused(f"a complex operand of {ast.unparse(node)!r}")
+        return value
+
+    def value(self, node: ast.expr) -> ast.expr | Pair:
+        """``node`` in float form: a real expression, or the pair of expressions of a complex one."""
+        if isinstance(node, ast.Name):
+            if node.id in self.windows:
+                raise Refused(f"the complex window {node.id!r} used unindexed")
+            return self.pairs.get(node.id, node)
+        if isinstance(node, ast.Constant) and isinstance(node.value, complex):
+            return constant(node.value.real), constant(node.value.imag)
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in self.windows:
+            index = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            index = [self.real(i) for i in index]
+            return component(node.value, index, 0), component(node.value, index, 1)
+        if isinstance(node, ast.Attribute) and node.attr in ("real", "imag"):
+            return self.part(self.value(node.value), node.attr == "real")
+        if isinstance(node, ast.BinOp):
+            return self.binop(node)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            operand = self.value(node.operand)
+            if not isinstance(operand, tuple):
+                return ast.UnaryOp(node.op, operand)
+            if isinstance(node.op, ast.UAdd):
+                return operand
+            return negated(operand[0]), negated(operand[1])
+        if isinstance(node, ast.Call):
+            return self.call(node)
+        if isinstance(node, ast.IfExp):
+            test, body, orelse = self.real(node.test), self.value(node.body), self.value(node.orelse)
+            if not isinstance(body, tuple) and not isinstance(orelse, tuple):
+                return ast.IfExp(test, body, orelse)
+            body, orelse = self.promote(body), self.promote(orelse)
+            return ast.IfExp(test, body[0], orelse[0]), ast.IfExp(test, body[1], orelse[1])
+        return self.generic(node)
+
+    def generic(self, node: ast.expr) -> ast.expr:
+        """Any other expression: every operand real."""
+        for field, old in ast.iter_fields(node):
+            if isinstance(old, ast.expr):
+                setattr(node, field, self.real(old))
+            elif isinstance(old, list):
+                setattr(node, field, [self.real(e) if isinstance(e, ast.expr) else self.plain(e) for e in old])
+            elif isinstance(old, ast.AST):
+                self.plain(old)
+        return node
+
+    def plain(self, node: ast.AST) -> ast.AST:
+        if names_in(node) & (OrderedSet(self.pairs) | self.windows):
+            raise Refused(f"a complex operand of {ast.unparse(node)!r}")
+        return node
+
+    @staticmethod
+    def promote(value: ast.expr | Pair) -> Pair:
+        return value if isinstance(value, tuple) else (value, constant(0.0))
+
+    @staticmethod
+    def part(value: ast.expr | Pair, real: bool) -> ast.expr:
+        if isinstance(value, tuple):
+            return value[0] if real else value[1]
+        return value if real else constant(0.0)
+
+    def binop(self, node: ast.BinOp) -> ast.expr | Pair:
+        left, right = self.value(node.left), self.value(node.right)
+        if not isinstance(left, tuple) and not isinstance(right, tuple):
+            return binary(left, node.op, right)
+        if isinstance(node.op, (ast.Add, ast.Sub)):
+            if not isinstance(right, tuple):
+                return binary(left[0], node.op, right), left[1]
+            if not isinstance(left, tuple):
+                im = right[1] if isinstance(node.op, ast.Add) else negated(right[1])
+                return binary(left, node.op, right[0]), im
+            return binary(left[0], node.op, right[0]), binary(left[1], node.op, right[1])
+        if isinstance(node.op, ast.Mult):
+            if not isinstance(left, tuple) or not isinstance(right, tuple):
+                scale, pair = (left, right) if not isinstance(left, tuple) else (right, left)
+                return binary(scale, ast.Mult(), pair[0]), binary(scale, ast.Mult(), pair[1])
+            (ar, ai), (br, bi) = left, right
+            return (
+                binary(binary(ar, ast.Mult(), br), ast.Sub(), binary(ai, ast.Mult(), bi)),
+                binary(binary(ar, ast.Mult(), bi), ast.Add(), binary(ai, ast.Mult(), br)),
+            )
+        if isinstance(node.op, ast.Div):
+            if not isinstance(right, tuple):
+                return binary(left[0], ast.Div(), right), binary(left[1], ast.Div(), right)
+            br, bi = right
+            norm = binary(binary(br, ast.Mult(), br), ast.Add(), binary(bi, ast.Mult(), bi))
+            if not isinstance(left, tuple):
+                re = binary(left, ast.Mult(), br)
+                im = negated(binary(left, ast.Mult(), bi))
+            else:
+                ar, ai = left
+                re = binary(binary(ar, ast.Mult(), br), ast.Add(), binary(ai, ast.Mult(), bi))
+                im = binary(binary(ai, ast.Mult(), br), ast.Sub(), binary(ar, ast.Mult(), bi))
+            return binary(re, ast.Div(), norm), binary(im, ast.Div(), norm)
+        raise Refused(f"complex operator {type(node.op).__name__} in {ast.unparse(node)!r}")
+
+    def call(self, node: ast.Call) -> ast.expr | Pair:
+        name = ast.unparse(node.func)
+        method = isinstance(node.func, ast.Attribute) and node.func.attr == "conjugate" and not node.args
+        if method:
+            value = self.value(node.func.value)
+            return (value[0], negated(value[1])) if isinstance(value, tuple) else value
+        if name in COMPLEX_CASTS and not node.keywords and len(node.args) in (1, 2):
+            target = COMPONENT_TYPES.get(dtypes.TYPECLASS_BY_NAME.get(name.split(".")[-1]))
+            parts = [self.value(a) for a in node.args]
+            if len(parts) == 2 and any(isinstance(p, tuple) for p in parts):
+                raise Refused(f"a complex operand of {ast.unparse(node)!r}")
+            pair = (parts[0], parts[1]) if len(parts) == 2 else self.promote(parts[0])
+            if target is None:
+                return pair
+            return call(f"dace.{target.to_string()}", pair[0]), call(f"dace.{target.to_string()}", pair[1])
+        if len(node.args) != 1 or node.keywords or name not in CONJUGATES | REALS | IMAGS | ABSOLUTES | EXPONENTIALS:
+            return self.generic(node)
+        value = self.value(node.args[0])
+        if not isinstance(value, tuple):
+            if name in REALS | IMAGS:
+                return self.part(value, name in REALS)
+            return value if name in CONJUGATES else call(name, value)
+        if name in CONJUGATES:
+            return value[0], negated(value[1])
+        if name in REALS | IMAGS:
+            return self.part(value, name in REALS)
+        re, im = value
+        if name in ABSOLUTES:
+            return call("sqrt", binary(binary(re, ast.Mult(), re), ast.Add(), binary(im, ast.Mult(), im)))
+        scale = call("exp", re)
+        return binary(scale, ast.Mult(), call("cos", im)), binary(scale, ast.Mult(), call("sin", im))
+
+
+def fresh_connector(base: str, taken: OrderedSet) -> str:
+    name, count = base, 0
+    while name in taken:
+        count += 1
+        name = f"{base}{count}"
+    taken.add(name)
+    return name
+
+
+def complex_containers(sdfg: SDFG) -> OrderedSet:
+    return OrderedSet(name for name, desc in sdfg.arrays.items() if is_complex(desc))
+
+
+def control_flow_code(sdfg: SDFG) -> Iterator[str]:
+    """The interstate code of ``sdfg``, which may read a container by name."""
+    for edge in sdfg.all_interstate_edges():
+        yield edge.data.condition.as_string
+        yield from edge.data.assignments.values()
+    for region in sdfg.all_control_flow_regions():
+        if isinstance(region, LoopRegion):
+            for code in (region.loop_condition, region.init_statement, region.update_statement):
+                if code is not None:
+                    yield code.as_string
+        elif isinstance(region, ConditionalBlock):
+            yield from (condition.as_string for condition, branch in region.branches if condition is not None)
+
+
+class Plan:
+    """What the pass changes, collected before it changes anything so a refusal leaves the SDFG as it was."""
+
+    def __init__(self) -> None:
+        #: Per SDFG, its complex containers.
+        self.containers: dict[SDFG, OrderedSet] = {}
+        #: Per tasklet: its state, new body, complex windows and the component connectors of its complex elements.
+        self.tasklets: list[tuple[nodes.Tasklet, SDFGState, str, OrderedSet, dict, dict]] = []
+        #: The complex matrix products and their states.
+        self.products: list[tuple[nodes.LibraryNode, SDFGState]] = []
+
+
+def plan(sdfg: SDFG) -> Plan:
+    """Everything the pass changes in ``sdfg``; raises :class:`Refused` on anything it has no float form for."""
+    result = Plan()
+    for nested in sdfg.all_sdfgs_recursive():
+        names = complex_containers(nested)
+        result.containers[nested] = names
+        for name in names:
+            desc = nested.arrays[name]
+            if type(desc) not in (data.Array, data.Scalar):
+                raise Refused(f"{type(desc).__name__} {name!r}")
+            if nested is sdfg and not desc.transient and isinstance(desc, data.Scalar):
+                raise Refused(f"the complex scalar argument {name!r}")
+            if name.startswith("__return"):
+                raise Refused(f"the complex return value {name!r}")
+        if any(isinstance(desc, data.Data) and is_complex(desc) for desc, value in nested.constants_prop.values()):
+            raise Refused("a complex constant")
+        for code in control_flow_code(nested):
+            used = names_in(ast.parse(code)) & names
+            if used:
+                raise Refused(f"interstate code {code!r} reads {list(used)}")
+        for state in nested.states():
+            plan_state(nested, state, names, result)
+    return result
+
+
+def plan_state(sdfg: SDFG, state: SDFGState, names: OrderedSet, result: Plan) -> None:
+    for edge in state.edges():
+        if edge.data.data in names and not isinstance(edge.data.subset, subsets.Range):
+            raise Refused(f"the subset {edge.data.subset} of {edge.data.data!r}")
+        if edge.data.data in names and edge.data.wcr is not None:
+            if detect_reduction_type(edge.data.wcr) is not dtypes.ReductionType.Sum:
+                raise Refused(f"the complex write-conflict resolution {edge.data.wcr}")
+    for node in state.nodes():
+        touched = [e for e in state.all_edges(node) if e.data.data in names]
+        if isinstance(node, nodes.Tasklet) and touched:
+            result.tasklets.append((node, state, *plan_tasklet(node, state, names)))
+        elif isinstance(node, (MatMul, Gemm)) and touched:
+            plan_product(sdfg, node, state, names)
+            result.products.append((node, state))
+        elif isinstance(node, nodes.LibraryNode) and touched:
+            raise Refused(f"the library node {type(node).__name__} {node.label!r} on complex data")
+        elif isinstance(node, nodes.AccessNode) and isinstance(node.desc(sdfg), data.View):
+            raise Refused(f"the view {node.data!r}")
+
+
+def plan_tasklet(
+    node: nodes.Tasklet, state: SDFGState, names: OrderedSet
+) -> tuple[str, OrderedSet, dict[str, tuple[str, str]], dict[str, tuple[str, str]]]:
+    """The float body of ``node``, its complex windows, and the component connectors of its complex element inputs
+    and outputs."""
+    if node.language is not dtypes.Language.Python:
+        raise Refused(f"the {node.language.name} tasklet {node.label!r}")
+    body = ast.parse(node.code.as_string)
+    taken = OrderedSet(node.in_connectors) | OrderedSet(node.out_connectors) | names_in(body)
+    if (names_in(body) & names) - OrderedSet(node.in_connectors) - OrderedSet(node.out_connectors):
+        raise Refused(f"tasklet {node.label!r} names a complex container in its body")
+    windows, reals = OrderedSet(), OrderedSet()
+    inputs: dict[str, tuple[str, str]] = {}
+    outputs: dict[str, tuple[str, str]] = {}
+    for edge, conn, parts in [(e, e.dst_conn, inputs) for e in state.in_edges(node)] + [
+        (e, e.src_conn, outputs) for e in state.out_edges(node)
+    ]:
+        if conn is None:
+            continue
+        if edge.data.data not in names:
+            reals.add(conn)
+        elif edge.data.subset.num_elements() != 1:
+            if parts is outputs:
+                raise Refused(f"the complex output window {conn!r} of {node.label!r}")
+            windows.add(conn)
+        else:
+            parts[conn] = (fresh_connector(f"{conn}_re", taken), fresh_connector(f"{conn}_im", taken))
+    code = TaskletRewrite(inputs, windows, outputs, reals).rewrite(node.code.as_string)
+    return code, windows, inputs, outputs
+
+
+def plan_product(sdfg: SDFG, node: nodes.LibraryNode, state: SDFGState, names: OrderedSet) -> None:
+    edges = {e.dst_conn: e for e in state.in_edges(node)} | {e.src_conn: e for e in state.out_edges(node)}
+    operands = [edges.get(conn) for conn in ("_a", "_b", "_c")]
+    if any(e is None or e.data.data not in names for e in operands):
+        raise Refused(f"{node.label!r} mixes complex and real operands")
+    if any(len([s for s in e.data.subset.size() if s != 1]) != 2 for e in operands):
+        raise Refused(f"{node.label!r} is no product of two matrices")
+    if any(complex(v).imag != 0 for v in (node.alpha, node.beta)):
+        raise Refused(f"{node.label!r} has a complex alpha or beta")
+    if set(node.in_connectors) - {"_a", "_b", "_cin", "_c"} or edges["_c"].data.wcr is not None:
+        raise Refused(f"{node.label!r} takes runtime coefficients or accumulates")
+
+
+def pair_descriptor(desc: data.Data) -> data.Array:
+    """``desc`` with float components along a new trailing dimension of 2."""
+    real = COMPONENT_TYPES[desc.dtype]
+    if isinstance(desc, data.Scalar):
+        return data.Array(
+            real, (2,), transient=desc.transient, storage=desc.storage, lifetime=desc.lifetime, debuginfo=desc.debuginfo
+        )
+    pair = copy.deepcopy(desc)
+    pair.dtype = real
+    pair.set_shape(
+        (*desc.shape, 2),
+        strides=(*(stride * 2 for stride in desc.strides), 1),
+        total_size=desc.total_size * 2,
+        offset=(*desc.offset, 0),
+    )
+    pair.start_offset = desc.start_offset * 2
+    return pair
+
+
+def with_part(subset: subsets.Subset, part: int | None, scalar: bool = False) -> subsets.Range:
+    """``subset`` extended by the trailing component dimension: both components, or the one ``part``. The index of a
+    scalar, which becomes the pair itself, is dropped."""
+    ranges = [] if scalar else list(subset.ranges)
+    ranges.append((0, 1, 1) if part is None else (part, part, 1))
+    return subsets.Range(ranges)
+
+
+def widen_memlets(sdfg: SDFG, state: SDFGState, names: OrderedSet) -> None:
+    """Every memlet on a complex container takes both components; run before the descriptors change."""
+    for edge in state.edges():
+        memlet = edge.data
+        if memlet.data not in names:
+            continue
+        memlet.subset = with_part(memlet.subset, None, isinstance(sdfg.arrays[memlet.data], data.Scalar))
+        if memlet.other_subset is not None:
+            path = state.memlet_path(edge)
+            ends = [path[0].src, path[-1].dst]
+            other = ends[1] if isinstance(ends[0], nodes.AccessNode) and ends[0].data == memlet.data else ends[0]
+            if isinstance(other, nodes.AccessNode) and other.data in names:
+                scalar = isinstance(sdfg.arrays[other.data], data.Scalar)
+                memlet.other_subset = with_part(memlet.other_subset, None, scalar)
+        for end in (edge.src, edge.dst):
+            # A copy naming the other container leaves a scalar end implicit; a pair end is the whole pair
+            if isinstance(end, nodes.AccessNode) and end.data != memlet.data and end.data in names:
+                if memlet.other_subset is None and isinstance(sdfg.arrays[end.data], data.Scalar):
+                    memlet.other_subset = subsets.Range([(0, 1, 1)])
+        memlet.volume = memlet.volume * 2
+
+
+def lower_tasklet(
+    state: SDFGState,
+    node: nodes.Tasklet,
+    code: str,
+    windows: OrderedSet,
+    inputs: dict[str, tuple[str, str]],
+    outputs: dict[str, tuple[str, str]],
+) -> None:
+    """Give ``node`` its float body; each complex element connector becomes one connector and edge per component."""
+    node.code = nodes.CodeBlock(code, dtypes.Language.Python)
+    for edge in state.in_edges(node):
+        if edge.dst_conn in windows:
+            node.in_connectors[edge.dst_conn] = dtypes.pointer(edge_component_type(state, edge))
+    used = names_in(ast.parse(code))
+    for edge in [e for e in state.in_edges(node) if e.dst_conn in inputs]:
+        node.remove_in_connector(edge.dst_conn)
+        for part, conn in enumerate(inputs[edge.dst_conn]):
+            # A component the body does not read is not connected; the real one stays if neither is read
+            if conn not in used and (part == 1 or inputs[edge.dst_conn][1] in used):
+                continue
+            node.add_in_connector(conn, edge_component_type(state, edge))
+            state.add_edge(edge.src, edge.src_conn, node, conn, component_memlet(edge.data, part))
+        state.remove_edge(edge)
+    for edge in [e for e in state.out_edges(node) if e.src_conn in outputs]:
+        node.remove_out_connector(edge.src_conn)
+        path = state.memlet_path(edge)
+        for part, conn in enumerate(outputs[edge.src_conn]):
+            node.add_out_connector(conn, edge_component_type(state, edge))
+            write_component(state, node, conn, path, part)
+        remove_path(state, path)
+
+
+def write_component(state: SDFGState, node: nodes.Tasklet, conn: str, path: list, part: int) -> None:
+    """Write the component ``part`` from ``conn`` along ``path``, through scope exit connectors of its own: the scope
+    passes take one edge per exit connector."""
+    src, src_conn = node, conn
+    for hop in path:
+        dst, dst_conn = hop.dst, hop.dst_conn
+        if isinstance(dst, nodes.ExitNode):
+            base = fresh_connector(f"{dst_conn[3:]}_{('re', 'im')[part]}", OrderedSet(dst.out_connectors))
+            dst.add_in_connector(f"IN_{base}")
+            dst.add_out_connector(f"OUT_{base}")
+            dst_conn = f"IN_{base}"
+        state.add_edge(src, src_conn, dst, dst_conn, component_memlet(hop.data, part))
+        src, src_conn = dst, (f"OUT_{base}" if isinstance(dst, nodes.ExitNode) else None)
+
+
+def remove_path(state: SDFGState, path: list) -> None:
+    """Remove the write along ``path``, and each scope exit connector no other write uses any more."""
+    state.remove_edge(path[0])
+    for hop in path[1:]:
+        if list(state.in_edges_by_connector(hop.src, f"IN_{hop.src_conn[4:]}")):
+            return
+        state.remove_edge(hop)
+        hop.src.remove_in_connector(f"IN_{hop.src_conn[4:]}")
+        hop.src.remove_out_connector(hop.src_conn)
+
+
+def edge_component_type(state: SDFGState, edge) -> dtypes.typeclass:
+    return state.sdfg.arrays[edge.data.data].dtype
+
+
+def lower_product(state: SDFGState, node: nodes.LibraryNode) -> None:
+    """``C = alpha * A @ B + beta * C`` over pairs as four real products: ``Cr = alpha*Ar@Br - alpha*Ai@Bi
+    (+ beta*Cr)`` and ``Ci = alpha*Ar@Bi + alpha*Ai@Br (+ beta*Ci)``, the first product of each into a transient."""
+    sdfg = state.sdfg
+    edges = {e.dst_conn: e for e in state.in_edges(node)}
+    cin = next((e for e in state.in_edges(node) if e.dst_conn in ("_cin", "_c")), None)
+    out = next(e for e in state.out_edges(node) if e.src_conn == "_c")
+    desc = sdfg.arrays[out.data.data]
+    shape = [size for size in out.data.subset.size()[:-1] if size != 1]
+    alpha, beta = complex(node.alpha).real, complex(node.beta).real
+    ordering = [e for e in state.in_edges(node) if e.data.is_empty()]
+    for part, terms in ((0, ((0, 0, alpha), (1, 1, -alpha))), (1, ((0, 1, alpha), (1, 0, alpha)))):
+        name, partial = sdfg.add_transient(
+            f"{node.label}_{('re', 'im')[part]}", shape, desc.dtype, storage=desc.storage, find_new_name=True
+        )
+        staged = state.add_access(name)
+        for index, (a_part, b_part, scale) in enumerate(terms):
+            source = cin if index == 0 else None
+            gemm = Gemm(
+                f"{node.label}_{('re', 'im')[part]}{index}",
+                alpha=scale,
+                beta=(beta if source is not None else 0.0) if index == 0 else 1.0,
+                cin=index == 1 or source is not None,
+                transA=node.transA,
+                transB=node.transB,
+            )
+            gemm.schedule = node.schedule
+            state.add_node(gemm)
+            for conn, edge, which in (("_a", edges["_a"], a_part), ("_b", edges["_b"], b_part)):
+                state.add_edge(edge.src, edge.src_conn, gemm, conn, component_memlet(edge.data, which))
+            if index == 1:
+                state.add_edge(staged, None, gemm, "_c", Memlet.from_array(name, partial))
+                state.add_edge(gemm, "_c", out.dst, out.dst_conn, component_memlet(out.data, part))
+            else:
+                if source is not None:
+                    state.add_edge(source.src, source.src_conn, gemm, "_c", component_memlet(source.data, part))
+                state.add_edge(gemm, "_c", staged, None, Memlet.from_array(name, partial))
+            for edge in ordering:
+                state.add_edge(edge.src, edge.src_conn, gemm, None, Memlet())
+    # The products take over every edge
+    state.detach_node(node)
+
+
+def component_memlet(memlet: Memlet, part: int) -> Memlet:
+    """``memlet``, which takes both components, narrowed to the component ``part``."""
+    narrowed = copy.deepcopy(memlet)
+    narrowed.subset = with_part(subsets.Range(memlet.subset.ranges[:-1]), part)
+    narrowed.other_subset = None
+    narrowed.volume = narrowed.subset.num_elements()
+    return narrowed
+
+
+@transformation.explicit_cf_compatible
+class ComplexToRealPairs(ppl.Pass):
+    """Store every complex container as float pairs along a trailing dimension of 2 and rewrite the code on it.
+
+    Refuses, with a warning naming the cause, any SDFG with a complex operation it has no float form for; such an
+    SDFG is left unchanged. Returns the names of the converted top-level containers, or ``None``.
+    """
+
+    CATEGORY: str = "Lowering"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict) -> OrderedSet | None:
+        if not any(complex_containers(nested) for nested in sdfg.all_sdfgs_recursive()):
+            return None
+        try:
+            changes = plan(sdfg)
+        except Refused as refusal:
+            warnings.warn(f"ComplexToRealPairs: {sdfg.name} left complex: no float form for {refusal}")
+            return None
+        scalars = {
+            (nested, name): isinstance(nested.arrays[name], data.Scalar) and nested.arrays[name].transient
+            for nested, names in changes.containers.items()
+            for name in names
+        }
+        for nested, names in changes.containers.items():
+            for state in nested.states():
+                widen_memlets(nested, state, names)
+            for name in names:
+                nested.arrays[name] = pair_descriptor(nested.arrays[name])
+        for node, state, code, windows, inputs, outputs in changes.tasklets:
+            lower_tasklet(state, node, code, windows, inputs, outputs)
+        for node, state in changes.products:
+            lower_product(state, node)
+        # One tasklet per output, so each computes one component; the vectorizer splits them into operations
+        SplitTasklets(split_operations=False).apply_pass(sdfg, {})
+        # A tile kernel holds a register as one value: each complex scalar's pair becomes two scalars where it can
+        for nested, names in changes.containers.items():
+            for name in names:
+                if scalars[nested, name]:
+                    split_constant_indexed_buffer(nested, name, scopes=True)
+        return OrderedSet(changes.containers[sdfg]) or None

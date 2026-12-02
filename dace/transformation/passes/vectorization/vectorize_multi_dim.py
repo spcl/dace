@@ -69,6 +69,7 @@ from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import (
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeStridedMaps
 from dace.transformation.passes.canonicalize.pipeline import disable_openmp_sections
+from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
 from dace.transformation.passes.eliminate_branches import EliminateBranches
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
 from dace.transformation.passes.length_one_array_scalar_conversion import (
@@ -1523,6 +1524,9 @@ class VectorizeGPUMultiDim(VectorizeMultiDim):
         self._requested = config
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
+        if self._requested.tile_programs:
+            # A tile DSL has no complex type: complex data becomes float pairs before the tasklets are split
+            ComplexToRealPairs().apply_pass(sdfg, pipeline_results)
         # Under the thread-block lowering the iteration of a block tile's map is a whole thread block, every thread
         # of which would reduce into the map's output, and a map inside a kernel runs on threads the kernel's own map
         # already took: an SDFG with either keeps one thread's register tiles. One program per tile does neither

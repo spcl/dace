@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import copy
 import dataclasses
@@ -105,6 +105,9 @@ class ASTSplitter:
             return t
 
         elif isinstance(node, ast.UnaryOp):
+            if isinstance(node.operand, ast.Constant) and isinstance(node.op, (ast.USub, ast.UAdd)):
+                # A signed literal is one value, not an operation: as a statement it is a tasklet reading nothing
+                return ast.unparse(node)
             op = self.visit(node.operand)
             t = self.temp()
             ops = {ast.USub: "-", ast.UAdd: "+", ast.Not: "not ", ast.Invert: "~"}
@@ -642,12 +645,14 @@ def reads_output(by_conn: dict[str, OutputPlan], consumer: str, producer: str) -
     return False
 
 
-def same_array_writes_are_ordered(plans: list[OutputPlan], out_edges: dict[str, Any]) -> bool:
-    """Two writes to one array keep their order only if the later output reads the earlier one."""
+def same_array_writes_are_ordered(plans: list[OutputPlan], out_edges: dict[str, Any], facts: symbolic.Facts) -> bool:
+    """Two writes to overlapping elements of one array keep their order only if the later output reads the earlier."""
     by_conn = {plan.out_conn: plan for plan in plans}
     for first, second in itertools.combinations(plans, 2):
-        same_array = out_edges[first.out_conn].data.data == out_edges[second.out_conn].data.data
-        if same_array and not reads_output(by_conn, second.out_conn, first.out_conn):
+        write = out_edges[first.out_conn]
+        if overlaps_a_read(write, [out_edges[second.out_conn]], facts) and not reads_output(
+            by_conn, second.out_conn, first.out_conn
+        ):
             return False
     return True
 
@@ -702,12 +707,11 @@ def plan_output_split(
     if any(edge.data.data in symbol_lifted_data for edge in out_edges.values()):
         return None
     plans = {output: plan_output(tasklet, body, output, in_edges) for output in tasklet.out_connectors}
-    if None in plans.values() or writes_stay_whole(
-        plans, in_edges, out_edges, SymbolResolver().facts_at(state, tasklet)
-    ):
+    facts = SymbolResolver().facts_at(state, tasklet)
+    if None in plans.values() or writes_stay_whole(plans, in_edges, out_edges, facts):
         return None
     ordered = emission_order(tasklet, plans)
-    if not same_array_writes_are_ordered(ordered, out_edges):
+    if not same_array_writes_are_ordered(ordered, out_edges, facts):
         return None
     return ordered
 
@@ -781,7 +785,8 @@ def emit_output_split(tasklet: dace.nodes.Tasklet, state: dace.SDFGState, plans:
     ordering_out = [edge for edge in state.out_edges(tasklet) if edge.src_conn is None]
     scope_entry = state.entry_node(tasklet)
     read_outputs = OrderedSet(name for plan in plans for name in plan.cross_reads)
-    state.remove_node(tasklet)
+    # The split tasklets take over every edge, so no ordering edge is left to keep
+    state.detach_node(tasklet)
     produced: dict[str, dace.nodes.AccessNode] = {}
     emitted: list[dace.nodes.Tasklet] = []
     for plan in plans:
@@ -1162,7 +1167,10 @@ class SplitTasklets(ppl.Pass):
             available_symbols = OrderedSet(str(s) for s in state.symbols_defined_at(tasklet))
             available_symbols |= OrderedSet(str(s) for s in sdfg.symbols.keys())
             available_symbols |= OrderedSet(tasklet.free_symbols)
-            state.remove_node(tasklet)
+            # The split tasklets take over the edges; the ordering edges move to the first and last of them below
+            ordering_in = [e for e in tasklet_in_edges if e.dst_conn is None and e.data.is_empty()]
+            ordering_out = [e for e in tasklet_output_edges if e.src_conn is None and e.data.is_empty()]
+            state.detach_node(tasklet)
             # Variables assigned by a comparison / boolean SSA statement hold a bool;
             # their split transient must be typed bool (mask / ITE-cond contract), not
             # the numeric ``input_type``.
@@ -1302,6 +1310,12 @@ class SplitTasklets(ppl.Pass):
                         None,
                         dace.memlet.Memlet.from_array(dataname=array_name, datadesc=state.sdfg.arrays[array_name]),
                     )
+
+            for edge in ordering_in:
+                if not any(e.src is edge.src for e in state.in_edges(added_tasklets[0])):
+                    state.add_edge(edge.src, edge.src_conn, added_tasklets[0], None, dace.memlet.Memlet(None))
+            for edge in ordering_out:
+                state.add_edge(added_tasklets[-1], None, edge.dst, edge.dst_conn, dace.memlet.Memlet(None))
 
             # Anchor every sub-tasklet that ended up with NO incoming edge into the
             # original scope. A symbol-only SSA statement (``__t1 = double(N)``) has no
