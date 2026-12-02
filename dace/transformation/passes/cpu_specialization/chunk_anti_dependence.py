@@ -429,13 +429,18 @@ class ChunkAntiDependence(ppl.Pass):
     def _copy_trailing_row(seam: SDFGState, arr: str, buf: str, lo, hi, offset, last_row) -> None:
         """Copy the ``offset`` cells after ``hi``, the read no chunk boundary lands on, into seam row ``last_row``. Cell
         ``hi + 1 + m`` is read by iteration ``hi + 1 + m - offset``, so only the cells of iterations at or past ``lo``
-        are copied: a range shorter than ``offset`` (none at all when ``hi < lo``) reads fewer, and the rest lie
-        outside the array. A map spells the possibly empty range."""
-        if isinstance(offset, int) and symbolic.provably_le(
-            as_expr(lo), as_expr(hi), symbolic.contract_facts(as_expr(lo), as_expr(hi))
-        ):
+        are copied: a range shorter than ``offset`` (none at all when ``hi < lo``) reads fewer, and the rest may lie
+        outside the array. A map spells the possibly empty range unless the cells provably lie in the array."""
+        first_cell, last_cell = as_expr(hi) + 1, as_expr(hi) + offset
+        facts = seam.sdfg.facts()
+        runs = symbolic.provably_le(as_expr(lo), as_expr(hi), symbolic.contract_facts(as_expr(lo), as_expr(hi)))
+        in_bounds = symbolic.provably_le(0, first_cell, facts) and symbolic.provably_le(
+            last_cell, as_expr(seam.sdfg.arrays[arr].shape[0]) - 1, facts
+        )
+        if isinstance(offset, int) and (runs or in_bounds):
             # Cells ``hi + 1 .. hi + offset`` are the reads of the last ``offset`` iterations, in bounds whenever the
-            # loop provably runs at least once: one copy, no map.
+            # loop provably runs at least once or the facts place them in the array (a positive extent): one copy,
+            # no map. Cells an empty or short loop does not read land in seam slots nothing reads.
             row = [(last_row, last_row, 1)] + ([(0, offset - 1, 1)] if offset != 1 else [])
             trailing = Memlet(
                 data=arr, subset=subsets.Range([(hi + 1, hi + offset, 1)]), other_subset=subsets.Range(row)
