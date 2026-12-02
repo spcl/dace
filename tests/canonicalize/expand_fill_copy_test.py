@@ -202,6 +202,23 @@ def test_a_copy_edge_becomes_a_map_and_a_one_element_copy_stays():
     assert c[0] == x[0]
 
 
+@dace.program
+def returns_its_argument(a: dace.float64[N], b: dace.float64[N]):
+    b[:] = a * 2.0
+    return b
+
+
+def test_a_returned_argument_stays_a_copy_edge_the_entry_can_drop():
+    """``return b`` copies an argument into ``__return``: a map there would pay for what the entry signature drops."""
+    sdfg = returns_its_argument.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    written = [(state, node) for node, state in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.AccessNode)]
+    returned = [(s, n) for s, n in written if n.data == "__return"]
+    assert returned, "the program no longer returns a copy; the test is vacuous"
+    for state, node in returned:
+        assert [type(e.src) for e in state.in_edges(node)] == [dace.nodes.AccessNode], "a map writes __return"
+
+
 if __name__ == "__main__":
     test_fill_expands_and_fuses_with_its_reader()
     test_copy_expands_and_fuses_producer_and_consumer()
@@ -209,3 +226,4 @@ if __name__ == "__main__":
     test_fill_inside_a_parallel_map_becomes_a_map()
     test_a_per_level_accumulator_fuses_into_one_map_per_level()
     test_a_copy_edge_becomes_a_map_and_a_one_element_copy_stays()
+    test_a_returned_argument_stays_a_copy_edge_the_entry_can_drop()

@@ -50,11 +50,16 @@ def only_read_by(sdfg: SDFG, edge: MultiConnectorEdge) -> bool:
 def copy_edge_to_lift(state: SDFGState, edge: MultiConnectorEdge) -> bool:
     """Whether the access-node copy ``edge`` becomes a copy library node that :func:`expands_to_map`: more than one
     element, between two arrays (no view) of one storage and of one rank once collapsed, out of data more than this
-    copy reads."""
+    copy reads, and not an argument returned whole."""
     if not isinstance(edge.src, nodes.AccessNode) or not isinstance(edge.dst, nodes.AccessNode):
         return False
     memlet = edge.data
     if memlet.is_empty() or memlet.wcr is not None or memlet.dynamic:
+        return False
+    from dace.codegen.cpf import is_return_name  # Avoid import loop
+
+    # A returned argument stays a copy edge: the entry drops it (no ``__return``), a map would pay for it
+    if is_return_name(edge.dst.data) and not state.sdfg.arrays[edge.src.data].transient:
         return False
     src, dst = state.sdfg.arrays[edge.src.data], state.sdfg.arrays[edge.dst.data]
     if type(src) is not data.Array or type(dst) is not data.Array or src.storage != dst.storage:
