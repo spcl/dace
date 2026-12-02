@@ -118,6 +118,7 @@ from dace.transformation.passes.canonicalize.select_same_element_stores import S
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
 from dace.transformation.passes.canonicalize.sink_last_only_scan_store import SinkLastOnlyScanStore
 from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFlatIterators
+from dace.transformation.passes.canonicalize.split_read_points import SplitReadPoints
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
@@ -1120,6 +1121,8 @@ def finish() -> Stages:
         # The terminal inlining and the folds above leave nests perfect that fusion saw imperfect (a selecting map
         # merged under its condition's prep)
         (FINISH, PatternApplyOnceEverywhere([MapCollapse()])),
+        # A row read at a few constant points computes each point alone, into its own temporary
+        (FINISH, SplitReadPoints()),
         # Collapsed, a nest writing whole rows nothing reads is one map whose row axis shrinks
         (FINISH, DeadRowElimination()),
         # A row cut to the one element read leaves a one-iteration map whose parameter still indexes the temporary
