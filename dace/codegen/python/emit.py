@@ -415,8 +415,12 @@ class Emitter:
             if not out_edges:
                 break
             for name, value in out_edges[0].data.assignments.items():
-                self.line(f"{name} = {self.code(sdfg, value)}")
+                self.assign(sdfg, name, value)
             block = out_edges[0].dst
+
+    def assign(self, sdfg: SDFG, name: str, value: str) -> None:
+        """The interstate assignment ``name = value``."""
+        self.line(f"{name} = {self.code(sdfg, value)}")
 
     def control_block(self, sdfg: SDFG, block: ControlFlowBlock) -> None:
         if isinstance(block, SDFGState):

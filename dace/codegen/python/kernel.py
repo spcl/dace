@@ -266,6 +266,13 @@ class KernelEmitter(Emitter):
         # A scalar is a value in a kernel; an interstate read of a global element is a load as in a tasklet body
         return self.accesses(sdfg, c_modulo(text))
 
+    def assign(self, sdfg: SDFG, name: str, value: str) -> None:
+        if name not in sdfg.symbols:
+            super().assign(sdfg, name, value)
+            return
+        # At the symbol's own type: a DSL fixes a loop-carried value's type at its first assignment
+        self.line(f"{name} = {self.dialect.cast(self.code(sdfg, value), sdfg.symbols[name])}")
+
     def accesses(self, sdfg: SDFG, code: str, windows: dict | None = None) -> str:
         """``code`` with its global elements read and written by the loads and stores of the dialect."""
         tree = KernelAccesses(sdfg, self.dialect, self.values, windows or {}).visit(ast.parse(code))
