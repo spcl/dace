@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 import dataclasses
 import itertools
@@ -1383,7 +1383,24 @@ def can_topologically_be_fused(
     if not dynamic_map_ranges_agree(graph, first_map_entry, second_map_entry):
         return None
 
+    # A kernel whose block splits into lanes would run the other kernel's body outside them, on every thread
+    if (
+        first_map_entry.map.schedule in dace.dtypes.GPU_KERNEL_SCHEDULES
+        and len({has_thread_block_maps(graph, entry) for entry in (first_map_entry, second_map_entry)}) > 1
+    ):
+        return None
+
     return param_repl
+
+
+def has_thread_block_maps(state: dace.SDFGState, entry: nodes.MapEntry) -> bool:
+    """Whether a thread-block map is nested in the scope of ``entry``, nested SDFGs included."""
+    return any(
+        inner.map.schedule
+        in (dace.dtypes.ScheduleType.GPU_ThreadBlock, dace.dtypes.ScheduleType.GPU_ThreadBlock_Dynamic)
+        for scope_state, inner in helpers.get_internal_scopes(state, entry)
+        if isinstance(inner, nodes.MapEntry)
+    )
 
 
 def dynamic_map_range_source(

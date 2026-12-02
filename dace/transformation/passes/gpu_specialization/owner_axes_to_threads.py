@@ -178,6 +178,9 @@ def reduce_across_block(state: SDFGState, kernel: nodes.MapEntry) -> bool:
         return False
     inner_exit = state.exit_node(inner[0])
     results = [e for e in state.in_edges(exit_node) if e.data.wcr is not None]
+    # Only the accumulations leave through the lanes: another output (the reduced operand stored too) would not
+    if any(e.data.wcr is None and not e.data.is_empty() for e in state.in_edges(exit_node)):
+        return False
     sdfg = state.sdfg
     for edge in results:
         acc = edge.src
@@ -216,7 +219,8 @@ def reduce_across_block(state: SDFGState, kernel: nodes.MapEntry) -> bool:
         written = copy.deepcopy(edge.data)
         written.wcr, written.wcr_nonatomic, written.dynamic = None, False, True
         state.remove_edge(edge)
-        state.add_edge(acc, None, tasklet, "__in", Memlet(data=acc.data, subset="0"))
+        # One element of as many dimensions as the accumulated subset (``single_elements``)
+        state.add_edge(acc, None, tasklet, "__in", Memlet.from_array(acc.data, sdfg.arrays[acc.data]))
         conn = edge.dst_conn.removeprefix("IN_")
         lanes_exit.add_in_connector(f"IN_{conn}")
         lanes_exit.add_out_connector(f"OUT_{conn}")
