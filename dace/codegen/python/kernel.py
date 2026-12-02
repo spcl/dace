@@ -256,9 +256,22 @@ class KernelEmitter(Emitter):
                 self.values.add(name)
         self.depth = self.dialect.body_depth
         # The registers of the map scope itself; a nested SDFG's states allocate their own
-        for name in sorted({n.data for n in state.scope_subgraph(entry).data_nodes()} - self.allocated):
-            if sdfg.arrays[name].transient:
-                self.allocate(name, sdfg.arrays[name])
+        scope_nodes = state.scope_subgraph(entry)
+        for name in sorted({n.data for n in scope_nodes.data_nodes()} - self.allocated):
+            desc = sdfg.arrays[name]
+            if not desc.transient:
+                continue
+            produced = any(
+                not e.data.is_empty()
+                for n in scope_nodes.data_nodes()
+                if n.data == name
+                for e in scope_nodes.in_edges(n)
+            )
+            if isinstance(desc, data.Scalar) and not produced and name not in self.values:
+                # Read by the scope and written by none of it: a value an earlier state of the host computed
+                self.values.add(name)
+            else:
+                self.allocate(name, desc)
         params = list(entry.map.params)
         for axis, (param, (begin, _, step)) in enumerate(zip(reversed(params), reversed(entry.map.range))):
             self.line(f"{param} = {expr(begin)} + {self.dialect.program_id(axis)} * {expr(step)}")

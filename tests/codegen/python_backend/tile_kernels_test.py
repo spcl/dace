@@ -752,6 +752,35 @@ def test_a_while_loop_in_a_kernel_is_a_while_with_its_test(dialect: str):
 
 
 @pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_kernel_takes_a_scalar_an_earlier_state_computed_by_value(dialect: str):
+    """The scalar is read from an access node inside the kernel scope that nothing in the kernel writes."""
+    import cupy
+
+    sdfg = dace.SDFG("host_scalar_in_kernel")
+    sdfg.add_array("a", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("out", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_scalar("alpha", dace.float64, transient=True, storage=dace.StorageType.Register)
+    first = sdfg.add_state()
+    produce = first.add_tasklet("produce", {}, {"o"}, "o = 3.0")
+    first.add_edge(produce, "o", first.add_access("alpha"), None, dace.Memlet("alpha[0]"))
+    state = sdfg.add_state_after(first)
+    entry, exit_node = state.add_map("scale", {"i": "0:8"}, schedule=dace.ScheduleType.GPU_Device)
+    tasklet = state.add_tasklet("scale", {"x", "s"}, {"o"}, "o = x * s")
+    state.add_memlet_path(state.add_access("a"), entry, tasklet, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    alpha = state.add_access("alpha")
+    state.add_nedge(entry, alpha, dace.Memlet())
+    state.add_edge(alpha, None, tasklet, "s", dace.Memlet("alpha[0]"))
+    state.add_memlet_path(tasklet, exit_node, state.add_access("out"), src_conn="o", memlet=dace.Memlet("out[i]"))
+    a = np.arange(8.0)
+    out = cupy.zeros(8)
+
+    with tile_backend(dialect):
+        sdfg.compile()(a=cupy.asarray(a), out=out)
+
+    assert np.array_equal(out.get(), 3.0 * a)
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
 def test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialect: str):
     """``j < i`` gives each lane its own trip count, so the map keeps no tile node and each program runs one row."""
     import cupy
@@ -1115,6 +1144,7 @@ if __name__ == "__main__":
         test_a_two_dim_expression_gather_reaches_every_dialect_as_tile_iotas(dialect)
         test_a_two_dim_tile_kernel_masks_an_extent_its_tiles_do_not_divide(dialect)
         test_a_gpu_map_without_tile_ops_runs_one_program_per_iteration(dialect)
+        test_a_kernel_takes_a_scalar_an_earlier_state_computed_by_value(dialect)
         test_a_while_loop_in_a_kernel_is_a_while_with_its_test(dialect)
         test_a_map_bounded_by_the_minimum_of_three_symbols_runs_every_iteration(dialect)
         test_a_scalar_kernel_tasklet_indexes_a_window_of_a_global_array(dialect)
