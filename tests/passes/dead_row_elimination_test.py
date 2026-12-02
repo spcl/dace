@@ -349,6 +349,56 @@ def test_a_collapsed_nest_runs_over_the_read_column_alone():
     assert np.allclose(b, a[:, 2] * 3)
 
 
+@dace.program
+def recurrence_feeds_a_dead_column(a: dace.float64[N], b: dace.float64[N]):
+    t = np.empty((N, 2))
+    t[0, 0] = a[0]
+    t[0, 1] = a[0]
+    for i in range(1, N):
+        t[i, 0] = t[i - 1, 0] + a[i]
+        t[i, 1] = t[i - 1, 1] * a[i]
+    b[:] = t[:, 0]
+
+
+@dace.program
+def recurrence_column_read_at_the_end(a: dace.float64[N], b: dace.float64[N], c: dace.float64[1]):
+    t = np.empty((N, 2))
+    t[0, 0] = a[0]
+    t[0, 1] = a[0]
+    for i in range(1, N):
+        t[i, 0] = t[i - 1, 0] + a[i]
+        t[i, 1] = t[i - 1, 1] * a[i]
+    b[:] = t[:, 0]
+    c[0] = t[N - 1, 1]
+
+
+def test_a_column_only_its_own_recurrence_reads_goes():
+    """Reproducer: ``t[i, 1] = t[i - 1, 1] * a[i]`` reads only itself, yet its read (at the loop variable, which the
+    pass took for undecidable on every axis) kept column 1 live."""
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = recurrence_feeds_a_dead_column.to_sdfg()
+    canonicalize(sdfg)
+    assert not any("*" in code for code in tasklet_codes(sdfg)), tasklet_codes(sdfg)
+    a = np.random.default_rng(0).random(6) + 0.5
+    b = np.zeros(6)
+    sdfg(a=a, b=b, N=6)
+    assert np.allclose(b, np.cumsum(a))
+
+
+def test_a_recurrence_column_read_after_the_loop_stays():
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    sdfg = recurrence_column_read_at_the_end.to_sdfg()
+    canonicalize(sdfg)
+    a = np.random.default_rng(0).random(6) + 0.5
+    b = np.zeros(6)
+    c = np.zeros(1)
+    sdfg(a=a, b=b, c=c, N=6)
+    assert np.allclose(b, np.cumsum(a))
+    assert np.allclose(c[0], np.prod(a))
+
+
 if __name__ == "__main__":
     test_a_dump_row_nobody_reads_loses_its_fill_and_its_stores()
     test_a_dump_row_that_is_read_keeps_its_writes()
@@ -364,3 +414,5 @@ if __name__ == "__main__":
     test_a_dead_column_a_nested_branch_stores_goes()
     test_a_column_the_nest_reads_keeps_its_stores()
     test_a_collapsed_nest_runs_over_the_read_column_alone()
+    test_a_column_only_its_own_recurrence_reads_goes()
+    test_a_recurrence_column_read_after_the_loop_stays()

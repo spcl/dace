@@ -8,7 +8,9 @@ range-private copy spans from the thread's own rows to row ``n``, and no write o
 rows of its own iteration.
 
 The live rows of a transient along one axis are the hull ``[lo, hi]`` of that axis over every subset read out of its
-access nodes; a write-conflict-resolved store reads only the element it updates, which no one else sees through it.
+access nodes; a write-conflict-resolved store reads only the element it updates, which no one else sees through it. A
+read whose tasklet writes the array alone (a recurrence ``t[i + 1, 1] = t[i, 1] * a[i]``) counts only once the rows
+it feeds are live, so a column that only feeds itself is dead.
 Where ``[lo, hi]`` lies strictly inside the axis's extent:
 
 * a write whose rows all lie outside ``[lo, hi]`` (the dump row's fill) is removed;
@@ -84,9 +86,28 @@ def hull(rows: Rows, begin: Any, end: Any, facts: symbolic.Facts) -> Rows | None
     return None if lo is None or hi is None else (lo, hi)
 
 
-def read_subsets(sdfg: SDFG, name: str, bound: set[str]) -> list[subsets.Range] | None:
-    """Every subset of ``name`` read in ``sdfg``'s dataflow, or ``None`` where one is not a range over symbols no
-    scope rebinds, control flow reads ``name`` or a view binds it."""
+def self_feeds(state: SDFGState, edge: Any, name: str) -> list[subsets.Range] | None:
+    """The subsets of ``name`` a read ``edge`` feeds when its reader is a tasklet that writes ``name`` alone, directly
+    and without WCR (``t[i + 1, 1] = t[i, 1] * a[i]``); ``None`` when the read feeds anything else."""
+    reader = edge.dst
+    if not isinstance(reader, nodes.Tasklet) or reader.has_side_effects(state.sdfg):
+        return None
+    fed = []
+    for out in state.out_edges(reader):
+        if out.data.is_empty():
+            continue
+        if out.data.wcr is not None or not isinstance(out.dst, nodes.AccessNode) or out.dst.data != name:
+            return None
+        subset = out.data.get_dst_subset(out, state)
+        if not isinstance(subset, subsets.Range):
+            return None
+        fed.append(subset)
+    return fed or None
+
+
+def read_subsets(sdfg: SDFG, name: str) -> list[tuple[subsets.Range, list[subsets.Range] | None]] | None:
+    """Every subset of ``name`` read in ``sdfg``'s dataflow, each with the subsets of ``name`` alone it feeds
+    (:func:`self_feeds`), or ``None`` where a read is not a range, control flow reads ``name`` or a view binds it."""
     if any(name in control_reads(region) for region in sdfg.all_control_flow_regions()):
         return None
     found = []
@@ -101,23 +122,66 @@ def read_subsets(sdfg: SDFG, name: str, bound: set[str]) -> list[subsets.Range] 
                 if edge.data.is_empty():
                     continue
                 subset = edge.data.get_src_subset(edge, state)
-                if not isinstance(subset, subsets.Range) or {str(s) for s in subset.free_symbols} & bound:
+                if not isinstance(subset, subsets.Range):
                     return None
-                found.append(subset)
+                found.append((subset, self_feeds(state, edge, name)))
     return found
 
 
+def axis_rows(
+    reads: list[tuple[subsets.Range, list[subsets.Range] | None]], axis: int, bound: set[str], facts: symbolic.Facts
+) -> Rows | None:
+    """The live rows of one axis: the hull of the reads that feed anything but the array itself, grown by each read
+    that feeds the array at rows that may be live, to a fixed point; ``None`` when a needed read's rows are not
+    decidable (a symbol some scope rebinds) or nothing outside the array reads it."""
+
+    def rows_of(subset: subsets.Range) -> Rows | None:
+        begin, end = subset[axis][0], subset[axis][1]
+        names = {str(s) for b in (begin, end) for s in symbolic.pystr_to_symbolic(str(b)).free_symbols}
+        return None if names & bound else (begin, end)
+
+    rows: Rows | None = None
+    pending = []
+    for subset, fed in reads:
+        if fed is not None:
+            pending.append((subset, fed))
+            continue
+        here = rows_of(subset)
+        if here is None:
+            return None
+        rows = here if rows is None else hull(rows, here[0], here[1], facts)
+        if rows is None:
+            return None
+    if rows is None:
+        return None
+    grown = True
+    while grown and pending:
+        grown = False
+        for item in list(pending):
+            subset, fed = item
+            if all(outside(f[axis][0], f[axis][1], rows, facts) for f in fed):
+                continue
+            here = rows_of(subset)
+            if here is None:
+                return None
+            rows = hull(rows, here[0], here[1], facts)
+            if rows is None:
+                return None
+            pending.remove(item)
+            grown = True
+    return rows
+
+
 def live_rows(sdfg: SDFG, name: str, bound: set[str]) -> tuple[int, Rows] | None:
-    """The first axis of ``name`` whose read hull lies strictly inside its extent, with that hull; else ``None``."""
+    """The first axis of ``name`` whose live rows (:func:`axis_rows`) lie strictly inside its extent, with them; else
+    ``None``."""
     desc = sdfg.arrays[name]
     facts = sdfg.facts()
-    reads = read_subsets(sdfg, name, bound)
+    reads = read_subsets(sdfg, name)
     if not reads:
         return None
     for axis, extent in enumerate(desc.shape):
-        rows: Rows | None = (reads[0][axis][0], reads[0][axis][1])
-        for subset in reads[1:]:
-            rows = hull(rows, subset[axis][0], subset[axis][1], facts) if rows is not None else None
+        rows = axis_rows(reads, axis, bound, facts)
         if rows is not None and inside(rows, extent, facts):
             return axis, rows
     return None
