@@ -5,6 +5,7 @@ The loop comments are the audited facts; the header restates them per loop and a
 two cannot disagree. It names each loop by its counter in the rendered code.
 """
 
+import functools
 import re
 from dataclasses import dataclass
 
@@ -131,13 +132,21 @@ def loops_of(code: str) -> list[Loop]:
 
 
 def supplied(function: str) -> bool:
-    """Whether ``function`` is code the renderer supplies, whose loops no pass classes: a ``cpf_`` helper, a runtime
-    definition it inlines (``find_first_index``) or a tile function (``tile_binop_f64x8_add_scalar``)."""
+    """Whether ``function`` is code the renderer supplies, whose loops no pass classes: a ``cpf_`` helper, a function
+    of a runtime definition it inlines (``find_first_index``, ``ttranspose_run``) or a tile function
+    (``tile_binop_f64x8_add_scalar``)."""
     return (
         function.startswith("cpf_")
-        or function in INLINE_DEFINITIONS
+        or function in inlined_functions()
         or tile_functions.TileFunction.parse(function) is not None
     )
+
+
+@functools.lru_cache(maxsize=1, typed=True)
+def inlined_functions() -> frozenset[str]:
+    """The functions the runtime definitions CPF inlines (:data:`INLINE_DEFINITIONS`) define."""
+    heads = (FUNCTION_HEAD.match(line) for text in INLINE_DEFINITIONS.values() for line in text.splitlines())
+    return frozenset(function_of(head) for head in heads if head is not None)
 
 
 class Names:

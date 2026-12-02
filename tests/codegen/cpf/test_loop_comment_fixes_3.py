@@ -149,7 +149,8 @@ def test_a_range_privatized_2d_map_says_it_runs_as_one_loop():
 def test_the_runtime_search_helper_has_no_unanalyzed_program_loops():
     """TSVC s481 (C++): the early-exit search ``find_first_index``, a runtime helper CPF inlines, had its
     ``#pragma omp parallel for`` chunk loop and its ``omp simd`` loop commented ``unknown -- not analyzed for
-    dependences``, as if a pass had skipped a program loop; so had the lane loop of every scalar tile function."""
+    dependences``, as if a pass had skipped a program loop; so had the lane loop of every scalar tile function,
+    and the tensor transpose's loops, which the header listed as open."""
     helper = cpf_lowering.INLINE_DEFINITIONS["find_first_index"]
     commented = cpf_summary.comment_every_loop(helper)
     assert "not analyzed" not in commented, commented
@@ -159,6 +160,12 @@ def test_the_runtime_search_helper_has_no_unanalyzed_program_loops():
     tile = tile_functions.definition("tile_binop_f64x8_add_scalar")[0]
     commented = cpf_summary.comment_every_loop(tile)
     assert "// parallel -- implementation loop of function tile_binop_f64x8_add_scalar: vectorized" in commented
+    assert loop_comment_check.check(commented) == []
+    # The tensor transpose a C++ unit carries whole: its loops are no open program loops for the header to count
+    transpose = cpf_lowering.INLINE_DEFINITIONS["ttranspose"]
+    commented = cpf_summary.comment_every_loop(transpose)
+    assert "not analyzed" not in commented, commented
+    assert cpf_summary.loops_of(commented) == [], cpf_summary.loops_of(commented)
     assert loop_comment_check.check(commented) == []
 
 
