@@ -7,7 +7,6 @@ offloads. Numerical agreement with numpy stays in ``tests/npbench``, behind ``-m
 
 import importlib
 import pathlib
-from types import ModuleType
 
 import pytest
 
@@ -22,21 +21,11 @@ NPBENCH_ROOT = REPO_ROOT / "tests" / "npbench"
 PROGRAM_SUFFIX = "_kernel"
 
 
-def load_module(path: pathlib.Path) -> ModuleType | None:
-    """Import one npbench test module, or None if it will not import."""
-    try:
-        return importlib.import_module(".".join(path.relative_to(REPO_ROOT).with_suffix("").parts))
-    except Exception:
-        return None
-
-
 def npbench_programs() -> dict[str, dace.frontend.python.parser.DaceProgram]:
     """Every ``@dace.program`` under ``tests/npbench``, also the ones whose own GPU test is disabled upstream."""
     found = {}
     for path in sorted(NPBENCH_ROOT.rglob("*_test.py")):
-        module = load_module(path)
-        if module is None:
-            continue
+        module = importlib.import_module(".".join(path.relative_to(REPO_ROOT).with_suffix("").parts))
         for attr in sorted(module.__dict__):
             if not attr.endswith(PROGRAM_SUFFIX):
                 continue

@@ -1,8 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A table filled once with literals and read by kernels becomes an SDFG constant, so no copy ships it down.
-
-The shape of CloudSC's ``imelt[0:5] = 2, 3, 4, 3, -99``. A constant is declared on both sides.
-"""
+"""Offloading a table that FoldConstantTables made an SDFG constant: no copy ships it down, and both sides
+declare it."""
 
 import sys
 
@@ -12,6 +10,7 @@ import pytest
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes import FoldConstantTables
 from dace.transformation.passes.offloading import OffloadToAccelerator
 
 N = 16
@@ -68,7 +67,7 @@ def fill_then_kernel(host_read: str | None = None, looped: bool = False, scalar_
 
 def offloaded(**options) -> dace.SDFG:
     sdfg = fill_then_kernel(**options)
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([FoldConstantTables(), OffloadToAccelerator()]).apply_pass(sdfg, {})
     sdfg.validate()
     return sdfg
 
