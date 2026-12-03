@@ -392,6 +392,35 @@ def test_a_scalar_kernel_takes_the_minimum_into_global_memory_atomically():
     assert np.array_equal(out.get(), np.minimum(vals[:8], vals[8:]))
 
 
+def row_copied_out_of_a_kernel_sdfg() -> dace.SDFG:
+    """Each program copies its row of ``a`` into a row of its own, and that row into ``out[i]``."""
+    sdfg = dace.SDFG("row_copied_out_of_a_kernel")
+    sdfg.add_symbol("N", dace.int32)
+    for name in ("a", "out"):
+        sdfg.add_array(name, [4, "N"], dace.int64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_transient("row", [1, "N"], dace.int64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("rows", {"i": "0:4"}, schedule=dace.ScheduleType.GPU_Device)
+    row = state.add_access("row")
+    state.add_memlet_path(state.add_read("a"), entry, row, memlet=dace.Memlet("a[i, 0:N] -> [0, 0:N]"))
+    state.add_memlet_path(row, exit_, state.add_write("out"), memlet=dace.Memlet("[0, 0:N] -> out[i, 0:N]"))
+    return sdfg
+
+
+# Reproducer (bdf_newton_krylov, Triton): "a tile kernel copies the global array '__map_fusion_res_u_0' into
+# 'res_u_0'"; a row a program holds was copied out whole
+def test_a_row_a_program_holds_is_copied_out_element_by_element():
+    import cupy
+
+    a = np.arange(32, dtype=np.int64).reshape(4, 8)
+    out = cupy.zeros((4, 8), np.int64)
+
+    with tile_backend("triton"):
+        row_copied_out_of_a_kernel_sdfg().compile()(a=cupy.asarray(a), out=out, N=8)
+
+    assert np.array_equal(out.get(), a)
+
+
 def same_kernel_in_two_loops_sdfg() -> dace.SDFG:
     """``for k in 0:2: out[j] = k`` then ``for t in 0:2: out2[j] = a[j] + t``: two maps with one label, each the
     first node of the only state of its loop body."""
@@ -1443,6 +1472,7 @@ def test_a_thread_lowered_kernel_keeps_the_nested_reduction_a_reduce_node():
 
 if __name__ == "__main__":
     test_a_scalar_kernel_takes_the_minimum_into_global_memory_atomically()
+    test_a_row_a_program_holds_is_copied_out_element_by_element()
     test_two_kernels_in_two_loop_bodies_take_two_names()
     test_a_kernel_inside_a_host_map_takes_the_host_map_parameter()
     test_a_register_a_sequential_map_indexes_in_a_kernel_is_one_scalar_per_element()

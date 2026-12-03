@@ -8,6 +8,7 @@ only a tile node reads or writes it; a tile node is one statement of the :class:
 """
 
 import ast
+import contextlib
 import itertools
 import re
 import textwrap
@@ -532,7 +533,7 @@ class KernelEmitter(Emitter):
         self.move(sdfg, src, memlet.get_src_subset(edge, state), dst, memlet.get_dst_subset(edge, state), memlet)
 
     def move(self, sdfg, src: str, src_subset, dst: str, dst_subset, memlet) -> None:
-        """Copy ``src`` to ``dst``: a register rebinds, one global element moves by a dialect load or store."""
+        """Copy ``src`` to ``dst``: a register rebinds, a global element or slice moves by dialect loads and stores."""
         src_desc, dst_desc = sdfg.arrays[src], sdfg.arrays[dst]
         if src == dst and src_subset == dst_subset:
             return  # an access node of the body names an array the kernel already holds
@@ -550,7 +551,25 @@ class KernelEmitter(Emitter):
             store = global_store(self.dialect, memlet)
             self.line(store(dst, self.element_offset(dst_desc, dst_subset), src, None))
         else:
-            raise CodegenError(f"Python backend: a tile kernel copies the global array {src!r} into {dst!r}")
+            self.move_global(src, src_subset, dst, dst_subset, src_desc, dst_desc, memlet)
+
+    def move_global(self, src: str, src_subset, dst: str, dst_subset, src_desc, dst_desc, memlet) -> None:
+        """Copy a slice of a global array into another: a loop of element loads and stores over the dims it spans."""
+        src_sizes, dst_sizes = src_subset.size(), dst_subset.size()
+        src_dims = [dim for dim, size in enumerate(src_sizes) if size != 1]
+        dst_dims = [dim for dim, size in enumerate(dst_sizes) if size != 1]
+        if len(src_dims) != len(dst_dims):
+            raise CodegenError(f"Python backend: a tile kernel copies the slice of {src!r} into one of another rank")
+        src_at = [expr(dim[0]) for dim in src_subset.ndrange()]
+        dst_at = [expr(dim[0]) for dim in dst_subset.ndrange()]
+        with contextlib.ExitStack() as stack:
+            for k, (src_dim, dst_dim) in enumerate(zip(src_dims, dst_dims)):
+                lane = f"{dst}_copy{k}"
+                stack.enter_context(self.block(f"for {lane} in range({expr(src_sizes[src_dim])}):"))
+                src_at[src_dim] += f" + {lane} * {expr(src_subset.ndrange()[src_dim][2])}"
+                dst_at[dst_dim] += f" + {lane} * {expr(dst_subset.ndrange()[dst_dim][2])}"
+            value = self.dialect.load(src, element_at(src_desc, src_at), None, src_desc.dtype)
+            self.line(global_store(self.dialect, memlet)(dst, element_at(dst_desc, dst_at), value, None))
 
     def view(self, sdfg, state, node) -> None:
         raise CodegenError(f"Python backend: a tile kernel cannot take the view {node.data!r}")
