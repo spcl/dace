@@ -5045,8 +5045,7 @@ def openblas_link(code: str) -> tuple[str, ...]:
 
 def fftw3_link(code: str) -> tuple[str, ...]:
     """The FFTW3 libraries ``code`` calls: ``libfftw3`` for double precision, ``libfftw3f`` for single, each led by
-    its OpenMP companion (``libfftw3_omp``) when ``code`` plans threaded
-    (:func:`~dace.libraries.fft.environments.fftw3.threaded_planner`)."""
+    its OpenMP companion (``libfftw3_omp``) when ``code`` plans threaded."""
     out: list[str] = []
     for prefix, library in (("fftw_", "fftw3"), ("fftwf_", "fftw3f")):
         if re.search(r"\b%s\w+\s*\(" % prefix, code):

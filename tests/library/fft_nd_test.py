@@ -164,15 +164,42 @@ def expanded(program, implementation: str, case: str) -> dace.SDFG:
     return sdfg
 
 
-@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
-@pytest.mark.parametrize("shape", [(8, 12), (4, 6, 5)])
-def test_fftn_and_back(implementation, shape):
-    @dace.program
-    def fftn_and_back(x: dace.complex128[shape]):
-        return np.fft.ifftn(np.fft.fftn(x) * 2)
+@pytest.mark.parametrize("shape,axes", [((3, 4, 5, 2), (1, 2, 3)), ((4, 5, 6), (0, 2)), ((4, 5, 6), (-1, -3))])
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128, np.float32])
+def test_fftn_over_a_subset_of_axes_batches_the_other_axes(shape, axes, dtype):
+    """cegterg transforms the three grid axes of a (n1, n2, n3, nvec) block, one 3-D FFT per band; a real input
+    keeps numpy's output precision."""
 
-    x = complex_array(shape)
-    np.testing.assert_allclose(expanded(fftn_and_back, implementation, f"{len(shape)}d")(x), 2 * x)
+    @dace.program
+    def fftn_over_axes(x: dace.typeclass(dtype)[shape]):
+        return np.fft.fftn(x, axes=axes)
+
+    x = complex_array(shape).astype(dtype) if np.iscomplexobj(dtype(0)) else complex_array(shape).real.astype(dtype)
+    got, want = fftn_over_axes(x.copy()), np.fft.fftn(x, axes=axes)
+    assert got.dtype == want.dtype, got.dtype
+    tolerance = 1e-4 if dtype == np.float32 else 1e-10
+    np.testing.assert_allclose(got, want, rtol=tolerance, atol=tolerance)
+
+
+def test_cegterg_grid_fft_of_a_column_major_band_block():
+    """QE cegterg (h_psi) transforms the (nnr, nvec) band block as a column-major (n1, n2, n3, nvec) grid, over the
+    three grid axes only; the reshape is a View whose strides are not C-order."""
+    n1, n2, n3, nvec = (dace.symbol(name, dtype=dace.int64) for name in ("n1", "n2", "n3", "nvec"))
+
+    @dace.program
+    def grid_fft(psic: dace.complex128[n1 * n2 * n3, nvec], rv: dace.complex128[n1 * n2 * n3, nvec]):
+        recv = np.fft.ifftn(psic.reshape((n1, n2, n3, nvec), order="F"), axes=(0, 1, 2))
+        send = np.fft.fftn(rv.reshape((n1, n2, n3, nvec), order="F"), axes=(0, 1, 2))
+        return recv, send
+
+    grid = (3, 4, 5, 2)
+    psic = complex_array((60, 2))
+    rv = psic[::-1].copy()
+    recv, send = grid_fft(psic.copy(), rv.copy(), n1=3, n2=4, n3=5, nvec=2)
+    np.testing.assert_allclose(
+        recv, np.fft.ifftn(psic.reshape(grid, order="F"), axes=(0, 1, 2)), rtol=1e-10, atol=1e-10
+    )
+    np.testing.assert_allclose(send, np.fft.fftn(rv.reshape(grid, order="F"), axes=(0, 1, 2)), rtol=1e-10, atol=1e-10)
 
 
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
@@ -219,9 +246,9 @@ if __name__ == "__main__":
     test_empty_or_out_of_range_axes_are_refused(())
     test_empty_or_out_of_range_axes_are_refused((2,))
     test_empty_or_out_of_range_axes_are_refused((-3,))
-    for implementation in ("pure", "FFTW3"):
-        for shape in ((8, 12), (4, 6, 5)):
-            test_fftn_and_back(implementation, shape)
+    for dtype in (np.float64, np.complex128, np.float32):
+        test_fftn_over_a_subset_of_axes_batches_the_other_axes((4, 5, 6), (0, 2), dtype)
+    test_cegterg_grid_fft_of_a_column_major_band_block()
     test_fft_along_an_axis("pure", (8, 12), 0)
     test_fft_along_an_axis("pure", (8, 12), -1)
     test_fft_along_an_axis("pure", (4, 6, 5), 1)
