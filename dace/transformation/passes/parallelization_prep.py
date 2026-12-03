@@ -327,18 +327,28 @@ def _local_state_fusion(sdfg: SDFG, region) -> int:
 
 
 def loop_body_census(loop: LoopRegion) -> tuple[int, bool]:
-    """(tasklets, holds a map) over every state ``loop`` holds, nested SDFGs included; stops at the first map."""
-    tasklets = 0
+    """(tasklets, holds a map) over every state ``loop`` holds, map bodies and nested SDFGs included."""
+    tasklets, holds_map = 0, False
     states = list(loop.states())
     while states:
         for node in states.pop().nodes():
             if isinstance(node, nodes.MapEntry):
-                return tasklets, True
-            if isinstance(node, nodes.Tasklet):
+                holds_map = True
+            elif isinstance(node, nodes.Tasklet):
                 tasklets += 1
             elif isinstance(node, nodes.NestedSDFG):
                 states.extend(node.sdfg.states())
-    return tasklets, False
+    return tasklets, holds_map
+
+
+def lifts_to_map(loop: LoopRegion) -> bool:
+    """Whether LoopToMap would turn ``loop`` into a map (its iterations independent)."""
+    from dace.transformation.interstate.loop_to_map import LoopToMap
+
+    try:
+        return LoopToMap.can_be_applied_to(sdfg=loop.sdfg, loop=loop)
+    except Exception:
+        return False
 
 
 @properties.make_properties
@@ -351,10 +361,12 @@ class ShortLoopUnroll(ppl.Pass):
     sub-loops: far less deepcopy volume and no intermediate blow-up (measured 6.5x faster on CloudSC vs
     unroll-then-global-fuse), so it is unconditional.
 
-    A loop whose body holds a map, or more than ``unroll_tasklet_budget`` tasklets, stays rolled for
-    LoopToMap. A map body is already parallel: sw4_rhs4sg's unrolls cloned map bodies from 7541 to 87343
-    nodes that every later canonicalize stage walked. Inner loops do not block an unroll; CloudSC's species
-    loops hold symbolic inner loops, and at most 80 tasklets. One run adds at most as many tasklets as the
+    A loop whose body holds more than ``unroll_tasklet_budget`` tasklets, map bodies counted, stays rolled:
+    sw4_rhs4sg's unrolls cloned map bodies from 7541 to 87343 nodes that every later canonicalize stage walked.
+    A small body over maps unrolls when its iterations depend on each other (CloudSC's 4- and 5-trip species
+    scans around column maps: the copies' maps fuse instead of each iteration launching its own); a parallel
+    loop over maps stays rolled for LoopToMap. Inner loops do not block an unroll;
+    CloudSC's species loops hold symbolic inner loops, and at most 80 tasklets. One run adds at most as many tasklets as the
     program held, so the program at most doubles; the deepest loops spend that allowance first."""
 
     CATEGORY: str = "Optimization Preparation"
@@ -368,7 +380,7 @@ class ShortLoopUnroll(ppl.Pass):
     unroll_tasklet_budget = properties.Property(
         dtype=int,
         default=DEFAULT_UNROLL_TASKLET_BUDGET,
-        desc="Leave a loop rolled when its body holds a map or more than this many tasklets.",
+        desc="Leave a loop rolled when its body, map bodies included, holds more than this many tasklets.",
     )
 
     def __init__(
@@ -394,8 +406,10 @@ class ShortLoopUnroll(ppl.Pass):
         if trip is None or trip > self.unroll_limit:
             return False
         tasklets, holds_map = loop_body_census(loop)
-        if holds_map or tasklets > self.unroll_tasklet_budget:
-            return False  # a map body is already parallel, a large body clones too much; leave for LoopToMap
+        if tasklets > self.unroll_tasklet_budget:
+            return False  # a large body clones too much; leave for LoopToMap
+        if holds_map and lifts_to_map(loop):
+            return False  # a parallel loop over maps is one map nest; unrolled, each copy is a launch
         return not _unfusable_branchy_body(loop)  # a branchy body local fusion cannot re-merge
 
     @staticmethod

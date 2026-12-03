@@ -278,6 +278,28 @@ def test_unrolled_species_loop_runs_on_the_gpu() -> None:
         assert np.allclose(cupy.asnumpy(got[name]), ref[name], rtol=1e-12)
 
 
+def test_a_short_scan_over_maps_unrolls() -> None:
+    """CloudSC's 4- and 5-trip species scans hold column maps and carry a value from one species to the next: no map
+    lifts them, so they unroll (each iteration was a launch on the GPU). A parallel loop over maps stays rolled."""
+
+    @dace.program
+    def scan(A: dace.float64[5, M], B: dace.float64[5, M]):
+        for j in range(1, 5):
+            B[j, :] = B[j - 1, :] * 0.5 + A[j, :]
+
+    sdfg = scan.to_sdfg(simplify=True)
+    assert _num_loops(sdfg) == 1
+    assert ShortLoopUnroll(unroll_limit=8).apply_pass(sdfg, {}) == 1
+    assert _num_loops(sdfg) == 0
+    rng = np.random.default_rng(7)
+    A, B = rng.random((5, 6)), rng.random((5, 6))
+    expected = B.copy()
+    for j in range(1, 5):
+        expected[j] = expected[j - 1] * 0.5 + A[j]
+    sdfg(A=A, B=B, M=6)
+    assert np.allclose(B, expected)
+
+
 if __name__ == "__main__":
     test_short_loop_unroll_gate_on_trip_count()
     test_short_loop_unroll_branchy_and_straightline_value_preserving()
@@ -286,3 +308,4 @@ if __name__ == "__main__":
     test_unrolled_copies_own_their_map_private_transients()
     test_a_transient_carried_between_iterations_is_not_cloned_per_unrolled_copy()
     test_unrolled_species_loop_runs_on_the_gpu()
+    test_a_short_scan_over_maps_unrolls()
