@@ -329,6 +329,31 @@ def test_gpu_codegen_conv1d_promoted(impl):
         assert "miopenTensorNCHW" in joined
 
 
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("bias", [True, False])
+def test_miopen_bias_only_fusion(ndim, bias):
+    """Bias alone attempts fusion, retaining separate calls for unsupported configurations."""
+    sdfg, _ = _build_conv_sdfg(
+        (2, 3) + (8,) * ndim, (4, 3) + (3,) * ndim, (1,) * ndim, (1,) * ndim, (1,) * ndim, 1, bias
+    )
+    for desc in sdfg.arrays.values():
+        desc.storage = dtypes.StorageType.GPU_Global
+    node = next(x for s in sdfg.states() for x in s.nodes() if isinstance(x, ml.Convolution))
+    node.implementation = "MIOpen"
+    sdfg.expand_library_nodes()
+    joined = "\n".join(n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet))
+    assert ("SetupFusion(__h, true, miopenActivationRELU,\n            false, false)" in joined) == bias
+    assert ("miopenExecuteFusionPlan" in joined) == bias
+    assert ("miopenSetOpArgsBiasForward" in joined) == bias
+    assert "miopenConvolutionForward(" in joined
+    assert ("miopenConvolutionForwardBias" in joined) == bias
+    assert "miopenSetOpArgsActivForward" not in joined
+    assert "miopenActivationForward" not in joined
+    if bias:
+        assert "if (!__plan.fused)" in joined
+        assert "if (__status == miopenStatusNotImplemented) __plan.fused = false" in joined
+
+
 @pytest.mark.parametrize("impl", ["cuDNN", "MIOpen"])
 @pytest.mark.parametrize("bias", [True, False])
 def test_gpu_codegen_activation(impl, bias):
