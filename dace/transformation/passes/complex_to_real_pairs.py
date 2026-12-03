@@ -435,6 +435,26 @@ def pair_descriptor(desc: data.Data) -> data.Array:
     return pair
 
 
+def match_outer_kinds(nested: SDFG, names: OrderedSet) -> None:
+    """Give each complex connector of ``nested`` the kind of the outer container it binds. A complex scalar may bind a
+    one-element array, but their pairs differ (``(2,)`` and ``(1, 2)``), and a connector must equal its outer pair."""
+    node = nested.parent_nsdfg_node
+    if node is None:
+        return
+    state, outer = nested.parent, nested.parent_sdfg
+    for edge in [*state.in_edges(node), *state.out_edges(node)]:
+        conn = edge.dst_conn if edge.dst is node else edge.src_conn
+        if conn not in names or edge.data.is_empty():
+            continue
+        inner, bound = nested.arrays[conn], outer.arrays[edge.data.data]
+        if inner.transient or isinstance(inner, data.Scalar) == isinstance(bound, data.Scalar):
+            continue
+        if isinstance(bound, data.Scalar):
+            nested.arrays[conn] = data.Scalar(inner.dtype, storage=inner.storage, transient=False)
+        else:
+            nested.arrays[conn] = data.Array(inner.dtype, bound.shape, storage=inner.storage, transient=False)
+
+
 def with_part(subset: subsets.Subset, part: int | None, scalar: bool = False) -> subsets.Range:
     """``subset`` extended by the trailing component dimension: both components, or the one ``part``. The index of a
     scalar, which becomes the pair itself, is dropped."""
@@ -496,12 +516,13 @@ def lower_tasklet(
             if isinstance(origin, nodes.AccessNode) and origin.data in scalars:
                 state.add_edge(edge.src, edge.src_conn, node, conn, component_memlet(edge.data, part))
                 continue
+            pair, result = tasklet_names(state.sdfg, "pair", "part")
             extract = state.add_tasklet(
-                f"{node.label}_{conn}", {"x": dtypes.pointer(real)}, {"r": real}, f"r = x[{part}]"
+                f"{node.label}_{conn}", {pair: dtypes.pointer(real)}, {result: real}, f"{result} = {pair}[{part}]"
             )
-            state.add_edge(source, source_conn, extract, "x", copy.deepcopy(edge.data))
+            state.add_edge(source, source_conn, extract, pair, copy.deepcopy(edge.data))
             value = part_scalar(state, conn, real)
-            state.add_edge(extract, "r", value, None, Memlet(value.data))
+            state.add_edge(extract, result, value, None, Memlet(value.data))
             state.add_edge(value, None, node, conn, Memlet(value.data))
         state.remove_edge(edge)
     for edge in [e for e in state.out_edges(node) if e.src_conn in outputs]:
@@ -513,16 +534,26 @@ def lower_tasklet(
                 state.add_edge(node, conn, edge.dst, edge.dst_conn, component_memlet(edge.data, part))
             state.remove_edge(edge)
             continue
+        re, im, pair = tasklet_names(state.sdfg, "re", "im", "pair")
         join = state.add_tasklet(
-            f"{node.label}_{edge.src_conn}", {"p": real, "q": real}, {"o": dtypes.pointer(real)}, "o[0] = p\no[1] = q"
+            f"{node.label}_{edge.src_conn}",
+            {re: real, im: real},
+            {pair: dtypes.pointer(real)},
+            f"{pair}[0] = {re}\n{pair}[1] = {im}",
         )
-        for conn, part in zip(outputs[edge.src_conn], ("p", "q")):
+        for conn, part in zip(outputs[edge.src_conn], (re, im)):
             value = part_scalar(state, conn, real)
             node.add_out_connector(conn, real)
             state.add_edge(node, conn, value, None, Memlet(value.data))
             state.add_edge(value, None, join, part, Memlet(value.data))
-        state.add_edge(join, "o", edge.dst, edge.dst_conn, edge.data)
+        state.add_edge(join, pair, edge.dst, edge.dst_conn, edge.data)
         state.remove_edge(edge)
+
+
+def tasklet_names(sdfg: SDFG, *bases: str) -> list[str]:
+    """Connector names for a new tasklet, none of them a container or symbol of ``sdfg``, which validation refuses."""
+    taken = OrderedSet(sdfg.arrays) | OrderedSet(sdfg.symbols) | OrderedSet(sdfg.constants_prop)
+    return [fresh_connector(base, taken) for base in bases]
 
 
 def part_scalar(state: SDFGState, name: str, real: dtypes.typeclass) -> nodes.AccessNode:
@@ -613,6 +644,8 @@ class ComplexToRealPairs(ppl.Pass):
         except Refused as refusal:
             warnings.warn(f"ComplexToRealPairs: {sdfg.name} left complex: no float form for {refusal}")
             return None
+        for nested, names in changes.containers.items():
+            match_outer_kinds(nested, names)
         scalars = {
             nested: OrderedSet(name for name in names if isinstance(nested.arrays[name], data.Scalar))
             for nested, names in changes.containers.items()

@@ -270,6 +270,32 @@ def test_a_complex_power_is_refused_and_leaves_the_sdfg_unchanged():
     assert json.dumps(sdfg.to_json(), sort_keys=True) == before
 
 
+# Reproducer (qe_newdxx_g): a nested complex scalar bound to a one-element complex array paired to (2,) against the
+# outer (1, 2): "the internal data descriptor ... is not equivalent to the data descriptor connected to it"
+def test_a_nested_complex_scalar_bound_to_a_one_element_array_pairs_to_the_same_shape():
+    inner = dace.SDFG("inner")
+    inner.add_scalar("s", dace.complex128)
+    inner.add_array("x", [1], dace.complex128)
+    state = inner.add_state()
+    tasklet = state.add_tasklet("double", {"a": None}, {"b": None}, "b = a + a")
+    state.add_edge(state.add_read("x"), None, tasklet, "a", dace.Memlet("x[0]"))
+    state.add_edge(tasklet, "b", state.add_write("s"), None, dace.Memlet("s[0]"))
+
+    outer = dace.SDFG("outer")
+    outer.add_array("x", [1], dace.complex128)
+    outer.add_array("y", [1], dace.complex128)
+    ostate = outer.add_state()
+    node = ostate.add_nested_sdfg(inner, {"x": None}, {"s": None})
+    ostate.add_edge(ostate.add_read("x"), None, node, "x", dace.Memlet("x[0]"))
+    ostate.add_edge(node, "s", ostate.add_write("y"), None, dace.Memlet("y[0]"))
+    outer.validate()
+
+    ComplexToRealPairs().apply_pass(outer, {})
+
+    outer.validate()
+    assert inner.arrays["s"].shape == outer.arrays["y"].shape == (1, 2)
+
+
 if __name__ == "__main__":
     test_complex_elementwise_ops_run_as_float_pair_tiles_and_match_numpy()
     test_a_complex_tile_is_loaded_and_stored_whole_as_a_pair_tile()
@@ -281,3 +307,4 @@ if __name__ == "__main__":
     test_a_complex_matmul_runs_as_four_real_products()
     test_a_gemm_adds_the_c_it_reads_from_another_array()
     test_a_complex_power_is_refused_and_leaves_the_sdfg_unchanged()
+    test_a_nested_complex_scalar_bound_to_a_one_element_array_pairs_to_the_same_shape()
