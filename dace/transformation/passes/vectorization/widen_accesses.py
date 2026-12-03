@@ -152,7 +152,8 @@ def emit_per_lane_symbol_fanout(
                 shifted = symbolic.symbol(iv) + lane
                 if iter_var_ubs is not None and iv in iter_var_ubs:
                     # Clamp: lane-fanout must not read past source on masked tail (mask still gates the write).
-                    shifted = sympy.Min(shifted, iter_var_ubs[iv])
+                    # evaluate=False: sympy's Min.__new__ proves orderings of the symbolic bound per lane (ms each, x W lanes)
+                    shifted = sympy.Min(shifted, iter_var_ubs[iv], evaluate=False)
                 repl[symbolic.symbol(iv)] = shifted
             iedge.data.assignments[plane] = str(rhs_sym.xreplace(repl))
     return per_lane_syms

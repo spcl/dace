@@ -16,6 +16,8 @@ stores the end as ``N - 1`` and that integer literal widens the inferred paramet
 a fixture that merely "uses an int32 symbol" reproduces nothing.
 """
 
+import time
+
 import sympy
 
 import dace
@@ -182,6 +184,25 @@ def test_per_lane_gather_planes_inherit_the_dtype_of_the_edge_that_defined_the_i
     assert all(cancels_against(name, inner.symbols[name], dace.int32) for name in planes.values())
 
 
+def test_the_per_lane_clamp_does_not_prove_an_ordering_of_the_symbolic_bound_per_lane():
+    """Evaluating ``Min(ii + lane, ub)`` per lane costs milliseconds each; WarpX fanned out 512 lanes x 36 symbols."""
+    lanes = 2048
+    inner = SDFG("clamped_fanout")
+    inner.add_symbol("ii", dace.int32)
+    inner.add_array("src", [64], dace.float64)
+    first = inner.add_state("first", is_start_block=True)
+    second = inner.add_state("second")
+    inner.add_edge(first, second, dace.InterstateEdge(assignments={"__sym": "src[ii]"}))
+    bound = symbolic.pystr_to_symbolic("512*int_floor(np_particles, 512) - 1")
+
+    start = time.perf_counter()
+    planes = emit_per_lane_symbol_fanout(inner, "__sym", ("ii",), (lanes,), iter_var_ubs={"ii": bound})
+    elapsed = time.perf_counter() - start
+
+    assert planes is not None and len(planes) == lanes
+    assert elapsed < 2.0
+
+
 # utils/subsets: the dtype lives one level below Range.free_symbols
 
 
@@ -295,3 +316,14 @@ def test_the_fused_remainder_body_redeclares_the_fused_maps_parameter_at_its_own
     fused_body = bodies[0].sdfg
     assert fused_body.symbols["i"] == authoritative
     assert cancels_against("i", fused_body.symbols["i"], authoritative)
+
+
+if __name__ == "__main__":
+    test_an_alias_inlined_two_nested_sdfgs_down_keeps_the_map_parameters_own_dtype()
+    test_a_free_symbol_bound_back_onto_a_body_keeps_the_map_parameters_own_dtype()
+    test_per_lane_gather_planes_inherit_the_dtype_of_the_edge_that_defined_the_index()
+    test_the_per_lane_clamp_does_not_prove_an_ordering_of_the_symbolic_bound_per_lane()
+    test_a_lane_offset_symbol_inherits_the_dtype_carried_by_the_subsets_own_symbol()
+    test_the_index_tile_cast_is_read_off_the_tile_descriptor()
+    test_a_mask_bound_symbol_threaded_into_a_body_keeps_the_map_parameters_own_dtype()
+    test_the_fused_remainder_body_redeclares_the_fused_maps_parameter_at_its_own_dtype()
