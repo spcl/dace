@@ -62,7 +62,7 @@ __device__ void transform(const In* in, C* out, long long n, long long lines, lo
       C* stage = reinterpret_cast<C*>(stage_bytes);
       if (n * (long long)sizeof(C) > kInPlaceStageBytes) {
         if (tid == 0) printf("dace::block_fft: an in-place DFT of %lld points exceeds the shared stage\n", n);
-        __trap();
+        DACE_ABORT();
       }
       for (long long l = 0; l < lines; ++l) {
         for (long long j = tid; j < n; j += lanes) stage[j] = C(in[in_line(l) + j * is]);
