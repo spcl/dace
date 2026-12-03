@@ -56,7 +56,7 @@ class PowToIpow(ast.NodeTransformer):
             return node
         try:
             exp = symbolic.pystr_to_symbolic(ast.unparse(node.right))
-        except Exception:  # noqa: BLE001 -- a non-symbolic exponent stays ``pow``
+        except (sympy.SympifyError, SyntaxError, TypeError):  # a non-symbolic exponent stays a power
             return node
         if not isinstance(exp, sympy.Basic):
             return node

@@ -18,14 +18,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from hashlib import md5, sha256
 from numbers import Integral
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    AnyStr,
-    BinaryIO,
-    Optional,
-    Union,
-)
+from typing import TYPE_CHECKING, Any, AnyStr, BinaryIO, Optional, Union
 
 import dace
 import dace.serialize

@@ -281,6 +281,17 @@ def test_two_undefined_mappings_are_not_one_value():
     assert symbolic.ask(same, SymbolResolver().facts_at(body)) is symbolic.Truth.UNKNOWN
 
 
+def test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact():
+    """Regression: such an assignment made every proof about its operands raise."""
+    sdfg = dace.SDFG("non_numeric_assignment")
+    sdfg.add_symbol("N", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE}))
+    first = sdfg.add_state(is_start_block=True)
+    second = sdfg.add_state()
+    sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"c": "N < 5", "d": "math.sqrt(N)"}))
+    zero, n = sympy.Integer(0), symbolic.pystr_to_symbolic("N")
+    assert symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, zero, n), SymbolResolver().facts_at(second))
+
+
 if __name__ == "__main__":
     test_loop_body_knows_the_iterator_range()
     test_loop_header_does_not_know_the_iterator_range()
@@ -311,3 +322,4 @@ if __name__ == "__main__":
     test_a_loop_header_ends_a_fact_on_entry()
     test_floor_of_a_quotient_truncates_as_its_code_does()
     test_two_undefined_mappings_are_not_one_value()
+    test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact()

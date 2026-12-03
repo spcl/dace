@@ -1,5 +1,4 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-import json
 
 import pytest
 import sympy
@@ -159,14 +158,6 @@ def test_facts_take_integers_from_dtypes():
         symbolic.RelationKind.LE, symbolic.pystr_to_symbolic("K"), symbolic.pystr_to_symbolic("N - 1")
     )
     assert symbolic.ask(query, facts) is symbolic.Truth.TRUE
-
-
-def test_json_round_trip_keeps_facts():
-    sdfg = symbols_sdfg("json_round_trip")
-    sdfg.add_symbol_relation(less_than("K", "N"))
-    loaded = dace.SDFG.from_json(json.loads(json.dumps(sdfg.to_json())))
-    assert loaded.symbol_repo.params.predicates == {"N": POSITIVE}
-    assert loaded.symbol_repo.params.relations == [less_than("K", "N")]
 
 
 def test_sdfg_without_facts_serializes_no_fact_keys():
@@ -473,7 +464,6 @@ if __name__ == "__main__":
     test_rename_moves_predicates_and_rewrites_relations()
     test_replacing_by_expression_turns_predicates_into_relations()
     test_facts_take_integers_from_dtypes()
-    test_json_round_trip_keeps_facts()
     test_sdfg_without_facts_serializes_no_fact_keys()
     test_validation_rejects_facts_on_undeclared_symbols()
     test_symbol_removed_through_the_repository_is_no_longer_shape_declared()

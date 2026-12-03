@@ -619,7 +619,7 @@ with open(r"{temp_path}", "wb") as f:
                 self._lib.load()
             # Checked with the library loaded: a failed call unloads it
             if self._check_assumptions is not None:
-                self._raise_on_broken_assumption(initargs)
+                self.raise_on_broken_assumption(initargs)
             if self._initialized is False:
                 self._initialize(initargs)
 
@@ -641,7 +641,7 @@ with open(r"{temp_path}", "wb") as f:
             self._initialized = False
             raise
 
-    def _raise_on_broken_assumption(self, initargs: Sequence[Any]) -> None:
+    def raise_on_broken_assumption(self, initargs: Sequence[Any]) -> None:
         """Raises when symbol values violate an explicitly declared fact."""
         broken = self._check_assumptions(*initargs)
         if broken == 0:

@@ -1541,7 +1541,7 @@ class ProgramVisitor(ExtNodeVisitor):
         """What holds where the program is being parsed: the SDFG's facts and the ranges of the enclosing loops."""
         return SymbolResolver().facts_at(self.cfg_target)
 
-    def _loop_never_runs(self, start: sympy.Expr, stop: sympy.Expr, step: sympy.Expr) -> bool:
+    def loop_never_runs(self, start: sympy.Expr, stop: sympy.Expr, step: sympy.Expr) -> bool:
         """Whether the specified loop has no iterations under the visible facts."""
         zero = sympy.Integer(0)
         facts = self.facts()
@@ -1551,10 +1551,10 @@ class ProgramVisitor(ExtNodeVisitor):
             return symbolic.ask(symbolic.Relation(symbolic.RelationKind.LT, stop, start), facts) is symbolic.Truth.FALSE
         return False
 
-    def _copy_out_iterator(self, name: str, node: ast.AST) -> symbolic.symbol:
+    def copy_out_iterator(self, name: str, node: ast.AST) -> symbolic.symbol:
         """Returns a typed last-value symbol for a post-loop iterator read."""
         ended = self.ended_loops[name]
-        if all(self._loop_never_runs(*bounds) for _, *bounds in ended):
+        if all(self.loop_never_runs(*bounds) for _, *bounds in ended):
             raise DaceSyntaxError(
                 self, node, f'Loop iterator "{name}" is read after a loop that never runs, which leaves it unbound'
             )
@@ -5314,7 +5314,7 @@ class ProgramVisitor(ExtNodeVisitor):
         if name in self.iterator_copies:
             return self.iterator_copies[name]
         if name in self.ended_loops:
-            return self._copy_out_iterator(name, node)
+            return self.copy_out_iterator(name, node)
 
         if name not in self.scope_vars:
             raise DaceSyntaxError(self, node, f'Use of undefined variable "{name}"')

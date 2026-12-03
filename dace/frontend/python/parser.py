@@ -446,7 +446,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             return self.closure_arg_mapping[arg]()
         return eval(arg, self.global_vars, extra_constants)
 
-    def _descriptor_of(self, value: Any) -> Data:
+    def descriptor_of(self, value: Any) -> Data:
         """The descriptor of an argument; only the program's own symbols type an expression."""
         if symbolic.issymbolic(value) and not isinstance(value, symbolic.symbol):
             symbols = {k: v.declaration.dtype for k, v in self.global_vars.items() if isinstance(v, symbolic.symbol)}
@@ -469,7 +469,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         # Update arguments with symbols in data shapes
         result.update(
             infer_symbols_from_datadescriptor(
-                sdfg, {k: self._descriptor_of(v) for k, v in result.items() if k not in self.constant_args}
+                sdfg, {k: self.descriptor_of(v) for k, v in result.items() if k not in self.constant_args}
             )
         )
         return result
@@ -705,14 +705,14 @@ class DaceProgram(pycommon.SDFGConvertible):
                         f'arguments (invalid argument name: "{aname}").'
                     )
 
-                types.update({f"__arg{j}": self._descriptor_of(varg) for j, varg in enumerate(vargs)})
+                types.update({f"__arg{j}": self.descriptor_of(varg) for j, varg in enumerate(vargs)})
                 arg_mapping.update({f"__arg{j}": varg for j, varg in enumerate(vargs)})
                 gvar_mapping[aname] = tuple(ast.Name(id=f"__arg{j}") for j in range(len(vargs)))
                 specified_args.update(set(gvar_mapping[aname]))
                 # Shift arg_ind to the end
                 arg_ind = len(given_args)
             elif sig_arg.kind is sig_arg.VAR_KEYWORD:
-                vargs = {k: self._descriptor_of(v) for k, v in given_kwargs.items() if k not in types}
+                vargs = {k: self.descriptor_of(v) for k, v in given_kwargs.items() if k not in types}
                 # If an annotation is given but the argument list is empty, fail
                 if not _is_empty(ann) and len(vargs) == 0:
                     raise SyntaxError(
@@ -824,7 +824,7 @@ class DaceProgram(pycommon.SDFGConvertible):
                     continue  # Skip argument
 
                 # Set type
-                types[aname] = self._descriptor_of(curarg)
+                types[aname] = self.descriptor_of(curarg)
                 if is_optional is True and isinstance(types[aname], data.Array):
                     types[aname].optional = True
 

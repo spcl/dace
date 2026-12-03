@@ -740,7 +740,7 @@ def is_multiple(value: SymbolicType | int, alignment: SymbolicType | int) -> boo
         alignment = alignment.expr
     if issymbolic(value) or issymbolic(alignment):
         # Multiples are of integers, so the symbols are integers here
-        return sympy.Mod(_as_integers(sympy.sympify(value)), _as_integers(sympy.sympify(alignment))) == 0
+        return sympy.Mod(as_integers(sympy.sympify(value)), as_integers(sympy.sympify(alignment))) == 0
     return int(value) % int(alignment) == 0
 
 
@@ -1104,7 +1104,7 @@ def sympy_numeric_fix(expr):
     return expr
 
 
-def _as_integers(expr: sympy.Expr) -> sympy.Expr:
+def as_integers(expr: sympy.Expr) -> sympy.Expr:
     """``expr`` over integer symbols of the same names, for operands that are integers by definition. A ``Dummy`` (a
     proof's slack) stays distinct from every other one: two slacks share a name, not a value."""
     return expr.xreplace(
@@ -1116,20 +1116,20 @@ def _as_integers(expr: sympy.Expr) -> sympy.Expr:
     )
 
 
-def _integral(quotient: sympy.Expr) -> bool:
+def integral_quotient(quotient: sympy.Expr) -> bool:
     """Whether a quotient of integer division operands is an integer: the operands are integers by definition."""
-    return _as_integers(quotient).is_integer is True
+    return as_integers(quotient).is_integer is True
 
 
 def ceiling_div(numerator: sympy.Expr, step: sympy.Expr) -> sympy.Expr:
     """``ceil(numerator / step)`` for an integer numerator and step, such as the element count of a range."""
     numerator, step = sympy.sympify(numerator), sympy.sympify(step)
-    if step == 1 and _integral(numerator):
+    if step == 1 and integral_quotient(numerator):
         return numerator
     quotient = numerator / step
     # Over integer operands the ceiling folds an exact quotient and an integer part (``ceil(N - 1/2) = N``)
     names = {s.name: s for s in quotient.free_symbols if isinstance(s, sympy.Symbol)}
-    folded = sympy.ceiling(_as_integers(quotient))
+    folded = sympy.ceiling(as_integers(quotient))
     return folded.xreplace({s: names[s.name] for s in folded.free_symbols if isinstance(s, sympy.Symbol)})
 
 
@@ -1153,7 +1153,7 @@ class int_floor(sympy.Function):
             # Exact division is not a rounding operation at all -- return the quotient itself, so the
             # expression stays comparable and simplifiable instead of hiding behind an int_floor node.
             quotient = x / y
-            if _integral(quotient):
+            if integral_quotient(quotient):
                 return quotient
 
     def _eval_is_integer(self):
@@ -1204,7 +1204,7 @@ class int_ceil(sympy.Function):
                 return x
             # Exact division has nothing to round up, so it is just the quotient.
             quotient = x / y
-            if _integral(quotient):
+            if integral_quotient(quotient):
                 return quotient
 
     def _eval_is_integer(self):

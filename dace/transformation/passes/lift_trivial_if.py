@@ -124,18 +124,18 @@ class LiftTrivialIf(ppl.Pass):
         if self._trivial_cond_check(code, True):
             return True
         return cfb is not None and (
-            self._range_verdict(code, cfb) == "true" or self._facts_verdict(code, cfb) is symbolic.Truth.TRUE
+            self._range_verdict(code, cfb) == "true" or self.facts_verdict(code, cfb) is symbolic.Truth.TRUE
         )
 
     def _trivially_false(self, code: CodeBlock, cfb: ConditionalBlock | None = None) -> bool:
         if self._trivial_cond_check(code, False):
             return True
         return cfb is not None and (
-            self._range_verdict(code, cfb) == "false" or self._facts_verdict(code, cfb) is symbolic.Truth.FALSE
+            self._range_verdict(code, cfb) == "false" or self.facts_verdict(code, cfb) is symbolic.Truth.FALSE
         )
 
     @classmethod
-    def _facts_verdict(cls, code: CodeBlock, cfb: ConditionalBlock) -> symbolic.Truth:
+    def facts_verdict(cls, code: CodeBlock, cfb: ConditionalBlock) -> symbolic.Truth:
         """Whether a comparison guard (or its negation) holds under the facts at ``cfb``."""
         if code is None or code.language != dace.dtypes.Language.Python:
             return symbolic.Truth.UNKNOWN

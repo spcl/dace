@@ -4,7 +4,7 @@ from dace import subsets
 from dace.symbolic import Truth
 
 
-def _positive(*names: dace.symbol) -> dace.symbolic.Facts:
+def positive_facts(*names: dace.symbol) -> dace.symbolic.Facts:
     """The facts that the integers ``names`` are positive."""
     relations = [dace.symbolic.predicate_relation(dace.symbolic.Predicate.POSITIVE, name) for name in names]
     return dace.symbolic.Facts(relations, frozenset(str(name) for name in names))
@@ -12,7 +12,7 @@ def _positive(*names: dace.symbol) -> dace.symbolic.Facts:
 
 def test_intersects_symbolic():
     N, M = dace.symbol("N"), dace.symbol("M")
-    facts = _positive(N, M)
+    facts = positive_facts(N, M)
     rng1 = subsets.Range([(0, N - 1, 1), (0, M - 1, 1)])
     rng2 = subsets.Range([(0, 0, 1), (0, 0, 1)])
     rng3_1 = subsets.Range([(N, N, 1), (0, 1, 1)])
@@ -55,7 +55,7 @@ def test_intersects_constant():
 
 def test_covers_symbolic():
     N, M = dace.symbol("N"), dace.symbol("M")
-    facts = _positive(N, M)
+    facts = positive_facts(N, M)
     rng1 = subsets.Range([(0, N - 1, 1), (0, M - 1, 1)])
     rng2 = subsets.Range([(0, 0, 1), (0, 0, 1)])
     rng3_1 = subsets.Range([(N, N, 1), (0, 1, 1)])

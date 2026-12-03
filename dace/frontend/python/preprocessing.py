@@ -8,10 +8,7 @@ import re
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import (
-    Any,
-    NamedTuple,
-)
+from typing import Any, NamedTuple
 
 import numpy
 import sympy
@@ -143,7 +140,7 @@ class RewriteSympyEquality(ast.NodeTransformer):
         return self.generic_visit(node)
 
 
-def _decide(condition: sympy.Basic, scope: dict[str, Any]) -> symbolic.Truth:
+def decide(condition: sympy.Basic, scope: dict[str, Any]) -> symbolic.Truth:
     """Whether a comparison holds under what the program's own symbols (the symbols of ``scope``) were declared
     with, as the frontend declares them in the SDFG."""
     relation = symbolic.comparison_relation(condition)
@@ -183,7 +180,7 @@ class ConditionalCodeResolver(ast.NodeTransformer):
 
             # Check symbolic conditions separately
             if isinstance(result, sympy.Basic):
-                truth = _decide(result, self.globals_and_locals)
+                truth = decide(result, self.globals_and_locals)
                 if truth is not symbolic.Truth.UNKNOWN:
                     return node.body if truth is symbolic.Truth.TRUE else node.orelse
                 if result == True:

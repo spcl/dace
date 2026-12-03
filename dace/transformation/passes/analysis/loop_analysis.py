@@ -136,11 +136,6 @@ def get_loop_stride(loop: LoopRegion) -> symbolic.SymbolicType | None:
     return None
 
 
-def _provably_le(a: symbolic.SymbolicType, b: symbolic.SymbolicType, facts: symbolic.Facts) -> bool:
-    """Prove ``a <= b`` under ``facts`` soundly, returning ``False`` when it cannot be decided (never a guess)."""
-    return symbolic.provably_le(sympy.sympify(a), sympy.sympify(b), facts)
-
-
 def loop_provably_at_most_one_iteration(loop: LoopRegion) -> bool:
     """Whether ``loop`` provably runs at most once (zero or one iterations).
 
@@ -155,4 +150,4 @@ def loop_provably_at_most_one_iteration(loop: LoopRegion) -> bool:
     facts = loop.sdfg.facts()
     if start is None or end is None or step is None or symbolic.simplify(step, facts) != 1:
         return False
-    return _provably_le(symbolic.simplify(end, facts), symbolic.simplify(start, facts), facts)
+    return symbolic.provably_le(symbolic.simplify(end, facts), symbolic.simplify(start, facts), facts)

@@ -42,7 +42,7 @@ _CANT_EVAL = ["a < 5", "c == 0", "d >= 1"]
 _DYNAMIC_RUNTIME_COND = ["A[0]", "tmp_r[0]", "x", "x[0] + 1", "A[i, j]"]
 
 
-def _declare_condition_names(sdfg: dace.SDFG, *conditions: str) -> None:
+def declare_condition_names(sdfg: dace.SDFG, *conditions: str) -> None:
     """Declare the names the conditions read: subscripted ones as arrays, the others as symbols."""
     for condition in conditions:
         tree = ast.parse(condition)
@@ -81,7 +81,7 @@ def _get_sdfg(condition: str):
         dtype=dace.float64,
         transient=False,
     )
-    _declare_condition_names(sdfg, condition)
+    declare_condition_names(sdfg, condition)
     cb = ConditionalBlock(label="cfb1", sdfg=sdfg, parent=sdfg)
     sdfg.add_node(cb, is_start_block=True)
     cfg = ControlFlowRegion(label="cfg1", sdfg=cb.sdfg, parent=cb)
@@ -163,7 +163,7 @@ def _get_nested_sdfg(condition1: str, condition2: str):
         dtype=dace.float64,
         transient=False,
     )
-    _declare_condition_names(sdfg, condition1, condition2)
+    declare_condition_names(sdfg, condition1, condition2)
     cb = ConditionalBlock(label="cfb1", sdfg=sdfg, parent=sdfg)
     sdfg.add_node(cb, is_start_block=True)
     cfg1 = ControlFlowRegion(label="cfg1", sdfg=cb.sdfg, parent=cb)

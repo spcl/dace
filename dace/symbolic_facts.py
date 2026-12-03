@@ -594,11 +594,6 @@ def divides(query: Relation, facts: Facts) -> Truth:
 
 def ask(query: Relation, facts: Facts) -> Truth:
     """Whether the query holds under the facts."""
-    return prove(query, facts)
-
-
-def prove(query: Relation, facts: Facts) -> Truth:
-    """Whether the query follows from the relations alone."""
     if query.kind is RelationKind.DIVIDES:
         return divides(query, facts)
     expr = cast(sympy.Expr, sympy.sympify(query.rhs - query.lhs))

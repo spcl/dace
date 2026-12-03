@@ -2765,7 +2765,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                 condition = ""
 
                 # Optimize conditions if they are always true
-                if i >= 3 or not _index_starts_at(dsym[i], minel):
+                if i >= 3 or not index_starts_at(dsym[i], minel):
                     condition += f"{v} >= {_topy(minel)}"
                 # The grid of the distributed dimension is padded to a multiple of the number of
                 # chiplets, so its trailing blocks always have to be masked out
@@ -3131,7 +3131,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                     condition = ""
 
                     # Optimize conditions if they are always true
-                    if i >= 3 or not _index_starts_at(dsym[i], minel):
+                    if i >= 3 or not index_starts_at(dsym[i], minel):
                         condition += f"{v} >= {_topy(minel)}"
                     if (
                         i >= 3
@@ -3221,7 +3221,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                     #############################################
 
                     # Block range start
-                    if i >= 3 or not _index_starts_at(dsym[i], minel):
+                    if i >= 3 or not index_starts_at(dsym[i], minel):
                         condition += f"{v} >= {_topy(minel)}"
 
                     # Special case: block size is exactly the range of the map (0:b)
@@ -3303,7 +3303,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                 #############################################
 
                 # Block range start
-                if i >= 3 or not _index_starts_at(dsym[i], minel):
+                if i >= 3 or not index_starts_at(dsym[i], minel):
                     condition += f"{v} >= {_topy(minel)}"
 
                 # Special case: block size is exactly the range of the map (0:b)
@@ -3626,7 +3626,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
 # Helper functions and classes
 
 
-def _index_starts_at(index: sympy.Expr, begin: sympy.Expr) -> bool:
+def index_starts_at(index: sympy.Expr, begin: sympy.Expr) -> bool:
     """Whether a grid index (of ``__DAPB*`` block and ``__DAPT*`` thread index symbols, which count up from zero)
     provably never falls below ``begin``."""
     names = frozenset(s.name for s in index.free_symbols if s.name.startswith(("__DAPB", "__DAPT")))

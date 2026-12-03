@@ -2848,7 +2848,13 @@ class SymbolResolver:
             if len(incoming) == 1:
                 assignments = incoming[0].data.assignments
                 for name, value in assignments.items():
-                    expression = symbolic.pystr_to_symbolic(value)
+                    try:
+                        expression = symbolic.pystr_to_symbolic(value)
+                    except (sympy.SympifyError, SyntaxError, TypeError):
+                        continue  # Not an expression the facts can hold (e.g., a library call)
+                    # A comparison or logic value is no number to relate
+                    if not isinstance(expression, sympy.Expr):
+                        continue
                     # Simultaneous right-hand sides read the old values, so one that reads a target defines no result.
                     if not assignments.keys() & {str(free) for free in expression.free_symbols}:
                         relation = symbolic.Relation(symbolic.RelationKind.EQ, symbolic.symbol(name), expression)
