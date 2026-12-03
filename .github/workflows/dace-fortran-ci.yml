@@ -24,10 +24,9 @@ concurrency:
 env:
   UV_FROZEN: 1 # sync without updating uv.lock
   UV_NO_DEV: 1 # don't install dev dependency group by default
-  # The dace-fortran release the frontend comes from (dace-fortran releases first): the 2.0.0a4 release commit, which
-  # reports 2.0.0a4 (the tag sits one commit earlier, before the version bump). A commit, so a dace-fortran push cannot
-  # change what this job tests.
-  DACE_FORTRAN_REF: 2b0571001c87ae5ba1afd1eac518d5a5222b88d7
+  # The dace-fortran release the frontend comes from (dace-fortran releases first): the 2.0.0a5 release commit, which
+  # the tag v2.0.0a5 points at. A commit, so a dace-fortran push cannot change what this job tests.
+  DACE_FORTRAN_REF: 60397af6dd8a65888c5ba07d690598b00c43ea6a
   LLVM_VERSION: '22'
   OMPI_MCA_pml: ob1
   OMPI_MCA_btl: self,vader

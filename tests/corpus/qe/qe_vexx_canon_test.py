@@ -32,9 +32,10 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 pytestmark = pytest.mark.long
 
 #: Maps and loops after canonicalization (measured 2026-12-03). ``MAP_COUNT`` is a ceiling, like ``UNKNOWN_BOUND``:
-#: dace-fortran 2.0.0a4 (2b0571001c) gives 138, the earlier frontend 136; a change may lower it, never raise it.
+#: dace-fortran 2.0.0a5 gives 138, the earlier frontend 136; a change may lower it, never raise it. Since the frontend
+#: transforms only the column an FFT call names (dace-fortran b7016cd), the ``ii`` loop over wave columns is a map.
 MAP_COUNT = 138
-LOOP_COUNT = 18
+LOOP_COUNT = 17
 #: Library nodes after canonicalization: FFTW, the two contractions, the counter scans and their totals, the scatter
 #: conflict checks guarding the indirect writes, one copy and one ``ALL``.
 LIBRARY_NODES = {
@@ -48,12 +49,13 @@ LIBRARY_NODES = {
     "CopyLibraryNode": 1,
     "AllNode": 1,
 }
-#: Buffers of the wave-function FFTs, which run outside every map.
-WAVE_FFT_BUFFERS = {"temppsic_d": 1, "temppsic_nc_d": 2, "result_d": 1, "result_nc_d": 2}
-#: Loops the rendering's header lists as parallel (measured 2026-12-03): may go up, never down.
-PARALLEL_LOOPS = 188
+#: Column sections of the result FFTs, which run outside every map; the ``temppsic`` FFTs run in the ``ii`` map.
+WAVE_FFT_BUFFERS = {"result_d_section": 1, "result_nc_d_section": 1, "result_nc_d_section_0": 1}
+#: Loops the rendering's header lists as parallel (measured 2026-12-03): may go up, never down. The column-section
+#: frontend lists 203 loops where the whole-array one listed 206 (188 parallel); none moved to sequential or unknown.
+PARALLEL_LOOPS = 186
 #: Loops the rendering lists as unknown (measured 2026-12-03): may go down, never up.
-UNKNOWN_BOUND = 6
+UNKNOWN_BOUND = 5
 #: Loops of the spherical harmonics proven sequential, per array: each degree reads the one before.
 RECURRENCE_PROOFS = {"ylmk0": 1, "ylm": 1}
 #: Containers the rendering reduces into: the cutoff test's masked sum, the band and pseudopotential updates.
