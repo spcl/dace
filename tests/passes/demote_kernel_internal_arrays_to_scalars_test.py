@@ -12,6 +12,7 @@ import re
 
 import dace
 from dace import data, dtypes
+from dace.memlet import Memlet
 from dace.transformation.passes.demote_kernel_internal_arrays_to_scalars import DemoteKernelInternalArraysToScalars
 from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import InferDefaultSchedulesAndStorages
 from dace.transformation.passes.scalar_promotion import written_by_gpu_map_exit
@@ -133,13 +134,8 @@ def test_non_gpu_len1_array_untouched():
 
 
 def _build_block_reduction() -> dace.SDFG:
-    """A kernel whose length-1 ``tB`` is the output of a cub block ``Reduce``.
-
-    The schedules and storages are DECLARED rather than derived: ``Reduce`` with the ``CUDA
-    (block)`` implementation rejects anything but GPU register operands, and this fixture is about
-    what the demotion pass does to ``tB``, not about which placement an offloader arrives at.
-    """
-    from dace.memlet import Memlet
+    """A kernel whose length-1 ``tB`` is the output of a cub block ``Reduce``, with declared schedules and storages:
+    ``Reduce`` with the ``CUDA (block)`` implementation takes GPU register operands only."""
 
     sdfg = dace.SDFG("block_reduction")
     sdfg.add_array("A", (128,), dace.float32, storage=GPU_GLOBAL)

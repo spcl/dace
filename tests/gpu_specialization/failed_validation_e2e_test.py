@@ -10,7 +10,7 @@ import dace
 from dace.codegen import common
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
-from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUStreamPipeline
+from tests.utils import GPUStreamPipeline, stream_syncs
 
 _N = dace.symbol("N", dtype=dace.int32)
 
@@ -161,21 +161,14 @@ def _build_failed_validation_shape() -> dace.SDFG:
     return sdfg
 
 
-def _sync_tasklets(state):
-    """Return the ``cudaStreamSynchronize`` / ``hipStreamSynchronize`` Tasklets in ``state``."""
-    backend = common.get_gpu_backend()
-    needle = f"{backend}StreamSynchronize("
-    return [n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet) and needle in n.code.as_string]
-
-
 def test_failed_validation_shape_synced_at_root_and_validates():
     """The reconstructed shape compiles down to a single root-level sync state, no syncs
     inside the inner NestedSDFG, and the resulting SDFG must validate."""
     sdfg = _build_failed_validation_shape()
     GPUStreamPipeline().apply_pass(sdfg, {})
 
-    # Exactly one sync tasklet across the SDFG hierarchy, in a root-level state.
-    root_syncs = [s for s in sdfg.states() if _sync_tasklets(s)]
+    # Exactly one stream sync across the SDFG hierarchy, in a root-level state.
+    root_syncs = [s for s in sdfg.states() if stream_syncs(s)]
     assert len(root_syncs) == 1, f"Expected exactly one root-level sync state, got {[s.label for s in root_syncs]}"
     sync_state = root_syncs[0]
     assert sync_state.label.startswith("__gpu_sync_after_"), sync_state.label
@@ -184,7 +177,7 @@ def test_failed_validation_shape_synced_at_root_and_validates():
     for inner in sdfg.all_sdfgs_recursive():
         if inner is sdfg:
             continue
-        inner_syncs.extend(f"{inner.name}::{s.label}" for s in inner.states() if _sync_tasklets(s))
+        inner_syncs.extend(f"{inner.name}::{s.label}" for s in inner.states() if stream_syncs(s))
     assert not inner_syncs, f"No sync tasklets must exist inside any nested SDFG; got {inner_syncs}"
 
     # Split must have lifted the host deref Tasklet out into a ``*_cpu_before`` state.

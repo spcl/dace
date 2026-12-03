@@ -58,6 +58,7 @@ from dace.transformation import helpers as xfh
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes import gpu_shared_memory, move_array_out_of_kernel
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import stream_unaware_gpu_callbacks
 
 if TYPE_CHECKING:
     from dace.codegen.targets.cpu import CPUCodeGen
@@ -3127,24 +3128,6 @@ def _get_const_params(dfg_scope):
     return kernel_read_only_data(dfg_scope.source_nodes()[0], dfg_scope.graph)
 
 
-def stream_unaware_gpu_callbacks(top_sdfg: SDFG) -> list[tuple[SDFGState, nodes.Tasklet, OrderedSet]]:
-    """Host callbacks that touch ``GPU_Global`` data without naming ``__dace_current_stream``, with that data."""
-    found = []
-    for sd in top_sdfg.all_sdfgs_recursive():
-        for state in sd.states():
-            for node in state.nodes():
-                if not (isinstance(node, nodes.Tasklet) and node.side_effects) or is_devicelevel_gpu(sd, state, node):
-                    continue
-                touched = OrderedSet(
-                    e.data.data
-                    for e in state.all_edges(node)
-                    if not e.data.is_empty() and sd.arrays[e.data.data].storage == dtypes.StorageType.GPU_Global
-                )
-                if touched and "__dace_current_stream" not in node.code.as_string:
-                    found.append((state, node, touched))
-    return found
-
-
 #: How a GPU runtime source creates and destroys its non-blocking streams, unless told otherwise.
 DEFAULT_STREAM_CREATE = (
     "DACE_GPU_CHECK({backend}StreamCreateWithFlags(&__state->gpu_context->internal_streams[i], "
@@ -3243,10 +3226,8 @@ int __dace_init_{target}({sdfg_state_name} *__state{params}) {{
         return 2;
     }}
 
-    // One GPU per process, selected here and never changed, so the memory pool, every kernel and
-    // every library handle share it. Which physical GPU is the process's business: the visible-
-    // devices variable renumbers what it exposes, so a rank's own GPU is device 0. An ordinal
-    // fixed at codegen time cannot do that -- every rank shares one build.
+    // Selects device 0 once per process for the memory pool, every kernel and every library handle.
+    // The visible-devices environment variable picks the physical GPU.
     const int __dace_device = 0;
     if ({backend}SetDevice(__dace_device) != {backend}Success)
     {{
@@ -3677,8 +3658,7 @@ def chiplet_count(
             "to detect the number of chiplets of the GPU automatically."
         )
 
-    # A kernel that opts out of the distribution is left alone without any diagnostics, and without
-    # querying the GPU for the number of its chiplets
+    # A kernel that opts out of the distribution gets no diagnostics and no chiplet query
     if not kernelmap_entry.map.allow_chiplet_threadblock_distribution:
         return 1
     if chiplets == 0:

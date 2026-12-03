@@ -298,7 +298,7 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
             repl = {p: fresh[p] for p in inner_map.map.params if p in fresh}
             if not repl:
                 continue
-            # The range is evaluated outside the scope, where the old names keep their meaning.
+            # Range of the outer scope, with the names of the outer scope
             outer_range = copy.deepcopy(inner_map.map.range)
             symbolic.safe_replace(repl, map_state.scope_subgraph(inner_map).replace_dict)
             inner_map.map.params = [fresh.get(p, p) for p in inner_map.map.params]

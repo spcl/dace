@@ -79,7 +79,6 @@ def test_the_queue_follows_the_warp_size(backend: str, warp_size: int, state: in
     assert ("__syncwarp();" in code) == (backend == "cuda")
 
 
-@pytest.mark.old_gpu_codegen_only  # GPU_ThreadBlock_Dynamic maps: not supported by the experimental CUDA codegen
 def test_the_dynamic_maps_of_a_kernel_share_one_queue_state():
     """Two dynamic maps of a kernel take turns on one shared state, so the kernel does not need twice the memory."""
 

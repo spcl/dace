@@ -15,9 +15,9 @@ import dace
 from dace.codegen.cpf import EntrySignature, render
 from dace.libraries.blas.environments.openblas import OpenBLAS
 from dace.libraries.fft.environments.fftw3 import FFTW3
+from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.gpu_specialization.bind_default_stream import DEFAULT_STREAM, DropExitStreamSync
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import stream_sync_code
+from dace.transformation.passes.gpu_specialization.bind_default_stream import DropExitStreamSync
 from dace.transformation.passes.workspace_carving import CarveTransientsFromWorkspace, DemotePersistentTransients
 from tests.codegen.cpf.conftest import build_standalone, call_standalone, require_gpu_backend
 from tests.codegen.cpf.test_emission_cuda import nvcc_library
@@ -152,7 +152,7 @@ def gpu_then_sync_sdfg() -> tuple[dace.SDFG, dace.SDFGState, dace.SDFGState]:
     for label in ("spliced", "host", "exit"):
         state = sdfg.add_state_after(states[-1], label)
         if label != "host":
-            state.add_tasklet("wait", {}, {}, stream_sync_code([DEFAULT_STREAM]), dace.Language.CPP, side_effects=True)
+            state.add_node(Sync("wait", scope=SyncScope.STREAM))
         states.append(state)
     return sdfg, states[1], states[3]
 

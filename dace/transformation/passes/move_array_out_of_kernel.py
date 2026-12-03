@@ -23,6 +23,7 @@ from ordered_set import OrderedSet
 from dace import SDFG, SDFGState, dtypes, properties, subsets, symbolic, utils
 from dace import data as dt
 from dace.config import Config
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, host_storages
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
 from dace.sdfg import dealias, is_devicelevel_gpu, nodes, propagation
@@ -527,7 +528,6 @@ def extent_bounds(desc: dt.Array, hierarchy: list[SDFG], kernel: Scope) -> list[
     """A host bound for every shape symbol of ``desc`` the kernel assigns, or ``None`` if one has none: each must be
     assigned one integer element read of data the kernel's SDFG holds in device memory or in memory the host code
     before the kernel reads (``count = counts[b]``)."""
-    from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, host_storages
 
     entry, state = kernel
     kernel_sdfg = state.sdfg

@@ -4,12 +4,12 @@
 import dace
 from dace import SDFG, dtypes
 from dace.memlet import Memlet
-from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
-    get_gpu_stream_array_name,
+    GPU_STREAM_ARRAY,
     is_inside_gpu_device_kernel,
     is_stream_wiring_applied,
 )
+from tests.utils import GPUStreamPipeline
 
 
 def _build_simple_gpu_copy_sdfg() -> SDFG:
@@ -47,7 +47,7 @@ def test_pipeline_idempotent_on_simple_sdfg():
 
     pipeline.apply_pass(sdfg, {})
     assert is_stream_wiring_applied(sdfg), "first pass must mark wiring as applied"
-    assert get_gpu_stream_array_name() in sdfg.arrays
+    assert GPU_STREAM_ARRAY in sdfg.arrays
     sig_after_first = _topology_signature(sdfg)
     streams_after_first = {
         id(n): n.gpu_stream_id for s in sdfg.states() for n in s.nodes() if n.gpu_stream_id is not None
@@ -61,7 +61,7 @@ def test_pipeline_idempotent_on_simple_sdfg():
     }
     assert streams_after_first == streams_after_second, "re-application must preserve assignments"
     # Defensive: still exactly one ``gpu_streams`` array.
-    assert sum(1 for k in sdfg.arrays if k == get_gpu_stream_array_name()) == 1
+    assert sum(1 for k in sdfg.arrays if k == GPU_STREAM_ARRAY) == 1
 
 
 def _trivial_inner_sdfg(name: str) -> SDFG:

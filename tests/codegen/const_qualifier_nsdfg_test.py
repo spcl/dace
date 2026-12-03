@@ -76,8 +76,7 @@ def _inner_copy(name: str, in_name: str, out_name: str) -> dace.SDFG:
 
 @pytest.mark.parametrize("impl", ["experimental", "legacy"])
 def test_readonly_array_input_is_const(impl):
-    """A read-only array input becomes ``const T*`` (the previously-missing case); the written output stays
-    non-const."""
+    """A read-only array input becomes ``const T*``; the written output stays non-const."""
     inner = _inner_copy("roarr", "a", "b")
     sig = _device_function_signature(
         inner, {"a"}, {"b"}, [("a", "A", (16, 8), "i,0:8", True), ("b", "B", (16, 8), "i,0:8", False)], impl=impl

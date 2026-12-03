@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import os
 import pathlib
@@ -8,6 +8,14 @@ import urllib.request
 import numpy as np
 
 import dace
+from dace.libraries.standard.nodes.sync import STREAM_CONNECTOR, Sync, SyncScope
+from dace.transformation.auto.auto_optimize import auto_optimize
+from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
+    AutoGPUStreamScheduler,
+    GPUStreamSchedulingStrategy,
+)
+from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 
 
 def expand_library_nodes_for_autodiff(sdfg):
@@ -75,3 +83,33 @@ def torch_tensors_close(name, torch_v, dace_v, rtol=1e-5, atol=1e-4):
     torch_v = torch_v.detach().cpu().numpy()
     dace_v = dace_v.detach().cpu().numpy()
     np.testing.assert_allclose(dace_v, torch_v, rtol=rtol, atol=atol, err_msg=f"{name} not close")
+
+
+class GPUStreamPipeline(Pipeline):
+    """Schedules, then wires, the GPU streams of an SDFG whose library nodes are expanded."""
+
+    def __init__(self, scheduling_strategy: GPUStreamSchedulingStrategy | None = None):
+        strategy = scheduling_strategy or AutoGPUStreamScheduler()
+        super().__init__([strategy, GPUStreamWiring(strategy)])
+
+
+def stream_syncs(state: dace.SDFGState) -> list[Sync]:
+    """The :class:`Sync` nodes of ``state`` that wait for a GPU stream."""
+    return [n for n in state.nodes() if isinstance(n, Sync) and n.scope == SyncScope.STREAM]
+
+
+def synced_streams(state: dace.SDFGState, sync: Sync) -> list[int]:
+    """The indices into ``gpu_streams`` of the streams ``sync`` waits for, one per stream connector."""
+    return [
+        int(edge.data.subset.min_element()[0])
+        for edge in state.in_edges(sync)
+        if edge.dst_conn is not None and edge.dst_conn.startswith(STREAM_CONNECTOR)
+    ]
+
+
+def gpu_stream_sdfg(program, strategy: GPUStreamSchedulingStrategy | None = None) -> dace.SDFG:
+    """``program`` optimized for the GPU, with its streams scheduled and wired."""
+
+    sdfg = auto_optimize(program.to_sdfg(), dace.dtypes.DeviceType.GPU)
+    GPUStreamPipeline(scheduling_strategy=strategy).apply_pass(sdfg, {})
+    return sdfg

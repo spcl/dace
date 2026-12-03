@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Split mixed-class states into class-pure CPU / GPU / CPU states, so that a single-stream schedule applies.
+"""Splits mixed-class states into class-pure CPU / GPU / CPU states for the single-stream schedule.
 
 Independent CPU components and the CPU prefixes of mixed ``[CPU?, GPU, CPU?]`` components lift into a new
 predecessor state; lifting the GPU middle out leaves the CPU suffix in the original state. Interleaved patterns
@@ -14,8 +14,10 @@ from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.helpers import state_fission
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import NodeKind, classify_node, fold_kinds
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
+    NodeKind,
+    classify_node,
+    fold_kinds,
     is_stream_wiring_applied,
     weakly_connected_node_sets,
 )
@@ -81,11 +83,11 @@ class SplitStateByGPUClass(ppl.Pass):
         return False
 
     def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
-        # A copy is classified GPU only once lifted to a ``CopyLibraryNode``.
+        # Requires GPU copies as ``CopyLibraryNode``s
         return [InsertExplicitCopies]
 
     def apply_pass(self, sdfg: SDFG, _: dict) -> dict[str, int] | None:
-        # A wired SDFG must not be split again.
+        # Does not split a wired SDFG
         if is_stream_wiring_applied(sdfg):
             return None
         # Root states only: the scheduler classifies loops, conditionals and nested SDFGs as a whole.

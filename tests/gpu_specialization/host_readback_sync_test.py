@@ -10,8 +10,7 @@ values on the GPU canon column unless every kernel was serialized.
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
-from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUStreamPipeline
-from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import is_pipeline_sync_tasklet
+from tests.utils import GPUStreamPipeline, stream_syncs
 
 N = dace.symbol("N")
 
@@ -58,11 +57,7 @@ def read_back(read_in_condition: bool) -> tuple[dace.SDFG, dace.SDFGState, objec
 
 
 def reaches_without_sync(sdfg: dace.SDFG, src, dst) -> bool:
-    syncs = {
-        block
-        for block in sdfg.nodes()
-        if isinstance(block, dace.SDFGState) and any(is_pipeline_sync_tasklet(n) for n in block.nodes())
-    }
+    syncs = {block for block in sdfg.nodes() if isinstance(block, dace.SDFGState) and stream_syncs(block)}
     seen, pending = {src}, [src]
     while pending:
         for edge in sdfg.out_edges(pending.pop()):

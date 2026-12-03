@@ -5,8 +5,13 @@ import warnings
 from typing import Any
 
 from dace import SDFG, Memlet, dtypes, nodes, properties
+from dace.libraries.standard.nodes.sync import Sync, SyncScope
+from dace.sdfg import infer_types
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import stream_unaware_gpu_callbacks
+from dace.transformation.passes.scalar_promotion import invalidate_array_connectors
 
 
 @properties.make_properties
@@ -21,7 +26,6 @@ class InferDefaultSchedulesAndStorages(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> None:
-        from dace.sdfg import infer_types
 
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
@@ -45,13 +49,18 @@ class ExpandLibraryNodes(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> bool | None:
         from dace.codegen.python.dialects.cuda_tile_cpp import expand_outside_tile_kernels
-        from dace.sdfg import infer_types
 
-        # A CUDA Tile C++ kernel writes its tile nodes itself
-        expand_outside_tile_kernels(sdfg)
-        # Expansions spawn nested SDFGs with ``Default``-scheduled maps, which codegen rejects.
+        # Expands the library nodes outside CUDA Tile C++ kernels, which emit their tile nodes themselves. Keeps the
+        # stream Sync nodes, which codegen preprocessing expands after it binds the streams.
+        expand_outside_tile_kernels(sdfg, predicate=is_not_stream_sync)
+        # Sets the schedules of the ``Default``-scheduled maps the expansions add
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
         return True
+
+
+def is_not_stream_sync(node: nodes.LibraryNode) -> bool:
+    """Whether ``node`` is anything but a stream :class:`Sync`."""
+    return not (isinstance(node, Sync) and node.scope == SyncScope.STREAM)
 
 
 def apply_thread_block_maps(sdfg: SDFG, xform: transformation.SingleStateTransformation, validate: bool = False) -> int:
@@ -133,7 +142,7 @@ def apply_thread_block_maps(sdfg: SDFG, xform: transformation.SingleStateTransfo
 class AddThreadBlockMaps(ppl.Pass):
     """Tile every ``GPU_Device`` map without a ``GPU_ThreadBlock`` map and infer the ``(grid, block)`` dimensions.
 
-    Returns ``kernel_dimensions_map`` and ``tb_inserted_kernels``. Tiling comes late: earlier, the outer-loop symbol
+    Returns the ``(grid, block)`` dimensions per kernel. Tiling comes late: earlier, the outer-loop symbol
     would leak into the host-side allocation sizes of the arrays lifted out of the kernel.
     """
 
@@ -143,8 +152,8 @@ class AddThreadBlockMaps(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any]:
-        from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[nodes.MapEntry, tuple[list, list]]:
+        # Import cycle: dace.codegen.targets imports this module
         from dace.transformation.passes.analysis.infer_gpu_grid_and_block_size import InferGPUGridAndBlockSize
 
         old_nodes = {node for node, _ in sdfg.all_nodes_recursive()}
@@ -167,11 +176,7 @@ class AddThreadBlockMaps(ppl.Pass):
         tb_inserted_kernels = {
             n for n in new_nodes if isinstance(n, nodes.MapEntry) and n.schedule == dtypes.ScheduleType.GPU_Device
         }
-        kernel_dimensions_map = InferGPUGridAndBlockSize().infer(sdfg, tb_inserted_kernels) or {}
-        return {
-            "kernel_dimensions_map": kernel_dimensions_map,
-            "tb_inserted_kernels": tb_inserted_kernels,
-        }
+        return InferGPUGridAndBlockSize().infer(sdfg, tb_inserted_kernels) or {}
 
 
 def hoist_block_uniform_reduction_loop(state, block_entry: nodes.MapEntry) -> bool:
@@ -243,8 +248,6 @@ class ReinferConnectorTypes(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Returns the number of connectors whose type changed, or ``None``."""
-        from dace.sdfg import infer_types
-        from dace.transformation.passes.scalar_promotion import invalidate_array_connectors
 
         before = self.connector_types(sdfg)
         invalidate_array_connectors(sdfg)
@@ -283,8 +286,6 @@ class SynchronizeStreamUnawareGPUCallbacks(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        from dace.codegen.targets.cuda import stream_unaware_gpu_callbacks  # Avoid import loop
-        from dace.libraries.standard.nodes.sync import Sync, SyncScope
 
         targets = [
             (state, node)
@@ -298,7 +299,7 @@ class SynchronizeStreamUnawareGPUCallbacks(ppl.Pass):
                 "and use it (e.g. cupy ExternalStream) to keep the work asynchronous.",
                 UserWarning,
             )
-            # Library nodes are already expanded here, so the fence is expanded where it is placed
+            # Expanded in place: runs after ExpandLibraryNodes
             fence = Sync(DEVICE_SYNC_TASKLET_LABEL, scope=SyncScope.DEVICE)
             state.add_node(fence)
             for succ in list(state.successors(node)):

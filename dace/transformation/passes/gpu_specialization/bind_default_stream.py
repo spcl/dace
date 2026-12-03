@@ -4,22 +4,23 @@
 :class:`~dace.transformation.passes.gpu_specialization.gpu_stream_wiring.GPUStreamWiring` reaches each stream
 through the ``gpu_streams`` array, which the generated code points at a runtime context. A unit without that
 context (a CPF unit without boilerplate) has one stream, the default one, so :class:`BindDefaultStream` removes the
-array, its access nodes and every edge and connector it reached. What consumed a stream is left to name the default
-one: a kernel launch without a stream edge already uses ``nullptr``, a sync tasklet waits on it, and a tasklet that
-names :data:`~dace.libraries.standard.helper.CURRENT_STREAM_NAME` (a copy, a library call) reads the unit's one
-constant of that name.
+array, its access nodes and every edge and connector it reached. What consumed a stream then names the default one: a
+kernel launch without a stream edge uses ``nullptr``, a stream :class:`~dace.libraries.standard.nodes.sync.Sync`
+without stream connectors waits on it, and a tasklet that names
+:data:`~dace.libraries.standard.helper.CURRENT_STREAM_NAME` (a copy, a library call) reads the unit's one constant
+of that name.
 """
 
 from typing import Any
 
 from dace import SDFG, SDFGState, dtypes
 from dace.libraries.standard.helper import CURRENT_STREAM_NAME
+from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import stream_sync_code
-from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import get_gpu_stream_array_name
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
 
 #: The default stream, which needs no context to name.
 DEFAULT_STREAM = "nullptr"
@@ -28,14 +29,10 @@ DEFAULT_STREAM = "nullptr"
 def bind_tasklet_streams(tasklet: nodes.Tasklet, streams: list[str]) -> None:
     """Make ``tasklet``'s code name the default stream where it named the connectors ``streams``.
 
-    A sync tasklet, whose code is :func:`stream_sync_code` of its connectors, waits on the default stream once. The
-    connector :data:`CURRENT_STREAM_NAME` needs nothing: the unit declares the default stream under that name. Any
+    The connector :data:`CURRENT_STREAM_NAME` needs nothing: the unit declares the default stream under that name. Any
     other connector becomes a local holding the default stream.
     """
     code = tasklet.code.as_string
-    if code == stream_sync_code(streams):
-        tasklet.code = CodeBlock(stream_sync_code([DEFAULT_STREAM]), dtypes.Language.CPP)
-        return
     others = [stream for stream in streams if stream != CURRENT_STREAM_NAME]
     if not others:
         return
@@ -58,7 +55,7 @@ class BindDefaultStream(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        name = get_gpu_stream_array_name()
+        name = GPU_STREAM_ARRAY
         removed = 0
         names_current_stream = False
         for nested in sdfg.all_sdfgs_recursive():
@@ -96,9 +93,9 @@ class DropExitStreamSync(ppl.Pass):
     """Remove the default-stream waits that end the program, for an entry whose last statement synchronizes the
     device (a CPF unit without boilerplate): that synchronization already waits for the default stream.
 
-    A wait ends the program when it is a sink tasklet of a sink state of the top-level SDFG whose code is
-    :func:`stream_sync_code` of :data:`DEFAULT_STREAM` (:class:`BindDefaultStream` wrote it). A state left empty is
-    removed when its in-edges carry neither a condition nor an assignment.
+    A wait ends the program when it is a sink stream :class:`~dace.libraries.standard.nodes.sync.Sync` without stream
+    connectors (it waits on :data:`DEFAULT_STREAM`) in a sink state of the top-level SDFG. A state left empty is removed
+    when its in-edges carry neither a condition nor an assignment.
     """
 
     CATEGORY: str = "GPU"
@@ -110,13 +107,12 @@ class DropExitStreamSync(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        wait = stream_sync_code([DEFAULT_STREAM])
         removed = 0
         for state in [block for block in sdfg.nodes() if isinstance(block, SDFGState) and sdfg.out_degree(block) == 0]:
             waits = [
                 node
                 for node in state.sink_nodes()
-                if isinstance(node, nodes.Tasklet) and node.code.as_string == wait and not node.in_connectors
+                if isinstance(node, Sync) and node.scope == SyncScope.STREAM and not node.in_connectors
             ]
             if not waits:
                 continue

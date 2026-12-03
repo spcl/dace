@@ -5,14 +5,13 @@ stream consumers (connectors wired, syncs emitted)."""
 import pytest
 
 import dace
-from dace.codegen import common
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
-from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     STREAM_CONNECTOR,
     has_stream_connector,
     is_already_lowered_gpu_runtime_call,
 )
+from tests.utils import GPUStreamPipeline, stream_syncs
 
 
 def _build_h2d_d2h_pre_expanded_sdfg():
@@ -51,16 +50,8 @@ def _runtime_tasklets(sdfg):
     ]
 
 
-def _sync_tasklets(sdfg):
-    backend = common.get_gpu_backend()
-    needle = f"{backend}StreamSynchronize("
-    return [
-        (n, state)
-        for nsdfg in sdfg.all_sdfgs_recursive()
-        for state in nsdfg.states()
-        for n in state.nodes()
-        if isinstance(n, dace.nodes.Tasklet) and needle in n.code.as_string
-    ]
+def stream_sync_nodes(sdfg):
+    return [(n, state) for nsdfg in sdfg.all_sdfgs_recursive() for state in nsdfg.states() for n in stream_syncs(state)]
 
 
 @pytest.mark.gpu
@@ -87,8 +78,8 @@ def test_per_component_strategy_emits_state_end_sync_for_pre_expanded_tasklets()
     sdfg = _build_h2d_d2h_pre_expanded_sdfg()
     GPUStreamPipeline().apply_pass(sdfg, {})
 
-    syncs = _sync_tasklets(sdfg)
-    assert len(syncs) >= 1, "Expected at least one sync tasklet for the pre-expanded H2D/D2H copies."
+    syncs = stream_sync_nodes(sdfg)
+    assert len(syncs) >= 1, "Expected at least one stream sync for the pre-expanded H2D/D2H copies."
 
 
 def test_pipeline_wires_connector_for_pre_expanded_runtime_tasklet():

@@ -29,7 +29,7 @@ def run(csdfg) -> int:
 def test_a_leftover_copy_is_not_loaded_in_place_of_the_new_library():
     first = constant_sdfg("reloadable_dll_stale_copy", 1).compile()
     library = pathlib.Path(first._lib._library_filename)
-    # A copy an earlier reload left behind: on disk, no longer loaded.
+    # A stale copy on disk that is not loaded
     shutil.copyfile(library, f"{library}_0")
     # The library is rebuilt in place while the first build is still loaded.
     rebuilt = constant_sdfg("reloadable_dll_stale_copy", 2)
@@ -47,7 +47,7 @@ def test_a_leftover_copy_is_not_loaded_in_place_of_the_new_library():
 def test_a_leftover_copy_of_the_same_build_is_reused():
     first = constant_sdfg("reloadable_dll_same_copy", 3).compile()
     library = pathlib.Path(first._lib._library_filename)
-    # A copy an earlier run left behind of the build that is loaded now.
+    # A copy on disk of the loaded build
     shutil.copyfile(library, f"{library}_0")
 
     second = compiler.get_program_handle(library, first.sdfg)

@@ -118,8 +118,7 @@ def test_field_operator_roundtrip_and_run():
     """Mid-flight save/load: build -> compile (warms pipeline) -> save -> reload -> compile -> run."""
     sdfg = _build_field_operator_sdfg()
 
-    # First compile drives the GPU pipeline -> writes gpu_stream_id properties
-    # and lays down the gpu_streams wiring. Both must survive the round-trip.
+    # Compiling sets ``gpu_stream_id`` and wires ``gpu_streams``; both survive the round trip
     sdfg.compile()
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -127,9 +126,7 @@ def test_field_operator_roundtrip_and_run():
         sdfg.save(path)
         reloaded = dace.SDFG.from_file(path)
 
-    # Re-compile from the loaded SDFG -- the bug we guarded against
-    # (No GPU stream assigned to node X) would re-surface here if assignments
-    # weren't persisted.
+    # The reloaded SDFG compiles with its persisted stream assignments
     reloaded.compile()
 
     n, m = 16, 8

@@ -1,20 +1,32 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""GPU specialization pipelines, both acting on the root SDFG only:
-:class:`GPUCodegenPreprocessPipeline` prepares an SDFG for the experimental codegen, and
-:class:`GPUStreamPipeline` runs just the stream scheduler and wirer on a post-expansion SDFG.
-:func:`gpu_specialize_offloaded` resolves the device schedules of an offloaded graph
-(``finalize_for_target('gpu')`` calls it).
-"""
+"""GPU specialization of a root SDFG: :class:`GPUCodegenPreprocessPipeline` prepares it for the experimental CUDA
+codegen; :func:`gpu_specialize_offloaded` resolves the device schedules of an offloaded graph
+(``finalize_for_target('gpu')`` calls it)."""
 
 from dace import SDFG
 from dace.config import Config
 from dace.sdfg import nodes
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
-    AutoGPUStreamScheduler,
-    GPUStreamSchedulingStrategy,
+from dace.transformation.passes.demote_kernel_internal_arrays_to_scalars import DemoteKernelInternalArraysToScalars
+from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import (
+    AddThreadBlockMaps,
+    ExpandLibraryNodes,
+    InferDefaultSchedulesAndStorages,
+    ReinferConnectorTypes,
+    SynchronizeStreamUnawareGPUCallbacks,
 )
+from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
+from dace.transformation.passes.gpu_specialization.grid_stride_kernels import GridStrideKernels
+from dace.transformation.passes.gpu_specialization.privatize_scatter_per_block import PrivatizeScatterPerBlock
+from dace.transformation.passes.gpu_specialization.promote_warp_tiles import PromoteWarpTiles
+from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
+from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
+from dace.transformation.passes.insert_memory_engine_bulk_copies import InsertMemoryEngineBulkCopies
+from dace.transformation.passes.minimize_transients import MinimizeTransients
+from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
+from dace.transformation.passes.persistent_transients import MakeTransientsPersistent
+from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 
 
 def gpu_specialize_offloaded(sdfg: SDFG) -> SDFG:
@@ -70,104 +82,50 @@ def gpu_specialize_offloaded(sdfg: SDFG) -> SDFG:
     return sdfg
 
 
-class GPUStreamPipeline(Pipeline):
-    """Post-expansion GPU stream lowering: scheduling, then wiring.
-
-    Expects libnodes already flattened via ``sdfg.expand_library_nodes(recursive=True)``. Each pass
-    owns its re-entry semantics -- scheduling is idempotent, wiring is single-shot -- so the pipeline
-    needs no guard of its own.
-    """
-
-    def __init__(self, scheduling_strategy: GPUStreamSchedulingStrategy | None = None):
-        if scheduling_strategy is None:
-            scheduling_strategy = AutoGPUStreamScheduler(
-                synchronize_on_exit=Config.get("compiler", "cuda", "synchronize_on_exit")
-            )
-        elif not isinstance(scheduling_strategy, GPUStreamSchedulingStrategy):
-            raise TypeError(
-                f"scheduling_strategy must be a GPUStreamSchedulingStrategy instance, "
-                f"got {type(scheduling_strategy).__name__}."
-            )
-        self._scheduling_strategy = scheduling_strategy
-        super().__init__([scheduling_strategy, GPUStreamWiring(scheduling_strategy)])
-
-
 class GPUCodegenPreprocessPipeline(Pipeline):
-    """One-shot GPU-codegen preparation: every transformation that brings an SDFG to a state the
-    experimental CUDA codegen can emit. The constructor documents the sequencing constraints."""
+    """Brings a root SDFG to the form the experimental CUDA codegen emits. Expects the dynamic thread-block and
+    nested ``GPU_Device`` maps lowered."""
 
     def __init__(self, memory_engine_copies: bool | None = None):
         """
-        :param memory_engine_copies: run ``InsertMemoryEngineBulkCopies``; ``None`` defers to
+        :param memory_engine_copies: run ``InsertMemoryEngineBulkCopies``; ``None`` reads
                                      ``compiler.cuda.memory_engine_copies``.
         """
-        # Local imports: avoid circular import in ``dace.transformation`` package init.
-        from dace.transformation.passes.demote_kernel_internal_arrays_to_scalars import (
-            DemoteKernelInternalArraysToScalars,
-        )
-        from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import (
-            AddThreadBlockMaps,
-            ExpandLibraryNodes,
-            InferDefaultSchedulesAndStorages,
-            ReinferConnectorTypes,
-            SynchronizeStreamUnawareGPUCallbacks,
-        )
-        from dace.transformation.passes.gpu_specialization.grid_stride_kernels import GridStrideKernels
-        from dace.transformation.passes.gpu_specialization.privatize_scatter_per_block import PrivatizeScatterPerBlock
-        from dace.transformation.passes.gpu_specialization.promote_warp_tiles import PromoteWarpTiles
-        from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
-        from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
-        from dace.transformation.passes.insert_memory_engine_bulk_copies import InsertMemoryEngineBulkCopies
-        from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
-        from dace.transformation.passes.minimize_transients import MinimizeTransients
-        from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
-        from dace.transformation.passes.persistent_transients import MakeTransientsPersistent
-        from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
-
-        # Order constraints:
-        #   * NestedGPUDeviceMapLowering first -- everything downstream assumes one-level kernels.
-        #   * scheduler after ExpandLibraryNodes -- it would miss opaque libnodes.
-        #   * PromoteWarpTiles before AddThreadBlockMaps -- canonicalize promotes a pending ``is_warp_tile``
-        #     before choosing a block size; a graph that reaches codegen with one still pending gets its
-        #     thread-block level from the tile, not a second one on top of it.
-        #   * MakeTransientsPersistent, MinimizeTransients right after MoveArrayOutOfKernel -- device buffers are decided once,
-        #     the arrays hoisted out of kernels included (canon finalize leaves device reuse to this point).
-        #   * AddThreadBlockMaps after the MoveArrayOutOfKernel hoist -- tiling first leaks the
-        #     inner-map outer-loop symbol into host-side cudaMalloc sizes.
-        #   * GridStrideKernels right after AddThreadBlockMaps -- it folds the (GPU_Device, GPU_ThreadBlock)
-        #     pair that pass creates and keeps its block width.
-        #   * DemoteKernelInternalArraysToScalars before ReinferConnectorTypes -- it resets the
-        #     connectors that re-inference then re-derives as scalar references.
-        #   * PrivatizeScatterPerBlock after GridStrideKernels and DemoteKernelInternalArraysToScalars -- it
-        #     grid-strides the kernels it privatizes itself, and its buffers are only ever addressed by codegen.
-        #   * SynchronizeStreamUnawareGPUCallbacks after wiring -- its fence takes no stream connector.
-        #   * ReinferConnectorTypes last -- earlier passes mutate NestedSDFG connector descriptors.
-        #   * InsertMemoryEngineBulkCopies (optional) between InsertExplicitCopies, which creates the copy
-        #     nodes, and ExpandLibraryNodes; before AddThreadBlockMaps, whose thread-block map would enclose
-        #     the copies, which the memory engine rejects. InsertAsyncWaits right after it, before expansion.
-        strategy = AutoGPUStreamScheduler(synchronize_on_exit=Config.get("compiler", "cuda", "synchronize_on_exit"))
+        # Order requirements:
+        #   * MakeTransientsPersistent and MinimizeTransients right after MoveArrayOutOfKernel, so the arrays hoisted
+        #     out of kernels are among the device buffers they decide
+        #   * InsertMemoryEngineBulkCopies (optional) and InsertAsyncWaits after InsertExplicitCopies, which creates
+        #     the copy nodes, and before ExpandLibraryNodes and AddThreadBlockMaps: the memory engine rejects a copy
+        #     inside a thread-block map
+        #   * AutoGPUStreamScheduler (with its dependency SplitStateByGPUClass) and GPUStreamWiring right after
+        #     InsertExplicitCopies; ExpandLibraryNodes after them carries each library node's stream onto its expansion
+        #   * SynchronizeStreamUnawareGPUCallbacks after GPUStreamWiring
+        #   * PromoteWarpTiles before AddThreadBlockMaps: a kernel with a pending ``is_warp_tile`` takes its
+        #     thread-block level from the tile
+        #   * MoveArrayOutOfKernel before AddThreadBlockMaps: host-side allocation sizes take no thread-block symbols
+        #   * GridStrideKernels right after AddThreadBlockMaps, whose (GPU_Device, GPU_ThreadBlock) pair it folds
+        #   * DemoteKernelInternalArraysToScalars before ReinferConnectorTypes, which types the reset connectors
+        #   * PrivatizeScatterPerBlock after GridStrideKernels and DemoteKernelInternalArraysToScalars: it
+        #     grid-strides the kernels it privatizes, and only codegen addresses its buffers
+        #   * ReinferConnectorTypes last
+        strategy = AutoGPUStreamScheduler()
         scalar_promotion = PromoteScalarOutputsToArrays()
         scalar_promotion.gpu = True
-        # The code generator validates the lowered SDFG when asked; the pass would validate it again.
-        lower_nested_maps = NestedGPUDeviceMapLowering()
-        lower_nested_maps.validate = False
         if memory_engine_copies is None:
             memory_engine_copies = Config.get_bool("compiler", "cuda", "memory_engine_copies")
-        # Memory engine loads are asynchronous by default: Their waits are placed before expansion
         copy_selection = [InsertMemoryEngineBulkCopies(), InsertAsyncWaits()] if memory_engine_copies else []
         super().__init__(
             [
                 InferDefaultSchedulesAndStorages(),
-                lower_nested_maps,
                 scalar_promotion,
                 MoveArrayOutOfKernel(),
                 MakeTransientsPersistent(),
                 MinimizeTransients(),
                 InsertExplicitCopies(),
                 *copy_selection,
-                ExpandLibraryNodes(),
                 strategy,
                 GPUStreamWiring(strategy),
+                ExpandLibraryNodes(),
                 SynchronizeStreamUnawareGPUCallbacks(),
                 PromoteWarpTiles(),
                 AddThreadBlockMaps(),

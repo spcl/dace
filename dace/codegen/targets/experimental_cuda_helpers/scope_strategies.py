@@ -2,6 +2,7 @@
 """Scope-emission strategies (RAII bracket managers) for the experimental CUDA codegen."""
 
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING
 
 from dace import cpf_lowering, dtypes, subsets, symbolic
 from dace.codegen import common
@@ -17,11 +18,11 @@ from dace.codegen.targets.cpu import (
 from dace.codegen.targets.cuda import (
     _named_idx,
     chiplet_padding_condition,
+    flat_thread_id,
     kernel_grid_conditions,
     kernel_index_definitions,
     kernel_launch_qualifiers,
 )
-from dace.codegen.targets.experimental_cuda import ExperimentalCUDACodeGen, KernelSpec
 from dace.config import Config
 from dace.cpf_lowering import LoopClass, Reason
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
@@ -30,6 +31,9 @@ from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 from dace.transformation import helpers
 from dace.transformation.dataflow.add_threadblock_map import product
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
+
+if TYPE_CHECKING:
+    from dace.codegen.targets.experimental_cuda import ExperimentalCUDACodeGen, KernelSpec
 
 
 def emit_dim_index_definitions(
@@ -42,13 +46,8 @@ def emit_dim_index_definitions(
     anchor_node,
     dispatcher: TargetDispatcher,
 ):
-    """Emit ``{type} {var_name} = {expr};`` per map dim from the symbolic map coordinates.
-
-    ``axis`` is ``'blockIdx'`` (kernel scope) or ``'threadIdx'`` (thread-block scope). The first
-    three dims map directly to ``axis.{x|y|z}``; further dims delinearize off ``axis.z``.
-
-    :returns: ``(map_range, sym_indices, sym_coords)`` for callers building downstream guards.
-    """
+    """Defines each parameter of ``scope_map`` from ``axis.{x,y,z}``; dimensions past the third delinearize
+    ``axis.z``. Returns the reversed map range and the symbolic index of each dimension."""
     map_range = subsets.Range(scope_map.range[::-1])  # reversed for memory coalescing
     dimensions = len(map_range)
     dim_sizes = map_range.size()
@@ -70,7 +69,7 @@ def emit_dim_index_definitions(
         callsite_stream.write(f"{ctype} {var_name} = {var_def};", cfg, state_id, anchor_node)
         dispatcher.defined_vars.add(var_name, DefinedType.Scalar, ctype)
 
-    return map_range, sym_indices, sym_coords
+    return map_range, sym_indices
 
 
 class ScopeGenerationStrategy(ABC):
@@ -87,7 +86,7 @@ class ScopeGenerationStrategy(ABC):
     #: the map's ``specialization_hint``, which follows it.
     SCOPE_HINT: str = ""
 
-    def __init__(self, codegen: ExperimentalCUDACodeGen):
+    def __init__(self, codegen: "ExperimentalCUDACodeGen"):
         self.codegen: ExperimentalCUDACodeGen = codegen
         self._dispatcher: TargetDispatcher = codegen._dispatcher
         self._current_kernel_spec: KernelSpec = codegen._current_kernel_spec
@@ -495,7 +494,7 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
             index_types = common.gpu_map_index_types(
                 sdfg, state, node, self.codegen._frame.symbols_defined_at(state, node)
             )
-            map_range, symbolic_indices, _sym_coords = emit_dim_index_definitions(
+            map_range, symbolic_indices = emit_dim_index_definitions(
                 scope_map, "threadIdx", index_types, callsite_stream, cfg, state_id, node, self._dispatcher
             )
 
@@ -584,7 +583,7 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
                 state_dfg, node, map_range, warp_dim, num_threads_in_block, num_warps, callsite_stream, scope_manager
             )
 
-            flat_thread_idx_expr = flat_thread_index_expr(block_dims)
+            flat_thread_idx_expr = flat_thread_id(block_dims)
             threadID_name = "ThreadId_%s_%d_%d_%d" % (
                 scope_map.label,
                 cfg.cfg_id,
@@ -765,18 +764,6 @@ class ScopeManager:
             line += f" // {self.comment} (open {self._opened + 1})"
         self.callsite_stream.write(line, self.cfg, self.state_id, self.entry_node)
         self._opened += 1
-
-
-def flat_thread_index_expr(block_dims) -> str:
-    """The thread's flat index within its block, skipping unit block dimensions."""
-    terms = []
-    for i, dim_size in enumerate(block_dims):
-        if dim_size == 1:
-            continue
-        stride = [f"{block_dims[j]}" for j in range(i) if block_dims[j] > 1]
-        terms.append(" * ".join(stride + [f"threadIdx.{_named_idx(i)}"]))
-    joined = " + ".join(terms)
-    return f"({joined})" if len(terms) > 1 else joined
 
 
 def warp_index_expr(warp_id: str, warp_dim_bounds, i: int) -> str:

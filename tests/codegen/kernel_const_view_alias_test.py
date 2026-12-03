@@ -1,13 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A pointer alias of a read-only kernel argument keeps the argument's ``const``.
-
-A kernel argument nothing writes is declared ``const T*`` in the launch signature, and the
-dispatcher registers it that way. A View of such an array takes its ctype from the host
-declaration, which has no qualifier, so an alias of it was emitted as ``T*`` and hipcc
-rejected the initialization: xsbench's indirection into ``index_grid`` on the canon GPU column
-failed with ``cannot initialize a variable of type 'int *__restrict' with an rvalue of type
-'const int *'``.
-"""
+"""A pointer alias of a read-only kernel argument keeps the argument's ``const``: a view takes its ctype from
+the unqualified host declaration, and ``T* alias = (const T*)arg`` does not compile."""
 
 import dace
 
@@ -25,8 +18,7 @@ def kernel_code() -> str:
     """The generated GPU code for the gather."""
     sdfg = gather_through_a_view.to_sdfg(simplify=True)
     sdfg.apply_gpu_transformations()
-    # Pin the block size: an unset one is only a default-configuration notice, and this test
-    # treats warnings as errors.
+    # An unset block size warns, and warnings are errors
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device:
             node.map.gpu_block_size = [128, 1, 1]

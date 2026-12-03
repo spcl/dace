@@ -937,14 +937,6 @@ required:
                             will raise an exception if such a Memlet is encountered. This allows the user
                             to have full control over all Maps in the SDFG.
 
-                    auto_syncthreads_insertion:
-                        type: bool
-                        title: Insert Default __syncthreads() Tasklets
-                        description: >
-                            If enabled, the experimental CUDA code generator inserts a __syncthreads()
-                            barrier before shared memory is read. Disable if the SDFG synchronizes itself.
-                        default: true
-
                     synchronize_on_exit:
                         type: bool
                         title: Synchronize GPU stream at SDFG exit
@@ -965,17 +957,6 @@ required:
                             the memory engine supports. Copies with an explicitly chosen implementation,
                             and every copy on GPUs older than compute capability 9.0, are left unchanged.
                         default: false
-
-                    gpu_stream_name:
-                        type: str
-                        title: Name for the GPU stream object
-                        description: >
-                            GPU streams allow GPU operations, such as kernel execution or memory transfers, to run asynchronously
-                            and in parallel. This field specifies the naming convention for the GPU stream array and its connectors
-                            in the SDFG. For example: 'gpu_streams,gpu_stream' means 'gpu_streams' is the array containing the
-                            stream objects, and 'gpu_stream0' (prefix derived from the second name + stream id) is used as a
-                            connector for gpu_streams[0].
-                        default: gpu_streams,gpu_stream
 
             #############################################
             # MPI compiler
