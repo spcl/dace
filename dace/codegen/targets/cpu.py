@@ -635,6 +635,12 @@ class CPUCodeGen(TargetCodeGenerator):
                 allocation_stream.write(f"{alloc_name} += {cpp.sym2cpp(nodedesc.start_offset)};\n", cfg, state_id, node)
 
             return
+        elif nodedesc.storage == dtypes.StorageType.Register and nodedesc.dtype == dtypes.gpuStream_t:
+            # The stream array aliases the context's streams; a pointer, so nested SDFGs take ``gpuStream_t*``
+            ctypedef = dtypes.pointer(dtypes.gpuStream_t).ctype
+            allocation_stream.write(f"{ctypedef} {name} = __state->gpu_context->streams;")
+            define_var(name, DefinedType.Pointer, ctypedef)
+            return
         elif nodedesc.storage == dtypes.StorageType.Register:
             ctypedef = dtypes.pointer(nodedesc.dtype).ctype
             if nodedesc.start_offset != 0:
@@ -733,6 +739,10 @@ class CPUCodeGen(TargetCodeGenerator):
 
         if isinstance(nodedesc, (data.Scalar, data.View, data.Stream, data.Reference)):
             return
+        elif nodedesc.dtype == dtypes.gpuStream_t:
+            # An alias of the context's streams
+            callsite_stream.write(f"{alloc_name} = nullptr;")
+            return
         elif nodedesc.storage == dtypes.StorageType.CPU_Heap or (
             nodedesc.storage == dtypes.StorageType.Register
             and not register_array_on_stack(sdfg, nodedesc, arrsize, nodedesc.lifetime, declared)
@@ -781,6 +791,8 @@ class CPUCodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
+        if hands_on_unchanged(dfg, src_node, dst_node, edge):
+            return
         if isinstance(src_node, nodes.Tasklet):
             src_storage = dtypes.StorageType.Register
             try:
@@ -1184,6 +1196,9 @@ class CPUCodeGen(TargetCodeGenerator):
                 not isinstance(dst_node, nodes.AccessNode) and not isinstance(dst_node, nodes.CodeNode)
             ):
                 continue
+            # A GPU stream handle moves no data
+            if is_gpu_stream_access(dst_node, state):
+                continue
 
             # Skip array->code (will be handled as a tasklet input)
             if isinstance(node, nodes.AccessNode) and isinstance(v, nodes.CodeNode):
@@ -1403,6 +1418,14 @@ class CPUCodeGen(TargetCodeGenerator):
 
         ptr = codegen.ptr(memlet.data, desc, sdfg)
         var_type, ctypedef = self.defined_type(sdfg, ptr, desc, is_global=True)
+        # The host declaration carries no ``const``; keep the qualifier of a ``const`` kernel parameter.
+        if not ctypedef.startswith("const "):
+            try:
+                _, defined_ctype = self._dispatcher.defined_vars.get(ptr, is_global=True)
+            except KeyError:
+                defined_ctype = ctypedef
+            if defined_ctype.startswith("const "):
+                ctypedef = defined_ctype
 
         result = ""
         expr = (
@@ -1474,6 +1497,10 @@ class CPUCodeGen(TargetCodeGenerator):
                 defined = DefinedType.Stream
         else:
             raise TypeError(f"Unknown variable type: {var_type}")
+
+        if desc.dtype == dtypes.gpuStream_t:
+            # Rebound per kernel launch
+            defined, allow_shadowing = DefinedType.GPUStream, True
 
         if defined is not None:
             self._dispatcher.defined_vars.add(local_name, defined, memlet_type, allow_shadowing=allow_shadowing)
@@ -1589,7 +1616,7 @@ class CPUCodeGen(TargetCodeGenerator):
         callsite_stream.write(after_memlets_stream.getvalue())
 
         # Instrumentation: Pre-tasklet
-        instr = self._dispatcher.instrumentation[node.instrument]
+        instr = self._dispatcher.instrumentation.get(tasklet_instrumentation(node, state_dfg))
         if instr is not None:
             instr.on_node_begin(sdfg, cfg, state_dfg, node, outer_stream_begin, inner_stream, function_stream)
 
@@ -1667,7 +1694,7 @@ class CPUCodeGen(TargetCodeGenerator):
         callsite_stream: CodeIOStream,
     ) -> None:
         cdtype = src_node.out_connectors[edge.src_conn]
-        if isinstance(sdfg.arrays[edge.data.data], data.Stream):
+        if isinstance(sdfg.arrays[edge.data.data], data.Stream) or is_gpu_stream_access(dst_node, state_dfg):
             pass
         elif isinstance(cdtype, dtypes.pointer):  # If pointer, also point to output
             desc = sdfg.arrays[edge.data.data]
@@ -2537,3 +2564,29 @@ class CPUCodeGen(TargetCodeGenerator):
         isvar = data.Scalar(dtype)
         callsite_stream.write(f"{isvar.as_arg(with_types=True, name=name)};\n", sdfg)
         self._frame.dispatcher.defined_vars.add(name, DefinedType.Scalar, dtype.ctype)
+
+
+def is_gpu_stream_access(node: nodes.Node, state: SDFGState) -> bool:
+    """An access node of a ``gpuStream_t`` array: it assigns streams to kernels and moves no data."""
+    return isinstance(node, nodes.AccessNode) and node.desc(state).dtype == dtypes.gpuStream_t
+
+
+def tasklet_instrumentation(node: nodes.Tasklet, state: SDFGState) -> dtypes.InstrumentationType:
+    """The node's instrumentation, else its state's: library expansions (a copy's ``cudaMemcpyAsync``
+    tasklet) carry no instrumentation of their own."""
+    if node.instrument == dtypes.InstrumentationType.No_Instrumentation:
+        return state.instrument
+    return node.instrument
+
+
+def hands_on_unchanged(
+    dfg: StateSubgraphView, src_node: nodes.Node, dst_node: nodes.Node, edge: MultiConnectorEdge[mmlt.Memlet]
+) -> bool:
+    """Whether ``edge`` hands one container on through scope exits as itself, with a single subset: that moves
+    nothing. A copy would take the exit's slice as the source and the whole container as the target."""
+    return (
+        isinstance(src_node, nodes.AccessNode)
+        and isinstance(dst_node, nodes.AccessNode)
+        and src_node.data == dst_node.data
+        and all(e.data.data == src_node.data and e.data.other_subset is None for e in dfg.memlet_path(edge))
+    )
