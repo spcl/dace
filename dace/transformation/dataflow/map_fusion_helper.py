@@ -186,7 +186,7 @@ def get_new_conn_name(
     assert edge_to_move.dst_conn.startswith("IN_")
     old_conn = edge_to_move.dst_conn[3:]
 
-    # Dependency pairs are distinct ordering obligations, never sharable data connections.
+    # Never shares a token: each dependency pair is its own ordering.
     if isinstance(state.sdfg.arrays.get(edge_to_move.data.data), dace.data.NonMaterial):
         return to_node.next_connector(old_conn), False
 

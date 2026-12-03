@@ -2636,7 +2636,7 @@ class SDFG(ControlFlowRegion):
 
         # Remove subgraph from main SDFG, if necessary
         if remove_subgraph:
-            self.remove_nodes_and_edges_from(blocks)
+            self.remove_nodes_from(blocks)
 
         # Connect to graph
         self.add_node(loop_region, is_start_block=(before_block is None))

@@ -60,8 +60,7 @@ def assert_snapshot(state, snapshot):
     assert all(current is original for current, original in zip(state.edges(), edges, strict=True))
     assert list(state.sdfg.arrays.items()) == arrays
     assert all(
-        current is original
-        for (_, current), (_, original) in zip(state.sdfg.arrays.items(), arrays, strict=True)
+        current is original for (_, current), (_, original) in zip(state.sdfg.arrays.items(), arrays, strict=True)
     )
 
 
@@ -102,7 +101,7 @@ def test_control_flow_explicit_removal_keeps_valid_start_state():
     successor = sdfg.add_state("successor")
     sdfg.add_edge(start, successor, dace.InterstateEdge())
 
-    sdfg.remove_node_and_edges(start)
+    sdfg.remove_node(start)
 
     assert sdfg.start_block is successor
 

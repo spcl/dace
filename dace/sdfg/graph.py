@@ -258,24 +258,6 @@ class Graph(Generic[NodeT, EdgeT]):
         for node in node_list:
             self.remove_node(node)
 
-    def remove_node_and_edges(self, node: NodeT) -> None:
-        """Removes a node without preserving its incident edges.
-
-        This explicit alias documents that incident edges may be discarded. Concrete graph implementations retain
-        their normal removal and cleanup behavior.
-
-        :param node: Node to remove.
-        """
-        self.remove_node(node)
-
-    def remove_nodes_and_edges_from(self, node_list: Sequence[NodeT]) -> None:
-        """Removes nodes without preserving their incident edges.
-
-        :param node_list: Nodes to remove.
-        """
-        for node in node_list:
-            self.remove_node_and_edges(node)
-
     def remove_edge(self, edge: Edge[EdgeT]):
         """Removes the specified Edge object."""
         raise self._not_implemented_error()

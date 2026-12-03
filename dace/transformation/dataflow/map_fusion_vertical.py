@@ -480,7 +480,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         for out_edge in state.out_edges(first_map_exit):
             intermediate_node: nodes.Node = out_edge.dst
 
-            # Each output connector is processed independently, even when several feed the same access node.
+            # Processes each output connector on its own. Supports several connectors into one access node.
             processed_inter_nodes.add(intermediate_node)
 
             # If the second Map is not reachable from the intermediate node, then
@@ -495,8 +495,8 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 pure_outputs.add(out_edge)
                 continue
 
-            # Outputs from other nodes downstream of the first Map would create a cycle. Multiple direct output
-            # connectors are safe: their disjoint producer subsets are matched to consumers independently below.
+            # Rejects outputs of other nodes downstream of the first map (cycle). Supports several direct output
+            # connectors.
             for intermediate_node_iedge in state.in_edges(intermediate_node):
                 if intermediate_node_iedge is out_edge or intermediate_node_iedge.src is first_map_exit:
                     continue
@@ -528,16 +528,13 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             if self.is_view(intermediate_desc, sdfg):
                 return None
 
-            # Every consumer of this intermediate must be covered by exactly one direct producer. Parallel output
-            # connectors therefore participate in coverage together. Multiple producers inside one connector remain
-            # unsupported because each consumer would need to be associated with one of them.
+            # Requires exactly one direct producer per consumer of the intermediate. Supports parallel output
+            # connectors. Does not support several producers inside one connector.
             producer_edges: list[graph.MultiConnectorEdge[dace.Memlet]] = []
             for parallel_out_edge in state.out_edges(first_map_exit):
                 if parallel_out_edge.dst is not intermediate_node:
                     continue
-                incoming = list(
-                    state.in_edges_by_connector(first_map_exit, "IN_" + parallel_out_edge.src_conn[4:])
-                )
+                incoming = list(state.in_edges_by_connector(first_map_exit, "IN_" + parallel_out_edge.src_conn[4:]))
                 if len(incoming) > 1:
                     return None
                 producer_edges.extend(incoming)
@@ -1042,7 +1039,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 second_map_entry.remove_out_connector(out_conn_name)
 
             if is_exclusive_set:
-                # Remove this producer now, but keep a multiply connected intermediate until its last output is gone.
+                # Removes this producer. Keeps a multiply connected intermediate until its last output is gone.
                 state.remove_edge_and_connectors(out_edge)
                 state.remove_edge(pre_exit_edge)
                 first_map_exit.remove_in_connector(pre_exit_edge.dst_conn)

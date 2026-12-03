@@ -10,7 +10,7 @@ import itertools
 import re
 import sys
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -1682,7 +1682,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
                     self.add_edge(src, src_conn, dst, dst_conn, mm.Memlet())
         except Exception:
             for token in reversed(added_tokens):
-                self.remove_node_and_edges(token)
+                self.remove_node(token)
             for edge in reversed(self.edges()):
                 if id(edge) not in original_edge_ids and edge.dst not in added_tokens:
                     self.remove_edge(edge)
@@ -1696,8 +1696,8 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
         for token in token_nodes:
             if token is not node:
-                self.remove_node_and_edges(token)
-        self.remove_node_and_edges(node)
+                self.remove_node(token)
+        self.remove_node(node)
 
     def add_edge(self, u, u_connector, v, v_connector, memlet):
         if not isinstance(u, nd.Node):
@@ -2068,12 +2068,10 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             self.sdfg.add_datadesc(token_name, dt.Token())
             token = self.add_access(token_name)
             self.add_edge(src, None, token, None, mm.Memlet(data=token_name, subset=sbs.Range([(0, 0, 1)]), volume=1))
-            self.add_edge(
-                token, None, dst, None, mm.Memlet(data=token_name, subset=sbs.Range([(0, 0, 1)]), volume=1)
-            )
+            self.add_edge(token, None, dst, None, mm.Memlet(data=token_name, subset=sbs.Range([(0, 0, 1)]), volume=1))
         except Exception:
             if token is not None:
-                self.remove_node_and_edges(token)
+                self.remove_node(token)
             self.sdfg.remove_data(token_name, validate=False)
             raise
         return token
@@ -3322,7 +3320,7 @@ class AbstractControlFlowRegion(
                     else:
                         parent.add_edge(node, end_state, dace.InterstateEdge())
             # Remove the original control flow region (self) from the parent graph.
-            parent.remove_node_and_edges(self)
+            parent.remove_node(self)
 
             sdfg = parent if isinstance(parent, dace.SDFG) else parent.sdfg
             sdfg.reset_cfg_list()

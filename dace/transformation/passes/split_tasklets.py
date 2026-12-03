@@ -162,7 +162,7 @@ class SplitTasklets(ppl.Pass):
             ]
             for edge in token_edges:
                 state.remove_edge(edge)
-            state.remove_node_and_edges(tasklet)
+            state.remove_node(tasklet)
             added_tasklets = list()
             for i, ssa_statement in enumerate(ssa_statements):  # Since SSA we are going to add in a line
                 lhs_vars, rhs_vars = _get_vars(ssa_statement)

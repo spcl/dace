@@ -653,7 +653,7 @@ class StateFusionExtended(transformation.MultiStateTransformation):
             if node not in first_state.nodes():
                 first_state.add_node(node)
 
-        # Add every node before wiring hazards: dependency token pairs require both endpoints in the state.
+        # Adds every node before wiring hazards; a token pair needs both endpoints in the state.
         for node in second_state.nodes():
             # Wire the recorded happens-before edges onto every second-state source leading to the hazard node
             for kind, first_nodes, second_nodes in self._connections_to_make:

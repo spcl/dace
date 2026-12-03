@@ -372,7 +372,13 @@ def test_legacy_empty_inputs_become_token_pairs():
     tokens = [node for node in state.data_nodes() if isinstance(sdfg.arrays[node.data], dace.data.NonMaterial)]
     assert len(tokens) == 3
     for dependency in dependencies:
-        assert sum(state.in_edges(token)[0].src is dependency and state.out_edges(token)[0].dst is fused for token in tokens) == 1
+        assert (
+            sum(
+                state.in_edges(token)[0].src is dependency and state.out_edges(token)[0].dst is fused
+                for token in tokens
+            )
+            == 1
+        )
     assert not any(edge.data.is_empty() for edge in state.in_edges(fused))
 
 

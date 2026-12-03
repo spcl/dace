@@ -45,7 +45,7 @@ class ScalarFission(ppl.Pass):
         for name, write_scope_dict in shadow_scope_dict.items():
             desc = sdfg.arrays[name]
 
-            # Ordering tokens have identity but no storage or value to version.
+            # Skips tokens: no storage or value to version.
             if isinstance(desc, dt.NonMaterial) or desc.total_size != 1:
                 continue
 

@@ -102,7 +102,10 @@ def test_legacy_dependency_deserialization_creates_pair_and_keeps_scope_wiring()
     assert legacy_edge not in restored_state.edges()
     remaining_empty = [edge for edge in restored_state.edges() if edge.data.is_empty()]
     assert len(remaining_empty) == 4
-    assert all(isinstance(edge.src, dace.nodes.EntryNode) or isinstance(edge.dst, dace.nodes.ExitNode) for edge in remaining_empty)
+    assert all(
+        isinstance(edge.src, dace.nodes.EntryNode) or isinstance(edge.dst, dace.nodes.ExitNode)
+        for edge in remaining_empty
+    )
     restored.validate()
 
 

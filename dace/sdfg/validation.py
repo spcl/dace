@@ -428,7 +428,7 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
         token_nodes: dict[str, nd.AccessNode] = {}
         for state in sdfg.states():
             for node in state.data_nodes():
-                if not isinstance(sdfg.arrays[node.data], dt.NonMaterial):
+                if not isinstance(sdfg.arrays.get(node.data), dt.NonMaterial):
                     continue
                 if node.data in token_nodes:
                     raise InvalidSDFGNodeError(
@@ -828,7 +828,7 @@ def validate_state(
                     arr.transient
                     and state.in_degree(node) == 0
                     and state.out_degree(node) > 0
-                    # Streams and tokens have specialized initialization checks
+                    # Skips streams and tokens: they have their own initialization checks
                     and not isinstance(arr, (dt.Stream, dt.NonMaterial))
                 ):
                     if node.setzero == False:

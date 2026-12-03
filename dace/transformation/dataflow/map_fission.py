@@ -106,7 +106,7 @@ class MapFission(transformation.SingleStateTransformation):
             (feed,) = graph.in_edges(node)
             for e in graph.out_edges(node):
                 graph.add_edge(nsdfg_node, feed.src_conn, map_exit, e.dst_conn, dcpy(e.data))
-            graph.remove_node_and_edges(node)
+            graph.remove_node(node)
             del graph.sdfg.arrays[node.data]
 
     @staticmethod
@@ -971,7 +971,7 @@ class MapFission(transformation.SingleStateTransformation):
                     graph.add_edge(nsdfg_node, inner_edge.src_conn, edge.dst, edge.dst_conn, dcpy(edge.data))
 
         # Remove outer map
-        graph.remove_nodes_and_edges_from([map_entry, map_exit])
+        graph.remove_nodes_from([map_entry, map_exit])
 
         # NOTE: It is better to manually call memlet propagation here to ensure that all subsets are properly updated.
         # This can solve issues when, e.g., applying MapFission through `SDFG.apply_transformations_repeated`.

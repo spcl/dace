@@ -415,7 +415,7 @@ def _find_unconditionally_executed_states(sdfg: SDFG) -> set[SDFGState]:
     dominators = cfg_analysis.all_dominators(sdfg)
     states = dominators[dummy_sink]
     # remove dummy state
-    sdfg.remove_node_and_edges(dummy_sink)
+    sdfg.remove_node(dummy_sink)
     return states
 
 
