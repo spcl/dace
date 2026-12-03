@@ -21,7 +21,7 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
 
 @transformation.explicit_cf_compatible
 class GPUStreamWiring(ppl.Pass):
-    """Allocate ``gpu_streams``, wire the connectors and insert the strategy's sync tasklets."""
+    """Allocate ``gpu_streams``, wire the connectors and insert the strategy's syncs."""
 
     def __init__(self, strategy: GPUStreamSchedulingStrategy):
         self._strategy = strategy
@@ -48,5 +48,5 @@ class GPUStreamWiring(ppl.Pass):
 
         allocate_stream_array(sdfg, num_streams)
         wire_stream_connectors(sdfg, assignments)
-        self._strategy.insert_sync_tasklets(sdfg, assignments)
+        self._strategy.insert_syncs(sdfg, assignments)
         return num_streams

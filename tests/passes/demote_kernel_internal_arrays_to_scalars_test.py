@@ -12,6 +12,8 @@ import re
 
 import dace
 from dace import data, dtypes
+from dace.memlet import Memlet
+from dace.transformation.interstate import GPUTransformSDFG
 from dace.transformation.passes.demote_kernel_internal_arrays_to_scalars import DemoteKernelInternalArraysToScalars
 from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import InferDefaultSchedulesAndStorages
 from dace.transformation.passes.scalar_promotion import written_by_gpu_map_exit
@@ -99,8 +101,6 @@ def test_kernel_output_written_across_gpu_exit_not_demoted():
 
 def _build_block_reduction() -> dace.SDFG:
     """GPU-transformed SDFG whose length-1 ``tB`` is the output of a cub block ``Reduce``."""
-    from dace.memlet import Memlet
-    from dace.transformation.interstate import GPUTransformSDFG
 
     sdfg = dace.SDFG("block_reduction")
     sdfg.add_array("A", (128,), dace.float32)

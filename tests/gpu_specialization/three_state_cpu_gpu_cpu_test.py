@@ -2,7 +2,7 @@
 """Sync placement of ``AutoGPUStreamScheduler`` after a host state that follows queued GPU work."""
 
 import dace
-from tests.utils import GPUStreamPipeline, stream_sync_tasklets
+from tests.utils import GPUStreamPipeline, stream_syncs
 
 
 def host_after_copy_in(host_writes: str) -> dace.SDFG:
@@ -26,7 +26,7 @@ def host_after_copy_in(host_writes: str) -> dace.SDFG:
 
 
 def sync_neighbours(sdfg: dace.SDFG):
-    (sync_state,) = [s for s in sdfg.states() if stream_sync_tasklets(s)]
+    (sync_state,) = [s for s in sdfg.states() if stream_syncs(s)]
     return ({e.src.label for e in sdfg.in_edges(sync_state)}, {e.dst.label for e in sdfg.out_edges(sync_state)})
 
 

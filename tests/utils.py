@@ -8,7 +8,8 @@ import urllib.request
 import numpy as np
 
 import dace
-from dace.codegen import common
+from dace.libraries.standard.nodes.sync import STREAM_CONNECTOR, Sync, SyncScope
+from dace.transformation.auto.auto_optimize import auto_optimize
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
     AutoGPUStreamScheduler,
@@ -76,16 +77,19 @@ class GPUStreamPipeline(Pipeline):
         super().__init__([strategy, GPUStreamWiring(strategy)])
 
 
-def stream_sync_tasklets(state: dace.SDFGState) -> list[dace.nodes.Tasklet]:
-    """The tasklets of ``state`` that synchronize a GPU stream."""
-    call = f"{common.get_gpu_backend()}StreamSynchronize("
-    return [n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet) and call in n.code.as_string]
+def stream_syncs(state: dace.SDFGState) -> list[Sync]:
+    """The :class:`Sync` nodes of ``state`` that wait for a GPU stream."""
+    return [n for n in state.nodes() if isinstance(n, Sync) and n.scope == SyncScope.STREAM]
+
+
+def synced_stream(state: dace.SDFGState, sync: Sync) -> int:
+    """The index into ``gpu_streams`` of the stream ``sync`` waits for."""
+    (edge,) = state.in_edges_by_connector(sync, STREAM_CONNECTOR)
+    return int(edge.data.subset.min_element()[0])
 
 
 def gpu_stream_sdfg(program, strategy: GPUStreamSchedulingStrategy | None = None) -> dace.SDFG:
     """``program`` optimized for the GPU, with its streams scheduled and wired."""
-    # Avoid import loop
-    from dace.transformation.auto.auto_optimize import auto_optimize
 
     sdfg = auto_optimize(program.to_sdfg(), dace.dtypes.DeviceType.GPU)
     GPUStreamPipeline(scheduling_strategy=strategy).apply_pass(sdfg, {})

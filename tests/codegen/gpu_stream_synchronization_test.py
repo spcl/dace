@@ -17,8 +17,8 @@ import pytest
 
 import dace
 
-# Asserts the legacy CUDA codegen's per-state stream synchronization; the experimental stream model is tested in
-# experimental_cuda_stream_model_test.py
+# The legacy CUDA codegen's per-state stream synchronization; experimental_cuda_stream_model_test.py covers the
+# experimental codegen
 pytestmark = pytest.mark.old_gpu_codegen_only
 
 

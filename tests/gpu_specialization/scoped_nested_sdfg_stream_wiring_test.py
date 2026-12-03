@@ -52,19 +52,16 @@ def test_stream_reaches_a_nested_sdfg_inside_a_host_map():
     state = next(iter(sdfg.states()))
     stream_name = GPU_STREAM_ARRAY
     nsdfg_node = next(n for n in state.nodes() if isinstance(n, dace.nodes.NestedSDFG))
-    # By label, not ``entry_node``: the scope lookup is exactly what a mis-wired stream edge
-    # corrupts, so asking it here would report the damage as a missing scope instead.
+    # Found by label: ``entry_node`` depends on the wiring under test
     host_entry = next(n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry) and n.map.label == "host_map")
 
-    # Every stream edge reaching the scoped NestedSDFG comes from its enclosing MapEntry, not
-    # from a global AccessNode: that is what keeps the scope walkable.
+    # Every stream edge into the scoped NestedSDFG comes from its enclosing MapEntry
     stream_in_edges = [e for e in state.in_edges(nsdfg_node) if e.data.data == stream_name]
     assert stream_in_edges, "the NestedSDFG holding the kernel must receive the stream"
     for edge in stream_in_edges:
         assert edge.src is host_entry, f"stream edge bypasses the map scope: {edge.src} -> {edge.dst}"
 
-    # The pass that used to crash here is the one codegen runs first; scope_dict must accept
-    # the graph, and the enclosing map must carry the stream pass-through pair.
+    # ``scope_dict`` accepts the graph; the enclosing map carries the stream pass-through connectors
     state.scope_dict()
     assert f"IN_{STREAM_CONNECTOR}" in host_entry.in_connectors
     assert f"OUT_{STREAM_CONNECTOR}" in host_entry.out_connectors

@@ -1002,7 +1002,6 @@ def unparse_tasklet(
             callsite_stream.write(type(node).__properties__["code"].to_string(node.code), cfg, state_id, node)
 
         if not is_devicelevel_gpu(sdfg, state_dfg, node) and hasattr(node, "_cuda_stream"):
-            # ``synchronize_streams`` is a legacy-codegen helper.
             gpu_codegen = legacy_cuda_codegen(codegen)
             if gpu_codegen is None:
                 return

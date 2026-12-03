@@ -191,15 +191,15 @@ class LowerDynamicThreadBlockMaps(ppl.Pass):
 
         index_type = common.gpu_dynamic_map_index_type(sdfg, state, kernel)
         fine_grained = config.Config.get_bool("compiler", "cuda", "dynamic_map_fine_grained")
-        # HIP's 64-wide warps find the owner of an item by shuffles: their lists would not fit in shared memory
+        # Lists the items of each warp in shared memory on CUDA only; HIP finds the owner of an item by shuffles
         listed = fine_grained and common.get_gpu_backend() != "hip"
         queue = (
             f"dace::DynamicMap<{'true' if fine_grained else 'false'}, {block_size}, {common.gpu_warp_size()}, "
             f"{index_type.ctype}>"
         )
 
-        # One thread per iteration of the last parameter, in blocks of ``block_size``: the thread-block map covers the
-        # whole block, also past the end of the range, so that every thread of the block reaches the queue
+        # One thread per iteration of the last parameter, in blocks of ``block_size``; the thread-block map covers the
+        # whole block, past the end of the range, and every thread of the block reaches the queue
         end = kernel.map.range[-1][1]
         kernel.map.gpu_block_size = [block_size, 1, 1]
         AddThreadBlockMap.apply_to(sdfg, verify=False, map_entry=kernel)
@@ -217,9 +217,8 @@ class LowerDynamicThreadBlockMaps(ppl.Pass):
 
         # Out of bounds, a thread only takes part in the queue
         guard = f"{param} <= {symbolic.symstr(end, cpp_mode=False)}"
-        # The queue's state, which the dynamic maps of the kernel share one after the other. The other threads of the
-        # block write it, so it may not be ``__restrict__``: the compiler would forward a thread's own stores across
-        # the barriers.
+        # The queue state the dynamic maps of the kernel share in turn. Not ``__restrict__``: every thread of the
+        # block writes it.
         threads.sdfg.add_array(
             QUEUE_STATE,
             [queue_state_elements(listed, block_size)],
@@ -424,9 +423,8 @@ class KernelLowering:
         program = QueueProgram(lowered, entry.map.label)
         self.add_opening(program, dynamic_inputs, entry.map.range[0])
 
-        # The rounds of each phase of the queue: in each, every thread receives a strided batch of the iterations of
-        # one owner, which the map runs sequentially, with the parameter and dynamic inputs of that owner. Each phase
-        # has its own loop and copy of the map, so that the compiler sees the owner the same across a warp.
+        # The rounds of each phase of the queue: in each, every thread runs a strided batch of the iterations of one
+        # owner sequentially, with the parameter and dynamic inputs of that owner. One loop and map copy per phase.
         first, count, stride = (symbolic.pystr_to_symbolic(SYMBOLS[key]) for key in ("first", "count", "stride"))
         last = first + (count - 1) * stride
         entry.map.range = (

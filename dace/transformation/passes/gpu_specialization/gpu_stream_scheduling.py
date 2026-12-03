@@ -5,16 +5,16 @@ that :class:`GPUStreamWiring` applies afterwards."""
 import copy
 import warnings
 from collections import defaultdict
-from enum import Enum
 from typing import Any
 
 from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, SDFGState, data, dtypes, properties
-from dace.codegen import common
 from dace.config import Config
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
+from dace.libraries.standard.nodes.sync import GPU_STREAM, Sync, SyncScope
+from dace.libraries.standard.nodes.sync import STREAM_CONNECTOR as SYNC_STREAM_CONNECTOR
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import NodeT
@@ -27,8 +27,13 @@ from dace.transformation import transformation
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
+    STREAM_SYNC_LABEL,
+    NodeKind,
+    classify_node,
+    classify_state_top_level,
     enclosing_map_chain,
     find_inner_gpu_consumers,
+    fold_kinds,
     has_stream_connector,
     in_scope_of,
     innermost_enclosing_map,
@@ -41,14 +46,15 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     persisted_stream_assignments,
     weakly_connected_node_sets,
 )
+from dace.transformation.passes.gpu_specialization.split_state_by_gpu_class import SplitStateByGPUClass
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 
 
 class GPUStreamSchedulingStrategy(ppl.Pass):
-    """Base of the GPU stream strategies; :class:`GPUStreamWiring` calls :meth:`insert_sync_tasklets`."""
+    """Base of the GPU stream strategies; :class:`GPUStreamWiring` calls :meth:`insert_syncs`."""
 
     def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
-        # Without the implicit-copy lift, GPU transfers are invisible to the strategy.
+        # Requires explicit GPU copies
         return {InsertExplicitCopies}
 
     def modifies(self) -> ppl.Modifies:
@@ -70,8 +76,8 @@ class GPUStreamSchedulingStrategy(ppl.Pass):
         """Sets ``gpu_stream_id`` on every node that needs a stream; returns the assignment."""
         raise NotImplementedError(f"{type(self).__name__} did not implement assign_streams(sdfg).")
 
-    def insert_sync_tasklets(self, sdfg: SDFG, assignments: dict[nodes.Node, int]):
-        raise NotImplementedError(f"{type(self).__name__} did not implement insert_sync_tasklets(sdfg, assignments).")
+    def insert_syncs(self, sdfg: SDFG, assignments: dict[nodes.Node, int]):
+        raise NotImplementedError(f"{type(self).__name__} did not implement insert_syncs(sdfg, assignments).")
 
 
 def is_gpu_global_access(node, state: SDFGState) -> bool:
@@ -148,7 +154,7 @@ class PerComponentGPUStreamScheduler(GPUStreamSchedulingStrategy):
                 return True
         return False
 
-    def insert_sync_tasklets(self, sdfg: SDFG, assignments: dict[nodes.Node, int]):
+    def insert_syncs(self, sdfg: SDFG, assignments: dict[nodes.Node, int]):
         state_end, per_node = self.classify_sync_points(sdfg, assignments)
         insert_state_end_syncs(sdfg, state_end, assignments)
         insert_per_node_syncs(sdfg, per_node, assignments)
@@ -198,69 +204,6 @@ def edge_sync_node(edge, state: SDFGState) -> nodes.Node | None:
     if is_already_lowered_gpu_runtime_call(src):
         return src
     return None
-
-
-class NodeKind(Enum):
-    """Where a node, state or block computes; ``NEUTRAL`` computes nothing."""
-
-    NEUTRAL = 0
-    GPU = 1
-    CPU = 2
-    MIXED = 3
-
-
-def fold_kinds(kinds) -> NodeKind:
-    """The one non-neutral kind of ``kinds``, ``MIXED`` if there are two, else ``NEUTRAL``."""
-    has_gpu = has_cpu = mixed = False
-    for k in kinds:
-        if k == NodeKind.MIXED:
-            mixed = True
-        elif k == NodeKind.GPU:
-            has_gpu = True
-        elif k == NodeKind.CPU:
-            has_cpu = True
-    if mixed or (has_gpu and has_cpu):
-        return NodeKind.MIXED
-    if has_gpu:
-        return NodeKind.GPU
-    if has_cpu:
-        return NodeKind.CPU
-    return NodeKind.NEUTRAL
-
-
-def classify_node(node, sdfg: SDFG, state: SDFGState) -> NodeKind:
-    """Where a top-level node computes; host scopes and nested SDFGs fold over their contents."""
-    if isinstance(node, (nodes.AccessNode, nodes.MapExit, nodes.ConsumeExit)):
-        return NodeKind.NEUTRAL
-    if isinstance(node, nodes.Tasklet):
-        if is_devicelevel_gpu(sdfg, state, node) or is_already_lowered_gpu_runtime_call(node):
-            return NodeKind.GPU
-        return NodeKind.CPU
-    if isinstance(node, nodes.LibraryNode):
-        if is_gpu_stream_consumer(node, sdfg, state) or is_devicelevel_gpu(sdfg, state, node):
-            return NodeKind.GPU
-        return NodeKind.CPU
-    if isinstance(node, (nodes.MapEntry, nodes.ConsumeEntry)):
-        scope_descriptor = node.map if isinstance(node, nodes.MapEntry) else node.consume
-        if scope_descriptor.schedule == dtypes.ScheduleType.GPU_Device:
-            return NodeKind.GPU
-        body_nodes = state.scope_subgraph(node, include_entry=False, include_exit=False).nodes()
-        return fold_kinds(classify_node(child, sdfg, state) for child in body_nodes)
-    if isinstance(node, nodes.NestedSDFG):
-        if is_inside_gpu_device_kernel(node.sdfg):
-            return NodeKind.GPU
-        return classify_sdfg(node.sdfg)
-    return NodeKind.NEUTRAL
-
-
-def classify_state_top_level(state: SDFGState) -> NodeKind:
-    sdfg = state.sdfg
-    return fold_kinds(classify_node(n, sdfg, state) for n in state.nodes())
-
-
-def classify_sdfg(sdfg: SDFG) -> NodeKind:
-    # Control-flow code (loop and branch conditions) runs on the host but counts as neutral
-    return fold_kinds(classify_state_top_level(state) for state in sdfg.states())
 
 
 def iedge_reads_gpu_array(edge_data: "dace.InterstateEdge", sdfg: SDFG, gpu_written: OrderedSet) -> bool:
@@ -335,11 +278,8 @@ def collect_gpu_written_arrays(sdfg: SDFG) -> OrderedSet:
 
 def make_state_end_sync_state(parent_region, gpu_streams_name: str, label_hint: str) -> SDFGState:
     """A state of ``parent_region`` that synchronizes stream 0."""
-    label = f"__gpu_sync_after_{label_hint}"
-    sync_state = parent_region.add_state(label)
-    tasklet = make_sync_tasklet(sync_state, "gpu_streams_synchronization", [0])
-    access = sync_state.add_access(gpu_streams_name)
-    sync_state.add_edge(access, None, tasklet, stream_connector_name(0), Memlet(f"{gpu_streams_name}[0]"))
+    sync_state = parent_region.add_state(f"__gpu_sync_after_{label_hint}")
+    add_stream_sync(sync_state, 0, sync_state.add_access(gpu_streams_name))
     return sync_state
 
 
@@ -421,9 +361,6 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
         return bool(Config.get("compiler", "cuda", "synchronize_on_exit"))
 
     def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
-        # Avoid import loop: the split pass imports ``classify_node``
-        from dace.transformation.passes.gpu_specialization.split_state_by_gpu_class import SplitStateByGPUClass
-
         return super().depends_on() | {SplitStateByGPUClass}
 
     def assign_streams(self, sdfg: SDFG) -> dict[nodes.Node, int]:
@@ -436,7 +373,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
 
         # Only root blocks are classified; nested SDFGs fold into their state, so syncs stay at the root.
         self._state_kinds = {block: classify_root_block(block) for block in sdfg.nodes()}
-        # A state SplitStateByGPUClass refused (``GPU -> CPU -> GPU``) has no single place for a block-level sync.
+        # Falls back on a ``MIXED`` node or a state SplitStateByGPUClass refused (``GPU -> CPU -> GPU``)
         offenders = mixed_nodes(sdfg) + [
             f"state '{block.label}'"
             for block, kind in self._state_kinds.items()
@@ -446,7 +383,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
             return self.assign_mixed_streams(sdfg, offenders)
 
         self._gpu_written = collect_gpu_written_arrays(sdfg)
-        # Pooled transients allocate and free on their access node's stream, so they get stream 0 too.
+        # Pooled transients allocate and free on stream 0
         consumers = [node for node, _, _ in find_inner_gpu_consumers(sdfg)]
         return pin_to_stream_zero(consumers + pooled_gpu_access_nodes(sdfg))
 
@@ -460,10 +397,10 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
         self._per_component_fallback = PerComponentGPUStreamScheduler()
         return self._per_component_fallback.assign_streams(sdfg)
 
-    def insert_sync_tasklets(self, sdfg: SDFG, assignments: dict[nodes.Node, int]):
+    def insert_syncs(self, sdfg: SDFG, assignments: dict[nodes.Node, int]):
         """Sync states on the edges where the host reads or overwrites GPU data, and after GPU sinks."""
         if self._per_component_fallback is not None:
-            self._per_component_fallback.insert_sync_tasklets(sdfg, assignments)
+            self._per_component_fallback.insert_syncs(sdfg, assignments)
             return
         if not self._state_kinds:  # already wired
             return
@@ -737,76 +674,50 @@ def entry_exit(state: SDFGState, node: Node) -> tuple[Node, Node]:
     return node, node
 
 
-def insert_state_end_syncs(sdfg: SDFG, sync_state: dict[SDFGState, OrderedSet], assignments: dict[Node, int]):
-    """One tasklet at the end of each state that synchronizes every stream the state waits on."""
-    stream_array_name = GPU_STREAM_ARRAY
+def add_stream_sync(state: SDFGState, stream: int, source: nodes.AccessNode) -> Sync:
+    """A :class:`Sync` in ``state`` that waits for ``gpu_streams[stream]``, read from ``source``."""
+    sync = Sync(STREAM_SYNC_LABEL, scope=SyncScope.STREAM)
+    state.add_node(sync)
+    sync.add_in_connector(SYNC_STREAM_CONNECTOR, GPU_STREAM)
+    state.add_edge(source, None, sync, SYNC_STREAM_CONNECTOR, Memlet(f"{GPU_STREAM_ARRAY}[{stream}]"))
+    return sync
 
+
+def insert_state_end_syncs(sdfg: SDFG, sync_state: dict[SDFGState, OrderedSet], assignments: dict[Node, int]):
+    """One :class:`Sync` per stream each state waits on, after the other sinks of the state."""
     for state, streams in sync_state.items():
         if not streams:
             continue
         # Each stream's chain ends in a ``gpu_streams`` access node the sync continues
         stream_sinks: dict[int, nodes.AccessNode] = {}
         for node in state.nodes():
-            if not isinstance(node, nodes.AccessNode) or node.data != stream_array_name or state.out_degree(node) != 0:
+            if not isinstance(node, nodes.AccessNode) or node.data != GPU_STREAM_ARRAY or state.out_degree(node) != 0:
                 continue
             sid = stream_for_access_node(state, node, assignments)
             if sid is not None and sid not in stream_sinks:
                 stream_sinks[sid] = node
 
-        existing_sinks = list(state.sink_nodes())
-
-        sorted_streams = sorted(streams)
-        tasklet = make_sync_tasklet(state, "gpu_streams_synchronization", sorted_streams)
-        for sink in existing_sinks:
-            if isinstance(sink, nodes.AccessNode) and sink.desc(state).dtype == dtypes.gpuStream_t:
-                continue
-            state.add_nedge(sink, tasklet, Memlet())
-
-        for stream in sorted_streams:
-            src_access = stream_sinks.get(stream) or state.add_access(stream_array_name)
-            state.add_edge(
-                src_access, None, tasklet, stream_connector_name(stream), dace.Memlet(f"{stream_array_name}[{stream}]")
-            )
+        existing_sinks = [
+            sink
+            for sink in state.sink_nodes()
+            if not (isinstance(sink, nodes.AccessNode) and sink.desc(state).dtype == dtypes.gpuStream_t)
+        ]
+        for stream in sorted(streams):
+            sync = add_stream_sync(state, stream, stream_sinks.get(stream) or state.add_access(GPU_STREAM_ARRAY))
+            for sink in existing_sinks:
+                state.add_nedge(sink, sync, Memlet())
 
 
 def insert_per_node_syncs(sdfg: SDFG, sync_node: dict[Node, SDFGState], assignments: dict[Node, int]):
     """A sync of the stream of each ``node`` between it and its successors."""
-    stream_array_name = GPU_STREAM_ARRAY
-
     for node, state in sync_node.items():
         stream = assignments.get(node)
         if stream is None:
             raise NotImplementedError("Using the default 'nullptr' gpu stream is not supported yet.")
-        tasklet = make_sync_tasklet(state, "gpu_stream_synchronization", [stream])
+        sync = add_stream_sync(state, stream, state.add_access(GPU_STREAM_ARRAY))
         for succ in list(state.successors(node)):
-            state.add_nedge(tasklet, succ, Memlet())
-        state.add_nedge(node, tasklet, Memlet())
-        state.add_edge(
-            state.add_access(stream_array_name),
-            None,
-            tasklet,
-            stream_connector_name(stream),
-            dace.Memlet(f"{stream_array_name}[{stream}]"),
-        )
-
-
-def stream_connector_name(stream_id: int) -> str:
-    return f"{STREAM_CONNECTOR}_{stream_id}"
-
-
-def make_sync_tasklet(state: SDFGState, name: str, stream_ids) -> nodes.Tasklet:
-    """A tasklet that synchronizes the streams on its ``stream_ids`` connectors, which the caller connects."""
-    # Avoid import loop
-    from dace.libraries.standard.nodes.sync import SyncScope, sync_code
-
-    backend: str = common.get_gpu_backend()
-    code = "\n".join(sync_code(SyncScope.STREAM, backend, stream=stream_connector_name(sid)) for sid in stream_ids)
-    tasklet = state.add_tasklet(
-        name=name, inputs={}, outputs={}, code=code, language=dtypes.Language.CPP, side_effects=True
-    )
-    for sid in stream_ids:
-        tasklet.add_in_connector(stream_connector_name(sid), dtypes.gpuStream_t)
-    return tasklet
+            state.add_nedge(sync, succ, Memlet())
+        state.add_nedge(node, sync, Memlet())
 
 
 def stream_for_access_node(state: SDFGState, access: nodes.AccessNode, assignments: dict[Node, int]) -> int | None:

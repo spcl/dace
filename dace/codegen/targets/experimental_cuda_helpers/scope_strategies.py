@@ -2,6 +2,7 @@
 """Scope-emission strategies (RAII bracket managers) for the experimental CUDA codegen."""
 
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING
 
 from dace import dtypes, subsets, symbolic
 from dace.codegen import common
@@ -16,11 +17,13 @@ from dace.codegen.targets.cuda import (
     kernel_index_definitions,
     kernel_launch_qualifiers,
 )
-from dace.codegen.targets.experimental_cuda import ExperimentalCUDACodeGen, KernelSpec
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
 from dace.sdfg.state import ControlFlowRegion
 from dace.transformation import helpers
 from dace.transformation.dataflow.add_threadblock_map import product
+
+if TYPE_CHECKING:
+    from dace.codegen.targets.experimental_cuda import ExperimentalCUDACodeGen, KernelSpec
 
 
 def emit_dim_index_definitions(
@@ -64,7 +67,7 @@ class ScopeGenerationStrategy(ABC):
 
     SCHEDULE: dtypes.ScheduleType = None
 
-    def __init__(self, codegen: ExperimentalCUDACodeGen):
+    def __init__(self, codegen: "ExperimentalCUDACodeGen"):
         self.codegen: ExperimentalCUDACodeGen = codegen
         self._dispatcher: TargetDispatcher = codegen._dispatcher
         self._current_kernel_spec: KernelSpec = codegen._current_kernel_spec

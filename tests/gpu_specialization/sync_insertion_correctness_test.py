@@ -5,22 +5,15 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import is_pipeline_sync_tasklet
-from tests.utils import gpu_stream_sdfg
+from tests.utils import gpu_stream_sdfg, stream_syncs
 
 pytestmark = [pytest.mark.gpu, pytest.mark.new_gpu_codegen_only]
 
 _N = dace.symbol("_N", dtype=dace.int64)
 
 
-def _count_sync_tasklets(sdfg: dace.SDFG) -> int:
-    return sum(
-        1
-        for nsdfg in sdfg.all_sdfgs_recursive()
-        for state in nsdfg.states()
-        for node in state.nodes()
-        if is_pipeline_sync_tasklet(node)
-    )
+def count_stream_syncs(sdfg: dace.SDFG) -> int:
+    return sum(len(stream_syncs(state)) for nsdfg in sdfg.all_sdfgs_recursive() for state in nsdfg.states())
 
 
 def _run_gpu_and_check(
@@ -34,9 +27,9 @@ def _run_gpu_and_check(
     atol: float = 1e-12,
 ):
     sdfg = gpu_stream_sdfg(program)
-    got_sync_count = _count_sync_tasklets(sdfg)
+    got_sync_count = count_stream_syncs(sdfg)
     assert got_sync_count == expected_sync_count, (
-        f"Expected {expected_sync_count} sync tasklet(s); got {got_sync_count}."
+        f"Expected {expected_sync_count} stream sync(s); got {got_sync_count}."
     )
     sdfg(**args, **symbols)
     for name, want in expected.items():
@@ -57,7 +50,7 @@ def _three_state_cpu_gpu_cpu(A: dace.float64[_N], B: dace.float64[_N], C: dace.f
 
 def test_three_state_cpu_gpu_cpu_chain_has_one_sync_and_matches_numpy():
     """CPU prefix -> GPU kernel -> CPU suffix reading the kernel output. Expect one
-    sync tasklet between the GPU state and the CPU suffix (the suffix reads B)."""
+    stream sync between the GPU state and the CPU suffix (the suffix reads B)."""
     N = 64
     A = np.array(np.linspace(0.0, 1.0, N, dtype=np.float64))
     B = np.zeros(N, dtype=np.float64)
@@ -118,7 +111,7 @@ def _two_parallel_writers_one_host_reader(A: dace.float64[_N], B: dace.float64[_
 
 
 def test_two_independent_parallel_writers_one_host_reader_has_one_sync_and_matches_numpy():
-    """Two parallel kernels feed a single host-side reader. Expect one sync tasklet
+    """Two parallel kernels feed a single host-side reader. Expect one stream sync
     before the host reader (the scheduler folds both kernels' flushes into one)."""
     N = 32
     A = np.array(np.linspace(0.1, 1.0, N, dtype=np.float64))

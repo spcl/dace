@@ -42,6 +42,12 @@ from dace.codegen.targets.experimental_cuda_helpers.gpu_utils import (
     issues_on_gpu_stream,
     num_gpu_streams,
 )
+from dace.codegen.targets.experimental_cuda_helpers.scope_strategies import (
+    KernelScopeGenerator,
+    ScopeManager,
+    ThreadBlockScopeGenerator,
+    WarpScopeGenerator,
+)
 from dace.config import Config
 from dace.frontend import operations
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
@@ -114,7 +120,12 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self.extra_nsdfg_args: list[tuple[str, str, str]] = []
 
         self._cpu_codegen = self._dispatcher.get_generic_node_dispatcher()
-        self._dispatcher.register_map_dispatcher(EXPERIMENTAL_GPU_SCHEDULES, self)
+        # Placeholder schedules are dispatched here too, so they are refused by name
+        self._dispatcher.register_map_dispatcher(
+            EXPERIMENTAL_GPU_SCHEDULES
+            + [s for s in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN if s not in EXPERIMENTAL_GPU_SCHEDULES],
+            self,
+        )
         self._dispatcher.register_node_dispatcher(self, self.node_dispatch_predicate)
         self._dispatcher.register_state_dispatcher(self, self.state_dispatch_predicate)
 
@@ -200,14 +211,6 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ):
-
-        # Avoid import loop
-        from dace.codegen.targets.experimental_cuda_helpers.scope_strategies import (
-            KernelScopeGenerator,
-            ThreadBlockScopeGenerator,
-            WarpScopeGenerator,
-        )
-
         scope_entry = dfg_scope.source_nodes()[0]
         schedule = scope_entry.map.schedule
         if not self._in_device_code:
@@ -383,7 +386,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
 
         self._localcode.write("{", cfg, state_id, scope_entry)
 
-        # Skip launches on empty or negative-sized grids that we can't prove non-empty statically.
+        # Skips the launch of a grid not statically non-empty when it is empty at runtime
         single_dimchecks = [f"(({sym2cpp(gdim)}) <= 0)" for gdim in grid_dims if (gdim > 0) != True]
 
         dimcheck = " || ".join(single_dimchecks)
@@ -442,8 +445,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
     ):
         if hands_on_unchanged(dfg, src_node, dst_node, edge):
             return
-        # GPU copies are CopyLibraryNodes by now (InsertExplicitCopies); one left on the host would dereference
-        # device pointers there
+        # Supports device-side copies only: InsertExplicitCopies turns host-side GPU copies into CopyLibraryNodes
         if (
             not self._in_device_code
             and isinstance(src_node, nodes.AccessNode)
@@ -478,7 +480,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         src_node: nodes.AccessNode,
         dst_node: nodes.AccessNode,
     ) -> str:
-        """A block-level reduction copy through ``dace::SharedToGlobal1D``, as the legacy codegen emits it.
+        """A block-level reduction copy through ``dace::SharedToGlobal1D``.
 
         :raises NotImplementedError: The copy is not a static 1-D shared-to-global one.
         """
@@ -604,7 +606,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
 
                 handled_keys.add((pool_sdfg, name))
 
-            # Deferred so we don't mutate the dict while iterating.
+            # Removed after the iteration over the dict
             for key in handled_keys:
                 del self.pool_release[key]
 
@@ -683,7 +685,6 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ):
-        from dace.codegen.targets.experimental_cuda_helpers.scope_strategies import ScopeManager
 
         tasklet: nodes.Tasklet = node
         with ScopeManager(cfg, dfg, state_id, callsite_stream, brackets_on_enter=False) as scope_manager:
@@ -957,8 +958,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
 
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
             if nodedesc.pool:
-                # Pooled arrays whose release point was picked up by compute_pool_release are
-                # freed in generate_state; everything else is freed here.
+                # Frees pooled arrays not in ``pool_released_early``; generate_state frees the others
                 if (sdfg, node.data) not in self.pool_released_early:
                     gpu_stream = assigned_stream_expr(node)
                     callsite_stream.write(
@@ -1048,9 +1048,8 @@ class KernelSpec:
 
         kernel_const_data = sdutil.get_constant_data(kernel_map_entry, kernel_parent_state)
         kernel_const_symbols = sdutil.get_constant_symbols(kernel_map_entry, kernel_parent_state)
-        # get_constant_symbols on a MapEntry also returns data names used in subset expressions, written
-        # ones included. A pointer argument is const only when it is read-only (in kernel_const_data);
-        # otherwise a written output pointer is declared const and the kernel does not compile.
+        # A pointer argument is const only when it is read-only (in kernel_const_data); get_constant_symbols also
+        # returns the written data names used in subset expressions
         written_pointers = {
             name
             for name, data in self.arglist.items()
@@ -1060,8 +1059,7 @@ class KernelSpec:
 
         restore_in_device_code = cudaCodeGen._in_device_code
 
-        # ptr() resolves a different name on the device side (persistent arrays live in __state);
-        # toggle the flag so we capture the device-side pointer name here.
+        # Device-side pointer names: ptr() resolves persistent arrays into __state in device code
         cudaCodeGen._in_device_code = True
         self.args_as_input: list[str] = [
             ptr(name, data, sdfg, cudaCodeGen._frame) for name, data in self.arglist.items()
@@ -1093,9 +1091,7 @@ class KernelSpec:
                 f"There can not be more than one GPU stream assigned to a kernel, but {len(gpustream_input)} were assigned."
             )
 
-        # If no stream edge was wired to this kernel (e.g. the kernel sits inside a
-        # libnode-expanded NestedSDFG whose stream chain hasn't been propagated past
-        # expansion), launch on the default stream (CUDA stream 0 / ``nullptr``).
+        # A kernel without a wired stream edge launches on the default stream (``nullptr``)
         stream_arg = str(gpustream_input[0].dst_conn) if gpustream_input else "nullptr"
 
         self.kernel_wrapper_args_as_input: list[str] = (

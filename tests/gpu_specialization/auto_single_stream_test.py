@@ -3,7 +3,7 @@
 
 The strategy is the new default for the GPU stream pipeline. It classifies each top-level node
 in the SDFG hierarchy as CPU / GPU / MIXED, pins every GPU consumer to stream 0 when no MIXED
-node exists, and splices a one-tasklet sync state between any GPU state and a CPU successor
+node exists, and splices a one-node sync state between any GPU state and a CPU successor
 (or any successor reached via an iedge whose condition / assignment reads a GPU-written
 array). If any top-level node classifies as MIXED, the strategy falls back to
 :class:`PerComponentGPUStreamScheduler` and emits a ``UserWarning``.
@@ -20,18 +20,13 @@ import pytest
 import dace
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
-from tests.utils import GPUStreamPipeline, gpu_stream_sdfg, stream_sync_tasklets
+from tests.utils import GPUStreamPipeline, gpu_stream_sdfg, stream_syncs
 
 N = dace.symbol("N")
 
 
-def _all_sync_states(sdfg):
-    return [
-        (nsdfg, state)
-        for nsdfg in sdfg.all_sdfgs_recursive()
-        for state in nsdfg.states()
-        if stream_sync_tasklets(state)
-    ]
+def all_sync_states(sdfg):
+    return [(nsdfg, state) for nsdfg in sdfg.all_sdfgs_recursive() for state in nsdfg.states() if stream_syncs(state)]
 
 
 def mixed_host_gpu_sdfg() -> dace.SDFG:
@@ -122,13 +117,8 @@ def test_e2e_cpu_init_feeds_gpu_kernel_via_split():
     assert np.allclose(B, expected, rtol=1e-5, atol=1e-6), f"B mismatch -- got {B[:4]}, expected {expected[:4]}"
 
 
-# ICON-stencil patterns (from the compute_rho_theta legacy-vs-experimental investigation).
-# A real ICON stencil compiles to a single SDFG with many GPU maps writing GPU transients
-# (the ``gtir_tmp`` pool) consumed downstream. The scheduler pins everything to stream 0 and
-# adds the host-blocking ``cudaStreamSynchronize`` exactly once (the region sink) -- regardless
-# of kernel/transient count, since stream-0 ordering covers every GPU->GPU hand-off. That single
-# per-SDFG sink sync is correct but conservative: it serializes the host across many back-to-back
-# stencil calls.
+# Stencil chains: many GPU maps writing GPU transients that later maps read. Every node runs on stream 0, with one
+# stream sync at the sink of the SDFG, whatever the number of kernels and transients.
 
 
 @dace.program
@@ -178,7 +168,7 @@ def test_sync_count_independent_of_kernel_count():
         if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.dtypes.ScheduleType.GPU_Device
     ]
     assert len(gpu_device_maps) >= 3, f"expected a deep multi-kernel pipeline, got {len(gpu_device_maps)}"
-    syncs = _all_sync_states(sdfg)
+    syncs = all_sync_states(sdfg)
     assert len(syncs) == 1, f"sync count must be independent of kernel count (expected 1, got {len(syncs)})"
 
 
@@ -213,7 +203,7 @@ def _build_gpu_resident_pipeline(strategy=None):
 def test_gpu_resident_sink_synced_by_default():
     """Default (synchronize_on_exit=True): a GPU-resident sink still gets its exit sync."""
     sdfg = _build_gpu_resident_pipeline()
-    assert len(_all_sync_states(sdfg)) == 1, "default must keep the exit sync"
+    assert len(all_sync_states(sdfg)) == 1, "default must keep the exit sync"
 
 
 def test_gpu_resident_sink_exit_sync_dropped_when_opted_out():
@@ -221,7 +211,7 @@ def test_gpu_resident_sink_exit_sync_dropped_when_opted_out():
     stream-0 ordering still covers the GPU->GPU hand-off. This removes the per-stencil host stall."""
     with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
         sdfg = _build_gpu_resident_pipeline()
-    assert len(_all_sync_states(sdfg)) == 0, "opted-out GPU-resident sink must get no exit sync"
+    assert len(all_sync_states(sdfg)) == 0, "opted-out GPU-resident sink must get no exit sync"
     streams = {
         n.gpu_stream_id
         for nsdfg in sdfg.all_sdfgs_recursive()
@@ -240,7 +230,7 @@ def test_host_visible_output_always_synced_even_when_opted_out():
     n_val = 128
     with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
         sdfg = gpu_stream_sdfg(stencil_chain_with_transients)
-        assert _all_sync_states(sdfg), "host-visible (numpy) output must still be synchronized"
+        assert all_sync_states(sdfg), "host-visible (numpy) output must still be synchronized"
         rng = np.random.default_rng(5)
         A = rng.standard_normal(n_val)
         OUT = np.zeros(n_val)

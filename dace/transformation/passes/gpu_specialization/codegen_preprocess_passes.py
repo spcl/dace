@@ -5,8 +5,13 @@ import warnings
 from typing import Any
 
 from dace import SDFG, Memlet, dtypes, nodes, properties
+from dace.libraries.standard.nodes.sync import Sync, SyncScope
+from dace.sdfg import infer_types
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import stream_unaware_gpu_callbacks
+from dace.transformation.passes.scalar_promotion import invalidate_array_connectors
 
 
 @properties.make_properties
@@ -21,7 +26,6 @@ class InferDefaultSchedulesAndStorages(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> None:
-        from dace.sdfg import infer_types
 
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
@@ -44,10 +48,9 @@ class ExpandLibraryNodes(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> bool | None:
-        from dace.sdfg import infer_types
 
         sdfg.expand_library_nodes(recursive=True)
-        # Expansions spawn nested SDFGs with ``Default``-scheduled maps, which codegen rejects.
+        # Sets the schedules of the ``Default``-scheduled maps the expansions add
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
         return True
 
@@ -68,7 +71,7 @@ class AddThreadBlockMaps(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[nodes.MapEntry, tuple[list, list]]:
-        from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
+        # Import cycle: dace.codegen.targets imports this module
         from dace.transformation.passes.analysis.infer_gpu_grid_and_block_size import InferGPUGridAndBlockSize
 
         old_nodes = {node for node, _ in sdfg.all_nodes_recursive()}
@@ -111,8 +114,6 @@ class ReinferConnectorTypes(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Returns the number of connectors whose type changed, or ``None``."""
-        from dace.sdfg import infer_types
-        from dace.transformation.passes.scalar_promotion import invalidate_array_connectors
 
         before = self.connector_types(sdfg)
         invalidate_array_connectors(sdfg)
@@ -151,8 +152,6 @@ class SynchronizeStreamUnawareGPUCallbacks(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        from dace.codegen.targets.cuda import stream_unaware_gpu_callbacks  # Avoid import loop
-        from dace.libraries.standard.nodes.sync import Sync, SyncScope
 
         targets = [
             (state, node)
@@ -166,7 +165,7 @@ class SynchronizeStreamUnawareGPUCallbacks(ppl.Pass):
                 "and use it (e.g. cupy ExternalStream) to keep the work asynchronous.",
                 UserWarning,
             )
-            # Library nodes are already expanded here, so the fence is expanded where it is placed
+            # Expanded in place: runs after ExpandLibraryNodes
             fence = Sync(DEVICE_SYNC_TASKLET_LABEL, scope=SyncScope.DEVICE)
             state.add_node(fence)
             for succ in list(state.successors(node)):
