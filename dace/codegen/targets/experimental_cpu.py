@@ -577,6 +577,19 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             head = f"for (int64_t {plan['prefix']}_k = {plan['prefix']}_first;"
             lead, sep, rest = body.partition(head)
             body = sep + rest
+        else:
+            # Declarations ahead of the loop (a held one-element reduction's local) go above the comment, which
+            # belongs on the loop's own pragma or head
+            head_lines = body.split("\n")
+            first_loop = next(
+                (
+                    n
+                    for n, line in enumerate(head_lines)
+                    if line.lstrip().startswith(("#pragma", "for ", "for(", "if ("))
+                ),
+                0,
+            )
+            lead, body = "\n".join(head_lines[:first_loop]), "\n".join(head_lines[first_loop:])
         if lead:
             callsite_stream.write(lead, cfg, state_id, node)
         hint = cpf_lowering.hint_comment(text)
