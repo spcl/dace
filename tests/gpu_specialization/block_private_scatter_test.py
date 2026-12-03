@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.codegen.targets import cpu
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
@@ -240,3 +241,37 @@ def test_a_symbolic_extent_uses_the_copy_it_fits_at_run_time():
         h = cupy.asarray(h0)
         compiled(idx=cupy.asarray(idx), w=cupy.asarray(w), h=h, N=n, M=m)
         np.testing.assert_allclose(cupy.asnumpy(h), expected, rtol=1e-12, err_msg=f"M={m}")
+
+
+def element_fold(size) -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.MapEntry]:
+    """A kernel folding into ``h[k]`` of an ``h`` with ``size`` elements, as ICON velocity's CFL kernel into
+    ``vcflmax[jb]``; it reads ``M``, so it receives the size a copy would be checked against."""
+    sdfg = dace.SDFG(f"bps_element_fold_{size}")
+    sdfg.add_array("w", [N], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("h", [size], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_symbol("k", dace.int64)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "fold",
+        {"i": "0:N"},
+        {"a": dace.Memlet("w[i]")},
+        "b = a * M",
+        {"b": dace.Memlet("h[k]", wcr="lambda x, y: x + y")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    entry = next(n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry))
+    return sdfg, state, entry
+
+
+def test_a_fold_into_one_element_of_an_array_is_no_scatter():
+    """Reproducer (ICON velocity's CFL maximum into ``vcflmax[jb]``): the whole array was privatized per block, and
+    ``CoarsenScatterKernels`` sized the kernel's threads down by 64 for it. A one-element target still folds."""
+    sdfg, state, entry = element_fold(M)
+    assert not cpu.block_private_target(sdfg, state, entry, "h", sdfg.arrays["h"])
+    sdfg, state, entry = element_fold(1)
+    assert cpu.block_private_target(sdfg, state, entry, "h", sdfg.arrays["h"])
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
