@@ -741,6 +741,34 @@ def test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(dialect
     assert np.allclose(y.get(), reference(values), rtol=1e-12, atol=0)
 
 
+# Reproducer (crc16, Triton): "Ternary expression with dynamic condition has inconsistent types uint64 and int32"
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_literal_side_of_a_ternary_takes_the_element_type_of_the_other_side(dialect: str):
+    """``w[i] if c else 0`` over a uint64 window: a DSL ternary needs one type, so the literal is cast."""
+    import cupy
+
+    sdfg = dace.SDFG("literal_ternary")
+    sdfg.add_array("x", [16], dace.uint64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("y", [16], dace.uint64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "body",
+        {"i": "0:16"},
+        {"w": dace.Memlet("x[0:16]")},
+        "o = (w[i] if w[i] > 8 else 1) if w[i] > 2 else 0",
+        {"o": dace.Memlet("y[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    values = np.arange(16, dtype=np.uint64)
+    x, y = cupy.asarray(values), cupy.zeros(16, np.uint64)
+
+    with tile_backend(dialect):
+        sdfg.compile()(x=x, y=y)
+
+    assert np.array_equal(y.get(), np.where(values > 8, values, np.where(values > 2, 1, 0)))
+
+
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_a_map_bounded_by_the_minimum_of_three_symbols_runs_every_iteration(dialect: str):
     """A tile DSL takes two operands in ``minimum``, so ``Min(N, M, K)`` is nested."""
@@ -1203,6 +1231,7 @@ if __name__ == "__main__":
         test_a_kernel_takes_a_scalar_an_earlier_state_computed_by_value(dialect)
         test_a_while_loop_in_a_kernel_is_a_while_with_its_test(dialect)
         test_a_map_bounded_by_the_minimum_of_three_symbols_runs_every_iteration(dialect)
+        test_a_literal_side_of_a_ternary_takes_the_element_type_of_the_other_side(dialect)
         test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(dialect, "o = abs(v)", np.abs)
         test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(dialect, "o = v ** 2", np.square)
         test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(

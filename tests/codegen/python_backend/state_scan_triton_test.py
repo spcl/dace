@@ -67,5 +67,37 @@ def test_a_state_scan_kernel_carries_its_state_at_the_declared_type():
     assert int(matches[0]) == expected
 
 
+# Reproducer (aho_corasick, crc16, Triton): the backend expanded a host-level StateScan over GPU arrays with its
+# pure, sequential host maps: "Trying to read an inaccessible data container ... in host code interstate edge"
+def test_the_python_backend_expands_a_host_state_scan_over_gpu_arrays_on_the_device():
+    import cupy
+
+    sdfg = automaton_matches.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu", nonnegative_symbols=["N", "NS"])
+    offload_to_gpu(sdfg, tile_programs=True)
+    assert sum(isinstance(node, StateScan) for node, parent in sdfg.all_nodes_recursive()) == 1
+
+    rng = np.random.default_rng(1)
+    ns, n = 7, 2000
+    delta = rng.integers(0, ns, (ns, 4))
+    accept = rng.integers(0, 2, ns)
+    text = rng.integers(0, 4, n)
+    state, expected = 0, 0
+    for symbol in text:
+        state = delta[state, symbol]
+        expected += accept[state]
+    matches = cupy.zeros(1, np.int64)
+    with (
+        dace.config.set_temporary("compiler", "backend", value="python"),
+        dace.config.set_temporary("compiler", "python", "tile_dialect", value="triton"),
+    ):
+        compiled = sdfg.compile()
+        compiled(
+            delta=cupy.asarray(delta), accept=cupy.asarray(accept), text=cupy.asarray(text), matches=matches, N=n, NS=ns
+        )
+    assert int(matches[0]) == expected
+
+
 if __name__ == "__main__":
     test_a_state_scan_kernel_carries_its_state_at_the_declared_type()
+    test_the_python_backend_expands_a_host_state_scan_over_gpu_arrays_on_the_device()

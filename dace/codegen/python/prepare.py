@@ -7,7 +7,8 @@ from dace.codegen.python.emit import kernel_only_containers
 from dace.config import Config
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.sdfg import infer_types, nodes
-from dace.sdfg.state import ControlFlowRegion
+from dace.sdfg.scope import is_devicelevel_gpu
+from dace.sdfg.state import ControlFlowRegion, SDFGState
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
@@ -38,6 +39,16 @@ def require_python_tasklets(sdfg: SDFG) -> None:
             raise CodegenError(f"Python backend: library node {node.label!r} has no Python expansion")
 
 
+def on_gpu_from_host(state: SDFGState, node: nodes.LibraryNode) -> bool:
+    """Whether ``node`` runs from host code over a GPU array."""
+    if is_devicelevel_gpu(state.sdfg, state, node):
+        return False
+    edges = [*state.in_edges(node), *state.out_edges(node)]
+    return any(
+        not e.data.is_empty() and state.sdfg.arrays[e.data.data].storage is dtypes.StorageType.GPU_Global for e in edges
+    )
+
+
 def expand_library_nodes(sdfg: SDFG) -> None:
     """Expand every library node, one level at a time: by its ``Triton`` expansion under the Triton dialect, where it
     has one that takes the node, else by its ``CuPy`` expansion where it has one, else its ``pure`` one."""
@@ -65,6 +76,9 @@ def expand_library_nodes(sdfg: SDFG) -> None:
                     pass  # no kernel takes this node: the CuPy call runs it
             if IMPLEMENTATION in node.implementations:
                 node.implementation = IMPLEMENTATION
+            elif "CUDA" in node.implementations and on_gpu_from_host(state, node):
+                # Pure maps are host loops, which cannot read the GPU arrays; the device expansion's maps are kernels
+                node.implementation = "CUDA"
             elif "pure" in node.implementations:
                 # Pure expansions are SDFG components with Python tasklets; the default may be C++
                 node.implementation = "pure"

@@ -586,6 +586,27 @@ class KernelAccesses(ast.NodeTransformer):
             return product
         return ast.Call(ast.parse(self.dialect["pow"], mode="eval").body, [node.left, node.right], [])
 
+    def element_type(self, node: ast.AST) -> dtypes.typeclass | None:
+        """The type of the array element ``node`` reads, through nested ternaries; ``None`` for anything else."""
+        found = self.container(node)
+        if found is not None:
+            return found[1].dtype
+        if isinstance(node, ast.IfExp):
+            return self.element_type(node.body) or self.element_type(node.orelse)
+        return None
+
+    def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
+        # A DSL ternary takes one type on both sides: a literal side takes the type of an element on the other
+        dtype = self.element_type(node)
+        self.generic_visit(node)
+        if dtype is None:
+            return node
+        if isinstance(node.body, ast.Constant):
+            node.body = ast.parse(self.dialect.cast(ast.unparse(node.body), dtype), mode="eval").body
+        if isinstance(node.orelse, ast.Constant):
+            node.orelse = ast.parse(self.dialect.cast(ast.unparse(node.orelse), dtype), mode="eval").body
+        return node
+
     def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
         found = self.container(node)
         if found is None:
