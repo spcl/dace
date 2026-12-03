@@ -1316,6 +1316,15 @@ class OffloadToAccelerator(ppl.Pass):
                 )
                 if linked and self.wide_maps(state, entry, inner) < 2:
                     continue
+                # A transient sized by the kernel's own parameters (a row buffer of i + 1 elements) has no widened
+                # form over the kernel's axes, so its parts stay one kernel
+                params = OrderedSet(entry.map.params)
+                if any(
+                    isinstance(node, nodes.AccessNode)
+                    and params & OrderedSet(str(free) for free in state.sdfg.arrays[node.data].free_symbols)
+                    for node in children
+                ):
+                    continue
                 # An empty tasklet relaying order between parts is no part: fission would launch it as a kernel. Put
                 # back when fission declines, so a kernel left whole is left unchanged
                 bypassed = self.bypass_ordering_tasklets(state, children)
@@ -1375,10 +1384,12 @@ class OffloadToAccelerator(ppl.Pass):
 
     @staticmethod
     def wide_maps(state: SDFGState, entry: nodes.MapEntry, inner: list[nodes.MapEntry]) -> int:
-        """How many of the maps ``inner`` in the kernel ``entry`` span more than a small extent."""
+        """How many of the maps ``inner`` in the kernel ``entry`` span more than a small extent. A map whose range
+        reads data (a CSR row ``A_row[i]:A_row[i + 1]``) is irregular work a thread block shares, not a wide map."""
         facts = SymbolResolver().facts_at(state, entry)
         return sum(
-            not all(is_small_extent(symbolic.pystr_to_symbolic(size), facts) for size in node.map.range.size())
+            not any(not conn.startswith("IN_") for conn in node.in_connectors)
+            and not all(is_small_extent(symbolic.pystr_to_symbolic(size), facts) for size in node.map.range.size())
             for node in inner
         )
 
