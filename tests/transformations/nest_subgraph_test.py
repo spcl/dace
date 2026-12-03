@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import warnings
 
 import numpy as np
@@ -66,6 +66,7 @@ def test_nested_symbol_dtypes():
     M = dace.symbol("M", dace.int64)
     sdfg = dace.SDFG("nested_symbol_dtypes")
     sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("unused", dace.int64)
     sdfg.add_array("A", [M], dace.float64)
     sdfg.add_array("B", [M], dace.float64)
     state = sdfg.add_state()
@@ -77,10 +78,13 @@ def test_nested_symbol_dtypes():
     state.add_memlet_path(r, me, t, dst_conn="a", memlet=dace.Memlet("A[j]"))
     state.add_memlet_path(t, mx, w, src_conn="b", memlet=dace.Memlet("B[j]"))
 
-    nsdfg = nest_state_subgraph(sdfg, state, StateSubgraphView(state, [t]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        nsdfg = nest_state_subgraph(sdfg, state, StateSubgraphView(state, [t]))
     # Scope symbols must keep their parent-defined types (j is an int64 map parameter)
     assert nsdfg.sdfg.symbols["M"] == dace.int64
     assert nsdfg.sdfg.symbols["j"] == dace.int64
+    assert "unused" not in nsdfg.symbol_mapping
 
     a = np.random.rand(10)
     b = np.zeros(10)
