@@ -13,13 +13,13 @@ from dace.transformation.helpers import get_parent_maps
 STREAM_CONNECTOR = CURRENT_STREAM_NAME
 
 
-def get_gpu_stream_array_name() -> str:
-    return "gpu_streams"
+#: The array of the GPU streams of an SDFG
+GPU_STREAM_ARRAY = "gpu_streams"
 
 
 def is_stream_wiring_applied(sdfg: SDFG) -> bool:
     """Whether wiring already produced ``gpu_streams``; scheduling persists in ``Node.gpu_stream_id``."""
-    return get_gpu_stream_array_name() in sdfg.arrays
+    return GPU_STREAM_ARRAY in sdfg.arrays
 
 
 def enclosing_map_chain(state: SDFGState, node: nodes.Node, schedule: dtypes.ScheduleType) -> list[nodes.MapEntry]:
@@ -126,13 +126,6 @@ def is_gpu_relevant_node(node, sdfg: SDFG, state: SDFGState) -> bool:
 def has_stream_connector(node) -> bool:
     """Whether ``node`` carries an in-connector typed ``gpuStream_t``, whatever its name."""
     return any(t is not None and t == dtypes.gpuStream_t for t in node.in_connectors.values())
-
-
-def add_gpu_stream_connector(node, conn_name: str, *, single_stream: bool):
-    """Add a GPU-stream input connector: a scalar ``gpuStream_t`` under ``single_stream``, else a
-    pointer to the whole ``gpu_streams`` array, which the consumer indexes by id."""
-    dtype = dtypes.gpuStream_t if single_stream else dtypes.pointer(dtypes.gpuStream_t)
-    node.add_in_connector(conn_name, dtype)
 
 
 def find_inner_gpu_consumers(sdfg: SDFG):

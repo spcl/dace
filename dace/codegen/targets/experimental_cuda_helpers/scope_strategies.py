@@ -11,6 +11,7 @@ from dace.codegen.targets.cpp import sym2cpp
 from dace.codegen.targets.cuda import (
     _named_idx,
     chiplet_padding_condition,
+    flat_thread_id,
     kernel_grid_conditions,
     kernel_index_definitions,
     kernel_launch_qualifiers,
@@ -32,13 +33,8 @@ def emit_dim_index_definitions(
     anchor_node,
     dispatcher: TargetDispatcher,
 ):
-    """Emit ``{type} {var_name} = {expr};`` per map dim from the symbolic map coordinates.
-
-    ``axis`` is ``'blockIdx'`` (kernel scope) or ``'threadIdx'`` (thread-block scope). The first
-    three dims map directly to ``axis.{x|y|z}``; further dims delinearize off ``axis.z``.
-
-    :returns: ``(map_range, sym_indices, sym_coords)`` for callers building downstream guards.
-    """
+    """Defines each parameter of ``scope_map`` from ``axis.{x,y,z}``; dimensions past the third delinearize
+    ``axis.z``. Returns the reversed map range and the symbolic index of each dimension."""
     map_range = subsets.Range(scope_map.range[::-1])  # reversed for memory coalescing
     dimensions = len(map_range)
     dim_sizes = map_range.size()
@@ -60,15 +56,11 @@ def emit_dim_index_definitions(
         callsite_stream.write(f"{ctype} {var_name} = {var_def};", cfg, state_id, anchor_node)
         dispatcher.defined_vars.add(var_name, DefinedType.Scalar, ctype)
 
-    return map_range, sym_indices, sym_coords
+    return map_range, sym_indices
 
 
 class ScopeGenerationStrategy(ABC):
-    """Base strategy for generating GPU scope code.
-
-    Subclasses set ``SCHEDULE`` (matched by ``applicable()`` against the source MapEntry's
-    schedule), implement ``generate()``, and reuse the ``dispatch_and_deallocate`` tail.
-    """
+    """Generates the code of the maps of one GPU schedule, ``SCHEDULE``."""
 
     SCHEDULE: dtypes.ScheduleType = None
 
@@ -76,17 +68,6 @@ class ScopeGenerationStrategy(ABC):
         self.codegen: ExperimentalCUDACodeGen = codegen
         self._dispatcher: TargetDispatcher = codegen._dispatcher
         self._current_kernel_spec: KernelSpec = codegen._current_kernel_spec
-
-    def applicable(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        dfg_scope: ScopeSubgraphView,
-        state_id: int,
-        function_stream: CodeIOStream,
-        callsite_stream: CodeIOStream,
-    ) -> bool:
-        return dfg_scope.source_nodes()[0].map.schedule == self.SCHEDULE
 
     @abstractmethod
     def generate(
@@ -199,7 +180,7 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
 
             state = cfg.state(state_id)
             index_types = common.gpu_map_index_types(sdfg, state, node)
-            map_range, symbolic_indices, _sym_coords = emit_dim_index_definitions(
+            map_range, symbolic_indices = emit_dim_index_definitions(
                 scope_map, "threadIdx", index_types, callsite_stream, cfg, state_id, node, self._dispatcher
             )
 
@@ -273,7 +254,7 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
                 state_dfg, node, map_range, warp_dim, num_threads_in_block, num_warps, callsite_stream, scope_manager
             )
 
-            flat_thread_idx_expr = flat_thread_index_expr(block_dims)
+            flat_thread_idx_expr = flat_thread_id(block_dims)
             threadID_name = "ThreadId_%s_%d_%d_%d" % (
                 scope_map.label,
                 cfg.cfg_id,
@@ -397,7 +378,7 @@ class ScopeManager:
         self.state_id = state_id
         self.callsite_stream = callsite_stream
         self.brackets_on_enter = brackets_on_enter
-        self._opened = 0
+        self.opened = 0
         self.entry_node = dfg_scope.source_nodes()[0]
         self.exit_node = dfg_scope.sink_nodes()[0]
 
@@ -409,26 +390,14 @@ class ScopeManager:
 
     def __exit__(self, exc_type, exc_value, traceback):
         """Write the closing bracket for every bracket opened by this manager."""
-        for closing_bracket in range(self._opened):
+        for closing_bracket in range(self.opened):
             self.callsite_stream.write("}", self.cfg, self.state_id, self.exit_node)
 
     def open(self, condition: str = None, prefix: str = ""):
         """Open a bracket, emitting ``if (condition) {`` when ``condition`` is given else ``{prefix}{``."""
         line = f"if ({condition}) {{" if condition else f"{prefix}{{"
         self.callsite_stream.write(line, self.cfg, self.state_id, self.entry_node)
-        self._opened += 1
-
-
-def flat_thread_index_expr(block_dims) -> str:
-    """The thread's flat index within its block, skipping unit block dimensions."""
-    terms = []
-    for i, dim_size in enumerate(block_dims):
-        if dim_size == 1:
-            continue
-        stride = [f"{block_dims[j]}" for j in range(i) if block_dims[j] > 1]
-        terms.append(" * ".join(stride + [f"threadIdx.{_named_idx(i)}"]))
-    joined = " + ".join(terms)
-    return f"({joined})" if len(terms) > 1 else joined
+        self.opened += 1
 
 
 def warp_index_expr(warp_id: str, warp_dim_bounds, i: int) -> str:

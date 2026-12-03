@@ -9,15 +9,15 @@ from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.transformation.interstate import StateFusionExtended
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import PerComponentGPUStreamScheduler
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
+    GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
-    get_gpu_stream_array_name,
 )
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
+from tests.utils import GPUStreamPipeline, stream_sync_tasklets
 
 # These tests pin behaviour specific to :class:`PerComponentGPUStreamScheduler` (per-WCC streams,
 # end-of-state fused sync tasklets). The pipeline's default is now
@@ -27,16 +27,7 @@ gpu_stream_pipeline = GPUStreamPipeline(scheduling_strategy=PerComponentGPUStrea
 
 backend = common.get_gpu_backend()
 
-_STREAM_ARRAY = get_gpu_stream_array_name()
 _STREAM_VAR_PREFIX = STREAM_CONNECTOR
-
-
-def _sync_tasklets(state):
-    return [
-        n
-        for n in state.nodes()
-        if isinstance(n, dace.nodes.Tasklet) and f"{backend}StreamSynchronize(" in n.code.as_string
-    ]
 
 
 @pytest.mark.gpu
@@ -58,7 +49,7 @@ def test_basic():
 
     state = next(iter(sdfg.states()))
 
-    syncs = _sync_tasklets(state)
+    syncs = stream_sync_tasklets(state)
     assert len(syncs) == 1, f"Expected exactly one end-of-state sync tasklet; got {len(syncs)}"
     sync = syncs[0]
 
@@ -73,7 +64,7 @@ def test_basic():
     stream_in_edges = [e for e in state.in_edges(sync) if e.dst_conn in stream_conns]
     assert len(stream_in_edges) == 1
     src = stream_in_edges[0].src
-    assert isinstance(src, dace.nodes.AccessNode) and src.data == _STREAM_ARRAY
+    assert isinstance(src, dace.nodes.AccessNode) and src.data == GPU_STREAM_ARRAY
 
     sdfg.compile()
 
@@ -97,7 +88,7 @@ def test_extended():
 
     state = next(iter(sdfg.states()))
 
-    syncs = _sync_tasklets(state)
+    syncs = stream_sync_tasklets(state)
     # Per-state syncs are fused into a single tasklet that synchronizes
     # every stream the state needs to wait on, with one
     # ``__stream_<id>`` ``gpuStream_t`` connector per stream id (the
@@ -249,7 +240,7 @@ def test_three_kernels_dependent_and_independent():
         assert len(by_stream) == 2
         assert sorted(len(g) for g in by_stream.values()) == [1, 2]
 
-        syncs = _sync_tasklets(kernel_state)
+        syncs = stream_sync_tasklets(kernel_state)
         # Per-state syncs are fused into one tasklet with N
         # ``__stream_<id>`` connectors (one per synced stream).
         assert len(syncs) == 1
@@ -303,7 +294,7 @@ def test_empty_state():
     assert sdfg.num_states() == 1
     state = next(iter(sdfg.states()))
     assert state.number_of_nodes() == 0
-    assert _sync_tasklets(state) == []
+    assert stream_sync_tasklets(state) == []
 
 
 def test_single_copy_library_node():
@@ -328,16 +319,16 @@ def test_single_copy_library_node():
         ]
     ).apply_pass(sdfg, {})
 
-    assert _STREAM_ARRAY in sdfg.arrays
+    assert GPU_STREAM_ARRAY in sdfg.arrays
     assert STREAM_CONNECTOR in cp.in_connectors, "CopyLibraryNode must have its STREAM_CONNECTOR in-connector wired"
 
     stream_inputs = [e for e in state.in_edges(cp) if e.dst_conn == STREAM_CONNECTOR]
     assert len(stream_inputs) == 1
     assert isinstance(stream_inputs[0].src, dace.nodes.AccessNode)
-    assert stream_inputs[0].src.data == _STREAM_ARRAY
+    assert stream_inputs[0].src.data == GPU_STREAM_ARRAY
 
     # One sync tasklet, and it must be a sink.
-    syncs = _sync_tasklets(state)
+    syncs = stream_sync_tasklets(state)
     assert len(syncs) == 1
     assert syncs[0].side_effects is True
     assert state.out_degree(syncs[0]) == 0
@@ -362,15 +353,15 @@ def test_single_fill_library_node():
         ]
     ).apply_pass(sdfg, {})
 
-    assert _STREAM_ARRAY in sdfg.arrays
+    assert GPU_STREAM_ARRAY in sdfg.arrays
     assert STREAM_CONNECTOR in ms.in_connectors, "FillLibraryNode must have its STREAM_CONNECTOR in-connector wired"
 
     stream_inputs = [e for e in state.in_edges(ms) if e.dst_conn == STREAM_CONNECTOR]
     assert len(stream_inputs) == 1
     assert isinstance(stream_inputs[0].src, dace.nodes.AccessNode)
-    assert stream_inputs[0].src.data == _STREAM_ARRAY
+    assert stream_inputs[0].src.data == GPU_STREAM_ARRAY
 
-    syncs = _sync_tasklets(state)
+    syncs = stream_sync_tasklets(state)
     assert len(syncs) == 1
     assert syncs[0].side_effects is True
     assert state.out_degree(syncs[0]) == 0
@@ -393,7 +384,7 @@ def test_conditional_gpu_kernel_in_sequential_map():
     gpu_stream_pipeline.apply_pass(sdfg, {})
 
     # Stream array must be present at the top level.
-    assert _STREAM_ARRAY in sdfg.arrays
+    assert GPU_STREAM_ARRAY in sdfg.arrays
 
     # Locate the GPU kernel MapEntry wherever it ended up (top level or nested).
     gpu_maps = [
@@ -407,8 +398,8 @@ def test_conditional_gpu_kernel_in_sequential_map():
 
     # Any SDFG that contains a GPU kernel must have the stream array declared.
     for sub_sdfg, _state, me in gpu_maps:
-        assert _STREAM_ARRAY in sub_sdfg.arrays, (
-            f"Nested SDFG containing a GPU kernel must have '{_STREAM_ARRAY}' declared"
+        assert GPU_STREAM_ARRAY in sub_sdfg.arrays, (
+            f"Nested SDFG containing a GPU kernel must have '{GPU_STREAM_ARRAY}' declared"
         )
         stream_conns = [c for c in me.in_connectors if c.startswith(_STREAM_VAR_PREFIX)]
         assert len(stream_conns) == 1, f"GPU MapEntry must have exactly one stream connector, got {stream_conns}"
@@ -417,9 +408,9 @@ def test_conditional_gpu_kernel_in_sequential_map():
     any_sync = False
     for sub_sdfg in sdfg.all_sdfgs_recursive():
         for state in sub_sdfg.states():
-            if _sync_tasklets(state):
+            if stream_sync_tasklets(state):
                 any_sync = True
-                for sync in _sync_tasklets(state):
+                for sync in stream_sync_tasklets(state):
                     assert sync.side_effects is True
                     assert state.out_degree(sync) == 0
     assert any_sync, "Expected at least one stream-sync tasklet across the SDFG hierarchy"
@@ -457,7 +448,7 @@ def test_libnode_expansion_propagates_stream_to_child_libnode():
         ]
     ).apply_pass(sdfg, {})
 
-    assert _STREAM_ARRAY in sdfg.arrays, "Stream array must be present after the pipeline runs"
+    assert GPU_STREAM_ARRAY in sdfg.arrays, "Stream array must be present after the pipeline runs"
     # The MatMul itself must have been wired with a ``stream`` in-connector
     # from a ``gpu_streams`` AccessNode (currently fails: scheduler ignores
     # generic GPU library nodes).
@@ -468,7 +459,7 @@ def test_libnode_expansion_propagates_stream_to_child_libnode():
     matmul_stream_in = [e for e in state.in_edges(matmul) if e.dst_conn == STREAM_CONNECTOR]
     assert len(matmul_stream_in) == 1
     assert isinstance(matmul_stream_in[0].src, dace.nodes.AccessNode)
-    assert matmul_stream_in[0].src.data == _STREAM_ARRAY
+    assert matmul_stream_in[0].src.data == GPU_STREAM_ARRAY
 
     # Expand exactly one level so MatMul -> Gemm (via SpecializeMatMul).
     matmul.expand(state)
@@ -487,7 +478,7 @@ def test_libnode_expansion_propagates_stream_to_child_libnode():
     child_stream_in = [e for e in state.in_edges(child) if e.dst_conn == STREAM_CONNECTOR]
     assert len(child_stream_in) == 1
     assert isinstance(child_stream_in[0].src, dace.nodes.AccessNode)
-    assert child_stream_in[0].src.data == _STREAM_ARRAY
+    assert child_stream_in[0].src.data == GPU_STREAM_ARRAY
 
 
 def test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes():

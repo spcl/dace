@@ -8,7 +8,7 @@ from dace.codegen import common
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import SDFGState
-from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import get_gpu_stream_array_name
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
 
 
 def issues_on_gpu_stream(node: nodes.Node) -> bool:
@@ -53,5 +53,4 @@ def assigned_stream_expr(node: nodes.Node) -> str:
 
 def num_gpu_streams(sdfg: SDFG) -> int:
     """The length of the ``gpu_streams`` array."""
-    stream_array = get_gpu_stream_array_name()
-    return int(sdfg.arrays[stream_array].shape[0]) if stream_array in sdfg.arrays else 0
+    return int(sdfg.arrays[GPU_STREAM_ARRAY].shape[0]) if GPU_STREAM_ARRAY in sdfg.arrays else 0

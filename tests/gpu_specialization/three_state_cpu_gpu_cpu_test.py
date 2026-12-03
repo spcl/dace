@@ -1,34 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Regression test for ``AutoGPUStreamScheduler`` sync placement at root level.
-
-Reproduces the shape of ``failed_validation.sdfg`` (an ICON-style program):
-
-  * Three top-level blocks: a CPU host state, a GPU computation state, then a CPU host state.
-  * The GPU state contains some free Tasklets/AccessNodes plus a ``GPU_Device`` map.
-  * The ``GPU_Device`` map's body has an inner ``GPU_ThreadBlock`` map and a ``NestedSDFG``.
-
-The earlier ``insert_sync_tasklets`` implementation walked the entire CFG recursively, so it
-descended into the NSDFG that sits inside the kernel and spliced a sync state there --
-planting a ``gpu_streams[0]`` memlet with no inner ``gpu_streams`` array, triggering
-``Node validation failed: 'gpu_streams'`` at validation time. The fix restricts sync placement
-to the root SDFG's ``.nodes()`` / ``.edges()`` only.
-
-This test pins that contract: build the SDFG by hand to mirror the failing shape, run the
-default pipeline, then assert (a) the sync state lands at the outer GPU -> CPU iedge, (b) no
-sync tasklets exist anywhere inside the NestedSDFG that lives inside the GPU kernel, and
-(c) the SDFG validates.
-"""
+"""Sync placement of ``AutoGPUStreamScheduler`` after a host state that follows queued GPU work."""
 
 import dace
-from dace.codegen import common
-from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUStreamPipeline
-
-
-def _sync_tasklets(state):
-    """``cudaStreamSynchronize`` / ``hipStreamSynchronize`` tasklets in ``state``."""
-    backend = common.get_gpu_backend()
-    needle = f"{backend}StreamSynchronize("
-    return [n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet) and needle in n.code.as_string]
+from tests.utils import GPUStreamPipeline, stream_sync_tasklets
 
 
 def host_after_copy_in(host_writes: str) -> dace.SDFG:
@@ -52,7 +26,7 @@ def host_after_copy_in(host_writes: str) -> dace.SDFG:
 
 
 def sync_neighbours(sdfg: dace.SDFG):
-    (sync_state,) = [s for s in sdfg.states() if _sync_tasklets(s)]
+    (sync_state,) = [s for s in sdfg.states() if stream_sync_tasklets(s)]
     return ({e.src.label for e in sdfg.in_edges(sync_state)}, {e.dst.label for e in sdfg.out_edges(sync_state)})
 
 

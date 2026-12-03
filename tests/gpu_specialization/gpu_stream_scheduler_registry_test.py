@@ -1,10 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Strategy-selection tests.
-
-The strategy is chosen via the pipeline constructor argument
-``GPUStreamPipeline(scheduling_strategy=...)``. This file pins the
-selection contract.
-"""
+"""Stream scheduling runs on the root SDFG only."""
 
 import pytest
 
@@ -15,7 +10,6 @@ from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import 
 
 
 def test_apply_pass_rejects_non_root_sdfg():
-    """Stream scheduling must run on the root SDFG only."""
     outer = dace.SDFG("outer")
     inner = dace.SDFG("inner")
     inner._parent_sdfg = outer

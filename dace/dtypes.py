@@ -127,13 +127,6 @@ GPU_SCHEDULES_WITHOUT_CODEGEN = [
 
 GPU_SCHEDULES = GPU_KERNEL_SCHEDULES + [ScheduleType.GPU_Chiplet] + GPU_THREAD_SCHEDULES
 
-# Schedules the experimental CUDA code generator emits.
-EXPERIMENTAL_GPU_SCHEDULES = [
-    ScheduleType.GPU_Device,
-    ScheduleType.GPU_ThreadBlock,
-    ScheduleType.GPU_Warp,
-]
-
 # Storages a GPU kernel can address. Register is deliberately absent: outside a kernel it is a CPU
 # stack array. A list, like GPU_SCHEDULES above, because the codegen dispatchers register per list.
 GPU_KERNEL_ACCESSIBLE_STORAGES = [

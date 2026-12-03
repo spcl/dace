@@ -1,28 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""GPU specialization pipelines, both acting on the root SDFG only:
-:class:`GPUCodegenPreprocessPipeline` prepares an SDFG for the experimental codegen, and
-:class:`GPUStreamPipeline` runs just the stream scheduler and wirer on a post-expansion SDFG.
-"""
+"""The pipeline that prepares a root SDFG for the experimental CUDA codegen."""
 
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
-    AutoGPUStreamScheduler,
-    GPUStreamSchedulingStrategy,
-)
+from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
-
-
-class GPUStreamPipeline(Pipeline):
-    """Post-expansion GPU stream lowering: scheduling, then wiring.
-
-    Expects libnodes already flattened via ``sdfg.expand_library_nodes(recursive=True)``. Each pass
-    owns its re-entry semantics -- scheduling is idempotent, wiring is single-shot -- so the pipeline
-    needs no guard of its own.
-    """
-
-    def __init__(self, scheduling_strategy: GPUStreamSchedulingStrategy | None = None):
-        strategy = scheduling_strategy or AutoGPUStreamScheduler()
-        super().__init__([strategy, GPUStreamWiring(strategy)])
 
 
 class GPUCodegenPreprocessPipeline(Pipeline):

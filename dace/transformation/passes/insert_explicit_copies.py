@@ -66,14 +66,8 @@ def _carry_write_ordering(state: SDFGState, written: nodes.AccessNode, libnode: 
 
 
 def drop_scope_alias(state: SDFGState, edge, inner: nodes.AccessNode) -> bool:
-    """Remove ``inner``, a stage-in access node that only renames the container across the map entry.
-
-    The staging ``edge`` must be its sole producer; its consumers then read the map connector directly.
-    A consumer that is itself an access node would become a new staging copy, and one that is a scope exit (a copy
-    straight through the scope) would join the entry to the exit, so those shapes are left to the lift.
-
-    :returns: whether ``inner`` was removed.
-    """
+    """Removes ``inner``, a stage-in access node that only renames the container across the map entry, unless a
+    consumer is an access node or a scope exit; returns whether it did."""
     consumers = list(state.out_edges(inner))
     if (
         state.in_degree(inner) != 1
@@ -91,14 +85,8 @@ def drop_scope_alias(state: SDFGState, edge, inner: nodes.AccessNode) -> bool:
 
 
 def drop_scope_exit_alias(state: SDFGState, edge, inner: nodes.AccessNode) -> bool:
-    """Remove ``inner``, a stage-out access node that only renames the container across the map exit.
-
-    The mirror of :func:`drop_scope_alias`: the staging ``edge`` into the exit must be the sole consumer of
-    ``inner`` and carry its single, non-empty producer on to the exit. A producer that is itself an access node
-    would become a new staging copy, so that shape is left to the lift.
-
-    :returns: whether ``inner`` was removed.
-    """
+    """The stage-out mirror of :func:`drop_scope_alias`: ``inner`` needs one non-empty producer that is no access
+    node or map entry."""
     producers = list(state.in_edges(inner))
     if state.out_degree(inner) != 1 or len(producers) != 1:
         return False
@@ -348,10 +336,8 @@ class InsertExplicitCopies(ppl.Pass):
             outer = find_outer(state, edge)
         except RuntimeError:
             return False
-        # One container passing through the scope with one subset is one memory on both sides: nothing moves. A node
-        # that only renames it is dropped, so that no copy onto itself is emitted for it. One that cannot be dropped
-        # keeps the identity copy -- its absent far side must not be derived from the array, which would cover the
-        # whole of it from the slice one iteration owns.
+        # One container through the scope with one subset moves nothing: drop the renaming node, or keep an identity
+        # copy whose far side is the same slice, not the whole array
         identity = inner_node.data == outer.data and edge.data.other_subset is None
         if identity and (drop_scope_alias if stage_in else drop_scope_exit_alias)(state, edge, inner_node):
             return False

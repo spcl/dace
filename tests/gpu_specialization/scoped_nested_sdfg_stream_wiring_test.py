@@ -3,11 +3,11 @@
 global access node past the entry would leave the graph without a scope path and ``scope_dict`` would refuse it."""
 
 import dace
-from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
+    GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
-    get_gpu_stream_array_name,
 )
+from tests.utils import GPUStreamPipeline
 
 
 def _kernel_in_a_host_map_scope() -> dace.SDFG:
@@ -50,7 +50,7 @@ def test_stream_reaches_a_nested_sdfg_inside_a_host_map():
     sdfg.validate()
 
     state = next(iter(sdfg.states()))
-    stream_name = get_gpu_stream_array_name()
+    stream_name = GPU_STREAM_ARRAY
     nsdfg_node = next(n for n in state.nodes() if isinstance(n, dace.nodes.NestedSDFG))
     # By label, not ``entry_node``: the scope lookup is exactly what a mis-wired stream edge
     # corrupts, so asking it here would report the damage as a missing scope instead.

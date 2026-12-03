@@ -1,41 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""End-to-end correctness + sync-count tests for :class:`AutoGPUStreamScheduler`.
-
-Each test defines a small ``@dace.program`` using only ``range(...)`` for host-side
-sequential loops and ``dace.map[...]`` (no explicit ``@ScheduleType``) for
-data-parallel loops that the GPU transformation is free to offload. The SDFG is built
-via the standard path ``to_sdfg -> auto_optimize(DeviceType.GPU) -> GPUStreamPipeline``,
-then two contracts are asserted:
-
-1. The pipeline emits the expected number of ``cudaStreamSynchronize`` / ``hipStream
-   Synchronize`` tasklets (so a missing or extra sync surfaces immediately, not as
-   silent wrong output).
-2. Running the SDFG and comparing against the in-Python numpy reference returns
-   element-wise-matching outputs.
-
-The patterns target the rules ``AutoGPUStreamScheduler`` claims to handle:
-
-* **Three-state CPU -> GPU -> CPU** -- canonical
-  :class:`SplitStateByGPUClass` shape; the host suffix reads the kernel output.
-* **Mixed-class single source state** -- a host reduction packed in the same source
-  state as the kernel; ``SplitStateByGPUClass`` must lift the prefix out.
-* **Two independent parallel components feeding one host reader** -- two parallelisable
-  maps writing different transients followed by a host accumulator.
-* **Parallel output consumed by a host-side loop** -- the host loop reads a kernel-
-  written array.
-* **Loop body alternating host init and parallel compute** -- per-iteration host
-  init -> parallelisable map -> host accumulate.
-
-Tests require a working GPU runtime -- marked ``gpu`` + ``new_gpu_codegen_only``.
-"""
+"""Sync counts of :class:`AutoGPUStreamScheduler` on small host/GPU programs, checked against numpy."""
 
 import numpy as np
 import pytest
 
 import dace
-from dace.transformation.auto.auto_optimize import auto_optimize
-from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import is_pipeline_sync_tasklet
+from tests.utils import gpu_stream_sdfg
 
 pytestmark = [pytest.mark.gpu, pytest.mark.new_gpu_codegen_only]
 
@@ -43,12 +14,6 @@ _N = dace.symbol("_N", dtype=dace.int64)
 
 
 def _count_sync_tasklets(sdfg: dace.SDFG) -> int:
-    """Count pipeline-emitted sync tasklets across the SDFG hierarchy.
-
-    Uses :func:`is_pipeline_sync_tasklet` (the canonical predicate the pipeline emits
-    against) instead of string-matching the tasklet code, so this stays correct if the
-    backend prefix or code shape changes.
-    """
     return sum(
         1
         for nsdfg in sdfg.all_sdfgs_recursive()
@@ -56,14 +21,6 @@ def _count_sync_tasklets(sdfg: dace.SDFG) -> int:
         for node in state.nodes()
         if is_pipeline_sync_tasklet(node)
     )
-
-
-def _build_gpu_sdfg(program) -> dace.SDFG:
-    """``to_sdfg -> auto_optimize(GPU) -> GPUStreamPipeline``."""
-    sdfg = program.to_sdfg(simplify=True)
-    sdfg = auto_optimize(sdfg, dace.dtypes.DeviceType.GPU)
-    GPUStreamPipeline().apply_pass(sdfg, {})
-    return sdfg
 
 
 def _run_gpu_and_check(
@@ -76,18 +33,7 @@ def _run_gpu_and_check(
     rtol: float = 1e-10,
     atol: float = 1e-12,
 ):
-    """Build the GPU SDFG, assert the expected sync-tasklet count, run it, and compare
-    its output arrays element-wise to a numpy reference.
-
-    :param program: A ``@dace.program``-decorated function.
-    :param args: kwargs dict for the call (may be mutated by the run).
-    :param symbols: Symbol values for the call.
-    :param expected: Mapping of output-arg-name -> expected numpy array after the run.
-    :param expected_sync_count: Number of sync tasklets the pipeline must emit.
-    :param rtol: relative tolerance for ``np.testing.assert_allclose``.
-    :param atol: absolute tolerance.
-    """
-    sdfg = _build_gpu_sdfg(program)
+    sdfg = gpu_stream_sdfg(program)
     got_sync_count = _count_sync_tasklets(sdfg)
     assert got_sync_count == expected_sync_count, (
         f"Expected {expected_sync_count} sync tasklet(s); got {got_sync_count}."
@@ -97,9 +43,7 @@ def _run_gpu_and_check(
         np.testing.assert_allclose(args[name], want, rtol=rtol, atol=atol, err_msg=f'arg "{name}" mismatch')
 
 
-# ---------------------------------------------------------------------------
 # Case 1: three-state CPU -> GPU -> CPU
-# ---------------------------------------------------------------------------
 @dace.program
 def _three_state_cpu_gpu_cpu(A: dace.float64[_N], B: dace.float64[_N], C: dace.float64[_N]):
     scale = np.float64(0.0)
@@ -133,9 +77,7 @@ def test_three_state_cpu_gpu_cpu_chain_has_one_sync_and_matches_numpy():
     )
 
 
-# ---------------------------------------------------------------------------
 # Case 2: mixed-class single source state
-# ---------------------------------------------------------------------------
 @dace.program
 def _mixed_class_single_state(A: dace.float64[_N], B: dace.float64[_N]):
     scratch = np.zeros((_N,), dtype=np.float64)
@@ -162,9 +104,7 @@ def test_mixed_class_single_state_has_one_sync_and_matches_numpy():
     )
 
 
-# ---------------------------------------------------------------------------
 # Case 3: two independent parallel components feeding one host reader
-# ---------------------------------------------------------------------------
 @dace.program
 def _two_parallel_writers_one_host_reader(A: dace.float64[_N], B: dace.float64[_N], C: dace.float64[_N]):
     X = np.empty((_N,), dtype=np.float64)
@@ -194,9 +134,7 @@ def test_two_independent_parallel_writers_one_host_reader_has_one_sync_and_match
     )
 
 
-# ---------------------------------------------------------------------------
 # Case 4: parallel output consumed by host loop
-# ---------------------------------------------------------------------------
 @dace.program
 def _parallel_output_consumed_by_host_loop(A: dace.float64[_N], B: dace.float64[_N], C: dace.float64[_N]):
     for i in dace.map[0:_N]:
@@ -223,9 +161,7 @@ def test_parallel_output_consumed_by_host_loop_has_one_sync_and_matches_numpy():
     )
 
 
-# ---------------------------------------------------------------------------
 # Case 5: loop body alternating host init and parallel compute per iteration
-# ---------------------------------------------------------------------------
 @dace.program
 def _per_iter_host_then_parallel_then_host(A: dace.float64[_N], B: dace.float64[_N]):
     for k in range(4):

@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import os
 import pathlib
@@ -8,6 +8,13 @@ import urllib.request
 import numpy as np
 
 import dace
+from dace.codegen import common
+from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
+    AutoGPUStreamScheduler,
+    GPUStreamSchedulingStrategy,
+)
+from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 
 
 def get_data_file(url, directory_name=None) -> str:
@@ -59,3 +66,27 @@ def torch_tensors_close(name, torch_v, dace_v, rtol=1e-5, atol=1e-4):
     torch_v = torch_v.detach().cpu().numpy()
     dace_v = dace_v.detach().cpu().numpy()
     np.testing.assert_allclose(dace_v, torch_v, rtol=rtol, atol=atol, err_msg=f"{name} not close")
+
+
+class GPUStreamPipeline(Pipeline):
+    """Schedules, then wires, the GPU streams of an SDFG whose library nodes are expanded."""
+
+    def __init__(self, scheduling_strategy: GPUStreamSchedulingStrategy | None = None):
+        strategy = scheduling_strategy or AutoGPUStreamScheduler()
+        super().__init__([strategy, GPUStreamWiring(strategy)])
+
+
+def stream_sync_tasklets(state: dace.SDFGState) -> list[dace.nodes.Tasklet]:
+    """The tasklets of ``state`` that synchronize a GPU stream."""
+    call = f"{common.get_gpu_backend()}StreamSynchronize("
+    return [n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet) and call in n.code.as_string]
+
+
+def gpu_stream_sdfg(program, strategy: GPUStreamSchedulingStrategy | None = None) -> dace.SDFG:
+    """``program`` optimized for the GPU, with its streams scheduled and wired."""
+    # Avoid import loop
+    from dace.transformation.auto.auto_optimize import auto_optimize
+
+    sdfg = auto_optimize(program.to_sdfg(), dace.dtypes.DeviceType.GPU)
+    GPUStreamPipeline(scheduling_strategy=strategy).apply_pass(sdfg, {})
+    return sdfg

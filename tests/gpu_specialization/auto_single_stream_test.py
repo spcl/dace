@@ -18,44 +18,20 @@ import numpy as np
 import pytest
 
 import dace
-from dace.codegen import common
-from dace.transformation.auto.auto_optimize import auto_optimize
-from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
-from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import get_gpu_stream_array_name
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
+from tests.utils import GPUStreamPipeline, gpu_stream_sdfg, stream_sync_tasklets
 
 N = dace.symbol("N")
 
-_STREAM_ARRAY = get_gpu_stream_array_name()
-
-
-def _sync_tasklets(state):
-    backend = common.get_gpu_backend()
-    needle = f"{backend}StreamSynchronize("
-    return [n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet) and needle in n.code.as_string]
-
 
 def _all_sync_states(sdfg):
-    return [(nsdfg, state) for nsdfg in sdfg.all_sdfgs_recursive() for state in nsdfg.states() if _sync_tasklets(state)]
-
-
-def _build_gpu_sdfg(program, *, strategy=None):
-    sdfg = program.to_sdfg()
-    sdfg = auto_optimize(sdfg, dace.dtypes.DeviceType.GPU)
-    GPUStreamPipeline(scheduling_strategy=strategy).apply_pass(sdfg, {})
-    return sdfg
-
-
-# Default-strategy contract.
-
-
-# Pure GPU programs -- single stream, sync state at the program exit only.
-
-
-# Pure CPU program -- no streams allocated, no sync states.
-
-
-# CPU -> GPU transition needs no sync state; GPU -> CPU needs one.
+    return [
+        (nsdfg, state)
+        for nsdfg in sdfg.all_sdfgs_recursive()
+        for state in nsdfg.states()
+        if stream_sync_tasklets(state)
+    ]
 
 
 def mixed_host_gpu_sdfg() -> dace.SDFG:
@@ -110,7 +86,7 @@ def test_mixed_program_fallback_to_per_component_emits_warning():
         f"NestedSDFG mixes CPU + GPU work. Got: {[str(w.message) for w in caught]}"
     )
     # Per-component wiring landed: gpu_streams allocated.
-    assert _STREAM_ARRAY in outer.arrays
+    assert GPU_STREAM_ARRAY in outer.arrays
 
 
 # GPU -> GPU with no host iedge work: no sync state spliced between consecutive GPU states.
@@ -140,7 +116,7 @@ def test_e2e_cpu_init_feeds_gpu_kernel_via_split():
     x = np.float32(0.5)
     expected = A * (x + np.float32(1.0))
 
-    sdfg = _build_gpu_sdfg(init_then_kernel)
+    sdfg = gpu_stream_sdfg(init_then_kernel)
     B = np.zeros(n_val, dtype=np.float32)
     sdfg(A=A.copy(), B=B, x=x, N=n_val)
     assert np.allclose(B, expected, rtol=1e-5, atol=1e-6), f"B mismatch -- got {B[:4]}, expected {expected[:4]}"
@@ -193,7 +169,7 @@ def test_sync_count_independent_of_kernel_count():
     """Pass-structure only (no GPU needed): a deeper GPU pipeline must still get exactly one
     program-end sync. Codifies that the per-SDFG sink sync count does not grow with the number
     of kernels -- the over-synchronization is per-SDFG, not per-kernel."""
-    sdfg = _build_gpu_sdfg(deep_stencil_pipeline)
+    sdfg = gpu_stream_sdfg(deep_stencil_pipeline)
     gpu_device_maps = [
         n
         for nsdfg in sdfg.all_sdfgs_recursive()
@@ -263,7 +239,7 @@ def test_host_visible_output_always_synced_even_when_opted_out():
     its sync, so copy-out SDFGs stay correct."""
     n_val = 128
     with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
-        sdfg = _build_gpu_sdfg(stencil_chain_with_transients)
+        sdfg = gpu_stream_sdfg(stencil_chain_with_transients)
         assert _all_sync_states(sdfg), "host-visible (numpy) output must still be synchronized"
         rng = np.random.default_rng(5)
         A = rng.standard_normal(n_val)

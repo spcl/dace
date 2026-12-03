@@ -49,7 +49,7 @@ from dace.libraries.standard.nodes.sync import SyncScope, sync_code
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.scope import get_node_schedule, is_in_scope
+from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 from dace.transformation.passes import gpu_shared_memory
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUCodegenPreprocessPipeline
@@ -58,6 +58,13 @@ from dace.transformation.passes.shared_memory_synchronization import DefaultShar
 if TYPE_CHECKING:
     from dace.codegen.targets.cpu import CPUCodeGen
     from dace.codegen.targets.framecode import DaCeCodeGenerator
+
+#: The schedules this code generator emits
+EXPERIMENTAL_GPU_SCHEDULES = [
+    dtypes.ScheduleType.GPU_Device,
+    dtypes.ScheduleType.GPU_ThreadBlock,
+    dtypes.ScheduleType.GPU_Warp,
+]
 
 #: The stream parameter of a kernel wrapper
 KERNEL_STREAM_ARG = "gpu_stream"
@@ -98,7 +105,6 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self._exitcode = CodeIOStream()
 
         self._global_sdfg: SDFG = sdfg
-        self._toplevel_schedule = None
 
         self.pool_release: dict[tuple[SDFG, str], tuple[SDFGState, set[nodes.Node]]] = {}
         # Every pooled array released early, which the end of its lifetime must not free again
@@ -108,12 +114,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self.extra_nsdfg_args: list[tuple[str, str, str]] = []
 
         self._cpu_codegen = self._dispatcher.get_generic_node_dispatcher()
-        # The GPU schedules it does not emit are dispatched here too, to be refused by name
-        self._dispatcher.register_map_dispatcher(
-            dtypes.EXPERIMENTAL_GPU_SCHEDULES
-            + [s for s in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN if s not in dtypes.EXPERIMENTAL_GPU_SCHEDULES],
-            self,
-        )
+        self._dispatcher.register_map_dispatcher(EXPERIMENTAL_GPU_SCHEDULES, self)
         self._dispatcher.register_node_dispatcher(self, self.node_dispatch_predicate)
         self._dispatcher.register_state_dispatcher(self, self.state_dispatch_predicate)
 
@@ -128,7 +129,6 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self._current_kernel_spec: KernelSpec | None = None
         self._num_gpu_streams: int = 0
         self._kernel_dimensions_map: dict[nodes.MapEntry, tuple[list, list]] = {}
-        self._tb_inserted_kernels: set[nodes.MapEntry] = OrderedSet()
         self._kernel_arglists: dict[nodes.MapEntry, dict[str, dt.Data]] = {}
 
         # Device-to-host copies already synchronized, keyed by (cfg id, state id, destination node).
@@ -148,18 +148,14 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             if (
                 isinstance(node, nodes.MapEntry)
                 and node.map.schedule in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN
-                and node.map.schedule not in dtypes.EXPERIMENTAL_GPU_SCHEDULES
+                and node.map.schedule not in EXPERIMENTAL_GPU_SCHEDULES
             ):
                 raise NotImplementedError(f"GPU code generation does not implement {node.map.schedule} maps yet")
         pipeline_results: dict[str, Any] = {}
         GPUCodegenPreprocessPipeline().apply_pass(sdfg, pipeline_results)
         self._globalcode.write(plan_shared_memory(sdfg))
 
-        # AddThreadBlockMaps returns the kernel-dimension map and the set of kernels it
-        # tiled; both are consulted when emitting kernel launches.
-        atb_results = pipeline_results.get("AddThreadBlockMaps", {}) or {}
-        self._kernel_dimensions_map = atb_results.get("kernel_dimensions_map", {})
-        self._tb_inserted_kernels = atb_results.get("tb_inserted_kernels", OrderedSet())
+        self._kernel_dimensions_map = pipeline_results.get("AddThreadBlockMaps") or {}
 
         # Library-node expansion adds new nested SDFGs with new cfg_ids; re-seed
         # the framecode's symbol/constant cache so lookups succeed for them.
@@ -205,18 +201,18 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         callsite_stream: CodeIOStream,
     ):
 
+        # Avoid import loop
         from dace.codegen.targets.experimental_cuda_helpers.scope_strategies import (
             KernelScopeGenerator,
-            ScopeGenerationStrategy,
             ThreadBlockScopeGenerator,
             WarpScopeGenerator,
         )
 
         scope_entry = dfg_scope.source_nodes()[0]
-        if scope_entry.map.schedule not in dtypes.EXPERIMENTAL_GPU_SCHEDULES:
-            raise NotImplementedError(f"GPU code generation does not implement {scope_entry.map.schedule} maps yet")
-
+        schedule = scope_entry.map.schedule
         if not self._in_device_code:
+            if schedule != dtypes.ScheduleType.GPU_Device:
+                raise ValueError(f"The outermost GPU map {scope_entry.map.label} must be a GPU_Device map")
             state = cfg.state(state_id)
             scope_exit = dfg_scope.sink_nodes()[0]
             scope_entry_stream = CodeIOStream()
@@ -244,14 +240,9 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
 
             self._in_device_code = True
 
-            kernel_scope_generator = KernelScopeGenerator(codegen=self)
-            if kernel_scope_generator.applicable(sdfg, cfg, dfg_scope, state_id, kernel_function_stream, kernel_stream):
-                kernel_scope_generator.generate(sdfg, cfg, dfg_scope, state_id, kernel_function_stream, kernel_stream)
-            else:
-                raise ValueError(
-                    "Invalid kernel configuration: This strategy is only applicable if the "
-                    "outermost GPU schedule is of type GPU_Device (most likely cause)."
-                )
+            KernelScopeGenerator(codegen=self).generate(
+                sdfg, cfg, dfg_scope, state_id, kernel_function_stream, kernel_stream
+            )
 
             self._localcode.write(scope_entry_stream.getvalue())
             self._localcode.write(kernel_stream.getvalue() + "\n")
@@ -268,26 +259,11 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
 
             return
 
-        # Nested GPU scope.
-        supported_strategies: list[ScopeGenerationStrategy] = [
-            ThreadBlockScopeGenerator(codegen=self),
-            WarpScopeGenerator(codegen=self),
-        ]
-
-        for strategy in supported_strategies:
-            if strategy.applicable(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream):
-                strategy.generate(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
+        for strategy in (ThreadBlockScopeGenerator, WarpScopeGenerator):
+            if strategy.SCHEDULE == schedule:
+                strategy(codegen=self).generate(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
                 return
-
-        schedule_type = scope_entry.map.schedule
-
-        if schedule_type == dace.ScheduleType.GPU_Device:
-            raise NotImplementedError("Dynamic parallelism (nested GPU_Device schedules) is not supported.")
-
-        raise NotImplementedError(
-            f"Scope generation for schedule type '{schedule_type}' is not implemented in ExperimentalCUDACodeGen. "
-            "Please check for supported schedule types or implement the corresponding strategy."
-        )
+        raise NotImplementedError(f"GPU code generation does not implement {schedule} maps nested in a kernel")
 
     def define_variables_in_kernel_scope(self, sdfg: SDFG, dispatcher: TargetDispatcher):
         """Register every kernel argument in the dispatcher under its device-side pointer name.
@@ -466,13 +442,8 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
     ):
         if hands_on_unchanged(dfg, src_node, dst_node, edge):
             return
-        # All CPU<->GPU and GPU<->GPU AccessNode->AccessNode edges (host-issued
-        # and in-kernel collaborative) are lifted to ``CopyLibraryNode`` by
-        # ``InsertExplicitCopies`` during ``preprocess()`` and
-        # lowered through their expansions. Anything reaching this dispatch
-        # is a register / scope-local CPU copy -- delegate to CPU codegen.
-        # A host-side copy touching device memory has no CPU lowering: CopyND would dereference
-        # device pointers on the host, so refuse it rather than emit a segfault.
+        # GPU copies are CopyLibraryNodes by now (InsertExplicitCopies); one left on the host would dereference
+        # device pointers there
         if (
             not self._in_device_code
             and isinstance(src_node, nodes.AccessNode)
@@ -594,7 +565,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         node encountered while already emitting device code.
         """
         schedule = node.schedule if isinstance(node, (nodes.EntryNode, nodes.ExitNode, nodes.LibraryNode)) else None
-        if schedule in dtypes.EXPERIMENTAL_GPU_SCHEDULES:
+        if schedule in EXPERIMENTAL_GPU_SCHEDULES:
             return True
         if self._in_device_code:
             return True
@@ -661,7 +632,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             self._generate_NestedSDFG(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
         elif type(node) is nodes.Tasklet and self._in_device_code:
             self._generate_Tasklet(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
-        elif type(node) is nodes.MapExit and node.schedule in dtypes.EXPERIMENTAL_GPU_SCHEDULES:
+        elif type(node) is nodes.MapExit and node.schedule in EXPERIMENTAL_GPU_SCHEDULES:
             # A GPU MapExit is closed by the kernel's scope manager; suppress the CPU fallback.
             return
         else:
@@ -678,8 +649,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         )
 
     def generate_nsdfg_arguments(self, sdfg, cfg, dfg, state, node):
-        args = self._cpu_codegen.generate_nsdfg_arguments(sdfg, cfg, dfg, state, node)
-        return args
+        return self._cpu_codegen.generate_nsdfg_arguments(sdfg, cfg, dfg, state, node)
 
     def _generate_NestedSDFG(
         self,
@@ -691,10 +661,6 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ):
-        old_schedule = self._toplevel_schedule
-        nested_schedule = get_node_schedule(sdfg, dfg, node)
-        if nested_schedule != dtypes.ScheduleType.Default:
-            self._toplevel_schedule = nested_schedule
         old_codegen = self._cpu_codegen.calling_codegen
         self._cpu_codegen.calling_codegen = self
 
@@ -706,7 +672,6 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         dispatcher.defined_vars.exit_scope(node)
 
         self._cpu_codegen.calling_codegen = old_codegen
-        self._toplevel_schedule = old_schedule
 
     def _generate_Tasklet(
         self,
@@ -858,8 +823,6 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         Stay at the current scope when it is already an ``SDFG`` (nested SDFG
         codegen) -- its ``can_access_parent=False`` blocks the outer frame.
         """
-        from dace.sdfg.state import SDFGState
-
         dataname = ptr(node.data, nodedesc, sdfg, self._frame)
         array_ctype = f"{nodedesc.dtype.ctype} *"
         if not self._dispatcher.declared_arrays.has(dataname):
@@ -1005,8 +968,6 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
                 callsite_stream.write(f"DACE_GPU_CHECK({self.backend}Free({dataname}));\n", cfg, state_id, node)
 
         elif nodedesc.storage == dtypes.StorageType.CPU_Pinned:
-            if nodedesc.dtype == dtypes.gpuStream_t:
-                return
             callsite_stream.write(f"DACE_GPU_CHECK({self.backend}FreeHost({dataname}));\n", cfg, state_id, node)
 
         elif nodedesc.storage in {dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register}:

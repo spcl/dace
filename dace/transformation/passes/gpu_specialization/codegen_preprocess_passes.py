@@ -57,7 +57,7 @@ class ExpandLibraryNodes(ppl.Pass):
 class AddThreadBlockMaps(ppl.Pass):
     """Tile every ``GPU_Device`` map without a ``GPU_ThreadBlock`` map and infer the ``(grid, block)`` dimensions.
 
-    Returns ``kernel_dimensions_map`` and ``tb_inserted_kernels``. Tiling comes late: earlier, the outer-loop symbol
+    Returns the ``(grid, block)`` dimensions per kernel. Tiling comes late: earlier, the outer-loop symbol
     would leak into the host-side allocation sizes of the arrays lifted out of the kernel.
     """
 
@@ -67,7 +67,7 @@ class AddThreadBlockMaps(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any]:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[nodes.MapEntry, tuple[list, list]]:
         from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
         from dace.transformation.passes.analysis.infer_gpu_grid_and_block_size import InferGPUGridAndBlockSize
 
@@ -77,11 +77,7 @@ class AddThreadBlockMaps(ppl.Pass):
         tb_inserted_kernels = {
             n for n in new_nodes if isinstance(n, nodes.MapEntry) and n.schedule == dtypes.ScheduleType.GPU_Device
         }
-        kernel_dimensions_map = InferGPUGridAndBlockSize().apply_pass(sdfg, tb_inserted_kernels) or {}
-        return {
-            "kernel_dimensions_map": kernel_dimensions_map,
-            "tb_inserted_kernels": tb_inserted_kernels,
-        }
+        return InferGPUGridAndBlockSize().apply_pass(sdfg, tb_inserted_kernels) or {}
 
 
 @properties.make_properties
