@@ -188,12 +188,19 @@ class WidenAccesses(ppl.Pass):
         default=(8,),
         desc="Widths of the map whose body is being widened (map_tile_widths), narrower than ``widths`` on a short dim.",
     )
+    seed_lane_symbols = properties.Property(
+        dtype=bool,
+        default=True,
+        desc="Seed one interstate symbol per lane for each gather index (step 5). A tile program reads its gather "
+        "indices as an index tile, so its block-wide W planes would only be pruned again.",
+    )
 
-    def __init__(self, widths: tuple[int, ...] = (8,)) -> None:
+    def __init__(self, widths: tuple[int, ...] = (8,), seed_lane_symbols: bool = True) -> None:
         super().__init__()
         check_tile_widths("WidenAccesses", widths)
         self.widths = tuple(widths)
         self.body_widths = self.widths
+        self.seed_lane_symbols = seed_lane_symbols
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Descriptors | ppl.Modifies.Memlets
@@ -927,7 +934,8 @@ class WidenAccesses(ppl.Pass):
             # Step 5: seed per-lane symbols for Bypass-form gathers. Idempotent;
             # InsertTileLoadStore/materialiser consume them. Pass per-iter-var ub
             # for the remainder OOB-clamp.
-            total += self._seed_per_lane_symbols(inner_sdfg, iter_vars, iter_var_ubs=iter_var_ubs)
+            if self.seed_lane_symbols:
+                total += self._seed_per_lane_symbols(inner_sdfg, iter_vars, iter_var_ubs=iter_var_ubs)
         self.body_widths = self.widths
         # Post-conditions (always run).
         assert_invariant(
