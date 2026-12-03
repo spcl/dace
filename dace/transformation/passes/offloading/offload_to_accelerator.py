@@ -1316,6 +1316,16 @@ class OffloadToAccelerator(ppl.Pass):
                 )
                 if linked and self.wide_maps(state, entry, inner) < 2:
                     continue
+                # A transient between parts that a part also names inside its inner map (a scan input filled
+                # element by element through an access node in the fill map): MapFission widens that inner memlet
+                # once per scope it crosses, so the parts stay one kernel
+                between = OrderedSet(node.data for node in children if isinstance(node, nodes.AccessNode))
+                if any(
+                    isinstance(node, nodes.AccessNode) and node.data in between
+                    for map_entry in inner
+                    for node in state.scope_subgraph(map_entry, include_entry=False, include_exit=False).nodes()
+                ):
+                    continue
                 # A transient sized by the kernel's own parameters (a row buffer of i + 1 elements) has no widened
                 # form over the kernel's axes, so its parts stay one kernel
                 params = OrderedSet(entry.map.params)
