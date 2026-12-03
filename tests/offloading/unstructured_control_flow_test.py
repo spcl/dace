@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Which blocks make an SDFG's control flow unstructured."""
 
+import pytest
+
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
@@ -33,32 +35,26 @@ def branch_in_a_conditional_block_sdfg() -> dace.SDFG:
     return sdfg
 
 
-def test_a_state_leaving_through_conditional_edges_is_unstructured() -> None:
-    sut = branch_on_interstate_edges_sdfg()
-
-    found = [block.label for block in unstructured_control_flow(sut)]
-
-    assert found == ["guard"]
-
-
-def test_a_state_with_one_conditional_edge_is_unstructured() -> None:
-    sut = dace.SDFG("one_conditional_edge")
-    sut.add_symbol("n", dace.int64)
-    start = sut.add_state("start", is_start_block=True)
-    sut.add_edge(start, sut.add_state("end"), dace.InterstateEdge(condition="n > 0"))
-
-    assert [block.label for block in unstructured_control_flow(sut)] == ["start"]
+def one_conditional_edge_sdfg() -> dace.SDFG:
+    sdfg = dace.SDFG("one_conditional_edge")
+    sdfg.add_symbol("n", dace.int64)
+    start = sdfg.add_state("start", is_start_block=True)
+    sdfg.add_edge(start, sdfg.add_state("end"), dace.InterstateEdge(condition="n > 0"))
+    return sdfg
 
 
-def test_a_branch_in_a_conditional_block_is_structured() -> None:
-    sut = branch_in_a_conditional_block_sdfg()
+CASES = [
+    (branch_on_interstate_edges_sdfg, ["guard"]),
+    (one_conditional_edge_sdfg, ["start"]),
+    (branch_in_a_conditional_block_sdfg, []),
+]
 
-    found = unstructured_control_flow(sut)
 
-    assert found == []
+@pytest.mark.parametrize("build, unstructured", CASES)
+def test_only_blocks_leaving_through_conditional_edges_are_unstructured(build, unstructured) -> None:
+    assert [block.label for block in unstructured_control_flow(build())] == unstructured
 
 
 if __name__ == "__main__":
-    test_a_state_leaving_through_conditional_edges_is_unstructured()
-    test_a_state_with_one_conditional_edge_is_unstructured()
-    test_a_branch_in_a_conditional_block_is_structured()
+    for build, unstructured in CASES:
+        test_only_blocks_leaving_through_conditional_edges_are_unstructured(build, unstructured)

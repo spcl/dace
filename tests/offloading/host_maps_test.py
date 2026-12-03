@@ -80,11 +80,13 @@ def test_without_host_maps_the_outer_map_is_the_kernel():
     assert all(s == dace.ScheduleType.Sequential for s in inner), schedules
 
 
-def test_a_named_host_map_keeps_the_host_and_its_body_becomes_the_kernel():
+@pytest.mark.parametrize("by_node", [False, True], ids=["label", "map_entry"])
+def test_a_named_host_map_keeps_the_host_and_its_body_becomes_the_kernel(by_node: bool):
     """The ICON shape: ``jb`` launches, so it stays host and ``jk``/``jc`` become the kernels."""
     sdfg = zekinh_sdfg()
     outer = outer_map_label(sdfg)
-    ppl.Pipeline([OffloadToAccelerator(host_maps=[outer])]).apply_pass(sdfg, {})
+    entry = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and n.map.label == outer)
+    ppl.Pipeline([OffloadToAccelerator(host_maps=[entry if by_node else outer])]).apply_pass(sdfg, {})
 
     schedules = map_schedules(sdfg)
     assert schedules[outer] != dace.ScheduleType.GPU_Device, schedules
@@ -92,37 +94,11 @@ def test_a_named_host_map_keeps_the_host_and_its_body_becomes_the_kernel():
     assert inner and all(s == dace.ScheduleType.GPU_Device for s in inner), schedules
 
 
-def test_a_map_entry_object_pins_the_same_map_as_its_label():
-    """``host_maps`` takes the node as readily as its name, and the two agree."""
-    by_label = zekinh_sdfg()
-    outer = outer_map_label(by_label)
-    ppl.Pipeline([OffloadToAccelerator(host_maps=[outer])]).apply_pass(by_label, {})
-
-    by_node = zekinh_sdfg()
-    entry = next(n for n, p in by_node.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and n.map.label == outer)
-    ppl.Pipeline([OffloadToAccelerator(host_maps=[entry])]).apply_pass(by_node, {})
-
-    assert map_schedules(by_label) == map_schedules(by_node)
-
-
 def test_host_maps_rejects_anything_that_is_not_a_label_or_a_map():
     sdfg = zekinh_sdfg()
     for spec in ([object()], "nblks", True):
         with pytest.raises(TypeError, match="map labels or MapEntry nodes"):
             find_host_maps(sdfg, spec)
-
-
-def test_apply_gpu_transformations_forwards_host_maps() -> None:
-    """``apply_gpu_transformations`` reaches the same decision as the pass."""
-    through_pass = zekinh_sdfg()
-    outer = outer_map_label(through_pass)
-    ppl.Pipeline([OffloadToAccelerator(host_maps=[outer])]).apply_pass(through_pass, {})
-
-    through_method = zekinh_sdfg()
-    through_method.apply_gpu_transformations(host_maps=[outer], validate=False, simplify=False)
-
-    assert map_schedules(through_method) == map_schedules(through_pass)
-    assert map_schedules(through_method)[outer] != dace.ScheduleType.GPU_Device
 
 
 def test_a_frontend_callback_is_never_offloaded():
@@ -228,7 +204,9 @@ def zekinh_inputs(nb: int = 3, nlev: int = 4, nproma: int = 5) -> dict:
 def test_a_named_host_map_hands_its_kernels_device_memory():
     """The body of ``jb`` is a nested SDFG: its arrays take the storage of what they bind, the device twins."""
     sdfg = zekinh_sdfg()
-    sdfg.apply_gpu_transformations(host_maps=[outer_map_label(sdfg)], simplify=False)
+    outer = outer_map_label(sdfg)
+    sdfg.apply_gpu_transformations(host_maps=[outer], simplify=False)
+    assert map_schedules(sdfg)[outer] != dace.ScheduleType.GPU_Device
     nested = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
     bound = [name for name, desc in nested.sdfg.arrays.items() if not desc.transient]
     assert bound and all(nested.sdfg.arrays[name].storage == dace.StorageType.GPU_Global for name in bound)
@@ -252,10 +230,9 @@ def test_a_named_host_map_computes_what_numpy_computes():
 
 if __name__ == "__main__":
     test_without_host_maps_the_outer_map_is_the_kernel()
-    test_a_named_host_map_keeps_the_host_and_its_body_becomes_the_kernel()
-    test_a_map_entry_object_pins_the_same_map_as_its_label()
+    test_a_named_host_map_keeps_the_host_and_its_body_becomes_the_kernel(False)
+    test_a_named_host_map_keeps_the_host_and_its_body_becomes_the_kernel(True)
     test_host_maps_rejects_anything_that_is_not_a_label_or_a_map()
-    test_apply_gpu_transformations_forwards_host_maps()
     test_a_frontend_callback_is_never_offloaded()
     test_a_map_around_a_callback_stays_on_the_host()
     test_a_sequential_scan_in_a_loop_region_is_not_offloaded()
