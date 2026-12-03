@@ -14,11 +14,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToAccelerator
-from dace.transformation.passes.offloading.host_maps import (
-    find_host_maps,
-    maps_pinned_by_host_loops,
-    provably_moves_less,
-)
+from dace.transformation.passes.offloading.host_maps import find_host_maps
 from dace.transformation.passes.offloading.offloading_helpers import callback_symbol_names, is_callback_tasklet
 
 NB = dace.symbol("NB")
@@ -74,6 +70,7 @@ def test_without_host_maps_the_outer_map_is_the_kernel():
     """The control: with nothing named, the outer map is offloaded and its body is sequential."""
     sdfg = zekinh_sdfg()
     outer = outer_map_label(sdfg)
+    assert not find_host_maps(sdfg, None) and not find_host_maps(sdfg, [])
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
 
     schedules = map_schedules(sdfg)
@@ -108,56 +105,11 @@ def test_a_map_entry_object_pins_the_same_map_as_its_label():
     assert map_schedules(by_label) == map_schedules(by_node)
 
 
-def test_auto_finds_the_launching_map_that_the_default_offloads():
-    """``host_maps=True`` derives the same answer the ICON shape has to be given by hand."""
-    sdfg = zekinh_sdfg()
-    outer = outer_map_label(sdfg)
-    ppl.Pipeline([OffloadToAccelerator(host_maps=True)]).apply_pass(sdfg, {})
-
-    schedules = map_schedules(sdfg)
-    assert schedules[outer] != dace.ScheduleType.GPU_Device, schedules
-    inner = [s for label, s in schedules.items() if label != outer]
-    assert inner and all(s == dace.ScheduleType.GPU_Device for s in inner), schedules
-
-
-def test_auto_declines_a_map_that_does_its_own_work():
-    """A parent map that computes is not a launcher, so auto leaves it alone."""
-
-    @dace.program
-    def computes_at_the_top(A: dace.float64[16, 8], B: dace.float64[16, 8]):
-        for i in dace.map[0:16]:
-            A[i, 0] = A[i, 0] + 1.0  # real work in the outer scope, not a launch
-            for j in dace.map[0:8]:
-                B[i, j] = A[i, j] * 2.0
-
-    sdfg = computes_at_the_top.to_sdfg(simplify=False)
-    outer = next(
-        n.map.label
-        for n, p in sdfg.all_nodes_recursive()
-        if isinstance(n, nodes.MapEntry) and p.entry_node(n) is None and "i" in n.map.params
-    )
-    assert find_host_maps(sdfg, True) == find_host_maps(sdfg, None), "a computing map is not auto-detected"
-
-    ppl.Pipeline([OffloadToAccelerator(host_maps=True)]).apply_pass(sdfg, {})
-    assert map_schedules(sdfg)[outer] == dace.ScheduleType.GPU_Device
-
-
-def test_the_spellings_that_name_no_host_maps_agree() -> None:
-    """``False`` is the default and runs no heuristics; ``None`` and ``[]`` say the same, so a caller whose computed
-    list is empty gets none.
-    """
-    sdfg = zekinh_sdfg()
-    for spec in (False, None, []):
-        assert not find_host_maps(sdfg, spec), f"{spec!r} must name no host maps"
-    assert find_host_maps(sdfg, True), "True runs the heuristics"
-
-
 def test_host_maps_rejects_anything_that_is_not_a_label_or_a_map():
     sdfg = zekinh_sdfg()
-    with pytest.raises(TypeError, match="map labels or MapEntry nodes"):
-        find_host_maps(sdfg, [object()])
-    with pytest.raises(TypeError, match="None, a bool or a list"):
-        find_host_maps(sdfg, "nblks")
+    for spec in ([object()], "nblks", True):
+        with pytest.raises(TypeError, match="map labels or MapEntry nodes"):
+            find_host_maps(sdfg, spec)
 
 
 def test_apply_gpu_transformations_forwards_host_maps() -> None:
@@ -245,7 +197,7 @@ def test_a_sequential_scan_in_a_loop_region_is_not_offloaded():
     seed = init.add_tasklet("seed", {}, {"c"}, "c = 0.0")
     init.add_edge(seed, "c", init.add_write("carry"), None, dace.Memlet("carry[0]"))
 
-    loop = dace.sdfg.state.LoopRegion("scan", "k < 16", "k", "k = 0", "k = k + 1")
+    loop = LoopRegion("scan", "k < 16", "k", "k = 0", "k = k + 1")
     sdfg.add_node(loop)
     sdfg.add_edge(init, loop, dace.InterstateEdge())
     body = loop.add_state("scan_compute", is_start_block=True)
@@ -260,35 +212,6 @@ def test_a_sequential_scan_in_a_loop_region_is_not_offloaded():
 
     maps = [n.map.label for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
     assert not maps, f"a sequential scan must not gain a map, got {maps}"
-
-
-PINNED_TRAFFIC = [
-    (4, dace.symbol("ROWS"), True),
-    (dace.symbol("ROWS"), dace.symbol("ROWS"), False),
-    (dace.symbol("COLS"), dace.symbol("ROWS"), False),
-    (dace.symbol("ROWS"), 2 * dace.symbol("ROWS") + 3, True),
-    (14 * dace.symbol("nstate"), dace.symbol("nstate") ** 2, False),
-]
-
-
-@pytest.mark.parametrize("traffic, size, moves_less", PINNED_TRAFFIC)
-def test_a_map_is_pinned_only_on_provably_smaller_traffic(traffic, size, moves_less):
-    assert provably_moves_less(traffic, size) is moves_less
-
-
-def test_a_loop_whose_map_shares_nothing_with_host_code_keeps_it_a_kernel():
-    sdfg = dace.SDFG("loop_without_host_code")
-    sdfg.add_symbol("N", dace.int64)
-    sdfg.add_array("A", ["N"], dace.float64)
-    sdfg.add_array("B", ["N"], dace.float64)
-    loop = LoopRegion("steps", "i < 4", "i", "i = 0", "i = i + 1")
-    sdfg.add_node(loop, is_start_block=True)
-    body = loop.add_state("body", is_start_block=True)
-    body.add_mapped_tasklet(
-        "add_i", {"j": "0:4"}, {"a": dace.Memlet("A[j]")}, "b = a + i", {"b": dace.Memlet("B[j]")}, external_edges=True
-    )
-
-    assert list(maps_pinned_by_host_loops(sdfg)) == []
 
 
 def zekinh_inputs(nb: int = 3, nlev: int = 4, nproma: int = 5) -> dict:
@@ -331,17 +254,11 @@ if __name__ == "__main__":
     test_without_host_maps_the_outer_map_is_the_kernel()
     test_a_named_host_map_keeps_the_host_and_its_body_becomes_the_kernel()
     test_a_map_entry_object_pins_the_same_map_as_its_label()
-    test_auto_finds_the_launching_map_that_the_default_offloads()
-    test_auto_declines_a_map_that_does_its_own_work()
-    test_the_spellings_that_name_no_host_maps_agree()
     test_host_maps_rejects_anything_that_is_not_a_label_or_a_map()
     test_apply_gpu_transformations_forwards_host_maps()
     test_a_frontend_callback_is_never_offloaded()
     test_a_map_around_a_callback_stays_on_the_host()
     test_a_sequential_scan_in_a_loop_region_is_not_offloaded()
-    for traffic, size, moves_less in PINNED_TRAFFIC:
-        test_a_map_is_pinned_only_on_provably_smaller_traffic(traffic, size, moves_less)
-    test_a_loop_whose_map_shares_nothing_with_host_code_keeps_it_a_kernel()
     test_a_named_host_map_hands_its_kernels_device_memory()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         test_a_named_host_map_computes_what_numpy_computes()

@@ -10,7 +10,7 @@ from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, UnstructuredCon
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes import FullMapFusion
 from dace.transformation.passes.fold_constant_tables import FoldConstantTables
-from dace.transformation.passes.offloading.host_maps import HostMapSpec, find_host_maps, maps_pinned_by_host_loops
+from dace.transformation.passes.offloading.host_maps import HostMapSpec, find_host_maps
 from dace.transformation.passes.offloading.locations import Locations, Wants
 from dace.transformation.passes.offloading.nested_bodies import host_level_nested_sdfgs, prepare_body
 from dace.transformation.passes.offloading.placement import Placement
@@ -19,44 +19,26 @@ from dace.transformation.passes.offloading.size1_wrappers import wrap_host_code
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.transformation import explicit_cf_compatible
 
+#: Bound on the placement fixpoint of :meth:`OffloadToAccelerator.settle`; reaching it is a bug.
+MAX_ITERATIONS = 1000
+
 
 @properties.make_properties
 @explicit_cf_compatible
 class OffloadToAccelerator(ppl.Pass):
-    """Turn top-level maps and library nodes into kernels and copy a container where it changes side.
+    """Turns top-level maps and library nodes into kernels and copies a container where it changes side.
 
-    Requires structured control flow: ``ControlFlowRaising`` runs first, and what it cannot raise (an
-    ``UnstructuredControlFlow`` region, a block leaving through several or a conditional interstate edge) raises
-    ``NotImplementedError``. Loops, conditionals, ``break``, ``continue`` and ``return`` are supported.
+    Supports loops, conditionals, ``break``, ``continue`` and ``return``. Does not support unstructured control
+    flow that ``ControlFlowRaising`` cannot raise: raises ``NotImplementedError``.
     """
 
-    max_iterations = properties.Property(
-        dtype=int, default=1000, desc="Safety bound on the placement fixpoint; reaching it is a bug."
-    )
-    pin_host_loop_maps = properties.Property(
-        dtype=bool,
-        default=False,
-        desc="Keep the small maps of a serial host loop on the host when offloading them would copy what they "
-        "share with the loop's host code every iteration.",
-    )
-
-    def __init__(
-        self,
-        host_maps: HostMapSpec = False,
-        max_iterations: int | None = None,
-        pin_host_loop_maps: bool | None = None,
-        **kwargs: Any,
-    ) -> None:
+    def __init__(self, host_maps: HostMapSpec = None, **kwargs: Any) -> None:
         """
-        :param host_maps: maps that keep a host schedule so the maps under them become the kernels, see
-            :data:`~dace.transformation.passes.offloading.host_maps.HostMapSpec`; a map holding a callback stays on
-            the host whatever this says. Not a ``Property``: a ``MapEntry`` cannot round-trip through JSON.
+        :param host_maps: maps that keep a host schedule, see
+            :data:`~dace.transformation.passes.offloading.host_maps.HostMapSpec`. Not a ``Property``: a
+            ``MapEntry`` does not serialize.
         """
         super().__init__(**kwargs)
-        if max_iterations is not None:
-            self.max_iterations = max_iterations
-        if pin_host_loop_maps is not None:
-            self.pin_host_loop_maps = pin_host_loop_maps
         # make_properties admits a plain attribute only with a leading underscore.
         self._host_maps = host_maps
 
@@ -80,8 +62,7 @@ class OffloadToAccelerator(ppl.Pass):
                 f"could not produce: these blocks branch through interstate edges: {offending}"
             )
         host_map_entries = find_host_maps(sdfg, self._host_maps)
-        pinned = maps_pinned_by_host_loops(sdfg) if self.pin_host_loop_maps else OrderedSet()
-        assign_schedules(sdfg, host_map_entries, pinned)
+        assign_schedules(sdfg, host_map_entries)
 
         placed_on_gpu = self.offload_level(sdfg, host_map_entries)
         helpers.register_kernel_local_transients(sdfg, placed_on_gpu)
@@ -89,7 +70,7 @@ class OffloadToAccelerator(ppl.Pass):
         return helpers.device_resident(sdfg) or None
 
     def offload_level(self, sdfg: SDFG, host_map_entries: OrderedSet[nodes.MapEntry]) -> OrderedSet[str]:
-        """Place the data of one host level, then of every nested SDFG at it; return the transients put on the
+        """Places the data of one host level, then of every nested SDFG at it; returns the transients put on the
         device."""
         FoldConstantTables().apply_pass(sdfg, {})
         # Host code and each kernel declare a constant locally, so it is a register on either side.
@@ -115,12 +96,11 @@ class OffloadToAccelerator(ppl.Pass):
         return placed_on_gpu
 
     def settle(self, sdfg: SDFG, host_map_entries: OrderedSet[nodes.MapEntry]) -> tuple[dict[SDFGState, Wants], bool]:
-        """Re-type single elements and wrap the host code of hybrid states until no state wants a container on
-        both sides; return what the states want and whether anything was wrapped. It converges because a wrapped
-        state has no host code left at its top level and a container is re-typed once."""
+        """Re-types single elements and wraps the host code of hybrid states until no state wants a container on
+        both sides; returns what the states want and whether anything was wrapped."""
         retyped: OrderedSet[str] = OrderedSet()
         wrapped = False
-        for _ in range(self.max_iterations):
+        for iteration in range(MAX_ITERATIONS):
             locations = Locations(sdfg, host_map_entries)
             wants = {state: locations.of_state(state) for state in sdfg.states()}
             changed = retype_single_elements(sdfg, retyped)
@@ -130,11 +110,7 @@ class OffloadToAccelerator(ppl.Pass):
             if not locations.hybrid_states and not changed:
                 return wants, wrapped
             wrapped = wrapped or bool(locations.hybrid_states)
-        raise RuntimeError(
-            f"OffloadToAccelerator did not reach a fixpoint in {self.max_iterations} iterations. "
-            "The placement loop is expected to converge; treat this as a bug rather than raising "
-            "the bound."
-        )
+        raise RuntimeError(f"OffloadToAccelerator did not reach a fixpoint in {MAX_ITERATIONS} iterations")
 
 
 def unstructured_control_flow(sdfg: SDFG) -> list[ControlFlowBlock]:
@@ -152,29 +128,21 @@ def unstructured_control_flow(sdfg: SDFG) -> list[ControlFlowBlock]:
     return found
 
 
-def assign_schedules(
-    sdfg: SDFG,
-    host_map_entries: OrderedSet[nodes.MapEntry],
-    pinned: OrderedSet[nodes.MapEntry],
-    host_level: bool = True,
-) -> None:
-    """``GPU_Device`` for the maps and library nodes of a host level, ``Sequential`` below one (``Default`` can be
-    lowered to CUDA in the wrong places). A host map keeps its body a host level, and so does a nested SDFG at
-    one; a pinned map stays on the host with its subtree."""
+def assign_schedules(sdfg: SDFG, host_map_entries: OrderedSet[nodes.MapEntry], host_level: bool = True) -> None:
+    """Schedules the maps and library nodes of a host level ``GPU_Device`` and those below one ``Sequential``. A host
+    map keeps its body a host level, and so does a nested SDFG at one."""
 
     def walk(
         children: dict[nodes.Node | None, list[nodes.Node]], entry: nodes.MapEntry | None, host_level: bool
     ) -> None:
         for node in children[entry]:
-            on_host = node in host_map_entries or node in pinned
             if isinstance(node, (nodes.MapEntry, nodes.LibraryNode)):
-                node.schedule = (
-                    dtypes.ScheduleType.GPU_Device if host_level and not on_host else dtypes.ScheduleType.Sequential
-                )
+                on_device = host_level and node not in host_map_entries
+                node.schedule = dtypes.ScheduleType.GPU_Device if on_device else dtypes.ScheduleType.Sequential
             if isinstance(node, nodes.MapEntry):
-                walk(children, node, host_level and node in host_map_entries and node not in pinned)
+                walk(children, node, host_level and node in host_map_entries)
             elif isinstance(node, nodes.NestedSDFG):
-                assign_schedules(node.sdfg, host_map_entries, pinned, host_level)
+                assign_schedules(node.sdfg, host_map_entries, host_level)
 
     for state in sdfg.states():
         walk(state.scope_children(), None, host_level)
