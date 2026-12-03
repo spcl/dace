@@ -125,6 +125,7 @@ from dace.transformation.passes.canonicalize.split_read_points import SplitReadP
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
+from dace.transformation.passes.canonicalize.truncate_interstate_divisions import TruncateInterstateIntegerDivisions
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops, UntileMaps
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.conditional_last_value import ConditionalLastValue
@@ -663,6 +664,8 @@ def ingest(target: str) -> Stages:
         # The contract's compile-time half from the start: every proof below reads the sizes as nonnegative (a
         # symbolic loop step ``n3`` orients its map); ``AssumeSymbolConstraints`` adds the runtime check at the end
         (INGEST, SetSymbolNonnegativeAssumptions()),
+        # Before any pass parses an assignment: a frontend's integer ``/`` is C's, not sympy's
+        (INGEST, TruncateInterstateIntegerDivisions()),
         (INGEST, ControlFlowRaising()),
         (INGEST, RequireStructuredControlFlow()),
         # Once the control flow is structured: simplify does not converge on a graph that is not
