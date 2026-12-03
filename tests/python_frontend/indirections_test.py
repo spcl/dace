@@ -417,7 +417,7 @@ def test_explicit_tasklet_wcr_through_indirection():
     def histogram(front: dc.int64[NF], hist: dc.int64[NV]):
         for k in range(NF):
             s = front[k]
-            with dc.tasklet:
+            with dace.tasklet:
                 h >> hist(1, lambda a, b: a + b)[s]
                 h = 1
 
