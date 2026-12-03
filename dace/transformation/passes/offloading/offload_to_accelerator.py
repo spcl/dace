@@ -8,7 +8,7 @@ from dace import dtypes, properties
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, UnstructuredControlFlow
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes import FullMapFusion
+from dace.transformation.passes import FoldConstantTables, FullMapFusion
 from dace.transformation.passes.offloading.host_maps import HostMapSpec, find_host_maps
 from dace.transformation.passes.offloading.locations import Locations, Wants
 from dace.transformation.passes.offloading.nested_bodies import host_level_nested_sdfgs, prepare_body
@@ -144,3 +144,18 @@ def assign_schedules(sdfg: SDFG, host_map_entries: OrderedSet[nodes.MapEntry], h
 
     for state in sdfg.states():
         walk(state.scope_children(), None, host_level)
+
+
+def fold_constant_tables(sdfg: SDFG, host_maps: HostMapSpec = None) -> None:
+    """Runs ``FoldConstantTables`` on ``sdfg`` and every SDFG nested at one of its host levels, after
+    ``ControlFlowRaising``."""
+    ControlFlowRaising().apply_pass(sdfg, {})
+    host_map_entries = find_host_maps(sdfg, host_maps)
+
+    def fold(level: SDFG) -> None:
+        FoldConstantTables().apply_pass(level, {})
+        for state in level.states():
+            for node in host_level_nested_sdfgs(state, host_map_entries):
+                fold(node.sdfg)
+
+    fold(sdfg)

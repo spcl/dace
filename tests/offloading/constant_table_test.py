@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Offloading a table that FoldConstantTables made an SDFG constant: no copy ships it down, and both sides
+"""Offloading folds a table filled once with literals into an SDFG constant: no copy ships it down, and both sides
 declare it."""
 
 import sys
@@ -9,9 +9,6 @@ import pytest
 
 import dace
 from dace.sdfg.state import LoopRegion
-from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes import FoldConstantTables
-from dace.transformation.passes.offloading import OffloadToAccelerator
 
 N = 16
 TABLE = (1.0, 2.0, 0.5, -3.0)
@@ -67,8 +64,7 @@ def fill_then_kernel(host_read: str | None = None, looped: bool = False, scalar_
 
 def offloaded(**options) -> dace.SDFG:
     sdfg = fill_then_kernel(**options)
-    ppl.Pipeline([FoldConstantTables(), OffloadToAccelerator()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg.apply_gpu_transformations(simplify=False)
     return sdfg
 
 
@@ -135,6 +131,25 @@ def test_a_constant_table_is_declared_once_per_side_and_never_passed_to_a_kernel
     assert "table" not in signature, signature
 
 
+def test_a_table_in_a_nested_sdfg_at_the_host_level_is_folded():
+    inner = fill_then_kernel()
+    sdfg = dace.SDFG("nested_fill_then_kernel")
+    for name in ("x", "y", "first"):
+        sdfg.add_array(name, [inner.arrays[name].shape[0]], dace.float64)
+    sdfg.add_scalar("s", dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    node = state.add_nested_sdfg(inner, {"x", "s"}, {"y", "first"})
+    for name in ("x", "s"):
+        state.add_edge(state.add_read(name), None, node, name, dace.Memlet.from_array(name, sdfg.arrays[name]))
+    for name in ("y", "first"):
+        state.add_edge(node, name, state.add_write(name), None, dace.Memlet.from_array(name, sdfg.arrays[name]))
+    sdfg.validate()
+
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert list(inner.constants["table"]) == list(TABLE)
+    assert not table_copies(inner), table_copies(inner)
+
+
 @pytest.mark.gpu
 def test_a_table_filled_from_a_scalar_computes_what_numpy_computes():
     sdfg = offloaded(scalar_entry=True)
@@ -151,6 +166,7 @@ if __name__ == "__main__":
     for options in UNFOLDED_OPTIONS:
         test_a_table_not_filled_once_with_literals_stays_an_array(options)
     test_a_constant_table_is_declared_once_per_side_and_never_passed_to_a_kernel()
+    test_a_table_in_a_nested_sdfg_at_the_host_level_is_folded()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         for host_read in HOST_READS:
             test_a_constant_table_read_in_a_kernel_computes_what_numpy_computes(host_read)

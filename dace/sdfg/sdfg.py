@@ -3249,7 +3249,8 @@ class SDFG(ControlFlowRegion):
         return sum(len(v) for v in results.values())
 
     def apply_gpu_transformations(self, validate=True, simplify=True, host_maps=None):
-        """Offloads the SDFG to the accelerator with ``OffloadToAccelerator``, in place.
+        """Folds constant tables with ``FoldConstantTables``, then offloads the SDFG to the accelerator with
+        ``OffloadToAccelerator``, in place.
 
         :param validate: validate the SDFG afterwards.
         :param simplify: simplify the SDFG afterwards.
@@ -3258,8 +3259,9 @@ class SDFG(ControlFlowRegion):
         """
         # Avoiding import loops
         from dace.transformation import pass_pipeline as ppl
-        from dace.transformation.passes.offloading import OffloadToAccelerator
+        from dace.transformation.passes.offloading import OffloadToAccelerator, fold_constant_tables
 
+        fold_constant_tables(self, host_maps)
         ppl.Pipeline([OffloadToAccelerator(host_maps=host_maps)]).apply_pass(self, {})
         if simplify:
             self.simplify()
