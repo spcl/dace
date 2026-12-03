@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains classes that implement the trivial-map-elimination transformation."""
 
 import dace
@@ -114,17 +114,17 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
                     if outer_entry is not None:
                         graph.add_edge(outer_entry, None, edge.src, None, Memlet())
 
+        # Removes the map; ``ordering`` and ``conflicts`` carry the order it imposed
+        graph.detach_node(map_entry)
+        graph.detach_node(map_exit)
         for src, dst in ordering:
             if not graph.edges_between(src, dst):
-                graph.add_edge(src, None, dst, None, Memlet())
-
-        # Remove map
-        graph.remove_nodes_from([map_entry, map_exit])
+                graph.add_order(src, dst)
         # The scope ordered its whole body after every input and before every output; where a body node conflicts
         # with what precedes an input (or follows an output), that order now needs an edge of its own
         for src, dst in conflicts:
             if not graph.edges_between(src, dst):
-                graph.add_edge(src, None, dst, None, Memlet())
+                graph.add_order(src, dst)
         helpers.inline_freed_nested_sdfgs(sdfg, freed)
 
     @staticmethod

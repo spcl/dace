@@ -1053,6 +1053,16 @@ def atomic_hint(memlet: mmlt.Memlet, op: str | None) -> str:
     )
 
 
+def is_nonmaterial_memlet(sdfg: SDFG, memlet: mmlt.Memlet | None) -> bool:
+    """Checks whether a memlet accesses a descriptor that requires no generated code.
+
+    :param sdfg: SDFG containing the memlet's data descriptor.
+    :param memlet: Memlet to inspect, or ``None``.
+    :return: ``True`` if the memlet accesses a non-materialized descriptor.
+    """
+    return memlet is not None and isinstance(sdfg.arrays.get(memlet.data), data.NonMaterial)
+
+
 @registry.autoregister_params(name="cpu")
 class CPUCodeGen(TargetCodeGenerator):
     """SDFG CPU code generator."""
@@ -1438,6 +1448,8 @@ class CPUCodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         declaration_stream: CodeIOStream,
     ) -> None:
+        if isinstance(nodedesc, data.NonMaterial):
+            return
         fsymbols = self._frame.symbols_and_constants(sdfg)
         # NOTE: `dfg` (state) will be None iff `nodedesc` is non-free symbol dependent
         # (see `DaCeCodeGenerator.determine_allocation_lifetime` in `dace.codegen.targets.framecode`).
@@ -1494,6 +1506,8 @@ class CPUCodeGen(TargetCodeGenerator):
         allocation_stream: CodeIOStream,
         allocate_nested_data: bool = True,
     ) -> None:
+        if isinstance(nodedesc, data.NonMaterial):
+            return
         alloc_name = self.ptr(node.data, nodedesc, sdfg)
         name = alloc_name
 
@@ -1800,6 +1814,8 @@ class CPUCodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
+        if isinstance(nodedesc, data.NonMaterial):
+            return
         arrsize = nodedesc.total_size
 
         alloc_name = self.ptr(node.data, nodedesc, sdfg)
@@ -1911,6 +1927,8 @@ class CPUCodeGen(TargetCodeGenerator):
         stream: CodeIOStream,
     ) -> None:
         u, uconn, v, vconn, memlet = edge
+        if is_nonmaterial_memlet(sdfg, memlet):
+            return
         orig_vconn = vconn
 
         # Determine memlet directionality
@@ -2559,6 +2577,8 @@ class CPUCodeGen(TargetCodeGenerator):
 
         for edge in dfg.out_edges(node):
             _, uconn, v, _, memlet = edge
+            if is_nonmaterial_memlet(sdfg, memlet):
+                continue
             if skip_wcr and memlet.wcr is not None:
                 continue
             dst_edge = dfg.memlet_path(edge)[-1]
@@ -3221,6 +3241,8 @@ class CPUCodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
+        if is_nonmaterial_memlet(sdfg, edge.data):
+            return
         cdtype = src_node.out_connectors[edge.src_conn]
         if writes_no_data(sdfg, edge, dst_node, state_dfg):
             pass
@@ -3488,7 +3510,7 @@ class CPUCodeGen(TargetCodeGenerator):
 
         memlet_references = []
         for _, _, _, vconn, in_memlet in sorted(state.in_edges(node), key=lambda e: e.dst_conn or ""):
-            if vconn in inout or in_memlet.data is None:
+            if vconn in inout or in_memlet.data is None or is_nonmaterial_memlet(sdfg, in_memlet):
                 continue
             memlet_references.append(
                 cpp.emit_memlet_reference(
@@ -3504,7 +3526,7 @@ class CPUCodeGen(TargetCodeGenerator):
             )
 
         for _, uconn, _, _, out_memlet in sorted(state.out_edges(node), key=lambda e: e.src_conn or ""):
-            if out_memlet.data is not None:
+            if out_memlet.data is not None and not is_nonmaterial_memlet(sdfg, out_memlet):
                 reference = cpp.emit_memlet_reference(
                     self._dispatcher, sdfg, out_memlet, uconn, codegen=self, conntype=node.out_connectors[uconn]
                 )
@@ -5287,6 +5309,8 @@ class CPUCodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
+        if isinstance(sdfg.arrays[node.data], data.NonMaterial):
+            return
         state_dfg: SDFGState = cfg.nodes()[state_id]
 
         if node not in state_dfg.sink_nodes():

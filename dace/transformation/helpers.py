@@ -986,16 +986,17 @@ def nest_state_subgraph(
             state.add_nedge(node, exit, Memlet())
         state.add_edge(nested_sdfg, name, node, None, Memlet(data=name, wcr=wcr, dynamic=True))
 
-    # Restore the ordering edges. This used to fire only when the nested SDFG ended up
-    # with degree 0 -- treating an empty memlet as a mere connectivity fallback. It is a
-    # DEPENDENCE: dropping it leaves the two endpoints concurrent, and the state's meaning
-    # then depends on node order (polybench durbin lost the edge ordering ``alpha``'s write
-    # against the ``y[k] = alpha`` read, and answered differently per PYTHONHASHSEED).
-    # A fresh Memlet per edge -- never reuse the object the old edge carried.
+    # Keeps every ordering edge across the subgraph boundary, with or without data edges.
     for edge in empty_inputs:
-        state.add_edge(edge.src, edge.src_conn, nested_sdfg, None, Memlet())
+        if isinstance(edge.src, nodes.CodeNode):
+            state.add_order(edge.src, nested_sdfg)
+        else:
+            state.add_edge(edge.src, edge.src_conn, nested_sdfg, None, Memlet())
     for edge in empty_outputs:
-        state.add_edge(nested_sdfg, None, edge.dst, edge.dst_conn, Memlet())
+        if isinstance(edge.dst, nodes.CodeNode):
+            state.add_order(nested_sdfg, edge.dst)
+        else:
+            state.add_edge(nested_sdfg, None, edge.dst, edge.dst_conn, Memlet())
 
     # Remove subgraph nodes from graph
     state.remove_nodes_from(subgraph.nodes())
@@ -1148,6 +1149,11 @@ def state_fission(
     assert boundary_nodes.isdisjoint(pure_first_nodes)
     assert (boundary_nodes | pure_first_nodes) == first_nodes
 
+    # Drops tokens that cross the split; the state order orders their endpoints.
+    crossing_tokens = {n for n in boundary_nodes if isinstance(n.desc(state), data.NonMaterial)}
+    boundary_nodes.difference_update(crossing_tokens)
+    first_nodes.difference_update(crossing_tokens)
+
     if len(first_nodes) == 1:
         warnings.warn(
             f"While splitting `{state.label}` the supplied `subgraph` leads to isolated nodes in the first state"
@@ -1175,8 +1181,16 @@ def state_fission(
     edges_to_copy = list(subgraph_to_copy.edges())
 
     # Now remove and the nodes from the first state and add them to the second state.
-    second_state.remove_nodes_from(pure_first_nodes)
+    # Moves the nodes: adds them first, so detaching releases nothing; moved tokens keep their descriptors.
     first_state.add_nodes_from(first_nodes_map.values())
+    moved_tokens = [
+        n for n in pure_first_nodes if isinstance(n, nodes.AccessNode) and isinstance(n.desc(state), data.NonMaterial)
+    ]
+    for node in moved_tokens:
+        graph.OrderedMultiDiConnectorGraph.remove_node(second_state, node)
+    for node in pure_first_nodes:
+        second_state.detach_node(node)
+    second_state.remove_nodes_from(crossing_tokens)
 
     # Now recreate the edge structure in the first state based on the first state.
     for original_edge in edges_to_copy:

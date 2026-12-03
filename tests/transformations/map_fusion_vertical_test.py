@@ -4785,7 +4785,9 @@ if __name__ == "__main__":
     test_map_fusion_consolidate_consume_same_range_not_allowed()
     test_map_fusion_consolidate_consume_same_range_if_not_extending()
     test_map_fusion_consolidate_consume_not_same_range_if_not_extending()
-    test_map_fusion_nested_sdfg_slicing()
+    for symbolic_size in (True, False):
+        for strict_dataflow in (True, False):
+            test_map_fusion_nested_sdfg_slicing(symbolic_size, strict_dataflow)
     test_map_fusion_multiple_top_level_connections(True)
     test_map_fusion_multiple_top_level_connections(False)
     test_map_fusion_multiple_top_level_connections_with_shared_intermediate(True)
@@ -4803,6 +4805,8 @@ if __name__ == "__main__":
     test_map_fusion_is_deprecated()
     test_map_fusion_symbolic_intermediate(allow_intermediates_with_symbolic_size=True)
     test_map_fusion_symbolic_intermediate(allow_intermediates_with_symbolic_size=False)
+    test_map_fusion_multiple_top_level_connections_multi_producer(True)
+    test_map_fusion_multiple_top_level_connections_multi_producer(False)
     test_ordering_edge_beside_an_inout_read()
     test_ordering_edge_beside_an_inout_read_computes_the_fused_values()
     test_fusion_rebases_a_nested_producer_below_an_inner_map()

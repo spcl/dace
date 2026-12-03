@@ -251,7 +251,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         for edge in state.in_edges(nested_sdfg):
             if helpers.ordering_edge(state, edge):
                 continue  # isolating the nested SDFG runs its source first
-            if edge.data.data is None:
+            if edge.data.data is None or isinstance(sdfg.arrays[edge.data.data], data.NonMaterial):
                 return False
 
             if not isinstance(edge.src, nodes.AccessNode):
@@ -269,7 +269,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
                 return False
 
         for edge in state.out_edges(nested_sdfg):
-            if edge.data.data is None:
+            if edge.data.data is None or isinstance(sdfg.arrays[edge.data.data], data.NonMaterial):
                 return False
 
             if not isinstance(edge.dst, nodes.AccessNode):

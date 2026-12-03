@@ -1391,7 +1391,14 @@ def test_an_ordering_edge_out_of_the_map_is_kept_on_the_fissioned_maps():
 
     assert sdfg.apply_transformations(MapFission) > 0
 
-    assert later in state.successors(body), "the later writer must stay ordered after the split maps"
+    dependencies = [
+        node
+        for node in state.successors(body)
+        if isinstance(node, nodes.AccessNode) and isinstance(sdfg.arrays[node.data], dace.data.Token)
+    ]
+    assert len(dependencies) == 1, "the later writer must stay ordered after the split maps"
+    assert list(state.successors(dependencies[0])) == [later]
+    assert len(state.in_edges(dependencies[0])) == 1
     D = np.zeros(1)
     sdfg(A=A, B=B, D=D)
     assert np.allclose(B, expected) and D[0] == 7.0
@@ -1758,6 +1765,7 @@ if __name__ == "__main__":
     test_mapfission_keeps_connector_offset()
     test_fission_keeps_copy_into_a_wider_array_valid()
     test_a_copy_taking_the_map_dimension_after_another_becomes_a_copy_map()
+    test_an_ordering_edge_out_of_the_map_is_kept_on_the_fissioned_maps()
     test_a_lifted_copy_of_a_transient_with_another_consumer_is_kept()
     test_fission_of_a_nested_sdfg_folds_a_slice_view_that_moves_with_the_map(row_copy, (5, 3))
     test_fission_of_a_nested_sdfg_folds_a_slice_view_that_moves_with_the_map(column_copy, (3, 5))

@@ -1180,6 +1180,8 @@ class StateFusionExtended(StateFusion):
             if node not in first_state._nodes:
                 first_state.add_node(node)
 
+        # Adds every node before wiring hazards; a token pair needs both endpoints in the state.
+        for node in second_state.nodes():
             # Wire the happens-before edges ``can_be_applied`` recorded for the false
             # dependencies -- WAW (first-write -> second-write) and WAR (first-read ->
             # second-write). The edge lands on the second-state SOURCE ``i`` that leads to
@@ -1201,7 +1203,7 @@ class StateFusionExtended(StateFusion):
                                         continue
                                     target = i if isinstance(k, nodes.LibraryNode) else k
                                     if not first_state.edges_between(j, target):
-                                        first_state.add_nedge(j, target, memlet.Memlet())
+                                        first_state.add_order(j, target)
                             continue
                         # Plain reachability. (Do NOT use ``all_nodes_between``: it returns an
                         # EMPTY SET -- not None -- as soon as its DFS hits any sink that is not
@@ -1228,7 +1230,7 @@ class StateFusionExtended(StateFusion):
                         for j in first_nodes:
                             if j in first_state._nodes:
                                 for target in targets:
-                                    first_state.add_nedge(j, target, memlet.Memlet())
+                                    first_state.add_order(j, target)
         for src, src_conn, dst, dst_conn, data in second_state.edges():
             first_state.add_edge(src, src_conn, dst, dst_conn, data)
 

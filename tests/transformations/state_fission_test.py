@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import numpy as np
 import pytest
@@ -391,7 +391,7 @@ def _make_state_fission_with_empty_memlet_sdfg() -> tuple[
 
     state.add_edge(tlet2, "__out", aw, None, dace.Memlet("a[0]"))
 
-    state.add_nedge(tlet1, tlet2, dace.Memlet())
+    state.add_dependency(tlet1, tlet2)
 
     sdfg.validate()
 
@@ -885,18 +885,20 @@ def test_state_fission_with_view():
 
 def test_state_fission_with_empty_memlet_1():
     sdfg, state, ar, tlet1, tlet2, b, aw = _make_state_fission_with_empty_memlet_sdfg()
-    assert state.number_of_nodes() == 5
-    assert state.number_of_edges() == 4
-    assert count_nodes(state, nodes.AccessNode) == 3
+    assert state.number_of_nodes() == 6
+    assert state.number_of_edges() == 5
+    assert count_nodes(state, nodes.AccessNode) == 4
     assert count_nodes(state, nodes.Tasklet) == 2
     assert state.in_degree(tlet2) == 1
+    token = state.in_edges(tlet2)[0].src
 
     subgraph = graph.SubgraphView(state, [tlet1])
     new_state = helpers.state_fission(subgraph)
     sdfg.validate()
 
-    # The first (new state) contains `ar`, `tlet1` and `b`. The empty memlet between
-    #  `tlet1` and `tlet2` is longer needed, that they are now in case of states.
+    # The first (new state) contains `ar`, `tlet1` and `b`. The dependency token between
+    #  `tlet1` and `tlet2` is no longer needed, the state order now orders them.
+    assert token.data not in sdfg.arrays
     assert new_state.number_of_nodes() == 3
     assert new_state.number_of_edges() == 2
     assert {ar, tlet1, b} == set(new_state.nodes())
@@ -914,20 +916,21 @@ def test_state_fission_with_empty_memlet_1():
 
 def test_state_fission_with_empty_memlet_2():
     sdfg, state, ar, tlet1, tlet2, b, aw = _make_state_fission_with_empty_memlet_sdfg()
-    assert state.number_of_nodes() == 5
-    assert state.number_of_edges() == 4
-    assert count_nodes(state, nodes.AccessNode) == 3
+    assert state.number_of_nodes() == 6
+    assert state.number_of_edges() == 5
+    assert count_nodes(state, nodes.AccessNode) == 4
     assert count_nodes(state, nodes.Tasklet) == 2
+    token = state.in_edges(tlet2)[0].src
 
-    # There we start from `tlet2` which means that the empty memlet is considered in the normal way.
+    # There we start from `tlet2` which means that the dependency token is considered in the normal way.
     #  Therefore everything will end up in the first state and the second state is empty.
     subgraph = graph.SubgraphView(state, [tlet2])
     new_state = helpers.state_fission(subgraph)
     sdfg.validate()
 
-    assert new_state.number_of_nodes() == 5
-    assert new_state.number_of_edges() == 4
-    assert {ar, tlet1, tlet2, b, aw} == set(new_state.nodes())
+    assert new_state.number_of_nodes() == 6
+    assert new_state.number_of_edges() == 5
+    assert {ar, tlet1, tlet2, b, aw, token} == set(new_state.nodes())
 
     assert state.number_of_nodes() == 0
 

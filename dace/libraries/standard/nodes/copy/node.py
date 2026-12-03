@@ -130,7 +130,13 @@ class CopyLibraryNode(nodes.LibraryNode):
 
         # The mbarrier of an asynchronous memory engine copy is wired by ``InsertAsyncWaits``
         reserved = {INPUT_CONNECTOR_NAME, CURRENT_STREAM_NAME, MEMORY_ENGINE_BARRIER_INPUT_NAME}
-        extra = [ie.dst_conn for ie in state.in_edges(self) if ie.dst_conn not in reserved and not ie.data.is_empty()]
+        extra = [
+            ie.dst_conn
+            for ie in state.in_edges(self)
+            if ie.dst_conn not in reserved
+            and not ie.data.is_empty()
+            and not isinstance(sdfg.arrays[ie.data.data], data.NonMaterial)
+        ]
         if extra:
             raise ValueError(
                 f"{type(self).__name__} does not accept dynamic input connectors; got {extra}. "

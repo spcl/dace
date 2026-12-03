@@ -966,7 +966,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
                         dst_conn=in_connector_name,
                         memlet=edges[0].data,
                     )
-                    self._current_state.remove_node(access_node)  # edge is remove automatically
+                    self._current_state.remove_node(access_node)
                 else:
                     self._current_state.add_memlet_path(
                         access_node, map_exit, dst_conn=in_connector_name, memlet=memlet
@@ -1323,7 +1323,13 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         # Later barriers first, such that nodes after a later barrier are no longer sources for an earlier one
         for state, before, scope_entry in reversed(self._barriers):
             scope_dict = state.scope_dict()
-            in_scope = {n for n in state.nodes() if scope_dict[n] is scope_entry}
+            # Excludes tokens: each keeps exactly one write and one read
+            in_scope = {
+                n
+                for n in state.nodes()
+                if scope_dict[n] is scope_entry
+                and not (isinstance(n, nodes.AccessNode) and isinstance(n.desc(state), data.Token))
+            }
             in_scope |= {state.exit_node(n) for n in in_scope if isinstance(n, nodes.EntryNode)}
             preceding = in_scope & before
             following = in_scope - before
@@ -1341,7 +1347,10 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             for sink in sinks:
                 for source in sources:
                     if not state.edges_between(sink, source):
-                        state.add_nedge(sink, source, Memlet())
+                        if isinstance(sink, nodes.CodeNode) and isinstance(source, nodes.CodeNode):
+                            state.add_dependency(sink, source)
+                        else:
+                            state.add_nedge(sink, source, Memlet())
 
     def _flush_pending_assignments(self, label: str) -> None:
         """

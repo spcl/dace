@@ -407,6 +407,8 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         first_map_entry: nodes.MapEntry = scope[first_map_exit]
         if not isinstance(first_map_entry, nodes.MapEntry):
             return False
+        if isinstance(self.array.desc(sdfg), dace.data.NonMaterial):
+            return False
 
         # Check the structural properties of the Maps. The function will return
         #  the `dict` that describes how the parameters must be renamed (for caching)

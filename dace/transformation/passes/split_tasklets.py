@@ -1056,6 +1056,8 @@ class SplitTasklets(ppl.Pass):
                         continue
                     if ie.data.data is None:
                         continue
+                    if isinstance(g.sdfg.arrays[ie.data.data], dace.data.NonMaterial):
+                        continue
                     input_types.add(g.sdfg.arrays[ie.data.data].dtype)
 
                 # Collect symbolic types
@@ -1145,7 +1147,7 @@ class SplitTasklets(ppl.Pass):
             assert isinstance(state, dace.SDFGState)
             assert isinstance(tasklet, dace.nodes.Tasklet)
             assert tasklet in state.nodes()
-            tasklet_input_edges = state.in_edges(tasklet)
+            scope = state.scope_dict()
             tasklet_output_edges = state.out_edges(tasklet)
 
             tasklet_in_degree = state.in_degree(tasklet)
@@ -1170,6 +1172,14 @@ class SplitTasklets(ppl.Pass):
             # The split tasklets take over the edges; the ordering edges move to the first and last of them below
             ordering_in = [e for e in tasklet_in_edges if e.dst_conn is None and e.data.is_empty()]
             ordering_out = [e for e in tasklet_output_edges if e.src_conn is None and e.data.is_empty()]
+            # Token edges move to the split tasklets; detaching the tasklet would delete their tokens
+            token_edges = [
+                edge
+                for edge in tasklet_in_edges + tasklet_output_edges
+                if edge.data.data is not None and isinstance(state.sdfg.arrays[edge.data.data], dace.data.NonMaterial)
+            ]
+            for edge in token_edges:
+                state.remove_edge(edge)
             state.detach_node(tasklet)
             # Variables assigned by a comparison / boolean SSA statement hold a bool;
             # their split transient must be typed bool (mask / ITE-cond contract), not
@@ -1210,7 +1220,7 @@ class SplitTasklets(ppl.Pass):
                     # for example X = dace.float64(symbol)
                     matched_in_conns = OrderedSet()
                     for in_conn in t.in_connectors:
-                        matching_in_edges = [ie for ie in tasklet_input_edges if ie.dst_conn == in_conn]
+                        matching_in_edges = [ie for ie in tasklet_in_edges if ie.dst_conn == in_conn]
                         assert len(matching_in_edges) <= 1, (
                             f"Required 1 matching in edge always, found: {matching_in_edges}, original tasklet code: {tasklet.code.as_string}, current tasklet code: {t.code.as_string}"
                         )
@@ -1235,12 +1245,18 @@ class SplitTasklets(ppl.Pass):
                     # but if we for example inside a map we need to add a dependency edge
                     if len(matched_in_conns) == 0 and tasklet_in_degree > 0:
                         for ie in tasklet_in_edges:
-                            state.add_edge(ie.src, None, t, None, dace.memlet.Memlet(None))
+                            if not ie.data.is_empty() and not isinstance(
+                                state.sdfg.arrays.get(ie.data.data), dace.data.NonMaterial
+                            ):
+                                if isinstance(ie.src, dace.nodes.CodeNode) and scope[ie.src] == scope[tasklet]:
+                                    state.add_dependency(ie.src, t)
+                                else:
+                                    state.add_edge(ie.src, None, t, None, dace.memlet.Memlet())
                 else:
                     # Input comes from transient accesses (each unique and needs to be added to the SDFG)
                     # or from the unused in edges
                     for in_conn in t.in_connectors.keys():
-                        matching_in_edges = [ie for ie in tasklet_input_edges if ie.dst_conn == in_conn]
+                        matching_in_edges = [ie for ie in tasklet_in_edges if ie.dst_conn == in_conn]
                         if len(matching_in_edges) == 0:
                             array_name = f"{in_conn}{self.tmp_access_identifier}{split_access_counter}"
                             if array_name not in state.sdfg.arrays:
@@ -1312,10 +1328,20 @@ class SplitTasklets(ppl.Pass):
                     )
 
             for edge in ordering_in:
-                if not any(e.src is edge.src for e in state.in_edges(added_tasklets[0])):
+                if isinstance(edge.src, dace.nodes.CodeNode) and scope[edge.src] == scope[tasklet]:
+                    state.add_dependency(edge.src, added_tasklets[0])
+                elif not any(e.src is edge.src for e in state.in_edges(added_tasklets[0])):
                     state.add_edge(edge.src, edge.src_conn, added_tasklets[0], None, dace.memlet.Memlet(None))
             for edge in ordering_out:
-                state.add_edge(added_tasklets[-1], None, edge.dst, edge.dst_conn, dace.memlet.Memlet(None))
+                if isinstance(edge.dst, dace.nodes.CodeNode) and scope[edge.dst] == scope[tasklet]:
+                    state.add_dependency(added_tasklets[-1], edge.dst)
+                else:
+                    state.add_edge(added_tasklets[-1], None, edge.dst, edge.dst_conn, dace.memlet.Memlet(None))
+            for edge in token_edges:
+                if edge.src is tasklet:
+                    state.add_edge(added_tasklets[-1], None, edge.dst, None, edge.data)
+                else:
+                    state.add_edge(edge.src, None, added_tasklets[0], None, edge.data)
 
             # Anchor every sub-tasklet that ended up with NO incoming edge into the
             # original scope. A symbol-only SSA statement (``__t1 = double(N)``) has no

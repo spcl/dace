@@ -3,6 +3,7 @@ from collections import defaultdict
 from typing import Any
 
 from dace import SDFG, InterstateEdge, subsets, symbolic
+from dace import data as dt
 from dace import graphlib as nx
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import (
@@ -738,8 +739,8 @@ class ScalarFission(ppl.Pass):
         for name, write_scope_dict in shadow_scope_dict.items():
             desc = sdfg.arrays[name]
 
-            # Only containers this pass owns; a non-transient one may be used externally.
-            if not self.accepts(desc):
+            # Only containers this pass owns; a non-transient one may be used externally. Skips tokens.
+            if isinstance(desc, dt.NonMaterial) or not self.accepts(desc):
                 continue
 
             # A scalar read by a loop header is left whole (see ``cond_referenced``).

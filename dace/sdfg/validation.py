@@ -263,6 +263,7 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
     """
     # Avoid import loop
     from dace import data as dt
+    from dace.sdfg import nodes as nd
     from dace.sdfg.scope import is_devicelevel_gpu
     from dace.sdfg.sdfg import scope_bound_names
     from dace.sdfg.state import ConditionalBlock
@@ -447,6 +448,20 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
                     None,
                 )
 
+        token_nodes: dict[str, nd.AccessNode] = {}
+        for state in sdfg.states():
+            for node in state.data_nodes():
+                if not isinstance(sdfg.arrays.get(node.data), dt.NonMaterial):
+                    continue
+                if node.data in token_nodes:
+                    raise InvalidSDFGNodeError(
+                        f'Token "{node.data}" is reused; create a fresh token for every dependency pair',
+                        state.parent_graph,
+                        state.parent_graph.node_id(state),
+                        state.node_id(node),
+                    )
+                token_nodes[node.data] = node
+
         # Check if SDFG is located within a GPU kernel
         context["in_gpu"] = is_devicelevel_gpu(sdfg, None, None)
 
@@ -583,8 +598,8 @@ def state_has_reachable_cycle(state: "dace.sdfg.SDFGState") -> bool:
 
 def _validate_memlet_tree_roots(state: "dace.sdfg.SDFGState", state_id: int):
     """
-    Checks that every non-empty memlet tree is rooted at an AccessNode, and that an empty memlet between two code
-    nodes uses no connector.
+    Checks that every non-empty memlet tree is rooted at an AccessNode, and that no semantic code-to-code ordering
+    uses an empty memlet.
 
     :param state: The state to check.
     :param state_id: The index of the state, for error reporting.
@@ -638,6 +653,101 @@ def gpu_events_off_kernel(node: Any) -> bool:
     if isinstance(node, (nd.ConsumeEntry, nd.ConsumeExit)):
         return node.consume.instrument == dtypes.InstrumentationType.GPU_Events
     return getattr(node, "instrument", None) == dtypes.InstrumentationType.GPU_Events
+
+
+def validate_token_memlets(
+    sdfg: "dace.sdfg.SDFG",
+    state: "dace.sdfg.SDFGState",
+    state_id: int,
+) -> None:
+    """Validates the local write/read pair represented by each token.
+
+    :param sdfg: SDFG that owns the token descriptors.
+    :param state: Dataflow state to validate.
+    :param state_id: Index of the state, for error reporting.
+    :raises InvalidSDFGNodeError: If a token does not form a local producer/consumer pair.
+    :raises InvalidSDFGEdgeError: If a token memlet has invalid indexing or semantics.
+    """
+    from dace import data as dt
+    from dace import subsets as sbs
+    from dace.sdfg import nodes as nd
+    from dace.sdfg.state import StateSubgraphView  # Avoid import loop
+
+    token_names = {name: None for name, desc in sdfg.arrays.items() if isinstance(desc, dt.NonMaterial)}
+    token_nodes = [node for node in state.nodes() if isinstance(node, nd.AccessNode) and node.data in token_names]
+    structural_nodes = [node for node in state.nodes() if node not in token_nodes]
+    scope = StateSubgraphView(state, structural_nodes).scope_dict() if token_nodes else {}
+    for node in token_nodes:
+        incoming = list(state.in_edges(node))
+        outgoing = list(state.out_edges(node))
+        if (
+            len(incoming) != 1
+            or len(outgoing) != 1
+            or incoming[0].data.data != node.data
+            or outgoing[0].data.data != node.data
+        ):
+            raise InvalidSDFGNodeError(
+                f'Token "{node.data}" must have exactly one incoming write and one outgoing read',
+                state.parent_graph,
+                state_id,
+                state.node_id(node),
+            )
+        write = incoming[0]
+        read = outgoing[0]
+        if not isinstance(write.src, nd.CodeNode) or not isinstance(read.dst, nd.CodeNode):
+            raise InvalidSDFGNodeError(
+                f'Token "{node.data}" must connect two code nodes',
+                state.parent_graph,
+                state_id,
+                state.node_id(node),
+            )
+        if scope[write.src] != scope[read.dst]:
+            raise InvalidSDFGNodeError(
+                f'Token "{node.data}" cannot cross a scope boundary',
+                state.parent_graph,
+                state_id,
+                state.node_id(node),
+            )
+
+    for eid, edge in enumerate(state.edges()):
+        memlet = edge.data
+        if memlet.data not in token_names:
+            continue
+        if memlet.subset is not None and (
+            not isinstance(memlet.subset, sbs.Range) or memlet.subset.ndrange() != [(0, 0, 1)]
+        ):
+            raise InvalidSDFGEdgeError(
+                f'Memlets on token "{memlet.data}" must access the whole token at [0]',
+                state.parent_graph,
+                state_id,
+                eid,
+            )
+        if memlet.other_subset is not None:
+            raise InvalidSDFGEdgeError(
+                f'Token memlet on "{memlet.data}" cannot reindex',
+                state.parent_graph,
+                state_id,
+                eid,
+            )
+        if memlet.wcr is not None:
+            raise InvalidSDFGEdgeError(
+                f'Token memlet on "{memlet.data}" cannot have write-conflict resolution',
+                state.parent_graph,
+                state_id,
+                eid,
+            )
+        for node, connector in ((edge.src, edge.src_conn), (edge.dst, edge.dst_conn)):
+            if (
+                connector is not None
+                and isinstance(node, nd.Tasklet)
+                and symbolic.symbols_in_code(node.code.as_string, {connector})
+            ):
+                raise InvalidSDFGEdgeError(
+                    f'Token connector "{connector}" is referenced in tasklet "{node.label}"',
+                    state.parent_graph,
+                    state_id,
+                    eid,
+                )
 
 
 def validate_state(
@@ -828,8 +938,8 @@ def validate_state(
                     arr.transient
                     and state.in_degree(node) == 0
                     and state.out_degree(node) > 0
-                    # Streams and the GPU stream handles codegen creates do not need to be initialized
-                    and not isinstance(arr, dt.Stream)
+                    # Skips streams, tokens and the GPU stream handles codegen creates: they need no initialization
+                    and not isinstance(arr, (dt.Stream, dt.NonMaterial))
                     and arr.dtype != dtypes.gpuStream_t
                 ):
                     if node.setzero == False:
@@ -967,6 +1077,7 @@ def validate_state(
         ########################################
 
     _validate_memlet_tree_roots(state, state_id)
+    validate_token_memlets(sdfg, state, state_id)
 
     for eid, e in enumerate(state.edges()):
         # Reference check
