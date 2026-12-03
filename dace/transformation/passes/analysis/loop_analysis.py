@@ -8,6 +8,7 @@ import sympy
 from dace import dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_repo import interstate_bound_names
 
 
 def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
@@ -43,8 +44,6 @@ def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "dace.SDFG") -> bool:
     Whether the ``(start, end, step)`` of ``loop`` describe its iterator in every iteration: nothing in the loop changes
     them, and ``end`` is an integer limit reached in the direction of ``step``.
     """
-    from dace.sdfg.sdfg import interstate_bound_names  # Avoid import loop
-
     iterator = loop.loop_variable
     start, end, step = (sympy.sympify(bound) for bound in bounds)
     reads = {name for bound in (start, end, step) for name in symbolic.free_symbols_and_functions(bound)}

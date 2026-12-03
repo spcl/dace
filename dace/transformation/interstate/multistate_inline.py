@@ -10,8 +10,8 @@ from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_datadesc_names, replace_properties_dict
-from dace.sdfg.sdfg import scope_bound_names
 from dace.sdfg.state import LoopRegion, ReturnBlock
+from dace.sdfg.symbol_repo import scope_bound_names
 from dace.transformation import helpers, transformation
 
 

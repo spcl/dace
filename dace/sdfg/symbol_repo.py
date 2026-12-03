@@ -41,8 +41,7 @@ class SymbolInfo(NamedTuple):
 
 @dataclass(slots=True)
 class Scope:
-    """The dtypes and sign predicates declared for names a scope opens, and the relations assumed in it. Which scopes
-    enclose which comes from the graph (``SymbolResolver.facts_at``), not from the repository."""
+    """Dtypes, sign predicates and relations declared in one scope. Nesting comes from the graph."""
 
     types: dict[str, dtypes.typeclass] = field(default_factory=dict)
     predicates: dict[str, frozenset[Predicate]] = field(default_factory=dict)
@@ -101,6 +100,30 @@ def bound_names(owner: ScopeOwner) -> set[str]:
     return {*params, *(connector for connector in owner.in_connectors if not connector.startswith("IN_"))}
 
 
+def scope_bound_names(sdfg: "SDFG") -> set[str]:
+    """Names bound by the scopes of ``sdfg``, excluding nested SDFGs: variables of loops with an initializer, map and
+    consume parameters, and dynamic scope-entry connectors."""
+    return {
+        name
+        for _, owner in scope_owners(sdfg)
+        if isinstance(owner, nodes.EntryNode) or (isinstance(owner, LoopRegion) and owner.init_statement is not None)
+        for name in bound_names(owner)
+    }
+
+
+def interstate_bound_names(region: AbstractControlFlowRegion, own_loop: LoopRegion | None = None) -> set[str]:
+    """Names assigned by the interstate edges and loop statements of ``region``, excluding nested SDFGs. Excludes the
+    iterator of ``own_loop``."""
+    from dace.transformation.passes.analysis.loop_analysis import get_assignments  # Avoid import loop
+
+    names = {name for edge in region.all_interstate_edges() for name in edge.data.assignments}
+    for loop in region.all_control_flow_regions():
+        if isinstance(loop, LoopRegion):
+            header = get_assignments(loop.init_statement).keys() | get_assignments(loop.update_statement).keys()
+            names |= header - {loop.loop_variable} if loop is own_loop else header
+    return names
+
+
 def integer_names(types: dict[str, dtypes.typeclass]) -> frozenset[str]:
     return frozenset(name for name, dtype in types.items() if dtype in dtypes.INTEGER_TYPES and dtype != dtypes.bool_)
 
@@ -113,7 +136,7 @@ def symbol_facts(
     for relation in relations:
         if relation.kind is RelationKind.DIVIDES and not relation_names(relation) <= integers:
             raise TypeError(f"Divisibility relations require integer symbols: {relation}")
-    # An unsigned type is a sign fact of its own
+    # Unsigned types imply nonnegativity
     unsigned = {name: frozenset({Predicate.NONNEGATIVE}) for name, dtype in types.items() if dtype in UNSIGNED_TYPES}
     signs = [
         predicate_relation(predicate, symbolic.symbol(name))
@@ -184,11 +207,8 @@ def inconsistent(name: str, declared: SymbolInfo, added: SymbolInfo) -> Inconsis
 
 @dataclass(slots=True)
 class SymbolRepo:
-    """The symbols of one SDFG: parameters and declarations owned by loops, scope entries and interstate edges.
-
-    Graph topology determines which declarations are visible at each point. ``shape_declared`` names parameters
-    inferred only from a descriptor shape, which a matching scope binding replaces.
-    """
+    """Symbol declarations of one SDFG: its parameters and the scopes of loops, scope entries and interstate edges.
+    ``shape_declared`` lists parameters declared only by a descriptor shape."""
 
     params: Scope = field(default_factory=Scope)
     scopes: dict[ScopeOwner, Scope] = field(default_factory=dict)
@@ -303,16 +323,15 @@ class SymbolRepo:
     def replace(
         self, names: dict[str, str], replacements: Mapping[str, symbolic.SymbolicType], reserved: Collection[str]
     ) -> None:
-        """Renames declared names (``names``) in every scope, as ``SDFG.replace_dict`` does in the whole graph, and
-        rewrites the relations. A name replaced by an expression becomes relations over it; the free symbols of a
-        parameter's expression that are not declared yet, nor ``reserved`` (data and scope-bound names), are declared
-        with its dtype."""
+        """Applies ``SDFG.replace_dict`` to every scope. A renamed name keeps its declaration. A name replaced by an
+        expression turns its predicates into relations over the expression; in the parameters, undeclared free names
+        of the expression outside ``reserved`` get its dtype."""
         self.shape_declared = OrderedSet(
             names.get(name, name) for name in self.shape_declared if name not in names or validate_name(names[name])
         )
         for owner, scope in [(None, self.params), *self.scopes.items()]:
             scope.relations = OrderedSet(relation.replaced(replacements) for relation in scope.relations)
-            # All names leave before any arrives, so that a swap (``a -> b``, ``b -> a``) keeps both declarations
+            # Supports swaps (``a -> b``, ``b -> a``)
             leaving = {
                 name: (scope.types.pop(name), scope.predicates.pop(name, frozenset()))
                 for name in names
@@ -321,8 +340,7 @@ class SymbolRepo:
             for name, (dtype, predicates) in leaving.items():
                 new_name = names[name]
                 if validate_name(new_name):
-                    # A name merged into a declared one is that one: its declaration stays, and the merged name's
-                    # facts, which may not hold for it, are dropped
+                    # Renaming into a declared name keeps that declaration
                     if new_name not in scope.types:
                         scope.types[new_name] = dtype
                         if predicates:
@@ -343,14 +361,14 @@ class SymbolRepo:
                 )
 
     def validate(self, sdfg: "SDFG") -> None:
-        """Raises ``InvalidSDFGError`` if a declaring owner is not in ``sdfg`` or does not bind the names it declares,
-        or if the parameters' facts contradict. The facts at each point are checked where they are derived."""
+        """Raises ``InvalidSDFGError`` if an owner does not bind the names it declares, a fact names an undeclared
+        symbol, or the parameters' facts contradict. Skips scopes of owners no longer in ``sdfg``."""
         owned = list(scope_owners(sdfg))
         owners = {owner for _, owner in owned}
         bound = {name for _, owner in owned for name in bound_names(owner)}
         for owner, scope in [(None, self.params), *self.scopes.items()]:
             if owner is not None and owner not in owners:
-                continue  # A transformation removed the owner, and its names with it; serialization drops the scope
+                continue
             if owner is not None and not scope.types.keys() <= bound_names(owner):
                 raise InvalidSDFGError(
                     f"{owner} does not bind the symbols {sorted(scope.types)} its scope declares", sdfg, None
@@ -365,8 +383,7 @@ class SymbolRepo:
             raise InvalidSDFGError(str(error), sdfg, None) from error
 
     def to_json(self, sdfg: "SDFG") -> dict[str, Any]:
-        """Serializes the repository with its scopes keyed by the position of their owners in ``sdfg``. A scope whose
-        owner is no longer in ``sdfg`` is left out; validation reports it."""
+        """Serializes the repository, keying scopes by owner position in ``sdfg``. Drops scopes of removed owners."""
         result: dict[str, Any] = {"params": scope_to_json(self.params)}
         if self.shape_declared:
             result["shape_declared"] = list(self.shape_declared)
@@ -396,7 +413,6 @@ class SymbolRepo:
 
 def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
     """Facts explicitly declared for symbols the program takes, translated through nested symbol mappings."""
-    # What the generated code passes (the used symbols), less what a scope binds inside (iterators)
     free = {str(name) for name in sdfg.free_symbols}
     taken = {name for name in sdfg.used_symbols(all_symbols=False) if name in free and not name.startswith("__dace")}
     params = sdfg.symbol_repo.params
@@ -407,7 +423,7 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
         for predicate in sorted(named, key=lambda predicate: predicate.name)
     )
     declared.update([relation for relation in params.relations if relation_names(relation) <= taken])
-    for node in nested_sdfg_nodes(sdfg):
+    for node in (node for state in sdfg.states() for node in state.nodes() if isinstance(node, nodes.NestedSDFG)):
         mapped = {name: symbolic.pystr_to_symbolic(value) for name, value in node.symbol_mapping.items()}
         declared.update(
             [
@@ -417,10 +433,6 @@ def declared_assumptions(sdfg: "SDFG") -> list[Relation]:
             ]
         )
     return list(declared)
-
-
-def nested_sdfg_nodes(sdfg: "SDFG") -> list[nodes.NestedSDFG]:
-    return [node for state in sdfg.states() for node in state.nodes() if isinstance(node, nodes.NestedSDFG)]
 
 
 def program_assumptions(sdfg: "SDFG") -> list[Relation]:

@@ -245,8 +245,7 @@ class CompiledSDFG:
         # Present exactly when a GPU target emitted its init/exit pair, which is a sharper test than
         # the ``has_gpu_code`` heuristic below.
         self._gpu_last_error = self.get_exported_function("__dace_gpu_last_error", restype=ctypes.c_int)
-        # Avoid import loop
-        from dace.sdfg.symbol_repo import program_assumptions
+        from dace.sdfg.symbol_repo import program_assumptions  # Avoid import loop
 
         # Explicitly declared symbol facts are checked against the values of every call.
         self._assumptions = program_assumptions(sdfg)
@@ -652,7 +651,7 @@ with open(r"{temp_path}", "wb") as f:
             for name, value in zip(self._initarg_names, initargs)
             if name in symbolic.relation_names(relation)
         )
-        from dace.sdfg.symbol_repo import relation_text
+        from dace.sdfg.symbol_repo import relation_text  # Avoid import loop
 
         raise ValueError(
             f'"{self._sdfg.name}" was optimized assuming {relation_text(relation)}, which does not hold for {values}'

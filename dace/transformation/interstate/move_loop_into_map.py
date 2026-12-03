@@ -204,7 +204,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
         graph.remove_node(self.loop)
 
         if itervar in sdfg.symbols:
-            sdfg.symbol_repo.remove(itervar)
+            sdfg.remove_symbol(itervar)
 
         # Add missing data/symbols
         for s in nsdfg.sdfg.free_symbols:

@@ -14,8 +14,9 @@ from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
 from dace.sdfg.memlet_utils import MemletReplacer
 from dace.sdfg.replace import replace_datadesc_names
-from dace.sdfg.sdfg import SDFG, scope_bound_names
+from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SymbolResolver
+from dace.sdfg.symbol_repo import scope_bound_names
 from dace.transformation.helpers import unsqueeze_memlet
 
 
@@ -1145,7 +1146,7 @@ def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
     for outer, replacement in replacements.items():
         parent_node.symbol_mapping[outer] = replacement
         if outer in parent_types and outer in sdfg.symbols:
-            sdfg.symbol_repo.set_type(outer, parent_types[outer])
+            sdfg.set_symbol_type(outer, parent_types[outer])
 
     # The nested SDFGs below are connected to containers whose descriptors were just restated
     integrate_nested_sdfgs_within(sdfg)

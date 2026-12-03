@@ -2291,9 +2291,7 @@ def prune_symbols(sdfg: SDFG):
                 free_symbols = node.sdfg.free_symbols
                 defined_symbols = declared_symbols - free_symbols
                 for s in defined_symbols:
-                    node.sdfg.symbol_repo.remove(s)
-                    if s in node.symbol_mapping:
-                        del node.symbol_mapping[s]
+                    node.sdfg.remove_symbol(s)
 
 
 def make_dynamic_map_inputs_unique(sdfg: SDFG):

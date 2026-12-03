@@ -7,6 +7,7 @@ import dace
 from dace import symbolic
 from dace.sdfg.sdfg import NameCollisionError
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_repo import scope_bound_names
 from dace.sdfg.type_inference import infer_types
 from dace.sdfg.validation import InvalidSDFGError
 
@@ -255,11 +256,11 @@ def test_unused_mapping_of_an_undeclared_symbol_is_only_warned_about():
         outer.validate()
 
 
-def test_symbol_removed_through_the_repository_is_no_longer_shape_declared():
+def test_removed_symbol_is_no_longer_shape_declared():
     sdfg = dace.SDFG("repo_removed_shape_symbol")
     with pytest.warns(UserWarning, match='Symbol "i" of data descriptor "t" is not declared'):
         sdfg.add_transient("t", [symbolic.pystr_to_symbolic("i")], dace.float64)
-    sdfg.symbol_repo.remove("i")
+    sdfg.remove_symbol("i")
     sdfg.add_node(LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1"), is_start_block=True)
     assert "i" not in sdfg.symbols
 
@@ -333,7 +334,7 @@ def test_bound_names_stay_fresh():
     _, entry, _ = state.add_mapped_tasklet(
         "m", {"y": "0:4"}, {}, "a = 1.0", {"a": dace.Memlet("A[y]")}, external_edges=True
     )
-    assert "y" in sdfg.bound_names()[0]
+    assert "y" in scope_bound_names(sdfg)
     assert sdfg.add_transient("y", [1], dace.float64, find_new_name=True)[0] != "y"
     entry.map.params = ["z"]
     assert sdfg.find_new_symbol("z") != "z"
@@ -461,7 +462,7 @@ if __name__ == "__main__":
     test_facts_take_integers_from_dtypes()
     test_sdfg_without_facts_serializes_no_fact_keys()
     test_validation_rejects_facts_on_undeclared_symbols()
-    test_symbol_removed_through_the_repository_is_no_longer_shape_declared()
+    test_removed_symbol_is_no_longer_shape_declared()
     test_an_undeclared_shape_symbol_gets_the_default_type_and_a_warning()
     test_an_earlier_expression_does_not_type_a_shape_symbol()
     test_replacing_by_expression_keeps_declared_types_and_declares_no_scope_names()

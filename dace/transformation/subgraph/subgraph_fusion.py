@@ -1344,8 +1344,8 @@ class SubgraphFusion(transformation.SubgraphTransformation):
 
                     # Connect transient data to the outer output node.
                     if acc in intermediate_sinks[dname]:
-                        # Skip a store the downstream chain overwrites: it would leave the fused MapExit and that chain
-                        # writing the same slot unordered.
+                        # Skip a store the downstream chain overwrites: it would leave the fused
+                        # MapExit and that chain writing the same slot unordered.
                         outer_subset = propagate_subset(
                             [Memlet(data=dname, subset=in_subset)],
                             sdfg.arrays[dname],

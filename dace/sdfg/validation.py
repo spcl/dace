@@ -263,8 +263,8 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
     # Avoid import loop
     from dace import data as dt
     from dace.sdfg.scope import is_devicelevel_gpu
-    from dace.sdfg.sdfg import scope_bound_names
     from dace.sdfg.state import ConditionalBlock
+    from dace.sdfg.symbol_repo import scope_bound_names
 
     references = references or set()
 

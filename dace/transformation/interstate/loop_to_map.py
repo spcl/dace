@@ -17,6 +17,7 @@ from dace.sdfg import SDFG, SDFGState, dealias
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
+from dace.sdfg.propagation import ascending_range
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -911,6 +912,7 @@ class LoopToMap(xf.MultiStateTransformation):
             nsdfg.arrays[name] = copy.deepcopy(sdfg.arrays[name])
 
         # Add NestedSDFG node
+        read_set, write_set = dict.fromkeys(sorted(read_set)), dict.fromkeys(sorted(write_set))
         cnode = body.add_nested_sdfg(nsdfg, read_set, write_set)
         passed_on: dict[str, dtypes.typeclass] = {}
         if sdfg.parent:
@@ -921,7 +923,7 @@ class LoopToMap(xf.MultiStateTransformation):
                     cnode.symbol_mapping[s] = symbolic.pystr_to_symbolic(s)
                     # Other passes map symbols without declaring them; those get the default symbol type
                     passed_on[s] = sdfg.symbols.get(s, symbolic.DEFAULT_SYMBOL_TYPE)
-                    nsdfg.symbol_repo.add(s, passed_on[s])
+                    nsdfg.add_symbol(s, passed_on[s])
         for name in read_set:
             r = body.add_read(name)
             body.add_edge(r, None, cnode, name, memlet.Memlet.from_array(name, sdfg.arrays[name]))
@@ -934,7 +936,7 @@ class LoopToMap(xf.MultiStateTransformation):
             if sym in sdfg.symbols:
                 sdfg.remove_symbol(sym)
         for sym, dtype in nsymbols.items():
-            nsdfg.symbol_repo.add(sym, dtype)
+            nsdfg.add_symbol(sym, dtype)
         # This SDFG now passes on what its parent maps in, so it declares it too
         for sym, dtype in passed_on.items():
             if sym not in sdfg.symbols:
@@ -953,7 +955,7 @@ class LoopToMap(xf.MultiStateTransformation):
                     continue
                 if sym_name in sdfg.symbols:
                     if sym_name not in nsdfg.symbols:
-                        nsdfg.symbol_repo.add(sym_name, sdfg.symbols[sym_name])
+                        nsdfg.add_symbol(sym_name, sdfg.symbols[sym_name])
                     if sym_name not in cnode.symbol_mapping:
                         cnode.symbol_mapping[sym_name] = symbolic.pystr_to_symbolic(sym_name)
 
@@ -980,7 +982,7 @@ class LoopToMap(xf.MultiStateTransformation):
 
                 # Only add explicit type, if it cannot be inferred
                 if vtype is None:
-                    nsdfg.symbol_repo.add(k, ktype)
+                    nsdfg.add_symbol(k, ktype)
 
         # The registrations above can free a symbol after the mapping was fixed; validation
         # rejects one that is missing, so self-map the leftovers.
@@ -990,12 +992,10 @@ class LoopToMap(xf.MultiStateTransformation):
                 continue
             cnode.symbol_mapping[sym] = symbolic.pystr_to_symbolic(sym)
             if sym not in nsdfg.symbols and sym in sdfg.symbols:
-                nsdfg.symbol_repo.add(sym, sdfg.symbols[sym])
+                nsdfg.add_symbol(sym, sdfg.symbols[sym])
 
         if negative_step:
             # If step is negative, we have to flip start and end to produce a correct map with a positive increment.
-            from dace.sdfg.propagation import ascending_range  # Avoid import loop
-
             start, end, step = ascending_range(start, end, step)
 
         source_nodes = body.source_nodes()

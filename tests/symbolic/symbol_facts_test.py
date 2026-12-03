@@ -31,29 +31,26 @@ def facts_of(*relations: Relation) -> Facts:
     return Facts(relations, INTEGERS)
 
 
-def test_positive_integer_is_at_least_one():
-    facts = facts_of(predicate_relation(Predicate.POSITIVE, N))
-    assert ask(Relation(RelationKind.LE, ZERO, N - 1), facts) is Truth.TRUE
+ORDER_CASES = [
+    ((predicate_relation(Predicate.POSITIVE, N),), Relation(RelationKind.LE, ZERO, N - 1), Truth.TRUE),
+    ((Relation(RelationKind.LT, K, N),), Relation(RelationKind.LE, K, N), Truth.TRUE),
+    (
+        (Relation(RelationKind.LT, K, N), Relation(RelationKind.LE, N, M)),
+        Relation(RelationKind.LT, K, M),
+        Truth.TRUE,
+    ),
+    (
+        (Relation(RelationKind.LE, ZERO, ITERATOR), Relation(RelationKind.LT, ITERATOR, N)),
+        Relation(RelationKind.LE, ITERATOR, N - 1),
+        Truth.TRUE,
+    ),
+    ((Relation(RelationKind.LT, K, N),), Relation(RelationKind.LE, N, K), Truth.FALSE),
+]
 
 
-def test_strict_relation_implies_weak():
-    facts = facts_of(Relation(RelationKind.LT, K, N))
-    assert ask(Relation(RelationKind.LE, K, N), facts) is Truth.TRUE
-
-
-def test_relations_chain_transitively():
-    facts = facts_of(Relation(RelationKind.LT, K, N), Relation(RelationKind.LE, N, M))
-    assert ask(Relation(RelationKind.LT, K, M), facts) is Truth.TRUE
-
-
-def test_iterator_range_bounds_the_last_index():
-    facts = facts_of(Relation(RelationKind.LE, ZERO, ITERATOR), Relation(RelationKind.LT, ITERATOR, N))
-    assert ask(Relation(RelationKind.LE, ITERATOR, N - 1), facts) is Truth.TRUE
-
-
-def test_contrary_relation_is_false():
-    facts = facts_of(Relation(RelationKind.LT, K, N))
-    assert ask(Relation(RelationKind.LE, N, K), facts) is Truth.FALSE
+@pytest.mark.parametrize("relations, query, truth", ORDER_CASES)
+def test_order_facts_decide_order_queries(relations, query, truth):
+    assert ask(query, facts_of(*relations)) is truth
 
 
 def test_equality_is_proven():
@@ -355,11 +352,8 @@ def test_an_unbounded_iterator_proves_nothing():
 
 
 if __name__ == "__main__":
-    test_positive_integer_is_at_least_one()
-    test_strict_relation_implies_weak()
-    test_relations_chain_transitively()
-    test_iterator_range_bounds_the_last_index()
-    test_contrary_relation_is_false()
+    for case in ORDER_CASES:
+        test_order_facts_decide_order_queries(*case)
     test_equality_is_proven()
     test_nonzero_facts_answer_inequality()
     test_no_facts_prove_nothing()

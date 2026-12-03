@@ -118,7 +118,7 @@ class StateFusion(transformation.MultiStateTransformation):
         """
 
         def endpoint_subset(e, graph, source: bool):
-            # A copy without ``other_subset`` accesses the same shape at zero, not the other container's indices.
+            # A copy without ``other_subset`` accesses the same shape at index zero, not the other container's indices
             subset = e.data.get_src_subset(e, graph) if source else e.data.get_dst_subset(e, graph)
             if subset is None and e.data.subset is not None:
                 subset = subsets.Range([(0, size - 1, 1) for size in e.data.subset.size()])

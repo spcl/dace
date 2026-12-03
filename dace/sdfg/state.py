@@ -2827,14 +2827,13 @@ class SymbolResolver:
         return collections.OrderedDict(last[2])
 
     def facts_at(self, block: "ControlFlowBlock", node: nd.Node | None = None) -> symbolic.Facts:
-        """The facts that hold inside ``block`` (inside the body, for a loop), or at ``node`` of the state ``block``: the
-        SDFG's own facts, the ranges of the enclosing loops and maps whose step has a known sign, and the facts of an
-        enclosing SDFG, translated through the nested SDFG node's symbol mapping."""
+        """Facts inside ``block`` (a loop's body), or at ``node`` of the state ``block``. Includes the SDFG's facts, the
+        ranges of enclosing loops and maps whose step sign is known, and the enclosing SDFG's facts translated through
+        the symbol mapping."""
         return self.facts_in_scope(block, block.scope_dict()[node] if node is not None else None)
 
     def facts_in_scope(self, block: "ControlFlowBlock", entry: nd.EntryNode | None) -> symbolic.Facts:
-        """The facts that hold inside the scope ``entry`` opens in the state ``block``, or inside ``block`` when it is
-        None; see ``facts_at``."""
+        """Facts inside the scope of ``entry`` in the state ``block``, or inside ``block`` if ``entry`` is None."""
         key = (block, entry)
         if key not in self._facts:
             self._facts[key] = self.derive_facts(block, entry)
@@ -2846,7 +2845,7 @@ class SymbolResolver:
         from dace.transformation.passes.analysis import loop_analysis
 
         sdfg = block.sdfg
-        # What holds in every block of the SDFG is derived once
+        # Cached per SDFG
         if sdfg not in self._sdfg_facts:
             self._sdfg_facts[sdfg] = (sdfg.facts(), self.outer_facts(sdfg))
         own, (outer_relations, outer_integers) = self._sdfg_facts[sdfg]
@@ -2858,7 +2857,7 @@ class SymbolResolver:
                 assignments = incoming[0].data.assignments
                 for name, value in assignments.items():
                     expression = numeric_expression(value)
-                    # Simultaneous right-hand sides read the old values, so one that reads a target defines no result.
+                    # Skips right-hand sides that read an assigned name
                     if expression is not None and not assignments.keys() & {
                         str(free) for free in expression.free_symbols
                     }:
@@ -2878,9 +2877,9 @@ class SymbolResolver:
                 scopes.append(
                     (
                         region,
-                        # Without an init the iterator is still rebound here, so outer facts on it end
+                        # Rebinds the iterator even without an init
                         region.new_symbols(sdfg.symbols) or {region.loop_variable: None},
-                        # The body of an inverted loop runs once before its condition is checked
+                        # Inverted loops get no range
                         [(region.loop_variable, *bounds)] if None not in bounds and not region.inverted else [],
                     )
                 )
@@ -2892,7 +2891,7 @@ class SymbolResolver:
             entry = block.scope_dict()[entry]
         for map_entry in reversed(maps):
             bound = map_entry.new_symbols(sdfg, block, self.defined_at(block, map_entry))
-            # A bound with an approximation holds as its exact expression
+            # Uses the exact expression of approximated bounds
             ranges = [
                 (param, *(b.expr if isinstance(b, symbolic.SymExpr) else b for b in rng[:3]))
                 for param, rng in zip(map_entry.map.params, map_entry.map.range.ranges)
@@ -2900,7 +2899,7 @@ class SymbolResolver:
             scopes.append((map_entry, bound, ranges if isinstance(map_entry, nd.MapEntry) else []))
         from_ranges: list[symbolic.Relation] = []
         for owner, bound, ranges in scopes:
-            # A scope rebinds its names: what held for an outer symbol of the same name no longer does
+            # Drops outer facts on rebound names
             relations = [relation for relation in relations if not symbolic.relation_names(relation) & bound.keys()]
             integers = (integers - bound.keys()) | {
                 name for name, stype in bound.items() if stype in dtypes.INTEGER_TYPES
@@ -2908,7 +2907,7 @@ class SymbolResolver:
             for name, low, high, step in ranges:
                 sign = sympy.sympify(step)
                 low, high = (low, high) if sign.is_positive else (high, low) if sign.is_negative else (None, None)
-                # The body of a provably empty range never runs, so its bounds, which contradict, are not facts
+                # Skips provably empty ranges
                 if low is not None and not (sympy.sympify(high) - sympy.sympify(low)).is_negative:
                     bounds = [
                         symbolic.Relation(symbolic.RelationKind.LE, sympy.sympify(low), symbolic.symbol(name)),
@@ -2916,13 +2915,11 @@ class SymbolResolver:
                     ]
                     relations += bounds
                     from_ranges += bounds
-            # What the scope declares for its names
             if owner in sdfg.symbol_repo.scopes:
                 declared = scope_facts(sdfg.symbol_repo.scopes[owner])
                 relations.extend(declared.relations)
                 integers |= declared.integers
-        # Solved by the first proof that needs them. A range the facts prove empty has a body that never runs, so it
-        # is sound to know less there: without its bounds.
+        # Checked lazily; ``fallback`` omits range bounds for ranges that turn out empty
         return symbolic.Facts(
             tuple(relations),
             frozenset(integers),
@@ -2931,14 +2928,14 @@ class SymbolResolver:
         )
 
     def outer_facts(self, sdfg: "SDFG") -> tuple[list[symbolic.Relation], set[str]]:
-        """Outer relations and integer names visible at this SDFG's nesting node."""
+        """Outer relations and integer names at the nesting node of ``sdfg``, with outer names renamed ``outer:<name>``."""
         nsdfg = sdfg.parent_nsdfg_node
         if nsdfg is None or sdfg.parent is None:
             return [], set()
         outer = self.facts_at(sdfg.parent, nsdfg)
-        from dace.sdfg.sdfg import interstate_bound_names  # Avoid import loop
+        from dace.sdfg.symbol_repo import interstate_bound_names  # Avoid import loop
 
-        # A symbol ``sdfg`` assigns equals its mapped value on entry only
+        # Excludes names ``sdfg`` assigns
         assigned = interstate_bound_names(sdfg)
         mapped = {
             name: expression
@@ -2948,13 +2945,12 @@ class SymbolResolver:
         known = outer.known()
         names = {name for relation in known for name in symbolic.relation_names(relation)}
         names |= {str(free) for value in mapped.values() for free in value.free_symbols}
-        # ':' cannot appear in a DaCe name, so a renamed outer symbol never meets an inner one
         renamed = {name: sympy.Symbol(f"outer:{name}") for name in names}
         relations = [relation.replaced(renamed) for relation in known]
         relations += [
             symbolic.Relation(symbolic.RelationKind.EQ, symbolic.symbol(name), symbolic.replace_symbols(value, renamed))
             for name, value in mapped.items()
-            # Each ``?`` is a value of its own
+            # Skips undefined (``?``) values
             if not value.atoms(symbolic.UndefinedSymbol)
         ]
         return relations, {f"outer:{name}" for name in outer.integers}
@@ -2964,7 +2960,7 @@ class SymbolResolver:
 
         :param sdfg: The SDFG that changed. The SDFGs nested in it are resolved separately and kept.
         """
-        # Nested SDFGs derive their facts from the enclosing ones, so none of them is kept
+        # Clears all facts: nested SDFGs derive theirs from enclosing ones
         self._facts.clear()
         self._sdfg_facts.clear()
         if self._per_sdfg.pop(sdfg, None) is None:
@@ -3294,9 +3290,6 @@ class AbstractControlFlowRegion(
         if dst is self._cached_start_block:
             self._cached_start_block = None
         return super().add_edge(src, dst, data)
-
-    def remove_edge(self, edge):
-        super().remove_edge(edge)
 
     def _ensure_unique_block_name(self, proposed: str | None = None) -> str:
         # ``add_node`` and the ``label`` setter record every name; a removed block keeps its name reserved

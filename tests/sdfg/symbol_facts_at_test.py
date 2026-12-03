@@ -239,24 +239,18 @@ def test_a_range_needs_a_bound_the_body_cannot_write():
     assert symbolic.ask(le("i", "s - 1"), SymbolResolver().facts_at(loop)) is symbolic.Truth.UNKNOWN
 
 
-def test_a_range_needs_an_init_that_does_not_read_the_iterator():
-    _, loop = loop_over("i < N", "i = 2 * i", "i = i + 1", N=dace.int64)
-    assert symbolic.ask(le("i", "0"), SymbolResolver().facts_at(loop)) is symbolic.Truth.UNKNOWN
-
-
-def test_a_range_needs_a_condition_along_the_step():
-    _, loop = loop_over("i < N", "i = N - 1", "i = i - 1", N=dace.int64)
-    assert symbolic.ask(le("N - 1", "i"), SymbolResolver().facts_at(loop)) is symbolic.Truth.UNKNOWN
-
-
-def test_a_float_limit_gives_no_integer_range():
-    _, loop = loop_over("i < x", "i = 0", "i = i + 1", x=dace.float64)
-    assert symbolic.ask(le("i + 1", "x"), SymbolResolver().facts_at(loop)) is symbolic.Truth.UNKNOWN
-
-
-def test_a_float_iterator_gives_no_integer_range():
-    _, loop = loop_over("i < 1.0", "i = 0.0", "i = i + 0.25")
-    assert symbolic.ask(le("i", "0"), SymbolResolver().facts_at(loop)) is symbolic.Truth.UNKNOWN
+@pytest.mark.parametrize(
+    "condition, init, update, symbols, query",
+    [
+        ("i < N", "i = 2 * i", "i = i + 1", {"N": dace.int64}, ("i", "0")),  # The init reads the iterator
+        ("i < N", "i = N - 1", "i = i - 1", {"N": dace.int64}, ("N - 1", "i")),  # The condition opposes the step
+        ("i < x", "i = 0", "i = i + 1", {"x": dace.float64}, ("i + 1", "x")),  # A float limit
+        ("i < 1.0", "i = 0.0", "i = i + 0.25", {}, ("i", "0")),  # A float iterator
+    ],
+)
+def test_a_loop_without_an_integer_range_gives_no_range(condition, init, update, symbols, query):
+    _, loop = loop_over(condition, init, update, **symbols)
+    assert symbolic.ask(le(*query), SymbolResolver().facts_at(loop)) is symbolic.Truth.UNKNOWN
 
 
 def test_a_loop_header_ends_a_fact_on_entry():
@@ -328,10 +322,16 @@ if __name__ == "__main__":
     test_a_dimension_scaling_one_symbol_makes_it_nonnegative("N + 1", False)
     test_a_dimension_scaling_one_symbol_makes_it_nonnegative("M * N", False)
     test_a_range_needs_a_bound_the_body_cannot_write()
-    test_a_range_needs_an_init_that_does_not_read_the_iterator()
-    test_a_range_needs_a_condition_along_the_step()
-    test_a_float_limit_gives_no_integer_range()
-    test_a_float_iterator_gives_no_integer_range()
+    test_a_loop_without_an_integer_range_gives_no_range(
+        "i < N", "i = 2 * i", "i = i + 1", {"N": dace.int64}, ("i", "0")
+    )
+    test_a_loop_without_an_integer_range_gives_no_range(
+        "i < N", "i = N - 1", "i = i - 1", {"N": dace.int64}, ("N - 1", "i")
+    )
+    test_a_loop_without_an_integer_range_gives_no_range(
+        "i < x", "i = 0", "i = i + 1", {"x": dace.float64}, ("i + 1", "x")
+    )
+    test_a_loop_without_an_integer_range_gives_no_range("i < 1.0", "i = 0.0", "i = i + 0.25", {}, ("i", "0"))
     test_a_loop_header_ends_a_fact_on_entry()
     test_floor_of_a_quotient_truncates_as_its_code_does()
     test_two_undefined_mappings_are_not_one_value()

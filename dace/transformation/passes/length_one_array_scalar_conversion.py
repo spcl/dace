@@ -528,7 +528,7 @@ class ConvertLengthOneArraysToScalars(ppl.Pass):
                 continue
             prefixes = [f"offset_{a}_d" for a in rename] + [f"{a}_d" for a in rename]
             if any(nm.startswith(p) for p in prefixes):
-                sdfg.symbol_repo.remove(nm)
+                sdfg.remove_symbol(nm)
 
         if self.recursive:
             for state in sdfg.states():

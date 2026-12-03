@@ -73,7 +73,7 @@ def test_symbols_is_a_read_only_view_of_the_params():
     sdfg.add_symbol("N", dace.int64)
     with pytest.raises(TypeError):
         sdfg.symbols["M"] = dace.int64
-    sdfg.symbol_repo.add("M", dace.int32)
+    sdfg.add_symbol("M", dace.int32)
     assert sdfg.symbols == {"N": dace.int64, "M": dace.int32}
 
 

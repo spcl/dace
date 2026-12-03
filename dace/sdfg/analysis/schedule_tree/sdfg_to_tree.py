@@ -21,7 +21,7 @@ from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.memlet_utils import MemletReplacer
 from dace.sdfg.propagation import align_memlet
-from dace.sdfg.sdfg import SDFG, InterstateEdge, scope_bound_names
+from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -35,6 +35,7 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
+from dace.sdfg.symbol_repo import scope_bound_names
 from dace.transformation.passes.analysis import StateReachability
 
 NODE_TO_SCOPE_TYPE = {

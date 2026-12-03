@@ -1396,9 +1396,9 @@ def from_schedule_tree(
     for name, dtype in stree.symbols.items():
         if not isinstance(dtype, dtypes.typeclass):
             raise TypeError(f'Symbol "{name}" of the schedule tree has no type')
-        result.symbol_repo.add(name, dtype)
+        result.add_symbol(name, dtype)
     for relation in stree.facts.relations:
-        result.symbol_repo.add_relation(relation)
+        result.add_symbol_relation(relation)
     result.callback_mapping = copy.deepcopy(stree.callback_mapping)
     for code, tree_code in (
         (result.global_code, stree.global_code),
