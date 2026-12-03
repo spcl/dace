@@ -255,7 +255,10 @@ class ExpandConvolutionPure(ExpandTransformation):
             lo = f"max(0, int_ceil({p} - ({ox[i]})*{s}, {d}))"
             hi = f"min({symbolic.symstr(ksize[i])}, int_ceil({symbolic.symstr(in_spatial[i])} + {p} - ({ox[i]})*{s}, {d}))"
             inner_ranges[kk[i]] = f"{lo}:{hi}"
-        ime, imx = acc_state.add_map("conv_inner", inner_ranges)
+        inner_schedule = (
+            dtypes.ScheduleType.Sequential if x.storage == dtypes.StorageType.GPU_Global else dtypes.ScheduleType.Default
+        )
+        ime, imx = acc_state.add_map("conv_inner", inner_ranges, schedule=inner_schedule)
 
         # Input channel index accounts for grouping.
         in_channel = f"({oc}) // {symbolic.symstr(cout_per_group)} * {symbolic.symstr(cin_g)} + ({ic})"
@@ -704,8 +707,8 @@ def _plan_tasklet(node, kind: str, operands: dict, plan_type: str, code: str, fi
     out_conn = _OUTPUT_CONNECTOR[kind]
     return nodes.Tasklet(
         node.name + "_" + plan_type.lower(),
-        set(operands) - {out_conn},
-        {out_conn},
+        {conn: dtypes.pointer(desc.dtype) for conn, desc in operands.items() if conn != out_conn},
+        {out_conn: dtypes.pointer(operands[out_conn].dtype)},
         code,
         language=dtypes.Language.CPP,
         state_fields=[f"dace::ml::{plan_type}ConvolutionPlan {field};"],
@@ -894,6 +897,7 @@ def _miopen_code(node, kind: str, operands: dict, field: str) -> str:
     plan = {role: f"__plan.{role}" for role in ("input", "output", "filter", "conv", "bias", "activation")}
     plan["algo"] = _MIOPEN_CALLS[kind]["algo"]
     activation = getattr(node, "activation", "none")
+    batch_norm = "_bn_scale" in operands
     shape_key = geo.key(with_filter_strides=True)
 
     def tensor(desc_name, shape, strides):
@@ -936,13 +940,18 @@ def _miopen_code(node, kind: str, operands: dict, field: str) -> str:
         }}"""
     if b is not None:
         setup += tensor(plan["bias"], *geo.bias)
+    if batch_norm:
+        setup += """
+        dace::ml::CheckMiopenError(miopenDeriveBNTensorDescriptor(__plan.bn_parameters, __plan.output, miopenBNSpatial));"""
     fusion = ""
     if activation != "none":
         setup += f"""
         dace::ml::CheckMiopenError(miopenSetActivationDescriptor({plan["activation"]},
             {_MIOPEN_ACTIVATIONS[activation]}, 0.0, 0.0, 0.0));"""
+    if activation != "none" or batch_norm:
         fusion = f"""
-        __plan.SetupFusion(__h, {"true" if b is not None else "false"}, {_MIOPEN_ACTIVATIONS[activation]});"""
+        __plan.SetupFusion(__h, {"true" if b is not None else "false"}, miopenActivationRELU,
+            {"true" if batch_norm else "false"}, {"true" if activation != "none" else "false"});"""
     calls = _MIOPEN_CALLS[kind]
     code = f"""
     miopenHandle_t &__h = __dace_miopen_handle;
@@ -958,30 +967,47 @@ def _miopen_code(node, kind: str, operands: dict, field: str) -> str:
         __plan.algo = __perf.{calls["found"]};
         __plan.workspace_size = __perf.memory;{fusion}
     }}
-    const float __alpha = 1.0f, __beta = 0.0f;
+    float __alpha = 1.0f, __beta = 0.0f;
 """
     separate = f"""        dace::ml::CheckMiopenError({calls["call"].format(**plan)});
 """
     if b is not None:
         separate += f"""        dace::ml::CheckMiopenError(miopenConvolutionForwardBias(__h, &__alpha, {plan["bias"]}, _b, &__beta, {plan["output"]}, _y));
 """
-    if activation == "none":
+    if batch_norm:
+        separate += f"""        dace::ml::CheckMiopenError(miopenBatchNormalizationForwardInference(__h, miopenBNSpatial,
+            &__alpha, &__beta, {plan["output"]}, _y, {plan["output"]}, _y, __plan.bn_parameters,
+            const_cast<void*>(static_cast<const void*>(_bn_scale)), const_cast<void*>(static_cast<const void*>(_bn_bias)),
+            const_cast<void*>(static_cast<const void*>(_bn_mean)), const_cast<void*>(static_cast<const void*>(_bn_var)), {node.epsilon}));
+"""
+    if activation == "none" and not batch_norm:
         code += separate.replace("\n        ", "\n    ")[4:]
     else:
         bias_args = ""
         if b is not None:
             bias_args = """
         dace::ml::CheckMiopenError(miopenSetOpArgsBiasForward(__plan.fusion_args, __plan.bias_op, &__alpha, &__beta, _b));"""
+        bn_args = ""
+        if batch_norm:
+            bn_args = f"""
+        dace::ml::CheckMiopenError(miopenSetOpArgsBatchNormInference(__plan.fusion_args, __plan.bn_op,
+            &__alpha, &__beta, _bn_scale, _bn_bias, _bn_mean, _bn_var, {node.epsilon}));"""
+        activation_args = ""
+        if activation != "none":
+            activation_args = """
+        dace::ml::CheckMiopenError(miopenSetOpArgsActivForward(__plan.fusion_args, __plan.activation_op, &__alpha, &__beta,
+            0.0, 0.0, 0.0));"""
+            separate += f"""        dace::ml::CheckMiopenError(miopenActivationForward(__h, {plan["activation"]}, &__alpha, {plan["output"]}, _y,
+            &__beta, {plan["output"]}, _y));
+"""
         code += f"""    // One fusion plan for convolution, bias and activation where MIOpen supports it; separate calls otherwise
     if (__plan.fused) {{
-        dace::ml::CheckMiopenError(miopenSetOpArgsConvForward(__plan.fusion_args, __plan.conv_op, &__alpha, &__beta, _w));{bias_args}
-        dace::ml::CheckMiopenError(miopenSetOpArgsActivForward(__plan.fusion_args, __plan.activation_op, &__alpha, &__beta,
-            0.0, 0.0, 0.0));
-        dace::ml::CheckMiopenError(miopenExecuteFusionPlan(__h, __plan.fusion, {plan["input"]}, _x, {plan["output"]}, _y,
-            __plan.fusion_args));
-    }} else {{
-{separate}        dace::ml::CheckMiopenError(miopenActivationForward(__h, {plan["activation"]}, &__alpha, {plan["output"]}, _y,
-            &__beta, {plan["output"]}, _y));
+        dace::ml::CheckMiopenError(miopenSetOpArgsConvForward(__plan.fusion_args, __plan.conv_op, &__alpha, &__beta, _w));{bias_args}{bn_args}{activation_args}
+        auto __status = miopenExecuteFusionPlan(__h, __plan.fusion, {plan["input"]}, _x, {plan["output"]}, _y, __plan.fusion_args);
+        if (__status == miopenStatusNotImplemented) __plan.fused = false; else dace::ml::CheckMiopenError(__status);
+    }}
+    if (!__plan.fused) {{
+{separate}
     }}
 """
     return env.miopen.MIOpen.handle_setup_code(node) + code

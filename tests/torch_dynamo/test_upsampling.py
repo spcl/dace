@@ -105,6 +105,22 @@ def test_nearest_gpu_graph():
     assert all(desc.storage == dace.StorageType.GPU_Global for desc in sdfg.arrays.values())
 
 
+@pytest.mark.gpu
+@pytest.mark.torch
+def test_nearest_gpu_coordinates(backend):
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+    backend.options.sdfg_name = "nearest_gpu_coordinates"
+
+    def f(x):
+        return torch.ops.aten.upsample_nearest3d.vec(x, [6, 6, 4], None)
+
+    x = torch.arange(48 * 3 * 3 * 2, dtype=torch.float32, device="cuda").reshape(1, 48, 3, 3, 2)
+    compiled = torch.compile(f, backend=backend, dynamic=False, fullgraph=True)
+    with torch.no_grad():
+        torch.testing.assert_close(compiled(x), f(x), rtol=0, atol=0)
+
+
 @pytest.mark.torch
 def test_nearest_preservation_restored_on_error():
     op = torch.ops.aten.upsample_nearest3d.vec

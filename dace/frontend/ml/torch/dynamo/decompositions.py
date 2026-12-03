@@ -24,11 +24,8 @@ EXTRA_DECOMPOSITIONS = [
     "layer_norm",
     "native_group_norm",
     "group_norm",
-    "_native_batch_norm_legit_no_training",
-    "_native_batch_norm_legit",
-    "_native_batch_norm_legit_functional",
-    "native_batch_norm",
     "batch_norm",
+    "cudnn_batch_norm",
     "gelu",
     "silu",
     "mish",
@@ -78,6 +75,11 @@ EXTRA_DECOMPOSITIONS = [
 
 #: Operators lowered natively by the frontend (maps or library nodes); removed from the decomposition table.
 NATIVE_OPS = [
+    "_native_batch_norm_legit_no_training",
+    "_native_batch_norm_legit",
+    "_native_batch_norm_legit_functional",
+    "native_batch_norm",
+    "miopen_batch_norm",
     "mm",
     "bmm",
     "addmm",

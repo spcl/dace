@@ -85,6 +85,72 @@ class HipWorkspace {
   size_t size_ = 0;
 };
 
+/** Descriptors and optional BN+activation fusion plan of one batch-normalization node. */
+class MiopenBatchNormalizationPlan {
+ public:
+  MiopenBatchNormalizationPlan() = default;
+  MiopenBatchNormalizationPlan(MiopenBatchNormalizationPlan const&) = delete;
+  MiopenBatchNormalizationPlan& operator=(MiopenBatchNormalizationPlan const&) = delete;
+
+  ~MiopenBatchNormalizationPlan() {
+    DestroyFusion();
+    if (!created_) return;
+    miopenDestroyTensorDescriptor(input);
+    miopenDestroyTensorDescriptor(output);
+    miopenDestroyTensorDescriptor(parameters);
+    miopenDestroyActivationDescriptor(activation);
+  }
+
+  bool Configure(std::vector<int> const& key) {
+    if (created_ && key == key_) return false;
+    if (!created_) {
+      CheckMiopenError(miopenCreateTensorDescriptor(&input));
+      CheckMiopenError(miopenCreateTensorDescriptor(&output));
+      CheckMiopenError(miopenCreateTensorDescriptor(&parameters));
+      CheckMiopenError(miopenCreateActivationDescriptor(&activation));
+      CheckMiopenError(miopenSetActivationDescriptor(activation, miopenActivationRELU, 0.0, 0.0, 0.0));
+      created_ = true;
+    }
+    DestroyFusion();
+    key_ = key;
+    return true;
+  }
+
+  bool SetupFusion(miopenHandle_t handle, bool training, bool running_statistics) {
+    DestroyFusion();
+    bool ok = miopenCreateFusionPlan(&fusion, miopenVerticalFusion, input) == miopenStatusSuccess;
+    if (training)
+      ok = ok && miopenCreateOpBatchNormForward(fusion, &bn_op, miopenBNSpatial, running_statistics) == miopenStatusSuccess;
+    else
+      ok = ok && miopenCreateOpBatchNormInference(fusion, &bn_op, miopenBNSpatial, parameters) == miopenStatusSuccess;
+    ok = ok && miopenCreateOpActivationForward(fusion, &activation_op, miopenActivationRELU) == miopenStatusSuccess;
+    ok = ok && miopenCompileFusionPlan(handle, fusion) == miopenStatusSuccess;
+    ok = ok && miopenCreateOperatorArgs(&fusion_args) == miopenStatusSuccess;
+    if (!ok) DestroyFusion();
+    fused = ok;
+    return ok;
+  }
+
+  void DestroyFusion() {
+    if (fusion_args) miopenDestroyOperatorArgs(fusion_args);
+    if (fusion) miopenDestroyFusionPlan(fusion);
+    fusion_args = nullptr;
+    fusion = nullptr;
+    fused = false;
+  }
+
+  miopenTensorDescriptor_t input = nullptr, output = nullptr, parameters = nullptr;
+  miopenActivationDescriptor_t activation = nullptr;
+  miopenFusionPlanDescriptor_t fusion = nullptr;
+  miopenFusionOpDescriptor_t bn_op = nullptr, activation_op = nullptr;
+  miopenOperatorArgs_t fusion_args = nullptr;
+  bool fused = false;
+
+ private:
+  bool created_ = false;
+  std::vector<int> key_;
+};
+
 /**
  * Descriptors, algorithm choice and workspace of one convolution library node
  * (forward, backward-data or backward-weights). The descriptors are rebuilt and
@@ -106,6 +172,7 @@ class MiopenConvolutionPlan {
     miopenDestroyTensorDescriptor(output);
     miopenDestroyTensorDescriptor(bias);
     miopenDestroyTensorDescriptor(filter);
+    miopenDestroyTensorDescriptor(bn_parameters);
     miopenDestroyConvolutionDescriptor(conv);
     miopenDestroyActivationDescriptor(activation);
   }
@@ -118,6 +185,7 @@ class MiopenConvolutionPlan {
       CheckMiopenError(miopenCreateTensorDescriptor(&output));
       CheckMiopenError(miopenCreateTensorDescriptor(&bias));
       CheckMiopenError(miopenCreateTensorDescriptor(&filter));
+      CheckMiopenError(miopenCreateTensorDescriptor(&bn_parameters));
       CheckMiopenError(miopenCreateConvolutionDescriptor(&conv));
       CheckMiopenError(miopenCreateActivationDescriptor(&activation));
       created_ = true;
@@ -132,16 +200,18 @@ class MiopenConvolutionPlan {
   void* Workspace() { return workspace_.Get(workspace_size); }
 
   /**
-   * Builds and compiles a vertical fusion plan convolution (+ bias) + activation for the current descriptors.
+   * Builds and compiles convolution (+ bias) + optional batch normalization + optional activation.
    * Returns whether MIOpen supports the fusion for this configuration (``fused``); otherwise the separate calls
    * are used. Mirrors torch's MIOpen convolution+ReLU path.
    **/
-  bool SetupFusion(miopenHandle_t handle, bool with_bias, miopenActivationMode_t mode) {
+  bool SetupFusion(miopenHandle_t handle, bool with_bias, miopenActivationMode_t mode,
+                   bool with_bn = false, bool with_activation = true) {
     DestroyFusion();
     bool ok = miopenCreateFusionPlan(&fusion, miopenVerticalFusion, input) == miopenStatusSuccess;
     ok = ok && miopenCreateOpConvForward(fusion, &conv_op, conv, filter) == miopenStatusSuccess;
     if (with_bias) ok = ok && miopenCreateOpBiasForward(fusion, &bias_op, bias) == miopenStatusSuccess;
-    ok = ok && miopenCreateOpActivationForward(fusion, &activation_op, mode) == miopenStatusSuccess;
+    if (with_bn) ok = ok && miopenCreateOpBatchNormInference(fusion, &bn_op, miopenBNSpatial, bn_parameters) == miopenStatusSuccess;
+    if (with_activation) ok = ok && miopenCreateOpActivationForward(fusion, &activation_op, mode) == miopenStatusSuccess;
     ok = ok && miopenCompileFusionPlan(handle, fusion) == miopenStatusSuccess;
     ok = ok && miopenCreateOperatorArgs(&fusion_args) == miopenStatusSuccess;
     if (!ok) DestroyFusion();
@@ -161,13 +231,14 @@ class MiopenConvolutionPlan {
   miopenTensorDescriptor_t output = nullptr;  // y or dy
   miopenTensorDescriptor_t bias = nullptr;
   miopenTensorDescriptor_t filter = nullptr;  // w or dw
+  miopenTensorDescriptor_t bn_parameters = nullptr;
   miopenConvolutionDescriptor_t conv = nullptr;
   miopenActivationDescriptor_t activation = nullptr;
   int algo = 0;  // miopenConv{Fwd,BwdData,BwdWeights}Algorithm_t
   size_t workspace_size = 0;
-  // Fused convolution (+ bias) + activation (see SetupFusion)
+  // Fused convolution (+ bias) + optional batch normalization + optional activation (see SetupFusion)
   miopenFusionPlanDescriptor_t fusion = nullptr;
-  miopenFusionOpDescriptor_t conv_op = nullptr, bias_op = nullptr, activation_op = nullptr;
+  miopenFusionOpDescriptor_t conv_op = nullptr, bias_op = nullptr, bn_op = nullptr, activation_op = nullptr;
   miopenOperatorArgs_t fusion_args = nullptr;
   bool fused = false;
 

@@ -9,3 +9,4 @@ register_library(__name__, "ml")
 default_implementation = "pure"
 
 FuseConvolutionActivation.fusable.add(Convolution)
+FuseConvolutionActivation.fusable.update({BatchNormalization, ConvolutionBatchNormalization})

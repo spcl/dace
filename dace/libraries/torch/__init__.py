@@ -19,8 +19,10 @@ from dace.library import register_library
 from .nodes import (
     ATenOp,
     AvgPool,
+    BatchNormalization,
     Convolution,
     ConvolutionBackward,
+    ConvolutionBatchNormalization,
     MaxPoolWithIndices,
     MaxPoolWithIndicesBackward,
     NativeDropout,
@@ -32,8 +34,10 @@ from .nodes import (
 __all__ = [
     "ATenOp",
     "AvgPool",
+    "BatchNormalization",
     "Convolution",
     "ConvolutionBackward",
+    "ConvolutionBatchNormalization",
     "MaxPoolWithIndices",
     "MaxPoolWithIndicesBackward",
     "NativeDropout",

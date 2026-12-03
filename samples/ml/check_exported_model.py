@@ -86,8 +86,8 @@ def random_inputs(examples, shapes, device):
 class InspectBackend(DaceBackend):
     """Keep AOTAutograd's runtime while inspecting each SDFG before compilation."""
 
-    def __init__(self, output_dir, report):
-        super().__init__(sdfg_name="pt2_model", onnx_fallback=False)
+    def __init__(self, output_dir, report, fuse_activations=False):
+        super().__init__(sdfg_name="pt2_model", onnx_fallback=False, fuse_activations=fuse_activations)
         self.output_dir = output_dir
         self.report = report
         self.current_graph = None
@@ -214,6 +214,7 @@ def main():
     )
     parser.add_argument("--device", default="cpu", help="execution device, e.g. cpu or cuda:0")
     parser.add_argument("--dynamic", action="store_true", help="capture symbolic sizes (default: specialize to sample)")
+    parser.add_argument("--fuse-activations", action="store_true", help="fuse inference convolution/batch norm and ReLU")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--rtol", type=float, default=1e-4)
     parser.add_argument("--atol", type=float, default=1e-4)
@@ -228,6 +229,7 @@ def main():
         "seed": args.seed,
         "device": args.device,
         "dynamic": args.dynamic,
+        "fuse_activations": args.fuse_activations,
         "rtol": args.rtol,
         "atol": args.atol,
         "graphs": [],
@@ -251,7 +253,7 @@ def main():
         capture_model = copy.deepcopy(model)
         capture_model.graph.eliminate_dead_code()
         capture_model.recompile()
-        backend = InspectBackend(output_dir, report)
+        backend = InspectBackend(output_dir, report, args.fuse_activations)
         # Use the frontend's tracing configuration, including convolution guards.
         compiled = _with_capture_config(
             torch.compile(capture_model, backend=backend, dynamic=args.dynamic, fullgraph=True)

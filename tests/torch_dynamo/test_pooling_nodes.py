@@ -56,6 +56,26 @@ def _check_forward(fn, inputs_per_shape, expected_compiles=1, rtol=1e-4, atol=1e
     return backend
 
 
+@pytest.mark.gpu
+@pytest.mark.torch
+def test_gpu_clipped_pooling_windows():
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
+
+    def f(x):
+        return (
+            F.max_pool3d(x, 3, stride=2, padding=1, ceil_mode=True, return_indices=True),
+            F.avg_pool3d(x, 3, stride=2, padding=1, ceil_mode=True, count_include_pad=False),
+        )
+
+    backend = DaceBackend(sdfg_name="gpu_clipped_pooling_windows", onnx_fallback=False)
+    compiled = torch.compile(f, backend=backend, dynamic=False, fullgraph=True)
+    torch.manual_seed(10)
+    x = torch.randn(2, 3, 6, 7, 8, device="cuda")
+    with torch.no_grad():
+        torch.testing.assert_close(compiled(x), f(x), rtol=1e-4, atol=1e-4)
+
+
 @pytest.mark.torch
 def test_max_pool_forward():
     def f(x):

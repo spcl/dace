@@ -274,10 +274,11 @@ class GraphImporter:
         return sdfg
 
     def _fuse_activations(self, sdfg: SDFG) -> None:
-        """Folds ReLU maps into the convolution nodes feeding them, if the ``fuse_activations`` option is set."""
+        """Fuses inference convolution/batch-normalization pairs and their ReLU maps when requested."""
         if getattr(self.options, "fuse_activations", False):
-            from dace.libraries.ml import fuse_activations  # Deferred: the library is imported on demand
+            from dace.libraries.ml import fuse_activations, fuse_batch_normalization  # Deferred: imported on demand
 
+            fuse_batch_normalization(sdfg)
             fuse_activations(sdfg)
 
     @staticmethod

@@ -82,8 +82,8 @@ def compile(
     :param name: Name of the ahead-of-time SDFG (ahead-of-time route).
     :param simplify: Whether to simplify the generated SDFGs.
     :param auto_optimize: Whether to apply DaCe auto-optimization before compiling (lazy route).
-    :param fuse_activations: Whether to fold ReLU maps into the convolution nodes feeding them, so that cuDNN/MIOpen
-                             run one fused kernel for convolution, bias and activation (off by default).
+    :param fuse_activations: Fuse inference convolution/batch-normalization pairs and fold their ReLU maps into
+                             library nodes, using vendor fusion APIs where supported (off by default).
     :param onnx_fallback: Whether to use ``dace.libraries.onnx`` expansions for operators without a native lowering.
     :param extra_decompositions: Additional ATen operators to decompose before lowering.
     :param native_ops: ATen operators that must not be decomposed.

@@ -32,7 +32,9 @@ def _lower_nearest_upsample(ctx: LoweringContext, node, x: TensorValue, scales):
             else f"dace.float32({isize}) / dace.float32({osize})"
         )
         code.append(f"__scale{d} = {inverse_scale}")
-        index = f"min(dace.int64(dace.float32({oi}) * __scale{d}), ({isize}) - 1)"
+        # GPU min overload resolution can promote mixed integer types to float. Keep the coordinate integral,
+        # including the clamp, before using it to address the input tensor.
+        index = f"dace.int64(min(dace.int64(dace.float32({oi}) * __scale{d}), dace.int64(({isize}) - 1)))"
         # ATen's CPU 2D legacy nearest kernel has identity/doubling fast paths,
         # even when explicit scales would otherwise select different pixels.
         if x.rank == 4 and x.device.type == "cpu":

@@ -430,7 +430,9 @@ class LoweringContext:
             return
         name = sanitize_name(name)
         tasklet = nodes.Tasklet(name, set(inputs.keys()), set(outputs.keys()), code)
-        mapnode = nodes.Map(name + "_map", list(params), subsets.Range(list(ranges)))
+        mapnode = nodes.Map(
+            name + "_map", list(params), subsets.Range(list(ranges)), schedule=self._map_schedule(inputs, outputs)
+        )
         self.emit(
             tn.MapScope(node=nodes.MapEntry(mapnode), children=[tn.TaskletNode(tasklet, dict(inputs), dict(outputs))])
         )
@@ -455,11 +457,24 @@ class LoweringContext:
             subsets.Range(list(inner_ranges)),
             schedule=dtypes.ScheduleType.Sequential,
         )
-        outer = nodes.Map(name + "_map", list(outer_params), subsets.Range(list(outer_ranges)))
+        outer = nodes.Map(
+            name + "_map", list(outer_params), subsets.Range(list(outer_ranges)),
+            schedule=self._map_schedule(inputs, outputs),
+        )
         inner_scope = tn.MapScope(
             node=nodes.MapEntry(inner), children=[tn.TaskletNode(tasklet, dict(inputs), dict(outputs))]
         )
         self.emit(tn.MapScope(node=nodes.MapEntry(outer), children=[inner_scope]))
+
+    def _map_schedule(self, inputs, outputs):
+        # A view's memlet path may reach outside the default map during validation. Specify the GPU schedule
+        # while the frontend still knows the tensor devices, rather than waiting for code generation to infer it.
+        if any(
+            self.containers[m.data].storage == dtypes.StorageType.GPU_Global
+            for m in list(inputs.values()) + list(outputs.values()) if m.data in self.containers
+        ):
+            return dtypes.ScheduleType.GPU_Device
+        return dtypes.ScheduleType.Default
 
     def emit_library_call(
         self, node: nodes.LibraryNode, in_memlets: dict[str, Memlet], out_memlets: dict[str, Memlet]

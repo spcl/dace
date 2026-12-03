@@ -224,6 +224,110 @@ def _build_convolution(node: Convolution, sdfg: SDFG, state: SDFGState) -> list[
 ml.FuseConvolutionActivation.fusable.add(Convolution)
 
 
+# ---------------------------------------------------------------------------------------------- batch normalization
+@aten_node(
+    "aten.batch_norm.default",
+    "aten.miopen_batch_norm.default",
+    "aten.cudnn_batch_norm.default",
+    "aten.native_batch_norm.default",
+    "aten._native_batch_norm_legit.default",
+    "aten._native_batch_norm_legit.no_stats",
+    "aten._native_batch_norm_legit_no_training.default",
+    "aten._native_batch_norm_legit_functional.default",
+)
+class BatchNormalization(ATenNode):
+    """ATen batch-norm variants, all delegated to :class:`dace.libraries.ml.BatchNormalization`.
+
+    Tuple outputs follow each operator's schema: normalized data, saved mean/inverse standard deviation, and
+    (functional variant) updated running statistics. MIOpen and cuDNN inference return empty saved tensors;
+    native GPU inference returns the running mean and inverse standard deviation.
+    """
+
+    implementations = {}
+    default_implementation = "pure"
+    activation = properties.Property(
+        dtype=str, default="none", choices=ml.ACTIVATIONS, desc="Activation after batch norm"
+    )
+
+
+@delegate(BatchNormalization, ml.BatchNormalization)
+def _build_batch_normalization(node, sdfg, state):
+    args = node.arguments
+    training = bool(args.get("training", False))
+    bn = ml.BatchNormalization(
+        node.name,
+        training=training,
+        epsilon=float(args.get("eps", args.get("epsilon", 1e-5))),
+        momentum=float(args.get("momentum", args.get("exponential_average_factor", 0.1))),
+        activation=node.activation,
+    )
+    # Empty inference saved tensors and cuDNN's empty reserve-space tensor need no writes.
+    outputs = {"output" if "output" in sdfg.arrays else "output_0": "_y"}
+    for i, conn in ((1, "_saved_mean"), (2, "_saved_invstd")):
+        name = f"output_{i}"
+        if name in sdfg.arrays and symbolic.equal(sdfg.arrays[name].shape[0], 0) is not True:
+            outputs[name] = conn
+    if node.target == "aten.cudnn_batch_norm.default" and training:
+        raise NotImplementedError("cuDNN training batch norm requires an opaque reserve space for its backward")
+    functional = node.target == "aten._native_batch_norm_legit_functional.default"
+    for source, out, conn in (("running_mean", "output_3", "_out_mean"), ("running_var", "output_4", "_out_var")):
+        if functional and out in sdfg.arrays:
+            outputs[out] = conn
+            if source in sdfg.arrays:
+                # MIOpen updates the output statistics in place, so initialize functional outputs from their inputs.
+                state.add_nedge(
+                    state.add_read(source), state.add_write(out), Memlet.from_array(source, sdfg.arrays[source])
+                )
+        elif not functional and training and source in sdfg.arrays:
+            outputs[source] = conn
+    if functional:
+        state = sdfg.add_state_after(state, "batch_norm")
+    connect(
+        state, bn,
+        {"input": "_x", "weight": "_scale", "bias": "_bias", "running_mean": "_mean", "running_var": "_var"},
+        outputs,
+    )
+    return [bn]
+
+
+@aten_node()
+class ConvolutionBatchNormalization(ATenNode):
+    """Inference convolution + batch norm (+ activation), produced by the shared fusion transformation."""
+
+    implementations = {}
+    default_implementation = "pure"
+    activation = properties.Property(
+        dtype=str, default="none", choices=ml.ACTIVATIONS, desc="Activation after batch norm"
+    )
+
+
+@delegate(ConvolutionBatchNormalization, ml.ConvolutionBatchNormalization)
+def _build_convolution_batch_normalization(node, sdfg, state):
+    args = node.arguments
+    nd = len(sdfg.arrays["weight"].shape) - 2
+    conv = ml.ConvolutionBatchNormalization(
+        node.name,
+        strides=int_list(args.get("stride", 1), nd),
+        pads=int_list(args.get("padding", 0), nd),
+        dilations=int_list(args.get("dilation", 1), nd),
+        output_padding=int_list(args.get("output_padding", 0), nd),
+        groups=int(as_symbolic(args.get("groups", 1))),
+        transposed=bool(args.get("transposed", False)),
+        activation=node.activation,
+    )
+    conv.epsilon = float(args["bn_epsilon"])
+    connect(
+        state, conv,
+        {"input": "_x", "weight": "_w", "bias": "_b", "bn_scale": "_bn_scale", "bn_bias": "_bn_bias",
+         "bn_mean": "_bn_mean", "bn_var": "_bn_var"},
+        {"output": "_y"},
+    )
+    return [conv]
+
+
+ml.FuseConvolutionActivation.fusable.update({BatchNormalization, ConvolutionBatchNormalization})
+
+
 # ---------------------------------------------------------------------------------------------- dropout
 @aten_node("aten.native_dropout.default")
 class NativeDropout(ATenNode):

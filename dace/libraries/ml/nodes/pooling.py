@@ -166,7 +166,9 @@ class ExpandMaxPoolPure(ExpandTransformation):
         rx = red.add_read("_x")
         wy = red.add_write("_y")
         ome, omx = red.add_map("maxpool_outer", out_ranges)
-        ime, imx = red.add_map("maxpool_inner", inner_ranges)
+        # Window bounds depend on the output indices; keep the window in each output thread rather than
+        # using those indices in a host-side GPU block-size expression.
+        ime, imx = red.add_map("maxpool_inner", inner_ranges, schedule=dtypes.ScheduleType.Sequential)
         tasklet = red.add_tasklet("maxpool_max", {"__x"}, {"__o"}, "__o = __x")
         red.add_memlet_path(rx, ome, ime, tasklet, dst_conn="__x", memlet=Memlet(f"_x[{x_index}]"))
         red.add_memlet_path(
@@ -195,7 +197,7 @@ class ExpandMaxPoolPure(ExpandTransformation):
             ry = arg.add_read("_y")
             wi = arg.add_write("_indices")
             ome2, omx2 = arg.add_map("argmax_outer", out_ranges)
-            ime2, imx2 = arg.add_map("argmax_inner", inner_ranges)
+            ime2, imx2 = arg.add_map("argmax_inner", inner_ranges, schedule=dtypes.ScheduleType.Sequential)
             t2 = arg.add_tasklet("argmax", {"__x", "__y"}, {"__o"}, f"__o = ({flat}) if (__x == __y) else ({sentinel})")
             arg.add_memlet_path(rx2, ome2, ime2, t2, dst_conn="__x", memlet=Memlet(f"_x[{x_index}]"))
             arg.add_memlet_path(ry, ome2, ime2, t2, dst_conn="__y", memlet=Memlet(f"_y[{out_index}]"))
@@ -332,7 +334,7 @@ class ExpandAvgPoolPure(ExpandTransformation):
         rx = acc.add_read("_x")
         wacc = acc.add_write("_acc")
         ome, omx = acc.add_map("avgpool_outer", out_ranges)
-        ime, imx = acc.add_map("avgpool_inner", inner_ranges)
+        ime, imx = acc.add_map("avgpool_inner", inner_ranges, schedule=dtypes.ScheduleType.Sequential)
         tasklet = acc.add_tasklet("avgpool_add", {"__x"}, {"__o"}, "__o = __x")
         acc.add_memlet_path(rx, ome, ime, tasklet, dst_conn="__x", memlet=Memlet(f"_x[{x_index}]"))
         acc.add_memlet_path(

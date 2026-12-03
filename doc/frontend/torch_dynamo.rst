@@ -149,12 +149,19 @@ How programs are lowered
   returned by :func:`dace.ml.to_sdfg` before compiling. Operators without any implementation stay in
   the SDFG and raise an error naming the operator when it is expanded; an implementation is added by registering an
   expansion for the node (``dace.library.register_expansion``), without touching the frontend.
-* **Fused activations.** With ``fuse_activations=True`` on ``dace.ml.compile``/:func:`dace.ml.to_sdfg` (off by
-  default), a ReLU that follows a convolution is folded into the convolution node (its ``activation`` property),
-  removing the separate element-wise map. The pure implementation then applies the activation while it writes the
-  result, and cuDNN/MIOpen use their fused convolution+bias+activation kernels where they support the configuration
-  (falling back to separate calls otherwise). It is off by default because the fused vendor kernels are not faster in
-  every configuration.
+* **Batch normalization.** Native, cuDNN and MIOpen ATen batch-normalization variants lower to the same
+  ``BatchNormalization`` library node. Its ``pure`` and ``MIOpen`` implementations support inference and training,
+  including saved statistics and running-average updates.
+* **Fusion.** With ``fuse_activations=True`` on ``dace.ml.compile``/:func:`dace.ml.to_sdfg` (off by default),
+  exclusively used convolution results followed by inference batch normalization become a single node. ReLU maps
+  following convolution or batch normalization are folded into the preceding node's ``activation`` property.
+  MIOpen attempts its fusion API for convolution + optional bias + batch normalization + optional ReLU, and for
+  standalone batch normalization + ReLU, falling back to separate calls for unsupported configurations.
+  Plan construction does not guarantee a vendor fusion kernel; MIOpen must also compile the plan successfully.
+  Softplus is not fused, and activations are never reordered across batch normalization.
+  Shared convolution results and observable saved statistics prevent fusion; training batch normalization remains
+  separate. Convolution + ReLU continues to use cuDNN/MIOpen fused kernels where supported. Fusion is off by default
+  because vendor fusion kernels are not faster in every configuration.
 * **Dynamic shapes.** Every symbolic size and stride produced by Dynamo (``s0``, ``s1``, ...) is a DaCe symbol with
   the same name. Non-contiguous inputs therefore do not trigger recompilation either.
 * **Control flow.** The higher-order operators ``torch.cond``, ``torch.while_loop``, ``torch._higher_order_ops.scan``
