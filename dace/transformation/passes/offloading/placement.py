@@ -42,15 +42,12 @@ class Placement:
     def __init__(self, sdfg: SDFG, wants: dict[SDFGState, Wants]) -> None:
         self.sdfg = sdfg
         self.wants = wants
-        # A view is placed with the container it aliases; a structure or container array is not placed.
         self.initial: Where = {
             name: helpers.is_array_stored_on_GPU(sdfg, name)
             for name, desc in sdfg.arrays.items()
             if not desc.transient and helpers.is_array(name, sdfg)
         }
-        # A shared-memory or register container that one kernel holds, or no device code uses, keeps its scope-local
-        # storage and is never placed. One device code hands between launches (dace-fortran's loop-local arrays in an ICON block
-        # body) is a buffer like any other.
+        # A shared-memory or register container one kernel holds, or no device code uses, is never placed.
         touching = helpers.kernels_touching(sdfg)
         on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
         self.scope_local = OrderedSet(

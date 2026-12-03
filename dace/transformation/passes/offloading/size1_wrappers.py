@@ -99,13 +99,11 @@ def wrap_in_size1_map(state: SDFGState, region: OrderedSet[nodes.Node]) -> tuple
     label, param = helpers.new_map_identifiers(state, "size1_wrap_region", "__wrap_i")
     map_entry, map_exit = state.add_map(name=label, ndrange={param: "0:1"}, schedule=dtypes.ScheduleType.GPU_Device)
 
-    # Lists, not sets: the connector numbering follows this order.
     boundary_in = [edge for node in region for edge in state.in_edges(node) if edge.src not in region]
     boundary_out = [edge for node in region for edge in state.out_edges(node) if edge.dst not in region]
     route_through(state, boundary_in, map_entry, "REGION_IN")
     route_through(state, boundary_out, map_exit, "REGION_OUT")
 
-    # A root or leaf no rewired edge reaches would sit outside the scope while its neighbors are inside.
     for node in region:
         if state.in_degree(node) == 0:
             state.add_nedge(map_entry, node, Memlet())
@@ -115,10 +113,8 @@ def wrap_in_size1_map(state: SDFGState, region: OrderedSet[nodes.Node]) -> tuple
 
 
 def route_through(state: SDFGState, edges: list[MultiConnectorEdge], scope_node: nodes.Node, prefix: str) -> None:
-    """Route each edge crossing into or out of a new scope through ``scope_node``'s connectors.
-
-    An empty memlet only orders, so it takes no connector.
-    """
+    """Routes each edge crossing into or out of a new scope through ``scope_node``; an empty memlet takes no
+    connector."""
     index = 0
     for edge in edges:
         state.remove_edge(edge)
@@ -146,10 +142,7 @@ def insert_access_between_adjacent_maps(state: SDFGState, map_exit: nodes.MapExi
 
 
 def forward_input_only_map_data(state: SDFGState, map_entry: nodes.MapEntry, map_exit: nodes.MapExit) -> None:
-    """Route the last in-map access of each input that is not an output through the exit.
-
-    Otherwise DaCe labels such an input as constant, which it is not once the wrapper writes it.
-    """
+    """Routes the last in-map access of each input that is not an output through the exit."""
     input_memlets = [edge.data for edge in state.in_edges(map_entry) if not edge.data.is_empty()]
     written = OrderedSet(edge.data.data for edge in state.out_edges(map_exit) if not edge.data.is_empty())
     input_only = OrderedSet(memlet.data for memlet in input_memlets if memlet.data not in written)

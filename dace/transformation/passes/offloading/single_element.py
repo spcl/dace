@@ -23,7 +23,6 @@ def retype_single_elements(sdfg: SDFG, exceptions: OrderedSet[str]) -> OrderedSe
         for name, desc in sdfg.arrays.items()
         if isinstance(desc, data.Scalar) and name in gpu_written and name not in exceptions
     )
-    # ``__return`` stays by reference: the caller reads the result back through it.
     to_scalars = OrderedSet(
         name
         for name in sdfg.arrays
@@ -35,7 +34,7 @@ def retype_single_elements(sdfg: SDFG, exceptions: OrderedSet[str]) -> OrderedSe
 
     if to_arrays:
         ConvertScalarsToLengthOneArrays(recursive=True, preserve_abi=True, filter=to_arrays).apply_pass(sdfg, {})
-        for name in to_arrays:  # allocated once, not in every iteration of a busy loop
+        for name in to_arrays:
             sdfg.arrays[name].lifetime = dtypes.AllocationLifetime.SDFG
     if to_scalars:
         before = OrderedSet(sdfg.arrays)

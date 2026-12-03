@@ -20,11 +20,11 @@ Fill = tuple[SDFGState, dict[nodes.Tasklet, tuple[int, object]]]
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class FoldConstantTables(ppl.Pass):
-    """Replace each table filled once with literals (CloudSC's ``imelt[0:5] = 2, 3, 4, 3, -99``) by an SDFG
-    constant, removing the fill.
+    """Replaces each table filled once with literals (``imelt[0:5] = 2, 3, 4, 3, -99``) by an SDFG constant and
+    removes the fill.
 
-    Only a transient 1-D array qualifies whose every element is written exactly once, by an input-less tasklet
-    assigning a literal, in one state outside every loop, and that nothing else writes.
+    Supports transient 1-D arrays whose every element is written exactly once, by an input-less tasklet assigning
+    a literal, in one state outside every loop, and that nothing else writes.
     """
 
     def modifies(self) -> ppl.Modifies:

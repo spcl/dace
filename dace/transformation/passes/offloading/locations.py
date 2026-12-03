@@ -76,8 +76,7 @@ class Locations:
         elif isinstance(desc, data.Scalar):  # might be a scalar access of an array slice
             anchor = edge.dst if is_out_edge else edge.src
         elif helpers.is_unoffloadable(desc) or isinstance(desc, data.Stream) or name in sdfg.constants:
-            # No single location to decide: a structure or container array, a stream (a queue the code generator
-            # allocates where its pusher runs), a constant (declared on both sides).
+            # Structures, container arrays, streams and constants have no single location.
             return OrderedSet()
         else:
             raise RuntimeError(f"Unknown data type (not array, scalar, view or stream) on edge {edge}: {edge.data}")

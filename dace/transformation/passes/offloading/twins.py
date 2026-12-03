@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Twins: a container used on the side it does not live on is accessed, and copied, through a twin on that side."""
+"""Twins: a container used on the side it does not live on is accessed and copied through a twin on that side."""
 
 from typing import NamedTuple
 
@@ -8,12 +8,13 @@ from ordered_set import OrderedSet
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import Memlet, data, dtypes, subsets
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 
 
 def rename_interstate_reads(sdfg: SDFG, edges: list[MultiConnectorEdge]) -> None:
-    """An interstate edge is host code, so it reads a device-resident container through its host twin."""
+    """Renames the device-resident containers ``edges`` read to their host twins."""
     for edge in edges:
         for name in edge.data.used_arrays(sdfg.arrays):
             if helpers.is_array(name, sdfg) and helpers.is_array_stored_on_GPU(sdfg, name):
@@ -21,7 +22,7 @@ def rename_interstate_reads(sdfg: SDFG, edges: list[MultiConnectorEdge]) -> None
 
 
 def rename_header_reads(sdfg: SDFG, block: ControlFlowBlock, names: OrderedSet[str]) -> None:
-    """Loop bounds and conditions are host code too; the blocks inside have their own turn."""
+    """Renames the device-resident ``names`` a loop or branch header reads to their host twins."""
     block.replace_meta_accesses(
         {name: helpers.host_name(name) for name in names if helpers.is_array_stored_on_GPU(sdfg, name)}
     )
@@ -46,16 +47,14 @@ def rename_in_state(sdfg: SDFG, state: SDFGState, where: dict[str, bool]) -> Non
 
 
 def stage_views_with_their_origin(sdfg: SDFG, state: SDFGState, rename: dict[str, str]) -> None:
-    """Give a view of a staged container a twin on the same side: ``C -> C_gpu`` makes ``C_0 -> C_0_gpu``, since one
-    descriptor cannot serve a host state and a kernel (npbench mandelbrot2)."""
+    """Gives a view of a staged container a twin on the same side: ``C -> C_gpu`` makes ``C_0 -> C_0_gpu``."""
     for access in state.data_nodes():
         name = access.data
         if name in rename or name not in sdfg.arrays or not isinstance(sdfg.arrays[name], data.View):
             continue
-        origin = helpers.view_origin(state, access)
+        origin = sdutil.get_last_view_node(state, access)
         if origin is None or origin.data not in rename:
             continue
-        # Read off the name: the staged container is only registered by the copies.
         to_gpu = rename[origin.data] == helpers.gpu_name(origin.data)
         twin = helpers.gpu_name(name) if to_gpu else helpers.host_name(name)
         if twin not in sdfg.arrays:
@@ -72,8 +71,7 @@ def stage_views_with_their_origin(sdfg: SDFG, state: SDFGState, rename: dict[str
 
 
 def place_views(sdfg: SDFG) -> None:
-    """A view lives where the container it aliases lives (npbench mlp, correlation), except in a kernel, where it is
-    a register: codegen mishandles ``GPU_Global`` there."""
+    """Stores a view where the container it aliases lives, or in a register inside a kernel."""
     for state in sdfg.states():
         scopes = state.scope_dict()
         for node in state.data_nodes():
@@ -84,7 +82,7 @@ def place_views(sdfg: SDFG) -> None:
             if isinstance(parent, nodes.MapEntry) and parent.schedule in dtypes.GPU_SCHEDULES:
                 desc.storage = dtypes.StorageType.Register
                 continue
-            origin = helpers.view_origin(state, node)
+            origin = sdutil.get_last_view_node(state, node)
             if origin is not None:
                 desc.storage = sdfg.arrays[origin.data].storage
 
@@ -101,11 +99,9 @@ def insert_copy_state(
 
     for name in names:
         twin = helpers.twin_name(sdfg, name)
-        # Leaving the home fills the twin; coming back restores the home.
         src, dst = (name, twin) if helpers.is_array_stored_on_GPU(sdfg, name) != to_gpu else (twin, name)
         if twin not in sdfg.arrays:
             register_twin(sdfg, twin, name)
-        # A view has no storage: each side re-derives it from its container, whose copy is here.
         if isinstance(sdfg.arrays[name], data.View):
             continue
         state.add_edge(
@@ -124,7 +120,7 @@ def insert_copy_state(
 def register_twin(sdfg: SDFG, twin: str, home: str) -> None:
     """Declare ``twin``, the copy of ``home`` on the other side."""
     on_device = helpers.is_array_stored_on_GPU(sdfg, home)
-    desc = sdfg.arrays[home].clone()  # same layout: a kernel or nested SDFG reads either through the same strides
+    desc = sdfg.arrays[home].clone()
     desc.storage = dtypes.StorageType.Default if on_device else dtypes.StorageType.GPU_Global
     desc.transient = True
     sdfg.add_datadesc(twin, desc)
@@ -141,11 +137,10 @@ class Copy(NamedTuple):
 
 
 class CopyPlan:
-    """The copies of one SDFG, decided before any state exists.
+    """The copies of one SDFG, planned before any copy state exists.
 
-    A copy toward a container's home only carries writes of its twin, so it is dropped when nothing writes the
-    twin. A container neither side writes keeps its entry value, so its twin is filled once at the program's entry
-    instead of wherever the copy was planned.
+    Drops a copy toward a container's home when nothing writes its twin. Fills the twin of a container neither
+    side writes once, at the SDFG's entry.
     """
 
     __slots__ = ("copies", "sdfg", "skip_copy_in")

@@ -6,12 +6,13 @@ from collections.abc import Callable, Container, Iterable
 from ordered_set import OrderedSet
 
 from dace import data, dtypes, subsets, symbolic, utils
+from dace.libraries.standard import nodes as stdnodes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import scope as sdscope
+from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import Edge
-from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
-from dace.sdfg.utils import get_view_node
 
 #: Connectors the Python frontend wires to ``__pystate`` around a callback, to block reordering.
 PYSTATE_CONNECTORS = frozenset({"__istate", "__ostate"})
@@ -71,12 +72,9 @@ def is_device_work(node: nodes.Node) -> bool:
 
 def is_device_wide_libnode(node: nodes.Node) -> bool:
     """A library node with a chosen expansion that host code issues, so no kernel can contain it."""
-    from dace.libraries.standard.nodes.copy import CopyLibraryNode  # Avoid import loop
-    from dace.libraries.standard.nodes.fill import FillLibraryNode  # Avoid import loop
-
     return (
         isinstance(node, nodes.LibraryNode)
-        and not isinstance(node, (CopyLibraryNode, FillLibraryNode))
+        and not isinstance(node, (stdnodes.CopyLibraryNode, stdnodes.FillLibraryNode))
         and node.implementation is not None
         and node.implementation not in IN_KERNEL_IMPLEMENTATIONS
     )
@@ -133,7 +131,7 @@ def is_read(sdfg: SDFG, name: str, outside_kernels: bool = False) -> bool:
             if any(
                 node.data == name
                 and state.out_degree(node) > 0
-                and not (outside_kernels and is_devicelevel_gpu(nested, state, node))
+                and not (outside_kernels and sdscope.is_devicelevel_gpu(nested, state, node))
                 for node in state.data_nodes()
             ):
                 return True
@@ -210,24 +208,6 @@ def enclosing_kernel(scopes: dict[nodes.Node, nodes.Node | None], node: nodes.No
     return None
 
 
-def view_origin(state: SDFGState, view: nodes.AccessNode) -> nodes.AccessNode | None:
-    """The access node a chain of views from ``view`` ends in, or None where the chain meets a non-access node or
-    loops (an access node and a view of it can refer to each other)."""
-    sdfg = state.sdfg
-    node: nodes.Node | None = view
-    seen: OrderedSet[str] = OrderedSet()
-    while (
-        isinstance(node, nodes.AccessNode)
-        and node.data in sdfg.arrays
-        and isinstance(sdfg.arrays[node.data], data.View)
-    ):
-        if node.data in seen:
-            return None
-        seen.add(node.data)
-        node = get_view_node(state, node)
-    return node if isinstance(node, nodes.AccessNode) and node.data in sdfg.arrays else None
-
-
 def get_data_used_by_access_nodes(
     sdfg: SDFG,
     state: SDFGState,
@@ -253,7 +233,7 @@ def get_data_used_by_access_nodes(
             if is_array(current.data, sdfg) or (include_scalars and isinstance(desc, data.Scalar)):
                 arrays.add(current.data)
             if isinstance(desc, data.View):
-                origin = view_origin(state, current)
+                origin = sdutil.get_last_view_node(state, current)
                 children = [] if origin is None else [origin]
             stops = not through_copies and not isinstance(desc, data.View)
         if not stops:
@@ -263,7 +243,6 @@ def get_data_used_by_access_nodes(
                 for neighbor, edge in ((edge.dst if downstream else edge.src, edge) for edge in edges)
                 if isinstance(neighbor, nodes.AccessNode) and (ordering or not edge.data.is_empty())
             ]
-        # Reversed, so they pop in order: the same visits in the same order as a recursion.
         stack.extend(reversed(children))
     return arrays
 

@@ -45,7 +45,7 @@ def _make_sdfg(node, parent_state, parent_sdfg, implementation):
     ain = state.add_read("_a")
     info = state.add_access("_info")
     if implementation == "cuSolverDn":
-        # cuSolverDn writes the info code through a device pointer; it is copied back to the host.
+        # cuSolverDn writes the info code to device memory; copy it to the host
         info_host_arr = sdfg.add_array(
             "_info_host", [1], dtype=dace.int32, transient=True, storage=dtypes.StorageType.CPU_Heap
         )
@@ -140,8 +140,7 @@ class Cholesky(dace.sdfg.nodes.LibraryNode):
         self.lower = lower
 
     def expand(self, state_or_sdfg, state_or_impl=None, **kwargs) -> str:
-        # Storage-aware auto-pick: the alphabetical default picks OpenBLAS for a GPU-resident
-        # matrix, which then writes GPU-storage ``_info`` from a CPU library and fails validation.
+        # Picks cuSolverDn for a GPU-resident matrix
         state = state_or_impl if isinstance(state_or_sdfg, dace.SDFG) else state_or_sdfg
         if self.implementation is None:
             in_edges = list(state.in_edges_by_connector(self, "_a"))
@@ -158,7 +157,6 @@ class Cholesky(dace.sdfg.nodes.LibraryNode):
         """
         :return: A two-tuple of the input and output descriptors
         """
-        # Filter on the data connector: the GPU stream pipeline attaches a non-dataflow in-edge.
         in_edges = list(state.in_edges_by_connector(self, "_a"))
         if len(in_edges) != 1:
             raise ValueError("Expected exactly one input to pcholesky")

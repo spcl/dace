@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A nested SDFG at a host level is a level of its own: its body places its data after the level around it."""
+"""A nested SDFG at a host level is placed as a level of its own, after the level around it."""
 
 from collections.abc import Iterator
 from copy import deepcopy
@@ -30,8 +30,7 @@ def prepare_body(sdfg: SDFG, state: SDFGState, nsdfg_node: nodes.NestedSDFG) -> 
 
 
 def stage_device_scalar_bindings(sdfg: SDFG, state: SDFGState, nsdfg_node: nodes.NestedSDFG) -> None:
-    """Copy a device element bound to a scalar connector the body reads on the host into a host scalar: a scalar
-    connector names one element by reference, so a host read through a device binding is invalid."""
+    """Copies a device element bound to a scalar connector that the body reads on the host into a host scalar."""
     body = nsdfg_node.sdfg
     for edge in state.in_edges(nsdfg_node):
         if (
@@ -53,7 +52,6 @@ def stage_device_scalar_bindings(sdfg: SDFG, state: SDFGState, nsdfg_node: nodes
         )
         staged = state.add_access(host_scalar)
         state.remove_edge(edge)
-        # From the edge's own source and connector: a binding through a host map stays inside the map.
         state.add_edge(edge.src, edge.src_conn, staged, None, deepcopy(edge.data))
         state.add_edge(
             staged, None, nsdfg_node, edge.dst_conn, Memlet.from_array(host_scalar, sdfg.arrays[host_scalar])
@@ -61,8 +59,7 @@ def stage_device_scalar_bindings(sdfg: SDFG, state: SDFGState, nsdfg_node: nodes
 
 
 def inherit_binding_storage(sdfg: SDFG, state: SDFGState, nsdfg_node: nodes.NestedSDFG) -> None:
-    """Give each inner array bound to a connector the storage of the outer array it binds; a scalar connector is
-    left alone, since the outer storage says nothing about where the body reads it."""
+    """Gives each inner non-scalar container bound to a connector the storage of the outer array it binds."""
     for edge in state.all_edges(nsdfg_node):
         connector = edge.dst_conn if edge.dst is nsdfg_node else edge.src_conn
         if edge.data.is_empty() or connector is None or connector not in nsdfg_node.sdfg.arrays:
