@@ -455,6 +455,35 @@ def test_a_buffer_indexed_by_a_run_time_slot_is_moved_out_of_its_tile_kernel():
     assert np.array_equal(out.get(), expected)
 
 
+@dace.program
+def or_of_all(a: dace.int64[N], out: dace.int64[1]):
+    for i in dace.map[0:N]:
+        out[0] |= a[i]
+
+
+@dace.program
+def xor_of_rows(a: dace.int64[R, 64], out: dace.int64[R]):
+    for i, j in dace.map[0:R, 0:64]:
+        out[i] ^= a[i, j]
+
+
+def test_a_bitwise_conflict_resolution_into_global_memory_is_a_bitwise_atomic():
+    """A WCR ``|=`` or ``^=`` into a global element is ``tl.atomic_or`` or ``tl.atomic_xor``: the backend refused
+    "combines into global memory by sums only". The untiled ``|=`` map also folded each program's value into its fresh
+    private accumulator, which no line had assigned (NameError '_wcr_priv_...')."""
+    import cupy
+
+    rng = np.random.default_rng(6)
+    a = rng.integers(0, 1 << 40, 1000).astype(np.int64)
+    rows = rng.integers(0, 1 << 40, (100, 64)).astype(np.int64)
+    out, row_out = cupy.zeros(1, np.int64), cupy.zeros(100, np.int64)
+    with triton_backend():
+        tile_program_sdfg(or_of_all).compile()(a=cupy.asarray(a), out=out, N=1000)
+        tile_program_sdfg(xor_of_rows).compile()(a=cupy.asarray(rows), out=row_out, R=100)
+    assert out.get()[0] == np.bitwise_or.reduce(a)
+    assert np.array_equal(row_out.get(), np.bitwise_xor.reduce(rows, axis=1))
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -471,3 +500,4 @@ if __name__ == "__main__":
     test_a_logical_and_into_a_boolean_is_decided_by_any_false_lane()
     test_a_row_reduction_into_a_global_row_sum_stores_its_one_value()
     test_a_buffer_indexed_by_a_run_time_slot_is_moved_out_of_its_tile_kernel()
+    test_a_bitwise_conflict_resolution_into_global_memory_is_a_bitwise_atomic()

@@ -458,7 +458,12 @@ class KernelEmitter(Emitter):
             return  # the body stored the window element by element
         if is_register(desc):
             target = self.element(name, desc, edge.data.subset)
-            value = edge.src_conn if edge.data.wcr is None else combined(edge.data.wcr, target, edge.src_conn)
+            # A fold into a fresh private (``_wcr_priv``) no earlier line of the kernel assigned starts it: outside a
+            # loop it runs once, so the identity it would fold into is the value itself
+            assigned = re.compile(rf"\s*{re.escape(target)} = ")
+            fresh = not self.loops and not any(assigned.match(text) for text in self.lines)
+            folds = edge.data.wcr is not None and not fresh
+            value = combined(edge.data.wcr, target, edge.src_conn) if folds else edge.src_conn
             # At the register's own type: a DSL fixes a loop-carried value's type at its first assignment
             self.line(f"{target} = {self.dialect.cast(value, desc.dtype)}")
             return

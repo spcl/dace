@@ -163,7 +163,13 @@ class Triton(Dialect):
                 return self.store(base, at, value, deciding if mask is None else f"({mask}) & {deciding}")
 
             return decide
-        function = {dtypes.ReductionType.Min: "tl.atomic_min", dtypes.ReductionType.Max: "tl.atomic_max"}.get(reduction)
+        function = {
+            dtypes.ReductionType.Min: "tl.atomic_min",
+            dtypes.ReductionType.Max: "tl.atomic_max",
+            dtypes.ReductionType.Bitwise_And: "tl.atomic_and",
+            dtypes.ReductionType.Bitwise_Or: "tl.atomic_or",
+            dtypes.ReductionType.Bitwise_Xor: "tl.atomic_xor",
+        }.get(reduction)
         if function is None:
             return super().atomic(reduction)
 
