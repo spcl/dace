@@ -450,6 +450,15 @@ class LogicalGroup:
         return ret
 
 
+def serialized_assignment(rhs: str) -> str:
+    """``rhs`` respelled through SymPy, unless it divides with ``/``: the generated C divides integers by truncation,
+    SymPy by true division, which it distributes (``(n + 255) / 256`` read back as ``int_floor(n, 256) + 0.99609375``).
+    """
+    if any(isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) for node in ast.walk(ast.parse(rhs))):
+        return rhs
+    return symbolic.symstr(symbolic.pystr_to_symbolic(rhs))
+
+
 @functools.lru_cache(maxsize=16384, typed=True)
 def assignment_rhs_symbol_names(rhs: str) -> frozenset[str]:
     """The names an interstate-edge assignment reads: a function of its text alone, which every symbol walk asks for."""
@@ -472,12 +481,8 @@ class InterstateEdge:
         # NOTE: We serialize assignments as symbolic expressions but store them as strings of CodeBlocks (mostly with
         #       language=Python). In a future version, we will modify the value type to sympy.Basic and store the
         #       assignments as symbolic expressions without specialized to/from_json functions.
-        to_json=lambda d: {k: symbolic.symstr(symbolic.pystr_to_symbolic(v)) for k, v in d.items()},
-        from_json=(
-            lambda d, *args, context=None, **kwargs: {
-                k: symbolic.symstr(symbolic.pystr_to_symbolic(v)) for k, v in d.items()
-            }
-        ),
+        to_json=lambda d: {k: serialized_assignment(v) for k, v in d.items()},
+        from_json=lambda d, *args, context=None, **kwargs: {k: serialized_assignment(v) for k, v in d.items()},
     )
     condition = CodeProperty(category="Semantics", desc="Transition condition", default=CodeBlock("1"))
     guid = Property(dtype=str, allow_none=False, category="(Debug)")
