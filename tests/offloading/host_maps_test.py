@@ -695,3 +695,35 @@ def test_a_named_host_map_whose_lane_extents_name_the_block_computes_what_the_ho
     sdfg(A=got, NB=3, NPROMA=8)
     assert np.array_equal(got, expected)
     assert (expected[0, 0], expected[0, 1], expected[1, 7], expected[2, 7]) == (0.0, 1.0, 107.0, 0.0)
+
+
+def sequential_blocks(lanes: str) -> dace.SDFG:
+    """A ``Sequential`` map over the blocks, as ``small_maps`` leaves it, around a map over ``lanes``."""
+    sdfg = dace.SDFG(f"sequential_blocks_{len(lanes)}")
+    sdfg.add_array("A", [NB, NPROMA], dace.float64)
+    state = sdfg.add_state()
+    blocks, blocks_exit = state.add_map("blocks", {"jb": "0:NB"}, schedule=dace.ScheduleType.Sequential)
+    inner, inner_exit = state.add_map("lanes", {"jc": lanes})
+    tasklet = state.add_tasklet("fill", {}, {"a"}, "a = 100 * jb + jc")
+    state.add_nedge(blocks, inner, dace.Memlet())
+    state.add_nedge(inner, tasklet, dace.Memlet())
+    state.add_memlet_path(
+        tasklet, inner_exit, blocks_exit, state.add_write("A"), src_conn="a", memlet=dace.Memlet("A[jb, jc]")
+    )
+    return sdfg
+
+
+def test_a_sequential_block_map_that_launches_a_kernel_stays_the_host_loop():
+    sdfg = sequential_blocks("0:NPROMA")
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert map_schedules(sdfg) == {"blocks": dace.ScheduleType.Sequential, "lanes": dace.ScheduleType.GPU_Device}
+
+
+def test_a_sequential_block_map_around_small_maps_only_is_the_kernel():
+    """Reproducer (owner's placement rule, 12-03): kept on the host it launched a three-thread kernel per block; it
+    launches nothing worth a kernel, so the whole nest is one."""
+    sdfg = sequential_blocks("0:3")
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert map_schedules(sdfg)["blocks"] == dace.ScheduleType.GPU_Device

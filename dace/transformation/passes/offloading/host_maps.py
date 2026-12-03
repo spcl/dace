@@ -13,7 +13,7 @@ from dace import dtypes, symbolic
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver, is_written
-from dace.transformation.passes.cpu_specialization.demote_level_maps import holds_maps
+from dace.symbolic_facts import is_small_extent
 from dace.transformation.passes.offloading.taskloop import is_computation, sdfg_only_launches
 
 #: What a caller may pass as ``host_maps``:
@@ -52,6 +52,19 @@ def body_extents_depend_on_entry(entry: nodes.MapEntry, scope_children: dict) ->
     return False
 
 
+def holds_kernels(state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """A map in the scope of ``entry``, nested SDFGs included, over an extent too big for one thread
+    (:func:`~dace.symbolic_facts.is_small_extent`): kept on the host, ``entry`` launches it."""
+    for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes():
+        inner = node.sdfg.all_nodes_recursive() if isinstance(node, nodes.NestedSDFG) else [(node, state)]
+        for found, parent in inner:
+            if isinstance(found, nodes.MapEntry) and not is_small_extent(
+                found.map.range.num_elements(), parent.sdfg.facts()
+            ):
+                return True
+    return False
+
+
 def only_launches(state: SDFGState, entry: nodes.MapEntry, scope_children: dict) -> bool:
     """``entry``'s scope launches work rather than doing any itself."""
     launches = False
@@ -82,7 +95,8 @@ def is_host_map(
     A map the caller NAMED is a host map whatever the structure looks like -- a caller who names a
     map has looked at the kernel and these rules have not. A map a pass made ``Sequential`` before the
     offload, around maps, is named the same way: a host loop, the maps inside it the kernels (ICON's
-    ``jb`` over its small number of blocks).
+    ``jb`` over its small number of blocks). Its own scalar work beside them runs where its data lives, on the device
+    without copies. Around small maps only it launches nothing: the whole nest is one kernel.
 
     ``auto`` adds the only other reason a map is kept on the host: a scope that launches work
     rather than doing any of its own. ``callback_names`` is ``sdfg``'s
@@ -91,7 +105,7 @@ def is_host_map(
     named = (
         entry in pinned_entries
         or entry.map.label in pinned_labels
-        or (entry.map.schedule == dtypes.ScheduleType.Sequential and holds_maps(state, entry))
+        or (entry.map.schedule == dtypes.ScheduleType.Sequential and holds_kernels(state, entry))
     )
     if named:
         return True
