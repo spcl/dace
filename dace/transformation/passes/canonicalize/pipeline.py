@@ -63,6 +63,7 @@ from dace.transformation.passes.canonicalize.forward_copy_maps import ForwardCop
 from dace.transformation.passes.canonicalize.forward_map_sum_to_element import ForwardMapSumToElement
 from dace.transformation.passes.canonicalize.forward_offset_copies import ForwardOffsetCopies
 from dace.transformation.passes.canonicalize.forward_scalar_accumulator import ForwardScalarAccumulator
+from dace.transformation.passes.canonicalize.forward_scalar_to_element import ForwardScalarToElement
 from dace.transformation.passes.canonicalize.forward_store_to_load import ForwardStoreToLoad
 from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import FuseChainedScalarReductions
 from dace.transformation.passes.canonicalize.fuse_consecutive_loops import FuseConsecutiveLoops
@@ -1155,6 +1156,8 @@ def finish() -> Stages:
         (FINISH, EqualityGuardedAxisToIndex()),
         # Before the last array clean-up: the folds above give every reader of an element its own read
         (FINISH, MergeDuplicateReads()),
+        # A reduction staged in a scalar and copied to one element writes that element (velocity's vcflmax[jb])
+        (FINISH, ForwardScalarToElement()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
     ]
     return s
