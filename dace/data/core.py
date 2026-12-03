@@ -3,7 +3,7 @@
 Core data descriptor classes.
 
 This module contains the base ``Data`` class and all core descriptor classes:
-``Scalar``, ``Array``, ``ContainerArray``, ``Stream``, ``Structure``,
+``Scalar``, ``NonMaterial``, ``Array``, ``ContainerArray``, ``Stream``, ``Structure``,
 ``View``, ``Reference``, and their subclasses.
 """
 
@@ -404,6 +404,109 @@ class Scalar(Data):
             #      'If this expression is false, please refine symbol definitions in the program.')
 
         return True
+
+
+@make_properties
+class NonMaterial(Data):
+    """Base class for descriptors that carry semantics without occupying memory.
+
+    Non-materialized containers have a scalar-like shape for dataflow analysis,
+    but zero allocation size. They are always transient and cannot be function
+    arguments.
+
+    :param dtype: Element type required by the base descriptor interface.
+    :param storage: Storage location, ignored for allocation.
+    :param location: Full storage location identifier.
+    :param lifetime: Allocation lifetime metadata.
+    :param debuginfo: Source location information.
+    """
+
+    def __init__(
+        self,
+        dtype: dtypes.typeclass | None = None,
+        storage: dtypes.StorageType = dtypes.StorageType.Default,
+        location: dict[str, str] | None = None,
+        lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Scope,
+        debuginfo: dtypes.DebugInfo | None = None,
+    ) -> None:
+        super().__init__(
+            dtype if dtype is not None else dtypes.int32, [1], True, storage, location, lifetime, debuginfo
+        )
+
+    @classmethod
+    def from_json(cls, json_obj: dict[str, Any], context: Any = None) -> "NonMaterial":
+        if json_obj["type"] != cls.__name__:
+            raise TypeError("Invalid data type")
+        ret = cls()
+        serialize.set_properties_from_json(ret, json_obj, context=context)
+        return ret
+
+    def __repr__(self) -> str:
+        return f"NonMaterial (ordering-only container, dtype={self.dtype})"
+
+    def clone(self) -> "NonMaterial":
+        return NonMaterial(self.dtype, self.storage, self.location, self.lifetime, self.debuginfo)
+
+    @property
+    def strides(self) -> list[int]:
+        return []
+
+    @property
+    def total_size(self) -> int:
+        return 0
+
+    @property
+    def offset(self) -> list[int]:
+        return [0]
+
+    @property
+    def start_offset(self) -> int:
+        return 0
+
+    @property
+    def alignment(self) -> int:
+        return 0
+
+    @property
+    def optional(self) -> bool:
+        return False
+
+    @property
+    def pool(self) -> bool:
+        return False
+
+    @property
+    def may_alias(self) -> bool:
+        return False
+
+    def sizes(self) -> None:
+        return None
+
+    def covers_range(self, rng: Any) -> bool:
+        if len(rng) != 1:
+            return False
+        rng = rng[0]
+        try:
+            if (rng[1] - rng[0]) > rng[2]:
+                return False
+        except TypeError:
+            pass
+        return True
+
+    def is_equivalent(self, other: Data, symbol_mapping: SymbolMapping | None = None) -> bool:
+        return type(self) is type(other)
+
+
+@make_properties
+class Token(NonMaterial):
+    """A non-materialized descriptor that carries one code-to-code ordering obligation.
+
+    Tokens are created by :meth:`dace.sdfg.state.SDFGState.add_dependency`. They serialize and clone as tokens rather
+    than generic non-materialized descriptors.
+    """
+
+    def clone(self) -> "Token":
+        return Token(self.dtype, self.storage, self.location, self.lifetime, self.debuginfo)
 
 
 @make_properties

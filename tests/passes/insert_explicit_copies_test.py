@@ -1280,16 +1280,24 @@ def copy_edges_remaining(sdfg: dace.SDFG) -> list:
 
 
 def lifted_copy_orders_before(sdfg: dace.SDFG, tasklet_label: str) -> bool:
-    """Whether a lifted copy has an ordering edge to the tasklet (or the scope entry that holds it)."""
+    """Whether a lifted copy structurally orders before the tasklet or its scope entry."""
     state = sdfg.start_state
     tasklet = next(n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label == tasklet_label)
     scopes = {tasklet, state.entry_node(tasklet)}
-    return any(
-        isinstance(e.src, CopyLibraryNode) and e.dst in scopes and e.data.is_empty()
-        for n in scopes
-        if n is not None
-        for e in state.in_edges(n)
-    )
+    for target in scopes:
+        if target is None:
+            continue
+        for edge in state.in_edges(target):
+            if isinstance(edge.src, CopyLibraryNode) and edge.data.is_empty():
+                return True
+            if not isinstance(edge.src, nodes.AccessNode) or not isinstance(
+                sdfg.arrays[edge.src.data], dace.data.Token
+            ):
+                continue
+            incoming = state.in_edges(edge.src)
+            if len(incoming) == 1 and isinstance(incoming[0].src, CopyLibraryNode):
+                return True
+    return False
 
 
 def test_a_copy_competing_with_another_write_is_lifted_and_ordered_before_it():

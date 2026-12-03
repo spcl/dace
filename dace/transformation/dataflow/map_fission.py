@@ -123,10 +123,14 @@ class MapFission(transformation.SingleStateTransformation):
                 for node in subset.nodes()
                 if isinstance(node, nodes.AccessNode)
                 and sdfg.arrays[node.data].transient
-                and not isinstance(sdfg.arrays[node.data], dt.View)
+                and not isinstance(sdfg.arrays[node.data], (dt.View, dt.NonMaterial))
             }
         else:
-            return {node.data for node in subset.nodes() if isinstance(node, nodes.AccessNode)}
+            return {
+                node.data
+                for node in subset.nodes()
+                if isinstance(node, nodes.AccessNode) and not isinstance(sdfg.arrays[node.data], dt.NonMaterial)
+            }
 
     @staticmethod
     def _internal_border_arrays(total_components, subgraphs):
@@ -429,8 +433,14 @@ class MapFission(transformation.SingleStateTransformation):
         border_arrays = set()
         total_components = []
         for sg in subgraphs:
-            components = self._components(sg)
             snodes = sg.nodes()
+            active_sdfg = nsdfg_node.sdfg if expr_index == 1 else sdfg
+            if any(
+                isinstance(node, nodes.AccessNode) and isinstance(active_sdfg.arrays[node.data], dt.NonMaterial)
+                for node in snodes
+            ):
+                return False
+            components = self._components(sg)
             # Test that the subgraphs have more than one computational component
             if expr_index == 0 and len(snodes) > 0 and len(components) <= 1:
                 return False
@@ -928,7 +938,10 @@ class MapFission(transformation.SingleStateTransformation):
             for edge in graph.in_edges(map_entry):
                 if edge.data.is_empty():
                     # an ordering edge carries no data: it now orders the nested SDFG that replaces the map
-                    graph.add_nedge(edge.src, nsdfg_node, dcpy(edge.data))
+                    if isinstance(edge.src, nodes.CodeNode):
+                        graph.add_dependency(edge.src, nsdfg_node)
+                    else:
+                        graph.add_nedge(edge.src, nsdfg_node, dcpy(edge.data))
                     continue
                 if not edge.dst_conn or not edge.dst_conn.startswith("IN_"):
                     continue
@@ -944,7 +957,10 @@ class MapFission(transformation.SingleStateTransformation):
 
             for edge in graph.out_edges(map_exit):
                 if edge.data.is_empty():
-                    graph.add_nedge(nsdfg_node, edge.dst, dcpy(edge.data))
+                    if isinstance(edge.dst, nodes.CodeNode):
+                        graph.add_dependency(nsdfg_node, edge.dst)
+                    else:
+                        graph.add_nedge(nsdfg_node, edge.dst, dcpy(edge.data))
                     continue
                 # Modify edge coming out of nested SDFG to include entire array
                 desc = sdfg.arrays[edge.data.data]

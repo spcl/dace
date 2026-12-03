@@ -939,6 +939,18 @@ class SDFG(ControlFlowRegion):
 
         ret.reset_cfg_list()
 
+        for state in ret.states():
+            scope = state.scope_dict()
+            for edge in list(state.edges()):
+                if (
+                    edge.data.is_empty()
+                    and isinstance(edge.src, nd.CodeNode)
+                    and isinstance(edge.dst, nd.CodeNode)
+                    and scope[edge.src] == scope[edge.dst]
+                ):
+                    state.add_dependency(edge.src, edge.dst)
+                    state.remove_edge(edge)
+
         if "source_files" in json_obj:  # This will only happen on the root SDFG, once deserialization is complete
             ret.rematerialize_debuginfo_files(json_obj["source_files"])
 
@@ -1569,11 +1581,6 @@ class SDFG(ControlFlowRegion):
     @parent_nsdfg_node.setter
     def parent_nsdfg_node(self, value):
         self._parent_nsdfg_node = value
-
-    def remove_node(self, node: SDFGState):
-        if node is self._cached_start_block:
-            self._cached_start_block = None
-        return super().remove_node(node)
 
     def arrays_recursive(self, include_nested_data: bool = False):
         """Iterate over all arrays in this SDFG, including arrays within

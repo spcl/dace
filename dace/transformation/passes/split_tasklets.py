@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import copy
 
@@ -122,6 +122,8 @@ class SplitTasklets(ppl.Pass):
                         continue
                     if ie.data.data is None:
                         continue
+                    if isinstance(g.sdfg.arrays[ie.data.data], dace.data.NonMaterial):
+                        continue
                     input_types.add(g.sdfg.arrays[ie.data.data].dtype)
                 # It is complicated to split a tasklet with mixed precision input
                 # Need to bookkeep the mapping of intermediate results to precision
@@ -146,12 +148,20 @@ class SplitTasklets(ppl.Pass):
             assert isinstance(state, dace.SDFGState)
             assert isinstance(tasklet, dace.nodes.Tasklet)
             assert tasklet in state.nodes()
+            scope = state.scope_dict()
             tasklet_input_edges = state.in_edges(tasklet)
             tasklet_output_edges = state.out_edges(tasklet)
 
             tasklet_in_degree = state.in_degree(tasklet)
             tasklet_in_edges = state.in_edges(tasklet)
             tasklet_out_degree = state.out_degree(tasklet)
+            token_edges = [
+                edge
+                for edge in tasklet_input_edges + tasklet_output_edges
+                if edge.data.data is not None and isinstance(state.sdfg.arrays[edge.data.data], dace.data.NonMaterial)
+            ]
+            for edge in token_edges:
+                state.remove_edge(edge)
             state.remove_node(tasklet)
             added_tasklets = list()
             for i, ssa_statement in enumerate(ssa_statements):  # Since SSA we are going to add in a line
@@ -204,7 +214,13 @@ class SplitTasklets(ppl.Pass):
                     # but if we for example inside a map we need to add a dependency edge
                     if len(matched_in_conns) == 0 and tasklet_in_degree > 0:
                         for ie in tasklet_in_edges:
-                            state.add_edge(ie.src, None, t, None, dace.memlet.Memlet(None))
+                            if not ie.data.is_empty() and not isinstance(
+                                state.sdfg.arrays.get(ie.data.data), dace.data.NonMaterial
+                            ):
+                                if isinstance(ie.src, dace.nodes.CodeNode) and scope[ie.src] == scope[tasklet]:
+                                    state.add_dependency(ie.src, t)
+                                else:
+                                    state.add_edge(ie.src, None, t, None, dace.memlet.Memlet())
                 else:
                     # Input comes from transient accesses (each unique and needs to be added to the SDFG)
                     # or from the unused in edges
@@ -276,6 +292,24 @@ class SplitTasklets(ppl.Pass):
                         None,
                         dace.memlet.Memlet.from_array(dataname=array_name, datadesc=state.sdfg.arrays[array_name]),
                     )
+
+            for ie in tasklet_input_edges:
+                if ie.data.is_empty():
+                    if isinstance(ie.src, dace.nodes.CodeNode) and scope[ie.src] == scope[tasklet]:
+                        state.add_dependency(ie.src, added_tasklets[0])
+                    else:
+                        state.add_edge(ie.src, None, added_tasklets[0], None, dace.memlet.Memlet())
+            for oe in tasklet_output_edges:
+                if oe.data.is_empty():
+                    if isinstance(oe.dst, dace.nodes.CodeNode) and scope[oe.dst] == scope[tasklet]:
+                        state.add_dependency(added_tasklets[-1], oe.dst)
+                    else:
+                        state.add_edge(added_tasklets[-1], None, oe.dst, None, dace.memlet.Memlet())
+            for edge in token_edges:
+                if edge.src is tasklet:
+                    state.add_edge(added_tasklets[-1], None, edge.dst, None, edge.data)
+                else:
+                    state.add_edge(edge.src, None, added_tasklets[0], None, edge.data)
 
             split_access_counter += 1
 
