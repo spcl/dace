@@ -29,7 +29,7 @@ from dace.libraries.tileops.operands import (
     validate_elementwise,
 )
 from dace.libraries.tileops.ops import BINARY_OPS, PAIR_OPS
-from dace.libraries.tileops.validation import is_tile_shape, promotion_ok
+from dace.libraries.tileops.validation import edge_moves_a_tile, is_tile_shape, promotion_ok
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.tile_functions import TileFunction
@@ -168,8 +168,11 @@ class TileBinop(TileOp):
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState) -> None:
         if self.op == "pair_join":
-            # A join makes the pair tile ``(widths..., 2)`` of its two operand tiles
-            if not is_tile_shape(sdfg.arrays[required(output_edge(state, self, "_c").data.data)], (*self.widths, 2)):
+            # A join makes the pair tile ``(widths..., 2)`` of its two operand tiles, a register or a window of a
+            # larger array (one complex element ``z[i, 0:2]`` of a scalar join)
+            out = output_edge(state, self, "_c")
+            pair = (*self.widths, 2)
+            if not (is_tile_shape(sdfg.arrays[required(out.data.data)], pair) or edge_moves_a_tile(out, pair)):
                 raise NotImplementedError(f"{self.label}: a join writes a pair tile of shape {(*self.widths, 2)}")
             return
         # A comparison compares a tile operand at its own dtype and stores the ``bool`` it answers, which every numeric
