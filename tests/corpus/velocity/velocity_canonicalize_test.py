@@ -29,17 +29,19 @@ from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.config_propagation import specialize_variant
 from dace.transformation.passes.cpu_specialization.demote_level_maps import SMALL_DIMENSION_HINT
+from dace.transformation.passes.offloading.host_maps import only_launches
 from tests.corpus.velocity.velocity_pipeline_test import config, velocity_sdfg
 
 pytestmark = pytest.mark.long
 
 #: Every map of the canonical form, by the containers it writes and its dimension count, measured 2026-12-03. The
 #: five one-dimensional maps over the arrays of a whole phase are the block maps; the rest are the column kernels
-#: over ``nproma`` x ``nlev`` (or one of them). A change here is a change in what canonicalization does.
+#: over ``nproma`` x ``nlev`` (or one of them), and the fill of ``vcflmax`` the per-block CFL maximum starts from.
+#: A change here is a change in what canonicalization does.
 CANONICAL_MAPS = Counter(
     {
         (("cfl_clipping", "clip_count"), 1): 1,
-        (("cfl_clipping", "levmask", "maxvcfl", "z_w_con_c"), 1): 1,
+        (("cfl_clipping", "levmask", "vcflmax", "z_w_con_c"), 1): 1,
         (("levelmask",), 1): 1,
         (("levmask",), 1): 1,
         (("levmask", "nnr_priv_maxvcfl"), 1): 1,
@@ -53,6 +55,7 @@ CANONICAL_MAPS = Counter(
         (("p_diag_vn_ie", "z_kin_hor_e", "z_vt_ie"), 2): 1,
         (("p_diag_vt",), 2): 1,
         (("p_diag_w_concorr_c",), 2): 1,
+        (("vcflmax",), 1): 1,
         (("z_ekinh", "z_w_con_c"), 2): 1,
         (("z_v_grad_w",), 1): 1,
         (("z_v_grad_w",), 2): 1,
@@ -72,9 +75,11 @@ REDUCTIONS = 2
 #: The block maps the offload keeps on the host, each launching kernels: ``rot_vertex``, the edge phase, the
 #: ``z_v_grad_w`` phase, the cell phase and the tendency phase.
 HOST_BLOCK_MAPS = 5
-#: Kernels after the offload. Two of them are one thread each (a ``size1_wrap_region``: the per-block CFL maximum and
-#: its global maximum, host work beside kernels). No map runs sequentially inside a kernel.
-KERNELS = 25
+#: Kernels after the offload, none of them a one-thread ``size1_wrap_region``: the per-block CFL maximum folds into
+#: ``vcflmax[jb]`` from a fill over the blocks (one kernel), and the global maximum is a Reduce onto ``max_vcfl_dyn``.
+#: The CFL clipping splits into seven kernels: three over levels and cells (below) and four over levels, which hand
+#: on the per-level counts and maxima and fold them into ``vcflmax[jb]``. No map runs sequentially inside a kernel.
+KERNELS = 27
 #: The CFL clipping over ``nlev``, split at the per-level count and maximum it hands on: one kernel over levels and
 #: cells each for the clip mask and count, the clipped levels and maximum, and the clipped ``z_w_con_c``.
 CFL_KERNELS = {("cfl_clipping", "clip_count"), ("levmask", "nnr_priv_maxvcfl"), ("z_w_con_c",)}
@@ -182,6 +187,8 @@ def test_offload_keeps_the_small_block_maps_on_the_host_and_copies_only_at_entry
         assert entry.map.schedule == dtypes.ScheduleType.Sequential, entry.map.label
         assert entry.specialization_hint.startswith(SMALL_DIMENSION_HINT.split("(")[0]), entry.map.label
         assert holds_kernel(state, entry), entry.map.label
+        assert only_launches(state, entry, state.scope_children()), entry.map.label
+    assert not [entry.map.label for entry, state in maps if entry.map.label.startswith("size1_wrap_region")]
     kernels = [(entry, state) for entry, state in maps if entry.map.schedule == dtypes.ScheduleType.GPU_Device]
     assert (len(kernels), len(hosts) - len(blocks)) == (KERNELS, 0)
     wide = {writes(state, entry) for entry, state in kernels if len(entry.map.params) == 2}
