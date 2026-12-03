@@ -3116,10 +3116,10 @@ class SDFG(ControlFlowRegion):
         Examples::
 
                   # Applies MapTiling, then MapFusionVertical, followed by
-                  # GPUTransformSDFG, specifying parameters only for the
+                  # MapCollapse, specifying parameters only for the
                   # first transformation.
                   sdfg.apply_transformations(
-                    [MapTiling, MapFusionVertical, GPUTransformSDFG],
+                    [MapTiling, MapFusionVertical, MapCollapse],
                     options=[{'tile_size': 16}, {}, {}])
         """
         from dace.transformation.passes.pattern_matching import PatternMatchAndApply  # Avoid import loops
@@ -3248,45 +3248,25 @@ class SDFG(ControlFlowRegion):
             return 0
         return sum(len(v) for v in results.values())
 
-    def apply_gpu_transformations(
-        self,
-        states=None,
-        validate=True,
-        validate_all=False,
-        permissive=False,
-        sequential_innermaps=True,
-        register_transients=True,
-        simplify=True,
-        host_maps=None,
-        host_data=None,
-    ):
-        """Applies a series of transformations on the SDFG for it to
-        generate GPU code.
+    def apply_gpu_transformations(self, validate=True, simplify=True, host_maps=None):
+        """Folds constant tables with ``FoldConstantTables``, then offloads the SDFG to the accelerator with
+        ``OffloadToAccelerator``, in place.
 
-        :param sequential_innermaps: Make all internal maps Sequential.
-        :param register_transients: Make all transients inside GPU maps registers.
-        :note: It is recommended to apply redundant array removal
-               transformation after this transformation. Alternatively,
-               you can ``simplify()`` after this transformation.
-        :note: This is an in-place operation on the SDFG.
+        :param validate: validate the SDFG afterwards.
+        :param simplify: simplify the SDFG afterwards.
+        :param host_maps: labels or ``MapEntry`` nodes of maps that keep a host schedule, so the maps under them
+                          become the kernels.
         """
         # Avoiding import loops
-        from dace.transformation.interstate import GPUTransformSDFG
+        from dace.transformation import pass_pipeline as ppl
+        from dace.transformation.passes.offloading import OffloadToAccelerator, fold_constant_tables
 
-        self.apply_transformations(
-            GPUTransformSDFG,
-            options=dict(
-                sequential_innermaps=sequential_innermaps,
-                register_trans=register_transients,
-                simplify=simplify,
-                host_maps=host_maps,
-                host_data=host_data,
-            ),
-            validate=validate,
-            validate_all=validate_all,
-            permissive=permissive,
-            states=states,
-        )
+        fold_constant_tables(self, host_maps)
+        ppl.Pipeline([OffloadToAccelerator(host_maps=host_maps)]).apply_pass(self, {})
+        if simplify:
+            self.simplify()
+        if validate:
+            self.validate()
 
     def expand_library_nodes(self, recursive=True):
         """
