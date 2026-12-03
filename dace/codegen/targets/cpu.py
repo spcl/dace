@@ -4865,6 +4865,14 @@ class CPUCodeGen(TargetCodeGenerator):
             # Under a team (``omp for``) a held local would be thread-private, which ``reduction`` rejects
             if omp_reductions and not range_private and not in_persistent:
                 omp_reductions, held_reductions = self.one_element_reductions(sdfg, state_dfg, node, omp_reductions)
+            # Under a team the clause takes only a variable the compiler sees shared: a scalar an outlined body binds
+            # by reference (``double& x``) clang refuses ("reduction variable must be shared"), so it stays atomic
+            if in_persistent and sdfg.parent_nsdfg_node is not None:
+                omp_reductions = [
+                    r
+                    for r in omp_reductions
+                    if "[" in r[1] or not isinstance(sdfg.arrays[r[2]], data.Scalar) or sdfg.arrays[r[2]].transient
+                ]
             if omp_reductions:
                 declares = []
                 aliases = (
