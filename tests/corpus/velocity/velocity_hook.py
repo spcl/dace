@@ -12,7 +12,7 @@ import os
 from dace import dtypes
 from dace.sdfg import SDFG, nodes
 from dace.transformation.passes.config_propagation import specialize_variant
-from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.offloading import OffloadToAccelerator, fold_constant_tables
 
 
 def block_maps(sdfg: SDFG) -> list[nodes.MapEntry]:
@@ -46,6 +46,7 @@ def pipeline(sdfg: SDFG, values: dict, device: str) -> None:
     print(f"VT_PIPELINE maps={num_maps(sdfg)} loops={num_loops(sdfg)}", flush=True)
     if device == "gpu":
         hosts = block_maps(sdfg)
+        fold_constant_tables(sdfg, hosts)
         OffloadToAccelerator(host_maps=hosts).apply_pass(sdfg, {})
         print(f"VT_GPU host_maps={len(hosts)} kernels={kernels(sdfg)}", flush=True)
 

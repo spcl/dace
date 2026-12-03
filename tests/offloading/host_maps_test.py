@@ -81,6 +81,7 @@ def test_without_host_maps_the_outer_map_is_the_kernel():
     """
     sdfg = zekinh_sdfg()
     outer = outer_map_label(sdfg)
+    assert not host_maps(sdfg, None) and not host_maps(sdfg, [])
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
 
     schedules = map_schedules(sdfg)
@@ -90,11 +91,15 @@ def test_without_host_maps_the_outer_map_is_the_kernel():
     assert all(s == dace.ScheduleType.Sequential for s in inner), schedules
 
 
-def test_a_named_host_map_keeps_the_host_and_its_body_becomes_the_kernel():
+@pytest.mark.parametrize("by_node", [False, True], ids=["label", "map_entry"])
+def test_a_named_host_map_keeps_the_host_and_its_body_becomes_the_kernel(by_node: bool):
     """The ICON shape: ``jb`` launches, so it stays host and ``jk``/``jc`` become the kernels."""
     sdfg = zekinh_sdfg()
     outer = outer_map_label(sdfg)
-    ppl.Pipeline([OffloadToAccelerator(host_maps=[outer])]).apply_pass(sdfg, {})
+    entry = next(
+        n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and n.map.label == outer
+    )
+    ppl.Pipeline([OffloadToAccelerator(host_maps=[entry if by_node else outer])]).apply_pass(sdfg, {})
 
     schedules = map_schedules(sdfg)
     assert schedules[outer] != dace.ScheduleType.GPU_Device, schedules
@@ -115,62 +120,20 @@ def test_a_map_entry_object_pins_the_same_map_as_its_label():
     assert map_schedules(by_label) == map_schedules(by_node)
 
 
-def test_auto_finds_the_launching_map_that_the_default_offloads():
-    """``host_maps=True`` derives the same answer the ICON shape has to be given by hand."""
-    sdfg = zekinh_sdfg()
-    outer = outer_map_label(sdfg)
-    ppl.Pipeline([OffloadToAccelerator(host_maps=True)]).apply_pass(sdfg, {})
-
-    schedules = map_schedules(sdfg)
-    assert schedules[outer] != dace.ScheduleType.GPU_Device, schedules
-    inner = [s for label, s in schedules.items() if label != outer]
-    assert inner and all(s == dace.ScheduleType.GPU_Device for s in inner), schedules
-
-
-def test_auto_declines_a_map_that_does_its_own_work():
-    """The negative control: a parent map that COMPUTES is not a launcher, so auto leaves it alone.
-
-    Without this, ``test_auto_finds_...`` would also pass an implementation that called every outer
-    map a host map.
-    """
-
-    @dace.program
-    def computes_at_the_top(A: dace.float64[16, 8], B: dace.float64[16, 8]):
-        for i in dace.map[0:16]:
-            A[i, 0] = A[i, 0] + 1.0  # real work in the outer scope, not a launch
-            for j in dace.map[0:8]:
-                B[i, j] = A[i, j] * 2.0
-
-    sdfg = computes_at_the_top.to_sdfg(simplify=False)
-    outer = next(
-        n.map.label
-        for n, p in sdfg.all_nodes_recursive()
-        if isinstance(n, nodes.MapEntry) and p.entry_node(n) is None and "i" in n.map.params
-    )
-    assert host_maps(sdfg, True) == host_maps(sdfg, None), "a computing map is not auto-detected"
-
-    ppl.Pipeline([OffloadToAccelerator(host_maps=True)]).apply_pass(sdfg, {})
-    assert map_schedules(sdfg)[outer] == dace.ScheduleType.GPU_Device
-
-
 def test_the_spellings_that_name_no_host_maps_agree() -> None:
-    """``False`` is the default and runs no heuristics; ``None`` and ``[]`` say the same thing.
-
-    ``[]`` matters on its own: a caller that computes the list and finds it empty must get "none",
-    not "derive them for me".
-    """
+    """``None`` (the default) and ``[]`` name no host maps."""
     sdfg = zekinh_sdfg()
-    for spec in (False, None, []):
+    for spec in (None, []):
         assert not host_maps(sdfg, spec), f"{spec!r} must name no host maps"
-    assert host_maps(sdfg, True), "True runs the heuristics"
 
 
 def test_host_maps_rejects_anything_that_is_not_a_label_or_a_map():
     sdfg = zekinh_sdfg()
     with pytest.raises(TypeError, match="map labels or MapEntry nodes"):
         host_maps(sdfg, [object()])
-    with pytest.raises(TypeError, match="None, a bool or a list"):
-        host_maps(sdfg, "nblks")
+    for spec in ("nblks", True, False):
+        with pytest.raises(TypeError, match="map labels or MapEntry nodes"):
+            host_maps(sdfg, spec)
 
 
 def test_apply_gpu_transformations_forwards_host_maps() -> None:
@@ -281,7 +244,7 @@ def test_a_sequential_scan_in_a_loop_region_is_not_offloaded():
     seed = init.add_tasklet("seed", {}, {"c"}, "c = 0.0")
     init.add_edge(seed, "c", init.add_write("carry"), None, dace.Memlet("carry[0]"))
 
-    loop = dace.sdfg.state.LoopRegion("scan", "k < 16", "k", "k = 0", "k = k + 1")
+    loop = LoopRegion("scan", "k < 16", "k", "k = 0", "k = k + 1")
     sdfg.add_node(loop)
     sdfg.add_edge(init, loop, dace.InterstateEdge())
     body = loop.add_state("scan_compute", is_start_block=True)
@@ -677,13 +640,6 @@ def test_a_named_host_map_whose_lane_extents_name_the_block_launches_them():
     OffloadToAccelerator(host_maps=["blocks"]).apply_pass(sdfg, {})
     sdfg.validate()
     assert map_schedules(sdfg) == {"blocks": dace.ScheduleType.Sequential, "lanes": dace.ScheduleType.GPU_Device}
-
-
-def test_auto_keeps_a_block_map_whose_lane_extents_name_the_block_as_the_kernel():
-    """Derived host maps still refuse it: a launch per iteration of a shrinking kernel (cholesky) is a loss."""
-    sdfg = blocks_with_partial_ends()
-    OffloadToAccelerator(host_maps=True).apply_pass(sdfg, {})
-    assert map_schedules(sdfg) == {"blocks": dace.ScheduleType.GPU_Device, "lanes": dace.ScheduleType.Sequential}
 
 
 @pytest.mark.gpu

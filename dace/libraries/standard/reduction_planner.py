@@ -301,10 +301,7 @@ def get_reduction_schedule(
     else:
         # we are reducing a non-contiguous dimension
 
-        # One lane per output value, so a block covers a whole warp's worth of outputs: the expansion
-        # indexes both the shared-memory buffer and the reduced dimension as ``_g * warp_size + _b``,
-        # which runs past a 32-wide tile on a 64-lane (HIP) warp. The other 512 / warp_size threads of
-        # the block cooperate on each output.
+        # Each block computes warp_size output values, with 512 // warp_size threads per output value
         schedule.grid = shape[: axes[0]]  # add all leading dimensions into the grid
         grid_dim = symbolic.int_ceil(shape[contiguous_dimension], warp_size)
         schedule.grid.append(grid_dim)

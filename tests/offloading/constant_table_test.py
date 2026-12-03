@@ -9,8 +9,6 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToAccelerator
 
 N = 16
 TABLE = (1.0, 2.0, 0.5, -3.0)
@@ -61,8 +59,7 @@ def fill_then_kernel(host_read: str | None = None, scalar_entry: bool = False) -
 
 def offloaded(**options) -> dace.SDFG:
     sdfg = fill_then_kernel(**options)
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg.apply_gpu_transformations(simplify=False)
     return sdfg
 
 

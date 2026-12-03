@@ -49,6 +49,7 @@ from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import sequential_reason
+from dace.transformation.passes.fold_constant_tables import FoldConstantTables
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
     ConvertScalarsToLengthOneArrays,
@@ -171,7 +172,7 @@ class OffloadToAccelerator(ppl.Pass):
         "kernel, and the rules have not. Maps left unnamed are classified as usual.",
     )
 
-    def __init__(self, taskloop_overrides: dict[str, bool] | None = None, host_maps: HostMapSpec = False):
+    def __init__(self, taskloop_overrides: dict[str, bool] | None = None, host_maps: HostMapSpec = None):
         self.taskloop_overrides = dict(taskloop_overrides) if taskloop_overrides else {}
         self._host_maps = host_maps
         self._host_map_entries: OrderedSet[nodes.MapEntry] = OrderedSet()
@@ -3429,3 +3430,27 @@ def reenters(state: SDFGState, region: AbstractSet[nodes.Node]) -> bool:
                 return True
             frontier.append(edge.dst)
     return False
+
+
+def fold_constant_tables(sdfg: SDFG, host_maps_spec: HostMapSpec = None) -> None:
+    """Runs ``FoldConstantTables`` on ``sdfg`` and every SDFG nested at one of its host levels (top level or under a
+    host map), after ``ControlFlowRaising``. Does not descend into taskloops or pinned maps."""
+    ControlFlowRaising().apply_pass(sdfg, {})
+    host_map_entries = host_maps(sdfg, host_maps_spec)
+
+    def nested_at(children: dict, entry: nodes.MapEntry | None) -> list[nodes.NestedSDFG]:
+        found = []
+        for node in children.get(entry, ()):
+            if isinstance(node, nodes.NestedSDFG):
+                found.append(node)
+            elif isinstance(node, nodes.MapEntry) and node in host_map_entries:
+                found.extend(nested_at(children, node))
+        return found
+
+    def fold(level: SDFG) -> None:
+        FoldConstantTables().apply_pass(level, {})
+        for state in level.states():
+            for node in nested_at(state.scope_children(), None):
+                fold(node.sdfg)
+
+    fold(sdfg)

@@ -271,3 +271,6 @@ if __name__ == "__main__":
     test_an_unrolled_copy_whose_table_guard_is_false_goes_with_its_out_of_bounds_index(True)
     test_a_nested_copy_whose_guard_folds_false_is_pruned_with_its_out_of_bounds_index()
     test_a_table_guard_read_through_a_copy_tasklet_folds()
+    test_a_table_filled_once_with_literals_becomes_a_constant()
+    for options in UNFOLDED_OPTIONS:
+        test_a_table_not_filled_once_with_literals_is_left_alone(options)

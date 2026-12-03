@@ -3,10 +3,11 @@
 
 The offloading otherwise makes every top-level map a ``GPU_Device`` kernel. That is wrong for a map
 whose purpose is to LAUNCH work rather than do it -- ICON's shape, an ``nblks`` map over one nested
-SDFG of ``nproma``/``nlev`` maps -- Which maps those are is named by the caller, or derived structurally; see :func:`host_maps`.
+SDFG of ``nproma``/``nlev`` maps -- Which maps those are is named by the caller; see :func:`host_maps`.
 """
 
 import itertools
+from collections.abc import Sequence
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import dtypes, symbolic
@@ -16,21 +17,15 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.symbolic_facts import is_small_extent
 from dace.transformation.passes.offloading.taskloop import is_computation, sdfg_only_launches
 
-#: What a caller may pass as ``host_maps``:
-#:
-#: * ``False`` (the default) -- run no host-map detection at all.
-#: * ``None`` or ``[]`` -- name no host maps; the same outcome, spelled for a caller that computes
-#:   the list and finds it empty.
-#: * ``True`` -- derive them with the built-in heuristics.
-#: * a list -- exactly these maps, each given as a map label or as the ``MapEntry`` itself.
-HostMapSpec = bool | list[str | nodes.MapEntry] | None
+#: Maps that keep a host schedule: ``None`` names none, a list names each as a map label or as the ``MapEntry``.
+HostMapSpec = Sequence[str | nodes.MapEntry] | None
 
 
 def body_extents_depend_on_entry(entry: nodes.MapEntry, scope_children: dict) -> bool:
     """An inner map whose extent mentions one of ``entry``'s own parameters.
 
     Such a map kept on the host launches a different, mostly smaller kernel per iteration (polybench
-    cholesky), so the derived (``auto``) host maps refuse it. A map the caller named is kept anyway:
+    cholesky). A map the caller named is kept anyway:
     the launch reads the outer parameter as a kernel argument, and ICON's block maps over
     ``nblks`` narrow their first and last block's ``nproma`` range by the block index.
     """
@@ -84,7 +79,6 @@ def is_host_map(
     state: SDFGState,
     entry: nodes.MapEntry,
     scope_children: dict,
-    auto: bool,
     pinned_labels: OrderedSet,
     pinned_entries: OrderedSet,
     sdfg: SDFG = None,
@@ -98,8 +92,7 @@ def is_host_map(
     ``jb`` over its small number of blocks). Its own scalar work beside them runs where its data lives, on the device
     without copies. Around small maps only it launches nothing: the whole nest is one kernel.
 
-    ``auto`` adds the only other reason a map is kept on the host: a scope that launches work
-    rather than doing any of its own. ``callback_names`` is ``sdfg``'s
+    ``callback_names`` is ``sdfg``'s
     :func:`~dace.transformation.passes.offloading.offloading_helpers.callback_symbol_names`.
     """
     named = (
@@ -110,44 +103,29 @@ def is_host_map(
     if named:
         return True
     # A callback is host code whatever the shape around it: a Python callback needs the interpreter,
-    # and a GPU callback is itself a launch, so a kernel cannot issue one. Not gated on ``auto`` --
-    # a kernel around one would not run at all, which makes this a requirement rather than a
-    # preference, and no default behaviour depends on offloading one.
-    if sdfg is not None and helpers.scope_holds_callback(state, entry, scope_children, sdfg, callback_names):
-        return True
-    if not auto or body_extents_depend_on_entry(entry, scope_children):
-        return False
-    return only_launches(state, entry, scope_children)
+    # and a GPU callback is itself a launch, so a kernel cannot issue one.
+    return sdfg is not None and helpers.scope_holds_callback(state, entry, scope_children, sdfg, callback_names)
 
 
-def host_maps(sdfg: SDFG, spec: HostMapSpec = False) -> OrderedSet:
+def host_maps(sdfg: SDFG, spec: HostMapSpec = None) -> OrderedSet:
     """The map entries in ``sdfg`` that must keep a host schedule.
 
     :param sdfg: the SDFG to scan, nested SDFGs included.
-    :param spec: see :data:`HostMapSpec`. ``False`` (the default), ``None`` and ``[]`` all name no
-        host maps and run no heuristics; ``True`` derives them; a list names them outright.
+    :param spec: see :data:`HostMapSpec`.
     :return: the map entries to leave on the host, in a deterministic order.
 
     A map holding a callback is returned whatever ``spec`` says: a kernel cannot issue one, so that
     is a requirement rather than a scheduling opinion.
     """
-    auto = spec is True
-    pinned_labels: OrderedSet = OrderedSet()
-    pinned_entries: OrderedSet = OrderedSet()
-    if isinstance(spec, (list, tuple, OrderedSet)):
-        for item in spec:
-            if isinstance(item, nodes.MapEntry):
-                pinned_entries.add(item)
-            elif isinstance(item, str):
-                pinned_labels.add(item)
-            else:
-                raise TypeError(
-                    f"host_maps takes map labels or MapEntry nodes, got {item!r} of type {type(item).__name__}"
-                )
-    elif spec not in (None, True, False):
-        raise TypeError(
-            f"host_maps must be None, a bool or a list of labels / MapEntry nodes, got {type(spec).__name__}"
-        )
+    spec = [] if spec is None else spec
+    if (
+        not isinstance(spec, (Sequence, OrderedSet))
+        or isinstance(spec, str)
+        or any(not isinstance(item, (str, nodes.MapEntry)) for item in spec)
+    ):
+        raise TypeError(f"host_maps takes a list of map labels or MapEntry nodes, got {spec!r}")
+    pinned_labels = OrderedSet(item for item in spec if isinstance(item, str))
+    pinned_entries = OrderedSet(item for item in spec if isinstance(item, nodes.MapEntry))
 
     found: OrderedSet = OrderedSet()
     for nested in sdfg.all_sdfgs_recursive():
@@ -157,7 +135,7 @@ def host_maps(sdfg: SDFG, spec: HostMapSpec = False) -> OrderedSet:
             scope_children = state.scope_children()
             for node in state.nodes():
                 if isinstance(node, nodes.MapEntry) and is_host_map(
-                    state, node, scope_children, auto, pinned_labels, pinned_entries, nested, callback_names
+                    state, node, scope_children, pinned_labels, pinned_entries, nested, callback_names
                 ):
                     found.add(node)
     return found

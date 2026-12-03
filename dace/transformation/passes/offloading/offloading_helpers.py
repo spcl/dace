@@ -154,12 +154,6 @@ def sdfg_holds_callback(sdfg: SDFG) -> bool:
     return False
 
 
-def view_origin(state: SDFGState, node: nodes.AccessNode) -> str | None:
-    """The container ``node`` ultimately aliases, following a chain of views, or None."""
-    viewed = get_last_view_node(state, node)
-    return viewed.data if viewed is not None else None
-
-
 # SDFG Traversal
 
 # Get Arrays Used by Access Nodes
