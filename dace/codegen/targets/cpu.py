@@ -507,8 +507,13 @@ def block_private_target(sdfg: SDFG, state: SDFGState, scope_entry: nodes.MapEnt
     writes = [e for e in state.in_edges(state.exit_node(scope_entry)) if e.data.data == name]
     if not writes or writes[0].data.wcr is None:
         return False
-    # Folding into one element of a larger array scatters nothing: a copy would move the whole array per block
-    if desc.total_size != 1 and all(e.data.subset.num_elements() == 1 for e in writes):
+    # Folding into one element of a larger array, the same for every iteration (VT's vcflmax[jb]), scatters nothing:
+    # a copy would move the whole array per block. An element the map's parameters pick (s[j]) is a scatter
+    params = OrderedSet(scope_entry.map.params)
+    if desc.total_size != 1 and all(
+        e.data.subset.num_elements() == 1 and not params & OrderedSet(str(free) for free in e.data.subset.free_symbols)
+        for e in writes
+    ):
         return False
     redtype = operations.detect_reduction_type(writes[0].data.wcr)
     if any(e.data.wcr is None or operations.detect_reduction_type(e.data.wcr) != redtype for e in writes):
