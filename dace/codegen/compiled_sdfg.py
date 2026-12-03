@@ -247,7 +247,7 @@ class CompiledSDFG:
         self._gpu_last_error = self.get_exported_function("__dace_gpu_last_error", restype=ctypes.c_int)
         from dace.sdfg.symbol_repo import program_assumptions  # Avoid import loop
 
-        # Explicitly declared symbol facts are checked against the values of every call.
+        # Checks declared symbol facts on every call
         self._assumptions = program_assumptions(sdfg)
         self._check_assumptions = (
             lib.get_symbol(f"__dace_check_assumptions_{sdfg.name}", restype=ctypes.c_int) if self._assumptions else None
@@ -616,7 +616,7 @@ with open(r"{temp_path}", "wb") as f:
             # Call initializer function if necessary, then SDFG
             if self._initialized is False:
                 self._lib.load()
-            # Checked with the library loaded: a failed call unloads it
+            # Checks before initialization, with the library loaded
             if self._check_assumptions is not None:
                 self.raise_on_broken_assumption(initargs)
             if self._initialized is False:

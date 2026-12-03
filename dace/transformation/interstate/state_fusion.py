@@ -139,7 +139,7 @@ class StateFusion(transformation.MultiStateTransformation):
             edges_b = [e for n in group_b for e in graph_b.in_edges(n)]
             subset_b = dst_subset
 
-        # Simple all-pairs check. The states are consecutive, so what holds in the first holds in the second.
+        # Simple all-pairs check, under the facts of the first state
         facts = SymbolResolver().facts_at(graph_a)
         for ea in edges_a:
             for eb in edges_b:

@@ -16,6 +16,7 @@ from dace.sdfg import SDFG, SDFGState, dealias, nodes, propagation, utils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_repo import move_scopes
 from dace.transformation import helpers, transformation
 
 
@@ -655,6 +656,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         state.add_nodes_from(subgraph.nodes())
         for edge in subgraph.edges():
             state.add_edge(edge.src, edge.src_conn, edge.dst, edge.dst_conn, Memlet.from_memlet(edge.data))
+        move_scopes(nsdfg, sdfg)
 
         #######################################################
         # Reconnect inlined SDFG

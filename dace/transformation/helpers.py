@@ -26,6 +26,7 @@ from dace.sdfg.state import (
     ReturnBlock,
     SymbolResolver,
 )
+from dace.sdfg.symbol_repo import move_scopes
 
 
 def nest_sdfg_subgraph(sdfg: SDFG, subgraph: SubgraphView, start: SDFGState | None = None) -> SDFGState:
@@ -221,6 +222,7 @@ def nest_sdfg_subgraph(sdfg: SDFG, subgraph: SubgraphView, start: SDFGState | No
             if s in sdfg.symbols and s not in nsdfg.symbols:
                 nsdfg.add_symbol(s, sdfg.symbols[s])
         cnode = new_state.add_nested_sdfg(nsdfg, read_set, write_set, mapping)
+        move_scopes(sdfg, nsdfg)
         for s in assigned - used_elsewhere - incoming:
             if s in sdfg.symbols:
                 sdfg.remove_symbol(s)
@@ -392,8 +394,7 @@ def nest_state_subgraph(
     # Create the nested SDFG
     nsdfg = SDFG(name or "nested_" + state.label)
 
-    # Add scope symbols to the nested SDFG with their original data types, before the
-    # descriptors that name them
+    # Declares scope symbols in the nested SDFG with their types, before descriptors
     symbols_at_top = state.symbols_defined_at(top_scopenode)
     if isinstance(top_scopenode, nodes.EntryNode):
         symbols_at_top.update(top_scopenode.new_symbols(sdfg, state, symbols_at_top))
@@ -491,6 +492,7 @@ def nest_state_subgraph(
         set(output_names.values()) | output_arrays.keys(),
         bound_inside=bound_inside,
     )
+    move_scopes(sdfg, nsdfg)
 
     # Reconnect memlets to nested SDFG
     reconnected_in = set()

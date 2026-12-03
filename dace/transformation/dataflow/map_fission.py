@@ -561,7 +561,7 @@ class MapFission(transformation.SingleStateTransformation):
                     nsdfg_node.sdfg.remove_symbol(str(name))
 
         for state, subgraph in subgraphs:
-            # Where the edges are propagated out of the map: around it, or inside the nested SDFG
+            # Facts where edges are propagated: around the map, or inside the nested SDFG
             facts = (
                 SymbolResolver().facts_at(graph, map_entry)
                 if self.expr_index == 0

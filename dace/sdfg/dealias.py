@@ -1455,8 +1455,7 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     needed = {str(s) for s in sdfg.free_symbols}
     shadowed = scope_bound_names(sdfg)
     for sym_name, sym_type in symbol_types.items():
-        # Skip parent symbols that are shadowed by unrelated internal data containers, constants or the nested SDFG's
-        # own loop and map scopes
+        # Skips parent symbols shadowed by inner containers, constants, or loop and map scopes
         if sym_name not in needed or sym_name in sdfg.arrays or sym_name in sdfg.constants_prop or sym_name in shadowed:
             continue
         if sym_name not in sdfg.symbols:

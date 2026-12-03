@@ -148,8 +148,7 @@ def test_view_reused_as_iterator_is_not_written_through():
 
 
 def test_iterator_type_comes_from_the_range_as_a_whole():
-    """A literal widens an iterator only if it does not fit the default, and then to signed 64 bits: bound by bound,
-    ``-8589934592`` makes ``k`` unsigned (``k < 0`` never holds) and ``2**3``, which is ``8.0``, a double."""
+    """An iterator's type comes from all its bounds: a literal outside the default widens it to int64."""
 
     @dace.program
     def too_wide(A: dace.float64[1]):

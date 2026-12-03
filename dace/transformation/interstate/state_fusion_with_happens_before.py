@@ -279,7 +279,7 @@ class StateFusionExtended(transformation.MultiStateTransformation):
 
             # Find source/sink (data) nodes
             top1, top2 = top_level_nodes(first_state), top_level_nodes(second_state)
-            # The states are consecutive, so what holds in the first holds in the second
+            # Facts of the first state
             facts = SymbolResolver().facts_at(first_state)
             first_input = in_state_order(
                 [n for n in first_state.source_nodes() if isinstance(n, nodes.AccessNode)], first_order

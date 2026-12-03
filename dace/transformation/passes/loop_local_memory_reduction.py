@@ -288,7 +288,7 @@ class LoopLocalMemoryReduction(ppl.Pass):
             if cond in (False, sp.false):
                 cond = self._writes_precede_reads(array_name, loop)
 
-            # A symbolic condition holds only where the facts prove it
+            # Requires the facts to prove a symbolic condition
             if issymbolic(cond):
                 relation = symbolic.comparison_relation(cond)
                 cond = relation is not None and symbolic.holds(relation, facts)

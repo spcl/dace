@@ -1267,7 +1267,7 @@ def test_transposed_read_and_write_alias_only_in_one_iteration():
 
 
 def test_symbolic_step_of_unknown_sign_stays_a_loop():
-    """A map runs its range upwards, so a loop is mapped only when the facts prove the sign of its step."""
+    """LoopToMap applies only when the facts prove the sign of the step."""
     N = dace.symbol("N")
     S = dace.symbol("S")
     P = dace.symbol("P", positive=True)
@@ -1380,9 +1380,7 @@ def test_symbol_assigned_in_every_branch_before_its_read():
 
 
 def test_invariant_dimensions_do_not_make_loop_writes_independent():
-    """``tmp[0:N, 0:N]`` is a symbolic temporary of a GEMM in a loop over ``r``. Its copies can be
-    lowered before GPU privatization gives iterations disjoint slices, so this stays sequential
-    (doitgen's GPU regression)."""
+    """LoopToMap does not apply to a loop with a symbolic-size GEMM temporary."""
     from dace.libraries.blas import Gemm
 
     sdfg = dace.SDFG("loop_invariant_library_temporary")

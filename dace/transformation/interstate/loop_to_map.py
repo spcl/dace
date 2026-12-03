@@ -372,8 +372,7 @@ def symbols_assigned_before_use(loop: LoopRegion, itervar: str) -> set[str] | No
 
 
 def step_direction(step: Any, facts: symbolic.Facts) -> int | None:
-    """``1`` for a loop whose step is provably ``>= 0``, ``-1`` for one provably ``<= 0``, else None. A zero step
-    never terminates (and Python's ``range`` refuses it), so the sign alone orients the loop."""
+    """``1`` for a step provably ``>= 0``, ``-1`` for one provably ``<= 0``, else None."""
     zero = sp.Integer(0)
     if symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, zero, sp.sympify(step)), facts):
         return 1
@@ -414,7 +413,7 @@ class LoopToMap(xf.MultiStateTransformation):
 
         facts = SymbolResolver().facts_at(self.loop)
 
-        # A map runs its range upwards: a loop is mapped only when the direction of its step is known
+        # Requires a step of known sign
         if step_direction(step, facts) is None:
             return False
 
@@ -448,8 +447,7 @@ class LoopToMap(xf.MultiStateTransformation):
         for loop_state in loop_states:
             if [n for n in loop_state.data_nodes() if isinstance(n.desc(sdfg), dt.StructureView)]:
                 return False
-            # Privatizing a symbolic temporary of an expanded library call is target-dependent (its copies may be
-            # lowered before GPU privatization). Keep that case sequential until their lowering order supports it.
+            # Does not privatize symbolic-size transients of library nodes
             for edge in loop_state.edges():
                 library = edge.src if isinstance(edge.src, nodes.LibraryNode) else edge.dst
                 access = edge.dst if library is edge.src else edge.src
@@ -702,7 +700,7 @@ class LoopToMap(xf.MultiStateTransformation):
         a = sp.Wild("a", exclude=[itersym])
         b = sp.Wild("b", exclude=[itersym])
         data = mmlt.data
-        # Holds at the read and at every write: a dependence only exists if the loop runs
+        # Facts inside the loop
         facts = SymbolResolver().facts_at(self.loop)
 
         if mmlt.dynamic and mmlt.src_subset.num_elements() != 1:
@@ -921,7 +919,7 @@ class LoopToMap(xf.MultiStateTransformation):
             for s in sdfg.parent_nsdfg_node.symbol_mapping.keys():
                 if s in used and s not in cnode.symbol_mapping:
                     cnode.symbol_mapping[s] = symbolic.pystr_to_symbolic(s)
-                    # Other passes map symbols without declaring them; those get the default symbol type
+                    # Undeclared mapped symbols get the default type
                     passed_on[s] = sdfg.symbols.get(s, symbolic.DEFAULT_SYMBOL_TYPE)
                     nsdfg.add_symbol(s, passed_on[s])
         for name in read_set:
@@ -937,7 +935,7 @@ class LoopToMap(xf.MultiStateTransformation):
                 sdfg.remove_symbol(sym)
         for sym, dtype in nsymbols.items():
             nsdfg.add_symbol(sym, dtype)
-        # This SDFG now passes on what its parent maps in, so it declares it too
+        # Declares the symbols passed on from the parent
         for sym, dtype in passed_on.items():
             if sym not in sdfg.symbols:
                 sdfg.add_symbol(sym, dtype)

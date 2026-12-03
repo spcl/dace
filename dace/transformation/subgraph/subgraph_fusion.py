@@ -148,7 +148,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
             return False
 
         # 2.3 memlet feasibility
-        # The maps share their parameters and ranges, so what holds inside the first holds inside each
+        # Facts inside the first map; all maps share parameters and ranges
         facts = SymbolResolver().facts_at(graph, map_exits[0])
         # For each intermediate node, look at whether inner adjacent
         # memlets of the exiting map cover inner adjacent memlets
@@ -892,8 +892,7 @@ class SubgraphFusion(transformation.SubgraphTransformation):
             print("SubgraphFusion::Out_nodes", out_nodes)
             print("SubgraphFusion::Intermediate_nodes", intermediate_nodes)
 
-        # all maps are assumed to have the same params and range in order, so what holds inside the first holds
-        # inside each; a map's range holds only inside it
+        # All maps share params and ranges: facts inside the first hold inside each
         resolver = SymbolResolver()
         facts = resolver.facts_at(graph, map_exits[0])
         outer_facts = resolver.facts_at(graph, map_entries[0])

@@ -215,7 +215,7 @@ def run_adi(device_type: dace.dtypes.DeviceType):
         sdfg = adi_kernel.to_sdfg()
         sdfg = auto_optimize(sdfg, device_type)
         if device_type == dace.dtypes.DeviceType.CPU:
-            # ~240 tiny maps per timestep: an OpenMP team per map dominates the run on a shared node.
+            # Runs single-threaded: about 240 tiny maps per timestep
             for node, _ in sdfg.all_nodes_recursive():
                 if isinstance(node, dace.nodes.MapEntry):
                     node.map.schedule = dace.ScheduleType.Sequential

@@ -317,8 +317,7 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
             try:
                 sdfg.validate()
             except InvalidSDFGError as err:
-                # `match` is the last applied transformation. Applying it may have removed the blocks and nodes it
-                # matched, so it is named rather than printed, and its state id no longer locates anything.
+                # Names the last applied transformation; its matched nodes may be gone
                 assert match is not None
                 tcfg = sdfg.cfg_list[match.cfg_id]
                 raise InvalidSDFGError(

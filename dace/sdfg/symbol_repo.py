@@ -124,6 +124,14 @@ def interstate_bound_names(region: AbstractControlFlowRegion, own_loop: LoopRegi
     return names
 
 
+def move_scopes(source: "SDFG", target: "SDFG") -> None:
+    """Moves the scope declarations of ``source`` whose owners are in ``target`` (not in its nested SDFGs) to
+    ``target``."""
+    owners = {owner for _, owner in scope_owners(target)}
+    for owner in [owner for owner in source.symbol_repo.scopes if owner in owners]:
+        target.symbol_repo.scopes[owner] = source.symbol_repo.scopes.pop(owner)
+
+
 def integer_names(types: dict[str, dtypes.typeclass]) -> frozenset[str]:
     return frozenset(name for name, dtype in types.items() if dtype in dtypes.INTEGER_TYPES and dtype != dtypes.bool_)
 

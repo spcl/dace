@@ -34,7 +34,7 @@ class AST_translator:
         self.globalsdfg = None
         self.functions_and_subroutines = ast.functions_and_subroutines
         self.name_mapping = ast_utils.NameMap()
-        # The names a loop of the program iterates over; a loop binds its iterator, so it is never declared
+        # Loop iterator names, which are never declared as symbols
         self.loop_iterators: set[str] = set()
         self.contexts = {}
         self.views = 0

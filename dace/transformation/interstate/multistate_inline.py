@@ -11,7 +11,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_datadesc_names, replace_properties_dict
 from dace.sdfg.state import LoopRegion, ReturnBlock
-from dace.sdfg.symbol_repo import scope_bound_names
+from dace.sdfg.symbol_repo import move_scopes, scope_bound_names
 from dace.transformation import helpers, transformation
 
 
@@ -214,7 +214,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
                 if b.loop_variable is not None:
                     inner_assignments.add(b.loop_variable)
 
-        # Loop variables bind their names without declaring them as symbols
+        # Loop variables are not declared symbols
         allnames = set(outer_symbols.keys()) | set(sdfg.arrays.keys()) | outer_assignments
         assignments_to_replace = inner_assignments & (outer_assignments | allnames)
         sym_replacements: dict[str, str] = {}
@@ -290,8 +290,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         outer_state.parent_graph.add_nodes_from(nsdfg.nodes())
         for ise in nsdfg.edges():
             outer_state.parent_graph.add_edge(ise.src, ise.dst, ise.data)
-        # The loops, scope entries and interstate edges move as they are, so their declarations move with them
-        sdfg.symbol_repo.scopes.update(nsdfg.symbol_repo.scopes)
+        move_scopes(nsdfg, sdfg)
 
         #######################################################
         # Reconnect inlined SDFG

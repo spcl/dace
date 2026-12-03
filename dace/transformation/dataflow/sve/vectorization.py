@@ -158,7 +158,7 @@ class SVEVectorization(transformation.SingleStateTransformation):
         # Set the schedule
         current_map.schedule = dace.dtypes.ScheduleType.SVE_Map
 
-        # The vector length becomes part of the vector types; the SDFG declares the symbols it is written in
+        # Declares the symbols of the vector length
         for name in sorted(str(free) for free in dace.symbolic.pystr_to_symbolic(self.vec_len).free_symbols):
             if name not in sdfg.symbols:
                 sdfg.add_symbol(name, dace.symbolic.DEFAULT_SYMBOL_TYPE)

@@ -151,7 +151,7 @@ def infer_symbols_from_datadescriptor(
     if len(symbols) == 0:
         return {}
 
-    # Dimensions, strides, and offsets are integers; symbols no longer carry that assumption globally
+    # Dimensions, strides and offsets are integers
     integer_names = frozenset(str(free) for equation in equations for free in equation.free_symbols)
     integer_equations = [symbolic.with_integers(equation, integer_names) for equation in equations]
     integer_symbols = [symbolic.with_integers(sym, integer_names) for sym in symbols]
@@ -167,7 +167,7 @@ def infer_symbols_from_datadescriptor(
         raise ValueError("Cannot infer values for symbols in inference.")
 
     originals = {str(free): free for equation in equations for free in equation.free_symbols}
-    # Remove __SOLVE_ prefix; a solution still in terms of a placeholder determines no runtime value
+    # Removes the __SOLVE_ prefix; skips solutions that still name a placeholder
     return {
         str(k)[8:]: symbolic.replace_symbols(v, originals)
         for k, v in result.items()
@@ -447,7 +447,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         return eval(arg, self.global_vars, extra_constants)
 
     def descriptor_of(self, value: Any) -> Data:
-        """The descriptor of an argument; only the program's own symbols type an expression."""
+        """The descriptor of an argument. Types expressions by the program's symbols only."""
         if symbolic.issymbolic(value) and not isinstance(value, symbolic.symbol):
             symbols = {k: v.declaration.dtype for k, v in self.global_vars.items() if isinstance(v, symbolic.symbol)}
             return data.Scalar(symbolic.symtype(value, symbols))
@@ -1006,8 +1006,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         global_vars.update(gvars)
 
         argtypes = {k: v for k, v in argtypes.items() if k not in removed_args}
-        # A symbol is its name: an annotation's free symbol may be a same-named object built elsewhere (SymPy's cache
-        # hands it back), so it names a symbol the program does not declare itself and never replaces its global
+        # Free symbols of an annotation do not replace the program's globals
         for argtype in argtypes.values():
             for v in argtype.free_symbols:
                 global_vars.setdefault(v.name, v)

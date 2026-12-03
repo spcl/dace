@@ -159,8 +159,7 @@ def test_nested_conditional_in_loop_in_map():
 
 
 def test_union_around_loop_does_not_assume_it_runs():
-    """A read before a loop and the loop's reads are united where the loop may not run: ``A[1]`` stays covered when
-    ``range(2, N)`` is empty, so the bound is ``Max(1, N - 1)``, not ``N - 1``."""
+    """A read before a loop that may not run stays covered: the bound is ``Max(1, N - 1)``."""
     N = dace.symbol("N")
     M = dace.symbol("M")
 

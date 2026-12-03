@@ -239,8 +239,7 @@ def test_descriptor_sized_by_a_map_parameter_does_not_register_it():
 
 
 def test_unused_mapping_of_an_undeclared_symbol_is_only_warned_about():
-    """A nested SDFG mapping a symbol it never uses (left behind when ``MapToForLoop`` removes the dynamic range that
-    defined it) needs nothing from outside, so the outer SDFG is valid."""
+    """An unused mapping of an undeclared symbol only warns."""
     inner = dace.SDFG("unused_mapping_inner")
     inner.add_array("A", [10], dace.float64)
     inner.add_symbol("M", dace.int64)
@@ -274,7 +273,7 @@ def test_an_undeclared_shape_symbol_gets_the_default_type_and_a_warning():
 
 
 def test_an_earlier_expression_does_not_type_a_shape_symbol():
-    """SymPy's cache hands back the first ``2*N`` built, so the signature used to depend on what the process built."""
+    """A shape symbol's type comes from its declaration, not from an earlier expression."""
     first = dace.symbol("Nhist", dace.int32)
     assert 2 * first == 2 * first
     declared = dace.SDFG("declared_extent")
@@ -317,7 +316,7 @@ def test_swapping_two_names_keeps_both():
 
 
 def test_renaming_into_a_declared_name_keeps_its_declaration():
-    """A name merged into a declared one is that one: its dtype stays, and the merged name's facts are dropped."""
+    """Renaming into a declared name keeps that name's declaration and drops the renamed name's facts."""
     sdfg = dace.SDFG("registry_merge")
     sdfg.add_symbol("a", dace.int64, predicates=POSITIVE)
     sdfg.add_symbol("b", dace.int32)
@@ -366,7 +365,7 @@ def test_replacement_reserves_result_scope_names():
 
 
 def test_simplify_keeps_a_symbol_a_relation_names():
-    """No graph reads ``a``, but removing it would leave the relation naming nothing."""
+    """Simplification keeps a symbol that a declared relation names."""
     sdfg = dace.SDFG("related")
     sdfg.add_symbol("a", dace.int64)
     sdfg.add_symbol("N", dace.int64)
@@ -415,7 +414,7 @@ def strided_copy(tmp_size) -> dace.SDFG:
 
 
 def test_a_rounding_folds_once_substitution_leaves_an_integer():
-    """Both ``ceiling_div`` and a parsed ``ceiling(N/s)`` become ``N`` at ``s = 1``, as dtypes prove ``N`` an integer."""
+    """``ceiling_div`` and a parsed ``ceiling(N/s)`` fold to ``N`` at ``s = 1`` for an integer ``N``."""
     n = symbolic.symbol("N", dace.int64)
     for tmp_size in (symbolic.ceiling_div, lambda n, s: symbolic.pystr_to_symbolic("ceiling(N/s)")):
         sdfg = strided_copy(tmp_size)

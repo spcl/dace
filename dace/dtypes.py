@@ -548,7 +548,7 @@ def result_type_of(lhs, *rhs):
 
     def type_of(operand: Any) -> Any:
         if type(operand).__name__ == "symbol":
-            return operand.declaration.dtype  # A user's symbol object: the type it was declared with
+            return operand.declaration.dtype  # Declared type of a symbol object
         return operand.dtype if isinstance(operand, Data) else operand
 
     lhs, rhs = type_of(lhs), type_of(rhs)

@@ -29,7 +29,7 @@ def test_a_read_through_a_copy_without_other_subset_intersects_the_write():
 
 
 def test_an_ordering_edge_is_no_access():
-    """An empty Memlet into ``p`` only orders: it neither writes nor reads ``p``, so it cannot intersect ``p[0]``."""
+    """An empty Memlet does not intersect ``p[0]``."""
     for fusion in (StateFusion, StateFusionExtended):
         sdfg, first, second = write_then_copy_out()
         written = next(n for n in first.data_nodes() if n.data == "p")

@@ -750,15 +750,13 @@ def add_indirection_subgraph(
 
 
 def declare_program_symbol(sdfg: SDFG, declared: symbolic.symbol) -> None:
-    """Declares a symbol of the program itself (one of its globals) with what it was declared with, unless the SDFG
-    declares it already or a loop or map scope binds it."""
+    """Declares a global symbol of the program with its declaration. Skips declared and scope-bound names."""
     if declared.name not in sdfg.symbols and declared.name not in scope_bound_names(sdfg):
         sdfg.add_symbol(declared)
 
 
 def defined_type(defined: Any) -> dtypes.typeclass:
-    """The type of a name the program defines: the declaration of its own symbol object (a global or an iterator),
-    the type of a data descriptor, or the type of a declared SDFG symbol."""
+    """The type of a defined name. Supports symbol objects, data descriptors and typeclasses."""
     if isinstance(defined, symbolic.symbol):
         return defined.declaration.dtype
     if isinstance(defined, data.Data):
@@ -769,7 +767,7 @@ def defined_type(defined: Any) -> dtypes.typeclass:
 
 
 def declare_read_symbol(sdfg: SDFG, name: str, dtype: dtypes.typeclass) -> None:
-    """Declares a symbol the program reads on the SDFG, unless a loop, map or interstate edge of the SDFG binds it."""
+    """Declares a read symbol on the SDFG. Skips declared, scope-bound and edge-assigned names."""
     if name not in sdfg.symbols and name not in scope_bound_names(sdfg) and name not in interstate_bound_names(sdfg):
         sdfg.add_symbol(name, dtype)
 
@@ -825,7 +823,7 @@ class TaskletTransformer(ExtNodeTransformer):
             setattr(self, "visit_" + stmt, lambda n: _disallow_stmt(self, n))
 
     def facts(self) -> symbolic.Facts:
-        """What holds where the tasklet is being parsed."""
+        """Facts at the tasklet being parsed."""
         return self.visitor.facts()
 
     def parse_tasklet(self, tasklet_ast: TaskletType, name: str | None = None):
@@ -1150,7 +1148,7 @@ class ProgramVisitor(ExtNodeVisitor):
         # Entry point to the program
         # self.program = None
         self.sdfg = SDFG(self.name)
-        # The program's own symbols (its globals) carry their declarations; a symbol inside an expression does not
+        # Declares the program's global symbols with their declarations
         for name in sorted({str(sym) for desc in scope_arrays.values() for sym in desc.free_symbols}):
             declared = self.globals.get(name)
             if isinstance(declared, symbolic.symbol):
@@ -1184,7 +1182,7 @@ class ProgramVisitor(ExtNodeVisitor):
 
         # Tmp fix for missing state symbol propagation
         self.symbols = dict()
-        # Post-loop reads use last-value symbols instead of redeclaring loop iterators as parameters.
+        # Last-value symbols for iterators read after their loop
         self.ended_loops: dict[str, list[tuple[LoopRegion, sympy.Expr, sympy.Expr, sympy.Expr]]] = {}
         self.iterator_copies: dict[str, symbolic.symbol] = {}
 
@@ -1325,7 +1323,7 @@ class ProgramVisitor(ExtNodeVisitor):
             while nodes:
                 nodes = _views_to_data(state, nodes)
 
-        # Try to replace transients with their python-assigned names, unless a loop or map scope binds the name
+        # Renames transients to their Python names, except scope-bound names
         bound = scope_bound_names(self.sdfg)
         for pyname, arrname in self.variables.items():
             if arrname in self.sdfg.arrays and pyname not in FORBIDDEN_ARRAY_NAMES:
@@ -1355,9 +1353,7 @@ class ProgramVisitor(ExtNodeVisitor):
         return DefinedNames(self)
 
     def symbol_types(self) -> dict[str, dtypes.typeclass]:
-        """The type of every symbol name the program can read here: the SDFG's declared symbols, and the declarations
-        of the program's own symbol objects (its globals, loop and map iterators, and the names it assigns on interstate
-        edges) the SDFG does not declare."""
+        """Types of the readable symbols: SDFG symbols, then undeclared program symbol objects."""
         types = {k: v.declaration.dtype for k, v in self.defined_dict().items() if isinstance(v, symbolic.symbol)}
         types.update(self.sdfg.symbols)
         return types
@@ -1542,7 +1538,7 @@ class ProgramVisitor(ExtNodeVisitor):
         return state
 
     def facts(self) -> symbolic.Facts:
-        """What holds where the program is being parsed: the SDFG's facts and the ranges of the enclosing loops."""
+        """Facts at the current control-flow target."""
         return SymbolResolver().facts_at(self.cfg_target)
 
     def loop_never_runs(self, start: sympy.Expr, stop: sympy.Expr, step: sympy.Expr) -> bool:
@@ -2254,7 +2250,6 @@ class ProgramVisitor(ExtNodeVisitor):
         map_inputs: dict[str, Memlet] = None,
         symbols: dict[str, "dace.symbol"] = dict(),
     ):
-        # Adding dataflow leaves the facts unchanged, so one resolver serves every memlet
         resolver = SymbolResolver()
 
         # Parse map inputs (for memory-based ranges)
@@ -2600,7 +2595,7 @@ class ProgramVisitor(ExtNodeVisitor):
         elif iterator == "range":
             # Create an extra typed symbol for the loop iterate
             sym_name = indices[0]
-            # An existing Python variable is written during each iteration, not replaced by an SDFG symbol.
+            # An existing Python variable used as iterator is written each iteration
             shadowed = self.variables.pop(sym_name) if self.variables.get(sym_name) in self.sdfg.arrays else None
             variable = shadowed
             loop_var = sym_name if variable is None else self.sdfg.find_new_symbol(sym_name)
@@ -2638,7 +2633,6 @@ class ProgramVisitor(ExtNodeVisitor):
                 positive=positive,
             )
 
-            # By-name lookups also read the fresh name, and a pre-existing variable keeps typed storage.
             extra_syms = {sym_name: sym_obj, loop_var: sym_obj}
             bound_names = {str(s) for rng in ranges[0] for s in pystr_to_symbolic(rng).free_symbols}
             if variable is not None and (
@@ -2703,7 +2697,7 @@ class ProgramVisitor(ExtNodeVisitor):
                 self.ended_loops.setdefault(sym_name, []).append((loop_region, start, stop, step))
                 self.iterator_copies.pop(sym_name, None)
             else:
-                # Preserve the Python variable's value after its last iteration and when the loop never runs.
+                # Writes the last value back; keeps the old value if the loop never runs
                 self.variables.setdefault(sym_name, variable)
                 write_back = loop_region.add_state(f"{sym_name}_write_back")
                 kept = self.cfg_target.add_state_before(loop_region, f"{sym_name}_keep")
@@ -4166,7 +4160,7 @@ class ProgramVisitor(ExtNodeVisitor):
     def _eval_arg(self, arg: str | Any, constant: bool = False) -> Any:
         if not isinstance(arg, str):
             if not constant and symbolic.issymbolic(arg) and not isinstance(arg, symbolic.symbol):
-                # The callee sees an expression as a scalar typed by its symbols, which only this program types
+                # Passes an expression as a scalar typed by this program's symbols
                 return data.Scalar(symbolic.symtype(arg, self.symbol_types()))
             return arg
         if arg in self.defined:
@@ -4238,7 +4232,7 @@ class ProgramVisitor(ExtNodeVisitor):
 
             cnt = self.progress_count()
             try:
-                # A compile-time argument stays the expression it is
+                # Keeps compile-time arguments as expressions
                 fargs = tuple(self._eval_arg(arg, k in constant_args) for k, arg in posargs)
                 fkwargs = {k: self._eval_arg(arg, k in constant_args) for k, arg in kwargs}
 
@@ -4271,7 +4265,7 @@ class ProgramVisitor(ExtNodeVisitor):
                         ex.__noskipcall__ = True
                     raise ex
             finally:
-                # This call's names, iterators included, are not the callee's globals
+                # Restores the callee's globals
                 if own_globals is not None:
                     fcopy.global_vars = own_globals
 

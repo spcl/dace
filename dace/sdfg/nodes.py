@@ -973,8 +973,7 @@ class NestedSDFG(CodeNode):
             self.sdfg.validate(references, **context)
 
     def validate_assumed_facts(self, state: "dace.sdfg.SDFGState") -> None:
-        """Raises if a predicate or relation the nested SDFG assumes about its mapped symbols is not provable, under the
-        facts at this node, for the values the node maps them to."""
+        """Raises if a fact the nested SDFG declares for its mapped symbols is not provable at this node."""
         # Avoid import loop
         from dace.sdfg.state import SymbolResolver
 

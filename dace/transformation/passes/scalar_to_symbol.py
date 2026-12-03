@@ -254,7 +254,7 @@ def find_promotable_scalars(sdfg: sd.SDFG, transients_only: bool = True, integer
                         # an "attribute" call, e.g., "dace.int64". These calls
                         # are not supported currently by the SymPy-based
                         # symbolic module.
-                        # The symbols the state sees, loop variables included
+                        # Symbols defined in the state, including loop variables
                         tasklet_types = {
                             **state.defined_symbols(),
                             **{e.dst_conn: sdfg.arrays[e.data.data].dtype for e in state.in_edges(edge.src)},
@@ -695,7 +695,7 @@ def remove_scalar_reads(sdfg: sd.SDFG, array_names: dict[str, str]):
                         dst.sdfg.add_symbol(tmp_symname, sdfg.arrays[node.data].dtype)
                         dst.symbol_mapping[tmp_symname] = symname
                     elif isinstance(dst, nodes.EntryNode) and e.dst_conn and not e.dst_conn.startswith("IN_"):
-                        # Dynamic scope input: the scope reads the symbol instead, in its entry and everything inside
+                        # Dynamic scope input: replaced by the symbol in the whole scope
                         state.scope_subgraph(dst).replace_dict({e.dst_conn: symname})
                     elif isinstance(dst, (nodes.EntryNode, nodes.ExitNode)):
                         # Skip

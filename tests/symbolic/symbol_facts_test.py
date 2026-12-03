@@ -31,6 +31,11 @@ def facts_of(*relations: Relation) -> Facts:
     return Facts(relations, INTEGERS)
 
 
+ITERATOR_IN_2_TO_9 = (
+    Relation(RelationKind.LE, sympy.Integer(2), ITERATOR),
+    Relation(RelationKind.LE, ITERATOR, sympy.Integer(9)),
+)
+
 ORDER_CASES = [
     ((predicate_relation(Predicate.POSITIVE, N),), Relation(RelationKind.LE, ZERO, N - 1), Truth.TRUE),
     ((Relation(RelationKind.LT, K, N),), Relation(RelationKind.LE, K, N), Truth.TRUE),
@@ -45,12 +50,39 @@ ORDER_CASES = [
         Truth.TRUE,
     ),
     ((Relation(RelationKind.LT, K, N),), Relation(RelationKind.LE, N, K), Truth.FALSE),
+    (ITERATOR_IN_2_TO_9, Relation(RelationKind.EQ, ITERATOR, ZERO), Truth.FALSE),
+    (ITERATOR_IN_2_TO_9, Relation(RelationKind.EQ, N + 9, ITERATOR), Truth.UNKNOWN),
+    (
+        (*ITERATOR_IN_2_TO_9, predicate_relation(Predicate.POSITIVE, N)),
+        Relation(RelationKind.EQ, N + 9, ITERATOR),
+        Truth.FALSE,
+    ),
+    (ITERATOR_IN_2_TO_9, Relation(RelationKind.NE, ITERATOR, ZERO), Truth.TRUE),
+    (ITERATOR_IN_2_TO_9, Relation(RelationKind.EQ, ITERATOR, sympy.Integer(5)), Truth.UNKNOWN),
+    (
+        (Relation(RelationKind.LE, N, ITERATOR), Relation(RelationKind.LE, ITERATOR, N)),
+        Relation(RelationKind.EQ, ITERATOR, N),
+        Truth.TRUE,
+    ),
+    (
+        (Relation(RelationKind.LE, N, ITERATOR), Relation(RelationKind.LE, ITERATOR, N)),
+        Relation(RelationKind.NE, ITERATOR, N),
+        Truth.FALSE,
+    ),
 ]
 
 
 @pytest.mark.parametrize("relations, query, truth", ORDER_CASES)
 def test_order_facts_decide_order_queries(relations, query, truth):
     assert ask(query, facts_of(*relations)) is truth
+
+
+def test_ipow_of_integers_is_an_integer_and_positive_for_a_positive_base():
+    power = symbolic.ipow(N, M)
+    assert power.is_integer is None
+    assert symbolic.with_integers(power, INTEGERS).is_integer is True
+    facts = facts_of(predicate_relation(Predicate.POSITIVE, N), predicate_relation(Predicate.NONNEGATIVE, M))
+    assert ask(Relation(RelationKind.LE, ONE, power), facts) is Truth.TRUE
 
 
 def test_equality_is_proven():
@@ -96,7 +128,7 @@ def test_int_floor_of_nonnegative_is_bounded():
 
 
 def test_division_of_unknown_sign_is_not_bounded():
-    """C++ truncates where Python rounds down, so nothing is known unless the numerator is nonnegative."""
+    """A division of a numerator of unknown sign is not bounded."""
     assert (
         ask(Relation(RelationKind.LE, ZERO, cast(sympy.Expr, symbolic.int_floor(N, 2))), Facts.none()) is Truth.UNKNOWN
     )
@@ -169,7 +201,9 @@ def test_contradicting_relations_raise():
 def test_comparisons_become_relations_with_the_smaller_side_first():
     assert comparison_relation(sympy.Gt(N, K)) == Relation(RelationKind.LT, K, N)
     assert comparison_relation(sympy.Le(N, K)) == Relation(RelationKind.LE, N, K)
-    assert comparison_relation(sympy.Eq(N, K)) is None
+    assert comparison_relation(sympy.Eq(N, K)) == Relation(RelationKind.EQ, N, K)
+    assert comparison_relation(sympy.Ne(N, K)) == Relation(RelationKind.NE, N, K)
+    assert comparison_relation(sympy.And(sympy.Lt(N, K), sympy.Lt(K, M))) is None
 
 
 def test_divisibility_fact_proves_divisibility_by_a_factor():
@@ -192,8 +226,7 @@ def test_numeric_divisibility_is_decided():
 
 
 def test_simplify_keeps_names_of_its_scope():
-    """Facts of a nested SDFG relate its symbols to renamed outer ones, which have no name inside: simplifying
-    must not rewrite into them."""
+    """Simplification does not rewrite into renamed outer symbols."""
     N = symbolic.symbol("N")
     outer = sympy.Symbol("outer:N")
     facts = Facts(
@@ -235,7 +268,7 @@ def test_contradicting_nonzero_facts(relations):
 
 
 def test_division_placeholder_ignores_program_facts():
-    """An unrelated program symbol with the old placeholder's name must not make a negative minimum nonnegative."""
+    """A program symbol named like a placeholder does not affect a division proof."""
     placeholder = symbolic.symbol("__dace_division0", dtypes.int64)
     facts = facts_of(
         predicate_relation(Predicate.NONNEGATIVE, K),
@@ -263,41 +296,39 @@ def test_unrelated_facts_simplify_equally():
 
 
 def test_a_nonzero_fact_reaches_the_sympy_assumptions():
-    """``P != 0`` is what lets SymPy fold a division by ``P``; the assumptions only ever carried a sign."""
+    """A nonzero fact makes SymPy fold a division."""
     facts = Facts((predicate_relation(Predicate.NONZERO, symbolic.symbol("P")),), frozenset({"P"}))
     assert facts.assumptions("P").get("nonzero") is True
 
 
 def test_a_real_ceiling_is_bounded_for_any_sign_of_its_argument():
-    """SymPy's ``ceiling`` is exact whatever its argument's sign: ``ceiling(N/3) >= N/3`` needs no fact at all."""
+    """``ceiling(N/3) >= N/3`` holds without facts."""
     n = symbolic.symbol("N")
     assert symbolic.provably_nonnegative(sympy.ceiling(n / 3) - n / 3, Facts.none())
 
 
 def test_a_case_split_over_a_clamp_of_a_division_is_decided():
-    """``min(x, N - 1) <= max(x, 0)`` for ``x = N // 2``: the case relations hold a division, which the solver
-    cannot solve for, but the claim holds for every value of ``x`` and so for this one."""
+    """``min(x, N - 1) <= max(x, 0)`` for ``x = N // 2`` is decided by case split over a division."""
     n = symbolic.symbol("N")
     x = symbolic.int_floor(n, 2)
     assert symbolic.provably_le(sympy.Min(x, n - 1), sympy.Max(x, 0), Facts.none())
 
 
 def test_a_strided_range_counts_whole_elements_on_both_sides_of_a_copy():
-    """``src[0:N:2] -> [0:N/2]``: both sides hold ``ceiling(N/2)`` elements; a step of one returned the
-    non-integral ``N/2`` unrounded and validation reported a dimensionality mismatch."""
+    """``src[0:N:2] -> [0:N/2]`` counts ``ceiling(N/2)`` elements on both sides."""
     memlet = dace.Memlet("src[0:N:2] -> [0:N/2]")
     assert memlet.subset.num_elements() == memlet.other_subset.num_elements()
 
 
 def test_a_sum_of_quotients_divides_once():
-    """``floor(x/2 + y/2)`` printed term by term truncates twice: 0 at ``x = y = 1``, where the proof, like SymPy, has 1."""
+    """``floor(x/2 + y/2)`` divides once."""
     x, y = symbolic.symbol("x"), symbolic.symbol("y")
     assert symbolic.symstr(sympy.floor(x / 2 + y / 2), cpp_mode=True) == "(((x + y) / (2)))"
     assert symbolic.symstr(sympy.ceiling(x / 2 + y / 2), cpp_mode=True) == "(int_ceil(x + y, 2))"
 
 
 def test_a_ceiling_of_a_quotient_truncates_like_int_ceil():
-    """``ceiling(x/4)`` emits ``(x + 3) / 4``, which is 0 at ``x = -10``: above ``x/4 + 1`` unless ``x >= 0``."""
+    """``ceiling(x/4)`` is bounded like ``int_ceil``: by ``x/4 + 1`` only for ``x >= 0``."""
     x = symbolic.symbol("x", dace.int64)
     upper = symbolic.Relation(symbolic.RelationKind.LE, sympy.ceiling(x / 4), x / 4 + 1)
     assert symbolic.ask(upper, Facts.none()) is symbolic.Truth.UNKNOWN
@@ -313,7 +344,7 @@ def test_ceiling_div_takes_the_plain_integers_of_a_squeezed_range():
 
 
 def test_the_tail_of_a_strip_mined_loop_is_consistent_over_nonnegative_bounds():
-    """Two nonnegative slacks share a name; merged, ``int_floor(t - p, 8)`` folded and these facts were rejected."""
+    """Facts with two nonnegative slacks of one name are consistent."""
     t, p, k = (symbolic.symbol(name) for name in "tpk")
     facts = Facts(
         (
@@ -354,6 +385,7 @@ def test_an_unbounded_iterator_proves_nothing():
 if __name__ == "__main__":
     for case in ORDER_CASES:
         test_order_facts_decide_order_queries(*case)
+    test_ipow_of_integers_is_an_integer_and_positive_for_a_positive_base()
     test_equality_is_proven()
     test_nonzero_facts_answer_inequality()
     test_no_facts_prove_nothing()

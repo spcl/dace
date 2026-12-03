@@ -119,7 +119,7 @@ class InstrumentedDataReport:
                 self.loaded_values[item, i] = nparr
                 results.append(view)
         else:
-            # The dump saves the symbols each state defines, which include loop variables and map parameters
+            # Types symbols by the states' defined symbols, including loop and map iterators
             types = {name: dtype for state in self.sdfg.states() for name, dtype in state.defined_symbols().items()}
             if item not in types:
                 raise KeyError(f"Item {item} not found in report")

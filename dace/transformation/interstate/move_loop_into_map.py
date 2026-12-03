@@ -177,7 +177,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
 
         # nest map's content in sdfg
         map_subgraph = body.scope_subgraph(map_entry, include_entry=False, include_exit=False)
-        # The loop moves into the nested SDFG, which binds its iterator there
+        # The nested SDFG binds the iterator
         nsdfg = helpers.nest_state_subgraph(sdfg, body, map_subgraph, bound_inside={itervar})
         nested_state: SDFGState = nsdfg.sdfg.nodes()[0]
 

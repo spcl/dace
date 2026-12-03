@@ -1574,7 +1574,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             v.add_in_connector(v_connector, force=True)
 
         self._clear_scopedict_cache()
-        # A dynamic connector of a scope entry binds a name once connected
+        # Connected dynamic scope-entry connectors bind their names
         result = super().add_edge(u, u_connector, v, v_connector, memlet)
         memlet.try_initialize(self.sdfg, self, result)
         return result
@@ -2411,7 +2411,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
         path = edges if propagate_forward else reversed(edges)
         last_conn = None
-        # Adding the path leaves the facts unchanged, so one resolver propagates through every scope
+        # One resolver for the whole path
         symbols = SymbolResolver()
         # Propagate and add edges
         for i, edge in enumerate(path):
@@ -3108,7 +3108,7 @@ class AbstractControlFlowRegion(
                 block.propagate_memlets(nested_memlets, symbols)
                 sdprop._append_border_memlet_candidates(candidates, nested_memlets)
 
-        # A loop's range holds for the candidates in its body, not for the border memlets around it
+        # Loop range facts apply to the body candidates, not to the border memlets
         inside = symbols.facts_at(self)
         facts = symbols.facts_at(self.parent_graph) if isinstance(self, LoopRegion) else inside
         for direction in border_memlets:
@@ -4176,7 +4176,7 @@ class LoopRegion(ControlFlowRegion):
         :param symbols: The ``SymbolResolver`` of the ongoing propagation.
         :note: ``border_memlets`` mapping is updated in-place.
         """
-        # The range holds for the candidates in the body, not for the border memlets around the loop
+        # Loop range facts apply to the body candidates, not to the border memlets
         body_facts = symbols.facts_at(self)
         facts = symbols.facts_at(self.parent_graph)
         # Avoid cyclic import

@@ -3627,8 +3627,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
 
 
 def index_starts_at(index: sympy.Expr, begin: sympy.Expr) -> bool:
-    """Whether a grid index (of ``__DAPB*`` block and ``__DAPT*`` thread index symbols, which count up from zero)
-    provably never falls below ``begin``."""
+    """Whether a grid index never falls below ``begin``. Assumes ``__DAPB*`` and ``__DAPT*`` symbols are nonnegative."""
     names = frozenset(s.name for s in index.free_symbols if s.name.startswith(("__DAPB", "__DAPT")))
     from_zero = [symbolic.Relation(symbolic.RelationKind.LE, sympy.Integer(0), symbolic.symbol(name)) for name in names]
     return symbolic.provably_le(begin, index, symbolic.Facts(from_zero, names))

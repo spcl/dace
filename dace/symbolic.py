@@ -17,7 +17,7 @@ import sympy.printing.str
 
 from dace import dtypes
 
-# Re-exported so callers reach the facts API as ``symbolic.ask``, ``symbolic.Facts``, ...
+# Re-exports the facts API (``symbolic.ask``, ``symbolic.Facts``, ...)
 from dace.symbolic_facts import (  # noqa: F401
     Facts,
     InconsistentAssumptionsError,
@@ -88,7 +88,7 @@ else:
 
 
 class SymbolDeclaration(NamedTuple):
-    """The dtype and predicates declared by a symbol object's creator, not by a same-named object in an expression."""
+    """The dtype and predicates a symbol object was created with."""
 
     dtype: dtypes.typeclass
     predicates: frozenset[Predicate]
@@ -118,9 +118,7 @@ class symbol(sympy.Symbol):
         if dtype in (dtypes.complex64, dtypes.complex128):
             raise TypeError(f'Symbol "{name}" cannot be complex: symbols are real scalars')
 
-        # A symbol is its name: SymPy sees the same assumption on every symbol (a scalar, so real), so equal names are
-        # equal symbols everywhere. The declaration travels with this object only to ``SDFG.add_symbol``; integrality
-        # and signs come from the facts where an expression is simplified.
+        # Symbols are identified by name and only assumed real. Integrality and signs come from facts.
         self = sympy.Symbol.__xnew__(cls, name, real=True)
         self.declaration = SymbolDeclaration(
             dtype,
@@ -739,7 +737,7 @@ def is_multiple(value: SymbolicType | int, alignment: SymbolicType | int) -> boo
     if isinstance(alignment, SymExpr):
         alignment = alignment.expr
     if issymbolic(value) or issymbolic(alignment):
-        # Multiples are of integers, so the symbols are integers here
+        # Treats the symbols as integers
         return sympy.Mod(as_integers(sympy.sympify(value)), as_integers(sympy.sympify(alignment))) == 0
     return int(value) % int(alignment) == 0
 
@@ -1029,13 +1027,13 @@ def subs_reachable(expr, repl_dict: dict, keys_by_name: dict[str, list]):
     return subs_folded(expr, {key: value for key, value in repl_dict.items() if key in reachable})
 
 
-#: The names an SDFG knows to be integers while it substitutes; symbols carry no integrality of their own
+# Integer symbol names used by ``subs_folded`` during ``SDFG.replace_dict``
 substituted_integers: ContextVar[frozenset[str]] = ContextVar("substituted_integers", default=frozenset())
 
 
 def subs_folded(expr: sympy.Basic, repl_dict: dict) -> sympy.Basic:
-    """``expr.subs(repl_dict)``, dropping a ``floor`` or ``ceiling`` left around an integer (``ceiling(N/s)`` with
-    ``s = 1``), which SymPy cannot see over symbols without integrality; see :data:`substituted_integers`."""
+    """``expr.subs(repl_dict)`` that drops a ``floor`` or ``ceiling`` around an integer, using
+    :data:`substituted_integers`."""
     result = expr.subs(repl_dict)
     integers = substituted_integers.get()
     if not integers or not isinstance(result, sympy.Basic) or not result.has(sympy.floor, sympy.ceiling):
@@ -1105,8 +1103,7 @@ def sympy_numeric_fix(expr):
 
 
 def as_integers(expr: sympy.Expr) -> sympy.Expr:
-    """``expr`` over integer symbols of the same names, for operands that are integers by definition. A ``Dummy`` (a
-    proof's slack) stays distinct from every other one: two slacks share a name, not a value."""
+    """``expr`` with its symbols replaced by integer symbols of the same names. Keeps each ``Dummy`` distinct."""
     return expr.xreplace(
         {
             s: sympy.Dummy(s.name, integer=True) if isinstance(s, sympy.Dummy) else sympy.Symbol(s.name, integer=True)
@@ -1117,7 +1114,7 @@ def as_integers(expr: sympy.Expr) -> sympy.Expr:
 
 
 def integral_quotient(quotient: sympy.Expr) -> bool:
-    """Whether a quotient of integer division operands is an integer: the operands are integers by definition."""
+    """Whether a quotient of integer operands is an integer."""
     return as_integers(quotient).is_integer is True
 
 
@@ -1127,7 +1124,7 @@ def ceiling_div(numerator: sympy.Expr, step: sympy.Expr) -> sympy.Expr:
     if step == 1 and integral_quotient(numerator):
         return numerator
     quotient = numerator / step
-    # Over integer operands the ceiling folds an exact quotient and an integer part (``ceil(N - 1/2) = N``)
+    # Folds exact quotients and integer parts for integer operands
     names = {s.name: s for s in quotient.free_symbols if isinstance(s, sympy.Symbol)}
     folded = sympy.ceiling(as_integers(quotient))
     return folded.xreplace({s: names[s.name] for s in folded.free_symbols if isinstance(s, sympy.Symbol)})
@@ -1519,8 +1516,7 @@ def sympy_intdiv_fix(expr):
     processed = 1
     while processed > 0:
         processed = 0
-        # Print one division over a positive denominator, not C-truncated quotient terms. C's rounding helpers require
-        # that positive denominator, so a compound denominator of unknown sign keeps SymPy's exact rounding.
+        # Prints one division over a positive denominator; keeps SymPy rounding for denominators of unknown sign
         for rounded in nexpr.find(lambda k: isinstance(k, (sympy.floor, sympy.ceiling))):
             numerator, denominator = sympy.fraction(sympy.together(rounded.args[0]))
             if denominator != 1 and denominator.is_positive and not rounded.has(sympy.Float):
@@ -2223,7 +2219,7 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         if isinstance(node.func, ast.Name) and node.func.id == "symbol":
             if len(node.args) != 1 or not isinstance(node.args[0], ast.Name):
                 raise TypeError("symbol(...) expects its first argument to be a serialized symbol name")
-            # Legacy declarations are superseded by the SDFG repository; only the expression's name remains.
+            # Ignores legacy declarations; keeps the name only
             return self.visit(node.args[0])
 
         if isinstance(node.func, ast.Name) and node.func.id == "SymExpr":
@@ -2404,7 +2400,7 @@ def _serialize_symbolic_uncached(expr: SymbolicType | int | float | numpy.number
 
 @lru_cache(maxsize=16384, typed=True)
 def _serialize_sympy_expression(expr: sympy.Basic) -> str:
-    """Serializes a SymPy expression; a symbol prints as its bare name, so the text depends on the expression only."""
+    """Serializes a SymPy expression. Prints symbols as bare names."""
     return DaceSympySerializer().doprint(expr)
 
 
@@ -2618,7 +2614,7 @@ def fold_extrema(expr: sympy.Expr, facts: Facts) -> sympy.Expr:
     """``expr`` with every argument of a ``Min``/``Max`` that the facts prove is not the extremum dropped."""
 
     def fold(extremum: sympy.Expr) -> sympy.Expr:
-        # For a Max, an argument is dominated by one at least as large; for a Min, by one at most as large
+        # Drops a Max argument dominated by a larger one, a Min argument by a smaller one
         def dominated(arg: sympy.Expr, by: sympy.Expr) -> bool:
             return provably_le(arg, by, facts) if isinstance(extremum, sympy.Max) else provably_le(by, arg, facts)
 
@@ -2633,9 +2629,7 @@ def fold_extrema(expr: sympy.Expr, facts: Facts) -> sympy.Expr:
 
 @cached_proof
 def simplify(expr: SymbolicType, facts: Facts) -> SymbolicType:
-    """Simplifies ``expr`` under ``facts``. Each symbol a relation solves for is rewritten in nonnegative slacks
-    (``N = s + 5`` for ``N > 4``), every other symbol carries the integrality and sign the facts prove, and the result
-    is written back in the original symbols (``s = N - 5``)."""
+    """Simplifies ``expr`` under ``facts``. The result is written in the original symbols."""
     expr = fold_extrema(sympy.sympify(expr), facts)
     names = {s.name: s for s in expr.free_symbols if isinstance(s, sympy.Symbol) and not isinstance(s, sympy.Dummy)}
     solved = {str(target): value for target, value in facts.substitution.items()}
@@ -2643,8 +2637,7 @@ def simplify(expr: SymbolicType, facts: Facts) -> SymbolicType:
     plain = {s for s in rewritten.free_symbols if isinstance(s, sympy.Symbol) and not isinstance(s, sympy.Dummy)}
     assumed = {s: sympy.Symbol(s.name, **facts.assumptions(s.name)) for s in plain}
     result = sympy.simplify(rewritten.xreplace(assumed)).xreplace(facts.slacks)
-    # A renamed outer symbol (its name holds ':') or a variable of the facts has no name inside the scope: keep the
-    # expression as it was
+    # Keeps the expression if it names renamed outer symbols or fact variables
     if any(":" in s.name or isinstance(s, sympy.Dummy) for s in result.free_symbols if isinstance(s, sympy.Symbol)):
         return expr
     return result.xreplace(

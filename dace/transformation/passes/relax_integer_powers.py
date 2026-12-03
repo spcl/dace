@@ -44,7 +44,7 @@ def relaxed_exponent(exp: sympy.Expr, facts: symbolic.Facts) -> sympy.Expr | Non
 
 class PowToIpow(ast.NodeTransformer):
     """Rewrites ``base ** exp`` to ``ipow(base, exp)`` where :func:`relaxed_exponent` proves ``exp`` a non-negative
-    integer, leaving every other node as written."""
+    integer."""
 
     def __init__(self, relaxer: "PowerRelaxer", facts_of: FactsOf):
         self.relaxer, self.facts_of = relaxer, facts_of
@@ -91,9 +91,7 @@ class PowerRelaxer:
             return cast(sympy.Expr, ipow(base, result if not result.free_symbols else exp))
 
         relaxed = core.replace(sympy.Pow, to_ipow)
-        # Index arithmetic rounds a power whose exponent might be negative (the frontend sizes ``arange(R**i)`` as
-        # ``ceiling(R**i)``). An integer ``ipow`` leaves nothing to round, and a rounding left in place prints as libm
-        # ``ceil``: a double where C needs an integer bound.
+        # Drops a floor or ceiling around an integer ``ipow``
         return relaxed.replace(
             lambda node: (
                 isinstance(node, (sympy.ceiling, sympy.floor))
@@ -157,9 +155,7 @@ class PowerRelaxer:
     def visit_sdfg(self, sdfg: SDFG) -> None:
         relaxed_arrays: set[str] = set()
         self.visit_region(sdfg, relaxed_arrays)
-        # Every descriptor, not only those an access node reached: a nested SDFG's argument may have no access node
-        # of its own at this level, and left un-relaxed it no longer matches the parent's relaxed descriptor
-        # (validation compares the two structurally).
+        # Relaxes every descriptor, including those without access nodes
         for name, desc in sdfg.arrays.items():
             if name not in relaxed_arrays and isinstance(desc, data.Array):
                 relaxed_arrays.add(name)

@@ -475,7 +475,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         # Set of intermediate nodes that we have already processed.
         processed_inter_nodes: set[nodes.Node] = set()
 
-        # The producer subsets, and the consumer subsets once renamed, are written in the first Map's parameters
+        # Facts inside the first map, whose parameters the subsets use
         facts = SymbolResolver().facts_at(state, first_map_exit)
 
         # Now scan all output edges of the first exit and classify them
@@ -1274,7 +1274,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         :param sdfg: The SDFG on which we operate.
         """
         first_map_exit: nodes.MapExit = state.exit_node(first_map_entry)
-        # Every subset compared is written in the first Map's parameters
+        # Facts inside the first map, whose parameters the subsets use
         facts = SymbolResolver().facts_at(state, first_map_exit)
         second_map_exit: nodes.MapExit = state.exit_node(second_map_entry)
 

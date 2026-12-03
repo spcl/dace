@@ -197,7 +197,7 @@ class GPUPersistentKernel(SubgraphTransformation):
                 new_symbols.add(k)
                 if k in sdfg.symbols and k not in kernel_sdfg.symbols:
                     kernel_sdfg.add_symbol(k, sdfg.symbols[k])
-        # A loop iterator is bound by its loop, not an SDFG symbol
+        # Loop iterators are not SDFG symbols
         scoped = scope_bound_names(kernel_sdfg)
         for blk in subgraph_blocks:
             if isinstance(blk, AbstractControlFlowRegion):

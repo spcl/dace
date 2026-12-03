@@ -66,7 +66,7 @@ def test_step_of_unknown_sign_gives_no_range():
 
 
 def test_a_range_empty_by_the_facts_yields_facts_rather_than_a_contradiction():
-    """``j in K:N`` under ``N + 1 <= K`` never runs: the body knows less instead of raising while the map is built."""
+    """``j in K:N`` under ``N + 1 <= K`` gives facts without the range instead of raising."""
     sdfg = dace.SDFG("facts_at_empty_range")
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("K", dace.int64)
@@ -142,7 +142,7 @@ def test_unsigned_symbol_is_nonnegative():
 
 
 def test_inverted_loop_body_does_not_know_the_iterator_range():
-    """The body of an inverted loop runs before its condition is checked, so the iterator may leave the range."""
+    """The body of an inverted loop does not know the iterator range."""
     sdfg = dace.SDFG("facts_at_inverted_loop")
     sdfg.add_symbol("N", dace.int64)
     loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1", inverted=True, update_before_condition=False)
@@ -183,7 +183,7 @@ def test_loop_body_assigning_another_symbol_keeps_the_range():
 
 
 def test_nested_assignment_overrides_mapping():
-    """A mapped symbol equals the outer value on entry only: an interstate assignment replaces that value."""
+    """An interstate assignment in a nested SDFG overrides the mapped value."""
     outer = dace.SDFG("facts_at_reassigned_mapping")
     outer.add_symbol("M", dace.int64, predicates=frozenset({symbolic.Predicate.NEGATIVE}))
     inner = dace.SDFG("facts_at_reassigned_mapping_inner")
@@ -200,7 +200,7 @@ def test_nested_assignment_overrides_mapping():
 
 
 def test_renamed_extent_moves_its_fact():
-    """A dimension's fact is derived from the current descriptors, so a rename leaves nothing of the old name."""
+    """A renamed extent symbol carries its fact to the new name only."""
     sdfg = dace.SDFG("shape_fact_renamed")
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", ["N"], dace.float64)
@@ -276,7 +276,7 @@ def test_two_undefined_mappings_are_not_one_value():
 
 
 def test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact():
-    """Regression: such an assignment made every proof about its operands raise."""
+    """Assignments of comparisons or calls add no fact."""
     sdfg = dace.SDFG("non_numeric_assignment")
     sdfg.add_symbol("N", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE}))
     first = sdfg.add_state(is_start_block=True)
@@ -287,7 +287,7 @@ def test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact():
 
 
 def test_a_nested_mapping_to_a_comparison_adds_no_fact():
-    """Regression: a comparison mapped into a nested SDFG made every proof inside it raise."""
+    """A comparison mapped into a nested SDFG adds no fact."""
     outer = dace.SDFG("comparison_mapping_outer")
     outer.add_symbol("N", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE}))
     state = outer.add_state(is_start_block=True)

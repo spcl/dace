@@ -847,7 +847,7 @@ def consolidate_edges_scope(state: SDFGState, scope_node: nd.EntryNode | nd.Exit
 
     if not connectors_to_remove:
         return 0
-    # The outer side of the scope
+    # Facts outside the scope
     facts = SymbolResolver().facts_at(
         state, scope_node if isinstance(scope_node, nd.EntryNode) else state.entry_node(scope_node)
     )

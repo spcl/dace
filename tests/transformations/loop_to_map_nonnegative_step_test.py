@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A loop whose symbolic step is only known nonnegative still runs upwards: a zero step never terminates (and Python's
-``range`` refuses it), so ``n3 >= 0`` orients the map as surely as ``n3 > 0`` (TSVC ``s122``)."""
+"""LoopToMap maps a loop whose symbolic step is only known nonnegative to an ascending map."""
 
 import numpy as np
 

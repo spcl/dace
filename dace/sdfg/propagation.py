@@ -259,7 +259,7 @@ class AffineSMemlet(SeparableMemletPattern):
         if self.param is None:  # and self.constant_min is None:
             return False
 
-        # The ends of the image swap with the sign of the multiplier
+        # Swaps the ends for a negative multiplier
         self.negative = is_negative(self.multiplier, facts)
         return self.negative is not symbolic.Truth.UNKNOWN
 
@@ -372,10 +372,10 @@ class ModuloSMemlet(SeparableMemletPattern):
             return False
         params = variable_context[-1]
         self.subexpr, self.modulo = cast(tuple[sympy.Expr, sympy.Expr], dexpr.args)
-        # A modulo of the parameters only; a constant one is a constant index
+        # Requires a parameter-dependent dividend and a parameter-free modulo
         if self.modulo.has(*params) or not self.subexpr.has(*params):
             return False
-        # A positive modulo wraps into [0, modulo - 1]
+        # Positive modulo: [0, modulo - 1]
         if not symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, sympy.Integer(0), self.modulo), facts):
             return False
 
@@ -390,7 +390,7 @@ class ModuloSMemlet(SeparableMemletPattern):
     def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
         se_range = self.subpattern.propagate(array, [self.subexpr], node_range, facts)
         last = self.modulo - 1
-        # The image keeps its shape only if no index wraps
+        # Keeps the shape only if no index wraps
         if all(symbolic.provably_nonnegative(e, facts) and symbolic.provably_le(e, last, facts) for e in se_range[:2]):
             return se_range
         return (sympy.Integer(0), last, 1)
@@ -475,7 +475,7 @@ class GenericSMemlet(SeparableMemletPattern):
             # (e.g., dynamic map ranges).
             return False
 
-        # The ends of the image are the images of the ends of a range of known direction under a monotone expression
+        # Maps the range ends through a monotone expression
         if any(is_negative(r[2], facts) is symbolic.Truth.UNKNOWN for r in node_range):
             return False
         dexpr = dim_exprs[0]
@@ -532,7 +532,7 @@ class GenericSMemlet(SeparableMemletPattern):
             else:
                 rb, re = (dim_exprs, dim_exprs)
 
-            # A decreasing expression reaches its ends at the opposite ends of the range
+            # Swaps the ends for a decreasing expression
             firstindex = neg_firstindex if self.begin_trend[idx] is Trend.DECREASING else pos_firstindex
             lastindex = neg_lastindex if self.end_trend[idx] is Trend.DECREASING else pos_lastindex
             result_begin = (rb if result_begin is None else result_begin).subs(self.params[idx], firstindex)
@@ -590,7 +590,7 @@ def trend_of(expr: sympy.Expr, param: sympy.Symbol, facts: symbolic.Facts) -> Tr
             return Trend.UNKNOWN
         return FLIPPED_TREND.get(trend, trend) if sign is symbolic.Truth.TRUE else trend
     if isinstance(expr, sympy.Pow) and expr.exp.is_Integer and expr.exp > 0:
-        # An odd power is increasing everywhere, an even one only where its base is nonnegative
+        # Odd powers increase everywhere; even powers only over a nonnegative base
         if expr.exp % 2 == 1 or symbolic.provably_nonnegative(expr.base, facts):
             return trend_of(expr.base, param, facts)
     return Trend.UNKNOWN
@@ -635,8 +635,7 @@ class ConstantRangeMemlet(MemletPattern):
         if not 0 < math.prod(map(len, self.points)) <= CONSTANT_RANGE_POINTS:
             return False
 
-        # Each point is compared by value: an expression that does not evaluate to a number at the first point (e.g.
-        # an unknown function) cannot be bounded
+        # Requires every expression to evaluate to a number at the first point
         first = {p: dim[0] for p, dim in zip(self.params, node_range)}
         return all(
             sympy.sympify(
@@ -1356,7 +1355,7 @@ def _positive_step_range(start, stop, step):
 
 
 def ascending_range(start, stop, step):
-    """The range of a negative ``step`` as a positive one, from the last index it reaches: 10:1:-4 is 2:10:4.
+    """The ascending equivalent of a range with a negative ``step``, e.g. 10:1:-4 to 2:10:4.
 
     :param start: First index.
     :param stop: Last bound (inclusive).
@@ -1951,7 +1950,7 @@ def propagate_memlet(
     if isinstance(entry_node, nodes.MapEntry):
         from dace.sdfg.state import StateSubgraphView, SymbolResolver
 
-        # The memlets are united as images of the map's body, so the map runs
+        # Facts inside the map
         state = dfg_state.graph if isinstance(dfg_state, StateSubgraphView) else dfg_state
         facts = (symbols if symbols is not None else SymbolResolver()).facts_in_scope(state, entry_node)
         mapnode = entry_node.map

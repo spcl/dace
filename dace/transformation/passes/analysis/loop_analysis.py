@@ -40,10 +40,8 @@ def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
 
 
 def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "dace.SDFG") -> bool:
-    """
-    Whether the ``(start, end, step)`` of ``loop`` describe its iterator in every iteration: nothing in the loop changes
-    them, and ``end`` is an integer limit reached in the direction of ``step``.
-    """
+    """Whether ``(start, end, step)`` bound the iterator of ``loop`` in every iteration. Requires bounds the loop does
+    not write, an integer ``end``, and a condition along ``step``."""
     iterator = loop.loop_variable
     start, end, step = (sympy.sympify(bound) for bound in bounds)
     reads = {name for bound in (start, end, step) for name in symbolic.free_symbols_and_functions(bound)}

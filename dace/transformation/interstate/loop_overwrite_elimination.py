@@ -56,7 +56,7 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
         stride = loop_analysis.get_loop_stride(self.loop)
         if start is None or end is None or stride is None:
             return False
-        # The body runs exactly once afterwards, so the loop has to run
+        # Requires a loop that provably runs
         facts = SymbolResolver().facts_at(graph)
         if not any(
             symbolic.provably_nonnegative(sign * stride, facts)
@@ -169,7 +169,7 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
 
                     src_subset = copy.deepcopy(e.data.get_src_subset(e, state))
                     src_subset.replace({self.loop.loop_variable: end})
-                    # None of write_subsets should lie within the new subset; the facts hold at the read and every write
+                    # None of write_subsets may lie within the new subset
                     facts = SymbolResolver().facts_at(self.loop)
                     if any(
                         intersects(ws_ss, src_subset, facts) is not symbolic.Truth.FALSE

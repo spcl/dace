@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The loop-shaped expressions that must fold: range sizes, integer division and extrema. Symbols carry no
-assumptions of their own, so they fold from what the IR guarantees by definition, or from explicit facts."""
+"""Folding of range sizes, integer division and extrema, without facts and under facts."""
 
 import sympy
 

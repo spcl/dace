@@ -84,7 +84,7 @@ def _parse_dim_atom(das, atom):
 
 
 def counts_from_the_end(index: Any, facts: Callable[[], Facts]) -> bool:
-    """Whether a subscript is negative; a symbol's sign is a fact, not a SymPy assumption."""
+    """Whether a subscript is negative under the facts."""
     return (index < 0) == True or (issymbolic(index) and holds(Relation(RelationKind.LT, index, 0), facts()))
 
 

@@ -72,13 +72,17 @@ def predicate_relation(predicate: Predicate, expr: sympy.Expr) -> Relation:
 
 
 def comparison_relation(condition: sympy.Basic) -> Relation | None:
-    """The relation an order comparison (``<``, ``<=``, ``>``, ``>=``) states, or None for any other expression."""
+    """The relation a comparison (``<``, ``<=``, ``>``, ``>=``, ``==``, ``!=``) states, or None for any other
+    expression."""
     if isinstance(condition, (sympy.StrictLessThan, sympy.LessThan)):
         kind = RelationKind.LT if isinstance(condition, sympy.StrictLessThan) else RelationKind.LE
         return Relation(kind, cast(sympy.Expr, condition.lhs), cast(sympy.Expr, condition.rhs))
     if isinstance(condition, (sympy.StrictGreaterThan, sympy.GreaterThan)):
         kind = RelationKind.LT if isinstance(condition, sympy.StrictGreaterThan) else RelationKind.LE
         return Relation(kind, cast(sympy.Expr, condition.rhs), cast(sympy.Expr, condition.lhs))
+    if isinstance(condition, (sympy.Equality, sympy.Unequality)):
+        kind = RelationKind.EQ if isinstance(condition, sympy.Equality) else RelationKind.NE
+        return Relation(kind, cast(sympy.Expr, condition.lhs), cast(sympy.Expr, condition.rhs))
     return None
 
 
@@ -88,8 +92,7 @@ def relation_order_text(kind: RelationKind, lhs: sympy.Expr, rhs: sympy.Expr) ->
 
 
 def relation_order(relation: Relation) -> tuple[str, str, str]:
-    """The canonical sort key of a relation. Printing the sides is the cost of building ``Facts``, and every derivation
-    of a scope's facts gives the same relations again, so the text is cached."""
+    """The canonical, cached sort key of a relation."""
     return relation_order_text(relation.kind, relation.lhs, relation.rhs)
 
 
@@ -132,7 +135,6 @@ class Facts:
             except InconsistentAssumptionsError:
                 if self.fallback is None:
                     raise
-                # ``relations`` stay the key: equal facts share their proofs either way
                 self.solution = solve(self.fallback, self.integers)
         return self.solution
 
@@ -192,8 +194,7 @@ class Facts:
         return hash(self.key())
 
     def assumptions(self, name: str) -> dict[str, bool]:
-        """The SymPy assumptions the facts prove for the symbol ``name``: integrality from its dtype, and a sign, or at
-        least that it is nonzero."""
+        """SymPy assumptions the facts prove for ``name``: integrality, and a sign or nonzero."""
         assumed = {"integer": True} if name in self.integers else {"real": True}
         free, zero = sympy.Symbol(name), sympy.Integer(0)
         for kind, lhs, rhs, sign in (
@@ -257,7 +258,7 @@ def linear_slacks(difference: sympy.Expr) -> list[sympy.Dummy]:
             free
             for free in difference.free_symbols
             if isinstance(free, sympy.Dummy)
-            and free.is_nonnegative  # A slack, not the quotient of a divisibility fact
+            and free.is_nonnegative  # Excludes divisibility quotients
             and cast(sympy.Expr, difference.coeff(free)).is_number
             and (poly := difference.as_poly(free)) is not None
             and poly.degree() == 1
@@ -284,10 +285,8 @@ def linear_symbols(difference: sympy.Expr) -> list[sympy.Symbol]:
 
 
 def split_extrema(relation: Relation) -> list[Relation]:
-    """
-    An ordering whose difference ``rhs - lhs`` adds a ``Min`` (or subtracts a ``Max``) as one relation per argument,
-    since it holds exactly when it holds for every one; ``a <= Min(b, c) - 1`` is ``a <= b - 1`` and ``a <= c - 1``.
-    """
+    """Splits an ordering whose ``rhs - lhs`` adds a ``Min`` or subtracts a ``Max`` into one relation per argument,
+    e.g. ``a <= Min(b, c) - 1`` into ``a <= b - 1`` and ``a <= c - 1``."""
     if relation.kind not in (RelationKind.LT, RelationKind.LE):
         return [relation]
     difference = cast(sympy.Expr, sympy.sympify(relation.rhs - relation.lhs))
@@ -311,8 +310,8 @@ def solve(
 ) -> tuple[
     dict[sympy.Symbol, sympy.Expr], dict[sympy.Dummy, sympy.Expr], tuple[sympy.Expr, ...], tuple[sympy.Expr, ...]
 ]:
-    """What ``Facts`` solves its relations into, shared by equal facts and never modified: the substitution, slacks and
-    residuals ``eliminate`` gives, and the ``!=`` facts reduced through the substitution."""
+    """Immutable solution of ``Facts``: substitution, slacks, residuals, and ``!=`` facts reduced through the
+    substitution."""
     substitution, slacks, residuals = eliminate(relations, integers)
     nonzero = tuple(
         reduced(relation, integers, substitution) for relation in relations if relation.kind is RelationKind.NE
@@ -337,17 +336,16 @@ def eliminate(
     slacks: dict[sympy.Dummy, sympy.Expr] = {}
     residuals: list[sympy.Expr] = []
     splits = [split for relation in relations for split in split_extrema(relation)]
-    # A divisibility fact last: solved first, it rewrites its multiple in a quotient no later order on it can bound
+    # Solves divisibility facts last
     for relation in sorted(splits, key=lambda relation: relation.kind is RelationKind.DIVIDES):
-        # SymPy rewrites a ``Mod`` it is substituted into by Python's rounding (``Mod(x + 2, 2)`` is ``Mod(x, 2)``),
-        # which C's ``%`` does not share; leaving such a fact out only proves less
+        # Skips ``!=`` facts and facts containing ``Mod``
         if relation.kind is RelationKind.NE or any(
             sympy.sympify(side).atoms(sympy.Mod) for side in (relation.lhs, relation.rhs)
         ):
             continue
         kind = relation.kind
         if kind is RelationKind.DIVIDES:
-            # The multiple equals the divisor times an integer quotient
+            # multiple == divisor * quotient, with an integer quotient
             divisor, multiple = (rewritten(side, integers, substitution) for side in (relation.lhs, relation.rhs))
             if divisor.is_number and multiple.is_number:
                 if not (multiple.is_zero if divisor.is_zero else (multiple / divisor).is_integer):
@@ -356,7 +354,6 @@ def eliminate(
             quotient = sympy.Dummy("quotient", integer=True)
             difference = sympy.expand(multiple - divisor * quotient)
             kind = RelationKind.EQ
-            # Written back like a slack, as the quotient of the original sides
             slacks[quotient] = with_integers(cast(sympy.Expr, sympy.sympify(relation.rhs / relation.lhs)), integers)
         else:
             difference = reduced(relation, integers, substitution)
@@ -366,8 +363,7 @@ def eliminate(
             original -= 1
         if difference.is_negative or (kind is RelationKind.EQ and difference.is_nonzero):
             raise InconsistentAssumptionsError("relations", [f"{relation.lhs} {relation.kind.name} {relation.rhs}"])
-        # A relation over slacks only constrains earlier relations; solving it for a slack keeps it, and forgetting
-        # that slack's own bound only proves less
+        # Solves for a program symbol, else for a slack
         linear = linear_symbols(difference) or linear_slacks(difference)
         if not linear:
             continue
@@ -415,11 +411,8 @@ class DivisionKind(enum.Enum):
 
 
 class Division(NamedTuple):
-    """
-    An ``int_floor``, ``int_ceil`` or ``Mod`` in a query. C++ divides with truncation (``/``, ``%``, and
-    ``dace::math::int_ceil`` is ``(x + y - 1) / y``) while Python and SymPy round down; the two agree when the numerator
-    is nonnegative and the denominator positive, so only there are the bounds of a division known.
-    """
+    """An ``int_floor``, ``int_ceil`` or ``Mod`` in a query, with C++ truncating semantics. Its bounds are known for a
+    nonnegative numerator and a positive denominator."""
 
     kind: DivisionKind
     numerator: sympy.Expr
@@ -446,8 +439,7 @@ def division_types() -> tuple[type, ...]:
 
 
 def division_operands(atom: sympy.Expr) -> tuple[sympy.Expr, sympy.Expr]:
-    """Numerator and denominator; a ``floor`` or ``ceiling`` of a quotient divides like ``int_floor`` or ``int_ceil``,
-    as the code it emits does."""
+    """Numerator and denominator. Treats ``floor`` and ``ceiling`` of a quotient as ``int_floor`` and ``int_ceil``."""
     if isinstance(atom, (sympy.floor, sympy.ceiling)):
         numerator, denominator = sympy.fraction(sympy.together(atom.args[0]))
         return cast(sympy.Expr, numerator), cast(sympy.Expr, denominator)
@@ -474,16 +466,12 @@ def lowered(
     substitution: dict[sympy.Symbol, sympy.Expr],
     divisions: dict[sympy.Symbol, Division],
 ) -> sympy.Expr:
-    """
-    ``expr`` with every division replaced, innermost first, by an integer placeholder recorded in ``divisions`` (the
-    same division by the same placeholder), whose operands are rewritten through ``substitution``. This comes before
-    anything rebuilds ``expr``, which would have SymPy rewrite a ``Mod`` by Python's rounding.
-    """
+    """``expr`` with every division replaced, innermost first, by an integer placeholder recorded in ``divisions``;
+    equal divisions share a placeholder. Operands are rewritten through ``substitution``."""
     types = division_types()
     while innermost := [atom for atom in expr.atoms(*types) if not any(arg.atoms(*types) for arg in atom.args)]:
         replacements: dict[sympy.Expr, sympy.Expr] = {}
         for atom in sorted(innermost, key=str):
-            # Placeholders of inner divisions are integers too
             known = integers | {placeholder.name for placeholder in divisions}
             numerator, denominator = (
                 lowered(
@@ -495,15 +483,13 @@ def lowered(
                 for arg in division_operands(atom)
             )
             division = Division(division_kind(atom), numerator, denominator)
-            # An exact quotient (and its zero remainder) is the same under C's truncation and Python's rounding; an
-            # exact int_ceil is not, as C computes it as ``(x + y - 1) / y``
+            # Folds exact floor quotients and remainders; not int_ceil
             quotient = cast(sympy.Expr, sympy.cancel(numerator / denominator))
             if division.kind is not DivisionKind.CEIL and quotient.is_integer:
                 replacements[atom] = sympy.Integer(0) if division.kind is DivisionKind.MOD else quotient
                 continue
             placeholder = next((known for known, existing in divisions.items() if existing == division), None)
             if placeholder is None:
-                # The name cannot be a program symbol, so the placeholder never meets the substitution
                 placeholder = sympy.Symbol(f"{division.kind.name.lower()}:{len(divisions)}", integer=True)
                 divisions[placeholder] = division
             replacements[atom] = placeholder
@@ -512,11 +498,8 @@ def lowered(
 
 
 def proves_sign(expr: sympy.Expr, divisions: dict[sympy.Symbol, Division], strict: bool) -> bool:
-    """
-    Whether ``expr`` is provably nonnegative (positive if ``strict``). A placeholder it is linear in is replaced by
-    each bound of its division in turn, the lower ones if its coefficient is nonnegative and the upper ones if it is
-    nonpositive, outermost first; for an integer ``expr``, a bound above -1 suffices.
-    """
+    """Whether ``expr`` is provably nonnegative (positive if ``strict``). Replaces each linear division placeholder by
+    its lower or upper bounds, by the sign of its coefficient, outermost first."""
     expr = sympy.expand(expr)
     if strict and expr.is_integer:
         expr, strict = expr - 1, False
@@ -531,7 +514,7 @@ def proves_sign(expr: sympy.Expr, divisions: dict[sympy.Symbol, Division], stric
     known = division.kind.exact or (positive and proves_sign(division.numerator, divisions, False))
     coefficient = cast(sympy.Expr, poly.coeff_monomial(placeholder))
     if proves_sign(coefficient, divisions, False):
-        # Truncation only raises ``int_ceil``: ``x / y`` bounds it from below for every ``x``
+        # ``x / y`` is a lower bound of ``int_ceil(x, y)`` for any ``x``
         if known:
             bounds = division.bounds(lower=True)
         elif positive and division.kind is DivisionKind.CEIL:
@@ -556,7 +539,7 @@ def generalized_divisions(expr: sympy.Expr) -> sympy.Expr:
     atoms = sorted(expr.atoms(*division_types()), key=str)
     if not atoms:
         return expr
-    # Plain symbols: the proof treats a Dummy as one of its own slacks. The names cannot be program symbols.
+    # Plain symbols, as Dummies are slacks
     taken = {str(free) for free in expr.free_symbols}
     names = (f"__dace_division{index}" for index in range(len(atoms) + len(taken)))
     fresh = [name for name in names if name not in taken][: len(atoms)]
@@ -610,39 +593,43 @@ def ask(query: Relation, facts: Facts) -> Truth:
     if extrema:
         truth = by_cases(expr, query.kind, extrema[0], facts)
         if truth is Truth.UNKNOWN and expr.atoms(*division_types()):
-            # A case relation holding a division cannot be solved for; what holds for every value of each division
-            # holds for the actual one
+            # Retries with divisions generalized to fresh symbols
             return by_cases(generalized_divisions(expr), query.kind, generalized_divisions(extrema[0]), facts)
         return truth
     divisions: dict[sympy.Symbol, Division] = {}
     difference = lowered(expr, facts.integers, facts.substitution, divisions)
     difference = with_integers(difference, facts.integers | {placeholder.name for placeholder in divisions})
-    # The substitution may bring in divisions of its own
     difference = lowered(sympy.expand(difference.xreplace(facts.substitution)), facts.integers, {}, divisions)
-    if query.kind is RelationKind.EQ:
-        answer = difference.is_zero
-    elif query.kind is RelationKind.NE:
-        answer = difference.is_nonzero
-        if answer is None and (difference in facts.nonzero or -difference in facts.nonzero):
-            answer = True
-    else:
-        strict = query.kind is RelationKind.LT
-        # A difference that is at least a nonnegative multiple of a residual (or nothing) has the residual's sign
-        if any(proves_sign(difference - bound, divisions, strict) for bound in residual_bounds(difference, facts)):
-            return Truth.TRUE
-        if any(
-            proves_sign(-difference - bound, divisions, not strict) for bound in residual_bounds(-difference, facts)
-        ):
-            return Truth.FALSE
-        return Truth.UNKNOWN
-    if answer is None:
-        return Truth.UNKNOWN
-    return Truth.TRUE if answer else Truth.FALSE
+    if query.kind in (RelationKind.EQ, RelationKind.NE):
+        equal = difference.is_zero
+        if equal is None and (difference in facts.nonzero or -difference in facts.nonzero):
+            equal = False
+        if equal is None:
+            equal = ordered_equality(query.lhs, query.rhs, facts)
+        if equal is None:
+            return Truth.UNKNOWN
+        return Truth.TRUE if equal is (query.kind is RelationKind.EQ) else Truth.FALSE
+    strict = query.kind is RelationKind.LT
+    if any(proves_sign(difference - bound, divisions, strict) for bound in residual_bounds(difference, facts)):
+        return Truth.TRUE
+    if any(proves_sign(-difference - bound, divisions, not strict) for bound in residual_bounds(-difference, facts)):
+        return Truth.FALSE
+    return Truth.UNKNOWN
+
+
+def ordered_equality(lhs: sympy.Expr, rhs: sympy.Expr, facts: Facts) -> bool | None:
+    """Whether ``lhs == rhs`` follows from order facts: False if one side is less than the other, True if each is at
+    most the other, None otherwise."""
+    if holds(Relation(RelationKind.LT, lhs, rhs), facts) or holds(Relation(RelationKind.LT, rhs, lhs), facts):
+        return False
+    if holds(Relation(RelationKind.LE, lhs, rhs), facts) and holds(Relation(RelationKind.LE, rhs, lhs), facts):
+        return True
+    return None
 
 
 def residual_bounds(difference: sympy.Expr, facts: Facts) -> list[sympy.Expr]:
     """Zero, and each residual (``>= 0``) scaled by 1 and by every positive factor that cancels one of its slacks in
-    ``difference``: the slack ``N - 1 - i`` of ``i <= N - 1`` bounds ``2 * N - 2`` only twice over."""
+    ``difference``."""
     bounds: list[sympy.Expr] = [sympy.Integer(0)]
     for residual in facts.residuals:
         factors = set()

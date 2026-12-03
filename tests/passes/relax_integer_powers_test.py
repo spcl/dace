@@ -206,8 +206,7 @@ def test_an_unsigned_exponent_is_relaxed_by_the_pass():
 
 
 def test_loop_range_direction_from_stride_sign():
-    """The iterator range of a loop is ordered by the stride sign, and refused when the sign is
-    unknown -- a wrong direction guess would relax a negative exponent."""
+    """Loop iterator ranges are ordered by the stride sign and refused for an unknown sign."""
 
     def proves(update, init, cond, low, high):
         sdfg = dace.SDFG("stride_sign")
@@ -326,9 +325,7 @@ def relaxed_rounded_end(sdfg: dace.SDFG, state: dace.SDFGState, exponent: sympy.
 
 
 def test_a_relaxed_power_inside_a_rounding_loses_the_rounding():
-    """The frontend sizes ``arange(R**i)`` as ``ceiling(R**i)``: ``i`` of unknown sign may make the power a fraction.
-    Once ``i >= 0`` relaxes it to an integer ``ipow``, the ceiling is the identity, and left in place it prints as
-    libm ``ceil``, a double loop bound OpenMP rejects (npbench stockham_fft)."""
+    """A ``ceiling`` around a power relaxed to an integer ``ipow`` is dropped."""
     sdfg = dace.SDFG("relaxed_rounding")
     sdfg.add_symbol("R", dace.int64)
     sdfg.add_array("A", [64], dace.float64)
@@ -387,7 +384,7 @@ def test_a_nested_argument_with_no_access_node_is_relaxed_like_its_outer_descrip
 
 
 def test_a_rounding_of_a_float_keeps_rounding():
-    """``ceiling(R**2)`` at ``R = 1.5`` is 3; without the rounding it is 2.25: ``ipow`` is an integer of integers only."""
+    """A ``ceiling`` around a power of a float base is kept."""
     sdfg = dace.SDFG("float_rounding")
     sdfg.add_symbol("R", dace.float64)
     sdfg.add_array("A", [64], dace.float64)

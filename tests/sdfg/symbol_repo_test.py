@@ -126,7 +126,7 @@ def test_nested_sdfg_round_trips_its_own_repo():
 
 
 def test_scopes_of_removed_owners_are_ignored():
-    """A transformation that removes a scope's owner removes its names with it; nothing else has to clean up."""
+    """Scopes of removed owners are ignored by validation and serialization."""
     sdfg = loop_in_loop_sdfg()
     outer, inner, entry = scope_owners(sdfg)
     with pytest.raises(ValueError, match="does not bind"):
@@ -134,11 +134,11 @@ def test_scopes_of_removed_owners_are_ignored():
     edge = outer.edges()[0].data
     outer.remove_node(inner)
     sdfg.validate()
-    # A failed change to an owner that declares nothing leaves no scope behind
+    # A failed change leaves no empty scope
     with pytest.raises(KeyError):
         sdfg.symbol_repo.set_type("k", dace.int32, at=edge)
     assert edge not in sdfg.symbol_repo.scopes
-    # Saving leaves out the scopes of removed owners
+    # Serialization drops scopes of removed owners
     loaded = reloaded(sdfg)
     assert list(loaded.symbol_repo.scopes) == [loaded.start_block]
 
@@ -151,8 +151,7 @@ def test_edge_scopes_declare_no_facts():
 
 
 def test_dynamic_map_range_round_trips():
-    """A map whose range reads a scalar binds a dynamic input; the map body nested in it declares that input with
-    the scalar's type, so the SDFG loads back."""
+    """A dynamic map input declared in the nested body round-trips."""
 
     @dace.program
     def dynamic_range(inp: dace.int32[4, 2], out: dace.float64[5, 5]):

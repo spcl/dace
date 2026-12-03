@@ -141,8 +141,7 @@ class RewriteSympyEquality(ast.NodeTransformer):
 
 
 def decide(condition: sympy.Basic, scope: dict[str, Any]) -> symbolic.Truth:
-    """Whether a comparison holds under what the program's own symbols (the symbols of ``scope``) were declared
-    with, as the frontend declares them in the SDFG."""
+    """Whether a comparison holds under the declarations of the symbols in ``scope``."""
     relation = symbolic.comparison_relation(condition)
     if relation is None:
         return symbolic.Truth.UNKNOWN

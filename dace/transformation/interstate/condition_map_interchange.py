@@ -85,7 +85,7 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
                     if edge.data.data is not None:
                         outputs.add(edge.data.data)
 
-                # The windows are united inside the map, which runs if they are accessed
+                # Facts inside the map
                 facts = SymbolResolver().facts_in_scope(state, node)
 
                 # Create the nested SDFG and add all symbols
