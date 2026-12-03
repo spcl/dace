@@ -166,6 +166,30 @@ def test_a_tasklet_casts_and_selects_with_the_names_it_was_written_with():
     assert out.tolist() == [3.0, 2.0]
 
 
+# Reproducer (amg_setup, Python backend): a copy into a map exit with a write-conflict resolution was emitted as a
+# plain assignment, so ``free = free and ...`` kept only the last iteration's value
+def test_a_copy_through_a_map_exit_with_a_conflict_resolution_combines_into_its_destination():
+    sdfg = dace.SDFG("wcr_copy")
+    sdfg.add_array("flags", [4], dace.int64)
+    sdfg.add_array("out", [1], dace.int64)
+    sdfg.add_scalar("one", dace.int64, transient=True)
+    state = sdfg.add_state()
+    entry, leave = state.add_map("all", {"k": "0:4"}, schedule=dace.ScheduleType.Sequential)
+    read = state.add_read("flags")
+    tasklet = state.add_tasklet("flag", {"f": None}, {"o": None}, "o = f")
+    one = state.add_access("one")
+    out = state.add_write("out")
+    state.add_memlet_path(read, entry, tasklet, dst_conn="f", memlet=dace.Memlet("flags[k]"))
+    state.add_edge(tasklet, "o", one, None, dace.Memlet("one[0]"))
+    state.add_memlet_path(one, leave, out, memlet=dace.Memlet("out[0]", wcr="lambda a, b: a and b"))
+    result = np.ones(1, np.int64)
+
+    with python_backend():
+        sdfg.compile()(flags=np.array([1, 0, 1, 1], np.int64), out=result)
+
+    assert result[0] == 0
+
+
 if __name__ == "__main__":
     test_a_symbolic_shift_of_a_loop_iterator_runs()
     test_a_sized_c_type_cast_in_a_kernel_scalar_is_the_dialect_cast()
@@ -180,4 +204,5 @@ if __name__ == "__main__":
     test_the_math_functions_the_host_binds_are_the_dialect_ones_in_a_kernel()
     test_a_host_scalar_a_kernel_takes_by_value_is_read_as_a_value_in_a_tasklet()
     test_an_abort_guard_in_a_kernel_calls_the_dialect_abort()
-    test_a_tasklet_casts_with_the_c_type_names_it_was_written_with()
+    test_a_tasklet_casts_and_selects_with_the_names_it_was_written_with()
+    test_a_copy_through_a_map_exit_with_a_conflict_resolution_combines_into_its_destination()

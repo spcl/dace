@@ -684,6 +684,14 @@ class Emitter:
         src_desc, dst_desc = sdfg.arrays[src], sdfg.arrays[dst]
         src_subset = edge.data.get_src_subset(edge, state) or subsets.Range.from_array(src_desc)
         dst_subset = edge.data.get_dst_subset(edge, state) or subsets.Range.from_array(dst_desc)
+        wcr = path[-1].data.wcr
+        if wcr is not None and src_subset.num_elements() == 1 and not (on_gpu(src_desc) or on_gpu(dst_desc)):
+            # A write-conflict resolution combines into the destination, as a tasklet's write does
+            target = f"{dst}[{element(dst_desc, dst_subset)}]"
+            self.line(f"{target} = ({wcr})({target}, {src}[{element(src_desc, src_subset)}])")
+            return
+        if wcr is not None:
+            raise CodegenError(f"Python backend: no form for the {wcr} copy from {src!r} into {dst!r}")
         value = f"{src}[{slices(src_desc, src_subset)}]"
         if on_gpu(src_desc) != on_gpu(dst_desc):
             value = f"cupy.asarray({value})" if on_gpu(dst_desc) else f"cupy.asnumpy({value})"
