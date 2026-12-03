@@ -357,7 +357,13 @@ class KernelEmitter(Emitter):
         names |= {str(s) for s in entry.map.range.free_symbols}
         # A loop iterator or an interstate assignment of the host is a scope symbol, not in ``sdfg.symbols``
         loops = {r.loop_variable for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)}
-        host = set(sdfg.symbols) | set(sdfg.arglist()) | interstate_bound_names(sdfg) | loops
+        # So is the parameter of a host map around the kernel's map
+        outer: set[str] = set()
+        parent = scope[entry]
+        while isinstance(parent, nodes.MapEntry):
+            outer |= set(parent.map.params)
+            parent = scope[parent]
+        host = set(sdfg.symbols) | set(sdfg.arglist()) | interstate_bound_names(sdfg) | loops | outer
         symbols = ((names & host) - self.arrays - assigned) | self.values
         return sorted(self.arrays), sorted(symbols)
 

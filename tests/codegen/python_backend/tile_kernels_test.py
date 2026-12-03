@@ -16,6 +16,7 @@ from dace.libraries.tileops.dispatch import TileGroup
 from dace.libraries.tileops.kinds import TILE
 from dace.libraries.tileops.nodes import TileBinop
 from dace.libraries.tileops.nodes.tile_op import TileOp
+from dace.sdfg.state import LoopRegion
 from dace.sdfg.validation import InvalidSDFGNodeError
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.canonicalize import canonicalize
@@ -389,6 +390,76 @@ def test_a_scalar_kernel_takes_the_minimum_into_global_memory_atomically():
         binned_minimum_sdfg().compile()(vals=cupy.asarray(vals), out=out)
 
     assert np.array_equal(out.get(), np.minimum(vals[:8], vals[8:]))
+
+
+def same_kernel_in_two_loops_sdfg() -> dace.SDFG:
+    """``for k in 0:2: out[j] = k`` then ``for t in 0:2: out2[j] = a[j] + t``: two maps with one label, each the
+    first node of the only state of its loop body."""
+    sdfg = dace.SDFG("same_kernel_in_two_loops")
+    for name in ("out", "out2", "a"):
+        sdfg.add_array(name, [8], dace.int64, storage=dace.StorageType.GPU_Global)
+    previous = sdfg.add_state("start", is_start_block=True)
+    for var, inputs, code, target in (
+        ("k", {}, "o = k", "out"),
+        ("t", {"x": dace.Memlet("a[j]")}, "o = x + t", "out2"),
+    ):
+        loop = LoopRegion(f"loop_{var}", f"{var} < 2", var, f"{var} = 0", f"{var} = {var} + 1", sdfg=sdfg)
+        sdfg.add_node(loop)
+        sdfg.add_edge(previous, loop, dace.InterstateEdge())
+        body = loop.add_state("body", is_start_block=True)
+        body.add_mapped_tasklet(
+            "put",
+            {"j": "0:8"},
+            inputs,
+            code,
+            {"o": dace.Memlet(f"{target}[j]")},
+            schedule=dace.ScheduleType.GPU_Device,
+            external_edges=True,
+        )
+        previous = loop
+    return sdfg
+
+
+# Reproducer (mg_vcycle, Triton): "dynamic_func() missing 1 required positional argument: 'nlevels'"; two kernels
+# of one name, the second definition replacing the first
+def test_two_kernels_in_two_loop_bodies_take_two_names():
+    import cupy
+
+    out, out2 = cupy.zeros(8, np.int64), cupy.zeros(8, np.int64)
+
+    with tile_backend("triton"):
+        same_kernel_in_two_loops_sdfg().compile()(out=out, out2=out2, a=cupy.arange(8, dtype=np.int64))
+
+    assert np.array_equal(out.get(), np.ones(8)) and np.array_equal(out2.get(), np.arange(8) + 1)
+
+
+def kernel_in_a_host_map_sdfg() -> dace.SDFG:
+    """``for o in map(0:2) (sequential): for j in GPU map(0:8): out[o, j] = o + j``."""
+    sdfg = dace.SDFG("kernel_in_a_host_map")
+    sdfg.add_array("out", [2, 8], dace.int64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    outer_entry, outer_exit = state.add_map("host", {"o": "0:2"}, schedule=dace.ScheduleType.Sequential)
+    inner_entry, inner_exit = state.add_map("put", {"j": "0:8"}, schedule=dace.ScheduleType.GPU_Device)
+    tasklet = state.add_tasklet("put", {}, {"r"}, "r = o + j")
+    state.add_nedge(outer_entry, inner_entry, dace.Memlet())
+    state.add_nedge(inner_entry, tasklet, dace.Memlet())
+    state.add_memlet_path(
+        tasklet, inner_exit, outer_exit, state.add_access("out"), src_conn="r", memlet=dace.Memlet("out[o, j]")
+    )
+    return sdfg
+
+
+# Reproducer (mg_vcycle, Triton): "NameError('_loop_it_34 is not defined')"; the parameter of a host map around a
+# kernel was not passed to it
+def test_a_kernel_inside_a_host_map_takes_the_host_map_parameter():
+    import cupy
+
+    out = cupy.zeros((2, 8), np.int64)
+
+    with tile_backend("triton"):
+        kernel_in_a_host_map_sdfg().compile()(out=out)
+
+    assert np.array_equal(out.get(), np.arange(2)[:, None] + np.arange(8)[None, :])
 
 
 @pytest.mark.parametrize("dialect", DIALECTS)
@@ -1255,6 +1326,8 @@ def test_a_thread_lowered_kernel_keeps_the_nested_reduction_a_reduce_node():
 
 if __name__ == "__main__":
     test_a_scalar_kernel_takes_the_minimum_into_global_memory_atomically()
+    test_two_kernels_in_two_loop_bodies_take_two_names()
+    test_a_kernel_inside_a_host_map_takes_the_host_map_parameter()
     # TileLang, which has no product reduction, runs under pytest
     for dialect in ("triton", "cutile"):
         test_a_vectorized_map_with_a_ragged_tail_runs_as_one_masked_kernel(dialect)

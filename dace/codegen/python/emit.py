@@ -580,8 +580,9 @@ class Emitter:
         from dace.codegen.python.kernel import MAX_GRID_AXES, tiles
 
         dialect = tile_dialect()
-        # Labels repeat; the SDFG, state and node ids do not, as the CUDA generator names its kernels
-        name = f"kernel_{entry.map.label}_{sdfg.cfg_id}_{state.block_id}_{state.node_id(entry)}"
+        # Labels repeat; the region, state and node ids do not. A block id counts within its own region (a loop
+        # body), so the region's id names the kernel, not the SDFG's
+        name = f"kernel_{entry.map.label}_{state.parent_graph.cfg_id}_{state.block_id}_{state.node_id(entry)}"
         kernel = dialect.emitter_type(sdfg, dialect)
         arrays, symbols = kernel.kernel(sdfg, state, scope, order, entry)
         grid = [tiles(begin, end, step) for begin, end, step in reversed(entry.map.range)]
