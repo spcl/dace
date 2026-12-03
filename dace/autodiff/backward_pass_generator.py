@@ -1580,7 +1580,7 @@ class BackwardPassGenerator:
                 given_gradients = [
                     edge.src_conn
                     for edge in subgraph.out_edges(node)
-                    if ad_utils.path_src_node_in_subgraph(edge, subgraph)
+                    if ad_utils.memlet_in_subgraph(edge, subgraph)
                 ]
 
                 # Input names on the forward node that gradients should be generated for
@@ -1588,7 +1588,7 @@ class BackwardPassGenerator:
                 required_gradients = [
                     edge.dst_conn
                     for edge in subgraph.in_edges(node)
-                    if ad_utils.path_src_node_in_subgraph(edge, subgraph)
+                    if ad_utils.memlet_in_subgraph(edge, subgraph)
                     and self.sdfg.arrays[edge.data.data].dtype != dace.bool
                 ]
 
@@ -1732,7 +1732,7 @@ class BackwardPassGenerator:
                 self._add_gradient_data_descriptor(forward_node.data)
 
         for edge in subgraph.out_edges(forward_node):
-            if not ad_utils.path_src_node_in_subgraph(edge, subgraph) or edge.dst not in self.reverse_map:
+            if not ad_utils.memlet_in_subgraph(edge, subgraph) or edge.dst not in self.reverse_map:
                 if edge.dst in self.conditional_block_entry:
                     backward_node = self.reverse_map[edge.src]
                     if not isinstance(edge.dst, nodes.MapEntry):
@@ -1919,16 +1919,38 @@ class BackwardPassGenerator:
         :raises AutoDiffException: If required connectors don't exist on forward node.
         """
 
-        if set(required_inputs).difference(forward_node.in_connectors):
-            missing_connectors = set(required_inputs).difference(forward_node.in_connectors)
+        forwarded_outputs: set[str] = set()
+        if isinstance(forward_node, nodes.NestedSDFG):
+            for name in sorted(required_inputs.keys() & forward_node.out_connectors.keys()):
+                edge = dace_utils.out_edge_with_name(forward_node, state, name)
+                output = state.memlet_path(edge)[-1].dst
+                if not isinstance(output, nodes.AccessNode):
+                    raise AutoDiffException(f"Expected an access node for nested SDFG output '{name}', got {output}")
+                if isinstance(output.desc(state), dt.View):
+                    raise AutoDiffException(
+                        f"Cannot forward nested SDFG output '{name}' through a view '{output.data}'"
+                    )
+                if state.entry_node(output) is not None:
+                    raise AutoDiffException(
+                        f"Cannot forward nested SDFG output '{name}' from a scope-local access node"
+                    )
+                self.data_to_forward.append((state, backward_state, output, forward_node, edge))
+                forwarded_outputs.add(name)
+
+        missing_connectors = required_inputs.keys() - forward_node.in_connectors.keys() - forwarded_outputs
+        if missing_connectors:
             raise AutoDiffException(
-                f"Cannot connect connectors {missing_connectors} to {backward_node} "
+                f"Cannot connect connectors {sorted(missing_connectors)} to {backward_node} "
                 f"because they don't exist on the corresponding forward node {forward_node}"
             )
 
         # note we use forward state here: we might need to connect inputs that are not in the
         # forward pass
-        input_edges_to_connect = (edge for edge in state.in_edges(forward_node) if edge.dst_conn in required_inputs)
+        input_edges_to_connect = (
+            edge
+            for edge in state.in_edges(forward_node)
+            if edge.dst_conn in required_inputs and edge.dst_conn not in forwarded_outputs
+        )
 
         for edge in input_edges_to_connect:
             # Boolean to decide if the source of this edge needs to be replicated
