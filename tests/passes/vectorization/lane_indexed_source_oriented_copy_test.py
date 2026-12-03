@@ -66,18 +66,19 @@ def test_constant_indexed_transient_is_still_refused():
     """The exemption must stay narrow: a genuine per-lane buffer indexed by constants still refuses.
 
     Without this the fix would read as "never refuse", and a real multi-element per-lane window
-    would be silently left under-widened rather than reported.
+    would be silently left under-widened rather than reported. Three elements: a two-element buffer
+    every memlet takes whole is a float pair, which widens to a ``(widths..., 2)`` pair tile.
     """
     sdfg = dace.SDFG("per_lane_window")
     sdfg.add_array("A", [5, 5, N], dace.float64)
-    sdfg.add_transient("win", [2], dace.float64)
+    sdfg.add_transient("win", [3], dace.float64)
     state = sdfg.add_state("block", is_start_block=True)
     state.add_edge(
         state.add_read("A"),
         None,
         state.add_write("win"),
         None,
-        dace.Memlet(data="A", subset="1, 1, i", other_subset="0:2"),
+        dace.Memlet(data="A", subset="1, 1, i:i + 3", other_subset="0:3"),
     )
 
     with pytest.raises(NotImplementedError, match="non-scalar shape"):
