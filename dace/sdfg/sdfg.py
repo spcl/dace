@@ -881,6 +881,14 @@ class SDFG(ControlFlowRegion):
         "(for when the same callback is used with a different signature)",
     )
 
+    returned_arguments = DictProperty(
+        str,
+        str,
+        category="General",
+        desc="Return slots (``__return`` or ``__return_<i>``) that hand back a non-transient argument as is, "
+        "mapped to that argument's name; the slot has no container of its own",
+    )
+
     using_explicit_control_flow = Property(
         dtype=bool, default=False, category="(Debug)", desc="Whether the SDFG contains explicit control flow constructs"
     )
@@ -964,6 +972,7 @@ class SDFG(ControlFlowRegion):
         self.orig_sdfg = None
         self.transformation_hist = []
         self.callback_mapping = {}
+        self.returned_arguments = {}
         # Counter to make it easy to create temp transients
         self._temp_transients = 0
 
@@ -1349,6 +1358,7 @@ class SDFG(ControlFlowRegion):
             for d in (self._arrays, self.constants_prop, self.callback_mapping):
                 _replace_dict_keys(d, renames)
             _replace_dict_values(self.callback_mapping, renames)
+            _replace_dict_values(self.returned_arguments, renames)
             for name in repldict_filtered.keys() - renames.keys():
                 _remove_dict_keys(self._arrays, name)
                 _remove_dict_keys(self.constants_prop, name)

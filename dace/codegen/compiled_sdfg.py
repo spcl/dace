@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains functionality to load, use, and invoke compiled SDFG libraries."""
 
 import ctypes
@@ -286,14 +286,16 @@ class CompiledSDFG:
         # NOTE: Necessary to handle the case of a tuple with one element.
         self._is_single_value_ret: bool = False
         self._return_args: tuple[str] = ()
-        if "__return" in self._sdfg.arrays:
-            assert not any(aname.startswith("__return_") for aname in self._sdfg.arrays.keys())
+        # A slot in ``returned_arguments`` has no container: it hands back the argument it names.
+        return_slots = self._sdfg.arrays.keys() | self._sdfg.returned_arguments.keys()
+        if "__return" in return_slots:
+            assert not any(aname.startswith("__return_") for aname in return_slots)
             self._is_single_value_ret = True
             self._return_args = ("__return",)
         else:
             # We can not use `sorted` here because it sorts the strings alphabetical order
             #  and thus `__return_30` ends up before `__return_4`.
-            return_arguments = {aname for aname in self._sdfg.arrays.keys() if aname.startswith("__return_")}
+            return_arguments = {aname for aname in return_slots if aname.startswith("__return_")}
             self._return_args = tuple(f"__return_{i}" for i in range(len(return_arguments)))
             assert return_arguments == set(self._return_args)
 
@@ -909,6 +911,13 @@ with open(r"{temp_path}", "wb") as f:
         self._retarray_shapes = []
         self._retarray_is_pyobject = []
         for arrname in self._return_args:
+            argument = self._sdfg.returned_arguments.get(arrname)
+            if argument is not None:
+                # Stored as an argument-passed return, so the fast path above hands back the argument as well.
+                self._return_arrays.append(kwargs[argument])
+                self._retarray_shapes.append((argument,))
+                self._retarray_is_pyobject.append(False)
+                continue
             arr = self._sdfg.arrays[arrname]
             if arr.transient:
                 raise ValueError(f'Used the special array name "{arrname}" as transient.')

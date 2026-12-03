@@ -331,21 +331,30 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
 
         # Test the return value. Only the top-level SDFG returns: a nested SDFG's ``__return*`` containers are
         # connectors named after the caller's containers, which may be any subset of its return values.
-        tuple_return_args = {n for n in sdfg._arrays if n.startswith("__return_")}
+        returned_arguments = sdfg.returned_arguments
+        for slot, argument in returned_arguments.items():
+            if slot in sdfg._arrays or argument not in sdfg._arrays or sdfg._arrays[argument].transient:
+                raise InvalidSDFGError(
+                    f"Return slot `{slot}` must have no container and name a non-transient argument, not `{argument}`",
+                    sdfg,
+                    None,
+                )
+        slots = sdfg._arrays.keys() | returned_arguments.keys()
+        tuple_return_args = {n for n in slots if n.startswith("__return_")}
         if sdfg.parent is not None:
             tuple_return_args = set()
-        elif "__return" in sdfg._arrays and tuple_return_args:
+        elif "__return" in slots and tuple_return_args:
             raise InvalidSDFGError(
                 "Ambiguous return values: an SDFG cannot have both a `__return` (single value) "
                 "and `__return_<i>` (tuple) data descriptor.",
                 sdfg,
                 None,
             )
-        elif "__return" in sdfg._arrays:
+        elif "__return" in slots:
             tuple_return_args = {"__return"}
         elif tuple_return_args and tuple_return_args != {f"__return_{i}" for i in range(len(tuple_return_args))}:
             raise InvalidSDFGError("Tuple return values are not consecutively named", sdfg, None)
-        for ret_name_to_check in tuple_return_args:
+        for ret_name_to_check in tuple_return_args - returned_arguments.keys():
             ret_desc = sdfg._arrays[ret_name_to_check]
             if ret_desc.transient:
                 raise InvalidSDFGError(f"The return value `{ret_name_to_check}` can not be a transient.", sdfg, None)
