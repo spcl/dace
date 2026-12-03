@@ -358,19 +358,28 @@ def check_column_map(
 
 
 def lane_temporary(sdfg: SDFG, name: str, region: Region) -> bool:
-    """A transient that every column map holding it writes before it reads it, and nothing else touches."""
+    """A transient that every column map holding it writes before it reads it, and nothing else touches. A read
+    access node (one reached by an ordering edge only) counts when a write of the same map reaches it."""
     if not sdfg.arrays[name].transient:
         return False
-    scopes = {}
+    scopes: dict[SDFGState, list[set]] = {}
     for state, entry, axis in region.column_maps:
         if state.sdfg is sdfg:
-            scopes.setdefault(state, set()).update(state.scope_subgraph(entry).nodes())
-    return all(
-        node in scopes.get(state, ()) and any(not e.data.is_empty() for e in state.in_edges(node))
-        for state in sdfg.states()
-        for node in state.data_nodes()
-        if node.data == name
-    )
+            scopes.setdefault(state, []).append(set(state.scope_subgraph(entry).nodes()))
+    for state in sdfg.states():
+        accesses = [node for node in state.data_nodes() if node.data == name]
+        for node in accesses:
+            scope = next((nodes_in for nodes_in in scopes.get(state, ()) if node in nodes_in), None)
+            if scope is None:
+                return False
+            writes = [
+                other
+                for other in accesses
+                if other in scope and any(not e.data.is_empty() for e in state.in_edges(other))
+            ]
+            if not any(node in state.bfs_nodes(write) for write in writes):
+                return False
+    return True
 
 
 def check_nested_column(node: nodes.NestedSDFG, name: str, param, begin, extent) -> None:
