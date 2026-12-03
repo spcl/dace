@@ -14,7 +14,10 @@ between the first write of the scalar and the copy.
 import copy
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, data, subsets
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
@@ -55,6 +58,19 @@ def forward(sdfg: SDFG, state: SDFGState, name: str) -> bool:
     scope = state.scope_dict()
     if any(scope[n] is not scope[last] for n in scalar):
         return False
+    # The scalar is a register. Only a body that kernel fission splits (a second map beside the reduction, VT's clip
+    # beside its CFL maximum) would leave the copy a one-thread kernel; a lone reduction stays one kernel that reduces
+    # in a register (SpMV's row sum ``s``, one thread block per row)
+    if sum(isinstance(n, nodes.MapEntry) and scope[n] is None for n in state.nodes()) < 2:
+        return False
+    # A reduction staged in the scalar: a constant seed, WCR edges out of maps, or a Reduce. Another writer (a nested
+    # SDFG's connector, CloudSC's zcorqsice) keeps its scalar descriptor inside, which an element would not match
+    for node in scalar:
+        for write in state.in_edges(node):
+            seed = isinstance(write.src, nodes.Tasklet) and all(e.data.is_empty() for e in state.in_edges(write.src))
+            folded = isinstance(write.src, nodes.MapExit) and write.data.wcr is not None
+            if not (write.data.is_empty() or seed or folded or isinstance(write.src, Reduce)):
+                return False
     # The target's only access is the copy's destination, which nothing but the copy writes
     if state.in_degree(target) != 1 or any(n.data == target.data and n is not target for n in state.data_nodes()):
         return False
@@ -105,7 +121,7 @@ class ForwardScalarToElement(ppl.Pass):
                     states = accessed.setdefault(node.data, [])
                     if not states or states[-1] is not state:
                         states.append(state)
-            symbols = set()
+            symbols: OrderedSet[str] = OrderedSet()
             for edge in sd.all_interstate_edges(recursive=True):
                 symbols |= edge.data.free_symbols
             for block in sd.all_control_flow_blocks(recursive=True):

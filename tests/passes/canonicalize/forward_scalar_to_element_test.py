@@ -49,5 +49,26 @@ def test_a_block_maximum_reduces_into_its_element():
     assert np.allclose(w, np.where(np.abs(z) > 0.5, 0.5, 0.0))
 
 
+@dace.program
+def row_sums(a: dace.float64[N, M], b: dace.float64[N]):
+    for i in range(N):
+        s = 0.0
+        for j in range(M):
+            s += a[i, j]
+        b[i] = s
+
+
+def test_a_lone_row_reduction_keeps_its_register():
+    """Reproducer (SpMV's row sum, CPF review): a row whose only work is the reduction stays one kernel reducing in a
+    register; folded into ``b[i]`` it lost its block-per-row form to a seed kernel and atomics."""
+    sdfg = row_sums.to_sdfg()
+    canonicalize(sdfg)
+    assert scalars_copied_into(sdfg, "b"), "the row sum left its scalar"
+    a, b = np.random.default_rng(0).random((4, 5)), np.zeros(4)
+    sdfg(a=a, b=b, N=4, M=5)
+    assert np.allclose(b, a.sum(axis=1))
+
+
 if __name__ == "__main__":
     test_a_block_maximum_reduces_into_its_element()
+    test_a_lone_row_reduction_keeps_its_register()
