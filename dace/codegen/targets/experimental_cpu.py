@@ -10,8 +10,6 @@ import ast
 import re
 
 import numpy
-from pygments.lexers import CppLexer
-from pygments.token import Token
 
 from dace import data as dt
 from dace import dtypes, symbolic
@@ -36,9 +34,9 @@ INDEX_FUNCTION_QUALIFIER = "static DACE_HDFI constexpr"
 SIZE_CONSTEVAL_QUALIFIER = "static DACE_HDFI consteval"
 # Declarator punctuation declared_identifiers looks through (``double *p``, ``std::vector<double> v``)
 DECLARATOR_TOKENS = frozenset({"*", "&", ">"})
-INCLUDE_LINE = re.compile(r"^\s*#\s*include\s")
-PREPROCESSOR_IF = re.compile(r"^\s*#\s*if")
-PREPROCESSOR_ENDIF = re.compile(r"^\s*#\s*endif")
+CPP_TOKENS = re.compile(r"\w+|[^\w\s]")
+# Directives, string or character literals and comments: a C++ body with any keeps its connector copies
+NOT_INLINABLE = re.compile(r"(?m)^[ \t]*#|[\"']|//|/\*")
 
 
 def counter_init_assigns_only(loop: LoopRegion) -> bool:
@@ -56,10 +54,7 @@ def counter_init_assigns_only(loop: LoopRegion) -> bool:
 
 
 def counter_used_outside_loop(name: str, loop: LoopRegion, sdfg: SDFG) -> bool:
-    """Whether ``name`` is used outside ``loop``: a LoopRegion leaks its counter's final value.
-
-    Regions are asked without contents (those come as their own blocks), states with them.
-    """
+    """Whether ``name`` is used outside ``loop``: by a block, an interstate edge or a descriptor."""
     inside = {id(loop)} | {id(block) for block in loop.all_control_flow_blocks()}
     for block in sdfg.all_control_flow_blocks():
         if id(block) in inside:
@@ -73,7 +68,7 @@ def counter_used_outside_loop(name: str, loop: LoopRegion, sdfg: SDFG) -> bool:
             continue
         if name in edge.data.free_symbols or name in edge.data.assignments:
             return True
-    # A descriptor whose shape/strides mention the counter is materialised outside the loop.
+    # A descriptor that names the counter uses it outside the loop
     for desc in sdfg.arrays.values():
         if name in {str(s) for s in desc.free_symbols}:
             return True
@@ -139,25 +134,6 @@ def index_expr_nodes(slicenode: ast.AST) -> list[ast.AST]:
     return list(slicenode.elts) if isinstance(slicenode, ast.Tuple) else [slicenode]
 
 
-def deduplicate_includes(code: str) -> str:
-    """Drops repeated ``#include`` lines outside preprocessor conditionals, keeping the first of each."""
-    seen: set[str] = set()
-    depth = 0
-    kept: list[str] = []
-    for line in code.split("\n"):
-        if PREPROCESSOR_IF.match(line):
-            depth += 1
-        elif PREPROCESSOR_ENDIF.match(line):
-            depth = max(depth - 1, 0)
-        elif depth == 0 and INCLUDE_LINE.match(line):
-            key = CODE_ANNOTATION.sub("", line).strip()
-            if key in seen:
-                continue
-            seen.add(key)
-        kept.append(line)
-    return "\n".join(kept)
-
-
 # Not registered as a target: ``codegen.lower_and_generate_code`` selects it explicitly
 class ExperimentalCPUCodeGen(CPUCodeGen):
     def __init__(self, frame, sdfg):
@@ -185,12 +161,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             return
         super().emit_interstate_variable_declaration(name, dtype, callsite_stream, sdfg)
 
-    def get_generated_codeobjects(self):
-        objects = super().get_generated_codeobjects()
-        for obj in objects:
-            obj.code = deduplicate_includes(obj.code)
-        return objects
-
     def map_scope_needs_brace(self, sdfg, state_dfg, node: nodes.MapEntry) -> bool:
         # Dynamic map inputs, a persistent thread id and timers are declared ahead of the loops
         return bool(
@@ -209,11 +179,11 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             return conn not in self.cpp_inline.get(id(node), {})
         if node.language != dtypes.Language.Python:
             return True
-        # InlineTaskletConnectors rewrote inlined connectors out of the body
+        # A connector the body still names needs its copy
         return any(isinstance(n, ast.Name) and n.id == conn for stmt in node.code.code for n in ast.walk(stmt))
 
     def _generate_Tasklet(self, sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream, codegen=None):
-        # Before the base generator asks connector_needs_copy
+        # Computes the C++ inlines that connector_needs_copy reads
         if isinstance(node, nodes.Tasklet) and node.language == dtypes.Language.CPP:
             state_dfg = cfg.nodes()[state_id]
             self.cpp_inline[id(node)] = self.compute_cpp_inline(sdfg, state_dfg, node)
@@ -263,20 +233,15 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         return len(stmts) == 1 and isinstance(stmts[0], (ast.Assign, ast.AugAssign))
 
     def rewrite_cpp_tasklet_body(self, node, sdfg, state_dfg) -> str:
-        """The C++ body with inlined connectors replaced; lexed, so literals and comments stay."""
         body = node.code.as_string
         inline = self.cpp_inline.get(id(node))
         if not inline:
             return body
-        return "".join(
-            inline[value] if tok_type in Token.Name and value in inline else value
-            for tok_type, value in CppLexer().get_tokens(body)
-        )
+        return tokenize_cpp.sub(lambda match: inline.get(match[0], match[0]), body)
 
     def compute_cpp_inline(self, sdfg, state_dfg, node) -> dict[str, str]:
         """``{connector: C++ access}`` for each connector of a C++ tasklet that can be inlined."""
-        # The lexer folds a directive (``#pragma omp ... reduction(+:_out[0])``) into one token: keep the copies
-        if re.search(r"(?m)^[ \t]*#", node.code.as_string):
+        if NOT_INLINABLE.search(node.code.as_string):
             return {}
         in_map: dict[str, str] = {}
         out_map: dict[str, str] = {}
@@ -305,7 +270,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
 
         self.drop_captured_inlines(node, inline)
 
-        # The skipped copy dispatch is what marks its target as used (e.g. CUDA setup for a cudaMemcpy)
+        # Marks the target of each skipped copy as used (e.g. CUDA setup for a cudaMemcpy)
         for name in inline:
             if name in in_edges:
                 self.register_inlined_copy_target(sdfg, state_dfg, node, in_edges[name], is_output=False)
@@ -314,10 +279,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         return inline
 
     def drop_captured_inlines(self, node, inline: dict[str, str]) -> None:
-        """Drops each connector whose access names a local the body declares (``tblis_tensor A``).
-
-        Dropping one puts its name back into the body, hence the fixpoint.
-        """
+        """Drops, to a fixpoint, each inlined connector whose access names a local the body declares
+        (``tblis_tensor A``)."""
         if not inline:
             return
         declared = self.declared_identifiers(node)
@@ -330,10 +293,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 del inline[conn]
 
     def declared_identifiers(self, node) -> set[str]:
-        """Names the C++ body declares: an identifier after a keyword, an identifier, or a declarator comma.
-
-        Over-approximates (``a * b`` reads as a declaration): a false positive only keeps a copy.
-        """
+        """Names the C++ body declares: an identifier after another identifier (or keyword) or a declarator comma.
+        Over-approximates: ``a * b`` counts as a declaration of ``b``."""
         key = id(node)
         cached = self.body_declarations.get(key)
         if cached is not None:
@@ -341,22 +302,18 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         declared: set[str] = set()
         previous = None  # last significant token, with the declarator punctuation skipped
         in_declarator_list = False
-        for token_type, value in CppLexer().get_tokens(node.code.as_string):
-            if token_type in Token.Text or token_type in Token.Comment or value in DECLARATOR_TOKENS:
+        for value in CPP_TOKENS.findall(node.code.as_string):
+            if value in DECLARATOR_TOKENS:
                 continue
-            if token_type in Token.Name:
-                if previous is not None and (
-                    previous[0] in Token.Keyword
-                    or previous[0] in Token.Name
-                    or (in_declarator_list and previous[1] == ",")
-                ):
+            if value.isidentifier():
+                if previous is not None and (previous.isidentifier() or (in_declarator_list and previous == ",")):
                     declared.add(value)
                     in_declarator_list = True
                 else:
                     in_declarator_list = False
             elif value != ",":
                 in_declarator_list = False
-            previous = (token_type, value)
+            previous = value
         self.body_declarations[key] = declared
         return declared
 
@@ -389,7 +346,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if isinstance(conntype, dtypes.pointer) or subset.num_elements() != 1:
             ptrname = self.ptr(memlet.data, desc, sdfg)
             try:
-                defined_type, _ = self._dispatcher.defined_vars.get(ptrname)
+                defined_type = self._dispatcher.defined_vars.get(ptrname)[0]
             except KeyError:
                 defined_type = None
             if defined_type is not None:
@@ -493,11 +450,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
     def fused_heap_declarator(
         self, sdfg, name: str, nodedesc: dt.Data, arrsize, declared: bool, declaration_stream, allocation_stream
     ) -> str | None:
-        """``T* __restrict__ p`` when declaration and allocation share one scope.
-
-        Not when already declared in an outer scope, nor for state-struct pointers (Persistent/External
-        lifetimes get two streams): a fused definition would shadow them.
-        """
+        """``T* __restrict__ p`` when declaration and allocation share one stream, else None.
+        None when already declared, and for state-struct pointers (Persistent and External lifetimes)."""
         if declared or declaration_stream is not allocation_stream:
             return None
         return self.array_pointer_declarator(name, nodedesc)
@@ -548,13 +502,13 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         """Whether ``ptrname`` is emitted as a C++ value rather than a pointer."""
         for registry in (self._dispatcher.defined_vars, self._dispatcher.declared_arrays):
             if registry.has(ptrname):
-                defined_type, _ = registry.get(ptrname)
+                defined_type = registry.get(ptrname)[0]
                 return defined_type == DefinedType.Scalar
         # Undeclared: only a GPU-global Scalar is a pointer
         return isinstance(desc, dt.Scalar) and desc.storage != dtypes.StorageType.GPU_Global
 
     def unshadowed_helper_name(self, fnname: str, registry: dict[str, str]) -> str:
-        """``fnname``, renamed if a program name (a parameter or local at a call) would shadow it."""
+        """``fnname``, or a fresh name when an array, symbol or constant of the program has that name."""
         if self.program_names is None:
             self.program_names = {
                 name

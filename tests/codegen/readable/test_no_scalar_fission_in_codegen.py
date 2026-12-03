@@ -1,15 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The readable generator must NOT SSA-version reassigned scalars.
-
-Scalar fission (``PrivatizeScalars`` / ``ScalarFission``) used to run inside the readable-generator
-pipeline in ``codegen.py`` behind a ``ssa_loop_scalars`` knob. It was wired out: it is an
-optimization pass and belongs in the caller's pipeline, ahead of WCR formation. By codegen time an
-accumulator chain is already a WCR memlet, and WCR is a read-modify-write -- starting a fresh SSA
-version at one drops the running value, which silently miscompiled CloudSC ``full_cpu``.
-
-These tests pin the resulting contract: a scalar reassigned several times stays ONE mutable variable
-in the readable output, and the readable result is bit-identical to legacy.
-"""
+"""The readable generator keeps a reassigned scalar as one mutable variable, without SSA versions."""
 
 import re
 
@@ -17,16 +7,7 @@ import numpy as np
 
 import dace
 from dace import dtypes
-from tests.codegen.readable.common import (
-    EXPERIMENTAL,
-    LEGACY,
-    assert_outputs_equivalent,
-    generated_code,
-    run_isolated,
-    use_implementation,
-)
-
-EXPECTED_S = 6.0  # A[0] + 1 + 2 + 3.
+from tests.codegen.readable.common import assert_bit_exact, code_for
 
 
 def reassign_scalar_sdfg(name):
@@ -56,11 +37,7 @@ def reassign_scalar_sdfg(name):
 
 
 def assignment_targets(code):
-    """Every assignment target in the emitted body, so a versioned name would show up as ``s_0``.
-
-    Matches every spelling a write to ``s`` can take: a bare ``s = (...)`` and a declaration that initializes it,
-    ``const double s = (...)`` or ``double s = (...)``.
-    """
+    """Every target of a write to ``s`` (a versioned ``s_0`` included), declared or not."""
     targets = []
     for raw in code.splitlines():
         line = raw.split("////")[0].strip()
@@ -71,37 +48,12 @@ def assignment_targets(code):
 
 
 def test_reassigned_scalar_stays_one_variable():
-    """No SSA versioning at codegen: ``s`` is written three times under its own single name."""
-    with use_implementation(EXPERIMENTAL):
-        code = generated_code(reassign_scalar_sdfg("nofission"))
-
-    targets = assignment_targets(code)
-    assert targets == ["s", "s", "s"], targets  # one mutable variable, three writes -- no s_0 / s_1
-    assert "const double s" not in code  # not const: it is reassigned
-    assert code.count("double s;") == 1, code  # exactly one declaration, not three shadowing ones
-
-
-def test_readable_matches_legacy_bit_for_bit():
-    """The readable result equals legacy's, bit for bit."""
-    A = np.array([2.0], dtype=np.float64)
-
-    def run(impl):
-
-        def build_and_run():
-            with use_implementation(impl):
-                csdfg = reassign_scalar_sdfg("nofission_run").compile()
-                out = np.zeros(1, dtype=np.float64)
-                csdfg(A=A.copy(), out=out)
-                return {"out": out}
-
-        return run_isolated(build_and_run)
-
-    legacy = run(LEGACY)
-    experimental = run(EXPERIMENTAL)
-    assert np.allclose(legacy["out"], [A[0] + EXPECTED_S])
-    assert_outputs_equivalent(legacy, experimental, "cpu", label="no scalar fission at codegen")
+    code = code_for(reassign_scalar_sdfg, "nofission")
+    assert assignment_targets(code) == ["s", "s", "s"], code
+    assert "const double s" not in code and code.count("double s;") == 1, code
+    experimental = assert_bit_exact(reassign_scalar_sdfg, "nofission_run", dict(A=np.array([2.0]), out=np.zeros(1)))[1]
+    assert np.array_equal(experimental["out"], [8.0])
 
 
 if __name__ == "__main__":
     test_reassigned_scalar_stays_one_variable()
-    test_readable_matches_legacy_bit_for_bit()

@@ -2,9 +2,10 @@
 """Read-only scalar argument binding in the readable CPU generator."""
 
 import numpy as np
+import pytest
 
 import dace
-from tests.codegen.readable.common import EXPERIMENTAL, LEGACY, generated_code, run_isolated, use_implementation
+from tests.codegen.readable.common import EXPERIMENTAL, LEGACY, assert_bit_exact, code_for
 
 N = dace.symbol("N")
 BY_REF = "const double& "
@@ -39,47 +40,24 @@ def scalar_argument_sdfg(name: str) -> dace.SDFG:
     return sdfg
 
 
-def generate(implementation: str, sdfg: dace.SDFG | None = None) -> str:
-    sdfg = sdfg if sdfg is not None else scalar_argument_sdfg(f"abi_{implementation}")
-    with use_implementation(implementation):
-        return generated_code(sdfg)
-
-
 def scalar_declaration(code: str) -> str:
     return next(
         line.strip() for line in code.splitlines() if "inner" in line and "const double" in line and "sc" in line
     )
 
 
-def test_readable_scalar_abi_is_const_by_value():
-    declaration = scalar_declaration(generate(EXPERIMENTAL))
-    assert BY_VALUE in declaration and BY_REF not in declaration
-
-
-def test_legacy_scalar_abi_remains_const_by_reference():
-    assert BY_REF in scalar_declaration(generate(LEGACY))
+@pytest.mark.parametrize("implementation, by_value", [(EXPERIMENTAL, True), (LEGACY, False)])
+def test_scalar_abi(implementation, by_value):
+    declaration = scalar_declaration(code_for(scalar_argument_sdfg, f"abi_{implementation}", implementation))
+    assert (BY_REF not in declaration and BY_VALUE in declaration) == by_value, declaration
 
 
 def test_readable_scalar_abi_matches_legacy():
-
-    def run(implementation: str):
-
-        def build_and_run():
-            with use_implementation(implementation):
-                compiled = scalar_argument_sdfg(f"abi_run_{implementation}").compile()
-            output = np.arange(16, dtype=np.float64)
-            compiled(o=output, N=16)
-            return {"o": output}
-
-        return run_isolated(build_and_run)
-
-    legacy = run(LEGACY)
-    readable = run(EXPERIMENTAL)
-    np.testing.assert_array_equal(readable["o"], legacy["o"])
-    np.testing.assert_array_equal(readable["o"], np.arange(16, dtype=np.float64) * 3)
+    experimental = assert_bit_exact(scalar_argument_sdfg, "abi_run", dict(o=np.arange(16, dtype=np.float64), N=16))[1]
+    np.testing.assert_array_equal(experimental["o"], np.arange(16, dtype=np.float64) * 3)
 
 
 if __name__ == "__main__":
-    test_readable_scalar_abi_is_const_by_value()
-    test_legacy_scalar_abi_remains_const_by_reference()
+    test_scalar_abi(EXPERIMENTAL, True)
+    test_scalar_abi(LEGACY, False)
     test_readable_scalar_abi_matches_legacy()

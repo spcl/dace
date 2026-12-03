@@ -11,9 +11,21 @@ from dace.codegen.instrumentation import InstrumentationProvider
 from dace.codegen.targets import framecode
 from dace.config import Config
 from dace.sdfg import SDFG, infer_types
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import SDFGState
+from dace.sdfg.type_inference import infer_expr_type
+from dace.transformation.gpu_helpers import gpu_kernels
+from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
+from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.pass_pipeline import FixedPointPipeline
+from dace.transformation.passes.canonicalize_nested_index_names import CanonicalizeNestedIndexNames
+from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
+from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
+from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
+from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
+from dace.transformation.passes.promote_constant_transients import PromoteConstantTransients
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
+from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
 
@@ -171,10 +183,8 @@ def _get_codegen_targets(sdfg: SDFG, frame: framecode.DaCeCodeGenerator):
 
 
 def changes_symbol_kind(state: SDFGState, node: "dace.nodes.NestedSDFG") -> bool:
-    """Whether a symbol the nested SDFG declares is mapped to a value of another scalar kind (an integer fed a float,
-    a signed symbol an unsigned value): the call converts the value, inlining would substitute it as is."""
-    from dace.sdfg.type_inference import infer_expr_type
-
+    """Whether the symbol mapping feeds a declared symbol a value of another scalar kind (float to integer, unsigned
+    to signed)."""
     outer = None
     for name, value in node.symbol_mapping.items():
         declared = node.sdfg.symbols.get(name)
@@ -192,8 +202,7 @@ def changes_symbol_kind(state: SDFGState, node: "dace.nodes.NestedSDFG") -> bool
 
 
 def passes_thread_local_data(state: SDFGState, node: "dace.nodes.NestedSDFG") -> bool:
-    """Whether the nested SDFG is handed thread-local data: it receives the calling thread's pointer, and its parallel
-    maps share that one. Inlined, each of their threads would read its own copy of the ``threadprivate`` variable."""
+    """Whether an edge of the nested SDFG carries ``CPU_ThreadLocal`` data."""
     return any(
         e.data.data is not None and state.sdfg.arrays[e.data.data].storage == dtypes.StorageType.CPU_ThreadLocal
         for e in state.all_edges(node)
@@ -201,15 +210,11 @@ def passes_thread_local_data(state: SDFGState, node: "dace.nodes.NestedSDFG") ->
 
 
 def inline_host_nested_sdfgs(sdfg: SDFG) -> int:
-    """Flattens the nested SDFGs the CPU target emits and returns how many were inlined.
+    """Inlines the host nested SDFGs of ``sdfg`` and returns how many were inlined.
 
-    A nest inside a GPU scope stays, as the CUDA target emits it as a device function, and so does one that
-    :func:`changes_symbol_kind` or :func:`passes_thread_local_data`.
+    Does not inline a nested SDFG in a GPU scope, one marked ``no_inline``, or one for which
+    :func:`changes_symbol_kind` or :func:`passes_thread_local_data` holds.
     """
-    from dace.sdfg.scope import is_devicelevel_gpu
-    from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
-    from dace.transformation.interstate.sdfg_nesting import InlineSDFG
-
     pinned = [
         node
         for node, parent in sdfg.all_nodes_recursive()
@@ -293,12 +298,10 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     # Give every implicit copy a node of its own, before the expansion below lowers it. An implicit
     # copy is a write no node performs, so an empty memlet ordering that write has nothing to point
-    # at and the copy is free to move ahead of a write it must follow. The readable generator does this
-    # after inlining: an expanded copy inside a nest changes what InlineSDFG accepts.
+    # at and the copy is free to move ahead of a write it must follow. The readable generator inserts
+    # the copies after inlining instead.
     readable = common.readable_cpu()
     if config.Config.get_bool("compiler", "cpu", "explicit_copy") and not readable:
-        from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
-
         InsertExplicitCopies().apply_pass(sdfg, {})
         # The nodes just inserted carry no inferred connector types, and the expansion below reads
         # them to decide pointer vs. value. Storage defaults above already hold.
@@ -319,24 +322,16 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
-    # Readable generator: flatten nests, then promote constants and inline tasklet connectors
+    # Readable generator: inlines nested SDFGs, promotes constants and inlines tasklet connectors
     if readable:
-        from dace.transformation.gpu_helpers import gpu_kernels
-        from dace.transformation.passes.canonicalize_nested_index_names import CanonicalizeNestedIndexNames
-        from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
-        from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
-        from dace.transformation.passes.promote_constant_transients import PromoteConstantTransients
-
-        # Data instrumentation saves at the access nodes the user instrumented; inlining would replace them
+        # No inlining when an access node carries data instrumentation
         if not any(
             isinstance(node, dace.nodes.AccessNode)
             and node.instrument != dtypes.DataInstrumentationType.No_Instrumentation
-            for node, _ in sdfg.all_nodes_recursive()
+            for node, parent in sdfg.all_nodes_recursive()
         ):
             inline_host_nested_sdfgs(sdfg)
         if config.Config.get_bool("compiler", "cpu", "explicit_copy"):
-            from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
-
             InsertExplicitCopies().apply_pass(sdfg, {})
             infer_types.infer_connector_types(sdfg)
             sdfg.expand_library_nodes()
@@ -345,11 +340,8 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         ConvertLengthOneArraysToScalars(skip_gpu_outputs=True).apply_pass(sdfg, {})
         infer_types.infer_connector_types(sdfg)
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
-        # Before inlining freezes accesses: kernel scalar outputs back to arrays, in-kernel arrays out of kernels
+        # Kernel scalar outputs become arrays and in-kernel arrays move out of kernels, before connector inlining
         if gpu_kernels(sdfg):
-            from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
-            from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
-
             promote_gpu_scalars = PromoteScalarOutputsToArrays()
             promote_gpu_scalars.gpu = True
             promote_gpu_scalars.apply_pass(sdfg, {})
@@ -386,7 +378,7 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         # If another target has already been registered as CPU, use it instead
         if v["name"] == "cpu":
             default_target = k
-    # Not a registered target: selected explicitly, over any registered 'cpu' extension
+    # The readable generator is not a registered target and overrides any registered 'cpu' target
     if readable:
         from dace.codegen.targets import experimental_cpu
 

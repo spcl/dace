@@ -93,7 +93,7 @@ _py2c_nameconst = {True: "true", False: "false", None: "nullptr"}
 
 _py2c_reserved = {"True": "true", "False": "false", "None": "nullptr", "inf": "INFINITY", "nan": "NAN"}
 
-#: Class-typed floats (``dace::float16``, ...) convert implicitly both ways, so ``1.0 / x`` is ambiguous in C++.
+#: Class-typed floats (``dace::float16``, ...): a literal operand next to one is cast to its type.
 IMPLICITLY_CONVERTING_TYPES = frozenset(dtypes.FLOAT_TYPES - {dtypes.float32, dtypes.float64})
 
 

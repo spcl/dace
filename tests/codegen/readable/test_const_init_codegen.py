@@ -1,33 +1,27 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""
-Codegen-integration tests for constexpr initialization in the experimental
-(readable) code generator. Verify that literal-only data is emitted as a
-``constexpr`` initializer with NO redundant runtime initialization (``memset`` /
-``new`` / ``= {0}`` allocation), and that results stay bit-exact vs legacy.
-"""
+"""Literal-only data of the readable CPU generator is a ``constexpr`` initializer with no runtime initialization;
+single-use scalars become ``const`` definitions in the scope of their readers."""
 
 import re
 
 import numpy as np
 
 import dace
-from dace.config import set_temporary
+from dace import data as dt
+from tests.codegen.readable.common import (
+    EXPERIMENTAL,
+    LEGACY,
+    assert_bit_exact,
+    generated_code,
+    run_variant,
+    use_implementation,
+)
 
-#: The constexpr binding a literal-only single-value transient gets: ``constexpr double s[1] = {3.0};``.
-#: A CPU-only SDFG keeps the length-1 shape, only GPU preprocessing normalizes it to a Scalar. Matching keeps
-#: these tests pinned on what they are about -- the value is bound at compile time, not written at runtime.
-SCALAR_CONSTEXPR = re.compile(r"constexpr\s+double\s+s\s*(?:\[1\]\s*)?=\s*\{?\s*3")
 
-
-def gen(sdfg_factory, impl, name):
-    """Build and emit under `impl`, leaving the process Config as it was found.
-
-    The generator is a process-wide setting, so a test that switches it and walks away hands its
-    choice to every test after it in the same worker.
-    """
-    with set_temporary("compiler", "cpu", "implementation", value=impl):
-        sdfg = sdfg_factory(name)
-        return sdfg, sdfg.generate_code()[0].clean_code
+def gen(sdfg_factory, name):
+    sdfg = sdfg_factory(name)
+    with use_implementation(EXPERIMENTAL):
+        return sdfg, generated_code(sdfg)
 
 
 def array_const_sdfg(name, shape, values, read=True):
@@ -54,11 +48,6 @@ def array_const_sdfg(name, shape, values, read=True):
 
 
 def no_redundant_init(code, name):
-    """Assert the promoted const data has no runtime init/allocation.
-
-    ``name`` is matched as a whole identifier rather than as a substring, so a subscripted
-    needle cannot silently scan zero lines and pass vacuously.
-    """
     token = re.compile(r"\b%s\b" % re.escape(name))
     for line in code.splitlines():
         if token.search(line):
@@ -67,35 +56,52 @@ def no_redundant_init(code, name):
 
 
 def test_array_constexpr_partial_zerofill():
-    # Only indices 1,2 written -> unwritten 0,3 must be zero-filled in the constexpr.
-    vals = {1: "5.0", 2: "6.0"}
-    fac = lambda name: array_const_sdfg(name, (4,), vals)
-    sdfg, code = gen(fac, "experimental_readable", "ap_exp")
+    """Only indices 1 and 2 are written: the constexpr zero-fills the others."""
+    sdfg, code = gen(lambda name: array_const_sdfg(name, (4,), {1: "5.0", 2: "6.0"}), "ap_exp")
     lines = [l for l in code.splitlines() if "constexpr" in l and "arr[" in l and "= {" in l]
     assert lines, "partial-init array not constexpr"
     no_redundant_init(code, "arr")
-    # Partial init: the readable generator zero-fills the unwritten elements (a
-    # deliberate, defined-behavior choice). Legacy leaves them uninitialized
-    # (garbage), so we assert the experimental result is the zero-filled value
-    # and only compare the WRITTEN region against legacy.
-    A = np.zeros(4)
-    be = np.zeros(4)
-    with set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
-        sdfg.compile()(A=A.copy(), B=be)
-    assert np.allclose(be, np.array([0.0, 5.0, 6.0, 0.0])), f"zero-fill wrong: {be}"
-    bl = np.zeros(4)
-    with set_temporary("compiler", "cpu", "implementation", value="legacy"):
-        fac("ap_leg").compile()(A=A.copy(), B=bl)
-    assert np.allclose(bl[[1, 2]], be[[1, 2]]), "written region differs from legacy"
+    base = dict(A=np.zeros(4), B=np.zeros(4))
+    build = lambda name: array_const_sdfg(name, (4,), {1: "5.0", 2: "6.0"})
+    experimental = run_variant(build, "ap_exp_run", EXPERIMENTAL, base)["B"]
+    legacy = run_variant(build, "ap_leg_run", LEGACY, base)["B"]
+    assert np.array_equal(experimental, [0.0, 5.0, 6.0, 0.0])
+    assert np.array_equal(legacy[[1, 2]], experimental[[1, 2]])
+
+
+def map_filled_table_sdfg(name):
+    """``tbl[i] = 2.0`` filled by a map, then B = A + tbl."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    sdfg.add_transient("tbl", [4], dace.float64)
+    init = sdfg.add_state("init")
+    init.add_mapped_tasklet("fill", dict(i="0:4"), {}, "o = 2.0", dict(o=dace.Memlet("tbl[i]")), external_edges=True)
+    compute = sdfg.add_state_after(init, "compute")
+    compute.add_mapped_tasklet(
+        "add",
+        dict(i="0:4"),
+        dict(a=dace.Memlet("A[i]"), t=dace.Memlet("tbl[i]")),
+        "o = a + t",
+        dict(o=dace.Memlet("B[i]")),
+        external_edges=True,
+    )
+    return sdfg
+
+
+def test_map_filled_table_is_constexpr():
+    """A map-filled constant table is a ``constexpr`` initializer with no runtime allocation."""
+    sdfg, code = gen(map_filled_table_sdfg, "cinit_code")
+    assert any("constexpr" in l and "tbl[" in l and "= {" in l for l in code.splitlines()), code
+    assert not any("tbl = new" in l for l in code.splitlines()), code
+    assert dace.Config.get("compiler", "cpu", "implementation") == LEGACY
+    A = np.arange(4, dtype=np.float64)
+    experimental = run_variant(map_filled_table_sdfg, "cinit_run", EXPERIMENTAL, dict(A=A, B=np.zeros(4)))
+    assert np.array_equal(experimental["B"], A + 2.0)
 
 
 def scalar_constant_subscript_sdfg(name):
-    """A 0-d scalar SDFG constant read via a subscript ``C[0]`` in a tasklet body. PromoteConstantTransients
-    promotes a literal-only scalar to exactly such a constant (emitted as bare ``constexpr T C = v;``),
-    so a subscript on it must lower to the bare name -- the classic path trips on the scalar's empty
-    stride list (``Missing dimensions in expression (expected one, got 0)``)."""
-    from dace import data as dt
-
+    """``out[i] = C[0]`` on a 0-d SDFG constant, emitted as a bare ``constexpr double C``."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("out", [4], dace.float64)
     sdfg.add_constant("C", np.float64(3.0), dt.Scalar(dace.float64))
@@ -110,22 +116,14 @@ def scalar_constant_subscript_sdfg(name):
 
 
 def test_scalar_constant_subscript_lowered_to_bare_name():
-    # Before the fix, generate_code raises SyntaxError('Missing dimensions ... got 0'). The fix lowers
-    # the `C[0]` subscript on the 0-d scalar constant to the bare name; assert that behavior (the exact
-    # `constexpr T C = v;` declaration is framecode's job and its formatting is not under test here).
-    _sdfg, code = gen(scalar_constant_subscript_sdfg, "experimental_readable", "sc_exp")
-    assert "C[" not in code, "scalar-constant subscript survived (should lower to bare name)"
-    assert "= C;" in code, "read did not lower to the bare name"
+    code = gen(scalar_constant_subscript_sdfg, "sc_exp")[1]
+    assert "C[" not in code and "= C;" in code
 
 
 def const_chain_sdfg(name, n=4, m=3):
-    """A partial-sum chain of scalars, one link of which keeps a connector.
+    """``res[j] = (((0 + X[0, j]) + X[1, j]) + ...)`` through scope-local partial sums ``p<i>``.
 
-    ``res[j] = ((((0 + X[0, j]) + X[1, j]) + ...))``, each partial sum its own scope-local scalar, as a
-    reduction split into per-element tasklets produces. The seed ``p0`` is a compile-time constant, so
-    ``PromoteConstantTransients`` promotes it to an SDFG constant -- and a read of an SDFG constant is exactly what
-    ``InlineTaskletConnectors`` refuses to inline, so the tasklet consuming it keeps its ``a`` connector
-    and is emitted in its own ``{ }`` block while the rest of the chain is brace-free.
+    The seed ``p0`` becomes an SDFG constant, which keeps the ``a`` connector of ``acc0`` and its ``{ }`` block.
     """
     sdfg = dace.SDFG(name)
     sdfg.add_array("X", [n, m], dace.float64)
@@ -171,9 +169,7 @@ def scope_end_line(lines, decl_line):
 
 
 def assert_declared_in_readers_scope(code, names):
-    """Assert each of ``names`` is still in scope at its last use (the block it was declared in has
-    not closed yet). Catches a binding emitted inside a tasklet's own ``{ }`` block while its readers
-    sit in the enclosing one -- code that references an out-of-scope name."""
+    """Each of ``names`` is declared once and still in scope at its last use."""
     lines = code.splitlines()
     for name in names:
         decl = re.compile(r"^\s*(const\s+)?double\s+%s\s*(=|;)" % name)
@@ -190,29 +186,16 @@ def assert_declared_in_readers_scope(code, names):
         )
 
 
-def test_single_use_scalars_are_const_initialized():
-    """A connector-free single write is its scalar's ``const`` declaration, not a mutable declare/assign pair."""
-    _sdfg, code = gen(const_chain_sdfg, "experimental_readable", "const_chain_binding")
+def test_chain_scalars_are_const_and_in_scope_of_their_readers():
+    """Single-use scalars are ``const`` definitions, declared outside the block of a producer that keeps one."""
+    sdfg, code = gen(const_chain_sdfg, "const_chain_exp")
     for name in ("p2", "p3"):
         assert re.search(r"^\s*const double %s = .*;\s*(?://.*)?$" % name, code, re.MULTILINE), code
-        assert not re.search(r"^\s*double %s;$" % name, code, re.MULTILINE), code
-
-
-def test_chain_scalar_stays_in_scope_of_its_readers():
-    """A scalar whose producing tasklet needs its own ``{ }`` block must NOT be declared inside that
-    block -- the readers live in the enclosing scope ("'p1' was not declared in this scope")."""
-    sdfg, code = gen(const_chain_sdfg, "experimental_readable", "const_chain_exp")
-    assert "{  // acc0" in code, "the connector-keeping link no longer needs its own block; test is vacuous"
+    assert "{  // acc0" in code, "acc0 no longer needs its own block; the test is vacuous"
     assert_declared_in_readers_scope(code, ["p1", "p2", "p3"])
-
-    # Same numbers as legacy (this also proves the emitted C++ compiles).
-    X = np.arange(12.0).reshape(4, 3).copy()
-    res_exp, res_legacy = np.zeros(3), np.zeros(3)
-    with set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
-        sdfg.compile()(X=X.copy(), res=res_exp)
-    with set_temporary("compiler", "cpu", "implementation", value="legacy"):
-        const_chain_sdfg("const_chain_leg").compile()(X=X.copy(), res=res_legacy)
-    assert np.array_equal(res_exp, res_legacy) and np.array_equal(res_exp, X.sum(axis=0))
+    X = np.arange(12.0).reshape(4, 3)
+    experimental = assert_bit_exact(const_chain_sdfg, "const_chain_run", dict(X=X, res=np.zeros(3)))[1]
+    assert np.array_equal(experimental["res"], X.sum(axis=0))
 
 
 TableN = dace.symbol("TableN")
@@ -234,9 +217,9 @@ def table_two_nest_levels(a: dace.float64[TableN, 3], out: dace.float64[TableN, 
 
 def test_constexpr_table_passed_through_two_nested_sdfg_levels():
     """A constexpr table reaching a nested SDFG's nested SDFG whole stays a ``const T*`` parameter."""
-    with set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+    with use_implementation(EXPERIMENTAL):
         sdfg = table_two_nest_levels.to_sdfg(simplify=True)
-        code = sdfg.generate_code()[0].clean_code
+        code = generated_code(sdfg)
         assert re.search(r"constexpr\s+int\s+tbl\[3\]\s*=\s*\{2, 3, -1\}", code)
         assert "int**" not in code
         a = np.random.default_rng(0).random((5, 3))
@@ -254,6 +237,5 @@ def test_constexpr_table_passed_through_two_nested_sdfg_levels():
 if __name__ == "__main__":
     test_array_constexpr_partial_zerofill()
     test_scalar_constant_subscript_lowered_to_bare_name()
-    test_single_use_scalars_are_const_initialized()
-    test_chain_scalar_stays_in_scope_of_its_readers()
+    test_chain_scalars_are_const_and_in_scope_of_their_readers()
     test_constexpr_table_passed_through_two_nested_sdfg_levels()

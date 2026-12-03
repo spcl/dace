@@ -189,7 +189,7 @@ class DaCeCodeGenerator:
             if isinstance(csttype, data.Array):
                 stored = constant_as_stored(csttype, cstval)
                 const_str = "constexpr " + csttype.dtype.ctype + " " + cstname + "[" + str(stored.size) + "] = {"
-                # sym2cpp, not str: a numpy bool prints as Python 'True', and a complex as '(1+2j)'.
+                # Each element as a C++ literal (bool and complex included)
                 const_str += ", ".join(sym2cpp(value) for value in stored.flat) + "};\n"
                 callsite_stream.write(const_str, sdfg)
             else:
@@ -560,10 +560,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             callsite_stream.write("}", sdfg)
 
     def structured_control_flow(self, sdfg: SDFG) -> bool:
-        """Whether every region of ``sdfg`` is a line graph of unconditional edges, so no ``goto`` crosses a state.
+        """Whether every region of ``sdfg`` is a line graph of unconditional edges (no ``goto`` crosses a state).
 
-        Stricter than ``contains_irreducible``: a single conditional out-edge still emits a forward
-        ``goto __state_exit`` that would jump over the declarations of an unbraced state.
+        A region with a conditional out-edge is not structured.
         """
         cached = self.structured_cfg.get(sdfg.cfg_id)
         if cached is None:
@@ -582,11 +581,11 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         return cached
 
     def state_needs_brace(self, state: SDFGState) -> bool:
-        """Whether a non-empty state body needs its own C scope (always, except under the readable generator).
+        """Whether a non-empty state body needs its own C scope.
 
-        The readable generator drops it only when no ``goto`` crosses the state, nothing is allocated in it,
-        and every top-level node is an uninstrumented map entry/exit or access node: a top-level tasklet,
-        nested SDFG or library node may declare locals at state scope.
+        Always true under the legacy generator. Under the readable generator, false when the control flow is
+        structured, the state allocates nothing, the state is uninstrumented, and every top-level node is an
+        uninstrumented map entry/exit or access node.
         """
         if not readable_cpu():
             return True
@@ -1163,8 +1162,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         # signature and the targets use, so they are reused instead of traversing the whole SDFG again
         outside_symbols = self.arglist if is_top_level else set()
 
-        # Define constants as top-level-allocated. A constexpr array registers its pointer ctype, as every
-        # allocation site does, so a nested SDFG argument bound to it does not add a second ``*``.
+        # Define constants as top-level-allocated. A constexpr array is registered with its const pointer ctype.
         for cname, (ctype, _) in sdfg.constants_prop.items():
             if isinstance(ctype, data.Array):
                 self.dispatcher.defined_vars.add(
@@ -1281,10 +1279,6 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             header_global_stream.write(global_stream.getvalue())
             header_global_stream.write(footer_global_stream.getvalue())
             generated_header = header_global_stream.getvalue()
-            if readable_cpu():
-                from dace.codegen.targets.experimental_cpu import deduplicate_includes  # Avoid circular import
-
-                generated_header = deduplicate_includes(generated_header)
 
             all_code = CodeIOStream()
             all_code.write(function_signature)

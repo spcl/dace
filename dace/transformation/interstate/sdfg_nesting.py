@@ -810,7 +810,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         #######################################################
         # Remove nested SDFG node
         state.remove_node(nsdfg_node)
-        # A node-less nested SDFG leaves the scopes around it with nothing between entry and exit
+        # Supports a nested SDFG without nodes, which leaves its enclosing scope empty
         for entry, exit_node in enclosing_scopes:
             if entry in state.nodes():
                 if state.out_degree(entry) > 0 or state.in_degree(exit_node) > 0:

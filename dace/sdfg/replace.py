@@ -161,7 +161,7 @@ def replace(subgraph: "StateSubgraphView", name: str, new_name: str):
 def rename_clashing_tasklet_connectors(sdfg: "dace.SDFG", reserved: set[str]) -> None:
     """
     Renames every connector of a tasklet in ``sdfg`` (not in nested SDFGs) that is named like one of ``reserved``, in
-    its edges and code. Inlining moves the tasklets into a parent whose data and symbols they may not shadow.
+    its edges and code. Supports Python and C++ tasklets.
 
     :param sdfg: The SDFG whose tasklets to rename the connectors of.
     :param reserved: The names a connector may not take.

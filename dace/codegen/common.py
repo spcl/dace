@@ -63,7 +63,7 @@ def sym2cpp(s, arrayexprs: set[str] | None = None) -> str | list[str]:
     """
     if isinstance(s, list):
         return [sym2cpp(d, arrayexprs) for d in s]
-    # Literal kinds symstr cannot carry: a bool prints as Python 'True', a complex loses its width.
+    # Prints a bool as ``true``/``false`` and a complex number with its width
     if isinstance(s, (bool, np.bool_)):
         return "true" if s else "false"
     if isinstance(s, (complex, np.complexfloating)):

@@ -146,7 +146,7 @@ class CPUCodeGen(TargetCodeGenerator):
         # Keep track of traversed nodes
         self._generated_nodes = set()
 
-        # Map scope key -> whether its MapEntry opened a C scope, so the MapExit closes only that
+        # Map scope key -> whether its MapEntry opened a C scope, which its MapExit closes
         self.map_scope_braced: dict[tuple, bool] = {}
 
         # Keep track of generated NestedSDG, and the name of the assigned function
@@ -1130,7 +1130,7 @@ class CPUCodeGen(TargetCodeGenerator):
         atomic = "_atomic" if not nc else ""
         wcr_desc = sdfg.arrays[memlet.data]
         ptrname = self.ptr(memlet.data, wcr_desc, sdfg)
-        # As in process_out_memlets: an inlined reduction target may be off the live defined_vars stack
+        # Supports a reduction target that is not on the live defined_vars stack, as process_out_memlets does
         is_global = wcr_desc.lifetime in (
             dtypes.AllocationLifetime.Global,
             dtypes.AllocationLifetime.Persistent,
@@ -1543,7 +1543,7 @@ class CPUCodeGen(TargetCodeGenerator):
         postamble: str,
         has_locals: bool,
     ) -> None:
-        """Emits a tasklet body in its own C++ scope. ``has_locals``: copy-in/out locals were declared."""
+        """Emits a tasklet body in its own C++ scope. ``has_locals`` tells whether copy-in/out locals were declared."""
         callsite_stream.write("{", cfg, state_id, node)
         callsite_stream.write(inner_body, cfg, state_id, node)
         callsite_stream.write(postamble)
@@ -1707,7 +1707,7 @@ class CPUCodeGen(TargetCodeGenerator):
         return cpp.DaCeKeywordRemover(sdfg, memlets, sdfg.constants, self)
 
     def connector_needs_copy(self, node: nodes.CodeNode, conn: str) -> bool:
-        """Whether a tasklet connector needs a copy-in/out local (not inlined into the body)."""
+        """Whether a tasklet connector needs a copy-in/out local."""
         return True
 
     def fused_heap_declarator(
@@ -1740,7 +1740,7 @@ class CPUCodeGen(TargetCodeGenerator):
         return f"{alloc_name} = new {ctype} [{arrsize}];\n"
 
     def heap_free_stmt(self, alloc_name: str, is_array: bool, nodedesc: data.Data | None = None) -> str:
-        """C++ statement freeing a CPU heap array (paired with heap_alloc_stmt)."""
+        """C++ statement freeing a CPU heap array allocated by heap_alloc_stmt."""
         if not is_array:
             return f"delete {alloc_name};\n"
         if nodedesc is not None and _use_aligned_operator_new(nodedesc):
@@ -2525,7 +2525,7 @@ class CPUCodeGen(TargetCodeGenerator):
 
     @staticmethod
     def map_scope_key(cfg: ControlFlowRegion, state_id: int, state_dfg: SDFGState, entry: nodes.MapEntry) -> tuple:
-        """Pairs a MapExit with its MapEntry; ``id(node.map)`` breaks when a deepcopy splits the Map."""
+        """Key pairing a MapExit with its MapEntry. Supports an entry and exit that hold distinct Map copies."""
         return (cfg.cfg_id, state_id, state_dfg.node_id(entry))
 
     def map_scope_needs_brace(self, sdfg: SDFG, state_dfg: SDFGState, node: nodes.MapEntry) -> bool:

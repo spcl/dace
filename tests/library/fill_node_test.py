@@ -480,11 +480,7 @@ def make_dynamic_fill_sdfg(
 
 
 def assert_reads_the_dynamic_value(code: str, call: str) -> None:
-    """The emitted ``call`` must take its fill value FROM ``V``, not from a baked-in literal.
-
-    Asserted on the call's arguments: the readable CPU generator inlines tasklet connectors, so the same lowering
-    spells the operand ``V[V_idx(0)]`` while the legacy one spells it ``_fill_val``.
-    """
+    """Asserts that a ``call`` line reads the fill value from ``V`` (``_fill_val`` or ``V[V_idx(0)]``)."""
     sites = [ln for ln in code.split("\n") if call in ln]
     assert sites, f"expected a {call} call in the generated code"
     assert any(FillLibraryNode.VALUE_CONNECTOR_NAME in ln or re.search(r"\bV\b", ln) for ln in sites), (
@@ -570,5 +566,5 @@ def test_fill_dynamic_value_gpu_routes_to_cuda_for_32bit():
     sdfg.expand_library_nodes()
     code = _generated_code(sdfg)
     assert "MemsetAsync" in code
-    # The pattern is built from the value: the connector under the legacy generator, ``V`` under the readable one
+    # The value is read through the connector or from ``V``
     assert FillLibraryNode.VALUE_CONNECTOR_NAME in code or re.search(r"\bV\b", code)

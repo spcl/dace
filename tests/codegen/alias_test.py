@@ -21,7 +21,7 @@ def test_simple_program(may_alias):
     code = tester.to_sdfg().generate_code()[0]
 
     if may_alias:
-        # A transient is a fresh allocation and may stay restricted; a may-alias argument may not
+        # No may-alias argument is restricted; transients may be
         assert not re.search(r"__restrict__\s+[abc]\b", code.clean_code), code.clean_code
     else:
         assert code.clean_code.count("__restrict__") >= 3
@@ -41,7 +41,7 @@ def test_multi_nested():
     def tester(a: AliasedArray, b: dace.float64[20]):
         interim(a, b)
 
-    # One function per nest is the legacy generator's; the readable one inlines the nests away
+    # Checks one function per nest, which the legacy generator emits
     with dace.config.set_temporary("compiler", "cpu", "implementation", value="legacy"):
         code = tester.to_sdfg(simplify=False).generate_code()[0]
 

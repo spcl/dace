@@ -1,22 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""
-View access for the experimental "readable" code generator.
+"""A strided view is accessed through ``V[V_idx(...)]`` built from the view's own strides, with no connector copy,
+on CPU and in GPU kernels."""
 
-A DaCe View is ``source_ptr + offset`` carrying its OWN strides/step, so
-``view[i, j]`` addresses ``i * stride0 + j * stride1`` into the source. The
-readable generator treats an ``ArrayView`` as a first-class pointer: an access
-routes through a generated ``V_idx(...)`` index function built from the VIEW's
-strides (not the source's), exactly like any array -- ``V[V_idx(i, j)]`` -- with
-no copy-in / copy-out connector temporary. A View is never a reason to fall back
-to the classic connector lowering.
-
-The tests assert the emitted ``V_idx`` uses the view strides (codegen
-inspection, no compile) and that the lowered access reproduces the legacy result
-(bit-exact on CPU, tight ``allclose`` on GPU), on CPU and inside ``__global__``
-kernels.
-"""
-
-import copy
 import re
 
 import numpy as np
@@ -24,23 +9,11 @@ import pytest
 
 import dace
 from dace import subsets
-from tests.codegen.readable.common import (
-    EXPERIMENTAL,
-    LEGACY,
-    TARGETS,
-    assert_outputs_equivalent,
-    run_isolated,
-    use_implementation,
-)
+from tests.codegen.readable.common import EXPERIMENTAL, TARGETS, assert_bit_exact, code_for
 
 
 def strided_view_copy_sdfg(name):
-    """``C[i, j] = V[i, j]`` where ``V`` is the strided view ``A[:, ::2]``.
-
-    ``V`` has shape ``(8, 8)`` and strides ``[16, 2]`` into ``A`` (shape
-    ``(8, 16)``), a genuine non-unit-stride ArrayView node (not a subset folded
-    onto ``A``), so the generator must emit ``V_idx`` from the view's strides.
-    """
+    """``C[i, j] = V[i, j]`` where ``V`` is the ArrayView ``A[:, ::2]``: shape ``(8, 8)``, strides ``[16, 2]``."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [8, 16], dace.float64)
     sdfg.add_array("C", [8, 8], dace.float64)
@@ -61,14 +34,6 @@ def reference(A):
     return A[:, ::2].copy()
 
 
-def generated_for(build, name, implementation, gpu=False):
-    with use_implementation(implementation):
-        sdfg = build(name)
-        if gpu:
-            sdfg.apply_gpu_transformations()
-        return "\n".join((obj.clean_code or obj.code) for obj in sdfg.generate_code())
-
-
 def view_index_body(code):
     """Body of the emitted ``V_idx`` index function (the ``return ...;`` line)."""
     # A GPU build names the device copy ``V_gpu``
@@ -77,13 +42,9 @@ def view_index_body(code):
     return lines[0]
 
 
-# --------------------------------------------------------------------------- #
-# Codegen shape (no compile)
-# --------------------------------------------------------------------------- #
 def test_view_idx_uses_view_strides():
-    """``V_idx`` linearizes with the VIEW's strides ``[16, 2]`` -- ``16*d0 + 2*d1``
-    -- and the access is connector-free (``V[V_idx(...)]`` in the body)."""
-    code = generated_for(strided_view_copy_sdfg, "view_inspect", EXPERIMENTAL)
+    """``V_idx`` linearizes with the view's strides (``16*d0 + 2*d1``); the body accesses ``V[V_idx(...)]``."""
+    code = code_for(strided_view_copy_sdfg, "view_inspect", EXPERIMENTAL)
     body = view_index_body(code)
     assert "16 * __d0" in body, body
     assert "2 * __d1" in body, body
@@ -93,38 +54,18 @@ def test_view_idx_uses_view_strides():
     assert "///////////////////" not in code
 
 
-# --------------------------------------------------------------------------- #
-# Numerical equivalence (compile + run): CPU (fork) and GPU (in-process)
-# --------------------------------------------------------------------------- #
-def run_variant(build, name, implementation, target, base):
-
-    def work():
-        sdfg = build(name)
-        if target == "gpu":
-            sdfg.apply_gpu_transformations()
-        arrays = copy.deepcopy(base)
-        sdfg.compile()(**arrays)
-        return {k: v for k, v in arrays.items() if isinstance(v, np.ndarray)}
-
-    with use_implementation(implementation):
-        return work() if target == "gpu" else run_isolated(work)
-
-
 @pytest.mark.parametrize("target", TARGETS)
 def test_view_access_bit_exact(target):
-    """The strided-view copy reproduces the legacy result (bit-exact CPU / tight
-    tolerance GPU) and equals the analytical ``A[:, ::2]``."""
+    """The strided-view copy matches the legacy result and ``A[:, ::2]``."""
     base = dict(A=np.random.rand(8, 16), C=np.zeros((8, 8)))
-    legacy = run_variant(strided_view_copy_sdfg, f"view_run_leg_{target}", LEGACY, target, base)
-    experimental = run_variant(strided_view_copy_sdfg, f"view_run_exp_{target}", EXPERIMENTAL, target, base)
-    assert_outputs_equivalent(legacy, experimental, target, label="strided_view_copy")
+    experimental = assert_bit_exact(strided_view_copy_sdfg, f"view_run_{target}", base, target)[1]
     assert np.allclose(experimental["C"], reference(base["A"]))
 
 
 @pytest.mark.gpu
 def test_view_idx_inside_kernel():
     """``V[V_idx(...)]`` (view strides) appears inside the ``__global__`` kernel."""
-    code = generated_for(strided_view_copy_sdfg, "view_gpu_inspect", EXPERIMENTAL, gpu=True)
+    code = code_for(strided_view_copy_sdfg, "view_gpu_inspect", EXPERIMENTAL, gpu=True)
     assert "__global__" in code, "no CUDA kernel emitted"
     assert re.search(r"\bV(_gpu)?_idx\(", code), "view index function missing from device code"
     body = view_index_body(code)

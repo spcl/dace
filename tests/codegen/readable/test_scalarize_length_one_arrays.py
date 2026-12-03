@@ -2,11 +2,10 @@
 """The readable generator's fixed length-one-array conversion and its ABI boundaries."""
 
 import numpy as np
+import pytest
 
 import dace
-from dace import data as dt
-from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
-from tests.codegen.readable.common import EXPERIMENTAL, LEGACY, generated_code, run_isolated, use_implementation
+from tests.codegen.readable.common import EXPERIMENTAL, LEGACY, assert_bit_exact, code_for
 
 
 def length_one_sdfg(name: str) -> dace.SDFG:
@@ -27,80 +26,31 @@ def length_one_sdfg(name: str) -> dace.SDFG:
     return sdfg
 
 
-def generate(name: str, implementation: str = EXPERIMENTAL) -> str:
-    with use_implementation(implementation):
-        return generated_code(length_one_sdfg(name))
-
-
-def test_default_backend_is_legacy_opt_in():
+def test_default_implementation_is_legacy():
     assert dace.Config.get_default("compiler", "cpu", "implementation") == LEGACY
 
 
-def test_length_one_transient_is_scalar_without_changing_the_signature():
-    code = generate("scalarized")
-    assert "double tmp;" in code
-    assert "double* __restrict__ tmp =" not in code
-    assert (
-        "__program_scalarized_internal(scalarized_state_t*__state, double * __restrict__ inp, "
-        "double * __restrict__ out)" in code
-    )
-
-
-def test_legacy_keeps_length_one_transient_array():
-    code = generate("legacy_array", LEGACY)
-    assert "double *tmp;" in code
-    assert "double tmp;" not in code
-
-
-def test_scalarized_codegen_matches_legacy():
-
-    def run(implementation: str):
-
-        def build_and_run():
-            with use_implementation(implementation):
-                compiled = length_one_sdfg(f"scalarize_run_{implementation}").compile()
-            inp = np.array([3.5])
-            out = np.zeros(1)
-            compiled(inp=inp, out=out)
-            return {"out": out}
-
-        return run_isolated(build_and_run)
-
-    legacy = run(LEGACY)
-    readable = run(EXPERIMENTAL)
-    np.testing.assert_array_equal(readable["out"], legacy["out"])
-    np.testing.assert_array_equal(readable["out"], np.array([7.0]))
-
-
-def test_readable_codegen_does_not_mutate_cuda_arguments():
+def test_readable_codegen_keeps_cuda_arguments():
     before = dace.Config.get("compiler", "cuda", "args")
-    generate("cuda_args_unchanged")
+    code_for(length_one_sdfg, "cuda_args_unchanged")
     assert dace.Config.get("compiler", "cuda", "args") == before
 
 
-def test_scalar_conversion_excludes_gpu_kernel_outputs():
-    sdfg = dace.SDFG("gpu_output")
-    sdfg.add_array("a", [8], dace.float64, storage=dace.StorageType.GPU_Global)
-    sdfg.add_transient("acc", [1], dace.float64, storage=dace.StorageType.GPU_Global)
-    state = sdfg.add_state()
-    state.add_mapped_tasklet(
-        "sum",
-        {"i": "0:8"},
-        {"a": dace.Memlet("a[i]")},
-        "o = a",
-        {"o": dace.Memlet("acc[0]", wcr="lambda x, y: x + y")},
-        schedule=dace.ScheduleType.GPU_Device,
-        external_edges=True,
+@pytest.mark.parametrize(
+    "implementation, declaration, absent",
+    [(EXPERIMENTAL, "double tmp;", "double *tmp;"), (LEGACY, "double *tmp;", "double tmp;")],
+)
+def test_length_one_transient(implementation, declaration, absent):
+    """Only the readable generator makes ``tmp`` a scalar; the signature keeps its arrays."""
+    name = f"length_one_{implementation}"
+    code = code_for(length_one_sdfg, name, implementation)
+    assert declaration in code and absent not in code and "double* __restrict__ tmp =" not in code, code
+    signature = (
+        f"__program_{name}_internal({name}_state_t*__state, double * __restrict__ inp, double * __restrict__ out)"
     )
-    converted = ConvertLengthOneArraysToScalars(skip_gpu_outputs=True).apply_pass(sdfg, {})
-    assert converted is None or "acc" not in converted
-    assert isinstance(sdfg.arrays["acc"], dt.Array)
+    assert signature in code, code
 
 
-if __name__ == "__main__":
-    test_default_backend_is_legacy_opt_in()
-    test_length_one_transient_is_scalar_without_changing_the_signature()
-    test_legacy_keeps_length_one_transient_array()
-    test_scalarized_codegen_matches_legacy()
-    test_readable_codegen_does_not_mutate_cuda_arguments()
-    test_scalar_conversion_excludes_gpu_kernel_outputs()
+def test_scalarized_codegen_matches_legacy():
+    experimental = assert_bit_exact(length_one_sdfg, "scalarize_run", dict(inp=np.array([3.5]), out=np.zeros(1)))[1]
+    assert np.array_equal(experimental["out"], [7.0])

@@ -1,18 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Where the readable CPU generator declares a ``LoopRegion`` counter: in the loop's own for-init clause when nothing
-reads it outside the loop, hoisted otherwise, as the legacy generator always does."""
+"""The readable CPU generator declares a ``LoopRegion`` counter in the for-init clause when nothing outside the loop
+reads it, and hoisted otherwise. The legacy generator always hoists it."""
 
 import numpy as np
+import pytest
 
 import dace
-from tests.codegen.readable.common import (
-    EXPERIMENTAL,
-    LEGACY,
-    assert_outputs_equivalent,
-    generated_code,
-    run_isolated,
-    use_implementation,
-)
+from tests.codegen.readable.common import EXPERIMENTAL, LEGACY, assert_bit_exact, code_for
 
 N = dace.symbol("N")
 
@@ -26,19 +20,20 @@ def accumulate(A: dace.float64[N, 8], B: dace.float64[N]):
         B[i] = s
 
 
-def code_of(sdfg: dace.SDFG, implementation: str) -> str:
-    with use_implementation(implementation):
-        return generated_code(sdfg)
+def accumulate_sdfg(name: str) -> dace.SDFG:
+    sdfg = accumulate.to_sdfg(simplify=True)
+    sdfg.name = name
+    return sdfg
 
 
-def test_loop_counter_declared_in_for_init():
-    code = code_of(accumulate.to_sdfg(simplify=True), EXPERIMENTAL)
-    assert "int k;" not in code, code
-    assert "for (int k = 0;" in code, code
+@pytest.mark.parametrize("implementation, hoisted", [(EXPERIMENTAL, False), (LEGACY, True)])
+def test_loop_counter_declaration(implementation, hoisted):
+    code = code_for(accumulate_sdfg, f"loop_counter_{implementation}", implementation)
+    assert ("int k;" in code) == hoisted and ("for (int k = 0;" in code) != hoisted, code
 
 
 def test_counter_used_after_loop_stays_hoisted():
-    """A counter read after its loop cannot move into the for-init clause: the read would be out of scope."""
+    """A counter read after its loop stays hoisted."""
     sdfg = dace.SDFG("after_loop")
     sdfg.add_array("out", [1], dace.float64)
     loop = dace.sdfg.state.LoopRegion("lp", "j < 5", "j", "j = 0", "j = j + 1")
@@ -48,38 +43,19 @@ def test_counter_used_after_loop_stays_hoisted():
     tasklet = after.add_tasklet("use", {}, {"o"}, "o = j")
     after.add_edge(tasklet, "o", after.add_write("out"), None, dace.Memlet("out[0]"))
     sdfg.validate()
-
-    code = code_of(sdfg, EXPERIMENTAL)
+    code = code_for(lambda name: sdfg, "after_loop")
     assert "j;" in code, code
     assert "for (int64_t j = 0;" not in code and "for (long long j = 0;" not in code, code
 
 
-def test_legacy_keeps_the_hoisted_loop_counter():
-    code = code_of(accumulate.to_sdfg(simplify=True), LEGACY)
-    assert "int k;" in code and "for (int k = 0;" not in code, code
-
-
 def test_accumulator_matches_legacy():
     A = np.random.default_rng(0).random((4, 8))
-
-    def run(implementation):
-        def build_and_run():
-            with use_implementation(implementation):
-                sdfg = accumulate.to_sdfg(simplify=True)
-                sdfg.name = f"loop_counter_decl_{implementation}"
-                B = np.zeros(4)
-                sdfg.compile()(A=A.copy(), B=B, N=4)
-                return {"B": B}
-
-        return run_isolated(build_and_run)
-
-    legacy = run(LEGACY)
-    assert np.allclose(legacy["B"], A.sum(axis=1))
-    assert_outputs_equivalent(legacy, run(EXPERIMENTAL), "cpu", label="accumulate")
+    experimental = assert_bit_exact(accumulate_sdfg, "loop_counter_run", dict(A=A, B=np.zeros(4), N=4))[1]
+    assert np.allclose(experimental["B"], A.sum(axis=1))
 
 
 if __name__ == "__main__":
-    test_loop_counter_declared_in_for_init()
+    test_loop_counter_declaration(EXPERIMENTAL, False)
+    test_loop_counter_declaration(LEGACY, True)
     test_counter_used_after_loop_stays_hoisted()
-    test_legacy_keeps_the_hoisted_loop_counter()
     test_accumulator_matches_legacy()

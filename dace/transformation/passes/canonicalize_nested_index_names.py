@@ -1,28 +1,17 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""
-Canonicalize nested-SDFG array names so that, across one translation unit, every data name maps to
-exactly ONE ``(ndim, strides, offset)`` signature -- and therefore the experimental-readable CPU
-generator's per-name ``<name>_idx`` index helper has a single body per output file.
-
-A nested SDFG that receives a view / non-full subset of a parent array under the *same* connector name
-gives the inner descriptor different strides / offset -- i.e. a *different-body* ``A_idx`` with the same
-base name. Identical emission-time helpers cannot collapse different bodies, so this is a hard C++
-redefinition. The pass renames the inner (nested) occurrence to a fresh, globally-unique name --
-updating the descriptor (``replace_dict``), every internal occurrence, and the owning ``NestedSDFG``
-node's connector + incident edge -- so the name -> body map is 1:1 before codegen runs.
-
-Only the readable-codegen preprocessing block runs this pass (see ``dace.codegen.codegen.generate_code``),
-so the legacy generator is unaffected.
-"""
+"""Gives every array name one ``(ndim, strides, offset)`` signature, so each ``<name>_idx`` helper of the readable
+CPU generator has one body. A nested array that clashes with an outer one of another layout is renamed."""
 
 from dace import data as dt
 from dace.sdfg.sdfg import SDFG
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.pass_pipeline import Modifies
+from dace.utils import find_new_name
 
 
 class CanonicalizeNestedIndexNames(ppl.Pass):
-    """Rename nested-SDFG arrays so each data name owns a single ``(ndim, strides, offset)`` signature."""
+    """Renames nested-SDFG arrays so each data name has one ``(ndim, strides, offset)`` signature. Never renames
+    arrays of the top-level SDFG. Returns the number of renamed arrays, or None."""
 
     def modifies(self) -> Modifies:
         return Modifies.Descriptors | Modifies.AccessNodes | Modifies.Edges
@@ -31,9 +20,7 @@ class CanonicalizeNestedIndexNames(ppl.Pass):
         return False
 
     def signature(self, desc) -> tuple | None:
-        # Mirror ExperimentalCPUCodeGen.register_index_function's dedup key exactly: an ``<name>_idx``
-        # body is a function of (ndim, strides, offset). Only Array-like descriptors get an index helper;
-        # anything else (Scalar / Stream / Structure / ...) cannot collide on one.
+        # The key of ExperimentalCPUCodeGen.register_index_function; only arrays get an index helper
         if not isinstance(desc, dt.Array):
             return None
         return (len(desc.shape), tuple(str(s) for s in desc.strides), tuple(str(o) for o in desc.offset))
@@ -46,26 +33,15 @@ class CanonicalizeNestedIndexNames(ppl.Pass):
             names |= {str(s) for s in sub.free_symbols}
         return names
 
-    def unique(self, base: str, used: set[str]) -> str:
-        i = 0
-        while True:
-            cand = "%s_v%d" % (base, i)
-            if cand not in used:
-                used.add(cand)
-                return cand
-            i += 1
-
     def rename_in_nested(self, sub: SDFG, old: str, new: str) -> None:
-        # Rename the descriptor + every internal occurrence (memlets, access nodes).
+        # Renames the descriptor, its memlets and access nodes
         sub.replace_dict({old: new})
-        # Fix the owning NestedSDFG node's connector + incident edges (by DaCe convention the outer-side
-        # connector name equals the inner data name it binds).
+        # Renames the connector of the owning NestedSDFG node and its edges
         node = sub.parent_nsdfg_node
         state = sub.parent
         if node is None or state is None:
             return
-        # ``force=True``: for an inout connector (same name on both sides) the first add makes ``new``
-        # already exist on the node, so the second add would otherwise be refused.
+        # ``force=True`` supports an inout connector, which has ``new`` on the node after the first add
         if old in node.in_connectors:
             ct = node.in_connectors[old]
             node.remove_in_connector(old)
@@ -85,8 +61,7 @@ class CanonicalizeNestedIndexNames(ppl.Pass):
         registry: dict[str, tuple] = {}  # name -> signature that owns it
         used: set[str] = self.all_names(sdfg)
         renamed = 0
-        # Top SDFG first (its argument / transient names win), then nested SDFGs depth-first, so a nested
-        # occurrence is always the one renamed on a differing-signature collision.
+        # Top SDFG first, then nested SDFGs depth-first: on a clash, the nested array is renamed
         for sub in sdfg.all_sdfgs_recursive():
             is_root = sub is sdfg
             for name in list(sub.arrays.keys()):
@@ -98,10 +73,11 @@ class CanonicalizeNestedIndexNames(ppl.Pass):
                     registry[name] = sig
                     continue
                 if owner == sig:
-                    continue  # identical body -> emission dedup handles it, keep the name
+                    continue  # same signature, same helper
                 if is_root:
-                    continue  # never rename a root argument / transient
-                new = self.unique(name, used)
+                    continue
+                new = find_new_name(name, used)
+                used.add(new)
                 self.rename_in_nested(sub, name, new)
                 registry[new] = sig
                 renamed += 1

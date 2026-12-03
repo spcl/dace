@@ -1,47 +1,21 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""
-Single-line tasklet emission for the experimental "readable" code generator.
+"""A connector-free single-assignment tasklet is one brace-free line with a ``// <label>`` comment, on CPU and in GPU
+kernels; a tasklet that keeps locals (a WCR output) keeps its block."""
 
-Under ``compiler.cpu.implementation = experimental`` a tasklet whose connectors
-were all inlined (a connector-free, single-statement element-wise body) is
-emitted as ONE brace-free line with a trailing ``// <label>`` comment::
-
-    C[C_idx(i, j)] = (A[A_idx(i, j)] + B[B_idx(i, j)]);  // _Add_
-
-instead of the legacy ``{ /////// <body> /////// }`` scope block. A tasklet that
-still declares locals -- a copy-in/out temporary, a code->code register, or a
-write-conflict (WCR) output that must go through the atomic path -- keeps its
-own ``{ }`` block (dropping it would leak the local into the enclosing map body).
-
-The tests assert both the emitted shape (codegen inspection, no compile) and
-numerical equivalence to legacy (bit-exact on CPU, tight ``allclose`` on GPU),
-on CPU and -- since the CUDA generator emits its device tasklets through the same
-CPU generator instance -- inside ``__global__`` kernels.
-"""
-
-import copy
 import re
 
 import numpy as np
 import pytest
 
 import dace
-from tests.codegen.readable.common import (
-    EXPERIMENTAL,
-    LEGACY,
-    TARGETS,
-    assert_outputs_equivalent,
-    run_isolated,
-    use_implementation,
-)
+from tests.codegen.readable.common import EXPERIMENTAL, LEGACY, TARGETS, assert_bit_exact, code_for
 
 # The legacy generator wraps every tasklet body in these separator lines.
 LEGACY_SEPARATOR = "///////////////////"
 
 
 def add_2d_sdfg(name):
-    """``C[i, j] = A[i, j] + B[i, j]`` over a map -- every connector is a single
-    element, so all three inline and the body is one statement."""
+    """``C[i, j] = A[i, j] + B[i, j]`` over a map, with three single-element connectors."""
     sdfg = dace.SDFG(name)
     for arr in ("A", "B", "C"):
         sdfg.add_array(arr, [6, 7], dace.float64)
@@ -57,8 +31,7 @@ def add_2d_sdfg(name):
 
 
 def wcr_reduction_sdfg(name):
-    """``s += A[i]`` -- the WCR output connector must go through the atomic resolve
-    path, so it is never inlined and the tasklet keeps its scope block."""
+    """``s += A[i]`` with a WCR output connector."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [16], dace.float64)
     sdfg.add_array("s", [1], dace.float64)
@@ -72,15 +45,6 @@ def wcr_reduction_sdfg(name):
     return sdfg
 
 
-def generated_for(build, name, implementation, gpu=False):
-    """Generated C++/CUDA (codegen only) for ``build`` under ``implementation``."""
-    with use_implementation(implementation):
-        sdfg = build(name)
-        if gpu:
-            sdfg.apply_gpu_transformations()
-        return "\n".join((obj.clean_code or obj.code) for obj in sdfg.generate_code())
-
-
 def tasklet_body_line(code):
     """The single emitted line that stores into ``C`` through the index functions."""
     # A GPU build names the device copies ``gpu_<name>`` (legacy) or ``<name>_gpu`` (new GPU code generator)
@@ -89,14 +53,11 @@ def tasklet_body_line(code):
     return lines[0]
 
 
-# --------------------------------------------------------------------------- #
-# Codegen shape (no compile)
-# --------------------------------------------------------------------------- #
 def test_single_line_no_block():
-    """Experimental collapses the connector-free add tasklet onto one brace-free
-    line with a ``// <label>`` comment; legacy keeps the ``{ /////// }`` block."""
-    experimental = generated_for(add_2d_sdfg, "sl_exp", EXPERIMENTAL)
-    legacy = generated_for(add_2d_sdfg, "sl_leg", LEGACY)
+    """The readable generator emits the connector-free tasklet as one brace-free line with a ``// <label>`` comment;
+    the legacy generator emits a ``{ /////// }`` block."""
+    experimental = code_for(add_2d_sdfg, "sl_exp", EXPERIMENTAL)
+    legacy = code_for(add_2d_sdfg, "sl_leg", LEGACY)
 
     body = tasklet_body_line(experimental)
     # One statement, one comment, no scope braces on the tasklet line.
@@ -109,58 +70,31 @@ def test_single_line_no_block():
     assert "double a =" not in experimental and "double b =" not in experimental
     assert "double c;" not in experimental
 
-    # Legacy is unchanged: block + separators.
+    # Legacy: block and separators
     assert LEGACY_SEPARATOR in legacy
-
-
-# --------------------------------------------------------------------------- #
-# Numerical equivalence (compile + run): CPU (fork) and GPU (in-process)
-# --------------------------------------------------------------------------- #
-def run_variant(build, name, implementation, target, base):
-    """Compile + run one variant on a deep copy of ``base``; CPU forks, GPU runs
-    in-process (CUDA and ``os.fork`` do not mix)."""
-
-    def work():
-        sdfg = build(name)
-        if target == "gpu":
-            sdfg.apply_gpu_transformations()
-        arrays = copy.deepcopy(base)
-        sdfg.compile()(**arrays)
-        return {k: v for k, v in arrays.items() if isinstance(v, np.ndarray)}
-
-    with use_implementation(implementation):
-        return work() if target == "gpu" else run_isolated(work)
 
 
 @pytest.mark.parametrize("target", TARGETS)
 def test_single_line_bit_exact(target):
-    """The single-line add reproduces the legacy result exactly (CPU) / within a
-    tight tolerance (GPU)."""
+    """The single-line add matches the legacy result."""
     base = dict(A=np.random.rand(6, 7), B=np.random.rand(6, 7), C=np.zeros((6, 7)))
-    legacy = run_variant(add_2d_sdfg, f"sl_run_leg_{target}", LEGACY, target, base)
-    experimental = run_variant(add_2d_sdfg, f"sl_run_exp_{target}", EXPERIMENTAL, target, base)
-    assert_outputs_equivalent(legacy, experimental, target, label="single_line_add")
-    # And it is the analytically correct value.
+    experimental = assert_bit_exact(add_2d_sdfg, f"sl_run_{target}", base, target)[1]
     assert np.allclose(experimental["C"], base["A"] + base["B"])
 
 
 @pytest.mark.parametrize("target", TARGETS)
 def test_wcr_reduction_bit_exact(target):
-    """The WCR reduction (block-retained tasklet) is still equivalent to legacy."""
-    # Threads accumulate in any order; integer-valued inputs make every order sum to the same bits
+    """The WCR reduction, which keeps its block, matches the legacy result."""
+    # Integer-valued inputs sum to the same bits in any order
     base = dict(A=np.random.randint(0, 1000, 16).astype(np.float64), s=np.zeros(1))
-    legacy = run_variant(wcr_reduction_sdfg, f"wcr_run_leg_{target}", LEGACY, target, base)
-    experimental = run_variant(wcr_reduction_sdfg, f"wcr_run_exp_{target}", EXPERIMENTAL, target, base)
-    assert_outputs_equivalent(legacy, experimental, target, label="wcr_reduction")
+    experimental = assert_bit_exact(wcr_reduction_sdfg, f"wcr_run_{target}", base, target)[1]
     assert np.allclose(experimental["s"][0], base["A"].sum())
 
 
 @pytest.mark.gpu
 def test_single_line_inside_kernel():
-    """The connector-free single-line tasklet appears inside the ``__global__``
-    kernel: the CUDA generator emits device tasklets through the shared CPU
-    generator, so the readable form flows into device code too."""
-    code = generated_for(add_2d_sdfg, "sl_gpu_inspect", EXPERIMENTAL, gpu=True)
+    """The connector-free single-line tasklet appears inside the ``__global__`` kernel."""
+    code = code_for(add_2d_sdfg, "sl_gpu_inspect", EXPERIMENTAL, gpu=True)
     assert "__global__" in code, "no CUDA kernel emitted"
     body = tasklet_body_line(code)
     assert "{" not in body and "}" not in body, body

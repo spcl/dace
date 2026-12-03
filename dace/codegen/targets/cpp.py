@@ -362,7 +362,7 @@ def emit_memlet_reference(
             if is_write is False:
                 typedef = make_const(typedef)
             ref = "" if is_write is False and common.readable_cpu() else "&"
-        # constexpr arrays: framecode registers them with their pointer ctype, so ``ref`` stays empty
+        # A constexpr array is registered with its pointer ctype and takes no ``&``
         elif memlet.data in dispatcher.frame.symbols_and_constants(sdfg):
             typedef = make_const(typedef)
         elif is_write is False and const_read_only_array:
@@ -809,8 +809,8 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
             warnings.warn("Unexpected WCR path to not end in access node")
             return dst
 
-        # Writes through views conflict on the viewed container. Follow a ``views`` edge (inlining can route
-        # it through a map exit) so the loop above sees its scopes.
+        # A write through a view conflicts on the viewed container. Follows a ``views`` edge, through a map
+        # exit too.
         if isinstance(sdfg.arrays[dst.data], data.View):
             view_edge = sdutil.get_view_edge(dfg, dst)
             if view_edge is not None and view_edge.src is dst and view_edge not in followed_view_edges:
@@ -1060,7 +1060,7 @@ def unparse_tasklet(
             rk = codegen.make_keyword_remover(sdfg, memlets).visit_TopLevelExpr(stmt)
         else:
             rk = codegen.make_keyword_remover(sdfg, memlets).visit(stmt)
-        # After the keyword remover, so a field reading an array element is lowered like any other access
+        # A field reading an array element is lowered like any other access
         if rk is not None and struct_initializer is not None:
             struct_initializer.visit(rk)
 

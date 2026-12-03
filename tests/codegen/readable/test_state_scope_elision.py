@@ -1,13 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Readable-codegen state-scope brace elision (DaCeCodeGenerator.state_needs_brace).
-
-The state machine is lowered to labels + ``goto``. A per-state ``{ }`` C scope confines each state's
-declarations so an inter-state goto never crosses an initialization. The readable generator drops that
-scope ONLY when the state provably declares nothing at its own scope: structured control flow (no
-conditional block out-edge, no unstructured region), ``to_allocate`` empty, and every top-level node a
-map scope / access node with no node instrumentation. This proves the elision fires for a pure-map
-state and is correctly withheld for the goto / untracked-declaration hazards.
-"""
+"""The readable generator drops a state's ``{ }`` scope only when no ``goto`` crosses it and it declares nothing
+at state scope (``DaCeCodeGenerator.state_needs_brace``)."""
 
 import numpy as np
 
@@ -15,20 +8,12 @@ import dace
 from dace.codegen.targets.framecode import DaCeCodeGenerator
 from dace.transformation.dataflow import MapFusion
 from dace.transformation.interstate import LoopToMap
-from tests.codegen.readable.common import (
-    EXPERIMENTAL,
-    LEGACY,
-    assert_outputs_equivalent,
-    run_isolated,
-    use_implementation,
-)
+from tests.codegen.readable.common import EXPERIMENTAL, LEGACY, assert_bit_exact, use_implementation
 
 N = dace.symbol("N")
 
 
 def frame(sdfg):
-    # NOTE: state_needs_brace reads the live ``compiler.cpu.implementation`` config, so the caller must
-    # hold ``use_implementation(EXPERIMENTAL)`` around BOTH this build and the predicate calls.
     fc = DaCeCodeGenerator(sdfg)
     fc.determine_allocation_lifetime(sdfg)
     return fc
@@ -108,31 +93,22 @@ def test_legacy_always_braces():
     """Legacy generator keeps every non-empty state's scope (byte-identical output)."""
     sdfg = pure_map_sdfg()
     with use_implementation(LEGACY):
-        fc = DaCeCodeGenerator(sdfg)
-        fc.determine_allocation_lifetime(sdfg)
+        fc = frame(sdfg)
         (state,) = [s for s in sdfg.states() if s.number_of_nodes() > 0]
         assert fc.state_needs_brace(state) is True
 
 
 def test_pure_map_bit_exact():
+    def build(name):
+        sdfg = pure_map_sdfg()
+        sdfg.name = name
+        sdfg.simplify()
+        sdfg.apply_transformations_repeated(LoopToMap)
+        sdfg.apply_transformations_repeated(MapFusion)
+        return sdfg
 
-    def run(impl):
-
-        def build_and_run():
-            with use_implementation(impl):
-                s = pure_map_sdfg()
-                s.simplify()
-                s.apply_transformations_repeated(LoopToMap)
-                s.apply_transformations_repeated(MapFusion)
-                csdfg = s.compile()
-            rng = np.random.default_rng(0)
-            a, b, out = rng.random(32), rng.random(32), np.zeros(32)
-            csdfg(a=a, b=b, out=out, N=32)
-            return {"out": out}
-
-        return run_isolated(build_and_run)
-
-    assert_outputs_equivalent(run(LEGACY), run(EXPERIMENTAL), "cpu", label="pure_map")
+    rng = np.random.default_rng(0)
+    assert_bit_exact(build, "pure_map_run", dict(a=rng.random(32), b=rng.random(32), out=np.zeros(32), N=32))
 
 
 if __name__ == "__main__":

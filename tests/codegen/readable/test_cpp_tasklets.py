@@ -1,25 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""
-Equivalence + inspection tests for native (C++ / library-node) tasklet connector
-inlining in the experimental (readable) code generator.
+"""Connector inlining of C++ tasklets in the readable CPU generator: a scalar connector becomes an ``<array>_idx``
+access, a pointer connector a base pointer, across hand-written tasklets and BLAS/fill library expansions."""
 
-Native tasklets (BLAS/cuBLAS gemm, fill, small ternary tasklets) are emitted
-by ``ExperimentalCPUCodeGen`` with their connectors inlined at codegen time:
-
-* scalar connectors become direct ``<array>_idx(...)`` accesses, and
-* pointer / whole-subset connectors become base-pointer expressions.
-
-Each kernel is generated + run under both ``compiler.cpu.implementation`` =
-``legacy`` and ``experimental`` on identical inputs; the outputs must be
-bit-exact (the runtime compiles with ``-ffp-contract=off``). Inputs are generated
-once and deep-copied per run. The BLAS cases exercise the pointer-vs-scalar
-connector decision across three different library lowerings (OpenBLAS external
-call, cuBLAS device call, and the pure/naive nested-tasklet expansion).
-"""
-
-import copy
 import ctypes.util
-import functools
 import os
 import re
 import shutil
@@ -30,10 +13,9 @@ import pytest
 import dace
 import dace.libraries.blas as blas
 from dace.codegen.exceptions import CompilationError, CompilerConfigurationError
-from dace.config import Config
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg import nodes
-from tests.codegen.readable.common import EXPERIMENTAL, LEGACY
+from tests.codegen.readable.common import EXPERIMENTAL, assert_bit_exact, code_for, generated_code, use_implementation
 
 N, M, K = (dace.symbol(s) for s in ("N", "M", "K"))
 
@@ -43,38 +25,16 @@ def mm(A: dace.float64[M, K], B: dace.float64[K, N], C: dace.float64[M, N]):
     C[:] = A @ B
 
 
-def restores_implementation(test):
-    """``set_impl`` writes the GLOBAL config; the test restores it, under pytest and under ``__main__`` alike."""
-
-    @functools.wraps(test)
-    def run(*args, **kwargs):
-        with dace.config.set_temporary(
-            "compiler", "cpu", "implementation", value=Config.get("compiler", "cpu", "implementation")
-        ):
-            return test(*args, **kwargs)
-
-    return run
-
-
-def set_impl(impl):
-    Config.set("compiler", "cpu", "implementation", value=impl)
-
-
-def join_code(programs):
-    return "\n".join(p.clean_code for p in programs)
-
-
-# SDFG builders
-
-
-def build_ternary(name):
+def build_ternary(name, comment=""):
     """A CPP scalar-connector tasklet: ``_out = (i < 2) ? 0.0 : _inp;``."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("arr", [8], dace.float64)
     sdfg.add_array("arr2", [8], dace.float64)
     st = sdfg.add_state("main")
     me, mx = st.add_map("m", dict(i="0:8"))
-    t = st.add_tasklet("tern", {"_inp"}, {"_out"}, "_out = (i < 2) ? 0.0 : _inp;", language=dace.dtypes.Language.CPP)
+    t = st.add_tasklet(
+        "tern", {"_inp"}, {"_out"}, "_out = (i < 2) ? 0.0 : _inp;" + comment, language=dace.dtypes.Language.CPP
+    )
     ra = st.add_access("arr")
     wb = st.add_access("arr2")
     st.add_memlet_path(ra, me, t, dst_conn="_inp", memlet=dace.Memlet("arr[i]"))
@@ -108,13 +68,7 @@ def build_ptr_scalar(name):
 
 
 def build_offset_ptr(name):
-    """A CPP tasklet whose pointer connectors start at a NONZERO offset and are SUBSCRIPTED.
-
-    The inlined connector is a compound expression (``src + 1``), so the body's ``_src[_k]`` becomes
-    ``src + 1[_k]`` unless the base is parenthesized -- which C++ parses as ``src + (1[_k])`` and
-    rejects with ``invalid types 'int[int]' for array subscript``. The zero-offset ``build_ptr_scalar``
-    case cannot catch this: its connectors inline to a bare name.
-    """
+    """Pointer connectors at offset 1, subscripted in the body: ``src + 1`` must be parenthesized."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("src", [5], dace.float64)
     sdfg.add_array("dst", [5], dace.float64)
@@ -148,22 +102,16 @@ def build_fill(name):
 
 
 def build_mixed_cpu_gpu(name):
-    """
-    Same array element-accessed on the host (a host map) AND inside a GPU kernel,
-    so the generated ``A_idx`` index function is referenced from both the ``.cpp``
-    (Frame) and ``.cu`` (CUDA) output files.
-    """
+    """Index helpers referenced from both the host ``.cpp`` and the device ``.cu`` file."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [8], dace.float64)
     sdfg.add_array("B", [8], dace.float64)
     sdfg.add_array("gA", [8], dace.float64, storage=dace.dtypes.StorageType.GPU_Global, transient=True)
-    # Host state: B[i] = A[i] + 1 -> A_idx / B_idx referenced in the .cpp file.
     s0 = sdfg.add_state("host")
     me, mx = s0.add_map("hm", dict(i="0:8"))
     t = s0.add_tasklet("h", {"a"}, {"b"}, "b = a + 1.0")
     s0.add_memlet_path(s0.add_access("A"), me, t, dst_conn="a", memlet=dace.Memlet("A[i]"))
     s0.add_memlet_path(t, mx, s0.add_access("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
-    # Host -> device copy, then a GPU kernel: gA[i] *= 2 -> gA_idx in the .cu file.
     s1 = sdfg.add_state_after(s0, "h2d")
     s1.add_edge(s1.add_access("A"), None, s1.add_access("gA"), None, dace.Memlet("gA[0:8]"))
     s2 = sdfg.add_state_after(s1, "dev")
@@ -175,18 +123,15 @@ def build_mixed_cpu_gpu(name):
     return sdfg
 
 
-def build_gemm(impl_flag, blas_impl, name, gpu=False):
+def build_gemm(blas_impl, name, gpu=False):
     """``C = A @ B`` expanded with a specific BLAS ``Gemm`` implementation."""
-    set_impl(impl_flag)
     sdfg = mm.to_sdfg(simplify=True)
     sdfg.name = name
     if gpu:
         sdfg.apply_gpu_transformations()
-    # MatMul only has the 'specialize' expansion -> a Gemm library node.
     for n, st in list(sdfg.all_nodes_recursive()):
         if isinstance(n, nodes.LibraryNode) and type(n).__name__ == "MatMul":
             n.expand(st, "specialize")
-    # Pin the concrete BLAS implementation on the resulting Gemm node.
     for n, st in list(sdfg.all_nodes_recursive()):
         if isinstance(n, nodes.LibraryNode) and blas_impl in n.implementations:
             n.implementation = blas_impl
@@ -195,124 +140,55 @@ def build_gemm(impl_flag, blas_impl, name, gpu=False):
 
 
 def gemm_equiv(blas_impl, gpu=False):
-    """Build + run ``C = A @ B`` under legacy and experimental; assert bit-exact."""
-    a = np.random.rand(6, 5)
-    b = np.random.rand(5, 7)
-    base_c = np.zeros((6, 7))
-
-    cl = copy.deepcopy(base_c)
-    build_gemm("legacy", blas_impl, "mm_%s_leg" % blas_impl.lower(), gpu).compile()(
-        A=copy.deepcopy(a), B=copy.deepcopy(b), C=cl, M=6, K=5, N=7
+    base = dict(A=np.random.rand(6, 5), B=np.random.rand(5, 7), C=np.zeros((6, 7)), M=6, K=5, N=7)
+    assert_bit_exact(
+        lambda name: build_gemm(blas_impl, name, gpu), f"mm_{blas_impl.lower()}", base, "gpu" if gpu else "cpu"
     )
-    ce = copy.deepcopy(base_c)
-    build_gemm(EXPERIMENTAL, blas_impl, "mm_%s_exp" % blas_impl.lower(), gpu).compile()(
-        A=copy.deepcopy(a), B=copy.deepcopy(b), C=ce, M=6, K=5, N=7
-    )
-    assert np.array_equal(cl, ce), "%s: experimental output differs from legacy" % blas_impl
-    return cl
 
 
-# tests
-
-
-@restores_implementation
 def test_cpp_ternary_scalar_inline():
-    # Bit-exact legacy vs experimental.
-    base = dict(arr=np.arange(8, dtype=np.float64) + 1.0, arr2=np.zeros(8))
-    set_impl(LEGACY)
-    leg = copy.deepcopy(base)
-    build_ternary("tern_legacy").compile()(**leg)
-    set_impl(EXPERIMENTAL)
-    exp = copy.deepcopy(base)
-    build_ternary("tern_experimental").compile()(**exp)
-    assert np.array_equal(leg["arr2"], exp["arr2"])
-
-    # Scalar connectors inlined via <array>_idx, with no copy-in temporary.
-    set_impl(EXPERIMENTAL)
-    code = build_ternary("tern_codegen").generate_code()[0].clean_code
-    assert "arr[arr_idx(" in code
-    assert "arr2[arr2_idx(" in code
-    assert "double _inp =" not in code
+    code = code_for(build_ternary, "tern_codegen")
+    assert "arr[arr_idx(" in code and "arr2[arr2_idx(" in code and "double _inp =" not in code
+    assert_bit_exact(build_ternary, "tern", dict(arr=np.arange(8, dtype=np.float64) + 1.0, arr2=np.zeros(8)))
 
 
-@restores_implementation
+def test_cpp_body_with_comment_keeps_connectors():
+    """A C++ body with a comment keeps its connectors."""
+    code = code_for(lambda name: build_ternary(name, " // keep _inp"), "tern_comment")
+    assert "_inp" in code and "arr[arr_idx(" not in code
+
+
 def test_cpp_pointer_and_scalar_unit():
-    # Inspect the generated experimental body: pointer connectors stay base
-    # pointers, the scalar connector becomes an <array>_idx access, no copy-ins.
-    set_impl(EXPERIMENTAL)
-    code = build_ptr_scalar("ptrscalar_codegen").generate_code()[0].clean_code
-    bodies = [l for l in code.splitlines() if "_k" in l and "for" in l]
-    assert bodies, "tasklet body not found in generated code"
-    body = bodies[0]
-    assert "s[s_idx(" in body, body  # scalar connector inlined
-    assert "src[_k]" in body and "dst[_k]" in body, body  # pointer connectors -> base pointers
-    assert "src_idx" not in code and "dst_idx" not in code, "pointer connector wrongly indexed"
-    assert "double* _src" not in code and "double *_src" not in code, "pointer copy-in emitted"
-    assert "double _scal" not in code, "scalar copy-in emitted"
-
-    # Bit-exact legacy vs experimental.
-    src = np.arange(4, dtype=np.float64) + 1.0
-    sc = np.array([10.0])
-    set_impl(LEGACY)
-    leg_dst = np.zeros(4)
-    build_ptr_scalar("ptrscalar_legacy").compile()(src=copy.deepcopy(src), dst=leg_dst, s=copy.deepcopy(sc))
-    set_impl(EXPERIMENTAL)
-    exp_dst = np.zeros(4)
-    build_ptr_scalar("ptrscalar_experimental").compile()(src=copy.deepcopy(src), dst=exp_dst, s=copy.deepcopy(sc))
-    assert np.array_equal(leg_dst, exp_dst)
+    code = code_for(build_ptr_scalar, "ptrscalar_codegen")
+    bodies = [line for line in code.splitlines() if "_k" in line and "for" in line]
+    assert bodies, "tasklet body not found"
+    assert "s[s_idx(" in bodies[0] and "src[_k]" in bodies[0] and "dst[_k]" in bodies[0], bodies[0]
+    assert "src_idx" not in code and "dst_idx" not in code
+    assert "double* _src" not in code and "double *_src" not in code and "double _scal" not in code
+    base = dict(src=np.arange(4, dtype=np.float64) + 1.0, dst=np.zeros(4), s=np.array([10.0]))
+    assert_bit_exact(build_ptr_scalar, "ptrscalar", base)
 
 
-@restores_implementation
 def test_offset_pointer_connector_is_parenthesized_before_subscript():
-    """An offset base pointer must reach the body parenthesized, so a body that subscripts the
-    connector still binds the base first."""
-    set_impl(EXPERIMENTAL)
-    code = build_offset_ptr("offsetptr_codegen").generate_code()[0].clean_code
-    subscripts = [l.strip() for l in code.splitlines() if "_k]" in l and "*" in l]
-    assert subscripts, "no subscripted pointer-connector line emitted"
-    line = subscripts[0]
-    assert "_src" not in line and "_dst" not in line, "pointer connector not inlined: %s" % line
-    assert "(src + 1)[" in line and "(dst + 1)[" in line, "offset base not parenthesized: %s" % line
-
-    # Bit-exact legacy vs experimental -- and it has to COMPILE, which is the actual regression.
-    base = dict(src=np.arange(5, dtype=np.float64) + 1.0, dst=np.zeros(5, dtype=np.float64))
-    set_impl(LEGACY)
-    leg = copy.deepcopy(base)
-    build_offset_ptr("offsetptr_legacy").compile()(**leg)
-    set_impl(EXPERIMENTAL)
-    exp = copy.deepcopy(base)
-    build_offset_ptr("offsetptr_experimental").compile()(**exp)
-    assert np.array_equal(leg["dst"], exp["dst"])
-    assert np.array_equal(exp["dst"], np.array([0.0, 4.0, 6.0, 8.0, 10.0]))
+    code = code_for(build_offset_ptr, "offsetptr_codegen")
+    subscripts = [line.strip() for line in code.splitlines() if "_k]" in line and "*" in line]
+    assert subscripts and "(src + 1)[" in subscripts[0] and "(dst + 1)[" in subscripts[0], subscripts
+    assert "_src" not in subscripts[0] and "_dst" not in subscripts[0], subscripts
+    base = dict(src=np.arange(5, dtype=np.float64) + 1.0, dst=np.zeros(5))
+    experimental = assert_bit_exact(build_offset_ptr, "offsetptr", base)[1]
+    assert np.array_equal(experimental["dst"], [0.0, 4.0, 6.0, 8.0, 10.0])
 
 
-@restores_implementation
 def test_fill_pointer_connector():
-    # The fill output pointer connector stays a base pointer. The CPU expansion spells the fill
-    # as ``std::fill_n`` (both gcc and clang lower it to a memset when the value allows it).
-    set_impl(EXPERIMENTAL)
-    code = build_fill("fill_codegen").generate_code()[0].clean_code
-    calls = [l.strip() for l in code.splitlines() if l.strip().startswith("std::fill_n(")]
-    assert calls, "no fill call emitted"
-    call = calls[0]
-    assert FillLibraryNode.OUTPUT_CONNECTOR_NAME not in call, "pointer connector not inlined: %s" % call
-    assert "_idx(" not in call, "pointer connector wrongly turned into single-element index: %s" % call
-    assert re.search(r"std::fill_n\(\s*out\b", call), call
-
-    # Bit-exact legacy vs experimental.
-    base = dict(out=np.arange(8, dtype=np.float64) + 1.0)
-    set_impl(LEGACY)
-    leg = copy.deepcopy(base)
-    build_fill("fill_legacy").compile()(**leg)
-    set_impl(EXPERIMENTAL)
-    exp = copy.deepcopy(base)
-    build_fill("fill_experimental").compile()(**exp)
-    assert np.array_equal(leg["out"], exp["out"])
-    assert np.array_equal(exp["out"], np.zeros(8))
+    code = code_for(build_fill, "fill_codegen")
+    calls = [line.strip() for line in code.splitlines() if line.strip().startswith("std::fill_n(")]
+    assert calls and re.search(r"std::fill_n\(\s*out\b", calls[0]) and "_idx(" not in calls[0], calls
+    assert FillLibraryNode.OUTPUT_CONNECTOR_NAME not in calls[0], calls
+    experimental = assert_bit_exact(build_fill, "fill", dict(out=np.arange(8, dtype=np.float64) + 1.0))[1]
+    assert np.array_equal(experimental["out"], np.zeros(8))
 
 
 def defined_index_functions(code):
-    """Names of ``<name>_idx`` functions DEFINED (``constexpr`` lines) in ``code``."""
     names = set()
     for line in code.splitlines():
         if "constexpr" in line:
@@ -321,64 +197,39 @@ def defined_index_functions(code):
 
 
 def called_index_functions(code):
-    """Names of ``<name>_idx`` functions CALLED (non-definition, non-preprocessor lines)."""
     names = set()
     for line in code.splitlines():
-        # Skip definition lines and the `#ifndef/#define` guard directives (whose
-        # DACE_IDXFN_<name>_idx macro would otherwise read as a spurious call).
         if "constexpr" in line or line.lstrip().startswith("#"):
             continue
         names.update(re.findall(r"\b(\w+_idx)\b", line))
     return names
 
 
-@restores_implementation
 def test_index_functions_defined_in_every_file():
-    # A mixed CPU+GPU SDFG emits index functions into two separate output files
-    # (the host .cpp Frame and the device .cu CUDA file), sharing one codegen
-    # instance. The flush is per output stream, so each file carries the
-    # definitions it references; a global dedup would emit each definition in
-    # only one file, leaving the other with an undefined `<array>_idx`.
+    """Every ``<array>_idx`` a file calls is defined in that file."""
     if shutil.which("nvcc") is None:
         pytest.skip("nvcc not available (no CUDA backend for the .cu file)")
-    set_impl(EXPERIMENTAL)
     try:
-        programs = build_mixed_cpu_gpu("idx_mixed").generate_code()
+        with use_implementation(EXPERIMENTAL):
+            programs = build_mixed_cpu_gpu("idx_mixed").generate_code()
     except (CompilationError, CompilerConfigurationError) as e:
         pytest.skip("mixed CPU+GPU codegen unavailable: %s" % e)
-
-    # Safety invariant: every index function CALLED in a file is DEFINED in it.
     for prog in programs:
         code = prog.clean_code
         missing = called_index_functions(code) - defined_index_functions(code)
         assert not missing, "file %r calls undefined index functions %s" % (prog.title, missing)
 
-    # NOTE: this deliberately does NOT assert that some index function is re-emitted across two files.
-    # Device code carries no ``<array>_idx`` helpers at all (the .cu file defines none), so the .cpp and
-    # the .cu can never share one and such an assertion is unsatisfiable here rather than a regression
-    # guard. The per-file re-emission mechanism is guarded where it is actually observable -- across the
-    # per-nest host TUs -- by ``test_split_readable_index_helpers_are_per_tu`` in
-    # tests/codegen/split_nsdfg_translation_units_test.py, which asserts every TU that USES ``A_idx``
-    # also DEFINES it exactly once.
 
-
-@restores_implementation
 def test_gemm_pure_naive():
-    # Pure/naive lowering expands to nested Python tasklets (no external call).
     if "pure" not in blas.Gemm.implementations:
         pytest.skip("pure Gemm implementation not registered")
     gemm_equiv("pure")
 
 
-@restores_implementation
 def test_gemm_openblas_pointers():
-    # OpenBLAS lowering is an external cblas_dgemm(...) call whose array
-    # connectors must stay base pointers (not <array>_idx single elements).
     if "OpenBLAS" not in blas.Gemm.implementations:
         pytest.skip("OpenBLAS Gemm implementation not registered")
-
-    set_impl(EXPERIMENTAL)
-    code = build_gemm(EXPERIMENTAL, "OpenBLAS", "mm_ob_codegen").generate_code()[0].clean_code
+    code = code_for(lambda name: build_gemm("OpenBLAS", name), "mm_ob_codegen")
     calls = [l.strip() for l in code.splitlines() if "cblas_dgemm" in l]
     assert calls, "no cblas_dgemm call emitted"
     call = calls[0]
@@ -387,7 +238,6 @@ def test_gemm_openblas_pointers():
         assert not re.search(r"\b%s\b" % conn, call), "connector %s not inlined into base pointer: %s" % (conn, call)
     assert re.search(r"\bA\b", call) and re.search(r"\bB\b", call) and re.search(r"\bC\b", call), call
 
-    # Link + run bit-exact (requires the OpenBLAS/BLAS runtime).
     if ctypes.util.find_library("openblas") is None and ctypes.util.find_library("blas") is None:
         pytest.skip("OpenBLAS/BLAS runtime library not found for linking")
     try:
@@ -396,19 +246,15 @@ def test_gemm_openblas_pointers():
         pytest.skip("OpenBLAS build/link unavailable: %s" % e)
 
 
-@restores_implementation
 def test_gemm_cublas_gpu():
-    # cuBLAS lowering is an external device gemm call inside the GPU path; its
-    # array connectors must stay base pointers.
     if shutil.which("nvcc") is None:
         pytest.skip("nvcc not available")
     if "cuBLAS" not in blas.Gemm.implementations:
         pytest.skip("cuBLAS Gemm implementation not registered")
-
-    set_impl(EXPERIMENTAL)
     try:
-        sdfg = build_gemm(EXPERIMENTAL, "cuBLAS", "mm_cub_codegen", gpu=True)
-        code = join_code(sdfg.generate_code())
+        with use_implementation(EXPERIMENTAL):
+            sdfg = build_gemm("cuBLAS", "mm_cub_codegen", gpu=True)
+            code = generated_code(sdfg)
     except (CompilationError, CompilerConfigurationError) as e:
         pytest.skip("cuBLAS codegen unavailable: %s" % e)
     match = re.search(r"cublas\w*[Gg]emm\w*\([^;]*\);", code, re.DOTALL)
@@ -417,17 +263,12 @@ def test_gemm_cublas_gpu():
     assert "_idx(" not in call, "pointer connector wrongly turned into single-element index: %s" % call
     for conn in ("_a", "_b", "_c"):
         assert not re.search(r"\b%s\b" % conn, call), "connector %s not inlined into base pointer: %s" % (conn, call)
-    # The two offloaders spell a device copy differently -- OffloadToAccelerator names it ``A_gpu``,
-    # the transformation that preceded the offloading named it ``gpu_A`` -- and this assertion is about the connector
-    # being inlined to a base pointer, not about which one ran. Read the names off the SDFG.
+    # The offloaders name a device copy ``A_gpu`` or ``gpu_A``
     for operand in ("A", "B", "C"):
         copies = [n for n in sdfg.arrays if n != operand and n.replace("_gpu", "").replace("gpu_", "") == operand]
         assert copies, f"no device copy of {operand} in {list(sdfg.arrays)}"
         assert any(re.search(r"\b%s\b" % re.escape(c), call) for c in copies), (operand, copies, call)
 
-    # Compile + run bit-exact (requires a GPU device). The driver being installed is not the same
-    # as a device being VISIBLE -- a CPU-only run sets CUDA_VISIBLE_DEVICES empty, and then the
-    # build succeeds and the runtime raises on init instead.
     if shutil.which("nvidia-smi") is None:
         pytest.skip("no GPU device (nvidia-smi missing)")
     if os.environ.get("CUDA_VISIBLE_DEVICES", None) == "":
@@ -440,6 +281,7 @@ def test_gemm_cublas_gpu():
 
 if __name__ == "__main__":
     test_cpp_ternary_scalar_inline()
+    test_cpp_body_with_comment_keeps_connectors()
     test_cpp_pointer_and_scalar_unit()
     test_fill_pointer_connector()
     test_index_functions_defined_in_every_file()

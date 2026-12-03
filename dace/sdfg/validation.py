@@ -318,8 +318,7 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
                         f'expected to find "{const_type}" but found "{sdfg.symbols[const_name]}".'
                     )
 
-        # Test the return value. Only the top-level SDFG returns: a nested SDFG's ``__return*`` containers are
-        # connectors named after the caller's containers, which may be any subset of its return values.
+        # Test the return value. Checked on the top-level SDFG only, not on nested SDFGs.
         tuple_return_args = {n for n in sdfg._arrays if n.startswith("__return_")}
         if sdfg.parent is not None:
             tuple_return_args = set()

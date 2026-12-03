@@ -6,6 +6,7 @@ import functools
 import numpy as np
 
 import dace
+from dace.codegen import codegen
 from dace.sdfg import nodes as dnodes
 from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
 
@@ -79,8 +80,7 @@ def test_idempotent():
 
 @readable_cpu_generator
 def test_wcr_output_not_inlined():
-    # A reduction's WCR output connector must be preserved (it goes through the
-    # atomic resolve path), while its non-WCR input may be inlined.
+    # A WCR output connector is not inlined
     @dace.program
     def red(A: dace.float64[N], s: dace.float64[1]):
         s[0] = np.sum(A)
@@ -88,8 +88,7 @@ def test_wcr_output_not_inlined():
     sdfg = red.to_sdfg(simplify=True)
     InlineTaskletConnectors().apply_pass(sdfg, {})
     sdfg.validate()
-    # Find the reducing tasklet: it must still have an out-connector referenced
-    # in its body (the WCR output was not inlined).
+    # The reducing tasklet still names its output connector
     for st in sdfg.states():
         for n in st.nodes():
             if isinstance(n, dnodes.Tasklet):
@@ -101,8 +100,7 @@ def test_wcr_output_not_inlined():
 @readable_cpu_generator
 def test_shadowed_connector_not_inlined():
 
-    # A lambda parameter sharing a connector's name denotes the parameter inside the lambda,
-    # so that connector must keep its classic copy-in/out lowering.
+    # A connector named like a lambda parameter is not inlined
     @dace.program
     def lamb(A: dace.float64[N], B: dace.float64[N], C: dace.float64[N]):
         for i in dace.map[0:N]:
@@ -225,11 +223,7 @@ def keyword_named_input_sdfg():
 
 @readable_cpu_generator
 def test_a_container_named_like_a_python_keyword_is_not_inlined():
-    """``in`` is not a name the rewritten body could carry.
-
-    The body is unparsed and reparsed, so inlining ``in[0]`` into it comes back a SyntaxError. The
-    transient beside it stays inlinable -- only the connector reading ``in`` keeps classic form.
-    """
+    """A connector reading the container ``in`` is not inlined; the transient beside it is."""
     sdfg = keyword_named_input_sdfg()
     InlineTaskletConnectors().apply_pass(sdfg, {})
     bodies = {tk.label: tk.code.as_string for tk in tasklets(sdfg)}
@@ -241,13 +235,7 @@ def test_a_container_named_like_a_python_keyword_is_not_inlined():
 
 @readable_cpu_generator
 def test_the_writer_and_the_reader_of_a_transient_agree():
-    """A container is inlined in its reader only if its WRITER is inlined too.
-
-    The reader names the array directly and relies on the writer's inlining to DECLARE it, so
-    inlining one without the other emits a name nothing declares -- the generated code then does
-    not compile. Checked on the codegen text, because that is where the declaration has to appear.
-    """
-    from dace.codegen import codegen
+    """A container is inlined in its reader only if its writer is inlined too, checked on the generated code."""
 
     sdfg = keyword_named_input_sdfg()
     code = [obj for obj in codegen.generate_code(sdfg) if obj.language == "cpp"][0].clean_code

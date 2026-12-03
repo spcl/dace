@@ -77,7 +77,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
 
     @staticmethod
     def same_layout(outer_desc: data.Data, inner_desc: data.Data) -> bool:
-        # A connector with an offset of its own (e.g., one-based indices) addresses another index space
+        # Same shape, strides and offset
         return (
             outer_desc.shape == inner_desc.shape
             and outer_desc.strides == inner_desc.strides
@@ -244,7 +244,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
             if assign in nsdfg.symbols and name not in sdfg.symbols and name not in sdfg.arrays:
                 sdfg.add_symbol(name, nsdfg.symbols[assign])
         nsdfg.replace_dict(sym_replacements)
-        # An assigned symbol keeps its declared type; undeclared, codegen would infer one from the assigned value
+        # An assigned symbol keeps its declared type
         for name in sorted(edge_assigned):
             name = sym_replacements.get(name, name)
             if name in nsdfg.symbols and name not in sdfg.symbols:
@@ -260,8 +260,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
 
         # All transients become transients of the parent (if data already
         # exists, find new name)
-        # A connector of a code node may not share a name with data either (see validation), and the code nodes of
-        # the nested SDFG join the parent too.
+        # New data names avoid the connector names of the code nodes of the parent and the nested SDFG
         taken = set(sdfg.arrays) | set(outer_symbols) | set(sdfg.constants)
         for block in itertools.chain(sdfg.states(), nsdfg.states()):
             for node in block.nodes():

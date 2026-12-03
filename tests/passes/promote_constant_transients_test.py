@@ -2,6 +2,7 @@
 """Tests the PromoteConstantTransients pass."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.sdfg import nodes as nd
@@ -21,7 +22,7 @@ def map_entries(state):
 
 
 def test_device_storage_array_is_not_promoted_to_a_host_constant():
-    """A constant lives at host file scope, which a GPU kernel cannot read, so a GPU_Global fill keeps its writes."""
+    """A GPU_Global fill is not promoted."""
     sdfg = dace.SDFG("array_full_gpu_global")
     sdfg.add_array("A", [10], dace.float64, transient=True, storage=dace.StorageType.GPU_Global)
     sdfg.add_array("B", [10], dace.float64, storage=dace.StorageType.GPU_Global)
@@ -82,7 +83,7 @@ def test_array_partial_constant_write():
 
 
 def test_scalar_runtime_single_write_not_promoted():
-    """A scalar written from runtime data is not a literal, so it keeps its write."""
+    """A scalar written from runtime data is not promoted."""
     sdfg = dace.SDFG("scalar_runtime")
     sdfg.add_array("src", [1], dace.int32)
     sdfg.add_scalar("a", dace.int32, transient=True)
@@ -109,7 +110,7 @@ def test_scalar_runtime_single_write_not_promoted():
 
 
 def test_opaque_transient_written_a_literal_is_not_promoted():
-    """An opaque type (e.g. ``MPI_Request``) has no numpy value, so its literal write stays a write."""
+    """A literal write of an opaque type (``MPI_Request``) is not promoted."""
     sdfg = dace.SDFG("opaque_literal")
     sdfg.add_array("req", [1], dace.opaque("MPI_Request"), transient=True)
     s = sdfg.add_state("main")
@@ -158,7 +159,7 @@ def test_array_double_write_not_marked():
 
 
 def test_interstate_edge_read_not_marked():
-    """A scalar read on an interstate edge is a live use and must not be promoted, even if written once."""
+    """A scalar read on an interstate edge is not promoted."""
     sdfg = dace.SDFG("iedge_read")
     sdfg.add_scalar("a", dace.int32, transient=True)
     sdfg.add_array("B", [1], dace.int32)
@@ -169,7 +170,6 @@ def test_interstate_edge_read_not_marked():
     s1.add_edge(init_t, "out", a_write, None, dace.Memlet("a[0]"))
 
     s2 = sdfg.add_state("mid")
-    # Otherwise identical to the plain scalar-constant case -- the iedge read is the sole disqualifier.
     s3 = sdfg.add_state("use")
     a_read = s3.add_read("a")
     use_t = s3.add_tasklet("use", {"inp"}, {"out"}, "out = inp + 1")
@@ -177,7 +177,7 @@ def test_interstate_edge_read_not_marked():
     s3.add_edge(a_read, None, use_t, "inp", dace.Memlet("a[0]"))
     s3.add_edge(use_t, "out", b_write, None, dace.Memlet("B[0]"))
 
-    # The scalar 'a' is read in the interstate-edge assignment RHS -> a live use with no access node.
+    # 'a' is read by an interstate edge assignment
     sdfg.add_edge(s1, s2, dace.InterstateEdge(assignments={"k": "a"}))
     sdfg.add_edge(s2, s3, dace.InterstateEdge(condition="k < 10"))
 
@@ -191,19 +191,19 @@ def test_interstate_edge_read_not_marked():
 
 
 def test_same_state_unordered_write_is_promoted():
-    """A read not ordered after the only write reads either garbage or the literal, so the literal is valid."""
+    """A scalar read that is not ordered after its only write is promoted."""
     sdfg = dace.SDFG("same_state_nonsep")
     sdfg.add_scalar("a", dace.int32, transient=True)
     sdfg.add_array("B", [1], dace.int32)
 
     s = sdfg.add_state("main")
-    # A read access node disconnected from the write -> the scheduler could read before the write.
+    # A read access node disconnected from the write
     a_read = s.add_read("a")
     use_t = s.add_tasklet("use", {"inp"}, {"out"}, "out = inp + 1")
     b_write = s.add_write("B")
     s.add_edge(a_read, None, use_t, "inp", dace.Memlet("a[0]"))
     s.add_edge(use_t, "out", b_write, None, dace.Memlet("B[0]"))
-    # The single write, in its own disconnected subgraph.
+    # The single write
     init_t = s.add_tasklet("init", {}, {"out"}, "out = 4")
     a_write = s.add_access("a")
     s.add_edge(init_t, "out", a_write, None, dace.Memlet("a[0]"))
@@ -219,7 +219,7 @@ def test_same_state_unordered_write_is_promoted():
 
 
 def test_nested_sdfg_no_crash_and_marks():
-    """A transient inside a NestedSDFG is handled per-SDFG without cfg_id indexing hazards (no KeyError)."""
+    """A transient of a nested SDFG is promoted and reported under the nested SDFG's cfg_id."""
     nsdfg = dace.SDFG("inner")
     nsdfg.add_array("a_in", [10], dace.float64)
     nsdfg.add_array("a_out", [10], dace.float64)
@@ -248,10 +248,9 @@ def test_nested_sdfg_no_crash_and_marks():
     state.add_edge(a_read, None, nsdfg_node, "a_in", dace.Memlet("A[0:10]"))
     state.add_edge(nsdfg_node, "a_out", b_write, None, dace.Memlet("B[0:10]"))
 
-    # Must not raise (this shape previously KeyErrored in ScalarWriteShadowScopes).
+    # A transient of a nested SDFG is classified under that SDFG
     res = run(sdfg)
 
-    # The transient lives in the nested SDFG, so its classification is keyed by ``nsdfg.cfg_id``.
     kinds = (res or {}).get(nsdfg.cfg_id, {})
     assert "t" in kinds
     assert "t" in nsdfg.constants
@@ -259,183 +258,64 @@ def test_nested_sdfg_no_crash_and_marks():
     assert tasklets(ns1) == []
 
 
-def read_array_in_state(state, name, length):
-    """Adds a full read of ``name`` (via a copy map into a fresh output) in ``state``."""
-    state.add_mapped_tasklet(
-        "read_" + name,
-        dict(i=f"0:{length}"),
-        dict(inp=dace.Memlet(f"{name}[i]")),
+def element_writes_sdfg(name, writes, shared_node=True, read_at=None):
+    """``arr[index] = value`` for each ``(state, index, value)`` of ``writes``, then a full read of ``arr``.
+
+    The read is its own state, at position ``read_at`` among the write states (last by default).
+    """
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("arr", [4], dace.int32, transient=True)
+    sdfg.add_array("OUT", [4], dace.int32)
+    count = max(state for state, _, _ in writes) + 1
+    read_at = count if read_at is None else read_at
+    states = [sdfg.add_state(f"s{k}", is_start_block=k == 0) for k in range(count + 1)]
+    for prev, nxt in zip(states, states[1:]):
+        sdfg.add_edge(prev, nxt, dace.InterstateEdge())
+    write_states = states[:read_at] + states[read_at + 1 :]
+    nodes = {}
+    for state, index, value in writes:
+        st = write_states[state]
+        if not shared_node or st not in nodes:
+            nodes[st] = st.add_access("arr")
+        node = nodes[st]
+        tasklet = st.add_tasklet(f"init{index}_{value}", {}, {"out"}, f"out = {value}")
+        st.add_edge(tasklet, "out", node, None, dace.Memlet(f"arr[{index}]"))
+    states[read_at].add_mapped_tasklet(
+        "read_arr",
+        dict(i="0:4"),
+        dict(inp=dace.Memlet("arr[i]")),
         "out = inp",
         dict(out=dace.Memlet("OUT[i]")),
         external_edges=True,
     )
+    return sdfg, write_states
 
 
-def test_multiwrite_elementwise_one_state_marked():
-    """arr[0..3]=0,1,2,3 by four constant tasklets into one access node, then read -> constexpr [0,1,2,3]."""
-    sdfg = dace.SDFG("mw_one_state")
-    sdfg.add_array("arr", [4], dace.int32, transient=True)
-    sdfg.add_array("OUT", [4], dace.int32)
-
-    s1 = sdfg.add_state("init")
-    arr_node = s1.add_access("arr")
-    for k in range(4):
-        t = s1.add_tasklet(f"init{k}", {}, {"out"}, f"out = {k}")
-        s1.add_edge(t, "out", arr_node, None, dace.Memlet(f"arr[{k}]"))
-
-    s2 = sdfg.add_state("use")
-    read_array_in_state(s2, "arr", 4)
-    sdfg.add_edge(s1, s2, dace.InterstateEdge())
-
-    res = run(sdfg)
-
-    kinds = (res or {}).get(sdfg.cfg_id, {})
-    assert "arr" in kinds
-    assert np.array_equal(sdfg.constants["arr"], np.array([0, 1, 2, 3], dtype=np.int32))
-    assert tasklets(s1) == []
-    assert [n for n in s1.data_nodes() if n.data == "arr"] == []
+ONE_STATE = [(0, k, k) for k in range(4)]
 
 
-def test_multiwrite_elementwise_spread_states_marked():
-    """The four element writes spread across four consecutive states, then read -> marked."""
-    sdfg = dace.SDFG("mw_spread")
-    sdfg.add_array("arr", [4], dace.int32, transient=True)
-    sdfg.add_array("OUT", [4], dace.int32)
-
-    prev = None
-    init_states = []
-    for k in range(4):
-        sk = sdfg.add_state(f"init{k}")
-        node = sk.add_access("arr")
-        t = sk.add_tasklet(f"init{k}", {}, {"out"}, f"out = {k}")
-        sk.add_edge(t, "out", node, None, dace.Memlet(f"arr[{k}]"))
-        init_states.append(sk)
-        if prev is not None:
-            sdfg.add_edge(prev, sk, dace.InterstateEdge())
-        prev = sk
-
-    s_read = sdfg.add_state("use")
-    read_array_in_state(s_read, "arr", 4)
-    sdfg.add_edge(prev, s_read, dace.InterstateEdge())
-
-    res = run(sdfg)
-
-    kinds = (res or {}).get(sdfg.cfg_id, {})
-    assert "arr" in kinds
-    assert np.array_equal(sdfg.constants["arr"], np.array([0, 1, 2, 3], dtype=np.int32))
-    for sk in init_states:
-        assert tasklets(sk) == []
-
-
-def test_multiwrite_different_access_nodes_marked():
-    """The four element writes go through four distinct access nodes of arr in one state -> marked."""
-    sdfg = dace.SDFG("mw_diff_nodes")
-    sdfg.add_array("arr", [4], dace.int32, transient=True)
-    sdfg.add_array("OUT", [4], dace.int32)
-
-    s1 = sdfg.add_state("init")
-    for k in range(4):
-        node = s1.add_access("arr")
-        t = s1.add_tasklet(f"init{k}", {}, {"out"}, f"out = {k}")
-        s1.add_edge(t, "out", node, None, dace.Memlet(f"arr[{k}]"))
-
-    s2 = sdfg.add_state("use")
-    read_array_in_state(s2, "arr", 4)
-    sdfg.add_edge(s1, s2, dace.InterstateEdge())
-
-    res = run(sdfg)
-
-    kinds = (res or {}).get(sdfg.cfg_id, {})
-    assert "arr" in kinds
-    assert np.array_equal(sdfg.constants["arr"], np.array([0, 1, 2, 3], dtype=np.int32))
-    assert tasklets(s1) == []
-    assert [n for n in s1.data_nodes() if n.data == "arr"] == []
-
-
-def test_multiwrite_read_before_write_is_promoted():
-    """A read before arr[1] is written sees garbage there, so the promoted literal is a valid value."""
-    sdfg = dace.SDFG("mw_interleaved")
-    sdfg.add_array("arr", [4], dace.int32, transient=True)
-    sdfg.add_array("OUT", [4], dace.int32)
-
-    s0 = sdfg.add_state("w0")
-    n0 = s0.add_access("arr")
-    t0 = s0.add_tasklet("w0", {}, {"out"}, "out = 0")
-    s0.add_edge(t0, "out", n0, None, dace.Memlet("arr[0]"))
-
-    s1 = sdfg.add_state("read")
-    read_array_in_state(s1, "arr", 4)
-
-    s2 = sdfg.add_state("w1")
-    n2 = s2.add_access("arr")
-    t2 = s2.add_tasklet("w1", {}, {"out"}, "out = 1")
-    s2.add_edge(t2, "out", n2, None, dace.Memlet("arr[1]"))
-
-    sdfg.add_edge(s0, s1, dace.InterstateEdge())
-    sdfg.add_edge(s1, s2, dace.InterstateEdge())
-
-    res = run(sdfg)
-
-    kinds = (res or {}).get(sdfg.cfg_id, {})
-    assert "arr" in kinds
-    assert np.array_equal(sdfg.constants["arr"], np.array([0, 1, 0, 0], dtype=np.int32))
-    assert t0 not in s0.nodes()
-    assert t2 not in s2.nodes()
-
-
-def test_multiwrite_partial_elementwise_marked():
-    """Only arr[1] and arr[2] written (shape 4) -> constexpr with zeros at 0 and 3."""
-    sdfg = dace.SDFG("mw_partial")
-    sdfg.add_array("arr", [4], dace.int32, transient=True)
-    sdfg.add_array("OUT", [4], dace.int32)
-
-    s1 = sdfg.add_state("init")
-    arr_node = s1.add_access("arr")
-    for k, val in ((1, 7), (2, 8)):
-        t = s1.add_tasklet(f"init{k}", {}, {"out"}, f"out = {val}")
-        s1.add_edge(t, "out", arr_node, None, dace.Memlet(f"arr[{k}]"))
-
-    s2 = sdfg.add_state("use")
-    read_array_in_state(s2, "arr", 4)
-    sdfg.add_edge(s1, s2, dace.InterstateEdge())
-
-    res = run(sdfg)
-
-    kinds = (res or {}).get(sdfg.cfg_id, {})
-    assert "arr" in kinds
-    assert np.array_equal(sdfg.constants["arr"], np.array([0, 7, 8, 0], dtype=np.int32))
-    assert tasklets(s1) == []
-
-
-def test_multiwrite_overlapping_not_marked():
-    """Two writes to the same element (arr[0]) conflict -> not marked."""
-    sdfg = dace.SDFG("mw_overlap")
-    sdfg.add_array("arr", [4], dace.int32, transient=True)
-    sdfg.add_array("OUT", [4], dace.int32)
-
-    s1 = sdfg.add_state("w0")
-    n1 = s1.add_access("arr")
-    t1 = s1.add_tasklet("w0", {}, {"out"}, "out = 1")
-    s1.add_edge(t1, "out", n1, None, dace.Memlet("arr[0]"))
-
-    s2 = sdfg.add_state("w1")
-    n2 = s2.add_access("arr")
-    t2 = s2.add_tasklet("w1", {}, {"out"}, "out = 2")
-    s2.add_edge(t2, "out", n2, None, dace.Memlet("arr[0]"))
-
-    s3 = sdfg.add_state("use")
-    read_array_in_state(s3, "arr", 4)
-
-    sdfg.add_edge(s1, s2, dace.InterstateEdge())
-    sdfg.add_edge(s2, s3, dace.InterstateEdge())
-
-    res = run(sdfg)
-
-    kinds = (res or {}).get(sdfg.cfg_id, {})
-    assert "arr" not in kinds
-    assert "arr" not in sdfg.constants
-    assert t1 in s1.nodes()
-    assert t2 in s2.nodes()
+@pytest.mark.parametrize(
+    "case, writes, shared_node, read_at, expected",
+    [
+        ("one_state", ONE_STATE, True, None, [0, 1, 2, 3]),
+        ("spread_states", [(k, k, k) for k in range(4)], True, None, [0, 1, 2, 3]),
+        ("distinct_nodes", ONE_STATE, False, None, [0, 1, 2, 3]),
+        ("partial", [(0, 1, 7), (0, 2, 8)], True, None, [0, 7, 8, 0]),
+        # A read ordered before the write of arr[1] is promoted too
+        ("read_before_write", [(0, 0, 0), (1, 1, 1)], True, 1, [0, 1, 0, 0]),
+        ("overlapping", [(0, 0, 1), (1, 0, 2)], True, None, None),
+    ],
+)
+def test_element_writes(case, writes, shared_node, read_at, expected):
+    sdfg, write_states = element_writes_sdfg(f"mw_{case}", writes, shared_node, read_at)
+    kinds = (run(sdfg) or {}).get(sdfg.cfg_id, {})
+    if expected is None:
+        assert "arr" not in kinds and "arr" not in sdfg.constants
+        assert all(tasklets(st) for st in write_states)
+    else:
+        assert "arr" in kinds
+        assert np.array_equal(sdfg.constants["arr"], np.array(expected, dtype=np.int32))
+        assert all(tasklets(st) == [] and not [n for n in st.data_nodes() if n.data == "arr"] for st in write_states)
 
 
 def test_idempotency():
@@ -466,7 +346,7 @@ def test_idempotency():
     first_value = np.copy(sdfg.constants["A"])
     num_nodes_s1 = len(s1.nodes())
 
-    # Second run marks nothing (already an SDFG constant): return value is None, 'A' absent from classification.
+    # The second run promotes nothing
     second_result = run(sdfg)
     assert "A" not in (second_result or {}).get(sdfg.cfg_id, {})
     assert "A" in sdfg.constants
@@ -483,7 +363,7 @@ def test_fill_writing_two_arrays_is_not_promoted():
     sdfg.add_array("BZ", [4], dace.float64)
 
     s1 = sdfg.add_state("fill")
-    # Disjoint halves of X, so the two fills do not overlap (an overlap is declined outright).
+    # Disjoint halves of X
     s1.add_mapped_tasklet("fill_x", dict(i="0:4"), {}, "ox = 1.0", dict(ox=dace.Memlet("X[i]")), external_edges=True)
     s1.add_mapped_tasklet(
         "fill_xz",
@@ -544,11 +424,7 @@ def test_symbol_valued_fill_is_not_promoted():
 
 
 def same_state_fill_sdfg(name):
-    """A constant fill whose consumer lives in the same state, built directly.
-
-    State fusion is what used to produce this shape, so which offloading path runs decided whether
-    the case under test existed at all; the shape is the point, so it is spelled out here.
-    """
+    """A constant fill whose consumer lives in the same state, built directly rather than left to state fusion."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [8], dace.float64, transient=True)
     sdfg.add_array("B", [8], dace.float64)
@@ -579,7 +455,7 @@ def test_same_state_constant_fill_is_promoted():
     sdfg.validate()
 
 
-# Must stay at MODULE scope: @dace.program nested in a function parses as a nested program and fails cross-test.
+# Module-scope programs
 
 
 @dace.program
@@ -607,32 +483,27 @@ def gpu_refill(A: dace.float64[8]):
 def gpu_fill_program(program):
     sdfg = program.to_sdfg(simplify=True)
     sdfg.apply_gpu_transformations()
-    sdfg.validate()  # Baseline: the GPU-transformed SDFG is valid BEFORE the pass runs.
+    sdfg.validate()
     return sdfg
 
 
 def test_gpu_constant_fill_map_keeps_its_schedule():
-    """The pass must not flatten a GPU_Device-scheduled fill map into host tasklets (no GPU needed to check)."""
+    """A GPU_Device-scheduled fill map is not flattened into host tasklets."""
     sdfg = gpu_fill_program(gpu_constfill)
     run(sdfg)
     sdfg.validate()
 
 
 def test_gpu_rejected_fill_map_stays_valid():
-    """Same shape, but the fill target is written twice, so it is not promoted (the durbin failure)."""
+    """Same shape, but the fill target is written twice, so it is not promoted."""
     sdfg = gpu_fill_program(gpu_refill)
     run(sdfg)
     sdfg.validate()
 
 
 def test_zero_input_const_tasklet_anchored_via_sibling_access_node_stays_in_map_scope():
-    """A zero-input constant-assign tasklet needs no data, so its only in-edge may be an empty
-    ordering edge from a SIBLING access node already inside the map, not the map entry itself
-    (the ITE/s242 shape: a bare ``out = 3.0`` scheduled next to a real per-lane read). Folding its
-    write must re-anchor the surviving, still-consumed descriptor onto that SAME sibling -- the
-    old code only recognised a ``MapEntry`` anchor and silently dropped this one, leaking the
-    consumer out of the map scope (``scope_dict()`` -> ``None``) even though the edge itself stays
-    syntactically valid."""
+    """A constant tasklet anchored by an empty edge from a sibling access node inside the map: folding
+    its write re-anchors the consumer onto that sibling, so the consumer stays in the map scope."""
     sdfg = dace.SDFG("sibling_anchor")
     sdfg.add_array("src", [10], dace.float64)
     sdfg.add_scalar("elem", dace.float64, transient=True)
@@ -649,19 +520,19 @@ def test_zero_input_const_tasklet_anchored_via_sibling_access_node_stays_in_map_
     s.add_memlet_path(src_r, me, stage_t, memlet=dace.Memlet("src[i]"), dst_conn="inp")
     s.add_edge(stage_t, "out", elem_n, None, dace.Memlet("elem[0]"))
 
-    # A properly-scoped sibling computation, analogous to a lifted branch condition.
+    # A sibling computation inside the map
     cond_t = s.add_tasklet("cond_calc", {"e"}, {"o"}, "o = e")
     cond_n = s.add_access("cond")
     s.add_edge(elem_n, None, cond_t, "e", dace.Memlet("elem[0]"))
     s.add_edge(cond_t, "o", cond_n, None, dace.Memlet("cond[0]"))
 
-    # Zero-input constant tasklet, anchored via the SIBLING access node 'elem' (not the map entry).
+    # Zero-input constant tasklet, anchored by the sibling access node 'elem'
     const_t = s.add_tasklet("const_assign", {}, {"out"}, "out = 3.0")
     mid_n = s.add_access("mid")
     s.add_nedge(elem_n, const_t, dace.Memlet())
     s.add_edge(const_t, "out", mid_n, None, dace.Memlet("mid[0]"))
 
-    # Consumer combining both -- analogous to the ITE tasklet reading cond AND the fold target.
+    # Consumer of both
     combine_t = s.add_tasklet("combine", {"c", "m"}, {"out"}, "out = c + m")
     b_w = s.add_access("B")
     s.add_edge(cond_n, None, combine_t, "c", dace.Memlet("cond[0]"))
@@ -685,7 +556,7 @@ def test_zero_input_const_tasklet_anchored_via_sibling_access_node_stays_in_map_
 
 
 def test_data_bound_to_a_reference_is_not_promoted():
-    """A reference writes its target under another name, so the target's literal writes are not all of them."""
+    """Data bound to a reference is not promoted."""
     sdfg = dace.SDFG("ref_target")
     sdfg.add_array("A", [4], dace.float64, transient=True)
     sdfg.add_reference("R", [4], dace.float64)
@@ -712,12 +583,12 @@ if __name__ == "__main__":
     test_interstate_edge_read_not_marked()
     test_same_state_unordered_write_is_promoted()
     test_nested_sdfg_no_crash_and_marks()
-    test_multiwrite_elementwise_one_state_marked()
-    test_multiwrite_elementwise_spread_states_marked()
-    test_multiwrite_different_access_nodes_marked()
-    test_multiwrite_read_before_write_is_promoted()
-    test_multiwrite_partial_elementwise_marked()
-    test_multiwrite_overlapping_not_marked()
+    test_element_writes("one_state", ONE_STATE, True, None, [0, 1, 2, 3])
+    test_element_writes("spread_states", [(k, k, k) for k in range(4)], True, None, [0, 1, 2, 3])
+    test_element_writes("distinct_nodes", ONE_STATE, False, None, [0, 1, 2, 3])
+    test_element_writes("partial", [(0, 1, 7), (0, 2, 8)], True, None, [0, 7, 8, 0])
+    test_element_writes("read_before_write", [(0, 0, 0), (1, 1, 1)], True, 1, [0, 1, 0, 0])
+    test_element_writes("overlapping", [(0, 0, 1), (1, 0, 2)], True, None, None)
     test_idempotency()
     test_fill_writing_two_arrays_is_not_promoted()
     test_symbol_valued_fill_is_not_promoted()
