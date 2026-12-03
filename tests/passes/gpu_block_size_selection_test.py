@@ -71,8 +71,11 @@ def test_pick_block_size_2d_skewed_last_dim_wide():
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
 def test_pick_block_size_2d_skewed_outer_dim_wide():
     # Outer (threadIdx.y) dimension is 4x larger -> 32 on y.
-    m = make_device_map(["i", "j"], [(0, 1023, 1), (0, 255, 1)])
+    m = make_device_map(["i", "j"], [(0, 4095, 1), (0, 1023, 1)])
     assert pick_gpu_block_size(m, min_lanes=1) == BLOCK_2D_WIDE_Y
+    # A constant x of 256 fits one block: it is the block, the outer dimension the grid.
+    m = make_device_map(["i", "j"], [(0, 1023, 1), (0, 255, 1)])
+    assert pick_gpu_block_size(m, min_lanes=1) == [256, 1, 1]
 
 
 def make_wcr_reduction_sdfg():
@@ -176,7 +179,11 @@ def test_the_coalesced_axis_starts_at_half_a_warp(backend: str, lanes: int):
             256 // lanes,
             1,
         ]
-        assert pick_gpu_block_size(make_device_map(["i", "j"], [(0, 1023, 1), (0, 255, 1)])) == [lanes, 256 // lanes, 1]
+        assert pick_gpu_block_size(make_device_map(["i", "j"], [(0, N - 1, 1), (0, 1023, 1)])) == [
+            lanes,
+            256 // lanes,
+            1,
+        ]
         assert (
             pick_gpu_block_size(make_device_map(["i", "j", "k"], [(0, N - 1, 1)] * 3))
             == {16: [16, 8, 4], 32: [32, 4, 4]}[lanes]
@@ -224,6 +231,17 @@ def test_every_block_stays_in_the_thread_band():
         assert 256 <= block[0] * block[1] * block[2] <= 512, block
 
 
+@pytest.mark.parametrize("backend, wavefront", [("cuda", 32), ("hip", 64)])
+def test_a_constant_thread_axis_that_fits_a_block_is_the_block(backend: str, wavefront: int):
+    """CloudSC's NPROMA of 64 under the symbolic block count: one column block per CTA, not two CTAs of 32 lanes; a
+    narrower one than the coalesced floor is no thread axis of its own, a wider one than 512 keeps the 256 band."""
+    with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
+        assert domain_matched_block([64, N]) == [64, max(1, wavefront // 64), 1]
+        assert domain_matched_block([512, N]) == [512, 1, 1]
+        assert domain_matched_block([8, N]) == [8, 256 // 8, 1]
+        assert domain_matched_block([1024, N]) == [{32: 16, 64: 32}[wavefront], 256 // {32: 16, 64: 32}[wavefront], 1]
+
+
 def build_2d_map_sdfg(schedule):
     """Minimal SDFG: one 64x64 map writing a 2-D array on the given schedule."""
     sdfg = dace.SDFG("single_map_build_2d_map_sdfg")
@@ -253,8 +271,9 @@ def device_maps(sdfg):
 def test_pass_assigns_2d_square():
     sdfg, _ = build_2d_map_sdfg(dtypes.ScheduleType.GPU_Device)
     assigned = select_gpu_device_block_size(sdfg)
-    assert assigned == {"kernel_map": block_2d()}
-    assert device_maps(sdfg)[0].gpu_block_size == block_2d()
+    # 64 x 64: the constant x of 64 is the block, the rows the grid
+    assert assigned == {"kernel_map": [64, 1, 1]}
+    assert device_maps(sdfg)[0].gpu_block_size == [64, 1, 1]
 
 
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
@@ -390,7 +409,7 @@ def test_pass_is_idempotent():
     select_gpu_device_block_size(sdfg)
     # Re-running assigns nothing (already set) and preserves the value.
     assert select_gpu_device_block_size(sdfg) == {}
-    assert device_maps(sdfg)[0].gpu_block_size == block_2d()
+    assert device_maps(sdfg)[0].gpu_block_size == [64, 1, 1]
 
 
 # Reproducer: a kernel whose body is a nested SDFG (ICON velocity tendencies through dace-fortran) hid its accesses
