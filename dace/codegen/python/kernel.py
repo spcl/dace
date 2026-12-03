@@ -40,9 +40,17 @@ from dace.libraries.tileops.nodes import (
     TileUnop,
 )
 from dace.libraries.tileops.nodes.tile_op import TileOp
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import LoopRegion, SDFGState
+from dace.transformation.passes.unique_names import (
+    NameRenamer,
+    fresh_name,
+    rename_connector,
+    sdfg_names,
+    tasklet_locals,
+)
 
 #: The prelude functions SymPy prints, which a kernel calls under the dialect's own name.
 HELPERS = (
@@ -263,7 +271,7 @@ def is_register(desc: data.Data) -> bool:
 class KernelEmitter(Emitter):
     """Writes the kernel of one tile map in a :class:`Dialect`."""
 
-    __slots__ = ("dialect", "arrays", "values", "doubles", "unrolled")
+    __slots__ = ("dialect", "arrays", "values", "doubles", "unrolled", "bound")
 
     def __init__(self, sdfg: SDFG, dialect: Dialect):
         super().__init__(sdfg)
@@ -276,6 +284,8 @@ class KernelEmitter(Emitter):
         self.doubles: set[str] = set()
         #: The value of each parameter of the sequential maps being unrolled.
         self.unrolled: dict[str, int] = {}
+        #: The connectors and locals the tasklets of the kernel bind so far.
+        self.bound: set[str] = set()
 
     def line(self, text: str) -> None:
         for part in text.split("\n"):
@@ -474,6 +484,21 @@ class KernelEmitter(Emitter):
                 return ast.Call(where, [node.test, node.body, node.orelse], [])
 
         return ast.unparse(Selects().visit(ast.parse(text, mode="eval")))
+
+    def tasklet(self, sdfg, state, node) -> None:
+        # A DSL fixes a name's type at its first binding, so a name an earlier tasklet bound before a loop and this
+        # one rebinds in it at another type is a loop-carried type change: each tasklet binds names of its own
+        if node.language is dtypes.Language.Python:
+            names = {*node.in_connectors, *node.out_connectors, *tasklet_locals(node.code.as_string)}
+            taken = self.bound | names | sdfg_names(sdfg)
+            repl = {name: fresh_name(name, taken) for name in sorted(names & self.bound)}
+            for old, new in repl.items():
+                rename_connector(state, node, old, new)
+            if repl:
+                tree = NameRenamer(repl).visit(ast.parse(node.code.as_string))
+                node.code = CodeBlock(ast.unparse(tree), dtypes.Language.Python)
+            self.bound |= names - repl.keys() | set(repl.values())
+        super().tasklet(sdfg, state, node)
 
     def body(self, sdfg, state, node) -> str:
         if node.language is not dtypes.Language.Python:

@@ -499,6 +499,86 @@ def test_a_register_a_sequential_map_indexes_in_a_kernel_is_one_scalar_per_eleme
     assert "d_e2" in kernel_source(compiled)
 
 
+def shared_connector_sum_sdfg() -> dace.SDFG:
+    """Per program ``i``: ``for k in 0:2: d[k] = 0.0``, then ``for j in 0:3: d[0] += x[i, j]``, then
+    ``z[i, k] = d[k]``; every tasklet names its output ``o``, which the first binds to a literal before the loop."""
+    sdfg = dace.SDFG("shared_connector_sum")
+    sdfg.add_array("x", [4, 3], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("z", [4, 2], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("d", [2], dace.float64, storage=dace.StorageType.Register, transient=True)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("rows", {"i": "0:4"}, schedule=dace.ScheduleType.GPU_Device)
+    fill_entry, fill_exit = state.add_map("fill", {"k": "0:2"}, schedule=dace.ScheduleType.Sequential)
+    sum_entry, sum_exit = state.add_map("sum", {"j": "0:3"}, schedule=dace.ScheduleType.Sequential)
+    use_entry, use_exit = state.add_map("use", {"k": "0:2"}, schedule=dace.ScheduleType.Sequential)
+    init = state.add_tasklet("init", {}, {"o": None}, "o = 0.0")
+    add = state.add_tasklet("add", {"a": None}, {"o": None}, "o = a")
+    copy = state.add_tasklet("copy", {"c": None}, {"o": None}, "o = c")
+    filled, summed = state.add_access("d"), state.add_access("d")
+    state.add_nedge(entry, fill_entry, dace.Memlet())
+    state.add_nedge(fill_entry, init, dace.Memlet())
+    state.add_memlet_path(init, fill_exit, filled, src_conn="o", memlet=dace.Memlet("d[k]"))
+    state.add_nedge(filled, sum_entry, dace.Memlet())
+    state.add_memlet_path(state.add_access("x"), entry, sum_entry, add, dst_conn="a", memlet=dace.Memlet("x[i, j]"))
+    state.add_memlet_path(add, sum_exit, summed, src_conn="o", memlet=dace.Memlet("d[0]", wcr="lambda a, b: a + b"))
+    state.add_memlet_path(summed, use_entry, copy, dst_conn="c", memlet=dace.Memlet("d[k]"))
+    state.add_memlet_path(copy, use_exit, exit_, state.add_access("z"), src_conn="o", memlet=dace.Memlet("z[i, k]"))
+    return sdfg
+
+
+# Reproducer (gromacs_nbnxm, Triton): "Loop-carried variable __out has initial type fp32 but is re-assigned to fp64
+# in loop"; a tasklet before a loop bound the connector name to a literal and a tasklet in the loop rebound it
+def test_tasklets_of_a_kernel_bind_connector_names_of_their_own():
+    import cupy
+
+    x = np.random.default_rng(7).random((4, 3))
+    z = cupy.ones((4, 2))
+
+    with tile_backend("triton"):
+        compiled = shared_connector_sum_sdfg().compile()
+        compiled(x=cupy.asarray(x), z=z)
+
+    assert np.allclose(z.get(), np.stack([x.sum(axis=1), np.zeros(4)], axis=1))
+
+
+def unread_connector_sdfg() -> dace.SDFG:
+    """Per program ``i``: a nested SDFG computes ``y[i] = 2 * x[i]`` and takes ``m`` on a connector it never reads."""
+    inner = dace.SDFG("inner")
+    inner.add_symbol("i", dace.int64)
+    inner.add_array("a", [4], dace.float64, storage=dace.StorageType.GPU_Global)
+    inner.add_array("b", [4, 3], dace.float64, storage=dace.StorageType.GPU_Global)
+    inner.add_array("o", [4], dace.float64, storage=dace.StorageType.GPU_Global)
+    body = inner.add_state()
+    twice = body.add_tasklet("twice", {"v": None}, {"w": None}, "w = 2 * v")
+    body.add_edge(body.add_access("a"), None, twice, "v", dace.Memlet("a[i]"))
+    body.add_edge(twice, "w", body.add_access("o"), None, dace.Memlet("o[i]"))
+    sdfg = dace.SDFG("unread_connector")
+    sdfg.add_array("x", [4], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("m", [4, 3], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("y", [4], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("rows", {"i": "0:4"}, schedule=dace.ScheduleType.GPU_Device)
+    node = state.add_nested_sdfg(inner, {"a": None, "b": None}, {"o": None}, symbol_mapping={"i": "i"})
+    state.add_memlet_path(state.add_access("x"), entry, node, dst_conn="a", memlet=dace.Memlet("x[0:4]"))
+    state.add_memlet_path(state.add_access("m"), entry, node, dst_conn="b", memlet=dace.Memlet("m[0:4, 0:3]"))
+    state.add_memlet_path(node, exit_, state.add_access("y"), src_conn="o", memlet=dace.Memlet("y[0:4]"))
+    return sdfg
+
+
+# A nested connector the body never reads binds no container in the kernel, which then does not take it
+def test_a_kernel_takes_no_array_only_an_unread_nested_connector_binds():
+    import cupy
+
+    x, y = np.arange(4.0), cupy.zeros(4)
+
+    with tile_backend("triton"):
+        compiled = unread_connector_sdfg().compile()
+        compiled(x=cupy.asarray(x), m=cupy.ones((4, 3)), y=y)
+
+    assert np.allclose(y.get(), 2 * x)
+    assert "kernel_rows_0_0_0(x, y)" in kernel_source(compiled)
+
+
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_a_store_through_an_index_tile_writes_every_indexed_element(dialect: str):
     import cupy
@@ -1366,6 +1446,8 @@ if __name__ == "__main__":
     test_two_kernels_in_two_loop_bodies_take_two_names()
     test_a_kernel_inside_a_host_map_takes_the_host_map_parameter()
     test_a_register_a_sequential_map_indexes_in_a_kernel_is_one_scalar_per_element()
+    test_tasklets_of_a_kernel_bind_connector_names_of_their_own()
+    test_a_kernel_takes_no_array_only_an_unread_nested_connector_binds()
     # TileLang, which has no product reduction, runs under pytest
     for dialect in ("triton", "cutile"):
         test_a_vectorized_map_with_a_ragged_tail_runs_as_one_masked_kernel(dialect)

@@ -9,6 +9,7 @@ from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.sdfg import infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ControlFlowRegion, SDFGState
+from dace.transformation.dataflow.prune_connectors import PruneConnectors
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
@@ -117,5 +118,7 @@ def prepare(sdfg: SDFG) -> None:
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
     demote_kernel_scalars(sdfg)
     InlineTaskletConnectors().apply_pass(sdfg, {})
+    # A nested connector the body no longer reads or writes would still bind its container, a dead load in a kernel
+    sdfg.apply_transformations_repeated([PruneConnectors], validate=False)
     UniqueNames().apply_pass(sdfg, {})
     sdfg.validate()
