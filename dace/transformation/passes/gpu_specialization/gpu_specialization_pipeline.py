@@ -23,7 +23,8 @@ class GPUCodegenPreprocessPipeline(Pipeline):
 
     def __init__(self):
         # Order requirements:
-        #   * ExpandLibraryNodes before the scheduler, which does not schedule unexpanded library nodes
+        #   * AutoGPUStreamScheduler (with its dependency SplitStateByGPUClass) and GPUStreamWiring right after
+        #     InsertExplicitCopies; ExpandLibraryNodes after them carries each library node's stream onto its expansion
         #   * MoveArrayOutOfKernel before AddThreadBlockMaps: host-side allocation sizes take no thread-block symbols
         #   * DemoteKernelInternalArraysToScalars before ReinferConnectorTypes, which types the reset connectors
         #   * SynchronizeStreamUnawareGPUCallbacks after GPUStreamWiring
@@ -37,9 +38,9 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                 scalar_promotion,
                 MoveArrayOutOfKernel(),
                 InsertExplicitCopies(),
-                ExpandLibraryNodes(),
                 strategy,
                 GPUStreamWiring(strategy),
+                ExpandLibraryNodes(),
                 SynchronizeStreamUnawareGPUCallbacks(),
                 AddThreadBlockMaps(),
                 DemoteKernelInternalArraysToScalars(),

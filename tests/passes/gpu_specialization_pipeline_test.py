@@ -4,6 +4,8 @@
 import dace
 from dace import SDFG, dtypes
 from dace.memlet import Memlet
+from dace.sdfg.utils import dfs_topological_sort
+from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUCodegenPreprocessPipeline
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     is_inside_gpu_device_kernel,
@@ -119,7 +121,18 @@ def test_is_inside_gpu_device_kernel_false_for_sibling_consumer():
     assert is_inside_gpu_device_kernel(inner) is False
 
 
+def test_preprocess_pipeline_lists_its_passes_in_execution_order():
+    """The passes of GPUCodegenPreprocessPipeline run in the order it lists them, up to ReinferConnectorTypes, the
+    last; the dependencies the pipeline appends after it may run in between."""
+    pipeline = GPUCodegenPreprocessPipeline()
+    names = [type(p).__name__ for p in pipeline.passes]
+    listed = pipeline.passes[: names.index("ReinferConnectorTypes") + 1]
+    executed = [p for p in dfs_topological_sort(pipeline._make_dependency_graph()) if any(p is q for q in listed)]
+    assert [type(p).__name__ for p in executed] == [type(p).__name__ for p in listed]
+
+
 if __name__ == "__main__":
+    test_preprocess_pipeline_lists_its_passes_in_execution_order()
     test_pipeline_idempotent_on_simple_sdfg()
     test_is_inside_gpu_device_kernel_true_for_inside_gpu_device_map()
     test_is_inside_gpu_device_kernel_false_for_inside_sequential_map()
