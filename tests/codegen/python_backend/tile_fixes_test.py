@@ -385,6 +385,33 @@ def test_a_logical_and_into_a_boolean_is_decided_by_any_false_lane():
             assert bool(same.get()[0]) is expected
 
 
+@dace.program
+def box_row_sums(counts: dace.int32[R], a: dace.float64[R, N, W], out: dace.float64[R, N]):
+    for box in range(R):
+        count = int(counts[box])
+        sums = np.zeros(N, dace.float64)
+        for i, j in dace.map[0:N, 0 : N * (count + 1)]:
+            sums[i] += a[box, i, j] * 2.0
+        out[box] = out[box] + sums
+
+
+def test_a_row_reduction_into_a_global_row_sum_stores_its_one_value():
+    """lavamd: the row sums over a box's count-sized neighbour extent go to a buffer of runtime size, which the backend
+    moves out of the kernel into global memory, so the full tile reduction of each row stores its one value there
+    (``tl.sum`` then ``tl.atomic_add``); it refused "writes the global array 'sum_term0' directly"."""
+    import cupy
+
+    counts = np.array([2, 0, 1], np.int32)
+    a = np.random.default_rng(3).standard_normal((3, 8, 24))
+    out = np.random.default_rng(4).standard_normal((3, 8))
+    expected = out + 2.0 * np.stack([a[b, :, : 8 * (counts[b] + 1)].sum(axis=1) for b in range(3)])
+    got = cupy.asarray(out)
+    with triton_backend():
+        program = tile_program_sdfg(box_row_sums, positive=("N",)).compile()
+        program(counts=cupy.asarray(counts), a=cupy.asarray(a), out=got, R=3, N=8, W=24)
+    assert np.allclose(got.get(), expected, rtol=1e-12, atol=1e-12)
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -399,3 +426,4 @@ if __name__ == "__main__":
     test_a_runtime_sized_buffer_of_a_tile_kernel_is_moved_out_of_it()
     test_a_reversed_read_of_a_moved_buffer_steps_along_its_own_dim()
     test_a_logical_and_into_a_boolean_is_decided_by_any_false_lane()
+    test_a_row_reduction_into_a_global_row_sum_stores_its_one_value()

@@ -900,6 +900,12 @@ class TileStatement:
         # A node writing a global array stores its lanes; every lane of a lane-invariant output, which validation
         # requires of a one-element one, stores its one value. A broadcast gather is one (a one-lane tile's copy)
         broadcast = isinstance(self.node, TileGather) and self.node.src_kind in (SCALAR, SYMBOL)
+        # A full reduction is one value: it stores (or combines into) its one element, as a scalar kernel's write does
+        if isinstance(self.node, TileReduce) and self.node.axis is None and edge.data.subset.num_elements() == 1:
+            store = global_store(self.dialect, edge.data)
+            at = self.emitter.element_offset(desc, edge.data.subset)
+            self.emitter.line(store(name, at, self.dialect.cast(value, desc.dtype), None))
+            return
         if not (broadcast or isinstance(self.node, (TileBinop, TileUnop, TileFMA, TileITE))):
             raise CodegenError(f"Python backend: {self.node.label!r} writes the global array {name!r} directly")
         if edge.data.subset.num_elements() != 1:
