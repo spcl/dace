@@ -57,6 +57,7 @@ from dace.transformation.passes.canonicalize.expand_constant_tables import Expan
 from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
 from dace.transformation.passes.canonicalize.fill_through_copies import FillThroughCopies
+from dace.transformation.passes.canonicalize.fold_combine_into_reduce import FoldCombineIntoReduce
 from dace.transformation.passes.canonicalize.fold_identity_seed import FoldIdentitySeedIntoReduce
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.forward_copy_maps import ForwardCopyMaps
@@ -1161,6 +1162,8 @@ def finish() -> Stages:
         (FINISH, ForwardScalarToElement()),
         # The constant such an element starts from is one fill over the blocks, not a store between their kernels
         (FINISH, HoistElementSeed()),
+        # ``x = max(x, Reduce(max, A))`` is the Reduce folding onto x (velocity's max_vcfl_dyn)
+        (FINISH, FoldCombineIntoReduce()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
     ]
     return s
