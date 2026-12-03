@@ -31,7 +31,6 @@ from dace.sdfg.construction_utils import (
     move_branch_cfg_up_discard_conditions,
 )
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.narrowing import as_range, free_symbol_names
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
@@ -685,7 +684,6 @@ class BranchNormalization(ppl.Pass):
         states = [n for n in body.nodes() if isinstance(n, dace.SDFGState)]
         if len(states) != len(body.nodes()):
             return False
-        local_sdfg_for_arm: dace.SDFG = cb.sdfg
         for e in body.edges():
             if not e.data.assignments:
                 continue
@@ -697,7 +695,7 @@ class BranchNormalization(ppl.Pass):
                 # in-arm (TSVC s343 compaction counter); lifting it would make it a dense counter.
                 if sym in symbolic.symbols_in_code(str(rhs)):
                     non_local.append(sym)
-                elif not self._symbol_is_arm_local(local_sdfg_for_arm, body, sym):
+                elif self._symbol_read_outside_arm(sym, body):
                     non_local.append(sym)
             if non_local:
                 # The arm binds a symbol read outside it (TSVC s123 counter, s331 find-last, s318 argmax). Such a
@@ -756,62 +754,6 @@ class BranchNormalization(ppl.Pass):
             self._rewrite_writes_to_ite(local_sdfg, s, ms, cond_text, skip_cb=cb, preresolved=pr, masked=masked)
 
         move_branch_cfg_up_discard_conditions(if_block=cb, body_to_take=body)
-        return True
-
-    @staticmethod
-    def _symbol_is_arm_local(sdfg: dace.SDFG, body: ControlFlowRegion, sym: str) -> bool:
-        # Whether ``sym``'s reads are confined to ``body`` (the arm region).
-        arm_blocks = (
-            set(body.all_control_flow_blocks(recursive=True))
-            if isinstance(body, ControlFlowRegion)
-            else set(body.nodes())
-        )
-        # Any reference to sym outside the arm disqualifies the lift.
-        for cfg in sdfg.all_control_flow_regions(recursive=True):
-            for blk in cfg.nodes():
-                if blk in arm_blocks:
-                    continue
-                # Interstate-edge references (assignments + condition).
-                in_edges = cfg.in_edges(blk) + cfg.out_edges(blk)
-                for ie in in_edges:
-                    for v in ie.data.assignments.values():
-                        if sym in symbolic.symbols_in_code(str(v)):
-                            return False
-                    if ie.data.condition is not None:
-                        cond_str = (
-                            ie.data.condition.as_string
-                            if isinstance(ie.data.condition, CodeBlock)
-                            else str(ie.data.condition)
-                        )
-                        if sym in symbolic.symbols_in_code(cond_str):
-                            return False
-                # Branch-block conditions on conditional blocks.
-                if isinstance(blk, ConditionalBlock):
-                    for cnd, _br in blk.branches:
-                        if cnd is None:
-                            continue
-                        cond_str = cnd.as_string if isinstance(cnd, CodeBlock) else str(cnd)
-                        if sym in symbolic.symbols_in_code(cond_str):
-                            return False
-                # State-level references: tasklet bodies + memlet subsets.
-                if isinstance(blk, dace.SDFGState):
-                    for n in blk.nodes():
-                        if isinstance(n, dace.nodes.Tasklet):
-                            if sym in symbolic.symbols_in_code(n.code.as_string):
-                                return False
-                    for ed in blk.edges():
-                        if ed.data is None:
-                            continue
-                        for s in (ed.data.subset, ed.data.other_subset):
-                            if s is None:
-                                continue
-                            for r in as_range(s).ranges:
-                                for elem in r:
-                                    if elem is None:
-                                        continue
-                                    fs = free_symbol_names(elem)
-                                    if sym in fs:
-                                        return False
         return True
 
     @staticmethod

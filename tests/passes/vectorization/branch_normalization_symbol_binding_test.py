@@ -5,13 +5,15 @@
   ``if not c``, each binding sits under its own conditional, so the reader sees the symbol as possibly undefined.
 * An arm-entry binding that reads a symbol the in-edge assigns is not hoisted onto that edge (spgemm_hash): the
   assignments of one edge are simultaneous, so the hoisted read would race the assignment.
+* An arm binding a symbol that a ``while`` loop header reads is kept (kmp): lifted, the binding would run where the
+  guard fails and start a loop the guard skips.
 """
 
 import numpy as np
 
 import dace
 from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.vectorization.branch_normalization import BranchNormalization
 
 
@@ -91,7 +93,46 @@ def test_arm_binding_reading_an_in_edge_symbol_is_not_hoisted():
         assert b[0] == expected, (k, b)
 
 
+def test_arm_binding_read_by_a_while_header_is_kept():
+    """``go = q > 0; if q > 0: go = A[0] != 0; while go: B[0] += 1; go = 0``."""
+    sdfg = dace.SDFG("while_flag_set_in_arm")
+    sdfg.add_array("A", [1], dace.int64)
+    sdfg.add_array("B", [1], dace.int64)
+    sdfg.add_scalar("p", dace.int64, transient=True)
+    sdfg.add_symbol("q", dace.int64)
+    sdfg.add_symbol("go", dace.int64)
+    head = sdfg.add_state("head", is_start_block=True)
+    cb = ConditionalBlock("guard", sdfg=sdfg, parent=sdfg)
+    sdfg.add_node(cb)
+    sdfg.add_edge(head, cb, dace.InterstateEdge(assignments={"go": "q > 0"}))
+    arm = ControlFlowRegion("arm", sdfg=sdfg, parent=cb)
+    read = arm.add_state("read", is_start_block=True)
+    tasklet = read.add_tasklet("load", {"a"}, {"o"}, "o = a")
+    read.add_edge(read.add_access("A"), None, tasklet, "a", dace.Memlet("A[0]"))
+    read.add_edge(tasklet, "o", read.add_access("p"), None, dace.Memlet("p[0]"))
+    arm.add_edge(read, arm.add_state("bound"), dace.InterstateEdge(assignments={"go": "p != 0"}))
+    cb.add_branch(CodeBlock("q > 0"), arm)
+    loop = LoopRegion("while_go", condition_expr="go != 0", sdfg=sdfg)
+    sdfg.add_node(loop)
+    sdfg.add_edge(cb, loop, dace.InterstateEdge())
+    count = loop.add_state("count", is_start_block=True)
+    bump = count.add_tasklet("bump", {"b"}, {"o"}, "o = b + 1")
+    count.add_edge(count.add_access("B"), None, bump, "b", dace.Memlet("B[0]"))
+    count.add_edge(bump, "o", count.add_access("B"), None, dace.Memlet("B[0]"))
+    loop.add_edge(count, loop.add_state("stop"), dace.InterstateEdge(assignments={"go": "0"}))
+    sdfg.validate()
+
+    BranchNormalization().apply_pass(sdfg, {})
+
+    sdfg.validate()
+    for q, expected in ((0, 0), (1, 1)):
+        b = np.zeros(1, dtype=np.int64)
+        sdfg(A=np.ones(1, dtype=np.int64), B=b, q=q)
+        assert b[0] == expected, (q, b)
+
+
 if __name__ == "__main__":
     test_if_else_binding_a_symbol_read_after_stays_valid()
     test_arm_binding_reading_an_in_edge_symbol_is_not_hoisted()
+    test_arm_binding_read_by_a_while_header_is_kept()
     print("ok")
