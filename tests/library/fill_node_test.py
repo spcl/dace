@@ -635,13 +635,7 @@ def make_dynamic_fill_sdfg(
 
 
 def assert_reads_the_dynamic_value(code: str, call: str) -> None:
-    """The emitted ``call`` must take its fill value FROM ``V``, not from a baked-in literal.
-
-    Asserted on the call's arguments rather than on ``_fill_val`` appearing somewhere in the file:
-    the readable CPU generator inlines tasklet connectors, so the same correct lowering spells the
-    operand ``V[V_idx(0)]`` while the legacy one spells it ``_fill_val``. Pinning the connector name
-    would pass only under the legacy generator and would not check the operand either way.
-    """
+    """Asserts that a ``call`` line reads the fill value from ``V`` (``_fill_val`` or ``V[V_idx(0)]``)."""
     sites = [ln for ln in code.split("\n") if call in ln]
     assert sites, f"expected a {call} call in the generated code"
     assert any(FillLibraryNode.VALUE_CONNECTOR_NAME in ln or re.search(r"\bV\b", ln) for ln in sites), (

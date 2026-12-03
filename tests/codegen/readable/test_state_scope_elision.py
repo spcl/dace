@@ -80,7 +80,7 @@ def test_pure_map_state_elides_brace():
     sdfg = _pure_map_sdfg()
     with use_implementation(EXPERIMENTAL):
         fc = _frame(sdfg)
-        assert fc._structured_control_flow(sdfg) is True
+        assert fc.structured_control_flow(sdfg) is True
         (state,) = [s for s in sdfg.states() if s.number_of_nodes() > 0]
         assert fc.state_needs_brace(state) is False  # elided
 
@@ -89,7 +89,7 @@ def test_conditional_edge_keeps_brace():
     sdfg = _conditional_edge_sdfg()
     with use_implementation(EXPERIMENTAL):
         fc = _frame(sdfg)
-        assert fc._structured_control_flow(sdfg) is False  # a conditional out-edge emits a crossing goto
+        assert fc.structured_control_flow(sdfg) is False  # a conditional out-edge emits a crossing goto
         for state in sdfg.states():
             if state.number_of_nodes() > 0:
                 assert fc.state_needs_brace(state) is True

@@ -5,8 +5,7 @@ import dace
 from dace import sourcemap
 from dace.properties import DictProperty, Property, SetProperty, make_properties
 
-#: Trailing provenance annotation ``CodeIOStream`` pads onto every line it writes (see
-#: :mod:`dace.codegen.prettycode`). Strip it to recover the line's own code.
+#: Matches the trailing provenance annotation of a generated line (see :mod:`dace.codegen.prettycode`).
 CODE_ANNOTATION = re.compile(r"[ \t]*////__(DACE:|CODEGEN;)[^\n]*")
 
 

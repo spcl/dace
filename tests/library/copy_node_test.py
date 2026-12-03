@@ -2365,8 +2365,7 @@ def test_host_scalar_endpoint_memcpy_takes_its_address():
     state = sdfg.add_state("s0")
     state.add_nedge(state.add_read("s"), state.add_write("gs"), dace.Memlet("s"))
     state.add_nedge(state.add_read("gs"), state.add_write("out"), dace.Memlet("gs"))
-    # Legacy generator: the readable one inlines tasklet connectors, so the input connector the
-    # address binds to is spelled away. The address-taking itself is generator-independent.
+    # Checks the connector binding of the legacy generator
     with dace.config.set_temporary("compiler", "cpu", "implementation", value="legacy"):
         code = _generated_code(sdfg)
     src = CopyLibraryNode.INPUT_CONNECTOR_NAME
@@ -2389,10 +2388,7 @@ def test_opaque_handle_endpoint_is_not_addressed():
     state.add_edge(state.add_access("h"), None, tasklet, "_h", dace.memlet.Memlet("h"))
     state.add_edge(tasklet, "_o", state.add_write("out"), None, dace.memlet.Memlet("out[0]"))
 
-    # Legacy generator, as in the sibling scalar-endpoint test: the readable one inlines the
-    # connector, so there is no binding left to look at. The binding may carry ``__restrict__``
-    # (this branch de-duplicates the qualifier when registering the pointer), which is why the
-    # assertion is on the initializer rather than on an exact spelling.
+    # Checks the connector binding of the legacy generator
     with dace.config.set_temporary("compiler", "cpu", "implementation", value="legacy"):
         code = _generated_code(sdfg)
     assert "_h = h;" in code, code
@@ -2408,8 +2404,7 @@ def test_host_tasklet_writing_gpu_memory_gets_the_stream_in_scope():
     state = sdfg.add_state("s0")
     state.add_nedge(state.add_read("A"), state.add_write("gA"), dace.Memlet("A[0:64]"))
     state.add_nedge(state.add_read("gA"), state.add_write("B"), dace.Memlet("gA[0:64]"))
-    # Legacy generator: the readable one inlines the copy nest, so the connectors this orders the
-    # stream declaration against are spelled away.
+    # Checks the connector binding of the legacy generator
     with (
         dace.config.set_temporary("compiler", "cuda", "max_concurrent_streams", value=-1),
         dace.config.set_temporary("compiler", "cpu", "implementation", value="legacy"),

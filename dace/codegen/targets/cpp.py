@@ -57,24 +57,12 @@ def mangle_dace_state_struct_name(sdfg: SDFG | str) -> str:
     return type_name
 
 
-def readable_cpu_codegen_active() -> bool:
-    return Config.get("compiler", "cpu", "implementation") == "experimental_readable"
-
-
 def const_scalar_by_value() -> bool:
-    """Whether a READ-ONLY scalar is bound by const VALUE (``const T x``) rather than by const
-    reference (``const T& x``, the legacy convention).
-
-    Only the experimental readable generator honours ``compiler.cpu.const_scalar_abi``; the legacy
-    generator always binds by reference, so its output stays byte-identical. The two forms are
-    semantically identical -- which is faster is a backend artifact (see the config description),
-    so it is a knob rather than a hardcoded choice."""
-    # C has no references at all, so the choice is not a knob there: a read-only scalar binds by
-    # value, which is semantically the same thing and keeps every use of the connector a plain name.
-    # Only a WRITTEN scalar is left needing an indirection, and that one becomes a pointer below.
+    """Whether a read-only scalar binds by const value (``const T x``) instead of by const reference. True for
+    standalone C, and under the readable generator when ``compiler.cpu.codegen_params.const_scalar_abi`` is
+    ``by_value``."""
     return cpf_lowering.standalone_c() or (
-        readable_cpu_codegen_active()
-        and Config.get("compiler", "cpu", "codegen_params", "const_scalar_abi") == "by_value"
+        common.readable_cpu() and Config.get("compiler", "cpu", "codegen_params", "const_scalar_abi") == "by_value"
     )
 
 
@@ -395,35 +383,17 @@ def emit_memlet_reference(
             defined_type = DefinedType.Scalar
             if is_write is False:
                 typedef = make_const(typedef)
-            # A read-only scalar binds by const reference (legacy, and the readable default) or by
-            # const value, per ``compiler.cpu.const_scalar_abi`` -- see const_scalar_by_value().
             ref = "" if (is_write is False and const_scalar_by_value()) else "&"
         else:
-            # constexpr arrays. The pointer belongs in ``typedef``, NOT in ``ref``: the two are
-            # concatenated for the returned declaration, so either spelling declares the same
-            # ``const T*``, but only ``typedef`` is what gets registered in ``defined_vars`` below.
-            # Leaving the ``*`` in ``ref`` registered this operand as ``const T`` -- a SCALAR -- and
-            # the next consumer to read that ctype back emitted a scalar parameter for an array it
-            # then indexed (``const float _cpy_in`` taking ``&a_0[0]``, which does not compile).
-            # Reachable through a view of a constant-folded array, so it needs ``simplify=0`` to
-            # survive: np.vstack of two np.zeros/np.ones rows (tests/numpy/concat_test.py).
+            # A constexpr array is registered with its pointer ctype in ``typedef`` and takes no ``&``
             if memlet.data in dispatcher.frame.symbols_and_constants(sdfg):
                 typedef = make_const(typedef)
             elif is_write is False and const_read_only_array:
-                # Read-only array reference -> pointer-to-const, mirroring the read-only
-                # scalar branch above (a device function that only reads its array input
-                # should take ``const T*``). Gated on ``const_read_only_array`` because it
-                # requires an *authoritative* read-only signal: the caller must pass
-                # ``is_write=True`` whenever the underlying data is written anywhere in the
-                # callee. The view-allocation path cannot promise that -- its ``is_write`` is
-                # the access *direction* at one node, not "never written" -- so it leaves the
-                # flag off.
+                # ``is_write`` is a direction at one node, not "never written in the callee".
                 typedef = make_const(typedef)
     elif defined_type == DefinedType.Scalar:
         typedef = defined_ctype if is_scalar else (defined_ctype + "* __restrict__")
-        # A read-only scalar binds by const reference (legacy, and the readable default) or by const
-        # value, per ``compiler.cpu.const_scalar_abi`` -- see const_scalar_by_value(). A WRITTEN
-        # scalar always keeps its reference.
+        # A read-only scalar binds per const_scalar_by_value(); a written scalar keeps its reference
         by_value = is_scalar and is_write is False and not isinstance(desc, data.Structure) and const_scalar_by_value()
         if is_write is False and not isinstance(desc, data.Structure):
             typedef = make_const(typedef)
@@ -1008,7 +978,7 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
             warnings.warn("Unexpected WCR path to not end in access node")
             return dst
 
-        # Writes through views conflict on the viewed container
+        # A write through a view conflicts on the viewed container, through a map exit too
         viewed = sdutil.get_last_view_node(dfg, dst)
         if isinstance(sdfg.arrays[dst.data], data.View):
             # The ``views`` edge can leave through a map exit -- inlining a nested SDFG puts one
@@ -1367,8 +1337,6 @@ def unparse_tasklet(
     for stmt in body:
         # The visitors rewrite in place; the tasklet keeps its own AST.
         stmt = astutils.copy_tree(stmt)
-        if struct_initializer is not None:
-            struct_initializer.visit(stmt)
         # The locals earlier statements declared keep their types for a statement the remover prints itself
         local_types = {name: dtype for name, dtype in locals.get_name_type_associations().items() if dtype is not None}
         remover = codegen.make_keyword_remover(sdfg, memlets, {**defined_symbols, **local_types})
@@ -1376,6 +1344,9 @@ def unparse_tasklet(
             rk = remover.visit_TopLevelExpr(stmt)
         else:
             rk = remover.visit(stmt)
+        # A field reading an array element is lowered like any other access
+        if rk is not None and struct_initializer is not None:
+            struct_initializer.visit(rk)
 
         if rk is not None:
             # Unparse to C++ and add 'auto' declarations if locals not declared
@@ -1487,17 +1458,7 @@ class InterstateEdgeUnparser(cppunparse.CPPUnparser):
 
 
 def is_lowered_target_code(node: ast.AST) -> bool:
-    """
-    Checks whether a (partially) visited tasklet subtree already carries generated target code.
-
-    The tasklet visitors splice emitted C++ back into the Python AST as an ``ast.Name`` holding a whole
-    expression (``A->indices[A_indices_idx(idx)]``, ...). A parsed ``ast.Name.id`` is
-    always an identifier, so a non-identifier id marks such a spliced node -- and marks a subtree that
-    can no longer be re-parsed as Python, i.e. that must not re-enter the symbolic layer.
-
-    :param node: The AST node to inspect, including its descendants.
-    :return: True if any node in the subtree holds already-generated target code.
-    """
+    """Whether a visited tasklet subtree holds spliced C++ (an ``ast.Name`` whose id is no identifier)."""
     return any(isinstance(n, ast.Name) and not n.id.isidentifier() for n in ast.walk(node))
 
 
@@ -1550,18 +1511,7 @@ class DaCeKeywordRemover(ExtNodeTransformer):
     def index_offset(
         self, elts: Sequence[ast.AST], strides: Sequence[symbolic.SymbolicType]
     ) -> symbolic.SymbolicType | str:
-        """
-        Builds the flat offset ``sum(index * stride)`` of a subscript from its per-dimension indices.
-
-        The offset stays symbolic while every index is still a Python expression. An index the visitor
-        already lowered to target code -- an indirection such as ``A->indices[A_indices_idx(idx)]``,
-        which is C++ and not Python -- cannot round-trip through ``pystr_to_symbolic``, so the offset is
-        then composed as C++ text instead. ``sym2cpp`` passes such a string through unchanged.
-
-        :param elts: Visited index expression per dimension.
-        :param strides: Stride per dimension, matching ``elts``.
-        :return: The offset as a symbolic expression, or as a C++ string for an already-lowered index.
-        """
+        """Flat offset ``sum(index * stride)``: symbolic, or C++ text once an index is lowered C++."""
         if not any(is_lowered_target_code(elt) for elt in elts):
             return sum(symbolic.pystr_to_symbolic(unparse(elt)) * s for elt, s in zip(elts, strides))
 

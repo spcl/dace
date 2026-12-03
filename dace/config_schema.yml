@@ -561,14 +561,10 @@ required:
                         default: experimental_readable
                         title: CPU code generator implementation
                         description: >
-                            Selects the CPU code generator. ``legacy`` uses the classic
-                            connector-based tasklet codegen (copy-in / compute / copy-out
-                            blocks). ``experimental_readable`` emits human-readable code: one
-                            ``static constexpr``/``consteval`` ``<array>_idx(...)`` index
-                            function per array, connector-free tasklets that access arrays
-                            directly, and ``const``/``constexpr`` initialization for
-                            write-once data. This flag also governs GPU-kernel tasklets,
-                            which are emitted through the shared CPU generator instance.
+                            ``legacy``: connector-based tasklets (copy-in, compute, copy-out).
+                            ``experimental_readable``: connector-free tasklets indexing arrays through
+                            ``<array>_idx`` helpers, and ``constexpr`` write-once data. Also applies to
+                            GPU-kernel tasklets, which the CPU generator emits.
 
                     codegen_params:
                         type: dict

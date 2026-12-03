@@ -314,6 +314,7 @@ def _arange(
     outname = pv.get_target_name()
     outname, outarr = sdfg.add_transient(outname, shape, dtype, find_new_name=True)
 
+    # Casts to the element type
     start = f"{dtype.ctype}({start})"
     actual_step = f"{dtype.ctype}({actual_step})"
 
@@ -416,7 +417,7 @@ def _linspace(
         ):
             dtype = dtypes.dtype_to_typeclass(float)
     elif not isinstance(dtype, dtypes.typeclass):
-        # An explicitly passed dtype arrives as a numpy type; the tasklet body below needs ``ctype``.
+        # Converts a numpy dtype to a typeclass
         dtype = dtypes.dtype_to_typeclass(dtype)
 
     outname = pv.get_target_name()

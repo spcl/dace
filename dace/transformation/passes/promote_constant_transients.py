@@ -40,8 +40,9 @@ LIBC_FILE_SCOPE_NAMES = frozenset(
 @transformation.explicit_cf_compatible
 class PromoteConstantTransients(ppl.Pass):
     """Turns a host transient into an SDFG constant (emitted as ``constexpr``) when every write stores a literal
-    to a constant subset and no two writes overlap. A write is a data-free tasklet or a map filling one literal.
-    Reading an element before its only write is undefined, so the literal is a valid value for every read."""
+    to a constant subset and no two writes overlap. Supports writes by a data-free tasklet and by a map filling
+    one literal. Unwritten elements are zero. Does not promote data read by interstate edges or control flow,
+    data bound to a reference, or data of non-constant shape."""
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Descriptors | ppl.Modifies.Nodes | ppl.Modifies.Memlets
@@ -60,8 +61,7 @@ class PromoteConstantTransients(ppl.Pass):
                     writes.setdefault(node.data, []).extend(
                         (state, e) for e in state.in_edges(node) if not e.data.is_empty()
                     )
-                    # A reference to the data writes it through another name; a C++ tasklet taking it by pointer (an
-                    # expanded ``ExternalCall``) may bind a mutable pointer, which a ``constexpr`` array cannot.
+                    # No data bound to a reference or passed by pointer to a C++ tasklet
                     if any(e.dst_conn == "set" or pointer_read(e) for e in state.out_edges(node)):
                         skip.add(node.data)
             for name, desc in list(sdfg.arrays.items()):
@@ -170,7 +170,7 @@ def literal_written(state: SDFGState, edge: MultiConnectorEdge, constants: dict[
 
 def constant_value(desc: dt.Data, writes: list[Write], constants: dict[str, Any]) -> Any | None:
     """The initializer if every write stores a literal to a disjoint constant subset, else ``None``."""
-    # Only a plain scalar type has a numpy value (not e.g. an opaque ``MPI_Request``).
+    # Only plain scalar types (no opaque types)
     if not writes or type(desc.dtype) is not dtypes.typeclass:
         return None
     shape = tuple(int(d) for d in desc.shape)
@@ -182,7 +182,7 @@ def constant_value(desc: dt.Data, writes: list[Write], constants: dict[str, Any]
         if value is None or not isinstance(subset, subsets.Range) or len(subset) != len(shape):
             return None
         index = []
-        # Memlets index with the descriptor offset applied (Fortran arrays carry -1 per dimension).
+        # Subsets are shifted by the descriptor offset
         for dim, (begin, end, step) in enumerate(subset.offset_new(desc.offset, False)):
             begin, end, step = to_int(begin), to_int(end), to_int(step)
             if begin is None or end is None or step is None or begin < 0 or end >= shape[dim]:

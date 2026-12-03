@@ -17,13 +17,10 @@ from typing import NamedTuple, Optional
 
 import numpy
 import sympy
-from pygments.lexers import CppLexer
-from pygments.token import Token
 
 from dace import cpf_lowering, dtypes, symbolic
 from dace import data as dt
 from dace.codegen import cppunparse
-from dace.codegen.codeobject import CODE_ANNOTATION
 from dace.codegen.common import emits_tree_reductions, sym2cpp
 from dace.codegen.dispatcher import DefinedType
 from dace.codegen.prettycode import CodeIOStream
@@ -104,9 +101,10 @@ WIDE_INTEGER_CTYPES = frozenset({"int64_t", "uint64_t", "long long", "unsigned l
 IDENTIFIER_TOKENS = re.compile(r"[A-Za-z_]\w*")
 # Declarator punctuation _declared_identifiers looks through (``double *p``, ``T &r``, ``vector<T> v``).
 DECLARATOR_TOKENS = frozenset({"*", "&", ">"})
-INCLUDE_LINE = re.compile(r"^\s*#\s*include\s")
-PREPROCESSOR_IF = re.compile(r"^\s*#\s*if")
-PREPROCESSOR_ENDIF = re.compile(r"^\s*#\s*endif")
+# C++ lexemes: string and character literals and comments as one opaque token each, words, punctuation
+CPP_TOKENS = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/|\w+|[^\w\s]', re.DOTALL)
+# A preprocessor line: a C++ body with one keeps its connector copies
+NOT_INLINABLE = re.compile(r"(?m)^[ \t]*#")
 # Storages of a scalar held by value in a plain brace.
 VALUE_SCALAR_STORAGES = (dtypes.StorageType.Register, dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap)
 
@@ -416,27 +414,6 @@ def index_expr_nodes(slicenode: ast.AST) -> list[ast.AST]:
     return [slicenode]
 
 
-def deduplicate_includes(code: str) -> str:
-    """Drop repeated ``#include`` lines of assembled global code, keeping the first of each. Includes
-    under ``#if`` are kept and not counted; lines compare without their ``////__DACE`` annotation.
-    """
-    seen: set[str] = set()
-    depth = 0
-    kept: list[str] = []
-    for line in code.split("\n"):
-        if PREPROCESSOR_IF.match(line):
-            depth += 1
-        elif PREPROCESSOR_ENDIF.match(line):
-            depth = max(depth - 1, 0)
-        elif depth == 0 and INCLUDE_LINE.match(line):
-            key = CODE_ANNOTATION.sub("", line).strip()
-            if key in seen:
-                continue
-            seen.add(key)
-        kept.append(line)
-    return "\n".join(kept)
-
-
 # Not registered with the target registry: ``dace.codegen.codegen.generate_code`` selects it for
 # ``compiler.cpu.implementation = experimental_readable``, and registering would instantiate it twice.
 class ExperimentalCPUCodeGen(CPUCodeGen):
@@ -496,13 +473,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             self._frame.dispatcher.defined_vars.add(name, DefinedType.Scalar, local_ctype)
             return
         super().emit_interstate_variable_declaration(name, dtype, callsite_stream, sdfg)
-
-    def get_generated_codeobjects(self):
-        # Split-nest / external units assemble global code from per-tasklet writes, so includes repeat.
-        objects = super().get_generated_codeobjects()
-        for obj in objects:
-            obj.code = deduplicate_includes(obj.code)
-        return objects
 
     def map_scope_needs_brace(self, sdfg, state_dfg, node: nodes.MapEntry) -> bool:
         """Whether the map's ``{ }`` scope bounds a declaration; without one the braces only nest."""
@@ -643,7 +613,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
     def make_keyword_remover(self, sdfg, memlets, defined_symbols):
         return ReadableKeywordRemover(sdfg, memlets, sdfg.constants, self, defined_symbols)
 
-    def _connector_needs_copy(self, node, conn) -> bool:
+    def connector_needs_copy(self, node: nodes.CodeNode, conn: str) -> bool:
         # NestedSDFGs and other code nodes keep their connectors as function arguments.
         if not isinstance(node, nodes.Tasklet):
             return True
@@ -669,7 +639,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         return ids
 
     def _generate_Tasklet(self, sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream, codegen=None):
-        # Decide C++ connector inlining before the base generator asks _connector_needs_copy.
+        # Computes the C++ inlines that connector_needs_copy reads
         if isinstance(node, nodes.Tasklet) and node.language == dtypes.Language.CPP:
             state_dfg = cfg.nodes()[state_id]
             self._cpp_inline[id(node)] = self._compute_cpp_inline(sdfg, state_dfg, node)
@@ -821,8 +791,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         return len(stmts) == 1 and isinstance(stmts[0], (ast.Assign, ast.AugAssign))
 
     def rewrite_cpp_tasklet_body(self, node, sdfg, state_dfg) -> str:
-        """The C++ body of a native tasklet with every inlinable connector replaced by its access. Only
-        pygments ``Token.Name`` tokens are rewritten, so strings and comments stay untouched."""
+        """The C++ body of a native tasklet with every inlinable connector replaced by its access. Strings, character
+        literals and comments stay unchanged."""
         body = node.code.as_string
         inline = self._cpp_inline.get(id(node)) or {}
         if not inline:
@@ -831,20 +801,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         body = re.sub(
             r"\bdecltype\(\s*(%s)\s*\)" % "|".join(map(re.escape, inline)), r"std::decay_t<decltype(\1)>", body
         )
-        out: list[str] = []
-        for tok_type, value in CppLexer().get_tokens(body):
-            if tok_type in Token.Name and value in inline:
-                out.append(inline[value])
-            else:
-                out.append(value)
-        return "".join(out)
+        return CPP_TOKENS.sub(lambda match: inline.get(match[0], match[0]), body)
 
     def _compute_cpp_inline(self, sdfg, state_dfg, node) -> dict[str, str]:
         """``{connector: access}`` for every connector of a native tasklet that can be inlined: a scalar as
         an ``<array>_idx(...)`` access, a pointer / whole subset as a base-pointer expression."""
-        # A preprocessor line (``ExpandReduceOpenMP``'s ``#pragma omp ... reduction(op:_out[0])``) lexes as
-        # one token, so a connector in it cannot be rewritten; keep the classic copies for the tasklet.
-        if re.search(r"(?m)^[ \t]*#", node.code.as_string):
+        if NOT_INLINABLE.search(node.code.as_string):
             return {}
         in_map: dict[str, str] = {}
         out_map: dict[str, str] = {}
@@ -898,9 +860,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 del inline[conn]
 
     def _declared_identifiers(self, node) -> set[str]:
-        # Names a C++ body declares, over-approximated from tokens: an identifier after a keyword or
-        # another identifier, or continuing its comma list, looking through DECLARATOR_TOKENS. ``a * b``
-        # reads as a declaration too, which only costs a refusal.
+        # Names the C++ body declares: an identifier after another identifier (or keyword) or a declarator comma.
+        # Over-approximates: ``a * b`` counts as a declaration of ``b``.
         key = id(node)
         cached = self._body_declarations.get(key)
         if cached is not None:
@@ -908,22 +869,18 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         declared: set[str] = set()
         previous = None
         in_declarator_list = False
-        for token_type, value in CppLexer().get_tokens(node.code.as_string):
-            if token_type in Token.Text or token_type in Token.Comment or value in DECLARATOR_TOKENS:
+        for value in CPP_TOKENS.findall(node.code.as_string):
+            if value in DECLARATOR_TOKENS or (len(value) > 1 and value.startswith(("/", '"', "'"))):
                 continue
-            if token_type in Token.Name:
-                if previous is not None and (
-                    previous[0] in Token.Keyword
-                    or previous[0] in Token.Name
-                    or (in_declarator_list and previous[1] == ",")
-                ):
+            if value.isidentifier():
+                if previous is not None and (previous.isidentifier() or (in_declarator_list and previous == ",")):
                     declared.add(value)
                     in_declarator_list = True
                 else:
                     in_declarator_list = False
             elif value != ",":
                 in_declarator_list = False
-            previous = (token_type, value)
+            previous = value
         self._body_declarations[key] = declared
         return declared
 

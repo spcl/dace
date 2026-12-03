@@ -9,8 +9,7 @@ partial one. Never a per-element ``reduce_atomic``.
 
 What the readable generator must not do to that tasklet is unchanged: a scalar pointer-base inline
 ``&x`` pasted into ``_out[0]`` mis-parses as ``&(x[0])``, and a connector named inside a ``#pragma``
-line survives as an undeclared name (the pygments C++ lexer folds the line into one preprocessor
-token). The full-reduction body now has no ``#pragma`` at all, so its connectors ARE inlined -- and
+line survives as an undeclared name (a body with a preprocessor line keeps its connector copies). The full-reduction body now has no ``#pragma`` at all, so its connectors ARE inlined -- and
 must inline to the array itself (``out[0] = ::dace::reduce::sum(a, ...)``), not to ``&out[0]``.
 """
 

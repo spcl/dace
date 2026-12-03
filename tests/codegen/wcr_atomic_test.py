@@ -91,8 +91,7 @@ def test_wcr_through_view_atomic():
 
 
 def test_wcr_through_view_leaving_the_map_exit_atomic():
-    """The ``views`` edge leaves through the parallel map exit, the shape inlining a nested SDFG
-    leaves behind: the exit still has to make the accumulation atomic."""
+    """A WCR write through a view whose ``views`` edge leaves through the parallel map exit is atomic."""
     size = 1000
     sdfg = dace.SDFG("wcr_view_through_exit")
     sdfg.add_array("A", [size], dace.float64)

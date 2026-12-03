@@ -6,6 +6,7 @@ import functools
 import numpy as np
 
 import dace
+from dace.codegen import codegen
 from dace.sdfg import nodes as dnodes
 from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
 
@@ -23,7 +24,7 @@ def readable_cpu_generator(test):
     return run
 
 
-def _tasklets(sdfg):
+def tasklets(sdfg):
     return [n for st in sdfg.states() for n in st.nodes() if isinstance(n, dnodes.Tasklet)]
 
 
@@ -37,7 +38,7 @@ def test_elementwise_inlined_and_valid():
     sdfg = ew_elementwise_inlined_and_valid.to_sdfg(simplify=True)
     changed = InlineTaskletConnectors().apply_pass(sdfg, {})
     assert changed  # at least one tasklet rewritten
-    tk = _tasklets(sdfg)[0]
+    tk = tasklets(sdfg)[0]
     body = tk.code.as_string
     # Connectors are gone from the body; arrays are referenced directly.
     assert "__in1" not in body and "__in2" not in body and "__out" not in body
@@ -56,7 +57,7 @@ def test_stencil_offsets():
 
     sdfg = stencil.to_sdfg(simplify=True)
     InlineTaskletConnectors().apply_pass(sdfg, {})
-    body = _tasklets(sdfg)[0].code.as_string
+    body = tasklets(sdfg)[0].code.as_string
     # The two distinct reads of A keep their distinct per-element offsets.
     assert "A[__i0]" in body.replace(" ", "") or "A[(__i0)]" in body.replace(" ", "")
     assert "__i0+2" in body.replace(" ", "")
@@ -79,8 +80,7 @@ def test_idempotent():
 
 @readable_cpu_generator
 def test_wcr_output_not_inlined():
-    # A reduction's WCR output connector must be preserved (it goes through the
-    # atomic resolve path), while its non-WCR input may be inlined.
+    # A WCR output connector is not inlined
     @dace.program
     def red(A: dace.float64[N], s: dace.float64[1]):
         s[0] = np.sum(A)
@@ -88,8 +88,7 @@ def test_wcr_output_not_inlined():
     sdfg = red.to_sdfg(simplify=True)
     InlineTaskletConnectors().apply_pass(sdfg, {})
     sdfg.validate()
-    # Find the reducing tasklet: it must still have an out-connector referenced
-    # in its body (the WCR output was not inlined).
+    # The reducing tasklet still names its output connector
     for st in sdfg.states():
         for n in st.nodes():
             if isinstance(n, dnodes.Tasklet):
@@ -102,8 +101,7 @@ def test_wcr_output_not_inlined():
 # Reproducer: fix: keep shadowed connectors out of tasklet inlining (037f790973)
 def test_shadowed_connector_not_inlined():
 
-    # A lambda parameter sharing a connector's name denotes the parameter inside the lambda,
-    # so that connector must keep its classic copy-in/out lowering.
+    # A connector named like a lambda parameter is not inlined
     @dace.program
     def lamb(A: dace.float64[N], B: dace.float64[N], C: dace.float64[N]):
         for i in dace.map[0:N]:
@@ -116,7 +114,7 @@ def test_shadowed_connector_not_inlined():
 
     sdfg = lamb.to_sdfg(simplify=True)
     InlineTaskletConnectors().apply_pass(sdfg, {})
-    tk = _tasklets(sdfg)[0]
+    tk = tasklets(sdfg)[0]
     body = tk.code.as_string
     assert "A[" not in body and "B[" not in body
     assert "a" in body and "b" in body
@@ -147,7 +145,7 @@ def test_a_read_of_an_element_another_output_writes_keeps_its_copy():
     """Inlined, ``o_y`` would read the ``X[2i]`` that ``o_x`` just wrote."""
     sdfg = read_after_write_sdfg("inline_aliased_read", "2 * i")
     InlineTaskletConnectors().apply_pass(sdfg, {})
-    assert "x_in" in _tasklets(sdfg)[0].code.as_string
+    assert "x_in" in tasklets(sdfg)[0].code.as_string
 
     n = 5
     X = np.random.default_rng(3).standard_normal(2 * n)
@@ -162,7 +160,7 @@ def test_a_read_of_an_element_another_output_writes_keeps_its_copy():
 def test_a_read_disjoint_from_another_outputs_write_is_inlined():
     sdfg = read_after_write_sdfg("inline_disjoint_read", "2 * i + 1")
     InlineTaskletConnectors().apply_pass(sdfg, {})
-    body = _tasklets(sdfg)[0].code.as_string
+    body = tasklets(sdfg)[0].code.as_string
     assert "x_in" not in body and "o_x" not in body
 
     n = 5
@@ -178,7 +176,7 @@ def test_a_read_disjoint_from_another_outputs_write_is_inlined():
 def test_a_read_that_precedes_the_aliased_write_is_inlined():
     sdfg = read_after_write_sdfg("inline_read_before_write", "2 * i", body="o_y = x_in * 2.0\no_x = x_in + 1.0")
     InlineTaskletConnectors().apply_pass(sdfg, {})
-    body = _tasklets(sdfg)[0].code.as_string
+    body = tasklets(sdfg)[0].code.as_string
     assert "x_in" not in body and "o_x" not in body and "o_y" not in body
 
     n = 5
@@ -195,7 +193,7 @@ def test_a_read_after_the_aliased_write_inside_one_branch_keeps_its_copy():
     branch = "if x_in > -1e300:\n    o_x = x_in + 1.0\n    o_y = x_in * 2.0\nelse:\n    o_x = x_in\n    o_y = x_in"
     sdfg = read_after_write_sdfg("inline_branch_read_after_write", "2 * i", body=branch)
     InlineTaskletConnectors().apply_pass(sdfg, {})
-    assert "x_in" in _tasklets(sdfg)[0].code.as_string
+    assert "x_in" in tasklets(sdfg)[0].code.as_string
 
     n = 5
     X = np.random.default_rng(6).standard_normal(2 * n)
@@ -206,7 +204,7 @@ def test_a_read_after_the_aliased_write_inside_one_branch_keeps_its_copy():
     assert np.array_equal(Y, X[0::2] * 2.0)
 
 
-def _keyword_named_input_sdfg():
+def keyword_named_input_sdfg():
     """A writer and a reader of a length-1 transient, with the input array named ``in``."""
     sdfg = dace.SDFG("keyword_named_input")
     state = sdfg.add_state()
@@ -226,14 +224,10 @@ def _keyword_named_input_sdfg():
 
 @readable_cpu_generator
 def test_a_container_named_like_a_python_keyword_is_not_inlined():
-    """``in`` is not a name the rewritten body could carry.
-
-    The body is unparsed and reparsed, so inlining ``in[0]`` into it comes back a SyntaxError. The
-    transient beside it stays inlinable -- only the connector reading ``in`` keeps classic form.
-    """
-    sdfg = _keyword_named_input_sdfg()
+    """A connector reading the container ``in`` is not inlined; the transient beside it is."""
+    sdfg = keyword_named_input_sdfg()
     InlineTaskletConnectors().apply_pass(sdfg, {})
-    bodies = {tk.label: tk.code.as_string for tk in _tasklets(sdfg)}
+    bodies = {tk.label: tk.code.as_string for tk in tasklets(sdfg)}
     assert "in[" not in bodies["comp1"], bodies["comp1"]
     assert "x" in bodies["comp1"], "the connector reading `in` must stay classic"
     assert "A" in bodies["comp1"], "the transient is still inlinable"
@@ -242,15 +236,9 @@ def test_a_container_named_like_a_python_keyword_is_not_inlined():
 
 @readable_cpu_generator
 def test_the_writer_and_the_reader_of_a_transient_agree():
-    """A container is inlined in its reader only if its WRITER is inlined too.
+    """A container is inlined in its reader only if its writer is inlined too, checked on the generated code."""
 
-    The reader names the array directly and relies on the writer's inlining to DECLARE it, so
-    inlining one without the other emits a name nothing declares -- the generated code then does
-    not compile. Checked on the codegen text, because that is where the declaration has to appear.
-    """
-    from dace.codegen import codegen
-
-    sdfg = _keyword_named_input_sdfg()
+    sdfg = keyword_named_input_sdfg()
     code = [obj for obj in codegen.generate_code(sdfg) if obj.language == "cpp"][0].clean_code
     body = code.split("_internal(")[1].split("DACE_EXPORTED")[0]
     assert "A" in body, body
@@ -260,7 +248,7 @@ def test_the_writer_and_the_reader_of_a_transient_agree():
 
 @readable_cpu_generator
 def test_the_keyword_named_program_still_computes():
-    sdfg = _keyword_named_input_sdfg()
+    sdfg = keyword_named_input_sdfg()
     out = np.array([0.0])
     sdfg(**{"in": np.array([3.0]), "out": out})
     assert out[0] == 8.0, out

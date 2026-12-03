@@ -2,6 +2,8 @@
 """Map loops from the shared cpu.py emitter: the counter keeps its map parameter's type and is declared in the
 for-init clause, and strided maps cover exactly their iteration space under both schedules."""
 
+import copy
+
 import numpy
 import pytest
 
@@ -70,6 +72,20 @@ def test_strided_map_covers_its_iteration_space(schedule, n):
     assert numpy.allclose(B[::2], A[::2] * 2.0) and not B[1::2].any()
 
 
+def test_map_exit_with_copied_map_closes_only_opened_braces():
+    """Entry and exit holding distinct Map objects (as a split deepcopy leaves them) still pair their braces. Validation
+    rejects that state, so it is compiled unvalidated."""
+    sdfg = map_sdfg("copied_map_braces")
+    state = sdfg.start_state
+    exit_node = next(n for n in state.nodes() if isinstance(n, dace.nodes.MapExit))
+    exit_node.map = copy.deepcopy(exit_node.map)
+    with set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+        A = numpy.random.default_rng(0).random(8)
+        B = numpy.zeros(8)
+        sdfg.compile(validate=False)(A=A, B=B, N=8)
+    assert numpy.allclose(B, A * 2.0)
+
+
 if __name__ == "__main__":
     for impl in ("legacy", "experimental_readable"):
         test_counter_has_the_parameter_type_in_the_for_init(impl)
@@ -77,3 +93,4 @@ if __name__ == "__main__":
     for sched in (dace.dtypes.ScheduleType.Sequential, dace.dtypes.ScheduleType.CPU_Multicore):
         for size in (31, 32):
             test_strided_map_covers_its_iteration_space(sched, size)
+    test_map_exit_with_copied_map_closes_only_opened_braces()

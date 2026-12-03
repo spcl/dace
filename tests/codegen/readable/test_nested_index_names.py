@@ -142,7 +142,7 @@ def test_root_argument_never_renamed():
     # the nested SDFG's array was renamed away from 'A'
     inner = [s for s in sdfg.all_sdfgs_recursive() if s is not sdfg][0]
     assert "A" not in inner.arrays
-    assert any(k.startswith("A_v") for k in inner.arrays)
+    assert "A_0" in inner.arrays, list(inner.arrays)
 
 
 @pytest.mark.parametrize("kernel", ["trisolv", "lu", "ludcmp"])
@@ -219,7 +219,7 @@ def test_renamed_descriptor_preserves_shape_strides_offset():
     inner = [s for s in sdfg.all_sdfgs_recursive() if s is not sdfg][0]
     old_sig = _sig_of(inner.arrays["A"])
     CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
-    new_names = [k for k in inner.arrays if k.startswith("A_v")]
+    new_names = [k for k in inner.arrays if re.fullmatch(r"A_\d+", k)]
     assert len(new_names) == 1
     assert _sig_of(inner.arrays[new_names[0]]) == old_sig  # descriptor info copied verbatim
 
@@ -253,23 +253,22 @@ def test_inout_connector_renamed_on_both_sides():
     assert CanonicalizeNestedIndexNames().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     inner = [s for s in sdfg.all_sdfgs_recursive() if s is not sdfg][0]
-    new = [k for k in inner.arrays if k.startswith("A_v")]
+    new = [k for k in inner.arrays if re.fullmatch(r"A_\d+", k)]
     assert len(new) == 1 and "A" not in inner.arrays
     # the SAME new name lands on both connectors (an inout stays a single binding)
     assert set(nn.in_connectors) == {new[0]} and set(nn.out_connectors) == {new[0]}
 
 
 def test_new_name_avoids_existing_parent_name():
-    """New names must be GLOBALLY unique: when ``A_v0`` is already taken in the parent, the rename skips
-    it and picks the next free ``A_v*``."""
+    """New names are unique across all SDFGs: with ``A_0`` taken in the parent, the rename picks ``A_1``."""
     sdfg = _nested_view_sdfg((-1, -1))
-    sdfg.add_array("A_v0", [N], dace.float64, transient=True)  # occupy the first candidate
+    sdfg.add_array("A_0", [N], dace.float64, transient=True)  # occupy the first candidate
     CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
     sdfg.validate()
     inner = [s for s in sdfg.all_sdfgs_recursive() if s is not sdfg][0]
-    new = [k for k in inner.arrays if k.startswith("A_v")]
-    assert new == ["A_v1"]  # A_v0 was taken, so the fresh name stepped past it
-    assert "A_v0" in sdfg.arrays  # the pre-existing parent array is untouched
+    new = [k for k in inner.arrays if re.fullmatch(r"A_\d+", k)]
+    assert new == ["A_1"]  # A_0 was taken
+    assert "A_0" in sdfg.arrays  # the pre-existing parent array is untouched
 
 
 def test_three_level_nesting_all_renamed_uniquely():
@@ -297,7 +296,7 @@ def test_three_level_nesting_all_renamed_uniquely():
     assert CanonicalizeNestedIndexNames().apply_pass(top, {}) == 2  # two inner levels renamed
     top.validate()
     per_sdfg = [set(s.arrays) for s in top.all_sdfgs_recursive()]
-    assert per_sdfg == [{"A"}, {"A_v0"}, {"A_v1"}]
+    assert per_sdfg == [{"A"}, {"A_0"}, {"A_1"}]
 
 
 def test_a_nested_return_is_not_renamed_into_the_return_namespace():
@@ -314,7 +313,7 @@ def test_a_nested_return_is_not_renamed_into_the_return_namespace():
     assert CanonicalizeNestedIndexNames().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     inner = [s for s in sdfg.all_sdfgs_recursive() if s is not sdfg][0]
-    assert set(inner.arrays) == {"nested__return_v0"}
+    assert set(inner.arrays) == {"nested__return"}
 
 
 def test_scalar_connector_not_renamed():
@@ -339,14 +338,14 @@ def test_scalar_connector_not_renamed():
 
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_a_renamed_container_is_renamed_in_the_loop_labels_too():
-    """gmres: the label of a loop in a nested body said ``reduction: + into H`` where the body names it ``H_v0``."""
+    """The label of a loop in a renamed nested body names the renamed container."""
     sdfg = _nested_view_sdfg((-1, -1))
     inner = next(n.sdfg for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
     (entry,) = [n for n in inner.start_block.nodes() if isinstance(n, nodes.MapEntry)]
     entry.specialization_hint = "parallel -- reduction: + into A; the other accesses are independent of a value"
     CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
     assert (
-        entry.specialization_hint == "parallel -- reduction: + into A_v0; the other accesses are independent of a value"
+        entry.specialization_hint == "parallel -- reduction: + into A_0; the other accesses are independent of a value"
     )
 
 
@@ -382,13 +381,13 @@ def test_synthetic_view_helpers_have_distinct_bodies(require_experimental):
     with use_implementation(EXPERIMENTAL):
         code = "\n".join(co.code for co in sdfg.generate_code() if co.language == "cpp")
     bodies = _helper_bodies(code)
-    a_helpers = {k: v[0] for k, v in bodies.items() if k == "A_idx" or k.startswith("A_v")}
+    a_helpers = {k: v[0] for k, v in bodies.items() if k == "A_idx" or re.fullmatch(r"A_\d+_idx", k)}
     assert len(a_helpers) == 2, f"expected parent + renamed view helper, got {sorted(a_helpers)}"
     assert len(set(a_helpers.values())) == 2, "the two A-derived helpers must have distinct bodies"
 
 
 def test_renamed_return_value_leaves_the_tuple_return_prefix():
-    """A nested ``__return`` renamed to ``__return_v0`` reads as a misnumbered tuple return and fails validation."""
+    """A renamed nested ``__return`` leaves the ``__return`` namespace that validation reads as tuple returns."""
     sdfg = _nested_view_sdfg((-1, -1), inner_name="__return", outer_name="__return")
     assert CanonicalizeNestedIndexNames().apply_pass(sdfg, {}) == 1
     sdfg.validate()

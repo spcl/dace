@@ -61,6 +61,11 @@ def _sym2cpp(s, arrayexprs, dialect, fp_ctype, context):
     return cppunparse.pyexpr2cpp(text, c_operators=True)
 
 
+def readable_cpu() -> bool:
+    """Whether the experimental readable CPU code generator is selected."""
+    return config.Config.get("compiler", "cpu", "implementation") == "experimental_readable"
+
+
 def sym2cpp(
     s,
     arrayexprs: set[str] | None = None,
@@ -90,9 +95,7 @@ def sym2cpp(
         dialect = cpf_lowering.active_dialect()
     if isinstance(s, list):
         return [sym2cpp(d, arrayexprs, dialect, fp_ctype) for d in s]
-    # Three literal kinds symstr cannot carry: a bool round-trips as Python 'True' (or as the
-    # integer 1, which loses the type), a complex loses its width -- a complex64 constant
-    # would be emitted as dace::complex128 -- and SymPy has no negative zero.
+    # Prints a bool as ``true``/``false``, a complex number with its width, and a negative zero
     if isinstance(s, (bool, np.bool_)):
         return "true" if s else "false"
     if isinstance(s, (float, np.floating)) and s == 0 and np.signbit(s):

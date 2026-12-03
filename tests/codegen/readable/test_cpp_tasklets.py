@@ -275,6 +275,17 @@ def test_cpp_body_declaration_blocks_inlining():
 
 
 @restores_implementation
+def test_cpp_body_comment_and_string_stay_unchanged():
+    """Connectors are inlined in the code of a C++ body and left unchanged in its comments and strings."""
+    _set_impl(EXPERIMENTAL)
+    body = '_Pragma("omp simd") _out = (i < 2) ? 0.0 : _inp; // reads _inp'
+    sdfg = _build_shadowing_ternary("tern_comment", body)
+    code = sdfg.generate_code()[0].clean_code
+    assert "double _inp =" not in code and "arr[arr_idx(" in code, code
+    assert "// reads _inp" in code and '_Pragma("omp simd")' in code, code
+
+
+@restores_implementation
 def test_cpp_pointer_and_scalar_unit():
     # Inspect the generated experimental body: pointer connectors stay base
     # pointers, the scalar connector becomes an <array>_idx access, no copy-ins.

@@ -14,8 +14,7 @@ import numpy as np
 import dace
 from dace.config import set_temporary
 
-#: The element count of a heap allocation. The legacy CPU codegen prints the literal (``2``), the
-#: readable one a generated size helper (``tmp_size()``); the alignment contract is the same either way.
+#: The element count of a heap allocation: a literal (``2``) or a size helper (``tmp_size()``).
 COUNT = r"(?:\d+|\w+_size\(\))"
 
 
