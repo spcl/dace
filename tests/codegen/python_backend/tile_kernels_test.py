@@ -4,6 +4,7 @@ tile node. Every program runs in every dialect; the text each test asserts is th
 
 import contextlib
 from collections.abc import Iterator
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -21,6 +22,7 @@ from dace.sdfg.validation import InvalidSDFGNodeError
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
+from dace.transformation.passes.vectorization import widen_accesses
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import RemainderStrategy
 from dace.transformation.passes.vectorization.utils.tasklets import LANE_ID_MATERIALISER_PREFIX
@@ -338,6 +340,19 @@ def test_a_load_through_an_index_tile_reads_every_indexed_element(dialect: str):
 
     assert np.array_equal(y.get(), 2.0 * permutation)
     assert_spelled(compiled, "gather", dialect)
+
+
+# Reproducer: icon_scatter tile generation ran 40 minutes seeding 8192 per-lane index symbols per gather
+def test_a_tile_program_gather_seeds_no_per_lane_index_symbols():
+    """A tile program loads its gather indices as one index tile, so no block-wide per-lane symbol is seeded."""
+    original = widen_accesses.emit_per_lane_symbol_fanout
+    with mock.patch.object(
+        widen_accesses, "emit_per_lane_symbol_fanout", autospec=True, side_effect=original
+    ) as fanout:
+        sdfg = vectorized_gpu_sdfg(gather_doubled, tile_programs=True)
+
+    assert fanout.call_count == 0
+    assert any(isinstance(node, TileOp) for node, owner in sdfg.all_nodes_recursive())
 
 
 @dace.program
@@ -1531,6 +1546,7 @@ if __name__ == "__main__":
     test_a_nested_warp_tile_is_refused_before_python_tile_kernel_selection()
     test_a_scatter_combined_by_a_max_leaves_the_map_untiled()
     test_a_guard_a_read_needs_leaves_the_map_untiled()
+    test_a_tile_program_gather_seeds_no_per_lane_index_symbols()
     test_a_two_dim_tile_without_masked_remainder_still_rejects_a_non_divisible_extent(
         True, RemainderStrategy.MASKED_TAIL
     )

@@ -1033,7 +1033,7 @@ class VectorizeMultiDim(ppl.Pipeline):
         passes += [
             # WidenAccesses widens boundary subsets and lane-dependent transients and materializes per-lane
             # index tiles for gathers and scatters; InsertTileLoadStore wires them into ``_idx_<k>``.
-            WidenAccesses(widths=widths_t),
+            WidenAccesses(widths=widths_t, seed_lane_symbols=not config.tile_programs),
             GenerateTileIterationMask(widths=widths_t),
             InsertTileLoadStore(widths=widths_t, as_tile_iota=config.tile_programs),
             # Converter sees the walker's lib nodes + the mask in scope; sets has_mask=True +

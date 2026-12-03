@@ -1,11 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import unittest
+from unittest import mock
 
 import numpy as np
 import sympy as sp
 
-from dace import dtypes
+from dace import dtypes, symbolic
 from dace.config import Config
 from dace.sdfg import type_inference
 
@@ -406,6 +407,23 @@ def test_ipow_bound_keeps_the_base_width():
     assert bound_type == dtypes.int64
 
 
+# Reproducer: spgemm_hash Triton generation hung typing the bound ``int_floor(2**(Max(0, r) + 5), 512)``
+def test_typing_a_bound_does_not_reevaluate_its_integer_division():
+    """Typing the literals of a bound rebuilds it: ``int_floor`` over a typed ``512`` sent sympy's ``cancel`` into a
+    loop that never ended."""
+    bound = "int_floor(2**(Max(0, r) + 5), 512) - 1"
+    original = symbolic.split_divisible_terms
+
+    def split_untyped(x, y):
+        assert not isinstance(y, symbolic.TypedConstant), "typing a bound re-evaluated an int_floor"
+        return original(x, y)
+
+    with mock.patch.object(symbolic, "split_divisible_terms", autospec=True, side_effect=split_untyped):
+        bound_type = type_inference.infer_iteration_symbol_type(0, bound, symbols={"r": dtypes.int32})
+    assert bound_type == dtypes.int32
+
+
 if __name__ == "__main__":
     test_ipow_bound_keeps_the_base_width()
+    test_typing_a_bound_does_not_reevaluate_its_integer_division()
     unittest.main()
