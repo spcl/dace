@@ -810,7 +810,11 @@ class OffloadToAccelerator(ppl.Pass):
             self.cache_scopes(sdfg)
         self.initialize_device_tables_on_the_device(sdfg)
 
-        for _ in range(3):
+        # A round that changes the graph converts a name not converted before (``attempted`` only grows), or wraps host
+        # work into kernels, which makes the containers it writes device-written. A chain of such containers (a dot's
+        # result, its host-map accumulation, the store of the sum) moves one link per round, so the rounds are bounded
+        # by the containers (twice: a conversion and a wrap each), not by a constant.
+        for _ in range(2 * len(sdfg.arrays) + 1):
             # step 2: copy analysis -> IR stores analysis results
             self._hybrid_states: OrderedSet[SDFGState] = OrderedSet()
             sdfgIR = self.sdfg_to_IR(sdfg)
@@ -894,7 +898,7 @@ class OffloadToAccelerator(ppl.Pass):
             raise RuntimeError(
                 "Offloading did not settle: the copy analysis, the hybrid-state "
                 "resolution and the scalar/len-1 assignment kept changing the graph "
-                "for 3 rounds."
+                "for more rounds than there are containers to move."
             )
 
         # TODO: remove eventually
