@@ -72,11 +72,12 @@ REDUCTIONS = 2
 #: The block maps the offload keeps on the host, each launching kernels: ``rot_vertex``, the edge phase, the
 #: ``z_v_grad_w`` phase, the cell phase and the tendency phase.
 HOST_BLOCK_MAPS = 5
-#: Kernels after the offload. Three of them are one thread each (a ``size1_wrap_region``: the per-block CFL maximum and
-#: its global maximum, host work beside kernels) and the CFL clipping kernel over ``nlev`` runs its three ``nproma``
-#: maps sequentially on each thread.
-KERNELS = 22
-SEQUENTIAL_IN_KERNELS = 3
+#: Kernels after the offload. Two of them are one thread each (a ``size1_wrap_region``: the per-block CFL maximum and
+#: its global maximum, host work beside kernels). No map runs sequentially inside a kernel.
+KERNELS = 25
+#: The CFL clipping over ``nlev``, split at the per-level count and maximum it hands on: one kernel over levels and
+#: cells each for the clip mask and count, the clipped levels and maximum, and the clipped ``z_w_con_c``.
+CFL_KERNELS = {("cfl_clipping", "clip_count"), ("levmask", "nnr_priv_maxvcfl"), ("z_w_con_c",)}
 #: The containers the host reads once at entry: the namelist bounds and refinement tables the block and column
 #: ranges are computed from, and the flags their guards read. The arguments themselves stay on the device.
 ENTRY_COPIES = {
@@ -181,8 +182,10 @@ def test_offload_keeps_the_small_block_maps_on_the_host_and_copies_only_at_entry
         assert entry.map.schedule == dtypes.ScheduleType.Sequential, entry.map.label
         assert entry.specialization_hint.startswith(SMALL_DIMENSION_HINT.split("(")[0]), entry.map.label
         assert holds_kernel(state, entry), entry.map.label
-    kernels = [entry for entry, state in maps if entry.map.schedule == dtypes.ScheduleType.GPU_Device]
-    assert (len(kernels), len(hosts) - len(blocks)) == (KERNELS, SEQUENTIAL_IN_KERNELS)
+    kernels = [(entry, state) for entry, state in maps if entry.map.schedule == dtypes.ScheduleType.GPU_Device]
+    assert (len(kernels), len(hosts) - len(blocks)) == (KERNELS, 0)
+    wide = {writes(state, entry) for entry, state in kernels if len(entry.map.params) == 2}
+    assert CFL_KERNELS <= wide, wide
 
     copies = host_device_copies(sdfg)
     assert {state for state, src, dst in copies} == {sdfg.start_block}
