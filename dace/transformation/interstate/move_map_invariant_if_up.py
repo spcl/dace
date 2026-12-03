@@ -917,7 +917,9 @@ class MoveMapInvariantIfUp(ppl.Pass):
                     (
                         e.src
                         for e in skipped.in_edges(ns)
-                        if isinstance(e.src, AccessNode) and e.src.data == out.data.data and e.data.subset == out.data.subset
+                        if isinstance(e.src, AccessNode)
+                        and e.src.data == out.data.data
+                        and e.data.subset == out.data.subset
                     ),
                     None,
                 )
