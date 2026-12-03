@@ -1,9 +1,11 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 name: dace-fortran
 
 # ICON velocity tendencies end to end: dace-fortran parses the Fortran, ConfigPropagation bakes the namelist
 # configuration into one SDFG per combination, and every variant is parallelized and compared against gfortran
 # (tests/corpus/velocity). On the CPU the comparison is bit for bit; the GPU stage offloads the same variants and checks
-# their structure. CloudSC, also through dace-fortran, is canonicalized and its CPF loop classes are checked.
+# their structure. CloudSC, also through dace-fortran, is canonicalized and its CPF loop classes are checked, and
+# its structure after canonicalization and the GPU offload is pinned.
 
 on:
   push:
@@ -97,3 +99,15 @@ jobs:
         ulimit -s 65536 || true
         uv run pytest --tb=short --timeout_method thread --timeout=1800 -p no:cacheprovider -m "long" \
           tests/corpus/cloudsc/cloudsc_fortran_kinds_test.py
+    # CloudSC monolith canonicalized and offloaded to the GPU, checked structurally (nothing compiles or runs): the
+    # loops left (level sweep, flux scan, column solve, species scans), one column kernel with a lane per column, and
+    # the host copies, all pinned.
+    - name: CloudSC monolith structure
+      if: always()
+      run: |
+        export NOSTATUSBAR=1
+        export DACE_cache=unique
+        export DACE_FORTRAN_ROOT="$PWD/dace-fortran"
+        ulimit -s 65536 || true
+        uv run pytest --tb=short --timeout_method thread --timeout=2400 -p no:cacheprovider -m "long" \
+          tests/corpus/cloudsc/cloudsc_monolith_structure_test.py
