@@ -210,6 +210,40 @@ class MapFission(transformation.SingleStateTransformation):
         return {name for name, invariant in candidates.items() if invariant}
 
     @staticmethod
+    def iteration_disjoint_arrays(state: sd.SDFGState, map_entry: nodes.MapEntry, subgraph, border_arrays) -> set[str]:
+        """Border transients that every access in ``subgraph`` indexes at ``p + c`` in some dimension for each map
+        parameter ``p``: the iterations already keep their elements apart, so fission keeps them unwidened (ICON VT's
+        ``cfl_clipping[jc, jk]`` between the ``jc`` maps of the level kernel, also read after it).
+        """
+        params = list(map_entry.map.params)
+        candidates: dict[str, bool] = {}
+        for node in subgraph.nodes():
+            if not isinstance(node, nodes.AccessNode) or node.data not in border_arrays:
+                continue
+            disjoint = candidates.get(node.data, True)
+            for e in state.all_edges(node):
+                if not disjoint:
+                    break
+                if e.data.is_empty():
+                    continue
+                subset = e.data.subset if e.data.data == node.data else e.data.other_subset
+                disjoint = subset is not None and all(MapFission.fixed_at_parameter(subset, param) for param in params)
+            candidates[node.data] = disjoint
+        return {name for name, disjoint in candidates.items() if disjoint}
+
+    @staticmethod
+    def fixed_at_parameter(subset: subsets.Subset, param: str) -> bool:
+        """Whether ``subset`` holds one dimension at a single index ``param + c``."""
+        for begin, end, step in subset.ndrange():
+            begin = pystr_to_symbolic(str(begin))
+            if begin != pystr_to_symbolic(str(end)):
+                continue
+            found = {str(free): free for free in begin.free_symbols}.get(param)
+            if found is not None and found not in (begin - found).free_symbols:
+                return True
+        return False
+
+    @staticmethod
     def map_dimensions_lead(subset: subsets.Range, params: list[str]) -> bool:
         """Whether a copy whose other end is a widened border transient still pairs its dimensions in order.
 
@@ -256,6 +290,9 @@ class MapFission(transformation.SingleStateTransformation):
         """The ranges of an elementwise copy map for ``edge`` and the element each side reads or writes, or ``None``
         if the two subsets do not pair their non-unit dimensions in order."""
         src, dst = edge.data.get_src_subset(edge, state), edge.data.get_dst_subset(edge, state)
+        # A one-element container the memlet does not name is read or written whole (``t -> exit: out[0] (Max)``)
+        src = src or MapFission.whole_single_element(state, edge.src)
+        dst = dst or MapFission.whole_single_element(state, edge.dst)
         if src is None or dst is None:
             return None
         src_sizes = [sz for sz in src.size() if sz != 1]
@@ -278,13 +315,27 @@ class MapFission(transformation.SingleStateTransformation):
         return ranges, element(src), element(dst)
 
     @staticmethod
+    def whole_single_element(state, node) -> subsets.Range | None:
+        """All of the one-element container ``node`` accesses, or ``None`` for anything else."""
+        if not isinstance(node, nodes.AccessNode) or state.sdfg.arrays[node.data].total_size != 1:
+            return None
+        return subsets.Range.from_array(state.sdfg.arrays[node.data])
+
+    @staticmethod
     def copy_as_map(state, edge) -> None:
-        """Replaces the copy ``edge`` by an elementwise copy map, a component fission can replicate per iteration."""
+        """Replaces the copy ``edge`` by an elementwise copy map, a component fission can replicate per iteration. A
+        copy of one element is a tasklet."""
         ranges, src_element, dst_element = MapFission._copy_indices(state, edge)
         path = state.memlet_path(edge)
         src_data, dst_data = path[0].src.data, path[-1].dst.data
-        me, mx = state.add_map("fission_copy", {p: str(r) for p, r in ranges})
         tasklet = state.add_tasklet("fission_copy", {"__inp"}, {"__out"}, "__out = __inp")
+        if not ranges:
+            state.add_edge(edge.src, edge.src_conn, tasklet, "__inp", mm.Memlet(data=src_data, subset=src_element))
+            written = mm.Memlet(data=dst_data, subset=dst_element, wcr=edge.data.wcr)
+            state.add_edge(tasklet, "__out", edge.dst, edge.dst_conn, written)
+            state.remove_edge(edge)
+            return
+        me, mx = state.add_map("fission_copy", {p: str(r) for p, r in ranges})
         state.add_memlet_path(
             edge.src,
             me,
@@ -313,6 +364,7 @@ class MapFission(transformation.SingleStateTransformation):
             # A transient filled the same in every iteration stays unwidened, so no copy into it pairs dimensions
             body = graph.scope_subgraph(map_node, include_entry=False, include_exit=False)
             widened = border_arrays - MapFission.iteration_invariant_copies(graph, map_node, body, border_arrays)
+            widened -= MapFission.iteration_disjoint_arrays(graph, map_node, body, border_arrays)
             return [(graph, e) for e in self.misordered_copies(graph, edges, widened, params, boundary)]
 
         outer = {e.dst_conn: e.data for e in graph.in_edges(self.nested_sdfg)}
@@ -636,6 +688,8 @@ class MapFission(transformation.SingleStateTransformation):
                     {n.data for s in sdfg.states() if s != graph for n in s.nodes() if isinstance(n, nodes.AccessNode)}
                 )
 
+                # Unless kept unwidened, which leaves those other uses as they are
+                not_subgraph -= MapFission.iteration_disjoint_arrays(graph, map_node, sg, border_arrays)
                 for _, component_out in components:
                     for e in sg.out_edges(component_out):
                         if isinstance(e.dst, nodes.AccessNode):
@@ -920,8 +974,9 @@ class MapFission(transformation.SingleStateTransformation):
             arrays = MapFission._border_arrays(nsdfg_node.sdfg if self.expr_index == 1 else sdfg, state, subgraph)
             if self.expr_index == 0:
                 arrays -= MapFission.iteration_invariant_copies(state, map_entry, subgraph, arrays)
+                arrays -= MapFission.iteration_disjoint_arrays(state, map_entry, subgraph, arrays)
             scalars = defaultdict(list)
-            for _, component_out in components:
+            for component_in, component_out in components:
                 for e in subgraph.out_edges(component_out):
                     if isinstance(e.dst, nodes.CodeNode):
                         scalars[e.data.data].append(e)

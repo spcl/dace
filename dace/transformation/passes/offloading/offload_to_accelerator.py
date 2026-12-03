@@ -38,6 +38,7 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.sdfg.utils import require_structured_control_flow
+from dace.symbolic_facts import is_small_extent
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapFission, TrivialMapElimination
 from dace.transformation.helpers import isolate_nested_sdfg, isolate_small_map_axes
@@ -1300,15 +1301,22 @@ class OffloadToAccelerator(ppl.Pass):
                 if not MapFission.can_be_applied_to(state.sdfg, map_entry=entry, nested_sdfg=body, expr_index=1):
                     continue
             else:
-                # Only parts that share no data inside the kernel and accumulate nothing: an argmax's maximum and
-                # index maps hand a row's maximum through a transient, and stay one kernel
-                independent = not any(isinstance(node, nodes.AccessNode) for node in children) and not any(
+                # A map beside other work (VT: the jc kernel's surface write beside its level map) splits as well. An
+                # access node between two parts is a kernel boundary: fission widens the transient by the kernel's
+                # axes (VT's per-level clip count, summed by one jc map and read by the next)
+                parts = [node for node in children if not isinstance(node, (nodes.MapExit, nodes.AccessNode))]
+                if not inner or len(parts) < 2:
+                    continue
+                # Parts that hand data on pay a launch each, so one must gain a wide axis: an argmax over 16 columns
+                # would only become five row kernels
+                linked = any(isinstance(node, nodes.AccessNode) for node in children) or any(
                     edge.data.wcr is not None for edge in state.in_edges(state.exit_node(entry))
                 )
-                # A map beside other work (VT: the jc kernel's surface write beside its level map) splits as well
-                parts = [node for node in children if not isinstance(node, nodes.MapExit)]
-                if not inner or len(parts) < 2 or not independent:
+                if linked and not self.holds_wide_map(state, entry, inner):
                     continue
+                # An empty tasklet relaying order between parts is no part: fission would launch it as a kernel
+                if self.bypass_ordering_tasklets(state, children):
+                    changed = True
                 if not MapFission.can_be_applied_to(state.sdfg, map_entry=entry):
                     continue
             parent, params = state.entry_node(entry), list(entry.map.params)
@@ -1361,6 +1369,37 @@ class OffloadToAccelerator(ppl.Pass):
                 return None
             seen |= names
         return body
+
+    @staticmethod
+    def holds_wide_map(state: SDFGState, entry: nodes.MapEntry, inner: list[nodes.MapEntry]) -> bool:
+        """Whether one of the maps ``inner`` in the kernel ``entry`` spans more than a small extent."""
+        facts = SymbolResolver().facts_at(state, entry)
+        return any(
+            not all(is_small_extent(symbolic.pystr_to_symbolic(size), facts) for size in node.map.range.size())
+            for node in inner
+        )
+
+    @staticmethod
+    def bypass_ordering_tasklets(state: SDFGState, children: list[nodes.Node]) -> bool:
+        """Replace each empty tasklet among ``children`` that only orders its neighbours (InlineSDFG's ``*_order``)
+        by ordering edges from its predecessors to its successors; whether any was."""
+        relays = [
+            node
+            for node in children
+            if isinstance(node, nodes.Tasklet)
+            and not node.in_connectors
+            and not node.out_connectors
+            and not node.code.as_string.strip()
+            and state.in_degree(node) > 0
+            and state.out_degree(node) > 0
+        ]
+        for relay in relays:
+            for before in OrderedSet(edge.src for edge in state.in_edges(relay)):
+                for after in OrderedSet(edge.dst for edge in state.out_edges(relay)):
+                    if not any(edge.data.is_empty() for edge in state.edges_between(before, after)):
+                        state.add_nedge(before, after, Memlet())
+            state.remove_node(relay)
+        return bool(relays)
 
     @staticmethod
     def inline_part_body(state: SDFGState, part: nodes.MapEntry) -> None:

@@ -118,10 +118,39 @@ def species_columns(t: dace.float64[KLON, KLEV, NB], out: dace.float64[KLON, KLE
                 out[jl, jk, jb] = acc[jl, 0] - acc[jl, 4]
 
 
+@dace.program
+def column_temporary_read_twice(
+    t: dace.float64[KLON, KLEV, NB], out: dace.float64[KLON, KLEV, NB], res: dace.float64[KLON, KLEV, NB]
+):
+    for jb in dace.map[0:NB]:
+        for jk in range(1, KLEV):
+            for jl in dace.map[0:KLON]:
+                tmp = t[jl, jk, jb] * 2.0
+                out[jl, jk, jb] = out[jl, jk - 1, jb] + tmp
+                res[jl, jk, jb] = tmp - 1.0
+
+
+def read_temporary_after_ordering_edge(sdfg: dace.SDFG) -> None:
+    """Give the second reader of ``tmp`` an access node of its own, reached from the first reader by an ordering edge
+    only: the form canonicalization gives CloudSC's ``zevap``."""
+    ((state, node),) = [
+        (state, node)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.AccessNode) and node.data == "tmp" and state.out_degree(node) == 2
+    ]
+    first, second = state.out_edges(node)
+    read = state.add_access("tmp")
+    state.add_edge(read, None, second.dst, second.dst_conn, Memlet("tmp[0]"))
+    state.remove_edge(second)
+    state.add_nedge(first.dst, read, Memlet())
+
+
 def offloaded(program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     if program is species_reset_per_level:
         zero_species_per_level(sdfg)
+    if program is column_temporary_read_twice:
+        read_temporary_after_ordering_edge(sdfg)
     sdfg.apply_gpu_transformations()
     return sdfg
 
@@ -224,6 +253,15 @@ def test_a_scalar_a_column_map_leaves_for_later_code_keeps_the_kernel_untiled():
     assert not lane_maps(sdfg)
 
 
+# Reproducer: a lane temporary read through an access node with only an ordering edge in kept CloudSC untiled
+def test_a_lane_temporary_read_after_an_ordering_edge_still_tiles_the_kernel():
+    sdfg = offloaded(column_temporary_read_twice)
+    assert ColumnLaneKernels().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert len(lane_maps(sdfg)) == 1
+    assert barriers(sdfg) == 0
+
+
 def test_a_column_buffer_with_a_species_axis_keeps_only_the_species_per_lane():
     sdfg = offloaded(species_columns)
     assert ColumnLaneKernels().apply_pass(sdfg, {}) == 1
@@ -278,6 +316,7 @@ if __name__ == "__main__":
     test_a_read_of_another_lanes_column_is_fenced_by_barriers_every_lane_reaches()
     test_a_fill_inside_a_map_writes_only_its_lanes_columns()
     test_a_scalar_a_column_map_leaves_for_later_code_keeps_the_kernel_untiled()
+    test_a_lane_temporary_read_after_an_ordering_edge_still_tiles_the_kernel()
     test_a_column_buffer_with_a_species_axis_keeps_only_the_species_per_lane()
     for program in (column_physics, last_column_feeds_all, species_columns, species_reset_per_level):
         for klon in (37, 128, 1100, 1500):

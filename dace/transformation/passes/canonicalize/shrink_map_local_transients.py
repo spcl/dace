@@ -89,19 +89,23 @@ def named_by_other_side(state: SDFGState, name: str) -> bool:
     )
 
 
-def uniform_subset(edges: list[gr.MultiConnectorEdge[Memlet]]) -> subsets.Range | None:
-    """The one subset every edge in ``edges`` reads or writes, or ``None`` when they disagree."""
+def uniform_subset(edges: list[gr.MultiConnectorEdge[Memlet]], name: str | None = None) -> subsets.Range | None:
+    """The one subset every edge in ``edges`` reads or writes, or ``None`` when they disagree. With ``name``, a copy
+    named by the other container contributes its other subset, the one of ``name``."""
     shared: subsets.Range | None = None
     for edge in edges:
         memlet = edge.data
+        subset = memlet.subset
+        if name is not None and memlet.data != name:
+            subset = memlet.other_subset
         # A dynamic memlet names the box all the same: only how often it is touched is unknown.
-        if memlet.other_subset is not None or memlet.wcr is not None:
+        elif memlet.other_subset is not None:
             return None
-        if not isinstance(memlet.subset, subsets.Range):
+        if memlet.wcr is not None or not isinstance(subset, subsets.Range):
             return None
         if shared is None:
-            shared = memlet.subset
-        elif not same_extent(memlet.subset, shared):
+            shared = subset
+        elif not same_extent(subset, shared):
             return None
     return shared
 
@@ -189,9 +193,11 @@ def nest_invariant_accesses(
         sdict = state.scope_dict()
         if any(sdict[n] is not None for n in nodes_here):
             return None
-        if named_by_other_side(state, name):
+        # A copy named by the other container names the subset of ``name`` as its other subset
+        copies = [e for n in nodes_here for e in state.all_edges(n) if e.data.data != name and not e.data.is_empty()]
+        if any(e.data.other_subset is None for e in copies):
             return None
-        for edge in edges:
+        for edge in [*edges, *copies]:
             if sdict[edge.src] is not None or sdict[edge.dst] is not None:
                 return None
             found.append((state, edge))
@@ -607,7 +613,7 @@ class ShrinkMapLocalTransients(ppl.Pass):
         on_device = desc.storage == dtypes.StorageType.GPU_Global
         if on_device and not device_level_accesses(sdfg, accesses):
             return False
-        shared = uniform_subset([edge for _, edge in accesses])
+        shared = uniform_subset([edge for state, edge in accesses], name)
         if shared is None:
             return False
         if in_map is None and not box_is_invariant(sdfg, shared):
@@ -629,7 +635,11 @@ class ShrinkMapLocalTransients(ppl.Pass):
             if on_device:
                 inner.arrays[inner_name].storage = desc.storage
         for edge in [edge for _, edge in accesses] + [edge for _, _, edges in nested for edge in edges]:
-            edge.data.subset = subsets.Range([(0, dim - 1, 1) for dim in size])
+            box = subsets.Range([(0, dim - 1, 1) for dim in size])
+            if edge.data.data != name and any(edge is e for state, e in accesses):
+                edge.data.other_subset = box
+                continue
+            edge.data.subset = box
             edge.data.volume = required(edge.data.subset).num_elements()
         return True
 

@@ -10,6 +10,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.cpu_specialization.fuse_iteration_chains import FuseIterationChains
 
 N = dace.symbol("N", dtype=dace.int64, positive=True)
 O = dace.symbol("O", dtype=dace.int64)
@@ -121,5 +122,36 @@ def test_guarded_per_particle_maps_fuse_into_one_map():
             assert np.allclose(out, expected), (order, typ)
 
 
+def chain_with_an_ordering_edge() -> dace.SDFG:
+    """``t[i] = 2 a[i]; out[i] = t[i] + 1`` over two states, the first ordering a read of ``a`` before ``t``."""
+    sdfg = dace.SDFG("chain_with_an_ordering_edge")
+    sdfg.add_array("a", [N], dace.float64)
+    sdfg.add_array("out", [N], dace.float64)
+    sdfg.add_transient("t", [N], dace.float64)
+    first = sdfg.add_state(is_start_block=True)
+    first.add_mapped_tasklet(
+        "p", {"i": "0:N"}, {"x": dace.Memlet("a[i]")}, "y = 2.0 * x", {"y": dace.Memlet("t[i]")}, external_edges=True
+    )
+    (written,) = [n for n in first.data_nodes() if n.data == "t"]
+    first.add_nedge(first.add_read("a"), written, dace.Memlet())
+    second = sdfg.add_state_after(first)
+    second.add_mapped_tasklet(
+        "r", {"i": "0:N"}, {"x": dace.Memlet("t[i]")}, "y = x + 1.0", {"y": dace.Memlet("out[i]")}, external_edges=True
+    )
+    return sdfg
+
+
+# Reproducer: an empty edge between access nodes read as a copy kept warpx_field_gather's chain apart
+def test_an_ordering_edge_between_access_nodes_is_no_copy_and_the_chain_fuses():
+    sdfg = chain_with_an_ordering_edge()
+    sdfg.validate()
+    assert FuseIterationChains().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    a, out = np.random.default_rng(0).random(9), np.zeros(9)
+    sdfg(a=a, out=out, N=9)
+    assert np.allclose(out, 2.0 * a + 1.0)
+
+
 if __name__ == "__main__":
     test_guarded_per_particle_maps_fuse_into_one_map()
+    test_an_ordering_edge_between_access_nodes_is_no_copy_and_the_chain_fuses()

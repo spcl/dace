@@ -1512,6 +1512,9 @@ _builtin_userfunctions = {
     "float64",
     "conj",
     "abort",
+    # Floored and truncated integer modulo (dace/math.h): arithmetic, never a data read.
+    "py_mod",
+    "c_mod",
 }
 
 

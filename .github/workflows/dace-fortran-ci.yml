@@ -5,7 +5,8 @@ name: dace-fortran
 # configuration into one SDFG per combination, and every variant is parallelized and compared against gfortran
 # (tests/corpus/velocity). On the CPU the comparison is bit for bit; the GPU stage offloads the same variants and checks
 # their structure. The same kernel is canonicalized and offloaded, and that structure is checked without compiling.
-# CloudSC and the QE kernels, also through dace-fortran, are canonicalized and their structure checked.
+# CloudSC and the QE kernels, also through dace-fortran, are canonicalized and their structure checked; CloudSC's
+# structure after the GPU offload is pinned too.
 
 on:
   push:
@@ -132,3 +133,15 @@ jobs:
         export DACE_compiler_cpu_implementation=experimental_readable
         uv run pytest --tb=short --timeout_method thread --timeout=2400 -p no:cacheprovider -m "long" \
           tests/corpus/qe/qe_vexx_canon_test.py
+    # CloudSC monolith canonicalized and offloaded to the GPU, checked structurally (nothing compiles or runs): the
+    # loops left (level sweep, flux scan, column solve, species scans), one column kernel with a lane per column, and
+    # the host copies, all pinned.
+    - name: CloudSC monolith structure
+      if: always()
+      run: |
+        export NOSTATUSBAR=1
+        export DACE_cache=unique
+        export DACE_FORTRAN_ROOT="$PWD/dace-fortran"
+        ulimit -s 65536 || true
+        uv run pytest --tb=short --timeout_method thread --timeout=2400 -p no:cacheprovider -m "long" \
+          tests/corpus/cloudsc/cloudsc_monolith_structure_test.py
