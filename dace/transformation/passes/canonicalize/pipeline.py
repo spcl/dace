@@ -103,6 +103,7 @@ from dace.transformation.passes.canonicalize.normalize_floor_division import Nor
 from dace.transformation.passes.canonicalize.normalize_loop_and_map_origin import NormalizeLoopAndMapOrigin
 from dace.transformation.passes.canonicalize.normalize_map_body import NormalizeMapBody
 from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
+from dace.transformation.passes.canonicalize.normalize_returns import NormalizeReturnedArguments
 from dace.transformation.passes.canonicalize.one_element_copies_to_tasklets import OneElementCopiesToTasklets
 from dace.transformation.passes.canonicalize.perfect_loop_nesting import PerfectLoopNesting
 from dace.transformation.passes.canonicalize.prune_and_inline_nested_sdfgs import PruneAndInlineNestedSDFGs
@@ -661,6 +662,8 @@ def statement_round() -> list[ppl.Pass]:
 def ingest(target: str) -> Stages:
     """Raise structured control flow and settle one spelling, then the first ``SimplifyPass`` and cleanup."""
     s: Stages = [
+        # Before any copy becomes a map: ``return b`` of an argument hands back ``b``, with no ``__return`` copy left
+        (INGEST, NormalizeReturnedArguments()),
         # The contract's compile-time half from the start: every proof below reads the sizes as nonnegative (a
         # symbolic loop step ``n3`` orients its map); ``AssumeSymbolConstraints`` adds the runtime check at the end
         (INGEST, SetSymbolNonnegativeAssumptions()),
