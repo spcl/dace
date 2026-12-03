@@ -274,4 +274,16 @@ def test_a_fold_into_one_element_of_an_array_is_no_scatter():
 
 
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    test_a_scatter_into_a_small_array_folds_into_shared_memory_and_commits_once_per_element()
+    for backend in ["hip", "cuda"]:
+        test_a_scatter_too_large_for_shared_memory_is_a_slice_of_a_global_buffer_per_block(backend)
+    test_a_symbolic_extent_gets_a_shared_copy_and_a_global_slice()
+    for path in ["shared", "global"]:
+        for program in [scatter_write, scatter_reading_target, scatter_sub, scatter_huge, scatter_per_iteration]:
+            test_a_scatter_that_is_not_a_privatizable_reduction_keeps_its_atomics(program, path)
+        test_a_scatter_add_with_repeated_bins_matches_numpy(path)
+        test_a_scatter_of_rows_matches_numpy(path)
+        for program, ufunc in [(scatter_min, np.minimum), (scatter_max, np.maximum)]:
+            test_a_min_or_max_scatter_matches_numpy(program, ufunc, path)
+    test_a_symbolic_extent_uses_the_copy_it_fits_at_run_time()
+    test_a_fold_into_one_element_of_an_array_is_no_scatter()
