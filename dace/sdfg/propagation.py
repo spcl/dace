@@ -635,15 +635,17 @@ class ConstantRangeMemlet(MemletPattern):
         if not 0 < math.prod(map(len, self.points)) <= CONSTANT_RANGE_POINTS:
             return False
 
-        # Requires every expression to evaluate to a number at the first point
+        # Requires every expression to depend on the map parameters only and to evaluate to a number at the first point
+        names = {str(p) for p in self.params}
         first = {p: dim[0] for p, dim in zip(self.params, node_range)}
-        return all(
-            sympy.sympify(
-                _subexpr(bound, first) if isinstance(bound, (sympy.Basic, symbolic.SymExpr)) else bound
-            ).is_comparable
+        bounds = [
+            sympy.sympify(bound.expr if isinstance(bound, symbolic.SymExpr) else bound)
             for expr in expressions
             for dexpr in expr
             for bound in (dexpr if isinstance(dexpr, tuple) else (dexpr,))
+        ]
+        return all(
+            {str(s) for s in bound.free_symbols} <= names and _subexpr(bound, first).is_comparable for bound in bounds
         )
 
     # TODO: An integer set library should shine here (unify indices)

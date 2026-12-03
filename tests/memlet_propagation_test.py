@@ -193,6 +193,25 @@ def test_wrapped_index_covers_the_modulo():
     assert edge.data.subset.ranges == [(0, N - 1, 1)], edge.data.subset
 
 
+def test_constant_range_index_with_an_outer_parameter_covers_the_modulo():
+    """``tw[(i * n) % 21]`` over a constant inner ``n in 0:21`` depends on the outer ``i``: it reads all of ``tw``."""
+    sdfg = dace.SDFG("constant_range_outer_parameter")
+    sdfg.add_array("tw", [21], dace.float64)
+    sdfg.add_array("out", [8, 21], dace.float64)
+    state = sdfg.add_state()
+    outer_entry, outer_exit = state.add_map("outer", {"i": "0:8"})
+    inner_entry, inner_exit = state.add_map("inner", {"n": "0:21"})
+    tasklet = state.add_tasklet("copy", {"inp"}, {"o"}, "o = inp")
+    state.add_memlet_path(
+        state.add_read("tw"), outer_entry, inner_entry, tasklet, dst_conn="inp", memlet=dace.Memlet("tw[(i * n) % 21]")
+    )
+    state.add_memlet_path(
+        tasklet, inner_exit, outer_exit, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[i, n]")
+    )
+    (edge,) = [e for e in state.in_edges(inner_entry) if e.data.data == "tw"]
+    assert edge.data.subset.ranges == [(0, 20, 1)], edge.data.subset
+
+
 def test_multiplier_of_unknown_sign():
     """``A[K * i]`` may run either way through ``A``, so it reads all of it; ``A[P * i]`` with a positive ``P`` reads
     every ``P``-th element up to ``P * (N - 1)``."""
