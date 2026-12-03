@@ -149,19 +149,39 @@ _SUPPORTED_UNOPS = {
 _CAST_OP_NAMES = frozenset(s.split("::")[-1] for s in dace.dtypes.TYPECLASS_TO_STRING.values())
 
 
+def call_argument(text: str, prefix: str) -> str | None:
+    """The argument text of ``text`` when it is one call (or parenthesis) ``prefix...)`` whose ``prefix`` ends in the
+    opening parenthesis that the last character closes, else ``None``: ``f(a) * f(b)`` starts with ``f(`` and ends
+    with ``)`` but is no call of ``f``."""
+    if not (text.startswith(prefix) and text.endswith(")") and prefix.endswith("(")):
+        return None
+    depth = 0
+    for i in range(len(prefix) - 1, len(text)):
+        depth += {"(": 1, ")": -1}.get(text[i], 0)
+        if depth == 0:
+            return text[len(prefix) : -1] if i == len(text) - 1 else None
+    return None
+
+
+def unwrapped(text: str) -> str:
+    """``text`` without one pair of parentheses that encloses all of it."""
+    inner = call_argument(text, "(")
+    return text if inner is None else inner.strip()
+
+
 def _cast_call_inner(rhs: str) -> tuple[str, str] | None:
     # If ``rhs`` is a dtype-cast call ``[dace.]<dtype>(<arg>)``, return ``(dtype_name, arg)`` (``dtype_name`` a
     # registered cast op); else ``None``.
     rhs = rhs.strip()
     open_idx = rhs.find("(")
-    if open_idx < 0 or not rhs.endswith(")"):
+    if open_idx < 0:
         return None
     name = rhs[:open_idx].strip()
     name = name.removeprefix("dace.")
     if name not in _CAST_OP_NAMES:
         return None
-    inner = rhs[open_idx + 1 : -1].strip()
-    return (name, inner) if inner else None
+    inner = call_argument(rhs, rhs[: open_idx + 1])
+    return (name, inner.strip()) if inner is not None and inner.strip() else None
 
 
 def numeric_constant_domain(rhs: str) -> str | None:
@@ -639,8 +659,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             return None
         # Strip outer parens (DaCe wraps the RHS).
         rhs = body[len(f"{out_conn} = ") :]
-        if rhs.startswith("(") and rhs.endswith(")"):
-            rhs = rhs[1:-1]
+        rhs = unwrapped(rhs)
         # For each op, split the rhs into ``<a_conn> <op> <expr>`` or ``<expr> <op> <a_conn>``.
         for op in _SUPPORTED_BINOPS:
             if op in _FUNCTION_FORM_BINOPS:
@@ -711,8 +730,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         if not body.startswith(f"{out_conn} = "):
             return None
         rhs = body[len(f"{out_conn} = ") :].strip()
-        if rhs.startswith("(") and rhs.endswith(")"):
-            rhs = rhs[1:-1].strip()
+        rhs = unwrapped(rhs)
         if not rhs:
             return None
         # Reject op shapes (handled by other detectors): no top-level binary operator,
@@ -843,8 +861,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         body = stripped_tasklet_body(tasklet)
         out_conn = next(iter(tasklet.out_connectors))
         rhs = body[len(f"{out_conn} = ") :]
-        if rhs.startswith("(") and rhs.endswith(")"):
-            rhs = rhs[1:-1].strip()
+        rhs = unwrapped(rhs)
         # Explicit dtype cast ``_o = dace.float64(<expr>)`` -> TileUnop kind_a=Symbol,
         # op = the dtype name.
         hit = _cast_call_inner(rhs)
@@ -853,8 +870,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         # Negation: ``_o = -<expr>`` / ``_o = (- <expr>)``.
         if rhs.startswith("-"):
             expr = rhs[1:].strip()
-            if expr.startswith("(") and expr.endswith(")"):
-                expr = expr[1:-1].strip()
+            expr = unwrapped(expr)
             if expr:
                 return out_conn, "neg", expr
         # Function-form: ``_o = <op>(<expr>)`` (DaCe may wrap the argument in extra parens).
@@ -862,10 +878,10 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             if op == "neg":
                 continue
             for pref in (op, f"math.{op}", f"std::{op}"):
-                if rhs.startswith(f"{pref}(") and rhs.endswith(")"):
-                    expr = rhs[len(pref) + 1 : -1].strip()
-                    if expr.startswith("(") and expr.endswith(")"):
-                        expr = expr[1:-1].strip()
+                argument = call_argument(rhs, f"{pref}(")
+                if argument is not None:
+                    expr = argument.strip()
+                    expr = unwrapped(expr)
                     if expr:
                         return out_conn, op, expr
         return None
@@ -878,14 +894,14 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         body = stripped_tasklet_body(tasklet)
         out_conn = next(iter(tasklet.out_connectors))
         rhs = body[len(f"{out_conn} = ") :]
-        if rhs.startswith("(") and rhs.endswith(")"):
-            rhs = rhs[1:-1].strip()
+        rhs = unwrapped(rhs)
         for op in _SUPPORTED_BINOPS:
             if op in _FUNCTION_FORM_BINOPS:
                 for prefix in tuple(f"{name}(" for name in _call_spellings(op)):
-                    if not (rhs.startswith(prefix) and rhs.endswith(")")):
+                    argument = call_argument(rhs, prefix)
+                    if argument is None:
                         continue
-                    inner = rhs[len(prefix) : -1]
+                    inner = argument
                     # Split on the top-level comma (both exprs paren/identifier-shaped).
                     depth = 0
                     split_idx = -1
@@ -936,7 +952,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         # Explicit dtype cast ``_o = dace.float64(_a)`` -> TileUnop whose op IS the dtype
         # name. DaCe may wrap the RHS in an extra paren layer; try as-is and stripped.
         rhs = body[len(f"{out_conn} = ") :].strip()
-        for cand in (rhs, rhs[1:-1].strip() if rhs.startswith("(") and rhs.endswith(")") else None):
+        for cand in (rhs, unwrapped(rhs) if call_argument(rhs, "(") is not None else None):
             if not cand:
                 continue
             hit = _cast_call_inner(cand)
@@ -1124,11 +1140,11 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             return IteMatch(
                 out_conn, cond_arg, t_arg, e_arg, t_arg not in in_conns, e_arg not in in_conns, cond_arg not in in_conns
             )
-        if rhs.startswith("(") and rhs.endswith(")"):
-            rhs = rhs[1:-1].strip()
+        rhs = unwrapped(rhs)
         prefix = "ITE("
-        if rhs.startswith(prefix) and rhs.endswith(")"):
-            inner = rhs[len(prefix) : -1]
+        argument = call_argument(rhs, prefix)
+        if argument is not None:
+            inner = argument
             # Split on top-level commas (3 parts).
             parts = self._split_top_level_commas(inner, 3)
             if parts is not None and len(parts) == 3:
@@ -1591,12 +1607,12 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         if not body.startswith(f"{out_conn} = "):
             return None
         rhs = body[len(f"{out_conn} = ") :].strip()
-        if rhs.startswith("(") and rhs.endswith(")"):
-            rhs = rhs[1:-1].strip()
+        rhs = unwrapped(rhs)
         prefix = "IT("
-        if not (rhs.startswith(prefix) and rhs.endswith(")")):
+        argument = call_argument(rhs, prefix)
+        if argument is None:
             return None
-        parts = self._split_top_level_commas(rhs[len(prefix) : -1], 2)
+        parts = self._split_top_level_commas(argument, 2)
         if parts is None or len(parts) != 2:
             return None
         cond_arg, val_arg = (p.strip() for p in parts)

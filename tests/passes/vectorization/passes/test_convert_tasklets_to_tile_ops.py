@@ -739,3 +739,76 @@ def test_converter_emits_tilebinop_for_power(body_form):
     ConvertTaskletsToTileOps(widths=(8,)).apply_pass(sdfg, {})
     binop = next(n for n in body_state.nodes() if isinstance(n, TileBinop))
     assert binop.op == "pow", f"expected op='pow', got {binop.op!r}"
+
+
+# Reproducer (qe_newdxx_g, Triton): ``_o = dace.float32(1.0) * dace.float32(0.0)`` starts with a cast call and ends
+# with ``)`` but is a product, not one cast; reading it as the cast of ``1.0) * dace.float32(0.0`` gave the symbol
+# operand unbalanced parentheses, which codegen could not parse
+@pytest.mark.parametrize(
+    "body", ["_o = dace.float32(1.0) * dace.float32(0.0)", "_o = (N + 1) * (N + 2)", "_o = abs(N) + abs(N)"]
+)
+def test_converter_reads_a_product_of_two_calls_as_a_product(body):
+    import ast
+
+    from dace.libraries.tileops import TileUnop
+
+    sdfg, inner = _build_body_with_zero_in_conn(body)
+    ConvertTaskletsToTileOps(widths=(1,)).apply_pass(sdfg, {})
+    body_state = next(s for s in inner.states())
+    exprs = [n.expr_a for n in body_state.nodes() if isinstance(n, (TileUnop, TileBinop))]
+    exprs += [n.expr_b for n in body_state.nodes() if isinstance(n, TileBinop)]
+    assert exprs
+    for text in exprs:
+        if text is not None:
+            ast.parse(text, mode="eval")
+
+
+if __name__ == "__main__":
+    test_converter_replaces_binary_tasklet_with_tilebinop("+")
+    test_converter_replaces_binary_tasklet_with_tilebinop("-")
+    test_converter_replaces_binary_tasklet_with_tilebinop("*")
+    test_converter_replaces_binary_tasklet_with_tilebinop("/")
+    test_converter_replaces_binary_tasklet_with_tilebinop("min")
+    test_converter_replaces_binary_tasklet_with_tilebinop("max")
+    test_converter_preserves_memlets_on_rewired_edges()
+    test_converter_skips_non_recognised_tasklet()
+    test_converter_empty_sdfg_returns_none()
+    test_converter_refuses_invalid_widths()
+    test_converter_replaces_unary_tasklet_with_tileunop("neg")
+    test_converter_replaces_unary_tasklet_with_tileunop("abs")
+    test_converter_replaces_unary_tasklet_with_tileunop("exp")
+    test_converter_replaces_unary_tasklet_with_tileunop("log")
+    test_converter_replaces_unary_tasklet_with_tileunop("sqrt")
+    test_converter_replaces_unary_tasklet_with_tileunop("floor")
+    test_converter_replaces_unary_tasklet_with_tileunop("ceil")
+    test_converter_replaces_unary_tasklet_with_tileunop("tanh")
+    test_converter_unop_preserves_memlets_on_rewired_edges()
+    test_converter_replaces_ternary_tasklet_with_tileite()
+    test_converter_ite_wires_cond_t_e_connectors_correctly()
+    test_converter_classifies_scalar_bridge_operand_as_scalar_kind()
+    test_converter_default_tile_kind_when_both_sources_are_tile_shape()
+    test_converter_unop_with_scalar_source_sets_scalar_kind()
+    test_converter_replaces_inplace_rmw_tasklet_with_tilereduce("+")
+    test_converter_replaces_inplace_rmw_tasklet_with_tilereduce("*")
+    test_converter_replaces_inplace_rmw_tasklet_with_tilereduce("min")
+    test_converter_replaces_inplace_rmw_tasklet_with_tilereduce("max")
+    test_converter_reduction_wires_src_and_dst_correctly()
+    test_converter_skips_non_inplace_binop()
+    test_widening_done_by_widen_accesses_pre_pass()
+    test_converter_leaves_length1_output_unchanged_for_all_scalar_binop()
+    test_converter_handles_symbol_operand_on_right()
+    test_converter_handles_symbol_operand_on_left()
+    test_converter_handles_symbol_in_min_function()
+    test_converter_wires_mask_on_binop_when_mask_in_scope()
+    test_converter_wires_mask_on_unop_when_mask_in_scope()
+    test_converter_skips_mask_when_no_mask_in_scope()
+    test_converter_keeps_mask_producer_an_alive_for_reductions()
+    test_converter_emits_tileunop_with_symbol_invariant()
+    test_converter_materialises_tile_for_lane_id_dependent_symbol_in_unop()
+    test_converter_emits_tilebinop_with_two_symbols_invariant()
+    test_converter_emits_mixed_tilebinop_with_lane_id_and_invariant_symbols()
+    test_converter_emits_tilebinop_for_power("_o = _a ** _b")
+    test_converter_emits_tilebinop_for_power("_o = pow(_a, _b)")
+    test_converter_reads_a_product_of_two_calls_as_a_product("_o = dace.float32(1.0) * dace.float32(0.0)")
+    test_converter_reads_a_product_of_two_calls_as_a_product("_o = (N + 1) * (N + 2)")
+    test_converter_reads_a_product_of_two_calls_as_a_product("_o = abs(N) + abs(N)")
