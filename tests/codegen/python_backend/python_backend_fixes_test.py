@@ -190,6 +190,17 @@ def test_a_copy_through_a_map_exit_with_a_conflict_resolution_combines_into_its_
     assert result[0] == 0
 
 
+# Reproducer (histogram_equalization, Triton): "Ternary expression with dynamic condition has inconsistent types int32
+# and int64" in the address of a clamped bin
+def test_a_conditional_in_a_kernel_index_is_a_dialect_select():
+    from dace.codegen.python.kernel import KernelEmitter
+
+    emitter = KernelEmitter(dace.SDFG("index"), Triton())
+
+    assert emitter.index("((n - 1) if (v > n - 1) else (v))") == "tl.where(v > n - 1, n - 1, v)"
+    assert emitter.index("i + 1") == "i + 1"
+
+
 if __name__ == "__main__":
     test_a_symbolic_shift_of_a_loop_iterator_runs()
     test_a_sized_c_type_cast_in_a_kernel_scalar_is_the_dialect_cast()
@@ -206,3 +217,4 @@ if __name__ == "__main__":
     test_an_abort_guard_in_a_kernel_calls_the_dialect_abort()
     test_a_tasklet_casts_and_selects_with_the_names_it_was_written_with()
     test_a_copy_through_a_map_exit_with_a_conflict_resolution_combines_into_its_destination()
+    test_a_conditional_in_a_kernel_index_is_a_dialect_select()

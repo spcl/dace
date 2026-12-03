@@ -203,6 +203,13 @@ class Dialect:
         """Add ``value`` to the elements ``at`` addresses, atomically against the other programs."""
         raise NotImplementedError
 
+    def atomic(self, reduction: dtypes.ReductionType):
+        """The store that combines a value into global memory by ``reduction``, atomically against the other
+        programs; a sum in every dialect."""
+        if reduction is dtypes.ReductionType.Sum:
+            return self.atomic_add
+        raise CodegenError(f"Python backend: a tile kernel combines into global memory by sums only, not {reduction}")
+
     def launch(self, kernel: str, grid: list[str], arrays: list[str], symbols: list[str]) -> str:
         raise NotImplementedError
 
@@ -399,7 +406,7 @@ class KernelEmitter(Emitter):
             # At the register's own type: a DSL fixes a loop-carried value's type at its first assignment
             self.line(f"{name} = {self.dialect.cast(value, desc.dtype)}")
             return
-        store = self.dialect.atomic_add if accumulates(edge.data) else self.dialect.store
+        store = global_store(self.dialect, edge.data)
         self.line(store(name, self.element_offset(desc, edge.data.subset), edge.src_conn, None))
 
     def element_offset(self, desc: data.Data, subset) -> Element:
@@ -407,7 +414,21 @@ class KernelEmitter(Emitter):
         outside tile nodes."""
         if subset.num_elements() != 1:
             raise CodegenError("Python backend: outside tile nodes a tile kernel moves one global element at a time")
-        return element_at(desc, [expr(begin) for begin, _, _ in subset.ndrange()])
+        return element_at(desc, [self.index(expr(begin)) for begin, _, _ in subset.ndrange()])
+
+    def index(self, text: str) -> str:
+        """An index expression with its conditionals as dialect selects: an index is pure arithmetic, and a DSL ternary
+        refuses branches of two integer widths (a clamp of an int64 element to an int32 symbol)."""
+        if " if " not in text:
+            return text
+        where = ast.parse(self.dialect["where"], mode="eval").body
+
+        class Selects(ast.NodeTransformer):
+            def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
+                self.generic_visit(node)
+                return ast.Call(where, [node.test, node.body, node.orelse], [])
+
+        return ast.unparse(Selects().visit(ast.parse(text, mode="eval")))
 
     def body(self, sdfg, state, node) -> str:
         if node.language is not dtypes.Language.Python:
@@ -452,7 +473,7 @@ class KernelEmitter(Emitter):
             at = self.element_offset(src_desc, src_subset)
             self.line(f"{dst} = {self.dialect.load(src, at, None, src_desc.dtype)}")
         elif is_register(src_desc):
-            store = self.dialect.atomic_add if accumulates(memlet) else self.dialect.store
+            store = global_store(self.dialect, memlet)
             self.line(store(dst, self.element_offset(dst_desc, dst_subset), src, None))
         else:
             raise CodegenError(f"Python backend: a tile kernel copies the global array {src!r} into {dst!r}")
@@ -494,6 +515,14 @@ def combined(wcr: str, current: str, value: str) -> str:
             return ast.Name(id=names.get(node.id, node.id), ctx=node.ctx)
 
     return f"({ast.unparse(Bind().visit(function.body))})"
+
+
+def global_store(dialect: Dialect, memlet):
+    """The dialect store of one element of a scalar kernel's write ``memlet``: plain, or atomic by its conflict
+    resolution."""
+    if memlet.wcr is None:
+        return dialect.store
+    return dialect.atomic(detect_reduction_type(memlet.wcr))
 
 
 def accumulates(memlet) -> bool:

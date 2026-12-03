@@ -16,10 +16,19 @@ import sympy
 import dace
 from dace.symbolic import has_one_marker
 
-# Legal ``_idx_<d>`` gather/scatter index dtypes (design section 10.4). Unsigned widths are
-# accepted because CSR/COO index arrays are commonly ``uint32``; ``gather_lane_offset`` casts
-# the read to ``long long`` so an unsigned index cannot wrap the signed address sum.
-GATHER_INDEX_DTYPES = (dace.int32, dace.int64, dace.uint32, dace.uint64)
+# Legal ``_idx_<d>`` gather/scatter index dtypes (design section 10.4): every integer width. CSR/COO index arrays
+# are commonly ``uint32`` and a lookup table is indexed by ``uint8``/``uint16`` pixels; ``gather_lane_offset`` casts
+# the read to ``long long`` so a narrow or unsigned index cannot wrap the signed address sum.
+GATHER_INDEX_DTYPES = (
+    dace.int8,
+    dace.int16,
+    dace.int32,
+    dace.int64,
+    dace.uint8,
+    dace.uint16,
+    dace.uint32,
+    dace.uint64,
+)
 
 
 @dataclasses.dataclass(slots=True)

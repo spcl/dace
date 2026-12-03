@@ -339,6 +339,58 @@ def test_a_load_through_an_index_tile_reads_every_indexed_element(dialect: str):
     assert_spelled(compiled, "gather", dialect)
 
 
+@dace.program
+def lut_lookup(lut: dace.float64[256], pixels: dace.uint16[N], y: dace.float64[N]):
+    for i in dace.map[0:N]:
+        y[i] = lut[pixels[i]]
+
+
+# Reproducer (histogram_equalization, Triton): "'_idx_0' dtype uint16_t not in (int, int64_t, ...)"
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_gather_through_a_narrow_unsigned_index_tile_reads_every_indexed_element(dialect: str):
+    import cupy
+
+    pixels = np.random.default_rng(4).integers(0, 256, 1000).astype(np.uint16)
+    lut, y = cupy.arange(256, dtype=np.float64) * 0.5, cupy.zeros(1000)
+
+    with tile_backend(dialect):
+        vectorized_gpu_sdfg(lut_lookup).compile()(lut=lut, pixels=cupy.asarray(pixels), y=y, N=1000)
+
+    assert np.array_equal(y.get(), pixels * 0.5)
+
+
+def binned_minimum_sdfg() -> dace.SDFG:
+    """Each program puts its value into bin ``i % 8`` of ``out`` by an atomic min."""
+    sdfg = dace.SDFG("binned_minimum")
+    sdfg.add_array("vals", [16], dace.int64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("out", [8], dace.int64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "put",
+        {"i": "0:16"},
+        {"x": dace.Memlet("vals[i]")},
+        "o = x",
+        {"o": dace.Memlet("out[i % 8]", wcr="lambda a, b: min(a, b)")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    return sdfg
+
+
+# Reproducer (histogram_equalization, Triton): "a tile kernel accumulates into global memory by sums only, not
+# lambda a, b: min(a, b)"
+def test_a_scalar_kernel_takes_the_minimum_into_global_memory_atomically():
+    import cupy
+
+    vals = np.random.default_rng(5).integers(-50, 50, 16)
+    out = cupy.full(8, 1000, np.int64)
+
+    with tile_backend("triton"):
+        binned_minimum_sdfg().compile()(vals=cupy.asarray(vals), out=out)
+
+    assert np.array_equal(out.get(), np.minimum(vals[:8], vals[8:]))
+
+
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_a_store_through_an_index_tile_writes_every_indexed_element(dialect: str):
     import cupy
@@ -1202,6 +1254,7 @@ def test_a_thread_lowered_kernel_keeps_the_nested_reduction_a_reduce_node():
 
 
 if __name__ == "__main__":
+    test_a_scalar_kernel_takes_the_minimum_into_global_memory_atomically()
     # TileLang, which has no product reduction, runs under pytest
     for dialect in ("triton", "cutile"):
         test_a_vectorized_map_with_a_ragged_tail_runs_as_one_masked_kernel(dialect)
@@ -1231,6 +1284,7 @@ if __name__ == "__main__":
         test_a_kernel_takes_a_scalar_an_earlier_state_computed_by_value(dialect)
         test_a_while_loop_in_a_kernel_is_a_while_with_its_test(dialect)
         test_a_map_bounded_by_the_minimum_of_three_symbols_runs_every_iteration(dialect)
+        test_a_gather_through_a_narrow_unsigned_index_tile_reads_every_indexed_element(dialect)
         test_a_literal_side_of_a_ternary_takes_the_element_type_of_the_other_side(dialect)
         test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(dialect, "o = abs(v)", np.abs)
         test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(dialect, "o = v ** 2", np.square)

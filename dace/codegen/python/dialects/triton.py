@@ -152,6 +152,17 @@ class Triton(Dialect):
         masked = "" if mask is None else f", mask={mask}"
         return f"tl.atomic_add({base} + {at.flat()}, {value}{masked})"
 
+    def atomic(self, reduction: dtypes.ReductionType):
+        function = {dtypes.ReductionType.Min: "tl.atomic_min", dtypes.ReductionType.Max: "tl.atomic_max"}.get(reduction)
+        if function is None:
+            return super().atomic(reduction)
+
+        def store(base: str, at: Element, value: str, mask: str | None) -> str:
+            masked = "" if mask is None else f", mask={mask}"
+            return f"{function}({base} + {at.flat()}, {value}{masked})"
+
+        return store
+
     def launch(self, kernel: str, grid: list[str], arrays: list[str], symbols: list[str]) -> str:
         args = [f"TritonPointer({name})" for name in arrays] + [f"triton_scalar({name})" for name in symbols]
         return f"{kernel}[({', '.join(grid)},)]({', '.join(args)})"
