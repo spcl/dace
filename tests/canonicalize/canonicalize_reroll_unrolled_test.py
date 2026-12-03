@@ -24,6 +24,7 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
+from dace.transformation.passes.parallelization_prep import ShortLoopUnroll
 
 N = dace.symbol("N")
 
@@ -905,6 +906,76 @@ def test_declined_scaled_iterator_loop_keeps_its_states():
     assert RerollUnrolledLoops().apply_pass(sdfg, {}) is None
     assert len(loop.nodes()) == 2, "a declined re-roll must not leave the body states fused"
     assert sdfg.hash_sdfg() == before
+
+
+@dace.program
+def tile_loop_with_short_lanes(a: dace.float64[4 * N], b: dace.float64[4 * N]):
+    for i in range(N):
+        for k in range(4):
+            a[4 * i + k] = a[4 * i + k] + b[4 * i + k]
+
+
+@dace.program
+def short_loop_without_tile_loop(a: dace.float64[4], b: dace.float64[4]):
+    for k in range(4):
+        a[k] = a[k] + b[k]
+
+
+@dace.program
+def constant_tile_loop(a: dace.float64[8], b: dace.float64[8]):
+    for i in range(0, 8, 4):
+        a[i] = a[i] + b[i]
+        a[i + 1] = a[i + 1] + b[i + 1]
+        a[i + 2] = a[i + 2] + b[i + 2]
+        a[i + 3] = a[i + 3] + b[i + 3]
+
+
+def alternate_until_stable(sdfg: dace.SDFG, reroll_first: bool, unroll_limit: int) -> list[str]:
+    """Alternate reroll and short-loop unroll until neither changes the SDFG, returning the passes that did."""
+    passes = [("reroll", RerollUnrolledLoops()), ("unroll", ShortLoopUnroll(unroll_limit))]
+    if not reroll_first:
+        passes.reverse()
+    applied = []
+    for _ in range(4):
+        changed = [name for name, p in passes if p.apply_pass(sdfg, {})]
+        if not changed:
+            return applied
+        applied += changed
+    raise AssertionError(f"reroll and unroll keep undoing each other: {applied}")
+
+
+@pytest.mark.parametrize("reroll_first", [True, False], ids=["reroll_first", "unroll_first"])
+@pytest.mark.parametrize(
+    "program, size, unroll_limit, loops_left",
+    [
+        # Unrolled lanes inside the tile loop reroll into one untiled loop
+        (tile_loop_with_short_lanes, 3, 4, (1, 1)),
+        # Lanes with no enclosing loop stay unrolled
+        (short_loop_without_tile_loop, 1, 4, (0, 0)),
+        # Reroll first (pipeline order): the 0:8 loop is above the limit and stays. Unroll first: the 2-trip tile
+        # loop unrolls to straight-line code, which does not reroll.
+        (constant_tile_loop, 2, 4, (1, 0)),
+        # Above the limit no more: reroll, then unroll to straight-line code that does not reroll
+        (constant_tile_loop, 2, 8, (0, 0)),
+    ],
+    ids=["tile_loop", "no_tile_loop", "rerolled_above_limit", "rerolled_then_unrolled"],
+)
+def test_reroll_and_unroll_reach_one_fixpoint(program, size, unroll_limit, loops_left, reroll_first):
+    n = 4 * size
+    rng = np.random.default_rng(0)
+    a0, b = rng.standard_normal(n), rng.standard_normal(n)
+    sdfg = program.to_sdfg(simplify=True)
+    alternate_until_stable(sdfg, reroll_first, unroll_limit)
+    sdfg.validate()
+    assert (
+        sum(1 for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion))
+        == loops_left[0 if reroll_first else 1]
+    )
+    # A second alternation in either order is a no-op
+    assert alternate_until_stable(sdfg, not reroll_first, unroll_limit) == []
+    got = a0.copy()
+    sdfg(a=got, b=b, N=size)
+    assert np.allclose(got, a0 + b)
 
 
 if __name__ == "__main__":
