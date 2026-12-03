@@ -27,7 +27,6 @@ from dace.transformation import transformation
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
-    STREAM_SYNC_LABEL,
     NodeKind,
     classify_node,
     classify_state_top_level,
@@ -279,7 +278,7 @@ def collect_gpu_written_arrays(sdfg: SDFG) -> OrderedSet:
 def make_state_end_sync_state(parent_region, gpu_streams_name: str, label_hint: str) -> SDFGState:
     """A state of ``parent_region`` that synchronizes stream 0."""
     sync_state = parent_region.add_state(f"__gpu_sync_after_{label_hint}")
-    add_stream_sync(sync_state, 0, sync_state.add_access(gpu_streams_name))
+    add_stream_sync(sync_state, {0: sync_state.add_access(gpu_streams_name)})
     return sync_state
 
 
@@ -674,17 +673,20 @@ def entry_exit(state: SDFGState, node: Node) -> tuple[Node, Node]:
     return node, node
 
 
-def add_stream_sync(state: SDFGState, stream: int, source: nodes.AccessNode) -> Sync:
-    """A :class:`Sync` in ``state`` that waits for ``gpu_streams[stream]``, read from ``source``."""
-    sync = Sync(STREAM_SYNC_LABEL, scope=SyncScope.STREAM)
+def add_stream_sync(state: SDFGState, sources: dict[int, nodes.AccessNode]) -> Sync:
+    """A :class:`Sync` in ``state`` that waits for each ``gpu_streams[stream]`` of ``sources``, read from its access
+    node, on the connector ``__stream_<stream>``."""
+    sync = Sync("gpu_stream_synchronization", scope=SyncScope.STREAM)
     state.add_node(sync)
-    sync.add_in_connector(SYNC_STREAM_CONNECTOR, GPU_STREAM)
-    state.add_edge(source, None, sync, SYNC_STREAM_CONNECTOR, Memlet(f"{GPU_STREAM_ARRAY}[{stream}]"))
+    for stream, source in sources.items():
+        conn = f"{SYNC_STREAM_CONNECTOR}_{stream}"
+        sync.add_in_connector(conn, GPU_STREAM)
+        state.add_edge(source, None, sync, conn, Memlet(f"{GPU_STREAM_ARRAY}[{stream}]"))
     return sync
 
 
 def insert_state_end_syncs(sdfg: SDFG, sync_state: dict[SDFGState, OrderedSet], assignments: dict[Node, int]):
-    """One :class:`Sync` per stream each state waits on, after the other sinks of the state."""
+    """One :class:`Sync` per state on every stream the state waits on, after the other sinks of the state."""
     for state, streams in sync_state.items():
         if not streams:
             continue
@@ -702,10 +704,12 @@ def insert_state_end_syncs(sdfg: SDFG, sync_state: dict[SDFGState, OrderedSet], 
             for sink in state.sink_nodes()
             if not (isinstance(sink, nodes.AccessNode) and sink.desc(state).dtype == dtypes.gpuStream_t)
         ]
-        for stream in sorted(streams):
-            sync = add_stream_sync(state, stream, stream_sinks.get(stream) or state.add_access(GPU_STREAM_ARRAY))
-            for sink in existing_sinks:
-                state.add_nedge(sink, sync, Memlet())
+        sync = add_stream_sync(
+            state,
+            {stream: stream_sinks.get(stream) or state.add_access(GPU_STREAM_ARRAY) for stream in sorted(streams)},
+        )
+        for sink in existing_sinks:
+            state.add_nedge(sink, sync, Memlet())
 
 
 def insert_per_node_syncs(sdfg: SDFG, sync_node: dict[Node, SDFGState], assignments: dict[Node, int]):
@@ -714,7 +718,7 @@ def insert_per_node_syncs(sdfg: SDFG, sync_node: dict[Node, SDFGState], assignme
         stream = assignments.get(node)
         if stream is None:
             raise NotImplementedError("Using the default 'nullptr' gpu stream is not supported yet.")
-        sync = add_stream_sync(state, stream, state.add_access(GPU_STREAM_ARRAY))
+        sync = add_stream_sync(state, {stream: state.add_access(GPU_STREAM_ARRAY)})
         for succ in list(state.successors(node)):
             state.add_nedge(sync, succ, Memlet())
         state.add_nedge(node, sync, Memlet())

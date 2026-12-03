@@ -20,8 +20,6 @@ STREAM_CONNECTOR = CURRENT_STREAM_NAME
 
 #: The array of the GPU streams of an SDFG
 GPU_STREAM_ARRAY = "gpu_streams"
-#: The name of the stream :class:`~dace.libraries.standard.nodes.sync.Sync` nodes the stream scheduling inserts
-STREAM_SYNC_LABEL = "gpu_stream_synchronization"
 
 
 def is_stream_wiring_applied(sdfg: SDFG) -> bool:
@@ -99,8 +97,8 @@ def is_gpu_stream_consumer(node, sdfg: SDFG, state: SDFGState) -> bool:
 
 def is_already_lowered_gpu_runtime_call(node) -> bool:
     """A tasklet issuing a stream-bound runtime call: a ``gpuStream_t`` in-connector or :data:`STREAM_CONNECTOR` in its
-    body. Excludes expanded stream syncs."""
-    if not isinstance(node, nodes.Tasklet) or node.label == STREAM_SYNC_LABEL:
+    body."""
+    if not isinstance(node, nodes.Tasklet):
         return False
     if has_stream_connector(node):
         return True

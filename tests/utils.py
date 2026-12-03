@@ -82,10 +82,13 @@ def stream_syncs(state: dace.SDFGState) -> list[Sync]:
     return [n for n in state.nodes() if isinstance(n, Sync) and n.scope == SyncScope.STREAM]
 
 
-def synced_stream(state: dace.SDFGState, sync: Sync) -> int:
-    """The index into ``gpu_streams`` of the stream ``sync`` waits for."""
-    (edge,) = state.in_edges_by_connector(sync, STREAM_CONNECTOR)
-    return int(edge.data.subset.min_element()[0])
+def synced_streams(state: dace.SDFGState, sync: Sync) -> list[int]:
+    """The indices into ``gpu_streams`` of the streams ``sync`` waits for, one per stream connector."""
+    return [
+        int(edge.data.subset.min_element()[0])
+        for edge in state.in_edges(sync)
+        if edge.dst_conn is not None and edge.dst_conn.startswith(STREAM_CONNECTOR)
+    ]
 
 
 def gpu_stream_sdfg(program, strategy: GPUStreamSchedulingStrategy | None = None) -> dace.SDFG:
