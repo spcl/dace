@@ -548,19 +548,43 @@ class KernelAccesses(ast.NodeTransformer):
         func = node.func
         if isinstance(func, ast.Name) and func.id == "ITE" and len(node.args) == 3:
             return ast.Call(ast.parse(self.dialect["where"], mode="eval").body, node.args, [])
-        # A tensor has no builtin extremum
-        if isinstance(func, ast.Name) and func.id in ("min", "max") and len(node.args) == 2:
-            return ast.Call(ast.Name(func.id.capitalize(), ast.Load()), node.args, [])
-        # ``dace.float32(x)`` and ``double(x)`` are the explicit conversion; a kernel has neither the module nor C
+        # A tensor has no builtin extremum or abs; a DSL extremum takes two operands, so Max(a, b, c) nests
+        if isinstance(func, ast.Name) and func.id in ("min", "max", "Min", "Max") and len(node.args) >= 2:
+            name = ast.Name(func.id.capitalize(), ast.Load())
+            folded = node.args[0]
+            for argument in node.args[1:]:
+                folded = ast.Call(name, [folded, argument], [])
+            return folded
+        if isinstance(func, ast.Name) and func.id == "abs" and len(node.args) == 1:
+            return ast.Call(ast.Name("Abs", ast.Load()), node.args, [])
+        # ``dace.float32(x)``, ``float32(x)`` and ``double(x)`` are the explicit conversion; a kernel has neither the
+        # module nor C
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "dace":
             dtype = dtypes.TYPECLASS_BY_NAME.get(func.attr)
         elif isinstance(func, ast.Name):
-            dtype = C_TYPECLASSES.get(func.id)
+            dtype = C_TYPECLASSES.get(func.id) or dtypes.TYPECLASS_BY_NAME.get(func.id)
         else:
             dtype = None
         if dtype is None or len(node.args) != 1 or node.keywords:
             return node
         return ast.parse(self.dialect.cast(ast.unparse(node.args[0]), dtype), mode="eval").body
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        self.generic_visit(node)
+        # A tensor has no ``**``: a small integer power is a product, which keeps an integer base integral; any other
+        # power is the dialect's (floating-point) function
+        if not isinstance(node.op, ast.Pow) or (
+            isinstance(node.left, ast.Constant) and isinstance(node.right, ast.Constant)
+        ):
+            return node
+        exponent = node.right.value if isinstance(node.right, ast.Constant) else None
+        if isinstance(exponent, int) and not isinstance(exponent, bool) and 1 <= exponent <= 4:
+            product = node.left
+            while exponent > 1:
+                product = ast.BinOp(product, ast.Mult(), node.left)
+                exponent -= 1
+            return product
+        return ast.Call(ast.parse(self.dialect["pow"], mode="eval").body, [node.left, node.right], [])
 
     def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
         found = self.container(node)

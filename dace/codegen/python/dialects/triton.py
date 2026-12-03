@@ -54,6 +54,12 @@ def tile_minimum(a, b):
     return tl.minimum(a, b)
 
 
+@triton.jit
+def tile_pow(a, b):
+    # libdevice.pow takes one type; a Python float exponent is float32
+    return libdevice.pow(a, tl.cast(b, a.dtype))
+
+
 class TritonPointer:
     __slots__ = ("array", "pointer", "dtype")
 
@@ -94,7 +100,7 @@ class Triton(Dialect):
         "Max": "tl.maximum",
         "Abs": "tl.abs",
         "ipow": "libdevice.pow",
-        "pow": "libdevice.pow",
+        "pow": "tile_pow",
         "fmod": "libdevice.fmod",
         "atan2": "libdevice.atan2",
         **{name: f"libdevice.{name}" for name in ("tan", "asin", "acos", "atan", "sinh", "cosh", "tanh")},

@@ -697,6 +697,50 @@ def test_a_scalar_kernel_tasklet_indexes_a_window_of_a_global_array(dialect: str
     assert np.array_equal(out.get(), tbl[ind, 1])
 
 
+def scalar_kernel(name: str, code: str) -> dace.SDFG:
+    """A GPU map of one tasklet ``code`` from ``x[i]`` to ``o[i]``, which keeps no tile node."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("x", [16], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("y", [16], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "body",
+        {"i": "0:16"},
+        {"v": dace.Memlet("x[i]")},
+        code,
+        {"o": dace.Memlet("y[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    return sdfg
+
+
+@pytest.mark.parametrize(
+    "code, reference",
+    [
+        ("o = abs(v)", np.abs),
+        ("o = v ** 2", np.square),
+        ("o = abs(v) ** 0.5", lambda v: np.abs(v) ** 0.5),
+        ("o = v + float64(1)", lambda v: v + 1),
+        ("o = max(v, 0.5, -0.5)", lambda v: np.maximum(v, 0.5)),
+    ],
+    ids=["abs", "square", "sqrt_power", "bare_dtype_cast", "max_of_three"],
+)
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(dialect: str, code: str, reference):
+    """A tensor has no ``abs``, ``**`` or bare dtype call, and a DSL extremum takes two operands (amg_setup,
+    rk45_ensemble, azimint_hist, needleman_wunsch)."""
+    import cupy
+
+    values = np.linspace(-2.0, 2.0, 16)
+    x, y = cupy.asarray(values), cupy.zeros(16)
+
+    with tile_backend(dialect):
+        scalar_kernel("builtins", code).compile()(x=x, y=y)
+
+    assert np.allclose(y.get(), reference(values), rtol=1e-12, atol=0)
+
+
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_a_map_bounded_by_the_minimum_of_three_symbols_runs_every_iteration(dialect: str):
     """A tile DSL takes two operands in ``minimum``, so ``Min(N, M, K)`` is nested."""
@@ -1159,6 +1203,17 @@ if __name__ == "__main__":
         test_a_kernel_takes_a_scalar_an_earlier_state_computed_by_value(dialect)
         test_a_while_loop_in_a_kernel_is_a_while_with_its_test(dialect)
         test_a_map_bounded_by_the_minimum_of_three_symbols_runs_every_iteration(dialect)
+        test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(dialect, "o = abs(v)", np.abs)
+        test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(dialect, "o = v ** 2", np.square)
+        test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(
+            dialect, "o = abs(v) ** 0.5", lambda v: np.abs(v) ** 0.5
+        )
+        test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(
+            dialect, "o = v + float64(1)", lambda v: v + 1
+        )
+        test_a_scalar_kernel_tasklet_spells_python_builtins_as_dialect_calls(
+            dialect, "o = max(v, 0.5, -0.5)", lambda v: np.maximum(v, 0.5)
+        )
         test_a_scalar_kernel_tasklet_indexes_a_window_of_a_global_array(dialect)
         test_a_scalar_kernel_spells_a_dace_dtype_call_as_the_dialect_cast(dialect)
         test_a_masked_write_in_a_scalar_kernel_leaves_the_other_elements(dialect)
