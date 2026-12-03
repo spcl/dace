@@ -256,6 +256,46 @@ def test_the_arm_without_the_guard_drops_the_access_node_it_wrote():
         assert np.array_equal(b, np.full(4, want)) and np.array_equal(d, 2 * a)
 
 
+def test_the_arm_without_an_in_place_guard_keeps_the_value_it_read():
+    """``b[i] = 2 * a[i]; if c > 0: b[i] = b[i] + 1`` with the guard writing the map exit: the arm without the guard
+    stores the value the guard read (velocity_tendencies' ``vcflmax = full(); if ...: vcflmax = maximum(...)``)."""
+    inner = dace.SDFG("in_place_exit_guard_inner")
+    inner.add_array("y", [4], dace.float64)
+    inner.add_symbol("i", dace.int64)
+    inner.add_symbol("c", dace.int64)
+    branch = ControlFlowRegion("taken")
+    state = branch.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("inc", {"q": None}, {"o": None}, "o = q + 1")
+    state.add_edge(state.add_read("y"), None, tasklet, "q", dace.Memlet("y[i]"))
+    state.add_edge(tasklet, "o", state.add_write("y"), None, dace.Memlet("y[i]"))
+    guard = ConditionalBlock("guard")
+    guard.add_branch(dace.properties.CodeBlock("c > 0"), branch)
+    inner.add_node(guard, is_start_block=True)
+
+    sdfg = dace.SDFG("in_place_exit_guard")
+    for name in ("a", "b"):
+        sdfg.add_array(name, [4], dace.float64)
+    sdfg.add_symbol("c", dace.int64)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("m", {"i": "0:4"})
+    work = state.add_tasklet("work", {"q": None}, {"o": None}, "o = q * 2")
+    state.add_memlet_path(state.add_read("a"), entry, work, dst_conn="q", memlet=dace.Memlet("a[i]"))
+    value = state.add_access("b")
+    state.add_edge(work, "o", value, None, dace.Memlet("b[i]"))
+    nest = state.add_nested_sdfg(inner, {"y"}, {"y"}, symbol_mapping={"c": "c", "i": "i"})
+    state.add_edge(value, None, nest, "y", dace.Memlet("b[0:4]"))
+    state.add_memlet_path(nest, exit_node, state.add_write("b"), src_conn="y", memlet=dace.Memlet("b[0:4]"))
+    sdfg.validate()
+
+    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
+
+    sdfg.validate()
+    for c, extra in ((1, 1.0), (0, 0.0)):
+        a, b = np.arange(4.0), np.zeros(4)
+        sdfg(a=a, b=b, c=c)
+        assert np.array_equal(b, 2 * a + extra), (c, b)
+
+
 if __name__ == "__main__":
     test_two_equal_invariant_guards_unswitch_out_of_a_loop()
     test_three_equal_invariant_guards_unswitch_out_of_a_loop()
@@ -266,3 +306,4 @@ if __name__ == "__main__":
     test_guards_not_provably_equal_unswitch_apart()
     test_work_reading_a_guards_in_place_value_keeps_the_guard_in_the_map()
     test_the_arm_without_the_guard_drops_the_access_node_it_wrote()
+    test_the_arm_without_an_in_place_guard_keeps_the_value_it_read()

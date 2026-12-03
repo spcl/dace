@@ -22,7 +22,7 @@ from dace.transformation.interstate.move_if_into_map import (
     wrap_in_condition,
 )
 from dace.transformation.interstate.state_fusion import keep_start_block
-from dace.transformation.passes.canonicalize.select_branch_maps import merge_match
+from dace.transformation.passes.canonicalize.select_branch_maps import beside, merge_match
 from dace.transformation.passes.normalize_wcr import NormalizeWCR
 
 
@@ -84,12 +84,10 @@ def touched(state: SDFGState, entry: MapEntry) -> set[str]:
 
 
 def has_neighbour(cb: ConditionalBlock, states: list[SDFGState]) -> bool:
-    """Whether a state beside ``cb`` holds a top-level map over the range of a branch map that touches a container the
-    branch map touches: moving the condition in pays only when the guarded map can then fuse with it."""
+    """Whether a state beside ``cb`` (:func:`beside`) holds a top-level map over the range of a branch map that touches
+    a container the branch map touches: moving the condition in pays only when the guarded map can then fuse with it."""
     branch = [(s, me) for s in states for me in sibling_maps(s)]
-    for st in cb.parent_graph.nodes():
-        if not isinstance(st, SDFGState):
-            continue
+    for st in beside(cb):
         for n in st.nodes():
             if not isinstance(n, MapEntry) or st.entry_node(n) is not None:
                 continue

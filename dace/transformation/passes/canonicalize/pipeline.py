@@ -1027,6 +1027,8 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             MergeGuards(),
             # An if/else of two same-range maps becomes one selecting map, its guard trivial for the lift below
             SelectBranchMaps(),
+            # A conditional whose neighbours fusion only now made maps moves into its maps for the next round
+            DistributeIfIntoMaps(),
             LiftTrivialIf(),
             NormalizeMapBody(),
             *(after() if after is not None else []),

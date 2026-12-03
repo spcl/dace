@@ -69,13 +69,25 @@ def branch_map(region: ControlFlowRegion) -> tuple[SDFGState, nodes.MapEntry] | 
     return (state, entry) if elementwise_body(state, entry) else None
 
 
+def beside(cb: ConditionalBlock) -> list[SDFGState]:
+    """The states beside ``cb`` and beside every conditional whose branch holds it: the innermost of nested
+    conditionals (velocity_tendencies' ``ddt_vn_cor_associated`` inside ``not ldeepatmo``) is alone in its branch, and
+    the maps its guarded maps fuse with sit beside the outermost."""
+    states: list[SDFGState] = []
+    block = cb
+    while True:
+        states.extend(st for st in block.parent_graph.nodes() if isinstance(st, SDFGState))
+        owner = block.parent_graph.parent_graph
+        if not isinstance(owner, ConditionalBlock):
+            return states
+        block = owner
+
+
 def fusion_partner(block: ConditionalBlock, rng, reads: set[str], writes: set[str]) -> bool:
-    """Whether a state of ``block``'s region holds a top-level map over ``rng`` (up to parameter names) that writes
-    one of ``reads`` or reads one of ``writes``: computing both branches pays when the merged map fuses, or when it
-    perfects a nest (:func:`perfects_nest`)."""
-    for st in block.parent_graph.nodes():
-        if not isinstance(st, SDFGState):
-            continue
+    """Whether a state beside ``block`` (:func:`beside`) holds a top-level map over ``rng`` (up to parameter names)
+    that writes one of ``reads`` or reads one of ``writes``: computing both branches pays when the merged map fuses, or
+    when it perfects a nest (:func:`perfects_nest`)."""
+    for st in beside(block):
         for n in st.nodes():
             if not isinstance(n, nodes.MapEntry) or st.entry_node(n) is not None or n.map.range != rng:
                 continue

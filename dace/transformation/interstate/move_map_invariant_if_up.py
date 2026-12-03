@@ -910,6 +910,20 @@ class MoveMapInvariantIfUp(ppl.Pass):
         for ns in [skipped.node(node_id) for node_id in conditionals]:
             # What a guard writes through an access node in the body reaches only the exit (``_equal_guards_at``)
             results = {e.dst for e in skipped.out_edges(ns) if isinstance(e.dst, AccessNode)}
+            # A guard that updates a body value in place (``t = init; if c: t = max(t, a[i])``) leaves it unchanged
+            # when skipped: the value it read goes to the exit in its place (velocity_tendencies' ``vcflmax``)
+            for out in [e for e in skipped.out_edges(ns) if isinstance(e.dst, MapExit)]:
+                kept = next(
+                    (
+                        e.src
+                        for e in skipped.in_edges(ns)
+                        if isinstance(e.src, AccessNode) and e.src.data == out.data.data and e.data.subset == out.data.subset
+                    ),
+                    None,
+                )
+                if kept is not None:
+                    skipped.add_edge(kept, None, out.dst, out.dst_conn, copy.deepcopy(out.data))
+                    skipped.remove_edge(out)
             for e in list(skipped.in_edges(ns)) + list(skipped.out_edges(ns)):
                 if e in skipped.edges():
                     skipped.remove_memlet_path(e)

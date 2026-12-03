@@ -66,6 +66,48 @@ def test_branch_arms_fuse_with_their_producer(deep: int, cor_associated: int):
 
 
 @dace.program
+def nested_arm_alone(
+    a: dace.float64[NB, K, NP],
+    b: dace.float64[NB, K, NP],
+    apc: dace.float64[NB, K, NP],
+    deep: dace.int64,
+    cor_associated: dace.int64,
+):
+    for jk in range(K):
+        zv1 = a[:, jk, :] * 2.0
+        clin = a[:, jk, :] + b[:, jk, :]
+        if deep == 0:
+            if cor_associated != 0:
+                apc[:, jk, :] = zv1 * clin
+            else:
+                apc[:, jk, :] = zv1 + clin
+        else:
+            apc[:, jk, :] = zv1 - clin
+
+
+@pytest.mark.parametrize("deep, cor_associated", list(itertools.product((0, 1), (0, 1))))
+def test_a_conditional_alone_in_its_branch_fuses_with_the_producer_beside_the_outer_one(deep: int, cor_associated: int):
+    """Reproducer (velocity_tendencies): ``if cor_associated`` is the whole ``deep == 0`` branch, so no map sat beside
+    it; it stayed a conditional, the outer one with it, and on the GPU each level launched every arm apart."""
+    sdfg = nested_arm_alone.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True)
+    level_sized = [
+        name
+        for sd in sdfg.all_sdfgs_recursive()
+        for name, desc in sd.arrays.items()
+        if desc.transient and NP in desc.free_symbols
+    ]
+    assert not level_sized, level_sized
+    rng = np.random.default_rng(10 + deep * 2 + cor_associated)
+    a, b = rng.random((2, 3, 5)), rng.random((2, 3, 5))
+    apc = np.zeros((2, 3, 5))
+    zv1, clin = a * 2.0, a + b
+    ref = (zv1 * clin if cor_associated else zv1 + clin) if deep == 0 else zv1 - clin
+    sdfg(a=a, b=b, apc=apc, deep=deep, cor_associated=cor_associated, NB=2, K=3, NP=5)
+    assert np.allclose(apc, ref)
+
+
+@dace.program
 def arm_writes_its_flag(a: dace.float64[K, NP], flag: dace.float64[NP], out: dace.float64[K, NP]):
     for jk in range(K):
         if flag[0] > 0.5:
@@ -92,3 +134,4 @@ if __name__ == "__main__":
     test_a_branch_writing_what_its_condition_reads_stays_a_conditional()
     for deep, cor_associated in itertools.product((0, 1), (0, 1)):
         test_branch_arms_fuse_with_their_producer(deep, cor_associated)
+        test_a_conditional_alone_in_its_branch_fuses_with_the_producer_beside_the_outer_one(deep, cor_associated)
