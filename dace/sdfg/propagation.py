@@ -1595,6 +1595,8 @@ def propagate_memlets_nested_sdfg(
     }
     visible |= parent_sdfg.constants.keys()
     visible.difference_update(sdfg.constants_prop)
+    # A symbol the nest assigns is its own, though the parent declares one of that name (a sequential copy of the loop)
+    owned = {name for edge in sdfg.all_interstate_edges() for name in edge.data.assignments} - visible
 
     # The nest's own interstate edges read too; a connector read only there would otherwise keep its outer memlet,
     # and one read in a state as well would lose these reads from it.
@@ -1655,7 +1657,7 @@ def propagate_memlets_nested_sdfg(
                                 border_memlet.dynamic = True
 
                 # A volume counted in a symbol assigned inside the nested SDFG means nothing out here
-                if any(str(s) not in outer_symbols for s in symbolic.symlist(border_memlet.volume)):
+                if any(str(s) not in outer_symbols or str(s) in owned for s in symbolic.symlist(border_memlet.volume)):
                     border_memlet.volume = (
                         border_memlet.subset.num_elements() if border_memlet.subset is not None else 0
                     )
