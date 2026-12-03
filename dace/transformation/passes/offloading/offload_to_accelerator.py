@@ -20,6 +20,7 @@ from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.memlet_utils import can_memlet_be_turned_into_a_map, memlet_to_map
 from dace.sdfg.narrowing import as_expr
 from dace.sdfg.propagation import propagate_memlet
@@ -1307,17 +1308,19 @@ class OffloadToAccelerator(ppl.Pass):
                 parts = [node for node in children if not isinstance(node, (nodes.MapExit, nodes.AccessNode))]
                 if not inner or len(parts) < 2:
                     continue
-                # Parts that hand data on pay a launch each, so one must gain a wide axis: an argmax over 16 columns
-                # would only become five row kernels
+                # Parts that hand data on pay a launch each, so it takes two wide maps walked one after the other on
+                # each thread (VT's clip count, mask and clip over jc): an argmax over 16 columns would only become five
+                # row kernels, and one wide reduction feeding scalar work (b[i] -= sum(A[i, :])) is one block per row
                 linked = any(isinstance(node, nodes.AccessNode) for node in children) or any(
                     edge.data.wcr is not None for edge in state.in_edges(state.exit_node(entry))
                 )
-                if linked and not self.holds_wide_map(state, entry, inner):
+                if linked and self.wide_maps(state, entry, inner) < 2:
                     continue
-                # An empty tasklet relaying order between parts is no part: fission would launch it as a kernel
-                if self.bypass_ordering_tasklets(state, children):
-                    changed = True
+                # An empty tasklet relaying order between parts is no part: fission would launch it as a kernel. Put
+                # back when fission declines, so a kernel left whole is left unchanged
+                bypassed = self.bypass_ordering_tasklets(state, children)
                 if not MapFission.can_be_applied_to(state.sdfg, map_entry=entry):
+                    self.restore_ordering_tasklets(state, bypassed)
                     continue
             parent, params = state.entry_node(entry), list(entry.map.params)
             if body is not None:
@@ -1371,18 +1374,21 @@ class OffloadToAccelerator(ppl.Pass):
         return body
 
     @staticmethod
-    def holds_wide_map(state: SDFGState, entry: nodes.MapEntry, inner: list[nodes.MapEntry]) -> bool:
-        """Whether one of the maps ``inner`` in the kernel ``entry`` spans more than a small extent."""
+    def wide_maps(state: SDFGState, entry: nodes.MapEntry, inner: list[nodes.MapEntry]) -> int:
+        """How many of the maps ``inner`` in the kernel ``entry`` span more than a small extent."""
         facts = SymbolResolver().facts_at(state, entry)
-        return any(
+        return sum(
             not all(is_small_extent(symbolic.pystr_to_symbolic(size), facts) for size in node.map.range.size())
             for node in inner
         )
 
     @staticmethod
-    def bypass_ordering_tasklets(state: SDFGState, children: list[nodes.Node]) -> bool:
+    def bypass_ordering_tasklets(
+        state: SDFGState, children: list[nodes.Node]
+    ) -> list[tuple[nodes.Tasklet, list[MultiConnectorEdge[Memlet]], list[MultiConnectorEdge[Memlet]]]]:
         """Replace each empty tasklet among ``children`` that only orders its neighbours (InlineSDFG's ``*_order``)
-        by ordering edges from its predecessors to its successors; whether any was."""
+        by ordering edges from its predecessors to its successors; per replaced tasklet, its edges and the edges
+        added in its place."""
         relays = [
             node
             for node in children
@@ -1393,13 +1399,31 @@ class OffloadToAccelerator(ppl.Pass):
             and state.in_degree(node) > 0
             and state.out_degree(node) > 0
         ]
+        bypassed = []
         for relay in relays:
-            for before in OrderedSet(edge.src for edge in state.in_edges(relay)):
-                for after in OrderedSet(edge.dst for edge in state.out_edges(relay)):
-                    if not any(edge.data.is_empty() for edge in state.edges_between(before, after)):
-                        state.add_nedge(before, after, Memlet())
+            removed = list(state.all_edges(relay))
+            added = [
+                state.add_nedge(before, after, Memlet())
+                for before in OrderedSet(edge.src for edge in state.in_edges(relay))
+                for after in OrderedSet(edge.dst for edge in state.out_edges(relay))
+                if not any(edge.data.is_empty() for edge in state.edges_between(before, after))
+            ]
             state.remove_node(relay)
-        return bool(relays)
+            bypassed.append((relay, removed, added))
+        return bypassed
+
+    @staticmethod
+    def restore_ordering_tasklets(
+        state: SDFGState,
+        bypassed: list[tuple[nodes.Tasklet, list[MultiConnectorEdge[Memlet]], list[MultiConnectorEdge[Memlet]]]],
+    ) -> None:
+        """Undo :meth:`bypass_ordering_tasklets`: drop the added ordering edges, put each tasklet and its edges back."""
+        for relay, removed, added in reversed(bypassed):
+            for edge in added:
+                state.remove_edge(edge)
+            state.add_node(relay)
+            for edge in removed:
+                state.add_edge(edge.src, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
 
     @staticmethod
     def inline_part_body(state: SDFGState, part: nodes.MapEntry) -> None:

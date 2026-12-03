@@ -154,8 +154,28 @@ def test_a_count_between_maps_split_into_kernels_computes_what_the_kernel_did():
     assert np.array_equal(expected["W"], np.where(W > 1.0, 0.5 * W, W)) and expected["peak"][0] == W.max()
 
 
+def test_an_ordering_tasklet_bypassed_for_a_declined_fission_is_put_back():
+    """Kernel fission bypasses InlineSDFG's empty ``*_order`` tasklets before MapFission decides; when it declines,
+    the state must be as before: the tasklet and its edges back, no ordering edge of its own left."""
+    sdfg = dace.SDFG("ordering_relay")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    state = sdfg.add_state("main", is_start_block=True)
+    a, b = state.add_access("A"), state.add_access("B")
+    relay = state.add_tasklet("x_order", {}, {}, "")
+    state.add_nedge(a, relay, dace.Memlet())
+    state.add_nedge(relay, b, dace.Memlet())
+    before = [(e.src, e.dst) for e in state.edges()]
+    bypassed = OffloadToAccelerator.bypass_ordering_tasklets(state, [a, relay, b])
+    assert relay not in state.nodes() and [(e.src, e.dst) for e in state.edges()] == [(a, b)]
+    OffloadToAccelerator.restore_ordering_tasklets(state, bypassed)
+    assert relay in state.nodes() and [(e.src, e.dst) for e in state.edges()] == before
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_sibling_maps_in_a_kernel_become_kernels_over_both_axes()
     test_sibling_maps_split_into_kernels_compute_what_the_fused_map_did()
     test_a_count_between_maps_in_a_kernel_splits_it_into_kernels_over_both_axes()
     test_a_count_between_maps_split_into_kernels_computes_what_the_kernel_did()
+    test_an_ordering_tasklet_bypassed_for_a_declined_fission_is_put_back()
