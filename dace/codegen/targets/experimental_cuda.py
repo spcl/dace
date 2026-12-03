@@ -59,6 +59,9 @@ if TYPE_CHECKING:
     from dace.codegen.targets.cpu import CPUCodeGen
     from dace.codegen.targets.framecode import DaCeCodeGenerator
 
+#: The stream parameter of a kernel wrapper
+KERNEL_STREAM_ARG = "gpu_stream"
+
 #: Lifetimes that allocate an array for the whole program rather than inside a state or scope.
 GLOBAL_LIFETIMES = (
     dtypes.AllocationLifetime.Global,
@@ -165,10 +168,9 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         # Streams are read off ``Node.gpu_stream_id``, so a deserialized SDFG needs no re-scheduling.
         self._num_gpu_streams = num_gpu_streams(sdfg)
 
-        if Config.get("compiler", "cuda", "auto_syncthreads_insertion"):
-            DefaultSharedMemorySync().apply_pass(sdfg, None)
-            # Its barriers come after the pipeline expanded the library nodes
-            sdfg.expand_library_nodes(recursive=True)
+        DefaultSharedMemorySync().apply_pass(sdfg, None)
+        # Its barriers come after the pipeline expanded the library nodes
+        sdfg.expand_library_nodes(recursive=True)
 
         if compute_pool_release(sdfg, self.pool_release):
             self.has_pool = True
@@ -434,12 +436,11 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             code, gdims = split_grid(grid_dims, block_dims)
             self._localcode.write(code, cfg, state_id, scope_entry)
         self._localcode.write(dynamic_shared_memory_request(kernel_name, dynsmem_size), cfg, state_id, scope_entry)
-        stream_var_name = Config.get("compiler", "cuda", "gpu_stream_name").split(",")[1]
         kargs = ", ".join(["(void *)&" + arg for arg in kernel_args_as_input])
         self._localcode.write(
             f"""
             void  *{kernel_name}_args[] = {{ {kargs} }};
-            gpuError_t __err = {self.backend}LaunchKernel((void*){kernel_name}, dim3({gdims}), dim3({bdims}), {kernel_name}_args, {sym2cpp(dynsmem_size)}, {stream_var_name});
+            gpuError_t __err = {self.backend}LaunchKernel((void*){kernel_name}, dim3({gdims}), dim3({bdims}), {kernel_name}_args, {sym2cpp(dynsmem_size)}, {KERNEL_STREAM_ARG});
             """,
             cfg,
             state_id,
@@ -1118,7 +1119,6 @@ class KernelSpec:
 
         # The kernel wrapper function runs on the host; its signature receives __state,
         # every kernel argument, and exactly one gpuStream_t handle.
-        gpustream_var_name = Config.get("compiler", "cuda", "gpu_stream_name").split(",")[1]
         # Resolve the descriptor from the memlet, not from ``e.src``: when the kernel map sits
         # inside a host-scheduled map the stream edge is routed through the enclosing MapEntry,
         # so ``e.src`` is that MapEntry rather than the gpu_streams AccessNode.
@@ -1146,7 +1146,7 @@ class KernelSpec:
         self.kernel_wrapper_args_typed: list[str] = (
             [f"{mangle_dace_state_struct_name(cudaCodeGen._global_sdfg)} *__state"]
             + args_typed
-            + [f"gpuStream_t {gpustream_var_name}"]
+            + [f"gpuStream_t {KERNEL_STREAM_ARG}"]
         )
 
         cudaCodeGen._in_device_code = restore_in_device_code

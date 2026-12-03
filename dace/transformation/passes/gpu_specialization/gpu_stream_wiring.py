@@ -24,8 +24,6 @@ class GPUStreamWiring(ppl.Pass):
     """Allocate ``gpu_streams``, wire the connectors and insert the strategy's sync tasklets."""
 
     def __init__(self, strategy: GPUStreamSchedulingStrategy):
-        if not isinstance(strategy, GPUStreamSchedulingStrategy):
-            raise TypeError(f"strategy must be a GPUStreamSchedulingStrategy, got {type(strategy).__name__}.")
         self._strategy = strategy
 
     def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
