@@ -35,7 +35,7 @@ env:
   HWLOC_COMPONENTS: -gl
 
 jobs:
-  # Three jobs of about 20 minutes each, in parallel: velocity and QE, CloudSC loop classes, CloudSC monolith
+  # Two jobs of about 20 minutes each, in parallel: velocity and QE, and CloudSC monolith
   fortran-e2e:
     if: "!contains(github.event.pull_request.labels.*.name, 'no-ci')"
     name: ${{ matrix.group }}
@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [ Velocity and QE, CloudSC loop classes, CloudSC monolith ]
+        group: [ Velocity and QE, CloudSC monolith ]
 
     steps:
     - uses: actions/checkout@v7
@@ -106,19 +106,6 @@ jobs:
         ulimit -s 65536 || true
         uv run pytest --tb=short --timeout_method thread --timeout=1800 -p no:cacheprovider -m "long" \
           tests/corpus/velocity/velocity_canonicalize_test.py
-    # CloudSC through dace-fortran, canonicalized and rendered as CPF: every loop classed, the per-column solve proven
-    # sequential, and the count of loops left unknown never rising. Here, not in dace-fortran's own CI: that one pins
-    # a DaCe main commit, which has no canonicalization or CPF.
-    - name: CloudSC loop classes
-      if: always() && matrix.group == 'CloudSC loop classes'
-      run: |
-        export NOSTATUSBAR=1
-        export DACE_cache=unique
-        export DACE_FORTRAN_ROOT="$PWD/dace-fortran"
-        export DACE_compiler_cpu_implementation=experimental_readable
-        ulimit -s 65536 || true
-        uv run pytest --tb=short --timeout_method thread --timeout=1800 -p no:cacheprovider -m "long" \
-          tests/corpus/cloudsc/cloudsc_fortran_kinds_test.py
     # QE newdxx_g through dace-fortran, canonicalized: structure only, nothing is run. No induction variable left, the
     # block and atom loops one parallel map reducing into deexx, every CPF loop proven parallel.
     - name: QE newdxx canonical form
@@ -141,15 +128,17 @@ jobs:
         export DACE_compiler_cpu_implementation=experimental_readable
         uv run pytest --tb=short --timeout_method thread --timeout=2400 -p no:cacheprovider -m "long" \
           tests/corpus/qe/qe_vexx_canon_test.py
-    # CloudSC monolith canonicalized and offloaded to the GPU, checked structurally (nothing compiles or runs): the
-    # loops left (level sweep, flux scan, column solve, species scans), one column kernel with a lane per column, and
-    # the host copies, all pinned.
+    # CloudSC monolith canonicalized, rendered as CPF and offloaded to the GPU, checked structurally (nothing compiles or
+    # runs): every loop classed with the column solve proven sequential, the loops left (level sweep, flux scan, column
+    # solve, species scans), one column kernel with a lane per column, and the host copies, all pinned. Here, not in
+    # dace-fortran's own CI: that one pins a DaCe main commit, which has no canonicalization or CPF.
     - name: CloudSC monolith structure
       if: always() && matrix.group == 'CloudSC monolith'
       run: |
         export NOSTATUSBAR=1
         export DACE_cache=unique
         export DACE_FORTRAN_ROOT="$PWD/dace-fortran"
+        export DACE_compiler_cpu_implementation=experimental_readable
         ulimit -s 65536 || true
         uv run pytest --tb=short --timeout_method thread --timeout=2400 -p no:cacheprovider -m "long" \
           tests/corpus/cloudsc/cloudsc_monolith_structure_test.py

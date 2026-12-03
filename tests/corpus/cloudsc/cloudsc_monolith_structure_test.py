@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""CloudSC monolith from Fortran, canonicalized and offloaded: the structure the pipeline leaves, checked and pinned.
+"""CloudSC monolith from Fortran, canonicalized, rendered as CPF and offloaded: the structure the pipeline leaves,
+checked and pinned.
 
 dace-fortran parses ECMWF's ``cloudsc.F90`` (``CLOUDSCOUTER`` driving ``CLOUDSC`` over the blocks), canonicalization
 specializes ``nclv = 5``, and the GPU offload plus its finalization run it as a kernel. Structural only: nothing is
@@ -8,12 +9,18 @@ the column loops are maps. After the offload one kernel runs the whole column ph
 columns and a lane per column (nproma), the level loops in step on every lane; the host copies in scalars once, at
 the start.
 
+The CPF rendering of the canonical form classes every loop (it raises on one without a class). The per-column 5x5
+solve -- the LU pivots over ``zqlhs`` and the forward and backward substitutions over ``zqxn`` -- is a genuine
+recurrence and must read ``sequential`` with a proof. ``UNKNOWN_BOUND`` is the number of loops still ``unknown``: a
+change may lower it, never raise it. One build serves both checks: the rendering reads a copy, the offload the original.
+
 The counts are pinned: a change to one is a change in what the pipeline does, to be explained in the commit.
 
 Needs a dace-fortran checkout in ``DACE_FORTRAN_ROOT`` with dace-fortran installed over this DaCe; the
 ``dace-fortran`` workflow provides both.
 """
 
+import copy
 import os
 import re
 from collections import Counter
@@ -23,6 +30,7 @@ import pytest
 
 import dace
 from dace import dtypes, symbolic
+from dace.codegen.cpf import render
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis.loop_analysis import get_init_assignment, get_loop_end
@@ -51,6 +59,13 @@ LOOPS = Counter(
     }
 )
 
+#: Loops left ``unknown`` in the rendering's header (measured 2026-11-25): may go down, never up. All four are unproven
+#: loops over a small extent (j17, l19, k, k#3), which the CPF comments report as unknown, not sequential.
+UNKNOWN_BOUND = 4
+#: Loops of CloudSC's per-column 5x5 solve proven sequential, per array: the four substitution loops over ``zqxn``
+#: and the LU pivot loop over ``zqlhs``.
+SOLVE_PROOFS = {"zqxn": 4, "zqlhs": 1}
+
 #: The loops left in the kernel after the offload: the level sweep and the flux scan. ShortLoopUnroll unrolls every
 #: short loop of the solve (the substitutions, the LU pivots, the evaporation, the species scans).
 KERNEL_LOOPS = Counter({("jk", "klev - scal_ncldtop + 1"): 1, ("jk", "klev"): 1})
@@ -72,6 +87,11 @@ def cloudsc_source() -> Path:
     root = Path(os.environ.get("DACE_FORTRAN_ROOT", ""))
     assert (root / "dace_fortran").is_dir(), "DACE_FORTRAN_ROOT must name a dace-fortran checkout"
     return root / "tests" / "cloudsc" / "full" / "cloudsc.F90"
+
+
+def header_loops(code: str, kind: str) -> dict[str, str]:
+    """``{loop: reason}`` for every ``kind`` loop the rendering's summary header lists."""
+    return dict(re.findall(rf"^//   {kind}: ([^,\n]+), (.*)$", code, re.MULTILINE))
 
 
 def loop_shape(loop: LoopRegion) -> tuple[str, str]:
@@ -109,7 +129,7 @@ def host_copies(sdfg: dace.SDFG) -> dict[str, int]:
     return found
 
 
-def test_cloudsc_monolith_canonicalizes_to_few_loops_and_offloads_to_one_column_kernel():
+def test_cloudsc_monolith_canonicalizes_classes_every_loop_and_offloads_to_one_column_kernel():
     import dace_fortran  # Optional: only the dace-fortran workflow installs it
 
     sdfg = dace_fortran.build_sdfg(cloudsc_source().read_text(), entry="cloudscouter", name="cloudsc_structure")
@@ -126,6 +146,16 @@ def test_cloudsc_monolith_canonicalizes_to_few_loops_and_offloads_to_one_column_
     ]
     (sweep,) = [loop for loop in loops if loop_shape(loop) == ("jk", "klev - scal_ncldtop + 1")]
     assert column_maps(sweep) == SWEEP_COLUMN_MAPS
+
+    # Every loop classed, the column solve proven sequential, the unknown loops capped
+    code = render(copy.deepcopy(sdfg), language="c").code
+    sequential = header_loops(code, "sequential").values()
+    proofs = {
+        name: sum(reason.startswith(f"proven dependence on {name}[") for reason in sequential) for name in SOLVE_PROOFS
+    }
+    assert proofs == SOLVE_PROOFS, sequential
+    unknown = header_loops(code, "unknown")
+    assert len(unknown) <= UNKNOWN_BOUND, unknown
 
     offload_to_gpu(sdfg)
     finalize_for_target(sdfg, "gpu")
@@ -156,4 +186,4 @@ def test_cloudsc_monolith_canonicalizes_to_few_loops_and_offloads_to_one_column_
 
 
 if __name__ == "__main__":
-    test_cloudsc_monolith_canonicalizes_to_few_loops_and_offloads_to_one_column_kernel()
+    test_cloudsc_monolith_canonicalizes_classes_every_loop_and_offloads_to_one_column_kernel()
