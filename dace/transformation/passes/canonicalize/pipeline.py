@@ -70,6 +70,7 @@ from dace.transformation.passes.canonicalize.fuse_consecutive_loops import FuseC
 from dace.transformation.passes.canonicalize.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
+from dace.transformation.passes.canonicalize.hoist_element_seed import HoistElementSeed
 from dace.transformation.passes.canonicalize.hoist_iv_updates import HoistInductionVariableUpdates
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
 from dace.transformation.passes.canonicalize.in_bounds_facts import DeclareInBoundsExtents, declare_in_bounds_extents
@@ -1158,6 +1159,8 @@ def finish() -> Stages:
         (FINISH, MergeDuplicateReads()),
         # A reduction staged in a scalar and copied to one element writes that element (velocity's vcflmax[jb])
         (FINISH, ForwardScalarToElement()),
+        # The constant such an element starts from is one fill over the blocks, not a store between their kernels
+        (FINISH, HoistElementSeed()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
     ]
     return s
