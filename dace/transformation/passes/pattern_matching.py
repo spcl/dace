@@ -317,11 +317,12 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
             try:
                 sdfg.validate()
             except InvalidSDFGError as err:
-                # Names the last applied transformation; its matched nodes may be gone
+                # `match` is the last applied transformation. `print_match()` needs the control flow region
+                #  it belongs to, not this pass.
                 assert match is not None
                 tcfg = sdfg.cfg_list[match.cfg_id]
                 raise InvalidSDFGError(
-                    f"Validation failed after applying {type(match).__name__} in {tcfg.label}.", sdfg, None
+                    f"Validation failed after applying {match.print_match(tcfg)}.", sdfg, match.state_id
                 ) from err
 
         return applied_transformations
