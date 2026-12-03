@@ -771,28 +771,35 @@ def _smt_classify_read_write_pair(
     step,
     read_state: SDFGState | None = None,
     facts: Any = None,
+    write_guard: sp.Basic | None = None,
+    private: tuple[str, ...] = (),
 ) -> str | None:
     """SMT fallback classification for a single read/write pair, under the loop's ``facts`` when given.
 
     Returns ``'none'``, ``'RAW'``, ``'WAR'``, or ``None`` (inconclusive).  Only
-    handles one-dimensional point subsets; multi-dimensional or non-point
-    subsets are left inconclusive so the existing conservative fallback applies.
+    handles point subsets of equal rank; non-point subsets are left inconclusive so the
+    existing conservative fallback applies. ``write_guard`` is the branch condition the write
+    runs under; ``private`` are the symbols each iteration sets on its own (inner loop counters),
+    which each side of the query chooses independently.
     """
     if not smt_dependence.has_z3():
         return None
     read_nd = list(read_subset.ndrange())
     write_nd = list(write_subset.ndrange())
-    if len(read_nd) != 1 or len(write_nd) != 1:
+    if not read_nd or len(read_nd) != len(write_nd):
         return None
     if any(rb != re_ for rb, re_, _ in read_nd) or any(rb != re_ for rb, re_, _ in write_nd):
         return None
     try:
-        read_expr = symbolic.pystr_to_symbolic(str(read_nd[0][0]))
-        write_expr = symbolic.pystr_to_symbolic(str(write_nd[0][0]))
+        read_expr = tuple(symbolic.pystr_to_symbolic(str(rb)) for rb, _, _ in read_nd)
+        write_expr = tuple(symbolic.pystr_to_symbolic(str(wb)) for wb, _, _ in write_nd)
         if facts is not None:
-            read_expr, write_expr = facts.expand(read_expr), facts.expand(write_expr)
+            read_expr = tuple(facts.expand(e) for e in read_expr)
+            write_expr = tuple(facts.expand(e) for e in write_expr)
     except Exception:
         return None
+    if len(read_expr) == 1:
+        read_expr, write_expr = read_expr[0], write_expr[0]
     read_guard = None
     if read_state is not None:
         conds = smt_dependence.collect_enclosing_conditions(read_state)
@@ -808,6 +815,8 @@ def _smt_classify_read_write_pair(
             step=symbolic.pystr_to_symbolic(str(step)),
             read_guard=read_guard,
             facts=facts,
+            write_guard=write_guard,
+            private=private,
         )
     except Exception:
         return None
@@ -3043,6 +3052,8 @@ class LoopLift:
             _, write_set = facts.read_write
 
         write_memlets: dict[str, list[memlet.Memlet]] = defaultdict(list)
+        # The branch condition each plain write runs under, by ``id`` of its memlet in ``write_memlets``
+        write_guards: dict[int, sp.Basic] = {}
         rmw_writes, rmw_reads, _ = rmw_edges(loop_states, self.assume_wcr & other_access_nodes)
 
         itersym = symbolic.pystr_to_symbolic(itervar)
@@ -3144,11 +3155,13 @@ class LoopLift:
                                     writes=[e.data.get_dst_subset(e, state) if exact is None else exact],
                                 )
 
-                            write_memlets[dn.data].append(
+                            written = (
                                 destination_memlet(e, state, dn, closed_forms)
                                 if exact is None
                                 else memlet.Memlet(data=dn.data, subset=in_closed_form(exact, closed_forms))
                             )
+                            write_memlets[dn.data].append(written)
+                            write_guards[id(written)] = write_guard(state, self.loop, itersym, set())
 
         # Carried-read check: for every array also written, each in-loop READ subset must be
         # loop-invariant (no itersym) or match the writes' ``a*i+b``. A read at a DIFFERENT iter
@@ -3286,6 +3299,7 @@ class LoopLift:
                                 memlet_in_closed_form(e.data, closed_forms),
                                 src_subset,
                                 varying,
+                                write_guards,
                             ):
                                 if facts is not None:
                                     facts.refusal_witness = ("read", data)
@@ -3432,6 +3446,7 @@ class LoopLift:
         mmlt: memlet.Memlet,
         src_subset: subsets.Range,
         varying: set[str],
+        write_guards: dict[int, sp.Basic] | None = None,
     ):
         from dace.sdfg.propagation import align_memlet, propagate_subset
 
@@ -3527,7 +3542,16 @@ class LoopLift:
             if smt_dependence.has_z3():
                 with canon_stats.timed("z3", self.loop):
                     classification = _smt_classify_read_write_pair(
-                        read, write, itervar, start, end, step, state, self.solver_facts
+                        read,
+                        write,
+                        itervar,
+                        start,
+                        end,
+                        step,
+                        state,
+                        self.solver_facts,
+                        None if write_guards is None else write_guards.get(id(candidate)),
+                        tuple(sorted(varying - {itervar})),
                     )
                 if classification == "none":
                     self.used_solver = True

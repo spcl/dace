@@ -373,7 +373,7 @@ def map_accesses(state: SDFGState, entry: nodes.MapEntry) -> list[tuple[str, sbs
     found = []
     scope = state.scope_subgraph(entry)
     params = OrderedSet(entry.map.params)
-    bound = {}  # nested SDFG -> containers its connector memlets already bind per iteration
+    bound = {}  # nested SDFG -> (container, written) its connector memlets already bind per iteration
     for e in scope.edges():
         if e.data.is_empty():
             continue
@@ -385,7 +385,8 @@ def map_accesses(state: SDFGState, entry: nodes.MapEntry) -> list[tuple[str, sbs
             dims = [(b, x) for b, x, _ in at.data.subset.ndrange() if (names_of(b) | names_of(x)) & params]
             if not dims or not all(same_value(b, x) for b, x in dims):
                 continue
-            bound.setdefault(nested, OrderedSet()).add(at.data.data)
+            # Per direction: a point write connector says nothing of the reads behind a coarse read connector
+            bound.setdefault(nested, OrderedSet()).add((at.data.data, src is nested))
         if is_view_binding(state, e):
             continue  # binds the view to its container and accesses no data
         if isinstance(e.src, nodes.AccessNode) and isinstance(state.sdfg.arrays[e.src.data], dt.View):
@@ -400,7 +401,9 @@ def map_accesses(state: SDFGState, entry: nodes.MapEntry) -> list[tuple[str, sbs
         if isinstance(node, nodes.NestedSDFG):
             skip = bound.get(node, OrderedSet())
             found.extend(
-                access for access in nested_accesses(state, node, lambda name: name, {}) if access[0] not in skip
+                access
+                for access in nested_accesses(state, node, lambda name: name, {})
+                if (access[0], access[2]) not in skip
             )
     return found
 
