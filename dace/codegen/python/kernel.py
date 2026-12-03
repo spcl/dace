@@ -641,6 +641,25 @@ def indexes_register_tile(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -
     return False
 
 
+def indexed_at_run_time(sdfg: SDFG, name: str) -> bool:
+    """Whether a memlet of ``sdfg`` or of a nested SDFG reaches ``name`` by a symbol no map binds, such as a hash slot
+    a loop computes: a register takes constant or map parameter indices only."""
+    params = {
+        p for state in sdfg.states() for n in state.nodes() if isinstance(n, nodes.MapEntry) for p in n.map.params
+    }
+    for state in sdfg.states():
+        for edge in state.edges():
+            if edge.data.is_empty() or edge.data.data != name:
+                continue
+            if any(str(s) not in params for s in edge.data.subset.free_symbols):
+                return True
+            inner = edge.dst if isinstance(edge.dst, nodes.NestedSDFG) else edge.src
+            conn = edge.dst_conn if inner is edge.dst else edge.src_conn
+            if isinstance(inner, nodes.NestedSDFG) and conn is not None and indexed_at_run_time(inner.sdfg, conn):
+                return True
+    return False
+
+
 def register_element(name: str, desc: data.Data, indices: list, unrolled: dict[str, int]) -> str:
     """The scalar that holds one element of the register ``name`` of several: every index is a constant once the
     parameters of the unrolled maps take their values."""
@@ -755,8 +774,15 @@ class KernelAccesses(ast.NodeTransformer):
     def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
         # A DSL ternary takes one type on both sides: a literal side takes the type of an element on the other
         dtype = self.element_type(node)
+        loads = any(isinstance(n, ast.Subscript) for n in ast.walk(node))
         self.generic_visit(node)
         if dtype is None:
+            # A literal against a computed value (``0 if s + 1 == n else s + 1``): a select, which evaluates both pure
+            # arms, promotes the literal as a ternary does not
+            if not loads and isinstance(node.body, ast.Constant) != isinstance(node.orelse, ast.Constant):
+                return ast.Call(
+                    ast.parse(self.dialect["where"], mode="eval").body, [node.test, node.body, node.orelse], []
+                )
             return node
         if isinstance(node.body, ast.Constant):
             node.body = ast.parse(self.dialect.cast(ast.unparse(node.body), dtype), mode="eval").body

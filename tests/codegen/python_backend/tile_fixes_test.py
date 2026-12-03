@@ -412,6 +412,49 @@ def test_a_row_reduction_into_a_global_row_sum_stores_its_one_value():
     assert np.allclose(got.get(), expected, rtol=1e-12, atol=1e-12)
 
 
+@dace.program
+def distinct_per_row(indptr: dace.int64[R + 1], cols: dace.int64[N], out: dace.int64[R]):
+    for r in range(R):
+        table = np.empty((64,), dtype=np.int64)
+        for t in range(64):
+            table[t] = -1
+        distinct = 0
+        for k in range(indptr[r], indptr[r + 1]):
+            col = cols[k]
+            slot = col * 7 % 64
+            probing = 1
+            while probing == 1:
+                held = table[slot]
+                if held == col:
+                    probing = 0
+                elif held == -1:
+                    table[slot] = col
+                    distinct = distinct + 1
+                    probing = 0
+                else:
+                    slot = slot + 1
+                    if slot == 64:
+                        slot = 0
+        out[r] = distinct
+
+
+def test_a_buffer_indexed_by_a_run_time_slot_is_moved_out_of_its_tile_kernel():
+    """spgemm_hash: each row's hash table has a constant size, so the backend kept it in registers, but its probe
+    reaches it at a slot the loop computes, which no register tile can be indexed by; it refused "a kernel indexes the
+    register tile 'table' by slot_0, not a constant". The table now gets one global slice per row."""
+    import cupy
+
+    rng = np.random.default_rng(5)
+    indptr = np.array([0, 5, 5, 17, 40], np.int64)
+    cols = rng.integers(0, 50, indptr[-1]).astype(np.int64)
+    expected = np.array([len(np.unique(cols[indptr[r] : indptr[r + 1]])) for r in range(4)], np.int64)
+    out = cupy.zeros(4, np.int64)
+    with triton_backend():
+        program = tile_program_sdfg(distinct_per_row).compile()
+        program(indptr=cupy.asarray(indptr), cols=cupy.asarray(cols), out=out, R=4, N=int(indptr[-1]))
+    assert np.array_equal(out.get(), expected)
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -427,3 +470,4 @@ if __name__ == "__main__":
     test_a_reversed_read_of_a_moved_buffer_steps_along_its_own_dim()
     test_a_logical_and_into_a_boolean_is_decided_by_any_false_lane()
     test_a_row_reduction_into_a_global_row_sum_stores_its_one_value()
+    test_a_buffer_indexed_by_a_run_time_slot_is_moved_out_of_its_tile_kernel()

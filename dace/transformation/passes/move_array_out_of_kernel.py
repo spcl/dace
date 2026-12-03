@@ -1033,12 +1033,12 @@ class MoveArrayOutOfKernel(ppl.Pass):
         if candidates:
             # Avoid import loop
             from dace.codegen.python.dialects.cuda_tile_cpp import is_tile_kernel
-            from dace.codegen.python.kernel import KERNEL_STORAGES, holds_tile_ops
+            from dace.codegen.python.kernel import KERNEL_STORAGES, holds_tile_ops, indexed_at_run_time
 
             python_backend = Config.get("compiler", "backend") == "python"
             # A CUDA Tile block owns one whole tile, not one slice per ordinary GPU thread. A tile kernel of the Python
             # backend owns its tiles and buffers the same way, but takes any other array from outside: one of a size
-            # known only at run time too.
+            # known only at run time, or one indexed by a run-time value, which a register cannot be, too.
             candidates = [
                 (name, desc, owner, kernels)
                 for name, desc, owner, kernels in candidates
@@ -1047,6 +1047,7 @@ class MoveArrayOutOfKernel(ppl.Pass):
                     python_backend
                     and desc.storage in KERNEL_STORAGES
                     and not symbolic.issymbolic(desc.total_size, owner.constants)
+                    and not indexed_at_run_time(owner, name)
                     and any(holds_tile_ops(state.sdfg, state, entry) for entry, state in kernels)
                 )
             ]
@@ -1061,7 +1062,10 @@ class MoveArrayOutOfKernel(ppl.Pass):
         handled = 0
         moved: OrderedSet = OrderedSet()
         for name, desc, owner, kernels in candidates:
-            if name not in accumulated and fits_registers(desc, array_limit(owner, self.register_limit)):
+            registers = fits_registers(desc, array_limit(owner, self.register_limit))
+            if registers and python_backend and indexed_at_run_time(owner, name):
+                registers = False
+            if name not in accumulated and registers:
                 desc.storage = dtypes.StorageType.Register
                 handled += 1
                 continue
