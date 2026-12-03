@@ -29,13 +29,10 @@ HostMapSpec = bool | list[str | nodes.MapEntry] | None
 def body_extents_depend_on_entry(entry: nodes.MapEntry, scope_children: dict) -> bool:
     """An inner map whose extent mentions one of ``entry``'s own parameters.
 
-    Keeping such a map on the host is not a trade-off, it is broken: the extent has to reach the
-    launch configuration, where an outer parameter is not in scope. npbench correlation's
-    ``symmetrize_col(j: _[i + 1:M])`` emits ``dim3(((M - __i) - 1), 1, 1)`` and nvcc rejects the
-    program outright. So this refuses a map even when the caller named it.
-
-    The ICON shape this rule exists beside is unaffected: an ``nblks`` map over ``nproma``/``nlev``
-    bodies has extents that do not mention the block index.
+    Such a map kept on the host launches a different, mostly smaller kernel per iteration (polybench
+    cholesky), so the derived (``auto``) host maps refuse it. A map the caller named is kept anyway:
+    the launch reads the outer parameter as a kernel argument, and ICON's block maps over
+    ``nblks`` narrow their first and last block's ``nproma`` range by the block index.
     """
     params = OrderedSet(entry.map.params)
     for node in scope_children.get(entry, ()):
@@ -83,8 +80,7 @@ def is_host_map(
     """``entry`` belongs on the host, so the maps under it become the kernels.
 
     A map the caller NAMED is a host map whatever the structure looks like -- a caller who names a
-    map has looked at the kernel and these rules have not -- except where the lowering could not be
-    emitted at all (:func:`body_extents_depend_on_entry`). A map a pass made ``Sequential`` before the
+    map has looked at the kernel and these rules have not. A map a pass made ``Sequential`` before the
     offload, around maps, is named the same way: a host loop, the maps inside it the kernels (ICON's
     ``jb`` over its small number of blocks).
 
@@ -97,9 +93,6 @@ def is_host_map(
         or entry.map.label in pinned_labels
         or (entry.map.schedule == dtypes.ScheduleType.Sequential and holds_maps(state, entry))
     )
-    if named or auto:
-        if body_extents_depend_on_entry(entry, scope_children):
-            return False
     if named:
         return True
     # A callback is host code whatever the shape around it: a Python callback needs the interpreter,
@@ -108,7 +101,7 @@ def is_host_map(
     # preference, and no default behaviour depends on offloading one.
     if sdfg is not None and helpers.scope_holds_callback(state, entry, scope_children, sdfg, callback_names):
         return True
-    if not auto:
+    if not auto or body_extents_depend_on_entry(entry, scope_children):
         return False
     return only_launches(state, entry, scope_children)
 

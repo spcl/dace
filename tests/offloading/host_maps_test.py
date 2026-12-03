@@ -652,3 +652,46 @@ def test_a_table_only_a_host_maps_body_reads_on_the_host_stays_in_host_memory():
     assert body.arrays["end"].storage == dace.StorageType.Default
     assert not any(isinstance(n, nodes.AccessNode) for n in head.nodes()), "no per-block copy of end"
     assert map_schedules(sdfg) == {"blocks": dace.ScheduleType.Sequential, "scale_map": dace.ScheduleType.GPU_Device}
+
+
+def blocks_with_partial_ends() -> dace.SDFG:
+    """ICON's block loop: the first and last block cover part of ``nproma``, so the lane map's extent names the block
+    index (velocity tendencies' ``rot_vertex`` after canonicalization)."""
+    sdfg = dace.SDFG("blocks_with_partial_ends")
+    sdfg.add_array("A", [NB, NPROMA], dace.float64)
+    state = sdfg.add_state()
+    blocks, blocks_exit = state.add_map("blocks", {"jb": "0:NB"})
+    lanes, lanes_exit = state.add_map("lanes", {"jc": "(1 if jb == 0 else 0):(NPROMA - 1 if jb == NB - 1 else NPROMA)"})
+    tasklet = state.add_tasklet("fill", {}, {"a"}, "a = 100 * jb + jc")
+    state.add_nedge(blocks, lanes, dace.Memlet())
+    state.add_nedge(lanes, tasklet, dace.Memlet())
+    state.add_memlet_path(
+        tasklet, lanes_exit, blocks_exit, state.add_write("A"), src_conn="a", memlet=dace.Memlet("A[jb, jc]")
+    )
+    return sdfg
+
+
+def test_a_named_host_map_whose_lane_extents_name_the_block_launches_them():
+    """Named, the block map is the host loop and its lanes the kernel; it was made the kernel, its lanes a loop."""
+    sdfg = blocks_with_partial_ends()
+    OffloadToAccelerator(host_maps=["blocks"]).apply_pass(sdfg, {})
+    sdfg.validate()
+    assert map_schedules(sdfg) == {"blocks": dace.ScheduleType.Sequential, "lanes": dace.ScheduleType.GPU_Device}
+
+
+def test_auto_keeps_a_block_map_whose_lane_extents_name_the_block_as_the_kernel():
+    """Derived host maps still refuse it: a launch per iteration of a shrinking kernel (cholesky) is a loss."""
+    sdfg = blocks_with_partial_ends()
+    OffloadToAccelerator(host_maps=True).apply_pass(sdfg, {})
+    assert map_schedules(sdfg) == {"blocks": dace.ScheduleType.GPU_Device, "lanes": dace.ScheduleType.Sequential}
+
+
+@pytest.mark.gpu
+def test_a_named_host_map_whose_lane_extents_name_the_block_computes_what_the_host_computes():
+    expected, got = np.zeros((3, 8)), np.zeros((3, 8))
+    blocks_with_partial_ends()(A=expected, NB=3, NPROMA=8)
+    sdfg = blocks_with_partial_ends()
+    OffloadToAccelerator(host_maps=["blocks"]).apply_pass(sdfg, {})
+    sdfg(A=got, NB=3, NPROMA=8)
+    assert np.array_equal(got, expected)
+    assert (expected[0, 0], expected[0, 1], expected[1, 7], expected[2, 7]) == (0.0, 1.0, 107.0, 0.0)
