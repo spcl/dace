@@ -1,20 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Experimental "readable" CPU code generator (``compiler.cpu.implementation = experimental_readable``).
+Experimental readable CPU code generator (``compiler.cpu.implementation = experimental_readable``).
 
-Subclasses :class:`~dace.codegen.targets.cpu.CPUCodeGen` and changes only how tasklets and array
-accesses are emitted: array accesses go through a generated ``<array>_idx(...)`` index function
-(the offset arithmetic appears once per array); tasklets whose connectors were inlined by
-``InlineTaskletConnectors`` access arrays directly (no copy-in/out temporaries); and transients that
-only store literals are SDFG constants (``PromoteConstantTransients``), emitted as ``constexpr``.
-Both passes run before codegen in ``dace.codegen.codegen.generate_code``. The GPU generator emits
-device tasklets through the shared CPU instance, so these changes also apply inside ``__global__``
-kernels.
+Tasklets whose connectors ``InlineTaskletConnectors`` inlined access arrays directly, through one
+``<array>_idx(...)`` index function per array. GPU kernels emit their tasklets through this generator too.
 """
 
 import ast
 import re
-from typing import Optional
 
 import numpy
 from pygments.lexers import CppLexer
@@ -27,44 +20,29 @@ from dace.codegen.codeobject import CODE_ANNOTATION
 from dace.codegen.common import sym2cpp
 from dace.codegen.dispatcher import DefinedType
 from dace.codegen.targets import cpp
-from dace.codegen.targets.cpu import (
-    CPUCodeGen,
-)
+from dace.codegen.targets.cpu import CPUCodeGen
 from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import rname
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg.replace import tokenize_cpp
 from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion
 from dace.sdfg.utils import dynamic_map_inputs
 from dace.utils import find_new_name
 
-# Qualifier for the generated ``<array>_idx`` and symbolic ``<array>_size`` helpers: host+device
-# callable, inlined, usable in constant expressions.
+# Host+device callable helpers usable in constant expressions; a constant size folds with ``consteval``
 INDEX_FUNCTION_QUALIFIER = "static DACE_HDFI constexpr"
-# Qualifier for a CONSTANT ``<array>_size`` helper: ``consteval`` forces the fixed extent to fold at
-# compile time (a C++20 keyword, so size_qualifier falls back to ``constexpr`` before C++20).
 SIZE_CONSTEVAL_QUALIFIER = "static DACE_HDFI consteval"
-# Identifier tokens of a code string. Used where a name has to be found in code that has no AST here
-# (a C++ tasklet body, a library node's code property): over-matching costs a refusal, missing a
-# token costs a miscompile, so the tokenizer is deliberately the crude one.
-IDENTIFIER_TOKENS = re.compile(r"[A-Za-z_]\w*")
-# Punctuation a C++ declarator may carry between its type and its name (``double *p``, ``T &r``,
-# ``std::vector<double> v``). _declared_identifiers looks THROUGH these when deciding whether the
-# token before an identifier introduced it, so the same tokens used as operators (``a * b``,
-# ``a > b``) read as declarations too -- the safe direction, see that method.
+# Declarator punctuation declared_identifiers looks through (``double *p``, ``std::vector<double> v``)
 DECLARATOR_TOKENS = frozenset({"*", "&", ">"})
-# Preprocessor lines :func:`deduplicate_includes` reasons about.
 INCLUDE_LINE = re.compile(r"^\s*#\s*include\s")
 PREPROCESSOR_IF = re.compile(r"^\s*#\s*if")
 PREPROCESSOR_ENDIF = re.compile(r"^\s*#\s*endif")
 
 
 def counter_init_assigns_only(loop: LoopRegion) -> bool:
-    """Whether ``loop``'s init statement is exactly ``<loop_variable> = <expr>``, the one shape a
-    declared-in-place counter can be spelled as (``T i = <expr>``). Any other init (a tuple target, a
-    compound statement, an augmented assignment, or one that initialises a DIFFERENT name) has no such
-    spelling, so the counter keeps its hoisted declaration."""
+    """Whether ``loop``'s init statement is exactly ``<loop_variable> = <expr>``."""
     code = loop.init_statement.code
     if not isinstance(code, list) or len(code) != 1:
         return False
@@ -78,15 +56,9 @@ def counter_init_assigns_only(loop: LoopRegion) -> bool:
 
 
 def counter_used_outside_loop(name: str, loop: LoopRegion, sdfg: SDFG) -> bool:
-    """Whether ``name`` is read or written anywhere outside ``loop``. Declaring the counter in the
-    loop's own ``for``-init clause scopes it to the loop, so its value stops being observable after the
-    loop closes -- exactly what a use outside would need. DaCe permits such a use (a LoopRegion leaks
-    its counter's final value to subsequent blocks), so this must be checked, not assumed.
+    """Whether ``name`` is used outside ``loop``: a LoopRegion leaks its counter's final value.
 
-    Every block of the SDFG is enumerated individually, hence a REGION is asked only for the symbols it
-    uses on itself (``with_contents=False`` -- its condition / init / update); its contents arrive as
-    their own blocks. A state must be asked WITH contents: ``SDFGState.used_symbols(with_contents=False)``
-    returns the empty set, which would silently hide every real use.
+    Regions are asked without contents (those come as their own blocks), states with them.
     """
     inside = {id(loop)} | {id(block) for block in loop.all_control_flow_blocks()}
     for block in sdfg.all_control_flow_blocks():
@@ -109,10 +81,7 @@ def counter_used_outside_loop(name: str, loop: LoopRegion, sdfg: SDFG) -> bool:
 
 
 def loop_local_counter_ctype(name: str, dtype: dtypes.typeclass, sdfg: SDFG) -> str | None:
-    """C++ type to declare a LoopRegion counter INSIDE its ``for``-init clause in the readable
-    generator, or ``None`` to keep the hoisted declaration. The counter must be owned by exactly one
-    non-inverted LoopRegion whose init is a plain assignment, and must not be read outside that loop.
-    """
+    """C++ type to declare a counter in its ``for``-init clause, or ``None`` to keep it hoisted."""
     owners = [
         cfr
         for cfr in sdfg.all_control_flow_regions()
@@ -123,34 +92,21 @@ def loop_local_counter_ctype(name: str, dtype: dtypes.typeclass, sdfg: SDFG) -> 
     loop = owners[0]
     if loop.inverted or not counter_init_assigns_only(loop) or counter_used_outside_loop(name, loop, sdfg):
         return None
-    # Instrumentation conditions (e.g. data-instrument ``i == 0``) are emitted around access-node
-    # uses that may be outside the loop body, so the counter must stay in function scope.
     if loop_variable_in_instrument_conditions(loop, name):
         return None
     return dtype.ctype
 
 
 def loop_variable_in_instrument_conditions(loop: LoopRegion, name: str) -> bool:
-    """Return True if ``name`` may be referenced by instrumentation code emitted outside ``loop``.
-
-    Data-instrumentation conditions and state-level symbol dumps are emitted around state
-    boundaries; the loop variable is not in scope before the ``for``-init clause, so any such
-    reference forces a hoisted declaration.
-    """
+    """Whether instrumentation code emitted outside ``loop`` may reference ``name``."""
     sdfg = loop.sdfg
     name_re = re.compile(r"\b" + re.escape(name) + r"\b")
-
-    # Access-node instrumentation conditions anywhere in the SDFG may reference the loop variable.
-    for node, _state in sdfg.all_nodes_recursive():
+    for node, parent in sdfg.all_nodes_recursive():
         if not isinstance(node, nodes.AccessNode):
             continue
         cond = node.instrument_condition
         if isinstance(cond, CodeBlock) and cond.as_string and name_re.search(cond.as_string):
             return True
-
-    # State-level symbol instrumentation dumps every symbol in state.defined_symbols(); if the loop
-    # variable is among them the dump is emitted at the top of the state, which can be before the
-    # ``for``-init clause that declares it.
     for state in sdfg.states():
         sym_instr = state.symbol_instrument
         if sym_instr != dtypes.DataInstrumentationType.No_Instrumentation and name in state.defined_symbols():
@@ -162,8 +118,7 @@ def loop_variable_in_instrument_conditions(loop: LoopRegion, name: str) -> bool:
 
 
 def size_qualifier(is_constant: bool) -> str:
-    """Qualifier for an ``<array>_size`` helper: ``consteval`` for a constant extent under C++20+
-    (folds it at compile time), else ``constexpr`` (the same qualifier as the index functions)."""
+    """``consteval`` for a constant ``<array>_size`` under C++20, else ``constexpr``."""
     if not is_constant:
         return INDEX_FUNCTION_QUALIFIER
     standard = int(str(Config.get("compiler", "cpp_standard")).strip())
@@ -171,47 +126,21 @@ def size_qualifier(is_constant: bool) -> str:
 
 
 def format_index_access(ptrname: str, fnname: str, indices: list[str], extra: list[str]) -> str:
-    """C++ ``ptr[fn(idx.., extra..)]`` access through a registered ``<array>_idx`` index function."""
     call_args = [sym2cpp(symbolic.pystr_to_symbolic(ix)) for ix in indices] + list(extra)
     return "%s[%s(%s)]" % (ptrname, fnname, ", ".join(call_args))
 
 
 def parenthesized_ptr(expr: str) -> str:
-    """A base-pointer expression safe to substitute for a connector name in a tasklet body.
-
-    The expression replaces the connector TEXTUALLY, so the body decides how it is used -- and a
-    library body such as ``Scan``'s writes ``<conn>[_i]``. An offset pointer ``a + 1`` then reads as
-    ``a + 1[_i]``, which C++ parses as ``a + (1[_i])`` and rejects with ``invalid types 'int[int]'
-    for array subscript``. Wrapping binds the base first; the same parentheses are equally correct
-    where the body dereferences it or passes it on. A bare name needs none."""
+    """Parenthesizes a pointer expression spliced for a connector, so ``<conn>[i]`` binds the base."""
     return expr if expr.isidentifier() else f"({expr})"
 
 
 def index_expr_nodes(slicenode: ast.AST) -> list[ast.AST]:
-    """The per-dimension index AST expressions of a subscript's slice (a tuple's elements, else the
-    single expression)."""
-    node = slicenode
-    if isinstance(node, ast.Index):  # py<3.9 compatibility
-        node = node.value
-    if isinstance(node, ast.Tuple):
-        return list(node.elts)
-    return [node]
+    return list(slicenode.elts) if isinstance(slicenode, ast.Tuple) else [slicenode]
 
 
 def deduplicate_includes(code: str) -> str:
-    """Drop repeated ``#include`` lines from assembled global code, keeping the FIRST of each.
-
-    A translation unit's global code is written by streams that cannot see one another -- the file
-    header (target/environment headers, then every SDFG's ``global_code``) and one write per tasklet
-    ``code_global`` (``cpp.unparse_tasklet``) -- so a header named by two writers arrives twice. This
-    is the one point that sees all of them.
-
-    Only repeats OUTSIDE preprocessor conditionals go: an include under ``#if`` is picked by the
-    branch it sits in, so it is neither dropped nor counted as the first occurrence. Lines compare
-    without the per-node ``////__DACE`` annotation that makes identical includes textually differ.
-    Non-include lines are untouched and first-occurrence order is kept -- config-dependent headers
-    need it.
-    """
+    """Drops repeated ``#include`` lines outside preprocessor conditionals, keeping the first of each."""
     seen: set[str] = set()
     depth = 0
     kept: list[str] = []
@@ -229,47 +158,26 @@ def deduplicate_includes(code: str) -> str:
     return "\n".join(kept)
 
 
-# NOTE: not registered with the target registry -- it is selected explicitly by
-# ``dace.codegen.codegen.generate_code`` when ``compiler.cpu.implementation`` is
-# ``experimental_readable``. Registering it would cause double instantiation.
+# Not registered as a target: ``codegen.lower_and_generate_code`` selects it explicitly
 class ExperimentalCPUCodeGen(CPUCodeGen):
-    """Human-readable CPU/GPU-kernel code generator (see module docstring)."""
-
     def __init__(self, frame, sdfg):
         super().__init__(frame, sdfg)
-        # Helper name -> full C++ definition (deduplicated), for the ``<array>_idx`` index
-        # functions and the ``<array>_size`` allocation-extent helpers respectively.
-        self._index_functions: dict[str, str] = {}
-        self._size_functions: dict[str, str] = {}
-        # id(function_stream) -> helper names already flushed to THAT stream. Dedup is per stream
-        # (= per output file), so an array used on both the host (.cpp) and a device kernel (.cu)
-        # gets its definition in each file. Index and size helpers share the set (names never
-        # collide: ``A_idx`` vs ``A_size``).
-        self._emitted_functions: dict[int, set[str]] = {}
-        # (base-name, signature) -> emitted function name, so one shape reuses a function while
-        # two same-named arrays of different shape (e.g. a connector-derived ``_out`` that is 1-D
-        # in one inlined SDFG and 2-D in another) get distinct helpers, not a colliding name with
-        # wrong arity / strides. A plain name collision is disambiguated against _index_functions /
-        # _size_functions (the emitted-name sets), so no separate name->sig maps are kept.
-        self._index_sig_to_name: dict[tuple, str] = {}
-        self._size_sig_to_name: dict[tuple, str] = {}
-        # Container, symbol and constant names of the whole program, built on the first helper registration.
-        self._program_sdfg = sdfg
-        self._program_names: set[str] | None = None
-        # Per-tasklet cache of identifiers appearing in the (rewritten) body.
-        self._body_identifiers: dict[int, set[str]] = {}
-        # Per-native-tasklet cache of identifiers the C++ body DECLARES (see _declared_identifiers).
-        self._body_declarations: dict[int, set[str]] = {}
-        # Per-native-tasklet cache: id(node) -> {connector_name: cpp_access}. An entry means the
-        # connector is accessed directly (scalar index / base pointer) instead of via a copy-in/out.
-        self._cpp_inline: dict[int, dict[str, str]] = {}
-        # Writing tasklet -> (scalar name, C++ type) for declarations fused into brace-free writes.
+        # Helper name -> C++ definition, for ``<array>_idx`` and ``<array>_size`` helpers
+        self.index_functions: dict[str, str] = {}
+        self.size_functions: dict[str, str] = {}
+        # Output file key -> helper names already written to it
+        self.emitted_functions: dict[int, set[str]] = {}
+        # (base name, signature) -> helper name, so same-named arrays of different shape get distinct helpers
+        self.helper_names: dict[tuple, str] = {}
+        self.program_sdfg = sdfg
+        self.program_names: set[str] | None = None
+        self.body_declarations: dict[int, set[str]] = {}
+        # id(C++ tasklet) -> {connector: inlined access}
+        self.cpp_inline: dict[int, dict[str, str]] = {}
+        # id(writing tasklet) -> (scalar name, C++ type), for definitions fused into the write
         self.const_scalar_definitions: dict[int, tuple[str, str]] = {}
 
     def emit_interstate_variable_declaration(self, name, dtype, callsite_stream, sdfg):
-        """LoopRegion counters are declared inside their own ``for``-init clause in the readable
-        generator (``for (T i = ...)``); only non-loop interstate symbols keep the hoisted declaration.
-        """
         local_ctype = loop_local_counter_ctype(name, dtype, sdfg)
         if local_ctype is not None:
             self._frame.loop_local_counters[(sdfg.cfg_id, name)] = local_ctype
@@ -278,119 +186,59 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         super().emit_interstate_variable_declaration(name, dtype, callsite_stream, sdfg)
 
     def get_generated_codeobjects(self):
-        # A split-nest / external translation unit assembles its global code the way the frame does --
-        # a re-emitted file header plus one write per tasklet ``code_global`` -- so a header named by
-        # two tasklets of the same nest arrives twice. The frame's own file is deduplicated where it
-        # is assembled (framecode.py, generate_code).
         objects = super().get_generated_codeobjects()
         for obj in objects:
             obj.code = deduplicate_includes(obj.code)
         return objects
 
-    # -- map scope ------------------------------------------------------------
-
     def map_scope_needs_brace(self, sdfg, state_dfg, node: nodes.MapEntry) -> bool:
-        """Drop the map's encapsulating C scope when it would bound nothing.
-
-        The base generator always emits ``{ ... }`` around a map. With connector-free tasklets
-        there is usually nothing declared into it -- the loops already scope their bodies and the
-        map's scope-lifetime transients are allocated inside the innermost loop -- so the braces
-        only add nesting. Keep the scope for every construct that does declare into it.
-        """
-        if dynamic_map_inputs(state_dfg, node):  # emit memlet_definition declarations
-            return True
-        if node.map.schedule == dtypes.ScheduleType.CPU_Persistent:  # declares the thread id
-            return True
-        if node.map.instrument != dtypes.InstrumentationType.No_Instrumentation:  # declares timers
-            return True
-        return False
-
-    # -- tasklet lowering hooks ------------------------------------------------
+        # Dynamic map inputs, a persistent thread id and timers are declared ahead of the loops
+        return bool(
+            dynamic_map_inputs(state_dfg, node)
+            or node.map.schedule == dtypes.ScheduleType.CPU_Persistent
+            or node.map.instrument != dtypes.InstrumentationType.No_Instrumentation
+        )
 
     def make_keyword_remover(self, sdfg, memlets):
         return ReadableKeywordRemover(sdfg, memlets, sdfg.constants, self)
 
-    def _connector_needs_copy(self, node, conn) -> bool:
-        # Only tasklets are rewritten. NestedSDFGs and other code nodes always
-        # keep their connectors (function arguments).
+    def connector_needs_copy(self, node: nodes.CodeNode, conn: str) -> bool:
         if not isinstance(node, nodes.Tasklet):
             return True
-        # CPP (C++/library) tasklets: a connector needs a copy only if it was NOT
-        # inlined into the body as a direct access / base pointer. The inline map
-        # is computed in _generate_Tasklet before the base generator runs.
         if node.language == dtypes.Language.CPP:
-            return conn not in self._cpp_inline.get(id(node), {})
-        # Other non-Python tasklets (MLIR, OpenCL, ...) are emitted verbatim and
-        # keep their classic connector copy-in/out -- only CPP bodies are rewritten.
+            return conn not in self.cpp_inline.get(id(node), {})
         if node.language != dtypes.Language.Python:
             return True
-        # Python tasklets: a connector needs a copy-in/out only if the (rewritten)
-        # body still refers to it. InlineTaskletConnectors rewrites inlined
-        # connectors out of the body, so their names no longer appear.
-        return conn in self._used_identifiers(node)
-
-    def _used_identifiers(self, node) -> set[str]:
-        key = id(node)
-        cached = self._body_identifiers.get(key)
-        if cached is not None:
-            return cached
-        code = node.code.as_string if node.code else ""
-        if node.language == dtypes.Language.Python:
-            # ``as_string`` unparses the tasklet's already-parsed AST, so it is always valid Python.
-            ids = {n.id for n in ast.walk(ast.parse(code)) if isinstance(n, ast.Name)}
-        else:
-            ids = set(IDENTIFIER_TOKENS.findall(code))
-        self._body_identifiers[key] = ids
-        return ids
+        # InlineTaskletConnectors rewrote inlined connectors out of the body
+        return any(isinstance(n, ast.Name) and n.id == conn for stmt in node.code.code for n in ast.walk(stmt))
 
     def _generate_Tasklet(self, sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream, codegen=None):
-        # For CPP (C++/library) tasklets -- the only non-Python bodies
-        # rewrite_cpp_tasklet_body rewrites -- compute which connectors can be
-        # inlined (direct access / base pointer) BEFORE lowering, so the
-        # copy-in/out logic in the base generator -- which calls
-        # _connector_needs_copy -- skips those connectors.
+        # Before the base generator asks connector_needs_copy
         if isinstance(node, nodes.Tasklet) and node.language == dtypes.Language.CPP:
             state_dfg = cfg.nodes()[state_id]
-            self._cpp_inline[id(node)] = self._compute_cpp_inline(sdfg, state_dfg, node)
+            self.cpp_inline[id(node)] = self.compute_cpp_inline(sdfg, state_dfg, node)
         super()._generate_Tasklet(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream, codegen)
-        # Flush any index / size helpers registered while lowering this tasklet body.
-        self._flush_generated_functions(function_stream, cfg, state_id, node)
+        self.flush_generated_functions(function_stream, cfg, state_id, node)
 
     def _generate_AITasklet(self, sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream, codegen=None):
-        # The classic layout keeps the markers AI diagnostics attribute errors by; its body still indexes
-        # through ``<array>_idx`` helpers, so they are flushed the same way.
         super()._generate_AITasklet(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream, codegen)
-        self._flush_generated_functions(function_stream, cfg, state_id, node)
-
-    # -- readable tasklet body: single line, no separator noise ----------------
+        self.flush_generated_functions(function_stream, cfg, state_id, node)
 
     def tasklet_body_comment(self, node) -> str:
-        # No ``// Tasklet code (label)`` banner: each emitted tasklet line already
-        # carries a trailing ``// <label>`` (see emit_tasklet_body_block).
         return ""
 
     def tasklet_body_open_marker(self, node) -> str:
-        # No visual separators; the body reads directly as C++.
         return ""
 
     def tasklet_body_close_marker(self, node) -> str:
         return ""
 
     def emit_tasklet_body_block(self, callsite_stream, cfg, state_id, node, inner_body, postamble, has_locals) -> None:
-        # A connector-free, single-statement tasklet collapses onto one brace-free
-        # line: ``C[C_idx(i, j)] = A[A_idx(i, j)] + B[B_idx(i, j)];  // <label>``.
-        # Anything with copy-in/out temporaries, code->code locals, or a multi-
-        # statement / native body keeps its own ``{ ... }`` scope (a bare local
-        # declaration would otherwise leak into the enclosing map body).
+        # A connector-free single assignment is one brace-free line; anything else keeps its scope
         definition = self.const_scalar_definitions.pop(id(node), None)
-        if not has_locals and self._single_statement_body(node):
-            # unparse_tasklet already baked a ``////__DACE:...`` provenance tag into
-            # the statement line; strip it so the ``// <label>`` comment lands
-            # *before* the tag (clean_code removes from the first tag to end-of-line,
-            # and the stream re-appends a fresh tag after the whole line). The
-            # trailing newline is required, else the ``//`` comment would swallow
-            # whatever token the caller writes next (e.g. the map's closing brace).
-            line = re.sub(r"[ \t]*////__(DACE:|CODEGEN;).*", "", inner_body).strip()
+        if not has_locals and self.single_statement_body(node):
+            # The label comment goes before the stream's annotation and ends the line
+            line = CODE_ANNOTATION.sub("", inner_body).strip()
             if line:
                 if definition is not None:
                     name, ctype = definition
@@ -408,149 +256,86 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         callsite_stream.write(postamble)
         callsite_stream.write("}", cfg, state_id, node)
 
-    def _single_statement_body(self, node) -> bool:
-        """True if ``node`` is a Python tasklet whose body is exactly one assignment (so, once its
-        connectors are inlined, it is a single array-store statement with no local to keep in scope)."""
+    def single_statement_body(self, node) -> bool:
         if not isinstance(node, nodes.Tasklet) or node.language != dtypes.Language.Python:
             return False
-        stmts = node.code.code  # a Python CodeBlock always holds a parsed statement list
-        if isinstance(stmts, str):
-            stmts = ast.parse(stmts).body
+        stmts = node.code.code
         return len(stmts) == 1 and isinstance(stmts[0], (ast.Assign, ast.AugAssign))
 
-    # -- native (C++/library) tasklet connector inlining -----------------------
-
     def rewrite_cpp_tasklet_body(self, node, sdfg, state_dfg) -> str:
-        """
-        Returns the C++ body of a native tasklet with every inlinable connector
-        replaced by a direct array / base-pointer access. The body is tokenized
-        with the pygments C++ lexer so that only identifier tokens are rewritten;
-        connector names appearing inside string / char literals or comments are
-        left untouched (they are not ``Token.Name`` tokens).
-        """
+        """The C++ body with inlined connectors replaced; lexed, so literals and comments stay."""
         body = node.code.as_string
-        # _generate_Tasklet always fills _cpp_inline for a CPP tasklet before the base generator
-        # reaches this hook, so read it (empty map -> nothing to inline, emit the body verbatim).
-        inline = self._cpp_inline.get(id(node)) or {}
+        inline = self.cpp_inline.get(id(node))
         if not inline:
             return body
-        out: list[str] = []
-        for tok_type, value in CppLexer().get_tokens(body):
-            if tok_type in Token.Name and value in inline:
-                out.append(inline[value])
-            else:
-                out.append(value)
-        return "".join(out)
+        return "".join(
+            inline[value] if tok_type in Token.Name and value in inline else value
+            for tok_type, value in CppLexer().get_tokens(body)
+        )
 
-    def _compute_cpp_inline(self, sdfg, state_dfg, node) -> dict[str, str]:
-        """
-        For a native (C++/library) tasklet, returns ``{connector_name: cpp_access}``
-        for every connector that can be safely inlined -- a scalar connector as a
-        direct ``<array>_idx(...)`` access, a pointer / whole-subset connector as a
-        base-pointer expression. Connectors that must keep the classic connector
-        copy (WCR, stream/view/reference data, or a conflicting inout name) are
-        omitted from the map.
-        """
-        # A body that is (or contains) a preprocessor-directive line cannot have its connectors
-        # inlined. ``ExpandReduceOpenMP`` is exactly this shape: a
-        # ``#pragma omp parallel for reduction(op:_out[0])`` loop whose body is
-        # ``_out[0] = op(_out[0], _in[..])``. Two things break: (a) the pygments C++ lexer folds a
-        # ``#pragma`` line into a single preprocessor token, so a connector named inside the clause is
-        # NOT a rewritable ``Token.Name`` -- it survives verbatim and references an undeclared name;
-        # and (b) a pointer-base inline (``&x`` for a scalar sink) textually substituted into the
-        # existing ``_out[0]`` subscript mis-parses as ``&x[0]`` (== ``&(x[0])``, subscripting the
-        # scalar). Keep the classic connector copy-in/out for the whole tasklet (as legacy does).
+    def compute_cpp_inline(self, sdfg, state_dfg, node) -> dict[str, str]:
+        """``{connector: C++ access}`` for each connector of a C++ tasklet that can be inlined."""
+        # The lexer folds a directive (``#pragma omp ... reduction(+:_out[0])``) into one token: keep the copies
         if re.search(r"(?m)^[ \t]*#", node.code.as_string):
             return {}
         in_map: dict[str, str] = {}
         out_map: dict[str, str] = {}
-        in_edges: dict[str, object] = {}
-        out_edges: dict[str, object] = {}
+        in_edges = {}
+        out_edges = {}
         for edge in state_dfg.in_edges(node):
-            access = self._cpp_connector_access(sdfg, state_dfg, node, edge, is_output=False)
+            access = self.cpp_connector_access(sdfg, state_dfg, node, edge, is_output=False)
             if access is not None:
                 in_map[edge.dst_conn] = access
                 in_edges[edge.dst_conn] = edge
         for edge in state_dfg.out_edges(node):
-            access = self._cpp_connector_access(sdfg, state_dfg, node, edge, is_output=True)
+            access = self.cpp_connector_access(sdfg, state_dfg, node, edge, is_output=True)
             if access is not None:
                 out_map[edge.src_conn] = access
                 out_edges[edge.src_conn] = edge
 
-        # A connector name shared by an in- and an out-edge (inout) can be inlined
-        # only if both sides resolve to the SAME access string; otherwise a single
-        # identifier in the body cannot stand for two different things -> keep the
-        # classic connector for both sides. (Mirrors InlineTaskletConnectors.)
+        # An in/out connector is inlined only if both sides resolve to the same access
         inout = set(node.in_connectors) & set(node.out_connectors)
         inline: dict[str, str] = {}
         for name in dict.fromkeys((*in_map, *out_map)):
             if name in inout:
                 if name in in_map and name in out_map and in_map[name] == out_map[name]:
                     inline[name] = in_map[name]
-                # else: keep the connector for both sides
             else:
                 inline[name] = in_map.get(name, out_map.get(name))
 
-        self._drop_captured_inlines(node, inline)
+        self.drop_captured_inlines(node, inline)
 
-        # Inlining an edge skips its copy dispatch (see _connector_needs_copy),
-        # which is also what registers the edge's copy target as "used" -- and
-        # thereby generates that target's file-level setup (e.g. the CUDA
-        # context/stream code objects a host-side cudaMemcpy/cudaMemset needs).
-        # Preserve that side effect so the codegen invariant `used_targets ==
-        # statically-discovered targets` still holds and the setup is emitted.
+        # The skipped copy dispatch is what marks its target as used (e.g. CUDA setup for a cudaMemcpy)
         for name in inline:
             if name in in_edges:
-                self._register_inlined_copy_target(sdfg, state_dfg, node, in_edges[name], is_output=False)
+                self.register_inlined_copy_target(sdfg, state_dfg, node, in_edges[name], is_output=False)
             if name in out_edges:
-                self._register_inlined_copy_target(sdfg, state_dfg, node, out_edges[name], is_output=True)
+                self.register_inlined_copy_target(sdfg, state_dfg, node, out_edges[name], is_output=True)
         return inline
 
-    def _drop_captured_inlines(self, node, inline: dict[str, str]) -> None:
-        """
-        Removes from ``inline`` every connector whose access text would be CAPTURED by the tasklet
-        body, i.e. whose access text names an identifier the body DECLARES as a local.
+    def drop_captured_inlines(self, node, inline: dict[str, str]) -> None:
+        """Drops each connector whose access names a local the body declares (``tblis_tensor A``).
 
-        The access text is spliced into a raw C++ body that this generator does not parse, so it lands
-        inside whatever scope the body declares. If the body declares that identifier (``tblis_tensor
-        A, B, C;`` in the TBLIS ``TensorDot`` expansion, with the contracted array also named ``A``),
-        the inlined name binds to the body's local instead of the array -- a wrong program, not a
-        compile error, whenever the local happens to have a compatible type.
-
-        Only a *declaration* shadows. A body that merely READS a name the access text also names is
-        reading the very same variable -- the enclosing map parameter in ``arr[arr_idx(i)]`` spliced
-        into ``_out = (i < 2) ? 0.0 : _inp;`` is the loop's own ``i`` -- so refusing on any occurrence
-        would refuse almost every scalar connector under a map.
-
-        Connectors that stay inlined vanish from the body, so they cannot capture anything; dropping
-        one puts its name back into the body, hence the fixpoint.
+        Dropping one puts its name back into the body, hence the fixpoint.
         """
         if not inline:
             return
-        declared = self._declared_identifiers(node)
+        declared = self.declared_identifiers(node)
         while True:
             occupied = declared - set(inline)
-            captured = [c for c, access in inline.items() if not occupied.isdisjoint(IDENTIFIER_TOKENS.findall(access))]
+            captured = [c for c, access in inline.items() if not occupied.isdisjoint(tokenize_cpp.findall(access))]
             if not captured:
                 return
             for conn in captured:
                 del inline[conn]
 
-    def _declared_identifiers(self, node) -> set[str]:
-        """
-        Names the C++ tasklet body declares as its own, over-approximated from the pygments token
-        stream: an identifier is taken as declared when the previous significant token is a keyword
-        (``int``, ``auto``, ``const``, ...) or another identifier (a user type -- ``tblis_tensor A``),
-        or when it continues that declarator's comma list (``, B, C``). ``DECLARATOR_TOKENS`` are
-        skipped over rather than ended on, so ``double *p`` and ``std::vector<double> v`` still read
-        as declarations of ``p`` and ``v``.
+    def declared_identifiers(self, node) -> set[str]:
+        """Names the C++ body declares: an identifier after a keyword, an identifier, or a declarator comma.
 
-        C++ cannot be disambiguated without a parser, so ``a * b`` and ``a > b`` also read as
-        declarations. Erring towards "declared" only costs a refusal (the classic connector
-        copy-in/out, always correct); missing a declaration costs a miscompile.
+        Over-approximates (``a * b`` reads as a declaration): a false positive only keeps a copy.
         """
         key = id(node)
-        cached = self._body_declarations.get(key)
+        cached = self.body_declarations.get(key)
         if cached is not None:
             return cached
         declared: set[str] = set()
@@ -572,14 +357,10 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             elif value != ",":
                 in_declarator_list = False
             previous = (token_type, value)
-        self._body_declarations[key] = declared
+        self.body_declarations[key] = declared
         return declared
 
-    def _register_inlined_copy_target(self, sdfg, state_dfg, node, edge, is_output: bool) -> None:
-        """
-        Marks the copy target of an inlined connector's ``edge`` as used, mirroring
-        the ``used_targets`` side effect of the copy dispatch that inlining skips.
-        """
+    def register_inlined_copy_target(self, sdfg, state_dfg, node, edge, is_output: bool) -> None:
         if is_output:
             src_node, dst_node = node, state_dfg.memlet_path(edge)[-1].dst
         else:
@@ -588,45 +369,23 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if target is not None:
             self._dispatcher.used_targets.add(target)
 
-    def _cpp_connector_access(self, sdfg, state_dfg, node, edge, is_output: bool) -> str | None:
-        """
-        C++ access string for one native-tasklet connector, or None if it must
-        keep the classic connector copy. Only ``memlet`` attributes are read
-        (never mutated), honouring the deep-copy discipline.
-        """
+    def cpp_connector_access(self, sdfg, state_dfg, node, edge, is_output: bool) -> str | None:
+        """C++ access for one C++-tasklet connector, or None to keep its copy."""
         conn = edge.src_conn if is_output else edge.dst_conn
         memlet = edge.data
-        if not conn:
+        if not conn or memlet.data not in sdfg.arrays or memlet.wcr is not None:
             return None
-        if memlet.data is None or memlet.data not in sdfg.arrays:
-            return None
-        # Only inline accesses to a real AccessNode (data in memory), never a
-        # tasklet<->tasklet (code->code) register connector.
         path = state_dfg.memlet_path(edge)
-        far = path[-1].dst if is_output else path[0].src
-        if not isinstance(far, nodes.AccessNode):
+        if not isinstance(path[-1].dst if is_output else path[0].src, nodes.AccessNode):
             return None
         desc = sdfg.arrays[memlet.data]
-        # Only plain arrays / scalars in memory. Never streams, references (a
-        # reference-set edge targets a Reference descriptor), nor container arrays
-        # / structures whose element addressing is not the plain flat index
-        # (mirrors InlineTaskletConnectors and PromoteConstantTransients). An ArrayView IS a
-        # plain-flat pointer into its source, so it routes through the same
-        # <array>_idx path (``V[V_idx(...)]``, built from the view's own strides).
-        if isinstance(desc, (dt.Stream, dt.Reference, dt.ContainerArray, dt.Structure)):
-            return None
-        if not isinstance(desc, (dt.Array, dt.Scalar)):
-            return None
-        # WCR outputs must go through the atomic write_and_resolve path.
-        if memlet.wcr is not None:
+        # Plain flat-indexed data only (views included)
+        if isinstance(desc, (dt.Reference, dt.ContainerArray)) or not isinstance(desc, (dt.Array, dt.Scalar)):
             return None
         subset = memlet.subset
-        if subset is None:
-            return None
         conntype = node.out_connectors[conn] if is_output else node.in_connectors[conn]
 
-        # Pointer / whole-subset connector (a library-call argument): the access is
-        # the BASE POINTER to the subset start, not a single element.
+        # A pointer connector is the base pointer of the subset
         if isinstance(conntype, dtypes.pointer) or subset.num_elements() != 1:
             ptrname = self.ptr(memlet.data, desc, sdfg)
             try:
@@ -635,16 +394,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 defined_type = None
             if defined_type is not None:
                 return parenthesized_ptr(cpp.cpp_ptr_expr(sdfg, memlet, defined_type, codegen=self))
-            # Fallback: base pointer + offset to the subset start.
             offset = cpp.cpp_offset_expr(desc, subset)
             return ptrname if offset == "0" else parenthesized_ptr("%s + %s" % (ptrname, offset))
 
-        # Scalar connector (single element): a direct indexed access through the
-        # generated <array>_idx function -- mirrors ReadableKeywordRemover._bare_access.
-        indices = [str(rb) for (rb, _re, _rs) in subset.ranges]
+        indices = [str(rng[0]) for rng in subset.ranges]
         info = self.array_index_access(sdfg, desc, memlet.data)
         if info is None:
-            # A by-value scalar -> plain C++ name.
             return self.ptr(memlet.data, desc, sdfg)
         ptrname, fnname, ndim, extra = info
         if len(indices) != ndim:
@@ -652,11 +407,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         return format_index_access(ptrname, fnname, indices, extra)
 
     def const_scalar_writer(self, sdfg, dfg, node, nodedesc, declaration_stream, allocation_stream):
-        """Return the tasklet whose brace-free write can define this scalar, or ``None``.
-
-        One non-WCR write and only direct tasklet neighbors in one state and scope make the definition
-        dominate every use and keep it visible to them. Other shapes retain the eager declaration.
-        """
+        """The tasklet whose single write, in one state and scope with only tasklet neighbors, defines the scalar."""
         if type(nodedesc) is not dt.Scalar or "." in node.data:
             return None
         if (
@@ -736,52 +487,22 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             if not self._dispatcher.defined_vars.has(name):
                 self.const_scalar_definitions[id(writer)] = (name, nodedesc.dtype.ctype)
                 self._dispatcher.defined_vars.add(name, DefinedType.Scalar, nodedesc.dtype.ctype)
-        # heap_alloc_stmt (invoked inside super) may have registered an
-        # <array>_size() helper for the allocation count; flush it to the function
-        # stream, mirroring the _idx flush in _generate_Tasklet.
-        self._flush_generated_functions(function_stream, cfg, state_id, node)
+        # heap_alloc_stmt may have registered an ``<array>_size`` helper
+        self.flush_generated_functions(function_stream, cfg, state_id, node)
 
     def fused_heap_declarator(
         self, sdfg, name: str, nodedesc: dt.Data, arrsize, declared: bool, declaration_stream, allocation_stream
     ) -> str | None:
-        """Declarator fusing ``T *p;`` + ``p = new T[...];`` into one ``T* __restrict__ p = new
-        T[...];`` definition, or None to keep the classic split pair.
+        """``T* __restrict__ p`` when declaration and allocation share one scope.
 
-        DaCe deliberately routes the declaration and the allocation to two streams so a transient's
-        DECLARATION can be hoisted to an outer scope while its ALLOCATION stays in an inner one.
-        Fusing is a purely textual merge of two writes, so it is sound only when both land in the
-        same scope with nothing in between. Both of these must hold:
-
-        * ``not declared`` -- otherwise ``declare_array`` already emitted ``T *p = nullptr;`` in an
-          enclosing scope (a transient whose size depends on a non-free symbol) and registered it in
-          ``declared_arrays``; a fused definition would declare a SECOND, inner ``p`` that shadows it,
-          so every access outside this scope would see the still-null outer pointer.
-        * ``declaration_stream is allocation_stream`` -- the dispatcher (``dispatch_allocate``) hands
-          out two different streams for the Persistent and External lifetimes, where the pointer
-          really lives in the state struct: the declaration goes to a throwaway stream and the
-          allocation to ``__dace_init``. Fusing there would emit a local definition into
-          ``__dace_init`` that shadows the state-struct member, so the program would read an
-          unallocated member. For every other lifetime the dispatcher passes ONE stream for both
-          (``declaration_stream = callsite_stream``) and the base writes the declaration immediately
-          before the allocation, so merging them changes nothing but the text.
-
-        Registration is untouched: the caller still runs ``define_var(...)`` after this, so
-        ``defined_vars`` (and ``declared_arrays``, which only ``declare_array`` populates) resolve
-        later accesses exactly as before.
+        Not when already declared in an outer scope, nor for state-struct pointers (Persistent/External
+        lifetimes get two streams): a fused definition would shadow them.
         """
         if declared or declaration_stream is not allocation_stream:
             return None
         return self.array_pointer_declarator(name, nodedesc)
 
     def array_pointer_declarator(self, name: str, nodedesc: dt.Data) -> str:
-        """``T* __restrict__ name`` for a heap-allocated array pointer.
-
-        ``__restrict__`` is dropped for a ``may_alias`` descriptor -- the same condition
-        ``Array.as_arg`` and ``CPUCodeGen.generate_nsdfg_arguments`` already use to decide the
-        qualifier on kernel/nested-SDFG arguments. ``may_alias`` marks an array that is deliberately
-        reachable through a second pointer in the same function, so promising no-alias for it would
-        be a miscompile rather than a readability win.
-        """
         restrict = "" if nodedesc.may_alias else "__restrict__ "
         return "%s* %s%s" % (nodedesc.dtype.ctype, restrict, name)
 
@@ -791,234 +512,157 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         ctype: str,
         arrsize: str,
         alignment: int = 0,
-        sdfg: Optional["SDFG"] = None,
+        sdfg: SDFG | None = None,
         nodedesc: dt.Data | None = None,
         data_name: str | None = None,
     ) -> str:
-        # The base aligned ``operator new[]``, with the count through an ``<array>_size`` helper when one
-        # is worthwhile (_register_size_function).
         count = arrsize
         if sdfg is not None and nodedesc is not None and data_name is not None:
-            registered = self._register_size_function(data_name, nodedesc)
+            registered = self.register_size_function(data_name, nodedesc)
             if registered is not None:
                 fnname, call_args = registered
                 count = "%s(%s)" % (fnname, ", ".join(call_args))
         return super().heap_alloc_stmt(alloc_name, ctype, count, alignment, sdfg, nodedesc, data_name)
 
-    def _flush_generated_functions(self, function_stream, cfg, state_id, node) -> None:
-        # Emit each helper once per output file, not once per function stream. Host code is owned by
-        # this generator; a delegating GPU generator owns its device file and all streams within it.
+    def flush_generated_functions(self, function_stream, cfg, state_id, node) -> None:
+        # Once per output file: a delegating GPU generator owns the device file
         file_key = id(self) if self.calling_codegen is self else id(self.calling_codegen)
-        emitted = self._emitted_functions.setdefault(file_key, set())
-        for registry in (self._index_functions, self._size_functions):
+        emitted = self.emitted_functions.setdefault(file_key, set())
+        for registry in (self.index_functions, self.size_functions):
             for name, defn in registry.items():
                 if name in emitted:
                     continue
                 function_stream.write(defn + "\n", cfg, state_id, node)
                 emitted.add(name)
 
-    # -- readable array indexing ----------------------------------------------
-
     def array_index_access(self, sdfg, desc, data_name: str):
-        """Registers (once) the ``<array>_idx`` index function for ``data_name`` and returns
-        ``(ptrname, fnname, ndim, extra_syms)``, or None if the access is a plain by-value scalar."""
+        """``(ptrname, fnname, ndim, extra_syms)`` of the ``<array>_idx`` helper, or None for a by-value scalar."""
         ptrname = self.ptr(data_name, desc, sdfg)
-        if self._is_value_scalar(ptrname, desc):
-            return None  # scalar is a plain C++ value; use the bare name
+        if self.is_value_scalar(ptrname, desc):
+            return None
         ndim = len(desc.shape)
-        fnname, extra_syms = self._register_index_function(data_name, desc)
+        fnname, extra_syms = self.register_index_function(data_name, desc)
         return (ptrname, fnname, ndim, extra_syms)
 
-    def _is_value_scalar(self, ptrname: str, desc) -> bool:
-        """Whether ``ptrname`` is a plain C++ value (``x``) rather than a pointer (``x[...]``), keyed
-        on the emitted ``DefinedType`` (a heap/device/persistent Scalar is a pointer, a register one a
-        value). Consults both registries; only a genuinely undeclared name falls back to storage."""
+    def is_value_scalar(self, ptrname: str, desc) -> bool:
+        """Whether ``ptrname`` is emitted as a C++ value rather than a pointer."""
         for registry in (self._dispatcher.defined_vars, self._dispatcher.declared_arrays):
             if registry.has(ptrname):
                 defined_type, _ = registry.get(ptrname)
                 return defined_type == DefinedType.Scalar
-        # Genuinely undeclared: a GPU-global Scalar is a device pointer accessed as
-        # x[...]; any other Scalar is allocated by value (see CPUCodeGen.allocate_array).
+        # Undeclared: only a GPU-global Scalar is a pointer
         return isinstance(desc, dt.Scalar) and desc.storage != dtypes.StorageType.GPU_Global
 
     def unshadowed_helper_name(self, fnname: str, registry: dict[str, str]) -> str:
-        """``fnname``, or a fresh name when a container, symbol or constant of the program is called ``fnname``:
-        helpers are file-scope functions, so a parameter or local of the same name shadows them at every call."""
-        if self._program_names is None:
-            self._program_names = {
+        """``fnname``, renamed if a program name (a parameter or local at a call) would shadow it."""
+        if self.program_names is None:
+            self.program_names = {
                 name
-                for sd in self._program_sdfg.all_sdfgs_recursive()
+                for sd in self.program_sdfg.all_sdfgs_recursive()
                 for names in (sd.arrays, sd.symbols, sd.constants)
                 for name in names
             }
-        if fnname not in self._program_names:
+        if fnname not in self.program_names:
             return fnname
-        return find_new_name(fnname, self._program_names | registry.keys())
+        return find_new_name(fnname, self.program_names | registry.keys())
 
-    def _register_index_function(self, data_name: str, desc):
-        """Registers (once per distinct descriptor signature) the ``<name>_idx`` index function for
-        ``data_name`` and returns ``(function_name, extra_symbol_names)``; a same-named array of
-        different shape/strides is given a disambiguated name so arity and offset math still match."""
+    def register_helper(
+        self, registry: dict[str, str], base: str, suffix: str, sig: tuple, qualifier: str, params: list[str], body: str
+    ) -> str:
+        """Registers the ``<base><suffix>`` helper once per signature and returns its name."""
+        key = (base, suffix, sig)
+        if key in self.helper_names:
+            return self.helper_names[key]
+        fnname = base + suffix
+        if fnname in registry:
+            fnname = "%s_%d%s" % (base, len(self.helper_names), suffix)
+        fnname = self.unshadowed_helper_name(fnname, registry)
+        self.helper_names[key] = fnname
+        args = ", ".join("int64_t " + p for p in params)
+        registry[fnname] = "%s int64_t %s(%s) { return %s; }" % (qualifier, fnname, args, body)
+        return fnname
+
+    def register_index_function(self, data_name: str, desc: dt.Data) -> tuple[str, list[str]]:
+        """``(name, extra symbols)`` of the ``<name>_idx`` helper of ``data_name``."""
         ndim = len(desc.shape)
         dim_syms = [symbolic.symbol("__d%d" % i) for i in range(ndim)]
         strides = [symbolic.pystr_to_symbolic(str(s)) for s in desc.strides]
         offset = [symbolic.pystr_to_symbolic(str(o)) for o in desc.offset]
-        flat = sum(dim_syms[i] * strides[i] for i in range(ndim))
-        const = sum(offset[i] * strides[i] for i in range(ndim))
-        flatexpr = flat + const
-        extra = sorted((flatexpr.free_symbols - set(dim_syms)), key=lambda s: str(s))
-        extra_names = [str(s) for s in extra]
-
-        base = re.sub(r"\W", "_", data_name)
+        flatexpr = sum(dim_syms[i] * strides[i] for i in range(ndim)) + sum(offset[i] * strides[i] for i in range(ndim))
+        extra_names = sorted(str(s) for s in flatexpr.free_symbols - set(dim_syms))
         sig = (ndim, tuple(str(s) for s in desc.strides), tuple(str(o) for o in desc.offset))
-        key = (base, sig)
-        if key in self._index_sig_to_name:
-            return self._index_sig_to_name[key], extra_names
-
-        fnname = base + "_idx"
-        # A same-name/different-signature collision (the exact-match case returned above): the base
-        # name is already an emitted definition, so disambiguate.
-        if fnname in self._index_functions:
-            fnname = "%s_%dd_%d_idx" % (base, ndim, len(self._index_sig_to_name))
-        fnname = self.unshadowed_helper_name(fnname, self._index_functions)
-        self._index_sig_to_name[key] = fnname
-
-        ctype = "int64_t"
-        params = ["%s %s" % (ctype, str(d)) for d in dim_syms]
-        params += ["%s %s" % (ctype, s) for s in extra_names]
-        body = sym2cpp(flatexpr)
-        self._index_functions[fnname] = "%s %s %s(%s) { return %s; }" % (
+        params = [str(d) for d in dim_syms] + extra_names
+        fnname = self.register_helper(
+            self.index_functions,
+            re.sub(r"\W", "_", data_name),
+            "_idx",
+            sig,
             INDEX_FUNCTION_QUALIFIER,
-            ctype,
-            fnname,
-            ", ".join(params),
-            body,
+            params,
+            sym2cpp(flatexpr),
         )
         return fnname, extra_names
 
-    # -- readable array size --------------------------------------------------
-
-    def _register_size_function(self, data_name: str, desc) -> tuple[str, list[str]] | None:
-        """Registers (once per distinct name + size expression) the ``<array>_size`` helper for
-        ``desc.total_size`` and returns ``(function_name, call_args)``, or ``None`` when not
-        worthwhile.
-
-        Readability threshold: only a constant or compound symbolic ``total_size`` gets a helper -- a
-        bare single symbol (``N``) is skipped (``A_size(N){return N;}`` is no win). A constant folds to
-        a nullary ``consteval`` helper; a compound symbolic size gets a ``constexpr`` helper over its
-        sorted free symbols (``A_size(N, M)``).
-
-        A DATA-DEPENDENT size is never hoisted. The helper is a free-standing static function, so its
-        body may reference nothing but its parameters -- and those are the expression's free SYMBOLS.
-        A subscripted data access (spmv's CSR row length ``A_indptr[i + 1] - A_indptr[i]``) carries its
-        container as a ``Subscript`` head rather than a free symbol, so the container is never in the
-        parameter list while the body still names it: ``__tmp0_size(int64_t i) { return -A_indptr[i] +
-        A_indptr[i + 1]; }`` -> "``A_indptr`` was not declared in this scope". Fall back to the inline
-        ``sym2cpp(total_size)`` extent, which is emitted at the allocation site where the container's
-        pointer IS in scope.
-        """
+    def register_size_function(self, data_name: str, desc: dt.Data) -> tuple[str, list[str]] | None:
+        """``(name, call args)`` of the ``<array>_size`` helper, or None for a bare symbol or data-dependent size."""
         total = symbolic.pystr_to_symbolic(str(desc.total_size))
-        # A bare single symbol carries no readability benefit; keep the plain name.
-        if total.is_Symbol:
+        # A data-dependent size names a container the free-standing helper cannot see
+        if total.is_Symbol or symbolic.arrays(total):
             return None
-        # Data-dependent extent: not expressible as a free-standing helper (see above).
-        if symbolic.arrays(total):
-            return None
-        free = sorted(total.free_symbols, key=lambda s: str(s))
-        call_args = [str(s) for s in free]
-        is_constant = len(free) == 0
-
-        base = re.sub(r"\W", "_", data_name)
-        sig = (str(total), tuple(call_args))
-        key = (base, sig)
-        if key in self._size_sig_to_name:
-            return self._size_sig_to_name[key], call_args
-
-        fnname = base + "_size"
-        # A same-name/different-signature collision (exact-match returned above): the base name is
-        # already an emitted definition, so disambiguate.
-        if fnname in self._size_functions:
-            fnname = "%s_%d_size" % (base, len(self._size_sig_to_name))
-        fnname = self.unshadowed_helper_name(fnname, self._size_functions)
-        self._size_sig_to_name[key] = fnname
-
-        qualifier = size_qualifier(is_constant)
-        ctype = "int64_t"
-        params = ["%s %s" % (ctype, s) for s in call_args]
-        body = sym2cpp(total)
-        self._size_functions[fnname] = "%s %s %s(%s) { return %s; }" % (
-            qualifier,
-            ctype,
-            fnname,
-            ", ".join(params),
-            body,
+        call_args = sorted(str(s) for s in total.free_symbols)
+        fnname = self.register_helper(
+            self.size_functions,
+            re.sub(r"\W", "_", data_name),
+            "_size",
+            (str(total), tuple(call_args)),
+            size_qualifier(not call_args),
+            call_args,
+            sym2cpp(total),
         )
         return fnname, call_args
 
 
 class NestedMultiDimSubscriptLowerer(ast.NodeTransformer):
-    """Rewrites a nested multi-dim array subscript (``idx[i, j]``) found inside an index
-    expression to its ``<array>_idx`` C++ text, via the same ``_bare_access`` path a top-level
-    subscript uses. A rank>=2 nested subscript's ``Tuple`` slice reparses as a Python
-    ``ast.Tuple`` downstream (``format_index_access`` -> ``sym2cpp`` -> ``pystr_to_symbolic``)
-    and corrupts to ``std::make_tuple`` on a raw pointer; a rank-1 nested subscript (``idx[i]``)
-    already round-trips as valid C++ and is left untouched."""
+    """Lowers a multi-dimensional subscript inside an index (``A[idx[i, j]]``), which sympy would turn into a tuple."""
 
     def __init__(self, remover: "ReadableKeywordRemover"):
         self.remover = remover
 
     def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
-        if isinstance(node.slice, ast.Tuple) and self.remover._is_bare_data(rname(node)):
-            access = self.remover._bare_access(node)
+        if isinstance(node.slice, ast.Tuple) and self.remover.is_bare_data(rname(node)):
+            access = self.remover.bare_access(node)
             if access is not None:
                 return ast.copy_location(ast.Name(id=access), node)
         return self.generic_visit(node)
 
 
 class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
-    """
-    Extends the classic keyword remover: in addition to connector accesses, it
-    lowers direct array accesses (``A[i, j]`` for ``A`` in ``sdfg.arrays``, as
-    produced by InlineTaskletConnectors) to ``A[A_idx(i, j, ...)]``.
-    """
+    """Also lowers direct array accesses (``A[i, j]``) to ``A[A_idx(i, j)]``."""
 
     def __init__(self, sdfg, memlets, constants, codegen):
         super().__init__(sdfg, memlets, constants, codegen)
-        #: Operand text -> its dtype, for the statements this class renders itself (below) instead of
-        #: leaving to ``unparse_tasklet``'s unparser, which is handed the same thing as
-        #: ``defined_symbols``. A surviving connector keeps its name and its declared dtype; an
-        #: inlined one is gone from the body, so its access text stands in for it. The C++ printer
-        #: needs this to type a bare numeric literal against a ``dace::float16`` operand
-        #: (``cppunparse.CPPUnparser.dispatch_operand``).
+        # Operand text -> dtype, so the unparser can type a literal next to a ``dace::float16``
         self.operand_dtypes: dict[str, dtypes.typeclass] = {
             conn: entry[3] for conn, entry in memlets.items() if conn is not None
         }
 
-    def _is_bare_data(self, name: str) -> bool:
+    def is_bare_data(self, name: str) -> bool:
         return name not in self.memlets and name not in self.constants and name in self.sdfg.arrays
 
-    def _scalar_constant_name(self, name: str) -> str | None:
-        """``name`` if it is a 0-dimensional (scalar) SDFG constant, else None. PromoteConstantTransients promotes a
-        literal-only scalar transient to such a constant, which framecode emits as a bare ``constexpr T
-        name = v;`` (not ``T name[1]``). A subscript ``name[0]`` on it must lower to the bare ``name`` --
-        routing it through the classic ``_subscript_expr`` trips on the scalar's empty (``()``) stride
-        list (``Missing dimensions in expression (expected one, got 0)``)."""
-        if name in self.constants and numpy.ndim(self.constants[name]) == 0:
-            return name
-        return None
+    def is_scalar_constant(self, name: str) -> bool:
+        """A 0-d SDFG constant is a bare ``constexpr T name``: ``name[0]`` lowers to ``name``."""
+        return name in self.constants and numpy.ndim(self.constants[name]) == 0
 
-    def _bare_access(self, node: ast.AST) -> str | None:
-        """C++ access string for a direct (inlined) access to an SDFG array."""
+    def bare_access(self, node: ast.AST) -> str | None:
         name = rname(node)
         desc = self.sdfg.arrays[name]
         info = self.codegen.array_index_access(self.sdfg, desc, name)
         if info is None:
-            # Scalar -> plain C++ value.
             return self.codegen.ptr(name, desc, self.sdfg)
         ptrname, fnname, ndim, extra_syms = info
         if not isinstance(node, ast.Subscript):
             return None
-        indices = self._index_list(node.slice)
+        indices = self.index_list(node.slice)
         if len(indices) != ndim:
             return None
         return format_index_access(ptrname, fnname, indices, extra_syms)
@@ -1026,14 +670,11 @@ class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
     def visit_Assign(self, node: ast.Assign) -> ast.AST:
         target_node = node.targets[-1]
         target = rname(target_node)
-        # Connector / constant / non-array targets keep the classic lowering.
-        if not self._is_bare_data(target):
+        if not self.is_bare_data(target):
             return super().visit_Assign(node)
-        # A bare-data write target is never WCR (the pass never inlines WCR
-        # outputs). Emit the whole assignment as one statement so the C++
-        # unparser does not treat the left-hand side as a new 'auto' variable.
+        # One statement, so the unparser does not declare the target as a new ``auto``
         value = self.visit(astutils.copy_tree(node.value))
-        lhs = self._bare_access(target_node)
+        lhs = self.bare_access(target_node)
         if lhs is None:
             return self.generic_visit(node)
         rhs = cppunparse.cppunparse(value, expr_semicolon=False, defined_symbols=self.operand_dtypes)
@@ -1042,31 +683,26 @@ class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
 
     def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
         target = rname(node)
-        # A subscript on a 0-d scalar SDFG constant (emitted as a bare ``constexpr T c = v;``) lowers to
-        # the bare name; the classic ``_subscript_expr`` would raise on its empty stride list.
-        bare_const = self._scalar_constant_name(target)
-        if bare_const is not None:
-            return ast.copy_location(ast.Name(id=bare_const), node)
-        # Connectors and SDFG constants keep the classic lowering.
-        if not self._is_bare_data(target):
+        if self.is_scalar_constant(target):
+            return ast.copy_location(ast.Name(id=target), node)
+        if not self.is_bare_data(target):
             return super().visit_Subscript(node)
-        access = self._bare_access(node)
+        access = self.bare_access(node)
         if access is None:
             return self.generic_visit(node)
         self.operand_dtypes[access] = self.sdfg.arrays[target].dtype
         return ast.copy_location(ast.Name(id=access), node)
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
-        # A bare data name that is a by-value scalar -> emit the plain name.
         name = rname(node)
-        if self._is_bare_data(name):
+        if self.is_bare_data(name):
             desc = self.sdfg.arrays[name]
             ptrname = self.codegen.ptr(name, desc, self.sdfg)
-            if self.codegen._is_value_scalar(ptrname, desc):
+            if self.codegen.is_value_scalar(ptrname, desc):
                 self.operand_dtypes[ptrname] = desc.dtype
                 return ast.copy_location(ast.Name(id=ptrname), node)
         return super().visit_Name(node)
 
-    def _index_list(self, slicenode: ast.AST) -> list[str]:
+    def index_list(self, slicenode: ast.AST) -> list[str]:
         lowerer = NestedMultiDimSubscriptLowerer(self)
         return [ast.unparse(lowerer.visit(astutils.copy_tree(e))) for e in index_expr_nodes(slicenode)]

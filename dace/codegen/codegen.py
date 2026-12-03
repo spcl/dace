@@ -4,6 +4,7 @@ import json
 
 import dace
 from dace import config, data, dtypes
+from dace.codegen import common
 from dace.codegen import exceptions as exc
 from dace.codegen.codeobject import CodeObject
 from dace.codegen.instrumentation import InstrumentationProvider
@@ -292,9 +293,9 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     # Give every implicit copy a node of its own, before the expansion below lowers it. An implicit
     # copy is a write no node performs, so an empty memlet ordering that write has nothing to point
-    # at and the copy is free to move ahead of a write it must follow. The readable generator lowers
-    # its copies after inlining instead: an expanded copy inside a nest changes what InlineSDFG accepts.
-    readable = config.Config.get("compiler", "cpu", "implementation") == "experimental_readable"
+    # at and the copy is free to move ahead of a write it must follow. The readable generator does this
+    # after inlining: an expanded copy inside a nest changes what InlineSDFG accepts.
+    readable = common.readable_cpu()
     if config.Config.get_bool("compiler", "cpu", "explicit_copy") and not readable:
         from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 
@@ -318,13 +319,12 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
-    # Experimental readable generator: flatten nested SDFGs (so the connector-free + index-function
-    # lowering applies uniformly, not stopping at NSDFG boundaries), then mark write-once data
-    # const/constexpr and inline tasklet connectors. After library expansion so post-expansion
-    # tasklets are seen; affects CPU and GPU-kernel tasklets alike.
+    # Readable generator: flatten nests, then promote constants and inline tasklet connectors
     if readable:
+        from dace.transformation.gpu_helpers import gpu_kernels
         from dace.transformation.passes.canonicalize_nested_index_names import CanonicalizeNestedIndexNames
         from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
+        from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
         from dace.transformation.passes.promote_constant_transients import PromoteConstantTransients
 
         # Data instrumentation saves at the access nodes the user instrumented; inlining would replace them
@@ -342,18 +342,10 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
             sdfg.expand_library_nodes()
         infer_types.infer_connector_types(sdfg)
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
-        # Normalize length-one transients before copy lowering and connector inlining. Signature arrays
-        # stay unchanged and GPU kernel outputs keep their array representation and storage.
-        from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
-
         ConvertLengthOneArraysToScalars(skip_gpu_outputs=True).apply_pass(sdfg, {})
         infer_types.infer_connector_types(sdfg)
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
-        # GPU preprocessing, before the inlining below freezes accesses into tasklet code. Kernel outputs
-        # are widened back to length-1 arrays (a by-value Scalar cannot live in device memory), and in-kernel
-        # arrays are lifted out of their kernels.
-        from dace.transformation.gpu_helpers import gpu_kernels
-
+        # Before inlining freezes accesses: kernel scalar outputs back to arrays, in-kernel arrays out of kernels
         if gpu_kernels(sdfg):
             from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
             from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
@@ -366,15 +358,8 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
             move_arrays.apply_pass(sdfg, {})
             infer_types.infer_connector_types(sdfg)
             infer_types.set_default_schedule_and_storage_types(sdfg, None)
-        # Pure readability rewrites over an already-valid SDFG; validate once afterwards.
-        # Scalar fission (``PrivatizeScalars``) is deliberately NOT run here. It is an optimization pass and belongs in
-        # the caller's pipeline, before WCR memlets exist: by codegen time an accumulator chain has been rewritten to
-        # WCR, and fissioning a read-modify-write into a fresh SSA version drops the running value.
-        # Transients that only store literals become ``constexpr`` SDFG constants.
         PromoteConstantTransients().apply_pass(sdfg, {})
         InlineTaskletConnectors().apply_pass(sdfg, {})
-        # Any nested SDFG that survived inlining (e.g. a library expansion) must not share a data name
-        # with a differently-strided parent array, else its ``<name>_idx`` helper redefines the parent's.
         CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
         if validate:
             sdfg.validate()
@@ -401,10 +386,8 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         # If another target has already been registered as CPU, use it instead
         if v["name"] == "cpu":
             default_target = k
-    # The experimental readable CPU generator is opt-in and selected explicitly
-    # (it is not registered with the target registry), so it wins over any 'cpu'
-    # extension picked above.
-    if config.Config.get("compiler", "cpu", "implementation") == "experimental_readable":
+    # Not a registered target: selected explicitly, over any registered 'cpu' extension
+    if readable:
         from dace.codegen.targets import experimental_cpu
 
         default_target = experimental_cpu.ExperimentalCPUCodeGen

@@ -56,11 +56,6 @@ def mangle_dace_state_struct_name(sdfg: SDFG | str) -> str:
     return type_name
 
 
-def const_scalar_by_value() -> bool:
-    """Whether readable codegen binds read-only scalars by value instead of by legacy reference."""
-    return Config.get("compiler", "cpu", "implementation") == "experimental_readable"
-
-
 def copy_expr(
     dispatcher,
     sdfg,
@@ -366,26 +361,18 @@ def emit_memlet_reference(
             defined_type = DefinedType.Scalar
             if is_write is False:
                 typedef = make_const(typedef)
-            ref = "" if is_write is False and const_scalar_by_value() else "&"
-        else:
-            # constexpr arrays. The pointer belongs in ``typedef``, NOT in ``ref``: the two are
-            # concatenated for the returned declaration, so either spelling declares the same
-            # ``const T*``, but only ``typedef`` is what gets registered in ``defined_vars`` below.
-            # Leaving the ``*`` in ``ref`` registered this operand as ``const T`` -- a SCALAR -- and
-            # the next consumer to read that ctype back emitted a scalar parameter for an array it
-            # then indexed (``const float _cpy_in`` taking ``&a_0[0]``, which does not compile).
-            # Reachable through a view of a constant-folded array, so it needs ``simplify=0`` to
-            # survive: np.vstack of two np.zeros/np.ones rows (tests/numpy/concat_test.py).
-            if memlet.data in dispatcher.frame.symbols_and_constants(sdfg):
-                typedef = make_const(typedef)
-            elif is_write is False and const_read_only_array:
-                # ``is_write`` is a direction at one node, not "never written in the callee".
-                typedef = make_const(typedef)
+            ref = "" if is_write is False and common.readable_cpu() else "&"
+        # constexpr arrays: framecode registers them with their pointer ctype, so ``ref`` stays empty
+        elif memlet.data in dispatcher.frame.symbols_and_constants(sdfg):
+            typedef = make_const(typedef)
+        elif is_write is False and const_read_only_array:
+            # ``is_write`` is a direction at one node, not "never written in the callee".
+            typedef = make_const(typedef)
     elif defined_type == DefinedType.Scalar:
         typedef = defined_ctype if is_scalar else (defined_ctype + "*")
         if is_write is False and not isinstance(desc, data.Structure):
             typedef = make_const(typedef)
-        by_value = is_scalar and is_write is False and not isinstance(desc, data.Structure) and const_scalar_by_value()
+        by_value = is_scalar and is_write is False and not isinstance(desc, data.Structure) and common.readable_cpu()
         ref = "" if by_value else ("&" if is_scalar else "")
         defined_type = DefinedType.Scalar if is_scalar else DefinedType.Pointer
         offset_expr = ""
@@ -822,8 +809,8 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
             warnings.warn("Unexpected WCR path to not end in access node")
             return dst
 
-        # Writes through views conflict on the viewed container. The ``views`` edge can leave through a map exit
-        # (inlining a nested SDFG puts one there), so it is followed to let the loop above see the scopes on the way.
+        # Writes through views conflict on the viewed container. Follow a ``views`` edge (inlining can route
+        # it through a map exit) so the loop above sees its scopes.
         if isinstance(sdfg.arrays[dst.data], data.View):
             view_edge = sdutil.get_view_edge(dfg, dst)
             if view_edge is not None and view_edge.src is dst and view_edge not in followed_view_edges:
@@ -1139,17 +1126,7 @@ class InterstateEdgeUnparser(cppunparse.CPPUnparser):
 
 
 def is_lowered_target_code(node: ast.AST) -> bool:
-    """
-    Checks whether a (partially) visited tasklet subtree already carries generated target code.
-
-    The tasklet visitors splice emitted C++ back into the Python AST as an ``ast.Name`` holding a whole
-    expression (``A->indices[A_indices_idx(idx)]``, ...). A parsed ``ast.Name.id`` is
-    always an identifier, so a non-identifier id marks such a spliced node -- and marks a subtree that
-    can no longer be re-parsed as Python, i.e. that must not re-enter the symbolic layer.
-
-    :param node: The AST node to inspect, including its descendants.
-    :return: True if any node in the subtree holds already-generated target code.
-    """
+    """Whether a visited tasklet subtree holds spliced C++ (an ``ast.Name`` whose id is no identifier)."""
     return any(isinstance(n, ast.Name) and not n.id.isidentifier() for n in ast.walk(node))
 
 
@@ -1198,18 +1175,7 @@ class DaCeKeywordRemover(ExtNodeTransformer):
     def index_offset(
         self, elts: Sequence[ast.AST], strides: Sequence[symbolic.SymbolicType]
     ) -> symbolic.SymbolicType | str:
-        """
-        Builds the flat offset ``sum(index * stride)`` of a subscript from its per-dimension indices.
-
-        The offset stays symbolic while every index is still a Python expression. An index the visitor
-        already lowered to target code -- an indirection such as ``A->indices[A_indices_idx(idx)]``,
-        which is C++ and not Python -- cannot round-trip through ``pystr_to_symbolic``, so the offset is
-        then composed as C++ text instead. ``sym2cpp`` passes such a string through unchanged.
-
-        :param elts: Visited index expression per dimension.
-        :param strides: Stride per dimension, matching ``elts``.
-        :return: The offset as a symbolic expression, or as a C++ string for an already-lowered index.
-        """
+        """Flat offset ``sum(index * stride)``: symbolic, or C++ text once an index is lowered C++."""
         if not any(is_lowered_target_code(elt) for elt in elts):
             return sum(symbolic.pystr_to_symbolic(unparse(elt)) * s for elt, s in zip(elts, strides))
 

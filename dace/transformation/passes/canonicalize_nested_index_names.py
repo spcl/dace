@@ -30,15 +30,15 @@ class CanonicalizeNestedIndexNames(ppl.Pass):
     def should_reapply(self, modified: Modifies) -> bool:
         return False
 
-    def _signature(self, desc) -> tuple | None:
-        # Mirror ExperimentalCPUCodeGen._register_index_function's dedup key exactly: an ``<name>_idx``
+    def signature(self, desc) -> tuple | None:
+        # Mirror ExperimentalCPUCodeGen.register_index_function's dedup key exactly: an ``<name>_idx``
         # body is a function of (ndim, strides, offset). Only Array-like descriptors get an index helper;
         # anything else (Scalar / Stream / Structure / ...) cannot collide on one.
         if not isinstance(desc, dt.Array):
             return None
         return (len(desc.shape), tuple(str(s) for s in desc.strides), tuple(str(o) for o in desc.offset))
 
-    def _all_names(self, sdfg: SDFG) -> set[str]:
+    def all_names(self, sdfg: SDFG) -> set[str]:
         names: set[str] = set()
         for sub in sdfg.all_sdfgs_recursive():
             names |= set(sub.arrays.keys())
@@ -46,7 +46,7 @@ class CanonicalizeNestedIndexNames(ppl.Pass):
             names |= {str(s) for s in sub.free_symbols}
         return names
 
-    def _unique(self, base: str, used: set[str]) -> str:
+    def unique(self, base: str, used: set[str]) -> str:
         i = 0
         while True:
             cand = "%s_v%d" % (base, i)
@@ -55,7 +55,7 @@ class CanonicalizeNestedIndexNames(ppl.Pass):
                 return cand
             i += 1
 
-    def _rename_in_nested(self, sub: SDFG, old: str, new: str) -> None:
+    def rename_in_nested(self, sub: SDFG, old: str, new: str) -> None:
         # Rename the descriptor + every internal occurrence (memlets, access nodes).
         sub.replace_dict({old: new})
         # Fix the owning NestedSDFG node's connector + incident edges (by DaCe convention the outer-side
@@ -81,16 +81,16 @@ class CanonicalizeNestedIndexNames(ppl.Pass):
                 if e.src_conn == old:
                     e.src_conn = new
 
-    def apply_pass(self, sdfg: SDFG, _pipeline_results) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results) -> int | None:
         registry: dict[str, tuple] = {}  # name -> signature that owns it
-        used: set[str] = self._all_names(sdfg)
+        used: set[str] = self.all_names(sdfg)
         renamed = 0
         # Top SDFG first (its argument / transient names win), then nested SDFGs depth-first, so a nested
         # occurrence is always the one renamed on a differing-signature collision.
         for sub in sdfg.all_sdfgs_recursive():
             is_root = sub is sdfg
             for name in list(sub.arrays.keys()):
-                sig = self._signature(sub.arrays[name])
+                sig = self.signature(sub.arrays[name])
                 if sig is None:
                     continue
                 owner = registry.get(name)
@@ -101,8 +101,8 @@ class CanonicalizeNestedIndexNames(ppl.Pass):
                     continue  # identical body -> emission dedup handles it, keep the name
                 if is_root:
                     continue  # never rename a root argument / transient
-                new = self._unique(name, used)
-                self._rename_in_nested(sub, name, new)
+                new = self.unique(name, used)
+                self.rename_in_nested(sub, name, new)
                 registry[new] = sig
                 renamed += 1
         return renamed or None

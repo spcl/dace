@@ -19,7 +19,7 @@ from dace.config import set_temporary
 SCALAR_CONSTEXPR = re.compile(r"constexpr\s+double\s+s\s*(?:\[1\]\s*)?=\s*\{?\s*3")
 
 
-def _gen(sdfg_factory, impl, name):
+def gen(sdfg_factory, impl, name):
     """Build and emit under `impl`, leaving the process Config as it was found.
 
     The generator is a process-wide setting, so a test that switches it and walks away hands its
@@ -30,7 +30,7 @@ def _gen(sdfg_factory, impl, name):
         return sdfg, sdfg.generate_code()[0].clean_code
 
 
-def _array_const_sdfg(name, shape, values, read=True):
+def array_const_sdfg(name, shape, values, read=True):
     """Element-wise constant init of a transient, then B = A + arr."""
     sdfg = dace.SDFG(name)
     n = int(np.prod(shape))
@@ -53,7 +53,7 @@ def _array_const_sdfg(name, shape, values, read=True):
     return sdfg
 
 
-def _no_redundant_init(code, name):
+def no_redundant_init(code, name):
     """Assert the promoted const data has no runtime init/allocation.
 
     ``name`` is matched as a whole identifier rather than as a substring, so a subscripted
@@ -69,11 +69,11 @@ def _no_redundant_init(code, name):
 def test_array_constexpr_partial_zerofill():
     # Only indices 1,2 written -> unwritten 0,3 must be zero-filled in the constexpr.
     vals = {1: "5.0", 2: "6.0"}
-    fac = lambda name: _array_const_sdfg(name, (4,), vals)
-    sdfg, code = _gen(fac, "experimental_readable", "ap_exp")
+    fac = lambda name: array_const_sdfg(name, (4,), vals)
+    sdfg, code = gen(fac, "experimental_readable", "ap_exp")
     lines = [l for l in code.splitlines() if "constexpr" in l and "arr[" in l and "= {" in l]
     assert lines, "partial-init array not constexpr"
-    _no_redundant_init(code, "arr")
+    no_redundant_init(code, "arr")
     # Partial init: the readable generator zero-fills the unwritten elements (a
     # deliberate, defined-behavior choice). Legacy leaves them uninitialized
     # (garbage), so we assert the experimental result is the zero-filled value
@@ -89,7 +89,7 @@ def test_array_constexpr_partial_zerofill():
     assert np.allclose(bl[[1, 2]], be[[1, 2]]), "written region differs from legacy"
 
 
-def _scalar_constant_subscript_sdfg(name):
+def scalar_constant_subscript_sdfg(name):
     """A 0-d scalar SDFG constant read via a subscript ``C[0]`` in a tasklet body. PromoteConstantTransients
     promotes a literal-only scalar to exactly such a constant (emitted as bare ``constexpr T C = v;``),
     so a subscript on it must lower to the bare name -- the classic path trips on the scalar's empty
@@ -113,7 +113,7 @@ def test_scalar_constant_subscript_lowered_to_bare_name():
     # Before the fix, generate_code raises SyntaxError('Missing dimensions ... got 0'). The fix lowers
     # the `C[0]` subscript on the 0-d scalar constant to the bare name; assert that behavior (the exact
     # `constexpr T C = v;` declaration is framecode's job and its formatting is not under test here).
-    _sdfg, code = _gen(_scalar_constant_subscript_sdfg, "experimental_readable", "sc_exp")
+    _sdfg, code = gen(scalar_constant_subscript_sdfg, "experimental_readable", "sc_exp")
     assert "C[" not in code, "scalar-constant subscript survived (should lower to bare name)"
     assert "= C;" in code, "read did not lower to the bare name"
 
@@ -192,7 +192,7 @@ def assert_declared_in_readers_scope(code, names):
 
 def test_single_use_scalars_are_const_initialized():
     """A connector-free single write is its scalar's ``const`` declaration, not a mutable declare/assign pair."""
-    _sdfg, code = _gen(const_chain_sdfg, "experimental_readable", "const_chain_binding")
+    _sdfg, code = gen(const_chain_sdfg, "experimental_readable", "const_chain_binding")
     for name in ("p2", "p3"):
         assert re.search(r"^\s*const double %s = .*;\s*(?://.*)?$" % name, code, re.MULTILINE), code
         assert not re.search(r"^\s*double %s;$" % name, code, re.MULTILINE), code
@@ -201,7 +201,7 @@ def test_single_use_scalars_are_const_initialized():
 def test_chain_scalar_stays_in_scope_of_its_readers():
     """A scalar whose producing tasklet needs its own ``{ }`` block must NOT be declared inside that
     block -- the readers live in the enclosing scope ("'p1' was not declared in this scope")."""
-    sdfg, code = _gen(const_chain_sdfg, "experimental_readable", "const_chain_exp")
+    sdfg, code = gen(const_chain_sdfg, "experimental_readable", "const_chain_exp")
     assert "{  // acc0" in code, "the connector-keeping link no longer needs its own block; test is vacuous"
     assert_declared_in_readers_scope(code, ["p1", "p2", "p3"])
 

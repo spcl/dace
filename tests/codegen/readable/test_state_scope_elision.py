@@ -26,7 +26,7 @@ from tests.codegen.readable.common import (
 N = dace.symbol("N")
 
 
-def _frame(sdfg):
+def frame(sdfg):
     # NOTE: state_needs_brace reads the live ``compiler.cpu.implementation`` config, so the caller must
     # hold ``use_implementation(EXPERIMENTAL)`` around BOTH this build and the predicate calls.
     fc = DaCeCodeGenerator(sdfg)
@@ -34,7 +34,7 @@ def _frame(sdfg):
     return fc
 
 
-def _pure_map_sdfg():
+def pure_map_sdfg():
     sdfg = dace.SDFG("pure_map")
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("b", [N], dace.float64)
@@ -49,7 +49,7 @@ def _pure_map_sdfg():
     return sdfg
 
 
-def _conditional_edge_sdfg():
+def conditional_edge_sdfg():
     sdfg = dace.SDFG("cond_edge")
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("out", [N], dace.float64)
@@ -64,7 +64,7 @@ def _conditional_edge_sdfg():
     return sdfg
 
 
-def _code_to_code_sdfg():
+def code_to_code_sdfg():
     sdfg = dace.SDFG("c2c")
     sdfg.add_array("out", [1], dace.float64)
     st = sdfg.add_state("only")
@@ -77,28 +77,28 @@ def _code_to_code_sdfg():
 
 
 def test_pure_map_state_elides_brace():
-    sdfg = _pure_map_sdfg()
+    sdfg = pure_map_sdfg()
     with use_implementation(EXPERIMENTAL):
-        fc = _frame(sdfg)
-        assert fc._structured_control_flow(sdfg) is True
+        fc = frame(sdfg)
+        assert fc.structured_control_flow(sdfg) is True
         (state,) = [s for s in sdfg.states() if s.number_of_nodes() > 0]
         assert fc.state_needs_brace(state) is False  # elided
 
 
 def test_conditional_edge_keeps_brace():
-    sdfg = _conditional_edge_sdfg()
+    sdfg = conditional_edge_sdfg()
     with use_implementation(EXPERIMENTAL):
-        fc = _frame(sdfg)
-        assert fc._structured_control_flow(sdfg) is False  # a conditional out-edge emits a crossing goto
+        fc = frame(sdfg)
+        assert fc.structured_control_flow(sdfg) is False  # a conditional out-edge emits a crossing goto
         for state in sdfg.states():
             if state.number_of_nodes() > 0:
                 assert fc.state_needs_brace(state) is True
 
 
 def test_code_to_code_keeps_brace():
-    sdfg = _code_to_code_sdfg()
+    sdfg = code_to_code_sdfg()
     with use_implementation(EXPERIMENTAL):
-        fc = _frame(sdfg)
+        fc = frame(sdfg)
         (state,) = list(sdfg.states())
         # a top-level tasklet (code->code register) is not a whitelisted map/access node -> keep the brace
         assert fc.state_needs_brace(state) is True
@@ -106,7 +106,7 @@ def test_code_to_code_keeps_brace():
 
 def test_legacy_always_braces():
     """Legacy generator keeps every non-empty state's scope (byte-identical output)."""
-    sdfg = _pure_map_sdfg()
+    sdfg = pure_map_sdfg()
     with use_implementation(LEGACY):
         fc = DaCeCodeGenerator(sdfg)
         fc.determine_allocation_lifetime(sdfg)
@@ -120,7 +120,7 @@ def test_pure_map_bit_exact():
 
         def build_and_run():
             with use_implementation(impl):
-                s = _pure_map_sdfg()
+                s = pure_map_sdfg()
                 s.simplify()
                 s.apply_transformations_repeated(LoopToMap)
                 s.apply_transformations_repeated(MapFusion)

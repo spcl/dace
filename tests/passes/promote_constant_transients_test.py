@@ -8,15 +8,15 @@ from dace.sdfg import nodes as nd
 from dace.transformation.passes.promote_constant_transients import PromoteConstantTransients
 
 
-def _run(sdfg: dace.SDFG):
+def run(sdfg: dace.SDFG):
     return PromoteConstantTransients().apply_pass(sdfg, {})
 
 
-def _tasklets(state):
+def tasklets(state):
     return [n for n in state.nodes() if isinstance(n, nd.Tasklet)]
 
 
-def _map_entries(state):
+def map_entries(state):
     return [n for n in state.nodes() if isinstance(n, nd.MapEntry)]
 
 
@@ -41,11 +41,11 @@ def test_device_storage_array_is_not_promoted_to_a_host_constant():
 
     sdfg.add_edge(s1, s2, dace.InterstateEdge())
 
-    res = _run(sdfg)
+    res = run(sdfg)
 
     assert "A" not in (res or {}).get(sdfg.cfg_id, {})
     assert "A" not in sdfg.constants
-    assert len(_tasklets(s1)) == 1
+    assert len(tasklets(s1)) == 1
     assert [n.data for n in s1.data_nodes()] == ["A"]
 
 
@@ -70,7 +70,7 @@ def test_array_partial_constant_write():
 
     sdfg.add_edge(s1, s2, dace.InterstateEdge())
 
-    res = _run(sdfg)
+    res = run(sdfg)
 
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "A" in kinds
@@ -99,12 +99,12 @@ def test_scalar_runtime_single_write_not_promoted():
     s.add_edge(a_node, None, use_t, "inp", dace.Memlet("a[0]"))
     s.add_edge(use_t, "out", b_write, None, dace.Memlet("B[0]"))
 
-    res = _run(sdfg)
+    res = run(sdfg)
 
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "a" not in kinds
     assert "a" not in sdfg.constants
-    assert len(_tasklets(s)) == 2
+    assert len(tasklets(s)) == 2
     assert any(n.data == "a" for n in s.data_nodes())
 
 
@@ -116,10 +116,10 @@ def test_opaque_transient_written_a_literal_is_not_promoted():
     init_t = s.add_tasklet("init", {}, {"out"}, "out = 0")
     s.add_edge(init_t, "out", s.add_access("req"), None, dace.Memlet("req[0]"))
 
-    _run(sdfg)
+    run(sdfg)
 
     assert "req" not in sdfg.constants
-    assert len(_tasklets(s)) == 1
+    assert len(tasklets(s)) == 1
 
 
 def test_array_double_write_not_marked():
@@ -147,14 +147,14 @@ def test_array_double_write_not_marked():
     sdfg.add_edge(s1, s2, dace.InterstateEdge())
     sdfg.add_edge(s2, s3, dace.InterstateEdge())
 
-    res = _run(sdfg)
+    res = run(sdfg)
 
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "A" not in kinds
     assert "A" not in sdfg.constants
-    assert _tasklets(s1) != []
-    assert _tasklets(s2) != []
-    assert _map_entries(s1) != []
+    assert tasklets(s1) != []
+    assert tasklets(s2) != []
+    assert map_entries(s1) != []
 
 
 def test_interstate_edge_read_not_marked():
@@ -181,12 +181,12 @@ def test_interstate_edge_read_not_marked():
     sdfg.add_edge(s1, s2, dace.InterstateEdge(assignments={"k": "a"}))
     sdfg.add_edge(s2, s3, dace.InterstateEdge(condition="k < 10"))
 
-    res = _run(sdfg)
+    res = run(sdfg)
 
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "a" not in kinds
     assert "a" not in sdfg.constants
-    assert len(_tasklets(s1)) == 1
+    assert len(tasklets(s1)) == 1
     assert any(n.data == "a" for n in s1.data_nodes())
 
 
@@ -208,7 +208,7 @@ def test_same_state_unordered_write_is_promoted():
     a_write = s.add_access("a")
     s.add_edge(init_t, "out", a_write, None, dace.Memlet("a[0]"))
 
-    res = _run(sdfg)
+    res = run(sdfg)
 
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "a" in kinds
@@ -249,17 +249,17 @@ def test_nested_sdfg_no_crash_and_marks():
     state.add_edge(nsdfg_node, "a_out", b_write, None, dace.Memlet("B[0:10]"))
 
     # Must not raise (this shape previously KeyErrored in ScalarWriteShadowScopes).
-    res = _run(sdfg)
+    res = run(sdfg)
 
     # The transient lives in the nested SDFG, so its classification is keyed by ``nsdfg.cfg_id``.
     kinds = (res or {}).get(nsdfg.cfg_id, {})
     assert "t" in kinds
     assert "t" in nsdfg.constants
     assert np.array_equal(nsdfg.constants["t"], np.full(10, 2.0))
-    assert _tasklets(ns1) == []
+    assert tasklets(ns1) == []
 
 
-def _read_array_in_state(state, name, length):
+def read_array_in_state(state, name, length):
     """Adds a full read of ``name`` (via a copy map into a fresh output) in ``state``."""
     state.add_mapped_tasklet(
         "read_" + name,
@@ -284,15 +284,15 @@ def test_multiwrite_elementwise_one_state_marked():
         s1.add_edge(t, "out", arr_node, None, dace.Memlet(f"arr[{k}]"))
 
     s2 = sdfg.add_state("use")
-    _read_array_in_state(s2, "arr", 4)
+    read_array_in_state(s2, "arr", 4)
     sdfg.add_edge(s1, s2, dace.InterstateEdge())
 
-    res = _run(sdfg)
+    res = run(sdfg)
 
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "arr" in kinds
     assert np.array_equal(sdfg.constants["arr"], np.array([0, 1, 2, 3], dtype=np.int32))
-    assert _tasklets(s1) == []
+    assert tasklets(s1) == []
     assert [n for n in s1.data_nodes() if n.data == "arr"] == []
 
 
@@ -315,16 +315,16 @@ def test_multiwrite_elementwise_spread_states_marked():
         prev = sk
 
     s_read = sdfg.add_state("use")
-    _read_array_in_state(s_read, "arr", 4)
+    read_array_in_state(s_read, "arr", 4)
     sdfg.add_edge(prev, s_read, dace.InterstateEdge())
 
-    res = _run(sdfg)
+    res = run(sdfg)
 
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "arr" in kinds
     assert np.array_equal(sdfg.constants["arr"], np.array([0, 1, 2, 3], dtype=np.int32))
     for sk in init_states:
-        assert _tasklets(sk) == []
+        assert tasklets(sk) == []
 
 
 def test_multiwrite_different_access_nodes_marked():
@@ -340,15 +340,15 @@ def test_multiwrite_different_access_nodes_marked():
         s1.add_edge(t, "out", node, None, dace.Memlet(f"arr[{k}]"))
 
     s2 = sdfg.add_state("use")
-    _read_array_in_state(s2, "arr", 4)
+    read_array_in_state(s2, "arr", 4)
     sdfg.add_edge(s1, s2, dace.InterstateEdge())
 
-    res = _run(sdfg)
+    res = run(sdfg)
 
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "arr" in kinds
     assert np.array_equal(sdfg.constants["arr"], np.array([0, 1, 2, 3], dtype=np.int32))
-    assert _tasklets(s1) == []
+    assert tasklets(s1) == []
     assert [n for n in s1.data_nodes() if n.data == "arr"] == []
 
 
@@ -364,7 +364,7 @@ def test_multiwrite_read_before_write_is_promoted():
     s0.add_edge(t0, "out", n0, None, dace.Memlet("arr[0]"))
 
     s1 = sdfg.add_state("read")
-    _read_array_in_state(s1, "arr", 4)
+    read_array_in_state(s1, "arr", 4)
 
     s2 = sdfg.add_state("w1")
     n2 = s2.add_access("arr")
@@ -374,7 +374,7 @@ def test_multiwrite_read_before_write_is_promoted():
     sdfg.add_edge(s0, s1, dace.InterstateEdge())
     sdfg.add_edge(s1, s2, dace.InterstateEdge())
 
-    res = _run(sdfg)
+    res = run(sdfg)
 
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "arr" in kinds
@@ -396,15 +396,15 @@ def test_multiwrite_partial_elementwise_marked():
         s1.add_edge(t, "out", arr_node, None, dace.Memlet(f"arr[{k}]"))
 
     s2 = sdfg.add_state("use")
-    _read_array_in_state(s2, "arr", 4)
+    read_array_in_state(s2, "arr", 4)
     sdfg.add_edge(s1, s2, dace.InterstateEdge())
 
-    res = _run(sdfg)
+    res = run(sdfg)
 
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "arr" in kinds
     assert np.array_equal(sdfg.constants["arr"], np.array([0, 7, 8, 0], dtype=np.int32))
-    assert _tasklets(s1) == []
+    assert tasklets(s1) == []
 
 
 def test_multiwrite_overlapping_not_marked():
@@ -424,12 +424,12 @@ def test_multiwrite_overlapping_not_marked():
     s2.add_edge(t2, "out", n2, None, dace.Memlet("arr[0]"))
 
     s3 = sdfg.add_state("use")
-    _read_array_in_state(s3, "arr", 4)
+    read_array_in_state(s3, "arr", 4)
 
     sdfg.add_edge(s1, s2, dace.InterstateEdge())
     sdfg.add_edge(s2, s3, dace.InterstateEdge())
 
-    res = _run(sdfg)
+    res = run(sdfg)
 
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "arr" not in kinds
@@ -459,7 +459,7 @@ def test_idempotency():
 
     sdfg.add_edge(s1, s2, dace.InterstateEdge())
 
-    res = _run(sdfg)
+    res = run(sdfg)
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "A" in kinds
     assert "A" in sdfg.constants
@@ -467,7 +467,7 @@ def test_idempotency():
     num_nodes_s1 = len(s1.nodes())
 
     # Second run marks nothing (already an SDFG constant): return value is None, 'A' absent from classification.
-    second_result = _run(sdfg)
+    second_result = run(sdfg)
     assert "A" not in (second_result or {}).get(sdfg.cfg_id, {})
     assert "A" in sdfg.constants
     assert np.array_equal(sdfg.constants["A"], first_value)
@@ -509,11 +509,11 @@ def test_fill_writing_two_arrays_is_not_promoted():
     sdfg.add_edge(s2, s3, dace.InterstateEdge())
     sdfg.validate()
 
-    res = _run(sdfg)
+    res = run(sdfg)
     kinds = (res or {}).get(sdfg.cfg_id, {})
 
     assert "X" not in kinds and "Z" not in kinds, kinds
-    assert len(_map_entries(s1)) == 2
+    assert len(map_entries(s1)) == 2
     sdfg.validate()
 
 
@@ -536,14 +536,14 @@ def test_symbol_valued_fill_is_not_promoted():
     sdfg.add_edge(s1, s2, dace.InterstateEdge())
     sdfg.validate()
 
-    res = _run(sdfg)
+    res = run(sdfg)
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "s" not in kinds, kinds
-    assert _map_entries(s1) != []
+    assert map_entries(s1) != []
     sdfg.validate()
 
 
-def _same_state_fill_sdfg(name):
+def same_state_fill_sdfg(name):
     """A constant fill whose consumer lives in the same state, built directly.
 
     State fusion is what used to produce this shape, so which offloading path runs decided whether
@@ -570,8 +570,8 @@ def _same_state_fill_sdfg(name):
 
 def test_same_state_constant_fill_is_promoted():
     """A uniform constant fill is promoted even when its consumer shares the state."""
-    sdfg = _same_state_fill_sdfg("same_state_fill")
-    res = _run(sdfg)
+    sdfg = same_state_fill_sdfg("same_state_fill")
+    res = run(sdfg)
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "A" in kinds, kinds
     assert "A" in sdfg.constants
@@ -604,7 +604,7 @@ def gpu_refill(A: dace.float64[8]):
         A[i] = w[i]
 
 
-def _gpu_fill_program(program):
+def gpu_fill_program(program):
     sdfg = program.to_sdfg(simplify=True)
     sdfg.apply_gpu_transformations()
     sdfg.validate()  # Baseline: the GPU-transformed SDFG is valid BEFORE the pass runs.
@@ -613,15 +613,15 @@ def _gpu_fill_program(program):
 
 def test_gpu_constant_fill_map_keeps_its_schedule():
     """The pass must not flatten a GPU_Device-scheduled fill map into host tasklets (no GPU needed to check)."""
-    sdfg = _gpu_fill_program(gpu_constfill)
-    _run(sdfg)
+    sdfg = gpu_fill_program(gpu_constfill)
+    run(sdfg)
     sdfg.validate()
 
 
 def test_gpu_rejected_fill_map_stays_valid():
     """Same shape, but the fill target is written twice, so it is not promoted (the durbin failure)."""
-    sdfg = _gpu_fill_program(gpu_refill)
-    _run(sdfg)
+    sdfg = gpu_fill_program(gpu_refill)
+    run(sdfg)
     sdfg.validate()
 
 
@@ -670,7 +670,7 @@ def test_zero_input_const_tasklet_anchored_via_sibling_access_node_stays_in_map_
 
     sdfg.validate()
 
-    res = _run(sdfg)
+    res = run(sdfg)
     kinds = (res or {}).get(sdfg.cfg_id, {})
     assert "mid" in kinds, kinds
     assert "mid" in sdfg.constants and float(sdfg.constants["mid"]) == 3.0
@@ -698,7 +698,7 @@ def test_data_bound_to_a_reference_is_not_promoted():
     use = sdfg.add_state_after(state, "use")
     use.add_nedge(use.add_read("A"), use.add_write("B"), dace.Memlet("A[0:4]"))
 
-    res = _run(sdfg)
+    res = run(sdfg)
     assert "A" not in (res or {}).get(sdfg.cfg_id, {})
     assert "A" not in sdfg.constants
     assert init in state.nodes()

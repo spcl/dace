@@ -12,7 +12,7 @@ from dace import config, data, dtypes, symbolic
 from dace.cli import progress
 from dace.codegen import control_flow as cflow
 from dace.codegen import dispatcher as disp
-from dace.codegen.common import codeblock_to_cpp, sym2cpp
+from dace.codegen.common import codeblock_to_cpp, readable_cpu, sym2cpp
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator
 from dace.sdfg import SDFG, SDFGState, nodes, utils
@@ -76,14 +76,11 @@ class DaCeCodeGenerator:
             list[tuple[SDFG, SDFGState | None, nodes.AccessNode | None, bool, bool, bool]],
         ] = collections.defaultdict(list)
         self.where_allocated: dict[tuple[SDFG, str], SDFG] = {}
-        # (cfg_id, symbol) -> ctype, for each loop-local counter the readable generator declares in its
-        # for-init clause instead of hoisting. Keyed by cfg_id: two SDFGs may each own a counter of the same
-        # name, and only one of them may qualify.
+        # (cfg_id, symbol) -> ctype of a loop counter the readable generator declares in its for-init clause
         self.loop_local_counters: dict[tuple[int, str], str] = {}
         self.fsyms: dict[tuple[int, bool], set[str]] = {}
-        # cfg_id -> whether that SDFG's control flow is fully structured (line-graph regions only).
-        # Consulted by state_needs_brace to gate the experimental readable state-scope elision.
-        self._structured_cfg: dict[int, bool] = {}
+        # cfg_id -> structured_control_flow result
+        self.structured_cfg: dict[int, bool] = {}
         self._symbols_and_constants: dict[int, set[str]] = {}
         # The symbols visible in each state, shared by all nodes of the state (filled during code generation)
         self._symbol_resolver = SymbolResolver()
@@ -562,85 +559,45 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             # Footer
             callsite_stream.write("}", sdfg)
 
-    def _readable_cpu_active(self) -> bool:
-        """The readable experimental CPU code generator is selected (``compiler.cpu.implementation``)."""
-        return config.Config.get("compiler", "cpu", "implementation") == "experimental_readable"
+    def structured_control_flow(self, sdfg: SDFG) -> bool:
+        """Whether every region of ``sdfg`` is a line graph of unconditional edges, so no ``goto`` crosses a state.
 
-    def _structured_control_flow(self, sdfg: SDFG) -> bool:
-        """Whether ``sdfg``'s control flow can only emit gotos that never cross a state-body
-        declaration: every region is a strict line graph -- each block has at most one out-edge and
-        that edge is UNCONDITIONAL -- with no ``UnstructuredControlFlow`` region. Branching is then
-        carried by ``ConditionalBlock`` (its branch bodies each ``{ }``-scoped) and loops by
-        ``LoopRegion``, so the emitted state machine only falls through between siblings.
-
-        This is STRICTER than ``control_flow.py``'s ``contains_irreducible`` on purpose: a block with a
-        single CONDITIONAL out-edge has ``out_degree == 1`` yet ``control_flow.py`` emits it via the
-        ``exit_on_else`` path as ``if (cond) { goto __state_dst; } else { goto __state_exit_<cfg>; }``.
-        That ``goto __state_exit`` jumps forward over every following sibling state, so if any crossed
-        state had its C scope elided and declared something, the jump would cross an initialization
-        (ill-formed C++). Rejecting conditional out-edges removes that hazard. An unstructured region
-        (raw multi-edge goto branching) is likewise rejected. Cached per ``cfg_id``. When False, the
-        experimental state-scope elision is disabled and every state keeps its scope (matching legacy).
+        Stricter than ``contains_irreducible``: a single conditional out-edge still emits a forward
+        ``goto __state_exit`` that would jump over the declarations of an unbraced state.
         """
-        key = sdfg.cfg_id
-        cached = self._structured_cfg.get(key)
-        if cached is not None:
-            return cached
-        result = True
-        for region in sdfg.all_control_flow_regions():
-            if isinstance(region, UnstructuredControlFlow):
-                result = False
-                break
-            # Only real ControlFlowRegions carry a block graph (a ConditionalBlock holds branch
-            # regions, each itself visited and checked). A block is safe only with <=1 out-edge AND,
-            # if it has one, an unconditional edge (a conditional edge emits a crossing goto -- above).
-            if isinstance(region, ControlFlowRegion):
-                for node in region.nodes():
-                    out_edges = region.out_edges(node)
-                    if len(out_edges) > 1 or (out_edges and not out_edges[0].data.is_unconditional()):
-                        result = False
-                        break
-                if not result:
-                    break
-        self._structured_cfg[key] = result
-        return result
+        cached = self.structured_cfg.get(sdfg.cfg_id)
+        if cached is None:
+            cached = not any(
+                isinstance(region, UnstructuredControlFlow)
+                or (
+                    isinstance(region, ControlFlowRegion)
+                    and any(
+                        len(edges) > 1 or (edges and not edges[0].data.is_unconditional())
+                        for edges in (region.out_edges(node) for node in region.nodes())
+                    )
+                )
+                for region in sdfg.all_control_flow_regions()
+            )
+            self.structured_cfg[sdfg.cfg_id] = cached
+        return cached
 
     def state_needs_brace(self, state: SDFGState) -> bool:
-        """Whether a non-empty state's body must be wrapped in its own ``{ ... }`` C scope.
+        """Whether a non-empty state body needs its own C scope (always, except under the readable generator).
 
-        Always True for the legacy generator, so its output is byte-identical. The experimental readable
-        generator drops the scope only when the state provably declares NOTHING at its own (state-body)
-        scope, so no inter-state ``goto`` can cross an initialization.
-
-        ``to_allocate`` is necessary but NOT a complete inventory of state-scope declarations -- the
-        shared tasklet path also emits, directly at state-body scope (``cpu.py`` ``outer_stream_begin``,
-        not via ``to_allocate``): inter-tasklet ``code->code`` register temporaries (``T tmp;`` -- for a
-        non-trivially-constructible type a goto cannot cross it) and node-level instrumentation timers.
-        Rather than enumerate every such source, this is a default-deny positive whitelist: elide only
-        when every top-level node is a map scope (``MapEntry``/``MapExit``, whose loops brace their own
-        bodies and whose scope transients allocate inside those loops) or an ``AccessNode`` (no decl).
-        Any other top-level node -- a state-level tasklet, nested SDFG, library node, reduction, etc. --
-        or any node-level instrumentation keeps the scope. Combined with ``_structured_control_flow``
-        (no crossing goto) and ``to_allocate`` empty (no tracked transient), the elided state is
-        guaranteed declaration-free.
+        The readable generator drops it only when no ``goto`` crosses the state, nothing is allocated in it,
+        and every top-level node is an uninstrumented map entry/exit or access node: a top-level tasklet,
+        nested SDFG or library node may declare locals at state scope.
         """
-        if not self._readable_cpu_active():
+        if not readable_cpu():
             return True
         if state.instrument != dtypes.InstrumentationType.No_Instrumentation:
             return True
-        if not self._structured_control_flow(state.sdfg):
-            return True
-        if self.to_allocate.get(state):
+        if not self.structured_control_flow(state.sdfg) or self.to_allocate.get(state):
             return True
         scope = state.scope_dict()
         for node in state.nodes():
             if scope[node] is not None:
-                continue  # nested inside a map -> that scope braces it (and its declarations)
-            # An instrumented node declares its timers at state scope, so the brace must bound them.
-            # Read each property directly and against ITS OWN enum: a Property is stored under a
-            # mangled ``_name``, so a ``vars(node).get('instrument')`` lookup silently returns the
-            # default and never fires; and an AccessNode's ``instrument`` is a DataInstrumentationType,
-            # which never compares equal to an InstrumentationType member of the same name.
+                continue
             if isinstance(node, (nodes.MapEntry, nodes.MapExit)):
                 if node.map.instrument != dtypes.InstrumentationType.No_Instrumentation:
                     return True
@@ -648,7 +605,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 if node.instrument != dtypes.DataInstrumentationType.No_Instrumentation:
                     return True
             else:
-                return True  # a top-level tasklet / nested SDFG / library node may declare at state scope
+                return True
         return False
 
     def generate_state(
@@ -1206,9 +1163,8 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         # signature and the targets use, so they are reused instead of traversing the whole SDFG again
         outside_symbols = self.arglist if is_top_level else set()
 
-        # Define constants as top-level-allocated. A constexpr array registers its POINTER ctype, as every
-        # allocation site does: a nested SDFG's parameter bound to it registers the pointer too, so the
-        # element ctype here made one consumer add the ``*`` itself and the next level add it again.
+        # Define constants as top-level-allocated. A constexpr array registers its pointer ctype, as every
+        # allocation site does, so a nested SDFG argument bound to it does not add a second ``*``.
         for cname, (ctype, _) in sdfg.constants_prop.items():
             if isinstance(ctype, data.Array):
                 self.dispatcher.defined_vars.add(
@@ -1325,7 +1281,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             header_global_stream.write(global_stream.getvalue())
             header_global_stream.write(footer_global_stream.getvalue())
             generated_header = header_global_stream.getvalue()
-            if self._readable_cpu_active():
+            if readable_cpu():
                 from dace.codegen.targets.experimental_cpu import deduplicate_includes  # Avoid circular import
 
                 generated_header = deduplicate_includes(generated_header)

@@ -60,11 +60,11 @@ class InlineTaskletConnectors(ppl.Pass):
                 for edge in edges:
                     if edge.data is None or not edge.data.data:
                         continue
-                    if _binds_base_pointer(node, edge, is_output):
+                    if binds_base_pointer(node, edge, is_output):
                         continue
                     touched[edge.data.data] = touched.get(edge.data.data, 0) + 1
             try:
-                accesses = self._plan_tasklet(state.sdfg, state, node)
+                accesses = self.plan_tasklet(state.sdfg, state, node)
             except Exception as ex:  # noqa: BLE001
                 warnings.warn(
                     f"InlineTaskletConnectors: left tasklet {node.label!r} in classic form: {type(ex).__name__}: {ex}"
@@ -76,7 +76,7 @@ class InlineTaskletConnectors(ppl.Pass):
                 plans.append((node, accesses))
         return plans, {data for data, count in touched.items() if inlinable.get(data, 0) == count}
 
-    def apply_pass(self, sdfg: SDFG, _) -> set[str] | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results) -> set[str] | None:
         plans, safe = self.plan(sdfg)
 
         inlined_tasklets: set[str] = set()
@@ -85,7 +85,7 @@ class InlineTaskletConnectors(ppl.Pass):
             if not accesses:
                 continue
             try:
-                if self._apply_plan(node, accesses):
+                if self.apply_plan(node, accesses):
                     inlined_tasklets.add(node.label)
             except Exception as ex:  # noqa: BLE001
                 warnings.warn(
@@ -93,7 +93,7 @@ class InlineTaskletConnectors(ppl.Pass):
                 )
         return inlined_tasklets or None
 
-    def _connector_access(
+    def connector_access(
         self, osdfg: SDFG, state, node: nodes.Tasklet, edge, is_output: bool
     ) -> tuple[str, str, list[str]] | None:
         """
@@ -159,20 +159,20 @@ class InlineTaskletConnectors(ppl.Pass):
         indices = [str(rb) for (rb, _re, _rs) in subset.ranges]
         return (conn, memlet.data, indices)
 
-    def _plan_tasklet(self, osdfg: SDFG, state, node: nodes.Tasklet) -> dict[str, tuple[str, list[str]]]:
+    def plan_tasklet(self, osdfg: SDFG, state, node: nodes.Tasklet) -> dict[str, tuple[str, list[str]]]:
         """The connectors of ``node`` that could be inlined. Pure -- decides, never rewrites."""
         in_acc: dict[str, tuple[str, list[str]]] = {}
         out_acc: dict[str, tuple[str, list[str]]] = {}
         in_subset: dict[str, subsets.Subset] = {}
         out_subset: dict[str, subsets.Subset] = {}
         for edge in state.in_edges(node):
-            info = self._connector_access(osdfg, state, node, edge, is_output=False)
+            info = self.connector_access(osdfg, state, node, edge, is_output=False)
             if info is not None:
                 conn, data, indices = info
                 in_acc[conn] = (data, indices)
                 in_subset[conn] = edge.data.subset
         for edge in state.out_edges(node):
-            info = self._connector_access(osdfg, state, node, edge, is_output=True)
+            info = self.connector_access(osdfg, state, node, edge, is_output=True)
             if info is not None:
                 conn, data, indices = info
                 out_acc[conn] = (data, indices)
@@ -207,16 +207,16 @@ class InlineTaskletConnectors(ppl.Pass):
             del accesses[name]
         return accesses
 
-    def _apply_plan(self, node: nodes.Tasklet, accesses: dict[str, tuple[str, list[str]]]) -> bool:
+    def apply_plan(self, node: nodes.Tasklet, accesses: dict[str, tuple[str, list[str]]]) -> bool:
         """Rewrite ``node``'s body for the planned connectors."""
-        new_code, inlined = self._rewrite_python(node, accesses)
+        new_code, inlined = self.rewrite_python(node, accesses)
         if not inlined:
             return False
         node.code = CodeBlock(new_code, node.language)
         node.ignored_symbols = set(node.ignored_symbols) | {accesses[c][0] for c in inlined}
         return True
 
-    def _rewrite_python(self, node: nodes.Tasklet, accesses: dict[str, tuple[str, list[str]]]) -> tuple[str, set[str]]:
+    def rewrite_python(self, node: nodes.Tasklet, accesses: dict[str, tuple[str, list[str]]]) -> tuple[str, set[str]]:
         # ``as_string`` unparses the tasklet's already-parsed AST, so it is always valid Python;
         # any unexpected failure is still caught by apply_pass and the tasklet left classic.
         tree = ast.parse(node.code.as_string)
@@ -225,17 +225,17 @@ class InlineTaskletConnectors(ppl.Pass):
         # from live ones by whether the name still occurs in the body, so such a name can be neither
         # rewritten (wrong value) nor left alone (the write-back of an uninitialized copy). Keep the
         # whole connector classic instead.
-        rebound = _rebound_names(tree)
+        rebound = rebound_names(tree)
         accesses = {conn: acc for conn, acc in accesses.items() if conn not in rebound}
         if not accesses:
             return node.code.as_string, set()
-        inliner = _ConnectorInliner(accesses)
+        inliner = ConnectorInliner(accesses)
         new_tree = inliner.visit(tree)
         ast.fix_missing_locations(new_tree)
         return ast.unparse(new_tree), inliner.inlined
 
 
-def _binds_base_pointer(node: nodes.Tasklet, edge, is_output: bool) -> bool:
+def binds_base_pointer(node: nodes.Tasklet, edge, is_output: bool) -> bool:
     """True when ``edge``'s connector is bound to the container's base pointer.
 
     Such a connector is never inlined, but it does not make its container unsafe either. The
@@ -254,7 +254,7 @@ def _binds_base_pointer(node: nodes.Tasklet, edge, is_output: bool) -> bool:
     return isinstance(conntype, dtypes.pointer)
 
 
-def _rebound_names(tree: ast.AST) -> set[str]:
+def rebound_names(tree: ast.AST) -> set[str]:
     """Names bound by a nested scope inside a tasklet body: lambda / function parameters, the
     function's own name, and comprehension targets."""
     names: set[str] = set()
@@ -332,14 +332,14 @@ def evaluates_before_storing(stmt: ast.stmt, walked: list[ast.AST]) -> bool:
     )
 
 
-class _ConnectorInliner(ast.NodeTransformer):
+class ConnectorInliner(ast.NodeTransformer):
     """Replaces connector names with direct ``data[indices]`` subscripts."""
 
     def __init__(self, accesses: dict[str, tuple[str, list[str]]]):
         self.accesses = accesses
         self.inlined: set[str] = set()
 
-    def _make_access(self, data: str, indices: list[str]) -> ast.AST:
+    def make_access(self, data: str, indices: list[str]) -> ast.AST:
         elts = [ast.parse(ix, mode="eval").body for ix in indices]
         if len(elts) == 1:
             sl = elts[0]
@@ -347,21 +347,21 @@ class _ConnectorInliner(ast.NodeTransformer):
             sl = ast.Tuple(elts=elts, ctx=ast.Load())
         return ast.Subscript(value=ast.Name(id=data, ctx=ast.Load()), slice=sl, ctx=ast.Load())
 
-    def _replace(self, name: str, node: ast.AST) -> ast.AST:
+    def replace(self, name: str, node: ast.AST) -> ast.AST:
         """Replaces an inlined connector ``name`` with its direct ``data[indices]`` access."""
         data, indices = self.accesses[name]
         self.inlined.add(name)
-        return ast.copy_location(self._make_access(data, indices), node)
+        return ast.copy_location(self.make_access(data, indices), node)
 
     def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
         # A subscripted inlined connector (e.g. pointer-to-scalar ``conn[0]``):
         # replace the whole thing with the direct access.
         base = node.value
         if isinstance(base, ast.Name) and base.id in self.accesses:
-            return self._replace(base.id, node)
+            return self.replace(base.id, node)
         return self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
         if node.id in self.accesses:
-            return self._replace(node.id, node)
+            return self.replace(node.id, node)
         return node

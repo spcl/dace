@@ -5,7 +5,7 @@ A nested SDFG that receives a view / non-full subset of a parent array under the
 gives the inner descriptor different strides/offset -- a different-body ``<name>_idx`` with the same
 base name -> a hard C++ ODR redefinition in one translation unit. The pass renames the inner occurrence
 to a globally-unique name so every data name owns exactly one ``(ndim, strides, offset)`` signature.
-Separately, ``_flush_generated_functions`` must emit each helper once per OUTPUT FILE (not per stream),
+Separately, ``flush_generated_functions`` must emit each helper once per OUTPUT FILE (not per stream),
 so an un-inlined nested-SDFG function does not re-emit an identical helper into the same host TU.
 """
 
@@ -20,7 +20,7 @@ from tests.codegen.readable.common import EXPERIMENTAL, use_implementation
 N = dace.symbol("N")
 
 
-def _nested_view_sdfg(inner_shape, inner_strides, inner_name="A"):
+def nested_view_sdfg(inner_shape, inner_strides, inner_name="A"):
     """Parent A[N,N] element-wise map, plus a no_inline nested SDFG with its own local ``inner_name`` of the given
     (shape, strides). No-View nested SDFGs give a connector the parent's descriptor, so the name collision the pass
     resolves is a nest-local array named like a parent array. Returns the top SDFG."""
@@ -50,7 +50,7 @@ def _nested_view_sdfg(inner_shape, inner_strides, inner_name="A"):
     return sdfg
 
 
-def _signatures(sdfg):
+def signatures(sdfg):
     """name -> set of (ndim, strides, offset) signatures seen across the whole SDFG tree."""
     sigs = {}
     for sub in sdfg.all_sdfgs_recursive():
@@ -65,12 +65,12 @@ def test_full_subset_same_name_not_renamed():
     """Inner A with the SAME strides (row-major N,1... here 2x2 contiguous with strides matching a plain
     row-major view) as a genuinely identical signature must NOT be renamed."""
     # inner A[2,2] strides (2,1) -- distinct from outer A[N,N] strides (N,1): different signature.
-    sdfg = _nested_view_sdfg([2, 2], [2, 1])
-    before = _signatures(sdfg)
+    sdfg = nested_view_sdfg([2, 2], [2, 1])
+    before = signatures(sdfg)
     assert before["A"] == {(2, ("N", "1"), ("0", "0")), (2, ("2", "1"), ("0", "0"))} or len(before["A"]) == 2
     renamed = CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
     sdfg.validate()
-    after = _signatures(sdfg)
+    after = signatures(sdfg)
     # After the pass every name owns exactly ONE signature.
     for name, s in after.items():
         assert len(s) == 1, f"{name} still has multiple signatures: {s}"
@@ -79,17 +79,17 @@ def test_full_subset_same_name_not_renamed():
 
 def test_distinct_inner_name_kept():
     """A nested connector whose name is not present in the parent is never renamed."""
-    sdfg = _nested_view_sdfg([2, 2], [2, 1], inner_name="_inner")
+    sdfg = nested_view_sdfg([2, 2], [2, 1], inner_name="_inner")
     renamed = CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
     sdfg.validate()
     assert renamed is None
-    sigs = _signatures(sdfg)
+    sigs = signatures(sdfg)
     assert set(sigs["_inner"]) and set(sigs["A"])  # both present, no collision
 
 
 def test_root_argument_never_renamed():
     """The root SDFG's own array names always win; only the nested occurrence is renamed."""
-    sdfg = _nested_view_sdfg([2, 2], [2, 1])
+    sdfg = nested_view_sdfg([2, 2], [2, 1])
     CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
     assert "A" in sdfg.arrays  # root name intact
     # the nested SDFG's array was renamed away from 'A'

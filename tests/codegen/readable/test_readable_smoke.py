@@ -34,19 +34,19 @@ def mm(A: dace.float64[M, K], B: dace.float64[K, N], C: dace.float64[M, N]):
     C[:] = A @ B
 
 
-def _build(prog, impl, name):
+def build(prog, impl, name):
     with use_implementation(impl):
         sdfg = prog.to_sdfg(simplify=True)
         sdfg.name = name
         return sdfg.compile()
 
 
-def _equivalence(prog, args):
+def equivalence(prog, args):
     base = args()
     a_leg = copy.deepcopy(base)
-    _build(prog, "legacy", "%s_legacy" % prog.name)(**a_leg)
+    build(prog, "legacy", "%s_legacy" % prog.name)(**a_leg)
     a_exp = copy.deepcopy(base)
-    _build(prog, "experimental_readable", "%s_experimental" % prog.name)(**a_exp)
+    build(prog, "experimental_readable", "%s_experimental" % prog.name)(**a_exp)
     for key, legacy in a_leg.items():
         if isinstance(legacy, np.ndarray):
             rtol, atol = tolerance_for(legacy.dtype)
@@ -58,7 +58,7 @@ def _equivalence(prog, args):
 def test_const_init_constexpr():
     with use_implementation("experimental_readable"):
         # Constant-shape write-once array is promoted to a constexpr initializer.
-        sdfg_e = _const_sdfg("experimental_readable")
+        sdfg_e = const_sdfg("experimental_readable")
         code = sdfg_e.generate_code()[0].clean_code
         assert any("constexpr" in l and "tbl[" in l and "= {" in l for l in code.splitlines())
         # No runtime allocation of the promoted array.
@@ -71,7 +71,7 @@ def test_const_init_constexpr():
     assert Config.get("compiler", "cpu", "implementation") == "legacy"
 
 
-def _const_sdfg(impl):
+def const_sdfg(impl):
     sdfg = dace.SDFG("cinit_%s" % impl)
     sdfg.add_array("A", [4], dace.float64)
     sdfg.add_array("B", [4], dace.float64)

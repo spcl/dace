@@ -47,6 +47,11 @@ def _sym2cpp(s, arrayexprs):
     return cppunparse.pyexpr2cpp(symbolic.symstr(s, arrayexprs, cpp_mode=True))
 
 
+def readable_cpu() -> bool:
+    """Whether the experimental readable CPU code generator is selected."""
+    return config.Config.get("compiler", "cpu", "implementation") == "experimental_readable"
+
+
 def sym2cpp(s, arrayexprs: set[str] | None = None) -> str | list[str]:
     """
     Converts an array of symbolic variables (or one) to C++ strings.

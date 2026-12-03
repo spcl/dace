@@ -146,10 +146,8 @@ class CPUCodeGen(TargetCodeGenerator):
         # Keep track of traversed nodes
         self._generated_nodes = set()
 
-        # id(Map) -> whether its MapEntry opened an encapsulating C scope, so the matching MapExit
-        # closes exactly the braces that were opened. Keyed on the Map, which the entry and exit
-        # nodes share (they are reached through different subgraph views). See map_scope_needs_brace.
-        self._map_scope_braced: dict[int, bool] = {}
+        # Map scope key -> whether its MapEntry opened a C scope, so the MapExit closes only that
+        self.map_scope_braced: dict[tuple, bool] = {}
 
         # Keep track of generated NestedSDG, and the name of the assigned function
         self._generated_nested_sdfg = dict()
@@ -623,9 +621,6 @@ class CPUCodeGen(TargetCodeGenerator):
 
             ctypedef = dtypes.pointer(nodedesc.dtype).ctype
 
-            # A generator may fuse the declaration into the allocation, turning the pair into one
-            # definition statement; the base never does, so `declarator` is None here and the
-            # declaration/allocation split below is unchanged.
             declarator = self.fused_heap_declarator(
                 sdfg, name, nodedesc, arrsize, declared, declaration_stream, allocation_stream
             )
@@ -1135,12 +1130,7 @@ class CPUCodeGen(TargetCodeGenerator):
         atomic = "_atomic" if not nc else ""
         wcr_desc = sdfg.arrays[memlet.data]
         ptrname = self.ptr(memlet.data, wcr_desc, sdfg)
-        # Resolve the target's defined type from declared_arrays first, falling
-        # back to defined_vars (mirrors the non-WCR out-memlet branch in
-        # process_out_memlets). A reduction target that was hoisted/inlined out of
-        # its allocating scope (e.g. an inlined pure-Reduce output) is declared at
-        # a broader scope but no longer on the live defined_vars stack at the write
-        # site; declared_arrays still carries its Pointer type.
+        # As in process_out_memlets: an inlined reduction target may be off the live defined_vars stack
         is_global = wcr_desc.lifetime in (
             dtypes.AllocationLifetime.Global,
             dtypes.AllocationLifetime.Persistent,
@@ -1232,9 +1222,7 @@ class CPUCodeGen(TargetCodeGenerator):
 
             # Tasklet -> array with a memlet. Writing to array is emitted only if the memlet is not empty
             if isinstance(node, nodes.CodeNode) and not edge.data.is_empty():
-                if uconn and not self._connector_needs_copy(node, uconn):
-                    # Inlined by InlineTaskletConnectors: the body writes the array
-                    # directly, so no copy-out is emitted.
+                if uconn and not self.connector_needs_copy(node, uconn):
                     continue
                 if not uconn:
                     raise SyntaxError(
@@ -1537,15 +1525,12 @@ class CPUCodeGen(TargetCodeGenerator):
     # Dynamically-called node dispatchers
 
     def tasklet_body_comment(self, node: nodes.Tasklet) -> str:
-        """Comment above a tasklet's unparsed body (overridable; the readable generator drops it)."""
         return "// Tasklet code (%s)\n" % node.label
 
     def tasklet_body_open_marker(self, node: nodes.Tasklet) -> str:
-        """Separator before a tasklet's unparsed body (overridable; the readable generator drops it)."""
         return "\n    ///////////////////\n"
 
     def tasklet_body_close_marker(self, node: nodes.Tasklet) -> str:
-        """Separator after a tasklet's unparsed body."""
         return "    ///////////////////\n\n"
 
     def emit_tasklet_body_block(
@@ -1558,9 +1543,7 @@ class CPUCodeGen(TargetCodeGenerator):
         postamble: str,
         has_locals: bool,
     ) -> None:
-        """Emit a tasklet body in its own C++ scope block (overridable; the readable generator collapses
-        a connector-free single-statement tasklet onto one brace-free line). ``has_locals`` is True when
-        copy-in/out or code->code locals were declared, forcing the block."""
+        """Emits a tasklet body in its own C++ scope. ``has_locals``: copy-in/out locals were declared."""
         callsite_stream.write("{", cfg, state_id, node)
         callsite_stream.write(inner_body, cfg, state_id, node)
         callsite_stream.write(postamble)
@@ -1611,9 +1594,7 @@ class CPUCodeGen(TargetCodeGenerator):
             src_node = state_dfg.memlet_path(edge)[0].src
 
             if edge.dst_conn:  # Not (None or "")
-                if not self._connector_needs_copy(node, edge.dst_conn):
-                    # Inlined by InlineTaskletConnectors: the body accesses the
-                    # array directly, so no copy-in temporary is emitted.
+                if not self.connector_needs_copy(node, edge.dst_conn):
                     continue
                 if edge.dst_conn in arrays:  # Disallow duplicates
                     raise SyntaxError("Duplicates found in memlets")
@@ -1640,9 +1621,7 @@ class CPUCodeGen(TargetCodeGenerator):
             dst_node = state_dfg.memlet_path(edge)[-1].dst
 
             if edge.src_conn:
-                if not self._connector_needs_copy(node, edge.src_conn):
-                    # Inlined by InlineTaskletConnectors: the body writes the
-                    # array directly, so no out-connector temporary is declared.
+                if not self.connector_needs_copy(node, edge.src_conn):
                     continue
                 if edge.src_conn in tasklet_out_connectors:  # Disallow duplicates
                     continue
@@ -1704,9 +1683,6 @@ class CPUCodeGen(TargetCodeGenerator):
             instr.on_node_end(sdfg, cfg, state_dfg, node, outer_stream_end, inner_stream, function_stream)
 
         callsite_stream.write(outer_stream_begin.getvalue(), cfg, state_id, node)
-        # A tasklet with no copy-in/out temporaries and no code->code locals can be
-        # emitted without its own scope block (used by the readable code generator to
-        # collapse a connector-free element-wise tasklet onto a single line).
         has_locals = bool(arrays) or bool(tasklet_out_connectors) or bool(after_memlets_stream.getvalue().strip())
         codegen.emit_tasklet_body_block(
             callsite_stream, cfg, state_id, node, inner_stream.getvalue(), after_memlets_stream.getvalue(), has_locals
@@ -1727,14 +1703,11 @@ class CPUCodeGen(TargetCodeGenerator):
             sdfg, cfg, state_id, dfg, node, function_stream, inner_stream, locals, ldepth, toplevel_schedule, self
         )
 
-    def make_keyword_remover(self, sdfg, memlets):
-        """AST transformer used to lower a Python tasklet body to C++. A hook so ``cpp.unparse_tasklet``
-        does not hard-code the class; the readable generator overrides it to also inline array accesses."""
+    def make_keyword_remover(self, sdfg: SDFG, memlets: dict) -> cpp.DaCeKeywordRemover:
         return cpp.DaCeKeywordRemover(sdfg, memlets, sdfg.constants, self)
 
-    def _connector_needs_copy(self, node, conn):
-        """Whether a tasklet connector needs a copy-in/out temporary. Always True here; the readable
-        generator returns False for connectors InlineTaskletConnectors rewrote into direct accesses."""
+    def connector_needs_copy(self, node: nodes.CodeNode, conn: str) -> bool:
+        """Whether a tasklet connector needs a copy-in/out local (not inlined into the body)."""
         return True
 
     def fused_heap_declarator(
@@ -1747,14 +1720,7 @@ class CPUCodeGen(TargetCodeGenerator):
         declaration_stream: CodeIOStream,
         allocation_stream: CodeIOStream,
     ) -> str | None:
-        """Declarator that fuses the heap declaration into the allocation statement, or None to keep
-        the classic split ``T *name;`` + ``name = new T[...];`` pair.
-
-        Returning a declarator (e.g. ``T* __restrict__ name``) makes :meth:`heap_alloc_stmt` emit a
-        single definition instead of an assignment to a previously-declared pointer. The base
-        generator never fuses -- its output is the reference the readable generator is compared
-        against -- so this returns None; :class:`~dace.codegen.targets.experimental_cpu.
-        ExperimentalCPUCodeGen` overrides it and documents when fusing is sound."""
+        """Declarator that fuses ``T *name;`` into the allocation statement, or None to keep the pair."""
         return None
 
     def heap_alloc_stmt(
@@ -1767,11 +1733,7 @@ class CPUCodeGen(TargetCodeGenerator):
         nodedesc: data.Data | None = None,
         data_name: str | None = None,
     ) -> str:
-        """C++ statement allocating a CPU heap array, with ``dace::aligned_new_array`` when the descriptor asks for
-        alignment (paired with heap_free_stmt). ``alloc_name`` is the assignment target: either a
-        plain pointer name (the classic split form) or a full declarator (see fused_heap_declarator), in which case
-        the emitted statement is a definition. The trailing ``sdfg``/``data_name`` are unused here; the readable
-        generator overrides this to route the count through an ``<array>_size`` helper."""
+        """C++ statement allocating a CPU heap array into ``alloc_name``, a pointer name or a declarator."""
         if nodedesc is not None and _use_aligned_operator_new(nodedesc):
             align_value = 64 if alignment == 0 else alignment
             return f"{alloc_name} = dace::aligned_new_array<{ctype}>({arrsize}, {align_value});\n"
@@ -1786,9 +1748,7 @@ class CPUCodeGen(TargetCodeGenerator):
             return f"dace::aligned_delete_array({alloc_name}, {align_value});\n"
         return f"delete[] {alloc_name};\n"
 
-    def rewrite_cpp_tasklet_body(self, node, sdfg, state_dfg):
-        """C++ body of a native (C++/library) tasklet as it should be emitted. Verbatim here; the
-        readable generator overrides this to inline connector accesses (direct array/base-pointer)."""
+    def rewrite_cpp_tasklet_body(self, node: nodes.Tasklet, sdfg: SDFG, state_dfg: SDFGState) -> str:
         return type(node).__properties__["code"].to_string(node.code)
 
     def define_out_memlet(
@@ -2158,7 +2118,7 @@ class CPUCodeGen(TargetCodeGenerator):
 
         # Encapsulate map with a C scope
         needs_brace = self.map_scope_needs_brace(sdfg, state_dfg, node)
-        self._map_scope_braced[id(node.map)] = needs_brace
+        self.map_scope_braced[self.map_scope_key(cfg, state_id, state_dfg, node)] = needs_brace
         if needs_brace:
             callsite_stream.write("{", cfg, state_id, node)
 
@@ -2285,9 +2245,8 @@ class CPUCodeGen(TargetCodeGenerator):
                         unroll_pragma += f" {node.map.unroll_factor}"
                     result.write(unroll_pragma, cfg, state_id, node)
 
-                init = "%s %s = %s" % (param_ctype(var), var, cpp.sym2cpp(begin))
                 result.write(
-                    "for (%s; %s < %s; %s += %s) {\n" % (init, var, cpp.sym2cpp(end + 1), var, cpp.sym2cpp(skip)),
+                    f"for ({param_ctype(var)} {var} = {cpp.sym2cpp(begin)}; {var} < {cpp.sym2cpp(end + 1)}; {var} += {cpp.sym2cpp(skip)}) {{\n",
                     cfg,
                     state_id,
                     node,
@@ -2338,8 +2297,7 @@ class CPUCodeGen(TargetCodeGenerator):
 
         result.write(outer_stream.getvalue())
 
-        # Close the encapsulating C scope only if the matching MapEntry opened one.
-        if self._map_scope_braced.pop(id(node.map), True):
+        if self.map_scope_braced.pop(self.map_scope_key(cfg, state_id, state_dfg, map_node), True):
             callsite_stream.write("}", cfg, state_id, node)
 
     def _generate_ConsumeEntry(
@@ -2565,11 +2523,13 @@ class CPUCodeGen(TargetCodeGenerator):
 
     # Methods for subclasses to override
 
+    @staticmethod
+    def map_scope_key(cfg: ControlFlowRegion, state_id: int, state_dfg: SDFGState, entry: nodes.MapEntry) -> tuple:
+        """Pairs a MapExit with its MapEntry; ``id(node.map)`` breaks when a deepcopy splits the Map."""
+        return (cfg.cfg_id, state_id, state_dfg.node_id(entry))
+
     def map_scope_needs_brace(self, sdfg: SDFG, state_dfg: SDFGState, node: nodes.MapEntry) -> bool:
-        """Whether the map's encapsulating C scope (``{ ... }``) must be emitted. It bounds only what is
-        declared ahead of the loop headers (dynamic map inputs, scope preamble, instrumentation locals,
-        OpenMP ``declare reduction``), not scope-lifetime transients (scoped by the innermost loop body).
-        Always True here; the readable generator overrides it to drop braces that bound nothing."""
+        """Whether the map needs its own C scope around what is declared ahead of its loops."""
         return True
 
     def generate_scope_preamble(self, sdfg, dfg_scope, state_id, function_stream, outer_stream, inner_stream):
