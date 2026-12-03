@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Split the iterator of a flat View so the View takes its array's shape and RemoveViews reads the array affinely."""
 
+import math
 from typing import Any
 
 import sympy
@@ -10,6 +11,7 @@ from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.replace import replace_dict
+from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -17,9 +19,11 @@ from dace.transformation.passes.analysis import loop_analysis
 
 #: A split iterator: the map entry or loop that binds it, and its name.
 Scope = tuple[nodes.MapEntry | LoopRegion, str]
-#: A memlet side that names the View: the memlet, whether it is its ``subset`` (else ``other_subset``), and the
-#: iterator it is indexed by (None: the whole View).
-Access = tuple[Any, bool, Scope | None]
+#: The nested SDFGs an iterator enters to reach the View, innermost first, each with the symbol it is named by inside.
+Chain = tuple[tuple[nodes.NestedSDFG, str], ...]
+#: A memlet side that names the View: the memlet, whether it is its ``subset`` (else ``other_subset``), the iterator
+#: it is indexed by (None: the whole View), and the nested SDFGs between the View and that iterator.
+Access = tuple[Any, bool, Scope | None, Chain]
 
 
 def side(memlet: Any, on_subset: bool) -> subsets.Range | None:
@@ -33,8 +37,18 @@ def is_whole(subset: subsets.Range | None, shape: tuple) -> bool:
     )
 
 
-def enclosing_scope(state: SDFGState, node: nodes.Node, name: str, size: Any) -> Scope | None:
-    """The map or loop around ``node`` that binds ``name`` to ``0:size`` in unit steps, or None."""
+def to_outer(expr: Any, chain: Chain) -> Any:
+    """``expr`` of the innermost SDFG of ``chain`` in the symbols of its outermost parent."""
+    for nsdfg, inner in chain:
+        if symbolic.issymbolic(expr):
+            mapping = nsdfg.symbol_mapping
+            expr = expr.subs({s: mapping[s.name] for s in expr.free_symbols if s.name in mapping}, simultaneous=True)
+    return expr
+
+
+def enclosing_scope(state: SDFGState, node: nodes.Node, name: str, size: Any) -> tuple[Scope, Chain] | None:
+    """The map or loop around ``node`` that binds ``name`` to ``0:size`` in unit steps, or None; past the SDFG's
+    boundary when ``name`` is a symbol its nested SDFG node maps from an enclosing iterator."""
     sdict = state.scope_dict()
     entry = sdict[node]
     while entry is not None:
@@ -45,7 +59,7 @@ def enclosing_scope(state: SDFGState, node: nodes.Node, name: str, size: Any) ->
                 and symbolic.equal(e, size - 1, is_length=False) is True
                 and s == 1
             )
-            return (entry, name) if whole else None
+            return ((entry, name), ()) if whole else None
         entry = sdict[entry]
     block = state
     while not isinstance(block, SDFG):
@@ -56,13 +70,22 @@ def enclosing_scope(state: SDFGState, node: nodes.Node, name: str, size: Any) ->
             whole = whole and symbolic.equal(loop_analysis.get_loop_stride(block), 1, is_length=False) is True
             whole = whole and not block.inverted and loop_analysis.fixed_iteration_space(block)
             ok = whole and not loop_analysis.counter_used_outside_loop(name, block, state.sdfg)
-            return (block, name) if ok else None
-    return None
+            return ((block, name), ()) if ok else None
+    sdfg = state.sdfg
+    nsdfg = sdfg.parent_nsdfg_node
+    if nsdfg is None or name not in sdfg.symbols or name in interstate_bound_names(sdfg):
+        return None
+    outer = nsdfg.symbol_mapping.get(name)
+    if not isinstance(outer, sympy.Symbol):
+        return None
+    found = enclosing_scope(sdfg.parent, nsdfg, outer.name, to_outer(size, ((nsdfg, name),)))
+    return (found[0], ((nsdfg, name),) + found[1]) if found is not None else None
 
 
-def view_accesses(sdfg: SDFG, name: str) -> tuple[Any, Any, list[Access]] | None:
-    """``(P, Q, accesses)`` when every access of View ``name`` reads or writes a whole C-contiguous ``(P, Q)`` array
-    as ``(P*Q,)``, and is either whole on a map boundary or a single element at a ``0:P*Q`` iterator, else None."""
+def view_accesses(sdfg: SDFG, name: str) -> tuple[tuple, list[Access]] | None:
+    """``(shape, accesses)`` when every access of View ``name`` reads or writes a whole C-contiguous N-D array of
+    ``shape`` as ``(prod(shape),)``, and is either whole on a map boundary or a single element at a ``0:prod(shape)``
+    iterator, else None."""
     vdesc = sdfg.arrays[name]
     if len(vdesc.shape) != 1 or vdesc.strides[0] != 1:
         return None
@@ -82,11 +105,12 @@ def view_accesses(sdfg: SDFG, name: str) -> tuple[Any, Any, list[Access]] | None
                 return None
             adesc = viewed.desc(sdfg)
             ashape = tuple(adesc.shape)
-            if len(ashape) != 2 or adesc.strides[1] != 1 or symbolic.equal(adesc.strides[0], ashape[1]) is not True:
+            strides = c_strides(ashape)
+            if len(ashape) < 2 or any(symbolic.equal(x, y) is not True for x, y in zip(adesc.strides, strides)):
                 return None
-            if symbolic.equal(ashape[0] * ashape[1], size) is not True:
+            if symbolic.equal(math.prod(ashape), size) is not True:
                 return None
-            if shape is not None and any(symbolic.equal(x, y) is not True for x, y in zip(shape, ashape)):
+            if shape is not None and not same_shape(shape, ashape):
                 return None
             shape = ashape
             memlet = view_edge.data
@@ -94,7 +118,7 @@ def view_accesses(sdfg: SDFG, name: str) -> tuple[Any, Any, list[Access]] | None
             if not is_whole(side(memlet, on_array), ashape):
                 return None
             if side(memlet, not on_array) is not None:
-                accesses.append((memlet, not on_array, None))
+                accesses.append((memlet, not on_array, None, ()))
             for edge in state.out_edges(node) if reads else state.in_edges(node):
                 if edge is view_edge or edge.data.is_empty():
                     continue
@@ -103,7 +127,15 @@ def view_accesses(sdfg: SDFG, name: str) -> tuple[Any, Any, list[Access]] | None
                     if access is None:
                         return None
                     accesses.append(access)
-    return (shape[0], shape[1], accesses) if shape is not None else None
+    return (shape, accesses) if shape is not None else None
+
+
+def c_strides(shape: tuple) -> tuple:
+    return tuple(math.prod(shape[d + 1 :]) for d in range(len(shape)))
+
+
+def same_shape(first: tuple, second: tuple) -> bool:
+    return len(first) == len(second) and all(symbolic.equal(x, y) is True for x, y in zip(first, second))
 
 
 def element_access(state: SDFGState, edge: Any, name: str, size: Any, reads: bool) -> Access | None:
@@ -115,22 +147,24 @@ def element_access(state: SDFGState, edge: Any, name: str, size: Any, reads: boo
     if subset is None:
         return None
     if isinstance(inner, (nodes.MapEntry, nodes.MapExit)) and is_whole(subset, (size,)):
-        return (memlet, on_subset, None)
+        return (memlet, on_subset, None, ())
     if not isinstance(inner, (nodes.MapEntry, nodes.MapExit, nodes.Tasklet, nodes.AccessNode)):
         return None
     ((b, e, step),) = subset.ranges
     if b != e or not isinstance(b, sympy.Symbol):
         return None
-    scope = enclosing_scope(state, inner, b.name, size)
-    return (memlet, on_subset, scope) if scope is not None else None
+    found = enclosing_scope(state, inner, b.name, size)
+    return (memlet, on_subset, *found) if found is not None else None
 
 
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class SplitFlatIterators(ppl.Pass):
-    """Split an iterator ``it`` over ``0:P*Q`` that indexes a flat View ``V`` of a C-contiguous ``(P, Q)`` array into
-    ``p`` over ``0:P`` and ``q`` over ``0:Q`` (``it = p*Q + q``), and give ``V`` the array's shape: RemoveViews then
-    reads ``A[p, q]`` where ``A[it // Q, it % Q]`` would divide by a run-time ``Q`` per access."""
+    """Split an iterator ``it`` over ``0:N_0*...*N_k`` that indexes a flat View ``V`` of a C-contiguous
+    ``(N_0, ..., N_k)`` array into one iterator ``i_d`` over ``0:N_d`` per dimension (``it = sum(i_d * stride_d)``),
+    and give ``V`` the array's shape: RemoveViews then reads ``A[i_0, ..., i_k]`` where the flat index would divide by
+    run-time sizes per access. An iterator of an enclosing SDFG that reaches ``V`` as a nested SDFG symbol splits
+    there, and its parts enter the nested SDFGs as symbols."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -147,44 +181,61 @@ class SplitFlatIterators(ppl.Pass):
 
     def apply_to(self, sdfg: SDFG) -> int:
         named = control_flow_names(sdfg)
-        plans: dict[str, tuple[Any, Any, list[Access]]] = {}
+        plans: dict[str, tuple[tuple, list[Access]]] = {}
         for name, desc in sdfg.arrays.items():
             if isinstance(desc, data.View) and name not in named:
                 plan = view_accesses(sdfg, name)
                 if plan is not None:
                     plans[name] = plan
         # One split per iterator: a View that asks another one's iterator for different factors keeps its shape
-        factors: dict[Scope, tuple[Any, Any]] = {}
+        factors: dict[Scope, tuple] = {}
         clash: dict[str, None] = {}
-        for name, (p_size, q_size, accesses) in plans.items():
-            for node, edge, scope in accesses:
+        for name, (shape, accesses) in plans.items():
+            for memlet, on_subset, scope, chain in accesses:
                 if scope is None:
                     continue
-                other = factors.setdefault(scope, (p_size, q_size))
-                if any(symbolic.equal(x, y) is not True for x, y in zip(other, (p_size, q_size))):
-                    clash.update(dict.fromkeys(n for n, plan in plans.items() if any(a[2] == scope for a in plan[2])))
+                outer = tuple(to_outer(n, chain) for n in shape)
+                if not same_shape(factors.setdefault(scope, outer), outer):
+                    clash.update(dict.fromkeys(n for n, plan in plans.items() if any(a[2] == scope for a in plan[1])))
         for name in clash:
             del plans[name]
-        splits: dict[Scope, tuple[Any, Any, str, str]] = {}
-        for name, (p_size, q_size, accesses) in plans.items():
-            for memlet, on_subset, scope in accesses:
-                if scope is not None and scope not in splits:
-                    it = scope[1]
-                    splits[scope] = (p_size, q_size, sdfg.find_new_symbol(f"{it}_p"), sdfg.find_new_symbol(f"{it}_q"))
+        splits: dict[Scope, tuple[tuple, list[str], list[Chain]]] = {}
+        for name, (shape, accesses) in plans.items():
+            for memlet, on_subset, scope, chain in accesses:
                 if scope is None:
-                    index = [(0, p_size - 1, 1), (0, q_size - 1, 1)]
+                    index = [(0, n - 1, 1) for n in shape]
                 else:
-                    p, q = (symbolic.symbol(n) for n in splits[scope][2:])
-                    index = [(p, p, 1), (q, q, 1)]
+                    if scope not in splits:
+                        sdfgs = [sdfg] + [nsdfg.sdfg.parent_sdfg for nsdfg, inner in chain]
+                        taken = [n for split in splits.values() for n in split[1]]
+                        names = [fresh_symbol(f"{scope[1]}_{d}", sdfgs, taken) for d in range(len(shape))]
+                        splits[scope] = (factors[scope], names, [])
+                    splits[scope][2].append(chain)
+                    index = [(symbolic.symbol(n), symbolic.symbol(n), 1) for n in splits[scope][1]]
                 if on_subset:
                     memlet.subset = subsets.Range(index)
                 else:
                     memlet.other_subset = subsets.Range(index)
             vdesc = sdfg.arrays[name]
-            vdesc.set_shape((p_size, q_size), strides=(q_size, 1), total_size=vdesc.total_size, offset=(0, 0))
-        for (owner, it), (p_size, q_size, p, q) in splits.items():
-            split_iterator(sdfg, owner, it, p_size, q_size, p, q)
+            vdesc.set_shape(shape, strides=c_strides(shape), total_size=vdesc.total_size, offset=(0,) * len(shape))
+        for (owner, it), (shape, names, chains) in splits.items():
+            outer_sdfg = chains[0][-1][0].sdfg.parent_sdfg if chains[0] else sdfg
+            split_iterator(outer_sdfg, owner, it, shape, names)
+            for nsdfg, inner in (link for chain in chains for link in chain):
+                dtype = nsdfg.sdfg.symbols[inner]
+                for n in names:
+                    if n not in nsdfg.sdfg.symbols:
+                        nsdfg.sdfg.add_symbol(n, dtype)
+                    nsdfg.symbol_mapping[n] = symbolic.symbol(n, dtype)
         return len(plans)
+
+
+def fresh_symbol(base: str, sdfgs: list[SDFG], taken: list[str]) -> str:
+    """A name based on ``base`` that is free in every one of ``sdfgs`` and not in ``taken``."""
+    name, k = base, 0
+    while name in taken or not all(sd.is_name_free(name) for sd in sdfgs):
+        name, k = f"{base}_{k}", k + 1
+    return name
 
 
 def control_flow_names(sdfg: SDFG) -> OrderedSet[str]:
@@ -201,37 +252,45 @@ def control_flow_names(sdfg: SDFG) -> OrderedSet[str]:
     return names
 
 
-def split_iterator(sdfg: SDFG, owner: Any, it: str, p_size: Any, q_size: Any, p: str, q: str) -> None:
-    """Rebind ``it`` of ``owner`` (a map entry or loop) to ``p*Q + q``: two map dimensions or a loop nest."""
-    value = symbolic.symbol(p) * q_size + symbolic.symbol(q)
+def split_iterator(sdfg: SDFG, owner: Any, it: str, shape: tuple, names: list[str]) -> None:
+    """Rebind ``it`` of ``owner`` (a map entry or loop) to ``sum(i_d * stride_d)``: one map dimension, or one loop of
+    a nest, per name."""
+    value = sum(symbolic.symbol(n) * st for n, st in zip(names, c_strides(shape)))
     repl, symrepl = {it: symbolic.symstr(value)}, {symbolic.symbol(it): value}
     if isinstance(owner, nodes.MapEntry):
         k = owner.map.params.index(it)
         ranges = list(owner.map.range.ranges)
-        owner.map.params = owner.map.params[:k] + [p, q] + owner.map.params[k + 1 :]
-        owner.map.range = subsets.Range(ranges[:k] + [(0, p_size - 1, 1), (0, q_size - 1, 1)] + ranges[k + 1 :])
+        owner.map.params = owner.map.params[:k] + names + owner.map.params[k + 1 :]
+        owner.map.range = subsets.Range(ranges[:k] + [(0, n - 1, 1) for n in shape] + ranges[k + 1 :])
         state = next(s for s in sdfg.states() if owner in s.nodes())
         replace_dict(state.scope_subgraph(owner), repl, symrepl)
         return
     parent = owner.parent_graph
-    outer = LoopRegion(
-        f"{owner.label}_{p}",
-        condition_expr=f"{p} < {symbolic.symstr(p_size)}",
-        loop_var=p,
-        initialize_expr=f"{p} = 0",
-        update_expr=f"{p} = {p} + 1",
-        sdfg=sdfg,
-    )
-    parent.add_node(outer, is_start_block=parent.start_block is owner)
-    for edge in list(parent.in_edges(owner)):
-        parent.add_edge(edge.src, outer, edge.data)
-    for edge in list(parent.out_edges(owner)):
-        parent.add_edge(outer, edge.dst, edge.data)
-    parent.remove_node(owner)
+    container = parent
+    for n, size in zip(names[:-1], shape[:-1]):
+        loop = LoopRegion(
+            f"{owner.label}_{n}",
+            condition_expr=f"{n} < {symbolic.symstr(size)}",
+            loop_var=n,
+            initialize_expr=f"{n} = 0",
+            update_expr=f"{n} = {n} + 1",
+            sdfg=sdfg,
+        )
+        if container is parent:
+            parent.add_node(loop, is_start_block=parent.start_block is owner)
+            for edge in list(parent.in_edges(owner)):
+                parent.add_edge(edge.src, loop, edge.data)
+            for edge in list(parent.out_edges(owner)):
+                parent.add_edge(loop, edge.dst, edge.data)
+            parent.remove_node(owner)
+        else:
+            container.add_node(loop, is_start_block=True)
+        container = loop
     # The header first, so the substitution below reaches the body only
-    owner.loop_variable = q
-    owner.init_statement = properties.CodeBlock(f"{q} = 0")
-    owner.loop_condition = properties.CodeBlock(f"{q} < {symbolic.symstr(q_size)}")
-    owner.update_statement = properties.CodeBlock(f"{q} = {q} + 1")
-    outer.add_node(owner, is_start_block=True)
+    last, size = names[-1], shape[-1]
+    owner.loop_variable = last
+    owner.init_statement = properties.CodeBlock(f"{last} = 0")
+    owner.loop_condition = properties.CodeBlock(f"{last} < {symbolic.symstr(size)}")
+    owner.update_statement = properties.CodeBlock(f"{last} = {last} + 1")
+    container.add_node(owner, is_start_block=True)
     owner.replace_dict(repl, symrepl=symrepl, replace_keys=False)
