@@ -142,6 +142,10 @@ MAX_GPU_FFT_RANK = 3
 #: threads' wake-up and synchronization outweigh the work (FFTW's manual: threads pay off for large transforms only).
 FFT_POINTS_PER_THREAD = 16384
 
+#: Plans one FFTW call site of a C unit keeps; a call whose key finds none and no free slot plans, runs and destroys
+#: its own plan.
+FFTW_C_PLANS_PER_CALL = 16
+
 
 class FFTTransform(NamedTuple):
     """One vendor call: ``out`` is the transform of ``src`` over ``axes``."""
@@ -398,28 +402,58 @@ def fftw3_call(transform: FFTTransform, threaded: bool | None = None) -> nodes.T
     )
     execute = f"{loop_open}{prefix}_execute_{kind}(__plan, ({in_t} *)__in{in_offset}, ({out_t} *)__out{out_offset});"
     if cpf_lowering.standalone_c():
-        # C has no templated plan cache: plan, run and destroy per call, the planner serialized
+        # C has no templated plan cache: each call site keeps a table of its plans, kind, sign, rank and flags fixed
+        # by the site, the rest the key. Lookup and planning share one lock, since FFTW's planner is not thread-safe;
+        # the new-array execute runs outside it. A cached plan lives until the process ends, so no thread destroys a
+        # plan another executes; past the table's slots, a call destroys the plan it made.
         threads_c = (
             f"static int __threads_ready = 0;\n"
-            f"    if (!__threads_ready) __threads_ready = {prefix}_init_threads();\n"
-            f"    {prefix}_plan_with_nthreads({threads});\n    "
+            f"        if (!__threads_ready) __threads_ready = {prefix}_init_threads();\n"
+            f"        {prefix}_plan_with_nthreads(__threads);\n        "
             if threaded
             else ""
         )
+        # A plan runs on new arrays of its planned alignment only, unless planned FFTW_UNALIGNED
+        aligned = (
+            "0, 0"
+            if looped
+            else f"(long long){prefix}_alignment_of(({real_t} *)__in), (long long){prefix}_alignment_of(({real_t} *)__out)"
+        )
+        key_c = f"{key}, (long long)((const void *)__in == (const void *)__out), (long long)__threads, {aligned}"
         code = f"""
     if (!({empty})) {{
     {iodims("__dims", dims)}
     {iodims("__howmany", howmany)}
-    {prefix}_plan __plan;
+    const int __threads = {threads};
+    const long long __key[] = {{{key_c}}};
+    static struct {{ long long key[sizeof __key / sizeof __key[0]]; {prefix}_plan plan; }} __plans[{FFTW_C_PLANS_PER_CALL}];
+    static int __planned = 0;
+    {prefix}_plan __plan = NULL;
+    int __cached = 0;
     #pragma omp critical(dace_fftw_planner)
     {{
-    {threads_c}__plan = {plan};
+        for (int __p = 0; __p < __planned && !__cached; ++__p) {{
+            if (memcmp(__plans[__p].key, __key, sizeof __key) == 0) {{
+                __plan = __plans[__p].plan;
+                __cached = 1;
+            }}
+        }}
+        if (!__cached) {{
+        {threads_c}__plan = {plan};
+        if (__plan && __planned < {FFTW_C_PLANS_PER_CALL}) {{
+            memcpy(__plans[__planned].key, __key, sizeof __key);
+            __plans[__planned++].plan = __plan;
+            __cached = 1;
+        }}
+        }}
     }}
     if (!__plan)
         throw std::runtime_error("FFTW returned no plan for this transform layout");
     {execute}
-    #pragma omp critical(dace_fftw_planner)
-    {prefix}_destroy_plan(__plan);
+    if (!__cached) {{
+        #pragma omp critical(dace_fftw_planner)
+        {prefix}_destroy_plan(__plan);
+    }}
     }}
     """
     else:

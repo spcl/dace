@@ -256,6 +256,35 @@ def test_a_transform_plans_on_the_openmp_team_and_links_fftw_omp(language, batch
     assert np.allclose(arguments["b"], want, rtol=1e-10, atol=1e-10)
 
 
+@pytest.mark.parametrize("language", ["c++", "c"])
+def test_one_loaded_unit_transforms_many_sizes_from_concurrent_threads(language):
+    """A C unit planned, ran and destroyed an FFTW plan per call; one that caches its plans must key them by size and
+    plan under a lock, since a loaded unit runs at several sizes, some from threads at once. More sizes than one call
+    site keeps plans for also run the uncached path."""
+    if not FFTW3.is_installed():
+        pytest.skip("FFTW3 is not installed here")
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dace.libraries.fft.nodes.fft import FFTW_C_PLANS_PER_CALL
+
+    sdfg = vendor_batched_fft.to_sdfg(simplify=True)
+    sdfg.name = f"cpf_fft_sizes_{'c' if language == 'c' else 'cpp'}"
+    rendering = render(sdfg, language=language)
+    library = build_standalone(rendering.code, sdfg.name, language=language, link=rendering.link)
+    rng = np.random.default_rng(0)
+    sizes = [8 + n % (FFTW_C_PLANS_PER_CALL + 4) for n in range(4 * (FFTW_C_PLANS_PER_CALL + 4))]
+    cases = [rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)) for n in sizes]
+
+    def transform(a: np.ndarray) -> np.ndarray:
+        arguments = {"a": a.copy(), "b": np.zeros_like(a), "N": a.shape[0]}
+        call_standalone(library, rendering.sdfg, arguments, rendering.arguments)
+        return arguments["b"]
+
+    with ThreadPoolExecutor(8) as pool:
+        for a, b in zip(cases, pool.map(transform, cases)):
+            assert np.allclose(b, np.fft.fft(a, axis=1), rtol=1e-10, atol=1e-10), a.shape
+
+
 @dace.program
 def strided_tap_tensordot(w: dace.float64[N, N, 3], b: dace.float64[N, N], c: dace.float64[N, N]):
     c[:] = np.tensordot(w[:, :, 1], b, axes=([0], [0]))
@@ -383,6 +412,7 @@ if __name__ == "__main__":
     for lang in ("c++", "c"):
         test_a_transform_plans_on_the_openmp_team_and_links_fftw_omp(lang, False)
         test_a_transform_plans_on_the_openmp_team_and_links_fftw_omp(lang, True)
+        test_one_loaded_unit_transforms_many_sizes_from_concurrent_threads(lang)
     for case in ("gemm", "cholesky", "fft"):
         test_without_library_calls_a_node_renders_as_loops_commented_with_its_call(case)
     test_the_library_equivalent_of_a_gemm_is_the_whole_call()
