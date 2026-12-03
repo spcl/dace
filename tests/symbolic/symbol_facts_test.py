@@ -4,7 +4,8 @@ from typing import cast
 import pytest
 import sympy
 
-from dace import dtypes, symbolic
+import dace
+from dace import dtypes, subsets, symbolic
 from dace.symbolic_facts import (
     Facts,
     InconsistentAssumptionsError,
@@ -264,6 +265,95 @@ def test_unrelated_facts_simplify_equally():
     assert symbolic.simplify(sympy.Max(ITERATOR - 1, 0), second) == ITERATOR - 1
 
 
+def test_a_nonzero_fact_reaches_the_sympy_assumptions():
+    """``P != 0`` is what lets SymPy fold a division by ``P``; the assumptions only ever carried a sign."""
+    facts = Facts((predicate_relation(Predicate.NONZERO, symbolic.symbol("P")),), frozenset({"P"}))
+    assert facts.assumptions("P").get("nonzero") is True
+
+
+def test_a_real_ceiling_is_bounded_for_any_sign_of_its_argument():
+    """SymPy's ``ceiling`` is exact whatever its argument's sign: ``ceiling(N/3) >= N/3`` needs no fact at all."""
+    n = symbolic.symbol("N")
+    assert symbolic.provably_nonnegative(sympy.ceiling(n / 3) - n / 3, Facts.none())
+
+
+def test_a_case_split_over_a_clamp_of_a_division_is_decided():
+    """``min(x, N - 1) <= max(x, 0)`` for ``x = N // 2``: the case relations hold a division, which the solver
+    cannot solve for, but the claim holds for every value of ``x`` and so for this one."""
+    n = symbolic.symbol("N")
+    x = symbolic.int_floor(n, 2)
+    assert symbolic.provably_le(sympy.Min(x, n - 1), sympy.Max(x, 0), Facts.none())
+
+
+def test_a_strided_range_counts_whole_elements_on_both_sides_of_a_copy():
+    """``src[0:N:2] -> [0:N/2]``: both sides hold ``ceiling(N/2)`` elements; a step of one returned the
+    non-integral ``N/2`` unrounded and validation reported a dimensionality mismatch."""
+    memlet = dace.Memlet("src[0:N:2] -> [0:N/2]")
+    assert memlet.subset.num_elements() == memlet.other_subset.num_elements()
+
+
+def test_a_sum_of_quotients_divides_once():
+    """``floor(x/2 + y/2)`` printed term by term truncates twice: 0 at ``x = y = 1``, where the proof, like SymPy, has 1."""
+    x, y = symbolic.symbol("x"), symbolic.symbol("y")
+    assert symbolic.symstr(sympy.floor(x / 2 + y / 2), cpp_mode=True) == "(((x + y) / (2)))"
+    assert symbolic.symstr(sympy.ceiling(x / 2 + y / 2), cpp_mode=True) == "(int_ceil(x + y, 2))"
+
+
+def test_a_ceiling_of_a_quotient_truncates_like_int_ceil():
+    """``ceiling(x/4)`` emits ``(x + 3) / 4``, which is 0 at ``x = -10``: above ``x/4 + 1`` unless ``x >= 0``."""
+    x = symbolic.symbol("x", dace.int64)
+    upper = symbolic.Relation(symbolic.RelationKind.LE, sympy.ceiling(x / 4), x / 4 + 1)
+    assert symbolic.ask(upper, Facts.none()) is symbolic.Truth.UNKNOWN
+    assert symbolic.holds(upper, Facts((predicate_relation(Predicate.NONNEGATIVE, x),), frozenset({"x"})))
+    # ``int_ceil`` is ``(x + y - 1) / y``, which holds for ``y > 0`` only
+    assert symbolic.symstr(sympy.ceiling(-x / 4), cpp_mode=True) == "(int_ceil(-x, 4))"
+
+
+def test_ceiling_div_takes_the_plain_integers_of_a_squeezed_range():
+    squeezed = subsets.Range.from_string("i")
+    squeezed.squeeze()
+    assert squeezed.size_exact() == [1]
+
+
+def test_the_tail_of_a_strip_mined_loop_is_consistent_over_nonnegative_bounds():
+    """Two nonnegative slacks share a name; merged, ``int_floor(t - p, 8)`` folded and these facts were rejected."""
+    t, p, k = (symbolic.symbol(name) for name in "tpk")
+    facts = Facts(
+        (
+            Relation(RelationKind.LE, ZERO, t),
+            Relation(RelationKind.LE, ZERO, p),
+            Relation(RelationKind.LE, 8 * symbolic.int_floor(t - p, 8), k),
+            Relation(RelationKind.LE, k, t - p - 1),
+        ),
+        frozenset("tpk"),
+    )
+    assert facts.relations
+
+
+def test_an_iterator_range_proves_the_remaining_extent_nonnegative():
+    """``K - i - 1`` bottoms out at 0 when ``i = K - 1``: the iterator's range proves it nonnegative."""
+    K, i = symbolic.symbol("K"), symbolic.symbol("i")
+    positive = symbolic.predicate_relation(symbolic.Predicate.POSITIVE, K)
+    in_range = (
+        symbolic.Relation(symbolic.RelationKind.LE, sympy.Integer(0), i),
+        symbolic.Relation(symbolic.RelationKind.LE, i, K - 1),
+    )
+
+    def proves(expr: sympy.Expr, relations: tuple) -> bool:
+        return symbolic.provably_nonnegative(expr, Facts(relations, frozenset({"K", "i"})))
+
+    assert proves(K - i - 1, (positive, *in_range)) is True
+    assert proves(i, (positive, *in_range)) is True
+    assert proves(K, (positive,)) is True
+
+
+def test_an_unbounded_iterator_proves_nothing():
+    """Without a range for ``i``, ``K - i - 1`` can be negative."""
+    K, i = symbolic.symbol("K"), symbolic.symbol("i")
+    facts = Facts((symbolic.predicate_relation(symbolic.Predicate.POSITIVE, K),), frozenset({"K", "i"}))
+    assert symbolic.provably_nonnegative(K - i - 1, facts) is False
+
+
 if __name__ == "__main__":
     test_positive_integer_is_at_least_one()
     test_strict_relation_implies_weak()
@@ -298,3 +388,13 @@ if __name__ == "__main__":
     test_division_placeholder_ignores_program_facts()
     test_a_redundant_fact_keeps_a_proof()
     test_unrelated_facts_simplify_equally()
+    test_a_nonzero_fact_reaches_the_sympy_assumptions()
+    test_a_real_ceiling_is_bounded_for_any_sign_of_its_argument()
+    test_a_case_split_over_a_clamp_of_a_division_is_decided()
+    test_a_strided_range_counts_whole_elements_on_both_sides_of_a_copy()
+    test_a_sum_of_quotients_divides_once()
+    test_a_ceiling_of_a_quotient_truncates_like_int_ceil()
+    test_ceiling_div_takes_the_plain_integers_of_a_squeezed_range()
+    test_the_tail_of_a_strip_mined_loop_is_consistent_over_nonnegative_bounds()
+    test_an_iterator_range_proves_the_remaining_extent_nonnegative()
+    test_an_unbounded_iterator_proves_nothing()

@@ -745,7 +745,6 @@ class SDFG(ControlFlowRegion):
         self._propagate = propagate
         self._parent = parent
         self._symbol_repo = SymbolRepo()
-        # Symbols ``add_datadesc`` declared because a shape names them; a scope that binds one later takes it over
         self._parent_sdfg = None
         self._parent_nsdfg_node = None
         self._arrays = NestedDict()  # type: Dict[str, dt.Array]
@@ -1195,14 +1194,11 @@ class SDFG(ControlFlowRegion):
             {
                 base.name
                 for desc in self._arrays.values()
-                if isinstance(desc, (dt.Array, dt.Scalar, dt.Structure, dt.Stream))
                 for dim in desc.shape
                 if symbolic.issymbolic(dim)
                 for coefficient, base in [dim.as_coeff_Mul()]
-                # An undefined symbol is a placeholder with no facts
                 if coefficient.is_positive
                 and isinstance(base, symbolic.symbol)
-                and not isinstance(base, symbolic.UndefinedSymbol)
                 and base.name in self.symbols
                 and base.name not in assigned
             }

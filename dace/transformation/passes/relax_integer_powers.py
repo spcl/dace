@@ -12,7 +12,6 @@ the SDFG's facts and the enclosing iterator ranges (``K - i - 1`` with ``for i i
 import ast
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import cache
 from typing import Any, cast
 
 import sympy
@@ -127,7 +126,7 @@ class PowerRelaxer:
         except SyntaxError:
             return None
         before = self.relaxed
-        tree = PowToIpow(self, cache(facts_of)).visit(tree)
+        tree = PowToIpow(self, facts_of).visit(tree)
         return ast.unparse(tree) if self.relaxed > before else None
 
     def relax_code(self, code: CodeBlock | None, facts_of: FactsOf) -> None:

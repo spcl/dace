@@ -2762,6 +2762,15 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         return node.expand(self, implementation, **expansion_kwargs)
 
 
+def numeric_expression(value: Any) -> sympy.Expr | None:
+    """``value`` as a number-valued expression the facts can relate, or None (a comparison, a library call)."""
+    try:
+        expression = symbolic.pystr_to_symbolic(value)
+    except (sympy.SympifyError, SyntaxError, TypeError):
+        return None
+    return expression if isinstance(expression, sympy.Expr) else None
+
+
 class SymbolResolver:
     """Resolves the symbols visible at a node, reusing the part that only depends on the state.
 
@@ -2848,15 +2857,11 @@ class SymbolResolver:
             if len(incoming) == 1:
                 assignments = incoming[0].data.assignments
                 for name, value in assignments.items():
-                    try:
-                        expression = symbolic.pystr_to_symbolic(value)
-                    except (sympy.SympifyError, SyntaxError, TypeError):
-                        continue  # Not an expression the facts can hold (e.g., a library call)
-                    # A comparison or logic value is no number to relate
-                    if not isinstance(expression, sympy.Expr):
-                        continue
+                    expression = numeric_expression(value)
                     # Simultaneous right-hand sides read the old values, so one that reads a target defines no result.
-                    if not assignments.keys() & {str(free) for free in expression.free_symbols}:
+                    if expression is not None and not assignments.keys() & {
+                        str(free) for free in expression.free_symbols
+                    }:
                         relation = symbolic.Relation(symbolic.RelationKind.EQ, symbolic.symbol(name), expression)
                         relations.append(relation)
         scopes: list[tuple[Any, dict[str, dtypes.typeclass], list[tuple[str, Any, Any, Any]]]] = []
@@ -2936,9 +2941,9 @@ class SymbolResolver:
         # A symbol ``sdfg`` assigns equals its mapped value on entry only
         assigned = interstate_bound_names(sdfg)
         mapped = {
-            name: symbolic.pystr_to_symbolic(value)
+            name: expression
             for name, value in nsdfg.symbol_mapping.items()
-            if name not in assigned
+            if name not in assigned and (expression := numeric_expression(value)) is not None
         }
         known = outer.known()
         names = {name for relation in known for name in symbolic.relation_names(relation)}

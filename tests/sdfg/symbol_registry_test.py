@@ -41,16 +41,11 @@ def test_identical_readd_is_a_no_op():
     assert sdfg.symbol_repo.params.predicates == {"N": POSITIVE}
 
 
-def test_readd_with_other_predicates_raises():
-    sdfg = symbols_sdfg("readd_other_predicates")
-    with pytest.raises(symbolic.InconsistentAssumptionsError, match="Inconsistent facts about N"):
-        sdfg.add_symbol("N", dace.int64, predicates=NONNEGATIVE)
-
-
-def test_readd_with_other_type_raises():
-    sdfg = symbols_sdfg("readd_other_type")
-    with pytest.raises(symbolic.InconsistentAssumptionsError, match="re-added as int"):
-        sdfg.add_symbol("K", dace.int32)
+@pytest.mark.parametrize("name, dtype, predicates", [("N", dace.int64, NONNEGATIVE), ("K", dace.int32, frozenset())])
+def test_readd_with_other_type_or_predicates_raises(name, dtype, predicates):
+    sdfg = symbols_sdfg("readd")
+    with pytest.raises(symbolic.InconsistentAssumptionsError, match=f"Inconsistent facts about {name}"):
+        sdfg.add_symbol(name, dtype, predicates=predicates)
 
 
 def test_add_symbol_takes_dtype_and_declared_assumptions_of_a_symbol():
@@ -452,8 +447,8 @@ if __name__ == "__main__":
     test_descriptor_sized_by_a_map_parameter_does_not_register_it()
     test_unused_mapping_of_an_undeclared_symbol_is_only_warned_about()
     test_identical_readd_is_a_no_op()
-    test_readd_with_other_predicates_raises()
-    test_readd_with_other_type_raises()
+    test_readd_with_other_type_or_predicates_raises("N", dace.int64, NONNEGATIVE)
+    test_readd_with_other_type_or_predicates_raises("K", dace.int32, frozenset())
     test_add_symbol_takes_dtype_and_declared_assumptions_of_a_symbol()
     test_symbol_and_descriptor_names_collide()
     test_contradicting_add_leaves_sdfg_unchanged()

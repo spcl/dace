@@ -231,7 +231,7 @@ def cached_proof(function: Callable[[sympy.Expr, Facts], Result]) -> Callable[[s
     return normalized
 
 
-@functools.lru_cache(maxsize=4096)
+@functools.lru_cache(maxsize=4096, typed=True)
 def relation_names(relation: Relation) -> frozenset[str]:
     return frozenset(str(free) for side in (relation.lhs, relation.rhs) for free in sympy.sympify(side).free_symbols)
 
