@@ -23,7 +23,7 @@ pytestmark = [
     pytest.mark.filterwarnings("ignore:AnnAssign.__init__ missing:DeprecationWarning"),
 ]
 
-B, H, N, NPT, R, W = (dace.symbol(name) for name in ["B", "H", "N", "NPT", "R", "W"])
+B, H, N, NNZ, NPT, R, W = (dace.symbol(name) for name in ["B", "H", "N", "NNZ", "NPT", "R", "W"])
 
 
 @contextlib.contextmanager
@@ -634,6 +634,70 @@ def test_a_bitwise_conflict_resolution_into_global_memory_is_a_bitwise_atomic():
     assert np.array_equal(row_out.get(), np.bitwise_xor.reduce(rows, axis=1))
 
 
+def read_through_access_node() -> dace.SDFG:
+    sdfg = dace.SDFG("read_through_access_node")
+    sdfg.add_array("x", [1], dace.float64, storage=dace.dtypes.StorageType.GPU_Global)
+    sdfg.add_array("y", [1], dace.float64, storage=dace.dtypes.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit = state.add_map("wrap", dict(k="0:1"), schedule=dace.dtypes.ScheduleType.GPU_Device)
+    inner = state.add_access("x")
+    tasklet = state.add_tasklet("double", {"v"}, {"w"}, "w = 2 * v")
+    state.add_memlet_path(state.add_read("x"), entry, inner, memlet=dace.Memlet("x[0]"))
+    state.add_edge(inner, None, tasklet, "v", dace.Memlet("x[0]"))
+    state.add_memlet_path(tasklet, exit, state.add_write("y"), src_conn="w", memlet=dace.Memlet("y[0]"))
+    return sdfg
+
+
+def test_a_kernel_copy_without_the_other_subset_spans_the_whole_array():
+    """sgs_pcg: a one-iteration map reads ``x`` through an access node of ``x`` in the kernel, by a memlet that names
+    only the source subset. The kernel copy took the missing destination subset as ``None`` and failed; the host copy
+    already reads it as the whole array."""
+    import cupy
+
+    x, y = cupy.asarray([1.5]), cupy.zeros(1)
+    with triton_backend():
+        read_through_access_node().compile()(x=x, y=y)
+    assert y.get()[0] == 3.0
+
+
+@dace.program
+def csr_diagonal(indptr: dace.int64[N + 1], indices: dace.int64[NNZ], data: dace.float64[NNZ], diag: dace.float64[N]):
+    for i in range(N):
+        diag[i] = 0.0
+        for k in range(indptr[i], indptr[i + 1]):
+            if indices[k] == i:
+                diag[i] = data[k]
+
+
+def test_a_row_loop_bounded_by_a_row_pointer_keeps_its_map_scalar():
+    """sgs_pcg: the loop over a CSR row runs from ``indptr[i]`` to ``indptr[i + 1]``, symbols the body assigns from the
+    map param. Tiling read the bounds of the tile's first row for all of its rows; such a loop has a trip count per
+    lane, as a bound naming the param directly does, and its map stays scalar."""
+    import cupy
+
+    rng = np.random.default_rng(5)
+    n = 1000
+    counts = rng.integers(1, 6, n)
+    indptr = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+    columns = [
+        np.sort([*rng.choice(np.delete(np.arange(n), r), c - 1, replace=False), r]) for r, c in enumerate(counts)
+    ]
+    indices = np.concatenate(columns).astype(np.int64)
+    data = rng.standard_normal(indptr[-1])
+    expected = np.array([data[indptr[r] + np.argmax(indices[indptr[r] : indptr[r + 1]] == r)] for r in range(n)])
+    diag = cupy.zeros(n)
+    with triton_backend():
+        tile_program_sdfg(csr_diagonal).compile()(
+            indptr=cupy.asarray(indptr),
+            indices=cupy.asarray(indices),
+            data=cupy.asarray(data),
+            diag=diag,
+            N=n,
+            NNZ=int(indptr[-1]),
+        )
+    assert np.array_equal(diag.get(), expected)
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -655,3 +719,5 @@ if __name__ == "__main__":
     test_a_table_sorted_by_scalar_code_is_copied_out_whole()
     test_a_bitwise_conflict_resolution_into_global_memory_is_a_bitwise_atomic()
     test_a_lane_invariant_condition_computed_from_a_tile_is_broadcast()
+    test_a_kernel_copy_without_the_other_subset_spans_the_whole_array()
+    test_a_row_loop_bounded_by_a_row_pointer_keeps_its_map_scalar()

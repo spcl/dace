@@ -116,9 +116,25 @@ def _loop_bound_uses_symbols(region: LoopRegion, param_syms: set[str]) -> bool:
     return False
 
 
+def lane_varying_names(sdfg: dace.SDFG, names: set[str]) -> set[str]:
+    """``names`` and every symbol an interstate edge of ``sdfg`` assigns from one of them, transitively: a row
+    pointer ``start = ptr[i]`` varies with the lane as ``i`` does (sgs_pcg)."""
+    varying = set(names)
+    changed = True
+    while changed:
+        changed = False
+        for edge in sdfg.all_interstate_edges():
+            for name, value in edge.data.assignments.items():
+                if name not in varying and dace.symbolic.symbols_in_code(str(value)) & varying:
+                    varying.add(name)
+                    changed = True
+    return varying
+
+
 def _sdfg_loops_depend_on_symbols(sdfg: dace.SDFG, param_syms: set[str]) -> bool:
     """True if some ``LoopRegion`` in ``sdfg`` (descending nested SDFGs, remapping ``param_syms``
-    through each ``symbol_mapping``) has a bound referencing a symbol in ``param_syms``."""
+    through each ``symbol_mapping``) has a bound referencing a symbol in ``param_syms`` or one assigned from them."""
+    param_syms = lane_varying_names(sdfg, param_syms)
     for region in sdfg.all_control_flow_regions(recursive=False):
         if isinstance(region, LoopRegion) and _loop_bound_uses_symbols(region, param_syms):
             return True
@@ -194,7 +210,8 @@ def map_body_has_lane_varying_loop(state: SDFGState, map_entry: dace.nodes.MapEn
 
 def _loops_assign_lane_varying_symbols(sdfg: dace.SDFG, param_syms: set[str]) -> bool:
     """True if the head of a ``LoopRegion`` of ``sdfg`` or an assignment inside it (descending nested SDFGs, remapping
-    ``param_syms``) reads a container or a name in ``param_syms``."""
+    ``param_syms``) reads a container, a name in ``param_syms`` or a symbol assigned from them."""
+    param_syms = lane_varying_names(sdfg, param_syms)
     for region in sdfg.all_control_flow_regions():
         if not isinstance(region, LoopRegion):
             continue
