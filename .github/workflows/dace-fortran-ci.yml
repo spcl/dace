@@ -35,10 +35,15 @@ env:
   HWLOC_COMPONENTS: -gl
 
 jobs:
-  velocity-tendencies:
+  # Three jobs of about 20 minutes each, in parallel: velocity and QE, CloudSC loop classes, CloudSC monolith
+  fortran-e2e:
     if: "!contains(github.event.pull_request.labels.*.name, 'no-ci')"
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [ velocity-qe, cloudsc-classes, cloudsc-monolith ]
 
     steps:
     - uses: actions/checkout@v7
@@ -80,6 +85,7 @@ jobs:
     - name: Build the HLFIR bridge
       run: uv run python -c "import dace_fortran; dace_fortran.SDFGBuilder"
     - name: Velocity tendencies pipeline
+      if: matrix.group == 'velocity-qe'
       run: |
         export NOSTATUSBAR=1
         export DACE_cache=unique
@@ -91,7 +97,7 @@ jobs:
     # The same kernel through CPF canonicalization and the GPU offload, checked by structure only: every loop a map or a
     # library node, the SMALL block maps kept on the host around the kernels, copies only at entry. Nothing compiles.
     - name: Velocity tendencies canonical structure
-      if: always()
+      if: always() && matrix.group == 'velocity-qe'
       run: |
         export NOSTATUSBAR=1
         export DACE_cache=unique
@@ -103,7 +109,7 @@ jobs:
     # sequential, and the count of loops left unknown never rising. Here, not in dace-fortran's own CI: that one pins
     # a DaCe main commit, which has no canonicalization or CPF.
     - name: CloudSC loop classes
-      if: always()
+      if: always() && matrix.group == 'cloudsc-classes'
       run: |
         export NOSTATUSBAR=1
         export DACE_cache=unique
@@ -115,7 +121,7 @@ jobs:
     # QE newdxx_g through dace-fortran, canonicalized: structure only, nothing is run. No induction variable left, the
     # block and atom loops one parallel map reducing into deexx, every CPF loop proven parallel.
     - name: QE newdxx canonical form
-      if: always()
+      if: always() && matrix.group == 'velocity-qe'
       run: |
         export NOSTATUSBAR=1
         export DACE_cache=unique
@@ -126,7 +132,7 @@ jobs:
     # QE vexx through dace-fortran, canonicalized: structure only, nothing is run. FFTW calls stay in-place FFT nodes,
     # the contractions library nodes, the ylm recurrences proven sequential, and the unknown loops never more.
     - name: QE vexx canonical form
-      if: always()
+      if: always() && matrix.group == 'velocity-qe'
       run: |
         export NOSTATUSBAR=1
         export DACE_cache=unique
@@ -138,7 +144,7 @@ jobs:
     # loops left (level sweep, flux scan, column solve, species scans), one column kernel with a lane per column, and
     # the host copies, all pinned.
     - name: CloudSC monolith structure
-      if: always()
+      if: always() && matrix.group == 'cloudsc-monolith'
       run: |
         export NOSTATUSBAR=1
         export DACE_cache=unique
