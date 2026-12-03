@@ -64,6 +64,98 @@ def test_sibling_maps_split_into_kernels_compute_what_the_fused_map_did():
     assert np.allclose(A, expected["A"]) and np.allclose(C, expected["C"]) and np.allclose(D, expected["D"])
 
 
+def count_then_clip_sdfg() -> dace.SDFG:
+    """ICON VT's CFL clipping per level ``k``: one map over ``j`` flags the cells above the limit into ``flags[j, k]``
+    and sums them into ``count``; after it (an empty tasklet relays the order, as InlineSDFG leaves one), the next map
+    halves the flagged cells when ``count`` is nonzero and takes their maximum, which leaves the kernel as a copy that
+    reduces into ``peak``. ``flags`` is also read after the kernel."""
+    sdfg = dace.SDFG("count_then_clip")
+    sdfg.add_array("W", [L, N], dace.float64)
+    sdfg.add_array("clip", [N, L], dace.int32)
+    sdfg.add_array("peak", [1], dace.float64)
+    sdfg.add_array("flags", [N, L], dace.int32, transient=True)
+    sdfg.add_scalar("count", dace.int32, transient=True)
+    sdfg.add_scalar("level_peak", dace.float64, transient=True)
+    sdfg.add_scalar("level_peak_out", dace.float64, transient=True)
+    state = sdfg.add_state("compute")
+    levels, levels_exit = state.add_map("levels", {"k": "0:L"})
+    init = state.add_tasklet("init", {}, {"c", "p"}, "c = 0\np = 0.0")
+    state.add_nedge(levels, init, dace.Memlet())
+    zeroed, peak_seed = state.add_access("count"), state.add_access("level_peak")
+    state.add_edge(init, "c", zeroed, None, dace.Memlet("count[0]"))
+    state.add_edge(init, "p", peak_seed, None, dace.Memlet("level_peak[0]"))
+    w = state.add_read("W")
+    flag_entry, flag_exit = state.add_map("flag_cells", {"j": "0:N"})
+    flag = state.add_tasklet("flag", {"w"}, {"f", "c"}, "f = 1 if w > 1.0 else 0\nc = f")
+    state.add_nedge(zeroed, flag_entry, dace.Memlet())
+    state.add_memlet_path(w, levels, flag_entry, flag, dst_conn="w", memlet=dace.Memlet("W[k, j]"))
+    flagged = state.add_access("flags")
+    state.add_memlet_path(flag, flag_exit, flagged, src_conn="f", memlet=dace.Memlet("flags[j, k]"))
+    state.add_memlet_path(flagged, levels_exit, state.add_write("flags"), memlet=dace.Memlet("flags[0:N, k]"))
+    counted = state.add_access("count")
+    state.add_memlet_path(
+        flag, flag_exit, counted, src_conn="c", memlet=dace.Memlet("count[0]", wcr="lambda a, b: a + b")
+    )
+    clip_entry, clip_exit = state.add_map("clip_cells", {"j": "0:N"})
+    relay = state.add_tasklet("W_order", {}, {}, "")
+    state.add_nedge(flag_exit, relay, dace.Memlet())
+    state.add_nedge(relay, clip_entry, dace.Memlet())
+    state.add_nedge(peak_seed, clip_entry, dace.Memlet())
+    halve = state.add_tasklet(
+        "halve", {"n", "f", "w"}, {"o", "m"}, "o = 0.5 * w if n > 0 and f > 0 else w\nm = w if f > 0 else 0.0"
+    )
+    state.add_memlet_path(counted, clip_entry, halve, dst_conn="n", memlet=dace.Memlet("count[0]"))
+    state.add_memlet_path(flagged, clip_entry, halve, dst_conn="f", memlet=dace.Memlet("flags[j, k]"))
+    state.add_memlet_path(w, levels, clip_entry, halve, dst_conn="w", memlet=dace.Memlet("W[k, j]"))
+    state.add_memlet_path(
+        halve, clip_exit, levels_exit, state.add_write("W"), src_conn="o", memlet=dace.Memlet("W[k, j]")
+    )
+    peaked = state.add_access("level_peak")
+    state.add_memlet_path(
+        halve, clip_exit, peaked, src_conn="m", memlet=dace.Memlet("level_peak[0]", wcr="lambda a, b: max(a, b)")
+    )
+    copy = state.add_tasklet("copy_peak", {"i"}, {"o"}, "o = i")
+    state.add_edge(peaked, None, copy, "i", dace.Memlet("level_peak[0]"))
+    peak_out = state.add_access("level_peak_out")
+    state.add_edge(copy, "o", peak_out, None, dace.Memlet("level_peak_out[0]"))
+    state.add_memlet_path(
+        peak_out, levels_exit, state.add_write("peak"), memlet=dace.Memlet("peak[0]", wcr="lambda a, b: max(a, b)")
+    )
+    after = sdfg.add_state_after(state, "after")
+    after.add_nedge(after.add_read("flags"), after.add_write("clip"), dace.Memlet("flags[0:N, 0:L]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_count_between_maps_in_a_kernel_splits_it_into_kernels_over_both_axes():
+    """The level kernel ran both cell maps on each thread; ``count`` and the level maximum are now one per level in
+    device memory, and ``flags`` keeps its shape for its reader after the kernel."""
+    sdfg = count_then_clip_sdfg()
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    maps = [node.map for node, parent in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
+    assert [len(m.params) for m in maps].count(2) == 2, [(m.params, m.schedule) for m in maps]
+    assert all(m.schedule == dtypes.ScheduleType.GPU_Device for m in maps), [(m.params, m.schedule) for m in maps]
+    assert (sdfg.arrays["count"].shape, sdfg.arrays["count"].storage) == ((L,), dtypes.StorageType.GPU_Global)
+    assert sdfg.arrays["flags"].shape == (N, L)
+
+
+@pytest.mark.gpu
+def test_a_count_between_maps_split_into_kernels_computes_what_the_kernel_did():
+    W = np.random.default_rng(1).random((5, 7)) * 1.5
+    W[2] = 0.5
+    expected = {"W": W.copy(), "clip": np.zeros((7, 5), dtype=np.int32), "peak": np.zeros(1)}
+    count_then_clip_sdfg()(**expected, L=5, N=7)
+    sdfg = count_then_clip_sdfg()
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    got = {"W": W.copy(), "clip": np.zeros((7, 5), dtype=np.int32), "peak": np.zeros(1)}
+    sdfg(**got, L=5, N=7)
+    assert all(np.array_equal(got[name], expected[name]) for name in expected), got
+    assert np.array_equal(expected["W"], np.where(W > 1.0, 0.5 * W, W)) and expected["peak"][0] == W.max()
+
+
 if __name__ == "__main__":
     test_sibling_maps_in_a_kernel_become_kernels_over_both_axes()
     test_sibling_maps_split_into_kernels_compute_what_the_fused_map_did()
+    test_a_count_between_maps_in_a_kernel_splits_it_into_kernels_over_both_axes()
+    test_a_count_between_maps_split_into_kernels_computes_what_the_kernel_did()
