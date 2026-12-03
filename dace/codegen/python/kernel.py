@@ -8,6 +8,7 @@ only a tile node reads or writes it; a tile node is one statement of the :class:
 """
 
 import ast
+import itertools
 import re
 import textwrap
 from collections.abc import Iterator
@@ -262,7 +263,7 @@ def is_register(desc: data.Data) -> bool:
 class KernelEmitter(Emitter):
     """Writes the kernel of one tile map in a :class:`Dialect`."""
 
-    __slots__ = ("dialect", "arrays", "values", "doubles")
+    __slots__ = ("dialect", "arrays", "values", "doubles", "unrolled")
 
     def __init__(self, sdfg: SDFG, dialect: Dialect):
         super().__init__(sdfg)
@@ -273,6 +274,8 @@ class KernelEmitter(Emitter):
         self.values: set[str] = set()
         #: The double host scalars a dialect that narrows them as arguments takes as one-element arrays.
         self.doubles: set[str] = set()
+        #: The value of each parameter of the sequential maps being unrolled.
+        self.unrolled: dict[str, int] = {}
 
     def line(self, text: str) -> None:
         for part in text.split("\n"):
@@ -291,7 +294,7 @@ class KernelEmitter(Emitter):
 
     def accesses(self, sdfg: SDFG, code: str, windows: dict | None = None) -> str:
         """``code`` with its global elements read and written by the loads and stores of the dialect."""
-        tree = KernelAccesses(sdfg, self.dialect, self.values, windows or {}).visit(ast.parse(code))
+        tree = KernelAccesses(sdfg, self.dialect, self.values, windows or {}, self.unrolled).visit(ast.parse(code))
         return ast.unparse(ast.fix_missing_locations(tree))
 
     def allocate(self, name: str, desc: data.Data) -> None:
@@ -395,11 +398,46 @@ class KernelEmitter(Emitter):
     def map(self, sdfg, state, scope, order, entry) -> None:
         if entry.map.schedule in dtypes.GPU_SCHEDULES:
             raise CodegenError(f"Python backend: map {entry.map.label!r} nests a GPU schedule in a tile kernel")
-        super().map(sdfg, state, scope, order, entry)
+        if not indexes_register_tile(sdfg, state, entry):
+            super().map(sdfg, state, scope, order, entry)
+            return
+        # A DSL tensor has no dynamic element index: the map runs once per iteration, each register element a scalar
+        try:
+            ranges = [
+                range(
+                    symbolic.evaluate(begin, sdfg.constants),
+                    symbolic.evaluate(end, sdfg.constants) + 1,
+                    symbolic.evaluate(step, sdfg.constants),
+                )
+                for begin, end, step in entry.map.range
+            ]
+        except TypeError as error:
+            raise CodegenError(
+                f"Python backend: map {entry.map.label!r} indexes a register tile over a range that is not constant"
+            ) from error
+        for edge in state.in_edges(entry):
+            if edge.dst_conn and not edge.dst_conn.startswith("IN_"):
+                self.line(f"{edge.dst_conn} = {self.read(sdfg, state, edge)}")
+        for values in itertools.product(*ranges):
+            for param, value in zip(entry.map.params, values):
+                self.unrolled[param] = int(value)
+                self.line(f"{param} = {int(value)}")
+            self.scope(sdfg, state, scope, order, entry)
+        for param in entry.map.params:
+            del self.unrolled[param]
+
+    def element(self, name: str, desc: data.Data, subset) -> str:
+        """The scalar that holds the one element ``subset`` of a register of several; else the register itself, which a
+        whole-tile copy moves."""
+        if desc.total_size == 1 or subset is None or subset.num_elements() != 1:
+            return name
+        return register_element(name, desc, [begin for begin, _, _ in subset.ndrange()], self.unrolled)
 
     def read(self, sdfg, state, edge) -> str:
         name, desc = edge.data.data, sdfg.arrays[edge.data.data]
-        if is_register(desc) or name in self.values or self.is_window(sdfg, edge):
+        if is_register(desc):
+            return self.element(name, desc, edge.data.subset)
+        if name in self.values or self.is_window(sdfg, edge):
             return name
         return self.dialect.load(name, self.element_offset(desc, edge.data.subset), None, desc.dtype)
 
@@ -408,9 +446,10 @@ class KernelEmitter(Emitter):
         if self.is_window(sdfg, edge):
             return  # the body stored the window element by element
         if is_register(desc):
-            value = edge.src_conn if edge.data.wcr is None else combined(edge.data.wcr, name, edge.src_conn)
+            target = self.element(name, desc, edge.data.subset)
+            value = edge.src_conn if edge.data.wcr is None else combined(edge.data.wcr, target, edge.src_conn)
             # At the register's own type: a DSL fixes a loop-carried value's type at its first assignment
-            self.line(f"{name} = {self.dialect.cast(value, desc.dtype)}")
+            self.line(f"{target} = {self.dialect.cast(value, desc.dtype)}")
             return
         store = global_store(self.dialect, edge.data)
         self.line(store(name, self.element_offset(desc, edge.data.subset), edge.src_conn, None))
@@ -472,6 +511,10 @@ class KernelEmitter(Emitter):
         src_desc, dst_desc = sdfg.arrays[src], sdfg.arrays[dst]
         if src == dst and src_subset == dst_subset:
             return  # an access node of the body names an array the kernel already holds
+        if is_register(dst_desc):
+            dst = self.element(dst, dst_desc, dst_subset)
+        if is_register(src_desc):
+            src = self.element(src, src_desc, src_subset)
         if (is_register(src_desc) or src in self.values) and is_register(dst_desc):
             # A copy out of a sequential map in the kernel that resolves a conflict folds into its target
             self.line(f"{dst} = {src}" if memlet.wcr is None else f"{dst} = {combined(memlet.wcr, dst, src)}")
@@ -542,6 +585,34 @@ def accumulates(memlet) -> bool:
     return True
 
 
+def indexes_register_tile(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Whether the body of the map at ``entry`` reaches one element of a register of several by a map parameter."""
+    params = set(entry.map.params)
+    for edge in state.scope_subgraph(entry).edges():
+        if edge.data.is_empty() or edge.data.data not in sdfg.arrays:
+            continue
+        desc = sdfg.arrays[edge.data.data]
+        if is_register(desc) and desc.total_size != 1 and {str(s) for s in edge.data.subset.free_symbols} & params:
+            return True
+    return False
+
+
+def register_element(name: str, desc: data.Data, indices: list, unrolled: dict[str, int]) -> str:
+    """The scalar that holds one element of the register ``name`` of several: every index is a constant once the
+    parameters of the unrolled maps take their values."""
+    flat = 0
+    for index, stride, offset in zip(indices, desc.strides, desc.offset):
+        value = symbolic.pystr_to_symbolic(str(index))
+        value = value.subs({s: unrolled[str(s)] for s in value.free_symbols if str(s) in unrolled})
+        position = symbolic.evaluate(value + offset, {}) if not value.free_symbols else None
+        if position is None:
+            raise CodegenError(
+                f"Python backend: a kernel indexes the register tile {name!r} by {index}, not a constant"
+            )
+        flat += int(position) * int(symbolic.evaluate(stride, {}))
+    return f"{name}_e{flat}"
+
+
 def element_at(desc: data.Data, indices: list[str]) -> Element:
     """The element at ``indices`` of ``desc``, with its index offset applied."""
     shifted = [index if offset == 0 else f"{index} + {expr(offset)}" for index, offset in zip(indices, desc.offset)]
@@ -552,9 +623,16 @@ class KernelAccesses(ast.NodeTransformer):
     """A tasklet body in a kernel: a register scalar is a value, a global element is a dialect load or store."""
 
     def __init__(
-        self, sdfg: SDFG, dialect: Dialect, values: AbstractSet[str] = frozenset(), windows: dict | None = None
+        self,
+        sdfg: SDFG,
+        dialect: Dialect,
+        values: AbstractSet[str] = frozenset(),
+        windows: dict | None = None,
+        unrolled: dict[str, int] | None = None,
     ):
         self.sdfg, self.dialect, self.values, self.windows = sdfg, dialect, values, windows or {}
+        #: The value of each parameter of the sequential maps being unrolled.
+        self.unrolled = unrolled or {}
 
     def container(self, node: ast.AST) -> tuple[str, data.Data] | None:
         if not (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)):
@@ -651,7 +729,9 @@ class KernelAccesses(ast.NodeTransformer):
             return ast.Name(id=name, ctx=node.ctx)  # a host scalar the kernel takes by value
         if is_register(desc):
             if desc.total_size != 1:
-                raise CodegenError(f"Python backend: a kernel tasklet indexes the register tile {name!r}")
+                index = node.slice
+                indices = [ast.unparse(i) for i in (index.elts if isinstance(index, ast.Tuple) else [index])]
+                name = register_element(name, desc, indices, self.unrolled)
             return ast.Name(id=name, ctx=node.ctx)
         return ast.parse(self.dialect.load(name, self.offset(node, desc), None, desc.dtype), mode="eval").body
 

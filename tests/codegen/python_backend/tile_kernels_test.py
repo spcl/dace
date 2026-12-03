@@ -462,6 +462,43 @@ def test_a_kernel_inside_a_host_map_takes_the_host_map_parameter():
     assert np.array_equal(out.get(), np.arange(2)[:, None] + np.arange(8)[None, :])
 
 
+def register_row_sdfg() -> dace.SDFG:
+    """Per program ``i``: ``for k in 0:3: d[k] = 2 * x[i, k]`` then ``for k in 0:3: y[i, k] = d[k] + 1``, with ``d`` a
+    register of three elements both sequential maps index by ``k``."""
+    sdfg = dace.SDFG("register_row")
+    sdfg.add_array("x", [4, 3], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("y", [4, 3], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("d", [3], dace.float64, storage=dace.StorageType.Register, transient=True)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("rows", {"i": "0:4"}, schedule=dace.ScheduleType.GPU_Device)
+    fill_entry, fill_exit = state.add_map("fill", {"k": "0:3"}, schedule=dace.ScheduleType.Sequential)
+    use_entry, use_exit = state.add_map("use", {"k": "0:3"}, schedule=dace.ScheduleType.Sequential)
+    double = state.add_tasklet("double", {"a"}, {"b"}, "b = 2 * a")
+    bump = state.add_tasklet("bump", {"a"}, {"b"}, "b = a + 1")
+    d = state.add_access("d")
+    state.add_memlet_path(state.add_access("x"), entry, fill_entry, double, dst_conn="a", memlet=dace.Memlet("x[i, k]"))
+    state.add_memlet_path(double, fill_exit, d, src_conn="b", memlet=dace.Memlet("d[k]"))
+    state.add_memlet_path(d, use_entry, bump, dst_conn="a", memlet=dace.Memlet("d[k]"))
+    state.add_memlet_path(bump, use_exit, exit_, state.add_access("y"), src_conn="b", memlet=dace.Memlet("y[i, k]"))
+    return sdfg
+
+
+# Reproducer (force_lj, Triton): "a kernel tasklet indexes the register tile '__map_fusion_dpos_0'"; a DSL tensor has
+# no dynamic element index, so the sequential maps unroll and each element of the register is a scalar
+def test_a_register_a_sequential_map_indexes_in_a_kernel_is_one_scalar_per_element():
+    import cupy
+
+    x = np.random.default_rng(6).random((4, 3))
+    y = cupy.zeros((4, 3))
+
+    with tile_backend("triton"):
+        compiled = register_row_sdfg().compile()
+        compiled(x=cupy.asarray(x), y=y)
+
+    assert np.allclose(y.get(), 2 * x + 1)
+    assert "d_e2" in kernel_source(compiled)
+
+
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_a_store_through_an_index_tile_writes_every_indexed_element(dialect: str):
     import cupy
@@ -1328,6 +1365,7 @@ if __name__ == "__main__":
     test_a_scalar_kernel_takes_the_minimum_into_global_memory_atomically()
     test_two_kernels_in_two_loop_bodies_take_two_names()
     test_a_kernel_inside_a_host_map_takes_the_host_map_parameter()
+    test_a_register_a_sequential_map_indexes_in_a_kernel_is_one_scalar_per_element()
     # TileLang, which has no product reduction, runs under pytest
     for dialect in ("triton", "cutile"):
         test_a_vectorized_map_with_a_ragged_tail_runs_as_one_masked_kernel(dialect)
