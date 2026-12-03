@@ -9,11 +9,11 @@ import pytest
 
 import dace
 from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, ReturnBlock
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import GPUTransformMap
 from dace.transformation.optimizer import Optimizer
-from dace.transformation.passes.offloading import offloading_helpers as helpers
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator as OtA
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
@@ -761,7 +761,7 @@ def test_a_view_of_a_staged_container_is_staged_with_it():
         for node in state.data_nodes():
             if node.data not in views:
                 continue
-            origin = helpers.view_origin(state, node)
+            origin = sdutil.get_last_view_node(state, node)
             assert origin is not None, f"{node.data} in {state.label} aliases nothing"
             assert views[node.data].storage == sdfg.arrays[origin.data].storage, (
                 f"{node.data} ({views[node.data].storage}) does not live where "
