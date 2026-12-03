@@ -51,9 +51,9 @@ LOOPS = Counter(
     }
 )
 
-#: The loops left in the kernel after the offload, which unrolls the substitutions (their triangular inner loops and
-#: the outer loops around them): the level sweep, the flux scan, the LU pivots, the evaporation, the species scans.
-KERNEL_LOOPS = Counter({("jk", "klev - scal_ncldtop + 1"): 1, ("jk", "klev"): 1, ("jn", "4"): 2, ("jm", "5"): 3})
+#: The loops left in the kernel after the offload: the level sweep and the flux scan. ShortLoopUnroll unrolls every
+#: short loop of the solve (the substitutions, the LU pivots, the evaporation, the species scans).
+KERNEL_LOOPS = Counter({("jk", "klev - scal_ncldtop + 1"): 1, ("jk", "klev"): 1})
 
 #: Maps over the columns (a unit-step ``0:klon`` dimension) inside the level sweep after canonicalization.
 SWEEP_COLUMN_MAPS = 52
@@ -62,7 +62,7 @@ SWEEP_COLUMN_MAPS = 52
 #: initializations over (nblocks, klev, klon), the pextra fill, and the size-one kernel of the hoisted constants).
 KERNELS = 5
 #: Column maps the block kernel's lanes stride over, ``__tid : klon : BLOCK_LANES``.
-LANE_COLUMN_MAPS = 65
+LANE_COLUMN_MAPS = 78
 #: Host to device copies, all in the start state: the scalars the kernel reads (ncldtop, rtt, ...). The arrays are
 #: device arguments: nothing is copied back at the end.
 COPIES_IN = 13
