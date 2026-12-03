@@ -140,6 +140,25 @@ def test_array_slot_wcr_becomes_scalar():
     assert len(list(sdfg.states())) == n_states_before + 2
 
 
+# Reproducer: the private scalar of a GPU kernel's reduction was a host scalar, which a Triton tile kernel cannot write
+# (lanczos_reorth: "a tile kernel writes the host scalar '_priv_a'")
+def test_gpu_slot_wcr_gets_a_device_scalar():
+    """A GPU_Device map reducing into a GPU_Global slot: the private scalar is GPU_Global as well."""
+    sdfg = dot_into_slot.to_sdfg(simplify=True)
+    for desc in sdfg.arrays.values():
+        desc.storage = dace.StorageType.GPU_Global
+    for state in sdfg.states():
+        for node in state.nodes():
+            if isinstance(node, nodes.MapEntry):
+                node.map.schedule = dace.ScheduleType.GPU_Device
+
+    assert PrepareReductionForWidening().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    priv = [v for k, v in sdfg.arrays.items() if k.startswith("_priv_")]
+    assert [type(v) for v in priv] == [data.Scalar]
+    assert priv[0].storage is dace.StorageType.GPU_Global
+
+
 @pytest.mark.parametrize("prog", [min_rmw_slot, sum_into_slot, dot_into_slot, prod_into_slot])
 # Reproducer: vectorize: multi-dim tile refactor + cleanup + xfail/robustness fixes (snapshot) (8342237c8d)
 def test_prep_is_value_preserving_structural(prog):
