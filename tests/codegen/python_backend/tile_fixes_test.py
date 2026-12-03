@@ -364,6 +364,27 @@ def test_a_reversed_read_of_a_moved_buffer_steps_along_its_own_dim():
     assert np.allclose(out.get(), (4 * a * a[:, ::-1]).sum(1), rtol=1e-13, atol=0.0)
 
 
+@dace.program
+def all_equal(a: dace.float64[N], b: dace.float64[N], same: dace.bool[1]):
+    same[0] = np.all(a == b)
+
+
+# Reproducer: bellman_ford's early exit, "a tile kernel combines into global memory by sums only, not
+# ReductionType.Logical_And"
+def test_a_logical_and_into_a_boolean_is_decided_by_any_false_lane():
+    import cupy
+
+    a = np.random.default_rng(2).standard_normal(1000)
+    b = a.copy()
+    b[617] += 1.0
+    with triton_backend():
+        program = tile_program_sdfg(all_equal).compile()
+        for other, expected in ((a, True), (b, False)):
+            same = cupy.zeros(1, np.bool_)
+            program(a=cupy.asarray(a), b=cupy.asarray(other), same=same, N=1000)
+            assert bool(same.get()[0]) is expected
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -377,3 +398,4 @@ if __name__ == "__main__":
     test_a_buffer_only_a_kernel_uses_is_allocated_by_the_host()
     test_a_runtime_sized_buffer_of_a_tile_kernel_is_moved_out_of_it()
     test_a_reversed_read_of_a_moved_buffer_steps_along_its_own_dim()
+    test_a_logical_and_into_a_boolean_is_decided_by_any_false_lane()

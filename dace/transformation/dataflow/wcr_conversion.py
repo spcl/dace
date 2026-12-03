@@ -267,7 +267,7 @@ def _wcr_augassign_body(wcr_str: str) -> str:
 
     Renames by ARGUMENT NAME not operand position → correct for non-commutative ops (``a-b`` vs
     ``b-a``; positional binding silently swapped them). ``min``/``max`` call body → ``max(__in1,
-    __in2)`` (``_Rename`` handles Call args like BinOp). NotImplementedError for any other body.
+    __in2)`` (``_Rename`` handles Call args like BinOp), ``a and b`` → ``__in1 and __in2``. NotImplementedError for any other body.
     """
     lam = ast.parse(wcr_str).body[0].value
     if len(lam.args.args) != 2:
@@ -279,7 +279,9 @@ def _wcr_augassign_body(wcr_str: str) -> str:
         and lam.body.func.id in ("min", "max")
         and len(lam.body.args) == 2
     )
-    if not (is_binop or is_minmax):
+    # Logical_And / Logical_Or reductions: ``lambda a, b: a and b``
+    is_boolop = isinstance(lam.body, ast.BoolOp) and len(lam.body.values) == 2
+    if not (is_binop or is_minmax or is_boolop):
         raise NotImplementedError
     acc_name, new_name = (a.arg for a in lam.args.args)
 

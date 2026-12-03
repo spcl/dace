@@ -153,6 +153,16 @@ class Triton(Dialect):
         return f"tl.atomic_add({base} + {at.flat()}, {value}{masked})"
 
     def atomic(self, reduction: dtypes.ReductionType):
+        # A logical and or or of booleans changes an element only to the one value that decides it, so every program
+        # that changes it stores that same value: a masked store, which a one-byte boolean takes and no atomic does
+        decides = {dtypes.ReductionType.Logical_And: "== 0", dtypes.ReductionType.Logical_Or: "!= 0"}.get(reduction)
+        if decides is not None:
+
+            def decide(base: str, at: Element, value: str, mask: str | None) -> str:
+                deciding = f"({value}) {decides}"
+                return self.store(base, at, value, deciding if mask is None else f"({mask}) & {deciding}")
+
+            return decide
         function = {dtypes.ReductionType.Min: "tl.atomic_min", dtypes.ReductionType.Max: "tl.atomic_max"}.get(reduction)
         if function is None:
             return super().atomic(reduction)
