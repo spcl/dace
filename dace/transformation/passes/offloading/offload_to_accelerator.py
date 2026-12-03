@@ -9,7 +9,6 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, UnstructuredControlFlow
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes import FullMapFusion
-from dace.transformation.passes.fold_constant_tables import FoldConstantTables
 from dace.transformation.passes.offloading.host_maps import HostMapSpec, find_host_maps
 from dace.transformation.passes.offloading.locations import Locations, Wants
 from dace.transformation.passes.offloading.nested_bodies import host_level_nested_sdfgs, prepare_body
@@ -72,7 +71,6 @@ class OffloadToAccelerator(ppl.Pass):
     def offload_level(self, sdfg: SDFG, host_map_entries: OrderedSet[nodes.MapEntry]) -> OrderedSet[str]:
         """Places the data of one host level, then of every nested SDFG at it; returns the transients put on the
         device."""
-        FoldConstantTables().apply_pass(sdfg, {})
         # Host code and each kernel declare a constant locally, so it is a register on either side.
         for name in sdfg.constants:
             if name in sdfg.arrays:
