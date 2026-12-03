@@ -3691,7 +3691,9 @@ class CPUCodeGen(TargetCodeGenerator):
                     # A standalone unit's helper sees the file-scope constants, so it does not declare them again
                     standalone = cpf_lowering.standalone() and codegen is self
                     shared = file_scope_constants(node.sdfg) if standalone else ()
-                    self._frame.generate_constants(node.sdfg, nested_stream, skip=shared)
+                    # A constant the nest receives through a connector is already the parameter of that name
+                    passed = {name for _, name, _ in memlet_references}
+                    self._frame.generate_constants(node.sdfg, nested_stream, skip={*shared, *passed})
 
                 old_schedule = self._toplevel_schedule
 
