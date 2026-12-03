@@ -140,8 +140,12 @@ class Triton(Dialect):
         return f"tl.cast({value}, {self.cast_type(dtype)})"
 
     def full(self, widths: list[int], value: str, dtype: dtypes.typeclass) -> str:
-        if dtype == dtypes.bool_ or is_constant(value):
+        if is_constant(value):
             return f"tl.full({list(widths)}, {value}, {self.cast_type(dtype)})"
+        if dtype == dtypes.bool_:
+            # A condition computed from tiles is a tile already, which ``tl.full`` refuses (fv3_dycore): an or with
+            # false lanes broadcasts a scalar and a tile alike
+            return f"(tl.zeros({list(widths)}, tl.int1) | ({value}))"
         # A lane-invariant value computed from tiles is a tile already, which ``tl.full`` refuses; a sum with zeros
         # broadcasts a scalar and a tile alike
         return f"tl.cast({value} + tl.zeros({list(widths)}, {self.cast_type(dtype)}), {self.cast_type(dtype)})"

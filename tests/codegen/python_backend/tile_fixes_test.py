@@ -579,6 +579,33 @@ def test_a_table_sorted_by_scalar_code_is_copied_out_whole():
 
 
 @dace.program
+def order_switch(a: dace.float64[N], out: dace.float64[N], hord: dace.int64):
+    for i in dace.map[0:N]:
+        h = hord
+        if hord == 10:
+            h = 8
+        if abs(h) == 5:
+            out[i] = a[i] * 3.0
+        else:
+            out[i] = a[i] * 2.0
+
+
+def test_a_lane_invariant_condition_computed_from_a_tile_is_broadcast():
+    """fv3_dycore: an order switch selects on a scalar, so ``abs(h) == 5`` is a tile of one value, and broadcasting it
+    as a condition by ``tl.full`` refused "only accepts size-1 tensor"."""
+    import cupy
+
+    a = np.random.default_rng(12).standard_normal(1000)
+    with triton_backend():
+        program = tile_program_sdfg(order_switch).compile()
+        for hord in (5, 10, -5, 3):
+            out = cupy.zeros(1000)
+            program(a=cupy.asarray(a), out=out, hord=hord, N=1000)
+            factor = 3.0 if abs(8 if hord == 10 else hord) == 5 else 2.0
+            assert np.allclose(out.get(), factor * a, rtol=1e-12, atol=1e-12), hord
+
+
+@dace.program
 def or_of_all(a: dace.int64[N], out: dace.int64[1]):
     for i in dace.map[0:N]:
         out[0] |= a[i]
@@ -627,3 +654,4 @@ if __name__ == "__main__":
     test_a_power_of_two_extent_in_a_kernel_is_a_shift()
     test_a_table_sorted_by_scalar_code_is_copied_out_whole()
     test_a_bitwise_conflict_resolution_into_global_memory_is_a_bitwise_atomic()
+    test_a_lane_invariant_condition_computed_from_a_tile_is_broadcast()
