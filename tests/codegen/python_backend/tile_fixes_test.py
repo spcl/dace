@@ -23,7 +23,7 @@ pytestmark = [
     pytest.mark.filterwarnings("ignore:AnnAssign.__init__ missing:DeprecationWarning"),
 ]
 
-H, N, NPT, R, W = (dace.symbol(name) for name in ["H", "N", "NPT", "R", "W"])
+B, H, N, NPT, R, W = (dace.symbol(name) for name in ["B", "H", "N", "NPT", "R", "W"])
 
 
 @contextlib.contextmanager
@@ -455,6 +455,129 @@ def test_a_buffer_indexed_by_a_run_time_slot_is_moved_out_of_its_tile_kernel():
     assert np.array_equal(out.get(), expected)
 
 
+def test_a_hash_probe_reads_what_its_own_program_stored():
+    """spgemm_hash: every thread of a Triton program runs the scalar probe, one stores a table slot and another loads
+    it, so without a barrier between them a thread missed an insert and counted a column twice, or saw one too early
+    and missed it; a different 9 to 73 of 2048 row counts came out wrong per run."""
+    import cupy
+
+    rng = np.random.default_rng(7)
+    lengths = rng.integers(0, 60, 2048)
+    indptr = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64)
+    cols = rng.integers(0, 120, indptr[-1]).astype(np.int64)
+    expected = np.array([len(np.unique(cols[indptr[r] : indptr[r + 1]])) for r in range(2048)], np.int64)
+    with triton_backend():
+        program = tile_program_sdfg(distinct_per_row).compile()
+        for run in range(3):
+            out = cupy.zeros(2048, np.int64)
+            program(indptr=cupy.asarray(indptr), cols=cupy.asarray(cols), out=out, R=2048, N=int(indptr[-1]))
+            assert np.array_equal(out.get(), expected), f"run {run}"
+
+
+@dace.program
+def power_extent(a: dace.float64[R, 4096], out: dace.float64[R, 4096]):
+    for r in range(R):
+        for t in range(2**B):
+            out[r, t] = a[r, t] * 2.0
+
+
+def test_a_power_of_two_extent_in_a_kernel_is_a_shift():
+    """spgemm_hash: a doubling table size has the closed form ``32 * 2 ** b``, which bounds loops and tile masks in the
+    kernel. A tensor has no ``**`` and the dialect's floating-point power takes no literal base, so Triton refused
+    ``range(0, 2 ** ...)`` and ``tile_pow(2.0, B)``; the integer power is now ``1 << B``."""
+    import cupy
+
+    a = np.random.default_rng(8).standard_normal((6, 4096))
+    out = cupy.zeros((6, 4096), np.float64)
+    with triton_backend():
+        tile_program_sdfg(power_extent).compile()(a=cupy.asarray(a), out=out, R=6, B=9)
+    assert np.allclose(out.get()[:, :512], 2.0 * a[:, :512], rtol=1e-12, atol=1e-12)
+    assert np.all(out.get()[:, 512:] == 0.0)
+
+
+@dace.program
+def doubled_size(b: dace.int64):
+    size = 32
+    for k in range(b):
+        size = size * 2
+    return size
+
+
+@dace.program
+def sorted_distinct(
+    indptr: dace.int64[R + 1],
+    cols: dace.int64[N],
+    bins: dace.int64[R],
+    out_ptr: dace.int64[R + 1],
+    result: dace.int64[N],
+):
+    for r in range(R):
+        size = doubled_size(bins[r])
+        table = np.empty((4096,), dtype=np.int64)
+        for t in range(size):
+            table[t] = 1 << 40
+        for k in range(indptr[r], indptr[r + 1]):
+            col = cols[k]
+            slot = col * 107 % size
+            probing = 1
+            while probing == 1:
+                held = table[slot]
+                if held == col:
+                    probing = 0
+                elif held == 1 << 40:
+                    table[slot] = col
+                    probing = 0
+                else:
+                    slot = slot + 1
+                    if slot == size:
+                        slot = 0
+        width = 2
+        while width <= size:
+            stride = width // 2
+            while stride > 0:
+                for idx in range(size // 2):
+                    pos = 2 * idx - idx % stride
+                    left = table[pos]
+                    right = table[pos + stride]
+                    if (left > right) == (idx // (width // 2) % 2 == 0):
+                        table[pos] = right
+                        table[pos + stride] = left
+                stride = stride // 2
+            width = width * 2
+        base = out_ptr[r]
+        for t in range(out_ptr[r + 1] - base):
+            result[base + t] = table[t]
+
+
+def test_a_table_sorted_by_scalar_code_is_copied_out_whole():
+    """spgemm_hash: each program hashes its row into a table, bitonic-sorts it by scalar loads and stores, and copies it
+    out by tiles. Every warp of a program runs the scalar code; with several warps, whole 32-element blocks of the copy
+    read the table as it was before the fill, barriers between the stores and loads notwithstanding. A kernel that
+    reads back what it stores now runs on one warp."""
+    import cupy
+
+    rng = np.random.default_rng(9)
+    lengths = rng.integers(1, 120, 64)
+    indptr = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64)
+    cols = rng.integers(0, 3000, indptr[-1]).astype(np.int64)
+    rows = [np.unique(cols[indptr[r] : indptr[r + 1]]) for r in range(64)]
+    bins = np.array([max(0, int(np.ceil(np.log2(len(row) / 32)))) for row in rows], np.int64)
+    out_ptr = np.concatenate([[0], np.cumsum([len(row) for row in rows])]).astype(np.int64)
+    result = cupy.zeros(indptr[-1], np.int64)
+    with triton_backend():
+        program = tile_program_sdfg(sorted_distinct).compile()
+        program(
+            indptr=cupy.asarray(indptr),
+            cols=cupy.asarray(cols),
+            bins=cupy.asarray(bins),
+            out_ptr=cupy.asarray(out_ptr),
+            result=result,
+            R=64,
+            N=int(indptr[-1]),
+        )
+    assert np.array_equal(result.get()[: out_ptr[-1]], np.concatenate(rows))
+
+
 @dace.program
 def or_of_all(a: dace.int64[N], out: dace.int64[1]):
     for i in dace.map[0:N]:
@@ -500,4 +623,7 @@ if __name__ == "__main__":
     test_a_logical_and_into_a_boolean_is_decided_by_any_false_lane()
     test_a_row_reduction_into_a_global_row_sum_stores_its_one_value()
     test_a_buffer_indexed_by_a_run_time_slot_is_moved_out_of_its_tile_kernel()
+    test_a_hash_probe_reads_what_its_own_program_stored()
+    test_a_power_of_two_extent_in_a_kernel_is_a_shift()
+    test_a_table_sorted_by_scalar_code_is_copied_out_whole()
     test_a_bitwise_conflict_resolution_into_global_memory_is_a_bitwise_atomic()

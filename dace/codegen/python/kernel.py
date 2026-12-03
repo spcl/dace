@@ -19,7 +19,7 @@ from typing import NamedTuple
 from dace import SDFG, data, dtypes, symbolic
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.python import CUPY_STORAGES
-from dace.codegen.python.emit import Emitter, c_modulo, expr
+from dace.codegen.python.emit import Emitter, c_modulo, expr, integer_code
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.tileops import ops
@@ -170,6 +170,14 @@ class Dialect:
     def store(self, base: str, at: "Element", value: str, mask: str | None) -> str:
         raise NotImplementedError
 
+    def stored_array(self, line: str) -> str | None:
+        """The global array a plain store ``line`` writes, when this dialect's threads must then meet at a barrier
+        before one of them reads what another stored; ``None`` for any other line or dialect."""
+        return None
+
+    #: The statement after which every thread of a program sees what the others stored.
+    barrier = ""
+
     def cast(self, value: str, dtype: dtypes.typeclass) -> str:
         raise NotImplementedError
 
@@ -220,7 +228,7 @@ class Dialect:
             return self.atomic_add
         raise CodegenError(f"Python backend: a tile kernel combines into global memory by sums only, not {reduction}")
 
-    def launch(self, kernel: str, grid: list[str], arrays: list[str], symbols: list[str]) -> str:
+    def launch(self, kernel: str, grid: list[str], arrays: list[str], symbols: list[str], serial: bool = False) -> str:
         raise NotImplementedError
 
 
@@ -272,7 +280,7 @@ def is_register(desc: data.Data) -> bool:
 class KernelEmitter(Emitter):
     """Writes the kernel of one tile map in a :class:`Dialect`."""
 
-    __slots__ = ("dialect", "arrays", "values", "doubles", "unrolled", "bound")
+    __slots__ = ("dialect", "arrays", "values", "doubles", "unrolled", "bound", "rewritten")
 
     def __init__(self, sdfg: SDFG, dialect: Dialect):
         super().__init__(sdfg)
@@ -287,10 +295,16 @@ class KernelEmitter(Emitter):
         self.unrolled: dict[str, int] = {}
         #: The connectors and locals the tasklets of the kernel bind so far.
         self.bound: set[str] = set()
+        #: The global arrays the kernel both reads and writes.
+        self.rewritten: set[str] = set()
 
     def line(self, text: str) -> None:
         for part in text.split("\n"):
             super().line(HELPER_CALL.sub(lambda m: f"{self.dialect[HELPER_ALIASES.get(m[1], m[1])]}(", part))
+            # The threads of a program run its scalar code alike, but one stores an element and another may load it:
+            # a store into an array the kernel reads back is followed by a barrier (spgemm_hash's hash table)
+            if self.dialect.stored_array(part) in self.rewritten:
+                super().line(part[: len(part) - len(part.lstrip())] + self.dialect.barrier)
 
     def code(self, sdfg: SDFG, text: str) -> str:
         # A scalar is a value in a kernel; an interstate read of a global element is a load as in a tasklet body
@@ -318,6 +332,17 @@ class KernelEmitter(Emitter):
     ) -> tuple[list[str], list[str]]:
         """Write the body of the kernel of the map at ``entry``; return its global arrays and its symbols."""
         written = {e.data.data for e in state.out_edges(state.exit_node(entry))}
+        self.rewritten = written & {e.data.data for e in state.in_edges(entry)} - {None}
+        # A nested body may read back what it writes through an output connector alone (a hash table it probes)
+        for node in state.scope_subgraph(entry).nodes():
+            if not isinstance(node, nodes.NestedSDFG):
+                continue
+            for edge in state.out_edges(node):
+                if any(
+                    isinstance(n, nodes.AccessNode) and n.data == edge.src_conn and parent.out_degree(n) > 0
+                    for n, parent in node.sdfg.all_nodes_recursive()
+                ):
+                    self.rewritten.add(edge.data.data)
         for name in ({e.data.data for e in state.in_edges(entry)} | written) - {None}:
             if not is_host_value(sdfg.arrays[name]):
                 self.arrays.add(name)
@@ -750,8 +775,27 @@ class KernelAccesses(ast.NodeTransformer):
             return node
         return ast.parse(self.dialect.cast(ast.unparse(node.args[0]), dtype), mode="eval").body
 
+    def integral(self, node: ast.AST) -> bool:
+        """Whether ``node`` is integer arithmetic: integer literals and integer symbols or containers only."""
+        functions = {id(n.func) for n in ast.walk(node) if isinstance(n, ast.Call)}
+        for n in ast.walk(node):
+            if isinstance(n, ast.Constant) and (not isinstance(n.value, int) or isinstance(n.value, bool)):
+                return False
+            if isinstance(n, ast.Name) and id(n) not in functions:
+                desc = self.sdfg.arrays.get(n.id)
+                dtype = desc.dtype if desc is not None else self.sdfg.symbols.get(n.id)
+                if dtype is None or dtype not in dtypes.INTEGER_TYPES:
+                    return False
+        return True
+
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        # A power of two in integer arithmetic (a doubling loop's ``2 ** b`` bound) is a shift: the dialect's power is
+        # floating-point and takes no literal base
+        shift = isinstance(node.op, ast.Pow) and isinstance(node.left, ast.Constant) and node.left.value == 2
+        shift = shift and self.integral(node)
         self.generic_visit(node)
+        if shift:
+            return ast.BinOp(ast.Constant(1), ast.LShift(), node.right)
         # A tensor has no ``**``: a small integer power is a product, which keeps an integer base integral; any other
         # power is the dialect's (floating-point) function
         if not isinstance(node.op, ast.Pow) or (
@@ -857,7 +901,8 @@ def scalar(text: str, dialect: Dialect) -> str:
         name = name.removeprefix("dace::")
         return f"{name}(" if name in dtypes.TYPECLASS_BY_NAME else "("
 
-    tree = ast.parse(expr(symbolic.pystr_to_symbolic(CPP_CAST.sub(drop_unknown, text))), mode="eval")
+    # Symbols are integers: a power of two is a shift
+    tree = ast.parse(integer_code(expr(symbolic.pystr_to_symbolic(CPP_CAST.sub(drop_unknown, text)))), mode="eval")
     return ast.unparse(Casts().visit(tree))
 
 

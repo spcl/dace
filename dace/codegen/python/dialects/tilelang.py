@@ -295,6 +295,6 @@ class TileLang(Dialect):
         ]
         return "\n".join(line.replace("int_ceil(", "T.ceildiv(") for line in lines)
 
-    def launch(self, kernel: str, grid: list[str], arrays: list[str], symbols: list[str]) -> str:
+    def launch(self, kernel: str, grid: list[str], arrays: list[str], symbols: list[str], serial: bool = False) -> str:
         args = [f"torch.from_dlpack({a}).view(-1)" for a in arrays] + symbols
         return f"{kernel}({', '.join(args)})"

@@ -93,6 +93,6 @@ class CuTile(Dialect):
             value = f"ct.where({mask}, {value}, 0)"
         return f"ct.atomic_add({base}, ({', '.join(at.indices)},), {value})"
 
-    def launch(self, kernel: str, grid: list[str], arrays: list[str], symbols: list[str]) -> str:
+    def launch(self, kernel: str, grid: list[str], arrays: list[str], symbols: list[str], serial: bool = False) -> str:
         args = ", ".join(arrays + symbols)
         return f"ct.launch(cupy.cuda.get_current_stream(), ({', '.join(grid)},), {kernel}, ({args},))"

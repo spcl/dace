@@ -2,9 +2,13 @@
 """Triton: a kernel takes pointers, a tile is a ``tl.tensor`` over ``tl.arange`` lanes."""
 
 import ast
+import re
 
 from dace import dtypes
 from dace.codegen.python.kernel import Dialect, Element
+
+#: A plain store statement and the array it writes; an atomic is ordered by itself.
+STORE_INTO = re.compile(r"\s*tl\.store\((\w+) ")
 
 #: Imported by the generated module: Triton, its math library, the kernel spellings of the SymPy helpers and the
 #: pointer a CuPy array passes as (Triton takes any object with ``data_ptr()`` and a ``dtype``).
@@ -119,6 +123,12 @@ class Triton(Dialect):
         pointers = f"{base} + {at.flat()}"
         return f"tl.load({pointers})" if mask is None else f"tl.load({pointers}, mask={mask}, other=0)"
 
+    barrier = "tl.debug_barrier()"
+
+    def stored_array(self, line: str) -> str | None:
+        found = STORE_INTO.match(line)
+        return found[1] if found else None
+
     def store(self, base: str, at: Element, value: str, mask: str | None) -> str:
         masked = "" if mask is None else f", mask={mask}"
         return f"tl.store({base} + {at.flat()}, {value}{masked})"
@@ -179,6 +189,10 @@ class Triton(Dialect):
 
         return store
 
-    def launch(self, kernel: str, grid: list[str], arrays: list[str], symbols: list[str]) -> str:
+    def launch(self, kernel: str, grid: list[str], arrays: list[str], symbols: list[str], serial: bool = False) -> str:
         args = [f"TritonPointer({name})" for name in arrays] + [f"triton_scalar({name})" for name in symbols]
+        # A kernel that reads back what it stored runs on one warp: the warps of a program each run its scalar code,
+        # and a barrier between them did not make one warp's stores visible to another's tile loads (spgemm_hash)
+        if serial:
+            args.append("num_warps=1")
         return f"{kernel}[({', '.join(grid)},)]({', '.join(args)})"

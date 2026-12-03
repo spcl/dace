@@ -187,6 +187,24 @@ def reciprocals(code: str) -> str:
     return ast.unparse(ast.fix_missing_locations(Reciprocals().visit(ast.parse(code, mode="eval"))))
 
 
+class PowersOfTwo(ast.NodeTransformer):
+    """``2 ** e`` of integer arithmetic (a doubling loop's extent, which SymPy may print with the base ``2.0``) is
+    ``1 << e``: a tile dialect's power is floating-point and takes no literal base."""
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.op, ast.Pow) and isinstance(node.left, ast.Constant) and node.left.value == 2:
+            return ast.BinOp(ast.Constant(1), ast.LShift(), node.right)
+        return node
+
+
+def integer_code(text: str) -> str:
+    """Integer arithmetic ``text`` (a bound, an index) with its powers of two as shifts."""
+    if "**" not in text:
+        return text
+    return ast.unparse(PowersOfTwo().visit(ast.parse(text, mode="eval")))
+
+
 def expr(value) -> str:
     """A symbolic expression as Python."""
     return c_modulo(binary_extrema(reciprocals(symbolic.symstr(value, cpp_mode=False))))
@@ -468,7 +486,8 @@ class Emitter:
         counted = self.counted_range(loop)
         if counted is not None:
             self.loops.append([])
-            with self.block(f"for {loop.loop_variable} in range({counted}):"):
+            # A bound is code as a condition is: a kernel's ``2 ** b`` is the dialect's power, which tensors take
+            with self.block(f"for {loop.loop_variable} in {self.code(sdfg, integer_code(f'range({counted})'))}:"):
                 self.region(sdfg, loop)
             self.loops.pop()
             return
@@ -571,7 +590,8 @@ class Emitter:
             for param, (begin, end, step) in zip(entry.map.params, entry.map.range):
                 stop = expr(end + 1)
                 stride = "" if step == 1 else f", {expr(step)}"
-                stack.enter_context(self.block(f"for {param} in range({expr(begin)}, {stop}{stride}):"))
+                bounds = self.code(sdfg, integer_code(f"range({expr(begin)}, {stop}{stride})"))
+                stack.enter_context(self.block(f"for {param} in {bounds}:"))
             self.scope(sdfg, state, scope, order, entry)
 
     def tile_kernel(self, sdfg: SDFG, state: SDFGState, scope: dict, order: list, entry: nodes.MapEntry) -> None:
@@ -594,7 +614,7 @@ class Emitter:
             values = [f"{s}[0]" if s in kernel.values else s for s in symbols]
             # A double the dialect narrows as a scalar argument goes to the device as an array of one
             device = [f"cupy.asarray({a})" if a in kernel.doubles else a for a in arrays]
-            self.line(dialect.launch(name, grid, device, values))
+            self.line(dialect.launch(name, grid, device, values, serial=bool(kernel.rewritten)))
 
     def read(self, sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> str:
         """The value or view an edge brings into a connector."""
