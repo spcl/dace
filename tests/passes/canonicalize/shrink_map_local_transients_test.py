@@ -127,12 +127,13 @@ def test_a_shrunk_kernel_scratch_computes_the_values():
     assert np.allclose(arrays["B"].get(), a * 2.0 + 1.0)
 
 
-def scratch_inside_a_nested_body(reassign: bool = False) -> dace.SDFG:
+def scratch_inside_a_nested_body(reassign: bool = False, copy: bool = False) -> dace.SDFG:
     """``B[i] = A[i] * 2 + 1`` with the map body nested into its own SDFG, which owns a full-extent
     scratch indexed by the symbol ``k`` the map binds to ``i``.
 
     :param reassign: Add a second state after an interstate edge that assigns ``k``, so the
         accesses name more than one element across the nest.
+    :param copy: ``B[i] = A[i] * 2`` instead, the scratch copied to ``B`` by a memlet of ``B``.
     """
     body = dace.SDFG("nested_body_scratch_inside_a_nested_body")
     body.add_array("A", [N], dace.float64)
@@ -141,19 +142,22 @@ def scratch_inside_a_nested_body(reassign: bool = False) -> dace.SDFG:
     body.add_symbol("k", dace.int64)
     state = body.add_state("compute", is_start_block=True)
     produce = state.add_tasklet("produce", {"a"}, {"s"}, "s = a * 2.0")
-    consume = state.add_tasklet("consume", {"s"}, {"b"}, "b = s + 1.0")
     scratch = state.add_access("scratch")
     state.add_edge(state.add_read("A"), None, produce, "a", dace.Memlet("A[k]"))
     state.add_edge(produce, "s", scratch, None, dace.Memlet("scratch[k]"))
-    state.add_edge(scratch, None, consume, "s", dace.Memlet("scratch[k]"))
-    state.add_edge(consume, "b", state.add_write("B"), None, dace.Memlet("B[k]"))
+    if copy:
+        state.add_edge(scratch, None, state.add_write("B"), None, dace.Memlet("B[k]", other_subset="k"))
+    else:
+        consume = state.add_tasklet("consume", {"s"}, {"b"}, "b = s + 1.0")
+        state.add_edge(scratch, None, consume, "s", dace.Memlet("scratch[k]"))
+        state.add_edge(consume, "b", state.add_write("B"), None, dace.Memlet("B[k]"))
     if reassign:
         again = body.add_state_after(state, "again", assignments={"k": "N - 1 - k"})
         rewrite = again.add_tasklet("rewrite", {"s"}, {"b"}, "b = s")
         again.add_edge(again.add_read("scratch"), None, rewrite, "s", dace.Memlet("scratch[k]"))
         again.add_edge(rewrite, "b", again.add_write("B"), None, dace.Memlet("B[k]"))
 
-    sdfg = dace.SDFG(f"nested_scratch_{reassign}")
+    sdfg = dace.SDFG(f"nested_scratch_{reassign}_{copy}")
     sdfg.add_array("A", [N], dace.float64)
     sdfg.add_array("B", [N], dace.float64)
     outer = sdfg.add_state()
@@ -180,6 +184,20 @@ def test_a_nested_body_scratch_shrinks_to_the_box_its_symbol_names():
     b = np.zeros(size)
     sdfg(A=a, B=b, N=size)
     assert np.allclose(b, a * 2.0 + 1.0)
+
+
+# Reproducer: a nest's scratch copied out by the other container's memlet stayed full-size (warpx field gather's
+# ``xint`` once DistributeIfIntoMaps nested its guarded map bodies)
+def test_a_nested_scratch_copied_out_by_the_other_containers_memlet_shrinks():
+    sdfg = scratch_inside_a_nested_body(copy=True)
+    assert ShrinkMapLocalTransients().apply_pass(sdfg, {}) == 1
+    nest = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
+    assert tuple(int(s) for s in nest.sdfg.arrays["scratch"].shape) == (1,)
+    sdfg.validate()
+    a = np.random.rand(64)
+    b = np.zeros(64)
+    sdfg(A=a, B=b, N=64)
+    assert np.allclose(b, a * 2.0)
 
 
 def test_a_nested_scratch_whose_symbol_is_reassigned_keeps_its_extent():
@@ -606,6 +624,7 @@ if __name__ == "__main__":
     test_a_kernel_local_device_scratch_shrinks_to_a_register()
     test_a_host_map_leaves_its_device_scratch_alone()
     test_a_nested_body_scratch_shrinks_to_the_box_its_symbol_names()
+    test_a_nested_scratch_copied_out_by_the_other_containers_memlet_shrinks()
     test_a_nested_scratch_whose_symbol_is_reassigned_keeps_its_extent()
     test_a_copy_naming_the_other_container_keeps_the_extent()
     test_a_scratch_a_nest_indexes_at_the_box_shrinks_with_the_nest_descriptor()

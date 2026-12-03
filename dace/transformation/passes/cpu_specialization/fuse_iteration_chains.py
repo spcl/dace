@@ -73,10 +73,14 @@ def top_items(state: SDFGState) -> list[Item] | None:
             items.append(node)
         else:
             return None
+    # An empty edge between access nodes only orders them: no copy
     items += [
         e
         for e in state.edges()
-        if isinstance(e.src, nodes.AccessNode) and isinstance(e.dst, nodes.AccessNode) and scope[e.src] is None
+        if isinstance(e.src, nodes.AccessNode)
+        and isinstance(e.dst, nodes.AccessNode)
+        and scope[e.src] is None
+        and not e.data.is_empty()
     ]
     # Tasklets alone iterate nothing: such a state is no part of a chain
     if items and all(isinstance(item, nodes.Tasklet) for item in items):

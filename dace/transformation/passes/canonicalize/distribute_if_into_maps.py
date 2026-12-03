@@ -6,9 +6,11 @@ from typing import Any
 
 from dace import memlet as mm
 from dace import sdfg as sd
+from dace.ordered import OrderedSet
 from dace.sdfg.nodes import MapEntry
+from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.move_if_into_map import (
@@ -75,6 +77,8 @@ def guard_maps(match: GuardMatch, label: str, condition: str, states: list[SDFGS
             for out in state.out_edges(nsdfg):
                 for edge in state.memlet_path(out):
                     edge.data.dynamic = True
+        # Each iteration's own elements, not the whole containers nesting the body bound: fusion reads them per element
+        propagate_memlets_state(state.sdfg, state)
 
 
 def touched(state: SDFGState, entry: MapEntry) -> set[str]:
@@ -83,11 +87,45 @@ def touched(state: SDFGState, entry: MapEntry) -> set[str]:
     return {e.data.data for e in edges if not e.data.is_empty()}
 
 
+def ancestors(region: ControlFlowRegion, block: ControlFlowBlock) -> OrderedSet[ControlFlowBlock]:
+    """The blocks of ``region`` with a path to ``block``, ``block`` included."""
+    found, pending = OrderedSet([block]), [block]
+    while pending:
+        for edge in region.in_edges(pending.pop()):
+            if edge.src not in found:
+                found.add(edge.src)
+                pending.append(edge.src)
+    return found
+
+
+def before_condition(cb: ConditionalBlock) -> OrderedSet[ControlFlowBlock]:
+    """The blocks beside ``cb`` (:func:`beside`) that run before an interstate edge assigns a symbol its condition reads:
+    the condition has no value there, so its guarded maps cannot move up to fuse with them (a scatter's conflict count,
+    read off the fill beside it)."""
+    reads = OrderedSet(str(s) for c, branch in cb.branches if c is not None for s in c.get_free_symbols())
+    excluded: OrderedSet[ControlFlowBlock] = OrderedSet()
+    block: ControlFlowBlock = cb
+    while True:
+        region = block.parent_graph
+        upstream = ancestors(region, block)
+        for edge in region.edges():
+            if edge.dst in upstream and not reads.isdisjoint(edge.data.assignments.keys()):
+                excluded.update(ancestors(region, edge.src))
+        owner = region.parent_graph
+        if not isinstance(owner, ConditionalBlock):
+            return excluded
+        block = owner
+
+
 def has_neighbour(cb: ConditionalBlock, states: list[SDFGState]) -> bool:
-    """Whether a state beside ``cb`` (:func:`beside`) holds a top-level map over the range of a branch map that touches
-    a container the branch map touches: moving the condition in pays only when the guarded map can then fuse with it."""
+    """Whether a state beside ``cb`` (:func:`beside`), and not before its condition (:func:`before_condition`), holds a
+    top-level map over the range of a branch map that touches a container the branch map touches: moving the condition
+    in pays only when the guarded map can then fuse with it."""
     branch = [(s, me) for s in states for me in sibling_maps(s)]
+    excluded = before_condition(cb)
     for st in beside(cb):
+        if st in excluded:
+            continue
         for n in st.nodes():
             if not isinstance(n, MapEntry) or st.entry_node(n) is not None:
                 continue
