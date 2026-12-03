@@ -4,8 +4,9 @@ name: dace-fortran
 # ICON velocity tendencies end to end: dace-fortran parses the Fortran, ConfigPropagation bakes the namelist
 # configuration into one SDFG per combination, and every variant is parallelized and compared against gfortran
 # (tests/corpus/velocity). On the CPU the comparison is bit for bit; the GPU stage offloads the same variants and checks
-# their structure. CloudSC, also through dace-fortran, is canonicalized and its CPF loop classes are checked, and
-# its structure after canonicalization and the GPU offload is pinned.
+# their structure. The same kernel is canonicalized and offloaded, and that structure is checked without compiling.
+# CloudSC and the QE kernels, also through dace-fortran, are canonicalized and their structure checked; CloudSC's
+# structure after the GPU offload is pinned too.
 
 on:
   push:
@@ -86,6 +87,17 @@ jobs:
         ulimit -s 65536 || true
         uv run pytest --tb=short --timeout_method thread --timeout=3600 -p no:cacheprovider -m "not gpu" \
           tests/corpus/velocity/velocity_pipeline_test.py
+    # The same kernel through CPF canonicalization and the GPU offload, checked by structure only: every loop a map or a
+    # library node, the SMALL block maps kept on the host around the kernels, copies only at entry. Nothing compiles.
+    - name: Velocity tendencies canonical structure
+      if: always()
+      run: |
+        export NOSTATUSBAR=1
+        export DACE_cache=unique
+        export DACE_FORTRAN_ROOT="$PWD/dace-fortran"
+        ulimit -s 65536 || true
+        uv run pytest --tb=short --timeout_method thread --timeout=1800 -p no:cacheprovider -m "long" \
+          tests/corpus/velocity/velocity_canonicalize_test.py
     # CloudSC through dace-fortran, canonicalized and rendered as CPF: every loop classed, the per-column solve proven
     # sequential, and the count of loops left unknown never rising. Here, not in dace-fortran's own CI: that one pins
     # a DaCe main commit, which has no canonicalization or CPF.
@@ -99,6 +111,28 @@ jobs:
         ulimit -s 65536 || true
         uv run pytest --tb=short --timeout_method thread --timeout=1800 -p no:cacheprovider -m "long" \
           tests/corpus/cloudsc/cloudsc_fortran_kinds_test.py
+    # QE newdxx_g through dace-fortran, canonicalized: structure only, nothing is run. No induction variable left, the
+    # block and atom loops one parallel map reducing into deexx, every CPF loop proven parallel.
+    - name: QE newdxx canonical form
+      if: always()
+      run: |
+        export NOSTATUSBAR=1
+        export DACE_cache=unique
+        export DACE_FORTRAN_ROOT="$PWD/dace-fortran"
+        export DACE_compiler_cpu_implementation=experimental_readable
+        uv run pytest --tb=short --timeout_method thread --timeout=1200 -p no:cacheprovider -m "long" \
+          tests/corpus/qe/qe_newdxx_canon_test.py
+    # QE vexx through dace-fortran, canonicalized: structure only, nothing is run. FFTW calls stay in-place FFT nodes,
+    # the contractions library nodes, the ylm recurrences proven sequential, and the unknown loops never more.
+    - name: QE vexx canonical form
+      if: always()
+      run: |
+        export NOSTATUSBAR=1
+        export DACE_cache=unique
+        export DACE_FORTRAN_ROOT="$PWD/dace-fortran"
+        export DACE_compiler_cpu_implementation=experimental_readable
+        uv run pytest --tb=short --timeout_method thread --timeout=2400 -p no:cacheprovider -m "long" \
+          tests/corpus/qe/qe_vexx_canon_test.py
     # CloudSC monolith canonicalized and offloaded to the GPU, checked structurally (nothing compiles or runs): the
     # loops left (level sweep, flux scan, column solve, species scans), one column kernel with a lane per column, and
     # the host copies, all pinned.
