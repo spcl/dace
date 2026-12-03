@@ -5,7 +5,7 @@ name: dace-fortran
 # configuration into one SDFG per combination, and every variant is parallelized and compared against gfortran
 # (tests/corpus/velocity). On the CPU the comparison is bit for bit; the GPU stage offloads the same variants and checks
 # their structure. The same kernel is canonicalized and offloaded, and that structure is checked without compiling.
-# CloudSC, also through dace-fortran, is canonicalized and its CPF loop classes are checked.
+# CloudSC and the QE kernels, also through dace-fortran, are canonicalized and their structure checked.
 
 on:
   push:
@@ -110,3 +110,14 @@ jobs:
         ulimit -s 65536 || true
         uv run pytest --tb=short --timeout_method thread --timeout=1800 -p no:cacheprovider -m "long" \
           tests/corpus/cloudsc/cloudsc_fortran_kinds_test.py
+    # QE newdxx_g through dace-fortran, canonicalized: structure only, nothing is run. No induction variable left, the
+    # block and atom loops one parallel map reducing into deexx, every CPF loop proven parallel.
+    - name: QE newdxx canonical form
+      if: always()
+      run: |
+        export NOSTATUSBAR=1
+        export DACE_cache=unique
+        export DACE_FORTRAN_ROOT="$PWD/dace-fortran"
+        export DACE_compiler_cpu_implementation=experimental_readable
+        uv run pytest --tb=short --timeout_method thread --timeout=1200 -p no:cacheprovider -m "long" \
+          tests/corpus/qe/qe_newdxx_canon_test.py
