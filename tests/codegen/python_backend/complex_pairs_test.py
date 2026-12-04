@@ -473,6 +473,29 @@ def test_a_one_element_complex_array_splits_into_two_scalars():
     assert all(desc.total_size == 1 for name, desc in sdfg.arrays.items() if name.startswith("t_"))
 
 
+@dace.program
+def complex_diagonal(a: dace.complex128[N], vc: dace.complex128[N, N]):
+    for i in dace.map[0:N]:
+        vc[i, i] = a[i] * 2.0
+
+
+# Reproducer (qe_cegterg): the scatter of the diagonal ``vc[i, i, 0:2]`` took the pair dim as a lane dim
+# ("TileScatter: dim_strides [0] has a 0 on a non-scatter tile dim")
+@pytest.mark.gpu
+@pytest.mark.tile
+@pytest.mark.triton
+def test_a_complex_diagonal_write_keeps_its_map_scalar():
+    import cupy
+
+    n = 11
+    a = random_complex((n,), np.complex128, 13)
+    vc = cupy.zeros((n, n), np.complex128)
+
+    run_triton(triton_program(complex_diagonal), a=cupy.asarray(a), vc=vc, N=n)
+
+    np.testing.assert_allclose(vc.get(), np.diag(a * 2.0), rtol=1e-12)
+
+
 if __name__ == "__main__":
     test_complex_elementwise_ops_run_as_float_pair_tiles_and_match_numpy()
     test_a_complex_tile_is_loaded_and_stored_whole_as_a_pair_tile()
@@ -493,3 +516,4 @@ if __name__ == "__main__":
     test_interstate_code_reads_a_complex_element_by_its_components(0.5)
     test_interstate_code_reads_a_complex_element_by_its_components(2.0)
     test_a_one_element_complex_array_splits_into_two_scalars()
+    test_a_complex_diagonal_write_keeps_its_map_scalar()

@@ -600,6 +600,10 @@ class InsertTileLoadStore(ppl.Pass):
                         k for k, kind in enumerate(g_record.per_dim_kind) if kind == PerDimKind.GATHER
                     )
                     idx_sources: dict[int, AccessNode] = {}
+                    if pair_window(desc, g_subset):
+                        # A pair tile moves as a copy of its window only: a gather would take the pair dim as a lane
+                        # dim. The map stays scalar and correct.
+                        raise VectorizeUnsupported(f"InsertTileLoadStore: a gather of the float pairs of {an.data!r}")
                     for k in gather_source_dims:
                         begin_str = str(g_subset.ranges[k][0])
                         # Per-lane index as TILE LIB NODES (TileGather of the data-dep
@@ -816,6 +820,10 @@ class InsertTileLoadStore(ppl.Pass):
         if PerDimKind.GATHER in wkinds:
             # SCATTER: build per-lane idx tile(s) as TILE LIB NODES + TileScatter with gather_dims.
             scatter_source_dims = tuple(k for k, kind in enumerate(wrecord.per_dim_kind) if kind == PerDimKind.GATHER)
+            if pair_window(desc, wsubset):
+                # As for a gather: a scatter of pairs (qe_cegterg's diagonal ``vc[i, i, 0:2]``) took the pair dim as a
+                # lane dim with stride 0. The map stays scalar and correct.
+                raise VectorizeUnsupported(f"InsertTileLoadStore: a scatter of the float pairs of {an.data!r}")
             idx_sources_w: dict[int, AccessNode] = {}
             for k in scatter_source_dims:
                 begin_str = str(wsubset.ranges[k][0])
