@@ -263,22 +263,20 @@ class DataForwardingManager:
             # Check if this state is within a loop
             is_in_loop, loop = ad_utils.state_within_loop(forward_state)
             if is_in_loop:
-                # Check if there is any write to this access node within the loop
-                loop_matches = [
+                # Check if there is any write to this access node within the outermost enclosing loop
+                write_matches = [
                     (nd, parent)
                     for nd, parent in loop.all_nodes_recursive()
-                    if isinstance(nd, nodes.AccessNode) and nd.data == node.data
+                    if isinstance(nd, nodes.AccessNode) and nd.data == node.data and len(parent.in_edges(nd)) > 0
                 ]
-                for match, match_parent in loop_matches:
-                    # Check if this node has an incoming edge
-                    if len(match_parent.in_edges(match)) > 0:
-                        overwritten = True
+                if write_matches:
+                    overwritten = True
 
-                if overwritten and len(matches) == 1:
+                if overwritten and len(matches) == 1 and len(write_matches) == 1:
                     # Check if the overwrite is from constant arrays
                     # This means that the same value will be assigned at each iteration of the loop
                     # And no storing is necessary
-                    match, match_parent = loop_matches[0]
+                    match, match_parent = write_matches[0]
                     all_read_only = True
                     for edge in match_parent.edge_bfs(match, reverse=True):
                         if edge.data.subset is not None and len(edge.data.subset.free_symbols) != 0:

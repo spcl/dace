@@ -863,17 +863,19 @@ def check_edges_type_in_state(subgraph: dstate.StateSubgraphView) -> None:
                 )
 
 
-def state_within_loop(forward_state: SDFGState) -> tuple[bool, LoopRegion]:
+def state_within_loop(forward_state: SDFGState) -> tuple[bool, LoopRegion | None]:
+    """Check if this state is enclosed within one or more loop regions.
+
+    Returns ``(True, outermost_loop)`` if any ancestor graph of ``forward_state`` is a
+    :class:`LoopRegion`, otherwise ``(False, None)``.
     """
-    Check if this state will be executed several times within a loop.
-    We check if any of the parents of this state is a loop region.
-    """
+    outermost_loop = None
     parent = forward_state.parent_graph
     while parent is not None:
         if isinstance(parent, LoopRegion):
-            return True, parent
+            outermost_loop = parent
         parent = parent.parent_graph
-    return False, None
+    return outermost_loop is not None, outermost_loop
 
 
 class SympyCleaner(ast.NodeTransformer):
