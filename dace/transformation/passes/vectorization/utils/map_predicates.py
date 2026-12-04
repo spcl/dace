@@ -647,6 +647,9 @@ def map_body_copies_a_slice(state: SDFGState, map_entry: dace.nodes.MapEntry) ->
                 ends = (edge.src, edge.dst)
             if not all(isinstance(end, dace.nodes.AccessNode) for end in ends):
                 continue
+            # A register tile's load or store is the tile passes' own staging, not the program's copy
+            if any(end.desc(graph.sdfg).storage is dace.dtypes.StorageType.Register for end in ends):
+                continue
             if copies_a_slice_per_lane(edge.data.subset, lanes) or copies_a_slice_per_lane(
                 edge.data.other_subset, lanes
             ):
