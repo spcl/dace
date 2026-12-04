@@ -602,18 +602,16 @@ def map_body_has_foreign_language_tasklet(state: SDFGState, map_entry: dace.node
 
 
 def copies_a_slice_per_lane(subset: subsets.Subset | None, lane_vars: tuple[str, ...]) -> bool:
-    """True if ``subset`` spans more than one element in a dim whose start no lane variable drives.
+    """True if ``subset`` spans more than one element and no lane variable drives the start of any of its dims.
 
-    A widened access spans the tile width only in the dims a lane variable starts, so this holds the
-    same before and after widening.
+    Such a slice is the same for every lane, so widening cannot give each lane its own part (conv_2d's
+    ``in_grid[:, 0]``). A slice with a lane-driven dim (``x[0:5, i + 1]``) widens into a box of its own.
     """
     if not isinstance(subset, subsets.Range):
         return False
-    for dim, size in zip(subset.ranges, subset.size()):
-        starts = symbolic.free_symbols_and_functions(dim[0])
-        if symbolic.simplify(size) != 1 and not any(var in starts for var in lane_vars):
-            return True
-    return False
+    spans = any(symbolic.simplify(size) != 1 for size in subset.size())
+    driven = any(any(var in symbolic.free_symbols_and_functions(dim[0]) for var in lane_vars) for dim in subset.ranges)
+    return spans and not driven
 
 
 def map_body_copies_a_slice(state: SDFGState, map_entry: dace.nodes.MapEntry) -> bool:
@@ -650,9 +648,10 @@ def map_body_copies_a_slice(state: SDFGState, map_entry: dace.nodes.MapEntry) ->
             # A register tile's load or store is the tile passes' own staging, not the program's copy
             if any(end.desc(graph.sdfg).storage is dace.dtypes.StorageType.Register for end in ends):
                 continue
-            if copies_a_slice_per_lane(edge.data.subset, lanes) or copies_a_slice_per_lane(
-                edge.data.other_subset, lanes
-            ):
+            # A widened copy moves a lane-driven window on one side (``A[i:i+8] -> stage[0:8]``); a program's slice
+            # copy has no lane-driven side
+            sides = [s for s in (edge.data.subset, edge.data.other_subset) if s is not None]
+            if all(copies_a_slice_per_lane(side, lanes) for side in sides):
                 return True
     return False
 
