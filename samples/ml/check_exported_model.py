@@ -23,6 +23,7 @@ Auto-optimization is enabled by default; --no-auto-optimize checks the expanded
 graph directly. The optimized graph is saved separately from the lowering snapshots.
 Use --generate-only to write sources without compiling or running the model.
 A saved SDFG can be used as input in this mode, including on a host without a GPU.
+GPU code uses the default stream (compiler.cuda.max_concurrent_streams=-1).
 """
 
 import argparse
@@ -262,6 +263,7 @@ def main():
         "seed": args.seed,
         "device": args.device,
         "gpu_backend": gpu_backend,
+        "max_concurrent_streams": -1,
         "dynamic": args.dynamic,
         "fuse_activations": args.fuse_activations,
         "auto_optimize": not args.no_auto_optimize,
@@ -280,6 +282,7 @@ def main():
             torch._dynamo.config.patch(suppress_errors=False),
             dace.config.set_temporary("debugprint", value=args.verbose),
             dace.config.set_temporary("compiler", "cuda", "backend", value=gpu_backend),
+            dace.config.set_temporary("compiler", "cuda", "max_concurrent_streams", value=-1),
         ):
             inspector = GraphInspector(output_dir, report)
             if args.model.suffix in {".sdfg", ".sdfgz"}:

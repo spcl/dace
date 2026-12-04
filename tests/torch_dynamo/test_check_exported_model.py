@@ -92,8 +92,15 @@ def test_generate_gpu_sdfg_without_compilation(tmp_path, monkeypatch):
     assert check_exported_model.main() == 0
     report = json.loads((output_dir / "report.json").read_text())
     assert report["correctness"] == "not checked"
+    assert report["max_concurrent_streams"] == -1
     source_dir = output_dir / "code" / "src"
     assert list(source_dir.rglob("*.cpp"))
     gpu_sources = list((source_dir / "cuda" / "hip").glob("*.cpp"))
     assert gpu_sources
     assert any("__global__" in source.read_text() for source in gpu_sources)
+    code = "\n".join(source.read_text() for source in source_dir.rglob("*.cpp"))
+    assert "hipStreamSynchronize" not in code
+    assert "hipStreamWaitEvent" not in code
+    assert "hipEventRecord" not in code
+    assert "gpu_context->streams[0]" not in code
+    assert "_args, 0, nullptr);" in code
