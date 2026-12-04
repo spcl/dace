@@ -1123,6 +1123,42 @@ def test_a_map_over_more_than_65535_rows_shares_the_first_launch_axis(tiled: boo
     np.testing.assert_allclose(device.get(), 2 * a, rtol=1e-12)
 
 
+def weighted_blocks() -> dace.SDFG:
+    """``out[i, k, j] = blk[i, k, j] * w[k]`` with ``w = a[i, :]`` a register of three in a kernel over ``i``, read by
+    the first parameter of a sequential ``0:3, 0:B`` map, as cp2k_density_matrix_trs4's canonical form holds it."""
+    gpu, register = dace.StorageType.GPU_Global, dace.StorageType.Register
+    sdfg = dace.SDFG("weighted_blocks")
+    sdfg.add_array("a", [N, 3], dace.float64, storage=gpu)
+    sdfg.add_array("blk", [N, 3, B], dace.float64, storage=gpu)
+    sdfg.add_array("out", [N, 3, B], dace.float64, storage=gpu)
+    sdfg.add_array("w", [3], dace.float64, storage=register, transient=True)
+    state = sdfg.add_state(is_start_block=True)
+    a, blk, out, w = (state.add_access(name) for name in ("a", "blk", "out", "w"))
+    rows_entry, rows_exit = state.add_map("rows", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
+    cells_entry, cells_exit = state.add_map("cells", {"k": "0:3", "j": "0:B"}, schedule=dace.ScheduleType.Sequential)
+    tasklet = state.add_tasklet("scale", {"x", "y"}, {"o"}, "o = x * y")
+    state.add_memlet_path(a, rows_entry, w, memlet=dace.Memlet("a[i, 0:3]"))
+    state.add_memlet_path(w, cells_entry, tasklet, dst_conn="x", memlet=dace.Memlet("w[k]"))
+    state.add_memlet_path(blk, rows_entry, cells_entry, tasklet, dst_conn="y", memlet=dace.Memlet("blk[i, k, j]"))
+    state.add_memlet_path(tasklet, cells_exit, rows_exit, out, src_conn="o", memlet=dace.Memlet("out[i, k, j]"))
+    return sdfg
+
+
+def test_a_map_indexing_a_register_by_one_parameter_loops_over_its_run_time_extent():
+    """cp2k_density_matrix_trs4 reads a three-element register by the first parameter of a ``0:3, 0:block_size`` map
+    in a kernel: the backend unrolled every parameter and refused the run-time ``block_size``."""
+    import cupy
+
+    rng = np.random.default_rng(7)
+    a, blk = rng.random((5, 3)), rng.random((5, 3, 4))
+    out = cupy.zeros((5, 3, 4))
+
+    with triton_backend():
+        weighted_blocks().compile()(a=cupy.asarray(a), blk=cupy.asarray(blk), out=out, N=5, B=4)
+
+    assert np.allclose(out.get(), blk * a[:, :, None])
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -1166,3 +1202,4 @@ if __name__ == "__main__":
     test_a_kernel_copy_of_an_array_to_itself_over_one_subset_moves_nothing()
     test_a_map_over_more_than_65535_rows_shares_the_first_launch_axis(False)
     test_a_map_over_more_than_65535_rows_shares_the_first_launch_axis(True)
+    test_a_map_indexing_a_register_by_one_parameter_loops_over_its_run_time_extent()

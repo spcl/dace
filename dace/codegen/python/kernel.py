@@ -498,10 +498,14 @@ class KernelEmitter(Emitter):
     def map(self, sdfg, state, scope, order, entry) -> None:
         if entry.map.schedule in dtypes.GPU_SCHEDULES:
             raise CodegenError(f"Python backend: map {entry.map.label!r} nests a GPU schedule in a tile kernel")
-        if not indexes_register_tile(sdfg, state, entry):
+        indexing = register_index_params(sdfg, state, entry)
+        if not indexing:
             super().map(sdfg, state, scope, order, entry)
             return
-        # A DSL tensor has no dynamic element index: the map runs once per iteration, each register element a scalar
+        # A DSL tensor has no dynamic element index: the map runs once per iteration of the parameters that index a
+        # register, each register element a scalar; the other parameters stay loops
+        unrolled = [(p, r) for p, r in zip(entry.map.params, entry.map.range) if p in indexing]
+        looped = [(p, r) for p, r in zip(entry.map.params, entry.map.range) if p not in indexing]
         try:
             ranges = [
                 range(
@@ -509,7 +513,7 @@ class KernelEmitter(Emitter):
                     symbolic.evaluate(end, sdfg.constants) + 1,
                     symbolic.evaluate(step, sdfg.constants),
                 )
-                for begin, end, step in entry.map.range
+                for param, (begin, end, step) in unrolled
             ]
         except TypeError as error:
             raise CodegenError(
@@ -519,11 +523,16 @@ class KernelEmitter(Emitter):
             if edge.dst_conn and not edge.dst_conn.startswith("IN_"):
                 self.line(f"{edge.dst_conn} = {self.read(sdfg, state, edge)}")
         for values in itertools.product(*ranges):
-            for param, value in zip(entry.map.params, values):
+            for param, value in zip([p for p, r in unrolled], values):
                 self.unrolled[param] = int(value)
                 self.line(f"{param} = {int(value)}")
-            self.scope(sdfg, state, scope, order, entry)
-        for param in entry.map.params:
+            with contextlib.ExitStack() as stack:
+                for param, (begin, end, step) in looped:
+                    stride = "" if step == 1 else f", {expr(step)}"
+                    bounds = self.code(sdfg, integer_code(f"range({expr(begin)}, {expr(end + 1)}{stride})"))
+                    stack.enter_context(self.block(f"for {param} in {bounds}:"))
+                self.scope(sdfg, state, scope, order, entry)
+        for param in indexing:
             del self.unrolled[param]
 
     def element(self, name: str, desc: data.Data, subset) -> str:
@@ -739,16 +748,17 @@ def accumulates(memlet) -> bool:
     return True
 
 
-def indexes_register_tile(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> bool:
-    """Whether the body of the map at ``entry`` reaches one element of a register of several by a map parameter."""
+def register_index_params(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> set[str]:
+    """The parameters of the map at ``entry`` by which its body reaches one element of a register of several."""
     params = set(entry.map.params)
+    found: set[str] = set()
     for edge in state.scope_subgraph(entry).edges():
         if edge.data.is_empty() or edge.data.data not in sdfg.arrays:
             continue
         desc = sdfg.arrays[edge.data.data]
-        if is_register(desc) and desc.total_size != 1 and {str(s) for s in edge.data.subset.free_symbols} & params:
-            return True
-    return False
+        if is_register(desc) and desc.total_size != 1:
+            found |= {str(s) for s in edge.data.subset.free_symbols} & params
+    return found
 
 
 def indexed_at_run_time(sdfg: SDFG, name: str) -> bool:
