@@ -19,15 +19,23 @@ The planner works on the frozen, optimized SDFG, just before code generation:
    their contents instead (e.g., the body of a large loop).
 4. The functions are spread over translation units, balancing their sizes, so they compile in parallel.
 """
+
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Set
+from typing import Any
 
 from dace import SDFG, data, dtypes, properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutils
-from dace.sdfg.state import (AbstractControlFlowRegion, CodeGeneratorFunctionRegion, ConditionalBlock, ControlFlowBlock,
-                             ControlFlowRegion, LoopRegion, SDFGState)
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    CodeGeneratorFunctionRegion,
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SDFGState,
+)
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -35,25 +43,25 @@ from dace.transformation import transformation
 
 @dataclass(frozen=True)
 class BlockCost:
-    """ The estimated size of a block of generated code. """
+    """The estimated size of a block of generated code."""
 
     basic_blocks: int  #: Basic blocks of the compiler's control flow graph
     statements: int  #: Statements (tasklet code lines, copies, library calls)
 
-    def __add__(self, other: 'BlockCost') -> 'BlockCost':
+    def __add__(self, other: "BlockCost") -> "BlockCost":
         return BlockCost(self.basic_blocks + other.basic_blocks, self.statements + other.statements)
 
 
 @dataclass
 class FunctionPlan:
-    """ A chain of consecutive blocks of one region, to be emitted as one function. """
+    """A chain of consecutive blocks of one region, to be emitted as one function."""
 
-    blocks: List[ControlFlowBlock]
+    blocks: list[ControlFlowBlock]
     cost: BlockCost
-    translation_unit: str = ''
+    translation_unit: str = ""
 
 
-_CONDITIONAL = re.compile(r'\bif\b|\?')
+_CONDITIONAL = re.compile(r"\bif\b|\?")
 
 
 class CostModel:
@@ -63,7 +71,7 @@ class CostModel:
     """
 
     def __init__(self):
-        self._cache: Dict[ControlFlowBlock, BlockCost] = {}
+        self._cache: dict[ControlFlowBlock, BlockCost] = {}
 
     def state(self, state: SDFGState) -> BlockCost:
         basic_blocks = 1
@@ -73,7 +81,7 @@ class CostModel:
                 basic_blocks += 2 * len(node.map.params)
             elif isinstance(node, nodes.Tasklet):
                 code = node.code.as_string
-                statements += max(1, code.count('\n') + 1)
+                statements += max(1, code.count("\n") + 1)
                 basic_blocks += 2 * len(_CONDITIONAL.findall(code))
             elif isinstance(node, nodes.NestedSDFG):
                 inner = self.block(node.sdfg)
@@ -90,7 +98,7 @@ class CostModel:
         return BlockCost(basic_blocks, statements)
 
     def block(self, block: ControlFlowBlock) -> BlockCost:
-        """ The estimated size of a block, including everything nested in it. """
+        """The estimated size of a block, including everything nested in it."""
         cached = self._cache.get(block)
         if cached is not None:
             return cached
@@ -113,7 +121,7 @@ class CostModel:
         return cost
 
 
-def maximal_chains(region: ControlFlowRegion) -> List[List[ControlFlowBlock]]:
+def maximal_chains(region: ControlFlowRegion) -> list[list[ControlFlowBlock]]:
     """
     Divides the blocks of a region into maximal chains: sequences in which each block flows unconditionally into the
     next one, which nothing else enters.
@@ -122,7 +130,7 @@ def maximal_chains(region: ControlFlowRegion) -> List[List[ControlFlowBlock]]:
     :return: The chains, each in execution order. Every block of the region is in exactly one chain.
     """
 
-    def links(block: ControlFlowBlock) -> Optional[ControlFlowBlock]:
+    def links(block: ControlFlowBlock) -> ControlFlowBlock | None:
         out_edges = region.out_edges(block)
         if len(out_edges) != 1 or not out_edges[0].data.is_unconditional():
             return None
@@ -132,7 +140,7 @@ def maximal_chains(region: ControlFlowRegion) -> List[List[ControlFlowBlock]]:
     successors = {block: links(block) for block in region.nodes()}
     has_predecessor = {succ for succ in successors.values() if succ is not None}
     chains = []
-    visited: Set[ControlFlowBlock] = set()
+    visited: set[ControlFlowBlock] = set()
     for block in region.bfs_nodes(region.start_block) if region.number_of_nodes() > 0 else []:
         if block in has_predecessor or block in visited:
             continue
@@ -161,13 +169,15 @@ class OutliningPlanner:
     :param function_weight: The weight of each function (a cut must save more than this to be worth it).
     """
 
-    def __init__(self,
-                 max_basic_blocks: int,
-                 min_basic_blocks: int = 0,
-                 max_statements: Optional[int] = None,
-                 scalar_weight: float = 4.0,
-                 symbol_weight: float = 2.0,
-                 function_weight: float = 1.0):
+    def __init__(
+        self,
+        max_basic_blocks: int,
+        min_basic_blocks: int = 0,
+        max_statements: int | None = None,
+        scalar_weight: float = 4.0,
+        symbol_weight: float = 2.0,
+        function_weight: float = 1.0,
+    ):
         self.max_basic_blocks = max_basic_blocks
         self.min_basic_blocks = min_basic_blocks
         self.max_statements = max_statements
@@ -175,11 +185,11 @@ class OutliningPlanner:
         self.symbol_weight = symbol_weight
         self.function_weight = function_weight
         self.costs = CostModel()
-        self._used_symbols: Dict[ControlFlowBlock, Set[str]] = {}
-        self._opaque: Dict[ControlFlowBlock, bool] = {}
+        self._used_symbols: dict[ControlFlowBlock, set[str]] = {}
+        self._opaque: dict[ControlFlowBlock, bool] = {}
 
-    def _free_symbols(self, block: ControlFlowBlock) -> Set[str]:
-        """ The symbols (and data names) a block reads before assigning them, cached. """
+    def _free_symbols(self, block: ControlFlowBlock) -> set[str]:
+        """The symbols (and data names) a block reads before assigning them, cached."""
         syms = self._used_symbols.get(block)
         if syms is None:
             syms = set(block.used_symbols(all_symbols=True))
@@ -190,8 +200,8 @@ class OutliningPlanner:
     # Cut weights
 
     @staticmethod
-    def _register_data(sdfg: SDFG, names: Set[str]) -> Set[str]:
-        """ The containers among ``names`` that the compiler could keep in registers (scalars, register arrays). """
+    def _register_data(sdfg: SDFG, names: set[str]) -> set[str]:
+        """The containers among ``names`` that the compiler could keep in registers (scalars, register arrays)."""
         result = set()
         for name in names:
             desc = sdfg.arrays.get(name)
@@ -201,18 +211,21 @@ class OutliningPlanner:
                 result.add(name)
         return result
 
-    def _accessed_data(self, block: ControlFlowBlock) -> Set[str]:
+    def _accessed_data(self, block: ControlFlowBlock) -> set[str]:
         sdfg = block.sdfg
         names = set()
-        states = [block] if isinstance(
-            block, SDFGState) else (block.all_states() if isinstance(block, AbstractControlFlowRegion) else [])
+        states = (
+            [block]
+            if isinstance(block, SDFGState)
+            else (block.all_states() if isinstance(block, AbstractControlFlowRegion) else [])
+        )
         for state in states:
-            names |= {node.data.split('.')[0] for node in state.data_nodes()}
+            names |= {node.data.split(".")[0] for node in state.data_nodes()}
         names |= self._free_symbols(block) & sdfg.arrays.keys()
         return self._register_data(sdfg, names)
 
     @staticmethod
-    def _assigned_symbols(block: ControlFlowBlock) -> Set[str]:
+    def _assigned_symbols(block: ControlFlowBlock) -> set[str]:
         assigned = set()
         if isinstance(block, AbstractControlFlowRegion):
             for edge in block.all_interstate_edges():
@@ -224,7 +237,7 @@ class OutliningPlanner:
                 assigned.add(block.loop_variable)
         return assigned
 
-    def cut_weights(self, chain: List[ControlFlowBlock]) -> List[float]:
+    def cut_weights(self, chain: list[ControlFlowBlock]) -> list[float]:
         """
         The weight of each cut of a chain: entry ``k`` is the cut between ``chain[k]`` and ``chain[k + 1]``.
 
@@ -244,34 +257,37 @@ class OutliningPlanner:
         edge_assigned = [set(edge.data.assignments.keys()) for edge in edges]
 
         # What the blocks (and edges) after each cut access and read: suffix unions
-        data_after: List[Set[str]] = [set()] * n
-        read_after: List[Set[str]] = [set()] * n
+        data_after: list[set[str]] = [set()] * n
+        read_after: list[set[str]] = [set()] * n
         for k in range(n - 2, -1, -1):
             data_after[k] = accessed[k + 1] | (data_after[k + 1] if k + 1 < n - 1 else set())
             read_after[k] = read[k + 1] | edge_read[k + 1] | (read_after[k + 1] if k + 1 < n - 1 else set())
 
         weights = []
-        data_before: Set[str] = set()
-        assigned_before: Set[str] = set()
+        data_before: set[str] = set()
+        assigned_before: set[str] = set()
         for k in range(n - 1):
             data_before |= accessed[k]
             assigned_before |= assigned[k]
             # An edge's assignments stay with the caller if the cut is at that edge, and its reads are passed in
             if k > 0:
                 assigned_before |= edge_assigned[k - 1]
-            weights.append(self.scalar_weight * len(data_before & data_after[k]) +
-                           self.symbol_weight * len(assigned_before & read_after[k]))
+            weights.append(
+                self.scalar_weight * len(data_before & data_after[k])
+                + self.symbol_weight * len(assigned_before & read_after[k])
+            )
         return weights
 
     ##########################################################################
     # Planning
 
     def fits(self, cost: BlockCost) -> bool:
-        """ Whether code of the given size fits in one function. """
-        return cost.basic_blocks <= self.max_basic_blocks and (self.max_statements is None
-                                                               or cost.statements <= self.max_statements)
+        """Whether code of the given size fits in one function."""
+        return cost.basic_blocks <= self.max_basic_blocks and (
+            self.max_statements is None or cost.statements <= self.max_statements
+        )
 
-    def _divide_run(self, run: List[ControlFlowBlock], weights: List[float]) -> List[List[ControlFlowBlock]]:
+    def _divide_run(self, run: list[ControlFlowBlock], weights: list[float]) -> list[list[ControlFlowBlock]]:
         """
         Divides a run of consecutive blocks (each within the budget) into segments within the budget, minimizing the
         weights of the cuts plus the weight of each segment.
@@ -282,7 +298,7 @@ class OutliningPlanner:
         """
         costs = [self.costs.block(block) for block in run]
         n = len(run)
-        best = [0.0] + [float('inf')] * n  # best[j]: the cost of dividing the first j blocks
+        best = [0.0] + [float("inf")] * n  # best[j]: the cost of dividing the first j blocks
         start = [0] * (n + 1)
         for j in range(1, n + 1):
             size = BlockCost(0, 0)
@@ -297,25 +313,25 @@ class OutliningPlanner:
         segments = []
         j = n
         while j > 0:
-            segments.append(run[start[j]:j])
+            segments.append(run[start[j] : j])
             j = start[j]
         return segments[::-1]
 
-    def plan_region(self, region: ControlFlowRegion) -> List[FunctionPlan]:
+    def plan_region(self, region: ControlFlowRegion) -> list[FunctionPlan]:
         """
         Plans the functions within a region whose code is too large for one function.
 
         :param region: The region.
         :return: The planned functions, which do not overlap.
         """
-        plans: List[FunctionPlan] = []
+        plans: list[FunctionPlan] = []
         for chain in maximal_chains(region):
             weights = self.cut_weights(chain)
-            run: List[ControlFlowBlock] = []
-            run_weights: List[float] = []
+            run: list[ControlFlowBlock] = []
+            run_weights: list[float] = []
 
             def flush():
-                for segment in (self._divide_run(run, run_weights) if run else []):
+                for segment in self._divide_run(run, run_weights) if run else []:
                     cost = BlockCost(0, 0)
                     for block in segment:
                         cost += self.costs.block(block)
@@ -327,8 +343,12 @@ class OutliningPlanner:
             for k, block in enumerate(chain):
                 too_large = not self.fits(self.costs.block(block))
                 opaque = self._calls_opaque_code(block)
-                if too_large or opaque or isinstance(block,
-                                                     CodeGeneratorFunctionRegion) or xfh.control_flow_exit(block):
+                if (
+                    too_large
+                    or opaque
+                    or isinstance(block, CodeGeneratorFunctionRegion)
+                    or xfh.control_flow_exit(block)
+                ):
                     # Not a part of any function: divide its contents instead if it is too large or calls opaque code
                     flush()
                     if too_large or opaque:
@@ -347,20 +367,23 @@ class OutliningPlanner:
         """
         cached = self._opaque.get(block)
         if cached is None:
-            states = [block] if isinstance(block, SDFGState) else (
-                list(block.all_states()) if isinstance(block, AbstractControlFlowRegion) else [])
+            states = (
+                [block]
+                if isinstance(block, SDFGState)
+                else (list(block.all_states()) if isinstance(block, AbstractControlFlowRegion) else [])
+            )
             cached = sdutils.calls_opaque_code(block.sdfg, states)
             self._opaque[block] = cached
         return cached
 
-    def _plan_inside(self, block: ControlFlowBlock) -> List[FunctionPlan]:
+    def _plan_inside(self, block: ControlFlowBlock) -> list[FunctionPlan]:
         if isinstance(block, ConditionalBlock):
             return [plan for _, branch in block.branches for plan in self.plan_region(branch)]
         if isinstance(block, ControlFlowRegion) and not isinstance(block, CodeGeneratorFunctionRegion):
             return self.plan_region(block)
         return []  # A state too large for a function stays as it is
 
-    def plan(self, sdfg: SDFG) -> List[FunctionPlan]:
+    def plan(self, sdfg: SDFG) -> list[FunctionPlan]:
         """
         Plans the functions of an SDFG. An SDFG within the budget is left as one function.
 
@@ -372,7 +395,7 @@ class OutliningPlanner:
         return self.plan_region(sdfg)
 
 
-def assign_translation_units(plans: List[FunctionPlan], units: int, min_unit_statements: int = 0) -> None:
+def assign_translation_units(plans: list[FunctionPlan], units: int, min_unit_statements: int = 0) -> None:
     """
     Spreads functions over translation units, balancing the estimated statements per unit (largest first, each into
     the currently smallest unit).
@@ -389,7 +412,7 @@ def assign_translation_units(plans: List[FunctionPlan], units: int, min_unit_sta
     for plan in sorted(plans, key=lambda p: p.cost.statements + p.cost.basic_blocks, reverse=True):
         unit = min(range(len(load)), key=lambda u: load[u])
         load[unit] += plan.cost.statements + plan.cost.basic_blocks
-        plan.translation_unit = f'unit_{unit}'
+        plan.translation_unit = f"unit_{unit}"
 
 
 @properties.make_properties
@@ -401,44 +424,53 @@ class OutlineFunctions(ppl.Pass):
     simplification passes may inline the regions again.
     """
 
-    CATEGORY: str = 'Code Generation'
+    CATEGORY: str = "Code Generation"
 
-    max_basic_blocks = properties.Property(dtype=int,
-                                           default=2000,
-                                           desc='Size budget of a function, in estimated basic blocks')
-    min_basic_blocks = properties.Property(dtype=int,
-                                           default=16,
-                                           desc='Chains smaller than this (in estimated basic blocks) stay in their '
-                                           'caller')
-    max_statements = properties.Property(dtype=int,
-                                         default=600,
-                                         allow_none=True,
-                                         desc='Size budget of a function, in estimated statements (None for no limit)')
-    translation_units = properties.Property(dtype=int,
-                                            default=8,
-                                            desc='Largest number of translation units to spread the functions over')
-    min_unit_statements = properties.Property(dtype=int,
-                                              default=2500,
-                                              desc='Fewer translation units are used if they would hold fewer '
-                                              'statements than this on average, since each one parses the common '
-                                              'preamble')
-    function_placement = properties.EnumProperty(dtype=dtypes.FunctionPlacement,
-                                                 default=dtypes.FunctionPlacement.SeparateUnit,
-                                                 desc='Where to emit the functions')
-    inlining = properties.EnumProperty(dtype=dtypes.FunctionInlining,
-                                       default=dtypes.FunctionInlining.NoInline,
-                                       desc='The inlining hint of the functions. Without a hint, compilers may inline '
-                                       'a function called once back into its caller')
+    max_basic_blocks = properties.Property(
+        dtype=int, default=2000, desc="Size budget of a function, in estimated basic blocks"
+    )
+    min_basic_blocks = properties.Property(
+        dtype=int, default=16, desc="Chains smaller than this (in estimated basic blocks) stay in their caller"
+    )
+    max_statements = properties.Property(
+        dtype=int,
+        default=600,
+        allow_none=True,
+        desc="Size budget of a function, in estimated statements (None for no limit)",
+    )
+    translation_units = properties.Property(
+        dtype=int, default=8, desc="Largest number of translation units to spread the functions over"
+    )
+    min_unit_statements = properties.Property(
+        dtype=int,
+        default=2500,
+        desc="Fewer translation units are used if they would hold fewer "
+        "statements than this on average, since each one parses the common "
+        "preamble",
+    )
+    function_placement = properties.EnumProperty(
+        dtype=dtypes.FunctionPlacement,
+        default=dtypes.FunctionPlacement.SeparateUnit,
+        desc="Where to emit the functions",
+    )
+    inlining = properties.EnumProperty(
+        dtype=dtypes.FunctionInlining,
+        default=dtypes.FunctionInlining.NoInline,
+        desc="The inlining hint of the functions. Without a hint, compilers may inline "
+        "a function called once back into its caller",
+    )
 
-    def __init__(self,
-                 max_basic_blocks: Optional[int] = None,
-                 min_basic_blocks: Optional[int] = None,
-                 max_statements: Optional[int] = None,
-                 translation_units: Optional[int] = None,
-                 min_unit_statements: Optional[int] = None,
-                 function_placement: Optional[dtypes.FunctionPlacement] = None,
-                 inlining: Optional[dtypes.FunctionInlining] = None):
-        """ Creates the pass. Arguments left as None keep the defaults of the corresponding properties. """
+    def __init__(
+        self,
+        max_basic_blocks: int | None = None,
+        min_basic_blocks: int | None = None,
+        max_statements: int | None = None,
+        translation_units: int | None = None,
+        min_unit_statements: int | None = None,
+        function_placement: dtypes.FunctionPlacement | None = None,
+        inlining: dtypes.FunctionInlining | None = None,
+    ):
+        """Creates the pass. Arguments left as None keep the defaults of the corresponding properties."""
         super().__init__()
         if max_basic_blocks is not None:
             self.max_basic_blocks = max_basic_blocks
@@ -464,7 +496,7 @@ class OutlineFunctions(ppl.Pass):
     def depends_on(self) -> set:
         return set()
 
-    def plan(self, sdfg: SDFG) -> List[FunctionPlan]:
+    def plan(self, sdfg: SDFG) -> list[FunctionPlan]:
         """
         Plans the functions of an SDFG without changing it.
 
@@ -477,13 +509,13 @@ class OutlineFunctions(ppl.Pass):
             assign_translation_units(plans, self.translation_units, self.min_unit_statements)
         return plans
 
-    def apply_pass(self, sdfg: SDFG, pipeline_results: Dict[str, Any]) -> Optional[int]:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """
         :return: The number of functions outlined, or None if none was.
         """
         return self.apply_plans(sdfg, self.plan(sdfg))
 
-    def apply_plans(self, sdfg: SDFG, plans: List[FunctionPlan]) -> Optional[int]:
+    def apply_plans(self, sdfg: SDFG, plans: list[FunctionPlan]) -> int | None:
         """
         Wraps planned functions (e.g., from ``plan``, possibly inspected or edited) into function regions.
 
@@ -492,12 +524,14 @@ class OutlineFunctions(ppl.Pass):
         :return: The number of functions outlined, or None if none was.
         """
         for i, plan in enumerate(plans):
-            xfh.wrap_in_function_region(plan.blocks,
-                                        f'outlined_{i}',
-                                        function_placement=self.function_placement,
-                                        translation_unit=plan.translation_unit,
-                                        inlining=self.inlining,
-                                        reset_cfg_list=False)
+            xfh.wrap_in_function_region(
+                plan.blocks,
+                f"outlined_{i}",
+                function_placement=self.function_placement,
+                translation_unit=plan.translation_unit,
+                inlining=self.inlining,
+                reset_cfg_list=False,
+            )
         if plans:
             sdfg.reset_cfg_list()
         return len(plans) or None
