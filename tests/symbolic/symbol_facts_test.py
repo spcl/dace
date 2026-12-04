@@ -310,6 +310,20 @@ def test_facts_about_unrelated_symbols_share_one_simplification():
     assert symbolic.simplify_under.cache_info().hits == 1
 
 
+@pytest.mark.parametrize(
+    "relations",
+    [
+        (Relation(RelationKind.NE, N, N),),
+        (Relation(RelationKind.EQ, N, ZERO), Relation(RelationKind.NE, N, ZERO)),
+        (Relation(RelationKind.EQ, N, K), Relation(RelationKind.NE, N, K)),
+    ],
+)
+def test_contradicting_nonzero_facts(relations):
+    """A ``!=`` fact the other facts make an equality contradicts them, as an order fact would."""
+    with pytest.raises(InconsistentAssumptionsError):
+        Facts(relations, INTEGERS)
+
+
 if __name__ == "__main__":
     test_a_real_floor_of_an_integer_over_a_constant_is_bounded_like_its_integer_division()
     test_positive_integer_is_at_least_one()
@@ -344,3 +358,6 @@ if __name__ == "__main__":
     test_a_redundant_fact_keeps_a_proof()
     test_an_order_on_a_symbol_bound_to_an_array_element_is_kept()
     test_facts_about_unrelated_symbols_share_one_simplification()
+    test_contradicting_nonzero_facts((Relation(RelationKind.NE, N, N),))
+    test_contradicting_nonzero_facts((Relation(RelationKind.EQ, N, ZERO), Relation(RelationKind.NE, N, ZERO)))
+    test_contradicting_nonzero_facts((Relation(RelationKind.EQ, N, K), Relation(RelationKind.NE, N, K)))

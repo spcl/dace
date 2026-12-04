@@ -2920,6 +2920,23 @@ class LoopLift:
                 if any(isinstance(n.desc(sdfg), dt.StructureView) for n in loop_state.data_nodes()):
                     return refuse(Refusal.UNSUPPORTED_BODY, f"loop body contains a StructureView in state {loop_state}")
 
+        # A library node's transient of symbolic size stays sequential: its expansion may lower the copies before the
+        # GPU privatization gives each iteration its own slice (doitgen's GPU regression)
+        for loop_state in loop_states:
+            for library in loop_state.nodes():
+                if not isinstance(library, nodes.LibraryNode):
+                    continue
+                for edge in loop_state.all_edges(library):
+                    access = edge.dst if edge.src is library else edge.src
+                    if not isinstance(access, nodes.AccessNode):
+                        continue
+                    desc = access.desc(sdfg)
+                    if desc.transient and any(not isinstance(size, (int, sp.Integer)) for size in desc.shape):
+                        return refuse(
+                            Refusal.UNSUPPORTED_BODY,
+                            f"library node {library} in state {loop_state} uses the symbolic-size transient {access.data}",
+                        )
+
         # A loop that provably runs at most once carries no cross-iteration dependence, so it is
         # trivially DOALL -- accept here, skipping the dependence analysis below (which a clamped
         # ``Max``/``Min`` bound would otherwise confound). This maps the single-iteration middle
@@ -3455,8 +3472,9 @@ class LoopLift:
         lift_ctx = self.lift_context
         ranges = None if lift_ctx is None else lift_ctx.invariants.check_range
         data = mmlt.data
-        # Inside the body (an inter-state edge read has no state): a dependence only exists if the loop runs
-        facts = self.probe_resolver().facts_at(state if state is not None else self.loop)
+        # The loop's facts, not those at the read: a fact that holds at the read only (a sibling loop's bounds, a
+        # guard around it) need not hold at the writes it is compared with
+        facts = self.probe_resolver().facts_at(self.loop)
 
         if not _check_range(src_subset, a, itersym, b, step, memo=ranges):
             # ``_check_range`` accepts only reads that MOVE with the iteration (some dim

@@ -3199,6 +3199,20 @@ class AssignmentFact(NamedTuple):
     integers: frozenset[str]
 
 
+def numeric_expression(value: Any) -> sympy.Expr | None:
+    """``value`` as a number-valued expression facts can relate, or None (a comparison, a ternary, a library call)."""
+    try:
+        # A sympy value keeps its symbols: parsing its text again would mint symbols the outer facts do not name
+        expression = value if isinstance(value, sympy.Basic) else symbolic.pystr_to_symbolic(str(value))
+    except (TypeError, ValueError, SyntaxError, sympy.SympifyError):
+        return None
+    # A sympy Symbol is also a Boolean, so test for the boolean forms, not for Boolean
+    boolean = (sympy.core.relational.Relational, sympy.logic.boolalg.BooleanFunction, sympy.logic.boolalg.BooleanAtom)
+    if not isinstance(expression, sympy.Expr) or isinstance(expression, boolean):
+        return None
+    return expression
+
+
 class SymbolResolver:
     """Resolves the symbols visible at a node, reusing the part that only depends on the state.
 
@@ -3591,11 +3605,8 @@ class SymbolResolver:
         declared = sdfg.symbol_repo.scopes.get(edge)
         types = declared.types if declared is not None else {}
         for name, text in edge.assignments.items():
-            try:
-                value = symbolic.pystr_to_symbolic(text)
-            except (TypeError, ValueError, SyntaxError, sympy.SympifyError):
-                continue
-            if not isinstance(value, sympy.Expr) or isinstance(value, sympy.logic.boolalg.Boolean):
+            value = numeric_expression(text)
+            if value is None:
                 continue
             # The value reads the names before the edge assigns them
             reads = frozenset(symbolic.free_symbols_and_functions(value)) | symbolic.arrays(value)
@@ -3652,10 +3663,11 @@ class SymbolResolver:
 
         # A symbol ``sdfg`` assigns equals its mapped value on entry only
         assigned = interstate_bound_names(sdfg)
+        # A mapping to a comparison or a ternary (``c = N < 5``, ``c = a ? b : d``) is no number to relate
         mapped = {
-            name: symbolic.pystr_to_symbolic(value)
+            name: expression
             for name, value in nsdfg.symbol_mapping.items()
-            if name not in assigned
+            if name not in assigned and (expression := numeric_expression(value)) is not None
         }
         small = {name for name, value in mapped.items() if symbolic.is_small(value, outer)}
         unreadable = frozenset(
@@ -3697,8 +3709,8 @@ class SymbolResolver:
             return tuple(found)
         inverse = {}
         for inner, value in node.symbol_mapping.items():
-            expr = symbolic.pystr_to_symbolic(str(value))
-            if expr.is_Symbol:
+            expr = numeric_expression(value)
+            if expr is not None and expr.is_Symbol:
                 inverse[str(expr)] = symbolic.symbol(inner)
         for fact in self.data_facts_at(state, outer):
             if not fact.names() <= inverse.keys():

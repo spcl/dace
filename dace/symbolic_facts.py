@@ -462,6 +462,10 @@ def solve(
     nonzero = tuple(
         reduced(relation, integers, substitution) for relation in relations if relation.kind is RelationKind.NE
     )
+    if any(difference.is_zero for difference in nonzero):
+        raise InconsistentAssumptionsError(
+            "relations", [f"{lhs} != {rhs}" for kind, lhs, rhs in relations if kind is RelationKind.NE]
+        )
     return substitution, slacks, residuals, nonzero
 
 

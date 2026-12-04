@@ -539,6 +539,21 @@ def test_a_branch_the_facts_prove_dead_knows_less_rather_than_a_contradiction():
     assert symbolic.ask(le("1", "M"), SymbolResolver().facts_at(orelse.start_block)) is symbolic.Truth.TRUE
 
 
+@pytest.mark.parametrize("mapped", ["N < 5", "N > 2 ? N : 2"])
+def test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact(mapped):
+    """A symbol mapped to a comparison or a ternary is no number to relate: proofs inside the nested SDFG still use
+    the outer facts instead of raising."""
+    outer = dace.SDFG("comparison_mapping_outer")
+    outer.add_symbol("N", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE}))
+    state = outer.add_state(is_start_block=True)
+    inner = dace.SDFG("comparison_mapping_inner")
+    inner.add_symbol("c", dace.int64)
+    inner.add_symbol("N", dace.int64)
+    inner_state = inner.add_state(is_start_block=True)
+    state.add_nested_sdfg(inner, {}, {}, symbol_mapping={"c": mapped, "N": "N"})
+    assert symbolic.ask(le("1", "N"), SymbolResolver().facts_at(inner_state)) is symbolic.Truth.TRUE
+
+
 if __name__ == "__main__":
     test_loop_body_knows_the_iterator_range()
     test_loop_header_does_not_know_the_iterator_range()
@@ -592,3 +607,5 @@ if __name__ == "__main__":
     test_an_undeclared_symbol_negates_only_when_its_assignment_types_it_integer("N + 1", True)
     test_an_undeclared_symbol_negates_only_when_its_assignment_types_it_integer("0.5 * N", False)
     test_a_failed_comparison_of_a_function_value_is_no_fact()
+    test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact("N < 5")
+    test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact("N > 2 ? N : 2")

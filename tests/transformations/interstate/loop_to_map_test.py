@@ -1473,6 +1473,56 @@ def test_nested_write_offset_by_an_inner_iterator_keeps_the_loop():
     assert np.allclose(b, expected)
 
 
+def test_a_library_temporary_of_symbolic_size_keeps_the_loop_sequential():
+    """``tmp[0:N, 0:N]`` is a symbolic-size temporary of a GEMM in a loop over ``r``. Its copies can be lowered before
+    the GPU privatization gives iterations disjoint slices, so the loop stays sequential (doitgen's GPU regression)."""
+    from dace.libraries.blas import Gemm
+
+    sdfg = dace.SDFG("loop_invariant_library_temporary")
+    sdfg.add_symbol("N", dace.int32)
+    sdfg.add_array("A", ["N", "N"], dace.float64)
+    sdfg.add_array("B", ["N", "N"], dace.float64)
+    sdfg.add_transient("tmp", ["N", "N"], dace.float64)
+    loop = LoopRegion("loop", "r < N", "r", "r = 0", "r = r + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    gemm = Gemm("gemm")
+    body.add_node(gemm)
+    for connector, data in (("_a", "A"), ("_b", "B")):
+        body.add_edge(body.add_read(data), None, gemm, connector, dace.Memlet(f"{data}[0:N, 0:N]"))
+    body.add_edge(gemm, "_c", body.add_write("tmp"), None, dace.Memlet("tmp[0:N, 0:N]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(LoopToMap) == 0
+
+
+def test_a_read_is_judged_against_the_facts_of_the_loop_not_of_the_read():
+    """``B[0] = A[1]`` runs under ``i == 0`` only, while ``A[i] = i`` runs in every iteration: iteration 1 writes the
+    ``A[1]`` iteration 0 reads. Under the guard's ``i == 0`` the write would look like ``A[0]`` alone and the loop
+    independent."""
+    sdfg = dace.SDFG("guarded_read_against_loop_writes")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", ["N"], dace.float64)
+    sdfg.add_array("B", ["N"], dace.float64)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    write = loop.add_state("write", is_start_block=True)
+    tasklet = write.add_tasklet("store", {}, {"out"}, "out = i")
+    write.add_edge(tasklet, "out", write.add_write("A"), None, dace.Memlet("A[i]"))
+    guard = ConditionalBlock("guard")
+    loop.add_node(guard)
+    loop.add_edge(write, guard, dace.InterstateEdge())
+    branch = ControlFlowRegion("first", sdfg=sdfg)
+    guard.add_branch(dace.properties.CodeBlock("i == 0"), branch)
+    read = branch.add_state("read", is_start_block=True)
+    copy_back = read.add_tasklet("copy", {"inp"}, {"out"}, "out = inp")
+    read.add_edge(read.add_read("A"), None, copy_back, "inp", dace.Memlet("A[1]"))
+    read.add_edge(copy_back, "out", read.add_write("B"), None, dace.Memlet("B[0]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(LoopToMap) == 0
+
+
 if __name__ == "__main__":
     test_nested_write_offset_by_an_inner_iterator_keeps_the_loop()
     test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type()
@@ -1560,3 +1610,5 @@ def test_conditional_body_does_not_crash_the_match():
     expected = np.array([(i + 1) if i % 2 == 0 else (i + 2) for i in range(20)], dtype=np.float64)
     assert np.allclose(A, expected)
     test_refusal_reason_follows_block_order_not_memory_addresses()
+    test_a_library_temporary_of_symbolic_size_keeps_the_loop_sequential()
+    test_a_read_is_judged_against_the_facts_of_the_loop_not_of_the_read()
