@@ -98,7 +98,10 @@ def emit_elementwise(
     params = list(params) if params is not None else [f"__i{k}" for k in range(out.rank)]
     ranges = [(0, s - 1, 1) for s in out.tshape]
     in_memlets = {f"__in{k}": index_memlet(t.name, idx) for k, (t, idx) in enumerate(inputs)}
-    out_memlets = {"__out": index_memlet(out.name, params)}
+    # Match the input indexing on singleton dimensions. GPU maps retain these
+    # dimensions, and a write at __i0 cannot cover a read at 0 during fusion,
+    # even when __i0 ranges only over zero.
+    out_memlets = {"__out": index_memlet(out.name, broadcast_indices(out, out.rank, params))}
     ctx.emit_mapped_tasklet(name, params, ranges, in_memlets, code, out_memlets)
 
 
