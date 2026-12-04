@@ -155,19 +155,21 @@ def test_a_whole_reduction_with_gaps_keeps_its_axes():
     sdfg.validate()
 
 
-def gpu_reduce_leading_axis(
-    rows: int | dace.symbol, cols: int | dace.symbol, wcr: str = "lambda x, y: max(x, y)"
+def gpu_reduce_one_axis(
+    rows: int | dace.symbol, cols: int | dace.symbol, axis: int, wcr: str = "lambda x, y: max(x, y)"
 ) -> dace.SDFG:
-    """``out[j] = max_i A[i, j]``: viterbi's step, a reduction over the leading axis that keeps ``cols`` outputs."""
-    sdfg = dace.SDFG("gpu_reduce_leading_axis")
+    """``out = reduce(A, axis)`` of a row-major ``rows x cols`` device array. Axis 0 is viterbi's step: the outputs are
+    the contiguous axis. Axis 1 reduces the contiguous axis (row sums)."""
+    sdfg = dace.SDFG(f"gpu_reduce_axis{axis}")
+    outputs = cols if axis == 0 else rows
     sdfg.add_array("A", [rows, cols], dace.float64, storage=dtypes.StorageType.GPU_Global)
-    sdfg.add_array("out", [cols], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("out", [outputs], dace.float64, storage=dtypes.StorageType.GPU_Global)
     state = sdfg.add_state()
-    node = Reduce("reduce_leading", wcr=wcr, axes=[0], identity=None)
+    node = Reduce("reduce_one_axis", wcr=wcr, axes=[axis], identity=None)
     node.implementation = "pure"
     state.add_node(node)
     state.add_edge(state.add_access("A"), None, node, "_in", dace.Memlet(f"A[0:{rows}, 0:{cols}]"))
-    state.add_edge(node, "_out", state.add_access("out"), None, dace.Memlet(f"out[0:{cols}]"))
+    state.add_edge(node, "_out", state.add_access("out"), None, dace.Memlet(f"out[0:{outputs}]"))
     node.add_in_connector("_in")
     node.add_out_connector("_out")
     sdfg.validate()
@@ -178,11 +180,10 @@ def map_labels(sdfg: dace.SDFG) -> dict[str, nodes.Map]:
     return {node.map.label: node.map for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)}
 
 
-def test_few_outputs_split_the_reduced_axis_over_blocks():
-    """8192 outputs, each folding 8192 rows: one thread per output with an atomic per element was 8192 threads and a
-    chain of 8192 atomics each (7.6 ms per viterbi step). Each block now folds one output's share of the rows in
-    registers, with one atomic per block."""
-    sdfg = gpu_reduce_leading_axis(8192, 8192)
+def test_few_outputs_split_a_contiguous_reduced_axis_over_blocks():
+    """8192 rows of 8192 contiguous values: one thread per row walks its own row, so a warp reads 32 rows a whole row
+    apart. Each block now folds one row's share in registers with neighbouring lanes, and commits once."""
+    sdfg = gpu_reduce_one_axis(8192, 8192, axis=1)
     sdfg.expand_library_nodes()
     maps = map_labels(sdfg)
     assert "reduce_output" not in maps, "a known size that splits keeps no one-thread-per-output path"
@@ -197,16 +198,31 @@ def test_few_outputs_split_the_reduced_axis_over_blocks():
 def test_a_split_output_is_not_privatized_as_a_scatter():
     """A block of the split writes one output, which its grid index alone picks: the code generator folds it in
     registers, so the per-block privatization must not name a [blocks, outputs] global buffer the kernel never uses."""
-    sdfg = gpu_reduce_leading_axis(8192, 8192)
+    sdfg = gpu_reduce_one_axis(8192, 8192, axis=1)
     sdfg.expand_library_nodes()
     with dace.config.set_temporary("compiler", "cuda", "device_multiprocessors", value=132):
         assert PrivatizeScatterPerBlock().apply_pass(sdfg, {}) is None
     assert not any(name.endswith("_block_private") for _, name, _ in sdfg.arrays_recursive())
 
 
+@pytest.mark.parametrize("size", [8192, N], ids=["known", "symbolic"])
+def test_contiguous_outputs_keep_one_thread_per_output_without_atomics(size: int | dace.symbol):
+    """viterbi's step: neighbouring threads own neighbouring outputs, so one thread per output reads coalesced (0.38 ms
+    for 8192^2 on a GH200, against 0.53 ms split). Each output has one owner, so its fold needs no atomic; with a
+    symbolic size the grid-stride tiling hid that from the code generator and every element was a CAS loop (6.0 ms)."""
+    sdfg = gpu_reduce_one_axis(size, size, axis=0)
+    sdfg.expand_library_nodes()
+    maps = map_labels(sdfg)
+    assert "reduce_split_grid" not in maps and "reduce_output" in maps, maps
+    with dace.config.set_temporary("compiler", "cuda", "device_multiprocessors", value=132):
+        code = "\n".join(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu")
+    assert "reduce_atomic" not in code
+    assert "wcr_fixed<dace::ReductionType::Max, double>::reduce(" in code
+
+
 def test_many_short_outputs_keep_one_thread_per_output():
-    """A wide array of short rows already fills the device with one thread per output: no split."""
-    sdfg = gpu_reduce_leading_axis(4, 1 << 20)
+    """A tall array of short rows already fills the device with one thread per output: no split."""
+    sdfg = gpu_reduce_one_axis(1 << 20, 4, axis=1)
     sdfg.expand_library_nodes()
     maps = map_labels(sdfg)
     assert "reduce_split_grid" not in maps and "reduce_output" in maps, maps
@@ -214,7 +230,7 @@ def test_many_short_outputs_keep_one_thread_per_output():
 
 
 def test_symbolic_sizes_choose_the_split_at_run_time():
-    sdfg = gpu_reduce_leading_axis(N, N)
+    sdfg = gpu_reduce_one_axis(N, N, axis=1)
     sdfg.expand_library_nodes()
     maps = map_labels(sdfg)
     assert {"reduce_split_grid", "reduce_output"} <= set(maps), maps
@@ -230,16 +246,18 @@ def test_symbolic_sizes_choose_the_split_at_run_time():
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("axis", [0, 1], ids=["owned-outputs", "split"])
 @pytest.mark.parametrize("wcr, fold", [("lambda x, y: max(x, y)", np.max), ("lambda x, y: x + y", np.sum)])
-def test_a_split_leading_axis_reduction_matches_numpy(wcr: str, fold: Callable[..., np.ndarray]):
+def test_a_one_axis_reduction_matches_numpy(wcr: str, fold: Callable[..., np.ndarray], axis: int):
     import cupy  # deferred: only GPU runners have it
 
-    rows, cols = 3000, 77
+    rows, cols = (3000, 77) if axis == 0 else (77, 3000)
     values = np.random.default_rng(20261204).uniform(-1.0, 1.0, size=(rows, cols))
-    start = np.full(cols, -np.inf) if fold is np.max else np.zeros(cols)
+    outputs = cols if axis == 0 else rows
+    start = np.full(outputs, -np.inf) if fold is np.max else np.zeros(outputs)
     out = cupy.asarray(start)
-    gpu_reduce_leading_axis(rows, cols, wcr)(A=cupy.asarray(values), out=out)
-    np.testing.assert_allclose(cupy.asnumpy(out), fold(values, axis=0), rtol=1e-12, atol=1e-12)
+    gpu_reduce_one_axis(rows, cols, axis, wcr)(A=cupy.asarray(values), out=out)
+    np.testing.assert_allclose(cupy.asnumpy(out), fold(values, axis=axis), rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.gpu
@@ -271,7 +289,8 @@ if __name__ == "__main__":
     test_an_evenly_strided_whole_reduction_is_still_flat()
     test_a_whole_reduction_with_gaps_keeps_its_axes()
     test_a_whole_reduction_over_several_axes_sums_every_element()
-    test_few_outputs_split_the_reduced_axis_over_blocks()
+    test_few_outputs_split_a_contiguous_reduced_axis_over_blocks()
+    test_contiguous_outputs_keep_one_thread_per_output_without_atomics(N)
     test_many_short_outputs_keep_one_thread_per_output()
     test_symbolic_sizes_choose_the_split_at_run_time()
     test_a_whole_array_product_accumulates_onto_the_output()

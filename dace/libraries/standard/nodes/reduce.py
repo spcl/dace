@@ -168,11 +168,10 @@ class ExpandReducePure(pm.ExpandTransformation):
         param: str,
         suffix: str,
     ) -> None:
-        """A partial reduction over one axis on the device, with each output's rows split over whole blocks.
+        """A partial reduction over one contiguous axis on the device, with each output's values split over blocks.
 
-        One thread per output looped over every row and committed each element with an atomic on its output: for
-        viterbi's step (8192 outputs of 8192 rows) that is 8192 threads, each a chain of 8192 atomics, 7.6 ms. Here a
-        block of :data:`~dace.libraries.standard.block_reduce.BLOCK_COLLECTIVE_THREADS` threads folds one output's
+        One thread per output walks its own contiguous run of values, so the threads of a warp read addresses a whole
+        run apart, and a few outputs (row sums of an 8 x 2^20 array) leave the device nearly idle. Here a block of :data:`~dace.libraries.standard.block_reduce.BLOCK_COLLECTIVE_THREADS` threads folds one output's
         chunk of rows in registers and commits it with one atomic, the code generator's block reduction, since
         every thread of the block writes the same output. When the sizes are symbolic the choice is made at run time:
         with many outputs the old map already fills the device and stays. ``nstate`` holds that map."""
@@ -200,7 +199,9 @@ class ExpandReducePure(pm.ExpandTransformation):
         )
         t = sstate.add_tasklet("identity", {"__inp": None}, {"__out": None}, "__out = __inp")
         sstate.add_memlet_path(sstate.add_read("_in"), gme, tme, ime, t, dst_conn="__inp", memlet=dcpy(inmm))
-        sstate.add_memlet_path(t, imx, tmx, gmx, sstate.add_write("_out"), src_conn="__out", memlet=dcpy(outm))
+        shared = dcpy(outm)
+        shared.wcr_nonatomic = False  # every lane of a block writes the same output
+        sstate.add_memlet_path(t, imx, tmx, gmx, sstate.add_write("_out"), src_conn="__out", memlet=shared)
 
         before = list(nsdfg.in_edges(nstate))
         if split is sympy.true:
@@ -345,6 +346,11 @@ class ExpandReducePure(pm.ExpandTransformation):
                 schedule=outer_schedule,
             )
             outm = dace.Memlet.simple("_out", ",".join([oname(i) for i in range(output_dims)]), wcr_str=node.wcr)
+            # On the device the outer map gives each output one thread, which folds its rows in a Sequential map: no
+            # other thread writes that element. With symbolic sizes the outer map is later grid-stride tiled, the
+            # conflict check can no longer tie the element to one thread, and every element became a CAS loop
+            # (viterbi's step, 6.0 ms against 0.38 ms with plain writes).
+            outm.wcr_nonatomic = outer_schedule == dtypes.ScheduleType.GPU_Device
             inmm = dace.Memlet.simple("_in", ",".join(input_subset))
         else:
             ome, omx = None, None
@@ -392,7 +398,14 @@ class ExpandReducePure(pm.ExpandTransformation):
         # replace is inside a kernel. The graph is validated in context by the caller.
         nsdfg.apply_transformations_repeated(dataflow.MapCollapse, validate=False)
 
-        if ome is not None and len(axes) == 1 and outer_schedule == dtypes.ScheduleType.GPU_Device:
+        # Split only a contiguous reduced axis: the lanes then read neighbouring elements. When the outputs are the
+        # contiguous axis, one thread per output already reads coalesced (0.38 ms against 0.53 ms split, 8192^2 max).
+        if (
+            ome is not None
+            and len(axes) == 1
+            and outer_schedule == dtypes.ScheduleType.GPU_Device
+            and simplify(in_strides[isqdim.index(axes[0])] - 1) == 0
+        ):
             ExpandReducePure.add_split_reduction(
                 nsdfg,
                 nstate,
