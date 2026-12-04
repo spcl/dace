@@ -12,7 +12,7 @@ No ``ConditionalBlock`` remains afterwards.
 import ast
 import copy
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import numpy
@@ -106,6 +106,14 @@ def upward_exposed_reads(state: dace.SDFGState) -> OrderedSet[str]:
     return exposed
 
 
+def enclosing_regions(block: ControlFlowBlock) -> Iterator[ControlFlowRegion]:
+    """The control flow regions around ``block`` inside its own SDFG, innermost first."""
+    region = block.parent_graph
+    while region is not None and not isinstance(region, dace.SDFG):
+        yield region
+        region = region.parent_graph
+
+
 def compute_arm_escape_writes(sdfg: dace.SDFG, cb: ConditionalBlock) -> dict[int, set[str]]:
     """Per-arm array writes that must be rerouted to a private transient.
 
@@ -162,8 +170,15 @@ def compute_arm_escape_writes(sdfg: dace.SDFG, cb: ConditionalBlock) -> dict[int
     # collect sibling cond-block conditions (rule 2 excludes cb's own).
     from dace.sdfg.state import ConditionalBlock
 
+    # ``cb``'s own condition counts inside a loop: the next iteration tests it after this arm wrote (an argmin's
+    # ``d < best``). A loop's own condition and update read like interstate text.
+    in_loop = any(isinstance(region, LoopRegion) for region in enclosing_regions(cb))
     for region in local_sdfg.all_control_flow_blocks():
-        if not isinstance(region, ConditionalBlock) or region is cb:
+        if isinstance(region, LoopRegion):
+            for code in (region.loop_condition, region.update_statement):
+                if code is not None:
+                    outside_reads |= symbolic.symbols_in_code(code.as_string, potential_symbols=array_names)
+        if not isinstance(region, ConditionalBlock) or (region is cb and not in_loop):
             continue
         for c, _ in region.branches:
             if c is None:

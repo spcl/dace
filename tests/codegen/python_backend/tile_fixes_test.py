@@ -746,6 +746,30 @@ def test_both_arms_writing_one_array_through_two_connectors_stay_ordered():
                     assert ordered, f"{state.label}: {name} written and accessed unordered"
 
 
+@dace.program
+def row_argmin(d: dace.float64[N, 16], out: dace.int64[N]):
+    for i in dace.map[0:N]:
+        best = d[i, 0]
+        out[i] = 0
+        for j in range(1, 16):
+            if d[i, j] < best:
+                best = d[i, j]
+                out[i] = j
+
+
+def test_a_value_the_next_iteration_tests_keeps_its_guard():
+    """kmeans: the arm of ``if d < best`` writes ``best``, which only the same ``if`` reads, on the next iteration.
+    Branch lowering took it for an arm-local temporary and wrote it unguarded, so ``best`` was always the last
+    element and the argmin never moved past the first."""
+    import cupy
+
+    d = np.random.default_rng(5).standard_normal((300, 16))
+    out = cupy.zeros(300, np.int64)
+    with triton_backend():
+        tile_program_sdfg(row_argmin).compile()(d=cupy.asarray(d), out=out, N=300)
+    assert np.array_equal(out.get(), np.argmin(d, axis=1))
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -771,3 +795,4 @@ if __name__ == "__main__":
     test_a_row_loop_bounded_by_a_row_pointer_keeps_its_map_scalar()
     test_a_value_one_branch_computes_first_is_written_unguarded()
     test_both_arms_writing_one_array_through_two_connectors_stay_ordered()
+    test_a_value_the_next_iteration_tests_keeps_its_guard()
