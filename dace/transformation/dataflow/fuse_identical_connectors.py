@@ -4,7 +4,7 @@
 from dace import SDFG, Memlet, data, properties, subsets, symbolic
 from dace.sdfg import graph, nodes, utils
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import SDFGState, SymbolResolver
+from dace.sdfg.state import ConditionalBlock, SDFGState, SymbolResolver
 from dace.transformation import helpers as xfh
 from dace.transformation import transformation as pm
 
@@ -135,3 +135,25 @@ class FuseIdenticalConnectors(pm.SingleStateTransformation):
         for kept, *dropped in aliased_groups(graph, node):
             for name in dropped:
                 merge_connector(graph, node, kept, name)
+
+
+def fuse_identical_connectors_around_branches(sdfg: SDFG) -> int:
+    """Fuse the aliased connectors of every nested SDFG in ``sdfg`` that holds a conditional block; returns how many
+    connectors were dropped.
+
+    A frontend ``if``/``else`` writing one array from both arms gives each arm its own connector of the container.
+    Branch lowering treats each connector's inner array as its own memory and gates each write with its old value;
+    two such read-select-write chains on one memory then race. Other nested SDFGs keep their connectors, since a
+    fused edge carries the union of the two subsets.
+    """
+    dropped = 0
+    for node, state in list(sdfg.all_nodes_recursive()):
+        if not isinstance(node, nodes.NestedSDFG):
+            continue
+        if not any(isinstance(block, ConditionalBlock) for block in node.sdfg.all_control_flow_blocks()):
+            continue
+        for kept, *others in aliased_groups(state, node):
+            for name in others:
+                merge_connector(state, node, kept, name)
+                dropped += 1
+    return dropped

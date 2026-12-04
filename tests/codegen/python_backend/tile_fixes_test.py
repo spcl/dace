@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace import graphlib as nx
 from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
@@ -729,6 +730,22 @@ def test_a_value_one_branch_computes_first_is_written_unguarded():
             assert np.array_equal(out.get(), smooth.astype(np.float64)), order
 
 
+def test_both_arms_writing_one_array_through_two_connectors_stay_ordered():
+    """fv3_dycore: canonicalization gives each arm of ``if abs(ORDER) == 5`` its own connector of ``smooth``. Branch
+    lowering gated each as its own memory, so the two read-select-write chains on one element raced and the else
+    chain could store back the value it read before the then chain wrote."""
+    sdfg = tile_program_sdfg(ppm_limiter)
+    for state in (state for nested in sdfg.all_sdfgs_recursive() for state in nested.states()):
+        for name in dict.fromkeys(node.data for node in state.data_nodes()):
+            accesses = [node for node in state.data_nodes() if node.data == name]
+            for write in (node for node in accesses if state.in_degree(node) > 0):
+                for other in accesses:
+                    if other is write:
+                        continue
+                    ordered = nx.has_path(state.nx, write, other) or nx.has_path(state.nx, other, write)
+                    assert ordered, f"{state.label}: {name} written and accessed unordered"
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -753,3 +770,4 @@ if __name__ == "__main__":
     test_a_kernel_copy_without_the_other_subset_spans_the_whole_array()
     test_a_row_loop_bounded_by_a_row_pointer_keeps_its_map_scalar()
     test_a_value_one_branch_computes_first_is_written_unguarded()
+    test_both_arms_writing_one_array_through_two_connectors_stay_ordered()

@@ -33,6 +33,7 @@ from dace.sdfg.construction_utils import (
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.fuse_identical_connectors import fuse_identical_connectors_around_branches
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
     SameWriteSetIfElseToITECFG,
     arm_accesses_are_in_range_unguarded,
@@ -229,13 +230,15 @@ class BranchNormalization(ppl.Pass):
         :param sdfg: SDFG to transform in place.
         :returns: number of rewrites, or ``None`` if none.
         """
+        # Two connectors of one container are one memory: gating each write with its own old value would race
+        fused = fuse_identical_connectors_around_branches(sdfg)
         rewritten = rewrite_blocks_to_fixpoint(sdfg, lambda block: self._try_rewrite(sdfg, block))
 
         # Audit touched states.
         for state in sdfg.states():
             assert_connector_role_matches_edges(state)
 
-        return rewritten or None
+        return (rewritten + fused) or None
 
     def _try_rewrite(self, sdfg: dace.SDFG, cb: ConditionalBlock) -> bool:
         # Dispatch ``cb`` to the single-arm or disjoint two-arm rewrite.

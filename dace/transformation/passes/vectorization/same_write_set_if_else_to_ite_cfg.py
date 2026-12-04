@@ -32,6 +32,7 @@ from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
 from dace.symbolic_engine import to_sympy
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.fuse_identical_connectors import fuse_identical_connectors_around_branches
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 
 
@@ -464,6 +465,8 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
         )
 
         normalizer = BranchNormalization()
+        # One connector per container, so both arms of an ``if``/``else`` write the same array (fv3 PPM limiter)
+        fused = fuse_identical_connectors_around_branches(sdfg)
         flattened = normalizer.flatten_multi_arm_blocks(sdfg)
         for cfg in list(sdfg.all_control_flow_regions(recursive=True)):
             for block in list(cfg.nodes()):
@@ -478,7 +481,7 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
                     continue
                 self._rewrite(sdfg, block)
                 rewritten += 1
-        return (flattened + rewritten) or None
+        return (fused + flattened + rewritten) or None
 
     def _matches(self, cb: ConditionalBlock) -> bool:
         # Whether ``cb`` is a rewritable conditional block.
