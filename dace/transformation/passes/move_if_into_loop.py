@@ -49,6 +49,7 @@ from dace.sdfg import nodes, propagation
 from dace.sdfg.narrowing import as_expr
 from dace.sdfg.sdfg import InterstateEdge, memlets_in_ast
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.utils import upward_exposed_reads
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import injective_entries
@@ -215,38 +216,6 @@ def match_guard(
     if loop_analysis.counter_used_outside_loop(lvar, loop, cb.sdfg):
         return None
     return cb, cond, region
-
-
-def upward_exposed_reads(st: SDFGState) -> set:
-    """Containers ``st`` reads before writing -- the only reads repetition can change.
-
-    An ordering edge carries no data, but it does order: a read node that a writer of the same container precedes
-    (through data or ordering edges) reads the value written in ``st``.
-
-    :param st: The state to inspect.
-    :returns: The names read before being written in ``st``.
-    """
-    writers: dict[str, list[nodes.AccessNode]] = {}
-    readers: list[nodes.AccessNode] = []
-    for n in st.data_nodes():
-        if any(not e.data.is_empty() for e in st.in_edges(n)):
-            writers.setdefault(n.data, []).append(n)
-        elif any(not e.data.is_empty() for e in st.out_edges(n)):
-            readers.append(n)
-    return {n.data for n in readers if not writers.get(n.data) or not preceded_by(st, n, writers[n.data])}
-
-
-def preceded_by(st: SDFGState, node: nodes.Node, candidates: list[nodes.AccessNode]) -> bool:
-    """Whether a node of ``candidates`` reaches ``node`` in ``st``."""
-    wanted, seen, frontier = set(candidates), {node}, [node]
-    while frontier:
-        for edge in st.in_edges(frontier.pop()):
-            if edge.src in wanted:
-                return True
-            if edge.src not in seen:
-                seen.add(edge.src)
-                frontier.append(edge.src)
-    return False
 
 
 def _state_writes(st: SDFGState) -> set:

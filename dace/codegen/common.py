@@ -195,17 +195,6 @@ def global_code_id(sdfg: SDFG, state: "sd.SDFGState", node) -> str:
     return f"{sdfg.name}_{'r'.join(reversed(path))}_{state.node_id(node)}"
 
 
-def cpp_standard() -> str:
-    """The C++ standard version to build with, per ``compiler.cpp_standard`` -- clamped to a minimum
-    of 20. DaCe assumes C++20 or newer everywhere (aligned ``operator new``, ``consteval``, ...), so a
-    lower configured value is raised to 20 rather than passed through to the compiler invocation."""
-    try:
-        standard = int(str(config.Config.get("compiler", "cpp_standard")).strip())
-    except ValueError:
-        standard = 20
-    return str(max(standard, 20))
-
-
 #: GCC releases whose auto-vectorizer mislowers a select whose operands are loaded inline. It builds
 #: the lane mask for one operand by sign-extending the low half of an int32 compare and then reuses
 #: that same mask for the high-half ``vmaskmovpd``, which zeroes the lanes it believes are masked

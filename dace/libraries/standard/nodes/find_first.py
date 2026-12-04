@@ -28,7 +28,7 @@ import copy
 
 import dace
 from dace import library, properties, symbolic
-from dace.codegen.common import global_code_id
+from dace.codegen.common import global_code_id, sym2cpp
 from dace.codegen.cppunparse import pyexpr2cpp
 from dace.libraries.standard.block_reduce import (
     BLOCK_COLLECTIVE_THREADS,
@@ -36,6 +36,7 @@ from dace.libraries.standard.block_reduce import (
     block_allreduce_code,
     block_redop,
 )
+from dace.libraries.standard.environments.cub import BlockCollectives, DetectScratch
 from dace.libraries.standard.helper import schedule_dispatch
 from dace.libraries.standard.pure_components import chain, counted_loop, operand_array, tasklet_state
 from dace.memlet import Memlet
@@ -118,7 +119,6 @@ def find_first_code(node: "FindFirst", state: dace.SDFGState, sdfg: dace.SDFG, p
     """The expansion body: one :cpp:func:`dace::find_first_index` call over the predicate, which becomes
     the body of a ``[&]`` lambda taking :data:`INDEX_NAME` and reads its arrays through the node's own
     in-connectors."""
-    from dace.codegen.targets.cpp import sym2cpp
 
     begin, end = sym2cpp(node.begin), sym2cpp(node.end)
     par = "true" if parallel else "false"
@@ -296,11 +296,8 @@ class ExpandFindFirstCUDA(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "FindFirst", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
-        from dace.codegen.targets.cpp import sym2cpp
 
         if not ExpandFindFirstCUDA.environments:
-            from dace.libraries.sort.environments.cub import DetectScratch
-
             ExpandFindFirstCUDA.environments = [DetectScratch]
         node.validate(sdfg, state)
         refuse_wrong_machine(node, state, sdfg, want_device=True)
@@ -360,11 +357,8 @@ class ExpandFindFirstCUDABlock(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "FindFirst", state: dace.SDFGState, sdfg: dace.SDFG) -> dace.SDFG:
-        from dace.codegen.targets.cpp import sym2cpp
 
         if not ExpandFindFirstCUDABlock.environments:
-            from dace.libraries.sort.environments.cub import BlockCollectives
-
             ExpandFindFirstCUDABlock.environments = [BlockCollectives]
         node.validate(sdfg, state)
         lanes = BLOCK_COLLECTIVE_THREADS

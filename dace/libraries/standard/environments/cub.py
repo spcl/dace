@@ -8,7 +8,8 @@ declares the include and inherits the standard CUDA environment for the runtime.
 
 import dace.library
 from dace.codegen import common
-from dace.libraries.standard.environments.cuda import CUDA
+
+from .cuda import CUDA
 
 
 @dace.library.environment

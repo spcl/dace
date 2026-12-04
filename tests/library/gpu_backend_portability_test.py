@@ -47,11 +47,11 @@ from dace.transformation.passes.canonicalize.finalize import (
 #: environment through ``dependencies``, which is what carried the CUDA package to a ROCm host.
 GPU_ENVIRONMENTS = (
     "dace.libraries.standard.environments.cuda.CUDA",
-    "dace.libraries.sort.environments.cub.CUB",
-    "dace.libraries.sort.environments.cub.SortScratch",
-    "dace.libraries.sort.environments.cub.ScanScratch",
-    "dace.libraries.sort.environments.cub.ReduceScratch",
-    "dace.libraries.sort.environments.cub.DetectScratch",
+    "dace.libraries.standard.environments.cub.CUB",
+    "dace.libraries.standard.environments.cub.SortScratch",
+    "dace.libraries.standard.environments.cub.ScanScratch",
+    "dace.libraries.standard.environments.cub.ReduceScratch",
+    "dace.libraries.standard.environments.cub.DetectScratch",
 )
 
 #: The one shape symbol the lowering fixtures below share.

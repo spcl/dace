@@ -25,6 +25,7 @@ from dace.libraries.standard.block_reduce import (
     in_kernel_block_implementation,
     release_kernel_block_size,
 )
+from dace.libraries.standard.environments.cub import ReduceScratch
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, single_core_expansion
 from dace.properties import LambdaProperty, ListProperty, Property
@@ -715,8 +716,6 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
         if not sqaxes:  # Degenerate reduction
             return ExpandReducePure.expansion(node, state, sdfg)
 
-        from dace.codegen.targets.cpp import sym2cpp
-
         raxes = sorted(axes)
         sizes = {a: inedge.data.subset.size()[a] for a in raxes}
         strides = {a: input_data.strides[a] * inedge.data.subset[a][2] for a in raxes}
@@ -840,7 +839,7 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
     """Device-wide CUB reduce (whole array).
 
     Temp storage from per-stream CUB scratch pool tagged ``ReduceTag`` (see
-    ``cub_scratch.cuh``, :class:`~dace.libraries.sort.environments.cub.ReduceScratch`):
+    ``cub_scratch.cuh``, :class:`~dace.libraries.standard.environments.cub.ReduceScratch`):
     default-stream entry pre-allocated 128 MB at SDFG init, other streams lazily; reused
     per stream, grown in place on demand, freed at SDFG exit. ``__dace_current_stream``
     threads both scratch lookup and CUB call → no cross-stream race on the pool.
@@ -848,11 +847,9 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
 
     @classmethod
     def _resolve_environments(cls):
-        # Lazy import: ReduceScratch lives in dace.libraries.sort.environments.cub, whose
+        # Lazy import: ReduceScratch lives in dace.libraries.standard.environments.cub, whose
         # __init__ pulls in standard.environments.cuda → avoid standard↔sort import race.
         if cls.environments is None or len(cls.environments) < 2:
-            from dace.libraries.sort.environments.cub import ReduceScratch
-
             cls.environments = [CUDA, ReduceScratch]
         return cls.environments
 

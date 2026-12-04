@@ -16,11 +16,11 @@ import pytest
 import dace
 from dace import data as dt
 from dace import subsets
-from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.vectorization.utils.injectivity import (
+from dace.sdfg.analysis.injectivity import (
     scatter_write_is_injective,
     write_subset_is_injective,
 )
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.utils.map_predicates import is_innermost_map, map_body_is_tile_lowerable
 
 N = dace.symbol("N", dtype=dace.int64, positive=True)

@@ -472,7 +472,6 @@ class ExpandTransposeCUDA(ExpandTransformation):
 
     @staticmethod
     def expansion(node, state, sdfg, **kwargs):
-        from dace.codegen.targets.cpp import sym2cpp
 
         node.validate(sdfg, state)
         in_edge, in_outer, (m, n), (istride, in_elem) = _get_transpose_input(node, state, sdfg)

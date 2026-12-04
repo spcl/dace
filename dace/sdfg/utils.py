@@ -3648,3 +3648,35 @@ def require_structured_control_flow(sdfg: SDFG, consumer: str) -> None:
             f"{consumer} requires structured control flow, which ControlFlowRaising could not "
             f"produce: these blocks branch through interstate edges: {offending}"
         )
+
+
+def upward_exposed_reads(st: SDFGState) -> set:
+    """Containers ``st`` reads before writing -- the only reads repetition can change.
+
+    An ordering edge carries no data, but it does order: a read node that a writer of the same container precedes
+    (through data or ordering edges) reads the value written in ``st``.
+
+    :param st: The state to inspect.
+    :returns: The names read before being written in ``st``.
+    """
+    writers: dict[str, list[nd.AccessNode]] = {}
+    readers: list[nd.AccessNode] = []
+    for n in st.data_nodes():
+        if any(not e.data.is_empty() for e in st.in_edges(n)):
+            writers.setdefault(n.data, []).append(n)
+        elif any(not e.data.is_empty() for e in st.out_edges(n)):
+            readers.append(n)
+    return {n.data for n in readers if not writers.get(n.data) or not preceded_by(st, n, writers[n.data])}
+
+
+def preceded_by(st: SDFGState, node: nd.Node, candidates: list[nd.AccessNode]) -> bool:
+    """Whether a node of ``candidates`` reaches ``node`` in ``st``."""
+    wanted, seen, frontier = set(candidates), {node}, [node]
+    while frontier:
+        for edge in st.in_edges(frontier.pop()):
+            if edge.src in wanted:
+                return True
+            if edge.src not in seen:
+                seen.add(edge.src)
+                frontier.append(edge.src)
+    return False

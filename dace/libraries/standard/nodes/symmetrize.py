@@ -18,7 +18,7 @@ square array; the expansion reads the source triangle and writes the mirror.
 
 import dace
 from dace import library, nodes, properties, symbolic
-from dace.codegen.common import global_code_id
+from dace.codegen.common import global_code_id, sym2cpp
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
 from dace.optionals import required
 from dace.sdfg.narrowing import as_expr
@@ -177,7 +177,6 @@ class ExpandSymmetrizeCUDA(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "Symmetrize", parent_state: dace.SDFGState, parent_sdfg: dace.SDFG):
-        from dace.codegen.targets.cpp import sym2cpp
 
         array_name, desc = node.validate(parent_sdfg, parent_state)
         if not ExpandSymmetrizeCUDA.canonical_window(node, desc):

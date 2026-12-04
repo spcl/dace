@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Helper function to compute GPU schedule for reduction node "GPUAuto" expansion."""
 
 import dataclasses
@@ -7,7 +7,9 @@ from sympy import Expr
 
 from dace import symbolic
 from dace.data import Array
-from dace.frontend.python.replacements.utils import Size
+
+#: One extent of a shape: a constant or a symbol.
+Size = int | symbolic.symbol
 
 
 def expr_is_contained(expr, other_expr):

@@ -15,7 +15,8 @@ import pytest
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop, upward_exposed_reads
+from dace.sdfg.utils import upward_exposed_reads
+from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 

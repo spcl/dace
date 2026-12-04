@@ -8,7 +8,7 @@ the second the smallest (largest, for ``back``) index holding it.
 import dace
 from dace import SDFG, SDFGState, data, dtypes, library, properties
 from dace import memlet as mm
-from dace.codegen.common import global_code_id
+from dace.codegen.common import global_code_id, sym2cpp
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import (
@@ -17,6 +17,7 @@ from dace.libraries.standard.block_reduce import (
     block_tasklet_sdfg,
     linear_element,
 )
+from dace.libraries.standard.environments.cub import BlockCollectives
 from dace.libraries.standard.helper import (
     connector_array,
     fortran_axis,
@@ -144,8 +145,6 @@ class ExpandExtremeIndexCUDABlock(ExpandTransformation):
 
     @classmethod
     def expansion(cls, node, parent_state, parent_sdfg, **kwargs):
-        from dace.codegen.targets.cpp import sym2cpp
-        from dace.libraries.sort.environments.cub import BlockCollectives
 
         cls.environments = [BlockCollectives]
         idstr = global_code_id(parent_sdfg, parent_state, node)

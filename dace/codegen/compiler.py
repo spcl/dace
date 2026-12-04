@@ -26,7 +26,7 @@ from functools import lru_cache
 from typing import Literal, Optional, TypeVar, overload
 
 import dace
-from dace.codegen import build_cache, command_db, common, compiler_family
+from dace.codegen import build_cache, command_db, compiler_family
 from dace.codegen import compiled_sdfg as csd
 from dace.codegen import exceptions as cgx
 from dace.codegen.codeobject import CodeObject
@@ -518,7 +518,7 @@ def prepare_precompiled_header(targets, environments=()) -> str | None:
     runtime = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime", "include")
     cxx = make_absolute(compiler_family.host_compiler())
     flags = (
-        [f"-std=c++{common.cpp_standard()}", "-fPIC", "-fopenmp"]
+        [f"-std=c++{compiler_family.cpp_standard()}", "-fPIC", "-fopenmp"]
         + shlex.split(compiler_family.cpu_args() or "")
         + build_type_flags()
     )
@@ -760,7 +760,7 @@ def cmake_configure_and_build(
         f'-DDACE_SRC_DIR="{src_folder}"',
         '-DDACE_FILES="{}"'.format(";".join(files)),
         f"-DDACE_PROGRAM_NAME={program_name}",
-        f"-DDACE_CPP_STANDARD={common.cpp_standard()}",
+        f"-DDACE_CPP_STANDARD={compiler_family.cpp_standard()}",
     ]
 
     environment_flags, cmake_link_flags = get_environment_flags(environments)

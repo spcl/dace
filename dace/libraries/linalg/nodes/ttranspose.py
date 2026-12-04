@@ -511,7 +511,6 @@ class ExpandTensorTransposeCUDA(ExpandTransformation):
 
     @staticmethod
     def expansion(node, state, sdfg, **kwargs):
-        from dace.codegen.targets.cpp import sym2cpp
 
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(sdfg, state)
         plain_swap = list(node.axes) == [1, 0] and len(inp_shape) == 2 and node.alpha == 1 and node.beta == 0

@@ -21,11 +21,13 @@ from typing import Any, NamedTuple, Optional
 
 import sympy
 
+import dace
 from dace import SDFG, SDFGState, data, dtypes, nodes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.ordered import OrderedSet
 from dace.sdfg import graph as gr
+from dace.sdfg.analysis.injectivity import write_subset_is_injective
 from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_subset
 from dace.sdfg.sdfg import forget_all_facts, memoize_facts
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver, is_written
@@ -44,7 +46,6 @@ from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import E
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.loop_fission import LoopFission, single_compute_state
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-from dace.transformation.passes.vectorization.utils.injectivity import write_subset_is_injective
 
 #: The WCR of each update operator a ``Reduce`` folds: ``AugAssignToWCR.increment``'s, except subtraction, which is no
 #: fold of the read array over the accumulator.
@@ -1680,7 +1681,6 @@ def _lift_wcr_scalar(parent: ControlFlowRegion, loop: LoopRegion, info: _Reducti
     ``info.accum[info.accum_subset]`` (or a symbol assignment); writeback copies the
     post-loop scalar back (or assigns the symbol via an out-edge iedge).
     """
-    import dace
 
     root = _owner_sdfg(parent)
 
@@ -1945,7 +1945,6 @@ def _lift_wcr_scalar_retarget(
     :func:`~dace.transformation.passes.canonicalize.privatize_reduction_accumulator.privatize_reduction_accumulator`
     after ``AugAssignToWCR + LoopToMap``, but parallelisation happens later (downstream ``LoopToMap``) not here.
     """
-    import dace
 
     root = _owner_sdfg(parent)
 
@@ -2156,7 +2155,6 @@ def _lift_multi_state_chain(parent: ControlFlowRegion, loop: LoopRegion, info):
     - Add WCR to the final write edge, retarget the sink AccessNode to ``_priv_<accum>``.
     - Add ``init`` (accum -> ``_priv_X``) and ``wb`` (``_priv_X`` -> accum) states around the loop.
     """
-    import dace
 
     (
         state,

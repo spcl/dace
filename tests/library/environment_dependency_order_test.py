@@ -4,7 +4,7 @@
 import pytest
 
 import dace.library
-from dace.libraries.sort.environments.cub import (
+from dace.libraries.standard.environments.cub import (
     CUB,
     BlockCollectives,
     DetectScratch,

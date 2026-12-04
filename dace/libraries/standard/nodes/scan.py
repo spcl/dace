@@ -53,10 +53,11 @@ from dace import cpf_lowering, dtypes, library, nodes, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
 
 # CUB env is imported lazily inside ``ExpandCUDA.expansion`` to break the
-# ``dace.libraries.standard.nodes.scan`` <-> ``dace.libraries.sort.environments.cub``
+# ``dace.libraries.standard.nodes.scan`` <-> ``dace.libraries.standard.environments.cub``
 # circular import (cub.py pulls in standard.environments, which loads this module).
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.environments.cpu import CPU as CPUEnv
+from dace.libraries.standard.environments.cub import BlockCollectives, ScanScratch
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, schedule_dispatch, single_core_expansion
 from dace.libraries.standard.pure_components import chain as chain_blocks
 from dace.libraries.standard.pure_components import counted_loop, element, operand_array, tasklet_state
@@ -1907,8 +1908,6 @@ class ExpandCUDABlock(ExpandTransformation):
     @staticmethod
     def expansion(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> dace.SDFG:
         if not ExpandCUDABlock.environments:
-            from dace.libraries.sort.environments.cub import BlockCollectives
-
             ExpandCUDABlock.environments = [BlockCollectives]
         _in_desc, out_desc, _in_edge, _out_edge = _validate_inputs_and_outputs(node, state, sdfg)
         reason = block_refusal(node, state, sdfg)
@@ -1969,8 +1968,6 @@ class ExpandCUDA(ExpandTransformation):
     @staticmethod
     def expansion(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet | dace.SDFG:
         if not ExpandCUDA.environments:
-            from dace.libraries.sort.environments.cub import ScanScratch
-
             ExpandCUDA.environments = [ScanScratch]
         in_desc, out_desc, _in_edge, _out_edge = _validate_inputs_and_outputs(node, state, sdfg)
         if node.op is ScanOp.LINEAR2:

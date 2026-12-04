@@ -12,6 +12,7 @@ from dace.frontend.python import astutils
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import utils as sdutil
+from dace.sdfg.analysis.injectivity import guarded_nonzero_symbols, write_subset_is_injective
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.state import LoopRegion, SymbolResolver, is_written
@@ -113,7 +114,6 @@ def outer_maps_vary_index(
     inside.update(name for edge in sdfg.all_interstate_edges(recursive=True) for name in edge.data.assignments)
     inner = sorted(name for name in names if name in inside and name not in varying)
     # Avoid import loop: the vectorization package imports this module.
-    from dace.transformation.passes.vectorization.utils.injectivity import write_subset_is_injective
 
     return not varying or write_subset_is_injective(write_subset, varying + inner)
 
@@ -124,7 +124,6 @@ def index_loaded_injectively(sdfg: SDFG, write_subset, outer_params: set) -> boo
     written in ``sdfg``, and ``e`` is one to one in every map parameter of ``outer_params``. Distinct outer iterations
     then write distinct elements (``out[perm[i]] += v`` over a declared permutation)."""
     # Avoid an import loop: the vectorization package imports this module.
-    from dace.transformation.passes.vectorization.utils.injectivity import write_subset_is_injective
 
     params = {str(it) for it in outer_params}
     bindings = [(e, k, v) for e in sdfg.all_interstate_edges() for k, v in e.data.assignments.items()]
@@ -170,7 +169,6 @@ def loaded_from_injective_point(sdfg: SDFG, name: str, params: set) -> bool:
     """Whether connector ``name`` of ``sdfg`` binds one element ``X[g]`` of its caller's container, with ``g`` one to
     one in the map parameters ``params`` around the nest and ``X`` injective without sentinel there: whatever the nest
     loads from ``name`` is then distinct across those iterations."""
-    from dace.transformation.passes.vectorization.utils.injectivity import write_subset_is_injective
 
     node, state = sdfg.parent_nsdfg_node, sdfg.parent
     if node is None or state is None:
@@ -1265,10 +1263,6 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
         # Injective over the enclosing map(s): distinct lane -> distinct element (not a reduction).
         params = _enclosing_map_params(graph, self.tasklet)
         # Avoid import loop: the vectorization package imports this module.
-        from dace.transformation.passes.vectorization.utils.injectivity import (
-            guarded_nonzero_symbols,
-            write_subset_is_injective,
-        )
 
         if not write_subset_is_injective(sub, params, guarded_nonzero_symbols(graph)):
             return False
@@ -1323,10 +1317,6 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
             return False
         # Injective over the enclosing map: distinct iteration -> distinct element, no reduction.
         # Avoid import loop: the vectorization package imports this module.
-        from dace.transformation.passes.vectorization.utils.injectivity import (
-            guarded_nonzero_symbols,
-            write_subset_is_injective,
-        )
 
         if not write_subset_is_injective(
             write, _enclosing_map_params(graph, self.nested), guarded_nonzero_symbols(graph)
@@ -1416,10 +1406,6 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
         # (lifted to Reduce libnode / OMP-reduction elsewhere); symbolic stride → guarded passes.
         params = _enclosing_map_params(graph, edge.src)
         # Avoid import loop: the vectorization package imports this module.
-        from dace.transformation.passes.vectorization.utils.injectivity import (
-            guarded_nonzero_symbols,
-            write_subset_is_injective,
-        )
 
         if params and not write_subset_is_injective(edge.data.subset, params, guarded_nonzero_symbols(graph)):
             return False

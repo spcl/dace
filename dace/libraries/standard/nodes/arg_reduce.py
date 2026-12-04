@@ -50,9 +50,10 @@ from collections.abc import Callable
 
 import dace
 from dace import cpf_lowering, library, properties, symbolic
-from dace.codegen.common import global_code_id
+from dace.codegen.common import global_code_id, sym2cpp
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS as BLOCK_LANES
 from dace.libraries.standard.block_reduce import add_block_lane_map, block_allreduce_code
+from dace.libraries.standard.environments.cub import BlockCollectives, DetectScratch
 from dace.libraries.standard.helper import schedule_dispatch, single_core_expansion
 from dace.libraries.standard.pure_components import chain, counted_loop, element, operand_array, tasklet_state
 from dace.memlet import Memlet
@@ -128,7 +129,6 @@ def _scan_context(
     :returns: ``(value_dtype, index_ctype, element_count, read, has_val)``, where ``read(expr)``
         is the C++ that yields element ``expr`` of the input slice with the transform applied.
     """
-    from dace.codegen.targets.cpp import sym2cpp
 
     node.validate(parent_sdfg, parent_state)
     in_edge = next(e for e in parent_state.in_edges(node) if e.dst_conn == "_in")
@@ -296,11 +296,8 @@ class ExpandArgReduceCUDA(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "ArgReduce", parent_state: dace.SDFGState, parent_sdfg: dace.SDFG) -> nodes.Tasklet:
-        from dace.codegen.targets.cpp import sym2cpp
 
         if not ExpandArgReduceCUDA.environments:
-            from dace.libraries.sort.environments.cub import DetectScratch
-
             ExpandArgReduceCUDA.environments = [DetectScratch]
         node.validate(parent_sdfg, parent_state)
 
@@ -380,8 +377,6 @@ class ExpandArgReduceCUDABlock(ExpandTransformation):
     @staticmethod
     def expansion(node: "ArgReduce", parent_state: dace.SDFGState, parent_sdfg: dace.SDFG) -> dace.SDFG:
         if not ExpandArgReduceCUDABlock.environments:
-            from dace.libraries.sort.environments.cub import BlockCollectives
-
             ExpandArgReduceCUDABlock.environments = [BlockCollectives]
         node.validate(parent_sdfg, parent_state)
         edges = {e.dst_conn: e for e in parent_state.in_edges(node)}

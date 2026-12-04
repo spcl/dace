@@ -47,6 +47,7 @@ from typing import Any, NamedTuple
 import numpy
 import sympy
 
+import dace
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.frontend.python import astutils
@@ -2007,7 +2008,6 @@ def _rewrite_composite_body(parent: ControlFlowRegion, loop: LoopRegion, info: _
     proceed (e.g. inner-loop range cannot be determined). The caller treats a
     ``False`` return as "skip this loop; try other matchers".
     """
-    import dace
 
     # Determine the inner-loop variable and its range. The inner var is the
     # symbol in ``other_indices`` whose value comes from an enclosing
@@ -3552,7 +3552,6 @@ def _emit_delta_buf_zero_init(
     :func:`_masked_scan_has_known_identity` is ``False`` -- this function
     trusts that and does not re-check.
     """
-    import dace
 
     init_val = _identity_for_op(op, dtype)
     assert init_val is not None, "caller must refuse the lift when the identity is unknown"
@@ -3664,7 +3663,6 @@ def rewrite_scan_loop(
     if info.inner_loop is not None:
         _rewrite_nested(parent, loop, info, sdfg)
         return
-    import dace
 
     out_desc = sdfg.arrays[info.out_name]
     trip = _trip(info.iter_start, info.iter_end, SymbolResolver().facts_at(parent))
@@ -3782,7 +3780,6 @@ def _rewrite_multi_slot(parent: ControlFlowRegion, loop: LoopRegion, matched: li
     -- never clobbering another slot's seed, and never needing a ``_scan_out``
     transient or a seed-add Map.
     """
-    import dace
 
     out_name = matched[0].out_name
     out_desc = sdfg.arrays[out_name]
@@ -3831,7 +3828,6 @@ def _rewrite_nested(parent: ControlFlowRegion, loop: LoopRegion, info: _Scan, sd
     iterator wrapping a 1-D ``Scan`` along the outer axis, followed by a
     seed-add ``Map`` over the (outer-iter, inner-iter) product.
     """
-    import dace
 
     inner = required(info.inner_loop)
     inner_var = inner.loop_variable
@@ -4711,7 +4707,6 @@ def _rewrite_scalar_carry(parent: ControlFlowRegion, loop: LoopRegion, info: _Sc
     downstream readers of ``acc`` see the final running value (matches the
     pre-rewrite sequential post-loop scalar value).
     """
-    import dace
 
     out_desc = sdfg.arrays[info.out_name]
     delta_desc = sdfg.arrays[info.delta_name]

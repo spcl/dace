@@ -98,3 +98,14 @@ def cpu_args() -> str:
     if family is None or not configured.startswith(shipped):
         return configured
     return family + configured[len(shipped) :]
+
+
+def cpp_standard() -> str:
+    """The C++ standard version to build with, per ``compiler.cpp_standard`` -- clamped to a minimum
+    of 20. DaCe assumes C++20 or newer everywhere (aligned ``operator new``, ``consteval``, ...), so a
+    lower configured value is raised to 20 rather than passed through to the compiler invocation."""
+    try:
+        standard = int(str(Config.get("compiler", "cpp_standard")).strip())
+    except ValueError:
+        standard = 20
+    return str(max(standard, 20))
