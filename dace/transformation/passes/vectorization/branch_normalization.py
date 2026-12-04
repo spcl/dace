@@ -55,6 +55,33 @@ def rewrite_blocks_to_fixpoint(sdfg: dace.SDFG, rewrite: Callable[[ConditionalBl
     return rewritten
 
 
+def first_value_of(sdfg: dace.SDFG, state: dace.SDFGState, arr_name: str, write_an: dace.nodes.AccessNode) -> bool:
+    """Whether ``write_an`` is the only write of transient ``arr_name`` in ``sdfg`` and no loop around ``state`` can
+    carry an earlier iteration's value into it: before it the array holds no value."""
+    if not sdfg.arrays[arr_name].transient:
+        return False
+    region = state.parent_graph
+    while region is not sdfg:
+        if isinstance(region, LoopRegion):
+            return False
+        region = region.parent_graph
+    writes = [
+        node
+        for block in sdfg.all_control_flow_blocks()
+        if isinstance(block, dace.SDFGState)
+        for node in block.data_nodes()
+        if node.data == arr_name and any(not e.data.is_empty() for e in block.in_edges(node))
+    ]
+    if writes != [write_an]:
+        return False
+    # A tasklet that reads the element it writes chains on its old value
+    return not any(
+        isinstance(e.src, dace.nodes.Tasklet)
+        and any(isinstance(r.src, dace.nodes.AccessNode) and r.src.data == arr_name for r in state.in_edges(e.src))
+        for e in state.in_edges(write_an)
+    )
+
+
 def upward_exposed_reads(state: dace.SDFGState) -> OrderedSet[str]:
     """Containers ``state`` reads at a value it did not produce itself.
 
@@ -937,6 +964,10 @@ class BranchNormalization(ppl.Pass):
             identity = numpy.asarray(identity).item()
             masked = False
         elif self.guard_conditional_write(state, in_edge, cond_text, cond_array_name, cond_producer, write_subset):
+            return
+        elif not masked and first_value_of(sdfg, state, arr_name, write_an):
+            # Where the guard fails the element keeps no earlier value, so any value is its value: the write stays
+            # unconditional, and no read of an element nothing wrote reaches a register (fv3_dycore ``3 * |b0|``)
             return
 
         # 1-element scratch ``__bn_<arr>_new`` holds this element's value.

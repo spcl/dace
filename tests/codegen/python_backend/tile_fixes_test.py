@@ -698,6 +698,37 @@ def test_a_row_loop_bounded_by_a_row_pointer_keeps_its_map_scalar():
     assert np.array_equal(diag.get(), expected)
 
 
+ORDER = dace.symbol("ORDER", dtype=dace.int64)
+
+
+@dace.program
+def ppm_limiter(al: dace.float64[R, N + 2, 70], q: dace.float64[R, N + 2, 70], out: dace.float64[R, N, 70]):
+    bl = al[:, 1 : N + 1, :] - q[:, 1 : N + 1, :]
+    br = al[:, 2 : N + 2, :] - q[:, 1 : N + 1, :]
+    if abs(ORDER) == 5:
+        smooth = bl * br < 0.0
+    else:
+        smooth = 3.0 * np.abs(bl + br) < np.abs(bl - br)
+    out[:] = smooth.astype(np.float64)
+
+
+def test_a_value_one_branch_computes_first_is_written_unguarded():
+    """fv3_dycore: ``3 * |bl + br|`` exists only in the else branch; gating its write kept the value nothing wrote
+    before where the guard fails, and as a register that value was a name the Triton kernel never defined."""
+    import cupy
+
+    rng = np.random.default_rng(13)
+    al, q = rng.standard_normal((3, 11, 70)), rng.standard_normal((3, 11, 70))
+    bl, br = al[:, 1:-1] - q[:, 1:-1], al[:, 2:] - q[:, 1:-1]
+    with triton_backend():
+        program = tile_program_sdfg(ppm_limiter).compile()
+        for order in (5, 6):
+            out = cupy.zeros((3, 9, 70))
+            program(al=cupy.asarray(al), q=cupy.asarray(q), out=out, R=3, N=9, ORDER=order)
+            smooth = bl * br < 0.0 if order == 5 else 3.0 * np.abs(bl + br) < np.abs(bl - br)
+            assert np.array_equal(out.get(), smooth.astype(np.float64)), order
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -721,3 +752,4 @@ if __name__ == "__main__":
     test_a_lane_invariant_condition_computed_from_a_tile_is_broadcast()
     test_a_kernel_copy_without_the_other_subset_spans_the_whole_array()
     test_a_row_loop_bounded_by_a_row_pointer_keeps_its_map_scalar()
+    test_a_value_one_branch_computes_first_is_written_unguarded()
