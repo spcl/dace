@@ -29,11 +29,11 @@ def remove_unused_and_duplicate_labels(stree: tn.ScheduleTreeScope):
             self.labels_seen = set()
 
         def visit_StateLabel(self, node: tn.StateLabel):
-            if node.state.name not in self.labels_to_keep:
+            if node.name not in self.labels_to_keep:
                 return None
-            if node.state.name in self.labels_seen:
+            if node.name in self.labels_seen:
                 return None
-            self.labels_seen.add(node.state.name)
+            self.labels_seen.add(node.name)
             return node
 
     fg = FindGotos()
