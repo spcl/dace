@@ -8,14 +8,14 @@ import sympy
 from dace import data, dtypes, nodes, subsets, symbolic
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg import InterstateEdge
 from dace.sdfg.memlet_utils import MemletSet
 from dace.sdfg.propagation import propagate_subset
-from dace.sdfg.sdfg import SDFG, memlets_in_ast
-from dace.sdfg.state import LoopRegion, SDFGState
+from dace.sdfg.sdfg import SDFG, InterstateEdge, memlets_in_ast
+from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState
 
 if TYPE_CHECKING:
     from dace import SDFG
+    from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import StateBoundaryBehavior
 
 INDENTATION = "  "
 
@@ -260,6 +260,9 @@ class ScheduleTreeRoot(ScheduleTreeScope):
     callback_mapping: dict[str, str]
     arg_names: list[str]
     zero_initialized: set[str]  #: Containers whose memory is zeroed when allocated
+    global_code: dict[str, CodeBlock]  #: Code generated in a global scope, per target
+    init_code: dict[str, CodeBlock]  #: Code generated in the initialization function, per target
+    exit_code: dict[str, CodeBlock]  #: Code generated in the finalization function, per target
 
     def __init__(
         self,
@@ -272,6 +275,9 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         callback_mapping: dict[str, str] | None = None,
         arg_names: list[str] | None = None,
         zero_initialized: set[str] | None = None,
+        global_code: dict[str, CodeBlock] | None = None,
+        init_code: dict[str, CodeBlock] | None = None,
+        exit_code: dict[str, CodeBlock] | None = None,
     ) -> None:
         super().__init__(children=children, parent=None)
 
@@ -282,6 +288,9 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         self.callback_mapping = callback_mapping if callback_mapping is not None else dict()
         self.arg_names = arg_names if arg_names is not None else list()
         self.zero_initialized = zero_initialized if zero_initialized is not None else set()
+        self.global_code = global_code if global_code is not None else dict()
+        self.init_code = init_code if init_code is not None else dict()
+        self.exit_code = exit_code if exit_code is not None else dict()
 
     def as_sdfg(
         self,
@@ -290,6 +299,8 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         validate_all: bool = False,
         skip: set[str] | None = None,
         verbose: bool = False,
+        state_boundary_behavior: Optional["StateBoundaryBehavior"] = None,
+        in_place: bool = True,
     ) -> SDFG:
         """
         Convert this schedule tree representation (back) into an SDFG.
@@ -301,12 +312,18 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         :param validate_all: When simplifying, validate all intermediate SDFGs. Unused if simplify is False.
         :param skip: Set of names of simplify passes to skip. Unused if simplify is False.
         :param verbose: Turn on verbose logging of simplify. Unused if simplify is False.
+        :param state_boundary_behavior: How state boundaries (e.g., due to write-after-write) are converted, see
+                                        ``tree_to_sdfg.StateBoundaryBehavior``. Defaults to state transitions.
+        :param in_place: If True, this schedule tree is modified in-place during the conversion. Otherwise, a copy
+                         is converted and this tree is left unchanged.
 
         :return: SDFG version of this schedule tree.
         """
         from dace.sdfg.analysis.schedule_tree import tree_to_sdfg as t2s  # Avoid import loop
 
-        sdfg = t2s.from_schedule_tree(self)
+        if state_boundary_behavior is None:
+            state_boundary_behavior = t2s.StateBoundaryBehavior.STATE_TRANSITION
+        sdfg = t2s.from_schedule_tree(self, state_boundary_behavior, in_place=in_place)
 
         if validate:
             sdfg.validate()
@@ -325,6 +342,28 @@ class ScheduleTreeRoot(ScheduleTreeScope):
 class ControlFlowScope(ScheduleTreeScope):
     def __init__(self, *, children: list[ScheduleTreeNode], parent: ScheduleTreeScope | None = None) -> None:
         super().__init__(children=children, parent=parent)
+
+
+@dataclass
+class NamedRegionScope(ControlFlowScope):
+    """
+    A labeled grouping of statements, corresponding to a :class:`~dace.sdfg.state.NamedRegion` in the SDFG.
+
+    The label carries no semantics -- the region groups its children for readability, profiling, and transformation
+    targeting -- so the scope is transparent to everything except the code that reproduces it.
+    """
+
+    label: str = ""
+
+    def __init__(
+        self, *, label: str = "", children: list[ScheduleTreeNode], parent: ScheduleTreeScope | None = None
+    ) -> None:
+        super().__init__(children=children, parent=parent)
+        self.label = label
+
+    def as_string(self, indent: int = 0):
+        result = indent * INDENTATION + f'named region "{self.label}":\n'
+        return result + super().as_string(indent)
 
 
 @dataclass
@@ -364,10 +403,19 @@ class GBlock(ControlFlowScope):
 
 @dataclass
 class StateLabel(ScheduleTreeNode):
-    state: SDFGState
+    """
+    A label that can be the target of a ``GotoNode``.
+    """
+
+    state: ControlFlowBlock | str  #: The labeled control flow block, or the name of a label without a block
+
+    @property
+    def name(self) -> str:
+        """The name of the label, which is used as the target of gotos."""
+        return self.state if isinstance(self.state, str) else self.state.label
 
     def as_string(self, indent: int = 0):
-        return indent * INDENTATION + f"label {self.state.name}:"
+        return indent * INDENTATION + f"label {self.name}:"
 
     def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
         return MemletSet()
@@ -730,9 +778,7 @@ class MapScope(DataflowScope):
         disallow_propagation: set[str] | None = None,
         **kwargs,
     ) -> MemletSet:
-        return super().input_memlets(
-            root, propagate={k: v for k, v in zip(self.node.map.params, self.node.map.range)}, **kwargs
-        )
+        return super().input_memlets(root, propagate=dict(zip(self.node.map.params, self.node.map.range)), **kwargs)
 
     def output_memlets(
         self,
@@ -742,9 +788,7 @@ class MapScope(DataflowScope):
         disallow_propagation: set[str] | None = None,
         **kwargs,
     ) -> MemletSet:
-        return super().output_memlets(
-            root, propagate={k: v for k, v in zip(self.node.map.params, self.node.map.range)}, **kwargs
-        )
+        return super().output_memlets(root, propagate=dict(zip(self.node.map.params, self.node.map.range)), **kwargs)
 
 
 @dataclass
@@ -895,35 +939,6 @@ class ViewNode(ScheduleTreeNode):
 
 
 @dataclass
-class NView(ViewNode):
-    """
-    Nested SDFG view node. Subclass of a view that specializes in nested SDFG boundaries.
-    """
-
-    def as_string(self, indent: int = 0):
-        return indent * INDENTATION + f"{self.target} = nview {self.memlet} as {self.view_desc.shape}"
-
-
-@dataclass
-class NViewEnd(ScheduleTreeNode):
-    """
-    Artificial node to denote the scope end of the associated Nested SDFG view node.
-    """
-
-    target: str
-    """Target name of the associated NView container."""
-
-    def as_string(self, indent: int = 0):
-        return indent * INDENTATION + f"end nview {self.target}"
-
-    def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        return MemletSet()
-
-    def output_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        return MemletSet()
-
-
-@dataclass
 class RefSetNode(ScheduleTreeNode):
     """
     Reference set node. Sets a reference to a data container.
@@ -1048,7 +1063,9 @@ def validate_children_and_parents_align(stree: ScheduleTreeScope, *, root: bool 
             validate_children_and_parents_align(child)
 
 
-def loop_variant(loop: LoopRegion) -> Literal["for", "while", "do-while", "do-for-uncond-increment", "do-for"]:
+def loop_variant(
+    loop: LoopRegion,
+) -> Literal["for", "while", "do-while", "do-for-uncond-increment", "do-for"]:
     if loop.update_statement and loop.init_statement and loop.loop_variable:
         if loop.inverted:
             if loop.update_before_condition:

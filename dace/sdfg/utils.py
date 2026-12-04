@@ -1044,6 +1044,8 @@ def is_array_stream_view(sdfg: SDFG, dfg: SDFGState, node: nd.AccessNode):
     # Special case: stream can be represented as a view of an array
     if (len(all_source_paths) > 0 and len(sink_paths) == 1) or (len(all_sink_paths) > 0 and len(source_paths) == 1):
         # TODO: What about a source path?
+        if not sink_paths:
+            return False  # E.g., a stream that is filled from an array and consumed by code in the same state
         arrnode = sink_paths[0]
         # Only works if the stream itself is not an array of streams
         if list(node.desc(sdfg).shape) == [1]:
@@ -1245,7 +1247,7 @@ def convert_to_view(sdfg: SDFG, name: str, viewed: str, subset: sbs.Subset) -> d
     view = dt.View.view(sdfg.arrays[name])
     sdfg.arrays[name] = view
 
-    for state in sdfg.all_states():
+    for state in sdfg.states():
         for node in [n for n in state.data_nodes() if n.data == name]:
             _attach_view_edges(state, node, viewed, subset)
 
@@ -1362,8 +1364,7 @@ def weakly_connected_component(dfg, node_in_component: Node) -> StateSubgraphVie
         if node in seen:
             continue
         seen.add(node)
-        for succ in dfg.successors(node):
-            to_search.append(succ)
+        to_search.extend(dfg.successors(node))
     to_search = [node_in_component]
     seen.remove(node_in_component)
     while to_search:
@@ -1410,9 +1411,7 @@ def concurrent_subgraphs(graph):
             if node in seen:
                 continue
             seen.add(node)
-            for e in graph.out_edges(node):
-                if e.dst not in seen:
-                    to_search.append(e.dst)
+            to_search.extend(e.dst for e in graph.out_edges(node) if e.dst not in seen)
         # If this component overlaps with any previously determined components,
         # fuse them
         to_delete = []
@@ -1795,14 +1794,25 @@ def load_precompiled_sdfg(*args, **kwargs) -> csdfg.CompiledSDFG:
     return sdfg_compiler.load_precompiled_sdfg(*args, **kwargs)
 
 
+class DistributedCompilationError(RuntimeError):
+    """Compiling or loading an SDFG failed on another rank of a :func:`distributed_compile`."""
+
+
 def distributed_compile(sdfg: SDFG | None, comm, *, validate: bool = True) -> csdfg.CompiledSDFG:
     """
     Compiles an SDFG in rank 0 of MPI communicator ``comm``. Then, the compiled SDFG is loaded in all other ranks.
 
+    Every rank raises if any rank fails: rank 0 to compile, or another rank to load. A rank that holds an SDFG checks
+    that it is the one rank 0 compiled (rank-dependent programs, e.g., with the rank as a constant, cannot share a
+    build).
+
     :param sdfg: SDFG to be compiled. Ranks other than 0 only load, and may pass ``None``.
-    :param comm: MPI communicator. ``Intracomm`` is the base mpi4py communicator class.
+    :param comm: MPI communicator. ``Intracomm`` is the base mpi4py communicator class. Only ``Get_rank``, ``bcast``
+                 and ``allgather`` are used, so any object with these methods works.
     :param validate: If True, validates the SDFG prior to generating code.
     :return: Compiled SDFG.
+    :raises DistributedCompilationError: On the ranks that succeeded, if another rank failed. A rank that failed
+                                         raises its own error.
     :note: This method can be used only if the module mpi4py is installed.
     :note: Only rank 0 builds, so a rank holding the SDFG is pinned to rank 0's folder.
     :todo: Relocate this function to `dace.codegen.compiler`.
@@ -1810,23 +1820,45 @@ def distributed_compile(sdfg: SDFG | None, comm, *, validate: bool = True) -> cs
 
     rank = comm.Get_rank()
     func = None
-    folder = None
+    error = None
+    root_outcome = None
 
     # Rank 0 compiles SDFG.
     if rank == 0:
-        func = sdfg.compile(validate=validate)
-        folder = sdfg.build_folder
+        try:
+            digest = sdfg.hash_sdfg()
+            func = sdfg.compile(validate=validate)
+            root_outcome = (sdfg.build_folder, digest, None)
+        except Exception as ex:
+            error = ex
+            root_outcome = (None, None, f"{type(ex).__name__}: {ex}")
 
-    # Broadcasts build folder.
-    folder = comm.bcast(folder, root=0)
-    if sdfg is not None:
-        sdfg.build_folder = folder
+    # Broadcasts build folder (or the error).
+    folder, digest, root_error = comm.bcast(root_outcome, root=0)
+    if root_error is not None:
+        if error is not None:
+            raise error
+        raise DistributedCompilationError(f"Compilation failed on rank 0: {root_error}")
 
     # Loads compiled SDFG.
     if rank > 0:
-        func = sdfg_compiler.load_precompiled_sdfg(folder)
+        try:
+            if sdfg is not None:
+                if sdfg.hash_sdfg() != digest:
+                    raise ValueError(f"The SDFG {sdfg.name} differs from the SDFG that rank 0 compiled")
+                sdfg.build_folder = folder
+            func = sdfg_compiler.load_precompiled_sdfg(folder)
+        except Exception as ex:
+            error = ex
 
-    comm.Barrier()
+    # Every rank learns whether every rank succeeded.
+    outcomes = comm.allgather(None if error is None else f"{type(error).__name__}: {error}")
+    if error is not None:
+        raise error
+    failures = [(r, outcome) for r, outcome in enumerate(outcomes) if outcome is not None]
+    if failures:
+        details = "\n".join(f"  rank {r}: {outcome}" for r, outcome in failures)
+        raise DistributedCompilationError(f"Loading the compiled SDFG failed on other ranks:\n{details}")
 
     return func
 
@@ -1891,8 +1923,9 @@ def is_nonfree_sym_dependent(node: nd.AccessNode, desc: dt.Data, state: SDFGStat
     """
     if isinstance(desc, (dt.View)):
         # Views can be non-free symbol dependent due to the adjacent edges.
+        # None for an orphaned view, which has no edge-side dependency to check
         e = get_view_edge(state, node)
-        if e.data:
+        if e is not None and e.data:
             src_subset = e.data.get_src_subset(e, state)
             dst_subset = e.data.get_dst_subset(e, state)
             free_symbols = set()
@@ -2139,6 +2172,28 @@ def map_view_to_array(
     return dimension_mapping, unsqueezed, squeezed
 
 
+def compose_view_subset(mapping: dict[int, int], subset: sbs.Range, view_subset: sbs.Subset) -> sbs.Range:
+    """
+    Composes a subset in the coordinates of a view into the coordinates of the data container it views, affinely.
+
+    Offset-and-size is not composition. Reading only ``min_element``/``size`` discards the view subset's own step and
+    re-derives the end as ``offset + size - 1``, turning a strided window into a contiguous one holding the same number
+    of elements: ``a[0:N, 0:N][:, 0:N:2]`` folded into ``a[0:N, 0:N//2]``.
+
+    :param mapping: The mapping from view dimensions to container dimensions, as given by ``map_view_to_array``.
+    :param subset: The subset of the container the view covers.
+    :param view_subset: The subset to compose, in the coordinates of the view.
+    :return: The composed subset, in the coordinates of the container. Dimensions the view squeezes keep the index
+             ``subset`` gives them.
+    """
+    new_subset: list[tuple[Any, Any, Any]] = subset.ndrange()
+    for vdim, adim in mapping.items():
+        rb, re, rs = new_subset[adim]
+        vb, ve, vs = view_subset.ranges[vdim]
+        new_subset[adim] = (rb + rs * vb, rb + rs * ve, rs * vs)
+    return sbs.Range(new_subset)
+
+
 def check_sdfg(sdfg: SDFG):
     """Checks that the parent attributes of an SDFG are correct.
 
@@ -2247,7 +2302,7 @@ def make_dynamic_map_inputs_unique(sdfg: SDFG):
                     for e in state.in_edges(node):
                         if not e.dst_conn.startswith("IN_"):
                             if e.dst_conn in dynamic_map_inputs:
-                                new_name = dt.find_new_name(e.dst_conn, dynamic_map_inputs)
+                                new_name = dace.utils.find_new_name(e.dst_conn, dynamic_map_inputs)
                                 dynamic_map_inputs.add(new_name)
                                 repl_dict[e.dst_conn] = new_name
                                 e._dst_conn = new_name
@@ -2403,11 +2458,10 @@ def get_control_flow_block_dominators(
                 if isinstance(v, AbstractControlFlowRegion):
                     if isinstance(v, (LoopRegion, ConditionalBlock)):
                         idom[k] = idom[v]
+                    elif v in added_sinks:
+                        idom[k] = idom[added_sinks[v]]
                     else:
-                        if v in added_sinks:
-                            idom[k] = idom[added_sinks[v]]
-                        else:
-                            idom[k] = v.sink_nodes()[0]
+                        idom[k] = v.sink_nodes()[0]
                     if idom[k] is not v:
                         changed = True
 
@@ -2478,14 +2532,18 @@ def get_control_flow_block_dominators(
 
 def set_nested_sdfg_parent_references(sdfg: SDFG):
     """
-    Sets the parent_sdfg attribute for all NestedSDFGs recursively.
+    Sets the parent_sdfg attribute for all NestedSDFGs recursively, and rebuilds the CFG list once.
     """
     sdfg.reset_cfg_list()
-    for state in sdfg.all_states():
+    point_nested_sdfgs_at_their_parents(sdfg)
+
+
+def point_nested_sdfgs_at_their_parents(sdfg: SDFG):
+    for state in sdfg.states():
         for node in state.nodes():
             if isinstance(node, NestedSDFG):
                 node.sdfg.parent_sdfg = sdfg
-                set_nested_sdfg_parent_references(node.sdfg)
+                point_nested_sdfgs_at_their_parents(node.sdfg)
 
 
 def get_used_data(
@@ -2551,7 +2609,7 @@ def get_constant_data(
     """
 
     def _incoming_memlet(state: SDFGState, node: nd.AccessNode) -> bool:
-        return state.in_degree(node) > 0 and any([e.data is not None for e in state.in_edges(node)])
+        return state.in_degree(node) > 0 and any(e.data is not None for e in state.in_edges(node))
 
     if isinstance(scope, (SDFGState, ControlFlowRegion)):
         read_data, write_data = scope.read_and_write_sets()
@@ -2718,7 +2776,7 @@ def _specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalar_name: s
 
     nsdfgs = set()
     c = 0
-    for state in sdfg.all_states():
+    for state in sdfg.states():
         # Check dynamic inputs
         for e in state.edges():
             if e not in state.edges():
@@ -2760,15 +2818,13 @@ def _specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalar_name: s
                 if isinstance(src, nd.MapEntry):
                     # Add a dep edge, to not invalidate the map
                     state.add_edge(src, None, dst, None, dace.memlet.Memlet())
-                else:
-                    if state.degree(src) == 0:
-                        state.remove_node(src)
+                elif state.degree(src) == 0:
+                    state.remove_node(src)
             if state.in_degree(dst) == 0:
                 if isinstance(dst, nd.MapExit):
                     state.add_edge(src, None, dst, None, dace.memlet.Memlet())
-                else:
-                    if state.degree(dst) == 0:
-                        state.remove_node(dst)
+                elif state.degree(dst) == 0:
+                    state.remove_node(dst)
 
         for node in state.nodes():
             if isinstance(node, nd.MapEntry):

@@ -27,10 +27,10 @@ def generate_headers(sdfg: SDFG, frame: framecode.DaCeCodeGenerator) -> str:
         call_params = ", " + call_params
     params = (sdfg.name, sdfg.name, call_params)
     exit_params = (sdfg.name, sdfg.name)
-    proto += "typedef void * %sHandle_t;\n" % sdfg.name
-    proto += 'extern "C" %sHandle_t __dace_init_%s(%s);\n' % init_params
-    proto += 'extern "C" int __dace_exit_%s(%sHandle_t handle);\n' % exit_params
-    proto += 'extern "C" void __program_%s(%sHandle_t handle%s);\n' % params
+    proto += f"typedef void * {sdfg.name}Handle_t;\n"
+    proto += 'extern "C" {}Handle_t __dace_init_{}({});\n'.format(*init_params)
+    proto += 'extern "C" int __dace_exit_{}({}Handle_t handle);\n'.format(*exit_params)
+    proto += 'extern "C" void __program_{}({}Handle_t handle{});\n'.format(*params)
     return proto
 
 
@@ -178,6 +178,12 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
     :param validate: If True, validates the SDFG before generating the code.
     :return: List of code objects that correspond to files to compile.
     """
+    # Lowering is not program history; recorded, the first expansion deep-copies the SDFG into ``orig_sdfg``
+    with config.set_temporary("store_history", value=False):
+        return lower_and_generate_code(sdfg, validate)
+
+
+def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     from dace.codegen.target import TargetCodeGenerator  # Avoid import loop
 
     # Before compiling, validate SDFG correctness
@@ -233,6 +239,14 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
         # them to decide pointer vs. value. Storage defaults above already hold.
         infer_types.infer_connector_types(sdfg)
 
+    # Lower memlet access policies (e.g. loop-carried address cursors) to ordinary SDFG constructs on this
+    # code-generation copy of the SDFG. This is a no-op unless a memlet carries a non-default policy. It must
+    # follow InsertExplicitCopies (which moves the policy of a lifted copy onto the library node's operand
+    # memlet) and precede library-node expansion (whose generated code addresses the rewritten operands).
+    from dace.transformation.passes.memlet_access_policy_lowering import LowerMemletAccessPolicies
+
+    LowerMemletAccessPolicies().apply_pass(sdfg, {})
+
     # Recursively expand library nodes that have not yet been expanded
     sdfg.expand_library_nodes()
 
@@ -260,8 +274,8 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
     # Test for undefined symbols in SDFG arguments
     if "?" in frame.arglist.keys():
         raise exc.CodegenError(
-            "SDFG '%s' has undefined symbols in its arguments. "
-            "Please ensure all symbols are defined before generating code." % sdfg.name
+            f"SDFG '{sdfg.name}' has undefined symbols in its arguments. "
+            "Please ensure all symbols are defined before generating code."
         )
 
     # Instantiate CPU first (as it is used by the other code generators)
@@ -309,18 +323,18 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
     ]
 
     # Create code objects for the functions placed in separate translation units
-    for unit in frame.translation_units:
-        target_objects.append(
-            CodeObject(
-                f"{sdfg.name}_{unit}",
-                frame.generate_translation_unit(sdfg, unit),
-                "cpp",
-                cpu.CPUCodeGen,
-                "TranslationUnit",
-                environments=used_environments,
-                sdfg=sdfg,
-            )
+    target_objects.extend(
+        CodeObject(
+            f"{sdfg.name}_{unit}",
+            frame.generate_translation_unit(sdfg, unit),
+            "cpp",
+            cpu.CPUCodeGen,
+            "TranslationUnit",
+            environments=used_environments,
+            sdfg=sdfg,
         )
+        for unit in frame.translation_units
+    )
 
     # Create code objects for each target
     for tgt in used_targets:
@@ -358,6 +372,3 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
     target_objects.append(dummy)
 
     return target_objects
-
-
-##################################################################

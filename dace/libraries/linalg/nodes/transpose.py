@@ -1,42 +1,48 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import functools
-from copy import deepcopy as dc
+import warnings
+
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
+from dace.codegen.common import sym2cpp
 from dace.libraries.blas import blas_helpers
 from dace.libraries.blas import environments as blas_environments
 from dace.transformation.transformation import ExpandTransformation
-import warnings
 
 
 def _get_transpose_input(node, state, sdfg):
     """Returns the transpose input edge, array, and shape."""
     for edge in state.in_edges(node):
         if edge.dst_conn == "_inp":
-            subset = dc(edge.data.subset)
-            idx = subset.squeeze()
-            size = subset.size()
+            size, idx = blas_helpers.matrix_view(edge.data.subset)
             outer_array = sdfg.data(dace.sdfg.find_input_arraynode(state, edge).data)
             return edge, outer_array, (size[0], size[1]), (outer_array.strides[idx[0]], outer_array.strides[idx[1]])
-    raise ValueError("Transpose input connector \"_inp\" not found.")
+    raise ValueError('Transpose input connector "_inp" not found.')
 
 
 def _get_transpose_output(node, state, sdfg):
     """Returns the transpose output edge, array, and shape."""
     for edge in state.out_edges(node):
         if edge.src_conn == "_out":
-            subset = dc(edge.data.subset)
-            idx = subset.squeeze()
-            size = subset.size()
+            size, idx = blas_helpers.matrix_view(edge.data.subset)
             outer_array = sdfg.data(dace.sdfg.find_output_arraynode(state, edge).data)
             return edge, outer_array, (size[0], size[1]), (outer_array.strides[idx[0]], outer_array.strides[idx[1]])
-    raise ValueError("Transpose output connector \"_out\" not found.")
+    raise ValueError('Transpose output connector "_out" not found.')
+
+
+def _leading_dimensions(node, state, sdfg):
+    """The row strides of the row-major input and output, which BLAS takes as their leading dimensions, or ``None``
+    if a row is not contiguous (a vendor transpose cannot read it; the pure expansion can)."""
+    _, _, _, (in_row, in_col) = _get_transpose_input(node, state, sdfg)
+    _, _, _, (out_row, out_col) = _get_transpose_output(node, state, sdfg)
+    if in_col != 1 or out_col != 1:
+        return None
+    return sym2cpp(in_row), sym2cpp(out_row)
 
 
 @dace.library.expansion
 class ExpandTransposePure(ExpandTransformation):
-
     environments = []
 
     @staticmethod
@@ -62,21 +68,20 @@ class ExpandTransposePure(ExpandTransformation):
         else:
             state.add_mapped_tasklet(
                 name="transpose",
-                map_ranges={
-                    "__i%d" % i: "0:%s" % n
-                    for i, n in enumerate(in_array.shape)
-                },
+                map_ranges={"__i%d" % i: f"0:{n}" for i, n in enumerate(in_array.shape)},
                 inputs={
-                    "__inp": dace.memlet.Memlet.simple("_inp",
-                                                       ",".join(["__i%d" % i for i in range(len(in_array.shape))]))
+                    "__inp": dace.memlet.Memlet.simple(
+                        "_inp", ",".join(["__i%d" % i for i in range(len(in_array.shape))])
+                    )
                 },
                 code="__out = __inp",
                 outputs={
-                    "__out":
-                    dace.memlet.Memlet.simple("_out",
-                                              ",".join(["__i%d" % i for i in range(len(in_array.shape) - 1, -1, -1)]))
+                    "__out": dace.memlet.Memlet.simple(
+                        "_out", ",".join(["__i%d" % i for i in range(len(in_array.shape) - 1, -1, -1)])
+                    )
                 },
-                external_edges=True)
+                external_edges=True,
+            )
 
         return sdfg
 
@@ -88,7 +93,6 @@ class ExpandTransposePure(ExpandTransformation):
 
 @dace.library.expansion
 class ExpandTransposeMKL(ExpandTransformation):
-
     environments = [blas_environments.intel_mkl.IntelMKL]
 
     @staticmethod
@@ -96,46 +100,47 @@ class ExpandTransposeMKL(ExpandTransformation):
         node.validate(sdfg, state)
 
         # Fall back to native implementation if input and output types are not the same
-        if (sdfg.arrays[list(state.in_edges_by_connector(node, '_inp'))[0].data.data].dtype
-                != sdfg.arrays[list(state.out_edges_by_connector(node, '_out'))[0].data.data].dtype):
+        if (
+            sdfg.arrays[list(state.in_edges_by_connector(node, "_inp"))[0].data.data].dtype
+            != sdfg.arrays[list(state.out_edges_by_connector(node, "_out"))[0].data.data].dtype
+        ):
             return ExpandTransposePure.make_sdfg(node, state, sdfg)
 
         dtype = node.dtype
         if dtype == dace.float32:
             func = "somatcopy"
             alpha = "1.0f"
-            cast = ''
+            cast = ""
         elif dtype == dace.float64:
             func = "domatcopy"
             alpha = "1.0"
-            cast = ''
+            cast = ""
         elif dtype == dace.complex64:
             func = "comatcopy"
             alpha = "*(MKL_Complex8*)dace::blas::BlasConstants::Get().Complex64Pone()"
-            cast = '(MKL_Complex8*)'
+            cast = "(MKL_Complex8*)"
         elif dtype == dace.complex128:
             func = "zomatcopy"
             alpha = "*(MKL_Complex16*)dace::blas::BlasConstants::Get().Complex128Pone()"
-            cast = '(MKL_Complex16*)'
+            cast = "(MKL_Complex16*)"
         else:
             warnings.warn("Unsupported type for MKL omatcopy extension: " + str(dtype) + ", falling back to pure")
             return ExpandTransposePure.expansion(node, state, sdfg)
 
-        # TODO: Add stride support
+        leading = _leading_dimensions(node, state, sdfg)
+        if leading is None:
+            return ExpandTransposePure.expansion(node, state, sdfg)
+        lda, ldb = leading
         _, _, (m, n), _ = _get_transpose_input(node, state, sdfg)
-        code = ("mkl_{f}('R', 'T', {m}, {n}, {a}, {cast}_inp, "
-                "{n}, {cast}_out, {m});").format(f=func, m=m, n=n, a=alpha, cast=cast)
-        tasklet = dace.sdfg.nodes.Tasklet(node.name,
-                                          node.in_connectors,
-                                          node.out_connectors,
-                                          code,
-                                          language=dace.dtypes.Language.CPP)
+        code = f"mkl_{func}('R', 'T', {m}, {n}, {alpha}, {cast}_inp, {lda}, {cast}_out, {ldb});"
+        tasklet = dace.sdfg.nodes.Tasklet(
+            node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
+        )
         return tasklet
 
 
 @dace.library.expansion
 class ExpandTransposeOpenBLAS(ExpandTransformation):
-
     environments = [blas_environments.openblas.OpenBLAS]
 
     @staticmethod
@@ -143,8 +148,10 @@ class ExpandTransposeOpenBLAS(ExpandTransformation):
         node.validate(sdfg, state)
 
         # Fall back to native implementation if input and output types are not the same
-        if (sdfg.arrays[list(state.in_edges_by_connector(node, '_inp'))[0].data.data].dtype
-                != sdfg.arrays[list(state.out_edges_by_connector(node, '_out'))[0].data.data].dtype):
+        if (
+            sdfg.arrays[list(state.in_edges_by_connector(node, "_inp"))[0].data.data].dtype
+            != sdfg.arrays[list(state.out_edges_by_connector(node, "_out"))[0].data.data].dtype
+        ):
             return ExpandTransposePure.make_sdfg(node, state, sdfg)
 
         dtype = node.dtype
@@ -152,39 +159,38 @@ class ExpandTransposeOpenBLAS(ExpandTransformation):
         if dtype == dace.float32:
             func = "somatcopy"
             alpha = "1.0f"
-            cast = ''
+            cast = ""
         elif dtype == dace.float64:
             func = "domatcopy"
             alpha = "1.0"
-            cast = ''
+            cast = ""
         elif dtype == dace.complex64:
             func = "comatcopy"
             alpha = "dace::blas::BlasConstants::Get().Complex64Pone()"
-            cast = '(float*)'
+            cast = "(float*)"
         elif dtype == dace.complex128:
             func = "zomatcopy"
             alpha = "dace::blas::BlasConstants::Get().Complex128Pone()"
-            cast = '(double*)'
+            cast = "(double*)"
         else:
             raise ValueError("Unsupported type for OpenBLAS omatcopy extension: " + str(dtype))
-        # TODO: Add stride support
+        leading = _leading_dimensions(node, state, sdfg)
+        if leading is None:
+            return ExpandTransposePure.expansion(node, state, sdfg)
+        lda, ldb = leading
         _, _, (m, n), _ = _get_transpose_input(node, state, sdfg)
         # Adaptations for BLAS API
-        order = 'CblasRowMajor'
-        trans = 'CblasTrans'
-        code = ("cblas_{f}({o}, {t}, {m}, {n}, {cast}{a}, {cast}_inp, "
-                "{n}, {cast}_out, {m});").format(f=func, o=order, t=trans, m=m, n=n, a=alpha, cast=cast)
-        tasklet = dace.sdfg.nodes.Tasklet(node.name,
-                                          node.in_connectors,
-                                          node.out_connectors,
-                                          code,
-                                          language=dace.dtypes.Language.CPP)
+        order = "CblasRowMajor"
+        trans = "CblasTrans"
+        code = f"cblas_{func}({order}, {trans}, {m}, {n}, {cast}{alpha}, {cast}_inp, {lda}, {cast}_out, {ldb});"
+        tasklet = dace.sdfg.nodes.Tasklet(
+            node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
+        )
         return tasklet
 
 
 @dace.library.expansion
 class ExpandTransposeCuBLAS(ExpandTransformation):
-
     environments = [blas_environments.cublas.cuBLAS]
 
     @staticmethod
@@ -193,53 +199,58 @@ class ExpandTransposeCuBLAS(ExpandTransformation):
         dtype = node.dtype
 
         # Fall back to native implementation if input and output types are not the same
-        if (sdfg.arrays[list(state.in_edges_by_connector(node, '_inp'))[0].data.data].dtype
-                != sdfg.arrays[list(state.out_edges_by_connector(node, '_out'))[0].data.data].dtype):
+        if (
+            sdfg.arrays[list(state.in_edges_by_connector(node, "_inp"))[0].data.data].dtype
+            != sdfg.arrays[list(state.out_edges_by_connector(node, "_out"))[0].data.data].dtype
+        ):
             return ExpandTransposePure.make_sdfg(node, state, sdfg)
 
         try:
             func, cdtype, factort = blas_helpers.cublas_type_metadata(dtype)
         except TypeError as ex:
-            warnings.warn(f'{ex}. Falling back to pure expansion')
+            warnings.warn(f"{ex}. Falling back to pure expansion")
             return ExpandTransposePure.expansion(node, state, sdfg, **kwargs)
 
-        func = func + 'geam'
+        func = func + "geam"
 
         alpha = f"__state->cublas_handle.Constants().{factort}Pone()"
         beta = f"__state->cublas_handle.Constants().{factort}Zero()"
-        _, _, (m, n), (istride, _) = _get_transpose_input(node, state, sdfg)
-        _, _, _, (ostride, _) = _get_transpose_output(node, state, sdfg)
+        leading = _leading_dimensions(node, state, sdfg)
+        if leading is None:
+            return ExpandTransposePure.expansion(node, state, sdfg)
+        lda, ldc = leading
+        _, _, (m, n), _ = _get_transpose_input(node, state, sdfg)
 
-        code = (blas_environments.cublas.cuBLAS.handle_setup_code(node) + f"""dace::blas::CheckCublasError(cublas{func}(
+        code = (
+            blas_environments.cublas.cuBLAS.handle_setup_code(node)
+            + f"""dace::blas::CheckCublasError(cublas{func}(
                     __dace_cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
-                    {m}, {n}, {alpha}, ({cdtype}*)_inp, {n}, {beta}, ({cdtype}*)_inp, {m}, ({cdtype}*)_out, {m}));
-                """)
+                    {m}, {n}, {alpha}, ({cdtype}*)_inp, {lda}, {beta}, ({cdtype}*)_inp, {m}, ({cdtype}*)_out, {ldc}));
+                """
+        )
 
-        tasklet = dace.sdfg.nodes.Tasklet(node.name,
-                                          node.in_connectors,
-                                          node.out_connectors,
-                                          code,
-                                          language=dace.dtypes.Language.CPP)
+        tasklet = dace.sdfg.nodes.Tasklet(
+            node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
+        )
 
         return tasklet
 
 
 @dace.library.node
 class Transpose(dace.sdfg.nodes.LibraryNode):
-
     # Global properties
     implementations = {
         "pure": ExpandTransposePure,
         "MKL": ExpandTransposeMKL,
         "OpenBLAS": ExpandTransposeOpenBLAS,
-        "cuBLAS": ExpandTransposeCuBLAS
+        "cuBLAS": ExpandTransposeCuBLAS,
     }
-    default_implementation = 'pure'
+    default_implementation = "pure"
 
-    dtype = dace.properties.TypeClassProperty(allow_none=True)
+    dtype = dace.properties.TypeClassProperty(allow_none=True, category="General")
 
     def __init__(self, name, dtype=None, location=None):
-        super().__init__(name, location=location, inputs={'_inp'}, outputs={'_out'})
+        super().__init__(name, location=location, inputs={"_inp"}, outputs={"_out"})
         self.dtype = dtype
 
     def validate(self, sdfg, state):
@@ -247,19 +258,15 @@ class Transpose(dace.sdfg.nodes.LibraryNode):
         if len(in_edges) != 1:
             raise ValueError("Expected exactly one input to transpose operation")
         for _, _, _, dst_conn, memlet in state.in_edges(self):
-            if dst_conn == '_inp':
-                subset = dc(memlet.subset)
-                subset.squeeze()
-                in_size = subset.size()
+            if dst_conn == "_inp":
+                in_size, _ = blas_helpers.matrix_view(memlet.subset)
         out_edges = state.out_edges(self)
         if len(out_edges) != 1:
             raise ValueError("Expected exactly one output from transpose operation")
         out_memlet = out_edges[0].data
         if len(in_size) != 2:
             raise ValueError("Transpose operation only supported on matrices")
-        out_subset = dc(out_memlet.subset)
-        out_subset.squeeze()
-        out_size = out_subset.size()
+        out_size, _ = blas_helpers.matrix_view(out_memlet.subset)
         if len(out_size) != 2:
             raise ValueError("Transpose operation only supported on matrices")
         if list(out_size) != [in_size[1], in_size[0]]:

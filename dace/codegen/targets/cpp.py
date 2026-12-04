@@ -18,7 +18,7 @@ from typing import IO, TYPE_CHECKING, Optional
 import sympy as sp
 
 import dace
-from dace import data, dtypes, nodes, subsets, symbolic
+from dace import data, dtypes, subsets, symbolic
 from dace import memlet as mmlt
 from dace.codegen import common, cppunparse
 from dace.codegen.common import codeblock_to_cpp, find_incoming_edges, sym2cpp
@@ -28,7 +28,7 @@ from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import ExtNodeTransformer, rname, unparse
 from dace.properties import LambdaProperty
-from dace.sdfg import SDFG, SDFGState, is_devicelevel_gpu, propagation
+from dace.sdfg import SDFG, SDFGState, is_devicelevel_gpu, nodes, propagation
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
@@ -315,6 +315,7 @@ def emit_memlet_reference(
     codegen: "TargetCodeGenerator",
     ancestor: int = 1,
     is_write: bool = None,
+    use_offset: bool = False,
     const_read_only_array: bool = False,
 ) -> tuple[str, str, str]:
     """
@@ -325,7 +326,7 @@ def emit_memlet_reference(
     """
     desc = sdfg.arrays[memlet.data]
     typedef = conntype.ctype
-    offset = cpp_offset_expr(desc, memlet.subset)
+    offset = cpp_offset_expr(desc, memlet.subset) if use_offset else "0"
     offset_expr = "[" + offset + "]"
     is_scalar = not isinstance(conntype, dtypes.pointer)
     ptrname = codegen.ptr(memlet.data, desc, sdfg, subset=memlet.subset, ancestor=ancestor, is_write=is_write)
@@ -368,14 +369,13 @@ def emit_memlet_reference(
             if is_write is False:
                 typedef = make_const(typedef)
             ref = "&"
-        else:
-            # constexpr arrays
-            if memlet.data in dispatcher.frame.symbols_and_constants(sdfg):
-                ref = "*"
-                typedef = make_const(typedef)
-            elif is_write is False and const_read_only_array:
-                # ``is_write`` is a direction at one node, not "never written in the callee".
-                typedef = make_const(typedef)
+        # constexpr arrays
+        elif memlet.data in dispatcher.frame.symbols_and_constants(sdfg):
+            ref = "*"
+            typedef = make_const(typedef)
+        elif is_write is False and const_read_only_array:
+            # ``is_write`` is a direction at one node, not "never written in the callee".
+            typedef = make_const(typedef)
     elif defined_type == DefinedType.Scalar:
         typedef = defined_ctype if is_scalar else (defined_ctype + "*")
         if is_write is False and not isinstance(desc, data.Structure):
@@ -392,7 +392,7 @@ def emit_memlet_reference(
             is_scalar = True
     elif defined_type == DefinedType.StreamArray:
         # Stream array to stream (reference)
-        if memlet.subset.num_elements() == 1:
+        if use_offset and memlet.subset.num_elements() == 1:
             ref = "&"
             typedef = defined_ctype
             is_scalar = True  # Avoid "&" in expression below
@@ -404,7 +404,7 @@ def emit_memlet_reference(
             typedef = defined_ctype
             defined_type = DefinedType.StreamArray
     else:
-        raise TypeError('Unsupported memlet type "%s"' % defined_type.name)
+        raise TypeError(f'Unsupported memlet type "{defined_type.name}"')
 
     # Cast as necessary
     expr = codegen.make_ptr_vector_cast(datadef + offset_expr, desc.dtype, conntype, is_scalar, defined_type)
@@ -457,6 +457,14 @@ def _is_c_contiguous(shape, strides):
     return tuple(strides) == computed_strides
 
 
+def _is_contiguous_run(subset: subsets.Subset, strides: list[symbolic.SymbolicType]) -> bool:
+    """Whether ``subset``, addressed with the given absolute (step-including) strides, is one uninterrupted run of
+    memory (see :func:`dace.subsets.contiguous_run_length`)."""
+    if not isinstance(subset, subsets.Range) or any((ts == 1) != True for ts in subset.tile_sizes):
+        return False
+    return subsets.contiguous_run_length(subset.size(), strides[: subset.dims()]) is not None
+
+
 def ndcopy_to_strided_copy(
     copy_shape,
     src_shape,
@@ -493,23 +501,28 @@ def ndcopy_to_strided_copy(
     src_copylen = symbolic.pystr_to_symbolic(src_copylen).simplify()
     dst_copylen = symbolic.pystr_to_symbolic(dst_copylen).simplify()
 
+    # Whether each side is one run of memory (then its span is the run). Comparing the span with the volume is not
+    # enough: overlapping strides can match the volume without being contiguous.
+    src_contiguous = _is_contiguous_run(src_subset, src_strides)
+    dst_contiguous = _is_contiguous_run(dst_subset, dst_strides)
+
     # Detect 1D copies. The first condition is the general one, whereas the
     # second one applies when the arrays are completely equivalent in strides
     # and shapes to the copy. The second condition is there because sometimes
     # the symbolic math engine fails to produce the same expressions for both
     # arrays.
     if tuple(src_strides) == tuple(dst_strides) and (
-        (src_copylen == copy_length and dst_copylen == copy_length)
+        (src_contiguous and dst_contiguous)
         or (tuple(src_shape) == tuple(copy_shape) and tuple(dst_shape) == tuple(copy_shape))
     ):
         # Emit 1D copy of the whole array
         return [src_copylen], [1], [1]
-    # Another case of non-strided 1D copy: all indices match and copy length
-    # matches pointer difference, as well as match in contiguity and padding
+    # Another case of non-strided 1D copy: all indices match and the source is
+    # one run, as well as match in contiguity and padding
     elif (
         first_src_index == first_dst_index
         and last_src_index == last_dst_index
-        and copy_length == src_copylen
+        and src_contiguous
         and _is_c_contiguous(src_shape, src_strides)
         and _is_c_contiguous(dst_shape, dst_strides)
     ):
@@ -585,7 +598,7 @@ def cpp_array_expr(
     codegen: Optional["TargetCodeGenerator"] = None,
     framecode: Optional["DaCeCodeGenerator"] = None,
 ):
-    """Converts an Indices/Range object to a C++ array access string."""
+    """Converts a Range object to a C++ array access string."""
     subset = memlet.subset if not use_other_subset else memlet.other_subset
     s = subset if relative_offset else subsets.Range.from_indices(offset)
     o = offset if relative_offset else None
@@ -605,7 +618,7 @@ def cpp_array_expr(
             ptrname = codegen.ptr(name, desc, sdfg, memlet.subset)
         else:
             ptrname = ptr(name, desc, sdfg, framecode=framecode)
-        return "%s[%s]" % (ptrname, offset_cppstr)
+        return f"{ptrname}[{offset_cppstr}]"
     else:
         return offset_cppstr
 
@@ -616,9 +629,9 @@ def make_ptr_vector_cast(dst_expr, dst_dtype, src_dtype, is_scalar, defined_type
     """
     if src_dtype != dst_dtype:
         if is_scalar:
-            dst_expr = "*(%s *)(&%s)" % (src_dtype.ctype, dst_expr)
+            dst_expr = f"*({src_dtype.ctype} *)(&{dst_expr})"
         elif src_dtype.base_type != dst_dtype:
-            dst_expr = "(%s)(&%s)" % (src_dtype.ctype, dst_expr)
+            dst_expr = f"({src_dtype.ctype})(&{dst_expr})"
         elif defined_type == DefinedType.Pointer:
             dst_expr = "&" + dst_expr
     elif not is_scalar:
@@ -653,31 +666,31 @@ def cpp_ptr_expr(
     if offset_cppstr == "0":
         return dname
     else:
-        return "%s + %s" % (dname, offset_cppstr)
+        return f"{dname} + {offset_cppstr}"
 
 
 def _check_range_conflicts(subset, a, itersym, b, step):
     found = False
     if isinstance(step, symbolic.SymExpr):
         step = step.approx
-    for rb, re, _ in subset.ndrange():
+    for rb, rend, _ in subset.ndrange():
         m = rb.match(a * itersym + b)
         if m is None:
             continue
         if (m[a] >= 1) != True:
             continue
-        if re != rb:
+        if rend != rb:
             if isinstance(rb, symbolic.SymExpr):
                 rb = rb.approx
-            if isinstance(re, symbolic.SymExpr):
-                re = re.approx
+            if isinstance(rend, symbolic.SymExpr):
+                rend = rend.approx
 
             # If False or indeterminate, the range may
             # overlap across iterations
-            if ((re - rb) >= m[a] * step) != False:
+            if ((rend - rb) >= m[a] * step) != False:
                 continue
 
-            m = re.match(a * itersym + b)
+            m = rend.match(a * itersym + b)
             if m is None:
                 continue
             if (m[a] >= 1) != True:
@@ -866,7 +879,7 @@ def unparse_cr(sdfg, wcr_ast, dtype):
     ctype = "auto" if dtype is None else dtype.ctype
 
     # Construct a C++ lambda function out of a function
-    return "[] (%s) { %s }" % (", ".join("const %s& %s" % (ctype, a) for a in args), body_cpp)
+    return "[] ({}) {{ {} }}".format(", ".join(f"const {ctype}& {a}" for a in args), body_cpp)
 
 
 def connected_to_gpu_memory(node: nodes.Node, state: SDFGState, sdfg: SDFG):
@@ -916,15 +929,14 @@ def unparse_tasklet(
         ):
             if max_streams >= 0:
                 callsite_stream.write(
-                    "%sStream_t __dace_current_stream = %s;"
-                    % (common.get_gpu_backend(), common.gpu_stream_expr(node._cuda_stream)),
+                    f"{common.get_gpu_backend()}Stream_t __dace_current_stream = {common.gpu_stream_expr(node._cuda_stream)};",
                     cfg,
                     state_id,
                     node,
                 )
             else:
                 callsite_stream.write(
-                    "%sStream_t __dace_current_stream = nullptr;" % common.get_gpu_backend(),
+                    f"{common.get_gpu_backend()}Stream_t __dace_current_stream = nullptr;",
                     cfg,
                     state_id,
                     node,
@@ -1031,7 +1043,7 @@ def unparse_tasklet(
         if connector is not None:
             defined_symbols.update({connector: conntype})
 
-    callsite_stream.write("// Tasklet code (%s)\n" % node.label, cfg, state_id, node)
+    callsite_stream.write(f"// Tasklet code ({node.label})\n", cfg, state_id, node)
     # Struct initializers only apply to calls of the SDFG's struct types or explicitly marked ones
     structs = frame.struct_types(sdfg) if frame is not None else StructInitializer.struct_types(sdfg)
     struct_initializer = None
@@ -1242,30 +1254,14 @@ class DaCeKeywordRemover(ExtNodeTransformer):
                             target = f"{ptrname}[{index}]"
                         else:
                             target = ptrname
-                        newnode = ast.Name(
-                            id="%s.push(%s);"
-                            % (
-                                target,
-                                cppunparse.cppunparse(value, expr_semicolon=False),
-                            )
-                        )
+                        newnode = ast.Name(id=f"{target}.push({cppunparse.cppunparse(value, expr_semicolon=False)});")
                     else:
                         var_type, ctypedef = self.codegen._dispatcher.defined_vars.get(ptrname)
                         if var_type == DefinedType.Scalar:
-                            newnode = ast.Name(
-                                id="%s = %s;"
-                                % (
-                                    ptrname,
-                                    cppunparse.cppunparse(value, expr_semicolon=False),
-                                )
-                            )
+                            newnode = ast.Name(id=f"{ptrname} = {cppunparse.cppunparse(value, expr_semicolon=False)};")
                         elif isinstance(desc, data.View):
                             newnode = ast.Name(
-                                id="%s = %s;"
-                                % (
-                                    cpp_array_expr(self.sdfg, memlet, codegen=self.codegen),
-                                    cppunparse.cppunparse(value, expr_semicolon=False),
-                                )
+                                id=f"{cpp_array_expr(self.sdfg, memlet, codegen=self.codegen)} = {cppunparse.cppunparse(value, expr_semicolon=False)};"
                             )
                         else:
                             array_interface_name = self.codegen.ptr(
@@ -1299,7 +1295,7 @@ class DaCeKeywordRemover(ExtNodeTransformer):
             )
         else:
             newnode = ast.Name(
-                id="%s[%s] = %s;" % (target, sym2cpp(subscript), cppunparse.cppunparse(value, expr_semicolon=False))
+                id=f"{target}[{sym2cpp(subscript)}] = {cppunparse.cppunparse(value, expr_semicolon=False)};"
             )
 
         return self._replace_assignment(newnode, node)
@@ -1315,12 +1311,13 @@ class DaCeKeywordRemover(ExtNodeTransformer):
         # subscript), as otherwise the visitor will recursively descend into
         # the new expression and modify it erroneously.
         defined = set(self.memlets.keys()) | set(self.constants.keys())
-        newnode = ast.Name(id="%s[%s]" % (target, sym2cpp(subscript, defined)))
+        newnode = ast.Name(id=f"{target}[{sym2cpp(subscript, defined)}]")
 
         return ast.copy_location(newnode, node)
 
     def visit_Call(self, node: ast.Call):
-        funcname = rname(node.func)
+        # A callback is a symbol, so only a bare name can be one; ``(a * b).real()`` calls a method of an expression
+        funcname = node.func.id if isinstance(node.func, ast.Name) else None
         if funcname in self.sdfg.symbols and isinstance(self.sdfg.symbols[funcname], dtypes.callback):
             # Visit arguments without changing their types
             self.allow_casts = False
@@ -1393,6 +1390,12 @@ class DaCeKeywordRemover(ExtNodeTransformer):
 
     # Replace default modules (e.g., math) with dace::math::
     def visit_Attribute(self, node):
+        # Only a dotted name names a module; ``(a * b).real`` is an attribute of an expression
+        base = node.value
+        while isinstance(base, ast.Attribute):
+            base = base.value
+        if not isinstance(base, ast.Name):
+            return self.generic_visit(node)
         attrname = rname(node)
         module_name = attrname[: attrname.rfind(".")]
         func_name = attrname[attrname.rfind(".") + 1 :]
@@ -1440,7 +1443,7 @@ class StructInitializer(ExtNodeTransformer):
         ):
             fields = ", ".join(
                 [
-                    ".%s = %s" % (rname(arg.arg), cppunparse.pyexpr2cpp(arg.value))
+                    f".{rname(arg.arg)} = {cppunparse.pyexpr2cpp(arg.value)}"
                     for arg in sorted(node.keywords, key=lambda x: x.arg)
                 ]
             )
@@ -1449,7 +1452,7 @@ class StructInitializer(ExtNodeTransformer):
             if node.func.id.startswith("__DACESTRUCT_"):
                 tname = node.func.id[len("__DACESTRUCT_") :]
 
-            return ast.copy_location(ast.Name(id="%s { %s }" % (tname, fields), ctx=ast.Load), node)
+            return ast.copy_location(ast.Name(id=f"{tname} {{ {fields} }}", ctx=ast.Load), node)
 
         return self.generic_visit(node)
 
@@ -1470,7 +1473,7 @@ def presynchronize_streams(
         if hasattr(e.src, "_cuda_stream"):
             cudastream = common.gpu_stream_expr(e.src._cuda_stream)
             callsite_stream.write(
-                "DACE_GPU_CHECK(%sStreamSynchronize(%s));" % (common.get_gpu_backend(), cudastream),
+                f"DACE_GPU_CHECK({common.get_gpu_backend()}StreamSynchronize({cudastream}));",
                 sdfg,
                 state_id,
                 [e.src, e.dst],
@@ -1549,7 +1552,7 @@ def synchronize_streams(sdfg, cfg, dfg, state_id, node, scope_exit, callsite_str
             ):
                 if not synced_host:
                     callsite_stream.write(
-                        "DACE_GPU_CHECK(%sStreamSynchronize(%s));" % (backend, cudastream),
+                        f"DACE_GPU_CHECK({backend}StreamSynchronize({cudastream}));",
                         cfg,
                         state_id,
                         [edge.src, edge.dst],
@@ -1575,7 +1578,7 @@ DACE_GPU_CHECK({backend}StreamWaitEvent({common.gpu_stream_expr(edge.dst._cuda_s
                     )
                 else:
                     callsite_stream.write(
-                        "DACE_GPU_CHECK(%sStreamSynchronize(%s));" % (backend, cudastream),
+                        f"DACE_GPU_CHECK({backend}StreamSynchronize({cudastream}));",
                         cfg,
                         state_id,
                         [edge.src, edge.dst],
@@ -1598,7 +1601,7 @@ DACE_GPU_CHECK({backend}StreamWaitEvent({common.gpu_stream_expr(edge.dst._cuda_s
                 # If no stream at destination: the consumer runs on the host, so wait for the stream.
                 if not hasattr(e.dst, "_cuda_stream"):
                     callsite_stream.write(
-                        "DACE_GPU_CHECK(%sStreamSynchronize(%s));" % (backend, cudastream),
+                        f"DACE_GPU_CHECK({backend}StreamSynchronize({cudastream}));",
                         cfg,
                         state_id,
                         [e.src, e.dst],
@@ -1618,7 +1621,7 @@ DACE_GPU_CHECK({backend}StreamWaitEvent({common.gpu_stream_expr(e.dst._cuda_stre
                         )
                     else:
                         callsite_stream.write(
-                            "DACE_GPU_CHECK(%sStreamSynchronize(%s));" % (backend, cudastream),
+                            f"DACE_GPU_CHECK({backend}StreamSynchronize({cudastream}));",
                             cfg,
                             state_id,
                             [e.src, e.dst],

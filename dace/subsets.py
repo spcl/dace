@@ -1,18 +1,21 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import itertools
+import warnings
+from collections.abc import Sequence
+from functools import reduce
+
+import sympy as sp
+
 import dace.serialize
 from dace import symbolic
-import sympy as sp
-from functools import reduce
-from typing import List, Optional, Sequence, Set, Union
-import warnings
 from dace.config import Config
 
 
 def nng(expr):
     # When dealing with set sizes, assume symbols are non-negative
-    if hasattr(expr, 'free_symbols'):
+    if hasattr(expr, "free_symbols"):
         # TODO: Fix in symbol definition, not here
-        return expr.subs(((sym, sp.Symbol(sym.name, nonnegative=True)) for sym in list(expr.free_symbols)))
+        return expr.subs((sym, sp.Symbol(sym.name, nonnegative=True)) for sym in list(expr.free_symbols))
     return expr
 
 
@@ -40,8 +43,10 @@ def bounding_box_cover_exact(subset_a, subset_b, approximation=False) -> bool:
 
     # Covering only make sense if the two subsets have the same number of dimensions.
     if len(min_elements_a) != len(min_elements_b):
-        return ValueError(f"A bounding box of dimensionality {len(min_elements_a)} cannot"
-                          f" test covering a bounding box of dimensionality {len(min_elements_b)}.")
+        return ValueError(
+            f"A bounding box of dimensionality {len(min_elements_a)} cannot"
+            f" test covering a bounding box of dimensionality {len(min_elements_b)}."
+        )
 
     # NOTE: The original implementation always called ``nng()``. However, it was decided that
     #   this is an error and the call was removed in PR#2093.
@@ -51,8 +56,10 @@ def bounding_box_cover_exact(subset_a, subset_b, approximation=False) -> bool:
     # NOTE: Just doing the check is very fast, compared to simplify. Thus we first try to do the
     #   matching without running if this does not work, then we try again with simplify.
     for simp_fun in [no_simplify, simplify]:
-        if all((simp_fun(rb) <= simp_fun(orb)) == True and (simp_fun(re) >= simp_fun(ore)) == True
-               for rb, re, orb, ore in zip(min_elements_a, max_elements_a, min_elements_b, max_elements_b)):
+        if all(
+            (simp_fun(rb) <= simp_fun(orb)) == True and (simp_fun(re) >= simp_fun(ore)) == True
+            for rb, re, orb, ore in zip(min_elements_a, max_elements_a, min_elements_b, max_elements_b)
+        ):
             return True
     return False
 
@@ -85,8 +92,10 @@ def bounding_box_symbolic_positive(subset_a, subset_b, approximation=False) -> b
 
     # Covering only make sense if the two subsets have the same number of dimensions.
     if len(min_elements_a) != len(min_elements_b):
-        return ValueError(f"A bounding box of dimensionality {len(min_elements_a)} cannot"
-                          f" test covering a bounding box of dimensionality {len(min_elements_b)}.")
+        return ValueError(
+            f"A bounding box of dimensionality {len(min_elements_a)} cannot"
+            f" test covering a bounding box of dimensionality {len(min_elements_b)}."
+        )
 
     # NOTE: ``nng()`` is applied inside the loop.
     simplify = lambda expr: symbolic.simplify_ext(expr)
@@ -129,8 +138,8 @@ def bounding_box_symbolic_positive(subset_a, subset_b, approximation=False) -> b
     return True
 
 
-class Subset(object):
-    """ Defines a subset of a data descriptor. """
+class Subset:
+    """Defines a subset of a data descriptor."""
 
     def ndrange(self) -> list[tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType]]:
         """
@@ -142,8 +151,8 @@ class Subset(object):
         raise NotImplementedError
 
     def covers(self, other):
-        """ Returns True if this subset covers (using a bounding box) another
-            subset. """
+        """Returns True if this subset covers (using a bounding box) another
+        subset."""
 
         # Subsets of different dimensionality can never cover each other.
         if self.dims() != other.dims():
@@ -151,12 +160,12 @@ class Subset(object):
                 f"A subset of dimensionality {self.dims()} cannot test covering a subset of dimensionality {other.dims()}"
             )
 
-        if Config.get('optimizer', 'symbolic_positive'):
+        if Config.get("optimizer", "symbolic_positive"):
             return bounding_box_symbolic_positive(self, other, approximation=True)
         return bounding_box_cover_exact(self, other, approximation=True)
 
     def covers_precise(self, other):
-        """ Returns True if self contains all the elements in other. """
+        """Returns True if self contains all the elements in other."""
 
         # Subsets of different dimensionality can never cover each other.
         if self.dims() != other.dims():
@@ -165,7 +174,7 @@ class Subset(object):
             )
 
         # If self does not cover other with a bounding box union, return false.
-        symbolic_positive = Config.get('optimizer', 'symbolic_positive')
+        symbolic_positive = Config.get("optimizer", "symbolic_positive")
         if symbolic_positive and (not bounding_box_cover_exact(self, other)):
             return False
         if not bounding_box_symbolic_positive(self, other):
@@ -173,68 +182,58 @@ class Subset(object):
 
         # NOTE: The original implementation always called ``nng()``. However, it was decided that
         #   and the application was made conditional on ``symbolic_positive``, in PR#2093.
-        simplify = (lambda expr: symbolic.simplify_ext(nng(expr))) if symbolic_positive else (
-            lambda expr: symbolic.simplify_ext(expr))
+        simplify = (
+            (lambda expr: symbolic.simplify_ext(nng(expr)))
+            if symbolic_positive
+            else (lambda expr: symbolic.simplify_ext(expr))
+        )
         no_simplify = lambda expr: expr
 
         # In the following we will first perform the check as is, and if that fails try it again
         #   with simplify. We do it because simplify is a very expensive operation and we try to
         #   avoid calling it.
         try:
-            # if self is an index no further distinction is needed
-            if isinstance(self, Indices):
-                return True
+            if isinstance(self, Range):
+                assert isinstance(other, Range)
+                # other is a range so in every dimension self.step has to divide other.step and
+                # self.start % self.step = other.start % other.step
+                self_steps = [r[2] for r in self.ranges]
+                other_steps = [r[2] for r in other.ranges]
+                starts = self.min_element()
+                ostarts = other.min_element()
 
-            elif isinstance(self, Range):
-                # other is an index so we need to check if the step of self is such that other is covered
-                # self.start % self.step == other.index % self.step
-                if isinstance(other, Indices):
-                    # TODO: Think if inverting the order is simpler.
-                    for simp_fun in [no_simplify, simplify]:
-                        for (start, _, step), i in zip(self.ranges, other.indices):
-                            simp_step = simp_fun(step)
+                for i, simp_fun in enumerate([no_simplify, simplify]):
+                    try:
+                        for start, step, ostart, ostep in zip(starts, self_steps, ostarts, other_steps):
                             simp_start = simp_fun(start)
-                            simp_i = simp_fun(i)
-                            if not (((simp_start % simp_step) == (simp_i % simp_step)) == True):
+                            simp_ostart = simp_fun(ostart)
+                            if not (
+                                ostep % step == 0
+                                and (
+                                    (simp_start == simp_ostart)
+                                    or (simp_start % simp_fun(step) == simp_ostart % simp_fun(ostep)) == True
+                                )
+                            ):
                                 return False
-                    return True
-
-                else:
-                    assert isinstance(other, Range)
-                    # other is a range so in every dimension self.step has to divide other.step and
-                    # self.start % self.step = other.start % other.step
-                    self_steps = [r[2] for r in self.ranges]
-                    other_steps = [r[2] for r in other.ranges]
-                    starts = self.min_element()
-                    ostarts = other.min_element()
-
-                    for i, simp_fun in enumerate([no_simplify, simplify]):
-                        try:
-                            for start, step, ostart, ostep in zip(starts, self_steps, ostarts, other_steps):
-                                simp_start = simp_fun(start)
-                                simp_ostart = simp_fun(ostart)
-                                if not (ostep % step == 0 and
-                                        ((simp_start == simp_ostart) or
-                                         (simp_start % simp_fun(step) == simp_ostart % simp_fun(ostep)) == True)):
-                                    return False
-                        except TypeError:
-                            # If a ``TypeError`` happens during the "no simplify" phase, we immediately
-                            #   go to the simplify phase, in the hope that it might be possible to
-                            #   simplify the expression more. If we are already using simplify, then
-                            #   we return ``False``.
-                            if i == 0:
-                                continue
-                            return False
-                    return True
+                    except TypeError:
+                        # If a ``TypeError`` happens during the "no simplify" phase, we immediately
+                        #   go to the simplify phase, in the hope that it might be possible to
+                        #   simplify the expression more. If we are already using simplify, then
+                        #   we return ``False``.
+                        if i == 0:
+                            continue
+                        return False
+                return True
             else:
                 raise ValueError(
-                    f'Does not know how to compare a `{type(self).__name__}` with a `{type(other).__name__}`.')
+                    f"Does not know how to compare a `{type(self).__name__}` with a `{type(other).__name__}`."
+                )
 
         except TypeError:
             return False
 
     def __repr__(self):
-        return '%s (%s)' % (type(self).__name__, self.__str__())
+        return f"{type(self).__name__} ({self.__str__()})"
 
     def offset(self, other, negative, indices=None, offset_end=True):
         raise NotImplementedError
@@ -243,39 +242,39 @@ class Subset(object):
         raise NotImplementedError
 
     def at(self, i, strides):
-        """ Returns the absolute index (1D memory layout) of this subset at
-            the given index tuple.
+        """Returns the absolute index (1D memory layout) of this subset at
+        the given index tuple.
 
-            For example, the range [2:10:2] at index 2 would return 6 (2+2*2).
+        For example, the range [2:10:2] at index 2 would return 6 (2+2*2).
 
-            :param i: A tuple of the same dimensionality as subset.dims() or
-                      subset.data_dims().
-            :param strides: The strides of the array we are subsetting.
-            :return: Absolute 1D index at coordinate i.
+        :param i: A tuple of the same dimensionality as subset.dims() or
+                  subset.data_dims().
+        :param strides: The strides of the array we are subsetting.
+        :return: Absolute 1D index at coordinate i.
         """
         raise NotImplementedError
 
     def coord_at(self, i):
-        """ Returns the offseted coordinates of this subset at
-            the given index tuple.
+        """Returns the offseted coordinates of this subset at
+        the given index tuple.
 
-            For example, the range [2:10:2] at index 2 would return 6 (2+2*2).
+        For example, the range [2:10:2] at index 2 would return 6 (2+2*2).
 
-            :param i: A tuple of the same dimensionality as subset.dims() or
-                      subset.data_dims().
-            :return: Absolute coordinates for index i (length equal to
-                     ``data_dims()``, may be larger than ``dims()``).
+        :param i: A tuple of the same dimensionality as subset.dims() or
+                  subset.data_dims().
+        :return: Absolute coordinates for index i (length equal to
+                 ``data_dims()``, may be larger than ``dims()``).
         """
         raise NotImplementedError
 
     @property
-    def free_symbols(self) -> Set[str]:
-        """ Returns a set of undefined symbols in this subset. """
-        raise NotImplementedError('free_symbols not implemented by "%s"' % type(self).__name__)
+    def free_symbols(self) -> set[str]:
+        """Returns a set of undefined symbols in this subset."""
+        raise NotImplementedError(f'free_symbols not implemented by "{type(self).__name__}"')
 
 
 def is_one(val) -> bool:
-    """ Returns True if the given value is the integer one (as a Python or SymPy integer). """
+    """Returns True if the given value is the integer one (as a Python or SymPy integer)."""
     return val is sp.S.One or (type(val) is int and val == 1)
 
 
@@ -321,7 +320,7 @@ def tuple_to_symexpr(val):
     A ``(main, approx)`` tuple becomes a ``SymExpr``; anything else -- a Python ``int``, a
     string, an already-symbolic value -- goes through ``pystr_to_symbolic``.
     """
-    return (symbolic.SymExpr(val[0], val[1]) if isinstance(val, tuple) else symbolic.pystr_to_symbolic(val))
+    return symbolic.SymExpr(val[0], val[1]) if isinstance(val, tuple) else symbolic.pystr_to_symbolic(val)
 
 
 def symbolic_range_tuple(value):
@@ -333,15 +332,51 @@ def symbolic_range_tuple(value):
     in an unrelated pass, as ``'int' object has no attribute 'match'``.
     """
     if not isinstance(value, (tuple, list)):
-        raise TypeError(f'Expected a 3- or 4-tuple range, got {type(value).__name__}')
+        raise TypeError(f"Expected a 3- or 4-tuple range, got {type(value).__name__}")
     if len(value) not in (3, 4):
-        raise ValueError('Expected 3-tuple or 4-tuple')
+        raise ValueError("Expected 3-tuple or 4-tuple")
     return tuple(tuple_to_symexpr(v) for v in value)
+
+
+def contiguous_run_length(
+    sizes: Sequence[symbolic.SymbolicType], strides: Sequence[symbolic.SymbolicType]
+) -> symbolic.SymbolicType | None:
+    """
+    The number of elements of a box with the given sizes, addressed with the given element strides (including any
+    step), if the box covers one uninterrupted run of memory, otherwise ``None``.
+
+    The run is contiguous exactly if the dimensions with more than one element can be ordered so that the first has
+    stride 1 and each next one has the stride of the extent the previous ones cover (``stride_k == size_{k-1} *
+    stride_{k-1}``), i.e., the box enumerates every address of its span once. This holds for any layout (C, Fortran,
+    permuted or padded) and ignores dimensions with one element. Comparing the span ``last - first + 1`` with the
+    volume alone is not enough: overlapping strides (e.g., sizes ``[2, 2, 2]`` and strides ``[1, 1, 5]``) match the
+    volume without being contiguous. Symbolic sizes and strides are compared structurally, so the result is ``None``
+    whenever contiguity cannot be shown that way.
+
+    :param sizes: The number of elements in each dimension.
+    :param strides: The distance in elements between consecutive elements of each dimension.
+    :return: The number of elements of the run, or ``None`` if the box is not (provably) contiguous.
+    """
+    wide = []
+    for size, stride in zip(sizes, strides):
+        if (size == 1) == True:
+            continue
+        if (size == 0) == True:
+            return None
+        wide.append((size, stride))
+    extent = sp.Integer(1)
+    while wide:
+        idx = next((i for i, (_, stride) in enumerate(wide) if (stride == extent) == True), None)
+        if idx is None:
+            return None
+        size, _ = wide.pop(idx)
+        extent = extent * size
+    return extent
 
 
 @dace.serialize.serializable
 class Range(Subset):
-    """ Subset defined in terms of a fixed range. """
+    """Subset defined in terms of a fixed range."""
 
     def __init__(self, ranges):
         parsed_ranges = []
@@ -358,10 +393,7 @@ class Range(Subset):
         self.tile_sizes = parsed_tiles
 
     @staticmethod
-    def from_indices(indices: Union["Indices", Sequence[int | str | symbolic.SymbolicType]]):
-        if isinstance(indices, Indices):
-            return Range([(i, i, 1) for i in indices.indices])
-
+    def from_indices(indices: Sequence[int | str | symbolic.SymbolicType]):
         indices = [symbolic.pystr_to_symbolic(i) for i in indices]
         return Range([(i, i, 1) for i in indices])
 
@@ -372,33 +404,39 @@ class Range(Subset):
             return symbolic.serialize_symbolic(obj)
 
         for (start, end, step), tile in zip(self.ranges, self.tile_sizes):
-            ret.append({'start': a2s(start), 'end': a2s(end), 'step': a2s(step), 'tile': a2s(tile)})
+            ret.append({"start": a2s(start), "end": a2s(end), "step": a2s(step), "tile": a2s(tile)})
 
-        return {'type': 'Range', 'ranges': ret}
+        return {"type": "Range", "ranges": ret}
 
     @staticmethod
     def from_json(obj, context=None):
         from dace.properties import _symbolic_deserializer  # Avoid circular import
+
         if not isinstance(obj, dict):
-            raise TypeError("Expected dict, got {}".format(type(obj)))
-        if obj['type'] != 'Range':
-            raise TypeError("from_json of class \"Range\" called on json "
-                            "with type %s (expected 'Range')" % obj['type'])
+            raise TypeError(f"Expected dict, got {type(obj)}")
+        if obj["type"] != "Range":
+            raise TypeError(
+                "from_json of class \"Range\" called on json with type {} (expected 'Range')".format(obj["type"])
+            )
 
-        ranges = obj['ranges']
-        tuples = []
-
-        for r in ranges:
-            tuples.append((_symbolic_deserializer(r['start'], context), _symbolic_deserializer(r['end'], context),
-                           _symbolic_deserializer(r['step'], context), _symbolic_deserializer(r['tile'], context)))
+        ranges = obj["ranges"]
+        tuples = [
+            (
+                _symbolic_deserializer(r["start"], context),
+                _symbolic_deserializer(r["end"], context),
+                _symbolic_deserializer(r["step"], context),
+                _symbolic_deserializer(r["tile"], context),
+            )
+            for r in ranges
+        ]
 
         return Range(tuples)
 
     @staticmethod
-    def from_array(array: 'dace.data.Data'):
-        """ Constructs a range that covers the full array given as input. """
+    def from_array(array: "dace.data.Data"):
+        """Constructs a range that covers the full array given as input."""
         result = Range([(0, s - 1, 1) for s in array.shape])
-        if hasattr(array, 'offset') and any(o != 0 for o in array.offset):
+        if hasattr(array, "offset") and any(o != 0 for o in array.offset):
             result.offset(array.offset, True)
         return result
 
@@ -407,9 +445,10 @@ class Range(Subset):
 
     def __add__(self, other):
         return Range(
-            ((*ranges, tile) for ranges, tile in zip(self.ranges + other.ranges, self.tile_sizes + other.tile_sizes)))
+            ((*ranges, tile) for ranges, tile in zip(self.ranges + other.ranges, self.tile_sizes + other.tile_sizes))
+        )
 
-    def __deepcopy__(self, memo) -> 'Range':
+    def __deepcopy__(self, memo) -> "Range":
         """Performs a deepcopy of ``self``.
 
         For performance reasons only the mutable parts are copied.
@@ -429,15 +468,21 @@ class Range(Subset):
         return reduce(sp.Mul, self.bounding_box_size(), 1)
 
     def size(self, for_codegen=False):
-        """ Returns the number of elements in each dimension. """
+        """Returns the number of elements in each dimension."""
         offset = [-1 if (s < 0) == True else 1 for _, _, s in self.ranges]
 
         if for_codegen:
             int_ceil = symbolic.int_ceil
             return [
-                ts * int_ceil(((iMax.approx if isinstance(iMax, symbolic.SymExpr) else iMax) + off -
-                               (iMin.approx if isinstance(iMin, symbolic.SymExpr) else iMin)),
-                              (step.approx if isinstance(step, symbolic.SymExpr) else step))
+                ts
+                * int_ceil(
+                    (
+                        (iMax.approx if isinstance(iMax, symbolic.SymExpr) else iMax)
+                        + off
+                        - (iMin.approx if isinstance(iMin, symbolic.SymExpr) else iMin)
+                    ),
+                    (step.approx if isinstance(step, symbolic.SymExpr) else step),
+                )
                 for (iMin, iMax, step), off, ts in zip(self.ranges, offset, self.tile_sizes)
             ]
         else:
@@ -454,20 +499,30 @@ class Range(Subset):
             return result
 
     def size_exact(self):
-        """ Returns the number of elements in each dimension. """
+        """Returns the number of elements in each dimension."""
         return [
-            ts * sp.ceiling(((iMax.expr if isinstance(iMax, symbolic.SymExpr) else iMax) + 1 -
-                             (iMin.expr if isinstance(iMin, symbolic.SymExpr) else iMin)) /
-                            (step.expr if isinstance(step, symbolic.SymExpr) else step))
+            ts
+            * sp.ceiling(
+                (
+                    (iMax.expr if isinstance(iMax, symbolic.SymExpr) else iMax)
+                    + 1
+                    - (iMin.expr if isinstance(iMin, symbolic.SymExpr) else iMin)
+                )
+                / (step.expr if isinstance(step, symbolic.SymExpr) else step)
+            )
             for (iMin, iMax, step), ts in zip(self.ranges, self.tile_sizes)
         ]
 
     def bounding_box_size(self):
-        """ Returns the size of a bounding box around this range. """
+        """Returns the size of a bounding box around this range."""
         return [
             # sp.floor((iMax - iMin) / step) - iMin
-            ts * ((iMax.approx if isinstance(iMax, symbolic.SymExpr) else iMax) -
-                  (iMin.approx if isinstance(iMin, symbolic.SymExpr) else iMin) + 1)
+            ts
+            * (
+                (iMax.approx if isinstance(iMax, symbolic.SymExpr) else iMax)
+                - (iMin.approx if isinstance(iMin, symbolic.SymExpr) else iMin)
+                + 1
+            )
             for (iMin, iMax, step), ts in zip(self.ranges, self.tile_sizes)
         ]
 
@@ -484,39 +539,38 @@ class Range(Subset):
         return [_approx(x[0]) for x in self.ranges]
 
     def coord_at(self, i):
-        """ Returns the offseted coordinates of this subset at
-            the given index tuple.
+        """Returns the offseted coordinates of this subset at
+        the given index tuple.
 
-            For example, the range [2:10:2] at index 2 would return 6 (2+2*2).
+        For example, the range [2:10:2] at index 2 would return 6 (2+2*2).
 
-            :param i: A tuple of the same dimensionality as subset.dims() or
-                      subset.data_dims().
-            :return: Absolute coordinates for index i (length equal to
-                     ``data_dims()``, may be larger than ``dims()``).
+        :param i: A tuple of the same dimensionality as subset.dims() or
+                  subset.data_dims().
+        :return: Absolute coordinates for index i (length equal to
+                 ``data_dims()``, may be larger than ``dims()``).
         """
         tiles = sum(1 if ts != 1 else 0 for ts in self.tile_sizes)
         if len(i) != len(self.ranges) and len(i) != len(self.ranges) + tiles:
-            raise ValueError('Invalid dimensionality of input tuple (expected'
-                             ' %d, got %d)' % (len(self.ranges), len(i)))
+            raise ValueError("Invalid dimensionality of input tuple (expected %d, got %d)" % (len(self.ranges), len(i)))
 
         # Pad with zeros for tiles
         ts_len = len(i) - len(self.ranges)
-        ti = i[len(self.ranges):] + [0] * (tiles - ts_len)
+        ti = i[len(self.ranges) :] + [0] * (tiles - ts_len)
 
-        i = i[:len(self.ranges)]
+        i = i[: len(self.ranges)]
 
         return tuple(_expr(rb) + k * _expr(rs) for k, (rb, _, rs) in zip(i, self.ranges)) + tuple(ti)
 
     def at(self, i, strides):
-        """ Returns the absolute index (1D memory layout) of this subset at
-            the given index tuple.
+        """Returns the absolute index (1D memory layout) of this subset at
+        the given index tuple.
 
-            For example, the range [2:10:2] at index 2 would return 6 (2+2*2).
+        For example, the range [2:10:2] at index 2 would return 6 (2+2*2).
 
-            :param i: A tuple of the same dimensionality as subset.dims() or
-                      subset.data_dims().
-            :param strides: The strides of the array we are subsetting.
-            :return: Absolute 1D index at coordinate i.
+        :param i: A tuple of the same dimensionality as subset.dims() or
+                  subset.data_dims().
+        :param strides: The strides of the array we are subsetting.
+        :return: Absolute 1D index at coordinate i.
         """
         coord = self.coord_at(i)
 
@@ -527,8 +581,9 @@ class Range(Subset):
         return sum(_expr(s) * _expr(stride) for s, _, stride in zip(coord, self.ranges, strides))
 
     def data_dims(self):
-        return (sum(1 if (re - rb + 1) != 1 else 0 for rb, re, _ in self.ranges) + sum(1 if ts != 1 else 0
-                                                                                       for ts in self.tile_sizes))
+        return sum(1 if (re - rb + 1) != 1 else 0 for rb, re, _ in self.ranges) + sum(
+            1 if ts != 1 else 0 for ts in self.tile_sizes
+        )
 
     def offset(self, other, negative, indices=None, offset_end=True):
         if other is None:
@@ -560,19 +615,28 @@ class Range(Subset):
         if indices is None:
             indices = set(range(len(self.ranges)))
         off = other.min_element()
-        return Range([(self.ranges[i][0] + mult * off[i], self.ranges[i][1] if not offset_end else
-                       (self.ranges[i][1] + mult * off[i]), self.ranges[i][2]) for i in indices])
+        return Range(
+            [
+                (
+                    self.ranges[i][0] + mult * off[i],
+                    self.ranges[i][1] if not offset_end else (self.ranges[i][1] + mult * off[i]),
+                    self.ranges[i][2],
+                )
+                for i in indices
+            ]
+        )
 
     def dims(self):
         return len(self.ranges)
 
     def absolute_strides(self, global_shape):
-        """ Returns a list of strides for advancing one element in each
-            dimension. Size of the list is equal to ``data_dims()``, which may
-            be larger than ``dims()`` depending on tile sizes. """
+        """Returns a list of strides for advancing one element in each
+        dimension. Size of the list is equal to ``data_dims()``, which may
+        be larger than ``dims()`` depending on tile sizes."""
         # ..., stride2*size1*size0, stride1*size0, stride0, ..., tile strides
-        return [rs * global_shape[i] for i, (_, _, rs) in enumerate(self.ranges)
-                ] + [global_shape[i] for i, ts in enumerate(self.tile_sizes) if ts != 1]
+        return [rs * global_shape[i] for i, (_, _, rs) in enumerate(self.ranges)] + [
+            global_shape[i] for i, ts in enumerate(self.tile_sizes) if ts != 1
+        ]
 
     def strides(self):
         return [rs for _, _, rs in self.ranges]
@@ -585,7 +649,7 @@ class Range(Subset):
         return "[" + ", ".join(map(Range._range_pystr, self.ranges)) + "]"
 
     @property
-    def free_symbols(self) -> Set[str]:
+    def free_symbols(self) -> set[str]:
         result = set()
         for dim in self.ranges:
             for d in dim:
@@ -598,7 +662,7 @@ class Range(Subset):
                     result.update(symbolic.symlist(d).keys())
         return result
 
-    def get_free_symbols_by_indices(self, indices: List[int]) -> Set[str]:
+    def get_free_symbols_by_indices(self, indices: list[int]) -> set[str]:
         """
         Get set of free symbols by only looking at the dimension given by the indices list
 
@@ -615,10 +679,10 @@ class Range(Subset):
         return result
 
     def reorder(self, order: Sequence[int]) -> None:
-        """ Re-orders the dimensions in-place according to a permutation list.
+        """Re-orders the dimensions in-place according to a permutation list.
 
-            :param order: List or tuple of integers from 0 to self.dims() - 1,
-                          indicating the desired order of the dimensions.
+        :param order: List or tuple of integers from 0 to self.dims() - 1,
+                      indicating the desired order of the dimensions.
         """
         new_ranges = [self.ranges[o] for o in order]
         new_tile_sizes = [self.tile_sizes[o] for o in order]
@@ -634,17 +698,17 @@ class Range(Subset):
                     off = 1
                     if d[2] is not None and (d[2] < 0) == True:
                         off = -1
-                    dres += ':' + _simplified_str(d[1] + off)
+                    dres += ":" + _simplified_str(d[1] + off)
             if d[2] != 1:
                 if d[1] is None:
-                    dres += ':'
-                dres += ':' + _simplified_str(d[2])
+                    dres += ":"
+                dres += ":" + _simplified_str(d[2])
             if t != 1:
                 if d[1] is None and d[2] == 1:
-                    dres += '::'
+                    dres += "::"
                 elif d[2] == 1:
-                    dres += ':'
-                dres += ':' + _simplified_str(t)
+                    dres += ":"
+                dres += ":" + _simplified_str(t)
             return dres
         else:
             return _simplified_str(d)
@@ -668,7 +732,7 @@ class Range(Subset):
         #   'min(int_ceil(M, rs_i), tile_i * ts_i + ts_i), regtile_j * rs_j ',
         #   'min(K, regtile_j * rs_j + rs_j)'
         # ]
-        tokens = string.split(':')
+        tokens = string.split(":")
 
         # In the example, the second token must be split to 2 separate tokens.
 
@@ -678,14 +742,13 @@ class Range(Subset):
         uni_dim_tokens = []
 
         for token in tokens:
-
             i = 0  # Character index in the token
             count = 0  # Number of open parenthesis
 
             while i < len(token):
                 # Comma found while not in a function or any other expression
                 # with parenthesis. This is a comma separating range dimensions.
-                if token[i] == ',' and count == 0:
+                if token[i] == "," and count == 0:
                     # Split the token to token[:i] and token[i+1:]
                     # Append token[:i] to the current range dimension
                     uni_dim_tokens.append(token[0:i])
@@ -694,14 +757,14 @@ class Range(Subset):
                     # Start a new range dimension
                     uni_dim_tokens = []
                     # Adjust the token
-                    token = token[i + 1:]
+                    token = token[i + 1 :]
                     i = 0
                     continue
                 # Open parenthesis found, increase count by 1
-                if token[i] == '(':
+                if token[i] == "(":
                     count += 1
                 # Closing parenthesis found, decrease count by 1
-                elif token[i] == ')':
+                elif token[i] == ")":
                     count -= 1
                 # Move to the next character
                 i += 1
@@ -720,20 +783,20 @@ class Range(Subset):
                 value = symbolic.pystr_to_symbolic(uni_dim_tokens[0].strip())
                 ranges.append((value, value, 1))
                 continue
-                #return Range(ranges)
+                # return Range(ranges)
             # If dimension has more than 4 tokens, the range is invalid
             if len(uni_dim_tokens) > 4:
-                raise SyntaxError("Invalid range: {}".format(multi_dim_tokens))
+                raise SyntaxError(f"Invalid range: {multi_dim_tokens}")
             # Support for SymExpr
             tokens = []
             for token in uni_dim_tokens:
-                expr = token.split('|')
+                expr = token.split("|")
                 if len(expr) == 1:
                     tokens.append(expr[0])
                 elif len(expr) == 2:
                     tokens.append((expr[0], expr[1]))
                 else:
-                    raise SyntaxError("Invalid range: {}".format(multi_dim_tokens))
+                    raise SyntaxError(f"Invalid range: {multi_dim_tokens}")
             # Parse tokens
             try:
                 if isinstance(tokens[0], tuple):
@@ -762,7 +825,7 @@ class Range(Subset):
                 else:
                     tsize = 1
             except sp.SympifyError:
-                raise SyntaxError("Invalid range: {}".format(string))
+                raise SyntaxError(f"Invalid range: {string}")
             # Append range
             ranges.append((begin, end, step, tsize))
 
@@ -772,13 +835,13 @@ class Range(Subset):
     def ndslice_to_string(slice, tile_sizes=None):
         if tile_sizes is None:
             return ", ".join([Range.dim_to_string(s) for s in slice])
-        return ", ".join([Range.dim_to_string(s, t) for s, t in zip(slice, tile_sizes)])
+        return ", ".join(itertools.starmap(Range.dim_to_string, zip(slice, tile_sizes)))
 
     @staticmethod
     def ndslice_to_string_list(slice, tile_sizes=None):
         if tile_sizes is None:
             return [Range.dim_to_string(s) for s in slice]
-        return [Range.dim_to_string(s, t) for s, t in zip(slice, tile_sizes)]
+        return list(itertools.starmap(Range.dim_to_string, zip(slice, tile_sizes)))
 
     def ndrange(self):
         return [(rb, re, rs) for rb, re, rs in self.ranges]
@@ -810,7 +873,7 @@ class Range(Subset):
 
         if isinstance(key, slice):
             indices = range(*key.indices(len(self.ranges)))
-            return self.ranges.__setitem__(key, [coerce(i, v) for i, v in zip(indices, value)])
+            return self.ranges.__setitem__(key, list(itertools.starmap(coerce, zip(indices, value))))
         return self.ranges.__setitem__(key, coerce(key, value))
 
     def __eq__(self, other):
@@ -818,8 +881,9 @@ class Range(Subset):
             return False
         if len(self.ranges) != len(other.ranges):
             return False
-        return all([(rb == orb and re == ore and rs == ors)
-                    for (rb, re, rs), (orb, ore, ors) in zip(self.ranges, other.ranges)])
+        return all(
+            (rb == orb and re == ore and rs == ors) for (rb, re, rs), (orb, ore, ors) in zip(self.ranges, other.ranges)
+        )
 
     def __ne__(self, other):
         return not self.__eq__(other)
@@ -848,12 +912,11 @@ class Range(Subset):
             for idx, ((rb, re, rs), rt) in enumerate(zip(self.ranges, self.tile_sizes)):
                 if re - rb == 0:
                     new_subset.append((rb, re, rs, rt))
+                elif isinstance(other[idx], tuple):
+                    new_subset.append((rb + rs * other[idx][0], rb + rs * other[idx][1], rs * other[idx][2], rt))
                 else:
-                    if isinstance(other[idx], tuple):
-                        new_subset.append((rb + rs * other[idx][0], rb + rs * other[idx][1], rs * other[idx][2], rt))
-                    else:
-                        new_subset.append(rb + rs * other[idx])
-        elif (other.data_dims() == 0 and all([r == (0, 0, 1) if isinstance(other, Range) else r == 0 for r in other])):
+                    new_subset.append(rb + rs * other[idx])
+        elif other.data_dims() == 0 and all(r == (0, 0, 1) if isinstance(other, Range) else r == 0 for r in other):
             # NOTE: This is a special case where the other subset is the
             # (potentially multidimensional) index zero.
             # For example, A[i, j] -> tmp[0]. The result of such a
@@ -863,17 +926,19 @@ class Range(Subset):
             else:
                 new_subset.extend([rb for rb, _, _ in self.ranges])
         else:
-            raise ValueError("Dimension mismatch in composition: "
-                             "Subset composed must be either completely "
-                             "stripped of all non-data dimensions "
-                             "or be not stripped of latter at all.")
+            raise ValueError(
+                "Dimension mismatch in composition: "
+                "Subset composed must be either completely "
+                "stripped of all non-data dimensions "
+                "or be not stripped of latter at all."
+            )
 
         if isinstance(other, Range):
             return Range(new_subset)
         else:
             raise NotImplementedError
 
-    def squeeze(self, ignore_indices: Optional[List[int]] = None, offset: bool = True) -> List[int]:
+    def squeeze(self, ignore_indices: list[int] | None = None, offset: bool = True) -> list[int]:
         """
         Removes size-1 ranges from the subset and returns a list of dimensions that remain.
 
@@ -910,8 +975,8 @@ class Range(Subset):
             self.offset(self, True, indices=offset_indices)
         return non_ones
 
-    def unsqueeze(self, axes: Sequence[int]) -> List[int]:
-        """ Adds 0:1 ranges to the subset, in the indices contained in axes.
+    def unsqueeze(self, axes: Sequence[int]) -> list[int]:
+        """Adds 0:1 ranges to the subset, in the indices contained in axes.
 
         The method is mostly used to restore subsets that had their length-1
         ranges removed (i.e., squeezed subsets). Hence, the method is
@@ -956,16 +1021,19 @@ class Range(Subset):
         return Range.ndslice_to_string_list(self.ranges, self.tile_sizes)
 
     def replace(self, repl_dict):
+        keys_by_name = symbolic.keys_by_free_name(repl_dict)
         for i, ((rb, re, rs), ts) in enumerate(zip(self.ranges, self.tile_sizes)):
-            self.ranges[i] = (rb.subs(repl_dict) if symbolic.issymbolic(rb) else rb,
-                              re.subs(repl_dict) if symbolic.issymbolic(re) else re,
-                              rs.subs(repl_dict) if symbolic.issymbolic(rs) else rs)
-            self.tile_sizes[i] = (ts.subs(repl_dict) if symbolic.issymbolic(ts) else ts)
+            self.ranges[i] = (
+                symbolic.subs_reachable(rb, repl_dict, keys_by_name),
+                symbolic.subs_reachable(re, repl_dict, keys_by_name),
+                symbolic.subs_reachable(rs, repl_dict, keys_by_name),
+            )
+            self.tile_sizes[i] = symbolic.subs_reachable(ts, repl_dict, keys_by_name)
 
-    def intersects(self, other: 'Range'):
+    def intersects(self, other: "Range"):
         type_error = False
         for i, (rng, orng) in enumerate(zip(self.ranges, other.ranges)):
-            if (rng[2] != 1 or orng[2] != 1 or self.tile_sizes[i] != 1 or other.tile_sizes[i] != 1):
+            if rng[2] != 1 or orng[2] != 1 or self.tile_sizes[i] != 1 or other.tile_sizes[i] != 1:
                 # TODO: This function does not consider strides or tiles
                 return None
 
@@ -975,8 +1043,8 @@ class Range(Subset):
 
             # Since conditions can be indeterminate, we check them separately
             # for being False, then make a check that may raise a TypeError
-            cond1 = (rng[0] <= orng[1])
-            cond2 = (orng[0] <= rng[1])
+            cond1 = rng[0] <= orng[1]
+            cond2 = orng[0] <= rng[1]
             # NOTE: We have to use the "==" operator because of SymPy returning
             #       a special boolean type!
             try:
@@ -992,96 +1060,28 @@ class Range(Subset):
 
         return True
 
-    def is_contiguous_subset(self, array: 'dace.data.Array') -> bool:
+    def contiguous_length(self, strides: Sequence[symbolic.SymbolicType]) -> symbolic.SymbolicType | None:
         """
-        Check if this subset represents a contiguous subset of the array descriptor provided.
+        The number of elements of this subset if it addresses one uninterrupted run of memory of an array with the
+        given strides, otherwise ``None`` (see :func:`contiguous_run_length`; steps are taken into account, tiled
+        ranges are never contiguous).
 
-        For a subset to be contiguous:
-        - In Fortran layout: once a dimension is partial, all subsequent dimensions must have length 1
-        - In C layout: same rule applies after reversing dimensions
-
-        Args:
-            array: array descriptor to check against
-
-        Returns:
-            True if the subset addresses one uninterrupted run of memory: the whole array has a
-            packed layout, or -- even on a non-packed (padded) descriptor -- the subset is a 1D
-            slice (at most one dimension has size > 1, and that dimension has stride 1).
+        :param strides: The element strides of the array.
+        :return: The number of elements of the run, or ``None`` if the subset is not (provably) contiguous.
         """
-        # Any step size != 1 -> not contiguous
-        if any(s != 1 for (_, _, s) in self):
-            return False
+        if any((ts == 1) != True for ts in self.tile_sizes):
+            return None
+        return contiguous_run_length(self.size(), [step * stride for (_, _, step), stride in zip(self.ranges, strides)])
 
-        # Special case for 1D subsets.
-        if self.dims() == 1:
-            return (array.strides[0] == 1) == True
+    def is_contiguous_subset(self, array: "dace.data.Array") -> bool:
+        """
+        Check if this subset addresses one uninterrupted run of memory of the array descriptor provided, in any
+        layout (see :meth:`contiguous_length`).
 
-        # Special case for 1D slicing, e.g. `a[idx0, b:e, idx2]`, i.e. there is only one dimensions
-        #  in which the size of the subset is larger than 1 and in all others it is 1. The subset
-        #  is continuous if that dimension has stride 1.
-        is_1d_slice = False
-        for copy_elem, stride in zip(self.size(), array.strides):
-            if (copy_elem == 1) == True:
-                continue
-            if (copy_elem == 0) == True:
-                return False  # Strange case, does it happen?
-            if is_1d_slice:
-                is_1d_slice = False  # There are multiple >1 size dimensions.
-                break
-            if (stride == 1) == False:
-                break  # The >1 size dimension is not associated to stride 1.
-            is_1d_slice = True
-        else:
-            if is_1d_slice:
-                return True
-
-        # Determine array layout and calculate expression lengths accordingly
-        if array.is_packed_fortran_strides():
-            # Fortran layout: first dimension varies fastest
-            expr_lens = [((e + 1) - b) for (b, e, s) in self]
-            shape_dims = array.shape
-        elif array.is_packed_c_strides():
-            # C layout: last dimension varies fastest, so reverse the order
-            expr_lens = list(reversed([((e + 1) - b) for (b, e, s) in self]))
-            shape_dims = list(reversed(array.shape))
-        else:
-            return False
-
-        # Check contiguity: once we find a partial dimension, all remaining must be length 1
-        for i, (expr_len, dim) in enumerate(zip(expr_lens, shape_dims)):
-            # Check if this dimension is partial (less than full shape)
-            if expr_len != dim:
-                # This dimension is partial - all remaining dimensions must be length 1
-                if any(expr_len != 1 for expr_len in expr_lens[i + 1:]):
-                    return False
-                # All remaining dimensions are 1, so this is contiguous
-                return True
-
-        # All dimensions are full size - this is contiguous
-        return True
-
-
-@dace.serialize.serializable
-class Indices(Range):
-    """ A subset of one element representing a single index in an
-        N-dimensional data descriptor. """
-
-    def __init__(self, indices: Sequence[int | str | symbolic.SymbolicType]):
-        warnings.warn("The Indices class is deprecated and will be removed in future versions of DaCe.",
-                      DeprecationWarning)
-        if indices is None:
-            raise TypeError('Expected an array of index expressions: got None')
-        elif isinstance(indices, str):
-            raise TypeError("Expected collection of index expression: got str")
-        elif isinstance(indices, symbolic.SymExpr):
-            raise TypeError("Expected collection of index expression: got SymExpr")
-
-        indices = [symbolic.pystr_to_symbolic(i) for i in indices]
-        super().__init__([(idx, idx, 1) for idx in indices])
-
-    @property
-    def indices(self) -> List[symbolic.SymbolicType]:
-        return [rb for rb, _, _ in self.ranges]
+        :param array: The array descriptor to check against.
+        :return: True if the subset is (provably) contiguous in the array.
+        """
+        return self.contiguous_length(array.strides) is not None
 
 
 class SubsetUnion(Subset):
@@ -1097,11 +1097,11 @@ class SubsetUnion(Subset):
             for subset in subset:
                 if not subset:
                     break
-                if isinstance(subset, (Range, Indices)):
+                if isinstance(subset, Range):
                     self.subset_list.append(subset)
                 else:
                     raise NotImplementedError
-        elif isinstance(subset, (Range, Indices)):
+        elif isinstance(subset, Range):
             self.subset_list = [subset]
 
     def covers(self, other):
@@ -1141,9 +1141,9 @@ class SubsetUnion(Subset):
             return any(s.covers_precise(other) for s in self.subset_list)
 
     def __str__(self):
-        string = ''
+        string = ""
         for subset in self.subset_list:
-            if not string == '':
+            if not string == "":
                 string += " "
             string += subset.__str__()
         return string
@@ -1158,7 +1158,7 @@ class SubsetUnion(Subset):
         try:
             if isinstance(other, SubsetUnion):
                 self.subset_list += other.subset_list
-            elif isinstance(other, Indices) or isinstance(other, Range):
+            elif isinstance(other, Range):
                 self.subset_list.append(other)
             else:
                 raise TypeError
@@ -1166,7 +1166,7 @@ class SubsetUnion(Subset):
             return None
 
     @property
-    def free_symbols(self) -> Set[str]:
+    def free_symbols(self) -> set[str]:
         result = set()
         for subset in self.subset_list:
             result |= subset.free_symbols
@@ -1189,8 +1189,9 @@ class SubsetUnion(Subset):
         return min
 
 
-def _union_special_cases(arb: symbolic.SymbolicType, brb: symbolic.SymbolicType, are: symbolic.SymbolicType,
-                         bre: symbolic.SymbolicType):
+def _union_special_cases(
+    arb: symbolic.SymbolicType, brb: symbolic.SymbolicType, are: symbolic.SymbolicType, bre: symbolic.SymbolicType
+):
     """
     Special cases of subset unions. If case found, returns pair of
     (min,max), otherwise returns None.
@@ -1203,18 +1204,22 @@ def _union_special_cases(arb: symbolic.SymbolicType, brb: symbolic.SymbolicType,
 
 
 def bounding_box_union(subset_a: Subset, subset_b: Subset) -> Range:
-    """ Perform union by creating a bounding-box of two subsets. """
+    """Perform union by creating a bounding-box of two subsets."""
     if subset_a.dims() != subset_b.dims():
-        raise ValueError('Dimension mismatch between %s and %s' % (str(subset_a), str(subset_b)))
+        raise ValueError(f"Dimension mismatch between {str(subset_a)} and {str(subset_b)}")
 
     # Check whether all expressions containing a symbolic value should
     # always be evaluated to positive. If so, union will yield
     # a different result respectively.
-    symbolic_positive = Config.get('optimizer', 'symbolic_positive')
+    symbolic_positive = Config.get("optimizer", "symbolic_positive")
 
     result = []
-    for arb, brb, are, bre in zip(subset_a.min_element_approx(), subset_b.min_element_approx(),
-                                  subset_a.max_element_approx(), subset_b.max_element_approx()):
+    for arb, brb, are, bre in zip(
+        subset_a.min_element_approx(),
+        subset_b.min_element_approx(),
+        subset_a.max_element_approx(),
+        subset_b.max_element_approx(),
+    ):
         # Special case
         spcase = _union_special_cases(arb, brb, are, bre)
         if spcase is not None:
@@ -1254,37 +1259,31 @@ def bounding_box_union(subset_a: Subset, subset_b: Subset) -> Range:
 
 
 def union(subset_a: Subset, subset_b: Subset) -> Subset:
-    """ Compute the union of two Subset objects.
-        If the subsets are not of the same type, degenerates to bounding-box
-        union.
+    """Compute the union of two Subset objects.
+    If the subsets are not of the same type, degenerates to bounding-box
+    union.
 
-        :param subset_a: The first subset.
-        :param subset_b: The second subset.
-        :return: A Subset object whose size is at least the union of the two
-                 inputs. If union failed, returns None.
+    :param subset_a: The first subset.
+    :param subset_b: The second subset.
+    :return: A Subset object whose size is at least the union of the two
+             inputs. If union failed, returns None.
     """
     try:
-
         if subset_a is not None and subset_b is None:
             return subset_a
         elif subset_b is not None and subset_a is None:
             return subset_b
         elif subset_a is None and subset_b is None:
-            raise TypeError('Both subsets cannot be None')
+            raise TypeError("Both subsets cannot be None")
         elif isinstance(subset_a, SubsetUnion) or isinstance(subset_b, SubsetUnion):
             return list_union(subset_a, subset_b)
         elif type(subset_a) != type(subset_b):
-            return bounding_box_union(subset_a, subset_b)
-        elif isinstance(subset_a, Indices):
-            # Two indices. If they are adjacent, returns a range that contains both,
-            # otherwise, returns a bounding box of the two
             return bounding_box_union(subset_a, subset_b)
         elif isinstance(subset_a, Range):
             # TODO(later): More involved Strided-Tiled Range union
             return bounding_box_union(subset_a, subset_b)
         else:
-            warnings.warn('Unrecognized Subset type %s in union, degenerating to'
-                          ' bounding box' % type(subset_a).__name__)
+            warnings.warn(f"Unrecognized Subset type {type(subset_a).__name__} in union, degenerating to bounding box")
             return bounding_box_union(subset_a, subset_b)
     except TypeError:  # cannot determine truth value of Relational
         return None
@@ -1305,7 +1304,7 @@ def list_union(subset_a: Subset, subset_b: Subset) -> Subset:
         elif subset_b is not None and subset_a is None:
             return subset_b
         elif subset_a is None and subset_b is None:
-            raise TypeError('Both subsets cannot be None')
+            raise TypeError("Both subsets cannot be None")
         elif type(subset_a) != type(subset_b):
             if isinstance(subset_b, SubsetUnion):
                 return SubsetUnion(subset_b.subset_list.append(subset_a))
@@ -1320,7 +1319,7 @@ def list_union(subset_a: Subset, subset_b: Subset) -> Subset:
         return None
 
 
-def intersects(subset_a: Subset, subset_b: Subset) -> Union[bool, None]:
+def intersects(subset_a: Subset, subset_b: Subset) -> bool | None:
     """
     Returns True if two subsets intersect, False if they do not, or
     None if the answer cannot be determined.
@@ -1332,10 +1331,6 @@ def intersects(subset_a: Subset, subset_b: Subset) -> Union[bool, None]:
     try:
         if subset_a is None or subset_b is None:
             return False
-        if isinstance(subset_a, Indices):
-            subset_a = Range.from_indices(subset_a)
-        if isinstance(subset_b, Indices):
-            subset_b = Range.from_indices(subset_b)
         if type(subset_a) is type(subset_b):
             return subset_a.intersects(subset_b)
         return None

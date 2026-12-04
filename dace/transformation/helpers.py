@@ -10,8 +10,7 @@ from collections.abc import Iterable
 from networkx import MultiDiGraph
 from ordered_set import OrderedSet
 
-import dace.subsets as subsets
-from dace import data, dtypes, symbolic, typeclass
+from dace import data, dtypes, subsets, symbolic, typeclass
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, utils
@@ -28,7 +27,6 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
 )
-from dace.subsets import Range, Subset, union
 
 
 def nest_sdfg_subgraph(sdfg: SDFG, subgraph: SubgraphView, start: SDFGState | None = None) -> SDFGState:
@@ -45,9 +43,6 @@ def nest_sdfg_subgraph(sdfg: SDFG, subgraph: SubgraphView, start: SDFGState | No
     blocks: list[ControlFlowBlock] = subgraph.nodes()
     return_state = None
     if len(blocks) > 1 or isinstance(blocks[0], AbstractControlFlowRegion):
-        # Avoid cyclic imports
-        from dace.transformation.passes.analysis import loop_analysis
-
         graph: ControlFlowRegion = blocks[0].parent_graph
         if start is not None:
             source_node = start
@@ -70,18 +65,15 @@ def nest_sdfg_subgraph(sdfg: SDFG, subgraph: SubgraphView, start: SDFGState | No
         for b in blocks:
             if isinstance(b, AbstractControlFlowRegion):
                 all_blocks.append(b)
-                for nb in b.all_control_flow_blocks():
-                    all_blocks.append(nb)
-                for e in b.all_interstate_edges():
-                    is_edges.append(e)
+                all_blocks.extend(b.all_control_flow_blocks())
+                is_edges.extend(b.all_interstate_edges())
             else:
                 all_blocks.append(b)
         states: list[SDFGState] = [b for b in all_blocks if isinstance(b, SDFGState)]
         for src in blocks:
             for dst in blocks:
-                for edge in graph.edges_between(src, dst):
-                    is_edges.append(edge)
-        return_blocks: set[ReturnBlock] = set([b for b in all_blocks if isinstance(b, ReturnBlock)])
+                is_edges.extend(graph.edges_between(src, dst))
+        return_blocks: set[ReturnBlock] = {b for b in all_blocks if isinstance(b, ReturnBlock)}
         if len(return_blocks) > 0:
             did_return_inner = "_did_ret_from_nsdfg"
             did_return_inner = sdfg._find_new_name(did_return_inner)
@@ -124,50 +116,6 @@ def nest_sdfg_subgraph(sdfg: SDFG, subgraph: SubgraphView, start: SDFGState | No
                     if s in sdfg.arrays:
                         read_set.add(s)
 
-        # Find NestedSDFG's unique data
-        rw_set = read_set | write_set
-        unique_set = set()
-        for name in rw_set:
-            if not sdfg.arrays[name].transient:
-                continue
-            found = False
-            for state in sdfg.states():
-                if state in blocks:
-                    continue
-                for node in state.nodes():
-                    if isinstance(node, nodes.AccessNode) and node.data == name:
-                        found = True
-                        break
-            if not found:
-                unique_set.add(name)
-
-        # Find NestedSDFG's connectors
-        read_set = {n for n in read_set if n not in unique_set or not sdfg.arrays[n].transient}
-        write_set = {n for n in write_set if n not in unique_set or not sdfg.arrays[n].transient}
-
-        # Find defined subgraph symbols
-        defined_symbols = set()
-        strictly_defined_symbols = set()
-        for e in is_edges:
-            defined_symbols.update(set(e.data.assignments.keys()))
-            for k, v in e.data.assignments.items():
-                try:
-                    if k not in sdfg.symbols and k not in {str(a) for a in symbolic.pystr_to_symbolic(v).args}:
-                        strictly_defined_symbols.add(k)
-                except AttributeError:
-                    # `symbolic.pystr_to_symbolic` may return bool, which doesn't have attribute `args`
-                    pass
-        for b in all_blocks:
-            if isinstance(b, LoopRegion) and b.loop_variable:
-                defined_symbols.add(b.loop_variable)
-                if b.loop_variable not in sdfg.symbols:
-                    if b.init_statement:
-                        init_assignment = loop_analysis.get_init_assignment(b)
-                        if b.loop_variable not in {str(s) for s in symbolic.pystr_to_symbolic(init_assignment).args}:
-                            strictly_defined_symbols.add(b.loop_variable)
-                    else:
-                        strictly_defined_symbols.add(b.loop_variable)
-
         return_state = new_state = graph.add_state("nested_sdfg_parent")
 
         # If there is a return that is being nested in, a conditional return is added right after the new nested SDFG
@@ -186,6 +134,11 @@ def nest_sdfg_subgraph(sdfg: SDFG, subgraph: SubgraphView, start: SDFGState | No
         nsdfg.add_nodes_from([s for s in blocks if s is not source_node])
         for e in subgraph.edges():
             nsdfg.add_edge(e.src, e.dst, e.data)
+        # SDFGs nested in the moved states now have the new SDFG as their parent
+        for state in nsdfg.states():
+            for node in state.nodes():
+                if isinstance(node, nodes.NestedSDFG):
+                    node.sdfg.parent_sdfg = nsdfg
 
         # Annotate any transitions to return blocks in the inner, nested SDFG by first setting the added transient
         # scalar to 1 / true to detect that the inner SDFG returned.
@@ -217,50 +170,59 @@ def nest_sdfg_subgraph(sdfg: SDFG, subgraph: SubgraphView, start: SDFGState | No
 
         graph.remove_nodes_from(blocks)
 
-        # Add NestedSDFG arrays
+        # The blocks are gone, so what ``sdfg`` still uses is used before or after the nested SDFG
+        used_elsewhere = names_used_in(sdfg)
+
+        # Transients used nowhere else move into the nested SDFG; the other containers become its connectors
+        local_data = {n for n in read_set | write_set if sdfg.arrays[n].transient and n not in used_elsewhere}
+        read_set = OrderedSet(sorted(read_set - local_data))
+        write_set = OrderedSet(sorted(write_set - local_data))
         for name in read_set | write_set:
             nsdfg.arrays[name] = copy.deepcopy(sdfg.arrays[name])
             nsdfg.arrays[name].transient = False
-        for name in unique_set:
+        for name in local_data:
             nsdfg.arrays[name] = sdfg.arrays[name]
             del sdfg.arrays[name]
 
-        # If there are symbols (new or not) assigned value in the subgraph, their values will be propagated to the
-        # (outer) SDFG through a symbol-scalar-symbol conversion. This is happening in two parts: (1) inside the nested
-        # SDFG (symbol -> scalar), (2) in the outer SDFG, just after the SDFGState containing the NestedSDFG node
-        # (scalar -> symbol).
-        ndefined_symbols = set()
+        # The symbols the subgraph assigns that are used elsewhere leave the nested SDFG through a
+        # symbol-scalar-symbol conversion: (1) inside the nested SDFG (symbol -> scalar), (2) in the outer SDFG, just
+        # after the SDFGState containing the NestedSDFG node (scalar -> symbol).
+        assigned = {s for e in nsdfg.all_interstate_edges() for s in e.data.assignments}
+        assigned = assigned.union(*(_modified_symbols_in_region(r) for r in nsdfg.all_control_flow_regions()))
+        exported = sorted(assigned & used_elsewhere)
         out_mapping = {}
         out_state = None
-        for e in nsdfg.all_interstate_edges():
-            ndefined_symbols.update(set(e.data.assignments.keys()))
-        for b in all_blocks:
-            if isinstance(b, LoopRegion) and b.loop_variable is not None and b.loop_variable != "" and b.init_statement:
-                ndefined_symbols.add(b.loop_variable)
-        if ndefined_symbols:
+        if exported:
+            types = assigned_symbol_types(new_state, nsdfg)
             out_state = nsdfg.add_state("symbolic_output")
             nsdfg.add_edge(sink_node, out_state, InterstateEdge())
-            for s in ndefined_symbols:
-                if s in nsdfg.symbols:
-                    dtype = nsdfg.symbols[s]
-                else:
-                    dtype = sdfg.symbols[s]
-                name, _ = sdfg.add_scalar(f"__sym_out_{s}", dtype, transient=True, find_new_name=True)
+            for s in exported:
+                dtype = types[s]
+                # The connector connects the two scalars by name, so it must be free in both SDFGs
+                name = sdfg._find_new_name(f"__sym_out_{s}")
+                suffix = 0
+                while nsdfg.is_name_used(name):
+                    name = sdfg._find_new_name(f"__sym_out_{s}_{suffix}")
+                    suffix += 1
+                sdfg.add_scalar(name, dtype, transient=True)
                 out_mapping[s] = name
-                nname, ndesc = nsdfg.add_scalar(f"__sym_out_{s}", dtype, find_new_name=True)
+                nname, ndesc = nsdfg.add_scalar(name, dtype)
                 # Part (1)
                 tasklet = out_state.add_tasklet(f"set_{nname}", {}, {"__out"}, f"__out = {s}")
                 acc = out_state.add_access(nname)
                 out_state.add_edge(tasklet, "__out", acc, None, Memlet.from_array(nname, ndesc))
                 write_set.add(name)
 
-        # Add NestedSDFG node
-        fsymbols = sdfg.symbols.keys() | nsdfg.free_symbols
-        fsymbols.update(defined_symbols)
-        fsymbols = fsymbols - strictly_defined_symbols
-        mapping = {s: s for s in fsymbols}
+        # Add NestedSDFG node. A symbol the subgraph assigns is passed in only if the subgraph reads it first, and is no
+        # longer declared outside if nothing else uses it.
+        incoming = nsdfg.free_symbols
+        mapping = {s: s for s in (sdfg.symbols.keys() - assigned) | incoming}
+        # A symbol the subgraph assigns keeps the type the parent declares; left to inference, ``i = 1`` is int64.
+        for s in sorted(assigned):
+            if s in sdfg.symbols and s not in nsdfg.symbols:
+                nsdfg.add_symbol(s, sdfg.symbols[s])
         cnode = new_state.add_nested_sdfg(nsdfg, read_set, write_set, mapping)
-        for s in strictly_defined_symbols:
+        for s in assigned - used_elsewhere - incoming:
             if s in sdfg.symbols:
                 sdfg.remove_symbol(s)
 
@@ -386,7 +348,7 @@ def nest_sdfg_control_flow(sdfg: SDFG):
 
 
 def nest_state_subgraph(
-    sdfg: SDFG, state: SDFGState, subgraph: SubgraphView, name: str | None = None, full_data: bool = False
+    sdfg: SDFG, state: SDFGState, subgraph: SubgraphView, name: str | None = None
 ) -> nodes.NestedSDFG:
     """Turns a state subgraph into a nested SDFG. Operates in-place.
 
@@ -394,7 +356,6 @@ def nest_state_subgraph(
     :param state: The state containing the subgraph.
     :param subgraph: Subgraph to nest.
     :param name: An optional name for the nested SDFG.
-    :param full_data: If True, nests entire input/output data.
     :return: The nested SDFG node.
     :raise KeyError: Some or all nodes in the subgraph are not located in
                      this state, or the state does not belong to the given
@@ -444,33 +405,24 @@ def nest_state_subgraph(
     inputs: list[MultiConnectorEdge] = []
     outputs: list[MultiConnectorEdge] = []
     for node in snodes:
-        for edge in state.in_edges(node):
-            if edge.src not in snodes:
-                inputs.append(edge)
-        for edge in state.out_edges(node):
-            if edge.dst not in snodes:
-                outputs.append(edge)
+        inputs.extend(edge for edge in state.in_edges(node) if edge.src not in snodes)
+        outputs.extend(edge for edge in state.out_edges(node) if edge.dst not in snodes)
 
     # Collect transients not used outside of subgraph (will be removed of
     # top-level graph)
-    data_in_subgraph = set(n.data for n in subgraph.nodes() if isinstance(n, nodes.AccessNode))
+    data_in_subgraph = {n.data for n in subgraph.nodes() if isinstance(n, nodes.AccessNode)}
     # Find other occurrences in SDFG
-    other_nodes = set(
+    other_nodes = {
         n.data
         for s in sdfg.states()
         for n in s.nodes()
         if isinstance(n, nodes.AccessNode) and n not in subgraph.nodes()
-    )
+    }
     subgraph_transients = set()
-    for data in data_in_subgraph:
-        datadesc = sdfg.arrays[data]
-        if datadesc.transient and data not in other_nodes:
-            subgraph_transients.add(data)
-
-    # All transients of edges between code nodes are also added to nested graph
-    for edge in subgraph.edges():
-        if isinstance(edge.src, nodes.CodeNode) and isinstance(edge.dst, nodes.CodeNode):
-            subgraph_transients.add(edge.data.data)
+    for dname in data_in_subgraph:
+        datadesc = sdfg.arrays[dname]
+        if datadesc.transient and dname not in other_nodes:
+            subgraph_transients.add(dname)
 
     # Collect data used in access nodes within subgraph (will be referenced in
     # full upon nesting)
@@ -482,6 +434,14 @@ def nest_state_subgraph(
                 input_arrays.add(node.data)
             if node.has_writes(state):
                 output_arrays[node.data] = state.in_edges(node)[0].data.wcr
+    # One container, one connector: a container a boundary edge already moves in a direction needs no
+    # full-array interface in that direction, and its boundary connector takes the container's own name
+    # (below). A second interface binds the same outer container twice, and its writebacks are unordered
+    # with the boundary one's.
+    for edge in inputs:
+        input_arrays.discard(edge.data.data)
+    for edge in outputs:
+        output_arrays.pop(edge.data.data, None)
 
     # Create the nested SDFG
     nsdfg = SDFG(name or "nested_" + state.label)
@@ -501,58 +461,40 @@ def nest_state_subgraph(
     # descriptors in nested SDFG
     input_names = {}
     output_names = {}
-    global_subsets: dict[str, tuple[str, Subset]] = {}
+    nested_names: dict[str, str] = {name: name for name in input_arrays | output_arrays.keys()}
     for edge in inputs:
         if edge.data.data is None:  # Skip edges with an empty memlet
             continue
         name = edge.data.data
-        if name not in global_subsets:
+        if name not in nested_names:
             datadesc = copy.deepcopy(sdfg.arrays[edge.data.data])
             datadesc.transient = False
-            if not full_data:
-                datadesc.shape = edge.data.subset.size()
-            new_name = nsdfg.add_datadesc(name, datadesc, find_new_name=True)
-            global_subsets[name] = (new_name, edge.data.subset)
-        else:
-            new_name, subset = global_subsets[name]
-            if not full_data:
-                new_subset = union(subset, edge.data.subset)
-                if new_subset is None:
-                    new_subset = Range.from_array(sdfg.arrays[name])
-                global_subsets[name] = (new_name, new_subset)
-                nsdfg.arrays[new_name].shape = new_subset.size()
+            nested_names[name] = nsdfg.add_datadesc(name, datadesc, find_new_name=True)
+        new_name = nested_names[name]
         input_names[edge] = new_name
     for edge in outputs:
         if edge.data.data is None:  # Skip edges with an empty memlet
             continue
         name = edge.data.data
-        if name not in global_subsets:
+        if name not in nested_names:
             datadesc = copy.deepcopy(sdfg.arrays[edge.data.data])
             datadesc.transient = False
-            if not full_data:
-                datadesc.shape = edge.data.subset.size()
-            new_name = nsdfg.add_datadesc(name, datadesc, find_new_name=True)
-            global_subsets[name] = (new_name, edge.data.subset)
-        else:
-            new_name, subset = global_subsets[name]
-            if not full_data:
-                new_subset = union(subset, edge.data.subset)
-                if new_subset is None:
-                    new_subset = Range.from_array(sdfg.arrays[name])
-                global_subsets[name] = (new_name, new_subset)
-                nsdfg.arrays[new_name].shape = new_subset.size()
+            nested_names[name] = nsdfg.add_datadesc(name, datadesc, find_new_name=True)
+        new_name = nested_names[name]
         output_names[edge] = new_name
     ###################
 
-    # Add scope symbols to the nested SDFG
+    # Add scope symbols to the nested SDFG with their original data types
     symbols_at_top = state.symbols_defined_at(top_scopenode)
-    defined_vars = set(
-        symbolic.pystr_to_symbolic(s) for s in (state.symbols_defined_at(top_scopenode).keys() | sdfg.symbols)
-    )
-    for v in defined_vars:
+    if isinstance(top_scopenode, nodes.EntryNode):
+        symbols_at_top.update(top_scopenode.new_symbols(sdfg, state, symbols_at_top))
+    for v in symbols_at_top.keys() | sdfg.symbols.keys():
+        if v in nsdfg.symbols:
+            continue
         if v in sdfg.symbols:
-            sym = sdfg.symbols[v]
-            nsdfg.add_symbol(v, sym.dtype)
+            nsdfg.add_symbol(v, sdfg.symbols[v].dtype)
+        elif v in symbols_at_top:
+            nsdfg.add_symbol(v, symbols_at_top[v].dtype)
 
     # Add constants to nested SDFG
     for cstname, cstval in sdfg.constants.items():
@@ -574,25 +516,26 @@ def nest_state_subgraph(
             node.sdfg.parent_nsdfg_node = node
 
     # Add access nodes and edges as necessary
-    edges_to_offset = []
+    edges_to_rename = []
     for edge, name in input_names.items():
         node = nstate.add_read(name)
         new_edge = copy.deepcopy(edge.data)
         new_edge.data = name
-        edges_to_offset.append((edge, nstate.add_edge(node, None, edge.dst, edge.dst_conn, new_edge)))
+        edges_to_rename.append(nstate.add_edge(node, None, edge.dst, edge.dst_conn, new_edge))
     for edge, name in output_names.items():
+        # Written from an access node of the connector itself (a map body's last write feeding the exit): that
+        # node already writes the connector, so a ``name -> name`` copy into a second node would be redundant.
+        if isinstance(edge.src, nodes.AccessNode) and edge.src.data == name:
+            continue
         node = nstate.add_write(name)
         new_edge = copy.deepcopy(edge.data)
         new_edge.data = name
-        edges_to_offset.append((edge, nstate.add_edge(edge.src, edge.src_conn, node, None, new_edge)))
+        edges_to_rename.append(nstate.add_edge(edge.src, edge.src_conn, node, None, new_edge))
 
-    # Offset memlet paths inside nested SDFG according to subsets
-    for original_edge, new_edge in edges_to_offset:
+    # Rename memlet paths inside nested SDFG to the nested data names
+    for new_edge in edges_to_rename:
         for edge in nstate.memlet_tree(new_edge):
             edge.data.data = new_edge.data.data
-            if not full_data:
-                edge.data.subset.offset(global_subsets[original_edge.data.data][1], True)
-                edge.data.subset.offset(nsdfg.arrays[edge.data.data].offset, True)
 
     # Add nested SDFG node to the input state
     nested_sdfg = state.add_nested_sdfg(
@@ -612,11 +555,7 @@ def nest_state_subgraph(
         name = input_names[edge]
         if name in reconnected_in:
             continue
-        if full_data:
-            data = Memlet.from_array(edge.data.data, sdfg.arrays[edge.data.data])
-        else:
-            data = copy.deepcopy(edge.data)
-            data.subset = copy.deepcopy(global_subsets[edge.data.data][1])
+        data = Memlet.from_array(edge.data.data, sdfg.arrays[edge.data.data])
         state.add_edge(edge.src, edge.src_conn, nested_sdfg, name, data)
         reconnected_in.add(name)
 
@@ -628,11 +567,7 @@ def nest_state_subgraph(
         name = output_names[edge]
         if name in reconnected_out:
             continue
-        if full_data:
-            data = Memlet.from_array(edge.data.data, sdfg.arrays[edge.data.data])
-        else:
-            data = copy.deepcopy(edge.data)
-            data.subset = copy.deepcopy(global_subsets[edge.data.data][1])
+        data = Memlet.from_array(edge.data.data, sdfg.arrays[edge.data.data])
         data.wcr = edge.data.wcr
         state.add_edge(nested_sdfg, name, edge.dst, edge.dst_conn, data)
         reconnected_out.add(name)
@@ -1054,47 +989,65 @@ def isolate_nested_sdfg(
 
 def _get_internal_subset(
     internal_memlet: Memlet, external_memlet: Memlet, use_src_subset: bool = False, use_dst_subset: bool = False
-) -> subsets.Subset:
-    if internal_memlet.data != external_memlet.data and internal_memlet.other_subset is not None:
-        return internal_memlet.other_subset
+) -> tuple[subsets.Subset, bool]:
+    """
+    Determines the internal memlet's subset to use based on the external memlet and the flags.
+
+    :param internal_memlet: The internal memlet (inside nested SDFG).
+    :param external_memlet: The external memlet before modification.
+    :param use_src_subset: If both sides of the memlet refer to the same array, prefer source subset.
+    :param use_dst_subset: If both sides of the memlet refer to the same array, prefer destination subset.
+    :return: The internal subset to use and a boolean indicating if the ``other_subset`` field was used.
+    """
     if not use_src_subset and not use_dst_subset:
-        return internal_memlet.subset
+        if internal_memlet.data != external_memlet.data and internal_memlet.other_subset is not None:
+            return internal_memlet.other_subset, True
+        return internal_memlet.subset, False
     if use_src_subset and use_dst_subset:
         raise ValueError("Source and destination subsets cannot be specified at the same time")
     if use_src_subset and internal_memlet.src_subset is not None:
-        return internal_memlet.src_subset
+        return internal_memlet.src_subset, not internal_memlet._is_data_src
     if use_dst_subset and internal_memlet.dst_subset is not None:
-        return internal_memlet.dst_subset
-    return internal_memlet.subset
+        return internal_memlet.dst_subset, internal_memlet._is_data_src
+    return internal_memlet.subset, False
 
 
 def unsqueeze_memlet(
     internal_memlet: Memlet,
     external_memlet: Memlet,
-    preserve_minima: bool = False,
     use_src_subset: bool = False,
     use_dst_subset: bool = False,
     internal_offset: tuple[int] = None,
     external_offset: tuple[int] = None,
-) -> Memlet:
-    """Unsqueezes and offsets a memlet, as per the semantics of nested
-    SDFGs.
+    return_dims: bool = False,
+) -> Memlet | list[int]:
+    """Unsqueezes and offsets a memlet, as per the semantics of nested SDFGs.
+    Generally, this function is the inverse of the array narrowing rules found in languages such as Python
+    (specifically in frameworks such as NumPy or PyTorch) and FORTRAN.
 
     :param internal_memlet: The internal memlet (inside nested SDFG) before modification.
     :param external_memlet: The external memlet before modification.
-    :param preserve_minima: Do not change the subset's minimum elements.
     :param use_src_subset: If both sides of the memlet refer to same array, prefer source subset.
     :param use_dst_subset: If both sides of the memlet refer to same array, prefer destination subset.
     :param internal_offset: The internal memlet's data descriptor offset.
     :param external_offset: The external memlet's data descriptor offset.
-    :return: Offset Memlet to set on the resulting graph.
+    :param return_dims: If ``True``, returns the dimensions that were detected as squeezed.
+    :return: Offset Memlet to set on the resulting graph, or a list of squeezed dimensions if ``return_dims`` is
+             ``True``.
     """
-    internal_subset = _get_internal_subset(internal_memlet, external_memlet, use_src_subset, use_dst_subset)
+    # We always use external_memlet's subset as the base.
+    # We either modify the internal memlet's subset or other_subset. Find out which one to use.
+    internal_subset, used_other_subset = _get_internal_subset(
+        internal_memlet, external_memlet, use_src_subset, use_dst_subset
+    )
     internal_offset = internal_offset or [0] * len(internal_subset)
     external_offset = external_offset or [0] * len(external_memlet.subset)
     internal_subset = internal_subset.offset_new(internal_offset, False)
     result = Memlet.from_memlet(internal_memlet)
+    if used_other_subset:
+        result.other_subset = result.subset
     result.subset = internal_subset
+    to_unsqueeze = []
 
     shape = external_memlet.subset.size()
     if len(internal_subset) < len(external_memlet.subset):
@@ -1130,8 +1083,8 @@ def unsqueeze_memlet(
         if len(result.subset) != len(external_memlet.subset):
             raise ValueError(
                 "Unexpected extra dimensions in internal memlet "
-                "while un-squeezing memlet.\nExternal memlet: %s\n"
-                "Internal memlet: %s" % (external_memlet, internal_memlet)
+                f"while un-squeezing memlet.\nExternal memlet: {external_memlet}\n"
+                f"Internal memlet: {internal_memlet}"
             )
         internal_offset = [internal_offset[idx] for idx in range(len(internal_offset)) if idx in remaining]
 
@@ -1139,34 +1092,15 @@ def unsqueeze_memlet(
     result.subset.offset(external_subset, False)
     result.subset.offset(external_offset, True)
 
-    if preserve_minima:
-        if len(result.subset) != len(external_memlet.subset):
-            raise ValueError(
-                "Memlet specifies reshape that cannot be un-squeezed.\n"
-                "External memlet: %s\nInternal memlet: %s" % (external_memlet, internal_memlet)
-            )
-        original_minima = external_memlet.subset.min_element()
-        for i in set(range(len(original_minima))):
-            rb, re, rs = result.subset.ranges[i]
-            result.subset.ranges[i] = (original_minima[i], re, rs)
-    # TODO: Offset rest of memlet according to other_subset
-    if external_memlet.other_subset is not None:
-        raise NotImplementedError
+    result.data = external_memlet.data
+    if use_src_subset:
+        result._is_data_src = True
+    elif use_dst_subset:
+        result._is_data_src = False
 
-    # Actual result preserves 'other subset' and placement of subsets in memlet
-    actual_result = Memlet.from_memlet(internal_memlet)
-    actual_result.data = external_memlet.data
-    if actual_result.other_subset:
-        if internal_memlet.data == external_memlet.data:
-            actual_result.subset = result.subset
-        else:
-            actual_result.other_subset = actual_result.subset
-            actual_result.subset = result.subset
-            actual_result._is_data_src = not actual_result._is_data_src
-    else:
-        actual_result.subset = result.subset
-
-    return actual_result
+    if return_dims:
+        return to_unsqueeze
+    return result
 
 
 def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> ScopeSubgraphView:
@@ -1332,7 +1266,7 @@ def find_contiguous_subsets(subset_list: list[subsets.Subset], dim: int = None) 
     :return: A list of contiguous subsets.
     """
     # Currently O(n^3) worst case. TODO: improve
-    subset_set = set(subsets.Range.from_indices(s) if isinstance(s, subsets.Indices) else s for s in subset_list)
+    subset_set = set(subset_list)
     while True:
         for sa, sb in itertools.product(subset_set, subset_set):
             if sa is sb:
@@ -1596,7 +1530,10 @@ def gpu_map_has_explicit_dyn_threadblocks(state: SDFGState, entry: nodes.EntryNo
 
 
 def reconnect_edge_through_map(
-    state: SDFGState, edge: graph.MultiConnectorEdge[Memlet], new_node: nodes.EntryNode | nodes.ExitNode, keep_src: bool
+    state: SDFGState,
+    edge: graph.MultiConnectorEdge[Memlet],
+    new_node: nodes.EntryNode | nodes.ExitNode,
+    keep_src: bool,
 ) -> tuple[graph.MultiConnectorEdge[Memlet], graph.MultiConnectorEdge[Memlet]]:
     """
     Reconnects an edge through a map scope, removes old edge, and returns the
@@ -1711,23 +1648,6 @@ def redirect_edge(
         new_src or edge.src, new_src_conn or edge.src_conn, new_dst or edge.dst, new_dst_conn or edge.dst_conn, memlet
     )
     return new_edge
-
-
-def replace_code_to_code_edges(sdfg: SDFG):
-    """
-    Adds access nodes between all code->code edges in each state.
-
-    :param sdfg: The SDFG to process.
-    """
-    for state in sdfg.states():
-        for edge in state.edges():
-            if not isinstance(edge.src, nodes.CodeNode) or not isinstance(edge.dst, nodes.CodeNode):
-                continue
-            # Add access nodes
-            aname = state.add_access(edge.data.data)
-            state.add_edge(edge.src, edge.src_conn, aname, None, edge.data)
-            state.add_edge(aname, None, edge.dst, edge.dst_conn, copy.deepcopy(edge.data))
-            state.remove_edge(edge)
 
 
 def make_map_internal_write_external(
@@ -2172,10 +2092,9 @@ def _change_member_types(descriptor: data.Array, from_type: typeclass, to_type: 
     for member_descriptor in descriptor.members.values():
         if _is_structure(member_descriptor):
             swaps_count = _change_structure_type(member_descriptor, from_type, to_type, swaps_count)
-        else:
-            if member_descriptor.dtype == from_type:
-                member_descriptor.dtype = to_type
-                swaps_count += 1
+        elif member_descriptor.dtype == from_type:
+            member_descriptor.dtype = to_type
+            swaps_count += 1
     return swaps_count
 
 

@@ -2,15 +2,12 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 
 import numpy as np
-
 import scipy
 
 import dace
-from dace.memlet import Memlet
-
-import dace.libraries.blas as blas
-
+from dace.libraries import blas
 from dace.libraries.standard.memory import aligned_ndarray
+from dace.memlet import Memlet
 
 
 def run_test(configs, target):
@@ -18,7 +15,6 @@ def run_test(configs, target):
     n = int(1 << 13)
 
     for i, config in enumerate(configs):
-
         a, veclen, dtype = config
 
         x = aligned_ndarray(np.random.uniform(0, 100, n).astype(dtype.type), alignment=256)
@@ -32,8 +28,7 @@ def run_test(configs, target):
         sdfg = pure_graph(veclen, dtype, "pure", i)
         program = sdfg.compile()
 
-        with dace.config.set_temporary('compiler', 'allow_view_arguments', value=True):
-
+        with dace.config.set_temporary("compiler", "allow_view_arguments", value=True):
             program(x=x, y=y, a=a, n=np.int32(n))
             ref_norm = np.linalg.norm(y - ref_result) / n
 
@@ -85,5 +80,11 @@ def test_pure():
     run_test(configs, "pure")
 
 
+def test_a_zero_scale_stays_zero():
+    """``a=0`` is a value, not a request for the default symbol ``a``."""
+    assert blas.Axpy("axpy", a=0).a == 0
+
+
 if __name__ == "__main__":
     test_pure()
+    test_a_zero_scale_stays_zero()

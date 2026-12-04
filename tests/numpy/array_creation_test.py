@@ -1,9 +1,9 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
-import dace
-from dace.frontend.python.common import DaceSyntaxError
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
-from common import compare_numpy_output
 import pytest
+from common import compare_numpy_output
+
+import dace
 
 # M = dace.symbol('M')
 # N = dace.symbol('N')
@@ -19,8 +19,8 @@ def empty():
 
 def test_empty():
     out = empty()
-    assert (list(out.shape) == [M, N])
-    assert (out.dtype == np.uint32)
+    assert list(out.shape) == [M, N]
+    assert out.dtype == np.uint32
 
 
 @dace.program
@@ -31,8 +31,8 @@ def empty_like1(A: dace.complex64[N, M, 2]):
 def test_empty_like1():
     A = np.ndarray([N, M, 2], dtype=np.complex64)
     out = empty_like1(A)
-    assert (list(out.shape) == [N, M, 2])
-    assert (out.dtype == np.complex64)
+    assert list(out.shape) == [N, M, 2]
+    assert out.dtype == np.complex64
 
 
 @dace.program
@@ -43,8 +43,8 @@ def empty_like2(A: dace.complex64[N, M, 2]):
 def test_empty_like2():
     A = np.ndarray([N, M, 2], dtype=np.complex64)
     out = empty_like2(A)
-    assert (list(out.shape) == [2, N, N])
-    assert (out.dtype == np.complex64)
+    assert list(out.shape) == [2, N, N]
+    assert out.dtype == np.complex64
 
 
 @dace.program
@@ -55,8 +55,8 @@ def empty_like3(A: dace.complex64[N, M, 2]):
 def test_empty_like3():
     A = np.ndarray([N, M, 2], dtype=np.complex64)
     out = empty_like3(A)
-    assert (list(out.shape) == [N, M, 2])
-    assert (out.dtype == np.uint8)
+    assert list(out.shape) == [N, M, 2]
+    assert out.dtype == np.uint8
 
 
 @compare_numpy_output()
@@ -238,7 +238,7 @@ def program_strides_3():
     return A
 
 
-@pytest.mark.skip(reason='Temporarily skipping due to a sporadic issue on CI')
+@pytest.mark.skip(reason="Temporarily skipping due to a sporadic issue on CI")
 def test_strides_3():
     A = program_strides_3()
     assert A.strides == (8, 16)
@@ -246,39 +246,38 @@ def test_strides_3():
 
 
 def test_zeros_symbolic_size_scalar():
-    K = dace.symbol('K')
+    K = dace.symbol("K")
 
     @dace.program
     def zeros_symbolic_size():
         return np.zeros((K), dtype=np.uint32)
 
     out = zeros_symbolic_size(K=10)
-    assert (list(out.shape) == [10])
-    assert (out.dtype == np.uint32)
+    assert list(out.shape) == [10]
+    assert out.dtype == np.uint32
 
 
 def test_ones_scalar_size_scalar():
+    """A size held in a scalar is read into a symbol, so it can be used as an extent."""
 
     @dace.program
     def ones_scalar_size(k: dace.int32):
         a = np.ones(k, dtype=np.uint32)
         return np.sum(a)
 
-    with pytest.raises(DaceSyntaxError):
-        out = ones_scalar_size(20)
-        assert out == 20
+    out = ones_scalar_size(20)
+    assert out[0] == 20
 
 
 def test_ones_scalar_size():
 
     @dace.program
-    def ones_scalar_size(k: dace.int32):
+    def ones_scalar_size_2d(k: dace.int32):
         a = np.ones((k, k), dtype=np.uint32)
         return np.sum(a)
 
-    with pytest.raises(DaceSyntaxError):
-        out = ones_scalar_size(20)
-        assert out == 20 * 20
+    out = ones_scalar_size_2d(20)
+    assert out[0] == 20 * 20
 
 
 if __name__ == "__main__":
