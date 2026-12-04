@@ -3,6 +3,7 @@
 
 import ast
 import functools
+import operator
 import platform
 import warnings
 from collections.abc import Callable
@@ -33,7 +34,7 @@ from dace.sdfg import SDFG, SDFGState, dealias, devicelevel_block_size, graph, p
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import SymbolResolver
 from dace.sdfg.utils import data_in_edges, data_out_edges, get_last_view_node
-from dace.symbolic import issymbolic, simplify, symstr
+from dace.symbolic import SymbolicType, issymbolic, simplify, symstr
 from dace.transformation import transformation as pm
 
 #: Output storage locations a GPU device reduction (a CUB ``DeviceReduce`` launch or a device-map
@@ -115,6 +116,12 @@ class ExpandReducePure(pm.ExpandTransformation):
         if any(sdfg.arrays[name].storage in GPU_RESIDENT_STORAGES for name in operands):
             return dtypes.ScheduleType.GPU_Device, dtypes.ScheduleType.Sequential
         return default
+
+    @staticmethod
+    def row_major(shape: list[SymbolicType | int], strides: list[SymbolicType | int]) -> bool:
+        """Whether ``strides`` lay ``shape`` out as one row-major block: each axis steps over the whole of the next
+        one, so element ``k`` of the flattened block sits at ``k * strides[-1]``."""
+        return all(simplify(strides[i] - strides[i + 1] * shape[i + 1]) == 0 for i in range(len(shape) - 1))
 
     #: Upper bound on the blocks of a whole-array device reduction: about seven per compute unit of
     #: an MI300X (304) and fifteen per SM of an H100 (132), enough to keep the loads in flight.
@@ -198,13 +205,19 @@ class ExpandReducePure(pm.ExpandTransformation):
 
         # Kept-dim stride = ARRAY stride × input subset STEP → strided input (a[0:2N:2])
         # indexes right elements; subset begin folded into _in ptr by caller. Step-1 unchanged.
-        nsdfg.add_array(
-            "_in",
-            insubset.size(),
-            input_data.dtype,
-            strides=[input_data.strides[orig] * insubset[j][2] for j, orig in enumerate(isqdim)],
-            storage=input_data.storage,
+        in_shape = insubset.size()
+        in_strides = [input_data.strides[orig] * insubset[j][2] for j, orig in enumerate(isqdim)]
+        # A whole reduction over several axes of a row-major block is the one-axis case over its elements: seen
+        # flat, it takes the bounded grid-stride launch below instead of one block (and one atomic) per 128 elements.
+        flat = (
+            len(axes) > 1
+            and len(axes) == len(in_shape)
+            and outer_schedule == dtypes.ScheduleType.GPU_Device
+            and ExpandReducePure.row_major(in_shape, in_strides)
         )
+        if flat:
+            in_shape, in_strides = [functools.reduce(operator.mul, in_shape)], [in_strides[-1]]
+        nsdfg.add_array("_in", in_shape, input_data.dtype, strides=in_strides, storage=input_data.storage)
 
         nsdfg.add_array(
             "_out",
@@ -276,6 +289,11 @@ class ExpandReducePure(pm.ExpandTransformation):
             outm = dace.Memlet.simple("_out", "0", wcr_str=node.wcr)
             inmm = dace.Memlet.simple("_in", ",".join([iname(i) for i in range(len(axes))]))
 
+        if flat:
+            ExpandReducePure.add_grid_stride_reduction(
+                nstate, iname(0), in_shape[0], dace.Memlet.simple("_in", iname(0)), outm, suffix
+            )
+            return nsdfg
         if ome is None and len(axes) == 1 and outer_schedule == dtypes.ScheduleType.GPU_Device:
             ExpandReducePure.add_grid_stride_reduction(
                 nstate, iname(0), insubset.size()[isqdim.index(axes[0])], inmm, outm, suffix
