@@ -65,8 +65,11 @@ def test_a_gramian_of_one_operand_is_symmetric():
 
 
 def test_a_gramian_too_large_to_split_is_still_symmetric():
-    """A 130 x 130 ``X.T @ X`` is past the split limit: one syrk slice, still mirrored into an exact symmetric C."""
+    """A 130 x 130 ``X.T @ X`` is past the split limit: the team computes it in tiles (one syrk ran on one core:
+    covariance 10x numba), still mirrored into an exact symmetric C."""
     sdfg = gemm_sdfg("planned_gram_large", dace.float64, True, 0.0, True)
+    code = sdfg.generate_code()[0].clean_code
+    assert code.count("dace_blas_team_grid(") == 2, "the single-slice Gramian must be split over the team"
     rng = np.random.default_rng(2)
     a = rng.random((600, 130))
     c = np.zeros((130, 130))
