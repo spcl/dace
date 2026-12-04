@@ -19,6 +19,7 @@ from collections.abc import Sequence
 
 import numpy as np
 from dace.frontend.python.replacements.array_creation_dace import promote_size_scalars_in_shape
+from dace.libraries.standard.nodes import Broadcast
 
 
 @oprepo.replaces("dace.roll")
@@ -747,7 +748,6 @@ def tile(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, reps) -> st
     (``a a b b``); both are one ``Broadcast`` plus a reshape, differing only in which side of the
     source axis the new one is inserted.
     """
-    from dace.libraries.standard.nodes import Broadcast  # Avoid import loop
 
     desc = sdfg.arrays[arr]
     if isinstance(reps, (list, tuple)):
@@ -778,7 +778,6 @@ def repeat(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, repeats: 
     data-dependent, which no static descriptor can carry, so it is refused rather than lowered to a
     callback that only appears to work.
     """
-    from dace.libraries.standard.nodes import Broadcast  # Avoid import loop
 
     if isinstance(arr, (list, tuple)) and len(arr) == 1:
         arr = arr[0]

@@ -19,6 +19,8 @@ import numpy as np
 import sympy
 from dace.frontend.python.replacements.operators import result_type
 from dace.frontend.python.replacements.ufunc import implement_ufunc_outer, implement_ufunc
+from dace.frontend.python.replacements.array_manipulation import flat, reshape
+from dace.libraries.linalg import Cholesky, TriangularSolve, LU, LUSolve, Eigh
 
 
 def check_batched_matmul_support(visitor: ProgramVisitor, shape_a: Sequence, shape_b: Sequence) -> None:
@@ -330,8 +332,6 @@ def add_cholesky(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, inp_op: str, 
         raise ValueError(f"cholesky needs at least a 2-dimensional array, not {len(inp_arr.shape)}-dimensional")
     out_name, _ = pv.add_temp_transient(inp_arr.shape, inp_arr.dtype, storage=inp_arr.storage)
 
-    from dace.libraries.linalg import Cholesky
-
     node = Cholesky("cholesky", lower=bool(lower))
     batch = inp_arr.shape[:-2]
     index = [f"__cholesky_i{d}" for d in range(len(batch))]
@@ -407,8 +407,6 @@ def add_triangular_solve(
         raise ValueError(f"solve_triangular takes a matrix and a vector or matrix, not {a_arr.shape} and {b_arr.shape}")
     out_name, out_arr = pv.add_temp_transient(b_arr.shape, b_arr.dtype, storage=b_arr.storage)
 
-    from dace.libraries.linalg import TriangularSolve
-
     node = TriangularSolve("solve_triangular", lower=bool(lower), trans=trans, unit_diagonal=bool(unit_diagonal))
     state.add_edge(state.add_read(a), None, node, "_a", Memlet.from_array(a, a_arr))
     state.add_edge(state.add_read(b), None, node, "_b", Memlet.from_array(b, b_arr))
@@ -475,8 +473,6 @@ def scipy_lu_factor(
     count = rows if symbolic.equal(rows, columns) else sympy.Min(rows, columns)
     piv_name, piv_arr = pv.add_temp_transient([count], dace.int32, storage=a_arr.storage)
 
-    from dace.libraries.linalg import LU
-
     node = LU("lu_factor")
     state.add_edge(state.add_read(a), None, node, "_a", Memlet.from_array(a, a_arr))
     state.add_edge(node, "_lu", state.add_write(lu_name), None, Memlet.from_array(lu_name, lu_arr))
@@ -508,8 +504,6 @@ def scipy_lu_solve(
     b_arr = sdfg.arrays[b]
     out_name, out_arr = pv.add_temp_transient(b_arr.shape, b_arr.dtype, storage=b_arr.storage)
 
-    from dace.libraries.linalg import LUSolve
-
     node = LUSolve("lu_solve", trans)
     for name, conn in ((lu, "_lu"), (piv, "_piv"), (b, "_b")):
         state.add_edge(state.add_read(name), None, node, conn, Memlet.from_array(name, sdfg.arrays[name]))
@@ -533,8 +527,6 @@ def add_eigh(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, inp_op: str, uplo
         raise ValueError(f"eigh needs at least a 2-dimensional array, not {len(inp_arr.shape)}-dimensional")
     w_name, _ = pv.add_temp_transient(inp_arr.shape[:-1], complex_to_scalar(inp_arr.dtype), storage=inp_arr.storage)
     v_name, _ = pv.add_temp_transient(inp_arr.shape, inp_arr.dtype, storage=inp_arr.storage)
-
-    from dace.libraries.linalg import Eigh
 
     node = Eigh("eigh", lower=uplo == "L")
     batch = inp_arr.shape[:-2]
@@ -690,7 +682,6 @@ def outer(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, op_a: str, op_b: str
     That is exactly the ``outer`` method of the ``multiply`` ufunc, which already lowers to a pair
     of nested maps around an elementwise product, so this is the flattening plus a delegation.
     """
-    from dace.frontend.python.replacements.array_manipulation import flat  # Avoid import loop
 
     if out is not None:
         raise ValueError("numpy.outer(out=...) is not supported; assign the result instead")
@@ -743,7 +734,6 @@ def kron(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, op_a: str, op_b: str)
     NumPy right-aligns operands of unequal rank by PREPENDING length-1 modes, reproduced here by a
     reshape (which keeps every existing mode, unlike a squeeze).
     """
-    from dace.frontend.python.replacements.array_manipulation import reshape  # Avoid import loop
 
     for op in (op_a, op_b):
         if not isinstance(op, str) or op not in sdfg.arrays:

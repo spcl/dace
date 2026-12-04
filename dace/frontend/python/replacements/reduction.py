@@ -19,6 +19,8 @@ from typing import Any
 from collections.abc import Callable
 from dace.frontend.python.replacements.misc import elementwise
 from dace.frontend.python.replacements.ufunc import implement_ufunc_reduce, method_reduce_kwargs
+from dace.frontend.python.replacements.array_manipulation import reshape
+from dace.libraries.standard.nodes.scan import Scan, ScanOp
 
 
 @oprepo.replaces("dace.reduce")
@@ -172,7 +174,6 @@ def _var(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, dd
     The one-pass ``E[x^2] - E[x]^2`` form is one reduction cheaper and loses every significant
     digit once the mean dominates the spread, which is the regime a normalization kernel runs in.
     """
-    from dace.frontend.python.replacements.array_manipulation import reshape  # Avoid import loop
     from dace.frontend.python.replacements.operators import _array_array_binop  # Avoid import loop
 
     nest = NestedCall(pv, sdfg, state)
@@ -564,7 +565,6 @@ def cumulative(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis, d
     of the trailing axes: each trailing index is its own chain, so an inner-axis scan needs no
     transpose.
     """
-    from dace.libraries.standard.nodes.scan import Scan  # Avoid import loop
 
     if not isinstance(a, str) or a not in sdfg.arrays:
         raise SyntaxError(f"{funcname} expects an array operand, got {a}")
@@ -635,7 +635,6 @@ def cumulative(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis, d
 @oprepo.replaces("numpy.cumsum")
 @oprepo.replaces("numpy.cumulative_sum")
 def _cumsum(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, dtype=None, out=None):
-    from dace.libraries.standard.nodes.scan import ScanOp  # Avoid import loop
 
     if out is not None:
         raise NotImplementedError("numpy.cumsum(out=...) is not supported; assign the result instead")
@@ -646,7 +645,6 @@ def _cumsum(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None,
 @oprepo.replaces("numpy.cumprod")
 @oprepo.replaces("numpy.cumulative_prod")
 def _cumprod(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, dtype=None, out=None):
-    from dace.libraries.standard.nodes.scan import ScanOp  # Avoid import loop
 
     if out is not None:
         raise NotImplementedError("numpy.cumprod(out=...) is not supported; assign the result instead")
