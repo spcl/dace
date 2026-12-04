@@ -1961,8 +1961,9 @@ def synchronize_streams(sdfg, cfg, dfg, state_id, node, scope_exit, callsite_str
     # Stream synchronization
 
     # Synchronize end of kernel with output data (multiple kernels
-    # lead to same data node)
-    if max_streams >= 0 and hasattr(node, "_cuda_stream"):
+    # lead to same data node). A scope inside a kernel (a sequential loop writing a register array) is device code,
+    # where no host stream call compiles.
+    if max_streams >= 0 and hasattr(node, "_cuda_stream") and not is_devicelevel_gpu(sdfg, dfg, scope_exit):
         backend = common.get_gpu_backend()
 
         synced_host = False
