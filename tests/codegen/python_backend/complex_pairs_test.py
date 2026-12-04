@@ -406,6 +406,52 @@ def test_a_complex_by_real_matmul_runs_as_one_real_product_per_part():
     np.testing.assert_allclose(c.get(), a @ b, rtol=1e-10)
 
 
+@dace.program
+def batched_complex_product(a: dace.complex128[N, N, N], b: dace.complex128[N, N], c: dace.complex128[N, N, N]):
+    c[:] = a @ b
+
+
+# Reproducer (qe_vexx_k): "'einsum_gemm' is no product of two matrices" left the SDFG complex
+@pytest.mark.gpu
+@pytest.mark.tile
+@pytest.mark.triton
+def test_a_batched_complex_matmul_runs_as_an_array_call_over_the_pairs():
+    import cupy
+
+    n = 3
+    a, b = random_complex((n, n, n), np.complex128, 11), random_complex((n, n), np.complex128, 12)
+    c = cupy.zeros((n, n, n), np.complex128)
+
+    sdfg = triton_program(batched_complex_product)
+    assert not [n for n, p in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.LibraryNode)]
+    run_triton(sdfg, a=cupy.asarray(a), b=cupy.asarray(b), c=c, N=n)
+
+    np.testing.assert_allclose(c.get(), a @ b, rtol=1e-10)
+
+
+@dace.program
+def complex_axes_permuted(a: dace.complex128[N, N, N], c: dace.complex128[N, N, N]):
+    c[:] = np.transpose(a, (2, 0, 1))
+
+
+# Reproducer (qe_vexx_k): "the library node TensorTranspose 'einsum_transpose' on complex data" left it complex
+@pytest.mark.gpu
+@pytest.mark.tile
+@pytest.mark.triton
+def test_a_complex_tensor_transpose_runs_as_an_array_call_over_the_pairs():
+    import cupy
+
+    n = 3
+    a = random_complex((n, n, n), np.complex128, 13)
+    c = cupy.zeros((n, n, n), np.complex128)
+
+    sdfg = triton_program(complex_axes_permuted)
+    assert all(desc.dtype is dace.float64 for desc in sdfg.arrays.values())
+    run_triton(sdfg, a=cupy.asarray(a), c=c, N=n)
+
+    np.testing.assert_allclose(c.get(), np.transpose(a, (2, 0, 1)), rtol=1e-12)
+
+
 def guarded_by_a_complex_magnitude() -> dace.SDFG:
     """``out = 2 * a`` if ``abs(a[0]) > 1``, else ``a``: the condition reads a complex element."""
     sdfg = dace.SDFG("guarded_by_a_complex_magnitude")
@@ -513,6 +559,8 @@ if __name__ == "__main__":
     test_a_nested_complex_scalar_bound_to_a_one_element_array_pairs_to_the_same_shape()
     test_linear_algebra_on_complex_data_runs_as_array_calls_over_the_pairs()
     test_a_complex_by_real_matmul_runs_as_one_real_product_per_part()
+    test_a_batched_complex_matmul_runs_as_an_array_call_over_the_pairs()
+    test_a_complex_tensor_transpose_runs_as_an_array_call_over_the_pairs()
     test_interstate_code_reads_a_complex_element_by_its_components(0.5)
     test_interstate_code_reads_a_complex_element_by_its_components(2.0)
     test_a_one_element_complex_array_splits_into_two_scalars()

@@ -33,6 +33,7 @@ from dace.libraries.linalg.nodes.lu import LU, LUSolve
 from dace.libraries.linalg.nodes.solve import Solve
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
+from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
 from dace.ordered import OrderedSet
@@ -48,7 +49,21 @@ COMPONENT_TYPES = {dtypes.complex64: dtypes.float32, dtypes.complex128: dtypes.f
 
 #: Library nodes the Python backend runs as array calls over the caller's complex buffers. They expand to host tasklets
 #: that view the pair containers as complex arrays, before the containers change.
-HOSTED_NODES = (FFT, IFFT, Eigh, Reduce, Transpose, Einsum, Cholesky, Inv, Solve, TriangularSolve, LU, LUSolve)
+HOSTED_NODES = (
+    FFT,
+    IFFT,
+    Eigh,
+    Reduce,
+    Transpose,
+    TensorTranspose,
+    Einsum,
+    Cholesky,
+    Inv,
+    Solve,
+    TriangularSolve,
+    LU,
+    LUSolve,
+)
 
 CONJUGATES = frozenset({"conj", "conjugate", "np.conj", "np.conjugate", "numpy.conj", "numpy.conjugate"})
 REALS = frozenset({"real", "np.real", "numpy.real"})
@@ -410,6 +425,9 @@ def plan_state(sdfg: SDFG, state: SDFGState, names: OrderedSet, result: Plan) ->
         touched = [e for e in state.all_edges(node) if e.data.data in names]
         if isinstance(node, nodes.Tasklet) and touched:
             result.tasklets.append((node, state, *plan_tasklet(node, state, names)))
+        elif isinstance(node, MatMul) and touched and not is_matrix_product(state, node):
+            # A batched product (qe_vexx_k's einsum) runs as one array call over the pairs
+            result.hosted.append((node, state))
         elif isinstance(node, (MatMul, Gemm)) and touched:
             plan_product(sdfg, node, state, names)
             result.products.append((node, state))
@@ -450,6 +468,12 @@ def plan_tasklet(
             parts[conn] = (fresh_connector(f"{conn}_re", taken), fresh_connector(f"{conn}_im", taken))
     code = TaskletRewrite(inputs, windows, outputs, reals).rewrite(node.code.as_string)
     return code, windows, inputs, outputs
+
+
+def is_matrix_product(state: SDFGState, node: nodes.LibraryNode) -> bool:
+    """Whether every operand of the product ``node`` is a matrix."""
+    edges = [e for e in state.all_edges(node) if not e.data.is_empty()]
+    return all(len([s for s in e.data.subset.size() if s != 1]) == 2 for e in edges)
 
 
 def plan_product(sdfg: SDFG, node: nodes.LibraryNode, state: SDFGState, names: OrderedSet) -> None:
@@ -673,6 +697,12 @@ def lower_product(state: SDFGState, node: nodes.LibraryNode, names: OrderedSet) 
 def expand_hosted(node: nodes.LibraryNode, state: SDFGState, names: OrderedSet) -> None:
     """Expand ``node`` to its Python tasklet, which views its connectors on complex containers as complex arrays; run
     before the descriptors and memlets change."""
+    if isinstance(node, MatMul):
+        # A matrix product has no array call of its own: it specializes to the batched product, which has one
+        before = OrderedSet(state.nodes())
+        node.implementation = "specialize"
+        node.expand(state)
+        (node,) = [n for n in state.nodes() if n not in before]
     node.implementation = python_expansions.IMPLEMENTATION
     node.expand(state, pairs=names)
 
