@@ -22,6 +22,7 @@ from dace.sdfg import graph as dgraph
 from dace.sdfg import nodes as nd
 from dace.sdfg import state as dstate
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.analysis import loop_analysis
 
 #: Global that the generated ``symbolic_execution`` source reads its pre-built symbols from, so
 #: minting happens here -- where the dtypes are known -- instead of inside an exec'd string.
@@ -884,67 +885,39 @@ class SympyCleaner(ast.NodeTransformer):
 
 
 def extract_loop_region_info(loop: LoopRegion) -> tuple[str, str]:
-    """
-    Use regular expression matching to extract the start and end of the loop region.
-    We only treat regular for-loops with incrementation and decrementation updates.
-    """
+    """Extract the start and exclusive end expressions of a regular for-loop region.
 
-    # Extract the loop iterator
-    it = loop.loop_variable
+    Uses symbolic loop analysis so inclusive bounds (``<=``, ``>=``) and function calls
+    in bounds (e.g. ``max(0, s)``, ``floor(N / 2)``) are preserved accurately.
 
-    # Extract the end of the loop from the conditional statement
-    conditional = loop.loop_condition.as_string
+    :param loop: The loop region to analyze.
+    :return: ``(start, end)`` strings where ``end`` is exclusive (last iterate ``+ 1``
+             for increasing loops, ``- 1`` for decreasing loops).
+    :raises AutoDiffException: If the loop bounds cannot be extracted.
+    """
+    if loop.loop_condition is None:
+        raise AutoDiffException(f"Loop region '{loop.label}' has no loop condition")
+    if loop.init_statement is None:
+        raise AutoDiffException(f"Loop region '{loop.label}' has no initialization statement")
 
     stride_sign = get_stride_sign(loop)
 
-    # If the stride is positive
-    if stride_sign > 0:
-        conditional_expression = rf".*{it} < .*"
-    else:
-        # If the stride is negative
-        conditional_expression = rf".*{it} > .*"
-
-    # Match the conditional using regular expressions
-    matches = re.search(conditional_expression, conditional)
-    if not matches:
-        raise AutoDiffException(f"Could not match conditional expression '{conditional_expression}' in '{conditional}'")
-    expression = matches.group()
-    matches_inner = re.search(conditional_expression[:-2], conditional)
-    if not matches_inner:
+    start = loop_analysis.get_init_assignment(loop)
+    if start is None:
         raise AutoDiffException(
-            f"Could not match conditional pattern '{conditional_expression[:-2]}' in '{conditional}'"
+            f"Could not extract initialization expression for loop variable '{loop.loop_variable}' "
+            f"in '{loop.init_statement.as_string}'"
         )
-    expression_to_remove = matches_inner.group()
-    end = expression.replace(expression_to_remove, "")
 
-    # TODO: need more generalized solution for functions in the loop bounds
-    if "floor" not in conditional:
-        # There is no function call in the statement, remove parenthesis
-        end = end.replace("(", "")
-        end = end.replace(")", "")
-        end = end.replace(" ", "")
-    elif expression_to_remove.startswith("(") and not expression_to_remove.endswith(")") and expression.endswith(")"):
-        # Remove extra parenthesis
-        end = end[:-1]
+    last = loop_analysis.get_loop_end(loop)
+    if last is None:
+        raise AutoDiffException(
+            f"Could not extract loop bound for loop variable '{loop.loop_variable}' "
+            f"in '{loop.loop_condition.as_string}'"
+        )
 
-    # Get the start from the initialization code
-    init_code = loop.init_statement.as_string
-    matches = re.search(rf".*{it} = .*", init_code)
-    if not matches:
-        raise AutoDiffException(f"Could not find initialization pattern for loop variable '{it}' in '{init_code}'")
-    expression = matches.group()
-    matches = re.search(rf"{it} =", init_code)
-    if not matches:
-        raise AutoDiffException(f"Could not find assignment pattern for loop variable '{it}' in '{init_code}'")
-    expression_to_remove = matches.group()
-    start = expression.replace(expression_to_remove, "")
-
-    # Remove parenthesis and space
-    start = start.replace("(", "")
-    start = start.replace(")", "")
-    start = start.replace(" ", "")
-
-    return start, end
+    end = last + 1 if stride_sign > 0 else last - 1
+    return str(start), str(end)
 
 
 def get_stride_sign(loop: LoopRegion) -> int:
@@ -956,6 +929,14 @@ def get_stride_sign(loop: LoopRegion) -> int:
     """
     if loop.update_statement is None:
         raise AutoDiffException("While loops are not yet supported in DaCe AD")
+
+    stride = loop_analysis.get_loop_stride(loop)
+    if stride is not None:
+        if stride.is_positive or (stride.is_number and stride > 0):
+            return 1
+        if stride.is_negative or (stride.is_number and stride < 0):
+            return -1
+
     update_statement = loop.update_statement.as_string
     if "-" in update_statement:
         return -1

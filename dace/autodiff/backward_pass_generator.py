@@ -552,7 +552,7 @@ class BackwardPassGenerator:
             # Prepare the condition for the new state
             loop_it = loop.loop_variable
             reversed_loop = self.reversed_loops_map[loop]
-            start, _ = self._extract_loop_region_info(reversed_loop)
+            start, _ = ad_utils.extract_loop_region_info(reversed_loop)
 
             # We only want the loop state to execute
             # in the first iteration of the reversed loop
