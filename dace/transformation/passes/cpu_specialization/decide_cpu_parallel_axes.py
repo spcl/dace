@@ -313,14 +313,19 @@ def large_body(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Facts) -
 
 
 def nested_loop_work(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Facts) -> bool:
-    """Whether a nested SDFG in ``entry``'s body runs a loop whose trips are not provably few (cloudsc's level loops
-    over ``klev``): large work per iteration that :func:`pinned_inner_trips`, counting maps, does not see."""
+    """Whether a nested SDFG in ``entry``'s body runs a loop or a map whose trips are not provably few (cloudsc's
+    level loops over ``klev``, velocity's edge maps over ``nproma`` in its level map's body): large work per
+    iteration that :func:`pinned_inner_trips`, counting the maps of ``entry``'s own scope, does not see."""
     body = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
+    nests = [nest for nest in body if isinstance(nest, nodes.NestedSDFG)]
     return any(
         isinstance(region, LoopRegion) and not short_loop(region, facts)
-        for nest in body
-        if isinstance(nest, nodes.NestedSDFG)
+        for nest in nests
         for region in nest.sdfg.all_control_flow_regions(recursive=True)
+    ) or any(
+        isinstance(node, nodes.MapEntry) and not small_count(node.map.range.num_elements(), facts)
+        for nest in nests
+        for node, _ in nest.sdfg.all_nodes_recursive()
     )
 
 
