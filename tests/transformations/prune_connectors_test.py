@@ -772,6 +772,31 @@ def test_pruning_an_input_keeps_the_access_node_it_read_inside_the_scope():
     assert np.array_equal(C, A)
 
 
+def test_prune_connectors_keeps_an_input_whose_access_node_only_orders():
+    """An input whose inner access node only orders other nodes through empty memlets (nbody's ``softening`` between a
+    map and ``G``) reads nothing, yet its container cannot be removed under the node: the connector stays."""
+    sdfg = dace.SDFG("ordering_only_tester")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_scalar("s", dace.float64)
+    nsdfg = dace.SDFG("nested")
+    nsdfg.add_array("a", [4], dace.float64)
+    nsdfg.add_scalar("s", dace.float64)
+    nstate = nsdfg.add_state("body", is_start_block=True)
+    t = nstate.add_tasklet("one", {}, {"o"}, "o = 1.0")
+    nstate.add_edge(t, "o", nstate.add_write("a"), None, dace.Memlet("a[0]"))
+    order = nstate.add_access("s")
+    nstate.add_nedge(order, t, dace.Memlet())
+    state = sdfg.add_state()
+    node = state.add_nested_sdfg(nsdfg, inputs={"s"}, outputs={"a"})
+    state.add_edge(state.add_read("s"), None, node, "s", dace.Memlet("s[0]"))
+    state.add_edge(node, "a", state.add_write("A"), None, dace.Memlet("A[0:4]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations_repeated(PruneConnectors) == 0
+    assert "s" in node.in_connectors
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--N", default=64)
@@ -795,3 +820,4 @@ if __name__ == "__main__":
     test_pruning_an_output_drops_its_write_back_through_an_access_node()
     test_pruning_an_output_keeps_an_access_node_the_body_reads()
     test_pruning_an_input_keeps_the_access_node_it_read_inside_the_scope()
+    test_prune_connectors_keeps_an_input_whose_access_node_only_orders()
