@@ -399,14 +399,22 @@ def split_buffer(
             else:
                 state.add_edge(edge.src, edge.src_conn, piece, edge.dst_conn, memlet)
         state.remove_edge(edge)
-    # An ordering edge orders every element of its node
+
+    # An ordering edge orders every element of its node; one between two nodes of the buffer is planned at both ends
+    # and orders every element of the one before every element of the other
+    def ends(end: nodes.Node) -> list[nodes.Node]:
+        if isinstance(end, nodes.AccessNode) and end.data == name:
+            return [piece for (key, element), piece in per_node.items() if key == id(end)]
+        return [end]
+
+    ordered: dict[int, None] = {}
     for state, edge, node, on_src in ordering:
-        for (key, element), piece in list(per_node.items()):
-            if key == id(node):
-                if on_src:
-                    state.add_edge(piece, None, edge.dst, None, Memlet())
-                else:
-                    state.add_edge(edge.src, None, piece, None, Memlet())
+        if id(edge) in ordered:
+            continue
+        ordered[id(edge)] = None
+        for src in ends(edge.src):
+            for dst in ends(edge.dst):
+                state.add_edge(src, None, dst, None, Memlet())
         state.remove_edge(edge)
     # An element nothing reads (an unrolled copy whose value is dead) is a sink: tied to its map's exit, it stays in
     # the map, or codegen emits it after the map with the map's parameter undefined

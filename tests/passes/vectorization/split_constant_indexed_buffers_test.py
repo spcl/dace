@@ -106,7 +106,42 @@ def test_a_buffer_a_nested_map_reads_by_element_splits_with_its_connector():
     np.testing.assert_array_equal(out, 6.0 * np.arange(5) + 6.0)
 
 
+def buffer_ordered_between_two_nodes() -> dace.SDFG:
+    """``B[0] = a[0]; B[1] = a[1]`` at one node of ``B``, an ordering edge to another, which ``out`` reads."""
+    sdfg = dace.SDFG("split_buffer_ordered_between_two_nodes")
+    sdfg.add_array("a", [2], dace.float64)
+    sdfg.add_array("out", [2], dace.float64)
+    sdfg.add_array("B", [2], dace.float64, transient=True)
+    state = sdfg.add_state()
+    written, read = state.add_access("B"), state.add_access("B")
+    for index in range(2):
+        copy_in = state.add_tasklet(f"in{index}", {"x"}, {"y"}, "y = x")
+        state.add_edge(state.add_read("a"), None, copy_in, "x", dace.Memlet(f"a[{index}]"))
+        state.add_edge(copy_in, "y", written, None, dace.Memlet(f"B[{index}]"))
+        copy_out = state.add_tasklet(f"out{index}", {"x"}, {"y"}, "y = x")
+        state.add_edge(read, None, copy_out, "x", dace.Memlet(f"B[{index}]"))
+        state.add_edge(copy_out, "y", state.add_write("out"), None, dace.Memlet(f"out[{index}]"))
+    state.add_edge(written, None, read, None, dace.Memlet())
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (qe_cegterg): an ordering edge between two nodes of the buffer was planned at both of its ends and
+# removed twice (KeyError in remove_edge)
+def test_an_ordering_edge_between_two_nodes_of_the_buffer_orders_their_elements():
+    sdfg = buffer_ordered_between_two_nodes()
+
+    assert split_constant_indexed_buffer(sdfg, "B", scopes=True)
+    sdfg.validate()
+
+    assert "B" not in sdfg.arrays
+    a, out = np.array([3.0, 4.0]), np.zeros(2)
+    sdfg(a=a, out=out)
+    assert np.array_equal(out, a)
+
+
 if __name__ == "__main__":
     test_a_buffer_copied_out_by_range_becomes_one_scalar_per_element()
     test_a_buffer_read_at_a_symbolic_index_is_left_alone()
     test_a_buffer_a_nested_map_reads_by_element_splits_with_its_connector()
+    test_an_ordering_edge_between_two_nodes_of_the_buffer_orders_their_elements()
