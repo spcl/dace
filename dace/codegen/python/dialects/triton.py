@@ -5,7 +5,8 @@ import ast
 import re
 
 from dace import dtypes
-from dace.codegen.python.kernel import Dialect, Element
+from dace.codegen.python.kernel import Dialect, Element, KernelEmitter
+from dace.transformation.passes.unique_names import fresh_name
 
 #: A plain store statement and the array it writes; an atomic is ordered by itself.
 STORE_INTO = re.compile(r"\s*tl\.store\((\w+) ")
@@ -88,12 +89,29 @@ def is_constant(text: str) -> bool:
         return False
 
 
+#: The locals of the argument binder ``triton.jit`` generates for a kernel, bound before it reads the arguments: a
+#: kernel parameter of such a name arrives as the binder's own value (``params`` as a dict).
+BINDER_LOCALS = frozenset({"params", "specialization", "options", "backend", "specialize_impl"})
+
+
 class Triton(Dialect):
     imports = IMPORTS
     decorator = "@triton.jit"
     narrows_doubles = True
     pairs = True
     module = "tl"
+
+    def define(self, name: str, kernel: KernelEmitter, arrays: list[str], symbols: list[str], grid: list[str]) -> str:
+        # A parameter the binder shadows takes another name and is rebound to its own first
+        shadowed = [p for p in arrays + symbols if p in BINDER_LOCALS]
+        if not shadowed:
+            return super().define(name, kernel, arrays, symbols, grid)
+        taken = set(arrays + symbols)
+        alias = {p: fresh_name(f"{p}_arg", taken) for p in shadowed}
+        parameters = [alias.get(p, p) for p in arrays + symbols]
+        rebinds = [f"{' ' * 4 * self.body_depth}{p} = {alias[p]}" for p in shadowed]
+        return "\n".join([self.decorator, f"def {name}({', '.join(parameters)}):", *rebinds, *kernel.lines])
+
     functions = {
         "int_floor": "tile_int_floor",
         "int_ceil": "tile_int_ceil",

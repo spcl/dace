@@ -280,7 +280,7 @@ def is_register(desc: data.Data) -> bool:
 class KernelEmitter(Emitter):
     """Writes the kernel of one tile map in a :class:`Dialect`."""
 
-    __slots__ = ("dialect", "arrays", "values", "doubles", "unrolled", "bound", "rewritten")
+    __slots__ = ("dialect", "arrays", "values", "doubles", "unrolled", "bound", "rewritten", "iterators")
 
     def __init__(self, sdfg: SDFG, dialect: Dialect):
         super().__init__(sdfg)
@@ -297,6 +297,8 @@ class KernelEmitter(Emitter):
         self.bound: set[str] = set()
         #: The global arrays the kernel both reads and writes.
         self.rewritten: set[str] = set()
+        #: The map parameters and loop iterators of the SDFG, integers that are no SDFG symbols; found once.
+        self.iterators: frozenset[str] | None = None
 
     def line(self, text: str) -> None:
         for part in text.split("\n"):
@@ -317,9 +319,29 @@ class KernelEmitter(Emitter):
         # At the symbol's own type: a DSL fixes a loop-carried value's type at its first assignment
         self.line(f"{name} = {self.dialect.cast(self.code(sdfg, value), sdfg.symbols[name])}")
 
-    def accesses(self, sdfg: SDFG, code: str, windows: dict | None = None) -> str:
-        """``code`` with its global elements read and written by the loads and stores of the dialect."""
-        tree = KernelAccesses(sdfg, self.dialect, self.values, windows or {}, self.unrolled).visit(ast.parse(code))
+    def accesses(
+        self, sdfg: SDFG, code: str, windows: dict | None = None, written: dict[str, dtypes.typeclass] | None = None
+    ) -> str:
+        """``code`` with its global elements read and written by the loads and stores of the dialect; ``written`` types
+        the output connectors of a tasklet body."""
+        if self.iterators is None:
+            self.iterators = frozenset(
+                [
+                    p
+                    for n, parent in self.sdfg.all_nodes_recursive()
+                    if isinstance(n, nodes.MapEntry)
+                    for p in n.map.params
+                ]
+                + [
+                    r.loop_variable
+                    for r in self.sdfg.all_control_flow_regions(recursive=True)
+                    if isinstance(r, LoopRegion) and r.loop_variable
+                ]
+            )
+        accesses = KernelAccesses(
+            sdfg, self.dialect, self.values, windows or {}, self.unrolled, self.iterators, written or {}
+        )
+        tree = accesses.visit(ast.parse(code))
         return ast.unparse(ast.fix_missing_locations(tree))
 
     def allocate(self, name: str, desc: data.Data) -> None:
@@ -545,8 +567,14 @@ class KernelEmitter(Emitter):
             for e in state.out_edges(node)
             if self.is_window(sdfg, e)
         }
+        # An output connector holds an element of its array: a literal it takes is of the element's type
+        written = {
+            e.src_conn: sdfg.arrays[e.data.data].dtype
+            for e in state.out_edges(node)
+            if e.src_conn is not None and not e.data.is_empty()
+        }
         # An inlined connector reads its array in the body, which the kernel spells as the dialect does
-        return self.accesses(sdfg, super().body(sdfg, state, node), windows)
+        return self.accesses(sdfg, super().body(sdfg, state, node), windows, written)
 
     def is_window(self, sdfg, edge) -> bool:
         if (edge.dst_conn is None and edge.src_conn is None) or edge.data.is_empty():
@@ -725,10 +753,16 @@ class KernelAccesses(ast.NodeTransformer):
         values: AbstractSet[str] = frozenset(),
         windows: dict | None = None,
         unrolled: dict[str, int] | None = None,
+        iterators: AbstractSet[str] = frozenset(),
+        written: dict[str, dtypes.typeclass] | None = None,
     ):
         self.sdfg, self.dialect, self.values, self.windows = sdfg, dialect, values, windows or {}
         #: The value of each parameter of the sequential maps being unrolled.
         self.unrolled = unrolled or {}
+        #: The map parameters and loop iterators, integers that are no SDFG symbols.
+        self.iterators = iterators
+        #: The element type of each output connector of the tasklet body.
+        self.written = written or {}
 
     def container(self, node: ast.AST) -> tuple[str, data.Data] | None:
         if not (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)):
@@ -784,7 +818,7 @@ class KernelAccesses(ast.NodeTransformer):
         for n in ast.walk(node):
             if isinstance(n, ast.Constant) and (not isinstance(n.value, int) or isinstance(n.value, bool)):
                 return False
-            if isinstance(n, ast.Name) and id(n) not in functions:
+            if isinstance(n, ast.Name) and id(n) not in functions and n.id not in self.iterators:
                 desc = self.sdfg.arrays.get(n.id)
                 dtype = desc.dtype if desc is not None else self.sdfg.symbols.get(n.id)
                 if dtype is None or dtype not in dtypes.INTEGER_TYPES:
@@ -796,9 +830,18 @@ class KernelAccesses(ast.NodeTransformer):
         # floating-point and takes no literal base
         shift = isinstance(node.op, ast.Pow) and isinstance(node.left, ast.Constant) and node.left.value == 2
         shift = shift and self.integral(node)
+        # A float literal is a double, which a DSL makes its default float against an integer (raman_fitting's
+        # ``200.0 * i + 1200.0`` an fp32): it takes the double's type
+        arithmetic = isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div))
+        promote_left = arithmetic and is_float_literal(node.left) and self.integral(node.right)
+        promote_right = arithmetic and is_float_literal(node.right) and self.integral(node.left)
         self.generic_visit(node)
         if shift:
             return ast.BinOp(ast.Constant(1), ast.LShift(), node.right)
+        if promote_left:
+            node.left = ast.parse(self.dialect.cast(ast.unparse(node.left), dtypes.float64), mode="eval").body
+        if promote_right:
+            node.right = ast.parse(self.dialect.cast(ast.unparse(node.right), dtypes.float64), mode="eval").body
         # A tensor has no ``**``: a small integer power is a product, which keeps an integer base integral; any other
         # power is the dialect's (floating-point) function
         if not isinstance(node.op, ast.Pow) or (
@@ -886,6 +929,12 @@ class KernelAccesses(ast.NodeTransformer):
         if found is not None and is_register(found[1]) and isinstance(node.value, ast.Constant):
             # A literal takes the register's type: a DSL fixes a loop-carried value's type at its first assignment
             node.value = ast.parse(self.dialect.cast(ast.unparse(node.value), found[1].dtype), mode="eval").body
+        target = node.targets[0] if len(node.targets) == 1 else None
+        if isinstance(target, ast.Name) and target.id in self.written and is_literal(node.value):
+            # So does one an output connector takes: a conditional write rebinds the element it preloaded
+            node.value = ast.parse(
+                self.dialect.cast(ast.unparse(node.value), self.written[target.id]), mode="eval"
+            ).body
         if found is None or is_register(found[1]):
             node.targets = [self.visit(target) for target in node.targets]
             return node
@@ -894,6 +943,13 @@ class KernelAccesses(ast.NodeTransformer):
         store = self.dialect.atomic_add if target in self.windows and self.windows[target][2] else self.dialect.store
         text = store(name, self.offset(node.targets[0], desc), ast.unparse(node.value), None)
         return ast.parse(text, mode="exec").body[0]
+
+
+def is_literal(node: ast.AST) -> bool:
+    """Whether ``node`` is a number literal, signed or not."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        node = node.operand
+    return isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool)
 
 
 def is_float_literal(node: ast.AST) -> bool:

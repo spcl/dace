@@ -813,6 +813,66 @@ def test_a_host_tasklet_casts_by_the_dace_type_name():
     assert b[0] == 1e-12
 
 
+def offloaded_sdfg(program) -> dace.SDFG:
+    """``program`` canonical and on the GPU, its kernels untiled."""
+    sdfg = program.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg, tile_programs=True)
+    return sdfg
+
+
+@dace.program
+def copy_into_params(p: dace.float64[N], params: dace.float64[N]):
+    for i in dace.map[0:N]:
+        params[i] = p[i]
+
+
+def test_a_kernel_array_named_params_reaches_the_kernel():
+    """raman_fitting: ``triton.jit``'s argument binder binds ``params`` itself before it reads the arguments, so a
+    kernel parameter of that name arrived as a dict: "failed to specialize argument of type: dict"."""
+    import cupy
+
+    p = np.random.default_rng(2).standard_normal(1000)
+    params = cupy.zeros(1000)
+    with triton_backend():
+        tile_program_sdfg(copy_into_params).compile()(p=cupy.asarray(p), params=params, N=1000)
+    assert np.array_equal(params.get(), p)
+
+
+@dace.program
+def centres(out: dace.float64[N]):
+    for i in dace.map[0:N]:
+        out[i] = 0.1 * i + 1200.0
+
+
+def test_a_float_literal_times_an_iterator_is_a_double():
+    """raman_fitting: ``200.0 * i + 1200.0`` is a double in DaCe, but Triton types a float literal against an integer
+    as fp32, which then met a double in a ternary."""
+    import cupy
+
+    out = cupy.zeros(1000)
+    with triton_backend():
+        offloaded_sdfg(centres).compile()(out=out, N=1000)
+    assert np.array_equal(out.get(), 0.1 * np.arange(1000) + 1200.0)
+
+
+@dace.program
+def floor_at_one(scale: dace.float64[N]):
+    scale[scale <= 0.0] = 1.0
+
+
+def test_a_literal_a_conditional_write_takes_is_of_its_element_type():
+    """raman_fitting: a conditional write preloads its element into the output connector, and the literal the
+    branch rebinds it to was an fp32 against that fp64: "the then block redefines it as fp32"."""
+    import cupy
+
+    scale = np.random.default_rng(4).standard_normal(1000)
+    result = cupy.asarray(scale)
+    with triton_backend():
+        offloaded_sdfg(floor_at_one).compile()(scale=result, N=1000)
+    assert np.array_equal(result.get(), np.where(scale <= 0.0, 1.0, scale))
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -841,3 +901,6 @@ if __name__ == "__main__":
     test_a_value_the_next_iteration_tests_keeps_its_guard()
     test_a_literal_ternary_against_a_computed_double_takes_its_type()
     test_a_host_tasklet_casts_by_the_dace_type_name()
+    test_a_kernel_array_named_params_reaches_the_kernel()
+    test_a_float_literal_times_an_iterator_is_a_double()
+    test_a_literal_a_conditional_write_takes_is_of_its_element_type()
