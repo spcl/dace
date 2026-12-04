@@ -13,7 +13,7 @@ from dace.transformation import transformation
 from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap, analyze_lanes, lane_maps
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.minimize_stride_permutation import score_indexed_strides, score_to_float
-from dace.transformation.passes.parallelization_prep import DEFAULT_UNROLL_LIMIT, _constant_trip_count
+from dace.transformation.passes.parallelization_prep import DEFAULT_UNROLL_LIMIT, constant_trip_count
 from dace.transformation.passes.scope_write_through import copy_map_input
 
 
@@ -42,7 +42,7 @@ def interchange_lowers_stride(loop: LoopRegion, sdfg: SDFG) -> bool:
 
 def short_constant_trip(loop: LoopRegion, sdfg: SDFG) -> bool:
     """Whether ``loop`` runs a constant number of trips no larger than the short-loop unroll limit."""
-    trips = _constant_trip_count(loop, sdfg)
+    trips = constant_trip_count(loop, sdfg)
     return trips is not None and trips <= DEFAULT_UNROLL_LIMIT
 
 

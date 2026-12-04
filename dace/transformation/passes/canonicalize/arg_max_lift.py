@@ -16,6 +16,7 @@ import dace
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.frontend.python import astutils
+from dace.libraries.standard.nodes import ArgReduce
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.optionals import required
 from dace.sdfg import nodes
@@ -801,8 +802,6 @@ class ArgMaxLift(ppl.Pass):
         """Replace the nested argmax with a flat :class:`ArgReduce` over the whole (contiguous) array, decomposing the
         flat index back into the index carriers (``idx_t = (mflat // stride_t) % shape_t``, ``stride_t`` the product of
         the extents inside ``t``; in 2-D ``mflat // ncols`` and ``mflat % ncols``)."""
-        from dace.libraries.standard.nodes import ArgReduce
-
         outer_loop = m.loops[0]
         desc = sdfg.arrays[m.input_array]
         val_buf, _ = sdfg.add_scalar(
@@ -1479,8 +1478,6 @@ class ArgMaxLift(ppl.Pass):
 
     def _rewrite_with_index(self, m: _Match, sdfg: SDFG) -> None:
         """Replace an argmax/argmin-with-index loop (TSVC s315) with a two-output ``ArgReduce``."""
-        from dace.libraries.standard.nodes import ArgReduce
-
         start = symbolic.simplify(m.iter_start)
         end = symbolic.simplify(m.iter_end)
         arr_dtype = sdfg.arrays[m.input_array].dtype
@@ -1598,8 +1595,6 @@ class ArgMaxLift(ppl.Pass):
         """Replace a transformed argmax/argmin with index over an affine gather (TSVC s318, ``max(|a[inc*i]|)``) by one
         ``ArgReduce`` reading the strided slice ``a[pos_lo : pos_hi : coeff]`` directly, ``transform`` applied per
         element; ``index := iter_lo + idx_buf``."""
-        from dace.libraries.standard.nodes import ArgReduce
-
         start = symbolic.simplify(m.iter_start)
         end = symbolic.simplify(m.iter_end)
         arr_dtype = sdfg.arrays[m.input_array].dtype

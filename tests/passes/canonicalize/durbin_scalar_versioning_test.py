@@ -50,8 +50,8 @@ os.environ.setdefault("UCX_VFS_ENABLE", "n")
 
 import pytest
 
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.polybench import polybench as PB
 from tests.helpers.isolation import call_in_child
 

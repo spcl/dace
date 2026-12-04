@@ -26,7 +26,7 @@ from dace.libraries.tileops import TileBinop, TileUnop
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, RemainderStrategy
-from dace.transformation.passes.vectorization.tasklet_preprocessing_passes import _expand_pow
+from dace.transformation.passes.vectorization.tasklet_preprocessing_passes import expand_pow
 from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
 
 N = dace.symbol("N")
@@ -39,7 +39,7 @@ HOST_ISA = detect_host_isa()
 def test_expand_pow_non_literal_exponent_keeps_pow_not_exp_log():
     """A connector/call exponent stays ``**`` (-> ``std::pow``); no ``exp``/``log``."""
     for src in ("__out = __in1 ** __in2", "__out = pow(__in1, __in2)"):
-        out = _expand_pow(src)
+        out = expand_pow(src)
         assert "log" not in out and "exp" not in out, f"{src!r} -> {out!r} still uses exp/log"
         assert "**" in out, f"{src!r} -> {out!r} dropped the power op"
 
@@ -47,9 +47,9 @@ def test_expand_pow_non_literal_exponent_keeps_pow_not_exp_log():
 # Reproducer: Fix vectorizer power lowering for a negative base with a non-literal exponent (12cb82b6b5)
 def test_expand_pow_literal_integer_exponent_still_unrolls():
     """A literal integer exponent keeps the fast unrolled-product path (``x*x``)."""
-    assert _expand_pow("__out = __in1 ** 2") == "__out = __in1 * __in1"
+    assert expand_pow("__out = __in1 ** 2") == "__out = __in1 * __in1"
     # A non-integer literal has no unrolled form: it stays ``**`` -> ``std::pow`` (= sqrt).
-    out = _expand_pow("__out = __in1 ** 0.5")
+    out = expand_pow("__out = __in1 ** 0.5")
     assert "log" not in out and "exp" not in out and "**" in out, out
 
 

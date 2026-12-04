@@ -1080,7 +1080,7 @@ def test_dependence_aware_grouping_disjoint_same_data():
     from dace.memlet import Memlet
     from dace.sdfg.state import LoopRegion, SDFGState
     from dace.subsets import Range
-    from dace.transformation.passes.loop_fission import _independent_groups
+    from dace.transformation.passes.loop_fission import independent_groups
 
     sdfg = SDFG("disjoint_same_data")
     sdfg.add_array("tmp", [20], dtypes.float64, transient=True)
@@ -1100,7 +1100,7 @@ def test_dependence_aware_grouping_disjoint_same_data():
 
     loop = LoopRegion("loop", condition_expr="i < 10", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1")
     symbolic.symbol("i")  # ensure the symbol exists for the SMT oracle
-    groups = _independent_groups(state, loop, sdfg, sibling_check=False)
+    groups = independent_groups(state, loop, sdfg, sibling_check=False)
     assert len(groups) == 2, f"expected 2 independent groups, got {len(groups)}"
 
 

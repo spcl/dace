@@ -12,9 +12,11 @@ from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers
 from dace.libraries.blas import environments as blas_environments
 from dace.libraries.blas.environments import openblas
+from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import scope
+from dace.sdfg.propagation import propagate_memlets_state
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -420,9 +422,6 @@ class ExpandTransposeCUDABlock(ExpandTransformation):
 
     @staticmethod
     def expansion(node, state, sdfg):
-        from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
-        from dace.sdfg.propagation import propagate_memlets_state
-
         node.validate(sdfg, state)
         _, in_outer, in_shape, in_strides = _get_transpose_input(node, state, sdfg)
         _, out_outer, out_shape, out_strides = _get_transpose_output(node, state, sdfg)

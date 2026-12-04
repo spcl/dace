@@ -42,9 +42,10 @@ would conflict at codegen.
 import math
 from typing import Any
 
-from dace import SDFG, dtypes
+from dace import SDFG, dtypes, symbolic
 from dace.codegen.common import cuda_emits_tree_reductions, gpu_warp_size
 from dace.config import Config
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
@@ -150,7 +151,6 @@ def unit_stride_counts(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) 
     """Per map parameter, in CUDA ``x, y, z`` order, how many accesses in the map's scope it indexes at unit
     stride: alone, with coefficient one, on the array's stride-1 dimension. Accesses inside a nested SDFG in the
     scope count too (:func:`~dace.transformation.passes.minimize_stride_permutation.access_begins`)."""
-    from dace import symbolic
     from dace.transformation.passes.minimize_stride_permutation import access_begins
 
     params = list(map_entry.map.params)[::-1]
@@ -185,8 +185,6 @@ def is_block_reduce(node) -> bool:
     """True iff ``node`` is a ``Reduce`` library node whose reduction folds ACROSS the thread
     block (``gpucub::BlockReduce``, sized by the block) rather than sequentially per thread. A
     ``Sequential`` Reduce is a per-thread loop -- its block size does not deepen any tree."""
-    from dace.libraries.standard.nodes.reduce import Reduce
-
     return isinstance(node, Reduce) and node.schedule != dtypes.ScheduleType.Sequential
 
 

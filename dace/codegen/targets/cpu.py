@@ -44,6 +44,7 @@ from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, StateSubgr
 from dace.sdfg.validation import validate_memlet_data
 from dace.transformation.passes.analysis.loop_analysis import counter_used_outside_loop, symbol_use_sites
 from dace.transformation.passes.cpu_specialization import range_privatize_scatter_reductions as rpsr
+from dace.transformation.passes.privatize_scatter_reduction import accumulator_scales_with_map
 
 if TYPE_CHECKING:
     from dace.codegen.targets.cuda import CUDACodeGen
@@ -496,7 +497,6 @@ def block_private_target(sdfg: SDFG, state: SDFGState, scope_entry: nodes.MapEnt
     reduces into with that operator as a whole (it is handed the copy). Not in standalone CPF."""
     if cpf_lowering.standalone() or type(desc) is not data.Array or desc.start_offset != 0:
         return False
-    from dace.transformation.passes.privatize_scatter_reduction import accumulator_scales_with_map
 
     # A copy sized by the iteration space costs every block as much as the whole kernel does
     scope = scope_entry
@@ -823,7 +823,7 @@ def array_reductions_enabled(sdfg: SDFG) -> bool:
     return sdfg.openmp_array_reductions or sdfg.root_sdfg.openmp_array_reductions
 
 
-def _contiguous_element_count(desc):
+def contiguous_element_count(desc):
     """Element count if ``desc`` is a plain, 0-offset, C-contiguous ``Array`` buffer or ``ArrayView``.
 
     Only such a buffer can be reduced as one flat ``A[0:count]`` OpenMP array section:
@@ -962,7 +962,7 @@ def array_section(
     """``(element count, written span)`` of the OpenMP array section ``A[0:span]`` (``A[0:count]`` when the array
     is reduced through two spans) that reduces the write ``iedge`` of :func:`omp_reduction_writes` into ``desc``;
     ``None`` when the accumulator takes atomics instead."""
-    count = _contiguous_element_count(desc)
+    count = contiguous_element_count(desc)
     if count is None:
         return None
     length = written_span(desc, oedge.data.get_dst_subset(oedge, state), count)

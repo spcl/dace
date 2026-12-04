@@ -1,4 +1,4 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 A set of built-in hooks.
 """
@@ -8,6 +8,8 @@ import os
 from collections.abc import Callable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Union
+
+from dace import dtypes
 
 if TYPE_CHECKING:
     from dace.codegen.compiled_sdfg import CompiledSDFG
@@ -49,12 +51,12 @@ def profile(
     :note: Running functions multiple times may affect the results of the program.
     """
     from dace.frontend.operations import CompiledSDFGProfiler  # Avoid circular import
-    from dace.hooks import _COMPILED_SDFG_CALL_HOOKS, on_compiled_sdfg_call
+    from dace.hooks import COMPILED_SDFG_CALL_HOOKS, on_compiled_sdfg_call
 
     # TODO: By default, do not profile every invocation
 
     # If already profiling, return existing profiler and change its properties
-    for hook in _COMPILED_SDFG_CALL_HOOKS:
+    for hook in COMPILED_SDFG_CALL_HOOKS:
         if isinstance(hook, CompiledSDFGProfiler):
             hook.times.clear()
             hook.repetitions = repetitions
@@ -144,7 +146,6 @@ def instrument(
     :param annotate_states: If True, instruments states in the SDFGs.
     :param annotate_sdfgs: If True, instruments whole SDFGs and sub-SDFGs.
     """
-    from dace import dtypes
     from dace.codegen.instrumentation.report import InstrumentationReport
     from dace.hooks import on_call
     from dace.sdfg import SDFGState

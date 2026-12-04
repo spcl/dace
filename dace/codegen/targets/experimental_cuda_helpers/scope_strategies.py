@@ -9,6 +9,8 @@ from dace.codegen import common
 from dace.codegen.cpf_summary import PRIVATE_NOTE
 from dace.codegen.dispatcher import DefinedType, TargetDispatcher
 from dace.codegen.prettycode import CodeIOStream
+from dace.codegen.python.dialects.cuda_tile_cpp import PRELUDE, CppKernelEmitter, CudaTileCpp, CudaTileCppFlags
+from dace.codegen.python.kernel import holds_tile_ops
 from dace.codegen.targets.cpp import sym2cpp
 from dace.codegen.targets.cpu import (
     collect_gpu_block_reductions,
@@ -28,6 +30,7 @@ from dace.cpf_lowering import LoopClass, Reason
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
 from dace.sdfg.narrowing import as_map_entry
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
+from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import helpers
 from dace.transformation.dataflow.add_threadblock_map import product
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
@@ -416,9 +419,6 @@ class TileKernelScopeGenerator(KernelScopeGenerator):
     SCOPE_COMMENT = "Tile kernel scope"
 
     def applicable(self, sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream) -> bool:
-        # Avoid import loop
-        from dace.codegen.python.kernel import holds_tile_ops
-
         entry = as_map_entry(dfg_scope.source_nodes()[0])
         return (
             super().applicable(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
@@ -427,10 +427,6 @@ class TileKernelScopeGenerator(KernelScopeGenerator):
         )
 
     def generate(self, sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream):
-        # Avoid import loop
-        from dace.codegen.python.dialects.cuda_tile_cpp import PRELUDE, CppKernelEmitter, CudaTileCpp, CudaTileCppFlags
-        from dace.sdfg.utils import dfs_topological_sort
-
         spec = self._current_kernel_spec
         state = cfg.state(state_id)
         emitter = CppKernelEmitter(sdfg, CudaTileCpp())

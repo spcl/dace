@@ -6,6 +6,8 @@ from typing import Any
 
 import dace
 from dace import symbolic
+from dace.libraries.linalg.nodes.inv import Inv
+from dace.libraries.linalg.nodes.solve import Solve
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_expr, as_map_entry
@@ -93,11 +95,6 @@ class LiftInv(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: dace.SDFG, _: dict[str, Any]) -> int | None:
-        # Solve is imported inside the method: the linalg library nodes import dace.transformation.transformation
-        # (ExpandTransformation), so a top-level import here would form a cycle -- the same reason the sibling linalg
-        # lift passes (loop_to_symmetrize / loop_to_transpose / loop_to_einsum) import their library nodes locally.
-        from dace.libraries.linalg.nodes.solve import Solve
-
         candidates: list[tuple[dace.SDFG, SDFGState, nodes.LibraryNode]] = []
         for sd in sdfg.all_sdfgs_recursive():
             for state in sd.states():
@@ -255,8 +252,6 @@ class LiftInv(ppl.Pass):
         """Replace the ``Solve`` + identity map with a single ``Inv`` node wired
         ``A -> _ain`` / ``_aout -> out`` (mirroring the frontend's ``Inv``
         wiring), then remove the identity subgraph and its transient."""
-        from dace.libraries.linalg.nodes.inv import Inv
-
         inv = Inv(solve.name + "_inv", overwrite_a=False, use_getri=True)
         state.add_node(inv)
         state.add_edge(ain_node, None, inv, "_ain", Memlet(data=ain_node.data, subset=full_range(a_desc)))

@@ -26,7 +26,7 @@ constant store is now a ``TileScatter`` lib node.
 import pytest
 
 import dace
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.bypass_trivial_assign_tasklets import is_assign_tasklet
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy

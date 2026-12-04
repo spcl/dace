@@ -15,8 +15,8 @@ from dace.frontend.python.common import DaceSyntaxError
 from dace.libraries.linalg import TriangularSolve
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.loop_to_triangular_solve import LoopToTriangularSolve
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
 SIZE = 9

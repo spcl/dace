@@ -25,6 +25,7 @@ from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.narrowing import as_basic
+from dace.sdfg.propagation import propagate_memlet, propagate_subset
 from dace.sdfg.sdfg import scope_bound_names
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -116,8 +117,6 @@ def pinned_once_swept(
     """What one iteration of ``loop`` touches of ``data`` through ``subset``, as the dimensions that hold still in it:
     ``subset`` widened over the iterators of the loops and maps inside ``loop``, less every dimension still naming a
     symbol of ``varying`` (one the body assigns, or an iterator of unknown range)."""
-    from dace.sdfg.propagation import propagate_subset  # avoid an import cycle
-
     ranges: dict[str, subsets.Range | None] = {}
 
     def note(name: str, rng: subsets.Range | None) -> None:
@@ -333,8 +332,6 @@ def exact_accesses(
     ``jl`` leave it as ``a[Min(c, jm):Max(c, jm) + 1, ..., 0:L]``, which meets every other ``jm`` though no element is
     shared; a reduction into one row and the zeroing of another leave as the box of both. ``symbols`` resolves the
     facts of the map scope, shared by the caller's probes."""
-    from dace.sdfg.propagation import propagate_memlet  # avoid an import cycle
-
     if e.data.is_empty():
         return None
     write = isinstance(e.src, (nodes.MapExit, nodes.NestedSDFG))
@@ -689,7 +686,7 @@ def smt_injective_verdict(key: SmtWriteKey, facts: Any = None) -> bool:
     return r is True
 
 
-def _smt_proves_disjoint_boxes(
+def smt_proves_disjoint_boxes(
     sub1: subsets.Subset,
     sub2: subsets.Subset,
     itersym,
@@ -1956,7 +1953,7 @@ def _writes_may_overlap(
     # (``cov[i, i:M]`` against ``cov[i:M, i]``) has none, yet the two boxes provably meet only on
     # the diagonal of a single iteration -- which the SMT oracle can show directly.
     with contextlib.nullcontext() if lift is None else canon_stats.timed("z3", lift.loop):
-        disjoint = _smt_proves_disjoint_boxes(m1.subset, m2.subset, itersym, start, end, step, varying, facts=facts)
+        disjoint = smt_proves_disjoint_boxes(m1.subset, m2.subset, itersym, start, end, step, varying, facts=facts)
     if disjoint:
         if lift is not None:
             lift.used_solver = True
@@ -2041,7 +2038,7 @@ class LiftInvariants:
     #: sweep restart re-probes each refused loop, and re-asking z3 the same question per lift was 21%
     #: of the pass on CloudSC. The value carries the array facts the proof relied on.
     smt_injective: dict[SmtWriteKey, tuple[bool, tuple]] = field(default_factory=dict)
-    #: disjoint-box verdicts of :func:`_smt_proves_disjoint_boxes`, keyed by the texts z3 parses, on the
+    #: disjoint-box verdicts of :func:`smt_proves_disjoint_boxes`, keyed by the texts z3 parses, on the
     #: same grounds; a read witness re-asks every read-write pair of its container per re-probe.
     smt_disjoint_boxes: dict[tuple[Any, ...], tuple[bool, tuple]] = field(default_factory=dict)
     #: :func:`_check_range` verdicts, keyed by the subset's bounds and the loop's iterator, step and span: a pure
@@ -3184,7 +3181,7 @@ class LoopLift:
                             and not self.waives(data, permissive)
                             # A non-affine read no write of another iteration reaches (a bitonic stage's comparator pairs)
                             and not all(
-                                _smt_proves_disjoint_boxes(
+                                smt_proves_disjoint_boxes(
                                     src_subset, m.subset, itersym, start, end, step, varying, boxes, self.solver_facts
                                 )
                                 for m in write_memlets[data]
@@ -3513,7 +3510,7 @@ class LoopLift:
             ctx = self.lift_context
             boxes = None if ctx is None else ctx.invariants.smt_disjoint_boxes
             with canon_stats.timed("z3", self.loop):
-                disjoint = _smt_proves_disjoint_boxes(
+                disjoint = smt_proves_disjoint_boxes(
                     read, write, itersym, start, end, step, varying, boxes, self.solver_facts
                 )
             if disjoint:

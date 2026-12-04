@@ -203,7 +203,7 @@ def disable_openmp_sections(sdfg: SDFG) -> None:
         nested.openmp_sections = False
 
 
-def _structural_cleanup(label: str) -> list[tuple[str, ppl.Pass]]:
+def structural_cleanup(label: str) -> list[tuple[str, ppl.Pass]]:
     """Tidy symbols, then the state machine, between phases; never ``SimplifyPass`` mid-pipeline."""
     return [(label, StructuralCleanup())]
 
@@ -350,7 +350,7 @@ class StructuralCleanup(ppl.Pass):
 
 def run_structural_cleanup(sdfg: SDFG) -> None:
     """Apply the between-phase structural cleanup once, to a finished SDFG."""
-    for label, unit in _structural_cleanup("structural_cleanup"):
+    for label, unit in structural_cleanup("structural_cleanup"):
         unit.apply_pass(sdfg, {})
 
 

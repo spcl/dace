@@ -403,7 +403,7 @@ if __name__ == "__main__":
 def table_bound_read_in_a_block_body() -> dace.SDFG:
     """ICON's ``i_endidx = end_index(jb)``: the body of a host map over the blocks reads its kernel's extent off a
     table the kernel reads too, on its own interstate edge."""
-    from dace.transformation.passes.offloading import OffloadToAccelerator
+    from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
     body = dace.SDFG("block_body")
     body.add_array("idx", [4], dace.int32)

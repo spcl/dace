@@ -23,7 +23,7 @@ from typing import Any, Optional
 
 from dace import data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.helper import collapse_shape_and_strides
-from dace.libraries.tileops import MaskedCopyLibraryNode, TileGather, TileScatter
+from dace.libraries.tileops import MaskedCopyLibraryNode, TileGather, TileMaskGen, TileScatter
 from dace.libraries.tileops.nodes import TILE_TRANSFER_NODES
 from dace.libraries.tileops.nodes.masked_copy import LOAD_STORAGES, STORE_STORAGES
 from dace.memlet import Memlet
@@ -32,10 +32,10 @@ from dace.ordered import OrderedSet
 from dace.sdfg import SDFG
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_expr, as_range
-from dace.sdfg.nodes import AccessNode, Node
+from dace.sdfg.nodes import AccessNode, Node, Tasklet
 from dace.sdfg.state import SDFGState
 from dace.subsets import Subset
-from dace.symbolic import equal, has_one_marker
+from dace.symbolic import ONE, equal, has_one_marker
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.vectorization.utils.broadcast import is_scalar_or_len1_source, splat_scalar_to_tile
@@ -47,6 +47,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
     map_tile_widths,
     tile_body_nsdfgs,
 )
+from dace.transformation.passes.vectorization.utils.name_schemes import TileNameScheme
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
     assert_invariant,
     memlet_subset_matches_descriptor,
@@ -64,7 +65,7 @@ from dace.transformation.passes.vectorization.utils.tile_access import (
 )
 
 
-def _assert_post_stage_invariants(state: SDFGState) -> None:
+def assert_post_stage_invariants(state: SDFGState) -> None:
     # Loud-fail audit of design 3.8.3 invariants after staging.
     sdfg = state.sdfg
     for edge in state.edges():
@@ -1032,7 +1033,6 @@ class InsertTileLoadStore(ppl.Pass):
     ) -> AccessNode | None:
         # Stage a pure array-read ``Subscript`` as a structured :class:`TileGather` -> per-lane index-tile AccessNode,
         # generalised to K tile dims.
-        from dace.symbolic import ONE
 
         widths = lane_widths(self.body_widths, iter_vars)
         K = len(iter_vars)
@@ -1213,7 +1213,6 @@ class InsertTileLoadStore(ppl.Pass):
 
     def _find_inner_mask_name(self, inner_sdfg: SDFG) -> str | None:
         # Find the body-NSDFG's iteration mask array name, or None if no mask is in scope.
-        from dace.transformation.passes.vectorization.utils.name_schemes import TileNameScheme
 
         base = TileNameScheme.ITER_MASK
         if base in inner_sdfg.arrays:
@@ -1250,7 +1249,6 @@ class InsertTileLoadStore(ppl.Pass):
 
     def _find_mask_producer_an(self, inner_state: SDFGState, mask_name: str) -> AccessNode | None:
         # Find the AccessNode the TileMaskGen writes to (its OUTPUT side).
-        from dace.libraries.tileops import TileMaskGen
 
         for n in inner_state.nodes():
             if not isinstance(n, TileMaskGen):
@@ -1486,7 +1484,6 @@ class InsertTileLoadStore(ppl.Pass):
     ) -> int:
         # Phase A6: for ``dst[idx[i]] = src[i] + 1.0`` (``i`` the vector param) the WHOLE chain should be tile-shape --
         # no scalar transients between the tile source (TileGather output) and tile sink (TileScatter input).
-        from dace.sdfg.nodes import Tasklet
 
         sdfg = inner_state.sdfg
         widths = self.body_widths if widths is None else widths
@@ -1626,7 +1623,7 @@ class InsertTileLoadStore(ppl.Pass):
             # body state: loud failure surfaces stale ``other_subset`` at staging
             # time, not as ``StopIteration`` in codegen's strided-copy shape inference.
             for inner_state in nsdfg_node.sdfg.states():
-                _assert_post_stage_invariants(inner_state)
+                assert_post_stage_invariants(inner_state)
         # Post-conditions.
         assert_invariant(
             no_memlet_dim_mismatch(sdfg),

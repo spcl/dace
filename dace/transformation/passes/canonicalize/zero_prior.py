@@ -6,6 +6,7 @@ import ast
 from dataclasses import dataclass
 
 from dace import Memlet, dtypes, nodes, subsets
+from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.sdfg.state import ControlFlowBlock, SDFGState
 
 
@@ -52,8 +53,6 @@ class ZeroStore:
 
 def zero_store(state: SDFGState, node: nodes.AccessNode) -> ZeroStore | None:
     """The store of ``0`` that is ``node``'s only write, if it is one (module docstring)."""
-    from dace.libraries.standard.nodes.fill.node import FillLibraryNode  # Avoid import loop
-
     writes = [e for e in state.in_edges(node) if not e.data.is_empty()]
     if len(writes) != 1 or state.entry_node(node) is not None or writes[0].data.data != node.data:
         return None

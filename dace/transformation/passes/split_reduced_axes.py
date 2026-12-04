@@ -4,8 +4,12 @@ elements alone (:mod:`~dace.transformation.passes.analysis.owner_axes`): the CPU
 team, the GPU makes them a kernel's threads."""
 
 from dace import Memlet, dtypes, symbolic
+from dace.frontend.operations import detect_reduction_type
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
+from dace.transformation.dataflow import MapDimShuffle, MapExpansion
+from dace.transformation.dataflow.local_storage import OutLocalStorage
+from dace.transformation.dataflow.map_fusion_helper import scope_accesses
 
 
 def split_off_reduced_axes(
@@ -14,8 +18,6 @@ def split_off_reduced_axes(
     """Move the ``indexing`` axes of ``entry`` to the front and the others into an inner ``Sequential`` map; mark
     the injective ``scatters`` non-atomic (:func:`mark_nonatomic`) and accumulate in registers
     (:func:`accumulate_in_registers`). ``entry`` keeps the indexing axes and its schedule."""
-    from dace.transformation.dataflow import MapDimShuffle, MapExpansion  # Avoid an import cycle
-
     order = [p for p in entry.map.params if p in indexing] + [p for p in entry.map.params if p not in indexing]
     if order != entry.map.params:
         MapDimShuffle.apply_to(state.sdfg, map_entry=entry, options={"parameters": order}, save=False)
@@ -50,10 +52,6 @@ def accumulate_in_registers(state: SDFGState, entry: nodes.MapEntry) -> None:
     ``Register`` transient seeded with the operator's identity, resolved into the output once per iteration of
     ``entry``: every reduced iteration updates the same elements, so the sum stays in a register, not in memory
     (examinimd's per-atom force over its neighbours). Not for an output the scope also reads."""
-    from dace.frontend.operations import detect_reduction_type  # Avoid an import cycle
-    from dace.transformation.dataflow.local_storage import OutLocalStorage
-    from dace.transformation.dataflow.map_fusion_helper import scope_accesses
-
     sdfg, outer_exit = state.sdfg, state.exit_node(entry)
     inner = next(e.dst for e in state.out_edges(entry) if isinstance(e.dst, nodes.MapEntry))
     inner_exit = state.exit_node(inner)

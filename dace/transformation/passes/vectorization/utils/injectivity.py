@@ -12,6 +12,7 @@ import sympy
 from dace import data as dt
 from dace import subsets, symbolic
 from dace.sdfg.narrowing import as_basic, as_expr
+from dace.sdfg.state import ConditionalBlock
 
 
 def write_subset_is_injective(write_subset: subsets.Range, params: list[str], nonzero: frozenset = frozenset()) -> bool:
@@ -67,8 +68,6 @@ def guarded_nonzero_symbols(block) -> frozenset:
     :param block: a state or region, searched upward within its SDFG.
     :returns: the guarded names.
     """
-    from dace.sdfg.state import ConditionalBlock
-
     names = set()
     while block is not None:
         parent = block.parent_graph

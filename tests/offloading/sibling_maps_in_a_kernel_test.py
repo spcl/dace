@@ -12,7 +12,7 @@ import dace
 from dace import dtypes
 from dace.sdfg import nodes
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
 N, L, F = (dace.symbol(name) for name in ("N", "L", "F"))
 

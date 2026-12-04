@@ -11,6 +11,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 
+from dace.codegen.common import get_gpu_backend, get_gpu_runtime
 from dace.config import Config
 
 #: ``(multiprocessors, threads per multiprocessor, blocks per multiprocessor)`` attribute ids of each runtime: the
@@ -53,8 +54,6 @@ class DeviceLimits:
 
 def query_device() -> DeviceLimits | None:
     """The limits of the first visible GPU, from its runtime library; ``None`` without one."""
-    from dace.codegen.common import get_gpu_backend, get_gpu_runtime
-
     try:
         backend = get_gpu_backend()
         runtime = get_gpu_runtime()

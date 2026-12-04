@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Transformations to convert subgraphs to write-conflict resolutions."""
 
 import ast
@@ -261,7 +261,7 @@ def boundary_write_index_syms(sdfg: SDFG, data_name: str) -> set:
     return syms
 
 
-def _wcr_augassign_body(wcr_str: str) -> str:
+def wcr_augassign_body(wcr_str: str) -> str:
     """Render binary WCR ``lambda <acc>, <new>: <body>`` as a tasklet expr: acc (1st arg,
     existing dest value) → ``__in1``, incoming (2nd arg) → ``__in2``.
 
@@ -1348,7 +1348,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
         # ``apply`` writes the WCR body out as a tasklet expression; a body it cannot render (a logical
         # ``a or b``) keeps its WCR
         try:
-            _wcr_augassign_body(edge.data.wcr)
+            wcr_augassign_body(edge.data.wcr)
         except NotImplementedError:
             return False
 
@@ -1510,7 +1510,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
 
     def apply(self, state: SDFGState, sdfg: SDFG):
         # WCR convention ``lambda acc, new``: ``__in1`` = existing dest value (read back),
-        # ``__in2`` = incoming value the edge writes. ``_wcr_augassign_body`` binds by arg name
+        # ``__in2`` = incoming value the edge writes. ``wcr_augassign_body`` binds by arg name
         # so non-commutative ops (``a - b``) stay correct.
         if self.expr_index in (4, 5):
             # Spurious reduction on the outer boundary: the RMW is already materialised by the
@@ -1523,7 +1523,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
             return
         if self.expr_index == 0:
             edge = state.edges_between(self.tasklet, self.output)[0]
-            code = _wcr_augassign_body(edge.data.wcr)
+            code = wcr_augassign_body(edge.data.wcr)
             edge.data.wcr = None
             in_access = read_back_access(state, self.output)
             new_tasklet = state.add_tasklet("augassign", OrderedSet(("__in1", "__in2")), {"__out"}, f"__out = {code}")
@@ -1539,7 +1539,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
             entries = [
                 state.entry_node(e.dst) for e in reversed(state.memlet_path(edge)) if isinstance(e.dst, nodes.MapExit)
             ]
-            code = _wcr_augassign_body(edge.data.wcr)
+            code = wcr_augassign_body(edge.data.wcr)
             for e in state.memlet_path(edge):
                 e.data.wcr = None
             in_access = read_back_access(state, self.output)
@@ -1554,7 +1554,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
             # inp -[wcr]-> output copy. Materialise RMW explicitly: ``output = output <op> inp``
             # (read dest back, drop WCR). ``inp`` = incoming value; read-back of ``output`` = acc.
             edge = state.edges_between(self.inp, self.output)[0]
-            code = _wcr_augassign_body(edge.data.wcr)
+            code = wcr_augassign_body(edge.data.wcr)
             m = edge.data
             # ``__in1``/``__out`` address DEST (output); ``__in2`` reads SOURCE (inp). Resolve
             # each side from the edge via get_src/dst_subset so a SCALAR WCR source (per-iter
@@ -1651,7 +1651,7 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
             while scope is not None:
                 entries.insert(0, scope)
                 scope = state.entry_node(scope)
-            code = _wcr_augassign_body(edge.data.wcr)
+            code = wcr_augassign_body(edge.data.wcr)
             for e in state.memlet_path(edge):
                 e.data.wcr = None
             in_access = read_back_access(state, self.output)

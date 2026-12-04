@@ -337,7 +337,7 @@ def accumulate_through_index(idx: dace.int64[M], a: dace.float64[M], out: dace.f
 
 def _canonical_accumulation(fact):
     """``accumulate_through_index`` canonicalized for the CPU, with ``fact`` assumed of ``idx`` (none if ``None``)."""
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     sdfg = accumulate_through_index.to_sdfg(simplify=True)
     if fact is not None:

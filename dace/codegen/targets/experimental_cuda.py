@@ -13,6 +13,7 @@ from dace.codegen.common import update_persistent_desc
 from dace.codegen.dispatcher import DefinedType, TargetDispatcher
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.prettycode import CodeIOStream
+from dace.codegen.python.dialects.cuda_tile_cpp import expand_outside_tile_kernels
 from dace.codegen.target import TargetCodeGenerator
 from dace.codegen.targets import cpp
 from dace.codegen.targets.cpp import mangle_dace_state_struct_name, ptr, sym2cpp
@@ -53,7 +54,7 @@ from dace.codegen.targets.experimental_cuda_helpers.scope_strategies import (
 )
 from dace.config import Config
 from dace.frontend import operations
-from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
+from dace.libraries.standard.helper import CURRENT_STREAM_NAME, GPU_RESIDENT_STORAGES
 from dace.libraries.standard.nodes.sync import SyncScope, sync_code
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
@@ -211,7 +212,6 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
 
         DefaultSharedMemorySync().apply_pass(sdfg, None)
         # Expands the library nodes outside tile kernels after the barriers are placed; tile kernels emit their own
-        from dace.codegen.python.dialects.cuda_tile_cpp import expand_outside_tile_kernels
 
         expand_outside_tile_kernels(sdfg)
 
@@ -719,7 +719,6 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         A producer without a wired stream connector falls back to the assigned stream.
         """
         from dace.codegen.targets.experimental_cpu import ExperimentalCPUCodeGen, format_index_access
-        from dace.libraries.standard.helper import CURRENT_STREAM_NAME
 
         for edge in state.in_edges(producer):
             if edge.dst_conn != CURRENT_STREAM_NAME or edge.data is None or edge.data.data is None:

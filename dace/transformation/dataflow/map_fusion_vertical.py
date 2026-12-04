@@ -3008,18 +3008,18 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         """
         from dace.transformation.interstate.move_if_into_map import single_meaningful_state
         from dace.transformation.interstate.move_map_invariant_if_up import (
-            _resolve_through_mapping,
-            _single_meaningful_conditional,
+            resolve_through_mapping,
+            single_meaningful_conditional,
         )
 
         def guard(nsdfg: nodes.Node, params: list[str]) -> tuple[str, SDFGState] | None:
             if not isinstance(nsdfg, nodes.NestedSDFG) or any(e.data.assignments for e in nsdfg.sdfg.edges()):
                 return None
-            block = _single_meaningful_conditional(nsdfg.sdfg)
+            block = single_meaningful_conditional(nsdfg.sdfg)
             if block is None or len(block.branches) != 1 or block.branches[0][0] is None:
                 return None
             body = single_meaningful_state(block.branches[0][1])
-            condition, free = _resolve_through_mapping(block.branches[0][0], nsdfg.symbol_mapping)
+            condition, free = resolve_through_mapping(block.branches[0][0], nsdfg.symbol_mapping)
             if body is None or free & (set(nsdfg.in_connectors) | set(params)):
                 return None
             return condition, body

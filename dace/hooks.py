@@ -1,4 +1,4 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Module that provides hooks that can be used to extend DaCe functionality.
 """
@@ -22,7 +22,7 @@ GeneratorType = Generator[Any, None, None]
 
 # Global list of hooks
 _SDFG_CALL_HOOKS: list[GeneratorType] = []
-_COMPILED_SDFG_CALL_HOOKS: list[GeneratorType] = []
+COMPILED_SDFG_CALL_HOOKS: list[GeneratorType] = []
 
 
 def _register_hook(
@@ -97,7 +97,7 @@ def register_compiled_sdfg_call_hook(
                             can only be used if both ``before_hook`` and ``after_hook`` are ``None``.
     :return: The unique identifier of the hook (for removal).
     """
-    return _register_hook(_COMPILED_SDFG_CALL_HOOKS, before_hook, after_hook, context_manager)
+    return _register_hook(COMPILED_SDFG_CALL_HOOKS, before_hook, after_hook, context_manager)
 
 
 def unregister_sdfg_call_hook(hook_id: int):
@@ -117,9 +117,9 @@ def unregister_compiled_sdfg_call_hook(hook_id: int):
 
     :param hook_id: The unique identifier of the hook.
     """
-    if hook_id >= len(_COMPILED_SDFG_CALL_HOOKS):
+    if hook_id >= len(COMPILED_SDFG_CALL_HOOKS):
         raise ValueError("Invalid hook ID")
-    _COMPILED_SDFG_CALL_HOOKS[hook_id] = None
+    COMPILED_SDFG_CALL_HOOKS[hook_id] = None
 
 
 @contextmanager
@@ -282,10 +282,10 @@ class invoke_compiled_sdfg_call_hooks(contextlib.AbstractContextManager):
         self.args: tuple[Any, ...] = args
 
     def __enter__(self) -> "CompiledSDFG":
-        if _COMPILED_SDFG_CALL_HOOKS:
+        if COMPILED_SDFG_CALL_HOOKS:
             compiled_sdfg = self.compiled_sdfg
             self.exit_stack = stack = ExitStack().__enter__()
-            for hook in _COMPILED_SDFG_CALL_HOOKS:
+            for hook in COMPILED_SDFG_CALL_HOOKS:
                 if hook is None:
                     continue
                 new_compiled_sdfg = stack.enter_context(hook(compiled_sdfg, self.args))

@@ -21,6 +21,7 @@ import sympy
 
 from dace import SDFG, properties
 from dace import data as dt
+from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.loop_iteration_value import (
@@ -165,8 +166,6 @@ class LoopToTriangularSolve(ppl.Pass):
 
 def replace(parent: ControlFlowRegion, loop: LoopRegion, found: Substitution) -> None:
     """Splice the recognized loop out for one ``TriangularSolve``."""
-    from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve  # the library imports transformations
-
     sdfg = parent.sdfg
     state = replace_loop_with_state(parent, loop, loop.label + "_trsv")
     node = TriangularSolve(loop.label + "_trsv", found.lower, found.trans, found.unit_diagonal)

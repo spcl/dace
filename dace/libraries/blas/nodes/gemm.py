@@ -12,6 +12,7 @@ import dace.sdfg.nodes
 from dace import SDFG, SDFGState, cpf_lowering, dtypes, properties
 from dace import data as dt
 from dace import memlet as mm
+from dace.codegen.common import global_code_id
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers, environments
@@ -31,6 +32,12 @@ from dace.libraries.blas.nodes.matmul import (
     _get_matmul_operands,
     _matrix_operand,
     _matrix_subset_size,
+)
+from dace.libraries.standard.block_reduce import (
+    BLOCK_COLLECTIVE_THREADS,
+    add_block_lane_map,
+    block_redop,
+    block_reduce_code,
 )
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.symbolic import equal, equal_valued, pystr_to_symbolic, symstr
@@ -546,14 +553,6 @@ class ExpandGemmCUDABlock(ExpandTransformation):
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):
-        from dace.codegen.common import global_code_id
-        from dace.libraries.standard.block_reduce import (
-            BLOCK_COLLECTIVE_THREADS,
-            add_block_lane_map,
-            block_redop,
-            block_reduce_code,
-        )
-
         adata, bdata, cdata = _get_matmul_operands(node, parent_state, parent_sdfg)
         desc_a, shape_a, strides_a = _matrix_operand(adata)[1:]
         desc_b, shape_b, strides_b = _matrix_operand(bdata)[1:]

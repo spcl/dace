@@ -12,8 +12,8 @@ the divisor (TSVC s276's ``int_floor(LEN_1D, 2)`` lane condition became
 import pytest
 
 from dace.transformation.passes.vectorization.tasklet_preprocessing_passes import (
-    _remove_dace_float_casts,
-    _remove_dace_int_casts,
+    remove_dace_float_casts,
+    remove_dace_int_casts,
 )
 
 
@@ -31,7 +31,7 @@ from dace.transformation.passes.vectorization.tasklet_preprocessing_passes impor
     ],
 )
 def test_remove_int_casts_keeps_int_floor(src: str, expected: str):
-    assert _remove_dace_int_casts(src).strip() == expected
+    assert remove_dace_int_casts(src).strip() == expected
 
 
 @pytest.mark.parametrize(
@@ -45,4 +45,4 @@ def test_remove_int_casts_keeps_int_floor(src: str, expected: str):
     ],
 )
 def test_remove_float_casts_keeps_non_cast_calls(src: str, expected: str):
-    assert _remove_dace_float_casts(src).strip() == expected
+    assert remove_dace_float_casts(src).strip() == expected

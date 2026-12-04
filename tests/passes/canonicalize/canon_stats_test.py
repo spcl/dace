@@ -4,7 +4,7 @@
 import json
 
 import dace
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N, K, NNZ = (dace.symbol(name) for name in ("N", "K", "NNZ"))
 

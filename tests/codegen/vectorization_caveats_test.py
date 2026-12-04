@@ -34,7 +34,7 @@ import pytest
 import dace
 from dace.codegen.cpf import render
 from dace.config import set_temporary
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.tsvc import tsvc
 
 #: The two renderings under test: DaCe's readable CPU generator, and the standalone CPF unit.

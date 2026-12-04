@@ -21,8 +21,8 @@ from dace import nodes
 from dace.transformation.passes.split_tasklets import SplitTasklets
 from dace.transformation.passes.vectorization.resolve_mixed_dtype_binops import (
     ResolveMixedDtypeBinops,
-    _binop_operands,
-    _is_logical,
+    binop_operands,
+    is_logical,
 )
 
 N = 8
@@ -51,7 +51,7 @@ def logical_and_sdfg(flag_dtype) -> dace.SDFG:
 
 def test_a_logical_conjunction_is_detected_as_a_binop():
     tasklet = nodes.Tasklet("conj", {"_a", "_b"}, {"_o"}, "_o = _a and _b")
-    detected = _binop_operands(tasklet)
+    detected = binop_operands(tasklet)
     assert detected is not None, "``and`` was not recognised as a two-operand binop"
     out_conn, a_conn, b_conn, is_cmp = detected
     assert (out_conn, {a_conn, b_conn}) == ("_o", {"_a", "_b"})
@@ -60,7 +60,7 @@ def test_a_logical_conjunction_is_detected_as_a_binop():
 
 def test_a_three_operand_conjunction_is_left_alone():
     """``a and b and c`` has three values and no two-operand lib node to lower to."""
-    assert _binop_operands(nodes.Tasklet("conj3", {"_a", "_b", "_c"}, {"_o"}, "_o = _a and _b and _c")) is None
+    assert binop_operands(nodes.Tasklet("conj3", {"_a", "_b", "_c"}, {"_o"}, "_o = _a and _b and _c")) is None
 
 
 def test_mixed_int_and_bool_operands_get_a_cast():
@@ -188,7 +188,7 @@ def logical_tasklets(sdfg: dace.SDFG):
     found = []
     for sd in sdfg.all_sdfgs_recursive():
         for state in sd.states():
-            found.extend((sd, state, n) for n in state.nodes() if isinstance(n, nodes.Tasklet) and _is_logical(n))
+            found.extend((sd, state, n) for n in state.nodes() if isinstance(n, nodes.Tasklet) and is_logical(n))
     return found
 
 
@@ -196,7 +196,7 @@ def test_a_three_operand_conjunction_splits_into_two_operand_ops():
     """``SplitTasklets``' contract is ONE primitive op per tasklet, and ``a and b and c`` is two.
 
     Emitted as a single statement it stays a three-value ``BoolOp``, which
-    ``_binop_operands`` declines (see ``test_a_three_operand_conjunction_is_left_alone``) -- so it
+    ``binop_operands`` declines (see ``test_a_three_operand_conjunction_is_left_alone``) -- so it
     walks past the bool cast and reaches the converter as a ``&&`` ``TileBinop`` holding the raw
     int operand, failing the ``logical_binops_are_bool`` invariant and aborting the whole SDFG.
     """
@@ -266,8 +266,8 @@ def literal_operand_conjunction_sdfg(flag_dtype) -> dace.SDFG:
 def test_a_one_connector_logical_is_declined_by_the_two_operand_detector():
     """Pins WHY the broader branch is needed, not just that it works."""
     tasklet = nodes.Tasklet("conj_lit", {"_a"}, {"_o"}, "_o = _a and True")
-    assert _binop_operands(tasklet) is None, "the two-operand detector must not claim a one-connector logical"
-    assert _is_logical(tasklet), "it is still an ``and``, so the logical contract still applies to it"
+    assert binop_operands(tasklet) is None, "the two-operand detector must not claim a one-connector logical"
+    assert is_logical(tasklet), "it is still an ``and``, so the logical contract still applies to it"
 
 
 def test_an_int_operand_of_a_literal_conjunction_is_cast_to_bool():

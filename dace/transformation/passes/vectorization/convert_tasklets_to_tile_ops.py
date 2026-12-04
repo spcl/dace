@@ -17,10 +17,12 @@ from typing import Any, NamedTuple
 import numpy as np
 
 import dace
-from dace import dtypes, properties
+import dace.data as dd
+from dace import data, dtypes, properties, subsets, symbolic
 from dace.libraries.tileops import (
     MaskedCopyLibraryNode,
     TileBinop,
+    TileFMA,
     TileGather,
     TileITE,
     TileMaskGen,
@@ -35,9 +37,10 @@ from dace.sdfg import SDFG
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.nodes import AccessNode, CodeBlock, LibraryNode, Node, Tasklet
-from dace.sdfg.state import SDFGState
+from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes.relax_integer_powers import exponent_relaxes_to_ipow
 from dace.transformation.passes.vectorization.utils.broadcast import is_scalar_or_len1_source, splat_scalar_to_tile
 from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
 from dace.transformation.passes.vectorization.utils.map_predicates import (
@@ -52,7 +55,12 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
     no_duplicate_connector_edges,
     no_memlet_dim_mismatch,
 )
-from dace.transformation.passes.vectorization.utils.tasklets import lane_loop_code, stripped_tasklet_body
+from dace.transformation.passes.vectorization.utils.tasklets import (
+    lane_loop_code,
+    materialise_lane_id_index_tile,
+    stripped_tasklet_body,
+)
+from dace.transformation.passes.vectorization.utils.tile_access import affine_coeff_for, affine_offset_for
 
 #: Binary ops -> :class:`TileBinop`. Comparisons produce bool tile outputs -> :class:`TileITE`
 #: cond input. ``pow``/``ipow`` are the function-form power spellings; ``**`` stays for any
@@ -87,7 +95,7 @@ _SUPPORTED_BINOPS = {
 }
 
 #: Binops in function-call form ``op(a, b)``, not infix. ``**`` keeps its own infix case below.
-_FUNCTION_FORM_BINOPS = ("min", "max", "py_mod", "c_mod", "atan2", "hypot", "fmod", "pow", "ipow")
+FUNCTION_FORM_BINOPS = ("min", "max", "py_mod", "c_mod", "atan2", "hypot", "fmod", "pow", "ipow")
 
 #: Call spellings a function-form binop can carry. The sympy symbolic printer emits the
 #: runtime's variadic ``Min``/``Max`` (capitalized); missing this alias left CloudSC's
@@ -95,7 +103,7 @@ _FUNCTION_FORM_BINOPS = ("min", "max", "py_mod", "c_mod", "atan2", "hypot", "fmo
 _CALL_ALIASES = {"min": ("min", "Min"), "max": ("max", "Max")}
 
 
-def _call_spellings(op: str) -> tuple[str, ...]:
+def call_spellings(op: str) -> tuple[str, ...]:
     # Every name ``op`` can appear under in a function-form call body.
     return _CALL_ALIASES.get(op, (op,))
 
@@ -119,7 +127,7 @@ _REDUCE_OP_WCR = {
 
 #: ``TileUnop.op`` labels this pass lowers to, matched against the tasklet body
 #: (after the DaCe paren wrap is stripped). The leading ``-`` form aliases ``neg``.
-_SUPPORTED_UNOPS = {
+SUPPORTED_UNOPS = {
     "neg",
     "not",
     "abs",
@@ -289,7 +297,7 @@ def reanchor_order_edges(state: SDFGState, tasklet: Tasklet, replacement: Node) 
             state.add_nedge(replacement, e.dst, dace.Memlet())
 
 
-def _normalize_python_tasklet_body(body: str) -> str | None:
+def normalize_python_tasklet_body(body: str) -> str | None:
     # Rewrite Python boolean syntax (``or`` / ``and``) to the C forms (``||`` / ``&&``) the binop detectors match.
     if "@" in body:
         return None
@@ -504,7 +512,6 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         self, inner_state: SDFGState, expr: str, iter_vars: tuple[str, ...], dtype: dace.typeclass = dace.int64
     ) -> str:
         # Mint a per-lane tile of ``dtype`` (an index: int64) = ``expr`` at ``(iter_var_k -> iter_var_k + __l_k)``.
-        from dace.transformation.passes.vectorization.utils.tasklets import materialise_lane_id_index_tile
 
         return materialise_lane_id_index_tile(
             inner_state, expr, iter_vars, tuple(self.body_widths), as_tile_iota=self.as_tile_iota, dtype=dtype
@@ -593,11 +600,11 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             body = stripped_tasklet_body(tasklet)
             out_conn = next(iter(tasklet.out_connectors))
             a_conn = next(iter(tasklet.in_connectors))
-            body = _normalize_python_tasklet_body(body)
+            body = normalize_python_tasklet_body(body)
             if body is None:
                 return None
             for op in _SUPPORTED_BINOPS:
-                if op in _FUNCTION_FORM_BINOPS:
+                if op in FUNCTION_FORM_BINOPS:
                     continue
                 for form in (f"{out_conn} = {a_conn} {op} {a_conn}", f"{out_conn} = ({a_conn} {op} {a_conn})"):
                     if body == form:
@@ -608,7 +615,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         body = stripped_tasklet_body(tasklet)
         out_conn = next(iter(tasklet.out_connectors))
         in_conns = list(tasklet.in_connectors)
-        body = _normalize_python_tasklet_body(body)
+        body = normalize_python_tasklet_body(body)
         if body is None:
             return None
         # Try every op against both operand orderings. DaCe wraps the RHS in parens
@@ -617,9 +624,9 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         # non-literal-integer exponents PowerOperatorExpansion deliberately leaves alone.
         for op in _SUPPORTED_BINOPS:
             for a, b in (in_conns, list(reversed(in_conns))):
-                if op in _FUNCTION_FORM_BINOPS:
-                    forms = tuple(f"{out_conn} = {name}({a}, {b})" for name in _call_spellings(op))
-                    forms += tuple(f"{out_conn} = ({name}({a}, {b}))" for name in _call_spellings(op))
+                if op in FUNCTION_FORM_BINOPS:
+                    forms = tuple(f"{out_conn} = {name}({a}, {b})" for name in call_spellings(op))
+                    forms += tuple(f"{out_conn} = ({name}({a}, {b}))" for name in call_spellings(op))
                 elif op == "**":
                     forms = (f"{out_conn} = {a} ** {b}", f"{out_conn} = ({a} ** {b})")
                 else:
@@ -635,7 +642,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             return None
         if tasklet.language is not dace.dtypes.Language.Python:
             return None
-        body = _normalize_python_tasklet_body(stripped_tasklet_body(tasklet))
+        body = normalize_python_tasklet_body(stripped_tasklet_body(tasklet))
         if body is None:
             return None
         out_conn = next(iter(tasklet.out_connectors))
@@ -654,7 +661,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         body = stripped_tasklet_body(tasklet)
         out_conn = next(iter(tasklet.out_connectors))
         a_conn = next(iter(tasklet.in_connectors))
-        body = _normalize_python_tasklet_body(body)
+        body = normalize_python_tasklet_body(body)
         if body is None:
             return None
         # Strip outer parens (DaCe wraps the RHS).
@@ -662,9 +669,9 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         rhs = unwrapped(rhs)
         # For each op, split the rhs into ``<a_conn> <op> <expr>`` or ``<expr> <op> <a_conn>``.
         for op in _SUPPORTED_BINOPS:
-            if op in _FUNCTION_FORM_BINOPS:
+            if op in FUNCTION_FORM_BINOPS:
                 # min(_a, expr) / min(expr, _a) -- both orderings, every accepted spelling.
-                for name in _call_spellings(op):
+                for name in call_spellings(op):
                     for sym_side in (SymbolSide.RIGHT, SymbolSide.LEFT):
                         if sym_side is SymbolSide.RIGHT:
                             prefix, sep = f"{name}({a_conn}, ", ")"
@@ -698,12 +705,10 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             return None
         out_conn = next(iter(tasklet.out_connectors))
         a_conn = next(iter(tasklet.in_connectors))
-        body = _normalize_python_tasklet_body(stripped_tasklet_body(tasklet))
+        body = normalize_python_tasklet_body(stripped_tasklet_body(tasklet))
         if body is None or not body.startswith(f"{out_conn} = "):
             return None
         rhs = body[len(f"{out_conn} = ") :].strip()
-        from dace import symbolic
-        from dace.transformation.passes.vectorization.utils.tile_access import _affine_coeff_for, _affine_offset_for
 
         try:
             expr = symbolic.pystr_to_symbolic(rhs)
@@ -711,8 +716,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             return None
         # Poly-based affine helpers return None for non-affine / degree>1 / relational.
         # Only |coeff| == 1 maps to a single-symbol binop; others need a multiply too.
-        coeff = _affine_coeff_for(as_expr(expr), a_conn)
-        offset = _affine_offset_for(as_expr(expr), a_conn)
+        coeff = affine_coeff_for(as_expr(expr), a_conn)
+        offset = affine_offset_for(as_expr(expr), a_conn)
         if coeff is None or offset is None:
             return None
         if coeff == 1:
@@ -874,7 +879,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
             if expr:
                 return out_conn, "neg", expr
         # Function-form: ``_o = <op>(<expr>)`` (DaCe may wrap the argument in extra parens).
-        for op in _SUPPORTED_UNOPS:
+        for op in SUPPORTED_UNOPS:
             if op == "neg":
                 continue
             for pref in (op, f"math.{op}", f"std::{op}"):
@@ -896,8 +901,8 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         rhs = body[len(f"{out_conn} = ") :]
         rhs = unwrapped(rhs)
         for op in _SUPPORTED_BINOPS:
-            if op in _FUNCTION_FORM_BINOPS:
-                for prefix in tuple(f"{name}(" for name in _call_spellings(op)):
+            if op in FUNCTION_FORM_BINOPS:
+                for prefix in tuple(f"{name}(" for name in call_spellings(op)):
                     argument = call_argument(rhs, prefix)
                     if argument is None:
                         continue
@@ -970,7 +975,7 @@ class ConvertTaskletsToTileOps(ppl.Pass):
                 return out_conn, a_conn, "not"
         # Function-call ops: ``abs(_a)`` / ``math.exp(_a)`` / etc. Accept bare name and
         # ``math.`` / ``std::`` prefixes (in case RemoveMathCall didn't run / wasn't needed).
-        for op in _SUPPORTED_UNOPS:
+        for op in SUPPORTED_UNOPS:
             if op in ("neg", "not"):
                 continue
             prefixes = (op, f"math.{op}", f"std::{op}")
@@ -984,7 +989,6 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         # Classify the lib-node operand kind from the source descriptor (design 6.5): Scalar / length-1 Array source ->
         # ``"Scalar"`` (hardware splat across lanes); tile-shape source (LINEAR / AFFINE / REPLICATE / MODULAR / GATHER)
         # -> ``"Tile"``.
-        import dace.data as dd
 
         if edge.data is None or edge.data.data is None:
             return "Tile"
@@ -1016,15 +1020,15 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         other_conn = other_conns[0]
         body = stripped_tasklet_body(tasklet)
         for op in _SUPPORTED_REDUCE_OPS:
-            if op in _FUNCTION_FORM_BINOPS:
+            if op in FUNCTION_FORM_BINOPS:
                 forms = tuple(
                     f"{out_conn} = {name}({x}, {y})"
-                    for name in _call_spellings(op)
+                    for name in call_spellings(op)
                     for x, y in ((out_conn, other_conn), (other_conn, out_conn))
                 )
                 forms += tuple(
                     f"{out_conn} = ({name}({x}, {y}))"
-                    for name in _call_spellings(op)
+                    for name in call_spellings(op)
                     for x, y in ((out_conn, other_conn), (other_conn, out_conn))
                 )
                 forms += ()
@@ -1050,12 +1054,12 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         body = stripped_tasklet_body(tasklet)
         matched_op = None
         for op in _SUPPORTED_REDUCE_OPS:
-            if op in _FUNCTION_FORM_BINOPS:
+            if op in FUNCTION_FORM_BINOPS:
                 forms = tuple(
-                    f"{out_conn} = {name}({x}, {y})" for name in _call_spellings(op) for x, y in ((a, b), (b, a))
+                    f"{out_conn} = {name}({x}, {y})" for name in call_spellings(op) for x, y in ((a, b), (b, a))
                 )
                 forms += tuple(
-                    f"{out_conn} = ({name}({x}, {y}))" for name in _call_spellings(op) for x, y in ((a, b), (b, a))
+                    f"{out_conn} = ({name}({x}, {y}))" for name in call_spellings(op) for x, y in ((a, b), (b, a))
                 )
             else:
                 forms = (
@@ -1753,7 +1757,6 @@ class ConvertTaskletsToTileOps(ppl.Pass):
     ) -> str:
         # Mint a FULL-TILE transient = ``expr`` broadcast across every lane.
         import dace.dtypes as dtypes
-        from dace.memlet import Memlet
 
         sdfg = inner_state.sdfg
         widths = tuple(int(w) for w in self.body_widths)
@@ -1849,7 +1852,6 @@ class ConvertTaskletsToTileOps(ppl.Pass):
 
     def _convert_fma(self, inner_state: SDFGState, tasklet: Tasklet, detected: FmaMatch) -> bool:
         # Replace a ``__out = fma(__a, __b, __c)`` tasklet with a :class:`TileFMA` node (``a*b + c``).
-        from dace.libraries.tileops import TileFMA
 
         out_conn, a_conn, b_conn, c_conn = detected
         in_edges = data_in_edges(inner_state, tasklet)
@@ -1923,9 +1925,6 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         )
         if base_dtype is None or not np.issubdtype(base_dtype.type, np.integer):
             return "pow"  # float base -> libm pow (NumPy semantics); ipow would not be bit-exact
-        from dace import symbolic
-        from dace.sdfg.state import SymbolResolver
-        from dace.transformation.passes.relax_integer_powers import exponent_relaxes_to_ipow
 
         try:
             exponent = symbolic.pystr_to_symbolic(exponent_expr)
@@ -2014,7 +2013,6 @@ class ConvertTaskletsToTileOps(ppl.Pass):
         self, inner_state: SDFGState, out_edge: MultiConnectorEdge[Memlet], lib_node: LibraryNode | None = None
     ) -> bool:
         # Widen the destination transient + memlets to ``(W_0, ..., W_{K-1})``.
-        from dace import data, subsets
 
         if not isinstance(out_edge.dst, AccessNode):
             return False

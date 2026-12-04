@@ -23,7 +23,7 @@ from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
     SameWriteSetIfElseToITECFG,
-    _symbol_has_external_consumer,
+    symbol_has_external_consumer,
 )
 
 
@@ -477,7 +477,7 @@ def test_two_writes_per_arm_numerical_correctness():
             np.testing.assert_allclose(C, exp_C, err_msg=f"C: c={c}, b={b}, got={C}, want={exp_C}")
 
 
-# Use-count gating, _symbol_has_external_consumer
+# Use-count gating, symbol_has_external_consumer
 
 
 def _build_sdfg_with_cb_only(sym_name: str):
@@ -504,7 +504,7 @@ def test_symbol_has_external_consumer_when_only_cb_uses_it():
     about to rewrite away). With ``skip_cb=cb`` the helper sees no
     external consumer."""
     sdfg, cb = _build_sdfg_with_cb_only("flag")
-    assert _symbol_has_external_consumer(sdfg, "flag", skip_cb=cb) is False
+    assert symbol_has_external_consumer(sdfg, "flag", skip_cb=cb) is False
 
 
 def test_symbol_has_external_consumer_when_downstream_assignment_reads_it():
@@ -518,7 +518,7 @@ def test_symbol_has_external_consumer_when_downstream_assignment_reads_it():
         sdfg.remove_edge(e)
     sdfg.add_edge(cb, after, dace.InterstateEdge(assignments={"out_sym": "flag"}))
     sdfg.add_edge(after, exit_state, dace.InterstateEdge())
-    assert _symbol_has_external_consumer(sdfg, "flag", skip_cb=cb) is True
+    assert symbol_has_external_consumer(sdfg, "flag", skip_cb=cb) is True
 
 
 def test_symbol_has_external_consumer_when_sibling_cb_condition_reads_it():
@@ -532,14 +532,14 @@ def test_symbol_has_external_consumer_when_sibling_cb_condition_reads_it():
         sdfg.remove_edge(e)
     sdfg.add_edge(cb, sibling, dace.InterstateEdge())
     sdfg.add_edge(sibling, exit_state, dace.InterstateEdge())
-    assert _symbol_has_external_consumer(sdfg, "flag", skip_cb=cb) is True
+    assert symbol_has_external_consumer(sdfg, "flag", skip_cb=cb) is True
 
 
 def test_symbol_has_external_consumer_when_tasklet_body_reads_it():
     sdfg, cb = _build_sdfg_with_cb_only("flag")
     exit_state = next(s for s in sdfg.states() if s.label == "exit")
     exit_state.add_tasklet("uses_flag", set(), set(), "x = flag")
-    assert _symbol_has_external_consumer(sdfg, "flag", skip_cb=cb) is True
+    assert symbol_has_external_consumer(sdfg, "flag", skip_cb=cb) is True
 
 
 def test_symbol_has_external_consumer_when_interstate_condition_reads_it():
@@ -548,7 +548,7 @@ def test_symbol_has_external_consumer_when_interstate_condition_reads_it():
     for e in list(sdfg.out_edges(cb)):
         sdfg.remove_edge(e)
     sdfg.add_edge(cb, exit_state, dace.InterstateEdge(condition=CodeBlock("flag")))
-    assert _symbol_has_external_consumer(sdfg, "flag", skip_cb=cb) is True
+    assert symbol_has_external_consumer(sdfg, "flag", skip_cb=cb) is True
 
 
 # Reproducer: vectorize: multi-dim tile refactor + cleanup + xfail/robustness fixes (snapshot) (8342237c8d)

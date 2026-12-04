@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Provides a transformation to add missing GPU_ThreadBlock maps to
 GPU_Device maps, along with helper functions.
@@ -11,6 +11,7 @@ import warnings
 import sympy
 
 from dace import Config, dtypes, symbolic
+from dace.codegen.python.dialects.cuda_tile_cpp import is_tile_kernel
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
@@ -145,7 +146,6 @@ class AddThreadBlockMap(transformation.SingleStateTransformation):
         if map_entry.map.schedule != dtypes.ScheduleType.GPU_Device:
             return False
         # A CUDA Tile C++ kernel runs one tile block per iteration and has no threads to map
-        from dace.codegen.python.dialects.cuda_tile_cpp import is_tile_kernel
 
         if is_tile_kernel(state, map_entry):
             return False

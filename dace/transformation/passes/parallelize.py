@@ -54,7 +54,18 @@ from typing import Any
 from dace import properties
 from dace.sdfg import SDFG
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
+from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
+from dace.transformation.passes.canonicalize.pipeline import IvSubstitutionFissionFixpoint, StructuralCleanup
+from dace.transformation.passes.fuse_maps import FuseMaps
+from dace.transformation.passes.fusion_inline import FuseStates
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 from dace.transformation.passes.parallelization_prep import DEFAULT_UNROLL_LIMIT, ShortLoopUnroll
+from dace.transformation.passes.scalar_fission import PrivatizeScalars
+from dace.transformation.passes.simplify import SimplifyPass
+from dace.transformation.passes.symbol_ssa import SymbolSSA
+from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
 #: Rounds of (StateFusionExtended -> FuseMaps) run after the loops have become maps.
 FUSE_ROUNDS: int = 2
@@ -104,18 +115,6 @@ class ParallelizePipeline(ppl.Pass):
         return set()
 
     def _stages(self) -> list[ppl.Pass]:
-        from dace.transformation.pass_pipeline import Pipeline
-        from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
-        from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
-        from dace.transformation.passes.canonicalize.pipeline import IvSubstitutionFissionFixpoint, StructuralCleanup
-        from dace.transformation.passes.fuse_maps import FuseMaps
-        from dace.transformation.passes.fusion_inline import FuseStates
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-        from dace.transformation.passes.scalar_fission import PrivatizeScalars
-        from dace.transformation.passes.simplify import SimplifyPass
-        from dace.transformation.passes.symbol_ssa import SymbolSSA
-        from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
-
         stages: list[ppl.Pass] = [
             ShortLoopUnroll(self.unroll_limit),
             # Immediately after the unroll: each replay reassigns the same frontend index symbol on

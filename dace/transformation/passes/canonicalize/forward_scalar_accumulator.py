@@ -30,8 +30,8 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.canonicalize.loop_to_einsum import _tasklet_expr as tasklet_expr
-from dace.transformation.passes.canonicalize.loop_to_transpose import _is_copy_tasklet as is_copy_tasklet
+from dace.transformation.passes.canonicalize.loop_to_einsum import tasklet_expr
+from dace.transformation.passes.canonicalize.loop_to_transpose import is_copy_tasklet
 from dace.transformation.transformation import explicit_cf_compatible
 
 

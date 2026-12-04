@@ -16,7 +16,7 @@ import pytest
 import dace
 from dace import data as dt
 from dace import subsets
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.utils.injectivity import (
     scatter_write_is_injective,
     write_subset_is_injective,

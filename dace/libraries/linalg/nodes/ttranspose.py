@@ -10,12 +10,14 @@ import sympy
 
 import dace
 from dace import cpf_lowering, dtypes, library, nodes, properties, symbolic
-from dace.codegen.common import global_code_id
+from dace.codegen.common import get_gpu_backend, global_code_id, sym2cpp
 from dace.data import core as datacore
 from dace.libraries.blas import blas_helpers
 from dace.libraries.linalg import environments
+from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, single_core_expansion
+from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.transformation.transformation import ExpandTransformation
 
@@ -96,9 +98,6 @@ class ExpandCUDABlock(ExpandTransformation):
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):
-        from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
-        from dace.sdfg.propagation import propagate_memlets_state
-
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
         sdfg = dace.SDFG(f"{node.label}_sdfg")
         sdfg.add_array("_inp_tensor", inp_shape, inp_tensor.dtype, inp_tensor.storage, strides=inp_tensor.strides)
@@ -161,8 +160,6 @@ class ExpandCPU(ExpandTransformation):
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):
-        from dace.codegen.common import sym2cpp  # Avoid import loop
-
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
         rank = len(inp_shape)
         if (
@@ -508,8 +505,6 @@ class ExpandTensorTransposeCUDA(ExpandTransformation):
         delegation carried ``dace_hiptensor.h`` into the build even where an fp64 permute had
         already fallen back to the pure map.
         """
-        from dace.codegen.common import get_gpu_backend  # Avoid import loop
-
         try:
             backend = get_gpu_backend()
         except RuntimeError:

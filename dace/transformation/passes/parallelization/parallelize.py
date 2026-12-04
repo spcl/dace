@@ -12,6 +12,10 @@ it rescues itself:
 
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import canon_stats
+from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
+from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.wavefront.skew import WavefrontSkew
 
 
 class Parallelize(ppl.Pipeline):
@@ -37,12 +41,6 @@ class Parallelize(ppl.Pipeline):
         assume_guards: bool = False,
         wavefront: bool = True,
     ):
-        # avoid an import cycle
-        from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
-        from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-        from dace.transformation.passes.parallelization.wavefront.skew import WavefrontSkew
-
         lift = ParallelizeLoops(propagate=False, hold_sibling_chains=hold_sibling_chains and wavefront)
         # A loop refused on a scratch buffer only lifts with the buffer expanded per iteration
         lift.expand_buffers = True

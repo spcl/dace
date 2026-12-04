@@ -42,10 +42,13 @@ the tiling matches, and which supplies the block extent this pass keeps rather t
 from typing import Any
 
 from dace import SDFG, cpf_lowering, dtypes, properties, symbolic
+from dace.codegen.python.dialects.cuda_tile_cpp import is_tile_kernel
 from dace.cpf_lowering import LoopClass
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.gpu_grid_stride_tiling import GPUGridStridedTiling
+from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
 from dace.transformation.passes.gpu_specialization.resident_blocks import DeviceLimits, device_limits
 from dace.transformation.passes.iteration_domain import loop_trip_count
@@ -86,8 +89,6 @@ def record(carrier: Any, hint: str) -> None:
 
 def enclosing_loops(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> list[LoopRegion]:
     """The sequential loops that re-enter ``entry``, outermost last."""
-    from dace.transformation.helpers import get_parent_map_and_loop_scopes
-
     return [s for s in get_parent_map_and_loop_scopes(sdfg, entry, state) if isinstance(s, LoopRegion)]
 
 
@@ -228,7 +229,6 @@ class GridStrideKernels(ppl.Pass):
         """
         # Collected first: the tiling rewires scopes, and iterating a graph being rewritten skips
         # nodes.
-        from dace.codegen.python.dialects.cuda_tile_cpp import is_tile_kernel
 
         # A CUDA Tile C++ kernel launches one tile block per iteration, with no threads to stride. A cooperative
         # kernel is persistent already: it strides over the range its launch sized (MegaKernelOptimization).
@@ -264,7 +264,6 @@ class GridStrideKernels(ppl.Pass):
         # shape, so this family is hinted below instead.
         if enclosing_loops(sdfg, state, entry):
             return 0
-        from dace.transformation.dataflow.gpu_grid_stride_tiling import GPUGridStridedTiling
 
         # The block width in THREADS, which is what the tiling means by ``block_dim``: it emits a
         # thread-block map of ``(0, block_dim - 1, 1)``. Strip-mining a map of step ``s`` by ``t``

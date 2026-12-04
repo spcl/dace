@@ -51,8 +51,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.interstate.move_map_invariant_if_up import hoist_invariant_guards
-from dace.transformation.passes.canonicalize import canonicalize
-from dace.transformation.passes.canonicalize.pipeline import build_stages
+from dace.transformation.passes.canonicalize.pipeline import build_stages, canonicalize
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 N = dace.symbol("N")

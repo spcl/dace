@@ -2674,7 +2674,7 @@ def test_scan_lift_inside_nested_sdfg_uses_the_nested_sdfgs_arrays():
     rather than "one kernel stopped throwing", and checks numerics after each step: a lift into the
     wrong SDFG that merely stopped raising would still be wrong.
     """
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     @dace.program
     def carry(out: dace.float64[N + 1], delta: dace.float64[N]):

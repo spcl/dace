@@ -19,6 +19,9 @@ import time
 from collections import Counter
 from typing import Any
 
+from dace.sdfg import SDFG
+from dace.sdfg.state import ConditionalBlock, LoopRegion
+
 #: Stage units whose disappearing loops are guarded loops: a parallel version behind a runtime check, or one whose
 #: premise is trapped at entry.
 GUARDED = frozenset({"ScatterToGuardedMaps", "ParallelizeUnderConstraint", "SegmentConfinedLoops"})
@@ -46,8 +49,6 @@ OUTCOME_CLASS = {
 def is_guarded_arm(loop: Any) -> bool:
     """Whether ``loop`` is the parallel arm of a versioned loop: a branch of a conditional whose other branch holds
     the pinned sequential fallback (any versioning pass, ``BreakAntiDependence``'s offset sign included)."""
-    from dace.sdfg.state import ConditionalBlock, LoopRegion
-
     branch = loop.parent_graph
     conditional = branch.parent_graph
     if not isinstance(conditional, ConditionalBlock):
@@ -62,8 +63,6 @@ def is_guarded_arm(loop: Any) -> bool:
 
 def of(anchor: Any) -> "CanonStats | None":
     """The recorder of the root SDFG of ``anchor`` (an SDFG, state or control-flow region), or ``None``."""
-    from dace.sdfg import SDFG
-
     sdfg = anchor if isinstance(anchor, SDFG) else anchor.sdfg
     while sdfg is not None and sdfg.parent_sdfg is not None:
         sdfg = sdfg.parent_sdfg
@@ -111,8 +110,6 @@ def settle(loop: Any, outcome: str) -> None:
 
 
 def loops_of(sdfg: Any) -> dict[int, Any]:
-    from dace.sdfg.state import LoopRegion
-
     return {
         id(region): region
         for sd in sdfg.all_sdfgs_recursive()
@@ -123,7 +120,6 @@ def loops_of(sdfg: Any) -> dict[int, Any]:
 
 def remaining_outcome(loop: Any) -> str:
     """The class of a loop left after canonicalization, as the CPF rendering labels it."""
-    from dace.sdfg.state import ConditionalBlock
     from dace.transformation.interstate import loop_to_map
     from dace.transformation.passes.canonicalize import annotate_loop_kinds as kinds
 

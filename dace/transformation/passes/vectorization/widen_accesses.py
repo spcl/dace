@@ -36,7 +36,9 @@ from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 from dace.transformation.passes.analysis import scopes
+from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import is_same_domain_constant
 from dace.transformation.passes.vectorization.split_constant_indexed_buffers import split_constant_indexed_buffer
 from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
@@ -115,8 +117,6 @@ def emit_per_lane_symbol_fanout(
     :raises UndeterminedSymbolDType: when nothing declares ``sym_name``.
     """
     import itertools
-
-    from dace import symbolic
 
     iedge, rhs_template = _find_iedge_defining_symbol(sdfg, sym_name)
     if iedge is None or rhs_template is None:
@@ -824,7 +824,6 @@ class WidenAccesses(ppl.Pass):
     def _lower_reduction_copybacks(self, state: SDFGState, nsdfg_node: NestedSDFG, inner_sdfg: SDFG) -> int:
         # Rewrite each seeded reduction copyback ``priv[0] -> oc[0]`` (plain body-local copy into a write-only output
         # connector whose boundary carries a reduction WCR) into a ``reduce_accum`` fold tasklet ``oc = oc <op> priv``.
-        from dace.transformation.dataflow.wcr_conversion import _wcr_augassign_body
 
         rewritten = 0
         for oc in list(nsdfg_node.out_connectors):
@@ -832,7 +831,7 @@ class WidenAccesses(ppl.Pass):
             if wcr is None:
                 continue
             try:
-                body_expr = _wcr_augassign_body(wcr)
+                body_expr = wcr_augassign_body(wcr)
             except Exception:  # noqa: BLE001 -- non-augmentable WCR: leave the copyback untouched
                 continue
             oc_desc = inner_sdfg.arrays.get(oc)
@@ -960,8 +959,6 @@ class PruneUnreadLaneSymbols(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
-        from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
-
         removed = 0
         for nested in sdfg.all_sdfgs_recursive():
             edges = list(nested.all_interstate_edges())

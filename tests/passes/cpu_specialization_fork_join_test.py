@@ -31,7 +31,7 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.cpu_specialization import DecideCpuParallelAxes
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -672,7 +672,7 @@ def test_a_literal_below_the_core_count_releases_its_body(monkeypatch, cores, re
 def test_cpu_specialize_decides_before_inference_pins_the_body():
     """``cpu_specialize`` decides the map schedules before schedule inference runs: inferred first, the plane map
     would be pinned ``Sequential`` under the atom map for good."""
-    from dace.transformation.passes.cpu_specialization import cpu_specialize
+    from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 
     sdfg = cpu_specialize(atoms_sdfg("few_atoms_specialized", 5))
     assert schedules(sdfg) == {"atom": dtypes.ScheduleType.Sequential, "plane": dtypes.ScheduleType.CPU_Multicore}

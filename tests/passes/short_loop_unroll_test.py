@@ -8,8 +8,8 @@ import pytest
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.parallelization_prep import ShortLoopUnroll
 
 M = dace.symbol("M")

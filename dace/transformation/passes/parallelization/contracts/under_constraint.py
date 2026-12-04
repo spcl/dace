@@ -46,12 +46,15 @@ from dace.sdfg.narrowing import as_expr
 from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.interstate.loop_to_map import LoopToMap, Refusal, loop_varying_symbols
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.segment_confined_loops import SegmentLoop
 from dace.transformation.passes.loop_specialization import (
     evaluate_before,
     invariant_host,
     specialize_loop_under_condition,
 )
+from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, ParallelizeLoops
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -117,9 +120,6 @@ class ParallelizeUnderConstraint(ppl.Pass):
         :param sdfg: SDFG to mutate in place.
         :returns: The number of loops specialized, or ``None`` if none.
         """
-        from dace.transformation.interstate.loop_to_map import LoopToMap, Refusal
-        from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, ParallelizeLoops
-
         refusals = pipeline_results.get(REFUSALS)
 
         specialized = 0
@@ -184,9 +184,6 @@ class ParallelizeUnderConstraint(ppl.Pass):
         :param refusal: Why :class:`ParallelizeLoops` kept ``loop`` a loop, or ``None`` when no record exists.
         :returns: Whether ``loop`` was versioned.
         """
-        from dace.transformation.interstate.loop_to_map import LoopToMap, Refusal
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
         if refusal is None:
             # Cheap structural filter first: a loop without a one-branch conditional is never a candidate
             if not any(
@@ -226,9 +223,6 @@ class ParallelizeUnderConstraint(ppl.Pass):
         :param refusal: Why :class:`ParallelizeLoops` kept ``loop`` a loop, or ``None`` when no record exists.
         :returns: Whether ``loop`` was versioned.
         """
-        from dace.transformation.interstate.loop_to_map import LoopToMap, Refusal
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
         if refusal is not None and refusal.kind not in (
             Refusal.CARRIED_DEPENDENCE,
             Refusal.PINNED,
@@ -282,9 +276,6 @@ class ParallelizeUnderConstraint(ppl.Pass):
         :param checks: The checks emitted so far, keyed by host block, pointer and range.
         :returns: Whether ``loop`` was versioned.
         """
-        from dace.transformation.interstate.loop_to_map import LoopToMap, Refusal
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
         if refusal is not None and refusal.kind not in (Refusal.NON_UNIQUE_WRITE, Refusal.OVERLAPPING_WRITES):
             return False
         segments = segment_write(loop, sdfg)
@@ -361,8 +352,6 @@ class ParallelizeUnderConstraint(ppl.Pass):
     ) -> dict[str, str] | None:
         """Array -> symbolic coefficient of every injective symbolic-stride write of ``loop``, keyed by SPELLING: two
         writes can carry the same coefficient as two symbol instances. ``None`` when a write fails closed."""
-        from dace.transformation.interstate.loop_to_map import loop_varying_symbols  # avoid an import cycle
-
         if facts is None:
             facts = ScopeFacts(sdfg)
         loop_var = symbolic.pystr_to_symbolic(loop.loop_variable)
@@ -561,8 +550,6 @@ def carried_distance(loop: LoopRegion) -> CarriedDistance | None:
     ``hpsi(i, j)`` and ``hpsi(lda + i, j)``), with ``c`` a nonzero number and ``d2 - d1`` symbolic and fixed before
     the loop (``s[i + k] += s[i]``); ``None`` for any other shape. The other dimensions of the two points must
     match."""
-    from dace.transformation.interstate.loop_to_map import loop_varying_symbols  # avoid an import cycle
-
     first, last = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
     stride = loop_analysis.get_loop_stride(loop)
     if first is None or last is None or stride is None or not (stride.is_number and stride > 0):
@@ -610,8 +597,6 @@ def segment_write(loop: LoopRegion, sdfg: SDFG) -> tuple[str, OrderedSet[str]] |
     """``(P, targets)`` when every write of ``loop`` to the ``targets`` (the arrays it writes at a subset that moves)
     lies in ``P[n] .. P[n + 1]`` for iteration ``n`` in one dimension, and the targets are read only where written;
     ``None`` for any other loop. The loop's start must be numeric or fixed and its stride 1."""
-    from dace.transformation.passes.canonicalize.segment_confined_loops import SegmentLoop  # avoid an import cycle
-
     if loop_analysis.get_loop_stride(loop) != 1 or loop_analysis.get_loop_end(loop) is None:
         return None
     if loop_analysis.get_init_assignment(loop) is None:
@@ -647,8 +632,6 @@ def segment_bounds(subset: subsets.Range, analysis) -> str | None:
 def pointer_check_host(loop: LoopRegion, pointer: str, bounds: OrderedSet[str]) -> LoopRegion:
     """The outermost loop around ``loop`` (or ``loop`` itself) whose iterations write neither ``pointer`` nor a
     symbol of ``bounds``: a check of ``pointer`` before it holds for every run of ``loop`` inside."""
-    from dace.transformation.interstate.loop_to_map import loop_varying_symbols  # avoid an import cycle
-
     host = loop
     region = loop.parent_graph
     while isinstance(region, LoopRegion) and region.loop_variable:
@@ -697,8 +680,6 @@ def invariant_branch_storing(loop: LoopRegion, container: str) -> tuple[int, str
     """The position in ``loop.all_control_flow_blocks()`` of the one-branch conditional of ``loop`` that holds every
     store to ``container`` in the loop, and its condition; ``None`` unless the loop leaves that condition unchanged:
     no symbol it reads varies in the loop and no container it reads is written there."""
-    from dace.transformation.interstate.loop_to_map import loop_varying_symbols
-
     blocks = list(loop.all_control_flow_blocks())
     holders = [
         block

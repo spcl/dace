@@ -157,11 +157,11 @@ def test_reduce_cuda_selects_pure_for_masked_and_axis():
 
 def test_cuda_requires_even_width():
     # half2 packs 2 lanes, so the innermost tile width must be a multiple of 2.
-    from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import _validate_knobs
+    from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import validate_knobs
 
-    _validate_knobs((2,), ISA.CUDA, RemainderStrategy.SCALAR_POSTAMBLE, "tile_k1")  # ok
+    validate_knobs((2,), ISA.CUDA, RemainderStrategy.SCALAR_POSTAMBLE, "tile_k1")  # ok
     with pytest.raises(NotImplementedError, match="half2"):
-        _validate_knobs((1,), ISA.CUDA, RemainderStrategy.SCALAR_POSTAMBLE, "tile_k1")
+        validate_knobs((1,), ISA.CUDA, RemainderStrategy.SCALAR_POSTAMBLE, "tile_k1")
 
 
 if __name__ == "__main__":

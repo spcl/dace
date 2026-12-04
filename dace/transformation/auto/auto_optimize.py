@@ -16,12 +16,17 @@ from dace.libraries.blas.environments import intel_mkl as mkl
 from dace.libraries.blas.environments import openblas
 from dace.libraries.fft.environments import fftw3
 from dace.libraries.linalg.environments import cutensor, hiptensor
+from dace.libraries.standard.nodes.arg_reduce import ArgReduce
+from dace.libraries.standard.nodes.copy import CopyLibraryNode, select_copy_implementation
+from dace.libraries.standard.nodes.fill import FillLibraryNode, select_fill_implementation
+from dace.libraries.standard.nodes.reduce import Reduce
+from dace.libraries.standard.nodes.scan import Scan
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, infer_types, nodes
 from dace.sdfg import graph as gr
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.scope import is_devicelevel_gpu_kernel
-from dace.sdfg.state import ControlFlowRegion, SDFGState
+from dace.sdfg.state import ControlFlowRegion, SDFGState, SymbolResolver
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, ReduceExpansion, TrivialMapElimination
@@ -32,6 +37,7 @@ from dace.transformation.estimator.enumeration import GreedyEnumerator
 # Transformations
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.persistent_transients import MakeTransientsPersistent
 from dace.transformation.subgraph import helpers as xfsh
 from dace.transformation.subgraph.composite import CompositeFusion
 
@@ -522,7 +528,6 @@ def libnode_work_is_below_break_even(node: nodes.LibraryNode, state: SDFGState) 
     biggest = counts[0]
     for count in counts[1:]:
         biggest = sympy.Max(biggest, count)
-    from dace.sdfg.state import SymbolResolver  # dace.sdfg.state imports the transformations
 
     facts = SymbolResolver().facts_at(state, node)
     margin = symbolic.simplify(biggest - threshold, facts)
@@ -667,11 +672,6 @@ def apply_cpu_library_parallelism(node: nodes.LibraryNode, state: SDFGState, sdf
     :returns: True if ``node`` is one of the governed types and its implementation was set.
     """
     from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
-    from dace.libraries.standard.nodes.arg_reduce import ArgReduce
-    from dace.libraries.standard.nodes.copy import CopyLibraryNode, select_copy_implementation
-    from dace.libraries.standard.nodes.fill import FillLibraryNode, select_fill_implementation
-    from dace.libraries.standard.nodes.reduce import Reduce
-    from dace.libraries.standard.nodes.scan import Scan
 
     if not isinstance(node, (Reduce, ArgReduce, Scan, ScatterConflictCheck, CopyLibraryNode, FillLibraryNode)):
         return False
@@ -845,8 +845,6 @@ def make_transients_persistent(
     :param toplevel_only: If True, only converts access nodes that do not appear in any scope.
     :return: A dictionary mapping SDFG IDs to a set of transient arrays that were made persistent.
     """
-    from dace.transformation.passes.persistent_transients import MakeTransientsPersistent
-
     # Callers may index any cfg_id; the pass returns only the ones where something qualified.
     result: dict[int, set[str]] = {nsdfg.cfg_id: set() for nsdfg in sdfg.all_sdfgs_recursive()}
     result.update(MakeTransientsPersistent(toplevel_only=toplevel_only).apply_pass(sdfg, {}) or {})

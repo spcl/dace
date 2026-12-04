@@ -19,8 +19,8 @@ from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.sdfg.state import LoopRegion
 from dace.sdfg.validation import InvalidSDFGNodeError
 from dace.transformation.interstate import LoopToMap
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import RemainderStrategy
 from dace.transformation.passes.vectorization.utils.tasklets import LANE_ID_MATERIALISER_PREFIX

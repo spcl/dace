@@ -19,8 +19,8 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.perfect_loop_nesting import eliminate_trivial_loops
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
 M = dace.symbol("M")

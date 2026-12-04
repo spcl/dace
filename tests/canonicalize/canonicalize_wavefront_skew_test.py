@@ -434,7 +434,7 @@ def test_wavefront_skew_fires_on_nussinov_through_full_pipeline():
     must skew the corpus ``nussinov`` -- ``WavefrontSkew`` fires at least once. Pins the
     one real wavefront beneficiary against a pass-ordering regression (the class of change
     that silently serialised nussinov before)."""
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
     from dace.transformation.passes.parallelization.wavefront import skew as ws
 
     fired = [0]
@@ -456,7 +456,7 @@ def test_wavefront_skew_fires_on_nussinov_through_full_pipeline():
 
 def test_wavefront_skew_nussinov_value_preserving_through_full_pipeline():
     """The skewed, canonicalized ``nussinov`` reproduces the sequential reference exactly."""
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     n = 40
     seq = np.array([(i + 1) % 4 for i in range(n)], dtype=np.int32)
@@ -476,7 +476,7 @@ def test_wavefront_skew_five_point_absorbs_split_snapshot_through_full_pipeline(
     outer body. The skew folds the snapshot back into the live array and still
     fires: no non-pinned residual loop survives and a parallel ``p``-Map is present."""
     from dace.sdfg import nodes
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     sdfg = gauss_seidel_5pt.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, target="cpu")
@@ -503,7 +503,7 @@ def test_wavefront_skew_five_point_snapshot_absorb_value_preserving():
     the sequential reference exactly (the forward reads must still see the old
     value -- the diagonal schedule guarantees the writer runs on a later
     diagonal). Checked under multiple sizes."""
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     sdfg = gauss_seidel_5pt.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, target="cpu")

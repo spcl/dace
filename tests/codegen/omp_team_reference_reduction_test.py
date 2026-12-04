@@ -8,8 +8,8 @@ reference; the scalar now keeps the atomic update, which both compilers accept. 
 import re
 
 import dace
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.measure_parallelization import cpu_params
 from tests.corpus.tsvc import tsvc as TS
 

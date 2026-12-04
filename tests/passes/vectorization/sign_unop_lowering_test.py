@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """``np.sign`` reaches the tile pipeline as a unop, and every op without an ISA character survives.
 
-CloudSC's ``__out = sign_numpy_2(__in1)`` had no entry in ``_SUPPORTED_UNOPS``, so the converter
+CloudSC's ``__out = sign_numpy_2(__in1)`` had no entry in ``SUPPORTED_UNOPS``, so the converter
 left it a scalar tasklet with widened operands -- which the orchestrator can only answer by refusing
 the whole SDFG. The op label is the runtime's own function name, which is what the frontend writes
 into the tasklet body, so the call-form matcher finds it with no alias table.
@@ -19,9 +19,9 @@ from dace import nodes
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.libraries.tileops.nodes.tile_unop import TileUnop
 from dace.libraries.tileops.ops import UNARY_ISA_CODES, UNARY_OPS
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
-from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import _SUPPORTED_UNOPS
+from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import SUPPORTED_UNOPS
 from dace.transformation.passes.vectorization.enums import ISA
 from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
 
@@ -31,7 +31,7 @@ WIDTHS = (8,)
 
 def test_every_lowered_unop_has_a_cpp_rendering():
     """A converter that lowers an op the pure expansion cannot render is a codegen failure."""
-    missing = sorted(_SUPPORTED_UNOPS - set(UNARY_OPS))
+    missing = sorted(SUPPORTED_UNOPS - set(UNARY_OPS))
     assert not missing, f"lowered without a C++ rendering: {missing}"
 
 

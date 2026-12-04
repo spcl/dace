@@ -36,8 +36,8 @@ import pytest
 
 from dace import SDFG
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize import pipeline as canon_pipeline
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.cloudsc.generate_data_for_cloudsc import SPECIES_CONSTANTS, build_cloudsc_sdfg
 from tests.corpus.cloudsc.pipelines import map_entries, omp_parallel_for_count
 

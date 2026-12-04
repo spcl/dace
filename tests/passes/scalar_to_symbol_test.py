@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests the scalar to symbol promotion functionality."""
 
 import re
@@ -904,7 +904,7 @@ def test_complex_scalar_from_array_not_promotable():
 
     # End-to-end value preservation through canonicalization (no complex symbol,
     # no array-as-symbol leak -> compiles + runs correctly).
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     csdfg = cplx_cond.to_sdfg(simplify=True)
     canonicalize(csdfg, validate=True)
@@ -935,7 +935,7 @@ def test_mandelbrot2_complex_escape_pattern():
                     Z[i] = Z[i] * Z[i] + C[i]
         Zout[:] = Z
 
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     sdfg = mandel.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)
@@ -967,7 +967,7 @@ def test_abs_complex_guard_compiles_and_runs():
     Canonicalizes, confirms the guard survives as an ``Abs`` comparison, compiles
     (the crux: fails if ``Abs`` returns complex) and runs bit-exact."""
     from dace.codegen import codegen
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     N = dace.symbol("N")
 

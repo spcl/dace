@@ -5,6 +5,7 @@ from typing import Any
 
 import dace
 from dace import symbolic
+from dace.libraries.standard.nodes import Symmetrize
 from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState
 from dace.subsets import Subset
@@ -142,8 +143,6 @@ class LoopToSymmetrize(ppl.Pass):
         source_upper: bool,
     ) -> None:
         """Replace the ``outer`` loop nest with a state holding a ``Symmetrize`` node."""
-        from dace.libraries.standard.nodes import Symmetrize
-
         was_start = cfg.start_block is outer
         in_edges = list(cfg.in_edges(outer))
         out_edges = list(cfg.out_edges(outer))

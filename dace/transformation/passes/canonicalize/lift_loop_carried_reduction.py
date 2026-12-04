@@ -19,7 +19,7 @@ from dace.transformation.passes.loop_to_reduce import map_tasklet_augassign_cand
 from dace.transformation.transformation import explicit_cf_compatible
 
 
-def _copy_input_connector(tasklet: nodes.Tasklet) -> str | None:
+def copy_input_connector(tasklet: nodes.Tasklet) -> str | None:
     """The input connector of the pure copy ``__out = __inp`` the tasklet is, else ``None``."""
     if tasklet.language.name != "Python" or len(tasklet.code.code) != 1:
         return None

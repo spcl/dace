@@ -15,9 +15,9 @@ import dace
 from dace import nodes
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.libraries.tileops.nodes.tile_binop import TileBinop
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
-from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import _FUNCTION_FORM_BINOPS, _call_spellings
+from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import FUNCTION_FORM_BINOPS, call_spellings
 from dace.transformation.passes.vectorization.enums import ISA
 from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
 
@@ -26,16 +26,16 @@ WIDTHS = (8,)
 
 
 def test_min_and_max_carry_their_capitalized_spelling():
-    assert _call_spellings("min") == ("min", "Min")
-    assert _call_spellings("max") == ("max", "Max")
+    assert call_spellings("min") == ("min", "Min")
+    assert call_spellings("max") == ("max", "Max")
 
 
 def test_every_other_function_form_op_keeps_one_spelling():
     """Only Min/Max are printed capitalized; inventing aliases for the rest would match noise."""
-    for op in _FUNCTION_FORM_BINOPS:
+    for op in FUNCTION_FORM_BINOPS:
         if op in ("min", "max"):
             continue
-        assert _call_spellings(op) == (op,), f"{op} gained an unexpected alias"
+        assert call_spellings(op) == (op,), f"{op} gained an unexpected alias"
 
 
 @pytest.mark.parametrize("isa", [ISA.SCALAR, detect_host_isa()])

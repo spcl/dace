@@ -33,8 +33,8 @@ from dace.transformation.passes.vectorization.utils.mask_scaffold import thread_
 from dace.transformation.passes.vectorization.utils.subsets import repl_subset_to_use_laneid_offset
 from dace.transformation.passes.vectorization.utils.tasklets import materialise_lane_id_index_tile
 from dace.transformation.passes.vectorization.vectorize_multi_dim import (
-    _resolve_body_nsdfg_symbol_aliases,
-    _RunExpandNestedSDFGInputs,
+    RunExpandNestedSDFGInputs,
+    resolve_body_nsdfg_symbol_aliases,
 )
 from dace.transformation.passes.vectorization.widen_accesses import emit_per_lane_symbol_fanout
 
@@ -139,7 +139,7 @@ def test_an_alias_inlined_two_nested_sdfgs_down_keeps_the_map_parameters_own_dty
     assert authoritative == dace.int32, "fixture is not exercising an int32 parameter"
     assert "i" not in top.symbols, "the top-level table must not answer, or the fixture proves nothing"
 
-    _resolve_body_nsdfg_symbol_aliases(top)
+    resolve_body_nsdfg_symbol_aliases(top)
 
     assert "it" not in leaf.symbols and leaf.symbols["i"] == authoritative
     assert cancels_against("i", leaf.symbols["i"], authoritative)
@@ -156,7 +156,7 @@ def test_a_free_symbol_bound_back_onto_a_body_keeps_the_map_parameters_own_dtype
     authoritative = map_parameter_dtype(state, entry, "i")
     assert authoritative == dace.int32 and "i" not in sdfg.symbols
 
-    bound = _RunExpandNestedSDFGInputs._bind_missing_free_symbols(sdfg)
+    bound = RunExpandNestedSDFGInputs._bind_missing_free_symbols(sdfg)
 
     assert bound == 1
     assert leaf.symbols["i"] == authoritative

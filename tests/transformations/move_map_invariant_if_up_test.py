@@ -487,9 +487,9 @@ def test_guard_lifted_between_maps_keeps_the_type_of_its_symbol():
 def test_swapped_symbols_resolve_simultaneously():
     """Inner ``i``, ``j`` bound to outer ``j``, ``i``: resolving one name must not rewrite the other a second time."""
     from dace.properties import CodeBlock
-    from dace.transformation.interstate.move_map_invariant_if_up import _resolve_through_mapping
+    from dace.transformation.interstate.move_map_invariant_if_up import resolve_through_mapping
 
-    resolved, free = _resolve_through_mapping(CodeBlock("i < j + 1"), {"i": "j", "j": "i"})
+    resolved, free = resolve_through_mapping(CodeBlock("i < j + 1"), {"i": "j", "j": "i"})
     assert dace.symbolic.guards_equal(resolved, "j < i + 1")
     assert free == {"i", "j"}
 

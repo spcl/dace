@@ -16,7 +16,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate.move_map_invariant_if_up import hoist_invariant_guards
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 
 N = dace.symbol("N")

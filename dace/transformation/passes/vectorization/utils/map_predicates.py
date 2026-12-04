@@ -16,10 +16,13 @@ import sympy
 import dace
 from dace import SDFGState, subsets, symbolic, symbolic_facts
 from dace import data as dt
+from dace.frontend.operations import detect_reduction_type
+from dace.libraries.tileops.nodes import TILE_NODES
 from dace.optionals import required
 from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
 from dace.transformation.passes.analysis import map_scope
+from dace.transformation.passes.lift_trivial_if import relaxed_bounds
 from dace.transformation.passes.vectorization.utils.injectivity import scatter_write_is_injective
 from dace.transformation.passes.vectorization.utils.tasklets import LANE_ID_MATERIALISER_PREFIX
 
@@ -325,8 +328,6 @@ def innermost_enclosing_map_label(sdfg: dace.SDFG) -> tuple[str, ...]:
 def clamped_to_one_iteration(lb, ub) -> bool:
     """Whether a clamp in a map bound leaves at most one iteration (``Max(0, N - 2):N - 2``). The body of such a map
     may be written for that iteration alone (``a[N - 3] += 1``), so it has no lanes."""
-    from dace.transformation.passes.lift_trivial_if import relaxed_bounds
-
     lb, ub = sympy.sympify(lb), sympy.sympify(ub)
     if not (lb.has(sympy.Max) or ub.has(sympy.Min)):
         return False
@@ -382,8 +383,6 @@ def data_assigned_symbols(sdfg: dace.SDFG) -> set[str]:
 def is_scatter_add(state: SDFGState, edge) -> bool:
     """Whether the WCR ``edge`` adds into elements a data-dependent index names (``a[idx[i]] += v``), which a tile
     store adds lane by lane atomically. Followed from a map exit or a nested SDFG to the inner writes it collects."""
-    from dace.frontend.operations import detect_reduction_type
-
     if edge.data.wcr is None or detect_reduction_type(edge.data.wcr) is not dace.dtypes.ReductionType.Sum:
         return False
     source = state.memlet_path(edge)[0] if isinstance(edge.src, dace.nodes.MapExit) else edge
@@ -596,7 +595,6 @@ def map_body_has_library_node(state: SDFGState, map_entry: dace.nodes.MapEntry) 
     inserted into the body DURING tiling, so treating them as opaque would make a half-tiled map refuse its own
     remaining tile passes.
     """
-    from dace.libraries.tileops.nodes import TILE_NODES
 
     def _opaque(n: dace.nodes.Node) -> bool:
         return isinstance(n, dace.nodes.LibraryNode) and not isinstance(n, TILE_NODES)

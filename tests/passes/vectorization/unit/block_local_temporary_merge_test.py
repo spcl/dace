@@ -17,14 +17,14 @@ import numpy as np
 import dace
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize import canonicalize
-from dace.transformation.passes.vectorization import VectorizeCPUMultiDim
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.branch_normalization import BranchNormalization
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.lower_interstate_conditional_assignments_to_tasklets import (
     LowerInterstateConditionalAssignmentsToTasklets,
 )
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import SameWriteSetIfElseToITECFG
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 from tests.passes.vectorization.tile_assertions import tile_library_nodes
 
 N = dace.symbol("N", dtype=dace.int64)

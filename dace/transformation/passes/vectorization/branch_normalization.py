@@ -39,6 +39,7 @@ from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg 
     condition_guards_iteration_symbol,
 )
 from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
+from dace.transformation.passes.vectorization.utils.queries import collect_element_write_subsets
 
 
 def rewrite_blocks_to_fixpoint(sdfg: dace.SDFG, rewrite: Callable[[ConditionalBlock], bool]) -> int:
@@ -132,7 +133,6 @@ def compute_arm_escape_writes(sdfg: dace.SDFG, cb: ConditionalBlock) -> dict[int
 
     # Branch conditions live on the ConditionalBlock, not interstate edges;
     # collect sibling cond-block conditions (rule 2 excludes cb's own).
-    from dace.sdfg.state import ConditionalBlock
 
     for region in local_sdfg.all_control_flow_blocks():
         if not isinstance(region, ConditionalBlock) or region is cb:
@@ -808,8 +808,6 @@ class BranchNormalization(ppl.Pass):
         return self.serialize_two_arm(cb, cond0, body0, body1)
 
     def _collect_write_subsets(self, state: dace.SDFGState) -> dict[str, subsets.Range] | None:
-        from dace.transformation.passes.vectorization.utils.queries import collect_element_write_subsets
-
         return collect_element_write_subsets(state)
 
     def _resolve_arm_cond(
@@ -821,9 +819,6 @@ class BranchNormalization(ppl.Pass):
         skip_cb: ConditionalBlock | None = None,
     ) -> tuple[str | None, dace.nodes.AccessNode | None]:
         # Resolve the arm condition to ``(cond_array_name, cond_producer)``.
-        from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
-            SameWriteSetIfElseToITECFG,
-        )  # local import: avoids an import cycle at module load
 
         resolved = SameWriteSetIfElseToITECFG()._resolve_cond_to_array(
             sdfg, state, cond_text, any_subset_str, skip_cb=skip_cb

@@ -40,7 +40,7 @@ from dace.transformation.helpers import small_dimension_params
 from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
 from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
-from dace.transformation.passes.loop_fission import LoopFission, _independent_block_groups
+from dace.transformation.passes.loop_fission import LoopFission, independent_block_groups
 from dace.transformation.passes.minimize_stride_permutation import (
     NO_HOME_SCORE,
     UndecidableStride,
@@ -48,6 +48,7 @@ from dace.transformation.passes.minimize_stride_permutation import (
     score_accesses,
     stride_difference_sign,
 )
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 #: A plane map with the SDFG whose descriptors its accesses name and the state holding it.
 Plane = tuple[SDFG, SDFGState, nodes.MapEntry]
@@ -85,7 +86,7 @@ def nested_planes(body: SDFG) -> tuple[list[Plane], bool] | None:
     """
     if not any(holds_loop_without_planes(block) for block in body.nodes()):
         return block_planes(body), False
-    groups = _independent_block_groups(body)
+    groups = independent_block_groups(body)
     if groups is None:
         return None
     planes: list[Plane] = []
@@ -526,9 +527,6 @@ def relift_planeless_groups(sdfg: SDFG, groups: list[ControlFlowBlock]) -> None:
     Proven: the groups split the body of what was a map over the same levels, so their iterations are independent
     whether or not the probe can reconstruct it (velocity_tendencies' ``levelmask`` loop sets ``mask[jk]`` under a
     guard inside a sifted block loop)."""
-    # Avoid import loops
-    from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
     for group in groups:
         if isinstance(group, LoopRegion) and not block_planes(group) and holds_loop_without_planes(group):
             ParallelizeLoops().parallelize_loop(sdfg, group, proven=True)

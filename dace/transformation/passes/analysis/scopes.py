@@ -11,6 +11,7 @@ from dace.memlet import Memlet
 from dace.ordered import OrderedSet
 from dace.sdfg import graph as dgraph
 from dace.sdfg import nodes
+from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState, enclosing_region_symbols, sdfg_scope_symbols
 from dace.transformation import pass_pipeline as ppl
@@ -165,8 +166,6 @@ class AccessInstances(ppl.Pass):
                  The consumer takes the first and last ``access_instances`` entry, so the order is
                  load-bearing and must stay ``blockorder_topological_sort``.
         """
-        from dace.sdfg.analysis import cfg as cfg_analysis
-
         access_instances: dict[int, dict[str, list]] = {}
         code_instances: dict[int, dict[str, list]] = {}
         shared_transients: dict[int, list[str]] = {}

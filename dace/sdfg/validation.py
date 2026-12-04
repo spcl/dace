@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 import networkx as nx
 
 from dace import dtypes, subsets, symbolic
+from dace import subsets as sbs
 from dace.dtypes import DebugInfo
 
 if TYPE_CHECKING:
@@ -668,7 +669,6 @@ def validate_token_memlets(
     :raises InvalidSDFGEdgeError: If a token memlet has invalid indexing or semantics.
     """
     from dace import data as dt
-    from dace import subsets as sbs
     from dace.sdfg import nodes as nd
     from dace.sdfg.state import StateSubgraphView  # Avoid import loop
 

@@ -54,8 +54,8 @@ def test_finalize_does_not_persist_reduction_scalar():
     (``__state->x``) and breaks the OpenMP ``reduction(op:var)`` clause -- the go_fast
     ``trace`` failure (``reduction(+:__state->__0_trace)`` did not compile). The
     accumulator must stay a non-persistent (register) local."""
-    from dace.transformation.passes.canonicalize import canonicalize
     from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     Nsym = dace.symbol("N", dtype=dace.int64)
 
@@ -110,8 +110,8 @@ def test_finalize_selects_openmp_for_reduce():
     import numpy as np
 
     from dace.libraries.standard.nodes.reduce import Reduce
-    from dace.transformation.passes.canonicalize import canonicalize
     from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     header = os.path.join(os.path.dirname(os.path.abspath(dace.__file__)), "runtime", "include", "dace", "reduction.h")
     with open(header) as f:
@@ -170,8 +170,8 @@ def test_finalize_selects_openmp_scan_for_prefix_scan():
     import numpy as np
 
     from dace.libraries.standard.nodes.scan import Scan
-    from dace.transformation.passes.canonicalize import canonicalize
     from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     Nsym = dace.symbol("N", dtype=dace.int64)
 
@@ -215,8 +215,8 @@ def test_finalize_nested_reduction_stays_sequential():
     import numpy as np
 
     from dace.libraries.standard.nodes.reduce import Reduce
-    from dace.transformation.passes.canonicalize import canonicalize
     from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     Nsym = dace.symbol("N", dtype=dace.int64)
 
@@ -292,9 +292,9 @@ def test_reduction_in_sequential_loop_is_not_parallelized():
     """
     from dace.sdfg import nodes as nd
     from dace.sdfg.state import LoopRegion
-    from dace.transformation.passes.canonicalize import canonicalize
     from dace.transformation.passes.canonicalize.finalize import finalize_for_target
-    from dace.transformation.passes.cpu_specialization import cpu_specialize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 
     @dace.program
     def nussinov_shaped(
@@ -402,8 +402,8 @@ def test_offload_to_gpu_sets_domain_matched_block_and_finalize_generates_cuda():
     needed); idempotent."""
     from dace.codegen.common import gpu_warp_size
     from dace.sdfg import nodes
-    from dace.transformation.passes.canonicalize import canonicalize
     from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     Nsym = dace.symbol("N", dtype=dace.int64)
 

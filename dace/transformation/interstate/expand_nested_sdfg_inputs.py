@@ -28,6 +28,7 @@ import sympy
 from dace import SDFG, data, dtypes, subsets, symbolic
 from dace.codegen.common import CodeBlock
 from dace.frontend.python import astutils
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFGState, nodes
@@ -339,8 +340,6 @@ def remap_reduce_axes(node: nodes.Node, collapsed_dims: list[bool]) -> None:
     """A ``Reduce`` whose rank-reduced input memlet is uncollapsed keeps reducing the same data: its
     ``axes`` (indices into the input subset) move onto the dims that survived the collapse. Left as
     they were, ``axes=[0]`` over ``x[0:M]`` widened to ``a[j, 0:M]`` reduces the length-1 dim, a copy."""
-    from dace.libraries.standard.nodes.reduce import Reduce
-
     if not isinstance(node, Reduce) or node.axes is None:
         return
     surviving = [d for d, collapsed in enumerate(collapsed_dims) if not collapsed]

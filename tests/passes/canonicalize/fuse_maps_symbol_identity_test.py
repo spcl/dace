@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.npbench.misc.azimint_naive_test import dace_azimint_naive, numpy_azimint_naive
 
 

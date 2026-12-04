@@ -13,7 +13,7 @@ from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState, SymbolResol
 from dace.subsets import Range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.lift_loop_carried_reduction import _copy_input_connector
+from dace.transformation.passes.canonicalize.lift_loop_carried_reduction import copy_input_connector
 
 
 def _control_flow_reads(sdfg: SDFG) -> tuple[set[str], dict[str, list[tuple[Any, Range]]]]:
@@ -63,7 +63,7 @@ def _store_source(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> nodes.A
     if isinstance(src, nodes.Tasklet):
         if src.has_side_effects(state.sdfg):
             return None
-        conn = _copy_input_connector(src)
+        conn = copy_input_connector(src)
         if conn is None or state.in_degree(src) != 1 or state.out_degree(src) != 1:
             return None
         src_edge = state.in_edges(src)[0]

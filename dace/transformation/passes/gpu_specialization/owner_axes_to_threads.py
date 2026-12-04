@@ -38,6 +38,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.map_fusion_helper import scope_accesses
 from dace.transformation.passes.analysis.owner_axes import (
     injective_scatters,
     owned_by_iteration,
@@ -58,8 +59,6 @@ def owner_axes(
     """The axes of ``kernel`` that own every element its write-conflict-resolved outputs update, all of them sums,
     with the other axes reduced and no container both read and written, and its injective scatters
     (:func:`~dace.transformation.passes.analysis.owner_axes.injective_scatters`); ``None`` if there are none."""
-    from dace.transformation.dataflow.map_fusion_helper import scope_accesses  # Avoid an import cycle
-
     indexing = reduction_output_params(state, kernel)
     if indexing is None:
         return None

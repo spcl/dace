@@ -52,11 +52,12 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.transformation import helpers, transformation
+from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize.fuse_consecutive_loops import symbolically_equal
 from dace.transformation.passes.iteration_domain import loop_trip_count, same_trip_count
-from dace.transformation.passes.loop_fission import _linear_blocks, _single_compute_state
+from dace.transformation.passes.loop_fission import linear_blocks, single_compute_state
 
 
 @properties.make_properties
@@ -195,8 +196,6 @@ class LoopFusion(transformation.MultiStateTransformation):
         below would read as "not DOALL" -- silently disabling itself exactly where it still applies. They
         are the same object for a top-level loop, so this costs nothing there.
         """
-        from dace.transformation.interstate.loop_to_map import LoopToMap
-
         try:
             return LoopToMap.can_be_applied_to(loop.sdfg, loop=loop)
         except Exception:  # noqa: BLE001 -- oracle refuses exotic shapes -> not provably DOALL
@@ -264,14 +263,14 @@ class LoopFusion(transformation.MultiStateTransformation):
 
     @staticmethod
     def _indirect_body_chain(loop: LoopRegion) -> tuple[list, list] | None:
-        """The indirect-access body shape ``_single_compute_state`` recognizes -- every block an empty
+        """The indirect-access body shape ``single_compute_state`` recognizes -- every block an empty
         ``SDFGState`` except exactly one (any block type; a ``ConditionalBlock`` whose OWN branch
         condition reads a symbol a bridge edge just defined -- mandelbrot's per-pixel mask check -- is
         included, not just a plain compute ``SDFGState``), in a straight line joined by unconditional
         edges whose assignments are non-self-referencing (``idx_index := idx[i]``, never ``k := k + 1``,
-        exactly ``_single_compute_state``'s guard).
+        exactly ``single_compute_state``'s guard).
 
-        Unlike ``_single_compute_state``, which only returns the sole non-empty state and lets the
+        Unlike ``single_compute_state``, which only returns the sole non-empty state and lets the
         bridge (empty states, their index-defining edges) be discarded by the caller, this returns the
         FULL chain plus the REAL edge data connecting it -- a bridge assignment must survive being
         spliced into another loop, since the sole non-empty block may read the symbol it defines (as
@@ -308,11 +307,11 @@ class LoopFusion(transformation.MultiStateTransformation):
 
     @staticmethod
     def _body_chain(loop: LoopRegion) -> tuple[list, list] | None:
-        """``(blocks, edges)`` in execution order for ``loop``'s body: ``_linear_blocks``'s plain chain
+        """``(blocks, edges)`` in execution order for ``loop``'s body: ``linear_blocks``'s plain chain
         (fresh default edges reconstructed -- none of its edges carry an assignment or condition to
         preserve) or ``_indirect_body_chain``'s bridge chain (its REAL edges, kept as-is). ``None`` if
         the body matches neither shape."""
-        blocks = _linear_blocks(loop)
+        blocks = linear_blocks(loop)
         if blocks is not None:
             return blocks, [InterstateEdge() for _ in blocks[1:]]
         return LoopFusion._indirect_body_chain(loop)
@@ -641,7 +640,7 @@ class LoopFusion(transformation.MultiStateTransformation):
         under a map scope, and touched nowhere outside the fused loop. Anything else is left untouched --
         the fusion already happened; contraction is opportunistic cleanup that never changes a value.
         """
-        body_states = _linear_blocks(loop) or [_single_compute_state(loop)]
+        body_states = linear_blocks(loop) or [single_compute_state(loop)]
         body_states = [s for s in body_states if isinstance(s, SDFGState)]
         ivar = loop.loop_variable
         # Only a genuine internal 1-D array is a contraction target: a Scalar is already minimal, a non-transient is

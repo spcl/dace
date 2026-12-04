@@ -26,12 +26,14 @@ from typing import Any
 
 import sympy
 
-from dace import properties, symbolic
+from dace import properties, subsets, symbolic
+from dace.codegen.common import sym2cpp
 from dace.optionals import required
+from dace.properties import CodeBlock
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.narrowing import as_basic, as_expr, config_int
-from dace.sdfg.sdfg import forget_all_facts, memoize_facts
+from dace.sdfg.sdfg import InterstateEdge, forget_all_facts, memoize_facts
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -42,6 +44,16 @@ from dace.sdfg.state import (
     enclosing_region_symbols,
 )
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.interstate.loop_peeling import LoopPeeling
+from dace.transformation.interstate.loop_to_map import LoopToMap, loop_varying_symbols
+from dace.transformation.interstate.loop_unroll import LoopUnroll
+from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
+from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
+from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
+from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.unique_loop_iterators import freshen_copied_loops
 
 #: Default trip-count threshold below which a constant-trip loop is unrolled
 #: (``optimizer.canonicalization.unroll_limit``).
@@ -54,7 +66,7 @@ DEFAULT_PEEL_LIMIT = config_int("optimizer", "canonicalization", "peel_limit")
 _MODULO_FUNC_NAMES = frozenset({"Mod", "py_mod", "ftn_modulo", "CMod"})
 
 
-def _loops(sdfg: SDFG):
+def all_loops(sdfg: SDFG):
     return [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
 
 
@@ -64,7 +76,7 @@ class _Surviving:
 
     def __init__(self, sdfg: SDFG):
         self.sdfg = sdfg
-        self.loops = _loops(sdfg)
+        self.loops = all_loops(sdfg)
         self.live: set[int] | None = None
 
     def changed(self) -> None:
@@ -73,13 +85,13 @@ class _Surviving:
     def __iter__(self) -> Iterator[LoopRegion]:
         for loop in self.loops:
             if self.live is None:
-                self.live = {id(l) for l in _loops(self.sdfg)}
+                self.live = {id(l) for l in all_loops(self.sdfg)}
             if id(loop) in self.live:
                 yield loop
 
 
 def _loops_in(loop: LoopRegion) -> list[LoopRegion]:
-    """``loop`` and the loops nested in it, nested SDFGs excluded (what :func:`_loops` lists of a graph holding only
+    """``loop`` and the loops nested in it, nested SDFGs excluded (what :func:`all_loops` lists of a graph holding only
     ``loop``)."""
     return [r for r in loop.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
 
@@ -179,7 +191,7 @@ def _is_zero(expr) -> bool:
     return expr == 0 or sympy.expand(expr) == 0
 
 
-def _unique_block_label(sdfg: SDFG, base: str) -> str:
+def unique_block_label(sdfg: SDFG, base: str) -> str:
     """A control-flow-block label not currently used anywhere in ``sdfg``."""
     import itertools
 
@@ -190,7 +202,7 @@ def _unique_block_label(sdfg: SDFG, base: str) -> str:
             return cand
 
 
-def _constant_trip_count(loop: LoopRegion, sdfg: SDFG) -> int | None:
+def constant_trip_count(loop: LoopRegion, sdfg: SDFG) -> int | None:
     """The exact iteration count of ``loop`` if it is constant, else ``None``.
 
     Ascending strides only: the ``stride_val <= 0`` bail deliberately declines DESCENDING loops, which
@@ -198,8 +210,6 @@ def _constant_trip_count(loop: LoopRegion, sdfg: SDFG) -> int | None:
     handle a negative stride; widening this gate to match is a behaviour change for the pipelines that
     embed the pass, not part of that fix. With the bail in place the ``+ 1`` below is only ever reached
     for a positive stride, where it is the correct inclusive-end adjustment."""
-    from dace.transformation.passes.analysis import loop_analysis
-
     start = loop_analysis.get_init_assignment(loop)
     end = loop_analysis.get_loop_end(loop)
     stride = loop_analysis.get_loop_stride(loop)
@@ -271,8 +281,6 @@ def _local_state_fusion(sdfg: SDFG, region) -> int:
     """Fuse adjacent states within ``region``'s subtree only (StateFusionExtended), leaving the rest
     of the SDFG untouched. Interstate matching ignores ``apply_transformations``' ``states=`` filter,
     so drive the fusion on each adjacent pair directly. Returns the number fused."""
-    from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
-
     fused = 0
     # Collected ONCE. State fusion merges two states inside a region; it neither creates nor
     # removes a control-flow region, so this list -- and each region's ``cfg_id`` below -- stays
@@ -343,8 +351,6 @@ def loop_body_census(loop: LoopRegion) -> tuple[int, bool]:
 
 def lifts_to_map(loop: LoopRegion) -> bool:
     """Whether LoopToMap would turn ``loop`` into a map (its iterations independent)."""
-    from dace.transformation.interstate.loop_to_map import LoopToMap
-
     try:
         return LoopToMap.can_be_applied_to(sdfg=loop.sdfg, loop=loop)
     except Exception:
@@ -401,7 +407,7 @@ class ShortLoopUnroll(ppl.Pass):
     def eligible(self, loop: LoopRegion, sdfg: SDFG, trips: dict[LoopRegion, int | None]) -> bool:
         """Whether ``loop`` passes every gate short of LoopUnroll's own applicability check."""
         if loop not in trips:
-            trips[loop] = _constant_trip_count(loop, sdfg)
+            trips[loop] = constant_trip_count(loop, sdfg)
         trip = trips[loop]
         if trip is None or trip > self.unroll_limit:
             return False
@@ -420,8 +426,6 @@ class ShortLoopUnroll(ppl.Pass):
         an exception inside ``apply`` propagates. ``annotate=False`` skips the per-apply full-SDFG propagation; the
         pass propagates once at its end.
         """
-        from dace.transformation.interstate.loop_unroll import LoopUnroll
-
         try:
             if not LoopUnroll.can_be_applied_to(sdfg=loop.sdfg, loop=loop):
                 return False
@@ -458,7 +462,7 @@ class ShortLoopUnroll(ppl.Pass):
             # One LEVEL at a time: every eligible loop at the deepest eligible depth unrolls, then each
             # region that received clones is fused once, then the next innermost level is judged. The
             # per-unroll re-sort and re-fusion this replaces repeated both for every single unroll.
-            eligible = [loop for loop in _loops(sdfg) if loop not in refused and self.eligible(loop, sdfg, trips)]
+            eligible = [loop for loop in all_loops(sdfg) if loop not in refused and self.eligible(loop, sdfg, trips)]
             if not eligible:
                 break
             depth = max(_loop_depth(loop) for loop in eligible)
@@ -548,8 +552,6 @@ class BestEffortLoopPeeling(ppl.Pass):
         boundary is most useful) are not rejected by ``LoopUnroll``'s
         constant-size gate; infeasible loops simply raise and are skipped.
         """
-        from dace.transformation.interstate.loop_peeling import LoopPeeling
-
         sides = self._peel_sides(loop, count, direction)
         did = False
         for idx, begin in enumerate(sides):
@@ -558,7 +560,7 @@ class BestEffortLoopPeeling(ppl.Pass):
                     # LoopPeeling names the peeled iteration regions after the loop
                     # label; a second peel on the same loop would reuse those names.
                     # Relabel the remainder loop first so front/back peels differ.
-                    loop.label = _unique_block_label(loop.sdfg, loop.label)
+                    loop.label = unique_block_label(loop.sdfg, loop.label)
                 # Properties must go through ``options=`` -- bare kwargs are not
                 # applied, leaving ``count`` at LoopUnroll's default 0 (a no-op).
                 LoopPeeling().apply_to(
@@ -573,15 +575,13 @@ class BestEffortLoopPeeling(ppl.Pass):
     def _peel_sides(loop: LoopRegion, count: int, direction: str) -> list[bool]:
         """The ``begin`` flags of the :class:`~dace.transformation.interstate.loop_peeling.LoopPeeling` applications a
         ``count`` x ``direction`` peel of ``loop`` makes (``[]`` when it must not peel)."""
-        from dace.transformation.passes.analysis import loop_analysis
-
         # ``verify=False`` in :meth:`_peel_one_loop` skips LoopUnroll's own refusal of a loop with a break or continue.
         if loop_analysis.loop_jumps(loop):
             return []
         sides = {"front": [True], "back": [False], "both": [True, False]}[direction]
         # A loop short enough to be fully consumed by the peel is the unroll
         # pass's job, not peeling's.
-        trip = _constant_trip_count(loop, loop.sdfg)
+        trip = constant_trip_count(loop, loop.sdfg)
         if trip is not None and trip <= count * len(sides):
             return []
         return sides
@@ -589,7 +589,7 @@ class BestEffortLoopPeeling(ppl.Pass):
     def _peel_loops(self, sdfg: SDFG, count: int, direction: str) -> int:
         """Peel every peelable loop in ``sdfg`` (used directly in tests). Prunes
         the dead boundary guards a peel leaves behind."""
-        peeled = sum(int(self._peel_one_loop(sdfg, loop, count, direction)) for loop in _loops(sdfg))
+        peeled = sum(int(self._peel_one_loop(sdfg, loop, count, direction)) for loop in all_loops(sdfg))
         if peeled:
             self._clean_peeled_remainder(sdfg)
         return peeled
@@ -968,10 +968,6 @@ class BestEffortLoopPeeling(ppl.Pass):
         it: ``LoopToMap`` sees a later segment rebinding the iterator, and the count probes only the segments."""
         import copy
 
-        from dace.properties import CodeBlock
-        from dace.sdfg.sdfg import InterstateEdge
-        from dace.transformation.passes.unique_loop_iterators import freshen_copied_loops
-
         plan = self._split_plan(sdfg, loop, x, middle_singleton, clamp)
         if not plan:
             return []
@@ -988,7 +984,7 @@ class BestEffortLoopPeeling(ppl.Pass):
         out_edges = list(parent.out_edges(loop))
 
         def clone_segment(last: bool = False) -> LoopRegion:
-            label = _unique_block_label(sdfg, loop.label)
+            label = unique_block_label(sdfg, loop.label)
             if last and reuse_loop:
                 # The last segment IS the loop: every earlier clone is already taken, so copying it once
                 # more only to delete the original is a whole-nest deepcopy for nothing. Removed and
@@ -1041,8 +1037,6 @@ class BestEffortLoopPeeling(ppl.Pass):
         provably outside the range, or a two-way split whose first half would be empty. The split search
         probes these headers on ``loop`` itself (:meth:`_mappable_segments`), so the segments it scores
         are the ones the split it picks then builds."""
-        from dace.transformation.passes.analysis import loop_analysis
-
         # A break leaves only its own segment, and every segment after it would still run.
         if any(isinstance(block, BreakBlock) for block in loop_analysis.loop_jumps(loop)):
             return []
@@ -1125,8 +1119,6 @@ class BestEffortLoopPeeling(ppl.Pass):
         to prove). ``None`` means the bounds are unreadable and the caller must not split."""
         import sympy
 
-        from dace.transformation.passes.analysis import loop_analysis
-
         sides = self._split_sides_needing_clamp(loop, x)
         if sides is None:
             return None  # bounds unreadable -> membership cannot even be stated
@@ -1146,8 +1138,6 @@ class BestEffortLoopPeeling(ppl.Pass):
         clamping the segment's own bound (:meth:`_split_loop_at`'s ``clamp``), or -- for a caller
         that wants the bound left bare -- guarding the whole split with the membership relation
         (:meth:`_split_range_relations`). ``None`` when the bounds are unreadable."""
-        from dace.transformation.passes.analysis import loop_analysis
-
         start = loop_analysis.get_init_assignment(loop)
         end = loop_analysis.get_loop_end(loop)
         if start is None or end is None:
@@ -1195,8 +1185,6 @@ class BestEffortLoopPeeling(ppl.Pass):
             if self._split_loop_at(sdfg, loop, x, middle_singleton=middle_singleton, clamp=sides):
                 self._clean_peeled_remainder(sdfg)
             return
-        # Avoid an import loop: loop_specialization imports this module's peeling helpers.
-        from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 
         # A ``CodeBlock`` condition is PYTHON (``and``, not ``&&``), and the relation is rendered by
         # sympy's own printer -- not ``sym2cpp``, whose C ``/`` would turn an ``N // 2`` split point
@@ -1220,9 +1208,6 @@ class BestEffortLoopPeeling(ppl.Pass):
         The mode travels with the point because the two candidate families want different splits: a
         guard true for ONE iteration wants that iteration carved out (``middle_singleton``), a guard
         true over a RUN wants the two-way split that keeps the run whole."""
-        from dace.transformation.interstate.loop_to_map import loop_varying_symbols
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
         # Cheap structural gate FIRST: a loop with no ``if i == x`` equality guard and no
         # broadcast-conflict split point has no split candidate, so a split can never unblock it --
         # skip the can_be_applied probe AND the segment probes (behaviour-identical: both paths
@@ -1306,9 +1291,6 @@ class BestEffortLoopPeeling(ppl.Pass):
 
         A verdict only CHOOSES a split. The split itself and ``LoopToMap`` after it re-check everything on the
         transformed graph, so a wrong verdict costs a missed or a pointless split, never a miscompile."""
-        from dace.transformation.passes.analysis import loop_analysis
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
         try:
             with self._as_segment(loop, init, condition) as clean:
                 if loop_analysis.loop_provably_at_most_one_iteration(loop):
@@ -1331,8 +1313,6 @@ class BestEffortLoopPeeling(ppl.Pass):
         (:meth:`_rewrite_modulo_over_range`, which adds the ``offset < modulus`` relations a fold leans on to
         ``collect``). Every edit keeps what it replaced (the header ``CodeBlock`` objects, the branch entries, the
         subset ranges) and puts it back when the block exits, whether it returned or raised."""
-        from dace.properties import CodeBlock
-
         header = (loop.init_statement, loop.loop_condition)
         branches: dict[ConditionalBlock, list] = {}
         subsets: list[tuple[Any, list, list]] = []
@@ -1373,8 +1353,6 @@ class BestEffortLoopPeeling(ppl.Pass):
         :param saved: Receives, per conditional edited, its original branch entries (the very objects), for the caller
                       to put back with ``cfb.branches[:] = entries``.
         """
-        from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
-
         lift = LiftTrivialIf()
         resolved: set[ConditionalBlock] = set()
         changed = True
@@ -1418,8 +1396,6 @@ class BestEffortLoopPeeling(ppl.Pass):
         fixpoint -- the conditional count strictly decreases, so this terminates --
         and ``EmptyStateElimination`` then tidies the empty boundary states a lift
         leaves behind."""
-        from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
-        from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 
         def num_conditionals() -> int:
             return sum(1 for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock))
@@ -1527,8 +1503,6 @@ class BestEffortLoopPeeling(ppl.Pass):
         """``{loop_variable: (start, end)}`` for every ``LoopRegion`` enclosing
         ``block``, with inclusive bounds. Empty for a peeled iteration region (no
         enclosing loop), whose body holds a fixed, already-substituted index."""
-        from dace.transformation.passes.analysis import loop_analysis
-
         ranges: dict[Any, Any] = {}
         graph = block.parent_graph
         seen = set()
@@ -1650,8 +1624,6 @@ class BestEffortLoopPeeling(ppl.Pass):
         """``{loop_variable: (start, end)}`` for ``loop`` itself (inclusive), the
         single-entry range box :meth:`_modulo_to_affine` reduces a modulo argument
         over; empty if the bounds are not recoverable."""
-        from dace.transformation.passes.analysis import loop_analysis
-
         start = loop_analysis.get_init_assignment(loop)
         end = loop_analysis.get_loop_end(loop)
         if start is None or end is None or not loop.loop_variable:
@@ -1675,8 +1647,6 @@ class BestEffortLoopPeeling(ppl.Pass):
 
         ``ranges`` is ``loop``'s own range box (:meth:`_loop_own_ranges`); callers that already
         hold it pass it in, since recovering it re-reads and re-parses the loop bounds."""
-        from dace import subsets
-
         if ranges is None:
             ranges = self._loop_own_ranges(loop)
         if not ranges:
@@ -1774,8 +1744,6 @@ class BestEffortLoopPeeling(ppl.Pass):
         Decided by range analysis alone (:meth:`_folds_every_wrap`): each peel's remaining
         loop, and each peeled iteration whose body holds a loop, is probed on ``loop``
         itself under its own header, and nothing is peeled until the winner is known."""
-        from dace.transformation.passes.analysis import loop_analysis
-
         if loop.pinned_sequential or not self._has_wrapping_modulo(loop):
             return None
         start = loop_analysis.get_init_assignment(loop)
@@ -1804,8 +1772,6 @@ class BestEffortLoopPeeling(ppl.Pass):
 
         A peel side whose header :class:`~dace.transformation.interstate.loop_peeling.LoopPeeling` cannot derive is
         skipped, as :meth:`_peel_one_loop` skips a side that raises."""
-        from dace.transformation.interstate.loop_peeling import LoopPeeling
-
         sides = self._peel_sides(loop, count, direction)
         init = condition = None
         values = []
@@ -1901,8 +1867,6 @@ class BestEffortLoopPeeling(ppl.Pass):
         each subset is rewritten, so a caller probing the fold can put the subsets back."""
         import sympy
 
-        from dace import subsets
-
         for st in region.states():
             ranges = self._enclosing_loop_ranges(st)
             repl: dict[Any, Any] = {}
@@ -1945,9 +1909,9 @@ class BestEffortLoopPeeling(ppl.Pass):
         unproven side is clamped to the loop's own bound, or the split guarded when only bare bounds map, rather than
         assumed. A loop no derived point reaches is left alone, sequential and correct. A wrapping body modulo is
         :class:`ModuloBandSplit`'s, which runs before the first lift."""
-        if self.peel_limit <= 0 or not _loops(sdfg):
+        if self.peel_limit <= 0 or not all_loops(sdfg):
             return None
-        before = {id(loop) for loop in _loops(sdfg)}
+        before = {id(loop) for loop in all_loops(sdfg)}
         rewritten: list[LoopRegion] = []
         loops = _Surviving(sdfg)
         for loop in loops:
@@ -1984,7 +1948,7 @@ class BestEffortLoopPeeling(ppl.Pass):
         if rewritten and self._segments is not None:
             # New loops, and a rewritten loop that survives as one of its own segments.
             kept = {id(loop) for loop in rewritten}
-            self._segments.extend(loop for loop in _loops(sdfg) if id(loop) not in before or id(loop) in kept)
+            self._segments.extend(loop for loop in all_loops(sdfg) if id(loop) not in before or id(loop) in kept)
         if rewritten and self.validate:
             sdfg.validate()
         return len(rewritten) or None
@@ -1999,9 +1963,6 @@ class BestEffortLoopPeeling(ppl.Pass):
         any nonnegative offset via C's floor-mod -- is the sequential fallback. With
         no relation (an unconditional fold) the split is applied in place, no branch.
         """
-        from dace.codegen.common import sym2cpp
-        from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
-
         if not relations:
             if rewrite(loop):
                 self._clean_peeled_remainder(sdfg)
@@ -2032,9 +1993,9 @@ class ModuloBandSplit(BestEffortLoopPeeling):
         A wrap whose boundary is symbolic -- unreachable by any constant-count peel -- is *specialized* into
         ``if (K < N) { band split into affine loops } else { original modular loop }``: the far band's fold is
         value-correct only below the modulus, so the untouched modular loop is kept as the sequential fallback."""
-        if self.peel_limit <= 0 or not _loops(sdfg):
+        if self.peel_limit <= 0 or not all_loops(sdfg):
             return None
-        before = {id(loop) for loop in _loops(sdfg)}
+        before = {id(loop) for loop in all_loops(sdfg)}
         rewritten: list[LoopRegion] = []
         loops = _Surviving(sdfg)
         for loop in loops:

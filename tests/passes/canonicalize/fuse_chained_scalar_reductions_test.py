@@ -18,7 +18,7 @@ from dace.sdfg import SDFGState, nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import (
     FuseChainedScalarReductions,
-    _binop_op,
+    binop_op,
 )
 
 N = dace.symbol("N")
@@ -45,7 +45,7 @@ def s319(
 def chain_state(sdfg: dace.SDFG) -> tuple[SDFGState, list[nodes.Tasklet]] | None:
     """The loop-body state holding the chained accumulations, with its foldable binops."""
     for state in sdfg.states():
-        binops = [n for n in state.nodes() if isinstance(n, nodes.Tasklet) and _binop_op(n) is not None]
+        binops = [n for n in state.nodes() if isinstance(n, nodes.Tasklet) and binop_op(n) is not None]
         if len(binops) >= 2:
             return state, binops
     return None

@@ -40,6 +40,7 @@ from dace.libraries.tileops.validation import validate_mask_descriptor_lock, val
 from dace.optionals import required
 from dace.sdfg import graph, nodes
 from dace.sdfg.narrowing import as_basic, as_expr, as_range
+from dace.symbolic import symstr
 from dace.tile_functions import TileFunction
 
 
@@ -431,8 +432,6 @@ class TileGather(TileOp):
     def pure_tasklet(
         self, state: dace.SDFGState, sdfg: dace.SDFG, lowering: TileLowering = SEQUENTIAL
     ) -> nodes.Tasklet:
-        from dace.symbolic import symstr
-
         widths = list(self.widths)
         K = len(widths)
         dst_off = tile_offset(widths)

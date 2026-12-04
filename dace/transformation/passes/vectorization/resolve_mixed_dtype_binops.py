@@ -96,7 +96,7 @@ def ite_operands(tasklet: nodes.Tasklet) -> tuple[str, list[str], str | None] | 
     return out_conn, arm_conns, cond_conn
 
 
-def _is_logical(tasklet: nodes.Tasklet) -> bool:
+def is_logical(tasklet: nodes.Tasklet) -> bool:
     # True when ``tasklet``'s body is ``_o = _a and _b`` / ``_o = _a or _b``.
     assign = single_assignment(tasklet.code.as_string)
     return assign is not None and isinstance(assign.value, ast.BoolOp)
@@ -151,7 +151,7 @@ def masked_write_operand(tasklet: nodes.Tasklet) -> tuple[str, str] | None:
     return out_conn, val.id
 
 
-def _binop_operands(tasklet: nodes.Tasklet) -> tuple[str, str, str, bool] | None:
+def binop_operands(tasklet: nodes.Tasklet) -> tuple[str, str, str, bool] | None:
     # If ``tasklet`` is a single ``_o = _a <op> _b`` (arithmetic, comparison or logical) whose two operands are input
     # connectors, return ``(out_conn, a_conn, b_conn, is_comparison)``; else ``None``.
     if len(tasklet.out_connectors) != 1 or len(tasklet.in_connectors) != 2:
@@ -214,7 +214,7 @@ class ResolveMixedDtypeBinops(ppl.Pass):
         return count or None
 
     def _resolve(self, state: SDFGState, tasklet: nodes.Tasklet) -> bool:
-        detected = _binop_operands(tasklet)
+        detected = binop_operands(tasklet)
         if detected is not None:
             out_conn, a_conn, b_conn, is_cmp = detected
             sdfg = state.sdfg
@@ -229,7 +229,7 @@ class ResolveMixedDtypeBinops(ppl.Pass):
             # A logical ``and`` / ``or`` is bool in and bool out, whatever its operands are: numpy
             # promotion answers ``int`` for CloudSC's ``ldcum and <cmp>`` -- a Fortran LOGICAL
             # arrives as an int array -- and the ``&&`` TileBinop rejects an int operand outright.
-            promoted = dtypes.bool_ if _is_logical(tasklet) else dtypes.result_type_of(a_dt, b_dt)
+            promoted = dtypes.bool_ if is_logical(tasklet) else dtypes.result_type_of(a_dt, b_dt)
 
             need_a = a_dt != promoted
             need_b = b_dt != promoted
@@ -259,7 +259,7 @@ class ResolveMixedDtypeBinops(ppl.Pass):
     def resolve_logical_operands(self, state: SDFGState, tasklet: nodes.Tasklet) -> bool:
         """Cast to bool every operand of an ``and`` / ``or`` that the two-operand detector declined.
 
-        ``_binop_operands`` matches exactly two input connectors holding a two-value ``BoolOp``.
+        ``binop_operands`` matches exactly two input connectors holding a two-value ``BoolOp``.
         A logical tasklet outside that shape -- one whose other operand is a literal or a Symbol,
         so only ONE connector carries data -- walks past it, and a Fortran ``LOGICAL`` arriving as
         an int then reaches the ``&&`` ``TileBinop`` un-cast. That fails the
@@ -275,7 +275,7 @@ class ResolveMixedDtypeBinops(ppl.Pass):
         :param tasklet: the candidate.
         :returns: True when a cast was inserted.
         """
-        if not _is_logical(tasklet):
+        if not is_logical(tasklet):
             return False
         sdfg = state.sdfg
         changed = False

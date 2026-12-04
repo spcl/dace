@@ -10,7 +10,7 @@ import numpy as np
 import dace
 from dace import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 NNZ, BS = (dace.symbol(s) for s in ("NNZ", "BS"))
 

@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests WCRToAugAssign."""
 
 import numpy as np
@@ -463,7 +463,7 @@ def test_the_output_binding_must_name_the_array_the_wcr_edge_writes():
     access node, and the graph no longer validates. CloudSC's vertical flux band is this shape:
     four fluxes accumulated through one map exit.
     """
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     KLEV, KLON = dace.symbol("KLEV"), dace.symbol("KLON")
 
@@ -523,7 +523,7 @@ def test_a_scan_seeded_in_the_same_state_keeps_its_accumulator_load():
     """
     import numpy as np
 
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     KLEV, KLON = dace.symbol("KLEV"), dace.symbol("KLON")
 

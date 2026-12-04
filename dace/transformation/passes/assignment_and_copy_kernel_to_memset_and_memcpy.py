@@ -13,6 +13,7 @@ from dace.ordered import OrderedSet
 from dace.sdfg import graph
 from dace.sdfg import utils as sdutils
 from dace.sdfg.narrowing import as_expr, as_map_entry
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion, is_written
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
@@ -1315,8 +1316,6 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
         :param verbose: emit warnings for skipped lift opportunities.
         :returns: number of loops lifted.
         """
-        from dace.sdfg.scope import is_devicelevel_gpu
-
         count = 0
         for nsdfg in sdfg.all_sdfgs_recursive():
             changed = True

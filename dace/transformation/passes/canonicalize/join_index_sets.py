@@ -23,7 +23,7 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, properties, subsets, symbolic
+from dace import SDFG, graphlib, properties, subsets, symbolic
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
@@ -372,8 +372,6 @@ def try_join(sdfg: SDFG, state: SDFGState, low: nodes.MapEntry, high: nodes.MapE
 
 def concurrent(state: SDFGState, a: nodes.MapEntry, b: nodes.MapEntry) -> bool:
     """Whether no path leads from the scope of ``a`` to that of ``b`` or back."""
-    from dace import graphlib
-
     return not graphlib.has_path(state.nx, state.exit_node(a), b) and not graphlib.has_path(
         state.nx, state.exit_node(b), a
     )

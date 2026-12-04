@@ -11,9 +11,9 @@ import dace
 from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.lift_counter_scan import INCREMENT_PREFIX, MIN_PREFIX, LiftCounterScan
 from dace.transformation.passes.canonicalize.loop_to_stream_compaction import MASK_PREFIX
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus import corpus_suite as suite
 from tests.corpus.gpu_offload_corpus_test import canon_gpu
 from tests.corpus.tsvc import tsvc

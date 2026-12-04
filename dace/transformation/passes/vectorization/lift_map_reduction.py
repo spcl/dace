@@ -33,6 +33,7 @@ from typing import Any
 
 import dace
 from dace import dtypes, nodes, symbolic
+from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.ordered import OrderedSet
@@ -69,7 +70,7 @@ def _free_syms(expr: object) -> set[str]:
         return set()
 
 
-def _trip_depends_on_enclosing_map(
+def trip_depends_on_enclosing_map(
     state: dace.SDFGState, map_entry: nodes.MapEntry, trip: symbolic.SymbolicType
 ) -> bool:
     # True if the reduction map's trip count is sized by a param of a map ENCLOSING it -- following the scope tree out
@@ -138,7 +139,7 @@ class PureWCRReductionInfo:
         self.write_edge = write_edge
 
 
-def _pure_wcr_map_ok(
+def pure_wcr_map_ok(
     state: "dace.SDFGState", map_entry: "dace.nodes.MapEntry"
 ) -> tuple[nodes.MapExit, list[nodes.Node], str] | None:
     # Shared map-level guards for a pure-WCR reduction: single-param, unit-step, top-level (within its state) map whose
@@ -173,7 +174,6 @@ def _validate_pure_wcr_write(
 ) -> PureWCRReductionInfo | None:
     # Per-write guards: one scalar ``body -> map_exit`` WCR edge writing a FIXED (param-independent) scalar accumulator
     # not read at map entry / aliased in scope.
-    from dace.frontend.operations import detect_reduction_type
 
     body = write_edge.src
     acc = write_edge.data.data
@@ -216,7 +216,7 @@ def _recognize_pure_wcr_reductions(
     state: "dace.SDFGState", map_entry: "dace.nodes.MapEntry"
 ) -> "list[PureWCRReductionInfo]":
     # Recognise EVERY independent pure-WCR scalar reduction on ``map_entry``.
-    ok = _pure_wcr_map_ok(state, map_entry)
+    ok = pure_wcr_map_ok(state, map_entry)
     if ok is None:
         return []
     map_exit, inner, param = ok
@@ -318,7 +318,7 @@ class LiftMapReductionToReduce(ppl.Pass):
         param = me.map.params[0]
         lb, ub, _ = me.map.range[-1]
         trip = symbolic.simplify(ub - lb + 1)
-        if _trip_depends_on_enclosing_map(state, me, trip):
+        if trip_depends_on_enclosing_map(state, me, trip):
             return False
         dtype = sdfg.arrays[acc].dtype
         wcr = _WCR_LAMBDA.get(op)
@@ -357,13 +357,13 @@ class LiftMapReductionToReduce(ppl.Pass):
         if self._wcr_free_output:
             # Reduce(buf) -> _partial (plain), then acc = acc <op> _partial (plain RMW). No
             # WCR survives, so the reduction is legal inside a body NSDFG.
-            from dace.transformation.dataflow.wcr_conversion import _wcr_augassign_body
+            from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 
             partial, _ = sdfg.add_scalar(f"_red_partial_{acc}", dtype, transient=True, find_new_name=True)
             partial_node = state.add_access(partial)
             state.add_edge(red, "_out", partial_node, None, dace.Memlet(f"{partial}[0]"))
             fold = state.add_tasklet(
-                "reduce_accum", OrderedSet(("__in1", "__in2")), {"__out"}, f"__out = {_wcr_augassign_body(wcr)}"
+                "reduce_accum", OrderedSet(("__in1", "__in2")), {"__out"}, f"__out = {wcr_augassign_body(wcr)}"
             )
             state.add_edge(
                 state.add_access(acc), None, fold, "__in1", dace.Memlet(data=acc, subset=copy.deepcopy(acc_subset))
@@ -419,7 +419,7 @@ class LiftMapReductionToReduce(ppl.Pass):
         param = me.map.params[0]
         lb, ub, _ = me.map.range[-1]
         trip = symbolic.simplify(ub - lb + 1)
-        if _trip_depends_on_enclosing_map(state, me, trip):
+        if trip_depends_on_enclosing_map(state, me, trip):
             return False
         dtype = sdfg.arrays[acc].dtype
 

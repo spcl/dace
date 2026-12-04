@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.loop_to_stream_compaction import IDX_PREFIX, MASK_PREFIX
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 NA = dace.symbol("NA", dtype=dace.int64)
 NB = dace.symbol("NB", dtype=dace.int64)

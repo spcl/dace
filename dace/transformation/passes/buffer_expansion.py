@@ -39,6 +39,9 @@ from dace.sdfg import nodes
 from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import LoopRegion, SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.interstate.loop_to_map import LoopToMap
+from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, ProbeSession
 from dace.transformation.passes.scalar_fission import (
     AccessIndex,
     MustDefinition,
@@ -223,8 +226,6 @@ class BufferExpansion(ppl.Pass):
         order: str | None = None  # ambient storage order: built lazily, only when actually expanding
 
         kept: dict[str, list[str]] = {}
-        # avoid an import cycle
-        from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
 
         # Every probe asks the graph as it stands, so they share one session until an expansion changes it.
         session = ProbeSession()
@@ -318,10 +319,6 @@ class BufferExpansion(ppl.Pass):
 
         :param session: the :class:`ProbeSession` the caller's probes share, ``None`` to probe without one.
         """
-        # avoid an import cycle
-        from dace.transformation.interstate.loop_to_map import LoopToMap
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
         with contextlib.redirect_stdout(io.StringIO()):
             xform = LoopToMap()
             accepted = ParallelizeLoops().accepts(loop, xform, assume_private, session=session)
@@ -334,8 +331,6 @@ class BufferExpansion(ppl.Pass):
         ``normalized_index`` is ``loop_var - start`` (so the new dimension is 0-based) and
         ``size`` is the iteration count; only unit-step loops with a known start/end qualify.
         """
-        from dace.transformation.passes.analysis import loop_analysis  # avoid an import cycle
-
         start = loop_analysis.get_init_assignment(loop)
         end = loop_analysis.get_loop_end(loop)
         step = loop_analysis.get_loop_stride(loop)

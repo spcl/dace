@@ -12,7 +12,7 @@ from dace.codegen import cppunparse
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
-from dace.transformation.passes import BreakAntiDependence
+from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 
 N = dace.symbol("N")
 #: An int64 extent, so the frontend infers an int64 iterator and casts it to meet an int32 index array.
@@ -155,7 +155,7 @@ def test_break_anti_dependence_unknown_sign_offset_is_versioned_through_full_can
     """``a[i] = a[i + inc] + b[i]`` with ``inc`` of unknown sign: the loop is versioned on ``inc >= 0`` (renamed and
     parallel) and keeps its original form otherwise; both branches compute the reference."""
     from dace.sdfg.state import ConditionalBlock
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     inc = dace.symbol("inc")
 

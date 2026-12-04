@@ -34,7 +34,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import set_fast_implementations
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 from dace.transformation.passes.offloading.offloading_helpers import traverse_IR
 from dace.transformation.passes.offloading.offloading_ir_node import OffloadingIRNode
 from tests.corpus.tsvc import tsvc

@@ -22,9 +22,13 @@ Each pass calls checkers directly from ``apply_pass``:
 from collections.abc import Iterator
 
 import dace
+import dace.data as data
+import dace.dtypes as dtypes
 from dace import subsets, symbolic
 from dace.dtypes import ReductionType
 from dace.frontend.operations import detect_reduction_type
+from dace.libraries.tileops import TileBinop, TileMaskGen
+from dace.libraries.tileops.alignment import TILE_MAIN_MARKER
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.graph import MultiConnectorEdge
@@ -32,7 +36,15 @@ from dace.sdfg.narrowing import as_expr, as_map_entry, as_range
 from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.dataflow.wcr_conversion import nested_connector_subset
-from dace.transformation.passes.vectorization.utils.map_predicates import is_scatter_add, map_body_nodes
+from dace.transformation.passes.vectorization.utils.map_predicates import (
+    innermost_enclosing_map_label,
+    is_innermost_map,
+    is_scatter_add,
+    map_body_has_tiled_param_dependent_branch,
+    map_body_nodes,
+    map_tile_widths,
+)
+from dace.transformation.passes.vectorization.utils.tile_access import data_is_lane_indexed, pair_buffer
 
 #: Reduction ops a lifted array-slot boundary WCR may carry. The tile path folds the lanes with a
 #: horizontal ``TileReduce`` and the boundary then combines one partial per tile, so the op must be
@@ -149,8 +161,6 @@ def no_duplicate_connector_edges(scope: SDFG | SDFGState) -> str | None:
     Skips :class:`~dace.sdfg.nodes.MapEntry` / :class:`~dace.sdfg.nodes.MapExit`: their
     pass-through connectors fan-out (entry ``OUT_X``) and fan-in (exit ``IN_X``) by design.
     """
-    from dace.sdfg.nodes import MapEntry, MapExit
-
     for sd, state in _iter_states(scope):
         for node in state.nodes():
             if isinstance(node, (MapEntry, MapExit)):
@@ -189,8 +199,6 @@ def mask_connectors_are_bool(scope: SDFG | SDFGState) -> str | None:
     lifted if-conditions produce ``bool``; every mask consumer (TileBinop / TileUnop / TileITE
     ``_mask``) defined over a boolean tile.
     """
-    import dace.dtypes as dtypes
-
     for sd, state in _iter_states(scope):
         for edge in state.edges():
             if edge.dst_conn != "_mask":
@@ -219,8 +227,6 @@ def tile_mask_gen_dominates_consumers(scope: SDFG | SDFGState) -> str | None:
     no predecessors + dominates every reachable state → simplest sufficient guarantee. Post-condition
     of ``GenerateTileIterationMask`` (emits it in a dedicated ``_tile_mask_init`` start state).
     """
-    from dace.libraries.tileops import TileMaskGen
-
     for sd, state in _iter_states(scope):
         if not any(isinstance(n, TileMaskGen) for n in state.nodes()):
             continue
@@ -263,9 +269,6 @@ def logical_binops_are_bool(scope: SDFG | SDFGState) -> str | None:
     """Every ``TileBinop`` with a logical op (``&&`` / ``||``) must have ``bool`` inputs
     (``_a``, ``_b``) and ``bool`` output (``_c``): operands = predicates / masks, result = predicate.
     """
-    import dace.dtypes as dtypes
-    from dace.libraries.tileops import TileBinop
-
     for sd, state in _iter_states(scope):
         for node in state.nodes():
             if not isinstance(node, TileBinop) or node.op not in ("&&", "||"):
@@ -510,8 +513,6 @@ def nested_sdfg_wcr_violations(
     """Every WCR edge :func:`no_wcr_inside_nested_sdfgs` refuses, as ``(message, labels of the innermost map around
     it)``: a map inside the nested SDFG if the edge sits in one, else the map around the nested SDFG (``()`` for
     none)."""
-    from dace.transformation.passes.vectorization.utils.map_predicates import innermost_enclosing_map_label
-
     for sd, state in _iter_states(scope):
         if sd.parent_nsdfg_node is None:
             continue
@@ -548,8 +549,6 @@ def no_widened_scalar_tasklets(sdfg: SDFG, K: int, widths: tuple[int, ...]) -> t
 
     :returns: the offending map's label with the violation, or ``None`` when the invariant holds.
     """
-    import dace.data as data
-
     for _state, nsdfg_node, map_entry, map_widths in _tile_tagged_bodies(sdfg, widths):
         inner_sdfg = nsdfg_node.sdfg
         for state in inner_sdfg.states():
@@ -586,8 +585,6 @@ def no_lane_collapsing_nested_sdfgs(sdfg: SDFG, K: int, widths: tuple[int, ...])
 
     :returns: the offending map's label with the violation, or ``None`` when the invariant holds.
     """
-    import dace.data as data
-
     for _state, nsdfg_node, map_entry, map_widths in _tile_tagged_bodies(sdfg, widths):
         inner_sdfg = nsdfg_node.sdfg
         for state in inner_sdfg.states():
@@ -623,9 +620,6 @@ def lane_dep_transients_widened(sdfg: SDFG, K: int, widths: tuple[int, ...]) -> 
     exempt bridge name (gather idx tile / ITE materialised tile / cond broadcast tile / Scalar
     bridge). Per user example 2026-06-12: all non-scalar non-gather dims widened.
     """
-    import dace.data as data
-    from dace.transformation.passes.vectorization.utils.tile_access import data_is_lane_indexed, pair_buffer
-
     for _state, nsdfg_node, map_entry, map_widths in _tile_tagged_bodies(sdfg, widths):
         inner_sdfg = nsdfg_node.sdfg
         iter_vars = tuple(map_entry.map.params[-len(map_widths) :])
@@ -664,9 +658,6 @@ def lane_dep_transients_widened(sdfg: SDFG, K: int, widths: tuple[int, ...]) -> 
 
 def tile_main_map_step_is_widths(sdfg: SDFG, K: int, widths: tuple[int, ...]) -> str | None:
     """Every TILE_MAIN map has its tiled dim steps == its own :func:`map_tile_widths`."""
-    from dace.libraries.tileops.alignment import TILE_MAIN_MARKER
-    from dace.transformation.passes.vectorization.utils.map_predicates import map_tile_widths
-
     for sd in sdfg.all_sdfgs_recursive():
         for state in sd.states():
             for node in state.nodes():
@@ -701,8 +692,6 @@ def no_strided_map_param_in_surviving_condition(sdfg: SDFG, K: int) -> str | Non
     :param K: number of tiled (innermost) dims.
     :returns: an error string, or ``None`` when the invariant holds.
     """
-    from dace.transformation.passes.vectorization.utils.map_predicates import map_body_has_tiled_param_dependent_branch
-
     for sd in sdfg.all_sdfgs_recursive():
         for state in sd.states():
             for node in state.nodes():
@@ -814,7 +803,6 @@ def _tile_tagged_bodies(
         SCALAR_TAIL_MARKER,
         TILE_K1_TAIL_MARKER,
     )
-    from dace.transformation.passes.vectorization.utils.map_predicates import is_innermost_map, map_tile_widths
 
     for sd in sdfg.all_sdfgs_recursive():
         for state in sd.states():

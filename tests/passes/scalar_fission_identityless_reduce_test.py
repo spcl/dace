@@ -15,7 +15,7 @@ import dace
 from dace.libraries.blas.nodes.einsum import Einsum
 from dace.libraries.standard import Reduce
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.scalar_fission import ScalarFission
 
 N = dace.symbol("N")

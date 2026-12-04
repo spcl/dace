@@ -30,7 +30,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")  # horizontal (parallel) extent, e.g. columns / jl
 K = dace.symbol("K")  # vertical (carried) extent, e.g. levels / jk

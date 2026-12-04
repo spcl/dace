@@ -42,8 +42,8 @@ from dace.sdfg import nodes
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 from tests.corpus.measure_parallelization import cpu_params
 from tests.corpus.tsvc import tsvc as TS

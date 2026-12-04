@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Canonicalization should fission a fused SCoP so it maximally parallelizes.
 
 Encodes the static control part (SCoP) from Grosser et al., "Polly - Performing
@@ -23,7 +23,7 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.transformation.interstate.loop_to_map import LoopToMap
-from dace.transformation.passes import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
 N = dace.symbol("N")

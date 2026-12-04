@@ -2451,9 +2451,9 @@ _TYPECAST_CPP = {s.split("::")[-1]: s for s in dtypes.TYPECLASS_TO_STRING.values
 
 # One symbolic typecast function per name, generated once. Exposed as module globals (``symbolic.int32`` ...
 # stay importable) and folded into the parse locals + built-in user-function set below.
-_CAST_CLASSES = {name: _make_typecast_class(name) for name in _TYPECAST_CPP}
-globals().update(_CAST_CLASSES)
-_builtin_userfunctions.update(_CAST_CLASSES)
+CAST_CLASSES = {name: _make_typecast_class(name) for name in _TYPECAST_CPP}
+globals().update(CAST_CLASSES)
+_builtin_userfunctions.update(CAST_CLASSES)
 
 
 class PythonOperatorHead(DaceFunction):
@@ -3543,7 +3543,7 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         "jn": sympy.Symbol("jn"),
         **_SERIALIZED_OPERATOR_FUNCTIONS,
         # ``int64(x)`` must come back as the cast class: an opaque ``Function`` loses ``is_integer``.
-        **_CAST_CLASSES,
+        **CAST_CLASSES,
     }
     _constants = {
         "True": sympy.true,
@@ -3949,7 +3949,7 @@ _PYSTR2SYM_locals = {
 }
 # _clash1 enables all one-letter variables like N as symbols
 # _clash also allows pi, beta, zeta and other common greek letters
-_PYSTR2SYM_locals.update(_CAST_CLASSES)  # int32/uint16/float64/... typecast functions (all widths)
+_PYSTR2SYM_locals.update(CAST_CLASSES)  # int32/uint16/float64/... typecast functions (all widths)
 _PYSTR2SYM_locals.update(_sympy_clash)
 
 

@@ -7,8 +7,8 @@ import numpy as np
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes import BestEffortLoopPeeling, ParallelizePipeline, ShortLoopUnroll, parallelize
-from dace.transformation.passes.parallelization_prep import loop_body_census
+from dace.transformation.passes.parallelization_prep import BestEffortLoopPeeling, ShortLoopUnroll, loop_body_census
+from dace.transformation.passes.parallelize import ParallelizePipeline, parallelize
 
 M, N = (dace.symbol(s) for s in ("M", "N"))
 

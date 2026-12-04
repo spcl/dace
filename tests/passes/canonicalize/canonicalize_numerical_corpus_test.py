@@ -27,8 +27,8 @@ os.environ.setdefault("UCX_VFS_ENABLE", "n")
 import pytest
 
 import dace
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus import corpus_suite as CS
 
 CPU = dict(

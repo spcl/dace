@@ -25,7 +25,7 @@ be 1-D contiguous integer arrays.
 """
 
 import dace
-from dace import library, nodes
+from dace import library, nodes, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.libraries.sort import environments
 from dace.optionals import required
@@ -81,10 +81,8 @@ def _resolve_length(node: "IntegerSort", state: dace.SDFGState, sdfg: dace.SDFG)
 def _is_length_one(node: "IntegerSort", state: dace.SDFGState) -> bool:
     """``True`` if the input subset is statically a single element. Sorts of length 1
     degenerate to a copy: the sole element is trivially "sorted"."""
-    from dace import symbolic as _sym
-
     in_edges = [e for e in state.in_edges(node) if e.dst_conn == INPUT_CONNECTOR_NAME]
-    n = _sym.simplify(required(in_edges[0].data.subset).num_elements())
+    n = symbolic.simplify(required(in_edges[0].data.subset).num_elements())
     return getattr(n, "is_Integer", False) and int(as_expr(n)) == 1
 
 

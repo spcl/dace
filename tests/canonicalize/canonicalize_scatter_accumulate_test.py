@@ -30,7 +30,7 @@ import dace
 from dace import symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import (
     detect_scatter_idx_arrays,

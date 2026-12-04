@@ -105,7 +105,7 @@ def assigned_in_region(
                 symbols.update(ise.data.new_symbol_names())
 
 
-def _disambiguate_code_connectors(nsdfg: SDFG, reserved_names: set[str]) -> None:
+def disambiguate_code_connectors(nsdfg: SDFG, reserved_names: set[str]) -> None:
     """Rename tasklet connectors that clash with outer-scope names.
 
     After inlining, a tasklet connector whose name coincides with an outer
@@ -440,7 +440,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         # tasklets join the parent's, so one whose connector names a parent container is renamed (connector
         # and code only: a nested container of the same name keeps it), and no inlined transient takes a name
         # either set of tasklets uses.
-        _disambiguate_code_connectors(
+        disambiguate_code_connectors(
             nsdfg, set(sdfg.arrays) | set(nsdfg.arrays) | set(outer_symbols) | set(sdfg.constants)
         )
         # Built on the first transient that needs it: the scan covers every state of the parent
@@ -520,7 +520,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         # Rename code-node connectors that would clash with outer arrays, symbols,
         # constants, or interstate assignments once the nodes are in the parent.
         reserved_names = allnames | set(sdfg.constants) | set(sdfg.constants_prop.keys()) | outer_assignments
-        _disambiguate_code_connectors(nsdfg, reserved_names)
+        disambiguate_code_connectors(nsdfg, reserved_names)
 
         #######################################################
         # Add nested SDFG states into top-level SDFG

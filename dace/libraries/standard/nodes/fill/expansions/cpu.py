@@ -4,7 +4,7 @@
 from typing import TYPE_CHECKING
 
 import dace
-from dace import library, nodes
+from dace import cpf_lowering, library, nodes
 from dace.codegen.common import sym2cpp
 from dace.libraries.standard import environments
 from dace.libraries.standard.helper import exact_element_count
@@ -59,7 +59,6 @@ class ExpandCPU(ExpandTransformation):
         # Asked at EXPANSION time because a tasklet's text is fixed once it is built, and C has no
         # ``std::fill_n`` to call. Outside a standalone-C rendering this is the C++ spelling, which
         # is the behaviour every other caller has.
-        from dace import cpf_lowering
 
         out_name, out, out_subset = node.validate(parent_state.sdfg, parent_state)
         if not out_subset.is_contiguous_subset(out):

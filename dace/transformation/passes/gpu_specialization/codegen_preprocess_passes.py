@@ -4,13 +4,18 @@
 import warnings
 from typing import Any
 
-from dace import SDFG, Memlet, dtypes, nodes, properties
+from dace import SDFG, Memlet, dtypes, nodes, properties, symbolic
+from dace.codegen.python.dialects.cuda_tile_cpp import expand_outside_tile_kernels
+from dace.config import Config
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
-from dace.sdfg import infer_types
+from dace.sdfg import SDFGState, infer_types
+from dace.sdfg.validation import InvalidSDFGError
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
+from dace.transformation.dataflow.map_interchange import MapInterchange
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import stream_unaware_gpu_callbacks
+from dace.transformation.passes.pattern_matching import CfgIds
 from dace.transformation.passes.scalar_promotion import invalidate_array_connectors
 
 
@@ -48,8 +53,6 @@ class ExpandLibraryNodes(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> bool | None:
-        from dace.codegen.python.dialects.cuda_tile_cpp import expand_outside_tile_kernels
-
         # Expands the library nodes outside CUDA Tile C++ kernels, which emit their tile nodes themselves. Keeps the
         # stream Sync nodes, which codegen preprocessing expands after it binds the streams.
         expand_outside_tile_kernels(sdfg, predicate=is_not_stream_sync)
@@ -75,12 +78,6 @@ def apply_thread_block_maps(sdfg: SDFG, xform: transformation.SingleStateTransfo
     :param validate: Validate the SDFG once after the applications (the matcher always did).
     :return: The number of applications.
     """
-    from dace import symbolic
-    from dace.config import Config
-    from dace.sdfg import SDFGState
-    from dace.sdfg.validation import InvalidSDFGError
-    from dace.transformation.passes.pattern_matching import CfgIds
-
     applied = 0
     last = None
     while True:
@@ -190,8 +187,6 @@ def hoist_block_uniform_reduction_loop(state, block_entry: nodes.MapEntry) -> bo
 
     :return: whether the maps were interchanged.
     """
-    from dace.transformation.dataflow.map_interchange import MapInterchange
-
     if block_entry.map.schedule != dtypes.ScheduleType.GPU_ThreadBlock:
         return False
     body = state.scope_children()[block_entry]

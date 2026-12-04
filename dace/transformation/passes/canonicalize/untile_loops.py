@@ -14,9 +14,11 @@ from dace import SDFG, dtypes, properties, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.graph import NodeNotFoundError
 from dace.sdfg.narrowing import as_basic, as_expr, as_range
+from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
 from dace.sdfg.state import BreakBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
+from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.fresh_names import lowest_free_suffix
 from dace.transformation.passes.canonicalize.tracked_assumptions import record_assumption
@@ -215,7 +217,7 @@ def union_stop(
     span = symbolic.simplify(stop_excl - start)
     tiles_end = symbolic.simplify(symbolic.int_ceil(span, K_expr) * K_expr)
     if (
-        _diff_is_zero(tiles_end, span)
+        diff_is_zero(tiles_end, span)
         or as_basic(tiles_end).is_number
         or not tiles_a_parent_window(enclosing, start, span)
     ):
@@ -255,14 +257,14 @@ def clamp_is_the_parent_limit(
     rest = []
     saw_tile_reach = False
     for arg in end_plus_one.args:
-        if not saw_tile_reach and _diff_is_zero(arg, tile_reach):
+        if not saw_tile_reach and diff_is_zero(arg, tile_reach):
             saw_tile_reach = True
             continue
         rest.append(arg)
     if not saw_tile_reach or not rest:
         return False
     # The remaining terms are compared TOGETHER, not one by one.
-    return _diff_is_zero(sympy.Min(*rest), outer_limit)
+    return diff_is_zero(sympy.Min(*rest), outer_limit)
 
 
 def _match_inner_case(
@@ -321,19 +323,19 @@ def classify_inner_range(
     # ``get_loop_end`` returns ``exclusive_upper_bound - 1`` regardless of step (i.e. for ``range(a, b, S)`` it returns
     # ``b - 1``, NOT the actual last admitted value ``a + S * floor((b - a - 1) / S)``).
     if _is_zero(s_sym):
-        if _diff_is_zero(e_sym, K_expr - 1):
+        if diff_is_zero(e_sym, K_expr - 1):
             return ("A", inner_stride, needs_div_assumption, False)
         return None
     # Case B: start == i, end == i + K - 1
-    if _diff_is_zero(s_sym, outer_sym):
-        if _diff_is_zero(e_sym, outer_sym + K_expr - 1):
+    if diff_is_zero(s_sym, outer_sym):
+        if diff_is_zero(e_sym, outer_sym + K_expr - 1):
             return ("B", inner_stride, needs_div_assumption, False)
         if outer_limit is not None and clamp_is_the_parent_limit(plus_one(e_sym), outer_sym, K_expr, outer_limit):
             return ("B", inner_stride, needs_div_assumption, True)
     return None
 
 
-def _diff_is_zero(a: symbolic.SymbolicType, b: symbolic.SymbolicType) -> bool:
+def diff_is_zero(a: symbolic.SymbolicType, b: symbolic.SymbolicType) -> bool:
     """``simplify(a - b) == 0`` if both sides reduce to the same value, else ``False``."""
     try:
         # Sides reach here from different sources
@@ -658,8 +660,6 @@ def untile_map_pair(sdfg: SDFG, state: SDFGState, pair: MapTilePair) -> None:
 
 def eliminate_pinned_maps(sdfg: SDFG, state: SDFGState, entries: set[nodes.MapEntry]) -> None:
     """Drop the pinned dimensions of ``entries``, and each Map left with none."""
-    from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
-
     xform = TrivialMapElimination()
     cfg_id = state.parent_graph.cfg_id
     for entry in sorted(entries, key=state.node_id):
@@ -776,7 +776,6 @@ class UntileLoops(ppl.Pass):
         if not total:
             return None
         # Propagate once, at the end of the pass -- the in-place rewrites do not self-propagate.
-        from dace.sdfg.propagation import propagate_memlets_sdfg
 
         propagate_memlets_sdfg(sdfg)
         return total
@@ -942,8 +941,6 @@ class UntileMaps(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """Collapse every Map tile pair, state by state; memlets are propagated in the states that changed."""
-        from dace.sdfg.propagation import propagate_memlets_state
-
         total = 0
         for sd in sdfg.all_sdfgs_recursive():
             for state in sd.states():

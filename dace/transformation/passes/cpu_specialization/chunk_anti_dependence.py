@@ -56,8 +56,12 @@ from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.narrowing import as_basic, as_expr, as_map_entry
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.map_for_loop import MapToForLoop
+from dace.transformation.dataflow.tiling import MapTiling
+from dace.transformation.passes.loop_specialization import label_arms, version_block
 from dace.transformation.passes.scope_write_through import copy_map_input
 
 #: The label suffix of the conditional that versions a symbolic-stride map on unit stride.
@@ -197,8 +201,6 @@ class ChunkAntiDependence(ppl.Pass):
 
     def _match(self, state: SDFGState, sdfg: SDFG) -> tuple | None:
         """``(snap_node, arr, map_entry, lo, hi, offset, copy_state, copy_edge)`` for the canonical snapshot pattern."""
-        from dace.sdfg.scope import is_devicelevel_gpu
-
         for snap_node in state.data_nodes():
             desc = sdfg.arrays[snap_node.data]
             if not (desc.transient and isinstance(desc, data.Array) and len(desc.shape) == 1):
@@ -359,8 +361,6 @@ class ChunkAntiDependence(ppl.Pass):
         the inner map over ``[t, min(t + C - 1, hi)]`` and adds the outer map over the chunk
         starts, with the memlets already propagated.
         """
-        from dace.transformation.dataflow.tiling import MapTiling
-
         MapTiling.apply_to(
             sdfg,
             options=dict(prefix="antidep_chunk", tile_sizes=(chunk_size,), tile_trivial=True),
@@ -392,9 +392,6 @@ class ChunkAntiDependence(ppl.Pass):
         many-core node the chunks fill the machine, and the sweep inside one is a plain C loop that
         the host compiler is free to vectorize on its own dependence analysis.
         """
-        # Avoid import loop: dataflow transformations import the pass pipeline this module defines.
-        from dace.transformation.dataflow.map_for_loop import MapToForLoop
-
         to_loop = MapToForLoop()
         # The loop belongs inside the chunk map's scope, so keep the wrapping NestedSDFG rather
         # than inlining it up to the parent region, where a map scope cannot hold it.
@@ -593,8 +590,6 @@ class ChunkAntiDependence(ppl.Pass):
         1)`` runs it chunked, the ``else`` arm runs the snapshot form as it was. The copy gets its own snapshot
         container, since the two arms are two programs.
         """
-        from dace.transformation.passes.loop_specialization import label_arms, version_block
-
         owner = state.parent_graph.parent_graph
         if isinstance(owner, ConditionalBlock) and owner.label.endswith(UNIT_STRIDE_SUFFIX):
             return None  # already the strided arm of an earlier run

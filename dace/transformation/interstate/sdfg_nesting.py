@@ -806,9 +806,9 @@ class InlineSDFG(transformation.SingleStateTransformation):
 
         # A tasklet connector may not share its name with a container, symbol or constant (see validation): one of
         # the nested state's that names a parent one is renamed, as InlineMultistateSDFG does
-        from dace.transformation.interstate.multistate_inline import _disambiguate_code_connectors
+        from dace.transformation.interstate.multistate_inline import disambiguate_code_connectors
 
-        _disambiguate_code_connectors(
+        disambiguate_code_connectors(
             nsdfg, set(sdfg.arrays) | set(nsdfg.arrays) | set(sdfg.symbols) | set(sdfg.constants)
         )
         # All transients become transients of the parent (if data already

@@ -3898,7 +3898,10 @@ class SDFG(ControlFlowRegion):
         """
         # Avoiding import loops
         from dace.transformation import pass_pipeline as ppl
-        from dace.transformation.passes.offloading import OffloadToAccelerator, fold_constant_tables
+        from dace.transformation.passes.offloading.offload_to_accelerator import (
+            OffloadToAccelerator,
+            fold_constant_tables,
+        )
 
         fold_constant_tables(self, host_maps)
         # The pipeline runs ControlFlowRaising first, which the offloading depends on.

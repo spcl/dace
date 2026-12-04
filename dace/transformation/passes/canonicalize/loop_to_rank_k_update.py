@@ -7,6 +7,8 @@ import sympy
 from sympy.core.function import AppliedUndef
 
 from dace import SDFG
+from dace.libraries.blas.nodes.syr2k import Syr2k
+from dace.libraries.blas.nodes.syrk import Syrk
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.loop_iteration_value import (
@@ -230,10 +232,6 @@ def fold_scales(parent: ControlFlowRegion, loop: LoopRegion, match: RankKMatch) 
 
 
 def replace(parent: ControlFlowRegion, loop: LoopRegion, match: RankKMatch) -> None:
-    # Deferred: the BLAS package imports transformations.
-    from dace.libraries.blas.nodes.syr2k import Syr2k
-    from dace.libraries.blas.nodes.syrk import Syrk
-
     node_class, suffix = (Syrk, "_syrk") if match.b is None else (Syr2k, "_syr2k")
     operands = {"_A": match.a} if match.b is None else {"_A": match.a, "_B": match.b}
     node = node_class(loop.label + suffix, uplo=match.uplo == "U", transA=match.trans == "T")

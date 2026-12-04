@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import ast
 from dataclasses import dataclass, field
@@ -14,6 +14,7 @@ from dace.sdfg import nodes
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.utils import specialize_scalars
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.symbol_propagation import connector_shape_symbols, loop_bound_symbols, scope_bound_names
@@ -132,7 +133,6 @@ class ConstantPropagation(ppl.Pass):
     ) -> set[str] | None:
         # A constant for a Scalar data descriptor is baked with specialize_scalars (folds reads, drops the
         # node); the replace_dict path below would rename its data to the literal and leave a dangling ref.
-        from dace.sdfg.utils import specialize_scalars
 
         # Bake them all in one call: the walk it costs is per call, not per scalar.
         scalars_to_bake = {

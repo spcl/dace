@@ -20,7 +20,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import smt_dependence
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.propagate_memlets import PropagateMemlets
 
 #: ``z3-solver`` is a hard dependency of this branch (``pyproject.toml`` marks it "Not optional":

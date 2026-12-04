@@ -8,15 +8,28 @@ from dace import config, cpf_lowering, data, dtypes
 from dace.codegen import common
 from dace.codegen import exceptions as exc
 from dace.codegen.codeobject import CodeObject
+from dace.codegen.common import warn_if_cxx_miscompiles_inline_selects
 from dace.codegen.instrumentation import InstrumentationProvider
+from dace.codegen.python.dialects.cuda_tile_cpp import check_tile_toolchain, expand_outside_tile_kernels, tile_kernels
 from dace.codegen.targets import framecode
+from dace.codegen.targets.cpu import same_constant
 from dace.config import Config
-from dace.sdfg import SDFG, infer_types
+from dace.libraries.standard.nodes.copy import CopyLibraryNode
+from dace.sdfg import SDFG, infer_types, nodes
+from dace.sdfg.infer_types import mapped_symbol_types, same_scalar_kind
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline
+from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
+from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.pass_pipeline import FixedPointPipeline
+from dace.transformation.passes import pattern_matching
+from dace.transformation.passes.analysis.scopes import ScopedSymbolResolver
 from dace.transformation.passes.equalize_symbol_dtypes import equalize
 from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
+from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
+from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
+from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
 from dace.transformation.passes.mark_simd_maps import MarkSIMDMaps
 from dace.transformation.passes.multiple_buffering import LowerMultipleBuffering
 from dace.transformation.passes.region_boundary_states import RegionBoundaryStates
@@ -183,12 +196,6 @@ def inline_host_nested_sdfgs(sdfg: SDFG, validate: bool = True) -> None:
     Does not inline a nested SDFG in a GPU scope, one marked ``no_inline``, one passed thread-local data, or one
     whose symbol mapping feeds a declared symbol a value of another scalar kind.
     """
-    from dace.sdfg.infer_types import mapped_symbol_types, same_scalar_kind
-    from dace.sdfg.scope import is_devicelevel_gpu
-    from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
-    from dace.transformation.interstate.sdfg_nesting import InlineSDFG
-    from dace.transformation.passes.analysis.scopes import ScopedSymbolResolver
-
     # Pins the nests that stay for the sweep and unpins them afterwards
     resolver = ScopedSymbolResolver()
     pinned = [
@@ -222,9 +229,6 @@ def share_root_constants(sdfg: SDFG) -> None:
     """A host nested SDFG reads a root constant of the same name and value directly, as the root's own code does: the
     argument that carried it becomes the nested SDFG's copy of that constant, which the unit declares once at file
     scope (:func:`dace.codegen.targets.cpu.file_scope_constants`)."""
-    from dace.codegen.targets.cpu import same_constant
-    from dace.sdfg.scope import is_devicelevel_gpu
-
     for nested in sdfg.all_sdfgs_recursive():
         node, state = nested.parent_nsdfg_node, nested.parent
         if node is None or is_devicelevel_gpu(state.sdfg, state, node):
@@ -253,8 +257,6 @@ def apply_node_pattern_repeated(sdfg: SDFG, xform: "dace.transformation.transfor
     after every application -- but finds candidates by walking instead of collapsing every state into
     a networkx graph once per sweep.
     """
-    from dace.transformation.passes import pattern_matching  # Avoid import loop
-
     single_state = pattern_matching.get_transformation_metadata([xform])[1]
     expr_index, pattern, options = single_state[0][1], single_state[0][2], single_state[0][4]
     pattern_node_id = next(iter(pattern))
@@ -303,8 +305,6 @@ def node_pattern_candidates(
 def sdfg_uses_gpu(sdfg: SDFG) -> bool:
     """True when any descriptor lives in GPU storage or any scope/library node carries a GPU
     schedule -- the SDFGs the experimental CUDA generator will emit device code for."""
-    from dace.sdfg import nodes
-
     if any(
         desc.storage in (dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared)
         for _, _, desc in sdfg.arrays_recursive()
@@ -326,14 +326,10 @@ def lower_implicit_copies(sdfg: SDFG) -> None:
     Expansion is restricted to the nodes this created -- ``RewriteCopyForLayout`` needs the shared
     pass's other callers unexpanded.
     """
-    from dace.libraries.standard.nodes.copy import CopyLibraryNode
-    from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
-
     InsertExplicitCopies().apply_pass(sdfg, {})
     # Expansion inherits the library node's schedule, so resolve the inserted nodes before expanding them.
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
     # A masked tile copy is a copy too, but a CUDA Tile C++ kernel writes its own (``compiler.cuda.tile_backend``)
-    from dace.codegen.python.dialects.cuda_tile_cpp import expand_outside_tile_kernels
 
     expand_outside_tile_kernels(sdfg, predicate=lambda n: isinstance(n, CopyLibraryNode))
     if cpf_lowering.standalone():
@@ -372,7 +368,6 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
 
 
 def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
-    from dace.codegen.common import warn_if_cxx_miscompiles_inline_selects
     from dace.codegen.target import TargetCodeGenerator  # Avoid import loop
 
     # Before anything is emitted: the compiler that will build it is a property of the machine, not
@@ -446,7 +441,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
     # Dynamic thread-block maps not lowered before code generation become thread-block maps that drive a work queue
-    from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
 
     LowerDynamicThreadBlockMaps().apply_pass(sdfg, {})
 
@@ -463,11 +457,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # strings, so the result is rebuilt at the dtypes the SDFG declares before the passes below read it.
     # A CUDA Tile C++ kernel launches one tile thread, which runs the whole tile, and writes its tile nodes itself
     # (``compiler.cuda.tile_backend``)
-    from dace.codegen.python.dialects.cuda_tile_cpp import (
-        check_tile_toolchain,
-        expand_outside_tile_kernels,
-        tile_kernels,
-    )
 
     # Lower memlet access policies (e.g. loop-carried address cursors) to ordinary SDFG constructs on this
     # code-generation copy of the SDFG. This is a no-op unless a memlet carries a non-default policy. It must
@@ -502,7 +491,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
     # GPU device maps nested in kernels become guarded or grid-strided parts of their kernel
-    from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
 
     NestedGPUDeviceMapLowering().apply_pass(sdfg, {})
 

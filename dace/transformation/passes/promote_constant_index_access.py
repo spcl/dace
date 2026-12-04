@@ -106,7 +106,9 @@ from dace.sdfg.state import (
     SDFGState,
 )
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.interstate.loop_to_map import LoopToMap, loop_varying_symbols
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 from dace.transformation.passes.scalar_fission import (
     WHOLE,
     AccessIndex,
@@ -342,10 +344,6 @@ class PromoteConstantIndexAccess(ppl.Pass):
         :returns: ``(accepted, container)``: L2M's strict-mode verdict and, on a refusal, the
                   container its :attr:`~LoopToMap.last_refusal` names (``None`` for any other refusal).
         """
-        # avoid an import cycle
-        from dace.transformation.interstate.loop_to_map import LoopToMap
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
         xform = LoopToMap()
         with contextlib.redirect_stdout(io.StringIO()):
             try:
@@ -583,9 +581,6 @@ class PromoteConstantIndexAccess(ppl.Pass):
         """The conditional blocks enclosing every write of ``name[slot]`` in ``loop``, with the branch holding the
         writes, when the writes share that chain and every condition of it is the same on every iteration; else
         ``None``."""
-        # Avoid an import cycle
-        from dace.transformation.interstate.loop_to_map import loop_varying_symbols
-
         accesses = SlotAccesses(name, slot)
         chain: list[tuple[ConditionalBlock, ControlFlowRegion]] | None = None
         written: set[str] = set()
@@ -804,9 +799,6 @@ class PromoteConstantIndexAccess(ppl.Pass):
     @staticmethod
     def moving_symbols(loop: LoopRegion) -> set[str]:
         """The symbols whose value may change while ``loop`` runs, its iterator included."""
-        # Avoid an import cycle
-        from dace.transformation.interstate.loop_to_map import loop_varying_symbols
-
         return loop_varying_symbols(loop) | {loop.loop_variable}
 
     @staticmethod

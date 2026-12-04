@@ -84,7 +84,10 @@ from dace.sdfg.state import (
 )
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
+from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
 from dace.transformation.passes.analysis import canon_stats, loop_analysis
+from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 #: Map AST BinOp class -> ScanOp.
 _BINOP_TO_SCAN_OP = {
@@ -381,8 +384,6 @@ class LoopToScan(ppl.Pass):
     def _inner_loop_parallelizable(inner_loop: LoopRegion, sdfg: SDFG) -> bool:
         """``True`` iff the nested scan's inner loop is a DOALL loop ``LoopToMap``
         would parallelize -- i.e. there is a map to keep instead of lifting."""
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
         try:
             return ParallelizeLoops().accepts(inner_loop)
         except Exception:  # noqa: BLE001 -- oracle refuses exotic shapes -> not a keepable map
@@ -394,7 +395,7 @@ class LoopToScan(ppl.Pass):
         """Replace a symbolic-stride scan ``loop`` with ``if (guard) { scan } else
         { original sequential loop }`` via :func:`specialize_loop_under_condition`.
 
-        ``sdfg`` is the SDFG OWNING ``loop`` (see :func:`_collect_loops`), which is what
+        ``sdfg`` is the SDFG OWNING ``loop`` (see :func:`collect_loops`), which is what
         gets handed to the ``_lift`` callback -- the specialization keeps both clones in
         ``parent``, so the owner is unchanged by the splice.
 
@@ -418,7 +419,6 @@ class LoopToScan(ppl.Pass):
         the reference is a no-op). A Map is correct for every value the guard admitted and
         every value it excluded, which is exactly what dropping the fallback requires.
         """
-        from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 
         def _lift(par_loop: LoopRegion, par_region: ControlFlowRegion, owner: SDFG):
             par_infos = _match_all(par_loop, owner)
@@ -465,8 +465,6 @@ class LoopToScan(ppl.Pass):
         :param info: The affine match, whose ``stride`` is the carry distance.
         :param sdfg: SDFG owning ``loop``.
         """
-        from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
-
         distance = symbolic.symstr(info.stride)
 
         def lift_scan(par_loop: LoopRegion, par_region: ControlFlowRegion, owner: SDFG) -> None:
@@ -532,9 +530,9 @@ class LoopToScan(ppl.Pass):
             if not self._only:
                 return None
             candidates = {id(loop) for loop in self._only}
-            collect = lambda: [entry for entry in _collect_loops(sdfg) if id(entry[0]) in candidates]
+            collect = lambda: [entry for entry in collect_loops(sdfg) if id(entry[0]) in candidates]
         else:
-            collect = lambda: _collect_loops(sdfg)
+            collect = lambda: collect_loops(sdfg)
         if self.interchange_carry_with_map:
             for loop, parent, owner in list(collect()):
                 shape = _detect_carry_loop_with_inner_map(loop, owner)
@@ -548,7 +546,7 @@ class LoopToScan(ppl.Pass):
                 count += 1
 
         # ``owner`` -- NOT ``sdfg`` -- is what every matcher and rewrite below gets: a loop
-        # inside a NestedSDFG names ITS OWN SDFG's arrays. See :func:`_collect_loops`.
+        # inside a NestedSDFG names ITS OWN SDFG's arrays. See :func:`collect_loops`.
         for loop, parent, owner in collect():
             if id(loop) in interchanged_loop_ids:
                 continue
@@ -741,7 +739,7 @@ def _clamped(subset: subsets.Range, shape: Sequence[Any], facts: symbolic.Facts)
     return subsets.Range([(clamp(b, n), clamp(b, n), s) for (b, _e, s), n in zip(subset.ndrange(), shape)])
 
 
-def _collect_loops(sdfg: SDFG):
+def collect_loops(sdfg: SDFG):
     """``(loop, parent_graph, owner_sdfg)`` for every named loop, nested SDFGs included.
 
     ``owner_sdfg`` is the SDFG whose ``arrays`` the loop's memlets name -- for a loop
@@ -833,7 +831,7 @@ def _descend_to_content_state_candidates(loop: ControlFlowRegion):
     return candidates
 
 
-def _fuse_body_states(loop: LoopRegion) -> int:
+def fuse_body_states(loop: LoopRegion) -> int:
     """Body-local state fusion: merge adjacent SDFGStates inside ``loop`` when
     the existing ``StateFusionExtended`` transformation would accept the fuse.
 
@@ -855,8 +853,6 @@ def _fuse_body_states(loop: LoopRegion) -> int:
     :param loop: The LoopRegion to mutate in place.
     :returns: The number of fusions performed.
     """
-    from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
-
     owner_sdfg = loop.sdfg
     n_fused = 0
     while True:
@@ -3069,8 +3065,6 @@ def _lift_proven_doall_to_map(loop: LoopRegion, sdfg: SDFG) -> bool:
     declining to lift only costs the guard we would have dropped. A loop ``ParallelizeLoops`` keeps sequential for
     its ``SMALL`` range is no failure: it runs in order, so it needs neither the guard nor the specialization.
     """
-    from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
     try:
         ParallelizeLoops().parallelize_loop(sdfg, loop, proven=True)
     except Exception:  # noqa: BLE001 -- an exotic body LoopToMap cannot restructure; keep the guard

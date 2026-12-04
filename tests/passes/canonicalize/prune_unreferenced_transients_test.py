@@ -123,7 +123,7 @@ def test_pruning_is_recursive_through_nested_sdfgs():
 def test_the_pipeline_leaves_no_unreferenced_transient():
     """The recipe's own output must already be pruned -- that is what the stage is for."""
     from dace.sdfg import nodes
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     @dace.program
     def chained(a: dace.float64[N], b: dace.float64[N], out: dace.float64[N]):

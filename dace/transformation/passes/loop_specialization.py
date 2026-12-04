@@ -25,6 +25,13 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.transformation.interstate.loop_to_map import loop_varying_symbols
+from dace.transformation.passes.unique_loop_iterators import (
+    LOOP_ITERATOR_PREFIX,
+    first_free_id,
+    rename_iterator,
+    symbol_readers,
+)
 
 #: The class line of a parallel arm: the guard is the evidence the iterations are independent. ``{frequency}`` says how
 #: often the test runs (:func:`test_frequency`).
@@ -332,8 +339,6 @@ def invariant_host(block: ControlFlowBlock, condition: str) -> LoopRegion | None
     """The outermost loop enclosing ``block`` (in its SDFG) that leaves every operand of ``condition`` unchanged,
     where a guard of ``block`` on ``condition`` can be evaluated once; ``None`` if there is none or ``condition``
     reads a container."""
-    from dace.transformation.interstate.loop_to_map import loop_varying_symbols  # avoid an import cycle
-
     operands = CodeBlock(condition).get_free_symbols()
     if operands & block.sdfg.arrays.keys():
         return None
@@ -366,13 +371,6 @@ def give_clone_its_own_iterators(owner_sdfg: SDFG, conditional: ConditionalBlock
     after its loop (in the fallback) and ``LoopToMap`` refuses it. An iterator something after ``conditional``
     still reads keeps its name, so that reader sees the value the branch that ran left.
     """
-    from dace.transformation.passes.unique_loop_iterators import (
-        LOOP_ITERATOR_PREFIX,
-        first_free_id,
-        rename_iterator,
-        symbol_readers,
-    )
-
     loops = [r for r in clone.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
     inside = set(conditional.all_control_flow_blocks(recursive=True))
     readers = symbol_readers(owner_sdfg, {loop.loop_variable for loop in loops})

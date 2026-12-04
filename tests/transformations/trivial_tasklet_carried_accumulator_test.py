@@ -14,7 +14,7 @@ import dace
 from dace.sdfg.sdfg import InterstateEdge
 from dace.transformation.dataflow.trivial_tasklet_elimination import (
     TrivialTaskletElimination,
-    _is_carried_reduction_accumulator,
+    is_carried_reduction_accumulator,
 )
 
 N = 8
@@ -53,9 +53,9 @@ def _carried_accumulator_sdfg():
 def test_classifier_flags_the_accumulator():
     """The helper recognises ``w`` (cross-state, WCR target) but not a plain array."""
     sdfg = _carried_accumulator_sdfg()
-    assert _is_carried_reduction_accumulator(sdfg, "w") is True
-    assert _is_carried_reduction_accumulator(sdfg, "A") is False
-    assert _is_carried_reduction_accumulator(sdfg, "B") is False
+    assert is_carried_reduction_accumulator(sdfg, "w") is True
+    assert is_carried_reduction_accumulator(sdfg, "A") is False
+    assert is_carried_reduction_accumulator(sdfg, "B") is False
 
 
 # Reproducer: Fix adi/gemver/ludcmp miscompiles; canonicalization stage-order (a47792b2a1)
@@ -84,7 +84,7 @@ def test_plain_cross_state_relay_is_still_eliminated():
     s2.add_edge(t2, "o", s2.add_access("C"), None, dace.Memlet("C[0]"))
     sdfg.add_edge(s1, s2, InterstateEdge())
 
-    assert _is_carried_reduction_accumulator(sdfg, "t") is False
+    assert is_carried_reduction_accumulator(sdfg, "t") is False
     assert sdfg.apply_transformations_repeated(TrivialTaskletElimination, validate=False) >= 1
 
 

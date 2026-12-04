@@ -17,7 +17,7 @@ import pytest
 
 import dace
 from dace import data, subsets, symbolic
-from dace.codegen.targets.cpu import _contiguous_element_count
+from dace.codegen.targets.cpu import contiguous_element_count
 from dace.libraries.linalg.nodes.inv import Inv
 from dace.libraries.standard.nodes.symmetrize import ExpandSymmetrizeCUDA, Symmetrize
 from dace.sdfg import nodes
@@ -27,7 +27,7 @@ from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.analysis.analysis import covers_full_extent
 from dace.transformation.passes.canonicalize.lift_inv import LiftInv
 from dace.transformation.passes.canonicalize.loop_to_transpose import LoopToTranspose
-from dace.transformation.passes.canonicalize.untile_loops import _diff_is_zero
+from dace.transformation.passes.canonicalize.untile_loops import diff_is_zero
 from dace.transformation.passes.scatter_conflict_guard import scatter_index_is_provably_injective
 
 # The declared spelling: dtype and assumptions are exactly what a benchmark emitter or a real
@@ -50,11 +50,11 @@ def test_contiguous_element_count_accepts_reparsed_total_size():
     """``total_size`` is reassigned from reparsed map extents by MapFission and friends."""
     desc = data.Array(dace.float64, (DECLARED_N,))
     desc.total_size = bare("N")
-    assert _contiguous_element_count(desc) is not None
+    assert contiguous_element_count(desc) is not None
 
 
 def test_diff_is_zero_accepts_reparsed_operand():
-    assert _diff_is_zero(DECLARED_N - 1, bare("N") - 1) is True
+    assert diff_is_zero(DECLARED_N - 1, bare("N") - 1) is True
 
 
 def test_symmetrize_canonical_window_accepts_reparsed_bounds():

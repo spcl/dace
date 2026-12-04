@@ -158,7 +158,7 @@ class Refuse(Exception):
     """The index computation cannot be re-evaluated."""
 
 
-def _contiguous_rows(desc: data.Data) -> bool:
+def contiguous_rows(desc: data.Data) -> bool:
     """Whether ``desc`` is a plain C-contiguous array, so its rows are consecutive ``strides[0]``-long spans."""
     if type(desc) is not data.Array or desc.start_offset != 0:
         return False
@@ -811,7 +811,7 @@ def scatter_index_sources(
     depends on is computed once on the path to the write (no break, continue or return in a nest).
     """
     desc = state.sdfg.arrays[name]
-    if not _contiguous_rows(desc):
+    if not contiguous_rows(desc):
         return None
     if redtype in ORDERED_OPS and desc.dtype in (dtypes.complex64, dtypes.complex128):
         return None

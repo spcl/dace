@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit test for ``_resolve_body_nsdfg_symbol_aliases``.
+"""Unit test for ``resolve_body_nsdfg_symbol_aliases``.
 
 ``MapFusion`` records fused-nest iter-var equivalence as a ``symbol_mapping`` alias
 on the body NSDFG (``_loop_it_2 -> _loop_it_0``), not by renaming the inner body.
@@ -12,7 +12,7 @@ import numpy as np
 
 import dace
 from dace import symbolic
-from dace.transformation.passes.vectorization.vectorize_multi_dim import _resolve_body_nsdfg_symbol_aliases
+from dace.transformation.passes.vectorization.vectorize_multi_dim import resolve_body_nsdfg_symbol_aliases
 
 
 def _build_aliased_body_sdfg():
@@ -51,7 +51,7 @@ def test_resolve_alias_inlines_rename_into_inner_body():
     assert "_loop_it_2" in inner.symbols
     assert nsdfg.symbol_mapping["_loop_it_2"] == symbolic.pystr_to_symbolic("_loop_it_0")
 
-    _resolve_body_nsdfg_symbol_aliases(sdfg)
+    resolve_body_nsdfg_symbol_aliases(sdfg)
 
     # The aliased inner symbol is gone; the identity target remains reachable.
     assert "_loop_it_2" not in inner.symbols
@@ -95,7 +95,7 @@ def test_resolve_alias_leaves_offset_and_identity_mappings_untouched():
     state.add_memlet_path(a_out, me, nsdfg, dst_conn="A", memlet=dace.Memlet("A[0:8]"))
     state.fill_scope_connectors()
 
-    _resolve_body_nsdfg_symbol_aliases(sdfg)
+    resolve_body_nsdfg_symbol_aliases(sdfg)
 
     # An offset mapping is a value, not a rename -> untouched.
     assert nsdfg.symbol_mapping["ii"] == symbolic.pystr_to_symbolic("_loop_it_0 + 1")
@@ -129,7 +129,7 @@ def test_resolve_alias_onto_a_name_an_inner_map_binds():
     state.add_memlet_path(state.add_access("A"), me, nsdfg, dst_conn="A", memlet=dace.Memlet("A[0:8]"))
     state.add_memlet_path(nsdfg, mx, state.add_access("B"), src_conn="B", memlet=dace.Memlet("B[0:8]"))
 
-    _resolve_body_nsdfg_symbol_aliases(sdfg)
+    resolve_body_nsdfg_symbol_aliases(sdfg)
 
     assert "_loop_it_2" not in nsdfg.symbol_mapping
     inner_params = [n.map.params[0] for n in ist.nodes() if isinstance(n, dace.nodes.MapEntry)]

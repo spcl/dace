@@ -33,6 +33,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, Sym
 from dace.symbolic_engine import to_sympy
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
+from dace.transformation.passes.vectorization.utils.queries import collect_element_write_subsets
 
 
 def array_read_parts(node: sympy.Basic) -> tuple[str | None, tuple[sympy.Basic, ...] | None]:
@@ -362,9 +363,8 @@ def _rhs_is_predicate(rhs: str) -> bool:
     return False
 
 
-def _symbol_has_external_consumer(sdfg: dace.SDFG, sym_name: str, skip_cb: ConditionalBlock | None = None) -> bool:
+def symbol_has_external_consumer(sdfg: dace.SDFG, sym_name: str, skip_cb: ConditionalBlock | None = None) -> bool:
     # Whether ``sym_name`` is consumed outside its own defining edge.
-    from dace.sdfg.state import ConditionalBlock, LoopRegion
 
     only = {sym_name}
     for cfg in sdfg.all_control_flow_regions(recursive=True):
@@ -539,7 +539,6 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
 
     def _collect_write_subsets(self, state: dace.SDFGState) -> dict[str, subsets.Range]:
         # Element-wise writes of a state.
-        from dace.transformation.passes.vectorization.utils.queries import collect_element_write_subsets
 
         out = collect_element_write_subsets(state)
         if out is None:
@@ -1106,7 +1105,6 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
     def _protected_symbols(self, sdfg: dace.SDFG) -> set[str]:
         # Symbols that must never be inlined or dropped: externally-required free symbols, parameters bound by the
         # parent nested-SDFG mapping, and loop variables (whose updates live in loop metadata, not interstate edges).
-        from dace.sdfg.state import LoopRegion
 
         protected = set(map(str, sdfg.free_symbols))
         if sdfg.parent_nsdfg_node is not None:
@@ -1131,7 +1129,7 @@ class SameWriteSetIfElseToITECFG(ppl.Pass):
             return
         if sym in self._protected_symbols(sdfg):
             return
-        if _symbol_has_external_consumer(sdfg, sym, skip_cb=skip_cb):
+        if symbol_has_external_consumer(sdfg, sym, skip_cb=skip_cb):
             return
         for e in edges:
             if e is not None and sym in (e.data.assignments or {}):

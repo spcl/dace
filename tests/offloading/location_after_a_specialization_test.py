@@ -17,7 +17,7 @@ from dace import InterstateEdge, Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
 N = dace.symbol("N")
 #: Below this extent the specialization takes its sequential fallback arm.

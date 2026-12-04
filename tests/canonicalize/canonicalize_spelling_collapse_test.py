@@ -14,8 +14,8 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import declare_nonnegative_symbols
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
 NBLK = dace.symbol("NBLK")

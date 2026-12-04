@@ -178,7 +178,7 @@ def test_lifts_abs_transform_s3113():
 # Reproducer: Fix the extended canon/vectorize corpus failures: dominators, distribution order, renamed... (a4cd2cc99f)
 def test_lifts_a_seed_bound_through_a_renamed_copy():
     """TSVC s3113 as the corpus spells it: a dead ``maxv = 0`` renames the live seed, ``maxv := maxv_0``."""
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     @dace.program
     def s3113_reseeded(a: dace.float64[N], b: dace.float64[2]):
@@ -1701,7 +1701,7 @@ def test_value_and_index_versus_index_only_lift_to_different_reductions():
     presents.
     """
     from dace.libraries.standard.nodes import ArgReduce
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     @dace.program
     def value_and_index(a: dace.float64[N], result: dace.float64[1], idx_result: dace.int64[1]):
@@ -1766,7 +1766,7 @@ def test_index_argmax_refuses_a_constant_seed():
     On all-negative data the sequential loop never updates the carriers and returns the seed
     ``(0.0, -1)``; a lift that dropped the seed would return the in-range maximum instead."""
     from dace.libraries.standard.nodes import ArgReduce
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     @dace.program
     def index_argmax_constant_seed(a: dace.float64[N], out: dace.float64[1], idx: dace.int64[1]):
@@ -2051,8 +2051,8 @@ def test_partial_nan_propagating_max_canonicalizes_to_parallel_code():
     """Through the whole pipeline: the lifted nest compiles to a parallel loop over the kept axis whose combine
     is never vectorized with ``omp simd`` (a custom combine read-modify-writes one accumulator), and the result
     stays bit-identical."""
-    from dace.transformation.passes.canonicalize import canonicalize
     from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     sdfg = nan_propagating_max_3d.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True)

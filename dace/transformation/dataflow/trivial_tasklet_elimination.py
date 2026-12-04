@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains classes that implement the trivial-tasklet-elimination transformation."""
 
 import ast
@@ -10,7 +10,7 @@ from dace.sdfg import utils as sdutil
 from dace.transformation import transformation
 
 
-def _is_carried_reduction_accumulator(sdfg, name: str) -> bool:
+def is_carried_reduction_accumulator(sdfg, name: str) -> bool:
     """Report whether ``name`` is a transient scalar that carries a reduction
     across states -- it appears in more than one state and is the target of a
     write-conflict-resolution (WCR) edge somewhere.
@@ -31,7 +31,7 @@ def _is_carried_reduction_accumulator(sdfg, name: str) -> bool:
 
 
 def _any_carried_reduction_accumulator(sdfg, names) -> bool:
-    """Whether one of ``names`` is a :func:`_is_carried_reduction_accumulator`, in ONE walk of the SDFG tree."""
+    """Whether one of ``names`` is a :func:`is_carried_reduction_accumulator`, in ONE walk of the SDFG tree."""
     candidates = set()
     for name in names:
         desc = sdfg.arrays.get(name)

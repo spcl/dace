@@ -39,7 +39,8 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
-from dace.transformation.interstate.loop_to_map import control_flow_reads, symbols_assigned_before_use
+from dace.transformation.helpers import nest_state_subgraph
+from dace.transformation.interstate.loop_to_map import Refusal, control_flow_reads, symbols_assigned_before_use
 from dace.transformation.passes.analysis import canon_stats, loop_analysis
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import (
     WAVEFRONT_DIAGONAL,
@@ -54,6 +55,7 @@ from dace.transformation.passes.canonicalize.annotate_loop_kinds import (
 )
 from dace.transformation.passes.canonicalize.fresh_names import lowest_free_suffix
 from dace.transformation.passes.canonicalize.privatize_reduction_accumulator import privatize_reduction_accumulator
+from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, ParallelizeLoops
 from dace.transformation.passes.parallelization.wavefront import polyhedron as poly
 from dace.transformation.passes.parallelization.wavefront.dependences import Dependences, provably, subset_params
 from dace.transformation.passes.parallelization.wavefront.statements import (
@@ -269,8 +271,6 @@ class WavefrontSkew(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Skew every eligible nest; the count, or ``None``. After :class:`ParallelizeLoops` in a pipeline, only the
         loops it refused on a carried dependence, or held back for a sibling chain, are candidates."""
-        from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS
-
         with symbolic.serialization_symbol_dtypes({}, inherit=True):
             return self.skew_all(sdfg, pipeline_results.get(REFUSALS))
 
@@ -629,8 +629,6 @@ class WavefrontSkew(ppl.Pass):
     def lift(self, scope: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, hint: str) -> None:
         """Lift ``loop`` to a map on the legality proof; ``hint`` names the fresh map. The lift propagates the state
         that holds the map, nested body included, which is all the rewrite of the nest changed."""
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
         itervar = loop.loop_variable
         privatize_body_reductions(loop)
         ParallelizeLoops(propagate=False).parallelize_loop(sdfg, loop, proven=True)
@@ -649,8 +647,6 @@ class WavefrontSkew(ppl.Pass):
 def skewable_refusal(refusals: dict, loop: LoopRegion) -> bool:
     """Whether :class:`ParallelizeLoops` kept ``loop`` for a reason a skew can lift: a dependence between iterations,
     a pin, or none (held back for a sibling chain)."""
-    from dace.transformation.interstate.loop_to_map import Refusal
-
     if loop not in refusals:
         return False
     refusal = refusals[loop]
@@ -730,8 +726,6 @@ def guard_body(loop: LoopRegion, sdfg: SDFG, condition: str) -> None:
 
 def guard_map_body(st: Statement, sdfg: SDFG, condition: str) -> None:
     """Nest a map statement's body and run it only under ``condition``."""
-    from dace.transformation.helpers import nest_state_subgraph
-
     state, entry = st.block, st.node
     assert isinstance(state, SDFGState) and entry is not None
     inner = state.scope_subgraph(entry, include_entry=False, include_exit=False)

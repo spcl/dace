@@ -5,9 +5,11 @@ from typing import Any
 
 from dace import SDFG, properties
 from dace import data as dt
+from dace.libraries.lapack.nodes.getrf_nopivot import GetrfNoPivot
 from dace.sdfg import nodes
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
 from dace.transformation.passes.canonicalize.loop_iteration_value import (
     AxisKind,
     Domain,
@@ -111,9 +113,6 @@ class LoopToGetrfNoPivot(ppl.Pass):
 
 def replace(parent: ControlFlowRegion, loop: LoopRegion, array: str, expand: bool) -> None:
     """Splice the recognized nest out for a ``GetrfNoPivot`` on ``array``; with ``expand``, inline its pure nest."""
-    from dace.libraries.lapack.nodes.getrf_nopivot import GetrfNoPivot  # local: the library imports transformations
-    from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
-
     sdfg = parent.sdfg
     state = replace_loop_with_state(parent, loop, loop.label + "_getrf_nopivot")
     node = GetrfNoPivot(loop.label + "_getrf_nopivot")

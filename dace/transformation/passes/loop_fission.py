@@ -153,11 +153,11 @@ def _fissions_after_bridge_rewrite(loop: LoopRegion, sdfg: SDFG) -> bool:
     puts them in separate loops. So the grouping is asked with the bridges it would sever left out
     (:func:`_per_iter_bridges`), and the graph is not touched.
     """
-    compute = _single_compute_state(loop)
+    compute = single_compute_state(loop)
     if compute is None:
         return False
     severed = frozenset(_per_iter_bridges(compute, loop.loop_variable, sdfg))
-    return len(_independent_groups(compute, loop, sdfg, severed=severed)) >= 2
+    return len(independent_groups(compute, loop, sdfg, severed=severed)) >= 2
 
 
 def _container_per_iter_only(state: SDFGState, data: str, loop_var: str | None) -> bool:
@@ -292,7 +292,7 @@ def _consumed_by_sibling_loop(state: SDFGState, data: set[str]) -> bool:
         # fission clones (a clone shares the label, and would otherwise see it as a sibling).
         if block is loop or block.label == loop.label:
             continue
-        reads, _ = _block_rw(block)
+        reads, writes = block_rw(block)
         if reads & data:
             return True
     return False
@@ -340,7 +340,7 @@ def _merge_side_write_groups(
     return sorted(kept, key=lambda g: order[g[0]])
 
 
-def _independent_groups(
+def independent_groups(
     state: SDFGState,
     loop: LoopRegion | None,
     sdfg: SDFG,
@@ -475,7 +475,7 @@ def _independent_groups(
     return _merge_side_write_groups(groups, state, loop_var, sdfg, sibling_check=sibling_check, severed=severed)
 
 
-def _single_compute_state(loop: LoopRegion) -> SDFGState | None:
+def single_compute_state(loop: LoopRegion) -> SDFGState | None:
     """The loop body's unique non-empty ``SDFGState`` if the body is that
     state plus only empty states joined by unconditional edges; else
     ``None``.
@@ -530,7 +530,7 @@ def has_stateful_assignment(loop: LoopRegion) -> bool:
 def conditional_body(loop: LoopRegion) -> ConditionalBlock | None:
     """The body's only non-empty block, if it is a ``ConditionalBlock`` of one-state branches in a linear chain of
     empty states whose edges assign no symbol from itself."""
-    if _linear_blocks(loop, allow_assignments=True) is None or has_stateful_assignment(loop):
+    if linear_blocks(loop, allow_assignments=True) is None or has_stateful_assignment(loop):
         return None
     blocks = [b for b in loop.nodes() if not isinstance(b, SDFGState) or b.nodes()]
     if len(blocks) != 1 or not isinstance(blocks[0], ConditionalBlock):
@@ -543,7 +543,7 @@ def conditional_body(loop: LoopRegion) -> ConditionalBlock | None:
 def conditional_groups(loop: LoopRegion) -> list[list[OrderedSet[int]]] | None:
     """Split ``for: if c: A1; B1 else: A2; B2`` into one loop per group, each holding its own copy of the if/else.
 
-    Each branch state is partitioned by :func:`_independent_groups`; groups of any branches that touch a common
+    Each branch state is partitioned by :func:`independent_groups`; groups of any branches that touch a common
     written container join. Refused when the guard (branch conditions and body edge assignments) reads anything a
     branch writes, or a group writes nothing.
 
@@ -556,7 +556,7 @@ def conditional_groups(loop: LoopRegion) -> list[list[OrderedSet[int]]] | None:
     for bi, branch in enumerate(br for c, br in cond.branches):
         state = branch.nodes()[0]
         index = {n: i for i, n in enumerate(state.nodes())}
-        for group in _independent_groups(state, loop, loop.sdfg, sibling_check=False):
+        for group in independent_groups(state, loop, loop.sdfg, sibling_check=False):
             data = [n for n in group if isinstance(n, nodes.AccessNode)]
             written = {n.data for n in data if state.in_degree(n) > 0}
             if not written:
@@ -607,7 +607,7 @@ def splice_clones(loop: LoopRegion, clones: list[LoopRegion]):
         parent.start_block = parent.node_id(clones[0])
 
 
-def _block_rw(block: ControlFlowBlock) -> tuple[set[str], set[str]]:
+def block_rw(block: ControlFlowBlock) -> tuple[set[str], set[str]]:
     """Recursively collect (reads, writes) data containers of a CFG block.
 
     A block also reads every name in its memlets, branch conditions, loop headers and interstate edges (a guard
@@ -643,7 +643,7 @@ def edge_data_by_ends(region) -> dict:
     return {(e.src, e.dst): e.data for e in region.edges()}
 
 
-def _linear_blocks(loop: ControlFlowRegion, allow_assignments: bool = False) -> list | None:
+def linear_blocks(loop: ControlFlowRegion, allow_assignments: bool = False) -> list | None:
     """Return ``loop``'s body blocks in execution order if it is a simple
     linear chain of unconditional edges, assignment-free unless ``allow_assignments``; else ``None``.
 
@@ -664,7 +664,7 @@ def _linear_blocks(loop: ControlFlowRegion, allow_assignments: bool = False) -> 
     return order if len(order) == len(blocks) else None
 
 
-def _independent_block_groups(loop: LoopRegion) -> list[list] | None:
+def independent_block_groups(loop: LoopRegion) -> list[list] | None:
     """Partition ``loop``'s body blocks into data-independent groups.
 
     Only a plain linear chain of >= 2 blocks qualifies. Blocks touching a
@@ -675,14 +675,14 @@ def _independent_block_groups(loop: LoopRegion) -> list[list] | None:
     :param loop: The parent loop.
     :returns: Ordered list of block groups, or ``None`` if not applicable.
     """
-    order = _linear_blocks(loop)
+    order = linear_blocks(loop)
     if order is None or len(order) < 2:
         return None
     # A nested SDFG's body chain comes here too, and it has no header to outrun
     if isinstance(loop, LoopRegion) and not loop_analysis.fixed_iteration_space(loop):
         return None
     pos = {b: i for i, b in enumerate(order)}
-    rw = {b: _block_rw(b) for b in order}
+    rw = {b: block_rw(b) for b in order}
     parent: dict = {b: b for b in order}
 
     def find(x):
@@ -762,9 +762,9 @@ class LoopFission(ppl.Pass):
         """
         if len(loop_analysis.ordered_side_effects(loop)) > 1:
             return False  # split, one loop would run its side effects before the other's
-        if _single_compute_state(loop) is not None:
+        if single_compute_state(loop) is not None:
             return loop_analysis.fixed_iteration_space(loop) and _fissions_after_bridge_rewrite(loop, loop.sdfg)
-        return conditional_groups(loop) is not None or _independent_block_groups(loop) is not None
+        return conditional_groups(loop) is not None or independent_block_groups(loop) is not None
 
     @staticmethod
     def fission(loop: LoopRegion) -> bool:
@@ -776,7 +776,7 @@ class LoopFission(ppl.Pass):
         sdfg = loop.sdfg
         if len(loop_analysis.ordered_side_effects(loop)) > 1:
             return False  # split, one loop would run its side effects before the other's
-        compute = _single_compute_state(loop)
+        compute = single_compute_state(loop)
         if compute is not None:
             # Decide without rewriting, then mutate: the bridge rewrite is only sound once the fission
             # separates producer and consumer into their own loops, so a loop that turns out not to
@@ -790,7 +790,7 @@ class LoopFission(ppl.Pass):
         if branch_groups is not None:
             LoopFission.fission_conditional(loop, branch_groups)
             return True
-        groups = _independent_block_groups(loop)
+        groups = independent_block_groups(loop)
         if groups is None:
             return False
         LoopFission._fission_blocks(loop, groups)
@@ -801,20 +801,22 @@ class LoopFission(ppl.Pass):
         """One copy of ``loop`` per group, each branch state of its if/else pruned to the nodes the group keeps."""
         cidx = list(loop.nodes()).index(conditional_body(loop))
         clones: list[LoopRegion] = []
-        for gi, keep in enumerate(groups):
+        for gi in range(len(groups)):
             clone = copy.deepcopy(loop)
             clone.label = f"{loop.label}_fis{gi}"
+            clones.append(clone)
+        # Prune once spliced: a state reads its SDFG's descriptors (tokens) when a node goes.
+        splice_clones(loop, clones)
+        for clone, keep in zip(clones, groups):
             for (cond, branch), kept in zip(list(clone.nodes())[cidx].branches, keep):
                 state = branch.nodes()[0]
                 for n in [n for i, n in enumerate(state.nodes()) if i not in kept]:
                     state.remove_node(n)
-            clones.append(clone)
-        splice_clones(loop, clones)
 
     @staticmethod
     def _fission_blocks(loop: LoopRegion, groups: list[list]):
         """Distribute ``loop`` over independent body-block groups."""
-        orig_order = _linear_blocks(loop, allow_assignments=True)
+        orig_order = linear_blocks(loop, allow_assignments=True)
         keep_idx = [sorted(required(orig_order).index(b) for b in g) for g in groups]
         order = required(orig_order)
         # The last group keeping a block takes the block itself, as ``loop`` is dropped below; only a block a later
@@ -868,15 +870,17 @@ class LoopFission(ppl.Pass):
             states ride along unchanged in every clone).
         """
         cidx = list(loop.nodes()).index(compute)
-        ngroups = len(_independent_groups(compute, loop, sdfg, sibling_check=False))
+        ngroups = len(independent_groups(compute, loop, sdfg, sibling_check=False))
 
         clones: list[LoopRegion] = []
         for gi in range(ngroups):
             clone = copy.deepcopy(loop)
             clone.label = f"{loop.label}_fis{gi}"
+            clones.append(clone)
+        # Prune once spliced: a state reads its SDFG's descriptors (tokens) when a node goes.
+        splice_clones(loop, clones)
+        for gi, clone in enumerate(clones):
             cstate = list(clone.nodes())[cidx]
-            keep = set(_independent_groups(cstate, clone, sdfg, sibling_check=False)[gi])
+            keep = set(independent_groups(cstate, clone, sdfg, sibling_check=False)[gi])
             for n in [n for n in cstate.nodes() if n not in keep]:
                 cstate.remove_node(n)
-            clones.append(clone)
-        splice_clones(loop, clones)

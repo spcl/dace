@@ -12,7 +12,7 @@ import numpy
 import pytest
 
 import dace
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.split_tasklets import SplitTasklets, is_typed_literal, to_ssa
 
 # Format: (expression, expected_num_statements_after_split)

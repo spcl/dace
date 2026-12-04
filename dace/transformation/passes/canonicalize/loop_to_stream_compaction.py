@@ -10,6 +10,8 @@ import sympy
 import dace
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace import memlet as mm
+from dace.libraries.standard.nodes.reduce import Reduce
+from dace.libraries.standard.nodes.scan import INPUT_CONNECTOR_NAME, OUTPUT_CONNECTOR_NAME, Scan, ScanOp
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_basic, as_expr
@@ -27,7 +29,11 @@ from dace.sdfg.state import (
 )
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
+from dace.transformation.interstate.loop_to_map import LoopLift, Refusal
 from dace.transformation.passes.analysis import loop_analysis, scopes
+from dace.transformation.passes.canonicalize.carried_accumulation import all_convertible, convert_updates
+from dace.transformation.passes.loop_to_reduce import only_read_modify_written
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 #: Prefixes for the transients and symbol this pass introduces.
 MASK_PREFIX = "compaction_mask_"
@@ -489,11 +495,6 @@ class LoopToStreamCompaction(ppl.Pass):
         self, loop: LoopRegion, cursor: str, step: symbolic.SymbolicType, levels: tuple[NestLevel, ...]
     ) -> frozenset[str] | None:
         """Ask ``LoopToMap`` about the residual body with the cursor modelled as an injective affine index."""
-        from dace.transformation.interstate.loop_to_map import LoopLift, Refusal
-        from dace.transformation.passes.canonicalize.carried_accumulation import all_convertible
-        from dace.transformation.passes.loop_to_reduce import only_read_modify_written
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
         outer = levels[0]
         closed = {cursor: step * (symbolic.pystr_to_symbolic(outer.loop.loop_variable) - outer.start)}
         probe = LoopLift()
@@ -571,8 +572,6 @@ class LoopToStreamCompaction(ppl.Pass):
     def rewrite(
         self, m: CompactionMatch, resolver: scopes.ScopedSymbolResolver, count_dtype: dtypes.typeclass = COUNT_DTYPE
     ) -> None:
-        from dace.transformation.passes.canonicalize.carried_accumulation import convert_updates
-
         sdfg, parent, root = m.sdfg, m.parent, m.root
         # Read before anything is added: the phase copies rename each level's iterator, and a
         # rename must carry the dtype the ORIGINAL level declares, level by level.
@@ -742,9 +741,6 @@ class LoopToStreamCompaction(ppl.Pass):
         self, state: SDFGState, mask: str, rank: str, total: str, shape: list[symbolic.SymbolicType]
     ) -> None:
         """Phase 2: ``rank = exclusive_scan(mask)`` and ``total = sum(mask)``, off one mask read."""
-        from dace.libraries.standard.nodes.reduce import Reduce
-        from dace.libraries.standard.nodes.scan import INPUT_CONNECTOR_NAME, OUTPUT_CONNECTOR_NAME, Scan, ScanOp
-
         read = state.add_read(mask)
         span = subsets.Range([(0, extent - 1, 1) for extent in shape])
 
@@ -766,8 +762,6 @@ class LoopToStreamCompaction(ppl.Pass):
 
     def parallelize(self, loop: LoopRegion, sdfg: SDFG, targets: frozenset[str] = frozenset()) -> None:
         """Best effort -- the three-phase form is correct whether or not the phases become Maps."""
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
         parallelize = ParallelizeLoops()
         parallelize.expand_buffers = True  # a scalar each iteration writes before it reads becomes private
         parallelize.parallelize_loop(sdfg, loop, contract_arrays=targets)

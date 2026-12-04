@@ -6,8 +6,10 @@ from typing import NamedTuple
 
 import dace
 from dace import library, nodes, properties, symbolic
+from dace.codegen.common import sym2cpp
 from dace.libraries.blas.blas_helpers import stepped_descriptor
 from dace.libraries.linalg import environments
+from dace.libraries.standard.block_reduce import spread_over_lanes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.ordered import OrderedSet
 from dace.sdfg.scope import is_devicelevel_gpu
@@ -124,8 +126,6 @@ class ExpandCUDABlock(ExpandTransformation):
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):
-        from dace.libraries.standard.block_reduce import spread_over_lanes
-
         return spread_over_lanes(ExpandPure.expansion(node, parent_state, parent_sdfg), node.label)
 
 
@@ -392,8 +392,6 @@ class ExpandGPUTensorDot(ExpandTransformation):
     def contraction(cls, node, dtype, operands: list["ContractionOperand"], alpha, beta, out_size) -> str:
         """The vendor call ``C = alpha * A * B + beta * C`` over ``operands`` (A, B, C; C read and written in place),
         modes being integers shared between the operands that carry them."""
-        from dace.codegen.common import sym2cpp  # Avoid import loop
-
         tensor_dtype, compute_desc, scalar_type = cls.environments[0].CONTRACTION_TYPE_MAP[dtype]
         (left, right, out) = operands
         abtext = f"""
@@ -545,8 +543,6 @@ class ExpandTBLIS(ExpandTransformation):
         """C and C++ code that runs ``output = alpha * contract(inputs) + beta * output``: ``tblis_tensor_mult`` for two
         operands, ``tblis_tensor_add`` (summing the labels the output lacks) for one. The tensors are ``A``, ``B``
         and ``C``; each operand's ``scale`` is its scalar (alpha on an input, beta on the output)."""
-        from dace.codegen.common import sym2cpp  # Avoid import loop
-
         suffix, ctype = ExpandTBLIS.TYPE_MAP[dtype]
 
         def carr(name: str, vals: list) -> str:

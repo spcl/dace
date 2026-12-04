@@ -8,6 +8,7 @@ import sympy
 from sympy.core.function import AppliedUndef
 
 from dace import SDFG
+from dace.libraries.blas.nodes.symm import Symm
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.loop_iteration_value import (
@@ -248,8 +249,6 @@ class LoopToSymm(ppl.Pass):
 
 def replace(parent: ControlFlowRegion, loop: LoopRegion, match: SymmMatch) -> None:
     """Splice the recognized nest out and emit the ``Symm`` node in its place."""
-    from dace.libraries.blas.nodes.symm import Symm  # local: the BLAS package imports transformations
-
     if match.folded is not None:
         replace_loop_with_state(parent, match.folded, match.folded.label + "_folded")
     node = Symm(loop.label + "_symm", side=match.side == "R", uplo=match.uplo == "U")

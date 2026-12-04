@@ -8,9 +8,9 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import Scan
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.loop_to_stream_compaction import IDX_PREFIX, MASK_PREFIX
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import BLOCK
 
 N = dace.symbol("N", dtype=dace.int64)

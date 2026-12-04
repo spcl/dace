@@ -26,7 +26,7 @@ import gc
 import pytest
 
 import dace
-from dace.transformation.passes.parallelization_prep import DEFAULT_UNROLL_LIMIT, _constant_trip_count, _loops
+from dace.transformation.passes.parallelization_prep import DEFAULT_UNROLL_LIMIT, all_loops, constant_trip_count
 from tests.corpus.cloudsc.generate_data_for_cloudsc import SPECIES_CONSTANTS, build_cloudsc_sdfg
 from tests.corpus.cloudsc.pipelines import (
     build_reference_outputs,
@@ -119,7 +119,7 @@ def phase_checkpoint(dump_dir, phase: str) -> dace.SDFG:
 def unrollable_loops(sdfg: dace.SDFG) -> list:
     """Trip counts of the loops ``ShortLoopUnroll`` will fully unroll: constant-trip and within the
     limit. A loop whose bound is still symbolic has no trip count and is not counted."""
-    trips = [_constant_trip_count(loop, sdfg) for loop in _loops(sdfg)]
+    trips = [constant_trip_count(loop, sdfg) for loop in all_loops(sdfg)]
     return [t for t in trips if t is not None and t <= DEFAULT_UNROLL_LIMIT]
 
 

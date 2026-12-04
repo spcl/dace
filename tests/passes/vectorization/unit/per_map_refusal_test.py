@@ -14,7 +14,7 @@ import dace
 from dace.libraries.tileops.alignment import TILE_MAIN_MARKER
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization import vectorize_multi_dim
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.utils.map_predicates import (

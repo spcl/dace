@@ -33,6 +33,7 @@ from dace.transformation.interstate.loop_to_map import (
     unindex_flow_region,
 )
 from dace.transformation.passes.analysis import array_facts, loop_analysis
+from dace.transformation.passes.canonicalize.fuse_consecutive_loops import plan_guarded_fusion
 
 
 class ProbeSession:
@@ -657,9 +658,6 @@ def liftable(loop: LoopRegion, permissive: bool, like: LoopLift) -> bool:
 
 def held_sibling(loop: LoopRegion, permissive: bool, like: LoopLift) -> bool:
     """Whether ``loop`` is a sibling of a chain that also holds a loop LoopToMap refuses (see :func:`liftable`)."""
-    # avoid an import cycle
-    from dace.transformation.passes.canonicalize.fuse_consecutive_loops import plan_guarded_fusion
-
     parent = loop.parent_graph
     if not isinstance(parent, LoopRegion):
         return False

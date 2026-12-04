@@ -3,7 +3,7 @@
 
 ``_drop_interstate_symbol`` deletes a symbol's interstate assignments through
 ``all_control_flow_regions(recursive=True)``, which descends into nested SDFGs. Its
-``_symbol_has_external_consumer`` gate therefore has to look at least as deep: while two of its
+``symbol_has_external_consumer`` gate therefore has to look at least as deep: while two of its
 four scans stopped at the top level, a top-level rewrite deleted the assignment that a nested
 ``ConditionalBlock`` was still testing, and the nested guard came out as an unbound free symbol --
 "Missing symbols on nested SDFG" the moment anything validated (CloudSC, ``zsolqa_index_58_3``).
@@ -16,7 +16,7 @@ from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
     SameWriteSetIfElseToITECFG,
-    _symbol_has_external_consumer,
+    symbol_has_external_consumer,
 )
 
 SYM = "guard_sym"
@@ -69,7 +69,7 @@ def build_nested_consumer(kind: str) -> dace.SDFG:
 def test_nested_consumer_is_visible(kind):
     """The gate reports the nested consumer, so the caller never reaches the deletion."""
     outer = build_nested_consumer(kind)
-    assert _symbol_has_external_consumer(outer, SYM, None) is True
+    assert symbol_has_external_consumer(outer, SYM, None) is True
 
 
 @pytest.mark.parametrize("kind", ["condition", "tasklet"])

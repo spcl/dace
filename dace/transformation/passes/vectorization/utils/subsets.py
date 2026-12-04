@@ -40,8 +40,6 @@ def infer_edge_endpoints(
     :returns: ``(src_data_name, src_subset, dst_data_name, dst_subset)``; ``subset`` fields are fresh
         :class:`Range` copies (safe to mutate) or ``None`` for non-AN endpoints.
     """
-    from dace.sdfg.nodes import AccessNode
-
     mem = edge.data
     if mem is None:
         raise ValueError(f"infer_edge_endpoints: edge {edge} has no memlet")

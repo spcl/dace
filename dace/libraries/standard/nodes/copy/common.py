@@ -1130,7 +1130,7 @@ def memory_engine_async_mode(node: nodes.Node, state: dace.SDFGState) -> str | N
     return None
 
 
-def _build_memory_engine_bulk_copy_code(
+def build_memory_engine_bulk_copy_code(
     node: "CopyLibraryNode", geometry: MemoryEngineGeometry, async_mode: str | None = None
 ) -> str:
     """Build the C++ code for ``ExpandMemoryEngineBulk``.
@@ -1173,7 +1173,7 @@ def _build_memory_engine_bulk_copy_code(
     return code
 
 
-def _build_memory_engine_desc_code(
+def build_memory_engine_desc_code(
     geometry: MemoryEngineGeometry,
     dims: list[symbolic.SymExpr],
     strides: list[symbolic.SymExpr],
@@ -1199,7 +1199,7 @@ def _build_memory_engine_desc_code(
     )
 
 
-def _build_memory_engine_barrier_init_code() -> str:
+def build_memory_engine_barrier_init_code() -> str:
     """Build the device code initializing the mbarrier of a ``MemoryEngineBulk`` load (once per kernel)."""
     return f"dace::cuda::tma_barrier_init({MEMORY_ENGINE_BARRIER_OUTPUT_NAME});\n"
 

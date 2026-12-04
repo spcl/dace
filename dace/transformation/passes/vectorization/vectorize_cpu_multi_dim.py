@@ -10,8 +10,8 @@ from dace.transformation.passes.vectorization.vectorize_multi_dim import (
     VectorizeCPUMultiDim,
     VectorizeGPUMultiDim,
     VectorizeMultiDim,
-    _validate_knobs,
     normalize_loop_nests,
+    validate_knobs,
 )
 
 __all__ = [
@@ -19,6 +19,6 @@ __all__ = [
     "VectorizeCPUMultiDim",
     "VectorizeGPUMultiDim",
     "normalize_loop_nests",
-    "_validate_knobs",
+    "validate_knobs",
     "TILE_NODE_TYPES",
 ]

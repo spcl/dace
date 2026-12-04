@@ -25,7 +25,7 @@ oracle; what only lives here is the WCR refusal.
 import pytest
 
 import dace
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
 

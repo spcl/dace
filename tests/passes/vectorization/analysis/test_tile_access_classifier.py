@@ -16,8 +16,8 @@ from dace.subsets import Range
 from dace.transformation.passes.vectorization.utils.tile_access import (
     PerDimKind,
     TileAccessKind,
-    _detect_modular_factor,
     classify_tile_access,
+    detect_modular_factor,
 )
 
 
@@ -337,11 +337,11 @@ def test_replicate_float_divisor_refused():
     refuses (no silent truncation to int) so the dim falls to AFFINE/GATHER."""
     import sympy
 
-    from dace.transformation.passes.vectorization.utils.tile_access import _detect_replicate_factor
+    from dace.transformation.passes.vectorization.utils.tile_access import detect_replicate_factor
 
-    # _detect_replicate_factor should refuse a float divisor.
+    # detect_replicate_factor should refuse a float divisor.
     expr = sympy.Function("int_floor")(sympy.Symbol("i"), sympy.Float(2.5))
-    assert _detect_replicate_factor(expr, "i") is None
+    assert detect_replicate_factor(expr, "i") is None
 
 
 @pytest.mark.parametrize("index", ["CMod(i, 5)", "CMod(2*i + 1, 5)", "FtnMod(i, 5)"])
@@ -349,7 +349,7 @@ def test_c_modulo_with_an_unknown_sign_dividend_falls_back_to_gather(index):
     """C's modulo of a dividend that may be negative stays ``CMod``: not the modular pattern, gathered per lane."""
     expr = symbolic.pystr_to_symbolic(index)
     assert isinstance(expr, symbolic.CMod)
-    assert _detect_modular_factor(expr, "i") is None
+    assert detect_modular_factor(expr, "i") is None
     ta = classify_tile_access(_R((index, index)), iter_vars=("i",))
     assert ta.per_dim_kind == (PerDimKind.GATHER,)
     assert ta.kind == TileAccessKind.GATHER
@@ -363,7 +363,7 @@ def test_c_modulo_with_a_nonnegative_dividend_folds_to_the_modular_pattern():
     # A registry symbol is a bare name; the sign comes from a SymPy assumption here
     expr = symbolic.CMod(sympy.Symbol("nonneg_i", nonnegative=True, integer=True), 5)
     assert isinstance(expr, symbolic.MODULO_FUNCTIONS["Mod"])
-    assert _detect_modular_factor(expr, "nonneg_i") == 5
+    assert detect_modular_factor(expr, "nonneg_i") == 5
     ta = classify_tile_access(Range([(expr, expr, 1)]), iter_vars=("nonneg_i",))
     assert ta.per_dim_kind == (PerDimKind.GATHER,)
     assert ta.kind == TileAccessKind.GATHER

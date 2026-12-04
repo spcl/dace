@@ -176,7 +176,7 @@ class RemoveMathPrefix(ast.NodeTransformer):
         return node
 
 
-def _expand_pow(src: str) -> str:
+def expand_pow(src: str) -> str:
     # Expand power operators/calls in Python source.
     tree = ast.parse(src)
     tree = PowerOperatorExpander().visit(tree)
@@ -184,7 +184,7 @@ def _expand_pow(src: str) -> str:
     return ast.unparse(tree)
 
 
-def _remove_dace_float_casts(src: str) -> str:
+def remove_dace_float_casts(src: str) -> str:
     # Remove ``dace.floatNN(...)`` casts from Python source.
     tree = ast.parse(src)
     tree = DaceCastRemover(call_name="float").visit(tree)
@@ -192,7 +192,7 @@ def _remove_dace_float_casts(src: str) -> str:
     return ast.unparse(tree)
 
 
-def _remove_dace_int_casts(src: str) -> str:
+def remove_dace_int_casts(src: str) -> str:
     # Remove ``dace.intNN(...)`` casts from Python source.
     tree = ast.parse(src)
     tree = DaceCastRemover(call_name="int").visit(tree)
@@ -397,7 +397,7 @@ class PowerOperatorExpansion(_BodyRewritePass):
     """Pass that expands power operators/calls in every Python tasklet body."""
 
     def _rewrite(self, src: str) -> str:
-        return _expand_pow(src)
+        return expand_pow(src)
 
 
 @properties.make_properties

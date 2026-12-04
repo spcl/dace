@@ -36,6 +36,7 @@ from dace.libraries.standard.helper import schedule_dispatch, single_core_expans
 from dace.libraries.standard.pure_components import chain, counted_loop, element, operand_array, tasklet_state
 from dace.memlet import Memlet
 from dace.optionals import required
+from dace.transformation.auto.auto_optimize import libnode_is_sequential
 from dace.transformation.transformation import ExpandTransformation
 
 from . import _helpers
@@ -220,8 +221,6 @@ class ExpandCPU(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "ScatterConflictCheck", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
-        from dace.transformation.auto.auto_optimize import libnode_is_sequential
-
         in_desc, _in, _out, owner_desc = _validate(node, state, sdfg)
         n = _length(node, state)
         owner = _owner(node, state, owner_desc)

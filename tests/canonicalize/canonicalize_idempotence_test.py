@@ -15,7 +15,7 @@ import pytest
 
 import dace
 from dace.sdfg import nodes as nd
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
 M = dace.symbol("M")

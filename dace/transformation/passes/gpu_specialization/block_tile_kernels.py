@@ -36,7 +36,7 @@ from dace.cpf_lowering import LoopClass, Reason, reason_of
 from dace.frontend import operations
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.optionals import required
-from dace.sdfg import nodes
+from dace.sdfg import dealias, nodes
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
 from dace.transformation import helpers as xfh
@@ -49,6 +49,12 @@ from dace.transformation.passes.minimize_stride_permutation import (
     UndecidableStride,
     score_indexed_strides,
     stride_score_sign,
+)
+from dace.transformation.passes.move_array_out_of_kernel import (
+    MoveArrayOutOfKernel,
+    is_move_candidate,
+    move_array,
+    plan_lift,
 )
 
 #: What a block-tiled kernel's lane map is, for a CPF reader.
@@ -211,14 +217,6 @@ def give_blocks_their_containers(state: SDFGState, kernel: nodes.MapEntry, strid
     the code after them reads it whole. Only a fill in a state of a nested SDFG that nothing else in the state
     touches is lifted; the returned states are the fills, which :func:`fence_with_barriers` fences once the kernel
     is tiled. An array the lift refuses stays lane-private, and the kernel untiled."""
-    from dace.sdfg import dealias
-    from dace.transformation.passes.move_array_out_of_kernel import (
-        MoveArrayOutOfKernel,
-        is_move_candidate,
-        move_array,
-        plan_lift,
-    )
-
     mover = MoveArrayOutOfKernel()
     private = lane_private_containers(state, kernel)
     fills: list[SDFGState] = []

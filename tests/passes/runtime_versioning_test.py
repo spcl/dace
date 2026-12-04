@@ -15,7 +15,7 @@ import dace
 from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
 
 N = dace.symbol("N", dtype=dace.int64)

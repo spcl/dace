@@ -18,10 +18,10 @@ from dace import dtypes
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
-from dace.transformation.passes import BreakAntiDependence
+from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import AssumeSymbolConstraints
 from dace.transformation.passes.canonicalize.normalize_floor_division import NormalizeFloorDivision
-from dace.transformation.passes.cpu_specialization import ChunkAntiDependence
+from dace.transformation.passes.cpu_specialization.chunk_anti_dependence import ChunkAntiDependence
 
 N = dace.symbol("N")
 
@@ -478,8 +478,8 @@ def test_the_full_pipeline_reaches_the_seam_rewrite(prog, offset):
     loudly instead of quietly costing the traffic back. A wider and a symbolic read-ahead go through too: the chunk
     count of a ``D >= 2`` chunk is a division over a ``Max``, which the fork/join test after it has to reason about.
     """
-    from dace.transformation.passes.canonicalize import canonicalize
-    from dace.transformation.passes.cpu_specialization import cpu_specialize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+    from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 
     sdfg = canonicalize(prog.to_sdfg(simplify=True), validate=True, validate_all=False, target="cpu")
     cpu_specialize(sdfg)
@@ -504,9 +504,9 @@ def test_the_full_pipeline_reaches_the_seam_rewrite(prog, offset):
 
 def test_chunk_stride_never_zero_and_tiny_n_safe():
     """Chunk stride is at least ``offset`` even for ``offset == 1`` and ``N == 2`` (1-iteration loop) or ``N <= K``."""
-    from dace.transformation.passes.canonicalize import canonicalize
-    from dace.transformation.passes.cpu_specialization import cpu_specialize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
     from dace.transformation.passes.cpu_specialization.chunk_anti_dependence import ChunkAntiDependence
+    from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 
     stride = ChunkAntiDependence()._chunk_stride(0, 1)
     assert int(stride.subs({"__dace_num_threads": 4})) >= 1

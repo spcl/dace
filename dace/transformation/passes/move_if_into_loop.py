@@ -51,10 +51,11 @@ from dace.sdfg.sdfg import InterstateEdge, memlets_in_ast
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.dataflow.wcr_conversion import injective_entries
 from dace.transformation.interstate.block_fusion import splice_empty_state
 from dace.transformation.interstate.state_fusion import keep_start_block
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.loop_fission import _linear_blocks
+from dace.transformation.passes.loop_fission import linear_blocks
 
 
 def _free(expr: str) -> set:
@@ -82,8 +83,6 @@ def scatters_injectively(loop: LoopRegion) -> bool:
     so with the guard inside, the loop joins the nest around it and owns the scatter alone, which needs no atomic
     (:mod:`~dace.transformation.passes.analysis.owner_axes`); with the guard outside, the nest's other axes run in
     parallel around it and every update conflicts."""
-    from dace.transformation.dataflow.wcr_conversion import injective_entries  # Avoid an import cycle
-
     lvar = str(loop.loop_variable)
     regions = list(loop.all_control_flow_regions(recursive=True))
     # Cheapest first: an assignment that subscripts something, then the stores through it, then the facts
@@ -153,7 +152,7 @@ def match_guard(
     cond, region = cb.branches[0]
     if cond is None or not isinstance(region, ControlFlowRegion):
         return None  # single branch, real condition, no else
-    order = _linear_blocks(region, allow_assignments=True)
+    order = linear_blocks(region, allow_assignments=True)
     # A while loop's exit reads what its body changes: a false guard would leave it spinning
     if order is None or not isinstance(order[-1], LoopRegion) or not order[-1].loop_variable:
         return None
@@ -399,7 +398,7 @@ def sinkable_prep(cb: ConditionalBlock, region: ControlFlowRegion, loop: LoopReg
     parent = cb.parent_graph
     if not isinstance(parent, LoopRegion):
         return {}
-    order = _linear_blocks(parent, allow_assignments=True)
+    order = linear_blocks(parent, allow_assignments=True)
     if order is None or order[-1] is not cb or len(order) < 2:
         return {}
     if any(not isinstance(b, SDFGState) or b.number_of_nodes() != 0 for b in order[:-1]):
@@ -467,7 +466,7 @@ def match_imperfect(
     cond, region = cb.branches[0]
     if cond is None or not isinstance(region, ControlFlowRegion):
         return None
-    order = _linear_blocks(region, allow_assignments=True)
+    order = linear_blocks(region, allow_assignments=True)
     if order is None:
         return None
     if any(not isinstance(b, (LoopRegion, SDFGState)) for b in order):
@@ -625,12 +624,12 @@ class MoveIfIntoLoop(ppl.Pass):
         in_edges = list(parent.in_edges(cb))
         out_edges = list(parent.out_edges(cb))
         is_start = parent.start_block is cb
-        sunk = sinkable_prep(cb, region, required(_linear_blocks(region, allow_assignments=True))[-1])
+        sunk = sinkable_prep(cb, region, required(linear_blocks(region, allow_assignments=True))[-1])
 
         # Splice the loop's body in place of the loop so the region becomes  prep... -> body...
         # ``cb`` is dropped below, so its branch region is rewritten in place rather than copied.
         rc = region
-        order = _linear_blocks(rc, allow_assignments=True)
+        order = linear_blocks(rc, allow_assignments=True)
         loop_c = required(order)[-1]
         edge_into_loop = next((e for e in rc.edges() if e.dst is loop_c), None)
 
@@ -690,7 +689,7 @@ class MoveIfIntoLoop(ppl.Pass):
         is_start = parent.start_block is cb
 
         # ``cb`` is dropped below, so its branch hands its blocks over.
-        order = required(_linear_blocks(region, allow_assignments=True))
+        order = required(linear_blocks(region, allow_assignments=True))
         # While each block hangs in the tree: a loop out of it lists its new regions by a whole-tree reset
         units = [
             (_guarded_loop(b, cond) if isinstance(b, LoopRegion) else _trivial_guarded_loop(b, cond)) for b in order

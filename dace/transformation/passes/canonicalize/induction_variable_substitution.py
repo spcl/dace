@@ -21,10 +21,18 @@ from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
+from dace.transformation.interstate.loop_peeling import LoopPeeling
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.dead_carried_store import reaches
 from dace.transformation.passes.canonicalize.split_statements import value_edges
-from dace.transformation.passes.loop_to_reduce import _chase_forward_to_accum, _one_elem, _uses, data_in_edges
+from dace.transformation.passes.loop_fission import linear_blocks
+from dace.transformation.passes.loop_to_reduce import (
+    chase_forward_to_accum,
+    constant_element_count,
+    data_in_edges,
+    subset_uses_symbol,
+)
+from dace.transformation.passes.parallelization_prep import constant_trip_count, unique_block_label
 
 #: Builtin names the closed-form expression may mention; it is spliced verbatim into a tasklet body.
 SPLICEABLE_BUILTINS = dict.fromkeys(["True", "False", "None", "abs", "min", "max", "int", "float"])
@@ -109,9 +117,7 @@ class InductionVariableSubstitution(ppl.Pass):
 
 def sink_chained_iv_update(loop: LoopRegion, sdfg: SDFG) -> bool:
     """Move a counter update that reaches its step through SSA temporaries to the bottom of the body."""
-    from dace.transformation.passes.loop_fission import _linear_blocks
-
-    order = _linear_blocks(loop, allow_assignments=True) if loop.loop_variable else None
+    order = linear_blocks(loop, allow_assignments=True) if loop.loop_variable else None
     if order is None:
         return False
     chain = [loop.out_edges(block)[0] for block in order[:-1]]
@@ -185,11 +191,9 @@ def merge_split_increments(
     QE ylmr2's ``l`` loop bumps ``lm`` before its ``m`` loop and, once that loop is substituted, by ``2*l`` after it:
     one writer per counter is what the edge induction-variable match needs.
     """
-    from dace.transformation.passes.loop_fission import _linear_blocks
-
     if not loop.loop_variable:
         return False
-    order = _linear_blocks(loop, allow_assignments=True)
+    order = linear_blocks(loop, allow_assignments=True)
     if order is None:
         return False
     chain = [loop.out_edges(block)[0] for block in order[:-1]]
@@ -398,19 +402,19 @@ def extract_tasklet_iv(
 
     write_subset = write_edge.data.subset
     loop_var_sym = symbolic.pystr_to_symbolic(loop.loop_variable)
-    if _uses(write_subset, loop_var_sym):
+    if subset_uses_symbol(write_subset, loop_var_sym):
         return None
-    if _one_elem(write_subset, sdfg.facts()) != 1:
+    if constant_element_count(write_subset, sdfg.facts()) != 1:
         return None
 
-    final_accum, final_subset, _ = _chase_forward_to_accum(state, sdfg, write_edge.dst, write_subset, sdfg.facts())
+    final_accum, final_subset, walked = chase_forward_to_accum(state, sdfg, write_edge.dst, write_subset, sdfg.facts())
     if final_accum not in sdfg.arrays:
         return None
     # An integer accumulator truncates every iteration, which no closed form of a fractional step reproduces
     if isinstance(const_val, float) and np.issubdtype(sdfg.arrays[final_accum].dtype.type, np.integer):
         return None
     # The eventual write subset must also be loop-invariant.
-    if _uses(final_subset, loop_var_sym):
+    if subset_uses_symbol(final_subset, loop_var_sym):
         return None
 
     # Trace the input back to the same accumulator slot: only then is the tasklet a
@@ -1374,7 +1378,7 @@ def staged_write(
     if ssi == reader_si and snode is not reader_node and not reaches(sstate, snode, reader_node):
         return None  # two versions in one state, and no dataflow path proves the producer's write ran
     write_sub = _subset_at(sedge, snode)
-    if write_sub is None or _one_elem(write_sub, sdfg.facts()) != 1 or str(write_sub) != str(reader_sub):
+    if write_sub is None or constant_element_count(write_sub, sdfg.facts()) != 1 or str(write_sub) != str(reader_sub):
         return None  # a different element -> that write says nothing about the value read here
     if not isinstance(sedge.src, nodes.Tasklet):
         return None
@@ -1410,7 +1414,7 @@ def remat_source(
         if not isinstance(src, nodes.AccessNode) or e.dst_conn is None:
             return None
         sub = _subset_at(e, src)
-        if sub is None or _one_elem(sub, sdfg.facts()) != 1:
+        if sub is None or constant_element_count(sub, sdfg.facts()) != 1:
             return None
         if _body_writes(chain, src.data):
             # Re-reading this container late would read the overwrite, so recompute it instead.
@@ -1448,9 +1452,9 @@ def rematerializable_producer(
         return None
     sdesc = sdfg.arrays.get(stage.data)
     stage_sub = _subset_at(write_edge, stage)
-    if sdesc is None or stage_sub is None or _one_elem(stage_sub, sdfg.facts()) != 1:
+    if sdesc is None or stage_sub is None or constant_element_count(stage_sub, sdfg.facts()) != 1:
         return None
-    if not sdesc.transient or _uses(stage_sub, loop_var):
+    if not sdesc.transient or subset_uses_symbol(stage_sub, loop_var):
         return None  # a subset moving with i is the DIRECT shifted read, which the chase handles
     if sdesc.dtype != sdfg.arrays[accum].dtype:
         return None  # the copy into the carry CONVERTS; a clone feeding the reads would skip that
@@ -1487,10 +1491,10 @@ def shifted_source(
         cdesc = sdfg.arrays.get(cur_node.data)
         if cdesc is None:
             return None
-        if _uses(cur_sub, loop_var):
+        if subset_uses_symbol(cur_sub, loop_var):
             src_data, src_subset = cur_node.data, cur_sub
             break
-        if not cdesc.transient or _one_elem(cur_sub, sdfg.facts()) != 1:
+        if not cdesc.transient or constant_element_count(cur_sub, sdfg.facts()) != 1:
             return None
         staged = _body_writes(chain, cur_node.data)
         if len(staged) != 1:
@@ -1498,7 +1502,7 @@ def shifted_source(
         ssi, _, snode, sedge = staged[0]
         if ssi > cur_si or (ssi == cur_si and snode is not cur_node):
             return None  # written LATER in the body -> a carried value, not this iteration's
-        if _one_elem(_subset_at(sedge, snode), sdfg.facts()) != 1:
+        if constant_element_count(_subset_at(sedge, snode), sdfg.facts()) != 1:
             return None
         # The whole staging container dies with the update; (6) proves nothing else reads it.
         chase.extend((st, n) for _, st, n in _body_nodes(chain, cur_node.data))
@@ -1555,7 +1559,7 @@ def plan_rotation(
 ) -> RotationPlan | None:
     """Validate that ``accum`` is a delay line and enumerate the rewrite."""
     desc = sdfg.arrays.get(accum)
-    if desc is None or not desc.transient or _one_elem(subsets.Range.from_array(desc), sdfg.facts()) != 1:
+    if desc is None or not desc.transient or constant_element_count(subsets.Range.from_array(desc), sdfg.facts()) != 1:
         return None
 
     # (1) written EXACTLY ONCE per iteration -- else a read's value is not this one update's.
@@ -1563,7 +1567,7 @@ def plan_rotation(
     if len(writes) != 1:
         return None
     wsi, write_state, post_node, write_edge = writes[0]
-    if _one_elem(_subset_at(write_edge, post_node), sdfg.facts()) != 1:
+    if constant_element_count(_subset_at(write_edge, post_node), sdfg.facts()) != 1:
         return None
 
     loop_var = symbolic.pystr_to_symbolic(loop.loop_variable)
@@ -1690,9 +1694,6 @@ def rematerialize_rotation_reads(sdfg: SDFG, plan: RotationPlan) -> None:
 
 def try_substitute_rotation(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, budget: dict[Any, int]) -> bool:
     """Peel one iteration off ``loop`` and close one carried delay line."""
-    from dace.transformation.interstate.loop_peeling import LoopPeeling
-    from dace.transformation.passes.parallelization_prep import _constant_trip_count, _unique_block_label
-
     if not loop.loop_variable or loop.inverted or budget.get(loop, 0) <= 0:
         return False
     # Body shape first: a scan of the loop's own blocks, against three sympy round trips.
@@ -1713,7 +1714,7 @@ def try_substitute_rotation(parent: ControlFlowRegion, loop: LoopRegion, sdfg: S
         if plan is None:
             continue
         # Where the trip count is known, the peeled iteration needs no guard: refuse a loop that never runs.
-        trip = _constant_trip_count(loop, sdfg)
+        trip = constant_trip_count(loop, sdfg)
         if trip is not None and trip < 1:
             return False
         # The peel is the only step that can still fail, and it runs BETWEEN the two halves of the
@@ -1726,7 +1727,7 @@ def try_substitute_rotation(parent: ControlFlowRegion, loop: LoopRegion, sdfg: S
         # ``LoopPeeling`` names the peeled iteration after the loop, so a second peel on the same loop
         peel_prefix = f"{loop.label}_{loop.loop_variable}"
         if any(b.label.startswith(peel_prefix) for b in loop.sdfg.all_control_flow_blocks()):
-            loop.label = _unique_block_label(loop.sdfg, loop.label)
+            loop.label = unique_block_label(loop.sdfg, loop.label)
         # Order matters: the update is dead everywhere once the reads are closed, so it goes before
         # the peel CLONES the body; the reads shift only in the loop, which the peel has narrowed
         # to the iterations where the shifted read is in range.

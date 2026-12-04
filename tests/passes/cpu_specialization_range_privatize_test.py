@@ -761,10 +761,10 @@ def test_a_row_stride_spelled_as_a_power_is_contiguous():
     ``b * b`` as the extents, so the scatter into it is range-privatized, not left to an atomic per element."""
     from dace.data import Array
     from dace.symbolic import pystr_to_symbolic
-    from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import _contiguous_rows
+    from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import contiguous_rows
 
     desc = Array(dace.float64, [M, K, K], strides=[pystr_to_symbolic("ipow(K, 2)"), K, 1])
-    assert _contiguous_rows(desc)
+    assert contiguous_rows(desc)
 
 
 def _map_state(sdfg: dace.SDFG, m: nodes.Map) -> dace.SDFGState:

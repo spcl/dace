@@ -14,6 +14,7 @@ from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 #: What a lifted segment loop is, for a CPF reader: what the proof covers (accesses to the arrays the loop writes; reads
 #: of the others are free) and the data facts the trapping checks before the loop rest on.
@@ -658,8 +659,6 @@ class SegmentConfinedLoops(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many loops were lifted, or ``None`` if none were."""
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
         lifted = 0
         for region in list(sdfg.all_control_flow_regions()):
             if not isinstance(region, LoopRegion) or region.sdfg is not sdfg:

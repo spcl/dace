@@ -139,7 +139,7 @@ def _specialize(sdfg, **subs):
 
 
 def _canon_full(prog, **subs):
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     sdfg = prog.to_sdfg(simplify=True)
     _specialize(sdfg, **subs)

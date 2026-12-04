@@ -5,6 +5,10 @@ ICON's shape: an ``nblks`` map over one nested SDFG of ``nproma``/``nlev`` maps.
 from collections.abc import Callable
 
 from dace import data, dtypes, subsets, symbolic
+from dace.libraries.blas.nodes.matmul import MatMul, specialized_type
+from dace.libraries.standard.block_reduce import GPU_BLOCK_IMPLEMENTATIONS, gpu_block_implementation
+from dace.libraries.standard.nodes.copy import CopyLibraryNode
+from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.narrowing import as_basic
@@ -21,9 +25,6 @@ def is_computation(node: nodes.Node) -> bool:
 
 def is_copy_or_fill_libnode(node: nodes.Node) -> bool:
     """Moves or initializes only; a type test, since nothing carries GPU storage yet."""
-    from dace.libraries.standard.nodes.copy import CopyLibraryNode
-    from dace.libraries.standard.nodes.fill import FillLibraryNode
-
     return isinstance(node, (CopyLibraryNode, FillLibraryNode))
 
 
@@ -42,8 +43,6 @@ def is_device_wide_libnode(node: nodes.Node, state: SDFGState | None = None) -> 
     Given its ``state``, a node whose operands are all ``SMALL`` (:func:`small_operands`) is
     per-iteration work too: a thread runs it whole, as the in-kernel lowering selection gives it.
     """
-    from dace.libraries.standard.block_reduce import gpu_block_implementation
-
     if not isinstance(node, nodes.LibraryNode) or is_copy_or_fill_libnode(node):
         return False
     expansion = type(node).implementations.get(node.implementation or type(node).default_implementation)
@@ -124,9 +123,6 @@ LibnodeTest = Callable[[nodes.Node, SDFGState], bool]
 def is_kernel_refused_libnode(node: nodes.Node, state: SDFGState) -> bool:
     """A device-wide library node left to selection with no in-kernel block lowering for its shape, so no kernel can
     run it. A lowering the caller chose places the node itself."""
-    from dace.libraries.blas.nodes.matmul import MatMul, specialized_type  # Avoid import loop
-    from dace.libraries.standard.block_reduce import GPU_BLOCK_IMPLEMENTATIONS, gpu_block_implementation
-
     if not (is_device_wide_libnode(node, state) and node.implementation in (None, "Auto")):
         return False
     if isinstance(node, MatMul):

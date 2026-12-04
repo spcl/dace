@@ -1160,7 +1160,7 @@ def test_a_disjoint_box_verdict_is_asked_of_z3_once(first: str, second: str, mon
 
     i = dace.symbolic.pystr_to_symbolic("i")
     boxes = (subsets.Range.from_string(first), subsets.Range.from_string(second))
-    want = loop_to_map._smt_proves_disjoint_boxes(*boxes, i, 0, "M - 1", 1, set())
+    want = loop_to_map.smt_proves_disjoint_boxes(*boxes, i, 0, "M - 1", 1, set())
     asked = []
     real = smt_dependence.prove_disjoint_access_boxes
 
@@ -1170,7 +1170,7 @@ def test_a_disjoint_box_verdict_is_asked_of_z3_once(first: str, second: str, mon
 
     monkeypatch.setattr(smt_dependence, "prove_disjoint_access_boxes", spy)
     verdicts: dict[tuple[str, ...], bool] = {}
-    got = [loop_to_map._smt_proves_disjoint_boxes(*boxes, i, 0, "M - 1", 1, set(), verdicts) for _ in range(3)]
+    got = [loop_to_map.smt_proves_disjoint_boxes(*boxes, i, 0, "M - 1", 1, set(), verdicts) for attempt in range(3)]
     assert got == [want] * 3 and len(asked) == 1, (got, want, len(asked))
 
 

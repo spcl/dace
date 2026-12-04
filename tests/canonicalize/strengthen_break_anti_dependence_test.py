@@ -13,7 +13,7 @@ silently corrupts the result. Bit-exact vs a sequential numpy oracle."""
 import numpy as np
 
 import dace
-from dace.transformation.passes import BreakAntiDependence
+from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 
 N = dace.symbol("N")
 

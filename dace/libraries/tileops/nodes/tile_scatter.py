@@ -27,6 +27,7 @@ from dace.libraries.tileops.validation import validate_mask_descriptor_lock, val
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_range
+from dace.symbolic import symstr
 
 
 @library.expansion
@@ -320,8 +321,6 @@ class TileScatter(TileOp):
     def pure_tasklet(
         self, state: dace.SDFGState, sdfg: dace.SDFG, lowering: TileLowering = SEQUENTIAL
     ) -> nodes.Tasklet:
-        from dace.symbolic import symstr
-
         widths = list(self.widths)
         K = len(widths)
         dst_edge = next(e for e in state.out_edges(self) if e.src_conn == "_dst")

@@ -23,6 +23,7 @@ import sympy
 
 from dace import SDFG, SDFGState, data, dtypes, nodes, properties, subsets, symbolic
 from dace import memlet as mm
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.ordered import OrderedSet
 from dace.sdfg import graph as gr
 from dace.sdfg.propagation import propagate_subset
@@ -32,8 +33,13 @@ from dace.symbolic import AND, OR, Subscript, bitwise_and, bitwise_or
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, sole_access
+from dace.transformation.interstate.loop_to_map import loop_varying_symbols, rmw_edges, smt_proves_disjoint_boxes
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.loop_fission import LoopFission, _single_compute_state
+from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
+from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
+from dace.transformation.passes.loop_fission import LoopFission, single_compute_state
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.vectorization.utils.injectivity import write_subset_is_injective
 
 #: The WCR of each update operator a ``Reduce`` folds: ``AugAssignToWCR.increment``'s, except subtraction, which is no
 #: fold of the read array over the accumulator.
@@ -195,7 +201,7 @@ class LoopToReduce(ppl.Pass):
 def writes_only_accumulators(loop: LoopRegion) -> bool:
     """Whether ``loop``'s body is one compute state whose every write is one loop-invariant element: several running
     sums (cp2k trs4's three traces), each a reduction of its own once the loop is split."""
-    state = _single_compute_state(loop)
+    state = single_compute_state(loop)
     if state is None:
         return False
     written = [
@@ -204,7 +210,6 @@ def writes_only_accumulators(loop: LoopRegion) -> bool:
         for edge in state.in_edges(node)
         if not edge.data.is_empty()
     ]
-    from dace.transformation.interstate.loop_to_map import loop_varying_symbols  # avoid an import cycle
 
     # A slot indexed by a symbol the body assigns (``b[idx[i]]``) is a scatter, not an accumulator
     varying = loop_varying_symbols(loop) | {loop.loop_variable}
@@ -284,9 +289,6 @@ def collapse_accumulator_chains(sdfg: SDFG) -> int:
 
     :returns: The number of rewrites.
     """
-    from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
-    from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
-
     count = EliminateTrivialTasklets().apply_pass(sdfg, {}) or 0
     # An integer accumulator's load was a symbol assignment; demoted, ``o[b] -> o_index -> (o_index + 1) -> o[b]``
     # matches no ``AugAssignToWCR`` shape until the copy folds.
@@ -615,8 +617,6 @@ def refused_on(loop: LoopRegion, names: set[str], refusals: dict[LoopRegion, Any
     (:attr:`~dace.transformation.interstate.loop_to_map.LoopLift.assume_wcr`), one of them in ``names``. ``refusals``
     caches each loop's containers (``None`` when none such) for the caller, which drops a loop's entry once it rewrites
     inside it, unless the rewrite made one of those containers WCR."""
-    from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
     if not names:
         return False
     if loop not in refusals:
@@ -638,8 +638,6 @@ def only_read_modify_written(loop: ControlFlowRegion, name: str) -> bool:
     and no condition or interstate edge reads it: a WCR then leaves it without a conflict. Any other reader (a term of
     the increment, householder's ``V @ Q[k:, :]`` beside ``Q[k:, :] -= ...``) sees the accumulated value, which a WCR
     does not order, unless no iteration reads what another writes (s118's ``a[i - j - 1]`` beside ``a[i] += ...``)."""
-    from dace.transformation.interstate.loop_to_map import rmw_edges
-
     if name in loop_analysis.control_reads(loop):
         return False
     states = list(loop.states())
@@ -661,8 +659,6 @@ def only_read_modify_written(loop: ControlFlowRegion, name: str) -> bool:
 
 def apart_across_iterations(loop: ControlFlowRegion, read: subsets.Subset, stored: list[subsets.Subset]) -> bool:
     """Whether no iteration of ``loop`` reads ``read`` where another writes one of ``stored``."""
-    from dace.transformation.interstate.loop_to_map import _smt_proves_disjoint_boxes, loop_varying_symbols
-
     if not isinstance(loop, LoopRegion):
         return False
     start, end, step = (
@@ -673,7 +669,7 @@ def apart_across_iterations(loop: ControlFlowRegion, read: subsets.Subset, store
     if start is None or end is None or step is None:
         return False
     itersym, varying = symbolic.pystr_to_symbolic(loop.loop_variable), loop_varying_symbols(loop)
-    return all(_smt_proves_disjoint_boxes(read, store, itersym, start, end, step, varying) for store in stored)
+    return all(smt_proves_disjoint_boxes(read, store, itersym, start, end, step, varying) for store in stored)
 
 
 def read_by_its_update(state: SDFGState, read: gr.MultiConnectorEdge[mm.Memlet], name: str) -> bool:
@@ -716,9 +712,6 @@ def updates_apart_from_the_rest(nsdfg: nodes.NestedSDFG, conn: str) -> bool:
     around, and no condition or interstate edge reads ``conn``. A WCR on those elements then leaves no conflict even
     though the body also stores elsewhere in ``conn`` (CloudSC's ``zq[4]`` summed over the species beside the zeroing of
     ``zq[jn - 1]``)."""
-    from dace.sdfg.state import SymbolResolver
-    from dace.transformation.interstate.loop_to_map import rmw_edges
-
     sdfg = nsdfg.sdfg
     if conn in loop_analysis.control_reads(sdfg):
         return False
@@ -802,8 +795,6 @@ def accumulates(state: SDFGState, tasklet: nodes.Tasklet, refusals: dict[LoopReg
     it repeats it -- unless the write the nest hands out separates it: a nest given ``A[i]`` writes ``A[0]``. Nor
     does one into a container each iteration owns: a nest's own transient, or one only that map scope accesses.
     """
-    from dace.transformation.passes.vectorization.utils.injectivity import write_subset_is_injective
-
     out_edges = [edge for edge in state.out_edges(tasklet) if edge.data.subset is not None]
     writes = [edge.data.subset for edge in out_edges]
     # The accumulator, in the namespace of the graph being walked: what the tasklet writes, or what the staging
@@ -1020,7 +1011,7 @@ def loop_iteration_assigned_symbols(loop: LoopRegion) -> set[str]:
     return assigned
 
 
-def _one_elem(subset, facts: symbolic.Facts) -> int | None:
+def constant_element_count(subset, facts: symbolic.Facts) -> int | None:
     """Integer number of elements in ``subset``, or ``None`` if non-constant."""
     if subset is None:
         return None
@@ -1031,7 +1022,7 @@ def _one_elem(subset, facts: symbolic.Facts) -> int | None:
     return int(s) if s.is_Integer else None
 
 
-def _uses(subset: subsets.Subset, sym: sympy.Symbol) -> bool:
+def subset_uses_symbol(subset: subsets.Subset, sym: sympy.Symbol) -> bool:
     # By name: ``free_symbols`` already yields names, and re-minting them would compare a default-typed
     # instance against one carrying the loop variable's own dtype.
     return subset is not None and str(sym) in subset.free_symbols
@@ -1051,7 +1042,7 @@ def _scalar_equiv(sdfg: SDFG, a: str, b: str) -> bool:
     return scalar_like(da) and scalar_like(db)
 
 
-def _chase_forward_to_accum(state, sdfg: SDFG, start_node, start_subset, facts: symbolic.Facts):
+def chase_forward_to_accum(state, sdfg: SDFG, start_node, start_subset, facts: symbolic.Facts):
     """Walk a copy chain forward from ``start_node`` to its non-transient destination.
 
     Hop only across a transient AccessNode with exactly 1 in-edge + 1 out-edge whose
@@ -1082,7 +1073,7 @@ def _chase_forward_to_accum(state, sdfg: SDFG, start_node, start_subset, facts: 
             not isinstance(oe.dst, nodes.AccessNode)
             or oe.data is None
             or oe.data.subset is None
-            or _one_elem(oe.data.subset, facts) != _one_elem(cur_sub, facts)
+            or constant_element_count(oe.data.subset, facts) != constant_element_count(cur_sub, facts)
         ):
             return cur.data, cur_sub, visited
         cur, cur_sub = oe.dst, oe.data.subset
@@ -1266,8 +1257,6 @@ def _extract_reduce_nest(
     """The body ``arr[.., f(i), ..] -> Reduce -> accum[c]`` of a loop whose inner reduction was lifted: a ``Reduce``
     over every axis, seeded from a loop-invariant accumulator slot, folds the same slot on every iteration, so the loop
     is one ``Reduce`` over ``arr`` widened along the axis the loop variable moves."""
-    from dace.libraries.standard.nodes.reduce import Reduce
-
     reduces = [n for n in state.nodes() if isinstance(n, Reduce)]
     if len(reduces) != 1 or state.number_of_nodes() != 3:
         return None
@@ -1281,13 +1270,13 @@ def _extract_reduce_nest(
     read, accum_subset = in_edges[0].data.subset, out_edges[0].data.subset
     if red.axes is not None and sorted(red.axes) != list(range(read.dims())):
         return None
-    if _one_elem(accum_subset, facts) != 1 or _uses(accum_subset, loop_var_sym):
+    if constant_element_count(accum_subset, facts) != 1 or subset_uses_symbol(accum_subset, loop_var_sym):
         return None
     assigned = loop_iteration_assigned_symbols(loop)
     if any(str(sym) in assigned for subset in (read, accum_subset) for sym in subset.free_symbols):
         return None
     ranges = list(read.ndrange())
-    moving = [k for k, rng in enumerate(ranges) if _uses(subsets.Range([rng]), loop_var_sym)]
+    moving = [k for k, rng in enumerate(ranges) if subset_uses_symbol(subsets.Range([rng]), loop_var_sym)]
     if len(moving) != 1:
         return None
     widened = _expand_over_loop(subsets.Range([ranges[moving[0]]]), loop_var_sym, start, end, facts, stride)
@@ -1366,7 +1355,7 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
         if accum not in sdfg.arrays:
             return None
         write_subset = write_edge.data.subset
-        if _one_elem(write_subset, facts) != 1 or _uses(write_subset, loop_var_sym):
+        if constant_element_count(write_subset, facts) != 1 or subset_uses_symbol(write_subset, loop_var_sym):
             return None
         # Refuse when the write subset uses a symbol REASSIGNED on a loop iedge
         # (e.g. ``k = k + j + 1``): value changes each iteration -> N independent
@@ -1381,7 +1370,7 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
         # Chase forward through the copy chain (``compute -> tmp -> assign-copy -> accumulator``)
         # so the carry-input check can match an accumulator whose descriptor is not
         # scalar-like (``sum_out: float64[N]`` written at ``[0]``) but whose access is.
-        final_accum, final_subset, chain = _chase_forward_to_accum(state, sdfg, write_edge.dst, write_subset, facts)
+        final_accum, final_subset, chain = chase_forward_to_accum(state, sdfg, write_edge.dst, write_subset, facts)
 
         # Resolve each tasklet input.
         resolved = []
@@ -1398,7 +1387,7 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
                     not isinstance(pred.src, nodes.AccessNode)
                     or pred.data is None
                     or pred.data.subset is None
-                    or _one_elem(e.data.subset, facts) != _one_elem(pred.data.subset, facts)
+                    or constant_element_count(e.data.subset, facts) != constant_element_count(pred.data.subset, facts)
                 ):
                     return None
                 resolved.append((pred.src.data, copy.deepcopy(pred.data.subset), e.dst_conn))
@@ -1416,12 +1405,12 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
         array, arr_subset = None, None
         carried_accum, carried_sub, carried_conn, array_conn = None, None, None, None
         for name, sub, conn in resolved:
-            if _uses(sub, loop_var_sym):
+            if subset_uses_symbol(sub, loop_var_sym):
                 if array is not None:
                     return None
                 array, arr_subset, array_conn = name, sub, conn
             elif (
-                _one_elem(sub, facts) == 1
+                constant_element_count(sub, facts) == 1
                 and name in carried
                 and (
                     (name == accum and sub == write_subset)
@@ -1494,7 +1483,8 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
                         and src.data in allowed
                         and sub is not None
                         and (
-                            _uses(sub, loop_var_sym) or any(str(fs) in loop_iedge_assignees for fs in sub.free_symbols)
+                            subset_uses_symbol(sub, loop_var_sym)
+                            or any(str(fs) in loop_iedge_assignees for fs in sub.free_symbols)
                         )
                     ):
                         return None
@@ -1851,9 +1841,9 @@ def _extract_wcr_body(loop: LoopRegion, sdfg: SDFG):
             desc = sdfg.arrays.get(e.dst.data)
             if desc is None or desc.transient:
                 continue
-            if e.data.subset is None or _uses(e.data.subset, loop_var_sym):
+            if e.data.subset is None or subset_uses_symbol(e.data.subset, loop_var_sym):
                 continue
-            if _one_elem(e.data.subset, facts) != 1:
+            if constant_element_count(e.data.subset, facts) != 1:
                 continue
             if any(str(s) in loop_iedge_assignees for s in e.data.subset.free_symbols):
                 continue
@@ -2027,7 +2017,7 @@ def _extract_multi_state_chain(loop: LoopRegion, sdfg: SDFG):
     # Same per-iteration-mutated-symbol guard as ``_extract_wcr_body``. The loop variable is not the
     # only thing that moves the slot: a SCATTER (``sums[x[i]] += v[i]``) reaches the accumulator
     # through a symbol assigned on a body iedge (``__sc0_x0_index = x[i]``), so its subset never
-    # mentions the loop variable and the ``_uses`` test below passes. Privatising that collapses
+    # mentions the loop variable and the ``uses`` test below passes. Privatising that collapses
     # every scattered bin onto one scalar -- azimint_naive lost 999 of 1000 bins to it, silently.
     loop_iedge_assignees = loop_iteration_assigned_symbols(loop)
     for state in loop.states():
@@ -2092,9 +2082,9 @@ def _extract_multi_state_chain(loop: LoopRegion, sdfg: SDFG):
             write_subset = last_write_edge.data.subset if last_write_edge.data is not None else None
             if carry_subset is None or write_subset is None:
                 continue
-            if _one_elem(carry_subset, facts) != 1 or _one_elem(write_subset, facts) != 1:
+            if constant_element_count(carry_subset, facts) != 1 or constant_element_count(write_subset, facts) != 1:
                 continue
-            if _uses(carry_subset, loop_var_sym) or _uses(write_subset, loop_var_sym):
+            if subset_uses_symbol(carry_subset, loop_var_sym) or subset_uses_symbol(write_subset, loop_var_sym):
                 continue
             if any(
                 str(sym) in loop_iedge_assignees

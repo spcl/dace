@@ -13,7 +13,7 @@ import numpy as np
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
 
 N = dace.symbol("N")

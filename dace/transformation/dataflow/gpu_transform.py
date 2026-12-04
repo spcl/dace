@@ -10,6 +10,7 @@ from dace.sdfg.graph import SubgraphView
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState
 from dace.transformation import helpers, transformation
+from dace.transformation import pass_pipeline as ppl
 
 
 @make_properties
@@ -100,8 +101,7 @@ class GPUTransformMap(transformation.SingleStateTransformation):
             nsdfg_node = helpers.nest_state_subgraph(sdfg, graph, SubgraphView(graph, [cnode]))
 
         # Avoiding import loops
-        from dace.transformation import pass_pipeline as ppl
-        from dace.transformation.passes.offloading import OffloadToAccelerator
+        from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
         # The nested SDFG this just built is a whole program as far as the offloading is concerned,
         # which is the only offloader there is: it decides placement from the control flow and

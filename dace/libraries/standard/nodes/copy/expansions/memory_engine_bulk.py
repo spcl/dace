@@ -16,9 +16,9 @@ from dace.libraries.standard.nodes.copy.common import (
     CUtensorMap,
     MemoryEngineAsyncMode,
     MemoryEngineGeometry,
-    _build_memory_engine_barrier_init_code,
-    _build_memory_engine_bulk_copy_code,
-    _build_memory_engine_desc_code,
+    build_memory_engine_barrier_init_code,
+    build_memory_engine_bulk_copy_code,
+    build_memory_engine_desc_code,
     mark_memory_engine_shared_static,
     memory_engine_async_mode,
     memory_engine_bulk_reason,
@@ -79,7 +79,7 @@ class ExpandMemoryEngineBulk(ExpandTransformation):
             node.name,
             inputs=inputs,
             outputs=outputs,
-            code=_build_memory_engine_bulk_copy_code(node, geometry, async_mode),
+            code=build_memory_engine_bulk_copy_code(node, geometry, async_mode),
             language=dace.Language.CPP,
         )
 
@@ -266,7 +266,7 @@ def _add_tensor_map(sdfg: SDFG, state: SDFGState, tasklet: nodes.Tasklet, geomet
         f"{tasklet.label}_tma_desc_init",
         inputs={MEMORY_ENGINE_GLOBAL_INPUT_NAME: dtypes.pointer(global_desc.dtype)},
         outputs={MEMORY_ENGINE_DESC_OUTPUT_NAME: CUtensorMap},
-        code=_build_memory_engine_desc_code(geometry, dims, strides, offset),
+        code=build_memory_engine_desc_code(geometry, dims, strides, offset),
         language=dtypes.Language.CPP,
     )
     init.environments = {MemoryEngine.full_class_path()}
@@ -326,7 +326,7 @@ def add_memory_engine_barrier(sdfg: SDFG, state: SDFGState, tasklet: nodes.Node)
         f"{tasklet.label}_tma_barrier_init",
         inputs={},
         outputs={MEMORY_ENGINE_BARRIER_OUTPUT_NAME: dtypes.pointer(dtypes.uint64)},
-        code=_build_memory_engine_barrier_init_code(),
+        code=build_memory_engine_barrier_init_code(),
         language=dtypes.Language.CPP,
     )
     init.environments = {MemoryEngine.full_class_path()}

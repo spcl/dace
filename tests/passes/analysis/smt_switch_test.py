@@ -10,7 +10,7 @@ from dace.config import set_temporary
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import smt_dependence
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.measure_parallelization import cpu_params
 from tests.corpus.tsvc import tsvc
 

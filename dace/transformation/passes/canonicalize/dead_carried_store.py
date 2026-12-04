@@ -13,6 +13,7 @@ from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.subsets import Subset
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.interstate.loop_peeling import LoopPeeling
 from dace.transformation.passes.analysis import loop_analysis
 
 
@@ -244,8 +245,6 @@ class DeadCarriedStoreElimination(ppl.Pass):
         return []
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
-        from dace.transformation.interstate.loop_peeling import LoopPeeling
-
         count = 0
         for loop in [
             b

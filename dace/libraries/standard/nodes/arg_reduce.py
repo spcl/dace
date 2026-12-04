@@ -49,7 +49,7 @@ position.
 from collections.abc import Callable
 
 import dace
-from dace import library, properties, symbolic
+from dace import cpf_lowering, library, properties, symbolic
 from dace.codegen.common import global_code_id
 from dace.libraries.standard.helper import schedule_dispatch, single_core_expansion
 from dace.libraries.standard.pure_components import chain, counted_loop, element, operand_array, tasklet_state
@@ -89,8 +89,6 @@ def _transform_spelling(transform: str, dtype: "dace.dtypes.typeclass") -> str |
     :param transform: the node's transform name.
     :param dtype: the element type the transform is applied to, which picks the C function.
     """
-    from dace import cpf_lowering
-
     if not cpf_lowering.standalone_c():
         return _TRANSFORM_CPP[transform]
     runtime = _TRANSFORM_C[transform]

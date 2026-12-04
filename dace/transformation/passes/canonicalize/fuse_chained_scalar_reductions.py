@@ -13,7 +13,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
-from dace.transformation.passes.canonicalize.lift_loop_carried_reduction import _copy_input_connector
+from dace.transformation.passes.canonicalize.lift_loop_carried_reduction import copy_input_connector
 from dace.transformation.passes.canonicalize.split_statements import value_edges
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -21,7 +21,7 @@ from dace.transformation.transformation import explicit_cf_compatible
 FOLDABLE_OPS: dict[type[ast.operator], str] = {ast.Add: "+", ast.Mult: "*"}
 
 
-def _binop_op(tasklet: nodes.Tasklet) -> type | None:
+def binop_op(tasklet: nodes.Tasklet) -> type | None:
     """The AST binop type if ``tasklet`` is a single ``__out = a OP b`` with a
     foldable ``OP``; else ``None``."""
     if tasklet.language.name != "Python" or len(tasklet.code.code) != 1:
@@ -68,7 +68,7 @@ def _chase_write_to_accum(
             continue
         if not isinstance(nxt.dst, nodes.Tasklet):
             return node, intermediates, copies
-        copy_conn = _copy_input_connector(nxt.dst)
+        copy_conn = copy_input_connector(nxt.dst)
         if copy_conn is None or nxt.dst_conn != copy_conn:
             return node, intermediates, copies
         copy_tasklet = nxt.dst
@@ -105,13 +105,13 @@ class _Step:
 def same_reduction(step: "_Step", other: "_Step", op_type: type) -> bool:
     """Whether ``step`` updates ``other``'s accumulator slot with ``op_type``."""
     return (
-        step.acc_name == other.acc_name and step.write_subset == other.write_subset and _binop_op(step.binop) is op_type
+        step.acc_name == other.acc_name and step.write_subset == other.write_subset and binop_op(step.binop) is op_type
     )
 
 
 def chain_head(step: "_Step", steps_by_write: dict, bound: int) -> "_Step":
     """The first step of ``step``'s chain: walk back while another step of the same reduction wrote its read."""
-    op_type = _binop_op(step.binop)
+    op_type = binop_op(step.binop)
     head = step
     for unused_step in range(bound):
         prev = steps_by_write.get(head.acc_read_node)
@@ -172,7 +172,7 @@ class FuseChainedScalarReductions(ppl.Pass):
         for step in all_steps:
             if step in used:
                 continue
-            op_type = _binop_op(step.binop)
+            op_type = binop_op(step.binop)
             chain = self.chain_through(chain_head(step, steps_by_write, bound), steps_by_read, used, bound)
             # A clean linear chain: nothing else touches acc[slot] out of chain order.
             if len(chain) >= 2 and self._chain_is_clean(st, chain):
@@ -181,7 +181,7 @@ class FuseChainedScalarReductions(ppl.Pass):
 
     def accumulation_step(self, sdfg: SDFG, st: SDFGState, tasklet: nodes.Tasklet) -> _Step | None:
         """The ``acc[slot] = acc[slot] OP inc`` record of ``tasklet``, or ``None`` if it is not that shape."""
-        op_type = _binop_op(tasklet)
+        op_type = binop_op(tasklet)
         if op_type is None:
             return None
         in_edges = value_edges(st.in_edges(tasklet))
@@ -229,7 +229,7 @@ class FuseChainedScalarReductions(ppl.Pass):
 
     def chain_through(self, head: _Step, steps_by_read: dict, used: dict, bound: int) -> list[_Step]:
         """The steps from ``head`` on, each reading what the previous wrote, on one accumulator slot and op."""
-        op_type = _binop_op(head.binop)
+        op_type = binop_op(head.binop)
         chain: list[_Step] = []
         cur = head
         while cur is not None and len(chain) < bound:

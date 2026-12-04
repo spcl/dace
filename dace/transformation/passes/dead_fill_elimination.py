@@ -78,6 +78,7 @@ from dace.sdfg.state import (
 )
 from dace.subsets import Range
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.interstate.loop_to_map import carried_local_transients, control_flow_reads_outside
 from dace.transformation.passes.analysis import analysis, loop_analysis
 
 #: Axes a write must fix to one index instead of covering: ``{axis: index}`` for the loop around it.
@@ -715,11 +716,6 @@ def dead_loop_fills(
 ) -> list[tuple[SDFGState, nodes.AccessNode, FillLibraryNode | nodes.MapExit]]:
     """The fills and fill maps outside ``loop`` of the ``candidates`` (filled transients ``loop`` accesses) whose values no
     iteration and nothing after the loop observes."""
-    from dace.transformation.interstate.loop_to_map import (  # Avoid import loop
-        carried_local_transients,
-        control_flow_reads_outside,
-    )
-
     inside = set(loop.all_control_flow_blocks())
     outside: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
     for state in sdfg.states():

@@ -6,8 +6,11 @@ codegen; :func:`gpu_specialize_offloaded` resolves the device schedules of an of
 from dace import SDFG
 from dace.config import Config
 from dace.sdfg import nodes
+from dace.transformation.interstate.move_map_invariant_if_up import hoist_invariant_guards
 from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
 from dace.transformation.passes.demote_kernel_internal_arrays_to_scalars import DemoteKernelInternalArraysToScalars
+from dace.transformation.passes.gpu_specialization.block_tile_kernels import BlockTileKernels
 from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import (
     AddThreadBlockMaps,
     ExpandLibraryNodes,
@@ -15,11 +18,19 @@ from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes imp
     ReinferConnectorTypes,
     SynchronizeStreamUnawareGPUCallbacks,
 )
+from dace.transformation.passes.gpu_specialization.column_lane_kernels import ColumnLaneKernels
+from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import ContiguousAxisToThreads
+from dace.transformation.passes.gpu_specialization.dynamic_row_kernels import DynamicRowKernels
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import GridStrideKernels
+from dace.transformation.passes.gpu_specialization.kernel_loops_to_threads import KernelLoopsToThreads
 from dace.transformation.passes.gpu_specialization.privatize_scatter_per_block import PrivatizeScatterPerBlock
+from dace.transformation.passes.gpu_specialization.promote_host_maps_to_kernels import PromoteHostMapsToKernels
 from dace.transformation.passes.gpu_specialization.promote_warp_tiles import PromoteWarpTiles
+from dace.transformation.passes.gpu_specialization.sequentialize_nested_device_scopes import (
+    SequentializeNestedDeviceScopes,
+)
 from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.insert_memory_engine_bulk_copies import InsertMemoryEngineBulkCopies
@@ -35,18 +46,6 @@ def gpu_specialize_offloaded(sdfg: SDFG) -> SDFG:
     :param sdfg: An offloaded SDFG.
     :returns: The same ``sdfg`` instance.
     """
-    from dace.transformation.interstate.move_map_invariant_if_up import hoist_invariant_guards
-    from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
-    from dace.transformation.passes.gpu_specialization.block_tile_kernels import BlockTileKernels
-    from dace.transformation.passes.gpu_specialization.column_lane_kernels import ColumnLaneKernels
-    from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import ContiguousAxisToThreads
-    from dace.transformation.passes.gpu_specialization.dynamic_row_kernels import DynamicRowKernels
-    from dace.transformation.passes.gpu_specialization.kernel_loops_to_threads import KernelLoopsToThreads
-    from dace.transformation.passes.gpu_specialization.promote_host_maps_to_kernels import PromoteHostMapsToKernels
-    from dace.transformation.passes.gpu_specialization.sequentialize_nested_device_scopes import (
-        SequentializeNestedDeviceScopes,
-    )
-
     # A guard left between two maps splits the kernel, so it goes all the way up or stays.
     hoist_invariant_guards(sdfg, require_full_hoist=True)
     # A loop around a single-iteration kernel launches it once per trip; running the loop inside is one launch.

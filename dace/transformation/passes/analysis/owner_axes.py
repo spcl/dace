@@ -19,6 +19,13 @@ from dace import subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import LoopRegion, SDFGState
+from dace.transformation.dataflow.wcr_conversion import (
+    injective_entries,
+    loaded_from_injective_point,
+    read_only_outward,
+)
+from dace.transformation.passes.analysis.element_ranges import segment_owned_params
+from dace.transformation.passes.analysis.smt_dependence import prove_disjoint_write_ranges
 
 
 def reduction_output_params(state: SDFGState, entry: nodes.MapEntry) -> set[str] | None:
@@ -64,14 +71,6 @@ def injective_scatter_params(
     the axes of all of them as ``entry``'s, for a nest
     :func:`~dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes.collapse_onto_injective_scatter`
     would merge."""
-    # Avoid an import cycle: the dataflow transformations import the passes.
-    from dace.transformation.dataflow.wcr_conversion import (
-        injective_entries,
-        loaded_from_injective_point,
-        read_only_outward,
-    )
-    from dace.transformation.passes.analysis.smt_dependence import prove_disjoint_write_ranges
-
     path = state.memlet_path(edge)
     nsdfg, conn = path[0].src, path[0].src_conn
     if not isinstance(nsdfg, nodes.NestedSDFG) or conn is None:
@@ -157,7 +156,6 @@ def injective_scatter_params(
     if found:
         return found
     # Rows confined to segments of the iteration space own their updates as well (cp2k_trs4's block rows)
-    from dace.transformation.passes.analysis.element_ranges import segment_owned_params
 
     return segment_owned_params(state, edge, {**inner_ranges, **own_ranges}) & set(own_ranges)
 
@@ -166,8 +164,6 @@ def injective_connector_offset(state: SDFGState, nsdfg: nodes.NestedSDFG, name: 
     """Where connector ``name`` of ``nsdfg`` starts in a one-dimensional caller array whose entries are pairwise
     distinct (``INJECTIVE`` without sentinel) and that nothing writes, or ``None``: entry ``x`` of the connector is
     then entry ``offset + x`` of that array."""
-    from dace.transformation.dataflow.wcr_conversion import injective_entries, read_only_outward
-
     edges = [e for e in state.in_edges(nsdfg) if e.dst_conn == name and e.data.data is not None]
     if len(edges) != 1 or edges[0].data.subset is None or len(edges[0].data.subset) != 1:
         return None

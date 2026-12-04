@@ -125,6 +125,7 @@ from dace.transformation.passes.cpu_specialization.hoist_parallel_region import 
 )
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import iterator_indexes
 from dace.transformation.passes.cpu_specialization.machine import MAX_TILE, MIN_TILE, topology
+from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import RANGE_PRIVATIZABLE_OPS
 
 #: Parameter name of the tile loop. One name, so the reshape can find the map it just made.
 TILE_PARAM = "__dace_tile"
@@ -997,10 +998,6 @@ def fold_wcrs(graph: AbstractControlFlowRegion, name: str) -> dict[dtypes.Reduct
 def folds_only(loop: LoopRegion, names: Iterable[str]) -> dict[str, str]:
     """``{name: wcr}`` for those of ``names`` that ``loop`` only folds into, with one commutative operator: a
     reduction, not a carry. Each tile may add its share in any order, through atomic or range-private stores."""
-    from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reductions import (  # Avoid a cycle
-        RANGE_PRIVATIZABLE_OPS,
-    )
-
     folded = {}
     for name in names:
         wcrs = fold_wcrs(loop, name)

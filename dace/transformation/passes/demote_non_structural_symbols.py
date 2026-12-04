@@ -25,6 +25,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.interstate import StateFusionExtended
 
 
 @dataclasses.dataclass(slots=True)
@@ -210,7 +211,6 @@ def fuse_with_neighbour(states: Iterable[SDFGState]) -> None:
     in either. A float accumulator that is no symbol kept its single state.
     """
     # The fusion canonicalization runs everywhere else (``FuseStates``): one canon fuses by one rule.
-    from dace.transformation.interstate import StateFusionExtended
 
     def fuse(first: SDFGState, second: SDFGState, graph: AbstractControlFlowRegion) -> bool:
         fusion = StateFusionExtended()

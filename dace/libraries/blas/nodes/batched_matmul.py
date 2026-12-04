@@ -8,6 +8,7 @@ import dace.sdfg.nodes
 from dace import cpf_lowering, dtypes, properties
 from dace import data as dt
 from dace import memlet as mm
+from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
 from dace.libraries.blas import block, environments, gpu_dialect
@@ -26,6 +27,7 @@ from dace.libraries.blas.nodes.matmul import _get_batchmm_opts, _get_codegen_gem
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.ordered import OrderedSet
 from dace.symbolic import equal, equal_valued, is_small_extent, symstr
+from dace.transformation import helpers as xfh
 from dace.transformation.transformation import ExpandTransformation
 
 #: Dynamic loops beat a BLAS call only for tiny products; the dimension bounds avoid overflow in the work product.
@@ -98,8 +100,6 @@ def shares_out_batch(node, state, sdfg) -> bool:
 def runs_concurrently(node, state, sdfg, shared: bool) -> bool:
     """Whether the products of ``node`` run beside others on an OpenMP team: its batch loop is the team (``shared``),
     or a parallel map encloses it, across nested SDFGs."""
-    from dace.transformation import helpers as xfh  # Avoid import loops
-
     return shared or any(
         isinstance(scope, dace.sdfg.nodes.MapEntry) and scope.map.schedule != dtypes.ScheduleType.Sequential
         for scope in xfh.get_parent_map_and_loop_scopes(sdfg, node, state)
@@ -544,8 +544,6 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
         shared = shares_out_batch(node, state, sdfg)
         opt["pragma"] = "#pragma omp parallel for\n        " if shared else ""
 
-        from dace.codegen.common import sym2cpp  # Avoid import loops
-
         bopt = _get_batchmm_opts(ashape, astrides, bshape, bstrides, cdata[2], cdata[3])
         m = sym2cpp(ashape[-1] if node.transA else ashape[-2])
         n = sym2cpp(bshape[-2] if node.transB else bshape[-1])
@@ -667,8 +665,6 @@ class ExpandBatchedMatMulGPUBLAS(ExpandTransformation):
     @classmethod
     def gathered_expansion(cls, node, state, sdfg):
         """One ``<T>gemmBatched`` over device pointer arrays that a GPU map fills from the batch indices."""
-        from dace.codegen.common import sym2cpp  # Avoid import loops
-
         nsdfg, subscripts = gathered_sdfg(node, state, sdfg, node.label + "_gathered")
         operands = ("_a", "_b", "_c")
         on_device = all(nsdfg.arrays[name].storage == dtypes.StorageType.GPU_Global for name in nsdfg.arrays)

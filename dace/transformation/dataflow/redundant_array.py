@@ -10,7 +10,7 @@ from dace import data, dtypes, subsets, symbolic
 from dace import graphlib as nx
 from dace import memlet as mm
 from dace.graphlib import NetworkXError, NodeNotFound
-from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes
+from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes, type_inference
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SymbolResolver, is_written
 from dace.transformation import helpers
@@ -330,7 +330,6 @@ def tasklet_value_type(state: SDFGState, tasklet: nodes.Tasklet, connector: str)
         return declared
     if tasklet.code.language != dtypes.Language.Python:
         return None
-    from dace.sdfg import type_inference
 
     inputs = {}
     for edge in state.in_edges(tasklet):

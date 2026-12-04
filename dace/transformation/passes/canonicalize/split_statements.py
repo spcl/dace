@@ -16,13 +16,17 @@ from dace import data as dt
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import narrowing, nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import polyhedral_isl
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
+from dace.sdfg.sdfg import memlets_in_ast
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
+from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG
 from dace.transformation.passes import loop_fission
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.simplify import SimplifyPass
 
 #: An edge of a body state that carries a value.
 ValueEdge = MultiConnectorEdge[Memlet]
@@ -89,8 +93,6 @@ def producer_edges(state: SDFGState, node: nodes.Node) -> list[ValueEdge]:
 
 def body_compute_states(loop: LoopRegion) -> list[SDFGState] | None:
     """The loop body's non-empty states, or ``None`` when the body is not a plain chain of them."""
-    from dace.sdfg import utils as sdutil
-
     if any(not isinstance(blk, SDFGState) for blk in loop.nodes()):
         return None
     for e in loop.edges():
@@ -467,8 +469,6 @@ def remove_scope(state: SDFGState, entry: nodes.EntryNode) -> None:
 
 def cut_store(state: SDFGState, edge: ValueEdge) -> None:
     """Remove the store ``edge`` with the dataflow feeding only it; a scope left storing nothing goes whole."""
-    from dace.sdfg import utils as sdutil
-
     src = edge.src
     # ``remove_edge_and_dangling_path`` from a scope exit's out-edge would keep the IN_ edge without its OUT_ edge,
     # and from an edge into the exit it removes an emptied exit but not its entry.
@@ -836,8 +836,6 @@ def chain_sites(region: ControlFlowRegion) -> list[tuple[Any, ControlFlowRegion]
     """``(site, region)`` for the blocks and interstate edges of ``region`` in execution order, descending into every
     branch; ``None`` unless every region is a chain of unconditional edges holding only states and conditional
     blocks."""
-    from dace.sdfg import utils as sdutil
-
     if any(len(region.out_edges(b)) > 1 for b in region.nodes()):
         return None
     if any(not e.data.is_unconditional() for e in region.edges()):
@@ -871,8 +869,6 @@ def branch_conditions(block: ConditionalBlock) -> list[properties.CodeBlock]:
 
 def site_reads(site: Any, arrays: dict[str, dt.Data]) -> list[Memlet]:
     """The container reads of an interstate edge or of a conditional block's conditions."""
-    from dace.sdfg.sdfg import memlets_in_ast
-
     if isinstance(site, ConditionalBlock):
         return [
             m for cond in branch_conditions(site) for m in memlets_in_ast(cond.code[0], arrays, include_scalars=True)
@@ -1189,7 +1185,7 @@ def ordered_statements(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> l
     # Over the body edges: a symbol one assigns is read by statements the relation cannot see
     if any(e.data.assignments for e in loop.edges()):
         return None
-    state = loop_fission._single_compute_state(loop)
+    state = loop_fission.single_compute_state(loop)
     if state is None:
         return None
     # Over the nodes: a scope's nodes are joined by ordering edges too, which the statement grouping does not follow
@@ -1229,7 +1225,7 @@ def ordered_statements(loop: LoopRegion, sdfg: SDFG, index: LoopSplitIndex) -> l
 
 def split_statements_in_order(loop: LoopRegion, groups: list[list[int]]) -> None:
     """Replace ``loop`` with one copy per statement group, in ``groups``' order, each keeping its group's nodes."""
-    state = required(loop_fission._single_compute_state(loop))
+    state = required(loop_fission.single_compute_state(loop))
     cidx = list(loop.nodes()).index(state)
     clones: list[LoopRegion] = []
     # Over the statement groups in order: each gets a copy of the loop pruned to its own nodes
@@ -1317,8 +1313,6 @@ class SplitStatements(ppl.Pass):
     # (1) Per-output replication of a MapFission-blocking NestedSDFG (conditional / indirection-symbol).
 
     def _replicate_components(self, sdfg: SDFG) -> int:
-        from dace.transformation.passes.simplify import SimplifyPass
-
         count = 0
         # Innermost first: splitting a node retires its whole nested SDFG tree, the clones hold copies of it
         for nsdfg in reversed(list(sdfg.all_sdfgs_recursive())):
@@ -1431,11 +1425,6 @@ class SplitStatements(ppl.Pass):
     def _split_map_bodies(self, sdfg: SDFG) -> int:
         """Map analogue of the loop statement split: fission a STRAIGHT-LINE map writing >=2 global outputs into one map
         per output, so each is a self-contained statement."""
-        from dace.sdfg.graph import SubgraphView
-        from dace.transformation import helpers
-        from dace.transformation.interstate import InlineSDFG
-        from dace.transformation.passes.simplify import SimplifyPass
-
         count = 0
         for cfg in list(sdfg.all_sdfgs_recursive()):
             for state in list(cfg.states()):
@@ -1493,11 +1482,6 @@ class SplitStatements(ppl.Pass):
     def _split_loop_bodies(self, sdfg: SDFG) -> int:
         """Loop analogue of :meth:`_split_map_bodies`: fission a STRAIGHT-LINE loop writing >=2 outputs into one LOOP
         per independent output."""
-        from dace.sdfg.graph import SubgraphView
-        from dace.transformation import helpers
-        from dace.transformation.interstate import InlineMultistateSDFG
-        from dace.transformation.passes.simplify import SimplifyPass
-
         count = 0
         for cfg in list(sdfg.all_sdfgs_recursive()):
             # Both indices are whole-SDFG walks; most loops are refused before reading either.

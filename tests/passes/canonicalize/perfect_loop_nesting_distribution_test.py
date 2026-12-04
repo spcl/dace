@@ -31,7 +31,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
-from dace.transformation.passes.canonicalize.distribute_producer_consumer import _forward_flow_groups
+from dace.transformation.passes.canonicalize.distribute_producer_consumer import forward_flow_groups
 from dace.transformation.passes.canonicalize.hoist_iv_updates import HoistInductionVariableUpdates
 from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
 from dace.transformation.passes.canonicalize.perfect_loop_nesting import (
@@ -42,7 +42,7 @@ from dace.transformation.passes.canonicalize.perfect_loop_nesting import (
     parallel_level_diagnostic,
 )
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.loop_fission import LoopFission, _linear_blocks
+from dace.transformation.passes.loop_fission import LoopFission, linear_blocks
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 from dace.transformation.passes.simplify import SimplifyPass
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
@@ -134,7 +134,7 @@ def only_loop(sdfg):
 
 def body_blocks(loop):
     """``loop``'s body blocks as a plain chain -- the granularity the distribution works at."""
-    blocks = _linear_blocks(loop)
+    blocks = linear_blocks(loop)
     assert blocks is not None, "the body is not a plain chain, so nothing here applies"
     return blocks
 
@@ -292,7 +292,7 @@ def test_parallel_level_diagnostic_is_reported_per_split(name):
     split so a sweep can see which kernels a distribution actually freed a level for."""
     kernel, sdfg = build(name, f"diag_{name}")
     loop = only_loop(sdfg)
-    groups = _forward_flow_groups(loop)
+    groups = forward_flow_groups(loop)
     assert groups is not None
     assert parallel_level_diagnostic(loop, groups) == PARENT_LEVEL_DIAGNOSTIC[name]
 
@@ -388,8 +388,8 @@ def test_a_shared_written_array_splits_when_every_conflict_is_in_one_iteration()
     may all run first: the exact dependence test splits the nest, and the values do not change."""
     kernel, sdfg = build("s2102", "component_s2102")
     loop = only_loop(sdfg)
-    assert _linear_blocks(loop) is not None, "the body IS a plain two-block chain"
-    groups = _forward_flow_groups(loop)
+    assert linear_blocks(loop) is not None, "the body IS a plain two-block chain"
+    groups = forward_flow_groups(loop)
     assert groups is not None and len(groups) == 2
     assert PerfectLoopNesting().apply_pass(sdfg, {}) is not None
     sdfg.validate()
@@ -514,7 +514,7 @@ def test_parent_carried_cross_child_read_is_refused():
     assert all(level_parallel([block], loop.loop_variable, loop.sdfg.arrays) for block in blocks), (
         "each child alone is parent-parallel -- the diagnostic would call this split a gain"
     )
-    assert _forward_flow_groups(loop) is None, "but the cross-child dependence runs backwards"
+    assert forward_flow_groups(loop) is None, "but the cross-child dependence runs backwards"
 
     before = sdfg.to_json()
     assert PerfectLoopNesting().apply_pass(sdfg, {}) is None
@@ -552,8 +552,8 @@ def test_over_approximated_footprint_is_refused():
     disjointness."""
     sdfg = range_footprint.to_sdfg(simplify=True)
     loop = only_loop(sdfg)
-    assert _linear_blocks(loop) is not None, "the body IS a plain two-block chain"
-    assert _forward_flow_groups(loop) is None
+    assert linear_blocks(loop) is not None, "the body IS a plain two-block chain"
+    assert forward_flow_groups(loop) is None
 
     before = sdfg.to_json()
     assert PerfectLoopNesting().apply_pass(sdfg, {}) is None
@@ -566,7 +566,7 @@ def test_per_iteration_producer_consumer_distributes_and_preserves_values():
     producer's finished values either way."""
     sdfg = per_iteration_producer.to_sdfg(simplify=True)
     loop = only_loop(sdfg)
-    groups = _forward_flow_groups(loop)
+    groups = forward_flow_groups(loop)
     assert groups is not None and len(groups) == 2
 
     assert PerfectLoopNesting().apply_pass(sdfg, {}) is not None
@@ -581,7 +581,7 @@ def test_four_children_split_in_program_order():
     mutually incomparable components would only show up later as a seed-dependent difference."""
     sdfg = chain_plus_independent.to_sdfg(simplify=True)
     loop = only_loop(sdfg)
-    groups = _forward_flow_groups(loop)
+    groups = forward_flow_groups(loop)
     assert groups is not None and [len(g) for g in groups] == [1, 1, 1, 1]
     assert [written_arrays(block) for group in groups for block in group] == [["s"], ["p"], ["q"], ["r"]]
 
@@ -598,7 +598,7 @@ def test_component_straddling_an_independent_sibling():
     component that straddles it. Nothing depended on it being in between; the values prove it."""
     sdfg = straddled_component.to_sdfg(simplify=True)
     loop = only_loop(sdfg)
-    groups = _forward_flow_groups(loop)
+    groups = forward_flow_groups(loop)
     assert groups is not None
     assert [[written_arrays(block) for block in group] for group in groups] == [[["t"], ["x"]], [["s"]]]
 

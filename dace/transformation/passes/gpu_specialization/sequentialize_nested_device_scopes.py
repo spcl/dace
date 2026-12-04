@@ -25,6 +25,7 @@ from dace import SDFG, dtypes, properties
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.helpers import get_parent_map_and_loop_scopes
 
 
 @properties.make_properties
@@ -46,8 +47,6 @@ class SequentializeNestedDeviceScopes(ppl.Pass):
         :param _pipeline_results: unused.
         :returns: how many scopes were pinned, or ``None`` if none were.
         """
-        from dace.transformation.helpers import get_parent_map_and_loop_scopes
-
         pinned = 0
         for node, state in sdfg.all_nodes_recursive():
             is_map = isinstance(node, nodes.MapEntry)

@@ -9,9 +9,11 @@ import numpy as np
 import dace
 from dace import data, dtypes, subsets, symbolic
 from dace.codegen.common import sym2cpp
+from dace.libraries.standard.helper import call_scratch_lifetime, scratch_storage
 from dace.libraries.standard.nodes.fill import node as fill
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
+from dace.symbolic import symstr
 
 
 def matrix_view(subset) -> tuple[list[Any], list[int]]:
@@ -275,8 +277,6 @@ def promote_operands(node, state, connectors, dtype: dtypes.typeclass) -> None:
     :param dtype: The element type the vendor call computes in.
     """
     from dace import Memlet  # Avoid import loop
-    from dace.libraries.standard.helper import call_scratch_lifetime, scratch_storage
-    from dace.symbolic import symstr
 
     sdfg = state.sdfg
     for edge in [e for e in state.in_edges(node) if e.dst_conn in connectors]:

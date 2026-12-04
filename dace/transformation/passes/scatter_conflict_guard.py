@@ -28,6 +28,8 @@ import dace
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.frontend.python import astutils
+from dace.libraries.sort.nodes._helpers import is_integer_dtype
+from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg import tasklet_utils as tutil
@@ -133,10 +135,6 @@ def scatter_index_is_provably_injective(sdfg: SDFG, idx_name: str) -> bool:
     :param idx_name: The candidate scatter index array.
     :returns: ``True`` iff the values are provably all-distinct; ``False`` otherwise.
     """
-    # Inline import: the ``sort`` library eagerly pulls in its environments; keep it off the
-    # module-load path (mirrors ``insert_scatter_guard`` below).
-    from dace.libraries.sort.nodes._helpers import is_integer_dtype
-
     desc = sdfg.arrays.get(idx_name)
     if not isinstance(desc, data.Array) or len(desc.shape) != 1 or not is_integer_dtype(desc.dtype):
         return False
@@ -266,8 +264,6 @@ def insert_scatter_guard(
         ``index_slice`` is given), or if a guard already exists for it (its
         ``_scatter_guard_count_`` scalar is present).
     """
-    from dace.libraries.sort.nodes._helpers import is_integer_dtype
-
     region = sdfg if region is None else region
 
     desc = sdfg.arrays.get(idx_name)
@@ -381,8 +377,6 @@ def build_guard_states(
         does not, and must state its own bound.
     :returns: ``(check_state, trap_state, count_name, trap_sym)``.
     """
-    from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
-
     region = sdfg if region is None else region
     desc = sdfg.arrays[idx_name]
     if index_slice is None:
@@ -508,10 +502,6 @@ def _wire_owner_scratch(
     Storage is pinned to host memory: the check runs in host code on every backend.
     A no-op when the domain is not derivable -- the libnode then keeps its runtime-sized buffer.
     """
-    # Inline import: the ``sort`` library eagerly pulls in its environments; keep it off the
-    # module-load path (mirrors ``build_guard_states`` above).
-    from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
-
     domain = scatter_index_domain(sdfg, idx_name) if domain is None else domain
     if domain is None:
         return

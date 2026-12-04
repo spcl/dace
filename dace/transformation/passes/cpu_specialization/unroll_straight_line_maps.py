@@ -19,6 +19,8 @@ from dace.sdfg import nodes, propagation
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes.mark_simd_maps import is_straight_line_map
+from dace.transformation.passes.unroll_small_maps import constant_trips
 
 #: The most iterations a map is unrolled into.
 MAX_TRIPS = 8
@@ -27,10 +29,6 @@ MAX_TRIPS = 8
 def unrollable(state: SDFGState, entry: nodes.MapEntry) -> bool:
     """Whether ``entry`` is a sequential straight-line map of at most :data:`MAX_TRIPS` iterations inside another map,
     with a body of tasklets and scope-local access nodes whose code does not name its parameters."""
-    # Avoid import loop: interstate.loop_unroll -> passes -> canonicalize -> cpu_specialization
-    from dace.transformation.passes.mark_simd_maps import is_straight_line_map
-    from dace.transformation.passes.unroll_small_maps import constant_trips
-
     trips = constant_trips(entry)
     if trips is None or not 0 < trips <= MAX_TRIPS or len(entry.map.params) != 1:
         return False

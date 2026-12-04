@@ -152,7 +152,7 @@ def test_tables_read_inside_the_column_map_still_let_the_species_loop_map_and_co
 def test_two_ice_species_melting_into_one_liquid_lift_as_a_sum_over_the_species_and_compute_the_same():
     """Both write ``q[1]`` under ``iphase == 2``; the rows the plain writes touch (3, 4) never meet it."""
     from dace.sdfg import nodes
-    from dace.transformation.passes.canonicalize import canonicalize
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
     sdfg = melt_two_ice_species_into_one_liquid_inside_the_column_map.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, validate_all=False, target="cpu")

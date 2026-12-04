@@ -685,7 +685,7 @@ def propagate_subset(
     return Range(new_ranges)
 
 
-def _is_tile_dependent(
+def is_tile_dependent(
     symbol: str, iter_vars: set[str], inner_sdfg: SDFG | None, memo: dict[str, bool] | None = None
 ) -> bool:
     """True iff ``symbol`` transitively depends on a tile iter-var (section 4.2 join rule).
@@ -719,7 +719,7 @@ def _is_tile_dependent(
         if rhs_expr is None:
             continue
         for fs in rhs_expr.free_symbols:
-            if _is_tile_dependent(str(fs), iter_vars, inner_sdfg, memo):
+            if is_tile_dependent(str(fs), iter_vars, inner_sdfg, memo):
                 memo[symbol] = True
                 return True
     return memo[symbol]
@@ -741,7 +741,7 @@ def classify_symbols(expr: sympy.Expr, iter_vars: Sequence[str], inner_sdfg: SDF
     out: dict[str, bool] = {}
     for fs in expr.free_symbols:
         name = str(fs)
-        out[name] = _is_tile_dependent(name, iter_var_set, inner_sdfg, memo)
+        out[name] = is_tile_dependent(name, iter_var_set, inner_sdfg, memo)
     return out
 
 
@@ -773,7 +773,7 @@ def _find_named_symbol(expr: sympy.Expr, var_name: str) -> sympy.Symbol | None:
     return None
 
 
-def _affine_coeff_for(expr: sympy.Expr, var_name: str) -> sympy.Expr | None:
+def affine_coeff_for(expr: sympy.Expr, var_name: str) -> sympy.Expr | None:
     """Coefficient of ``var_name`` in ``expr`` if ``expr`` is affine in it (``expr = coeff * var +
     rest``, ``rest`` free of ``var_name``). ``None`` if non-affine or unresolvable."""
     if expr is None:
@@ -790,7 +790,7 @@ def _affine_coeff_for(expr: sympy.Expr, var_name: str) -> sympy.Expr | None:
     return poly.coeff_monomial(sym)  # degree 1
 
 
-def _affine_offset_for(expr: sympy.Expr, var_name: str) -> sympy.Expr | None:
+def affine_offset_for(expr: sympy.Expr, var_name: str) -> sympy.Expr | None:
     """Constant term of ``expr`` w.r.t. ``var_name`` (the ``c`` in ``coeff * var + c``). ``None`` if
     non-affine."""
     if expr is None:
@@ -805,7 +805,7 @@ def _affine_offset_for(expr: sympy.Expr, var_name: str) -> sympy.Expr | None:
     return poly.nth(0)  # constant term
 
 
-def _detect_replicate_factor(expr: sympy.Expr, var_name: str) -> int | None:
+def detect_replicate_factor(expr: sympy.Expr, var_name: str) -> int | None:
     """Detect ``int_floor(var + c0, k)`` with ``c0 % k == 0`` at the top of ``expr``; return the
     divisor ``k``.
 
@@ -848,14 +848,14 @@ def _detect_replicate_factor(expr: sympy.Expr, var_name: str) -> int | None:
     # Dividend must be affine in ``var_name`` (regular replication -- ``int_floor(idx[i], 2)`` is
     # data-dependent → GATHER, not REPLICATE).
     # The contracted-box load is exact only for ``int_floor(var + c0, k)`` with ``c0 % k == 0``.
-    coeff = _affine_coeff_for(as_expr(dividend), var_name)
-    offset = _affine_offset_for(as_expr(dividend), var_name)
+    coeff = affine_coeff_for(as_expr(dividend), var_name)
+    offset = affine_offset_for(as_expr(dividend), var_name)
     if fname not in ("int_floor", "__int_floor") or coeff != 1 or offset is None or sympy.Mod(offset, k) != 0:
         return None
     return k
 
 
-def _detect_modular_factor(expr: sympy.Expr, var_name: str) -> int | None:
+def detect_modular_factor(expr: sympy.Expr, var_name: str) -> int | None:
     """Detect ``(c * var + c0) % N`` -- the MODULAR per-dim pattern.
 
     Returns ``N`` (positive integer) when ``expr`` is a Mod / mod call with positive-integer RHS and
@@ -876,7 +876,7 @@ def _detect_modular_factor(expr: sympy.Expr, var_name: str) -> int | None:
         return None
     if N <= 1:
         return None
-    if _affine_coeff_for(as_expr(dividend), var_name) is None:
+    if affine_coeff_for(as_expr(dividend), var_name) is None:
         return None
     return N
 
@@ -982,7 +982,7 @@ def classify_tile_access(
         # ``a[2*sym + 1]`` (sym <- i + 3), which would else look CONSTANT to the direct-symbol check.
         if lo_sym is not None and inner_sdfg is not None:
             non_tile_syms = direct - iter_var_set
-            if any(_is_tile_dependent(s, iter_var_set, inner_sdfg) for s in non_tile_syms):
+            if any(is_tile_dependent(s, iter_var_set, inner_sdfg) for s in non_tile_syms):
                 per_dim_kind.append(PerDimKind.GATHER)
                 dim_strides.append(None)
                 dim_iter_var.append(None)
@@ -1009,7 +1009,7 @@ def classify_tile_access(
             tvar = next(iter(direct_tile_vars))
             # Stop 3a: ``int_floor(c*tvar + c0, k)`` / ``int_ceil(...)`` -> REPLICATE factor k.
             # Before the affine check so the function call doesn't fall through to AFFINE.
-            replicate_k = _detect_replicate_factor(lo_sym, tvar)
+            replicate_k = detect_replicate_factor(lo_sym, tvar)
             if replicate_k is not None:
                 per_dim_kind.append(PerDimKind.REPLICATE)
                 dim_strides.append(1)  # contracted-box stride
@@ -1026,7 +1026,7 @@ def classify_tile_access(
             # a per-lane index tile ``[f(l+0), .., f(l+W-1)]`` (expand the modulus per lane, then
             # gather). Recorded as GATHER so the shared emit dispatch routes it to the gather
             # path; the per-lane expression is recovered from the subset-begin text.
-            modular_N = _detect_modular_factor(lo_sym, tvar)
+            modular_N = detect_modular_factor(lo_sym, tvar)
             if modular_N is not None:
                 per_dim_kind.append(PerDimKind.GATHER)
                 dim_strides.append(None)
@@ -1036,8 +1036,8 @@ def classify_tile_access(
                 replicate_factor_per_dim.append(None)
                 dim_to_canonical_iter_var.append(None)
                 continue
-            coeff = _affine_coeff_for(lo_sym, tvar)
-            offset = _affine_offset_for(lo_sym, tvar)
+            coeff = affine_coeff_for(lo_sym, tvar)
+            offset = affine_offset_for(lo_sym, tvar)
             if coeff is not None and coeff == 1:
                 per_dim_kind.append(PerDimKind.STRUCTURED_1)
                 dim_strides.append(1)
@@ -1056,7 +1056,7 @@ def classify_tile_access(
                 tile_dep_coeff = False
                 if inner_sdfg is not None:
                     coeff_syms = free_symbol_names(coeff)
-                    if any(_is_tile_dependent(s, iter_var_set, inner_sdfg) for s in coeff_syms):
+                    if any(is_tile_dependent(s, iter_var_set, inner_sdfg) for s in coeff_syms):
                         tile_dep_coeff = True
                 if tile_dep_coeff:
                     per_dim_kind.append(PerDimKind.GATHER)
@@ -1085,7 +1085,7 @@ def classify_tile_access(
                 dim_to_canonical_iter_var.append(list(iter_vars).index(tvar))
                 continue
             # Non-affine, not int_floor/int_ceil (e.g. ``i**2`` or ``py_mod(i, K)`` whose modulus
-            # is symbolic / whose name ``_detect_modular_factor`` doesn't match): a tile iter-var
+            # is symbolic / whose name ``detect_modular_factor`` doesn't match): a tile iter-var
             # nested inside a function with no resolvable integer stride. NOT contiguous across
             # lanes -> GATHER with the per-lane expression, evaluated ``f(l+0), .., f(l+W-1)`` and
             # gathered (matches the Stop-3b modular case; the emitter recovers the expression from
@@ -1106,13 +1106,13 @@ def classify_tile_access(
         # the single-var check at Stop 3.
         multi_var_gather = False
         for tv in direct_tile_vars:
-            c = _affine_coeff_for(lo_sym, tv)
+            c = affine_coeff_for(lo_sym, tv)
             if c is None:  # non-affine in tv (e.g. i**2)
                 multi_var_gather = True
                 break
             c_syms = free_symbol_names(c)
             if (c_syms & iter_var_set) or (
-                inner_sdfg is not None and any(_is_tile_dependent(s, iter_var_set, inner_sdfg) for s in c_syms)
+                inner_sdfg is not None and any(is_tile_dependent(s, iter_var_set, inner_sdfg) for s in c_syms)
             ):
                 multi_var_gather = True
                 break

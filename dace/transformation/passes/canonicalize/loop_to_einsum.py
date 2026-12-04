@@ -11,6 +11,8 @@ import sympy
 from dace import SDFG, data, dtypes, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
 from dace.frontend.python import astutils
+from dace.libraries.blas.nodes.einsum import Einsum
+from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
@@ -204,7 +206,7 @@ def _point_index(memlet: Memlet, expect_data: str | None = None) -> tuple[str, l
     return memlet.data, idx
 
 
-def _tasklet_expr(tasklet: nodes.Tasklet) -> symbolic.SymbolicType | None:
+def tasklet_expr(tasklet: nodes.Tasklet) -> symbolic.SymbolicType | None:
     """The tasklet's single assigned expression as a sympy expression, or ``None``."""
     if tasklet.code.language != dtypes.Language.Python:
         return None
@@ -230,7 +232,7 @@ def _tasklet_expr(tasklet: nodes.Tasklet) -> symbolic.SymbolicType | None:
 def _product_scale(tasklet: nodes.Tasklet) -> sympy.Basic | None:
     """The numeric factor of a tasklet that multiplies ALL of its inputs together (``__out = 2.5 * __in2`` -> ``2.5``;
     ``__out = __in1 * __in2`` -> ``1``), else ``None``."""
-    expr = _tasklet_expr(tasklet)
+    expr = tasklet_expr(tasklet)
     if expr is None or not tasklet.in_connectors:
         return None
     # A cast to the widest real or complex type keeps the value: ``complex128(alpha) * c`` is ``alpha * c``
@@ -251,7 +253,7 @@ def _product_scale(tasklet: nodes.Tasklet) -> sympy.Basic | None:
 def _minuend(tasklet: nodes.Tasklet) -> str | None:
     """The connector ``__in1`` of ``__out = __in1 - __in2`` -- a ``-=`` read/add/write -- else ``None``."""
     conns = list(tasklet.in_connectors)
-    expr = _tasklet_expr(tasklet)
+    expr = tasklet_expr(tasklet)
     if len(conns) != 2 or expr is None:
         return None
     first, second = (as_expr(pystr_to_symbolic(c)) for c in conns)
@@ -310,12 +312,12 @@ def mask_of_tasklet(tasklet: nodes.Tasklet) -> str:
     return astutils.unparse(value.test)
 
 
-def _is_sum_tasklet(tasklet: nodes.Tasklet) -> bool:
+def is_sum_tasklet(tasklet: nodes.Tasklet) -> bool:
     """``__out = __in1 + __in2`` -- the read/add/write half of an aug-assign."""
     conns = list(tasklet.in_connectors)
     if len(conns) != 2:
         return False
-    expr = _tasklet_expr(tasklet)
+    expr = tasklet_expr(tasklet)
     if expr is None:
         return False
     try:
@@ -403,7 +405,7 @@ def _resolve_tasklet(
     if tasklet in visited or state.out_degree(tasklet) != 1:
         return None
     scale = _product_scale(tasklet)
-    adds = scale is None and _is_sum_tasklet(tasklet)
+    adds = scale is None and is_sum_tasklet(tasklet)
     if scale is None and not adds:
         return None
     visited[tasklet] = None
@@ -474,7 +476,7 @@ def fused_update(
 ) -> _Product | None:
     """The product one tasklet adds to the element it re-reads, ``__out = __prior + s * __a * __b`` (Fortran's
     ``y(i) = y(i) - a * c(k) * x(i, k)`` in one statement), or ``None``."""
-    expr = _tasklet_expr(tasklet)
+    expr = tasklet_expr(tasklet)
     in_edges = value_edges(state.in_edges(tasklet))
     if expr is None or len(in_edges) < 3 or tasklet in visited:
         return None
@@ -515,7 +517,7 @@ def body_term(
     adder = out_edge.src
     in_edges = value_edges(state.in_edges(adder))
     minuend = _minuend(adder)
-    if (minuend is None and not _is_sum_tasklet(adder)) or len(in_edges) != 2:
+    if (minuend is None and not is_sum_tasklet(adder)) or len(in_edges) != 2:
         fused = fused_update(state, sdfg, adder, out_slot, visited)
         if fused is not None:
             return fused, True, False
@@ -893,8 +895,6 @@ class LoopToEinsum(ppl.Pass):
             self.add_einsum(state, label, spec, fold_zeros=not index)
 
     def add_einsum(self, state: SDFGState, label: str, spec: EinsumSpec, fold_zeros: bool) -> None:
-        from dace.libraries.blas.nodes.einsum import Einsum
-
         node = Einsum(label)
         node.einsum_str = spec.einsum_str
         node.alpha = spec.alpha
@@ -922,8 +922,6 @@ class LoopToEinsum(ppl.Pass):
     def _replace_map_with_einsum(self, state: SDFGState, entry: nodes.MapEntry, spec: EinsumSpec) -> None:
         """Swap a map scope for an ``Einsum`` node in place, reusing the AccessNodes
         the scope already reads from / writes to (the rest of the state is untouched)."""
-        from dace.libraries.blas.nodes.einsum import Einsum
-
         scope = state.scope_subgraph(entry, include_entry=True, include_exit=True)
         node = Einsum(entry.map.label + "_einsum")
         node.einsum_str = spec.einsum_str
@@ -950,8 +948,6 @@ class LoopToEinsum(ppl.Pass):
         state.remove_nodes_from(scope.nodes())
 
     def _replace_with_transpose(self, parent: ControlFlowRegion, loop: LoopRegion, spec: TransposeSpec) -> None:
-        from dace.libraries.linalg.nodes.transpose import Transpose
-
         state = replace_loop_with_state(parent, loop, loop.label + "_transpose")
         node = Transpose(loop.label + "_transpose", dtype=spec.dtype)
         state.add_node(node)

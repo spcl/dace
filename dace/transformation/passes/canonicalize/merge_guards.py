@@ -17,7 +17,7 @@ from dace.sdfg.state import (
 )
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.loop_fission import _linear_blocks
+from dace.transformation.passes.loop_fission import linear_blocks
 from dace.transformation.passes.loop_invariant_code_motion import subset_in_bounds
 
 
@@ -130,7 +130,7 @@ def hoist_loads(outer: ConditionalBlock, inner: ConditionalBlock) -> bool:
     """Move the symbol loads between ``outer``'s test and ``inner`` above ``outer``, leaving ``inner`` alone in the
     branch (dbcsr's ``if a_bid >= 0: {b_bid = b_index[ib, 2]; if b_bid >= 0: ...}``)."""
     branch = inner.parent_graph
-    order = _linear_blocks(branch, allow_assignments=True)
+    order = linear_blocks(branch, allow_assignments=True)
     if order is None or order[-1] is not inner or any(b.number_of_nodes() for b in order[:-1]):
         return False
     sdfg = outer.sdfg

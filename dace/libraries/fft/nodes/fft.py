@@ -15,7 +15,9 @@ from dace import transformation as xf
 from dace.codegen.common import sym2cpp
 from dace.frontend.python.replacements.utils import normalize_axes
 from dace.libraries import hip_dialect
+from dace.libraries.blas.blas_helpers import stepped_strides
 from dace.libraries.fft import environments as env
+from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, add_block_lane_map
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import call_scratch_lifetime, cpu_transfer_parallelizes, scratch_storage
 from dace.sdfg import utils as sdutil
@@ -691,8 +693,6 @@ class MKLIFFTExpansion(ExpandMKL):
 def block_operands(node: FourierTransform, state: SDFGState, sdfg: SDFG) -> tuple[data.Array, data.Array]:
     """The input and output as the node's memlets see them: the subset's extents, the container's strides. Unit
     extents stay, so ``axes`` index them as they index the container."""
-    from dace.libraries.blas.blas_helpers import stepped_strides  # avoid import loop
-
     views = []
     for edge in (sdutil.in_edge_with_name(node, state, "_inp"), sdutil.out_edge_with_name(node, state, "_out")):
         desc = sdfg.arrays[edge.data.data]
@@ -769,9 +769,7 @@ def block_refusal(node: FourierTransform, state: SDFGState, sdfg: SDFG) -> str |
 
 def block_fft_sdfg(node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG) -> SDFG:
     """A ``GPU_ThreadBlock`` lane map around one ``dace::block_fft::transform`` call over every line of the node."""
-    from dace.codegen.common import sym2cpp  # avoid import loop
     from dace.libraries.fft.algorithms.dft import in_floating_point
-    from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, add_block_lane_map
 
     reason = block_refusal(node, parent_state, parent_sdfg)
     if reason is not None:

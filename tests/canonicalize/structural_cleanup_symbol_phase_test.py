@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Contract for the symbol phase of :func:`_structural_cleanup`, which runs at EVERY stage boundary.
+"""Contract for the symbol phase of :func:`structural_cleanup`, which runs at EVERY stage boundary.
 
 Running a prune ~15 times earlier than it used to run has one specific way to go wrong: a symbol
 that is declared and live but referenced only somewhere the "is it used" scan does not look. The
@@ -14,7 +14,7 @@ to be cheap per boundary and run often, not to converge at each of ~15 boundarie
 """
 
 import dace
-from dace.transformation.passes.canonicalize.pipeline import _structural_cleanup
+from dace.transformation.passes.canonicalize.pipeline import structural_cleanup
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 
 #: The reserved symbol whose only reference is a transient's shape.
@@ -51,6 +51,6 @@ def test_shape_only_symbol_survives_the_prune():
 def test_shape_only_symbol_survives_the_whole_cleanup():
     """The prune does not run alone -- the rest of the boundary must not strip it either."""
     sdfg = _shape_only_symbol_sdfg()
-    for _label, unit in _structural_cleanup("t"):
+    for label, unit in structural_cleanup("t"):
         unit.apply_pass(sdfg, {})
     assert NUM_THREADS in sdfg.symbols

@@ -25,6 +25,7 @@ from dace import SDFG, dtypes, symbolic
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SDFGState
+from dace.transformation.passes import dead_row_elimination as dre
 from dace.transformation.passes.analysis.array_facts import (
     SELECTS,
     assignment_value,
@@ -32,6 +33,7 @@ from dace.transformation.passes.analysis.array_facts import (
     scope_ranges,
     store_bounds,
 )
+from dace.transformation.passes.dead_fill_elimination import Reads
 
 #: ``(lo, hi)``, inclusive.
 Interval = tuple[Any, Any]
@@ -373,10 +375,6 @@ def scatter_rows(state: SDFGState, edge: Any) -> list[Interval] | None:
     :func:`element_ranges` of ``X`` at ``i`` gives them. Rows a store's guard excludes (the dump row ``3n`` behind
     :class:`~dace.transformation.passes.dead_row_elimination.DeadRowElimination`'s ``0 <= r <= 3n - 1``) drop out.
     ``None`` for anything else."""
-    # Avoid an import cycle: the passes import the analyses.
-    from dace.transformation.passes import dead_row_elimination as dre
-    from dace.transformation.passes.dead_fill_elimination import Reads
-
     path = state.memlet_path(edge)
     nsdfg, conn = path[0].src, path[0].src_conn
     if edge.data.wcr is None or not isinstance(nsdfg, nodes.NestedSDFG) or nsdfg.sdfg is None or conn is None:

@@ -20,7 +20,7 @@ import pytest
 import dace
 from dace.transformation.passes.vectorization.convert_tasklets_to_tile_ops import (
     ConvertTaskletsToTileOps,
-    _normalize_python_tasklet_body,
+    normalize_python_tasklet_body,
 )
 
 
@@ -40,11 +40,11 @@ def _tasklet(in_conns, out_conn, code):
     ],
 )
 def test_normalize_python_tasklet_body(body, expected):
-    assert _normalize_python_tasklet_body(body) == expected
+    assert normalize_python_tasklet_body(body) == expected
 
 
 def test_normalize_refuses_matmul():
-    assert _normalize_python_tasklet_body("_o = _a @ _b") is None
+    assert normalize_python_tasklet_body("_o = _a @ _b") is None
 
 
 def test_detect_binop_or():

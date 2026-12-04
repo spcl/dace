@@ -51,11 +51,13 @@ import dace
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.frontend.python import astutils
+from dace.libraries.sort.nodes._helpers import is_integer_dtype
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_expr
+from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import (
     ConditionalBlock,
@@ -68,9 +70,10 @@ from dace.sdfg.state import (
 )
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
-from dace.transformation.interstate.loop_to_map import Refusal, stores_may_meet
+from dace.transformation.interstate.loop_to_map import LoopToMap, Refusal, build_lift_context, stores_may_meet
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.loop_specialization import label_arms, version_block
+from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, ParallelizeLoops
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
     build_guard_states,
@@ -145,9 +148,6 @@ class ScatterToGuardedMaps(ppl.Pass):
         """Run the full pipeline. Returns the number of distinct ``idx`` arrays guarded,
         or ``None`` if no scatter loop was found.
         """
-        from dace.sdfg.propagation import propagate_memlets_sdfg
-        from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, ParallelizeLoops
-
         refusals = pipeline_results.get(REFUSALS)
 
         scatter_loops, idx_arrays, sliced_guards, joint_writes = detect_scatter_loops_and_idx_arrays(sdfg)
@@ -340,9 +340,6 @@ def lifts(
 
     :param probes: Analysis shared by the probes of an unchanged graph, filled on first use.
     """
-    from dace.transformation.interstate.loop_to_map import LoopToMap, build_lift_context
-    from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
-
     probe = LoopToMap()
     probe.contract_arrays = contract
     if probes is not None:
@@ -1612,8 +1609,6 @@ def _tasklet_indexed_write(
 ) -> dict[str, list[ast.AST]]:
     """``{index array: subscript}`` when ``edge`` leaves a tasklet that writes ``out[conn] = ...``, ``conn`` an input
     fed by an integer array read at ``[f(loop_var)]``."""
-    from dace.libraries.sort.nodes._helpers import is_integer_dtype
-
     tasklet = edge.src
     if not isinstance(tasklet, nodes.Tasklet) or tasklet.language is not dtypes.Language.Python:
         return {}
@@ -1650,8 +1645,6 @@ def _nested_dynamic_scatter_idx_arrays(state, sdfg: SDFG, loop_var: str) -> dict
     :param loop_var: The loop variable the index read must reference.
     :returns: ``{index array name: set of arrays scattered into}`` (empty if none).
     """
-    from dace.libraries.sort.nodes._helpers import is_integer_dtype
-
     arrays: dict[str, set[str]] = {}
     for node in state.data_nodes():
         desc = sdfg.arrays.get(node.data)
@@ -1816,7 +1809,6 @@ def _wrap_loop_in_dispatcher(
         privatize_clone_local_transients(parent.sdfg, loop, sequential_clone)
 
     # Lift the loop inside the False branch to a Map.
-    from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops  # avoid an import cycle
 
     root = parent.sdfg
     while root.parent_sdfg is not None:

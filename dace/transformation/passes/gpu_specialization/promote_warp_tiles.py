@@ -49,6 +49,7 @@ from dace.cpf_lowering import LoopClass
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.helpers import get_parent_map_and_loop_scopes
 
 #: Schedules that already place a scope inside a thread block. Another one may not nest in them.
 WITHIN_A_BLOCK = (
@@ -79,8 +80,6 @@ def steps_inside_a_loop(sdfg: SDFG, state, entry: nodes.MapEntry) -> bool:
     That loop is the only thing that can carry a dependence ACROSS executions of the map, so it is
     exactly the condition under which the block needs a barrier between them.
     """
-    from dace.transformation.helpers import get_parent_map_and_loop_scopes
-
     return any(isinstance(scope, LoopRegion) for scope in get_parent_map_and_loop_scopes(sdfg, entry, state))
 
 
@@ -106,8 +105,6 @@ def add_block_barrier(state, entry: nodes.MapEntry) -> None:
 
 def promotable(sdfg: SDFG, state, entry: nodes.MapEntry) -> bool:
     """``True`` iff ``entry`` sits in exactly one device scope and no block scope, in or out."""
-    from dace.transformation.helpers import get_parent_map_and_loop_scopes
-
     device_scopes = 0
     # The block size is fixed at the launch: a tile whose extent reads an enclosing scope's variable has none
     extent = {str(free) for size in entry.map.range.size_exact() for free in sympy.sympify(size).free_symbols}

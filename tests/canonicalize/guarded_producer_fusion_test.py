@@ -13,7 +13,7 @@ import numpy as np
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
-from dace.transformation.passes import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
 K = dace.symbol("K")

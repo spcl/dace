@@ -1,8 +1,10 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 from dace import config, dtypes, registry
 from dace.codegen import common
+from dace.codegen.common import sym2cpp
 from dace.codegen.instrumentation.provider import InstrumentationProvider
 from dace.codegen.prettycode import CodeIOStream
+from dace.libraries.standard.helper import CURRENT_STREAM_NAME
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import ControlFlowRegion, SDFGState
@@ -164,9 +166,6 @@ def gpu_stream_of(node: nodes.Node, state: SDFGState) -> int | str:
     ``Node.gpu_stream_id``, and a map exit takes its entry's; the legacy codegen attaches ``_cuda_stream`` to the node
     dynamically.
     """
-    from dace.codegen.common import sym2cpp
-    from dace.libraries.standard.helper import CURRENT_STREAM_NAME
-
     # A kernel the experimental codegen launches on its ``__dace_current_stream`` connector is timed on the stream that
     # connector reads (the connector itself is declared only inside the launch block).
     entry = state.entry_node(node) if isinstance(node, nodes.ExitNode) else node

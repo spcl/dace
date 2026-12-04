@@ -7,11 +7,11 @@
 already-offloaded SDFG; it never offloads/schedules the SDFG itself.
 """
 
-from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim, _has_gpu_device_map
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim, has_gpu_device_map
 
 
 class VectorizeGPU(VectorizeGPUMultiDim):
     """Alias of :class:`VectorizeGPUMultiDim` -- the CUDA half2 (FP16x2) tile pipeline."""
 
 
-__all__ = ["VectorizeGPU", "VectorizeGPUMultiDim", "_has_gpu_device_map"]
+__all__ = ["VectorizeGPU", "VectorizeGPUMultiDim", "has_gpu_device_map"]

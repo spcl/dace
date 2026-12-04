@@ -95,7 +95,7 @@ def _is_reclaim_stage(unit: ppl.Pass) -> bool:
 
 #: Unit types of :func:`_structural_cleanup`, taken from the helper itself rather than transcribed:
 #: the A/B below has to skip exactly the cleanup, and a transcribed list goes stale silently.
-CLEANUP_TYPES = frozenset(type(p).__name__ for label, p in canon_pipeline._structural_cleanup("probe"))
+CLEANUP_TYPES = frozenset(type(p).__name__ for label, p in canon_pipeline.structural_cleanup("probe"))
 
 
 def _members(unit: ppl.Pass) -> list[ppl.Pass]:
@@ -154,7 +154,7 @@ def _cleanup_slots() -> list[int]:
     stages = canon_pipeline.build_stages()
     start = _band_start()
     names = [type(p).__name__ for label, p in stages]
-    want = [type(p).__name__ for label, p in canon_pipeline._structural_cleanup("probe")]
+    want = [type(p).__name__ for label, p in canon_pipeline.structural_cleanup("probe")]
     # The FIRST full occurrence of the helper after the reclaimers -- matched as a run, not by
     # membership: the recipe's tail holds further symbol passes of the same types, and picking
     # those up would make the A/B skip work that is not cleanup at all.

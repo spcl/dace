@@ -29,8 +29,8 @@ import dace
 from dace import symbolic
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_to_scan import admissible_scan_stride, provably_nonpositive_stride
 
 LEN_1D = dace.symbol("LEN_1D")

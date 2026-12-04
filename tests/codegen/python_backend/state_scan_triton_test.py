@@ -7,8 +7,8 @@ import pytest
 
 import dace
 from dace.libraries.standard.nodes.state_scan import StateScan
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 pytestmark = [
     pytest.mark.gpu,

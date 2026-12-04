@@ -18,7 +18,7 @@ from dace.transformation.passes.analysis.loop_analysis import (
     loop_header_names,
     loop_jumps,
 )
-from dace.transformation.passes.loop_fission import _linear_blocks
+from dace.transformation.passes.loop_fission import linear_blocks
 from dace.transformation.passes.move_if_into_loop import provably_nonempty
 
 
@@ -144,7 +144,7 @@ def _match(sdfg: SDFG) -> tuple[LoopRegion, LoopRegion, list[SDFGState], list[SD
     for outer in sdfg.all_control_flow_regions(recursive=True):
         if not isinstance(outer, LoopRegion) or not outer.loop_variable:
             continue
-        order = _linear_blocks(outer, allow_assignments=True)
+        order = linear_blocks(outer, allow_assignments=True)
         if order is None:
             continue
         inner_loops = [b for b in order if isinstance(b, LoopRegion)]

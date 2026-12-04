@@ -7,10 +7,16 @@ import dace.properties
 import dace.sdfg.nodes
 from dace import SDFG, SDFGState, dtypes, symbolic
 from dace import memlet as mm
-from dace.codegen.common import sym2cpp
+from dace.codegen.common import global_code_id, sym2cpp
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers, environments
+from dace.libraries.standard.block_reduce import (
+    BLOCK_COLLECTIVE_THREADS,
+    add_block_lane_map,
+    block_redop,
+    block_reduce_code,
+)
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.ordered import OrderedSet
 from dace.transformation.transformation import ExpandTransformation
@@ -137,14 +143,6 @@ class ExpandDotCUDABlock(ExpandTransformation):
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, n=None, **kwargs):
-        from dace.codegen.common import global_code_id
-        from dace.libraries.standard.block_reduce import (
-            BLOCK_COLLECTIVE_THREADS,
-            add_block_lane_map,
-            block_redop,
-            block_reduce_code,
-        )
-
         (desc_x, stride_x), (desc_y, stride_y), desc_res, sz = node.validate(parent_sdfg, parent_state)
         if desc_x.dtype.veclen > 1 or desc_y.dtype.veclen > 1:
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n=n, **kwargs)

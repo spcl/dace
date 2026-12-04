@@ -15,6 +15,7 @@ from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import LoopRegion, SDFGState, is_written
 from dace.subsets import Subset
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.interstate.state_fusion import StateFusion
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.fuse_consecutive_loops import ValueIds, value_keys
 from dace.transformation.passes.canonicalize.split_statements import value_edges
@@ -40,8 +41,6 @@ class IteratorScaling:
 
 def fuse_body_states(loop: LoopRegion) -> None:
     """Fuse the chain of states an unrolled body still has once its counter edges are empty."""
-    from dace.transformation.interstate.state_fusion import StateFusion
-
     fused = True
     while fused and len(loop.nodes()) > 1:
         fused = False

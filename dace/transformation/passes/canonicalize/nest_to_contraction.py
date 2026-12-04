@@ -7,6 +7,9 @@ from typing import Any
 
 from dace import SDFG, data, dtypes, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
+from dace.libraries.blas import nodes as blas
+from dace.libraries.blas.nodes.einsum import Einsum
+from dace.libraries.linalg.nodes.tensordot import TensorDot
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
@@ -14,8 +17,8 @@ from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, replace_loop_with_state
-from dace.transformation.passes.canonicalize.loop_to_einsum import _is_sum_tasklet
-from dace.transformation.passes.canonicalize.loop_to_transpose import _is_copy_tasklet
+from dace.transformation.passes.canonicalize.loop_to_einsum import is_sum_tasklet
+from dace.transformation.passes.canonicalize.loop_to_transpose import is_copy_tasklet
 from dace.transformation.passes.canonicalize.zero_prior import ZeroStore, zero_before_block
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -85,9 +88,6 @@ def map_axes(entry: nodes.MapEntry) -> list[Axis] | None:
 
 
 def contraction_types() -> tuple[type, ...]:
-    from dace.libraries.blas import nodes as blas  # Avoid import loop
-    from dace.libraries.linalg.nodes.tensordot import TensorDot  # Avoid import loop
-
     return (blas.Einsum, blas.MatMul, blas.Gemm, blas.BatchedMatMul, blas.Gemv, blas.Dot, TensorDot)
 
 
@@ -107,9 +107,6 @@ def matmul_terms(ra: int, rb: int, trans_a: bool, trans_b: bool) -> tuple[str, s
 
 def body_contraction(node: nodes.LibraryNode, ranks: dict[str, int]) -> tuple[str, list[str], str, Any, Any] | None:
     """``(einsum string, operand connectors in term order, output connector, alpha, beta)`` of ``node``."""
-    from dace.libraries.blas import nodes as blas  # Avoid import loop
-    from dace.libraries.linalg.nodes.tensordot import TensorDot  # Avoid import loop
-
     if isinstance(node, blas.Einsum):
         if "->" not in node.einsum_str or "." in node.einsum_str or len(node.out_connectors) != 1:
             return None
@@ -329,12 +326,12 @@ class BodyMatcher:
         if write.wcr is not None:
             if (
                 other_reads
-                or not _is_copy_tasklet(tasklet)
+                or not is_copy_tasklet(tasklet)
                 or detect_reduction_type(write.wcr) != dtypes.ReductionType.Sum
             ):
                 return None
             self.wcr_sum = True
-        elif len(other_reads) != 1 or not _is_sum_tasklet(tasklet) or other_reads[0].data.subset != write.subset:
+        elif len(other_reads) != 1 or not is_sum_tasklet(tasklet) or other_reads[0].data.subset != write.subset:
             return None
         if write.data == temp.data:
             return None
@@ -353,12 +350,12 @@ class BodyMatcher:
         if write.data.wcr is not None:
             if (
                 reads
-                or not _is_copy_tasklet(tasklet)
+                or not is_copy_tasklet(tasklet)
                 or detect_reduction_type(write.data.wcr) != dtypes.ReductionType.Sum
             ):
                 return None
             self.wcr_sum = True
-        elif len(reads) != 1 or not _is_sum_tasklet(tasklet):
+        elif len(reads) != 1 or not is_sum_tasklet(tasklet):
             return None
         hop = write.dst
         if write.data.wcr is None and self.is_local(hop):
@@ -603,8 +600,6 @@ def nest_einsum(
 
 
 def add_einsum(sdfg: SDFG, state: SDFGState, label: str, contraction: Contraction, reuse: bool) -> nodes.LibraryNode:
-    from dace.libraries.blas.nodes.einsum import Einsum  # Avoid import loop
-
     axes = contraction.axes
     node = Einsum(label)
     node.einsum_str = contraction.einsum_str

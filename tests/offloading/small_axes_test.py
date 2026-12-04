@@ -12,7 +12,7 @@ from dace.sdfg import nodes
 from dace.symbolic import Scale
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import GPUTransformMap
-from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
 GPU = dtypes.ScheduleType.GPU_Device
 SEQ = dtypes.ScheduleType.Sequential

@@ -22,7 +22,7 @@ from dace import dtypes
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.transformation.passes.canonicalize.finalize import libnode_is_sequential
-from dace.transformation.passes.cpu_specialization import DecideCpuParallelAxes
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
 
 
 def _build_nested_reduce_in_parallel_map():

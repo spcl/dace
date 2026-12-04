@@ -64,13 +64,16 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.narrowing import as_map_entry
 from dace.sdfg.nodes import AccessNode, MapEntry, MapExit, NestedSDFG, Tasklet
+from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.helpers import nest_state_subgraph, state_fission
+from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp, decide_known_guards
 from dace.transformation.passes.analysis.analysis import names_read_by_text
+from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 
 
 def _identifiers(expr: str) -> set[str]:
@@ -85,7 +88,7 @@ def _identifiers(expr: str) -> set[str]:
     return set(re.findall(r"\b[A-Za-z_]\w*\b", expr))
 
 
-def _single_meaningful_conditional(inner: SDFG) -> ConditionalBlock | None:
+def single_meaningful_conditional(inner: SDFG) -> ConditionalBlock | None:
     """The inner SDFG's sole ``ConditionalBlock`` if every other block is an
     empty ``SDFGState``; else ``None``.
 
@@ -103,7 +106,7 @@ def _single_meaningful_conditional(inner: SDFG) -> ConditionalBlock | None:
     return cbs[0]
 
 
-def _resolve_through_mapping(cond: CodeBlock, symbol_mapping: dict[str, Any]) -> tuple[str, set[str]]:
+def resolve_through_mapping(cond: CodeBlock, symbol_mapping: dict[str, Any]) -> tuple[str, set[str]]:
     """Rewrite ``cond`` from inner-SDFG symbol names to the enclosing scope's
     names via ``symbol_mapping`` and return its resolved free symbols.
 
@@ -228,7 +231,7 @@ def _condition_invariant(
                 return False
             return all(qualifies(s, depth + 1) for s in _free_names(rhs))
         if name in mapping:
-            _resolved, resolved_syms = _resolve_through_mapping(CodeBlock(name), mapping)
+            resolved, resolved_syms = resolve_through_mapping(CodeBlock(name), mapping)
             return not (resolved_syms & map_params)
         if name in reads:
             # A data container read through a connector: invariant exactly when
@@ -321,7 +324,7 @@ def _equal_guards_at(st: SDFGState, me: MapEntry) -> list[NestedSDFG] | None:
     guards: list[NestedSDFG] = []
     conditions: list[str] = []
     for ns in (n for n in body if isinstance(n, NestedSDFG)):
-        cb = _single_meaningful_conditional(ns.sdfg)
+        cb = single_meaningful_conditional(ns.sdfg)
         if cb is None or len(cb.branches) != 1 or cb.branches[0][0] is None or not cb.branches[0][1].nodes():
             continue
         guards.append(ns)
@@ -343,7 +346,7 @@ def _equal_guards_at(st: SDFGState, me: MapEntry) -> list[NestedSDFG] | None:
                 o.dst is not mx and o.dst not in guards for o in st.out_edges(e.dst)
             ):
                 return None
-        cond = _single_meaningful_conditional(ns.sdfg).branches[0][0]
+        cond = single_meaningful_conditional(ns.sdfg).branches[0][0]
         if not _condition_invariant(cond, ns, st, map_params, allow_inner_defs=False):
             return None
         names = {str(x) for x in cond.get_free_symbols()}
@@ -362,7 +365,7 @@ def _source_written(st: SDFGState, edge, written: set[str]) -> bool:
 def _outer_condition(st: SDFGState, ns: NestedSDFG, cond: CodeBlock) -> str:
     """``cond`` in the names of the scope outside the map: symbols through ``symbol_mapping``, connectors as the
     element the map brings in."""
-    resolved, _syms = _resolve_through_mapping(cond, ns.symbol_mapping)
+    resolved, resolved_syms = resolve_through_mapping(cond, ns.symbol_mapping)
     for e in st.in_edges(ns):
         if e.dst_conn is not None and not e.data.is_empty() and e.dst_conn in _identifiers(resolved):
             outer = e.data.data
@@ -524,7 +527,7 @@ def _candidate_at(
     if len(nsdfgs) != 1 or any(not isinstance(n, (NestedSDFG, MapExit, AccessNode)) for n in body):
         return None
     ns = nsdfgs[0]
-    cb = _single_meaningful_conditional(ns.sdfg)
+    cb = single_meaningful_conditional(ns.sdfg)
     if cb is None:
         return None
     # A branch containing further maps is NOT a reason to refuse. The condition
@@ -895,7 +898,7 @@ class MoveMapInvariantIfUp(ppl.Pass):
         in_edges = list(cfg.in_edges(st))
         out_edges = list(cfg.out_edges(st))
         is_start = cfg.start_block is st
-        conditionals = {st.node_id(ns): _single_meaningful_conditional(ns.sdfg) for ns in guards}
+        conditionals = {st.node_id(ns): single_meaningful_conditional(ns.sdfg) for ns in guards}
         cond = CodeBlock(_outer_condition(st, guards[0], conditionals[st.node_id(guards[0])].branches[0][0]))
 
         outer_cb = ConditionalBlock(label=f"{st.label}_guard")
@@ -956,9 +959,6 @@ def hoist_invariant_guards(sdfg: SDFG, require_full_hoist: bool) -> None:
     :param require_full_hoist: Hoist a guard only if it leaves every enclosing scope (GPU: a guard stalled between
                                two maps splits the kernel).
     """
-    from dace.sdfg.propagation import propagate_memlets_sdfg
-    from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp, decide_known_guards
-    from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
     from dace.transformation.passes.canonicalize.pipeline import maximal_fusion
 
     # A map body holding equal consecutive guards (fused guarded maps) is one guard to the hoist only once merged:

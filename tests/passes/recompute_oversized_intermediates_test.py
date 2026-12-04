@@ -12,7 +12,7 @@ import numpy as np
 import dace
 from dace import data, symbolic
 from dace.sdfg import nodes
-from dace.transformation.passes.cpu_specialization import RecomputeIntermediates
+from dace.transformation.passes.cpu_specialization.recompute_oversized_intermediates import RecomputeIntermediates
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 

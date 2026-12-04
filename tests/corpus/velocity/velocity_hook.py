@@ -12,7 +12,7 @@ import os
 from dace import dtypes
 from dace.sdfg import SDFG, nodes
 from dace.transformation.passes.config_propagation import specialize_variant
-from dace.transformation.passes.offloading import OffloadToAccelerator, fold_constant_tables
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator, fold_constant_tables
 
 
 def block_maps(sdfg: SDFG) -> list[nodes.MapEntry]:

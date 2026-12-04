@@ -3006,8 +3006,6 @@ def specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalars: dict[s
     import ast
     import re
 
-    from dace.frontend.python import astutils
-
     def token_replace(code: str, src: str, dst: str) -> str:
         # Whole identifiers only (`o = _in*3`), not attributes (`x._in`)
         return re.sub(r"(?<![A-Za-z0-9_.])" + re.escape(src) + r"(?![A-Za-z0-9_])", dst, code).strip()

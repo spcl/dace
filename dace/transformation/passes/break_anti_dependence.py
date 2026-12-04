@@ -60,12 +60,19 @@ import sympy
 
 from dace import Memlet, data, properties, subsets, symbolic
 from dace.ordered import OrderedSet
-from dace.sdfg import SDFG, nodes
+from dace.sdfg import SDFG, nodes, propagation
 from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.narrowing import as_basic, as_expr
+from dace.sdfg.replace import replace_dict
 from dace.sdfg.state import LoopRegion, SymbolResolver, is_written
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
+from dace.transformation.passes.canonicalize.merge_guards import attached
+from dace.transformation.passes.loop_fission import single_compute_state
+from dace.transformation.passes.loop_specialization import specialize_loop_under_relations
+from dace.transformation.passes.parallelization.facts import SolverFacts
+from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
 
 
 def _subset_key(subset):
@@ -87,8 +94,6 @@ def _subset_key(subset):
 
 def _smt_loop_bounds(loop):
     """``(start, end, stride)`` of ``loop``; any ``None`` means the SMT query cannot be posed."""
-    from dace.transformation.passes.analysis import loop_analysis
-
     return (
         loop_analysis.get_init_assignment(loop),
         loop_analysis.get_loop_end(loop),
@@ -250,7 +255,7 @@ class BreakAntiDependence(ppl.Pass):
     """Snapshot-rename loops with a pure WAR anti-dependence so they can map.
 
     Canonicalization always runs it; the CPU specialization chunks each snapshot into per-chunk seam
-    buffers (:class:`~dace.transformation.passes.cpu_specialization.ChunkAntiDependence`).
+    buffers (:class:`~dace.transformation.passes.cpu_specialization.chunk_anti_dependence.ChunkAntiDependence`).
     """
 
     CATEGORY: str = "Optimization Preparation"
@@ -303,8 +308,6 @@ class BreakAntiDependence(ppl.Pass):
         :meth:`_renamable_arrays` already conjoins all per-array offset
         constraints, which subsumes the stride-positivity ask.
         """
-        from dace.transformation.passes.analysis import loop_analysis
-
         stride = loop_analysis.get_loop_stride(loop)
         if stride is None:
             return False
@@ -530,10 +533,6 @@ class BreakAntiDependence(ppl.Pass):
         * no container the index reads is written by the loop. The oracle models a container as
           an immutable array, so a loop that writes it is outside what the encoding says.
         """
-        from dace.transformation.passes.analysis import canon_stats, smt_dependence
-        from dace.transformation.passes.parallelization.facts import SolverFacts
-        from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
-
         if not smt_dependence.has_z3() or read_state is None:
             return ("complex", None)
         rb, wb = point_index(read), point_index(write)
@@ -879,8 +878,6 @@ class BreakAntiDependence(ppl.Pass):
         # which dominated the pass on deeply nested SDFGs.
         iedge_subs = self._collect_iedge_substitutions(loop, symbolic.pystr_to_symbolic(loop.loop_variable), sdfg)
         written = written_data(loop)
-        from dace.transformation.passes.analysis import smt_dependence
-        from dace.transformation.passes.symbol_propagation import consistent_bindings
 
         # Same reason, for the SMT fallback's own invariants: ``resolve_bindings`` is a query and
         # the classification below never mutates (the rewrite runs after ``renamable`` is
@@ -1012,9 +1009,6 @@ class BreakAntiDependence(ppl.Pass):
         the window would index by a symbol that only exists inside the loop -- the copy
         state sits BEFORE the loop, where such a symbol is not defined.
         """
-        from dace.sdfg import propagation
-        from dace.transformation.passes.analysis import loop_analysis
-
         start = loop_analysis.get_init_assignment(loop)
         end = loop_analysis.get_loop_end(loop)
         stride = loop_analysis.get_loop_stride(loop)
@@ -1081,8 +1075,6 @@ class BreakAntiDependence(ppl.Pass):
         iedge_subs = self._collect_iedge_substitutions(loop, symbolic.pystr_to_symbolic(ivar), sdfg)
         internal_syms = self._loop_internal_symbols(loop)
         written = written_data(loop)
-        from dace.transformation.passes.analysis import smt_dependence
-        from dace.transformation.passes.symbol_propagation import consistent_bindings
 
         # Loop-invariant; the classification below only reads, the rewrite starts after ``to_move``.
         have_z3 = smt_dependence.has_z3()
@@ -1190,9 +1182,7 @@ class BreakAntiDependence(ppl.Pass):
         :param loop: The loop to break.
         :param sdfg: The SDFG owning ``loop``.
         """
-        from dace.transformation.passes.loop_fission import _single_compute_state
-
-        state = _single_compute_state(loop)
+        state = single_compute_state(loop)
         if state is None:
             return None
         ivar = loop.loop_variable
@@ -1298,7 +1288,6 @@ class BreakAntiDependence(ppl.Pass):
         relied = list(dict.fromkeys(g for plan in versioned or () for g in plan[2] if g in unproven))
         if not relied:
             return self.break_forward_reads(loop, sdfg, proven)
-        from dace.transformation.passes.loop_specialization import specialize_loop_under_relations
 
         applied = 0
 
@@ -1356,8 +1345,6 @@ class BreakAntiDependence(ppl.Pass):
         ``forward_reads`` picks the admission policy (see the module docstring): the default
         whole-array pure-WAR rename, or the per-edge read-ahead break that unbinds two statements
         of a loop that stays sequential."""
-        from dace.transformation.passes.canonicalize.merge_guards import attached  # avoid an import cycle
-
         self._facts_memo = {}
         self._solver_facts = {}
         if self.forward_reads:
@@ -1453,7 +1440,6 @@ class BreakAntiDependence(ppl.Pass):
             # Nothing renamable relies on an unproven offset: rename what the facts already prove
             proven = [r for r in renames if not set(r[1]) & set(offsets)]
             return self.rename_loop(loop, sdfg, proven) if proven else 0
-        from dace.transformation.passes.loop_specialization import specialize_loop_under_relations
 
         renamed = 0
 
@@ -1481,7 +1467,6 @@ class BreakAntiDependence(ppl.Pass):
         subs = self._collect_iedge_substitutions(loop, isym, sdfg)
         if not subs:
             return
-        from dace.sdfg.replace import replace_dict
 
         inlined = {str(k) for k in subs}
         str_repl = {str(k): f"({symbolic.symstr(v)})" for k, v in subs.items()}

@@ -24,7 +24,6 @@ from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.symbolic import permutation
 from dace.transformation.passes.analysis import scopes
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.lift_counter_scan import INCREMENT_PREFIX
 from dace.transformation.passes.canonicalize.loop_to_stream_compaction import (
     IDX_PREFIX,
@@ -33,8 +32,8 @@ from dace.transformation.passes.canonicalize.loop_to_stream_compaction import (
     LoopToStreamCompaction,
     NestLevel,
 )
-from dace.transformation.passes.canonicalize.pipeline import build_stages
-from dace.transformation.passes.cpu_specialization import cpu_specialize
+from dace.transformation.passes.canonicalize.pipeline import build_stages, canonicalize
+from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 

@@ -3,10 +3,10 @@
 
 Covers:
 
-* ``_is_tile_dependent`` direct check (symbol is itself a tile iter-var).
-* ``_is_tile_dependent`` one-hop transitive (sym <- i + 3 -> tile-dependent).
-* ``_is_tile_dependent`` two-hop transitive (sym2 <- syma + 1, sym <- i -> tile-dep).
-* ``_is_tile_dependent`` outer-scope (sym <- N + 1 -> not tile-dependent).
+* ``is_tile_dependent`` direct check (symbol is itself a tile iter-var).
+* ``is_tile_dependent`` one-hop transitive (sym <- i + 3 -> tile-dependent).
+* ``is_tile_dependent`` two-hop transitive (sym2 <- syma + 1, sym <- i -> tile-dep).
+* ``is_tile_dependent`` outer-scope (sym <- N + 1 -> not tile-dependent).
 * ``classify_symbols`` per-symbol map shape.
 * End-to-end classifier integration: ``a[2*syma + 1]`` with ``sym`` tile-dep
   classifies as GATHER instead of CONSTANT/AFFINE.
@@ -16,15 +16,15 @@ import dace
 from dace.subsets import Range
 from dace.transformation.passes.vectorization.utils.tile_access import (
     PerDimKind,
-    _is_tile_dependent,
     classify_symbols,
     classify_tile_access,
+    is_tile_dependent,
 )
 
 
 def _build_body_with_assign(symbol_name: str, rhs: str, arrays=()) -> dace.SDFG:
     """Build a body NSDFG with one interstate edge assigning ``rhs`` to
-    ``symbol_name`` (so ``_is_tile_dependent`` has something to walk).
+    ``symbol_name`` (so ``is_tile_dependent`` has something to walk).
     ``arrays`` names any data arrays the RHS reads (e.g. a data-dependent
     ``syma <- arr[i]``)."""
     sdfg = dace.SDFG("body_build_body_with_assign")
@@ -39,20 +39,20 @@ def _build_body_with_assign(symbol_name: str, rhs: str, arrays=()) -> dace.SDFG:
 
 def test_direct_iter_var_is_tile_dependent():
     """A tile iter-var is trivially tile-dependent (no interstate walk needed)."""
-    assert _is_tile_dependent("i", {"i", "j"}, inner_sdfg=None) is True
+    assert is_tile_dependent("i", {"i", "j"}, inner_sdfg=None) is True
 
 
 def test_outer_scope_symbol_is_not_tile_dependent():
     """A symbol with no interstate definition is outer-scope; not tile-dep."""
     sdfg = dace.SDFG("body_outer_scope_symbol_is_not_tile_dependent")
     sdfg.add_state("s")
-    assert _is_tile_dependent("N", {"i"}, inner_sdfg=sdfg) is False
+    assert is_tile_dependent("N", {"i"}, inner_sdfg=sdfg) is False
 
 
 def test_one_hop_transitive_is_tile_dependent():
     """``sym <- i + 3`` makes ``sym`` tile-dependent."""
     sdfg = _build_body_with_assign("syma", "i + 3")
-    assert _is_tile_dependent("syma", {"i", "j"}, inner_sdfg=sdfg) is True
+    assert is_tile_dependent("syma", {"i", "j"}, inner_sdfg=sdfg) is True
 
 
 def test_two_hop_transitive_is_tile_dependent():
@@ -65,15 +65,15 @@ def test_two_hop_transitive_is_tile_dependent():
     s2 = sdfg.add_state("after")
     sdfg.add_edge(s0, s1, dace.InterstateEdge(assignments={"syma": "j"}))
     sdfg.add_edge(s1, s2, dace.InterstateEdge(assignments={"sym2": "syma + 1"}))
-    assert _is_tile_dependent("syma", {"i", "j"}, inner_sdfg=sdfg) is True
-    assert _is_tile_dependent("sym2", {"i", "j"}, inner_sdfg=sdfg) is True
+    assert is_tile_dependent("syma", {"i", "j"}, inner_sdfg=sdfg) is True
+    assert is_tile_dependent("sym2", {"i", "j"}, inner_sdfg=sdfg) is True
 
 
 def test_outer_scope_chain_stays_outer():
     """``sym <- N + 1`` (no tile iter-var anywhere) stays non-tile-dependent."""
     sdfg = _build_body_with_assign("syma", "N + 1")
     sdfg.add_symbol("N", dace.int64)
-    assert _is_tile_dependent("syma", {"i", "j"}, inner_sdfg=sdfg) is False
+    assert is_tile_dependent("syma", {"i", "j"}, inner_sdfg=sdfg) is False
 
 
 def test_classify_symbols_returns_per_symbol_map():

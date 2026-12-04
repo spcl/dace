@@ -32,7 +32,8 @@ import dace
 from dace import properties, symbolic
 from dace.config import Config
 from dace.dtypes import DeviceType
-from dace.libraries.tileops.dispatch import TileGroup, select_tile_implementation
+from dace.libraries.standard.nodes.reduce import Reduce
+from dace.libraries.tileops.dispatch import CPU_SIMD_ISAS, TileGroup, select_tile_implementation
 from dace.libraries.tileops.nodes import (
     MaskedCopyLibraryNode,
     TileBinop,
@@ -48,11 +49,14 @@ from dace.libraries.tileops.nodes import (
 )
 from dace.optionals import required
 from dace.ordered import OrderedSet
+from dace.sdfg import infer_types
 from dace.sdfg.nodes import LibraryNode
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.sdfg import scope_bound_names
 from dace.sdfg.state import ControlFlowRegion
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.auto.auto_optimize import set_fast_implementations
 
 # Walker-primary pipeline. The walker (InsertTileLoadStore + PreparePerLaneIndices) stages tile
 # transients and emits the TileGather / TileScatter / TileMaskGen boundary; ConvertTaskletsToTileOps
@@ -72,6 +76,7 @@ from dace.transformation.passes.canonicalize.pipeline import disable_openmp_sect
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
 from dace.transformation.passes.eliminate_branches import EliminateBranches
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
+from dace.transformation.passes.fusion_inline import FixNestedSDFGReferences
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
 )
@@ -97,6 +102,7 @@ from dace.transformation.passes.vectorization.insert_tile_load_store import (
     InsertTileLoadStore,
     PruneUnreadConstantBridges,
 )
+from dace.transformation.passes.vectorization.lift_map_reduction import LiftMapReductionToReduce
 from dace.transformation.passes.vectorization.lower_interstate_conditional_assignments_to_tasklets import (
     LowerInterstateConditionalAssignmentsToTasklets,
 )
@@ -182,8 +188,6 @@ def restore_sdfg_in_place(target: dace.SDFG, source: dace.SDFG) -> None:
     :param target: The caller-owned SDFG to overwrite in place.
     :param source: A standalone (throwaway) SDFG whose contents ``target`` adopts.
     """
-    from dace.transformation.passes.fusion_inline import FixNestedSDFGReferences
-
     # Keep ``target._sdfg`` pointing at itself: copying ``source``'s makes walkers that climb out of
     # nested SDFGs via ``parent_graph.sdfg`` run past the top.
     preserved = ("_parent", "_parent_sdfg", "_parent_nsdfg_node", "_cfg_list", "_sdfg", "guid")
@@ -402,7 +406,7 @@ def state_fusion_extended_to_fixpoint(sdfg: dace.SDFG) -> int:
                         refused[endpoint].discard(pair)
 
 
-class _RunExpandNestedSDFGInputs(ppl.Pass):
+class RunExpandNestedSDFGInputs(ppl.Pass):
     # Pipeline-embedded wrapper running :class:`ExpandNestedSDFGInputs` to fixed point.
 
     CATEGORY: str = "Vectorization Preparation"
@@ -490,7 +494,7 @@ class AssertNoNestedSDFGWCR(ppl.Pass):
         return []
 
     def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
-        # Refuse only the maps around the violating edges, as ``_AssertNoBodyWCR`` does: a map an earlier refusal
+        # Refuse only the maps around the violating edges, as ``AssertNoBodyWCR`` does: a map an earlier refusal
         # marked stays scalar, and only a violation outside every map refuses the kernel.
         violations = [
             (message, labels)
@@ -507,7 +511,7 @@ class AssertNoNestedSDFGWCR(ppl.Pass):
         return None
 
 
-class _AssertNoBodyWCR(ppl.Pass):
+class AssertNoBodyWCR(ppl.Pass):
     # Vectorizer-entry precondition: NO loose WCR survives in the region about to be tiled.
 
     CATEGORY: str = "Vectorization Preparation"
@@ -656,7 +660,7 @@ def _is_power_of_two(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
 
 
-def _validate_knobs(
+def validate_knobs(
     widths: tuple[int, ...], target_isa: ISA, remainder_strategy: RemainderStrategy, scalar_remainder_emit: str
 ) -> None:
     # Reject unsupported knob combinations with one ``NotImplementedError``.
@@ -714,7 +718,7 @@ def normalize_loop_nests(sdfg: dace.SDFG) -> None:
     """
     inline_loop_nest_wrappers(sdfg)
     sdfg.apply_transformations_repeated(MapCollapse, permissive=False, validate=False)
-    _resolve_body_nsdfg_symbol_aliases(sdfg)
+    resolve_body_nsdfg_symbol_aliases(sdfg)
 
 
 def rewrites_inout_through_one_access_node(nsdfg: dace.nodes.NestedSDFG) -> bool:
@@ -770,7 +774,7 @@ def inline_loop_nest_wrappers(sdfg: dace.SDFG) -> int:
     return applied
 
 
-def _resolve_body_nsdfg_symbol_aliases(sdfg: dace.SDFG) -> None:
+def resolve_body_nsdfg_symbol_aliases(sdfg: dace.SDFG) -> None:
     # Inline pure-rename symbol aliases carried on a body NSDFG's ``symbol_mapping``.
     resolver = scopes.ScopedSymbolResolver()
     for node, parent in sdfg.all_nodes_recursive():
@@ -871,7 +875,7 @@ class VectorizeMultiDim(ppl.Pipeline):
         assume_even = config.assume_even
         fuse_multiply_add = config.fuse_multiply_add
         device = config.device
-        _validate_knobs(widths, target_isa, remainder_strategy, scalar_remainder_emit)
+        validate_knobs(widths, target_isa, remainder_strategy, scalar_remainder_emit)
         # K-dependent knob support: K=1 and K>=2 both support every (branch, remainder)
         # combo -- the iter_mask only gates stores, and fp_factor lowering reduces to
         # single-op tile binops (after ``SplitTasklets``) classified the same for any K.
@@ -984,10 +988,10 @@ class VectorizeMultiDim(ppl.Pipeline):
         # Vectorizer-entry precondition: the just-nested region carries no loose WCR (in-place
         # RMW must already be an explicit aug-assign; genuine reductions are lifted). Asserts
         # BOTH checkers (flat-body + inside-NSDFG) so no stray WCR reaches the tile emitters.
-        passes.append(_AssertNoBodyWCR())
+        passes.append(AssertNoBodyWCR())
         # Embedded wrapper -- expands body NSDFG boundary memlets to the full source-array
         # subset (design 2.4). MUST run between Nest and the walker (see the class docstring).
-        passes.append(_RunExpandNestedSDFGInputs())
+        passes.append(RunExpandNestedSDFGInputs())
         # Stage every ``Tasklet -> non-transient -> Tasklet`` bridge through per-subset
         # transient scalars. Width-independent: one scalar per distinct
         # subset, RMW subsets fold onto one, sibling write/read pairs join via WxR dep edges.
@@ -1177,7 +1181,6 @@ class VectorizeMultiDim(ppl.Pipeline):
         # Materialise nested pure-WCR reductions while the WCR is intact. A body-NSDFG map may fold
         # SEVERAL independent scalar accumulators (azimint ``s += a[j]; cnt += 1``); each is lifted
         # in place to a product buffer + WCR-free ``Reduce``, so no in-NSDFG WCR survives.
-        from dace.transformation.passes.vectorization.lift_map_reduction import LiftMapReductionToReduce
 
         # A tile program folds a reduction nested in its kernel in registers (``TileReduce`` into the carried
         # accumulator); it cannot hold a buffer the size of the reduced range with a ``Reduce`` over it.
@@ -1193,7 +1196,7 @@ class VectorizeMultiDim(ppl.Pipeline):
         # Inline wrapper NSDFGs + collapse adjacent single-param maps so a K-dim tile spans K map dims
         # (test_nest_innermost_map_body::test_k2_broadcast_tile_k1_tail_stays_valid_through_nest).
         normalize_loop_nests(sdfg)
-        # ExpandNestedSDFGInputs runs as an embedded Pass (see ``_RunExpandNestedSDFGInputs``);
+        # ExpandNestedSDFGInputs runs as an embedded Pass (see ``RunExpandNestedSDFGInputs``);
         # it fires after Nest and before MarkTileDims / the walker.
         return super().apply_pass(sdfg, pipeline_results)
 
@@ -1241,8 +1244,6 @@ class VectorizeMultiDim(ppl.Pipeline):
     def _assign_default_schedules(sdfg: dace.SDFG) -> None:
         # Give every map a concrete schedule (Sequential / CPU_Multicore / GPU_Device), replacing
         # ``ScheduleType.Default``.
-        from dace.sdfg import infer_types
-        from dace.sdfg.scope import is_devicelevel_gpu
 
         # A map minted inside a kernel (ParallelizeLoops over a loop in a GPU_Device body) is a loop of
         # one thread: inferred, its Default would become GPU_ThreadBlock, and the kernel would carry
@@ -1260,8 +1261,6 @@ class VectorizeMultiDim(ppl.Pipeline):
     def _finalize_lifted_library_nodes(self, sdfg: dace.SDFG) -> None:
         # Select native BLAS implementations for any NON-tile library node lifted during prep (``Einsum`` -> GEMM/GEMV,
         # ``Reduce``, ...) so it expands to a fast library call.
-        from dace.sdfg import infer_types
-        from dace.transformation.auto.auto_optimize import set_fast_implementations
 
         has_nontile_libnode = any(
             isinstance(node, dace.nodes.LibraryNode) and not isinstance(node, TILE_NODE_TYPES)
@@ -1281,7 +1280,6 @@ class VectorizeMultiDim(ppl.Pipeline):
 
     def _gpu_place_reductions(self, sdfg: dace.SDFG) -> None:
         # GPU-place every lifted top-level ``Reduce`` so ``GPUAuto`` / cub applies.
-        from dace.libraries.standard.nodes.reduce import Reduce
 
         gpu = dace.dtypes.StorageType.GPU_Global
         host = (dace.dtypes.StorageType.CPU_Heap, dace.dtypes.StorageType.Default, dace.dtypes.StorageType.Register)
@@ -1299,8 +1297,6 @@ class VectorizeMultiDim(ppl.Pipeline):
 
     def _select_tile_implementations(self, sdfg: dace.SDFG) -> None:
         # Stamp ``target_isa`` on every emitted tile lib node and resolve its concrete implementation before expansion.
-        from dace.libraries.tileops.dispatch import CPU_SIMD_ISAS
-        from dace.sdfg.scope import is_devicelevel_gpu
 
         host_isa = self._target_isa in CPU_SIMD_ISAS | {ISA.SCALAR}
         resolver = scopes.ScopedSymbolResolver()
@@ -1414,7 +1410,7 @@ def _masks_its_iterations(kernel: dace.nodes.MapEntry, kernel_state: dace.SDFGSt
     return False
 
 
-def _has_gpu_device_map(sdfg: dace.SDFG) -> bool:
+def has_gpu_device_map(sdfg: dace.SDFG) -> bool:
     # True iff any map in the SDFG (recursively) is ``GPU_Device``-scheduled.
     return any(
         isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.dtypes.ScheduleType.GPU_Device

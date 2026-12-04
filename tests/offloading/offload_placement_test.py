@@ -9,7 +9,7 @@ import dace
 from dace import data, dtypes
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 from dace.transformation.passes.offloading.offloading_ir_node import OffloadingIRNode
 
 #: Extent of the ordering-edge graph.

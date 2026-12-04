@@ -22,10 +22,9 @@ import dace
 from dace import SDFGState, nodes
 from dace.libraries.standard.nodes import Reduce
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
-from dace.transformation.passes.vectorization import VectorizeCPUMultiDim
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
-from dace.transformation.passes.vectorization.lift_map_reduction import LiftMapReductionToReduce, _pure_wcr_map_ok
+from dace.transformation.passes.vectorization.lift_map_reduction import LiftMapReductionToReduce, pure_wcr_map_ok
 from dace.transformation.passes.vectorization.nest_innermost_map_body import NestInnermostMapBodyIntoNSDFG
 from dace.transformation.passes.vectorization.reduction_scalar_local_prep import PrepareReductionForWidening
 from dace.transformation.passes.vectorization.stage_global_array_through_scalars import StageGlobalArrayThroughScalars
@@ -36,6 +35,7 @@ from dace.transformation.passes.vectorization.utils.map_predicates import (
 )
 from dace.transformation.passes.vectorization.utils.pass_invariants import assert_invariant, no_wcr_in_map_body
 from dace.transformation.passes.vectorization.utils.reductions import recognize_map_reduction
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
 N = 16
 SINK = "zanew_0"
@@ -365,12 +365,12 @@ def test_a_map_nesting_another_map_is_no_pure_wcr_candidate_although_it_ends_in_
     _, state, map_entry = map_nesting_a_map(with_sink=True)
 
     assert walk_is_degenerate(state, map_entry)
-    assert _pure_wcr_map_ok(state, map_entry) is None
+    assert pure_wcr_map_ok(state, map_entry) is None
 
 
 def test_an_innermost_map_ending_in_a_scratch_scalar_still_passes_the_pure_wcr_map_guards() -> None:
     _, state, map_entry = elementwise_map(with_sink=True)
-    ok = _pure_wcr_map_ok(state, map_entry)
+    ok = pure_wcr_map_ok(state, map_entry)
 
     assert ok is not None
     map_exit, inner, param = ok

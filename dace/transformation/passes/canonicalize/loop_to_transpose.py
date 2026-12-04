@@ -8,6 +8,8 @@ import sympy
 
 import dace
 from dace import subsets, symbolic
+from dace.libraries.linalg.nodes.transpose import Transpose
+from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
@@ -30,7 +32,7 @@ def _const_pos_int(value: symbolic.SymbolicType) -> int | None:
     return int(as_expr(s)) if as_basic(s).is_Integer and int(as_expr(s)) > 0 else None
 
 
-def _is_copy_tasklet(node: nodes.Node) -> bool:
+def is_copy_tasklet(node: nodes.Node) -> bool:
     """Whether ``node`` is a single-input pure-copy tasklet ``__out = __inp``."""
     if not isinstance(node, nodes.Tasklet):
         return False
@@ -46,7 +48,7 @@ def _is_copy_tasklet(node: nodes.Node) -> bool:
     )
 
 
-def _node_side_subset(state: SDFGState, edge: MultiConnectorEdge[Memlet], node: nodes.Node) -> subsets.Subset | None:
+def node_side_subset(state: SDFGState, edge: MultiConnectorEdge[Memlet], node: nodes.Node) -> subsets.Subset | None:
     """The subset of ``edge`` on ``node``'s side, where ``node`` is an endpoint of ``edge``."""
     mem = edge.data
     return mem.get_src_subset(edge, state) if node is edge.src else mem.get_dst_subset(edge, state)
@@ -72,7 +74,7 @@ def match_copy_chain(
     access = [n for n in state.nodes() if isinstance(n, nodes.AccessNode)]
     others = [n for n in state.nodes() if not isinstance(n, nodes.AccessNode)]
     # Every non-access node must be a pure copy tasklet (rejects arithmetic bodies).
-    if any(not _is_copy_tasklet(n) for n in others):
+    if any(not is_copy_tasklet(n) for n in others):
         return None
     # A WCR edge accumulates into the sink: ``B[i, j] += A[j, i]`` is no copy.
     if any(e.data.wcr is not None for e in state.edges()):
@@ -91,7 +93,7 @@ def match_copy_chain(
     sink_ies = value_edges(state.in_edges(sink))
     if len(src_oes) != 1 or len(sink_ies) != 1:
         return None
-    return src, sink, _node_side_subset(state, src_oes[0], src), _node_side_subset(state, sink_ies[0], sink)
+    return src, sink, node_side_subset(state, src_oes[0], src), node_side_subset(state, sink_ies[0], sink)
 
 
 def _extract_permutation_copy(state: SDFGState) -> tuple[str, str, subsets.Subset, subsets.Subset] | None:
@@ -311,9 +313,6 @@ class LoopToTranspose(ppl.Pass):
     ) -> None:
         """Splice ``outer`` out, replacing the nest with a state holding the
         transpose library node wired to the operand arrays' sub-regions."""
-        from dace.libraries.linalg.nodes.transpose import Transpose
-        from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
-
         was_start = cfg.start_block is outer
         in_edges = list(cfg.in_edges(outer))
         out_edges = list(cfg.out_edges(outer))

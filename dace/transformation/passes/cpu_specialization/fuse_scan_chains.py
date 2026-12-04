@@ -34,6 +34,7 @@ from dace.libraries.standard.nodes.scan import (
 )
 from dace.sdfg import nodes
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.auto.auto_optimize import libnode_is_sequential
 
 #: The scan operations the fused tasklet supports, by the name ``blocked_scan_body`` takes.
 OPERATIONS = {ScanOp.SUM: "sum", ScanOp.PRODUCT: "product", ScanOp.MIN: "min", ScanOp.MAX: "max"}
@@ -225,8 +226,6 @@ class FuseScanChains(ppl.Pass):
         return bool(modified & (ppl.Modifies.Nodes | ppl.Modifies.Edges))
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
-        from dace.transformation.auto.auto_optimize import libnode_is_sequential
-
         fused = 0
         for node, state in list(sdfg.all_nodes_recursive()):
             if not isinstance(node, Scan) or not isinstance(state, SDFGState):

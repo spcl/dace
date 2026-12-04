@@ -19,9 +19,9 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize import debug as cdbg
 from dace.transformation.passes.canonicalize.debug import (
     StageCheckResult,
-    _build_random_inputs,
-    _compare,
+    build_random_inputs,
     canonicalize_with_stage_checks,
+    compare,
     first_failing_stage,
 )
 
@@ -53,7 +53,7 @@ def test_build_random_inputs_small_symbols_and_data():
     shapes resolved from those symbols and small-magnitude data."""
     sdfg = elementwise.to_sdfg(simplify=True)
     rng = np.random.default_rng(0)
-    symbols, arrays = _build_random_inputs(sdfg, symbol_value=3, rng=rng)
+    symbols, arrays = build_random_inputs(sdfg, symbol_value=3, rng=rng)
     assert symbols == {"N": 3, "M": 3}
     assert set(arrays.keys()) == {"a", "b"}
     assert arrays["a"].shape == (3, 3)
@@ -66,9 +66,9 @@ def test_compare_identical_and_diff():
     ref = {"x": np.ones((4,), np.float64)}
     same = {"x": np.ones((4,), np.float64)}
     diff = {"x": np.array([1.0, 1.0, 1.0, 2.5])}
-    ok, md = _compare(ref, same, rtol=1e-9, atol=1e-12)
+    ok, md = compare(ref, same, rtol=1e-9, atol=1e-12)
     assert ok and md == 0.0
-    ok2, md2 = _compare(ref, diff, rtol=1e-9, atol=1e-12)
+    ok2, md2 = compare(ref, diff, rtol=1e-9, atol=1e-12)
     assert not ok2 and md2 == pytest.approx(1.5)
 
 

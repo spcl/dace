@@ -16,13 +16,13 @@ from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, Control
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import exact_dependence, loop_analysis
-from dace.transformation.passes.loop_fission import _linear_blocks, per_iter_axes
+from dace.transformation.passes.loop_fission import linear_blocks, per_iter_axes
 
 #: The axes of a container not every access of which is per-iteration.
 UNALIGNED: frozenset[int] = frozenset()
 
 
-def _interstate_reads(block: ControlFlowBlock) -> list[str]:
+def interstate_reads(block: ControlFlowBlock) -> list[str]:
     """Containers ``block`` reads through an interstate edge or a branch condition."""
     if isinstance(block, SDFGState):
         return []
@@ -41,7 +41,7 @@ def _interstate_reads(block: ControlFlowBlock) -> list[str]:
     return list(found)
 
 
-def _rw_subsets(
+def rw_subsets(
     block: ControlFlowBlock, loop_var: str | None, expanded: dict[str, Any] | None = None, symbols: bool = True
 ) -> tuple[dict[str, frozenset[int]], dict[str, frozenset[int]]]:
     """For every container ``block`` writes / reads, the axes ALL of its accesses index at ``loop_var`` itself
@@ -70,7 +70,7 @@ def _rw_subsets(
                 reads.setdefault(n.data, UNALIGNED)
     # Unaligned: the subset an interstate read uses is not analyzable here, and the forward producer->consumer split is
     # only legal when BOTH sides are provably per-iteration.
-    for name in _interstate_reads(block):
+    for name in interstate_reads(block):
         reads[name] = UNALIGNED
     # A symbol is never a per-iteration subset: one assigned inside the block (KMP's state ``q``) is written, one
     # the block uses is read, so a block reading a symbol another block assigns stays fused with it.
@@ -128,7 +128,7 @@ def assigned_in(block: ControlFlowBlock) -> set[str]:
     return {name for edge in block.all_interstate_edges(recursive=True) for name in edge.data.assignments}
 
 
-def _forward_flow_groups(
+def forward_flow_groups(
     loop: LoopRegion, allow_assignments: bool = False, expanded: dict[str, Any] | None = None
 ) -> list[list[ControlFlowBlock]] | None:
     """Partition ``loop``'s linear body into ordered groups split only across aligned forward flow.
@@ -136,16 +136,16 @@ def _forward_flow_groups(
     :param allow_assignments: Also split a body whose edges assign symbols, each such edge kept with the blocks that
         read them. Only the expansion fallback asks for it: a plain sequential body split there loses the fusion its
         pieces get as one loop (CloudSC's ``iphase`` nest).
-    :param expanded: Containers judged as if expanded by one slot dimension (see :func:`_rw_subsets`).
+    :param expanded: Containers judged as if expanded by one slot dimension (see :func:`rw_subsets`).
     """
-    order = _linear_blocks(loop, allow_assignments=allow_assignments)
+    order = linear_blocks(loop, allow_assignments=allow_assignments)
     if order is None or len(order) < 2 or not loop_analysis.fixed_iteration_space(loop):
         return None
     lv = loop.loop_variable
     assigns = {b: assigned_in(b) for b in order}
     # Without an assignment in the body no block can read a symbol another writes
     symbols = any(assigns.values()) or any(edge.data.assignments for edge in loop.edges())
-    rw = {b: _rw_subsets(b, lv, expanded, symbols) for b in order}
+    rw = {b: rw_subsets(b, lv, expanded, symbols) for b in order}
     charge_body_edges(loop, rw)
     parent = assignment_coupled(loop, order, assigns)
     flows: list[tuple[ControlFlowBlock, ControlFlowBlock]] = []
@@ -227,4 +227,4 @@ class DistributeProducerConsumerLoop(ppl.Pass):
         )
 
 
-__all__ = ["DistributeProducerConsumerLoop", "_forward_flow_groups"]
+__all__ = ["DistributeProducerConsumerLoop", "forward_flow_groups"]

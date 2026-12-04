@@ -2,9 +2,12 @@
 """Lower an SDFG to the form the Python emitter takes."""
 
 from dace import SDFG, Memlet, data, dtypes
+from dace.codegen.codegen import inline_host_nested_sdfgs
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.python.emit import kernel_only_containers
 from dace.config import Config
+from dace.libraries import triton_expansions
+from dace.libraries.python_expansions import IMPLEMENTATION
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.sdfg import infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
@@ -53,10 +56,6 @@ def on_gpu_from_host(state: SDFGState, node: nodes.LibraryNode) -> bool:
 def expand_library_nodes(sdfg: SDFG) -> None:
     """Expand every library node, one level at a time: by its ``Triton`` expansion under the Triton dialect, where it
     has one that takes the node, else by its ``CuPy`` expansion where it has one, else its ``pure`` one."""
-    # Avoid import loop
-    from dace.libraries import triton_expansions
-    from dace.libraries.python_expansions import IMPLEMENTATION
-
     triton = Config.get("compiler", "python", "tile_dialect") == "triton"
     while True:
         # A tile node is a statement of its tile kernel, never expanded
@@ -100,9 +99,6 @@ def demote_kernel_scalars(sdfg: SDFG) -> None:
 
 def prepare(sdfg: SDFG) -> None:
     """Expand, raise, flatten and rename ``sdfg`` in place so every name of it lives in one Python namespace."""
-    # Avoid import loop
-    from dace.codegen.codegen import inline_host_nested_sdfgs
-
     expand_library_nodes(sdfg)
     FixedPointPipeline([ControlFlowRaising()]).apply_pass(sdfg, {})
     infer_types.infer_connector_types(sdfg)

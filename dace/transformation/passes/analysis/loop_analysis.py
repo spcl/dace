@@ -1,4 +1,4 @@
-# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Various analyses concerning LopoRegions, and utility functions to get information about LoopRegions for other passes.
 """
@@ -11,8 +11,10 @@ from typing import TYPE_CHECKING, Optional
 
 import sympy
 
-from dace import dtypes, symbolic
+from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.sdfg import nodes
+from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -54,8 +56,6 @@ def loop_signature(loop: LoopRegion) -> str:
     and its WCR ops. A dimension that names a symbol the body defines is its full extent, so inlining a nested body,
     renaming its blocks or moving a read through a body symbol keeps the digest; a rewrite that makes an iteration
     touch another element does not."""
-    from dace import subsets  # Avoid import loop
-
     sdfg = loop.sdfg
     local = body_local_symbols(loop)
     states = list(loop.states())
@@ -239,9 +239,6 @@ def ordered_side_effects(block: ControlFlowBlock) -> list[str]:
     """The labels of the nodes in ``block`` (nested SDFGs included) whose side effects are ordered relative to one
     another: communication, printing, a call into a stateful library. A loop holding one runs its iterations in order,
     and its side effects stay in one loop in the order they had."""
-    # deferred: ``dace.sdfg.nodes`` imports ``dace.sdfg.state``, which imports this module
-    from dace.sdfg import nodes
-
     states = [block] if isinstance(block, SDFGState) else list(block.states())
     return [
         node.label
@@ -357,8 +354,6 @@ def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "dace.SDFG", facts: symbo
     them, and ``end`` is an integer limit reached in the direction of ``step``. A bound may read integer containers the
     loop does not write (``range(ptr[r], ptr[r + 1])``); a symbolic step's direction is what ``facts`` prove of it.
     """
-    from dace.sdfg.sdfg import interstate_bound_names  # Avoid import loop
-
     iterator = loop.loop_variable
     start, end, step = (sympy.sympify(bound) for bound in bounds)
     reads = {name for bound in (start, end, step) for name in symbolic.free_symbols_and_functions(bound)}
@@ -660,11 +655,6 @@ def _collect_tasklet_derived_ivs(loop: LoopRegion, pending: dict[str, str]) -> N
     name (not the tasklet connector). Consumers that want to substitute must
     understand this refers to a data descriptor, not a DaCe symbol.
     """
-    # Local imports to avoid import cycles at module load.
-    from dace import dtypes
-    from dace.sdfg import nodes
-    from dace.sdfg.state import SDFGState
-
     try:
         start = loop.start_block
     except ValueError:

@@ -2,7 +2,7 @@
 """Tasklet creation / classification / vectorized-code-emission helpers.
 
 ``materialise_lane_id_index_tile`` mints per-lane index tiles for the tile-op
-path; the ``EmitCtx`` / ``_generate_code`` helpers pick per-template C++ from an
+path; the ``EmitCtx`` / ``generate_code`` helpers pick per-template C++ from an
 operator classification, falling back to a scalar lane loop.
 """
 
@@ -10,7 +10,8 @@ import ast
 from dataclasses import dataclass
 
 import dace
-from dace import typeclass
+from dace import dtypes, symbolic, typeclass
+from dace.codegen.common import sym2cpp
 from dace.libraries import tileops
 from dace.memlet import Memlet
 
@@ -114,9 +115,6 @@ def materialise_lane_id_index_tile(
         the fill before the gather -- a fresh ``add_access`` of the same array is an unproduced
         orphan the gather may read before it is populated (uninitialised index -> OOB).
     """
-    from dace import dtypes, symbolic
-    from dace.codegen.common import sym2cpp
-
     sdfg = inner_state.sdfg
     widths = tuple(int(w) for w in widths)
     # Substitute each tile iter-var ``v -> (v + __l<k>)`` INSIDE the (possibly non-affine)
@@ -155,7 +153,7 @@ def materialise_lane_id_index_tile(
     return out_an
 
 
-# Operator tables for the CPP emit helpers (``_generate_code``); module-level so
+# Operator tables for the CPP emit helpers (``generate_code``); module-level so
 # callers / tests can inspect them.
 BINARY_OPERATORS = {"+", "-", "/", "*", "%", "&&", "||", "==", "!=", "<", "<=", ">", ">="}
 # ``+`` excluded: unary ``+`` rejected by body (``raise Exception("Unary + …")``);
@@ -185,7 +183,7 @@ def binop_cpp(l_op: str, op_: str, r_op: str) -> str:
     return f"({l_op} {op_} {r_op})"
 
 
-def _roundtrip_constant(s: int | float | str | None) -> int | float | str | None:
+def roundtrip_constant(s: int | float | str | None) -> int | float | str | None:
     """Return the constant verbatim for emission — no ``float()`` round-trip.
 
     Constant is only ever string-formatted into a C++ template, so the exact
@@ -199,7 +197,7 @@ def _roundtrip_constant(s: int | float | str | None) -> int | float | str | None
     return s
 
 
-def _is_number(s: int | float | str | None) -> bool:
+def is_number(s: int | float | str | None) -> bool:
     """Whether ``s`` is a numeric literal (a constant, not a symbol).
 
     Recognises ints/floats, numeric strings, IEEE infinity (``inf`` /
@@ -240,7 +238,7 @@ class EmitCtx:
     mask_connector: str | None = None
 
 
-def _template_key(ctx: EmitCtx, base_op: str) -> str:
+def template_key(ctx: EmitCtx, base_op: str) -> str:
     """Return the templates-dict key for ``base_op``, adjusted for masking.
 
     :param ctx: Emission context.
@@ -255,7 +253,7 @@ def _template_key(ctx: EmitCtx, base_op: str) -> str:
     return base_op
 
 
-def _generate_code(
+def generate_code(
     ctx: EmitCtx,
     rhs1_: str | None,
     rhs2_: str | None,
@@ -310,7 +308,7 @@ def _generate_code(
                 constant = const1_ if const1_ is not None else const2_
                 if constant is None:
                     # Single array or repeated array case
-                    key = _template_key(ctx, op_)
+                    key = template_key(ctx, op_)
                     return templates[key].format(
                         rhs1=rhs, rhs2=rhs, lhs=lhs_, op=op_, vector_width=vw, dtype=dtype_, mask=mask_arg
                     )
@@ -326,10 +324,10 @@ def _generate_code(
                         cop_ = op_ + "c"
                     # constant version may not be in templates
                     if cop_ in templates:
-                        key = _template_key(ctx, cop_)
+                        key = template_key(ctx, cop_)
                         return templates[key].format(
                             rhs1=rhs,
-                            constant=_roundtrip_constant(constant),
+                            constant=roundtrip_constant(constant),
                             lhs=lhs_,
                             op=op_,
                             vector_width=vw,
@@ -339,7 +337,7 @@ def _generate_code(
 
             else:
                 # Two arrays
-                key = _template_key(ctx, op_)
+                key = template_key(ctx, op_)
                 return templates[key].format(
                     rhs1=rhs1_, rhs2=rhs2_, lhs=lhs_, op=op_, vector_width=vw, dtype=dtype_, mask=mask_arg
                 )

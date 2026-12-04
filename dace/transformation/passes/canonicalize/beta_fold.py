@@ -14,12 +14,13 @@ from typing import Any
 import sympy
 
 from dace import SDFG, data, symbolic
+from dace.libraries.blas import nodes as blas
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.canonicalize.loop_to_einsum import _tasklet_expr
+from dace.transformation.passes.canonicalize.loop_to_einsum import tasklet_expr
 from dace.transformation.transformation import explicit_cf_compatible
 
 
@@ -55,8 +56,6 @@ class AddMap:
 
 
 def foldable_types() -> tuple[type, ...]:
-    from dace.libraries.blas import nodes as blas  # Avoid import loop
-
     return (blas.Einsum, blas.MatMul, blas.Gemm, blas.BatchedMatMul, blas.Gemv)
 
 
@@ -93,7 +92,7 @@ def scope_value(state: SDFGState, outer: nodes.MapEntry) -> ScopeValue | None:
             return None
         for tasklet in ready:
             pending.remove(tasklet)
-            expr = _tasklet_expr(tasklet)
+            expr = tasklet_expr(tasklet)
             if expr is None or len(state.out_edges(tasklet)) != 1:
                 return None
             subs = {}
@@ -262,8 +261,6 @@ def whole_temp_output(
 
 def coefficients_fit(node: nodes.LibraryNode, scale: Coefficient, keep: Coefficient | None) -> bool:
     """A runtime coefficient goes onto a GEMM's free ``_alpha`` / ``_beta`` connector only."""
-    from dace.libraries.blas import nodes as blas  # Avoid import loop
-
     runtime = scale.scalar is not None or (keep is not None and keep.scalar is not None)
     if not runtime:
         return True
@@ -283,8 +280,6 @@ def wire(state: SDFGState, node: nodes.LibraryNode, conn: str, outer: MultiConne
 
 def fold(sdfg: SDFG, state: SDFGState, node: nodes.LibraryNode, counts: dict[str, int]) -> bool:
     """Fold the add map after ``node`` onto it; ``False`` (graph untouched) when the contract does not hold."""
-    from dace.libraries.blas import nodes as blas  # Avoid import loop
-
     if not symbolic.equal_valued(0, node.beta) or isinstance(node, blas.Gemm) and node.beta_input:
         return False
     output = whole_temp_output(sdfg, state, node, counts)
@@ -331,8 +326,6 @@ def fold(sdfg: SDFG, state: SDFGState, node: nodes.LibraryNode, counts: dict[str
 
 def fold_operand(sdfg: SDFG, state: SDFGState, node: nodes.LibraryNode, counts: dict[str, int]) -> bool:
     """Fold ``T = a * Y`` feeding a GEMM operand onto its ``alpha``; ``False`` (graph untouched) otherwise."""
-    from dace.libraries.blas import nodes as blas  # Avoid import loop
-
     if not isinstance(node, (blas.MatMul, blas.Gemm)):
         return False
     written = dict.fromkeys(e.data.data for e in state.out_edges(node) if not e.data.is_empty())

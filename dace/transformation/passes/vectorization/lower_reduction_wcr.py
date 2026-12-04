@@ -17,7 +17,7 @@ from dace import SDFG, subsets
 from dace.memlet import Memlet
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
-from dace.transformation.dataflow.wcr_conversion import _wcr_augassign_body
+from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 from dace.transformation.passes.vectorization.utils.map_predicates import is_scatter_add
 
 
@@ -74,7 +74,7 @@ def lower_reduction_wcr_in_body(inner_sdfg: SDFG, tiled: bool = True) -> int:
                 edge = state.add_edge(addend_node, None, dst, edge.dst_conn, memlet)
             src_subset = memlet.get_src_subset(edge, state)
             tasklet = state.add_tasklet(
-                "reduce_accum", OrderedSet(("__in1", "__in2")), {"__out"}, f"__out = {_wcr_augassign_body(memlet.wcr)}"
+                "reduce_accum", OrderedSet(("__in1", "__in2")), {"__out"}, f"__out = {wcr_augassign_body(memlet.wcr)}"
             )
             state.add_edge(
                 state.add_access(acc), None, tasklet, "__in1", Memlet(data=acc, subset=copy.deepcopy(acc_subset))

@@ -25,9 +25,8 @@ from dace.libraries.blas.nodes.symm import Symm
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.loop_to_symm import LoopToSymm
-from dace.transformation.passes.canonicalize.pipeline import build_stages
+from dace.transformation.passes.canonicalize.pipeline import build_stages, canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import BranchMode, RemainderStrategy
 from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim

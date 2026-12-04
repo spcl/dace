@@ -15,7 +15,7 @@ from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.ordered import OrderedSet
-from dace.sdfg import nodes
+from dace.sdfg import nodes, tasklet_utils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_basic, as_range, free_symbols
@@ -31,9 +31,11 @@ from dace.sdfg.state import (
 from dace.subsets import Range, Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
-from dace.transformation.interstate.loop_to_map import LoopRefusal, Refusal, loop_varying_symbols
+from dace.transformation.interstate.loop_to_map import LoopRefusal, LoopToMap, Refusal, loop_varying_symbols
 from dace.transformation.passes.analysis import array_facts, canon_stats, loop_analysis, smt_dependence
+from dace.transformation.passes.canonicalize.nest_to_contraction import contraction_types
 from dace.transformation.passes.parallelization.facts import SolverFacts
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, ProbeSession
 
 # Three classes, named by the first word of every loop hint: ``parallel`` and ``sequential`` are settled and need no
 # further dependence reasoning, ``unknown`` is the only open one.
@@ -165,8 +167,6 @@ def refusal_reason(loop: LoopRegion, session: Any = None) -> LoopRefusal | str |
     why it was never examined; ``session`` the :class:`ProbeSession` the caller's probes share."""
     if not loop.loop_variable:
         return NO_COUNTER
-    from dace.transformation.interstate.loop_to_map import LoopToMap
-    from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
     probe = LoopToMap()
     # A short loop is analyzed too: its trip count decides whether to fork, never its class.
@@ -1589,8 +1589,6 @@ GUARD_HEAD = re.compile(r"^if (.*):\s*$", re.MULTILINE)
 def entry_traps(sdfg: SDFG) -> list[tuple[str, set[str]]]:
     """``(predicate, names)`` for every abort guard in ``sdfg``'s own states: what the program assumes, and the symbols
     it names."""
-    from dace.sdfg import tasklet_utils
-
     guards = [node for state in sdfg.states() for node in state.nodes() if tasklet_utils.is_abort_guard(node)]
     return [trap for trap in map(guard_trap, guards) if trap is not None]
 
@@ -1783,8 +1781,6 @@ PARTIALLY_READ = "contraction: only {read} of its {size} output elements are rea
 def partially_read_hint(state: SDFGState, node: nodes.LibraryNode) -> str | None:
     """:data:`PARTIALLY_READ` for a contraction library node whose one output, a transient, is read only in
     ``state`` and by fewer elements than it holds (not provably all of them), else ``None``."""
-    from dace.transformation.passes.canonicalize.nest_to_contraction import contraction_types
-
     if not isinstance(node, contraction_types()):
         return None
     written = [e for e in state.out_edges(node) if not e.data.is_empty()]
@@ -1838,8 +1834,6 @@ class AnnotateLoopKinds(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """:returns: The number of loops and contractions newly labelled, or ``None`` if none was."""
-        from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
-
         labelled = 0
         traps: dict[int, list] = {}
         function_traps(sdfg, [], traps)

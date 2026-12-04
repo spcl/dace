@@ -56,7 +56,7 @@ from dace.transformation.interstate.block_fusion import splice_empty_state
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.analysis import names_read_by_text
 from dace.transformation.passes.analysis.loop_analysis import counter_used_outside_loop
-from dace.transformation.passes.loop_fission import LoopFission, _independent_block_groups, _linear_blocks
+from dace.transformation.passes.loop_fission import LoopFission, independent_block_groups, linear_blocks
 
 
 def _free(expr: str) -> frozenset[str]:
@@ -287,7 +287,7 @@ def match_loop(
     :param require_full_hoist: See :func:`_hoistable`.
     :returns: ``(loop, cond_block, cond, hoist_assignments)`` or ``None``.
     """
-    order = _linear_blocks(loop, allow_assignments=True)
+    order = linear_blocks(loop, allow_assignments=True)
     if order is None:
         return None
     cbs = [b for b in order if isinstance(b, ConditionalBlock)]
@@ -311,7 +311,7 @@ def match_equal_guards(
 ) -> tuple[LoopRegion, list[ConditionalBlock], list[tuple[str, str]]] | None:
     """``(loop, guards, hoist_assignments)`` when the body chain of ``loop`` holds two or more single-branch guards
     with provably equal conditions, each invariant by :func:`_hoistable`; else ``None``."""
-    order = _linear_blocks(loop, allow_assignments=True)
+    order = linear_blocks(loop, allow_assignments=True)
     if order is None:
         return None
     guards = [b for b in order if isinstance(b, ConditionalBlock)]
@@ -373,11 +373,11 @@ def _split_guard_loop(sdfg: SDFG, require_full_hoist: bool) -> bool:
         if not isinstance(loop, LoopRegion):
             continue
         cbs = [b for b in loop.nodes() if isinstance(b, ConditionalBlock)]
-        if len(cbs) != 1 or _linear_blocks(loop, allow_assignments=True) is None:
+        if len(cbs) != 1 or linear_blocks(loop, allow_assignments=True) is None:
             continue
         if _hoistable(sdfg, loop, cbs[0], require_full_hoist) is None:
             continue
-        groups = _independent_block_groups(loop)
+        groups = independent_block_groups(loop)
         if groups is None or not any(len(g) == 1 and g[0] is cbs[0] for g in groups):
             continue
         # The split reorders execution -- all of ``A``, then all of ``B`` -- and the

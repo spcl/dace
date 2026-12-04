@@ -18,12 +18,12 @@ Two levels, because they cost three orders of magnitude apart:
 import pytest
 
 import dace
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import (
     finalize_for_target,
     recompute_fuse_for_gpu,
     select_gpu_device_block_size,
 )
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.offloading.taskloop import encloses_device_wide_libnode, is_fixed_size_host_call
 from tests.corpus import corpus_suite as suite
 

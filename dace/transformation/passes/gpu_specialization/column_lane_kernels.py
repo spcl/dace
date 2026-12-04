@@ -49,7 +49,7 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, data, dtypes, properties, symbolic
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
-from dace.sdfg import nodes
+from dace.sdfg import dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
@@ -58,6 +58,7 @@ from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.warp_tiling import bind_lane_symbol
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import barrier, is_kernel, lane_strided_hint
+from dace.transformation.passes.move_array_out_of_kernel import move_array, plan_lift
 
 #: What the lane map of a column kernel is, for a CPF reader; ``{lanes}`` is the block's lane count.
 COLUMN_LANES_HINT = (
@@ -499,9 +500,6 @@ def plan_kernel(state: SDFGState, kernel: nodes.MapEntry) -> tuple[Region, LaneP
 
 def lift_buffers(state: SDFGState, kernel: nodes.MapEntry, buffers: OrderedSet) -> None:
     """One copy of each column buffer per block, outside the kernel, the block's slice contiguous."""
-    from dace.sdfg import dealias
-    from dace.transformation.passes.move_array_out_of_kernel import move_array, plan_lift
-
     for owner, name in buffers:
         plan = plan_lift(name, owner, (kernel, state), False)
         owner.arrays[name].storage = dtypes.StorageType.GPU_Global
@@ -510,8 +508,6 @@ def lift_buffers(state: SDFGState, kernel: nodes.MapEntry, buffers: OrderedSet) 
 
 
 def can_lift(state: SDFGState, kernel: nodes.MapEntry, buffers: OrderedSet) -> None:
-    from dace.transformation.passes.move_array_out_of_kernel import plan_lift
-
     for owner, name in buffers:
         try:
             if plan_lift(name, owner, (kernel, state), False) is None:

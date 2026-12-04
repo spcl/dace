@@ -49,11 +49,16 @@ from typing import Any
 import sympy
 
 from dace import SDFG, Config, cpf_lowering, data, dtypes, properties, subsets, symbolic
+from dace.libraries.standard.helper import is_reentered_cpu_transfer
+from dace.libraries.standard.nodes.copy import CopyLibraryNode
+from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT, prove
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.helpers import share_out_past_leading_small_axes, small_map_axes
+from dace.transformation.auto.auto_optimize import libnode_reads_data_segment
+from dace.transformation.dataflow import MapCollapse, MapDimShuffle, MapExpansion, StripMining
+from dace.transformation.helpers import nest_state_subgraph, share_out_past_leading_small_axes, small_map_axes
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.owner_axes import (
     injective_scatter_params,
@@ -62,7 +67,15 @@ from dace.transformation.passes.analysis.owner_axes import (
     reduction_output_params,
 )
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
+from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
+from dace.transformation.passes.loop_specialization import version_block
+from dace.transformation.passes.mark_simd_maps import map_has_wcr
+from dace.transformation.passes.minimize_stride_permutation import (
+    UndecidableStride,
+    score_indexed_strides,
+    stride_difference_sign,
+)
 from dace.transformation.passes.split_reduced_axes import mark_nonatomic, split_off_reduced_axes
 
 #: Schedules a CPU map or library node still parallelizes under. ``Default`` is included because
@@ -483,9 +496,6 @@ def collapse_leading_axes(state: SDFGState, entry: nodes.MapEntry, resolver: Sym
 
     :returns: whether ``entry`` was collapsed.
     """
-    from dace.transformation.dataflow import MapExpansion  # Avoid an import cycle
-    from dace.transformation.passes.mark_simd_maps import map_has_wcr
-
     params, ranges = entry.map.params, entry.map.range
     reduces = map_has_wcr(state, entry)
     if reduces and not scatters_unindexed(state, entry):
@@ -526,8 +536,6 @@ def collapse_onto_injective_scatter(state: SDFGState, entry: nodes.MapEntry) -> 
 
     :returns: the merged map entry, or ``entry`` unchanged.
     """
-    from dace.transformation.dataflow import MapCollapse  # Avoid an import cycle
-
     chain = [entry]
     while True:
         inner = [n for n in state.scope_children()[chain[-1]] if isinstance(n, nodes.MapEntry)]
@@ -600,8 +608,6 @@ def share_out_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: s
 
     :returns: the map entry sharing out the indexing axes.
     """
-    from dace.transformation.dataflow import MapDimShuffle, MapExpansion  # Avoid an import cycle
-
     inverted = small_indexing_axes(state, entry, indexing)
     distinct = [] if inverted else injective_scatters(state, entry, indexing)
     axis = stripe_axis(state, entry, indexing)
@@ -669,8 +675,6 @@ def share_out_reduced_axes(state: SDFGState, entry: nodes.MapEntry, indexing: se
 
     :returns: the map entry sharing out the reduced axes.
     """
-    from dace.transformation.dataflow import MapDimShuffle, MapExpansion  # Avoid an import cycle
-
     reduced = [p for p in entry.map.params if p not in indexing]
     order = reduced + [p for p in entry.map.params if p in indexing]
     if order != entry.map.params:
@@ -692,13 +696,6 @@ def contiguous_indexing_axis(state: SDFGState, entry: nodes.MapEntry, indexing: 
     stride, since an extent may be one), when the top-level SDFG's
     thread count sizes its stripes; else ``None``. Sharing it out whole walks the reduced axes across the
     contiguous one: a column argmax reading ``h[i0, i1]`` down each column ``i1``."""
-    from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
-    from dace.transformation.passes.minimize_stride_permutation import (  # Avoid an import cycle
-        UndecidableStride,
-        score_indexed_strides,
-        stride_difference_sign,
-    )
-
     # Ingestion declares the thread count, and pruning drops it again while nothing reads it; a nested SDFG would
     # need it mapped in
     if state.sdfg.parent_sdfg is None:
@@ -733,8 +730,6 @@ def stripe_inside_reduced_axes(
 
     :returns: the map entry sharing out the stripes and the other indexing axes.
     """
-    from dace.transformation.dataflow import MapCollapse, MapDimShuffle, MapExpansion, StripMining
-
     sdfg, params, schedule = state.sdfg, entry.map.params, entry.map.schedule
     ranges = dict(zip(params, entry.map.range.ndrange()))
     tile = stripe_tile(state, entry, axis)
@@ -888,9 +883,6 @@ class DecideCpuParallelAxes(ppl.Pass):
         goes into a nested SDFG whose one state becomes ``if (stripes >= threads) {stripes} else {reduced axes
         shared out}`` (:func:`stripe_inside_reduced_axes`, :func:`share_out_reduced_axes`): one check, before
         the map."""
-        from dace.transformation.helpers import nest_state_subgraph  # Avoid an import cycle
-        from dace.transformation.passes.loop_specialization import version_block
-
         sdfg = state.sdfg
         extent = entry.map.range.size()[entry.map.params.index(axis)]
         tile = stripe_tile(state, entry, axis)
@@ -928,11 +920,6 @@ class DecideCpuParallelAxes(ppl.Pass):
         """Whether the sequential loops around ``node`` make its own region unprofitable. A transfer counts a long
         loop that varies its size (:func:`~dace.libraries.standard.helper.is_reentered_cpu_transfer`); any other
         node is a map over a blackbox, and a loop alone is no reason (rule 4: a data segment it reads)."""
-        from dace.libraries.standard.helper import is_reentered_cpu_transfer
-        from dace.libraries.standard.nodes.copy import CopyLibraryNode
-        from dace.libraries.standard.nodes.fill import FillLibraryNode
-        from dace.transformation.auto.auto_optimize import libnode_reads_data_segment  # Avoid an import cycle
-
         if isinstance(node, (CopyLibraryNode, FillLibraryNode)):
             return is_reentered_cpu_transfer(node, state, self.loop_cache, self.varying_cache)
         return libnode_reads_data_segment(node, state)

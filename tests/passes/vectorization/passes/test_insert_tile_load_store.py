@@ -24,7 +24,7 @@ from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNeste
 from dace.transformation.passes.vectorization.bypass_trivial_assign_tasklets import BypassTrivialAssignTasklets
 from dace.transformation.passes.vectorization.insert_tile_load_store import (
     InsertTileLoadStore,
-    _assert_post_stage_invariants,
+    assert_post_stage_invariants,
 )
 from dace.transformation.passes.vectorization.nest_innermost_map_body import NestInnermostMapBodyIntoNSDFG
 from dace.transformation.passes.vectorization.stage_global_array_through_scalars import (
@@ -180,7 +180,7 @@ def test_assert_post_stage_invariants_allows_ordering_edge_between_globals():
     an_a2 = state.add_access("A")  # second-state (else-branch) writer instance
     state.add_nedge(an_a1, an_a2, dace.Memlet())  # WAW happens-before edge, no data crosses
 
-    _assert_post_stage_invariants(state)  # must not raise
+    assert_post_stage_invariants(state)  # must not raise
 
 
 def test_resize_scalar_chain_preserves_ordering_edge():

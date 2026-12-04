@@ -16,6 +16,7 @@ from dace import SDFG, SDFGState, dtypes, symbolic
 from dace.libraries.standard.nodes.state_scan import GPU_BLOCK_THREADS, StateScan, StateScanKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
+from dace.transformation.passes.gpu_specialization.resident_blocks import device_limits
 
 #: Fewest iterations a chunk is cut to.
 MIN_CHUNK_ITERATIONS = 256
@@ -28,7 +29,6 @@ def machine_chunks(device: dtypes.DeviceType) -> int | None:
     GPU is visible or configured to size by."""
     if device == dtypes.DeviceType.CPU:
         return topology().physical_cores * ITERATIONS_PER_THREAD
-    from dace.transformation.passes.gpu_specialization.resident_blocks import device_limits
 
     try:
         return device_limits().resident_blocks(GPU_BLOCK_THREADS) * GPU_BLOCK_THREADS

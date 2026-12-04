@@ -12,7 +12,7 @@ import numpy as np
 import dace
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.scalar_fission import ScalarFission
 
 N = dace.symbol("N")

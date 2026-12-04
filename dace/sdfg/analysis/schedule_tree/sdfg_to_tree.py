@@ -34,6 +34,7 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
+from dace.transformation import helpers as xfh
 from dace.transformation.passes.analysis import StateReachability
 
 NODE_TO_SCOPE_TYPE = {
@@ -722,8 +723,6 @@ def _generate_views_in_scope(
 
 
 def _prepare_sdfg_for_conversion(sdfg: SDFG, *, toplevel: bool) -> None:
-    from dace.transformation import helpers as xfh  # Avoid import loop
-
     # Split edges with assignments and conditions
     xfh.split_interstate_edges(sdfg)
 

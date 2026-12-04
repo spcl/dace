@@ -16,6 +16,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_map_entry
 from dace.sdfg.state import SymbolResolver
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.mark_simd_maps import MarkSIMDMaps
 from dace.transformation.transformation import explicit_cf_compatible
 
 
@@ -209,7 +210,6 @@ def privatized_slot(state: SDFGState, written: nodes.AccessNode) -> tuple[nodes.
     ):
         return None
     # Last, the costliest: a vector loop's ``simd`` clause takes the private scalar too.
-    from dace.transformation.passes.mark_simd_maps import MarkSIMDMaps
 
     if reduced.src.map.omp_simd or MarkSIMDMaps().map_takes_simd(
         state, state.entry_node(reduced.src), SymbolResolver()

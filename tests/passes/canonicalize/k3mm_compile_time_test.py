@@ -27,8 +27,8 @@ Assertion strategy (deliberate):
 """
 
 from dace.sdfg import nodes as nd
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.polybench import polybench as PB
 
 #: The CPU canonicalize knob set the numerical corpus gate uses.

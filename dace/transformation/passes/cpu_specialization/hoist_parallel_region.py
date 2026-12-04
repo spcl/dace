@@ -138,10 +138,12 @@ from dace.sdfg.state import (
 )
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.interstate import InlineSDFG
 from dace.transformation.passes.analysis.loop_analysis import get_loop_stride
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import small_count, without_sequential_note
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import unfold_small_maps
-from dace.transformation.passes.loop_fission import LoopFission, _block_rw, _independent_block_groups
+from dace.transformation.passes.loop_fission import LoopFission, block_rw, independent_block_groups
+from dace.transformation.passes.remove_views import RemoveViews
 
 #: The schedule whose maps become ``#pragma omp for`` once a ``CPU_Persistent`` scope encloses them.
 #: ``Default`` is not accepted: this pass runs after ``cpu_specialize`` has resolved every schedule,
@@ -257,8 +259,6 @@ def expand_in_place(node: nodes.LibraryNode, state: SDFGState, implementation: s
 
     :returns: the map entries the expansion brought in.
     """
-    from dace.transformation.interstate import InlineSDFG  # Avoid import loop
-
     before = set(state.nodes())
     node.expand(state, implementation)
     nested = next(n for n in state.nodes() if n not in before and isinstance(n, nodes.NestedSDFG))
@@ -775,8 +775,6 @@ def sequential_bulk_statements(sdfg: SDFG) -> None:
 
     :param sdfg: the nested SDFG to rewrite in place, not its own nests.
     """
-    from dace.transformation.passes.remove_views import RemoveViews  # Avoid import loop
-
     expanded = False
     for state in sdfg.states():
         for edge in [e for e in bulk_copies(state) if shares_out_as_a_map(e, state)]:
@@ -1019,12 +1017,12 @@ def distribute_over_components(loop: LoopRegion) -> list[LoopRegion] | None:
 
     :returns: The loops replacing ``loop``, or ``None`` if it has fewer than two independent groups.
     """
-    groups = _independent_block_groups(loop)
+    groups = independent_block_groups(loop)
     if groups is None:
         return None
     merged: list[list] = []
     for group in groups:
-        if merged and not any(any(_block_rw(b)) for b in group):
+        if merged and not any(any(block_rw(b)) for b in group):
             merged[-1].extend(group)
         else:
             merged.append(group)

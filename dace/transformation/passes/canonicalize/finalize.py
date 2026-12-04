@@ -11,6 +11,7 @@ import sympy
 from dace import SDFG, config, dtypes, symbolic
 from dace import data as dt
 from dace.config import Config
+from dace.frontend.common.einsum import CANONICAL_TENSOR_LIBRARY
 from dace.libraries.blas.environments import libxsmm, openblas
 from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 from dace.libraries.blas.nodes.dot import Dot
@@ -37,6 +38,7 @@ from dace.transformation.auto.auto_optimize import (
     set_fast_implementations,
 )
 from dace.transformation.dataflow import OTFMapFusion, RedundantArray, RedundantSecondArray
+from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate import InlineSDFG
 from dace.transformation.passes.bound_data_dependent_extents import BoundDataDependentExtents
 from dace.transformation.passes.canonicalize.beta_fold import BetaFold
@@ -73,6 +75,7 @@ from dace.transformation.passes.fuse_maps import FuseMaps
 from dace.transformation.passes.fusion_inline import FuseStates
 from dace.transformation.passes.gpu_block_size_selection import select_gpu_device_block_size
 from dace.transformation.passes.gpu_specialization.coarsen_scatter_kernels import CoarsenScatterKernels
+from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import FissionImperfectKernels
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import gpu_specialize_offloaded
 from dace.transformation.passes.gpu_specialization.owner_axes_to_threads import OwnerAxesToThreads
 from dace.transformation.passes.gpu_specialization.promote_warp_tiles import PromoteWarpTiles
@@ -90,6 +93,7 @@ from dace.transformation.passes.specialize_small_gemms import (
 )
 from dace.transformation.passes.symbol_ssa import SymbolSSA
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
+from dace.transformation.passes.unroll_small_maps import UnrollSmallMaps
 
 #: Map the canonicalize target string to the codegen device type.
 TARGET_DEVICE = {"cpu": dtypes.DeviceType.CPU, "gpu": dtypes.DeviceType.GPU}
@@ -744,12 +748,10 @@ def specialize_before_offload(sdfg: SDFG) -> None:
     # a loop (or the whole body) over maps sharing their lane axes becomes one kernel with the loop inside.
     InterchangeLoopsIntoLaneMaps(target="gpu").apply_pass(sdfg, {})
     # Before the offload makes a map over a handful of species the kernel: the planes in its body are the kernels.
-    from dace.transformation.passes.unroll_small_maps import UnrollSmallMaps
 
     UnrollSmallMaps().apply_pass(sdfg, {})
     # Before the offload reads a map around work that leaves it beside an inner map as one row kernel (or a loop of
     # launches): one kernel per part, the inner nest collapsed
-    from dace.transformation.passes.gpu_specialization.fission_imperfect_kernels import FissionImperfectKernels
 
     FissionImperfectKernels().apply_pass(sdfg, {})
     # Before the offload makes a level map the kernel: its planes, along the contiguous axis, are the threads.
@@ -801,8 +803,6 @@ def assert_offloaded(sdfg: SDFG) -> None:
 def assert_no_nested_parallel_maps(sdfg: SDFG, device: dtypes.DeviceType) -> None:
     """Raise when a map or library node on the device's parallel schedule (``CPU_Multicore``, ``GPU_Device``) sits
     inside a map of the same schedule, across nested SDFGs: only top-level maps parallelize."""
-    from dace.transformation.helpers import get_parent_map_and_loop_scopes
-
     parallel = dtypes.ScheduleType.GPU_Device if device == dtypes.DeviceType.GPU else dtypes.ScheduleType.CPU_Multicore
     for node, state in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry):
@@ -841,7 +841,6 @@ def finalize_for_target(sdfg: SDFG, target: str = "cpu", validate: bool = False,
     """
     if target not in TARGET_DEVICE:
         raise ValueError(f"target must be one of {sorted(TARGET_DEVICE)}; got {target!r}")
-    from dace.frontend.common.einsum import CANONICAL_TENSOR_LIBRARY  # Avoid an import cycle
 
     device = TARGET_DEVICE[target]
     token = CANONICAL_TENSOR_LIBRARY.set(True)

@@ -17,6 +17,11 @@ builds an SDFG straight from the Python frontend and wants the lifts must run it
 from dace import SDFG
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
+from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
+from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
+from dace.transformation.passes.canonicalize.revert_nonreduction_wcr import RevertNonReductionWCR
+from dace.transformation.passes.loop_to_scan import collect_loops, fuse_body_states
+from dace.transformation.passes.symbol_propagation import SymbolPropagation
 
 
 @xf.explicit_cf_compatible
@@ -40,12 +45,6 @@ class LiftPreprocess(ppl.Pass):
         :returns: The number of normalization rewrites, or ``None`` if the SDFG was
                   left untouched.
         """
-        from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
-        from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
-        from dace.transformation.passes.canonicalize.revert_nonreduction_wcr import RevertNonReductionWCR
-        from dace.transformation.passes.loop_to_scan import _collect_loops, _fuse_body_states
-        from dace.transformation.passes.symbol_propagation import SymbolPropagation
-
         count = 0
         # Reductions written as WCR edges -> in-body augmented assignment, so the matchers
         # see one uniform tasklet shape (no-op if already augassign); avoids the matcher's per-call VF2.
@@ -70,6 +69,6 @@ class LiftPreprocess(ppl.Pass):
 
         # Fold adjacent content states inside a loop body: whole-SDFG ``StateFusion`` does not
         # reach into LoopRegion bodies via ``MatchPatterns``, and the matchers want one.
-        for loop, _, _ in _collect_loops(sdfg):
-            count += _fuse_body_states(loop)
+        for loop, parent, owner in collect_loops(sdfg):
+            count += fuse_body_states(loop)
         return count or None

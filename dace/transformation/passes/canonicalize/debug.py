@@ -76,7 +76,7 @@ def _random_for_dtype(dtype: dtypes.typeclass, shape: tuple[int, ...], rng: np.r
     return data.astype(np_dtype)
 
 
-def _build_random_inputs(
+def build_random_inputs(
     sdfg: SDFG, symbol_value: int, rng: np.random.Generator
 ) -> tuple[dict[str, int], dict[str, Any]]:
     """Build ``(symbol_values, data_values)`` for one run of ``sdfg``."""
@@ -107,7 +107,7 @@ def _run_capture(sdfg: SDFG, symbols: dict[str, int], arrays: dict[str, Any], ta
     return {k: v for k, v in call_args.items() if isinstance(v, np.ndarray)}
 
 
-def _compare(ref: dict[str, np.ndarray], got: dict[str, np.ndarray], rtol: float, atol: float) -> tuple[bool, float]:
+def compare(ref: dict[str, np.ndarray], got: dict[str, np.ndarray], rtol: float, atol: float) -> tuple[bool, float]:
     """Compare two output dicts arraywise."""
     max_diff = 0.0
     all_close = True
@@ -133,7 +133,7 @@ def canonicalize_with_stage_checks(
     """Canonicalize ``sdfg`` stage-by-stage, checking validity + numerical equivalence after every stage."""
     original = copy.deepcopy(sdfg)
     rng = np.random.default_rng(seed)
-    symbols, arrays = _build_random_inputs(original, symbol_value, rng)
+    symbols, arrays = build_random_inputs(original, symbol_value, rng)
 
     try:
         reference = _run_capture(original, symbols, arrays, "ref")
@@ -157,7 +157,7 @@ def canonicalize_with_stage_checks(
         if valid:
             try:
                 got = _run_capture(work, symbols, arrays, f"s{index}")
-                num_ok, max_diff = _compare(reference, got, rtol, atol)
+                num_ok, max_diff = compare(reference, got, rtol, atol)
             except Exception as e:
                 rerr = str(e).splitlines()[0]
 

@@ -22,13 +22,18 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.buffer_expansion import (
+    BufferExpansion,
+    expand_iteration_private,
+    iteration_private_buffers,
+)
 from dace.transformation.passes.canonicalize.distribute_producer_consumer import (
-    _forward_flow_groups,
-    _interstate_reads,
-    _rw_subsets,
+    forward_flow_groups,
+    interstate_reads,
+    rw_subsets,
 )
 from dace.transformation.passes.canonicalize.sift_statements_into_perfect_nest import sift_imperfect_nests
-from dace.transformation.passes.loop_fission import LoopFission, _linear_blocks
+from dace.transformation.passes.loop_fission import LoopFission, linear_blocks
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
@@ -106,7 +111,7 @@ def level_parallel(blocks: list[ControlFlowBlock], loop_var: str | None, arrays:
     writes: dict[str, frozenset[int]] = {}
     reads: dict[str, frozenset[int]] = {}
     for block in blocks:
-        block_writes, block_reads = _rw_subsets(block, loop_var)
+        block_writes, block_reads = rw_subsets(block, loop_var)
         for name, axes in block_writes.items():
             writes[name] = writes[name] & axes if name in writes else axes
         for name, axes in block_reads.items():
@@ -138,7 +143,7 @@ def separates_ordered_side_effects(groups: list[list[ControlFlowBlock]]) -> bool
 def distribute_loops(
     sdfg: SDFG,
     diagnostics: list[tuple[str, int, int]] | None = None,
-    grouping: Callable[[LoopRegion], list[list[ControlFlowBlock]] | None] = _forward_flow_groups,
+    grouping: Callable[[LoopRegion], list[list[ControlFlowBlock]] | None] = forward_flow_groups,
 ) -> int:
     """Distribute every loop of ``sdfg`` whose body splits into more than one dependence component.
 
@@ -175,8 +180,8 @@ def distribute_loops(
 def groups_with_expansion(
     loop: LoopRegion, tried: "weakref.WeakSet[LoopRegion]"
 ) -> list[list[ControlFlowBlock]] | None:
-    """:func:`_forward_flow_groups`, falling back once per loop to :func:`split_after_expansion`."""
-    groups = _forward_flow_groups(loop)
+    """:func:`forward_flow_groups`, falling back once per loop to :func:`split_after_expansion`."""
+    groups = forward_flow_groups(loop)
     if groups is not None or loop in tried:
         return groups
     tried.add(loop)
@@ -184,10 +189,10 @@ def groups_with_expansion(
 
 
 def accessed_names(block: ControlFlowBlock) -> tuple[set[str], set[str]]:
-    """The containers ``block`` writes and reads, control flow included: the names of :func:`_rw_subsets` without
+    """The containers ``block`` writes and reads, control flow included: the names of :func:`rw_subsets` without
     judging a subset, for the question asked of every loop."""
     writes: set[str] = set()
-    reads = set(_interstate_reads(block))
+    reads = set(interstate_reads(block))
     for state in [block] if isinstance(block, SDFGState) else block.states():
         for node in state.data_nodes():
             written = is_written(state, node)
@@ -200,13 +205,7 @@ def accessed_names(block: ControlFlowBlock) -> tuple[set[str], set[str]]:
 
 def split_after_expansion(loop: LoopRegion) -> list[list[ControlFlowBlock]] | None:
     """The distribution groups of a sequential ``loop`` once the transients its blocks share get one slot each."""
-    from dace.transformation.passes.buffer_expansion import (
-        BufferExpansion,
-        expand_iteration_private,
-        iteration_private_buffers,
-    )
-
-    order = _linear_blocks(loop, allow_assignments=True) if loop.loop_variable else None
+    order = linear_blocks(loop, allow_assignments=True) if loop.loop_variable else None
     if order is None or len(order) < 2:
         return None
     sdfg = loop.sdfg
@@ -228,7 +227,7 @@ def split_after_expansion(loop: LoopRegion) -> list[list[ControlFlowBlock]] | No
     if found is None:
         return None
     buffers, slot = found
-    groups = _forward_flow_groups(loop, allow_assignments=True, expanded=dict.fromkeys(buffers, slot))
+    groups = forward_flow_groups(loop, allow_assignments=True, expanded=dict.fromkeys(buffers, slot))
     # The expansion is for a producer with work (CSR's row sum) to run ahead of its consumer.
     if groups is None or not any(holds_iteration(block) for block in groups[0]):
         return None
@@ -236,7 +235,7 @@ def split_after_expansion(loop: LoopRegion) -> list[list[ControlFlowBlock]] | No
     groups_of: dict[str, set[int]] = {}
     for index, group in enumerate(groups):
         for block in group:
-            writes, reads = _rw_subsets(block, loop.loop_variable)
+            writes, reads = rw_subsets(block, loop.loop_variable)
             for name in (*writes, *reads):
                 groups_of.setdefault(name, set()).add(index)
     expand_iteration_private(sdfg, loop, [name for name in buffers if len(groups_of.get(name, ())) >= 2])

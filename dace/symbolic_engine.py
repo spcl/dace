@@ -436,9 +436,9 @@ if _BACKEND_NAME == "idxalg":
             ow, iw = _int_width(outer), _int_width(inner)
             if ow is not None and iw is not None and ow[0] == iw[0] and ow[1] >= iw[1]:
                 return _from_idx(e.args[0])
-            from dace.symbolic import _CAST_CLASSES
+            from dace.symbolic import CAST_CLASSES
 
-            cast_cls = _CAST_CLASSES.get(outer)
+            cast_cls = CAST_CLASSES.get(outer)
             arg = _from_idx(e.args[0])
             return cast_cls(arg) if cast_cls is not None else backend.Function(outer)(arg)
         if name == "Mul" and _idx._CTX.kind(e._e) == "Div":

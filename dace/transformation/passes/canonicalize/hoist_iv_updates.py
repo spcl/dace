@@ -13,7 +13,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.split_statements import value_edges
-from dace.transformation.passes.loop_to_reduce import _chase_forward_to_accum, _one_elem, _uses
+from dace.transformation.passes.loop_to_reduce import chase_forward_to_accum, constant_element_count, subset_uses_symbol
 
 
 def _is_iv_eligible_tasklet(tasklet: nodes.Tasklet, state: SDFGState, loop: LoopRegion, sdfg: SDFG) -> bool:
@@ -53,14 +53,14 @@ def _is_iv_eligible_tasklet(tasklet: nodes.Tasklet, state: SDFGState, loop: Loop
         return False
 
     write_subset = write_edge.data.subset
-    if _one_elem(write_subset, sdfg.facts()) != 1:
+    if constant_element_count(write_subset, sdfg.facts()) != 1:
         return False
     loop_var_sym = symbolic.pystr_to_symbolic(loop.loop_variable)
-    if _uses(write_subset, loop_var_sym):
+    if subset_uses_symbol(write_subset, loop_var_sym):
         return False
 
-    final_accum, final_subset, _ = _chase_forward_to_accum(state, sdfg, write_edge.dst, write_subset, sdfg.facts())
-    if final_accum not in sdfg.arrays or _uses(final_subset, loop_var_sym):
+    final_accum, final_subset, walked = chase_forward_to_accum(state, sdfg, write_edge.dst, write_subset, sdfg.facts())
+    if final_accum not in sdfg.arrays or subset_uses_symbol(final_subset, loop_var_sym):
         return False
 
     src = in_edge.src

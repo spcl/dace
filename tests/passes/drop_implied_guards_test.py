@@ -6,8 +6,7 @@ import pytest
 
 import dace
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize import canonicalize
-from dace.transformation.passes.canonicalize.pipeline import stage_labels
+from dace.transformation.passes.canonicalize.pipeline import canonicalize, stage_labels
 from dace.transformation.passes.drop_implied_guards import DropImpliedGuards, implied_guards
 
 K, N = dace.symbol("K"), dace.symbol("N")

@@ -8,8 +8,8 @@ import pytest
 
 import dace
 from dace.codegen.cpf import render
-from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.codegen.cpf.conftest import assert_standalone_units, build_standalone, call_standalone, render_gpu
 
 N = dace.symbol("N")

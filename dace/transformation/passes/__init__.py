@@ -1,3 +1,4 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 from .analysis import StateReachability, AccessSets, FindAccessStates
 from .array_elimination import ArrayElimination
 from .consolidate_edges import ConsolidateEdges
@@ -28,7 +29,3 @@ from .outline_top_level_nests import OutlineTopLevelNests, outline_top_level_nes
 from .outline_to_external_calls import OutlineToExternalCalls, outline_to_external_calls
 from .eliminate_branches import EliminateBranches
 from .util import available_passes
-from .canonicalize import CanonicalizationPipeline, canonicalize
-from .break_anti_dependence import BreakAntiDependence
-from .parallelization_prep import BestEffortLoopPeeling, ModuloBandSplit, ShortLoopUnroll
-from .parallelize import ParallelizePipeline, parallelize

@@ -48,7 +48,7 @@ from dace.transformation import dataflow as dftrans
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.interstate.loop_fusion import LoopFusion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.loop_fission import _single_compute_state
+from dace.transformation.passes.loop_fission import single_compute_state
 
 from .map_fusion_hazard_test import (
     N,
@@ -244,7 +244,7 @@ def test_unknown_boundary_subset_must_not_erase_the_access_sets_loop_form():
     loops = loop_regions(sdfg)
     first = next(loop for loop in loops if "m1" in loop.label)
     second = next(loop for loop in loops if "m2" in loop.label)
-    body1 = _single_compute_state(first)
+    body1 = single_compute_state(first)
 
     # Blank the write-to-A edge's subset in body1, exactly as an uninitialised Memlet would present it.
     blanked = next(
@@ -255,7 +255,7 @@ def test_unknown_boundary_subset_must_not_erase_the_access_sets_loop_form():
     reads, writes = LoopFusion._accesses(body1)
     assert writes.get("A"), "an unknown subset erased the write set instead of being reported as unknown"
 
-    body2 = _single_compute_state(second)
+    body2 = single_compute_state(second)
     instance = LoopFusion()
     assert instance._fusion_legal(first, second, (reads, writes), LoopFusion._accesses(body2)) is False, (
         "an unresolvable write subset must refuse fusion (fail closed), not silently allow it"
@@ -484,7 +484,7 @@ def test_reduction_independent_of_the_second_loop_is_refused_by_a_doall_guard():
 
 # shape-gate relaxation: a ConditionalBlock / multi-state body is judged on legality, not shape
 #
-# `LoopFusion.can_be_applied` used to gate on `_single_compute_state` (`loop_fission.py`): any body that
+# `LoopFusion.can_be_applied` used to gate on `single_compute_state` (`loop_fission.py`): any body that
 # was not "one plain SDFGState, optionally with empty companion states" was refused outright, before
 # `_fusion_legal` ever ran. Two real corpus shapes never even reached the legality kernel because of this:
 # npbench `mandelbrot2`'s per-pixel masked update body (`[empty bridge state, ConditionalBlock]`) and
@@ -534,7 +534,7 @@ def _masked_running_count_loop(sdfg: dace.SDFG, label: str, mask_name: str, acc_
 def build_conditional_running_count_pair() -> dace.SDFG:
     """Two adjacent same-range loops, each `_masked_running_count_loop`, writing INDEPENDENT outputs `B`
     / `C` from the SAME mask `M` -- no array is touched by both bodies, so `_fusion_legal` has nothing to
-    refuse once it is reached. `_single_compute_state` (the OLD gate) returns `None` for both bodies (a
+    refuse once it is reached. `single_compute_state` (the OLD gate) returns `None` for both bodies (a
     `ConditionalBlock` is not an `SDFGState`), so this fixture is the direct witness of the shape relaxation.
     """
     sdfg = dace.SDFG(unique_name("conditional_running_count_pair"))
@@ -577,13 +577,13 @@ def run_mc(sdfg: dace.SDFG) -> dict:
 def test_conditional_block_body_is_accepted_once_the_shape_gate_is_relaxed():
     """The mandelbrot2-shaped body (`ConditionalBlock` + index-defining bridge) must no longer be refused
     just for not being a plain `SDFGState` -- with no cross-loop dependence, fusion is now ACCEPTED.
-    First proves the OLD gate (`_single_compute_state`) would have refused this shape outright, then
+    First proves the OLD gate (`single_compute_state`) would have refused this shape outright, then
     proves the current code accepts and fuses it without changing the numbers.
     """
     sdfg = build_conditional_running_count_pair()
     first = next(loop for loop in loop_regions(sdfg) if loop.label == "loop1")
     second = next(loop for loop in loop_regions(sdfg) if loop.label == "loop2")
-    assert _single_compute_state(first) is None and _single_compute_state(second) is None, (
+    assert single_compute_state(first) is None and single_compute_state(second) is None, (
         "fixture must actually exercise the OLD gate's blind spot (a ConditionalBlock body)"
     )
 
