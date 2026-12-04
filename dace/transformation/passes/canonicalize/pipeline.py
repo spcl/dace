@@ -9,6 +9,7 @@ from dace import SDFG, data, properties, symbolic
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import ControlFlowRegion, SDFGState
+from dace.sdfg.utils import specialize_scalars, specialize_symbols
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -1492,8 +1493,6 @@ class CanonicalizationPipeline(ppl.Pass):
         # Specialize chosen symbols to constants first (e.g. ``nclv = 5``), so the otherwise-symbolic species-loop trip
         # counts become concrete and unroll.
         if self._specialize_constants:
-            from dace.sdfg.utils import specialize_scalars, specialize_symbols
-
             # A scalar argument (a run-time flag such as CloudSC's ``yrecldp_nssopt``) is data, not a
             # symbol, so it folds through ``specialize_scalars``; the argument stays in the signature.
             scalars = {

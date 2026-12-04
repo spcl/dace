@@ -53,6 +53,7 @@ from typing import Any
 
 from dace import properties
 from dace.sdfg import SDFG
+from dace.sdfg.utils import specialize_symbols
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
@@ -158,8 +159,6 @@ class ParallelizePipeline(ppl.Pass):
                   makes the first stage applicable, not a stage in its own right.
         """
         if self._specialize_constants:
-            from dace.sdfg.utils import specialize_symbols
-
             specialize_symbols(sdfg, self._specialize_constants)
         stages = self._stages()
         for stage in stages:

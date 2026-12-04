@@ -51,7 +51,7 @@ import dace
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.frontend.python import astutils
-from dace.libraries.sort.nodes._helpers import is_integer_dtype
+from dace.libraries.sort.nodes.helpers import is_integer_dtype
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil

@@ -25,6 +25,7 @@ from dace.libraries.standard.helper import (
     exact_element_count,
     transfer_runs_on_one_core,
 )
+from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.scope import devicelevel_block_size, is_devicelevel_gpu, is_in_scope
 
 if TYPE_CHECKING:
@@ -444,8 +445,6 @@ def _make_mapped_tasklet_expansion(
 
     code = copy_assignment_code(inp, out, inner_in, inner_out)
     if lanes:
-        from dace.sdfg.propagation import propagate_memlets_state
-
         innermost = list(map_rng)[-1]
         begin, end, _ = map_rng[innermost]
         map_rng[innermost] = (begin + symbolic.symbol("__lane"), end, lanes)

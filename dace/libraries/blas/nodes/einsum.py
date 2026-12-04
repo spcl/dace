@@ -12,6 +12,7 @@ from dace import SDFG, Memlet, SDFGState, dtypes, library, nodes, properties, sy
 from dace import transformation as xf
 from dace.frontend.common import einsum
 from dace.libraries.blas import block
+from dace.libraries.blas.nodes.dot import Dot
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.sdfg.scope import is_devicelevel_gpu
 
@@ -170,8 +171,6 @@ class SpecializeEinsum(xf.ExpandTransformation):
         # illegal for a strided operand -> DGEMM no-ops, silently dropping the contraction).
         # ``out = alpha * dot(x, y) + beta * out_prior``.
         if _is_dot_einsum(node.einsum_str, len(inputs)) and _flatten_dot_operands(sdfg, sorted(inputs)):
-            from dace.libraries.blas.nodes.dot import Dot
-
             x_conn, y_conn = sorted(inputs)
             dtype = sdfg.arrays[output].dtype
             sdfg.add_scalar("__dot_res", dtype, transient=True, storage=sdfg.arrays[output].storage)

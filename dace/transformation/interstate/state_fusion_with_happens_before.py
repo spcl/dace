@@ -7,6 +7,7 @@ from dace import data as dt
 from dace import graphlib as nx
 from dace import memlet, properties, sdfg, subsets, symbolic
 from dace.config import Config
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowRegion, SDFGState, SymbolResolver, is_read, is_written
@@ -1218,8 +1219,6 @@ class StateFusionExtended(StateFusion):
                         # entry beside a library node: a seeded ``s = 5; s += a[i, :]`` body stayed nested)
                         targets = [i]
                         if i is not node and isinstance(i, nodes.AccessNode):
-                            from dace.libraries.standard.nodes.reduce import Reduce
-
                             reduces = [
                                 e.dst
                                 for e in second_state.out_edges(i)

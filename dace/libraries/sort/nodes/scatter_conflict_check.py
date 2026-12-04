@@ -32,6 +32,7 @@ its size):
 import dace
 from dace import dtypes, library, nodes, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
+from dace.libraries.sort.environments.cub import DetectScratch
 from dace.libraries.standard.helper import schedule_dispatch, single_core_expansion
 from dace.libraries.standard.pure_components import chain, counted_loop, element, operand_array, tasklet_state
 from dace.memlet import Memlet
@@ -39,7 +40,7 @@ from dace.optionals import required
 from dace.transformation.auto.auto_optimize import libnode_is_sequential
 from dace.transformation.transformation import ExpandTransformation
 
-from . import _helpers
+from . import helpers
 
 INPUT_CONNECTOR_NAME = "_idx_in"
 OUTPUT_CONNECTOR_NAME = "_count_out"
@@ -70,7 +71,7 @@ def _validate(node: "ScatterConflictCheck", state: dace.SDFGState, sdfg: dace.SD
         )
     in_desc = sdfg.arrays[required(in_edges[0].data.data)]
     out_desc = sdfg.arrays[required(out_edges[0].data.data)]
-    if not isinstance(in_desc, dace.data.Array) or not _helpers.is_integer_dtype(in_desc.dtype):
+    if not isinstance(in_desc, dace.data.Array) or not helpers.is_integer_dtype(in_desc.dtype):
         raise ValueError(f"ScatterConflictCheck input must be an integer Array; got {in_desc}.")
     if out_desc.dtype != dtypes.int64:
         raise ValueError(f"ScatterConflictCheck output must be int64; got {out_desc.dtype}.")
@@ -260,8 +261,6 @@ class ExpandCUDA(ExpandTransformation):
     @staticmethod
     def expansion(node: "ScatterConflictCheck", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
         if not ExpandCUDA.environments:
-            from dace.libraries.sort.environments.cub import DetectScratch
-
             ExpandCUDA.environments = [DetectScratch]
         in_desc, _in, _out, owner_desc = _validate(node, state, sdfg)
         n, ct = _length(node, state), in_desc.dtype.ctype

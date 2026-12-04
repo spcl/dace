@@ -354,8 +354,6 @@ def is_short_loop(loop, cache: dict[int, bool] | None = None) -> bool:
     if start is None or end is None or stride is None:
         verdict = False
     else:
-        from dace.sdfg.state import SymbolResolver  # dace.sdfg.state imports the libraries
-
         facts = SymbolResolver().facts_at(loop)
         stride = symbolic.simplify(stride, facts)
         if (

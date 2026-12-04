@@ -28,6 +28,7 @@ import re
 import dace
 from dace import SDFG, dtypes, library, symbolic
 from dace.libraries.standard import block_reduce
+from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.libraries.standard.helper import collapse_to_elements, schedule_dispatch
 from dace.libraries.standard.pure_components import chain, counted_loop, tasklet_state
 from dace.memlet import Memlet
@@ -731,8 +732,6 @@ class ExpandCUDA(ExpandTransformation):
 def block_chunks(node: "StateScan") -> int | None:
     """How many chunks one block of :data:`BLOCK_COLLECTIVE_THREADS` lanes scans in: one lane per chunk and start
     state (FINITE), or one per chunk (GF2-affine); ``None`` for a FINITE scan whose state count is not a literal."""
-    from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
-
     if node.kind is StateScanKind.GF2_AFFINE:
         return BLOCK_COLLECTIVE_THREADS
     count = symbolic.pystr_to_symbolic(node.count)

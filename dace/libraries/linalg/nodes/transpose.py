@@ -12,6 +12,7 @@ from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers
 from dace.libraries.blas import environments as blas_environments
 from dace.libraries.blas.environments import openblas
+from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
@@ -218,8 +219,6 @@ class ExpandTransposeHPTT(ExpandTransformation):
 
     @classmethod
     def expansion(cls, node, state, sdfg):
-        from dace.libraries.linalg.nodes.ttranspose import TensorTranspose  # Avoid import loop
-
         node.validate(sdfg, state)
         in_types = {sdfg.arrays[e.data.data].dtype for e in blas_helpers.data_in_edges(node, state)}
         out_types = {sdfg.arrays[e.data.data].dtype for e in blas_helpers.data_out_edges(node, state)}

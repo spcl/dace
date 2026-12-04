@@ -4,6 +4,7 @@ them so adjacent lanes write adjacent elements, and a barrier publishes the fill
 
 import dace
 from dace import library
+from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.libraries.standard.nodes.fill.common import VALUE_CONNECTOR_NAME, make_fill_skeleton, python_literal
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.sdfg.propagation import propagate_memlets_state
@@ -17,8 +18,6 @@ class ExpandCUDABlock(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "FillLibraryNode", parent_state: dace.SDFGState, parent_sdfg: dace.SDFG) -> dace.SDFG:
-        from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
-
         sdfg, state, out_name, out, map_lengths = make_fill_skeleton(node, parent_state)
         lanes, lanes_exit = state.add_map(
             f"{node.label}_lanes", {"__lane": f"0:{BLOCK_COLLECTIVE_THREADS}"}, dace.ScheduleType.GPU_ThreadBlock

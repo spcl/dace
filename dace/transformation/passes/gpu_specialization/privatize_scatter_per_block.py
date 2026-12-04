@@ -25,6 +25,7 @@ from dace.frontend import operations
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.gpu_grid_stride_tiling import GPUGridStridedTiling
 from dace.transformation.passes.gpu_specialization.coarsen_scatter_kernels import COVERAGE
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import (
     as_int,
@@ -112,8 +113,6 @@ class PrivatizeScatterPerBlock(ppl.Pass):
         if not targets:
             return 0
         if not strided:
-            from dace.transformation.dataflow.gpu_grid_stride_tiling import GPUGridStridedTiling
-
             where = {"outer_map_entry": entry, "inner_map_entry": lanes}
             options = {"max_grid_dim": blocks, "block_dim": threads}
             if not GPUGridStridedTiling.can_be_applied_to(state.sdfg, options=options, **where):

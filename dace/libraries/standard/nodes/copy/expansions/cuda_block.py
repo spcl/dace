@@ -2,6 +2,7 @@
 """Block-collective copy inside a GPU kernel: the block's lanes split the elements, adjacent lanes adjacent elements."""
 
 from dace import library
+from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.libraries.standard.nodes.copy.common import _make_mapped_tasklet_expansion
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.transformation.transformation import ExpandTransformation
@@ -16,8 +17,6 @@ class ExpandCUDABlock(ExpandTransformation):
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):
-        from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
-
         return _make_mapped_tasklet_expansion(
             node, parent_state, allow_cross_storage=True, lanes=BLOCK_COLLECTIVE_THREADS
         )

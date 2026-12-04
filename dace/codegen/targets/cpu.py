@@ -27,6 +27,7 @@ from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator, make_absolute
 from dace.codegen.targets import cpp
 from dace.frontend import operations
+from dace.libraries.standard.environments.mimalloc import MiMalloc
 from dace.ordered import OrderedSet
 from dace.sdfg import (
     SDFG,
@@ -3166,9 +3167,6 @@ class CPUCodeGen(TargetCodeGenerator):
     ) -> str:
         """C++ statement allocating a CPU heap array into ``alloc_name``, a pointer name or a declarator."""
         if nodedesc is not None and use_aligned_operator_new(nodedesc):
-            # Avoid import loop
-            from dace.libraries.standard.environments.mimalloc import MiMalloc
-
             if MiMalloc.enabled():
                 self._dispatcher.used_environments.add(MiMalloc.full_class_path())
             return f"{alloc_name} = dace::aligned_new_array<{ctype}>({arrsize}, {aligned_new_value(nodedesc)});\n"

@@ -32,7 +32,7 @@ from dace.optionals import required
 from dace.sdfg.narrowing import as_expr
 from dace.transformation.transformation import ExpandTransformation
 
-from . import _helpers  # local helper functions kept out of this file for readability
+from . import helpers  # local helper functions kept out of this file for readability
 
 # Connector names exposed for library-node builders.
 INPUT_CONNECTOR_NAME = "_keys_in"
@@ -67,7 +67,7 @@ def _validate_inputs_and_outputs(
         )
     if in_desc.dtype != out_desc.dtype:
         raise ValueError(f"IntegerSort input/output dtype mismatch: {in_desc.dtype} vs {out_desc.dtype}.")
-    if not _helpers.is_integer_dtype(in_desc.dtype):
+    if not helpers.is_integer_dtype(in_desc.dtype):
         raise ValueError(f"IntegerSort requires an integer dtype; got {in_desc.dtype}.")
     return in_desc, out_desc, in_name, out_name
 

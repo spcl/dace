@@ -51,6 +51,8 @@ import os
 
 import sympy as backend
 
+from dace import dtypes as dt
+
 _BACKEND_NAME = os.environ.get("DACE_SYMBOLIC_BACKEND", "sympy").lower()
 
 # The single point of backend selection.
@@ -319,8 +321,6 @@ if _BACKEND_NAME == "idxalg":
         string rather than defaulting to int32 -- a silent default there previously mapped every
         missing width (float16, complex128, ...) to a 32-bit integer typeclass."""
         if not _IDX_DTYPE_MAP:
-            from dace import dtypes as dt
-
             _IDX_DTYPE_MAP.update(
                 {
                     "int8": dt.int8,

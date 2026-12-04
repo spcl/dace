@@ -51,6 +51,8 @@ from collections.abc import Callable
 import dace
 from dace import cpf_lowering, library, properties, symbolic
 from dace.codegen.common import global_code_id
+from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS as BLOCK_LANES
+from dace.libraries.standard.block_reduce import add_block_lane_map, block_allreduce_code
 from dace.libraries.standard.helper import schedule_dispatch, single_core_expansion
 from dace.libraries.standard.pure_components import chain, counted_loop, element, operand_array, tasklet_state
 from dace.memlet import Memlet
@@ -377,14 +379,6 @@ class ExpandArgReduceCUDABlock(ExpandTransformation):
 
     @staticmethod
     def expansion(node: "ArgReduce", parent_state: dace.SDFGState, parent_sdfg: dace.SDFG) -> dace.SDFG:
-        from dace.libraries.standard.block_reduce import (
-            BLOCK_COLLECTIVE_THREADS as BLOCK_LANES,
-        )
-        from dace.libraries.standard.block_reduce import (
-            add_block_lane_map,
-            block_allreduce_code,
-        )
-
         if not ExpandArgReduceCUDABlock.environments:
             from dace.libraries.sort.environments.cub import BlockCollectives
 

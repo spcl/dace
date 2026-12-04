@@ -71,6 +71,7 @@ from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_basic, as_expr, as_loop, as_state, free_symbols
+from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import (
     ConditionalBlock,
@@ -662,7 +663,6 @@ class LoopToScan(ppl.Pass):
             # them to the actual ``[scan_axis, *non_scan]`` ranges so
             # downstream consumers (RedundantArrayCopying, codegen) see the
             # tight subset rather than the conservative one.
-            from dace.sdfg.propagation import propagate_memlets_sdfg
 
             propagate_memlets_sdfg(sdfg)
         return count or None

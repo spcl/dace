@@ -4,6 +4,7 @@
 from typing import TYPE_CHECKING
 
 import dace
+from dace.libraries.standard.block_reduce import in_kernel_block_implementation, release_kernel_block_size
 from dace.libraries.standard.helper import host_storages, is_parallel_cpu_transfer_size, transfer_runs_on_one_core
 from dace.libraries.standard.nodes.fill.common import byte_pattern
 from dace.sdfg.scope import is_devicelevel_gpu
@@ -34,7 +35,6 @@ def select_fill_implementation(node: "FillLibraryNode", parent_state: dace.SDFGS
     if is_devicelevel_gpu(parent_state.sdfg, parent_state, node):
         if out_subset.num_elements_exact() == 1:
             return "tasklet"
-        from dace.libraries.standard.block_reduce import in_kernel_block_implementation, release_kernel_block_size
 
         # Lanes split the elements only of data the block shares, not of a thread's own copy
         shared = not out.transient or out.storage == dace.dtypes.StorageType.GPU_Shared

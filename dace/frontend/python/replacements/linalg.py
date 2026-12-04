@@ -17,6 +17,8 @@ import warnings
 
 import numpy as np
 import sympy
+from dace.frontend.python.replacements.operators import result_type
+from dace.frontend.python.replacements.ufunc import implement_ufunc_outer, implement_ufunc
 
 
 def check_batched_matmul_support(visitor: ProgramVisitor, shape_a: Sequence, shape_b: Sequence) -> None:
@@ -689,7 +691,6 @@ def outer(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, op_a: str, op_b: str
     of nested maps around an elementwise product, so this is the flattening plus a delegation.
     """
     from dace.frontend.python.replacements.array_manipulation import flat  # Avoid import loop
-    from dace.frontend.python.replacements.ufunc import implement_ufunc_outer  # Avoid import loop
 
     if out is not None:
         raise ValueError("numpy.outer(out=...) is not supported; assign the result instead")
@@ -712,16 +713,12 @@ def inner(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, op_a: str, op_b: str
     of ``b``; the two agree only when ``b`` is 1-D. The result keeps ``a``'s leading modes followed
     by ``b``'s, which is what the einsum subscripts below spell out.
     """
-    from dace.frontend.python.replacements.operators import result_type  # Avoid import loop
-
     for op in (op_a, op_b):
         if not isinstance(op, str) or op not in sdfg.arrays:
             raise ValueError(f'Operand "{op}" of numpy.inner is not an SDFG array')
     desc_a, desc_b = sdfg.arrays[op_a], sdfg.arrays[op_b]
 
     if isinstance(desc_a, data.Scalar) or isinstance(desc_b, data.Scalar):
-        from dace.frontend.python.replacements.ufunc import implement_ufunc  # Avoid import loop
-
         return implement_ufunc(pv, ast.Call(), sdfg, state, "multiply", [op_a, op_b])[0]
 
     rank_a, rank_b = len(desc_a.shape), len(desc_b.shape)
@@ -747,7 +744,6 @@ def kron(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, op_a: str, op_b: str)
     reshape (which keeps every existing mode, unlike a squeeze).
     """
     from dace.frontend.python.replacements.array_manipulation import reshape  # Avoid import loop
-    from dace.frontend.python.replacements.operators import result_type  # Avoid import loop
 
     for op in (op_a, op_b):
         if not isinstance(op, str) or op not in sdfg.arrays:
@@ -812,7 +808,6 @@ def cross(
     two of them yield the single ``z`` component and therefore an output with NO trailing mode --
     that mode is INDEXED away, which is why it disappears where a length-1 slice would have stayed.
     """
-    from dace.frontend.python.replacements.operators import result_type  # Avoid import loop
     from dace.frontend.python.replacements.ufunc import _broadcast  # Avoid import loop
 
     for op in (op_a, op_b):

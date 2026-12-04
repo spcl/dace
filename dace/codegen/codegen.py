@@ -11,7 +11,7 @@ from dace.codegen.codeobject import CodeObject
 from dace.codegen.common import warn_if_cxx_miscompiles_inline_selects
 from dace.codegen.instrumentation import InstrumentationProvider
 from dace.codegen.python.dialects.cuda_tile_cpp import check_tile_toolchain, expand_outside_tile_kernels, tile_kernels
-from dace.codegen.targets import framecode
+from dace.codegen.targets import experimental_cpu, framecode
 from dace.codegen.targets.cpu import same_constant
 from dace.config import Config
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
@@ -20,22 +20,34 @@ from dace.sdfg.infer_types import mapped_symbol_types, same_scalar_kind
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.fuse_identical_connectors import FuseIdenticalConnectors
 from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
-from dace.transformation.pass_pipeline import FixedPointPipeline
+from dace.transformation.pass_pipeline import FixedPointPipeline, Pipeline
 from dace.transformation.passes import pattern_matching
 from dace.transformation.passes.analysis.scopes import ScopedSymbolResolver
+from dace.transformation.passes.canonicalize_nested_index_names import CanonicalizeNestedIndexNames
 from dace.transformation.passes.equalize_symbol_dtypes import equalize
+from dace.transformation.passes.gpu_shared_memory import PrivatizeKernelSharedMemory
+from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import InferDefaultSchedulesAndStorages
+from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
 from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
+from dace.transformation.passes.insert_memory_engine_bulk_copies import InsertMemoryEngineBulkCopies
+from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
 from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
 from dace.transformation.passes.mark_simd_maps import MarkSIMDMaps
+from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
 from dace.transformation.passes.multiple_buffering import LowerMultipleBuffering
+from dace.transformation.passes.promote_constant_transients import PromoteConstantTransients
 from dace.transformation.passes.region_boundary_states import RegionBoundaryStates
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
+from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.passes.split_branch_transients import SplitBranchTransients
+from dace.transformation.passes.unique_names import UniqueNames
 
 
 def generate_headers(sdfg: SDFG, frame: framecode.DaCeCodeGenerator) -> str:
@@ -333,8 +345,6 @@ def lower_implicit_copies(sdfg: SDFG) -> None:
 
     expand_outside_tile_kernels(sdfg, predicate=lambda n: isinstance(n, CopyLibraryNode))
     if cpf_lowering.standalone():
-        from dace.transformation.dataflow.fuse_identical_connectors import FuseIdenticalConnectors
-
         # A self-copy (q[5, :] -> q[0, :]) expands into a nest binding q twice; CPF renders one argument.
         sdfg.apply_transformations_repeated([FuseIdenticalConnectors], validate=False)
     infer_types.infer_connector_types(sdfg)
@@ -471,9 +481,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     if config.Config.get("compiler", "cuda", "implementation") == "experimental" and config.Config.get_bool(
         "compiler", "cuda", "memory_engine_copies"
     ):
-        from dace.transformation import pass_pipeline as ppl
-        from dace.transformation.passes.insert_memory_engine_bulk_copies import InsertMemoryEngineBulkCopies
-
         ppl.Pipeline([InsertMemoryEngineBulkCopies()]).apply_pass(sdfg, {})
         infer_types.infer_connector_types(sdfg)
 
@@ -500,8 +507,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         tile_kernel.map.gpu_block_size = [1, 1, 1]
     expand_outside_tile_kernels(sdfg)
     if kernels:
-        from dace.transformation.passes.unique_names import UniqueNames
-
         # A tile kernel is one C++ function, whose nested SDFGs share its names as the Python backend's do
         UniqueNames().apply_pass(sdfg, {})
     equalize(sdfg)
@@ -516,12 +521,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     # Readable generator: inlines nested SDFGs, promotes constants and inlines tasklet connectors
     if common.readable_cpu():
-        from dace.transformation.pass_pipeline import Pipeline
-        from dace.transformation.passes.canonicalize_nested_index_names import CanonicalizeNestedIndexNames
-        from dace.transformation.passes.gpu_shared_memory import PrivatizeKernelSharedMemory
-        from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
-        from dace.transformation.passes.promote_constant_transients import PromoteConstantTransients
-
         # No inlining when an access node carries data instrumentation; validated once at the end of this branch
         if not any(
             isinstance(node, dace.nodes.AccessNode)
@@ -537,11 +536,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         infer_types.infer_connector_types(sdfg)
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
         # Single-value transients become Scalars before the copy lowering; GPU kernel outputs stay arrays
-        from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import (
-            InferDefaultSchedulesAndStorages,
-        )
-        from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
-        from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 
         ConvertLengthOneArraysToScalars(skip_gpu_outputs=True).apply_pass(sdfg, {})
         promote_gpu_scalars = PromoteScalarOutputsToArrays()
@@ -556,8 +550,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         # The CUDA preprocess lifts in-kernel arrays too, but after the inlining below froze their accesses
         # into tasklet code, so the readable path lifts them first.
         if sdfg_uses_gpu(sdfg):
-            from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
-
             move_arrays = MoveArrayOutOfKernel()
             move_arrays.raise_on_unsupported = False
             if move_arrays.apply_pass(sdfg, {}) is not None:
@@ -602,8 +594,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
             default_target = k
     # The readable generator is not a registered target and overrides any registered 'cpu' target
     if common.readable_cpu():
-        from dace.codegen.targets import experimental_cpu
-
         default_target = experimental_cpu.ExperimentalCPUCodeGen
     targets = {"cpu": default_target(frame, sdfg)}
 

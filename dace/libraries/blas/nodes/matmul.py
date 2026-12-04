@@ -6,7 +6,8 @@ from typing import Any
 
 import dace
 from dace import properties, symbolic
-from dace.libraries.blas.blas_helpers import matrix_view, stepped_strides
+from dace.libraries.blas.blas_helpers import get_gemm_opts, matrix_view, packed_unit_extent, stepped_strides
+from dace.libraries.blas.nodes.dot import Dot
 from dace.ordered import OrderedSet
 
 
@@ -207,7 +208,6 @@ def _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, 
     """Get option map for GEMM code generation (with column-major order)."""
     # Avoid import loops
     from dace.codegen.common import sym2cpp
-    from dace.libraries.blas.blas_helpers import get_gemm_opts, packed_unit_extent
     from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
 
     if not isinstance(node, BatchedMatMul):
@@ -297,7 +297,6 @@ def specialization(a, b, c) -> str | None:
 def specialized_type(node, state, sdfg) -> type | None:
     """The library node class :class:`SpecializeMatMul` lowers ``node`` to."""
     from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
-    from dace.libraries.blas.nodes.dot import Dot
     from dace.libraries.blas.nodes.gemm import Gemm
     from dace.libraries.blas.nodes.gemv import Gemv
 

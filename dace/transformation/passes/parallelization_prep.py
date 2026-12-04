@@ -33,6 +33,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.narrowing import as_basic, as_expr, config_int
+from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.sdfg import InterstateEdge, forget_all_facts, memoize_facts
 from dace.sdfg.state import (
     BreakBlock,
@@ -485,7 +486,6 @@ class ShortLoopUnroll(ppl.Pass):
                 _local_state_fusion(sdfg, region)
         if unrolled:
             # Propagate once, at the end of the pass (not per-apply).
-            from dace.sdfg.propagation import propagate_memlets_sdfg
 
             propagate_memlets_sdfg(sdfg)
             return unrolled

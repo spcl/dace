@@ -39,6 +39,7 @@ from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 from dace.transformation.passes.vectorization.utils.map_predicates import map_body_nodes
 from dace.transformation.passes.vectorization.utils.reductions import (
     IDENTITY,
@@ -357,7 +358,6 @@ class LiftMapReductionToReduce(ppl.Pass):
         if self._wcr_free_output:
             # Reduce(buf) -> _partial (plain), then acc = acc <op> _partial (plain RMW). No
             # WCR survives, so the reduction is legal inside a body NSDFG.
-            from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 
             partial, _ = sdfg.add_scalar(f"_red_partial_{acc}", dtype, transient=True, find_new_name=True)
             partial_node = state.add_access(partial)

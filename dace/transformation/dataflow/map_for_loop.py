@@ -11,6 +11,7 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion, is_written
 from dace.transformation import transformation
+from dace.transformation.helpers import inline_freed_nested_sdfgs
 
 
 def dynamic_range_ref(sdfg: SDFG, memlet: Memlet) -> str:
@@ -409,7 +410,5 @@ class MapToForLoop(transformation.SingleStateTransformation):
             written = {n.data for st in loop_region.states() for n in st.data_nodes() if is_written(st, n)}
             loop_analysis.mark_known_parallel(loop_region, written)
         if self.inline_freed:
-            from dace.transformation.helpers import inline_freed_nested_sdfgs
-
             inline_freed_nested_sdfgs(sdfg, freed)
         return node, nstate

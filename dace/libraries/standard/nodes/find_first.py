@@ -30,6 +30,12 @@ import dace
 from dace import library, properties, symbolic
 from dace.codegen.common import global_code_id
 from dace.codegen.cppunparse import pyexpr2cpp
+from dace.libraries.standard.block_reduce import (
+    BLOCK_COLLECTIVE_THREADS,
+    add_block_lane_map,
+    block_allreduce_code,
+    block_redop,
+)
 from dace.libraries.standard.helper import schedule_dispatch
 from dace.libraries.standard.pure_components import chain, counted_loop, operand_array, tasklet_state
 from dace.memlet import Memlet
@@ -355,12 +361,6 @@ class ExpandFindFirstCUDABlock(ExpandTransformation):
     @staticmethod
     def expansion(node: "FindFirst", state: dace.SDFGState, sdfg: dace.SDFG) -> dace.SDFG:
         from dace.codegen.targets.cpp import sym2cpp
-        from dace.libraries.standard.block_reduce import (
-            BLOCK_COLLECTIVE_THREADS,
-            add_block_lane_map,
-            block_allreduce_code,
-            block_redop,
-        )
 
         if not ExpandFindFirstCUDABlock.environments:
             from dace.libraries.sort.environments.cub import BlockCollectives

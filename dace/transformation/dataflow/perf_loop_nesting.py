@@ -175,8 +175,6 @@ class PerfLoopNesting(xf.SingleStateTransformation):
 
         # Inlined same-state form: delegate to MapFission (see can_be_applied).
         if not any(isinstance(n, nodes.NestedSDFG) for n in body):
-            from dace.transformation.dataflow.map_fission import MapFission
-
             MapFission.apply_to(sdfg, map_entry=pe, verify=False, save=False)
             return
 

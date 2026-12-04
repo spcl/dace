@@ -31,6 +31,7 @@ from dace.transformation.passes.gpu_specialization.promote_warp_tiles import Pro
 from dace.transformation.passes.gpu_specialization.sequentialize_nested_device_scopes import (
     SequentializeNestedDeviceScopes,
 )
+from dace.transformation.passes.gpu_specialization.tile_kernels_coalesced import TileKernelsCoalesced
 from dace.transformation.passes.insert_async_waits import InsertAsyncWaits
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.insert_memory_engine_bulk_copies import InsertMemoryEngineBulkCopies
@@ -75,8 +76,6 @@ def gpu_specialize_offloaded(sdfg: SDFG) -> SDFG:
     # An explicit thread block along the coalesced axis, each thread several points of an outer axis.
     factor = Config.get("optimizer", "canonicalization", "gpu_coarsen_factor")
     if factor > 1:
-        from dace.transformation.passes.gpu_specialization.tile_kernels_coalesced import TileKernelsCoalesced
-
         TileKernelsCoalesced(factor=factor).apply_pass(sdfg, {})
     return sdfg
 

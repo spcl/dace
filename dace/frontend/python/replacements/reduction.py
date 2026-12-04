@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Contains replacements of reduction operations, which cover both NumPy's Mathematical Functions (e.g., ``numpy.sum``)
 and Sorting, Searching, and Counting Functions (e.g., ``numpy.argmax``).
@@ -17,6 +17,8 @@ import operator
 from numbers import Integral, Number
 from typing import Any
 from collections.abc import Callable
+from dace.frontend.python.replacements.misc import elementwise
+from dace.frontend.python.replacements.ufunc import implement_ufunc_reduce, method_reduce_kwargs
 
 
 @oprepo.replaces("dace.reduce")
@@ -171,7 +173,6 @@ def _var(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, dd
     digit once the mean dominates the spread, which is the regime a normalization kernel runs in.
     """
     from dace.frontend.python.replacements.array_manipulation import reshape  # Avoid import loop
-    from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
     from dace.frontend.python.replacements.operators import _array_array_binop  # Avoid import loop
 
     nest = NestedCall(pv, sdfg, state)
@@ -190,8 +191,6 @@ def _var(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, dd
 
 @oprepo.replaces("numpy.std")
 def _std(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, ddof: int = 0):
-    from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
-
     nest = NestedCall(pv, sdfg, state)
     return nest, nest(elementwise)("lambda x: sqrt(x)", nest(_var)(a, axis=axis, ddof=ddof))
 
@@ -214,7 +213,6 @@ def _average(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None
 @oprepo.replaces("numpy.count_nonzero")
 def _count_nonzero(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
     from dace.frontend.python.replacements.array_manipulation import _ndarray_astype  # Avoid import loop
-    from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
 
     nest = NestedCall(pv, sdfg, state)
     # The flags carry the operand's dtype; summed as bool they saturate at one, so NumPy's integer count is
@@ -225,8 +223,6 @@ def _count_nonzero(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axi
 
 def nan_filled(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, fill: str) -> str:
     """``a`` with every NaN replaced by ``fill``. ``x != x`` is the NaN test that needs no header."""
-    from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
-
     if not isinstance(sdfg.arrays[a].dtype, dtypes.typeclass) or sdfg.arrays[a].dtype not in (
         dtypes.float16,
         dtypes.float32,
@@ -266,7 +262,6 @@ def _nanmin(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None)
 def _nanmean(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
     """Sum of the non-NaN entries over the count of them -- NOT the plain mean of a filled array,
     which would divide by the NaNs too."""
-    from dace.frontend.python.replacements.misc import elementwise  # Avoid import loop
     from dace.frontend.python.replacements.operators import _array_array_binop  # Avoid import loop
 
     nest = NestedCall(pv, sdfg, state)
@@ -293,11 +288,6 @@ def _min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, in
 @oprepo.replaces_method("Scalar", "max")
 @oprepo.replaces_method("View", "max")
 def ndarray_max(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, **kwargs: Any) -> str:
-    from dace.frontend.python.replacements.ufunc import (
-        implement_ufunc_reduce,
-        method_reduce_kwargs,
-    )  # Avoid import loop
-
     return implement_ufunc_reduce(pv, None, sdfg, state, "maximum", [arr], method_reduce_kwargs(kwargs))[0]
 
 
@@ -305,11 +295,6 @@ def ndarray_max(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, **kw
 @oprepo.replaces_method("Scalar", "min")
 @oprepo.replaces_method("View", "min")
 def ndarray_min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, **kwargs: Any) -> str:
-    from dace.frontend.python.replacements.ufunc import (
-        implement_ufunc_reduce,
-        method_reduce_kwargs,
-    )  # Avoid import loop
-
     return implement_ufunc_reduce(pv, None, sdfg, state, "minimum", [arr], method_reduce_kwargs(kwargs))[0]
 
 

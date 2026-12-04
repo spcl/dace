@@ -10,6 +10,7 @@ import sympy
 
 from dace import SDFG, config, dtypes, symbolic
 from dace import data as dt
+from dace.codegen.common import get_gpu_backend
 from dace.config import Config
 from dace.frontend.common.einsum import CANONICAL_TENSOR_LIBRARY
 from dace.libraries.blas.environments import libxsmm, openblas
@@ -113,8 +114,6 @@ def canonicalize_fast_library_priority(device: dtypes.DeviceType) -> list[str]:
     """The fast implementations canonicalize selects, in ``find_fast_library``'s order (the two pipelines are compared
     column against column), restricted to the libraries installed on this host."""
     if device == dtypes.DeviceType.GPU:
-        from dace.codegen.common import get_gpu_backend  # Avoid an import cycle
-
         # The canonical form does not depend on the host: one without a GPU toolchain takes the CUDA row, whose
         # names the HIP dialect renders as hipBLAS/hipTensor.
         try:

@@ -143,7 +143,6 @@ def phase_aware_lane_exprs(
                 f"contain exactly one enclosing map iter-var (found {cand} among {map_params})."
             )
         psym = next(s for s in dividend.free_symbols if str(s) == cand[0])
-        from dace.symbolic import symstr
 
         dividend_lane = dividend.subs(psym, psym + sympy.Symbol(f"__l{d}"))
         div_str = symstr(divisor)

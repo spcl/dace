@@ -22,6 +22,8 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, dtypes, properties, subsets, symbolic, utils
 from dace import data as dt
+from dace.codegen.python.dialects.cuda_tile_cpp import is_tile_kernel
+from dace.codegen.python.kernel import KERNEL_STORAGES, holds_tile_ops
 from dace.config import Config
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, host_storages
 from dace.libraries.standard.nodes.reduce import Reduce
@@ -1031,10 +1033,6 @@ class MoveArrayOutOfKernel(ppl.Pass):
         """
         candidates = move_candidates(sdfg, self.register_limit)
         if candidates:
-            # Avoid import loop
-            from dace.codegen.python.dialects.cuda_tile_cpp import is_tile_kernel
-            from dace.codegen.python.kernel import KERNEL_STORAGES, holds_tile_ops
-
             python_backend = Config.get("compiler", "backend") == "python"
             # A CUDA Tile block owns one whole tile, not one slice per ordinary GPU thread. A tile kernel of the Python
             # backend owns its tiles and buffers the same way, but takes any other array from outside: one of a size

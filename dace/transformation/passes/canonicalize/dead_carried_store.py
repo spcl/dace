@@ -15,6 +15,7 @@ from dace.subsets import Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_peeling import LoopPeeling
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 
 
 class CarriedStore(NamedTuple):
@@ -289,7 +290,6 @@ class DeadCarriedStoreElimination(ppl.Pass):
             # The store's operands are computed into TRANSIENTS, often several states upstream (``a_slice``,
             # ``a_slice_times_d_slice``), and that chain still reads ``a[i + 1]`` while the loop writes ``a[i]`` -- a
             # loop-carried dependence that keeps LoopToMap away from a loop which no longer has one.
-            from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 
             ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
         return count or None

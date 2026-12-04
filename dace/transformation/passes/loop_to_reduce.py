@@ -26,14 +26,19 @@ from dace import memlet as mm
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.ordered import OrderedSet
 from dace.sdfg import graph as gr
-from dace.sdfg.propagation import propagate_subset
+from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_subset
 from dace.sdfg.sdfg import forget_all_facts, memoize_facts
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver, is_written
 from dace.symbolic import AND, OR, Subscript, bitwise_and, bitwise_or
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, sole_access
-from dace.transformation.interstate.loop_to_map import loop_varying_symbols, rmw_edges, smt_proves_disjoint_boxes
+from dace.transformation.interstate.loop_to_map import (
+    exact_accesses,
+    loop_varying_symbols,
+    rmw_edges,
+    smt_proves_disjoint_boxes,
+)
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
@@ -191,7 +196,6 @@ class LoopToReduce(ppl.Pass):
             # Narrow memlets on the new ``Reduce`` libnode + read/write edges: lifting
             # uses array-extent memlets, propagation collapses to the reduction-axis
             # range so codegen / DCE see the tight subset.
-            from dace.sdfg.propagation import propagate_memlets_sdfg
 
             propagate_memlets_sdfg(sdfg)
         # A split that lifted nothing still changed the graph: 0, not ``None``
@@ -333,8 +337,6 @@ def retarget_wcr_accumulators(sdfg: SDFG) -> int | None:
             count += 1
 
     if count > 0:
-        from dace.sdfg.propagation import propagate_memlets_sdfg
-
         propagate_memlets_sdfg(sdfg)
     return count or None
 
@@ -835,7 +837,6 @@ def accumulates(state: SDFGState, tasklet: nodes.Tasklet, refusals: dict[LoopReg
             targets = {e.data.data for e in out}
             # What the nest really writes of each container: its one connector's box would hide a row apart from the
             # iterator's own (``zq[jn - 1:5]`` for the rows ``jn - 1`` and ``4``)
-            from dace.transformation.interstate.loop_to_map import exact_accesses  # avoid an import loop
 
             handed = [
                 subset

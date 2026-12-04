@@ -56,6 +56,7 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
     no_transient_scalar_stores,
 )
 from dace.transformation.passes.vectorization.utils.subsets import an_side_subset, infer_edge_endpoints
+from dace.transformation.passes.vectorization.utils.tasklets import materialise_lane_id_index_tile
 from dace.transformation.passes.vectorization.utils.tile_access import (
     PerDimKind,
     TileAccess,
@@ -1145,8 +1146,6 @@ class InsertTileLoadStore(ppl.Pass):
             # lane loop or, for a tile program, a ``TileIota``.
             free = {str(s) for s in parsed.free_symbols}
             if any(v in free for v in iter_vars):
-                from dace.transformation.passes.vectorization.utils.tasklets import materialise_lane_id_index_tile
-
                 return materialise_lane_id_index_tile(
                     inner_state,
                     begin_str,
