@@ -9,6 +9,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import ancestors, names_written
+from dace.utils import find_new_name
 
 # Storage and lifetimes of containers allocated at most once per call, so that their values stay between resets
 _ONCE_STORAGE = (dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap, dtypes.StorageType.CPU_Pinned)
@@ -151,7 +152,7 @@ def skip_redundant_resets(stree: tn.ScheduleTreeScope) -> int:
             for w in others
         ):
             continue
-        flag = data.find_new_name("__dirty", containers)
+        flag = find_new_name("__dirty", containers)
         containers[flag] = data.Scalar(dtypes.bool_, transient=True)
         # Set at the beginning of the program
         children = list(root.children)

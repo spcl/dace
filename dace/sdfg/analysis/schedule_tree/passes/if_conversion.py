@@ -20,6 +20,7 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
 )
 from dace.sdfg.analysis.schedule_tree.passes.folding import RangeFacts, facts_at
 from dace.sdfg.analysis.schedule_tree.passes.rerolling import roll_key
+from dace.utils import find_new_name
 
 # Operators that may trap or have undefined behavior when evaluated speculatively
 _UNSAFE_OPERATORS = (ast.FloorDiv, ast.Mod)
@@ -111,7 +112,7 @@ def convert_diamonds_to_selects(
     index = AccessIndex(root)
 
     def fresh(base: str, desc: data.Data) -> str:
-        name = data.find_new_name(f"__sel_{base}", containers)
+        name = find_new_name(f"__sel_{base}", containers)
         containers[name] = data.Scalar(desc.dtype, transient=True)
         return name
 

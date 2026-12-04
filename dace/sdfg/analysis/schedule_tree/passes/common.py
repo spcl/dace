@@ -13,6 +13,7 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import LoopRegion
+from dace.utils import find_new_name
 
 
 def memlets_of(node: tn.ScheduleTreeNode, attr: str) -> list:
@@ -254,7 +255,7 @@ def clone_body(
     for name in names_in_subtrees(body, names_written) if isinstance(scope, tn.MapScope) else ():
         desc = root.containers.get(name, None)
         if desc is not None and desc.transient and not used_outside(scope, name):
-            renames[name] = data.find_new_name(name, root.containers)
+            renames[name] = find_new_name(name, root.containers)
             root.containers[renames[name]] = copy.deepcopy(desc)
     if not renames:
         return clones

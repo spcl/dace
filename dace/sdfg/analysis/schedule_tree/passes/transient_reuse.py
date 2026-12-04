@@ -19,6 +19,7 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
     names_written,
     repository_of,
 )
+from dace.utils import find_new_name
 
 # A region: per dimension, (first, last) as integers, or as equal symbolic expressions for dimensions indexed by
 # variables of loops outside the context (the same in every access of one iteration)
@@ -441,7 +442,7 @@ def reuse_transients(stree: tn.ScheduleTreeScope, trust_reads: bool = False) -> 
         slot_desc.transient = True
         if any(containers[m].lifetime == dtypes.AllocationLifetime.Persistent for m in members):
             slot_desc.lifetime = dtypes.AllocationLifetime.Persistent
-        slot_name = data.find_new_name("__reused", containers)
+        slot_name = find_new_name("__reused", containers)
         containers[slot_name] = slot_desc
         for member in members:
             for use in uses[member]:

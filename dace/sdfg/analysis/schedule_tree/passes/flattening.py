@@ -18,6 +18,7 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
     trip_count,
 )
 from dace.sdfg.state import LoopRegion
+from dace.utils import find_new_name
 
 
 def _loop(scope: tn.ScheduleTreeNode, repository) -> tuple[str, object] | None:
@@ -122,7 +123,7 @@ def flatten_contiguous_nests(stree: tn.ScheduleTreeScope, min_outer_trip_count: 
                 total_size=desc.total_size,
                 lifetime=dtypes.AllocationLifetime.Scope,
             )
-            views[key] = data.find_new_name(f"{name}_flat", containers)
+            views[key] = find_new_name(f"{name}_flat", containers)
             containers[views[key]] = view
             taken.add(views[key])
         return views[key]

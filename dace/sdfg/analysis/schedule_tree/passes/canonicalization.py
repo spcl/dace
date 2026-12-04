@@ -23,6 +23,7 @@ from dace.sdfg.analysis.schedule_tree.passes.common import (
     range_analysis,
     repository_of,
 )
+from dace.utils import find_new_name
 
 
 def _access(memlet: Memlet, containers: dict[str, data.Data]) -> ast.expr:
@@ -443,7 +444,7 @@ def hoist_condition_reads(stree: tn.ScheduleTreeScope) -> int:
                     connectors.setdefault(element, f"__in{len(connectors)}")
                 names = {id(node): connectors[element] for _, element, node, _ in accesses}
                 expression = ast.unparse(ReplaceAccesses(names).visit(condition))  # The condition is replaced below
-                name = data.find_new_name("__condition", containers)
+                name = find_new_name("__condition", containers)
                 containers[name] = data.Scalar(dtypes.bool_, transient=True)
                 tasklet = nodes.Tasklet(
                     "condition", dict.fromkeys(connectors.values()), {"__out": None}, f"__out = {expression}"
