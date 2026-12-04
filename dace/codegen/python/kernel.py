@@ -70,6 +70,8 @@ HELPERS = (
     "sin",
     "cos",
     "tan",
+    "floor",
+    "ceil",
 )
 #: The other spellings of a helper: the C++ runtime's name of the floored division, which vectorizer bounds carry,
 #: the name DaCe prints for a ``//`` it parsed (a data-dependent index, xsbench's bisection midpoint), SymPy's and
