@@ -1578,9 +1578,7 @@ class BackwardPassGenerator:
                 # Output names on the forward node
                 # (for which the gradient will be connected as an input on the reverse node)
                 given_gradients = [
-                    edge.src_conn
-                    for edge in subgraph.out_edges(node)
-                    if ad_utils.memlet_in_subgraph(edge, subgraph)
+                    edge.src_conn for edge in subgraph.out_edges(node) if ad_utils.memlet_in_subgraph(edge, subgraph)
                 ]
 
                 # Input names on the forward node that gradients should be generated for
