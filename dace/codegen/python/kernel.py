@@ -84,6 +84,8 @@ HELPER_ALIASES = {
     "FtnMod": "c_mod",
 }
 HELPER_CALL = re.compile(rf"(?<![\w.])({'|'.join((*HELPERS, *HELPER_ALIASES))})\(")
+#: The prelude's ``inf`` and ``nan``, globals a DSL kernel cannot read: it spells them as float literals.
+FLOAT_CONSTANT = re.compile(r"(?<![\w.'\"])(inf|nan)(?![\w('\"])")
 #: The lane index ``__l<k>`` of a per-lane expression of a tile node.
 LANE = re.compile(r"__l(\d+)")
 #: A C++ function-style cast, ``double(x)``: the statement casts its result to the output type anyway.
@@ -304,6 +306,7 @@ class KernelEmitter(Emitter):
 
     def line(self, text: str) -> None:
         for part in text.split("\n"):
+            part = FLOAT_CONSTANT.sub(lambda m: f'float("{m[1]}")', part)
             super().line(HELPER_CALL.sub(lambda m: f"{self.dialect[HELPER_ALIASES.get(m[1], m[1])]}(", part))
             # The threads of a program run its scalar code alike, but one stores an element and another may load it:
             # a store into an array the kernel reads back is followed by a barrier (spgemm_hash's hash table)

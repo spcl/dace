@@ -183,6 +183,35 @@ def test_a_floored_midpoint_index_calls_the_dialect_floor():
 
 
 @dace.program
+def fill_infinite(a: dace.float64[N], out: dace.float64[N]):
+    for i in range(N):
+        out[i] = np.inf
+    for i in range(N):
+        if a[i] > 0.0:
+            out[i] = a[i]
+
+
+@pytest.mark.parametrize("tiled", [False, True])
+def test_an_infinite_store_spells_infinity_as_a_literal(tiled: bool):
+    """distribution_search stores ``inf`` into its error arrays: the kernel named the prelude's global ``inf``, which
+    a Triton kernel cannot read."""
+    import cupy
+
+    a = np.random.default_rng(4).standard_normal(300)
+    out = cupy.zeros(300)
+    sdfg = fill_infinite.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg, tile_programs=True)
+    if tiled:
+        VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+
+    with triton_backend():
+        sdfg.compile()(a=cupy.asarray(a), out=out, N=300)
+
+    assert np.array_equal(out.get(), np.where(a > 0.0, a, np.inf))
+
+
+@dace.program
 def row_sweeps(alpha: dace.float64, imgIn: dace.float64[W, H], imgOut: dace.float64[W, H]):
     """The row sweeps of Deriche's recursive filter: a forward and a backward one over every row."""
     k = (1.0 - np.exp(-alpha)) * (1.0 - np.exp(-alpha)) / (1.0 + 2.0 * alpha * np.exp(-alpha) - np.exp(2.0 * alpha))
@@ -934,6 +963,8 @@ if __name__ == "__main__":
     test_a_map_body_of_one_pass_through_array_is_not_nested()
     test_a_map_copying_a_column_per_iteration_stays_scalar()
     test_a_floored_midpoint_index_calls_the_dialect_floor()
+    test_an_infinite_store_spells_infinity_as_a_literal(False)
+    test_an_infinite_store_spells_infinity_as_a_literal(True)
     test_a_symbolic_shift_in_a_kernel_is_the_shift_operator()
     test_a_four_dim_map_launches_a_grid_of_three_axes()
     test_a_double_scalar_reaches_a_kernel_in_double_precision()
