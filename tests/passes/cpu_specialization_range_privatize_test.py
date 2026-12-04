@@ -859,6 +859,39 @@ def test_an_index_the_loop_rewrites_is_inspected_every_execution():
     assert np.allclose(out, rout, rtol=1e-10) and np.allclose(val, rval, rtol=1e-10) and np.array_equal(idx, ridx)
 
 
+def test_an_order_too_large_for_the_memory_updates_atomically():
+    """Reproducer (dbcsr: 10^11 block pairs, one pre-pass key each): the order's keys were allocated before the team
+    knew whether it needed them, and ``std::bad_alloc`` aborted the kernel. A team that can update atomically and gets
+    no memory for the keys now skips the pre-pass."""
+    import subprocess
+    import tempfile
+
+    include = os.path.join(os.path.dirname(dace.__file__), "runtime", "include", "dace")
+    source = """
+#include <cstdio>
+#include "range_private.h"
+int main() {
+  dace::range_private::Order order(2, int64_t(1) << 55, 1);
+  int skipped = 0;
+  const bool atomic[1] = {true};
+#pragma omp parallel num_threads(2) reduction(+ : skipped)
+  {
+    const int64_t lo[1] = {1}, hi[1] = {0}, updates[1] = {0};
+    skipped += order.sampled_atomic(omp_get_thread_num(), 2, lo, hi, updates, 1, atomic);
+  }
+  std::printf("%d\\n", skipped);
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        cpp, exe = os.path.join(tmp, "order.cpp"), os.path.join(tmp, "order")
+        with open(cpp, "w") as f:
+            f.write("#include <omp.h>\n" + source)
+        subprocess.run(["g++", "-std=c++20", "-fopenmp", "-I", include, cpp, "-o", exe], check=True)
+        run = subprocess.run([exe], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() == "2"
+
+
 if __name__ == "__main__":
     for p, m in [("sorted", MV), ("random", MV), ("reversed", MV), ("equal", MV), ("extremes", MV), ("random", 100003)]:
         test_float_sum_matches_add_at(p, m)
@@ -898,3 +931,4 @@ if __name__ == "__main__":
     test_an_invariant_index_is_inspected_once_per_loop_entry()
     test_a_cached_order_restarts_when_nested_execution_serializes_the_team()
     test_an_index_the_loop_rewrites_is_inspected_every_execution()
+    test_an_order_too_large_for_the_memory_updates_atomically()

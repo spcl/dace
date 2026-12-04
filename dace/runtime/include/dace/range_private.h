@@ -13,6 +13,10 @@
 #include <type_traits>
 #include <vector>
 
+#if __has_include(<unistd.h>)
+#include <unistd.h>
+#endif
+
 #include "reduction.h"
 
 namespace dace {
@@ -56,6 +60,19 @@ constexpr int64_t kCutSearch = 4096;
 
 // Most iterations of a chunk the sample ahead of the pre-pass visits.
 constexpr int64_t kSampleIterations = 1024;
+
+// Whether an order of ``n`` iterations fits in the memory the system has free (true where it cannot tell): its keys
+// and the permutation a sort adds take ``2 n`` int64, held to half the free memory to leave the node room.
+inline bool fits_in_memory(int64_t n) {
+#if defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
+  const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+  if (pages > 0 && page > 0) {
+    return n / page < pages / int64_t(4 * sizeof(int64_t));
+  }
+#endif
+  (void)n;
+  return true;
+}
 
 // The stride at which a chunk of ``n`` iterations is sampled.
 inline int64_t sample_step(int64_t n) { return std::max<int64_t>(1, n / kSampleIterations); }
@@ -178,23 +195,29 @@ class Order {
   // rows ``[lo[g], hi[g]]`` of group ``g``, ``updates[g]`` times. Whether the samples already show that every
   // thread will update every group atomically (the rows its sample spans exceed ``kRowsPerUpdate`` per update of
   // the whole chunk): then no pre-pass and no order are needed, the unarranged order opens every accumulator
-  // atomic. Every thread gets the same answer.
+  // atomic. Every thread gets the same answer. The pre-pass keeps one key per iteration; an order whose keys exceed
+  // the free memory is not built either when every group can update atomically (dbcsr's 10^11 block pairs).
   bool sampled_atomic(int t, int nthreads, const int64_t* lo, const int64_t* hi, const int64_t* updates, int64_t step,
                       const bool* atomic) {
-    bool mine = true;
+    bool mine = true, atomics = true;
     for (int g = 0; g < groups_; ++g) {
       mine = mine && atomic[g] && lo[g] <= hi[g] && hi[g] - lo[g] + 1 > kRowsPerUpdate * updates[g] * step;
+      atomics = atomics && atomic[g];
     }
     stats_[t].sampled = mine;
-    if (t == 0 && !keys_) {
-      keys_.reset(new int64_t[std::max<int64_t>(n_, 1)]);
-    }
 #pragma omp barrier
     bool all = true;
     for (int s = 0; s < nthreads; ++s) {
       all = all && stats_[s].sampled;
     }
-    return all;
+    if (all) {
+      return true;
+    }
+    if (t == 0 && !keys_ && (!atomics || fits_in_memory(std::max<int64_t>(n_, 1)))) {
+      keys_.reset(new int64_t[std::max<int64_t>(n_, 1)]);
+    }
+#pragma omp barrier
+    return !keys_;
   }
 
   // Thread ``t``'s iteration ``k`` writes rows ``[lo[g], hi[g]]`` of group ``g`` (none where ``lo[g] > hi[g]``),
