@@ -232,7 +232,6 @@ class DaCeCodeGenerator:
         k = (id(obj), keep_defined_in_mapping)
         if k in self.fsyms:
             return self.fsyms[k]
-
         if keep_defined_in_mapping:
             # The symbols a nested SDFG's header and call pass; interstate edges do not take the flag
             result = obj.used_symbols(all_symbols=False, keep_defined_in_mapping=True)
