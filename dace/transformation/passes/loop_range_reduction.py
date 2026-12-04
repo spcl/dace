@@ -789,7 +789,7 @@ def _reparent(block, sdfg: SDFG) -> None:
     else:
         for inner in itertools.chain([block], block.all_control_flow_blocks()):
             inner.sdfg = sdfg
-        states = list(block.all_states())
+        states = list(block.states())
     for state in states:
         for node in state.nodes():
             if isinstance(node, nd.NestedSDFG) and node.sdfg is not None:
