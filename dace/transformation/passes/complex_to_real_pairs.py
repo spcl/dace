@@ -21,8 +21,13 @@ from collections.abc import Iterator
 
 from dace import SDFG, data, dtypes, subsets
 from dace.frontend.operations import detect_reduction_type
+from dace.libraries import python_expansions
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.matmul import MatMul
+from dace.libraries.fft.nodes.fft import FFT, IFFT
+from dace.libraries.linalg.nodes.eigh import Eigh
+from dace.libraries.linalg.nodes.transpose import Transpose
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
@@ -34,6 +39,10 @@ from dace.transformation.passes.vectorization.split_constant_indexed_buffers imp
 
 #: The float type of each component of a complex type.
 COMPONENT_TYPES = {dtypes.complex64: dtypes.float32, dtypes.complex128: dtypes.float64}
+
+#: Library nodes the Python backend runs as array calls over the caller's complex buffers. They expand to host tasklets
+#: that view the pair containers as complex arrays, before the containers change.
+HOSTED_NODES = (FFT, IFFT, Eigh, Reduce, Transpose)
 
 CONJUGATES = frozenset({"conj", "conjugate", "np.conj", "np.conjugate", "numpy.conj", "numpy.conjugate"})
 REALS = frozenset({"real", "np.real", "numpy.real"})
@@ -325,6 +334,8 @@ class Plan:
         self.tasklets: list[tuple[nodes.Tasklet, SDFGState, str, OrderedSet, dict, dict]] = []
         #: The complex matrix products and their states.
         self.products: list[tuple[nodes.LibraryNode, SDFGState]] = []
+        #: The library nodes that stay complex calls, and their states.
+        self.hosted: list[tuple[nodes.LibraryNode, SDFGState]] = []
 
 
 def plan(sdfg: SDFG) -> Plan:
@@ -366,6 +377,8 @@ def plan_state(sdfg: SDFG, state: SDFGState, names: OrderedSet, result: Plan) ->
         elif isinstance(node, (MatMul, Gemm)) and touched:
             plan_product(sdfg, node, state, names)
             result.products.append((node, state))
+        elif isinstance(node, HOSTED_NODES) and touched:
+            result.hosted.append((node, state))
         elif isinstance(node, nodes.LibraryNode) and touched:
             raise Refused(f"the library node {type(node).__name__} {node.label!r} on complex data")
         elif isinstance(node, nodes.AccessNode) and isinstance(node.desc(sdfg), data.View):
@@ -611,6 +624,13 @@ def lower_product(state: SDFGState, node: nodes.LibraryNode) -> None:
     state.detach_node(node)
 
 
+def expand_hosted(node: nodes.LibraryNode, state: SDFGState, names: OrderedSet) -> None:
+    """Expand ``node`` to its Python tasklet, which views its connectors on complex containers as complex arrays; run
+    before the descriptors and memlets change."""
+    node.implementation = python_expansions.IMPLEMENTATION
+    node.expand(state, pairs=names)
+
+
 def component_memlet(memlet: Memlet, part: int) -> Memlet:
     """``memlet``, which takes both components, narrowed to the component ``part``."""
     narrowed = copy.deepcopy(memlet)
@@ -650,6 +670,8 @@ class ComplexToRealPairs(ppl.Pass):
             nested: OrderedSet(name for name in names if isinstance(nested.arrays[name], data.Scalar))
             for nested, names in changes.containers.items()
         }
+        for node, state in changes.hosted:
+            expand_hosted(node, state, changes.containers[state.sdfg])
         for nested, names in changes.containers.items():
             for state in nested.states():
                 widen_memlets(nested, state, names)

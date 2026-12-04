@@ -86,6 +86,13 @@ def complex_power(a: dace.complex128[N], b: dace.complex128[N]):
         b[i] = a[i] ** 3
 
 
+@dace.program
+def complex_library_calls(a: dace.complex128[N, N], out: dace.complex128[N, N], total: dace.complex128[1]):
+    scaled = np.transpose(a) * (1 + 2j)
+    out[:] = np.fft.fft2(scaled)
+    total[0] = np.sum(scaled)
+
+
 @pytest.mark.gpu
 @pytest.mark.tile
 @pytest.mark.triton
@@ -239,6 +246,32 @@ def test_a_complex_matmul_runs_as_four_real_products():
     np.testing.assert_allclose(c.get(), a @ b, rtol=1e-3, atol=1e-3)
 
 
+# Reproducer (fft_3d, eigh_generalized): a library node on complex data left the SDFG complex, and Triton failed with
+# "KeyError: 'complex128'" on the first kernel that took a complex pointer
+@pytest.mark.gpu
+@pytest.mark.tile
+@pytest.mark.triton
+@pytest.mark.parametrize("tiled", [False, True])
+def test_library_calls_on_complex_data_run_as_array_calls_over_the_pairs(tiled: bool):
+    import cupy
+
+    n = 8
+    a = random_complex((n, n), np.complex128, 3)
+    out, total = cupy.zeros((n, n), np.complex128), cupy.zeros(1, np.complex128)
+
+    sdfg = complex_library_calls.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg, tile_programs=True)
+    if tiled:
+        VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+    assert not any(desc.dtype.is_complex() for desc in sdfg.arrays.values())
+    run_triton(sdfg, a=cupy.asarray(a), out=out, total=total, N=n)
+
+    scaled = a.T * (1 + 2j)
+    np.testing.assert_allclose(out.get(), np.fft.fft2(scaled), rtol=1e-10)
+    np.testing.assert_allclose(total.get(), [scaled.sum()], rtol=1e-10)
+
+
 def test_a_gemm_adds_the_c_it_reads_from_another_array():
     """The complex product chains a ``Gemm`` that reads ``C`` from a partial and writes the output: the Python
     backend's expansion must add the partial, not the output it overwrites."""
@@ -305,6 +338,8 @@ if __name__ == "__main__":
     test_a_tile_dsl_without_split_and_join_refuses_a_pair_tile("tilelang")
     test_a_complex_sum_reduction_accumulates_both_components()
     test_a_complex_matmul_runs_as_four_real_products()
+    test_library_calls_on_complex_data_run_as_array_calls_over_the_pairs(False)
+    test_library_calls_on_complex_data_run_as_array_calls_over_the_pairs(True)
     test_a_gemm_adds_the_c_it_reads_from_another_array()
     test_a_complex_power_is_refused_and_leaves_the_sdfg_unchanged()
     test_a_nested_complex_scalar_bound_to_a_one_element_array_pairs_to_the_same_shape()

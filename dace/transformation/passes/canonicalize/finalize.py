@@ -50,6 +50,7 @@ from dace.transformation.passes.canonicalize.skew_loop_into_diagonal_map import 
 from dace.transformation.passes.canonicalize.split_map_local_transients import SplitMapLocalTransients
 from dace.transformation.passes.canonicalize.transpose_into_blas_flag import transposes_as_blas_flags
 from dace.transformation.passes.choose_state_scan_chunks import ChooseStateScanChunks
+from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
 from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import GPU_BLOCK, ChunkStreamCompaction
 from dace.transformation.passes.cpu_specialization.demote_level_maps import (
     demote_strided_level_maps,
@@ -724,6 +725,9 @@ def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = Fal
         specialize_after_offload(sdfg, tile_programs)
     # The structural cleanup above folded the canonical form's shared element reads back into each reader
     MergeDuplicateReads().apply_pass(sdfg, {})
+    if tile_programs:
+        # A tile DSL has no complex type: the kernels, tiled or not, take complex data as float pairs
+        ComplexToRealPairs().apply_pass(sdfg, {})
     if validate:
         sdfg.validate()
 
