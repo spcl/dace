@@ -1178,6 +1178,7 @@ class SDFG(ControlFlowRegion):
                 for coefficient, base in [dim.as_coeff_Mul()]
                 if coefficient.is_positive
                 and isinstance(base, symbolic.symbol)
+                and not isinstance(base, symbolic.UndefinedSymbol)
                 and base.name in self.symbols
                 and base.name not in assigned
             }
