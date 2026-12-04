@@ -1897,16 +1897,15 @@ class CPUCodeGen(TargetCodeGenerator):
                     sdfg_label = self._nested_functions()[hash]
                 else:
                     self._nested_functions()[hash] = sdfg_label
+            # Use the SDFG label to check if this has been already code generated.
+            # Check the hash of the formerly generated SDFG to check that we are not
+            # generating different SDFGs with the same name
+            elif sdfg_label in self._nested_functions():
+                code_already_generated = True
+                if hash != self._nested_functions()[sdfg_label]:
+                    raise ValueError(f"Different Nested SDFGs have the same unique name: {sdfg_label}")
             else:
-                # Use the SDFG label to check if this has been already code generated.
-                # Check the hash of the formerly generated SDFG to check that we are not
-                # generating different SDFGs with the same name
-                if sdfg_label in self._nested_functions():
-                    code_already_generated = True
-                    if hash != self._nested_functions()[sdfg_label]:
-                        raise ValueError(f"Different Nested SDFGs have the same unique name: {sdfg_label}")
-                else:
-                    self._nested_functions()[sdfg_label] = hash
+                self._nested_functions()[sdfg_label] = hash
 
         #########################################
         # Take care of nested SDFG I/O (arguments)
