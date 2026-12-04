@@ -137,8 +137,8 @@ def level_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
     An access by the plane axis alone does not move with the level and stays in cache across it; a gather by the
     level alone walks one row of the gathered array when the level runs inside (newdxx_g's ``eigts1[na, :]`` per
     atom, under planes over every G-vector). Planes whose every axis is a small extent never pay. A plane that
-    reduces into the level's own element (not :func:`writes_its_plane` along its outer axis) cannot move outside the
-    level loop, so it decides nothing: with no other plane, demoting only runs the levels in order (bellman_ford's
+    reduces into the level's own element (:func:`reduces_into_level_element`) cannot move outside the level loop, so
+    it decides nothing: with no other plane, demoting only runs the levels in order (bellman_ford's
     ``min`` over ``j`` per ``i``: 33 times slower).
     """
     # Planes over SMALL or short literal axes only are per-level work, not planes to interchange outside: the level
@@ -148,7 +148,7 @@ def level_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
     homed = False
     for owner, state, entry in planes:
         outer = entry.map.params[0]
-        if not writes_its_plane(state, entry, outer):
+        if reduces_into_level_element(state, entry, outer):
             continue
         for access in access_begins(state.scope_subgraph(entry, include_entry=True, include_exit=True).edges(), owner):
             scores = score_accesses([access], [param, outer])
@@ -226,14 +226,26 @@ def plane_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
     return homed
 
 
-def writes_its_plane(state: SDFGState, entry: nodes.MapEntry, param: str | None = None) -> bool:
-    """Whether every write leaving the map of ``entry`` is a plain store indexed by ``param`` (default its innermost
-    parameter): velocity's ``z[b, jk, p] = ...`` per level. A write-conflict resolution or an output free of that
-    parameter reduces the map into fewer elements (``b[i] += A[i, j] * x[j]``)."""
-    inner = entry.map.params[-1] if param is None else param
+def writes_its_plane(state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Whether every write leaving the map of ``entry`` is a plain store indexed by its innermost parameter: velocity's
+    ``z[b, jk, p] = ...`` per level. A write-conflict resolution or an output free of that parameter reduces the map
+    into fewer elements (``b[i] += A[i, j] * x[j]``)."""
+    inner = entry.map.params[-1]
     writes = [edge for edge in state.in_edges(state.exit_node(entry)) if not edge.data.is_empty()]
     return bool(writes) and all(
         edge.data.wcr is None and inner in {str(s) for s in edge.data.subset.free_symbols} for edge in writes
+    )
+
+
+def reduces_into_level_element(state: SDFGState, entry: nodes.MapEntry, param: str) -> bool:
+    """Whether some write leaving the map of ``entry`` provably lands on elements fixed along ``param``: a direct
+    (not dynamic) subset free of it, bellman_ford's ``min`` over ``j`` into ``d[i]``. An indirect scatter
+    (``rhoc[nl[ig]] +=``, a dynamic write over the whole array) moves with its index, so it is not one."""
+    return any(
+        not edge.data.is_empty()
+        and not edge.data.dynamic
+        and param not in {str(s) for s in edge.data.subset.free_symbols}
+        for edge in state.in_edges(state.exit_node(entry))
     )
 
 
