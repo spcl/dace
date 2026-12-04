@@ -2711,11 +2711,9 @@ def render_unit(
         # ``prepare`` expands library nodes into loops and tasklets on this throwaway copy; nothing
         # CPF emits reads node.debuginfo, so the inspect.stack() walk behind it is pure overhead. No
         # history either: the first recorded expansion deep-copies the whole copy into ``orig_sdfg``.
-        # A unit plans FFTW3 on the OpenMP team, as BLAS runs threaded; its caller links the threaded companion.
         with (
             set_temporary("compiler", "lineinfo", value="none"),
             set_temporary("store_history", value=False),
-            fftw3.threaded_planner(),
         ):
             persistent = prepare(prepared, provenance)
     # DACE_* environment variables outrank set_temporary, so a shell that pins the CPU generator to
@@ -2751,7 +2749,6 @@ def render_unit(
                 with (
                     set_temporary("compiler", "lineinfo", value="none"),
                     set_temporary("compiler", "unique_functions", value="unique_name"),
-                    fftw3.threaded_planner(),
                     cpf_lowering.workspace_scope(request),
                     cpf_lowering.persistent_static_scope(held),
                 ):

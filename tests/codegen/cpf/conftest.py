@@ -423,7 +423,11 @@ def vendor_build_flags(code: str) -> tuple[list[str], list[str]]:
     for name in names:
         environment = next(e for k, e in dace.library._DACE_REGISTERED_ENVIRONMENTS.items() if k.endswith("." + name))
         includes += [f"-I{path}" for path in environment.cmake_includes()]
-        for directory in dict.fromkeys(os.path.dirname(p) for p in environment.cmake_libraries() if os.sep in p):
+        # A CMake-found library (FFTW3's fftw3.cmake) lists no paths here
+        libraries = environment.cmake_libraries
+        for directory in dict.fromkeys(
+            os.path.dirname(p) for p in (libraries() if callable(libraries) else libraries) if os.sep in p
+        ):
             link += [f"-L{directory}", f"-Wl,-rpath,{directory}"]
         link += list(VENDOR_LIBRARIES[name].link_tokens(code))
     return includes, link

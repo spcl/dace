@@ -99,8 +99,8 @@ def pure_sdfg(node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG
 
 
 def declare_factor_symbols(sdfg: SDFG, node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG) -> None:
-    """Declares in ``sdfg`` what the factor of ``node`` names, typed as where the node sits -- a symbol in scope there,
-    or the scalar container the factor reads -- rather than as inference's default integer."""
+    # Declare what the factor names, typed as where the node sits -- a symbol in scope there, or the scalar container
+    # the factor reads -- rather than as inference's default integer
     names = sorted(str(s) for s in symbolic.pystr_to_symbolic(node.factor).free_symbols)
     if any(name not in sdfg.symbols for name in names):
         defined = parent_state.symbols_defined_at(node)
@@ -379,7 +379,8 @@ def fftw3_call(transform: FFTTransform, threaded: bool | None = None) -> nodes.T
         if threaded is None
         else ""
     )
-    threaded = fftw3.threaded(transform.double) if threaded is None else threaded
+    # A CPF unit plans threaded whatever this machine's install carries: its caller links the threaded companion
+    threaded = (cpf_lowering.standalone() or fftw3.threaded(transform.double)) if threaded is None else threaded
     # A threaded FFTW plans for as much of the program's OpenMP team as its size pays for, or for one thread inside a
     # parallel region. Only a new plan, under the cache's lock, initializes the threads, which FFTW allows repeatedly.
     team = f"{prefix}_init_threads();\n{pin}{prefix}_plan_with_nthreads(__threads);" if threaded else ""
@@ -585,7 +586,7 @@ def cufft_call(transform: FFTTransform) -> nodes.Tasklet | None:
     # A plan's work area serves one transform at a time: each stream gets its own plan
     key.append("(long long)reinterpret_cast<uintptr_t>(__dace_current_stream)")
     check = (
-        "void (*__check)(const char *, cufftResult) = [](const char *what, cufftResult result) { "
+        "auto __check = [](const char *what, cufftResult result) { "
         'if (result != CUFFT_SUCCESS) throw std::runtime_error(std::string("cuFFT ") + '
         'what + " failed with status " + std::to_string((int)result)); };'
     )
