@@ -957,6 +957,32 @@ def test_a_literal_a_conditional_write_takes_is_of_its_element_type():
     assert np.array_equal(result.get(), np.where(scale <= 0.0, 1.0, scale))
 
 
+# Reproducer (qe_vloc_psi_k_acc): a kernel copied a complex element's two parts from a global array into a register
+# array: "outside tile nodes a tile kernel moves one global element at a time"
+def test_a_kernel_copies_a_global_slice_into_a_register_array_element_by_element():
+    import cupy
+
+    sdfg = dace.SDFG("pair_copy")
+    sdfg.add_array("psi", [8, 2], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("out", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("scratch", [2], dace.float64, transient=True, storage=dace.StorageType.Register)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("k", dict(i="0:8"), schedule=dace.ScheduleType.GPU_Device)
+    scratch = state.add_access("scratch")
+    tasklet = state.add_tasklet("total", {"a", "b"}, {"o"}, "o = a + b")
+    state.add_memlet_path(state.add_read("psi"), entry, scratch, memlet=dace.Memlet("psi[i, 0:2]", other_subset="0:2"))
+    state.add_edge(scratch, None, tasklet, "a", dace.Memlet("scratch[0]"))
+    state.add_edge(scratch, None, tasklet, "b", dace.Memlet("scratch[1]"))
+    state.add_memlet_path(tasklet, exit_, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[i]"))
+    psi = np.random.default_rng(4).random((8, 2))
+    out = cupy.zeros(8)
+
+    with triton_backend():
+        sdfg.compile()(psi=cupy.asarray(psi), out=out)
+
+    np.testing.assert_allclose(out.get(), psi.sum(axis=1), rtol=1e-12)
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -992,3 +1018,4 @@ if __name__ == "__main__":
     test_a_kernel_array_named_params_reaches_the_kernel()
     test_a_float_literal_times_an_iterator_is_a_double()
     test_a_literal_a_conditional_write_takes_is_of_its_element_type()
+    test_a_kernel_copies_a_global_slice_into_a_register_array_element_by_element()

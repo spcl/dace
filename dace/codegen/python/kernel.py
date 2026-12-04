@@ -281,6 +281,15 @@ def is_register(desc: data.Data) -> bool:
     return desc.storage in KERNEL_STORAGES and (desc.transient or desc.storage is dtypes.StorageType.Register)
 
 
+def element_subsets(subset: subsets.Range) -> Iterator[subsets.Range]:
+    """The one-element subsets of ``subset``, in row-major order."""
+    sizes = subset.size()
+    if any(symbolic.issymbolic(size) for size in sizes):
+        raise CodegenError("Python backend: a tile kernel copies a symbolic-size slice between a global and a register")
+    for index in itertools.product(*(range(int(size)) for size in sizes)):
+        yield subsets.Range([(b + i * step, b + i * step, 1) for (b, _, step), i in zip(subset.ndrange(), index)])
+
+
 class KernelEmitter(Emitter):
     """Writes the kernel of one tile map in a :class:`Dialect`."""
 
@@ -603,6 +612,11 @@ class KernelEmitter(Emitter):
         src_desc, dst_desc = sdfg.arrays[src], sdfg.arrays[dst]
         if src == dst and src_subset == dst_subset:
             return  # an access node of the body names an array the kernel already holds
+        if is_register(src_desc) != is_register(dst_desc) and src_subset.num_elements() != 1:
+            # A few elements between a global array and a register (a complex element's two parts) move one by one
+            for src_at, dst_at in zip(element_subsets(src_subset), element_subsets(dst_subset)):
+                self.move(sdfg, src, src_at, dst, dst_at, memlet)
+            return
         if is_register(dst_desc):
             dst = self.element(dst, dst_desc, dst_subset)
         if is_register(src_desc):
