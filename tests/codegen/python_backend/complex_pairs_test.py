@@ -9,6 +9,7 @@ import pytest
 
 import dace
 from dace.libraries.blas.nodes.gemm import Gemm
+from dace.libraries.fft.nodes.fft import FFT
 from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
@@ -272,6 +273,32 @@ def test_library_calls_on_complex_data_run_as_array_calls_over_the_pairs(tiled: 
     np.testing.assert_allclose(total.get(), [scaled.sum()], rtol=1e-10)
 
 
+# Reproducer (qe_vloc_psi_k_acc): the pass refused "ArrayView 'psic_0'", a reshape view of a complex array feeding an
+# FFT, and left the SDFG complex
+def test_a_reshape_view_of_a_complex_array_pairs_with_it_and_feeds_an_fft():
+    sdfg = dace.SDFG("complex_view_fft")
+    sdfg.add_array("x", [24], dace.complex128)
+    sdfg.add_array("y", [4, 6], dace.complex128)
+    sdfg.add_view("v", [4, 6], dace.complex128)
+    state = sdfg.add_state()
+    view = state.add_access("v")
+    node = FFT("fft")
+    state.add_node(node)
+    state.add_edge(state.add_read("x"), None, view, "views", dace.Memlet("x[0:24]", other_subset="0:4, 0:6"))
+    state.add_edge(view, None, node, "_inp", dace.Memlet("v[0:4, 0:6]"))
+    state.add_edge(node, "_out", state.add_write("y"), None, dace.Memlet("y[0:4, 0:6]"))
+    x = random_complex((24,), np.complex128, 5)
+    y = np.zeros((4, 6), np.complex128)
+
+    assert ComplexToRealPairs().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    assert tuple(sdfg.arrays["v"].shape) == (4, 6, 2)
+    with dace.config.set_temporary("compiler", "backend", value="python"):
+        sdfg.compile()(x=x, y=y)
+
+    np.testing.assert_allclose(y, np.fft.fftn(x.reshape(4, 6)), rtol=1e-12)
+
+
 def test_a_gemm_adds_the_c_it_reads_from_another_array():
     """The complex product chains a ``Gemm`` that reads ``C`` from a partial and writes the output: the Python
     backend's expansion must add the partial, not the output it overwrites."""
@@ -340,6 +367,7 @@ if __name__ == "__main__":
     test_a_complex_matmul_runs_as_four_real_products()
     test_library_calls_on_complex_data_run_as_array_calls_over_the_pairs(False)
     test_library_calls_on_complex_data_run_as_array_calls_over_the_pairs(True)
+    test_a_reshape_view_of_a_complex_array_pairs_with_it_and_feeds_an_fft()
     test_a_gemm_adds_the_c_it_reads_from_another_array()
     test_a_complex_power_is_refused_and_leaves_the_sdfg_unchanged()
     test_a_nested_complex_scalar_bound_to_a_one_element_array_pairs_to_the_same_shape()

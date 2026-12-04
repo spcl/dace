@@ -346,7 +346,7 @@ def plan(sdfg: SDFG) -> Plan:
         result.containers[nested] = names
         for name in names:
             desc = nested.arrays[name]
-            if type(desc) not in (data.Array, data.Scalar):
+            if type(desc) not in (data.Array, data.ArrayView, data.Scalar):
                 raise Refused(f"{type(desc).__name__} {name!r}")
             if nested is sdfg and not desc.transient and isinstance(desc, data.Scalar):
                 raise Refused(f"the complex scalar argument {name!r}")
@@ -381,7 +381,7 @@ def plan_state(sdfg: SDFG, state: SDFGState, names: OrderedSet, result: Plan) ->
             result.hosted.append((node, state))
         elif isinstance(node, nodes.LibraryNode) and touched:
             raise Refused(f"the library node {type(node).__name__} {node.label!r} on complex data")
-        elif isinstance(node, nodes.AccessNode) and isinstance(node.desc(sdfg), data.View):
+        elif isinstance(node, nodes.AccessNode) and isinstance(node.desc(sdfg), data.View) and node.data not in names:
             raise Refused(f"the view {node.data!r}")
 
 
