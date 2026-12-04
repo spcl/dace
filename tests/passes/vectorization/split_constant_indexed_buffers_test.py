@@ -145,3 +145,24 @@ if __name__ == "__main__":
     test_a_buffer_read_at_a_symbolic_index_is_left_alone()
     test_a_buffer_a_nested_map_reads_by_element_splits_with_its_connector()
     test_an_ordering_edge_between_two_nodes_of_the_buffer_orders_their_elements()
+
+
+def test_a_compile_time_constant_buffer_is_left_alone():
+    """CloudSC's fall speeds ``zvqx`` are a constant array (``constants_prop``) the species loop reads at constant
+    elements once unrolled; split, its scalars held no values and rain fell at speed 0."""
+    sdfg = dace.SDFG("split_buffer_constant")
+    sdfg.add_array("out", [2], dace.float64)
+    sdfg.add_array("C", [2], dace.float64, transient=True)
+    sdfg.add_constant("C", np.array([1.5, 2.5]), sdfg.arrays["C"])
+    state = sdfg.add_state()
+    constant = state.add_read("C")
+    for index in range(2):
+        tasklet = state.add_tasklet(f"t{index}", {"x"}, {"y"}, "y = x * 2.0")
+        state.add_edge(constant, None, tasklet, "x", dace.Memlet(f"C[{index}]"))
+        state.add_edge(tasklet, "y", state.add_write("out"), None, dace.Memlet(f"out[{index}]"))
+    sdfg.validate()
+    assert SplitConstantIndexedBuffers(scopes=True).apply_pass(sdfg, {}) is None
+    assert "C" in sdfg.arrays
+    out = np.zeros(2)
+    sdfg(out=out)
+    np.testing.assert_array_equal(out, [3.0, 5.0])
