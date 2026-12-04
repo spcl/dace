@@ -283,14 +283,90 @@ def two_predecessor_guard() -> dace.SDFG:
     return sdfg
 
 
+def guarded_map_nest(body_of_branch, condition: str, assignments: dict | None = None) -> dace.SDFG:
+    """``map i: nested { [assignments] if condition: <body_of_branch(state)> }`` writing ``B``, with symbol ``s = 1``."""
+    sdfg = dace.SDFG("guarded_nest")
+    sdfg.add_array("B", [3, 2], dace.float64)
+    sdfg.add_symbol("s", dace.int64)
+    first = sdfg.add_state("first", is_start_block=True)
+    state = sdfg.add_state("outer")
+    sdfg.add_edge(first, state, InterstateEdge(assignments={"s": "1"}))
+    inner = dace.SDFG("inner")
+    inner.add_array("B", [3, 2], dace.float64)
+    inner.add_symbol("i", dace.int64)
+    inner.add_symbol("s", dace.int64)
+    block = ConditionalBlock("guard")
+    if assignments:
+        head = inner.add_state("head", is_start_block=True)
+        inner.add_node(block)
+        inner.add_edge(head, block, InterstateEdge(assignments=assignments))
+    else:
+        inner.add_node(block, is_start_block=True)
+    branch = ControlFlowRegion("then", sdfg=inner)
+    body_of_branch(branch.add_state("body", is_start_block=True))
+    block.add_branch(CodeBlock(condition), branch)
+    me, mx = state.add_map("outer", {"i": "0:3"})
+    n = state.add_nested_sdfg(inner, {}, {"B": None}, symbol_mapping={"i": "i", "s": "s"})
+    state.add_edge(me, None, n, None, dace.Memlet())
+    state.add_memlet_path(n, mx, state.add_write("B"), src_conn="B", memlet=dace.Memlet("B[0:3, 0:2]"))
+    return sdfg
+
+
+def write_ones(state: dace.SDFGState) -> None:
+    state.add_mapped_tasklet("m", {"k": "0:2"}, {}, "o = 1.0", {"o": dace.Memlet("B[i, k]")}, external_edges=True)
+
+
+def guard_assigning_a_parent_bound_symbol() -> dace.SDFG:
+    """``s = s + 1`` reads the parent's ``s``, whose binding the move drops."""
+    return guarded_map_nest(write_ones, "s > 1", assignments={"s": "s + 1"})
+
+
+def body_rebinding_a_guard_symbol() -> dace.SDFG:
+    """The guard reads the parent's ``s``; moved into the nested body it would read that body's ``s - 1``."""
+
+    def body(state: dace.SDFGState) -> None:
+        nested = dace.SDFG("rebinding")
+        nested.add_array("B", [3, 2], dace.float64)
+        for name in ("i", "k", "s"):
+            nested.add_symbol(name, dace.int64)
+        inner = nested.add_state("write", is_start_block=True)
+        t = inner.add_tasklet("t", {}, {"o"}, "o = s")
+        inner.add_edge(t, "o", inner.add_write("B"), None, dace.Memlet("B[i, k]"))
+        me, mx = state.add_map("m", {"k": "0:2"})
+        n = state.add_nested_sdfg(nested, {}, {"B": None}, symbol_mapping={"i": "i", "k": "k", "s": "s - 1"})
+        state.add_edge(me, None, n, None, dace.Memlet())
+        state.add_memlet_path(n, mx, state.add_write("B"), src_conn="B", memlet=dace.Memlet("B[0:3, 0:2]"))
+
+    return guarded_map_nest(body, "s == 1")
+
+
+def copy_beside_the_inner_map() -> dace.SDFG:
+    """The copy is no map to move the guard into, and would run unguarded."""
+
+    def body(state: dace.SDFGState) -> None:
+        write_ones(state)
+        state.add_edge(
+            state.add_read("B"),
+            None,
+            state.add_write("B"),
+            None,
+            dace.Memlet(data="B", subset="0, 0", other_subset="1, 0"),
+        )
+
+    return guarded_map_nest(body, "i > 5")
+
+
 @pytest.mark.parametrize(
     "build",
     [
         lambda: move_if_else_branch.to_sdfg(simplify=False),
         lambda: move_if_no_inner_map.to_sdfg(simplify=False),
         two_predecessor_guard,
+        guard_assigning_a_parent_bound_symbol,
+        body_rebinding_a_guard_symbol,
+        copy_beside_the_inner_map,
     ],
-    ids=["else_branch", "no_inner_map", "two_predecessors"],
+    ids=["else_branch", "no_inner_map", "two_predecessors", "parent_bound_symbol", "rebound_symbol", "copy_beside_map"],
 )
 def test_a_refused_shape_leaves_the_graph_untouched(build):
     sdfg = build()
@@ -327,4 +403,7 @@ if __name__ == "__main__":
     test_a_refused_shape_leaves_the_graph_untouched(lambda: move_if_else_branch.to_sdfg(simplify=False))
     test_a_refused_shape_leaves_the_graph_untouched(lambda: move_if_no_inner_map.to_sdfg(simplify=False))
     test_a_refused_shape_leaves_the_graph_untouched(two_predecessor_guard)
+    test_a_refused_shape_leaves_the_graph_untouched(guard_assigning_a_parent_bound_symbol)
+    test_a_refused_shape_leaves_the_graph_untouched(body_rebinding_a_guard_symbol)
+    test_a_refused_shape_leaves_the_graph_untouched(copy_beside_the_inner_map)
     test_a_body_reading_the_guards_data_from_the_entry_refuses_the_move()
