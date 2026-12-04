@@ -72,9 +72,11 @@ HELPERS = (
     "tan",
 )
 #: The other spellings of a helper: the C++ runtime's name of the floored division, which vectorizer bounds carry,
-#: SymPy's and the frontends' names of the floored modulo, and Fortran's truncating MOD.
+#: the name DaCe prints for a ``//`` it parsed (a data-dependent index, xsbench's bisection midpoint), SymPy's and
+#: the frontends' names of the floored modulo, and Fortran's truncating MOD.
 HELPER_ALIASES = {
     "py_floor": "int_floor",
+    "__int_floor": "int_floor",
     "Mod": "py_mod",
     "PyMod": "py_mod",
     "FtnModulo": "py_mod",

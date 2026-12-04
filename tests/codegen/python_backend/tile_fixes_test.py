@@ -151,6 +151,38 @@ def test_a_map_copying_a_column_per_iteration_stays_scalar():
 
 
 @dace.program
+def bisect_rows(grid: dace.float64[NPT], x: dace.float64[N], out: dace.int64[N]):
+    for i in dace.map[0:N]:
+        lo = 0
+        hi = NPT - 1
+        for t in range(20):
+            mid = (lo + hi) // 2
+            if grid[mid] > x[i]:
+                hi = mid
+            else:
+                lo = mid
+        out[i] = lo
+
+
+def test_a_floored_midpoint_index_calls_the_dialect_floor():
+    """xsbench's bisection loads ``grid[(lo + hi) // 2]``: the untiled kernel spelled the index with DaCe's printed
+    ``__int_floor``, which no kernel defines."""
+    import cupy
+
+    grid = np.sort(np.random.default_rng(0).random(64))
+    x = np.random.default_rng(1).random(100)
+    out = cupy.zeros(100, np.int64)
+    sdfg = bisect_rows.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg, tile_programs=True)
+
+    with triton_backend():
+        sdfg.compile()(grid=cupy.asarray(grid), x=cupy.asarray(x), out=out, N=100, NPT=64)
+
+    assert np.array_equal(out.get(), np.clip(np.searchsorted(grid, x, side="right") - 1, 0, 62))
+
+
+@dace.program
 def row_sweeps(alpha: dace.float64, imgIn: dace.float64[W, H], imgOut: dace.float64[W, H]):
     """The row sweeps of Deriche's recursive filter: a forward and a backward one over every row."""
     k = (1.0 - np.exp(-alpha)) * (1.0 - np.exp(-alpha)) / (1.0 + 2.0 * alpha * np.exp(-alpha) - np.exp(2.0 * alpha))
@@ -901,6 +933,7 @@ if __name__ == "__main__":
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
     test_a_map_body_of_one_pass_through_array_is_not_nested()
     test_a_map_copying_a_column_per_iteration_stays_scalar()
+    test_a_floored_midpoint_index_calls_the_dialect_floor()
     test_a_symbolic_shift_in_a_kernel_is_the_shift_operator()
     test_a_four_dim_map_launches_a_grid_of_three_axes()
     test_a_double_scalar_reaches_a_kernel_in_double_precision()
