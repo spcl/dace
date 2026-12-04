@@ -90,6 +90,7 @@ from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation as xf
+from dace.transformation.dataflow.map_fission import MapFission
 
 #: Node types admitted in a replicable intervening chain in an imperfectly
 #: nested parent-map body (side-effect-free, deterministic dataflow).
@@ -107,8 +108,6 @@ class PerfLoopNesting(xf.SingleStateTransformation):
         return [sdutil.node_path_graph(cls.parent_entry)]
 
     def can_be_applied(self, graph: SDFGState, expr_index, sdfg: SDFG, permissive=False) -> bool:
-        from dace.transformation.dataflow.map_fission import MapFission
-
         pe = self.parent_entry
         px = graph.exit_node(pe)
         # One scope map for the whole scan: `entry_node()` copies it per node, so this is O(N^2).

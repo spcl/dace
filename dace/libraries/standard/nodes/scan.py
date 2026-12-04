@@ -2283,3 +2283,7 @@ class Scan(nodes.LibraryNode):
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState):
         _validate_inputs_and_outputs(self, state, sdfg)
+
+
+block_reduce.BLOCK_REFUSALS[Scan] = block_refusal
+block_reduce.LANE_MAP_NODES.append(Scan)

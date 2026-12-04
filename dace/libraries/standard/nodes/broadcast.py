@@ -4,6 +4,8 @@
 from dace import SDFG, SDFGState, library, nodes, properties
 from dace import memlet as mm
 from dace.frontend.common import op_repository as oprepo
+from dace.libraries.standard import block_reduce
+from dace.libraries.standard.block_reduce import spread_over_lanes
 from dace.libraries.standard.helper import broadcast_indices, broadcast_map_expansion, in_kernel_block_or
 from dace.transformation.transformation import ExpandTransformation
 
@@ -31,8 +33,6 @@ class ExpandBroadcastCUDABlock(ExpandTransformation):
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
-        from dace.libraries.standard.block_reduce import spread_over_lanes
-
         return spread_over_lanes(ExpandBroadcastPure.expansion(node, parent_state, parent_sdfg), node.label)
 
 
@@ -95,3 +95,6 @@ def broadcast_libnode(pv: "ProgramVisitor", sdfg: SDFG, state: SDFGState, src, d
     state.add_edge(state.add_read(src), None, node, "_src", mm.Memlet(src))
     state.add_edge(node, "_dst", state.add_write(dst), None, mm.Memlet(dst))
     return []
+
+
+block_reduce.LANE_MAP_NODES.append(Broadcast)

@@ -9,6 +9,8 @@ import enum
 
 import dace
 from dace import SDFG, library, properties
+from dace.libraries.standard import block_reduce
+from dace.libraries.standard.block_reduce import spread_over_lanes
 from dace.libraries.standard.helper import in_kernel_block_or
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
@@ -73,8 +75,6 @@ class ExpandCShiftCUDABlock(ExpandTransformation):
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
-        from dace.libraries.standard.block_reduce import spread_over_lanes
-
         return spread_over_lanes(ExpandCShiftPure.expansion(node, parent_state, parent_sdfg), node.label)
 
 
@@ -113,3 +113,6 @@ class CShift(nodes.LibraryNode):
             raise ValueError(f"{self.label}: dim={self.dim} is out of range for a rank-{x.dims()} input")
         if x.size() != out.size():
             raise ValueError(f"{self.label}: _x has the shape {x.size()} and _out {out.size()}")
+
+
+block_reduce.LANE_MAP_NODES.append(CShift)

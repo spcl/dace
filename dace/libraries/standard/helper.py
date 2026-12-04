@@ -6,9 +6,13 @@ import operator
 from collections.abc import Callable, Sequence
 
 import dace
-from dace import dtypes
+from dace import dtypes, library
 from dace.sdfg import nodes
-from dace.sdfg.scope import is_in_scope
+from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
+from dace.sdfg.state import LoopRegion, SymbolResolver
+from dace.transformation import helpers as xfh
+from dace.transformation.helpers import get_parent_map_and_loop_scopes
+from dace.transformation.transformation import ExpandTransformation
 
 # Both legacy and experimental codegens consume this exact name for stream wiring.
 CURRENT_STREAM_NAME = "__dace_current_stream"
@@ -39,8 +43,6 @@ def host_storages(node: nodes.Node, state: "dace.SDFGState") -> frozenset[dtypes
     """The storages host code at ``node`` reads and writes directly: the CPU-resident ones, plus ``Default`` and
     ``Register`` outside device code. Both resolve by the enclosing scope, so inside a GPU kernel they are device
     memory and outside it host memory (a register array is then a stack array, e.g. a loop's VLA scratch)."""
-    from dace.sdfg.scope import is_devicelevel_gpu
-
     if is_devicelevel_gpu(state.sdfg, state, node):
         return CPU_RESIDENT_STORAGES
     return CPU_RESIDENT_STORAGES | {dtypes.StorageType.Default, dtypes.StorageType.Register}
@@ -49,8 +51,6 @@ def host_storages(node: nodes.Node, state: "dace.SDFGState") -> frozenset[dtypes
 def single_core_expansion(pure: type) -> type:
     """The single-core lowering of a library node: ``pure``'s expansion with every map it emits ``Sequential``. Selected,
     by name, for a node a parallel region encloses or one with too little work for a region of its own."""
-    from dace import library
-    from dace.transformation.transformation import ExpandTransformation
 
     class ExpandSingleCore(ExpandTransformation):
         environments = pure.environments
@@ -92,7 +92,6 @@ def call_scratch_lifetime(
     (a loop of calls otherwise allocates and frees per trip, and on a GPU that pair costs more than a small
     factorization); ``State`` when calls may run at once, each with its own; ``Scope`` otherwise."""
     # Avoid import loops
-    from dace.transformation import helpers as xfh
     from dace.transformation.passes.persistent_transients import persistent_size_symbols, size_symbols_at_root
 
     if any(
@@ -397,9 +396,6 @@ def is_reentered_cpu_transfer(
     :param varying_cache: forwarded to :func:`symbols_varying_in`.
     :returns: ``True`` if an enclosing parallel map or a not-provably-short loop re-enters ``node``.
     """
-    from dace.sdfg.state import LoopRegion
-    from dace.transformation.helpers import get_parent_map_and_loop_scopes
-
     size_symbols = transfer_size_symbols(node, state)
     for scope in get_parent_map_and_loop_scopes(state.sdfg, node, state):
         if isinstance(scope, nodes.MapEntry):
@@ -444,8 +440,6 @@ def symbols_varying_in(loop, cache: dict[int, set[str]] | None = None) -> set[st
     :param cache: an optional ``id(loop) -> symbols`` map, under the contract of :func:`is_short_loop`'s: the walk
                   covers the whole loop body, and every transfer in that body asks.
     """
-    from dace.sdfg.state import LoopRegion
-
     if cache is not None and id(loop) in cache:
         return cache[id(loop)]
     varying = {loop.loop_variable} if loop.loop_variable else set()
@@ -477,8 +471,6 @@ def cpu_transfer_parallelizes(
     :param loop_cache: forwarded to :func:`is_reentered_cpu_transfer`.
     :returns: ``True`` to keep the parallel element map, ``False`` to sequentialize it.
     """
-    from dace.sdfg.state import SymbolResolver  # dace.sdfg.state imports the libraries
-
     facts = SymbolResolver().facts_at(state, node)
     return is_parallel_cpu_transfer_size(num_elements, facts) and not is_reentered_cpu_transfer(
         node, state, loop_cache=loop_cache
@@ -594,8 +586,6 @@ def in_kernel_block_or(fallback: type) -> type:
     """The ``'Auto'`` lowering of a node whose only other choice is ``fallback``: the thread-block collective inside a
     GPU kernel (:func:`~dace.libraries.standard.block_reduce.in_kernel_block_implementation`), ``fallback`` anywhere
     else."""
-    from dace import library
-    from dace.transformation.transformation import ExpandTransformation
 
     class ExpandBlockOr(ExpandTransformation):
         environments: list[type] = []

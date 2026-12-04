@@ -14,6 +14,7 @@ from dace.codegen.common import get_gpu_backend, global_code_id, sym2cpp
 from dace.data import core as datacore
 from dace.libraries.blas import blas_helpers
 from dace.libraries.linalg import environments
+from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, single_core_expansion
@@ -213,8 +214,6 @@ class ExpandHPTT(ExpandTransformation):
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):
-        from dace.codegen.common import sym2cpp  # Avoid import loop
-
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
         # HPTT takes a non-packed operand only as an "outer size" per mode, no stride array: a subset whose
         # strides are no such product has no faithful call here.
@@ -333,8 +332,6 @@ class ExpandGPUTensor(ExpandTransformation):
 
     @classmethod
     def expansion(cls, node, parent_state, parent_sdfg):
-        from dace.codegen.common import sym2cpp  # Avoid import loop
-
         inp_tensor, out_tensor, inp_shape, out_shape = node.validate(parent_sdfg, parent_state)
 
         if node.beta != 0:
@@ -645,3 +642,6 @@ class TensorTranspose(nodes.LibraryNode):
             raise ValueError("The permutation of the input shape does not match the output shape.")
 
         return inp_tensor, out_tensor, inp_shape, out_shape
+
+
+block_reduce.LANE_MAP_NODES.append(TensorTranspose)

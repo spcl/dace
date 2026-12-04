@@ -4,6 +4,7 @@
 from typing import TYPE_CHECKING
 
 from dace import data, dtypes, library, nodes, properties, subsets
+from dace.libraries.standard import block_reduce
 from dace.libraries.standard.helper import CURRENT_STREAM_NAME, GPU_RESIDENT_STORAGES, host_storages
 from dace.libraries.standard.nodes.copy.common import (
     INPUT_CONNECTOR_NAME,
@@ -189,3 +190,6 @@ def copy_node(
         code = copy_assignment_code(inp, out, INPUT_CONNECTOR_NAME, OUTPUT_CONNECTOR_NAME)
         return nodes.Tasklet(label, {INPUT_CONNECTOR_NAME: inp.dtype}, {OUTPUT_CONNECTOR_NAME: out.dtype}, code)
     return CopyLibraryNode(label)
+
+
+block_reduce.LANE_MAP_NODES.append(CopyLibraryNode)

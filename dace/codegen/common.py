@@ -1,4 +1,4 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import ctypes.util
 import os
@@ -14,7 +14,7 @@ import numpy as np
 
 from dace import config, cpf_lowering, data, dtypes, symbolic
 from dace import sdfg as sd
-from dace.codegen import cppunparse
+from dace.codegen import compiler_family, cppunparse
 from dace.codegen.tools import gpu_runtime
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG
@@ -224,8 +224,6 @@ def warn_if_cxx_miscompiles_inline_selects() -> None:
     there is nothing left pointing at the toolchain. The lowering itself is correct C++ and stays as
     it is -- what is reported is the compiler.
     """
-    from dace.codegen import compiler_family  # Avoid import loop
-
     if config.Config.get("compiler", "cpu", "implementation") != "experimental_readable":
         return  # classic codegen keeps the operands in connector locals, so the pattern never forms
     executable = compiler_family.host_compiler()

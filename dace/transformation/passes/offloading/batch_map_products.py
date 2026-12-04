@@ -16,11 +16,11 @@ from dace.libraries.blas.nodes.batched_matmul import BATCH_INDEX, BatchedMatMul
 from dace.libraries.blas.nodes.dot import Dot
 from dace.libraries.blas.nodes.gemv import Gemv
 from dace.libraries.blas.nodes.matmul import MatMul, _get_matmul_operands, specialization
+from dace.libraries.standard.block_reduce import small_operands
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading.taskloop import small_operands
 
 #: Per kind of product, its connectors as ``BatchedMatMul``'s ``_a``, ``_b``, ``_c``, and whether ``_a`` is transposed
 #: (``gemvt``: ``x @ A`` is ``A^T x``).

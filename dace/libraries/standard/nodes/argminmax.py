@@ -10,6 +10,13 @@ from dace import SDFG, SDFGState, data, dtypes, library, properties
 from dace import memlet as mm
 from dace.codegen.common import global_code_id
 from dace.frontend.common import op_repository as oprepo
+from dace.libraries.standard import block_reduce
+from dace.libraries.standard.block_reduce import (
+    BLOCK_COLLECTIVE_THREADS,
+    block_allreduce_code,
+    block_tasklet_sdfg,
+    linear_element,
+)
 from dace.libraries.standard.helper import (
     connector_array,
     fortran_axis,
@@ -139,12 +146,6 @@ class ExpandExtremeIndexCUDABlock(ExpandTransformation):
     def expansion(cls, node, parent_state, parent_sdfg, **kwargs):
         from dace.codegen.targets.cpp import sym2cpp
         from dace.libraries.sort.environments.cub import BlockCollectives
-        from dace.libraries.standard.block_reduce import (
-            BLOCK_COLLECTIVE_THREADS,
-            block_allreduce_code,
-            block_tasklet_sdfg,
-            linear_element,
-        )
 
         cls.environments = [BlockCollectives]
         idstr = global_code_id(parent_sdfg, parent_state, node)
@@ -275,3 +276,6 @@ def argmin_libnode(pv, sdfg: SDFG, state: SDFGState, x, idx, *, one_based=True, 
 @oprepo.replaces("dace.libraries.standard.ArgMax")
 def argmax_libnode(pv, sdfg: SDFG, state: SDFGState, x, idx, *, one_based=True, back=False, dim=None, mask=None):
     return add_extreme_index(ArgMax, state, x, idx, one_based, back, dim, mask)
+
+
+block_reduce.WHOLE_ARRAY_NODES.append(ExtremeIndex)

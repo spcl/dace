@@ -9,15 +9,21 @@ from collections.abc import Callable, Collection
 
 from dace import data, dtypes, subsets, symbolic, utils
 from dace.frontend.python import astutils
-from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
 from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.memlet_utils import MemletReplacer
 from dace.sdfg.replace import replace_datadesc_names
 from dace.sdfg.sdfg import SDFG, scope_bound_names
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation.helpers import unsqueeze_memlet
+
+#: Restates what a node at an edge of a container addresses by the container's dims, when the container is restated:
+#: given the state, the edge, the old and new dimension counts and the dim mapping (``None`` when the container keeps
+#: its dimensions). Library node modules register their own (``Reduce`` axes, tile gather and scatter dims).
+DimRestater = Callable[[SDFGState, MultiConnectorEdge, int, int, Callable[[list[int]], list[int]] | None], None]
+DIM_RESTATERS: list[DimRestater] = []
 
 
 def names_in_subtree(sdfg: SDFG) -> set[str]:
@@ -699,10 +705,8 @@ def _restate_container(
         for edge in state.edges():
             memlet = edge.data
             if memlet.data == name:
-                if reduce_axes is not None and isinstance(edge.dst, Reduce) and edge.dst.axes is not None:
-                    edge.dst.axes = reduce_axes(edge.dst.axes)
-                if len(new_desc.shape) != len(old_desc.shape):
-                    restate_tile_dims(state, edge, len(old_desc.shape), reduce_axes)
+                for restate in DIM_RESTATERS:
+                    restate(state, edge, len(old_desc.shape), len(new_desc.shape), reduce_axes)
                 if memlet.subset is not None:
                     other = memlet.other_subset
                     # A copy within the container names it on both sides: the other side's subset moves too
@@ -746,35 +750,6 @@ def _restate_container(
                 _restate_container(
                     node.sdfg, conn, inner, replacement, mover, passed_symbols, symbol_types, reduce_axes
                 )
-
-
-def restate_tile_dims(state: SDFGState, edge, old_ndim: int, restated: Callable[[list[int]], list[int]] | None) -> None:
-    """The container dims the tile gather or scatter at ``edge`` addresses, restated: its lanes and index tiles
-    step along the same dims of the restated container, which has more."""
-    # Avoid import loop
-    from dace.libraries.tileops import TileGather, TileScatter
-
-    node = edge.dst if isinstance(edge.dst, TileGather) else edge.src
-    if not isinstance(node, (TileGather, TileScatter)):
-        return
-    if restated is None:
-        raise NotImplementedError(f"{node.label}: its container gains dims that do not keep the old ones in order")
-    widths = len(node.widths)
-    # No dims named: the innermost ones of the old container
-    dims = node.src_dims if isinstance(node, TileGather) else node.dst_dims
-    dims = restated(list(dims) or list(range(old_ndim - widths, old_ndim)))
-    if isinstance(node, TileGather):
-        node.src_dims = dims
-    else:
-        node.dst_dims = dims
-    gathered = dict(zip(node.gather_dims, restated(list(node.gather_dims))))
-    for index in [e for e in state.in_edges(node) if e.dst_conn in {f"_idx_{d}" for d in gathered}]:
-        conn = f"_idx_{gathered[int(index.dst_conn[5:])]}"
-        node.remove_in_connector(index.dst_conn)
-        node.add_in_connector(conn)
-        state.add_edge(index.src, index.src_conn, node, conn, index.data)
-        state.remove_edge(index)
-    node.gather_dims = sorted(gathered.values())
 
 
 def _widen_container(

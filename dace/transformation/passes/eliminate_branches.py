@@ -1,10 +1,11 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 
 from dace import SDFG, nodes, properties
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
+from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 from dace.transformation.transformation import explicit_cf_compatible
 
 
@@ -170,8 +171,6 @@ class EliminateBranches(ppl.Pass):
         return num_applied, added_scalar_names
 
     def _apply_symbol_removal(self, sdfg: SDFG):
-        from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
-
         changed = False
         ret_val = RemoveUnusedSymbols().apply_pass(sdfg, _={})
         changed = ret_val is not None

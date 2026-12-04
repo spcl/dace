@@ -8,6 +8,7 @@ from numbers import Number
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, nodes, subsets, symbolic
 from dace.frontend.common import op_repository as oprepo
+from dace.frontend.python.replacements.operators import typing_operand
 from dace.frontend.python.replacements.utils import ProgramVisitor, broadcast_together
 
 
@@ -21,8 +22,6 @@ def branch_argument(
     A symbolic scalar (``2 * N``) reaches here as a sympy expression, whose Python ``type()`` --
     ``sympy.Mul`` and friends -- is in no dtype map.
     """
-    from dace.frontend.python.replacements.operators import typing_operand
-
     if arr is not None:
         return typing_operand(visitor, sdfg, operand)
     if isinstance(operand, Number):

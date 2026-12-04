@@ -7,15 +7,17 @@ from typing import NamedTuple
 import dace
 from dace import library, nodes, properties, symbolic
 from dace.codegen.common import sym2cpp
+from dace.libraries.blas import Gemm
 from dace.libraries.blas.blas_helpers import stepped_descriptor
 from dace.libraries.linalg import environments
+from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import spread_over_lanes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.ordered import OrderedSet
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.symbolic import symstr
 from dace.transformation.transformation import ExpandTransformation
-from dace.utils import prod as _prod
+from dace.utils import prod
 
 
 def device_implementation(libnode: nodes.LibraryNode) -> str | None:
@@ -229,8 +231,6 @@ class ExpandTTGT(ExpandTransformation):
             right_tt = contiguous_copy(sdfg, state, "_right_tensor")
             right_tt_arr = sdfg.arrays[right_tt]
 
-        from dace.libraries.blas import Gemm  # Avoid import loop
-
         if on_device:
             for transpose in state.nodes():
                 if isinstance(transpose, nodes.LibraryNode):
@@ -241,14 +241,14 @@ class ExpandTTGT(ExpandTransformation):
 
         if transA:
             left_shape = [
-                _prod(left_tt_arr.shape[: len(node.left_axes)]),
-                _prod(left_tt_arr.shape[len(node.left_axes) :]),
+                prod(left_tt_arr.shape[: len(node.left_axes)]),
+                prod(left_tt_arr.shape[len(node.left_axes) :]),
             ]
             left_strides = [left_tt_arr.strides[len(node.left_axes) - 1], left_tt_arr.strides[-1]]
         else:
             left_shape = [
-                _prod(left_tt_arr.shape[: -len(node.left_axes)]),
-                _prod(left_tt_arr.shape[len(left_tt_arr.shape) - len(node.left_axes) :]),
+                prod(left_tt_arr.shape[: -len(node.left_axes)]),
+                prod(left_tt_arr.shape[len(left_tt_arr.shape) - len(node.left_axes) :]),
             ]
             left_strides = [left_tt_arr.strides[-len(node.left_axes) - 1], left_tt_arr.strides[-1]]
         left_vname, left_view = sdfg.add_view(
@@ -260,14 +260,14 @@ class ExpandTTGT(ExpandTransformation):
 
         if transB:
             right_shape = [
-                _prod(right_tt_arr.shape[: -len(node.right_axes)]),
-                _prod(right_tt_arr.shape[len(right_tt_arr.shape) - len(node.right_axes) :]),
+                prod(right_tt_arr.shape[: -len(node.right_axes)]),
+                prod(right_tt_arr.shape[len(right_tt_arr.shape) - len(node.right_axes) :]),
             ]
             right_strides = [right_tt_arr.strides[-len(node.right_axes) - 1], right_tt_arr.strides[-1]]
         else:
             right_shape = [
-                _prod(right_tt_arr.shape[0 : len(node.right_axes)]),
-                _prod(right_tt_arr.shape[len(node.right_axes) :]),
+                prod(right_tt_arr.shape[0 : len(node.right_axes)]),
+                prod(right_tt_arr.shape[len(node.right_axes) :]),
             ]
             right_strides = [right_tt_arr.strides[len(node.right_axes) - 1], right_tt_arr.strides[-1]]
         right_vname, right_view = sdfg.add_view(
@@ -383,7 +383,7 @@ class ExpandGPUTensorDot(ExpandTransformation):
             ContractionOperand("_right_tensor", right_modes, [extent[m] for m in right_modes], right_tensor.strides),
             ContractionOperand("_out_tensor", out_modes, [extent[m] for m in out_modes], out_tensor.strides),
         ]
-        code = cls.contraction(node, dtype, operands, 1, 0, _prod(out_ext))
+        code = cls.contraction(node, dtype, operands, 1, 0, prod(out_ext))
         return dace.sdfg.nodes.Tasklet(
             node.name, node.in_connectors, node.out_connectors, code, language=dace.dtypes.Language.CPP
         )
@@ -763,3 +763,6 @@ class TensorDot(nodes.LibraryNode):
                 )
 
         return left_tensor, right_tensor, out_tensor, left_shape, right_shape, out_shape
+
+
+block_reduce.LANE_MAP_NODES.append(TensorDot)

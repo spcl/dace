@@ -9,6 +9,7 @@ import sympy
 
 import dace
 from dace import dtypes, subsets, symbolic
+from dace.codegen.common import get_gpu_backend
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, dealias
 from dace.sdfg.nodes import AccessNode
@@ -306,7 +307,6 @@ CANONICAL_TENSOR_LIBRARY: contextvars.ContextVar[bool] = contextvars.ContextVar(
 def gpu_tensor_library() -> str | None:
     """The ``TensorDot`` implementation of the configured GPU backend's tensor library, if installed (or, building
     the canonical form, regardless: :data:`CANONICAL_TENSOR_LIBRARY`)."""
-    from dace.codegen.common import get_gpu_backend  # Avoid import loop
     from dace.libraries.linalg.environments import cutensor, hiptensor  # Avoid import loop
 
     canonical = CANONICAL_TENSOR_LIBRARY.get()

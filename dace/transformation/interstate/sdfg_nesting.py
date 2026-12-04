@@ -20,6 +20,7 @@ from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.replace import replace_in_codeblock
 from dace.sdfg.state import LoopRegion, is_read, is_written
 from dace.transformation import helpers, transformation
+from dace.transformation.interstate.multistate_inline import disambiguate_code_connectors
 from dace.utils import find_new_name
 
 
@@ -806,7 +807,6 @@ class InlineSDFG(transformation.SingleStateTransformation):
 
         # A tasklet connector may not share its name with a container, symbol or constant (see validation): one of
         # the nested state's that names a parent one is renamed, as InlineMultistateSDFG does
-        from dace.transformation.interstate.multistate_inline import disambiguate_code_connectors
 
         disambiguate_code_connectors(
             nsdfg, set(sdfg.arrays) | set(nsdfg.arrays) | set(sdfg.symbols) | set(sdfg.constants)

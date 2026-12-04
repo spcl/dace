@@ -6,6 +6,14 @@ from dace import SDFG, SDFGState, data, dtypes, library, properties
 from dace import memlet as mm
 from dace.codegen.common import global_code_id
 from dace.frontend.common import op_repository as oprepo
+from dace.libraries.standard import block_reduce
+from dace.libraries.standard.block_reduce import (
+    BLOCK_COLLECTIVE_THREADS,
+    block_redop,
+    block_reduce_code,
+    block_tasklet_sdfg,
+    linear_element,
+)
 from dace.libraries.standard.helper import (
     connector_array,
     fortran_axis,
@@ -71,13 +79,6 @@ class ExpandNorm2CUDABlock(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         from dace.codegen.targets.cpp import sym2cpp
         from dace.libraries.sort.environments.cub import BlockCollectives
-        from dace.libraries.standard.block_reduce import (
-            BLOCK_COLLECTIVE_THREADS,
-            block_redop,
-            block_reduce_code,
-            block_tasklet_sdfg,
-            linear_element,
-        )
 
         ExpandNorm2CUDABlock.environments = [BlockCollectives]
         idstr = global_code_id(parent_sdfg, parent_state, node)
@@ -131,3 +132,6 @@ def norm2_libnode(pv, sdfg: SDFG, state: SDFGState, x, out, *, dim=None):
     state.add_edge(state.add_read(x), None, node, "_x", mm.Memlet(x))
     state.add_edge(node, "_out", state.add_write(out), None, mm.Memlet(out))
     return []
+
+
+block_reduce.WHOLE_ARRAY_NODES.append(Norm2)

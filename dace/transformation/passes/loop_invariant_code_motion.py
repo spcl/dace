@@ -24,7 +24,7 @@ import copy
 import re
 from typing import Any
 
-from dace import SDFG, SDFGState, data, dtypes, properties, symbolic
+from dace import SDFG, Memlet, SDFGState, data, dtypes, properties, symbolic
 from dace.optionals import required
 from dace.sdfg import InterstateEdge, nodes
 from dace.sdfg.state import (
@@ -1113,8 +1113,6 @@ def _route_into_scope(
     out_conn = "OUT_" + in_conn[len("IN_") :]
     me.add_in_connector(in_conn)
     me.add_out_connector(out_conn)
-
-    from dace import Memlet
 
     desc = sdfg.arrays[data_name]
     state.add_edge(outer_access, None, me, in_conn, Memlet.from_array(data_name, desc))

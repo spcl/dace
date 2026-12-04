@@ -27,6 +27,7 @@ import re
 
 import dace
 from dace import SDFG, dtypes, library, symbolic
+from dace.libraries.standard import block_reduce
 from dace.libraries.standard.helper import collapse_to_elements, schedule_dispatch
 from dace.libraries.standard.pure_components import chain, counted_loop, tasklet_state
 from dace.memlet import Memlet
@@ -835,3 +836,12 @@ class StateScan(nodes.LibraryNode):
             raise ValueError(f"{self.label}: step, state and iterate must be set")
         if self.kind is StateScanKind.GF2_AFFINE and not 0 < self.bits <= 64:
             raise ValueError(f"{self.label}: a GF(2) state is 1 to 64 bits wide, not {self.bits}")
+
+
+def state_scan_block_refusal(node: StateScan, state: dace.SDFGState, sdfg: SDFG) -> str | None:
+    """Why the block lowering refuses ``node``: a FINITE scan whose state count is not a literal up to the block."""
+    return None if block_chunks(node) is not None else "state count is not a literal of at most one block"
+
+
+block_reduce.BLOCK_REFUSALS[StateScan] = state_scan_block_refusal
+block_reduce.LANE_MAP_NODES.append(StateScan)

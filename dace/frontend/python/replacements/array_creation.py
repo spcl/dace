@@ -22,6 +22,7 @@ from collections.abc import Sequence
 
 import numpy as np
 import sympy as sp
+from dace.frontend.python.replacements.array_manipulation import reshape
 
 
 @oprepo.replaces("numpy.copy")
@@ -669,8 +670,6 @@ def ix_(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, *args: str) -> list[st
     A boolean argument is refused: numpy turns it into its nonzero positions, whose length is a
     property of the values rather than of the descriptor.
     """
-    from dace.frontend.python.replacements.array_manipulation import reshape  # Avoid import loop
-
     ndim = len(args)
     if ndim == 0:
         raise ValueError("numpy.ix_ needs at least one index array")

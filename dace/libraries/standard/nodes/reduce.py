@@ -5,6 +5,7 @@ import ast
 import functools
 import platform
 import warnings
+from collections.abc import Callable
 from copy import deepcopy as dcpy
 
 import numpy
@@ -14,14 +15,23 @@ import dace.library
 import dace.serialize
 from dace import dtypes, subsets
 from dace.codegen.common import global_code_id, sym2cpp
+from dace.codegen.prettycode import CodeIOStream
 from dace.frontend.operations import detect_reduction_type
 from dace.frontend.python.astutils import unparse
+from dace.libraries.standard import block_reduce
 from dace.libraries.standard import reduction_planner as red_planner
+from dace.libraries.standard.block_reduce import (
+    BLOCK_COLLECTIVE_THREADS,
+    in_kernel_block_implementation,
+    release_kernel_block_size,
+)
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, single_core_expansion
 from dace.properties import LambdaProperty, ListProperty, Property
 from dace.sdfg import SDFG, SDFGState, dealias, devicelevel_block_size, graph, propagation, scope
+from dace.sdfg import nodes as nd
 from dace.sdfg.state import SymbolResolver
+from dace.sdfg.utils import get_last_view_node
 from dace.symbolic import issymbolic, simplify, symstr
 from dace.transformation import transformation as pm
 
@@ -124,8 +134,6 @@ class ExpandReducePure(pm.ExpandTransformation):
         ``gpucub::BlockReduce``, so the accumulator sees at most that many atomics -- for a sum
         (native atomic) and a product (CAS) alike.
         """
-        from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
-
         lanes = BLOCK_COLLECTIVE_THREADS
         blocks = dace.symbolic.pystr_to_symbolic(f"Min(int_ceil({symstr(extent)}, {lanes}), {cls.GRID_STRIDE_BLOCKS})")
         block, lane = "_rb" + suffix, "_rl" + suffix
@@ -486,8 +494,6 @@ class ExpandReduceAuto(pm.ExpandTransformation):
 
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
-        from dace.libraries.standard.block_reduce import in_kernel_block_implementation, release_kernel_block_size
-
         ExpandReduceAuto.environments = []
         block = in_kernel_block_implementation(node, state)
         if block is not None:
@@ -1365,7 +1371,6 @@ class ExpandReduceCUDABlockAtomic(pm.ExpandTransformation):
 
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
-        from dace.codegen.prettycode import CodeIOStream
         from dace.codegen.targets.cpp import cpp_array_expr, unparse_cr_split
 
         node.validate(sdfg, state)
@@ -1489,9 +1494,6 @@ def storage_behind_views(state: SDFGState, node, declared: dtypes.StorageType) -
     array still declaring ``Default`` sends a reduction that belongs on the device down the Pure
     fallback, and the nested operands are then built for the wrong side.
     """
-    from dace.sdfg import nodes as nd  # Avoid import loop
-    from dace.sdfg.utils import get_last_view_node
-
     if not isinstance(node, nd.AccessNode):
         return declared
     viewed = get_last_view_node(state, node)
@@ -2272,3 +2274,21 @@ class Reduce(dace.sdfg.nodes.LibraryNode):
             raise ValueError("Reduce node must have one input")
         if sum(1 for e in state.out_edges(self) if not e.data.is_empty()) != 1:
             raise ValueError("Reduce node must have one output")
+
+
+block_reduce.BLOCK_REFUSALS[Reduce] = block_strided_refusal
+
+
+def restate_reduce_axes(
+    state: SDFGState,
+    edge: graph.MultiConnectorEdge,
+    old_ndim: int,
+    new_ndim: int,
+    restated: Callable[[list[int]], list[int]] | None,
+) -> None:
+    """The axes a ``Reduce`` reading the container at ``edge`` folds, restated (:data:`~dace.sdfg.dealias.DIM_RESTATERS`)."""
+    if restated is not None and isinstance(edge.dst, Reduce) and edge.dst.axes is not None:
+        edge.dst.axes = restated(edge.dst.axes)
+
+
+dealias.DIM_RESTATERS.append(restate_reduce_axes)

@@ -5,6 +5,8 @@ taken from its own memlet, which covers Fortran's scalar ``MERGE`` variants too.
 
 import dace
 from dace import library, nodes
+from dace.libraries.standard import block_reduce
+from dace.libraries.standard.block_reduce import spread_over_lanes
 from dace.libraries.standard.helper import broadcast_indices, broadcast_map_expansion, in_kernel_block_or
 from dace.transformation.transformation import ExpandTransformation
 
@@ -37,8 +39,6 @@ class ExpandCUDABlock(ExpandTransformation):
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg, **kwargs):
-        from dace.libraries.standard.block_reduce import spread_over_lanes
-
         return spread_over_lanes(ExpandPure.expansion(node, parent_state, parent_sdfg), node.label)
 
 
@@ -83,3 +83,6 @@ class MergeLibraryNode(nodes.LibraryNode):
             except ValueError as ex:
                 raise ValueError(f"{type(self).__name__}: {edge.dst_conn}: {ex}") from ex
         return tuple(es[0] for es in edges)
+
+
+block_reduce.LANE_MAP_NODES.append(MergeLibraryNode)

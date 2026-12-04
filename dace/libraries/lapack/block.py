@@ -16,6 +16,7 @@ import numpy as np
 from dace import SDFG, SDFGState, data, dtypes, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.libraries.lapack.environments.block_lapack import BlockLapack
+from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, add_lane_tasklet
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.pure_components import operand_view
@@ -192,3 +193,6 @@ def syevj_code(ops: dict[str, Operand], a: str, w: str, v: str, lower: bool, wor
         f"{'true' if lower else 'false'}, {work}, {order(ops, a)}, {values}, {vectors}, {MAX_JACOBI_SWEEPS}, "
         f"({ctype})({eps!r}));\n"
     )
+
+
+block_reduce.REFUSING_BLOCK_EXPANSIONS.append(ExpandLapackBlock)

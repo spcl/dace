@@ -17,8 +17,14 @@ import copy
 from collections.abc import Callable
 
 from dace import SDFG, data, dtypes, nodes, subsets, symbolic
+from dace.codegen.common import sym2cpp
+from dace.libraries.standard.helper import connector_array
 from dace.memlet import Memlet
-from dace.sdfg.state import SDFGState
+from dace.sdfg.propagation import propagate_memlets_state
+from dace.sdfg.replace import replace_dict
+from dace.sdfg.state import SDFGState, SymbolResolver
+from dace.sdfg.utils import get_last_view_node, has_literal_capacity
+from dace.transformation.helpers import get_internal_scopes, get_parent_map_and_loop_scopes, scope_tree_recursive
 
 #: Threads per block for the in-kernel collectives. Four wavefronts on CDNA (64 wide), eight warps
 #: on NVIDIA (32 wide). Matches ``scan.BLOCK_COLLECTIVE_THREADS``; a kernel holding both takes the
@@ -151,6 +157,55 @@ def add_block_lane_map(state, label: str, lanes: int = BLOCK_COLLECTIVE_THREADS)
 #: (``num_classes``, ``out_channels``, ``dim``) and unreadable at compile time anyway.
 GPU_BLOCK_IMPLEMENTATIONS = ("CUDA (block strided)", "CUDA (block)")
 
+#: Why a class's block lowering refuses a node's shape, ``None`` when it takes it.
+BlockRefusal = Callable[[nodes.LibraryNode, SDFGState, SDFG], "str | None"]
+#: Per library node class, its :data:`BlockRefusal`; each node module registers its own.
+BLOCK_REFUSALS: dict[type, BlockRefusal] = {}
+#: Block expansion classes with a ``refusal(node, state, sdfg)`` of their own (the LAPACK block lowerings).
+REFUSING_BLOCK_EXPANSIONS: list[type] = []
+#: The library nodes whose block lowering adds its own ``BLOCK_COLLECTIVE_THREADS``-lane map; each registers itself.
+LANE_MAP_NODES: list[type] = []
+#: The reductions whose block lowering folds the whole array: one along ``dim`` stays per-thread.
+WHOLE_ARRAY_NODES: list[type] = []
+
+#: The lowerings a thread runs whole, inside a kernel.
+IN_KERNEL_IMPLEMENTATIONS = frozenset({"pure", "sequential"})
+
+
+def along_small_axes(subset: subsets.Subset, desc: data.Data, facts: symbolic.Facts) -> bool:
+    """Whether every axis ``subset`` spans more than one element of is a ``SMALL`` axis of ``desc``, and some axis is:
+    an access is in bounds, so a run read from data (ICON's ``start_blk:end_blk``) is no longer than ``nblks``."""
+    lengths = subset.size()
+    if len(lengths) != len(desc.shape):
+        return False
+    spans = [extent for length, extent in zip(lengths, desc.shape) if symbolic.pystr_to_symbolic(length) != 1]
+    return bool(spans) and all(symbolic.is_small(extent, facts) for extent in spans)
+
+
+def small_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
+    """Whether ``node`` has an in-kernel lowering and every memlet of it moves a subset, or one of a container, whose
+    size names ``SMALL`` symbols only or is a literal, or a subset along ``SMALL`` axes only, and some size names one."""
+    arrays = state.sdfg.arrays
+    owned = any(not e.data.is_empty() and has_literal_capacity(arrays[e.data.data]) for e in state.all_edges(node))
+    # ``specialize`` becomes a node that has such a lowering
+    if not (IN_KERNEL_IMPLEMENTATIONS | ({"specialize"} if owned else set())) & type(node).implementations.keys():
+        return False
+    facts = SymbolResolver().facts_at(state)
+    named = False
+    for edge in state.all_edges(node):
+        if edge.data.is_empty():
+            continue
+        desc = arrays[edge.data.data]
+        if has_literal_capacity(desc):
+            named = True
+            continue
+        sizes = [edge.data.subset.num_elements(), desc.total_size]
+        small = [symbolic.is_small(size, facts) for size in sizes] + [along_small_axes(edge.data.subset, desc, facts)]
+        if not any(small) and not symbolic.pystr_to_symbolic(sizes[0]).is_number:
+            return False
+        named = named or any(small)
+    return named
+
 
 def gpu_block_implementation(node: nodes.Node, state: SDFGState | None = None, sdfg: SDFG | None = None) -> str | None:
     """The block lowering ``node`` registers and can take, or ``None`` when it has none.
@@ -160,83 +215,36 @@ def gpu_block_implementation(node: nodes.Node, state: SDFGState | None = None, s
     does not satisfy. Most specific first is what picks the general one. Given the node's ``state``
     and ``sdfg``, a lowering that would refuse the node's shape is not offered.
     """
-    from dace.libraries.fft.nodes.fft import FourierTransform
-    from dace.libraries.fft.nodes.fft import block_refusal as fft_block_refusal
-    from dace.libraries.lapack.block import ExpandLapackBlock
-    from dace.libraries.standard.nodes.reduce import Reduce, block_strided_refusal
-    from dace.libraries.standard.nodes.scan import Scan, block_refusal
-    from dace.libraries.standard.nodes.state_scan import StateScan, block_chunks
-
-    lane_nodes = lane_map_nodes()
     impls = type(node).implementations
     block = next((impl for impl in GPU_BLOCK_IMPLEMENTATIONS if impl in impls), None)
     if block is None or state is None:
         return block
-    if (
-        isinstance(node, Reduce)
-        and block_strided_refusal(node, state, sdfg if sdfg is not None else state.sdfg) is not None
-    ):
-        return None
-    if isinstance(node, Scan) and block_refusal(node, state, sdfg if sdfg is not None else state.sdfg) is not None:
-        return None
-    if (
-        isinstance(node, FourierTransform)
-        and fft_block_refusal(node, state, sdfg if sdfg is not None else state.sdfg) is not None
-    ):
-        return None
-    if isinstance(node, StateScan) and block_chunks(node) is None:
+    sdfg = sdfg if sdfg is not None else state.sdfg
+    if any(isinstance(node, cls) and refusal(node, state, sdfg) is not None for cls, refusal in BLOCK_REFUSALS.items()):
         return None
     if isinstance(node, whole_array_nodes()) and node.dim not in (None, -1):
         return None
     expansion = impls[block]
-    if issubclass(expansion, ExpandLapackBlock) and expansion.refusal(node, state, sdfg or state.sdfg) is not None:
+    if issubclass(expansion, tuple(REFUSING_BLOCK_EXPANSIONS)) and expansion.refusal(node, state, sdfg) is not None:
         return None
-    if isinstance(node, lane_nodes) and holds_thread_block_maps(node, state):
+    if isinstance(node, lane_map_nodes()) and holds_thread_block_maps(node, state):
         return None
     return block
 
 
 def lane_map_nodes() -> tuple[type, ...]:
     """The library nodes whose block lowering adds its own ``BLOCK_COLLECTIVE_THREADS``-lane map."""
-    from dace.libraries.linalg.nodes.tensordot import TensorDot
-    from dace.libraries.linalg.nodes.transpose import Transpose
-    from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
-    from dace.libraries.standard.nodes.broadcast import Broadcast
-    from dace.libraries.standard.nodes.copy import CopyLibraryNode
-    from dace.libraries.standard.nodes.cshift import CShift
-    from dace.libraries.standard.nodes.fill import FillLibraryNode
-    from dace.libraries.standard.nodes.merge_node import MergeLibraryNode
-    from dace.libraries.standard.nodes.scan import Scan
-    from dace.libraries.standard.nodes.state_scan import StateScan
-
-    return (
-        Broadcast,
-        CopyLibraryNode,
-        CShift,
-        FillLibraryNode,
-        MergeLibraryNode,
-        Scan,
-        StateScan,
-        TensorDot,
-        TensorTranspose,
-        Transpose,
-    )
+    return tuple(LANE_MAP_NODES)
 
 
 def whole_array_nodes() -> tuple[type, ...]:
     """The reductions whose block lowering folds the whole array: one along ``dim`` stays per-thread."""
-    from dace.libraries.standard.nodes.argminmax import ExtremeIndex
-    from dace.libraries.standard.nodes.mask_reduction import MaskReduction
-    from dace.libraries.standard.nodes.norm2 import Norm2
-
-    return (ExtremeIndex, MaskReduction, Norm2)
+    return tuple(WHOLE_ARRAY_NODES)
 
 
 def thread_private_outputs(node: nodes.Node, state: SDFGState) -> list[str]:
     """The transients ``node`` writes that each thread holds a copy of, not in shared or global memory: lanes
     splitting a thread's own copy would each fill only their share of it. A view is judged by the array it views."""
-    from dace.sdfg.utils import get_last_view_node
-
     arrays = state.sdfg.arrays
     names = []
     for edge in state.out_edges(node):
@@ -285,8 +293,6 @@ def holds_thread_block_maps(node: nodes.Node, state: SDFGState) -> bool:
     """Whether the kernel around ``node`` already has thread-block maps of its own, other than collectives' lane
     maps: a lane map beside them would give the kernel a second block shape. Another lane map has the same one (a
     block fill in one branch, a block copy in the other)."""
-    from dace.transformation.helpers import get_internal_scopes, scope_tree_recursive
-
     block_schedules = (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_ThreadBlock_Dynamic)
     graph, inner = state, node
     while graph is not None:
@@ -314,8 +320,6 @@ THREAD_LEVEL_SCHEDULES = (
 
 def enclosing_maps(node: nodes.Node, state: SDFGState) -> list[nodes.MapEntry]:
     """The maps around ``node``, across nested SDFGs, innermost first."""
-    from dace.transformation.helpers import get_parent_map_and_loop_scopes
-
     return [s for s in get_parent_map_and_loop_scopes(state.sdfg, node, state) if isinstance(s, nodes.MapEntry)]
 
 
@@ -330,8 +334,6 @@ def in_kernel_block_implementation(
     :returns: The implementation key, or ``None`` on the host, in thread-level code, or for a shape the
               node's block lowering refuses.
     """
-    from dace.transformation.passes.offloading.taskloop import small_operands
-
     maps = enclosing_maps(node, state)
     if not any(m.map.schedule == dtypes.ScheduleType.GPU_Device for m in maps):
         return None
@@ -362,8 +364,6 @@ DISPATCHING_IMPLEMENTATIONS = ("Auto", "specialize")
 def runs_whole_per_lane(node: nodes.LibraryNode, state: SDFGState) -> bool:
     """Whether ``node`` inside a block-collective kernel runs whole on every lane: it has no block lowering it can take
     there, its operands are small enough for one thread, or its implementation is pinned to another lowering."""
-    from dace.transformation.passes.offloading.taskloop import small_operands
-
     block = gpu_block_implementation(node, state, state.sdfg)
     pinned = node.implementation
     return (
@@ -451,8 +451,6 @@ def release_kernel_block_size(node: nodes.Node, state: SDFGState) -> None:
 def spread_over_lanes(sdfg: SDFG, label: str) -> SDFG:
     """Run each outermost map of ``sdfg`` on the block's lanes, its iteration space strided across them
     (:func:`stride_over_lanes`); a barrier after the lane map publishes the writes to every lane."""
-    from dace.sdfg.propagation import propagate_memlets_state
-
     for state in sdfg.states():
         for entry in [n for n in state.scope_children()[None] if isinstance(n, nodes.MapEntry)]:
             lanes, lanes_exit = add_block_lane_map(state, f"{label}_lanes")
@@ -469,8 +467,6 @@ def stride_over_lanes(state: SDFGState, entry: nodes.MapEntry) -> None:
     """Stride the whole iteration space of ``entry``, linearized row-major, across the lanes: lane ``t`` takes flat
     iterations ``t, t + B, ...``, so adjacent lanes touch adjacent innermost elements and a map of several narrow
     axes (3 x 5) still fills the block instead of its innermost axis alone."""
-    from dace.sdfg.replace import replace_dict
-
     lane = symbolic.pystr_to_symbolic("__lane")
     if len(entry.map.params) == 1:
         begin, end, step = entry.map.range[0]
@@ -514,8 +510,6 @@ def reroute_through(state: SDFGState, scope_node: nodes.Node, outer: nodes.Node,
 
 def linear_element(pointer: str, desc: data.Array, index: str) -> str:
     """C++ reading element ``index`` of ``desc``, counted in row-major order, through ``pointer``."""
-    from dace.codegen.targets.cpp import sym2cpp
-
     terms, inner = [], 1
     for extent, stride in reversed(list(zip(desc.shape, desc.strides))):
         terms.append(f"((({index}) / ({sym2cpp(inner)})) % ({sym2cpp(extent)})) * ({sym2cpp(stride)})")
@@ -549,8 +543,6 @@ def block_tasklet_sdfg(
 ) -> SDFG:
     """:func:`add_lane_tasklet` over each connector ``c`` of ``node``, read or written whole through the pointer
     ``__b<c>``; ``code`` spells its body given the connectors' containers. Every lane writes the same answer."""
-    from dace.libraries.standard.helper import connector_array
-
     nsdfg = SDFG(f"{node.label}_block")
     ins = [e.dst_conn for e in state.in_edges(node) if e.dst_conn is not None]
     outs = [e.src_conn for e in state.out_edges(node) if e.src_conn is not None]

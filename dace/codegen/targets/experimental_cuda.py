@@ -37,6 +37,7 @@ from dace.codegen.targets.cuda import (
     plan_shared_memory,
     reset_shared_code,
 )
+from dace.codegen.targets.experimental_cpu import ExperimentalCPUCodeGen, format_index_access
 from dace.codegen.targets.experimental_cuda_helpers.gpu_utils import (
     assigned_stream_expr,
     generate_sync_debug_call,
@@ -718,8 +719,6 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         stream object than the ``gpu_streams`` element the copy read, and waiting on it orders nothing.
         A producer without a wired stream connector falls back to the assigned stream.
         """
-        from dace.codegen.targets.experimental_cpu import ExperimentalCPUCodeGen, format_index_access
-
         for edge in state.in_edges(producer):
             if edge.dst_conn != CURRENT_STREAM_NAME or edge.data is None or edge.data.data is None:
                 continue

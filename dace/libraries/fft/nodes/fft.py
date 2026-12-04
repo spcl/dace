@@ -17,6 +17,7 @@ from dace.frontend.python.replacements.utils import normalize_axes
 from dace.libraries import hip_dialect
 from dace.libraries.blas.blas_helpers import stepped_strides
 from dace.libraries.fft import environments as env
+from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, add_block_lane_map
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import call_scratch_lifetime, cpu_transfer_parallelizes, scratch_storage
@@ -865,3 +866,6 @@ def input_and_output(state: SDFGState, sdfg: SDFG, node: nodes.LibraryNode) -> t
         connector_view(sdfg.arrays[inp.data.data], inp.data.subset),
         connector_view(sdfg.arrays[out.data.data], out.data.subset),
     )
+
+
+block_reduce.BLOCK_REFUSALS[FourierTransform] = block_refusal

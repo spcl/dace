@@ -37,6 +37,7 @@ from dace.sdfg import state as st
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.helpers import share_out_past_leading_small_axes
 
 PassT = TypeVar("PassT", bound=ppl.Pass)
 
@@ -776,7 +777,6 @@ def share_out_no_small_axis(expansion: SDFG) -> None:
     :param expansion: the nested SDFG of an expansion, already in its parent and with its schedules inferred.
     """
     # Avoid import loop
-    from dace.transformation.helpers import share_out_past_leading_small_axes
     from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
         pinned_inner_trips,
         set_parallel_work_guard,

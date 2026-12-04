@@ -44,6 +44,7 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
+from dace.transformation.passes.analysis.analysis import covers_full_extent
 from dace.transformation.passes.analysis.smt_dependence import z3
 
 #: What :func:`collect_enclosing_conditions` returns for an unguarded block.
@@ -223,8 +224,6 @@ def assigned_in(region: ControlFlowRegion) -> Counter:
 
 
 def covers_whole(subset: Any, desc: dt.Data) -> bool:
-    from dace.transformation.passes.analysis.analysis import covers_full_extent
-
     return covers_full_extent(subset, desc)
 
 

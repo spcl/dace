@@ -7,7 +7,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 import dace
-from dace import data, dtypes, subsets, symbolic
+from dace import Memlet, data, dtypes, subsets, symbolic
 from dace.codegen.common import sym2cpp
 from dace.libraries.standard.helper import call_scratch_lifetime, scratch_storage
 from dace.libraries.standard.nodes.fill import node as fill
@@ -276,8 +276,6 @@ def promote_operands(node, state, connectors, dtype: dtypes.typeclass) -> None:
     :param connectors: The input connectors that carry matrix or vector operands.
     :param dtype: The element type the vendor call computes in.
     """
-    from dace import Memlet  # Avoid import loop
-
     sdfg = state.sdfg
     for edge in [e for e in state.in_edges(node) if e.dst_conn in connectors]:
         src_desc = sdfg.arrays[edge.data.data]

@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Contains replacements of Python mathematical operations.
 """
@@ -12,6 +12,8 @@ import numpy as np
 
 from dace import SDFG, SDFGState, dtypes, symbolic
 from dace.frontend.common import op_repository as oprepo
+from dace.frontend.python.replacements.reduction import reduce
+from dace.frontend.python.replacements.ufunc import implement_ufunc
 from dace.frontend.python.replacements.utils import ProgramVisitor, complex_to_scalar, simple_call, step_state
 
 COMPLEX_TYPES = (dtypes.complex64, dtypes.complex128)
@@ -144,8 +146,6 @@ def _pow(
     """Two-argument ``pow(x, y)`` — delegates to ``np.power`` so the resulting tasklet body uses
     the same ``__out = __in1 ** __in2`` shape that the rest of the pipeline (in particular
     ``PowerOperatorExpansion``) is set up to rewrite."""
-    from dace.frontend.python.replacements.ufunc import implement_ufunc
-
     return implement_ufunc(pv, None, sdfg, state, "power", [x, y], {})[0]
 
 
@@ -174,8 +174,6 @@ def real_result_type(dtype: dtypes.typeclass) -> dtypes.typeclass:
 
 def ufunc_call(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, name: str, args: list[Any]) -> str:
     """One native ufunc application, with NumPy broadcasting and result-type rules."""
-    from dace.frontend.python.replacements.ufunc import implement_ufunc  # Avoid import loop
-
     return implement_ufunc(pv, None, sdfg, step_state(pv, state), name, args, {})[0]
 
 
@@ -234,8 +232,6 @@ def select(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, cond: str | bool, o
 def all_true(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, mask: str) -> str:
     """AND-reduce a mask to a scalar. Spelled out here rather than delegated to ``numpy.all``,
     which reduces with identity 0 and therefore answers False for every input."""
-    from dace.frontend.python.replacements.reduction import reduce  # Avoid import loop
-
     if list(sdfg.arrays[mask].shape) == [1]:
         return mask
     return reduce(pv, sdfg, step_state(pv, state), "lambda x, y: x and y", mask, axis=None, identity=1)

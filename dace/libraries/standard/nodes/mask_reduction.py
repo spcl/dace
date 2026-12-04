@@ -8,6 +8,14 @@ import dace
 from dace import data, dtypes, library, nodes, properties
 from dace.codegen.common import global_code_id
 from dace.frontend.operations import detect_reduction_type
+from dace.libraries.standard import block_reduce
+from dace.libraries.standard.block_reduce import (
+    BLOCK_COLLECTIVE_THREADS,
+    block_redop,
+    block_reduce_code,
+    block_tasklet_sdfg,
+    linear_element,
+)
 from dace.libraries.standard.helper import connector_array, fortran_axis, in_kernel_block_or, map_ranges
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import utils as sdutil
@@ -99,13 +107,6 @@ class ExpandMaskCUDABlock(ExpandTransformation):
     def expansion(cls, node, parent_state, parent_sdfg):
         from dace.codegen.targets.cpp import sym2cpp
         from dace.libraries.sort.environments.cub import BlockCollectives
-        from dace.libraries.standard.block_reduce import (
-            BLOCK_COLLECTIVE_THREADS,
-            block_redop,
-            block_reduce_code,
-            block_tasklet_sdfg,
-            linear_element,
-        )
 
         cls.environments = [BlockCollectives]
         idstr = global_code_id(parent_sdfg, parent_state, node)
@@ -237,3 +238,6 @@ class CountLibraryNode(MaskReduction):
     ELEMENT = dtypes.int32
     WCR = "lambda a, b: a + b"
     IDENTITY = 0
+
+
+block_reduce.WHOLE_ARRAY_NODES.append(MaskReduction)

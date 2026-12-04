@@ -25,6 +25,11 @@ from dace.transformation.passes.analysis import map_scope
 from dace.transformation.passes.lift_trivial_if import relaxed_bounds
 from dace.transformation.passes.vectorization.utils.injectivity import scatter_write_is_injective
 from dace.transformation.passes.vectorization.utils.tasklets import LANE_ID_MATERIALISER_PREFIX
+from dace.transformation.passes.vectorization.utils.tile_access import (
+    PerDimKind,
+    build_symbol_definition_map,
+    classify_tile_access,
+)
 
 # Same helper as dace.transformation.passes.analysis.map_scope.map_body_nodes; re-exported here
 # (not redefined) so every existing `from ...map_predicates import map_body_nodes` keeps working.
@@ -755,12 +760,6 @@ def map_body_is_tile_lowerable(
         (see :func:`is_vectorizable_map`).
     :returns: ``True`` if every per-lane write in the body can be soundly widened.
     """
-    from dace.transformation.passes.vectorization.utils.tile_access import (
-        PerDimKind,
-        build_symbol_definition_map,
-        classify_tile_access,
-    )
-
     # One symbol-definition map per body, not per subset. Building it scans every interstate edge and
     # scalar write in the body, and a large tiled state yields many subsets that all share the same
     # body -- rebuilding per subset made this predicate quadratic in the state size, enough to look

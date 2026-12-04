@@ -12,6 +12,7 @@ from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers
 from dace.libraries.blas import environments as blas_environments
 from dace.libraries.blas.environments import openblas
+from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
@@ -567,3 +568,6 @@ class Transpose(dace.sdfg.nodes.LibraryNode):
             raise ValueError("Transpose operation only supported on matrices")
         if not blas_helpers.extents_agree(list(out_size), [in_size[1], in_size[0]]):
             raise ValueError("Output to transpose operation must agree in the m and n dimensions")
+
+
+block_reduce.LANE_MAP_NODES.append(Transpose)

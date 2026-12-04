@@ -12,6 +12,7 @@ from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeLoopsAndMaps
 
 RangeTriple = tuple[Any, Any, Any]
 
@@ -109,8 +110,6 @@ def align_maps_to_unit_step(state: SDFGState, first: nodes.MapEntry, second: nod
     """
     if not step_equivalent_maps(first, second):
         return False
-    # Deferred: the canonicalize package imports the fusion passes that import this module.
-    from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeLoopsAndMaps
 
     trips = [exact_trip_count(*rng) for rng in first.map.range.ranges]
     normalizer = NormalizeLoopsAndMaps()
