@@ -135,6 +135,7 @@ from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
 from dace.transformation.passes.constant_propagation import ConstantPropagation
+from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 from dace.transformation.passes.dead_fill_elimination import DeadFillElimination
 from dace.transformation.passes.dead_row_elimination import DeadRowElimination
@@ -1081,6 +1082,9 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     label = RECOMPOSE
     # The maps' propagated memlets show always-executed accesses the frontend form hides, and fusion proves with them
     s: Stages = [(label, DeclareInBoundsExtents())]
+    if target == "cpu":
+        # Normalization has exposed the last-only scans; fusion has not yet hidden their isolated producers.
+        s += [(label, SinkLastOnlyScanStore()), (label, RecomputeElementwiseReads())]
     # Before fusion: the WCR map it leaves fuses with the matrix's producer
     s += [(label, FuseElementwiseIntoGemv())]
     # Before fusion: the scatter by label replaces the one-hot matrix product, so fusion sees the matrix unread

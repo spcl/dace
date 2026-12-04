@@ -4,11 +4,61 @@
 import numpy as np
 
 import dace
+from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 
 T, K, M, N = (dace.symbol(name, dace.int64, positive=True) for name in ("T", "K", "M", "N"))
+R, C = dace.symbol("R", dace.int64, positive=True), dace.symbol("C", dace.int64, positive=True)
+Z = dace.symbol("Z", dace.int64, nonnegative=True)
+
+
+@dace.program
+def zero_trip_product(a: dace.float64[Z], b: dace.float64[Z], out: dace.float64[1]):
+    prod = a * b
+    flat = prod.reshape((Z,))
+    scan = np.ones(Z + 1, dtype=np.float64)
+    acc = 7.0
+    for i in range(Z):
+        acc = acc + flat[i]
+        scan[i + 1] = acc
+    out[0] = scan[Z]
+
+
+def ordered_program(overwrite: bool = False, extra_read: bool = False) -> dace.frontend.python.parser.DaceProgram:
+    @dace.program
+    def products(a: dace.float64[3, R, C, C], b: dace.float64[3, R, C, C], out: dace.float64[3]):
+        residual = b - a
+        prod_rr = residual * residual
+        prod_xx = a * a
+        prod_xp = b * (4.0 * a - 3.0 * b)
+        flat_rr = prod_rr.reshape((3 * R * C * C,))
+        flat_xx = prod_xx.reshape((3 * R * C * C,))
+        flat_xp = prod_xp.reshape((3 * R * C * C,))
+        if overwrite:
+            a[0, 0, 0, 0] = a[0, 0, 0, 0] + 1.0
+        scan_rr = np.zeros(3 * R * C * C, dtype=np.float64)
+        scan_xx = np.zeros(3 * R * C * C, dtype=np.float64)
+        scan_xp = np.zeros(3 * R * C * C, dtype=np.float64)
+        acc_rr, acc_xx, acc_xp = 0.0, 0.0, 0.0
+        for i in range(3 * R * C * C):
+            acc_rr = acc_rr + flat_rr[i]
+            acc_xx = acc_xx + flat_xx[i]
+            acc_xp = acc_xp + flat_xp[i]
+            scan_rr[i] = acc_rr
+            scan_xx[i] = acc_xx
+            scan_xp[i] = acc_xp
+        out[0] = scan_rr[3 * R * C * C - 1]
+        out[1] = scan_xx[3 * R * C * C - 1]
+        out[2] = scan_xp[3 * R * C * C - 1]
+        if extra_read:
+            out[0] = out[0] + prod_xx[0, 0, 0, 0]
+
+    return products
+
+
+ordered_products = ordered_program()
 
 
 @dace.program
@@ -104,6 +154,85 @@ def run(program: dace.frontend.python.parser.DaceProgram) -> list[str]:
     ]
 
 
+def run_ordered(sdfg: dace.SDFG, extra_read: bool = False) -> None:
+    rng = np.random.default_rng(29)
+    a, b = rng.random((3, 2, 3, 3)), rng.random((3, 2, 3, 3))
+    rr = (b - a) ** 2
+    xx = a * a
+    xp = b * (4.0 * a - 3.0 * b)
+    expected = np.zeros(3)
+    for values in zip(rr.flat, xx.flat, xp.flat):
+        for k, value in enumerate(values):
+            expected[k] = expected[k] + value
+    if extra_read:
+        expected[0] = expected[0] + xx[0, 0, 0, 0]
+    args = dace.Config.get("compiler", "cpu", "args") + " -fno-fast-math -ffp-contract=off"
+    with dace.config.set_temporary("compiler", "cpu", "args", value=args):
+        out = np.zeros(3)
+        sdfg(a=a, b=b, out=out, R=2, C=3)
+    np.testing.assert_array_equal(out, expected)
+
+
+def test_full_products_read_by_a_pinned_sequential_fold_are_recomputed():
+    sdfg = ordered_products.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    # The reshaped fold is a loop nest now; the sunk scans pin the whole nest
+    pinned = [r for r in sdfg.nodes() if isinstance(r, dace.sdfg.state.LoopRegion) and r.pinned_sequential]
+    assert len(pinned) == 1
+    assert all(r.pinned_sequential for r in pinned[0].all_control_flow_regions() if isinstance(r, LoopRegion))
+    assert not any(name.startswith(("prod_", "residual", "__tmp")) for name in sdfg.arrays)
+    assert not any(d.transient and len(d.shape) == 4 for d in sdfg.arrays.values())
+    recomputed = {name for name in sdfg.arrays if name.startswith("recomputed_")}
+    input_reads = [
+        edge
+        for state in sdfg.states()
+        for tasklet in state.nodes()
+        if isinstance(tasklet, dace.sdfg.nodes.Tasklet)
+        and any(edge.data.data in recomputed for edge in state.out_edges(tasklet))
+        for edge in state.in_edges(tasklet)
+        if edge.data.data not in recomputed
+    ]
+    assert input_reads
+    # The recomputation reads the inputs at the nest's iterators: no division or modulo rebuilds an address
+    assert all(
+        edge.data.data in ("a", "b")
+        and "int_floor" not in str(edge.data.subset)
+        and "py_mod" not in str(edge.data.subset)
+        for edge in input_reads
+    ), [(edge.data.data, str(edge.data.subset)) for edge in input_reads]
+    finalize_for_target(sdfg, "cpu")
+    assert pinned[0].pinned_sequential
+    run_ordered(sdfg)
+
+
+def test_zero_trip_recomputed_fold_keeps_the_unwritten_scan_value():
+    sdfg = zero_trip_product.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    assert "prod" not in sdfg.arrays
+    finalize_for_target(sdfg, "cpu")
+    out = np.zeros(1)
+    sdfg(a=np.empty(0), b=np.empty(0), out=out, Z=0)
+    np.testing.assert_array_equal(out, np.ones(1))
+
+
+def test_a_product_read_outside_the_pinned_fold_stays_materialized():
+    sdfg = ordered_program(extra_read=True).to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    assert "prod_xx" in sdfg.arrays
+    assert not any(name.startswith("recomputed_prod_xx") for name in sdfg.arrays)
+    finalize_for_target(sdfg, "cpu")
+    run_ordered(sdfg, extra_read=True)
+
+
+def test_recomputation_does_not_read_an_overwritten_input():
+    sdfg = ordered_program(overwrite=True).to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    assert "prod_xx" in sdfg.arrays
+    assert not any(name.startswith("recomputed_prod_xx") for name in sdfg.arrays)
+    finalize_for_target(sdfg, "cpu")
+    run_ordered(sdfg)
+
+
 # Reproducer: viterbi stored scores = V[:, None] + log_trans, 512 MiB written and read every step, for an argmax fold
 # that reads it one element at a time (viterbi, XL, ault19 vit2 927325)
 def test_an_elementwise_intermediate_read_by_elements_is_not_stored():
@@ -119,6 +248,10 @@ def test_an_intermediate_whose_input_changes_before_its_read_is_stored():
 
 
 if __name__ == "__main__":
+    test_full_products_read_by_a_pinned_sequential_fold_are_recomputed()
+    test_zero_trip_recomputed_fold_keeps_the_unwritten_scan_value()
+    test_a_product_read_outside_the_pinned_fold_stays_materialized()
+    test_recomputation_does_not_read_an_overwritten_input()
     test_an_elementwise_intermediate_read_by_elements_is_not_stored()
     test_an_intermediate_read_in_a_later_nested_sdfg_is_recomputed_there()
     test_an_intermediate_whose_input_changes_before_its_read_is_stored()

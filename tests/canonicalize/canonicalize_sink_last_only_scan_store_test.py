@@ -335,6 +335,34 @@ def test_scans_read_at_last_keep_one_store_and_the_sequential_order():
     assert out[0] == np.cumsum(a * a)[-1] and out[1] == np.cumsum(a * b)[-1]
 
 
+@dace.program
+def nest_scan_read_at_last(a: dace.float64[N, M], out: dace.float64[1]):
+    scan = np.full(N * M + 1, 5.0, dtype=np.float64)
+    acc = 0.0
+    for i in range(N):
+        for j in range(M):
+            acc = acc + a[i, j]
+            scan[i * M + j + 1] = acc
+    out[0] = scan[N * M]
+
+
+# Reproducer: a reshaped fold the views' removal delinearized into a nest kept storing its whole scan
+def test_a_nest_scan_read_at_last_keeps_one_store_and_pins_the_nest():
+    sdfg = nest_scan_read_at_last.to_sdfg(simplify=True)
+    assert _apply(sdfg) == 1
+    loops = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, LoopRegion)]
+    assert len(loops) == 2 and all(loop.pinned_sequential for loop in loops)
+    a = np.random.default_rng(5).random((7, 9))
+    out = np.zeros(1)
+    sdfg(a=a, out=out, N=7, M=9)
+    assert out[0] == np.cumsum(a.ravel())[-1]
+    # An empty level runs no iteration: the scan keeps what it held
+    for n, m in ((0, 9), (7, 0)):
+        out = np.zeros(1)
+        sdfg(a=np.zeros((n, m)), out=out, N=n, M=m)
+        assert out[0] == 5.0
+
+
 def test_scan_read_at_another_index_is_refused():
     assert _apply(_scan_read_at_middle.to_sdfg(simplify=True)) == 0
 
@@ -395,6 +423,7 @@ def test_store_memlet_naming_its_source_is_refused():
 
 if __name__ == "__main__":
     test_scans_read_at_last_keep_one_store_and_the_sequential_order()
+    test_a_nest_scan_read_at_last_keeps_one_store_and_pins_the_nest()
     test_scan_read_at_another_index_is_refused()
     test_scan_read_in_the_loop_is_refused()
     test_accumulator_written_after_the_store_is_refused()
