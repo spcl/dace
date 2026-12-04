@@ -174,6 +174,15 @@ def test_an_atom_map_with_one_per_atom_plane_is_still_demoted():
     assert np.allclose(count, [1.0, 2.0, 3.0])
 
 
+def test_an_atom_map_whose_only_level_invariant_plane_is_small_stays_a_map():
+    """cp2k_grid_integrate's shape: the plane spanning every atom is SMALL and the wide one is bound per atom, so no
+    plane is worth moving outside; demoted, the atoms (cp2k's tasks) ran in order, 619 times slower than numba."""
+    sdfg = atom_gathers(atom_plane=True)
+    for sd in sdfg.all_sdfgs_recursive():
+        sd.set_symbol_scale("G", dace.symbolic.Scale.SMALL)
+    assert demote_strided_level_maps(sdfg) == 0
+
+
 def test_a_level_map_whose_only_plane_reduces_into_its_element_stays_a_map():
     """The reduction over ``j`` cannot move outside ``i``: demoted, the columns would run in order."""
     sdfg = canonical(column_minima)
@@ -246,6 +255,7 @@ if __name__ == "__main__":
     test_an_atom_map_over_small_planes_stays_a_map()
     test_an_atom_map_gathering_its_own_row_is_demoted()
     test_an_atom_map_with_one_per_atom_plane_is_still_demoted()
+    test_an_atom_map_whose_only_level_invariant_plane_is_small_stays_a_map()
     test_a_level_map_whose_only_plane_reduces_into_its_element_stays_a_map()
     test_a_level_map_over_contiguous_planes_is_demoted_for_the_gpu()
     test_the_offload_runs_a_demoted_level_loop_inside_its_plane_kernel()

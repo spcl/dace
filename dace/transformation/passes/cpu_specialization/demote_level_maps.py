@@ -143,11 +143,7 @@ def level_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
     """
     # Planes over SMALL or short literal axes only are per-level work, not planes to interchange outside: the level
     # map stays the parallel axis (warpx_field_gather's 4x4x4 shape taps under the particle map).
-    if all(
-        symbolic.is_small_extent(symbolic.pystr_to_symbolic(end - begin + 1), owner.facts())
-        for owner, _, entry in planes
-        for begin, end, _ in entry.map.range
-    ):
+    if not any(is_wide(plane) for plane in planes):
         return False
     homed = False
     for owner, state, entry in planes:
@@ -260,15 +256,26 @@ def spans_every_level(sdfg: SDFG, param: str, plane: Plane) -> bool:
     return True
 
 
+def is_wide(plane: Plane) -> bool:
+    """Whether some axis of ``plane`` is not a small extent (:func:`~dace.symbolic_facts.is_small_extent`)."""
+    owner, _, entry = plane
+    return not all(
+        symbolic.is_small_extent(symbolic.pystr_to_symbolic(end - begin + 1), owner.facts())
+        for begin, end, _ in entry.map.range
+    )
+
+
 def some_plane_spans_every_level(sdfg: SDFG, param: str, planes: list[Plane]) -> bool:
-    """Whether some plane map's range is the same at every level, so the interchange has an axis to move outside
-    the level loop.
+    """Whether some wide plane map's range is the same at every level, so the interchange has an axis worth moving
+    outside the level loop.
 
     spmm's row map has one plane, over ``indptr[i]:indptr[i + 1]``, bound from data inside the row: there is nothing
     to move out, and demoting it ran the whole product on one thread. newdxx_g's atom map has planes over every
-    G-vector beside one over the atom's own projectors; the G-vector planes move out.
+    G-vector beside one over the atom's own projectors; the G-vector planes move out. cp2k_grid_integrate's task map
+    has planes bound from each task's data beside literal ten-coset tables: none is worth moving out, and demoting
+    it ran the tasks in order, 619 times slower than numba.
     """
-    return any(spans_every_level(sdfg, param, plane) for plane in planes)
+    return any(is_wide(plane) and spans_every_level(sdfg, param, plane) for plane in planes)
 
 
 def inline_into(nested: nodes.NestedSDFG) -> None:
