@@ -143,26 +143,30 @@ def predicate_relation(predicate: Predicate, expr: sympy.Expr) -> Relation:
 
 
 def comparison_relation(condition: sympy.Basic) -> Relation | None:
-    """The relation an order comparison (``<``, ``<=``, ``>``, ``>=``) states, or None for any other expression."""
+    """The relation a comparison (``<``, ``<=``, ``>``, ``>=``, ``==``, ``!=``) states, or None for any other
+    expression."""
     if isinstance(condition, (sympy.StrictLessThan, sympy.LessThan)):
         kind = RelationKind.LT if isinstance(condition, sympy.StrictLessThan) else RelationKind.LE
         return Relation(kind, condition.lhs, condition.rhs)
     if isinstance(condition, (sympy.StrictGreaterThan, sympy.GreaterThan)):
         kind = RelationKind.LT if isinstance(condition, sympy.StrictGreaterThan) else RelationKind.LE
         return Relation(kind, condition.rhs, condition.lhs)
+    if isinstance(condition, (sympy.Equality, sympy.Unequality)):
+        kind = RelationKind.EQ if isinstance(condition, sympy.Equality) else RelationKind.NE
+        return Relation(kind, condition.lhs, condition.rhs)
     return None
 
 
 @functools.lru_cache(maxsize=1 << 16, typed=True)
-def _relation_order_text(kind: RelationKind, lhs: sympy.Expr, rhs: sympy.Expr) -> tuple[str, str, str]:
+def relation_order_text(kind: RelationKind, lhs: sympy.Expr, rhs: sympy.Expr) -> tuple[str, str, str]:
     """``relation_order`` of the relation ``lhs <kind> rhs``: its text, a pure function of the (immutable) sides."""
     return kind.name, str(lhs), str(rhs)
 
 
-def _relation_order(relation: Relation) -> tuple[str, str, str]:
+def relation_order(relation: Relation) -> tuple[str, str, str]:
     """The canonical sort key of a relation. Printing the sides is the cost of building ``Facts``, and the same
     relations are given again and again (every derivation of the facts of a scope), so the text is cached."""
-    return _relation_order_text(relation.kind, relation.lhs, relation.rhs)
+    return relation_order_text(relation.kind, relation.lhs, relation.rhs)
 
 
 class Facts:
@@ -209,12 +213,12 @@ class Facts:
         :param fallback: The relations solved instead when ``relations`` contradict (``check`` off only): a subset that
             is sound to know where they do."""
         # A canonical order, so that what is proven does not depend on the order the facts were given in
-        self.relations = tuple(sorted(dict.fromkeys(relations), key=_relation_order))
+        self.relations = tuple(sorted(dict.fromkeys(relations), key=relation_order))
         self.integers = integers
         self.small = small
         self.parameters = parameters
         self.assumed = assumed
-        self.fallback = None if fallback is None else tuple(sorted(dict.fromkeys(fallback), key=_relation_order))
+        self.fallback = None if fallback is None else tuple(sorted(dict.fromkeys(fallback), key=relation_order))
         self.solution = solve(self.relations, integers) if check else None
 
     def solved(
@@ -462,6 +466,10 @@ def solve(
     nonzero = tuple(
         reduced(relation, integers, substitution) for relation in relations if relation.kind is RelationKind.NE
     )
+    if any(difference.is_zero for difference in nonzero):
+        raise InconsistentAssumptionsError(
+            "relations", [f"{lhs} != {rhs}" for kind, lhs, rhs in relations if kind is RelationKind.NE]
+        )
     return substitution, slacks, residuals, nonzero
 
 
@@ -688,26 +696,25 @@ def proves_sign(expr: sympy.Expr, divisions: dict[sympy.Symbol, Division], stric
         return (expr.is_positive if strict else expr.is_nonnegative) is True
     division = divisions[placeholder]
     poly = expr.as_poly(placeholder)
-    if (
-        poly is None
-        or poly.degree() != 1
-        or not (
-            division.kind.exact
-            or (
-                (division.kind is DivisionKind.FLOOR or proves_sign(division.numerator, divisions, False))
-                and proves_sign(division.denominator, divisions, True)
-            )
-        )
-    ):
+    if poly is None or poly.degree() != 1:
         return False
+    positive = proves_sign(division.denominator, divisions, True)
+    known = division.kind.exact or (
+        positive and (division.kind is DivisionKind.FLOOR or proves_sign(division.numerator, divisions, False))
+    )
     coefficient = cast(sympy.Expr, poly.coeff_monomial(placeholder))
     if proves_sign(coefficient, divisions, False):
-        bounds = division.bounds(lower=True)
-        # Over a symbolic denominator ``(x - y + 1) / y`` is no linear bound; a floored quotient of a nonnegative
-        # numerator by a positive denominator is nonnegative outright
-        if division.kind is DivisionKind.FLOOR and proves_sign(division.numerator, divisions, False):
-            bounds = (*bounds, sympy.Integer(0))
-    elif proves_sign(-coefficient, divisions, False):
+        if known:
+            bounds = division.bounds(lower=True)
+            # A floored quotient of a nonnegative numerator by a positive denominator is nonnegative
+            if division.kind is DivisionKind.FLOOR and proves_sign(division.numerator, divisions, False):
+                bounds = (*bounds, sympy.Integer(0))
+        elif positive and division.kind is DivisionKind.CEIL:
+            # ``x / y`` is a lower bound of ``int_ceil(x, y)`` for any ``x``
+            bounds = (division.numerator / division.denominator,)
+        else:
+            return False
+    elif known and proves_sign(-coefficient, divisions, False):
         bounds = division.bounds(lower=False)
     else:
         return False
@@ -870,12 +877,13 @@ def prove(query: Relation, facts: Facts) -> Truth:
     difference = with_integers(difference, facts.integers | {placeholder.name for placeholder in divisions})
     # The substitution may bring in divisions of its own
     difference = lowered(sympy.expand(difference.xreplace(facts.substitution)), facts.integers, {}, divisions)
-    if query.kind is RelationKind.EQ:
-        answer = difference.is_zero
-    elif query.kind is RelationKind.NE:
-        answer = difference.is_nonzero
-        if answer is None and (difference in facts.nonzero or -difference in facts.nonzero):
-            answer = True
+    if query.kind in (RelationKind.EQ, RelationKind.NE):
+        equal = difference.is_zero
+        if equal is None and (difference in facts.nonzero or -difference in facts.nonzero):
+            equal = False
+        if equal is None:
+            equal = ordered_equality(query.lhs, query.rhs, facts)
+        answer = None if equal is None else equal is (query.kind is RelationKind.EQ)
     else:
         strict = query.kind is RelationKind.LT
         # A difference that is at least a nonnegative multiple of a residual (or nothing) has the residual's sign
@@ -889,6 +897,22 @@ def prove(query: Relation, facts: Facts) -> Truth:
     if answer is None:
         return Truth.UNKNOWN
     return Truth.TRUE if answer else Truth.FALSE
+
+
+def ordered_equality(lhs: sympy.Expr, rhs: sympy.Expr, facts: Facts) -> bool | None:
+    """Whether ``lhs == rhs`` follows from order facts: False if one side is less than the other, True if each is at
+    most the other, None otherwise."""
+    if (
+        prove(Relation(RelationKind.LT, lhs, rhs), facts) is Truth.TRUE
+        or prove(Relation(RelationKind.LT, rhs, lhs), facts) is Truth.TRUE
+    ):
+        return False
+    if (
+        prove(Relation(RelationKind.LE, lhs, rhs), facts) is Truth.TRUE
+        and prove(Relation(RelationKind.LE, rhs, lhs), facts) is Truth.TRUE
+    ):
+        return True
+    return None
 
 
 def residual_bounds(difference: sympy.Expr, facts: Facts) -> list[sympy.Expr]:

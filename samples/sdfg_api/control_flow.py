@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """SDFG API sample that showcases state machine creation and the `simplify` call, which will fuse them."""
 
 import numpy as np

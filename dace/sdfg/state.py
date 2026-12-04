@@ -852,13 +852,6 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
             update = {k: v for k, v in update.items() if v is not None}
             dic.update(update)
 
-        # Add data-descriptor free symbols the SDFG does not declare: a declaration wins over the type of the symbol
-        # object a shape holds
-        for desc in sdfg.arrays.values():
-            for sym in desc.free_symbols:
-                if sym.dtype is not None:
-                    defined_syms.setdefault(str(sym), sym.dtype)
-
         # Add inter-state symbols
         try:
             start_block = sdfg.start_block
@@ -1148,7 +1141,7 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
         for arg in data_args.values():
             scalar_args.update(
                 {
-                    str(k): dt.Scalar(defined_syms[str(k)])
+                    str(k): dt.Scalar(defined_syms[str(k)]) if str(k) in defined_syms else sdfg.arrays[str(k)]
                     for k in arg.used_symbols(all_symbols=False)
                     if not str(k).startswith("__dace") and str(k) not in sdfg.constants
                 }
@@ -2552,7 +2545,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
                 if defined_symbols is None:
                     defined_symbols = self._defined_symbols_for_nesting()
                 for sym, symval in undeclared:
-                    sdfg.add_symbol(sym, infer_expr_type(symval, defined_symbols) or dtypes.typeclass(int))
+                    sdfg.add_symbol(sym, infer_expr_type(symval, defined_symbols) or symbolic.DEFAULT_SYMBOL_TYPE)
 
         return s
 
@@ -3843,6 +3836,12 @@ class SymbolResolver:
             for name, value in nsdfg.symbol_mapping.items()
             if name not in assigned
         }
+        # A comparison is no number to relate, and an undefined value (``?``) equals nothing, not even another one
+        mapped = {
+            name: value
+            for name, value in mapped.items()
+            if isinstance(value, sympy.Expr) and not value.atoms(symbolic.UndefinedSymbol)
+        }
         small = {name for name, value in mapped.items() if symbolic.is_small(value, outer)}
         unreadable = frozenset(
             name for name, value in mapped.items() if not {str(f) for f in value.free_symbols} <= outer.parameters
@@ -4600,6 +4599,12 @@ class AbstractControlFlowRegion(
         # Claims ``node`` itself as well as everything below it, so a bare ``SDFGState`` carrying a
         # nested SDFG -- a cloned body state, say -- is re-homed like a region is.
         rehome_claimed_block(node, sdfg)
+        if isinstance(node, SDFGState) and sdfg is not None:
+            from dace.sdfg.symbol_repo import bound_names  # Avoid import loop
+
+            sdfg.release_scope_bound_symbols(
+                name for entry in node.nodes() if isinstance(entry, nd.EntryNode) for name in bound_names(entry)
+            )
         # A loop the block brings binds its variable, which is then no SDFG symbol.
         if isinstance(node, AbstractControlFlowRegion) and sdfg is not None:
             sdfg.release_scope_bound_symbols(

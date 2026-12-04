@@ -83,6 +83,9 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
                 # The windows are united inside the map, which runs if they are accessed
                 facts = SymbolResolver().facts_in_scope(state, node)
 
+                # Facts inside the map
+                facts = SymbolResolver().facts_in_scope(state, node)
+
                 # Create the nested SDFG and add all symbols
                 sym_mapping = {s: s for s in list(state.sdfg.symbols.keys()) + node.map.params}
                 nsdfg = state.add_nested_sdfg(

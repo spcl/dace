@@ -287,7 +287,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         super().__init__(children=children, parent=None)
 
         self.name = name
-        # Without facts nothing is assumed: answers stay sound, only less precise
+        # No facts: answers stay sound but less precise
         self.facts = facts if facts is not None else symbolic.Facts.none()
         self.containers = containers if containers is not None else dict()
         self.symbols = symbols if symbols is not None else dict()

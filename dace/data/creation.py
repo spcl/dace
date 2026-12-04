@@ -134,7 +134,7 @@ def create_datadescriptor(obj, no_custom_desc=False):
         itemsize = obj.itemsize
         return Array(dtype=dtype, shape=obj.shape, strides=tuple(s // itemsize for s in obj.strides), storage=storage)
     elif isinstance(obj, symbolic.symbol):
-        # A symbol object passed as a value is its creator's (e.g., a program iterator passed to a nested program)
+        # Types a symbol object by its declaration
         return Scalar(obj.declaration.dtype)
     elif symbolic.issymbolic(obj):
         raise TypeError(

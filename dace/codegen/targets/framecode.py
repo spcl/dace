@@ -30,7 +30,7 @@ from dace.sdfg.state import (
     last_condition_negates_the_others,
 )
 from dace.sdfg.symbol_repo import assumption_check, program_assumptions
-from dace.sdfg.type_inference import infer_expr_type
+from dace.sdfg.type_inference import infer_expr_type, infer_iteration_symbol_type
 from dace.sdfg.validation import validate_declared_symbols
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.scopes import AccessInstances, AllocationScopes, CodegenAnalysisPipeline
@@ -512,8 +512,7 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
                     sdfg,
                 )
 
-        # What the caller declared of the symbols and the orders proofs took from their scales; init refuses symbol
-        # values that break one
+        # Rejects values that violate declared symbol facts
         assumptions = program_assumptions(sdfg)
         if assumptions:
             readable = {name for name in self.free_symbols(sdfg) if not name.startswith("__dace")}
@@ -1473,15 +1472,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         l_end = loop_analysis.get_loop_end(cfr)
                         l_start = loop_analysis.get_init_assignment(cfr)
                         l_step = loop_analysis.get_loop_stride(cfr)
-                        # Only the readable parts: ``get_loop_end`` is None for any condition that
-                        # is not ``i <op> X``. See ``LoopRegion.new_symbols``, which carries the
-                        # same guard -- this is the second place the same three expressions are
-                        # inferred from, and it crashed for the same reason.
-                        parts = [expr for expr in (l_start, l_step, l_end) if expr is not None]
-                        if not parts:
-                            continue
-                        sym_type = dtypes.result_type_of(*(infer_expr_type(part, global_symbols) for part in parts))
-                        interstate_symbols[cfr.loop_variable] = sym_type
+                        interstate_symbols[cfr.loop_variable] = infer_iteration_symbol_type(
+                            l_start, l_end, l_step, symbols=global_symbols
+                        )
                 if not cfr.loop_variable in global_symbols:
                     global_symbols[cfr.loop_variable] = interstate_symbols[cfr.loop_variable]
                 # Further loop-carried symbols defined by the init statement (e.g. address cursors)

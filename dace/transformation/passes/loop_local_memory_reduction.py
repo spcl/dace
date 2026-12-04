@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import copy
 from typing import Any
@@ -354,7 +354,7 @@ class LoopLocalMemoryReduction(ppl.Pass):
             if cond_is_concrete_false:
                 cond = self._writes_precede_reads_in_loop(array_name, sdfg, loop)
 
-            # A symbolic condition holds only where the facts prove it
+            # Requires the facts to prove a symbolic condition
             if issymbolic(cond):
                 relation = symbolic.comparison_relation(cond)
                 cond = relation is not None and symbolic.ask(relation, facts) is symbolic.Truth.TRUE

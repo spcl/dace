@@ -266,8 +266,8 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
     from dace import data as dt
     from dace.sdfg import nodes as nd
     from dace.sdfg.scope import is_devicelevel_gpu
-    from dace.sdfg.sdfg import scope_bound_names
     from dace.sdfg.state import ConditionalBlock
+    from dace.sdfg.symbol_repo import scope_bound_names
 
     references = references or set()
 
@@ -1462,10 +1462,7 @@ def validate_state(
 
 
 def validate_declared_symbols(sdfg: "dace.sdfg.SDFG", used: set[str]) -> None:
-    """Raises if a symbol the SDFG uses is not declared as one of its parameters. ``__dace`` names are the code
-    generator's own (e.g. the element count of a consume chunk). Code generation checks this once, with the used
-    symbols it computes anyway, rather than every validation walking the whole SDFG for them.
-    """
+    """Raises if a symbol the SDFG uses is not declared. Ignores ``__dace`` names."""
     undeclared = sorted(name for name in used - sdfg.symbols.keys() if not name.startswith("__dace"))
     if undeclared:
         raise InvalidSDFGError(f"Free symbols {undeclared} are not declared as SDFG symbols", sdfg, None)

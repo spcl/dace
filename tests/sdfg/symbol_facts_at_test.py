@@ -136,12 +136,29 @@ def nested_with_positive_k(mapped: str) -> dace.SDFG:
 
 
 def test_nested_sdfg_assumption_provable_from_the_mapping_is_valid():
-    nested_with_positive_k("j + 1").validate()
+    with pytest.warns(UserWarning, match="assumed_inner maps to unused symbol"):
+        nested_with_positive_k("j + 1").validate()
 
 
 def test_nested_sdfg_assumption_unprovable_from_the_mapping_is_invalid():
     with pytest.raises(dace.sdfg.InvalidSDFGError, match="not provable"):
         nested_with_positive_k("j").validate()
+
+
+def test_nested_assumption_from_assignment():
+    outer = dace.SDFG("assigned_mapping_outer")
+    outer.add_symbol("N", dace.int64)
+    first = outer.add_state("first", is_start_block=True)
+    state = outer.add_state("state")
+    outer.add_edge(first, state, dace.InterstateEdge(assignments={"N": "1"}))
+    inner = dace.SDFG("assigned_mapping_inner")
+    inner.add_symbol("k", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE}))
+    inner.add_transient("T", ["k"], dace.float64)
+    inner.add_state(is_start_block=True)
+    state.add_nested_sdfg(inner, {}, {}, symbol_mapping={"k": "N"})
+
+    with pytest.warns(UserWarning, match="assigned_mapping_inner maps to unused symbol"):
+        outer.validate()
 
 
 def test_unsigned_symbol_is_nonnegative():
@@ -152,7 +169,7 @@ def test_unsigned_symbol_is_nonnegative():
 
 # Reproducer: Fix ten symbol-registry review findings (648819b75d)
 def test_inverted_loop_body_does_not_know_the_iterator_range():
-    """The body of an inverted loop runs before its condition is checked, so the iterator may leave the range."""
+    """The body of an inverted loop does not know the iterator range."""
     sdfg = dace.SDFG("facts_at_inverted_loop")
     sdfg.add_symbol("N", dace.int64)
     loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1", inverted=True, update_before_condition=False)
@@ -211,7 +228,7 @@ def test_nested_sdfg_symbol_reassigned_inside_is_not_its_mapped_value():
 
 
 def test_renamed_extent_moves_its_fact():
-    """A dimension's fact is derived from the current descriptors, so a rename leaves nothing of the old name."""
+    """A renamed extent symbol carries its fact to the new name only."""
     sdfg = dace.SDFG("shape_fact_renamed")
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", ["N"], dace.float64)
@@ -539,6 +556,48 @@ def test_a_branch_the_facts_prove_dead_knows_less_rather_than_a_contradiction():
     assert symbolic.ask(le("1", "M"), SymbolResolver().facts_at(orelse.start_block)) is symbolic.Truth.TRUE
 
 
+def test_floor_of_a_quotient_is_exact_as_its_code_is():
+    """``floor(N / 2)`` prints as ``py_floor``, an exact floor for any sign of ``N``."""
+    facts = symbolic.Facts.none()
+    assert symbolic.symstr(symbolic.pystr_to_symbolic("floor(N / 2)"), cpp_mode=True) == "(py_floor(N, 2))"
+    assert symbolic.ask(le("2 * floor(N / 2)", "N"), facts) is symbolic.Truth.TRUE
+
+
+def test_two_undefined_mappings_are_not_one_value():
+    outer = dace.SDFG("outer")
+    inner = dace.SDFG("inner")
+    inner.add_symbol("a", dace.int64)
+    inner.add_symbol("b", dace.int64)
+    body = inner.add_state(is_start_block=True)
+    outer.add_state(is_start_block=True).add_nested_sdfg(inner, {}, {}, {"a": "?", "b": "?"})
+    same = symbolic.Relation(symbolic.RelationKind.EQ, symbolic.symbol("a"), symbolic.symbol("b"))
+    assert symbolic.ask(same, SymbolResolver().facts_at(body)) is symbolic.Truth.UNKNOWN
+
+
+def test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact():
+    """Assignments of comparisons or calls add no fact."""
+    sdfg = dace.SDFG("non_numeric_assignment")
+    sdfg.add_symbol("N", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE}))
+    first = sdfg.add_state(is_start_block=True)
+    second = sdfg.add_state()
+    sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"c": "N < 5", "d": "math.sqrt(N)"}))
+    zero, n = sympy.Integer(0), symbolic.pystr_to_symbolic("N")
+    assert symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, zero, n), SymbolResolver().facts_at(second))
+
+
+def test_a_nested_mapping_to_a_comparison_adds_no_fact():
+    """A comparison mapped into a nested SDFG adds no fact."""
+    outer = dace.SDFG("comparison_mapping_outer")
+    outer.add_symbol("N", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE}))
+    state = outer.add_state(is_start_block=True)
+    inner = dace.SDFG("comparison_mapping_inner")
+    inner.add_symbol("c", dace.bool_)
+    inner.add_symbol("N", dace.int64)
+    inner_state = inner.add_state(is_start_block=True)
+    state.add_nested_sdfg(inner, {}, {}, symbol_mapping={"c": "N < 5", "N": "N"})
+    assert symbolic.ask(le("1", "N"), SymbolResolver().facts_at(inner_state)) is symbolic.Truth.TRUE
+
+
 if __name__ == "__main__":
     test_loop_body_knows_the_iterator_range()
     test_loop_header_does_not_know_the_iterator_range()
@@ -551,6 +610,7 @@ if __name__ == "__main__":
     test_nested_sdfg_inherits_outer_ranges_through_its_symbol_mapping()
     test_nested_sdfg_assumption_provable_from_the_mapping_is_valid()
     test_nested_sdfg_assumption_unprovable_from_the_mapping_is_invalid()
+    test_nested_assumption_from_assignment()
     test_unsigned_symbol_is_nonnegative()
     test_inverted_loop_body_does_not_know_the_iterator_range()
     test_nothing_is_assumed_of_a_symbol_an_edge_reassigns()
@@ -592,3 +652,7 @@ if __name__ == "__main__":
     test_an_undeclared_symbol_negates_only_when_its_assignment_types_it_integer("N + 1", True)
     test_an_undeclared_symbol_negates_only_when_its_assignment_types_it_integer("0.5 * N", False)
     test_a_failed_comparison_of_a_function_value_is_no_fact()
+    test_floor_of_a_quotient_is_exact_as_its_code_is()
+    test_two_undefined_mappings_are_not_one_value()
+    test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact()
+    test_a_nested_mapping_to_a_comparison_adds_no_fact()

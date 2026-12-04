@@ -60,7 +60,7 @@ def test_mapped_symbols_keep_their_declarations_when_another_symbol_is_replaced(
 
     assert nsdfg.symbol_mapping["Q"] is untouched
     assert sorted(s.name for s in nsdfg.symbol_mapping["P"].free_symbols) == ["K", "N"]
-    # The declaration of a symbol is the SDFG's, not the symbol object's
+    # The SDFG holds the declaration
     assert sdfg.symbols["N"] == dace.int64
 
 

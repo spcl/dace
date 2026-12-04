@@ -68,6 +68,7 @@ from dace.symbolic_facts import (  # noqa: F401
     provably_nonnegative,
     provably_positive,
     relation_names,
+    with_integers,
 )
 
 DEFAULT_SYMBOL_TYPE = dtypes.int32
@@ -1260,7 +1261,7 @@ def is_multiple(value: SymbolicType | int, alignment: SymbolicType | int) -> boo
         alignment = alignment.expr
     if issymbolic(value) or issymbolic(alignment):
         # Multiples are of integers, so the symbols are integers here
-        return sympy.Mod(_as_integers(sympy.sympify(value)), _as_integers(sympy.sympify(alignment))) == 0
+        return sympy.Mod(as_integers(sympy.sympify(value)), as_integers(sympy.sympify(alignment))) == 0
     return int(value) % int(alignment) == 0
 
 
@@ -1659,7 +1660,28 @@ def subs_reachable(expr, repl_dict: dict, keys_by_name: dict[str, list]):
                 pending.extend(substitutable_names(repl_dict[key]))
     if not reachable:
         return expr
-    return expr.subs({key: value for key, value in repl_dict.items() if key in reachable})
+    return subs_folded(expr, {key: value for key, value in repl_dict.items() if key in reachable})
+
+
+# Integer symbol names used by ``subs_folded`` during ``SDFG.replace_dict``
+substituted_integers: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "substituted_integers", default=frozenset()
+)
+
+
+def subs_folded(expr: sympy.Basic, repl_dict: dict) -> sympy.Basic:
+    """``expr.subs(repl_dict)`` that drops a ``floor`` or ``ceiling`` around an integer, using
+    :data:`substituted_integers`."""
+    result = expr.subs(repl_dict)
+    integers = substituted_integers.get()
+    if not integers or not isinstance(result, sympy.Basic) or not result.has(sympy.floor, sympy.ceiling):
+        return result
+    return result.replace(
+        lambda node: (
+            isinstance(node, (sympy.floor, sympy.ceiling)) and with_integers(node.args[0], integers).is_integer is True
+        ),
+        lambda node: node.args[0],
+    )
 
 
 def is_undefined(expr: SymbolicType | str) -> bool:
@@ -1900,7 +1922,7 @@ class DaceFunction(sympy.Function, metaclass=_HEAD_META):
             ...
 
 
-def _as_integers(expr: sympy.Expr) -> sympy.Expr:
+def as_integers(expr: sympy.Expr) -> sympy.Expr:
     """``expr`` over integer symbols of the same names, for operands that are integers by definition. A ``Dummy`` (a
     proof's slack) stays distinct from every other one: two slacks share a name, not a value."""
     return expr.xreplace(
@@ -1912,19 +1934,20 @@ def _as_integers(expr: sympy.Expr) -> sympy.Expr:
     )
 
 
-def _integral(quotient: sympy.Expr) -> bool:
+def integral_quotient(quotient: sympy.Expr) -> bool:
     """Whether a quotient of integer division operands is an integer: the operands are integers by definition."""
-    return _as_integers(quotient).is_integer is True
+    return as_integers(quotient).is_integer is True
 
 
 def ceiling_div(numerator: sympy.Expr, step: sympy.Expr) -> sympy.Expr:
     """``ceil(numerator / step)`` for an integer numerator and step, such as the element count of a range."""
-    if step == 1 and _integral(numerator):
+    numerator, step = sympy.sympify(numerator), sympy.sympify(step)
+    if step == 1 and integral_quotient(numerator):
         return numerator
     quotient = numerator / step
     # Over integer operands the ceiling folds an exact quotient and an integer part (``ceil(N - 1/2) = N``)
     names = {s.name: s for s in quotient.free_symbols if isinstance(s, sympy.Symbol)}
-    folded = sympy.ceiling(_as_integers(quotient))
+    folded = sympy.ceiling(as_integers(quotient))
     return folded.xreplace({s: names[s.name] for s in folded.free_symbols if isinstance(s, sympy.Symbol)})
 
 
@@ -1944,12 +1967,12 @@ def split_divisible_terms(x, y) -> tuple[sympy.Basic, sympy.Basic] | None:
     ``P`` (``s + 1``), divides ``N*(s + 1) + s + 1`` while none of its terms does.
     """
     whole = sympy.cancel(x / y)
-    if _integral(whole):
+    if integral_quotient(whole):
         return whole, sympy.S.Zero
     quotient, remainder = sympy.S.Zero, sympy.S.Zero
     for term in sympy.Add.make_args(x):
         candidate = term / y
-        if _integral(candidate):
+        if integral_quotient(candidate):
             quotient += candidate
         else:
             remainder += term
@@ -1989,7 +2012,7 @@ class int_floor(DaceFunction):
             # Exact division is not a rounding operation at all -- return the quotient itself, so the
             # expression stays comparable and simplifiable instead of hiding behind an int_floor node.
             quotient = x / y
-            if _integral(quotient):
+            if integral_quotient(quotient):
                 return quotient
         # A divisor that may be zero divides nothing: folding ``int_floor(i, i)`` to 1 asserts
         # ``i != 0``, which no assumption established, and it costs the expression its only symbol.
@@ -2101,7 +2124,7 @@ class int_ceil(DaceFunction):
                 return x
             # Exact division has nothing to round up, so it is just the quotient.
             quotient = x / y
-            if _integral(quotient):
+            if integral_quotient(quotient):
                 return quotient
         if y.is_nonzero is not True:
             return None
@@ -2822,6 +2845,13 @@ def sympy_intdiv_fix(expr):
     processed = 1
     while processed > 0:
         processed = 0
+        # Prints one division over a positive denominator; keeps SymPy rounding for denominators of unknown sign
+        for rounded in nexpr.find(lambda k: isinstance(k, (sympy.floor, sympy.ceiling))):
+            numerator, denominator = sympy.fraction(sympy.together(rounded.args[0]))
+            if denominator != 1 and denominator.is_positive and not rounded.has(sympy.Float):
+                lowered = int_floor if isinstance(rounded, sympy.floor) else int_ceil
+                nexpr = nexpr.subs(rounded, lowered(numerator, denominator))
+                processed += 1
         for ceil in nexpr.find(sympy.ceiling):
             # A known-integer argument has nothing to round: the call is the identity. Resolving it
             # HERE rather than only at print time means every consumer of the expression -- range
@@ -3351,6 +3381,15 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
     """
 
     @staticmethod
+    def python_bool(value):
+        """A SymPy truth value as a Python bool; other values unchanged."""
+        if value is sympy.true:
+            return True
+        if value is sympy.false:
+            return False
+        return value
+
+    @staticmethod
     def _flatten_args(expr_type, *args):
         result = []
         for arg in args:
@@ -3639,7 +3678,7 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
             if not symname.startswith(_SERIALIZED_SYMBOL_PREFIX):
                 raise TypeError("symbol(...) expects its first argument to be a serialized symbol name")
             symname = symname[len(_SERIALIZED_SYMBOL_PREFIX) :]
-            kwargs = {kw.arg: self._python_bool(self.visit(kw.value)) for kw in node.keywords}
+            kwargs = {kw.arg: self.python_bool(self.visit(kw.value)) for kw in node.keywords}
             dtype = kwargs.pop("dtype", DEFAULT_SYMBOL_TYPE)
             return sympy_symbol(symname, dtype=dtype, **kwargs)
 
@@ -4356,7 +4395,7 @@ def guard_crossing(
         # ``(var + s)**2 + d``, increasing for ``var >= 0``: ``var + s`` crosses where ``var**2 + d`` would
         shift = coeffs[1] / 2
         square = shift**2 - coeffs[2]
-        if not _integral(square):
+        if not integral_quotient(square):
             return None
         return (int_sqrt(square - 1) + 1 if strict else int_sqrt(square) + 1) - shift
     return None
@@ -4402,8 +4441,8 @@ def nonnegative_integers(dividend, divisor) -> bool:
     names = {str(free) for operand in (dividend, divisor) for free in sympy.sympify(operand).free_symbols}
     return (
         names <= facts.integers
-        and _integral(dividend)
-        and _integral(divisor)
+        and integral_quotient(dividend)
+        and integral_quotient(divisor)
         and provably_nonnegative(dividend, facts)
         and provably_nonnegative(divisor - 1, facts)
     )
@@ -4674,7 +4713,7 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
             return None
         return tuple(self.c_type(argument) for argument in arguments)
 
-    def c_integral(self, expr) -> bool:
+    def cintegral_quotient(self, expr) -> bool:
         """Whether ``expr`` prints as a C integer value."""
         dtype = self.c_type(expr)
         return dtype in cpf_lowering.C_INTEGER_RANKS or dtype in cpf_lowering.C_INTEGER_PROMOTIONS
@@ -4726,7 +4765,7 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
             if types is None or any(dtype is None for dtype in types):
                 return None
             if expr.exp.is_Integer:
-                if expr.exp.is_negative and self.c_integral(expr.args[0]):
+                if expr.exp.is_negative and self.cintegral_quotient(expr.args[0]):
                     return "float64"
                 return cpf_lowering.c_common_type(types[:1])
             if expr.exp == sympy.Rational(1, 2):
@@ -4923,7 +4962,7 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
             negative = int_exp < 0
             if negative:
                 int_exp = -int_exp
-                if self.cpp_mode and self.c_integral(expr.args[0]):
+                if self.cpp_mode and self.cintegral_quotient(expr.args[0]):
                     # Python's ``int ** -k`` is a float: an integer reciprocal truncates to zero.
                     base = self.double_cast(base)
             res = f"({base})"

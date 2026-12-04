@@ -151,6 +151,13 @@ def test_sym2cpp_emits_float32_literals():
     assert "1.5f" in cpp_expr
 
 
+@pytest.mark.parametrize("rounding", [sympy.floor, sympy.ceiling])
+def test_compound_denominator_rounding(rounding):
+    """C's truncating int_floor/int_ceil cannot implement rounding with unknown operand signs."""
+    expr = rounding(symbolic.symbol("N") / (symbolic.symbol("M") + 1))
+    assert symbolic.sympy_intdiv_fix(expr) == expr
+
+
 def test_undefined_symbol_serialization_uses_dollar_prefix():
     undefined = symbolic.UndefinedSymbol()
 
@@ -162,15 +169,36 @@ def test_undefined_symbol_serialization_uses_dollar_prefix():
 
 
 def test_symbol_serializes_as_its_bare_name():
-    """Dtype and assumptions belong to the SDFG's symbol repository, never to the wire form of a symbol."""
+    """Serialized symbols carry no dtype or assumptions."""
     for sym in (symbolic.symbol("i"), symbolic.symbol("i", dtype=dace.int16), symbolic.symbol("i", positive=True)):
         assert symbolic.serialize_symbolic(sym) == "$i"
         assert symbolic.serialize_symbolic(sym + 1) == "1 + $i"
 
 
+def test_legacy_typed_symbol_loads_by_name():
+    """Legacy symbol declarations load; output keeps declarations in the symbol repository only."""
+    sdfg = dace.SDFG("legacy_typed_symbol")
+    sdfg.add_symbol("N", dace.int16)
+    sdfg.add_array("A", ["N + 1"], dace.float64)
+    sdfg.add_state(is_start_block=True)
+    saved = sdfg.to_json()
+    legacy = "1 + symbol($N, dtype=dace.int16, nonnegative=True)"
+    descriptor = saved["attributes"]["_arrays"]["A"]["attributes"]
+    descriptor["shape"] = [legacy]
+    descriptor["total_size"] = legacy
+    del saved["attributes"]["symbol_repo"]
+    saved["attributes"]["symbols"] = {"N": "int16"}
+
+    with pytest.warns(UserWarning, match="Unused properties: symbols"):
+        restored = dace.SDFG.from_json(saved)
+
+    assert restored.symbols == {"N": dace.int16}
+    assert restored.arrays["A"].shape == (symbolic.symbol("N") + 1,)
+    assert restored.to_json()["attributes"]["_arrays"]["A"]["attributes"]["shape"] == ["1 + $N"]
+
+
 def test_symbol_identity_is_its_name():
-    """A symbol is its name: declarations of the same name with other dtypes or assumptions are the same symbol, so
-    expressions built from either cancel and a string round trip gives the symbol back."""
+    """Same-named symbols with different declarations are equal and round-trip as one symbol."""
     default = symbolic.symbol("dtype_alias_sym")
     typed = symbolic.symbol("dtype_alias_sym", dtype=dace.int64, positive=True)
 
@@ -245,7 +273,7 @@ def test_range_json_roundtrip_preserves_symbol_minus_one():
 
 
 def test_scalar_memlet_connector_type_after_symbolic_range_roundtrip():
-    # The wire form carries no dtype, so the symbols are restored with the default one
+    # Restored symbols have the default dtype
     i = symbolic.symbol("i")
     stencil_i = symbolic.symbol("stencil_i")
     start = 2 * i - 2 * stencil_i + 1
@@ -591,7 +619,7 @@ def test_add_order_independent_of_arg_order():
 
 
 def test_reparsed_symbols_carry_no_extra_assumptions():
-    """No assumption may leak in on reparse: a symbol is real and nothing else, whatever was declared for it."""
+    """A reparsed symbol is only assumed real."""
     expr = _max_of_integers()
     reparsed = symbolic.deserialize_symbolic(symbolic.serialize_symbolic(expr))
     assert sympy.srepr(reparsed) == sympy.srepr(expr)

@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import ast
 import itertools
@@ -579,7 +579,7 @@ class SymbolPropagation(ppl.Pass):
             still_bound = {k for ie in sd.all_interstate_edges() for k in ie.data.assignments.keys()}
             for name in sd_eliminated:
                 if name in sd.symbols and name not in still_bound:
-                    sd.symbol_repo.remove(name)
+                    sd.remove_symbol(name)
         return sd_eliminated | safe_subs.keys()
 
     # Given a cfg_blk, builds the incoming set of symbols

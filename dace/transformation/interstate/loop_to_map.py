@@ -2693,8 +2693,7 @@ def spans_small_symbols(loop: LoopRegion, facts: symbolic.Facts | None = None) -
 
 
 def step_direction(step: Any, facts: symbolic.Facts) -> int | None:
-    """``1`` for a loop whose step is provably ``>= 0``, ``-1`` for one provably ``<= 0``, else None. A zero step
-    never terminates (and Python's ``range`` refuses it), so the sign alone orients the loop."""
+    """``1`` for a step provably ``>= 0``, ``-1`` for one provably ``<= 0``, else None."""
     zero = sp.Integer(0)
     if symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, zero, sp.sympify(step)), facts):
         return 1
@@ -2858,7 +2857,7 @@ class LoopLift:
         if self.keep_small_loops_sequential and not known_parallel and spans_small_symbols(self.loop, facts):
             return refuse(Refusal.SMALL, f"loop range {start}..{end} spans SMALL symbols only")
 
-        # A map runs its range upwards: a loop is mapped only when the direction of its step is known
+        # Requires a step of known sign
         if step_direction(step, facts) is None:
             return refuse(Refusal.UNANALYZABLE_RANGE, f"the direction of step {step} is unknown")
 
@@ -2907,6 +2906,20 @@ class LoopLift:
             for loop_state in loop_states:
                 if any(isinstance(n.desc(sdfg), dt.StructureView) for n in loop_state.data_nodes()):
                     return refuse(Refusal.UNSUPPORTED_BODY, f"loop body contains a StructureView in state {loop_state}")
+        # Does not privatize symbolic-size transients of library nodes
+        for loop_state in loop_states:
+            for edge in loop_state.edges():
+                library = edge.src if isinstance(edge.src, nodes.LibraryNode) else edge.dst
+                access = edge.dst if library is edge.src else edge.src
+                if (
+                    isinstance(library, nodes.LibraryNode)
+                    and isinstance(access, nodes.AccessNode)
+                    and access.desc(sdfg).transient
+                    and any(not isinstance(size, (int, sp.Integer)) for size in access.desc(sdfg).shape)
+                ):
+                    return refuse(
+                        Refusal.UNSUPPORTED_BODY, f"library node {library} uses symbolic-size transient {access.data}"
+                    )
 
         # A loop that provably runs at most once carries no cross-iteration dependence, so it is
         # trivially DOALL -- accept here, skipping the dependence analysis below (which a clamped
@@ -3437,8 +3450,9 @@ class LoopLift:
         lift_ctx = self.lift_context
         ranges = None if lift_ctx is None else lift_ctx.invariants.check_range
         data = mmlt.data
-        # Inside the body (an inter-state edge read has no state): a dependence only exists if the loop runs
-        facts = self.probe_resolver().facts_at(state if state is not None else self.loop)
+        # Inside the body, where a dependence only exists if the loop runs. Not the facts at the read: a write in a
+        # sibling scope may rebind a name the read's enclosing loops bound
+        facts = self.probe_resolver().facts_at(self.loop)
 
         if not _check_range(src_subset, a, itersym, b, step, memo=ranges):
             # ``_check_range`` accepts only reads that MOVE with the iteration (some dim
@@ -3786,9 +3800,9 @@ class LoopLift:
             for s in sdfg.parent_nsdfg_node.symbol_mapping.keys():
                 if s in used and s not in cnode.symbol_mapping:
                     cnode.symbol_mapping[s] = symbolic.pystr_to_symbolic(s)
-                    # Other passes map symbols without declaring them; those get the default symbol type
+                    # Undeclared mapped symbols get the default type
                     passed_on[s] = sdfg.symbols.get(s, symbolic.DEFAULT_SYMBOL_TYPE)
-                    nsdfg.symbol_repo.add(s, passed_on[s])
+                    nsdfg.add_symbol(s, passed_on[s])
         for name in read_set:
             r = body.add_read(name)
             body.add_edge(r, None, cnode, name, memlet.Memlet.from_array(name, sdfg.arrays[name]))
@@ -3804,8 +3818,8 @@ class LoopLift:
                 if sym in sdfg.symbols:
                     sdfg.remove_symbol(sym)
         for sym, dtype in nsymbols.items():
-            nsdfg.symbol_repo.add(sym, dtype)
-        # This SDFG now passes on what its parent maps in, so it declares it too
+            nsdfg.add_symbol(sym, dtype)
+        # Declares the symbols passed on from the parent
         for sym, dtype in passed_on.items():
             if sym not in sdfg.symbols:
                 sdfg.add_symbol(sym, dtype)
@@ -3827,7 +3841,7 @@ class LoopLift:
                     continue
                 if sym_name in sdfg.symbols:
                     if sym_name not in nsdfg.symbols:
-                        nsdfg.symbol_repo.add(sym_name, sdfg.symbols[sym_name])
+                        nsdfg.add_symbol(sym_name, sdfg.symbols[sym_name])
                     if sym_name not in cnode.symbol_mapping:
                         cnode.symbol_mapping[sym_name] = symbolic.pystr_to_symbolic(sym_name)
 
@@ -3854,7 +3868,7 @@ class LoopLift:
 
                 # Only add explicit type, if it cannot be inferred
                 if vtype is None:
-                    nsdfg.symbol_repo.add(k, ktype)
+                    nsdfg.add_symbol(k, ktype)
 
         # The registrations above can free a symbol after ``add_nested_sdfg`` fixed the mapping;
         # a free symbol missing from the node's mapping fails validation, so self-map leftovers.
@@ -3864,7 +3878,7 @@ class LoopLift:
                 continue
             cnode.symbol_mapping[sym] = symbolic.pystr_to_symbolic(sym)
             if sym not in nsdfg.symbols and sym in sdfg.symbols:
-                nsdfg.symbol_repo.add(sym, sdfg.symbols[sym])
+                nsdfg.add_symbol(sym, sdfg.symbols[sym])
 
         if negative_step:
             # If step is negative, we have to flip start and end to produce a correct map with a positive increment.

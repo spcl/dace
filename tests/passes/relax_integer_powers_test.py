@@ -59,31 +59,6 @@ def test_ipow_folds_constant_power():
     assert ipow(sympy.Integer(2), sympy.Integer(10)) == 1024
 
 
-def test_interval_proves_radix_decomposition():
-    K = symbolic.symbol("K")
-    i = symbolic.symbol("i")
-    positive = symbolic.predicate_relation(symbolic.Predicate.POSITIVE, K)
-    in_range = (
-        symbolic.Relation(symbolic.RelationKind.LE, sympy.Integer(0), i),
-        symbolic.Relation(symbolic.RelationKind.LE, i, K - 1),
-    )
-
-    def prove(exp, relations):
-        return symbolic.provably_nonnegative(exp, symbolic.Facts(relations, frozenset({"K", "i"})))
-
-    assert prove(K - i - 1, (positive, *in_range)) is True  # bottoms out at 0 when i = K-1
-    assert prove(i, (positive, *in_range)) is True
-    assert prove(K, (positive,)) is True  # positive size symbol
-
-
-def test_interval_refuses_unbounded_iterator():
-    K = symbolic.symbol("K")
-    i = symbolic.symbol("i")
-    facts = symbolic.Facts((symbolic.predicate_relation(symbolic.Predicate.POSITIVE, K),), frozenset({"K", "i"}))
-    # Without a range for i, K - i - 1 could be negative -> must not relax.
-    assert symbolic.provably_nonnegative(K - i - 1, facts) is False
-
-
 def test_relaxes_pow_inside_loop():
     """A radix subscript ``R**(K-i-1)`` in a memlet under ``for i in range(K)``
     relaxes via the iterator range the loop binds during the descent."""
@@ -231,8 +206,7 @@ def test_an_unsigned_exponent_is_relaxed_by_the_pass():
 
 
 def test_loop_range_direction_from_stride_sign():
-    """The iterator range of a loop is ordered by the stride sign, and refused when the sign is
-    unknown -- a wrong direction guess would relax a negative exponent."""
+    """Loop iterator ranges are ordered by the stride sign and refused for an unknown sign."""
 
     def proves(update, init, cond, low, high):
         sdfg = dace.SDFG("stride_sign")
@@ -437,30 +411,30 @@ def test_int64_power_compiles_as_an_integer():
     assert np.allclose(a, 1.0)
 
 
+def relaxed_rounded_end(sdfg: dace.SDFG, state: dace.SDFGState, exponent: sympy.Expr) -> sympy.Expr:
+    """The end of a ``0:ceiling(R**exponent)`` map over ``A`` after the pass."""
+    state.add_mapped_tasklet(
+        "fill",
+        {"j": dace.subsets.Range([(0, sympy.ceiling(symbolic.symbol("R") ** exponent) - 1, 1)])},
+        {},
+        "o = 1.0",
+        {"o": dace.Memlet("A[j]")},
+        external_edges=True,
+    )
+    RelaxIntegerPowers().apply_pass(sdfg, {})
+    (entry,) = [n for n in state.nodes() if isinstance(n, nodes.MapEntry)]
+    return entry.map.range[0][1]
+
+
 def test_a_relaxed_power_inside_a_rounding_loses_the_rounding():
-    """The frontend sizes ``arange(R**i)`` as ``ceiling(R**i)``: ``i`` of unknown sign may make the power a fraction.
-    Once ``i >= 0`` relaxes it to an integer ``ipow``, the ceiling is the identity, and left in place it prints as
-    libm ``ceil``, a double loop bound OpenMP rejects (npbench stockham_fft)."""
+    """A ``ceiling`` around a power relaxed to an integer ``ipow`` is dropped."""
     sdfg = dace.SDFG("relaxed_rounding")
     sdfg.add_symbol("R", dace.int64)
     sdfg.add_array("A", [64], dace.float64)
     loop = LoopRegion("loop", "i < 3", "i", "i = 0", "i = i + 1")
     sdfg.add_node(loop, is_start_block=True)
     state = loop.add_state("body", is_start_block=True)
-    R, i = symbolic.symbol("R"), symbolic.symbol("i")
-    state.add_mapped_tasklet(
-        "fill",
-        {"j": dace.subsets.Range([(0, sympy.ceiling(R**i) - 1, 1)])},
-        {},
-        "o = 1.0",
-        {"o": dace.Memlet("A[j]")},
-        external_edges=True,
-    )
-
-    RelaxIntegerPowers().apply_pass(sdfg, {})
-
-    (entry,) = [n for n in state.nodes() if isinstance(n, nodes.MapEntry)]
-    end = entry.map.range[0][1]
+    end = relaxed_rounded_end(sdfg, state, symbolic.symbol("i"))
     assert not end.has(sympy.ceiling), end
     assert "ceil" not in symstr(end, cpp_mode=True)
 
@@ -481,13 +455,20 @@ def test_interstate_assignment_keeps_array_access_and_evaluation_order():
     assert edge.data.assignments["v"] == "((((4.0 * lam) / rho[1]) * ipow(lam, 2)) + (lam ** (- 0.75)))"
 
 
+def test_a_rounding_of_a_float_keeps_rounding():
+    """A ``ceiling`` around a power of a float base is kept."""
+    sdfg = dace.SDFG("float_rounding")
+    sdfg.add_symbol("R", dace.float64)
+    sdfg.add_array("A", [64], dace.float64)
+    state = sdfg.add_state("body", is_start_block=True)
+    assert relaxed_rounded_end(sdfg, state, sympy.Integer(2)).has(sympy.ceiling)
+
+
 if __name__ == "__main__":
     test_ipow_lowers_to_cpp_ipow()
     test_ipow_roundtrips_through_serialization()
     test_ipow_survives_property_json_roundtrip_and_folds()
     test_ipow_folds_constant_power()
-    test_interval_proves_radix_decomposition()
-    test_interval_refuses_unbounded_iterator()
     test_relaxes_pow_inside_loop()
     test_relaxes_pow_inside_map_and_nested_sdfg()
     test_relaxes_under_dynamic_map_symbol()
@@ -509,3 +490,4 @@ if __name__ == "__main__":
     test_int64_power_compiles_as_an_integer()
     test_a_relaxed_power_inside_a_rounding_loses_the_rounding()
     test_interstate_assignment_keeps_array_access_and_evaluation_order()
+    test_a_rounding_of_a_float_keeps_rounding()

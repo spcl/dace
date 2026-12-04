@@ -137,13 +137,8 @@ def relaxed_bounds(bound, clamp: type) -> list:
 class LiftTrivialIf(ppl.Pass):
     """Remove ``ConditionalBlock`` nodes whose condition is provably constant.
 
-    A condition is provably constant either statically (it evaluates to a literal,
-    e.g. ``1 < 2``) or *over the iteration range of an enclosing loop*: a guard
-    ``i == 0`` is a contradiction once the loop runs ``i`` in ``[2, N-1]``, and its
-    negation ``not(i == 0)`` is then a tautology. Detecting these iteration
-    tautologies/contradictions lets the pass collapse the boundary guards a loop
-    peel leaves behind (``if i == N-1`` in a ``[0, N-2]`` remainder, the
-    special-cased arms of an if/elif chain) so the remainder is clean affine code.
+    A condition is provably constant if it evaluates to a literal (e.g. ``1 < 2``), or if it is a comparison or
+    its negation that the facts at the conditional decide (e.g. ``i == 0`` inside a loop over ``[2, N-1]``).
 
     Handles two shapes: a single-branch ``if`` (drop or replace with an empty
     branch depending on the truth value) and an ``if/else`` pair (drop the side
@@ -188,19 +183,22 @@ class LiftTrivialIf(ppl.Pass):
     def _trivially_true(self, code: CodeBlock, cfb: ConditionalBlock) -> bool:
         if constant_truth(code, cfb.sdfg) is True:
             return True
-        return self._range_verdict(code, cfb) == "true" or self._facts_verdict(code, cfb) is symbolic.Truth.TRUE
+        return self._range_verdict(code, cfb) == "true" or self.facts_verdict(code, cfb) is symbolic.Truth.TRUE
 
     def _trivially_false(self, code: CodeBlock, cfb: ConditionalBlock) -> bool:
         if constant_truth(code, cfb.sdfg) is False:
             return True
-        return self._range_verdict(code, cfb) == "false" or self._facts_verdict(code, cfb) is symbolic.Truth.FALSE
+        return self._range_verdict(code, cfb) == "false" or self.facts_verdict(code, cfb) is symbolic.Truth.FALSE
 
     @classmethod
-    def _facts_verdict(cls, code: CodeBlock, cfb: ConditionalBlock) -> symbolic.Truth:
+    def facts_verdict(cls, code: CodeBlock, cfb: ConditionalBlock) -> symbolic.Truth:
         """Whether a comparison guard (or its negation) holds under the facts at ``cfb``."""
         if code is None or code.language != dace.dtypes.Language.Python:
             return symbolic.Truth.UNKNOWN
-        condition = symbolic.pystr_to_symbolic(code.as_string)
+        try:
+            condition = symbolic.pystr_to_symbolic(code.as_string)
+        except Exception:
+            return symbolic.Truth.UNKNOWN
         negated = isinstance(condition, sympy.Not)
         relation = symbolic.comparison_relation(condition.args[0] if negated else condition)
         if relation is None:

@@ -104,14 +104,14 @@ class Subset:
         if not isinstance(self, Range):
             raise ValueError(f"Does not know how to compare a `{type(self).__name__}` with a `{type(other).__name__}`.")
 
-        # Subset bounds are integers by definition, so one divides every difference of them
+        # Subset bounds are integers
         def divides(divisor: symbolic.SymbolicType, multiple: symbolic.SymbolicType) -> bool:
             if divisor == 1 or multiple == 0:
                 return True
             relation = symbolic.Relation(symbolic.RelationKind.DIVIDES, sp.sympify(divisor), sp.sympify(multiple))
             return symbolic.holds(relation, facts)
 
-        # Every element of ``other`` lies on this range's lattice: its step divides the distance from its start
+        # Requires every element of ``other`` on this range's lattice
         return all(
             divides(_expr(step), _expr(ostep)) and divides(_expr(step), ostart - start)
             for (_, _, step), (_, _, ostep), start, ostart in zip(
@@ -994,7 +994,7 @@ class Range(Subset):
             if rng[0] == orng[0] or rng[1] == orng[1]:
                 continue
 
-            # An approximated bound widens its range, so the ranges are disjoint if their approximations are
+            # Disjoint approximations imply disjoint ranges
             truths = [
                 symbolic.ask(symbolic.Relation(symbolic.RelationKind.LE, _approx(low), _approx(high)), facts)
                 for low, high in ((rng[0], orng[1]), (orng[0], rng[1]))
@@ -1144,8 +1144,7 @@ class SubsetUnion(Subset):
 
 
 def bounding_box_union(subset_a: Subset, subset_b: Subset, facts: symbolic.Facts) -> Range:
-    """Perform union by creating a bounding-box of two subsets, dropping a ``Min``/``Max`` argument ``facts`` prove
-    is not the extremum."""
+    """Bounding-box union of two subsets. Drops ``Min``/``Max`` arguments ``facts`` prove are not the extremum."""
     if subset_a.dims() != subset_b.dims():
         raise ValueError(f"Dimension mismatch between {str(subset_a)} and {str(subset_b)}")
 

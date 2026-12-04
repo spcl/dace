@@ -889,21 +889,20 @@ class MapFission(transformation.SingleStateTransformation):
                         continue
                     nsdfg_node.symbol_mapping[symname] = sym
                     dtype = defined_at_node[symname]
-                    repo = nsdfg_node.sdfg.symbol_repo
-                    if symname in repo.params.types:
-                        repo.set_type(symname, dtype)
+                    if symname in nsdfg_node.sdfg.symbols:
+                        nsdfg_node.sdfg.set_symbol_type(symname, dtype)
                     else:
-                        repo.add(symname, dtype)
+                        nsdfg_node.sdfg.add_symbol(symname, dtype)
 
             # Remove map symbols from nested mapping
             for name in outer_map.params:
                 if str(name) in nsdfg_node.symbol_mapping:
                     del nsdfg_node.symbol_mapping[str(name)]
                 if str(name) in nsdfg_node.sdfg.symbols:
-                    nsdfg_node.sdfg.symbol_repo.remove(str(name))
+                    nsdfg_node.sdfg.remove_symbol(str(name))
 
         for state, subgraph in subgraphs:
-            # Where the edges are propagated out of the map: around it, or inside the nested SDFG
+            # Facts where edges are propagated: around the map, or inside the nested SDFG
             facts = (
                 SymbolResolver().facts_at(graph, map_entry)
                 if self.expr_index == 0

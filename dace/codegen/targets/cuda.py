@@ -2630,7 +2630,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                     condition = ""
 
                     # Optimize conditions if they are always true
-                    if i >= 3 or not _index_starts_at(dsym[i], minel):
+                    if i >= 3 or not index_starts_at(dsym[i], minel):
                         condition += f"{v} >= {_topy(minel)}"
                     if (
                         i >= 3
@@ -2713,7 +2713,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                     #############################################
 
                     # Block range start
-                    if i >= 3 or not _index_starts_at(dsym[i], minel):
+                    if i >= 3 or not index_starts_at(dsym[i], minel):
                         condition += f"{v} >= {_topy(minel)}"
 
                     # Special case: block size is exactly the range of the map (0:b)
@@ -2812,7 +2812,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                 #############################################
 
                 # Block range start
-                if i >= 3 or not _index_starts_at(dsym[i], minel):
+                if i >= 3 or not index_starts_at(dsym[i], minel):
                     condition += f"{v} >= {_topy(minel)}"
 
                 # Special case: block size is exactly the range of the map (0:b)
@@ -3050,9 +3050,8 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
 # Helper functions and classes
 
 
-def _index_starts_at(index: sympy.Expr, begin: sympy.Expr) -> bool:
-    """Whether a grid index (of ``__DAPB*`` block and ``__DAPT*`` thread index symbols, which count up from zero)
-    provably never falls below ``begin``."""
+def index_starts_at(index: sympy.Expr, begin: sympy.Expr) -> bool:
+    """Whether a grid index never falls below ``begin``. Assumes ``__DAPB*`` and ``__DAPT*`` symbols are nonnegative."""
     names = frozenset(s.name for s in index.free_symbols if s.name.startswith(("__DAPB", "__DAPT")))
     from_zero = [symbolic.Relation(symbolic.RelationKind.LE, sympy.Integer(0), symbolic.symbol(name)) for name in names]
     return symbolic.provably_le(begin, index, symbolic.Facts(from_zero, names))
@@ -3843,7 +3842,7 @@ def kernel_grid_conditions(kernel_map: nodes.Map, block_dims: list, chiplets: in
     for i, (v, minel, maxel) in enumerate(zip(kernel_map.params[::-1], krange.min_element(), krange.max_element())):
         terms = []
         # Optimize conditions if they are always true
-        if i >= 3 or not _index_starts_at(dsym[i], minel):
+        if i >= 3 or not index_starts_at(dsym[i], minel):
             terms.append("%s >= %s" % (v, _topy(minel)))
         # The grid of the distributed dimension is padded to a multiple of the number of chiplets, so its
         # trailing blocks always have to be masked out

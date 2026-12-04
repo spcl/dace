@@ -105,13 +105,58 @@ def bound_names(owner: ScopeOwner) -> set[str]:
     return {*params, *(connector for connector in owner.in_connectors if not connector.startswith("IN_"))}
 
 
+def scope_bound_names(sdfg: "SDFG") -> set[str]:
+    """The names a scope of ``sdfg`` binds (not those of its nested SDFGs): the variables of loops that initialize
+    them, map and consume parameters, and the dynamic connectors of scope entries. Such a name is never an SDFG
+    symbol. A loop without an initializer iterates a variable defined outside it."""
+
+    def binders(graph: AbstractControlFlowRegion) -> Iterator[Any]:
+        for block in graph.nodes():
+            if isinstance(block, SDFGState):
+                yield from block.entry_nodes()
+            elif isinstance(block, AbstractControlFlowRegion):
+                if isinstance(block, LoopRegion) and block.init_statement is not None:
+                    yield block
+                yield from binders(block)
+
+    return {name for owner in binders(sdfg) for name in bound_names(owner)}
+
+
+def interstate_bound_names(region: AbstractControlFlowRegion, own_loop: LoopRegion | None = None) -> set[str]:
+    """The names the interstate edges and loop statements of ``region`` (not of its nested SDFGs) assign; an edge types
+    them by inference. ``own_loop`` may run its iterator: only other names its statements assign count."""
+    from dace.transformation.passes.analysis.loop_analysis import assigned_names  # Avoid import loop
+
+    names: set[str] = set()
+    for inner in region.all_control_flow_regions():
+        for edge in inner.edges():
+            names.update(edge.data.assignments)
+        if isinstance(inner, LoopRegion):
+            header = assigned_names(inner.init_statement) | assigned_names(inner.update_statement)
+            names |= header - {inner.loop_variable} if inner is own_loop else header
+    return names
+
+
+def move_scopes(source: "SDFG", target: "SDFG") -> None:
+    """Moves the scope declarations of ``source`` whose owners are in ``target`` (not in its nested SDFGs) to
+    ``target``."""
+    owners = {owner for scope, owner in scope_owners(target)}
+    for owner in [owner for owner in source.symbol_repo.scopes if owner in owners]:
+        target.symbol_repo.scopes[owner] = source.symbol_repo.scopes.pop(owner)
+
+
+def integer_names(types: dict[str, dtypes.typeclass]) -> frozenset[str]:
+    return frozenset(name for name, dtype in types.items() if dtype in dtypes.INTEGER_TYPES and dtype != dtypes.bool_)
+
+
 def symbol_facts(
     types: dict[str, dtypes.typeclass], predicates: dict[str, frozenset[Predicate]], relations: Iterable[Relation]
 ) -> Facts:
     """The facts of a symbol table; raises ``InconsistentAssumptionsError`` if they contradict."""
-    integers = frozenset(
-        name for name, dtype in types.items() if dtype in dtypes.INTEGER_TYPES and dtype != dtypes.bool_
-    )
+    integers = integer_names(types)
+    for relation in relations:
+        if relation.kind is RelationKind.DIVIDES and not relation_names(relation) <= integers:
+            raise TypeError(f"Divisibility relations require integer symbols: {relation}")
     # An unsigned type is a sign fact of its own
     unsigned = {name: frozenset({Predicate.NONNEGATIVE}) for name, dtype in types.items() if dtype in UNSIGNED_TYPES}
     signs = [
@@ -295,7 +340,13 @@ class SymbolRepo:
                 raise inconsistent(name, declared, added)
             return
         if predicates:
-            scope_facts(Scope({**scope.types, name: dtype}, {**scope.predicates, name: predicates}, scope.relations))
+            # A predicate no relation names is checked alone
+            if any(name in relation_names(relation) for relation in scope.relations):
+                scope_facts(
+                    Scope({**scope.types, name: dtype}, {**scope.predicates, name: predicates}, scope.relations)
+                )
+            else:
+                scope_facts(Scope({name: dtype}, {name: predicates}))
             scope.predicates[name] = predicates
         scope.types[name] = dtype
 
@@ -315,7 +366,10 @@ class SymbolRepo:
         candidate = {**scope.predicates, name: predicates}
         if not predicates:
             del candidate[name]
-        scope_facts(Scope(scope.types, candidate, scope.relations))
+        if predicates and not any(name in relation_names(relation) for relation in scope.relations):
+            scope_facts(Scope({name: scope.types[name]}, {name: predicates}))
+        else:
+            scope_facts(Scope(scope.types, candidate, scope.relations))
         scope.predicates = candidate
 
     def add_relation(self, relation: Relation, at: ScopeOwner | None = None) -> None:

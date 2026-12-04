@@ -261,8 +261,7 @@ class CompiledSDFG:
         # Present exactly when a GPU target emitted its init/exit pair, which is a sharper test than
         # the ``has_gpu_code`` heuristic below.
         self._gpu_last_error = self.get_exported_function("__dace_gpu_last_error", restype=ctypes.c_int)
-        # Avoid import loop
-        from dace.sdfg.symbol_repo import program_assumptions
+        from dace.sdfg.symbol_repo import program_assumptions  # Avoid import loop
 
         # The orders proofs took from symbol scales, checked against the symbol values of every call
         self._assumptions = program_assumptions(sdfg)
@@ -682,7 +681,7 @@ with open(r"{temp_path}", "wb") as f:
                 self._lib.load()
             # Checked with the library loaded: a failed call unloads it
             if self._check_assumptions is not None:
-                self._raise_on_broken_assumption(initargs)
+                self.raise_on_broken_assumption(initargs)
             if self._initialized is False:
                 self._initialize(initargs)
             elif self.reinit_on_symbol_change and init_argument_values(initargs) != self.init_symbol_values:
@@ -707,18 +706,18 @@ with open(r"{temp_path}", "wb") as f:
             self._initialized = False
             raise
 
-    def _raise_on_broken_assumption(self, initargs: Sequence[Any]) -> None:
+    def raise_on_broken_assumption(self, initargs: Sequence[Any]) -> None:
         """Raises if the symbol values break a declared assumption or an order a proof took from the symbol scales."""
         broken = self._check_assumptions(*initargs)
         if broken == 0:
             return
         relation = self._assumptions[broken - 1]
         values = ", ".join(
-            f"{name}={getattr(value, 'value', value)}"
+            f"{name}={value.value if isinstance(value, ctypes._SimpleCData) else value}"
             for name, value in zip(self._initarg_names, initargs)
             if name in symbolic.relation_names(relation)
         )
-        from dace.sdfg.symbol_repo import relation_text
+        from dace.sdfg.symbol_repo import relation_text  # Avoid import loop
 
         raise ValueError(
             f'"{self._sdfg.name}" was optimized assuming {relation_text(relation)} (declared, or SMALL symbols being '

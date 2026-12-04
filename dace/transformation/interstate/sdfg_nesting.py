@@ -19,6 +19,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.replace import replace_in_codeblock
 from dace.sdfg.state import LoopRegion, is_read, is_written
+from dace.sdfg.symbol_repo import move_scopes
 from dace.transformation import helpers, transformation
 from dace.transformation.interstate.multistate_inline import disambiguate_code_connectors
 from dace.utils import find_new_name
@@ -984,6 +985,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         for edge in subgraph.edges():
             state.add_edge(edge.src, edge.src_conn, edge.dst, edge.dst_conn, Memlet.from_memlet(edge.data))
         order_inlined_body(state, nsdfg_node, subgraph.nodes(), boundary_accesses, ordering)
+        move_scopes(nsdfg, sdfg)
 
         #######################################################
         # Reconnect inlined SDFG
@@ -1834,12 +1836,12 @@ class NestSDFG(transformation.MultiStateTransformation):
         for s in defined_syms:
             type = outer_sdfg.symbols.get(s)
             if type is not None:
-                outer_sdfg.symbol_repo.remove(s)
+                outer_sdfg.remove_symbol(s)
                 # update or add the symbol in the nested sdfg
                 if s in nested_sdfg.symbols:
-                    nested_sdfg.symbol_repo.set_type(s, type)
+                    nested_sdfg.set_symbol_type(s, type)
                 else:
-                    nested_sdfg.symbol_repo.add(s, type)
+                    nested_sdfg.add_symbol(s, type)
 
         # Add the nested SDFG to the parent state and connect it
         nested_node = outer_state.add_nested_sdfg(

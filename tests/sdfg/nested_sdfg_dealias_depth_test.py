@@ -145,6 +145,23 @@ def test_three_levels_under_a_map(kinds):
     _check(("window",) + kinds, symbolic_top=True)
 
 
+def test_restating_with_an_unknown_symbol_type_uses_the_default():
+    top = SDFG("unknown_restate_symbol_type")
+    top.add_array("A", [4], dace.float64)
+    inner = SDFG("inner")
+    inner.add_array("A", [4], dace.float64)
+    inner.add_state(is_start_block=True)
+    state = top.add_state(is_start_block=True)
+    node = state.add_nested_sdfg(inner, {}, {"A"})
+    state.add_edge(node, "A", state.add_write("A"), None, dace.Memlet("A[0:4]"))
+
+    old = top.arrays["A"]
+    new = dace.data.Array(dace.float64, [dace.symbol("N")], transient=False)
+    window = dace.Memlet("A[0:4]")
+    dealias._widen_container(top, "A", old, new, window, {})
+    assert inner.symbols["N"] == symbolic.DEFAULT_SYMBOL_TYPE
+
+
 def test_three_levels_run():
     """The contract shape, end to end: every connector is the container it is connected to."""
     sdfg, _ = _build(("whole", "whole", "whole"))
@@ -171,4 +188,5 @@ if __name__ == "__main__":
         test_three_levels(kinds)
     for kinds in itertools.product(["whole", "window"], repeat=2):
         test_three_levels_under_a_map(kinds)
+    test_restating_with_an_unknown_symbol_type_uses_the_default()
     test_three_levels_run()
