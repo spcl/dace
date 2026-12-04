@@ -141,6 +141,65 @@ def test_scatter_input_alive_uses_copy(backend):
 
 # ---------------------------------------------------------------------- in-place elision (structural)
 @pytest.mark.torch
+@pytest.mark.parametrize("kind", ["slice", "slice_view", "select"])
+def test_full_scatter_omits_input_copy_and_preserves_aliases(kind):
+    """A full overwrite must neither read the base nor alias a still-live source."""
+
+    def f(x, v):
+        if kind == "select":
+            out = torch.select_scatter(x, v, 1, 0)
+        else:
+            base = x.t() if kind == "slice_view" else x
+            out = torch.slice_scatter(base, v, 0, 0, base.shape[0])
+        return out, x, v
+
+    x = torch.randn(2, 1, 3) if kind == "select" else torch.randn(3, 4)
+    shape = (2, 3) if kind == "select" else ((4, 3) if kind == "slice_view" else (3, 4))
+    # Exercise a non-contiguous source as well as a view of the base.
+    v = torch.randn(*reversed(shape)).t()
+    original_x, original_v = x.clone(), v.clone()
+    be = DaceBackend()
+    with torch.no_grad():
+        actual = torch.compile(f, backend=be, dynamic=True)(x, v)
+        torch.testing.assert_close(actual, f(x, v))
+        copies = [n for n in be.last_result.stree.preorder_traversal() if isinstance(n, tn.CopyNode)]
+        assert len(copies) == 1, "full scatter should copy only its source"
+        assert copies[0].memlet.data != be.last_result.inputs[0].name
+        actual[0].add_(10)
+        torch.testing.assert_close(actual[1], original_x)
+        torch.testing.assert_close(actual[2], original_v)
+        torch.testing.assert_close(x, original_x)
+        torch.testing.assert_close(v, original_v)
+
+
+@pytest.mark.torch
+def test_functionalized_full_setitem_eliminates_copies():
+    """Full-range nested slices should disappear while pointwise producers write the result directly."""
+
+    def f(x):
+        out = x.clone()
+        out[:, 0, :, :] = out[:, 0, :, :] * 2 + 1
+        out[:, 0, :, :] = out[:, 0, :, :] * 3 - 1
+        return out
+
+    be = DaceBackend(auto_optimize=True)
+    x = torch.randn(2, 1, 3, 4)
+    original = x.clone()
+    with torch.no_grad():
+        actual = torch.compile(f, backend=be, dynamic=False)(x)
+        torch.testing.assert_close(actual, f(x))
+        torch.testing.assert_close(x, original)
+    # Check the optimized graph rather than the unoptimized schedule tree.
+    from dace.sdfg import nodes
+
+    for graph in be.last_sdfg.all_sdfgs_recursive():
+        for state in graph.states():
+            assert not any(
+                isinstance(e.src, nodes.AccessNode) and isinstance(e.dst, nodes.AccessNode) for e in state.edges()
+            )
+
+
+@pytest.mark.torch
 def test_inplace_elision_emits_no_full_copy():
 
     def inplace(x, v):

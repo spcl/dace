@@ -395,6 +395,7 @@ def _emit_scatter(
 ) -> TensorValue:
     """
     Emits ``out = copy(input); out[<slice>] = src`` where ``<slice>`` restricts dimension ``dim`` to ``dim_range``.
+    A slice covering the whole input copies only ``src`` into a fresh result.
 
     When :func:`_can_scatter_in_place` holds, ``src`` is written straight into the input's container and that same
     value is returned: the SDFG then performs one strided write per scatter rather than a full-buffer copy plus the
@@ -403,6 +404,13 @@ def _emit_scatter(
     """
     val = _val(node)
     subset = _scatter_subset(tensor, dim, dim_range)
+    # A full overwrite does not read the old contents, even when the input is
+    # still live or is a view. Keep a fresh result so the scatter cannot alias
+    # either input; array elimination can remove the remaining copy when safe.
+    if subset == tensor.full_range():
+        out = ctx.add_tensor_like("t_" + node.name, val)
+        ctx.emit_copy(src, out, dst_subset=subset)
+        return out
     if _can_scatter_in_place(ctx, node, tensor, val):
         ctx.emit_copy(src, tensor, dst_subset=subset)
         return tensor

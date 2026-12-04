@@ -268,7 +268,8 @@ def compose_and_push_back(first, second, dims=None, popped=None):
 class RedundantArray(pm.SingleStateTransformation):
     """Implements the redundant array removal transformation, applied
     when a transient array is copied to and from (to another array),
-    but never used anywhere else."""
+    but never used anywhere else. An array with additional readers can instead
+    become a view of the destination when the copied region has no other writers."""
 
     in_array = pm.PatternNode(nodes.AccessNode)
     out_array = pm.PatternNode(nodes.AccessNode)
@@ -276,6 +277,71 @@ class RedundantArray(pm.SingleStateTransformation):
     @classmethod
     def expressions(cls):
         return [sdutil.node_path_graph(cls.in_array, cls.out_array)]
+
+    def _can_alias_with_readers(self, graph: SDFGState, sdfg: SDFG) -> bool:
+        """Keep additional readers on a view of an exclusively written destination slice.
+
+        Both containers must have one access node in the entire SDFG, outside
+        scopes. The source is fully initialized once, and every other write to
+        the destination is provably disjoint from the copy. Thus placing the
+        source directly into the destination cannot change what its readers see.
+        Keeping the source access as a view also preserves their dependencies:
+        an early reader need not wait for unrelated destination producers.
+        """
+        source, target = self.in_array, self.out_array
+        src_desc, dst_desc = source.desc(sdfg), target.desc(sdfg)
+        if not all(type(desc) is data.Array and desc.transient and not desc.may_alias for desc in (src_desc, dst_desc)):
+            return False
+        if src_desc.storage != dst_desc.storage or src_desc.dtype != dst_desc.dtype:
+            return False
+        if len(src_desc.shape) != len(dst_desc.shape):
+            return False
+        if any(size != 1 and a != b for size, a, b in zip(src_desc.shape, src_desc.strides, dst_desc.strides)):
+            return False
+        if any(src_desc.offset) or any(dst_desc.offset) or src_desc.start_offset != 0 or dst_desc.start_offset != 0:
+            return False
+        scope = graph.scope_dict()
+        if scope[source] is not None or scope[target] is not None or graph.in_degree(source) != 1:
+            return False
+        accesses = [n for n in sdfg.data_nodes() if n.data in (source.data, target.data)]
+        if len(accesses) != 2:
+            return False
+        if any({source.data, target.data} & edge.data.free_symbols for edge in sdfg.all_interstate_edges()):
+            return False
+        copies = graph.edges_between(source, target)
+        if len(copies) != 1:
+            return False
+        edge = copies[0]
+        if edge.data.wcr or edge.data.dynamic:
+            return False
+        try:
+            src_subset, dst_subset = _validate_subsets(edge, sdfg.arrays)
+            if src_subset != subsets.Range.from_array(src_desc):
+                return False
+            if not isinstance(dst_subset, subsets.Range) or not _subset_has_shape(dst_subset, src_desc.shape):
+                return False
+            if any(step != 1 for _, _, step in dst_subset):
+                return False
+            for incoming in graph.in_edges(source):
+                _, written = _validate_subsets(incoming, sdfg.arrays)
+                if written != src_subset or incoming.data.wcr or incoming.data.dynamic:
+                    return False
+            for incoming in graph.in_edges(target):
+                if incoming is edge:
+                    continue
+                _, written = _validate_subsets(incoming, sdfg.arrays)
+                if subsets.intersects(written, dst_subset) != False:
+                    return False
+        except (NotImplementedError, ValueError):
+            return False
+        # A view consumer could write through an alias without a destination
+        # edge. A backward path would make the earlier placement cyclic.
+        if any(
+            isinstance(e.dst, nodes.AccessNode) and isinstance(e.dst.desc(sdfg), data.View)
+            for e in graph.out_edges(source) + graph.out_edges(target)
+        ):
+            return False
+        return not nx.has_path(graph.nx, target, source)
 
     def can_be_applied(self, graph: SDFGState, expr_index, sdfg, permissive=False):
         in_array = self.in_array
@@ -286,7 +352,7 @@ class RedundantArray(pm.SingleStateTransformation):
 
         # Ensure out degree is one (only one target, which is out_array)
         if graph.out_degree(in_array) != 1:
-            return False
+            return self._can_alias_with_readers(graph, sdfg)
 
         # Ensure it is not an isolated copy
         if graph.in_degree(in_array) == 0:
@@ -651,6 +717,16 @@ class RedundantArray(pm.SingleStateTransformation):
         # 1. Get edge e1 and extract subsets for arrays A and B
         e1 = graph.edges_between(in_array, out_array)[0]
         a1_subset, b_subset = _validate_subsets(e1, sdfg.arrays)
+
+        if graph.out_degree(in_array) > 1:
+            graph.remove_edge(e1)
+            sdutil.convert_to_view(sdfg, in_array.data, out_array.data, b_subset)
+            # The read view follows a separate access of the destination. Keep
+            # the original copy's ordering without making early readers wait
+            # for the other producers feeding out_array (which can be cyclic).
+            viewed = sdutil.get_view_edge(graph, in_array).dst
+            graph.add_nedge(viewed, out_array, mm.Memlet())
+            return in_array
 
         # View connected to a view: simple case
         if isinstance(in_desc, data.View) and isinstance(out_desc, data.View):

@@ -85,6 +85,7 @@ class ArrayElimination(ppl.Pass):
             removed_nodes |= self.remove_redundant_views(sdfg, state, access_nodes)
 
             # Remove redundant copies and views
+            result.update(self.alias_copies_with_readers(sdfg, state, removable_data, access_nodes))
             removed_nodes |= self.remove_redundant_copies(sdfg, state, removable_data, access_nodes)
 
             # Update access set if all nodes were removed
@@ -280,3 +281,24 @@ class ArrayElimination(ppl.Pass):
                                     break
 
         return removed_nodes
+
+    def alias_copies_with_readers(
+        self, sdfg: SDFG, state: SDFGState, removable_data: set[str], access_nodes: dict[str, list[nodes.AccessNode]]
+    ) -> set[str]:
+        """Place shared transients in an exclusively written destination slice."""
+        aliased = set()
+        for name in removable_data:
+            for source in access_nodes.get(name, []):
+                if state.out_degree(source) <= 1:
+                    continue
+                for target in state.successors(source):
+                    if not isinstance(target, nodes.AccessNode):
+                        continue
+                    xform = RedundantArray()
+                    candidate = {RedundantArray.in_array: source, RedundantArray.out_array: target}
+                    xform.setup_match(sdfg, state.parent_graph.cfg_id, state.block_id, candidate, 0, override=True)
+                    if xform.can_be_applied(state, 0, sdfg):
+                        xform.apply(state, sdfg)
+                        aliased.add(name)
+                        break
+        return aliased
