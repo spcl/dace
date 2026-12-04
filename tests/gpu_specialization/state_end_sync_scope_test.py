@@ -3,9 +3,11 @@
 
 import dace
 from dace import nodes
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (add_stream_array,
-                                                                                 get_gpu_stream_array_name,
-                                                                                 insert_state_end_syncs)
+from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
+    add_stream_array,
+    get_gpu_stream_array_name,
+    insert_state_end_syncs,
+)
 
 
 def kernel_with_dangling_register() -> tuple[dace.SDFG, dace.SDFGState]:
