@@ -622,9 +622,22 @@ class BranchNormalization(ppl.Pass):
         """Flatten every multi-arm ``ConditionalBlock`` into single-arm blocks; returns the count."""
         return rewrite_blocks_to_fixpoint(sdfg, lambda cb: self.is_multi_arm(cb) and self.flatten_multi_arm_block(cb))
 
+    def arm_binds_symbol_read_outside(self, cb: ConditionalBlock) -> bool:
+        """Whether an arm of ``cb`` binds a symbol a block outside the arm reads: split into one guarded block per
+        arm, the reader would see the symbol as possibly undefined."""
+        return any(
+            self._symbol_read_outside_arm(sym, body)
+            for condition, body in cb.branches
+            for edge in body.all_interstate_edges()
+            for sym in edge.data.assignments
+        )
+
     def flatten_multi_arm_block(self, cb: ConditionalBlock) -> bool:
         """Replace ``cb`` with single-arm blocks guarded by ``not c0 and ... and ck``, snapshotting guards an arm
         writes; ``False`` with nothing changed when a guard cannot be snapshotted."""
+        # Each arm under its own guard would leave such a symbol possibly undefined (cp2k_grid_integrate's ``span``)
+        if self.arm_binds_symbol_read_outside(cb):
+            return False
         lifter = SameWriteSetIfElseToITECFG()
         guards = self.freeze_guards(cb, lifter)
         if guards is None:
@@ -682,12 +695,9 @@ class BranchNormalization(ppl.Pass):
         :returns: ``True`` if serialized, ``False`` if the guard is not snapshottable.
         """
         parent = cb.parent_graph
-        # A symbol an arm binds and a block outside it reads: after the split each binding sits under its own
-        # conditional, so the reader sees the symbol as possibly undefined (triangle_count).
-        for _cond, body in cb.branches:
-            for edge in body.all_interstate_edges():
-                if any(self._symbol_read_outside_arm(sym, body) for sym in edge.data.assignments):
-                    return False
+        # After the split each binding sits under its own conditional (triangle_count)
+        if self.arm_binds_symbol_read_outside(cb):
+            return False
         cond_text = cond0.as_string if isinstance(cond0, CodeBlock) else str(cond0)
         frozen = self.freeze_guard_for_serialization(cb, cond_text)
         if frozen is None:
