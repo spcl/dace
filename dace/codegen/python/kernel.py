@@ -602,6 +602,8 @@ class KernelEmitter(Emitter):
         path = state.memlet_path(edge)
         src, dst = path[0].src.data, path[-1].dst.data
         memlet = edge.data
+        if src == dst and memlet.other_subset is None:
+            return  # an array to itself over one subset names what the kernel already holds
         # A memlet without the other side's subset copies the whole of that array, as the host copy reads it
         src_subset = memlet.get_src_subset(edge, state) or subsets.Range.from_array(sdfg.arrays[src])
         dst_subset = memlet.get_dst_subset(edge, state) or subsets.Range.from_array(sdfg.arrays[dst])
