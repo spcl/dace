@@ -177,11 +177,12 @@ class ExpandReducePure(pm.ExpandTransformation):
         param: str,
         suffix: str,
     ) -> None:
-        """A partial reduction over one contiguous axis on the device, with each output's values split over blocks.
+        """A partial reduction over one axis on the device, with each output's values split over whole blocks.
 
-        One thread per output walks its own contiguous run of values, so the threads of a warp read addresses a whole
-        run apart, and a few outputs (row sums of an 8 x 2^20 array) leave the device nearly idle. Here a block of :data:`~dace.libraries.standard.block_reduce.BLOCK_COLLECTIVE_THREADS` threads folds one output's
-        chunk of rows in registers and commits it with one atomic, the code generator's block reduction, since
+        One thread per output leaves a device nearly idle when there are few outputs (8192 threads for viterbi's step),
+        and when the reduced axis is the contiguous one the threads of a warp also read a whole row apart. Here a block
+        of :data:`~dace.libraries.standard.block_reduce.BLOCK_COLLECTIVE_THREADS` threads folds one output's
+        chunk of values in registers and commits it with one atomic, the code generator's block reduction, since
         every thread of the block writes the same output. When the sizes are symbolic the choice is made at run time:
         with many outputs the old map already fills the device and stays. ``nstate`` holds that map."""
         from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
@@ -358,7 +359,7 @@ class ExpandReducePure(pm.ExpandTransformation):
             # On the device the outer map gives each output one thread, which folds its rows in a Sequential map: no
             # other thread writes that element. With symbolic sizes the outer map is later grid-stride tiled, the
             # conflict check can no longer tie the element to one thread, and every element became a CAS loop
-            # (viterbi's step, 6.0 ms against 0.38 ms with plain writes).
+            # (8.82 ms against 0.45 ms with plain writes for a max over axis 0 of 8192^2, GH200).
             outm.wcr_nonatomic = outer_schedule == dtypes.ScheduleType.GPU_Device
             inmm = dace.Memlet.simple("_in", ",".join(input_subset))
         else:
@@ -407,14 +408,10 @@ class ExpandReducePure(pm.ExpandTransformation):
         # replace is inside a kernel. The graph is validated in context by the caller.
         nsdfg.apply_transformations_repeated(dataflow.MapCollapse, validate=False)
 
-        # Split only a contiguous reduced axis: the lanes then read neighbouring elements. When the outputs are the
-        # contiguous axis, one thread per output already reads coalesced (0.38 ms against 0.53 ms split, 8192^2 max).
-        if (
-            ome is not None
-            and len(axes) == 1
-            and outer_schedule == dtypes.ScheduleType.GPU_Device
-            and simplify(in_strides[isqdim.index(axes[0])] - 1) == 0
-        ):
+        # Few outputs split whatever the layout. When the outputs are the contiguous axis one thread per output reads
+        # coalesced, but 8192 outputs are 8192 threads, and how fast they go is up to the launch: 0.38 ms in 32-thread
+        # blocks, 1.66 ms in the 64 blocks of 128 threads CPF launches, against 0.51 ms split (viterbi, GH200).
+        if ome is not None and len(axes) == 1 and outer_schedule == dtypes.ScheduleType.GPU_Device:
             ExpandReducePure.add_split_reduction(
                 nsdfg,
                 nstate,

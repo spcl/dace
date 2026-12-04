@@ -180,10 +180,12 @@ def map_labels(sdfg: dace.SDFG) -> dict[str, nodes.Map]:
     return {node.map.label: node.map for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)}
 
 
-def test_few_outputs_split_a_contiguous_reduced_axis_over_blocks():
-    """8192 rows of 8192 contiguous values: one thread per row walks its own row, so a warp reads 32 rows a whole row
-    apart. Each block now folds one row's share in registers with neighbouring lanes, and commits once."""
-    sdfg = gpu_reduce_one_axis(8192, 8192, axis=1)
+@pytest.mark.parametrize("axis", [0, 1], ids=["contiguous-outputs", "contiguous-values"])
+def test_few_outputs_split_the_reduced_axis_over_blocks(axis: int):
+    """8192 outputs of 8192 values each: one thread per output is 8192 threads, and its speed is up to the launch
+    (viterbi's step: 1.66 ms in CPF's 64 blocks of 128 threads). Each block now folds one output's share in registers
+    and commits it once (0.51 ms in the program); along the contiguous axis the lanes also read neighbours."""
+    sdfg = gpu_reduce_one_axis(8192, 8192, axis)
     sdfg.expand_library_nodes()
     maps = map_labels(sdfg)
     assert "reduce_output" not in maps, "a known size that splits keeps no one-thread-per-output path"
@@ -198,26 +200,32 @@ def test_few_outputs_split_a_contiguous_reduced_axis_over_blocks():
 def test_a_split_output_is_not_privatized_as_a_scatter():
     """A block of the split writes one output, which its grid index alone picks: the code generator folds it in
     registers, so the per-block privatization must not name a [blocks, outputs] global buffer the kernel never uses."""
-    sdfg = gpu_reduce_one_axis(8192, 8192, axis=1)
+    sdfg = gpu_reduce_one_axis(8192, 8192, axis=0)
     sdfg.expand_library_nodes()
     with dace.config.set_temporary("compiler", "cuda", "device_multiprocessors", value=132):
         assert PrivatizeScatterPerBlock().apply_pass(sdfg, {}) is None
     assert not any(name.endswith("_block_private") for _, name, _ in sdfg.arrays_recursive())
 
 
-@pytest.mark.parametrize("size", [8192, N], ids=["known", "symbolic"])
-def test_contiguous_outputs_keep_one_thread_per_output_without_atomics(size: int | dace.symbol):
-    """viterbi's step: neighbouring threads own neighbouring outputs, so one thread per output reads coalesced (0.38 ms
-    for 8192^2 on a GH200, against 0.53 ms split). Each output has one owner, so its fold needs no atomic; with a
-    symbolic size the grid-stride tiling hid that from the code generator and every element was a CAS loop (6.0 ms)."""
-    sdfg = gpu_reduce_one_axis(size, size, axis=0)
+def kernel_bodies(code: str, label: str) -> list[str]:
+    """The ``__global__`` functions of ``code`` whose name contains ``label``."""
+    return [chunk for chunk in code.split("__global__")[1:] if label in chunk.split("{", 1)[0]]
+
+
+@pytest.mark.parametrize("rows, cols", [(4, 1 << 17), (N, N)], ids=["many-outputs", "symbolic-fallback"])
+def test_one_thread_per_output_folds_without_atomics(rows: int | dace.symbol, cols: int | dace.symbol):
+    """Each output has one thread, folding its values in a Sequential map. With a symbolic size (the run-time
+    fallback of the split) the grid-stride tiling hid that from the code generator and every element was a CAS loop:
+    8.82 ms against 0.45 ms with plain writes for a max over axis 0 of 8192^2 on a GH200."""
+    sdfg = gpu_reduce_one_axis(rows, cols, axis=0)
     sdfg.expand_library_nodes()
-    maps = map_labels(sdfg)
-    assert "reduce_split_grid" not in maps and "reduce_output" in maps, maps
+    assert "reduce_output" in map_labels(sdfg)
     with dace.config.set_temporary("compiler", "cuda", "device_multiprocessors", value=132):
         code = "\n".join(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu")
-    assert "reduce_atomic" not in code
-    assert "wcr_fixed<dace::ReductionType::Max, double>::reduce(" in code
+    owned = kernel_bodies(code, "reduce_output")
+    assert len(owned) == 1, "one kernel for the one-thread-per-output path"
+    assert "reduce_atomic" not in owned[0]
+    assert "wcr_fixed<dace::ReductionType::Max, double>::reduce(" in owned[0]
 
 
 def test_many_short_outputs_keep_one_thread_per_output():
@@ -230,7 +238,7 @@ def test_many_short_outputs_keep_one_thread_per_output():
 
 
 def test_symbolic_sizes_choose_the_split_at_run_time():
-    sdfg = gpu_reduce_one_axis(N, N, axis=1)
+    sdfg = gpu_reduce_one_axis(N, N, axis=0)
     sdfg.expand_library_nodes()
     maps = map_labels(sdfg)
     assert {"reduce_split_grid", "reduce_output"} <= set(maps), maps
@@ -246,12 +254,13 @@ def test_symbolic_sizes_choose_the_split_at_run_time():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("axis", [0, 1], ids=["owned-outputs", "split"])
+@pytest.mark.parametrize(
+    "rows, cols, axis", [(3000, 77, 0), (77, 3000, 1), (4, 70000, 0)], ids=["split-axis0", "split-axis1", "owned"]
+)
 @pytest.mark.parametrize("wcr, fold", [("lambda x, y: max(x, y)", np.max), ("lambda x, y: x + y", np.sum)])
-def test_a_one_axis_reduction_matches_numpy(wcr: str, fold: Callable[..., np.ndarray], axis: int):
+def test_a_one_axis_reduction_matches_numpy(wcr: str, fold: Callable[..., np.ndarray], rows: int, cols: int, axis: int):
     import cupy  # deferred: only GPU runners have it
 
-    rows, cols = (3000, 77) if axis == 0 else (77, 3000)
     values = np.random.default_rng(20261204).uniform(-1.0, 1.0, size=(rows, cols))
     outputs = cols if axis == 0 else rows
     start = np.full(outputs, -np.inf) if fold is np.max else np.zeros(outputs)
@@ -289,8 +298,9 @@ if __name__ == "__main__":
     test_an_evenly_strided_whole_reduction_is_still_flat()
     test_a_whole_reduction_with_gaps_keeps_its_axes()
     test_a_whole_reduction_over_several_axes_sums_every_element()
-    test_few_outputs_split_a_contiguous_reduced_axis_over_blocks()
-    test_contiguous_outputs_keep_one_thread_per_output_without_atomics(N)
+    test_few_outputs_split_the_reduced_axis_over_blocks(0)
+    test_few_outputs_split_the_reduced_axis_over_blocks(1)
+    test_one_thread_per_output_folds_without_atomics(N, N)
     test_many_short_outputs_keep_one_thread_per_output()
     test_symbolic_sizes_choose_the_split_at_run_time()
     test_a_whole_array_product_accumulates_onto_the_output()
