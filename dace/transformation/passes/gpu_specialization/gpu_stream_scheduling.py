@@ -965,7 +965,10 @@ def insert_state_end_syncs(sdfg: SDFG, sync_state: dict[SDFGState, OrderedSet], 
 
         # Sinks the sync tasklet must run after -- captured before adding
         # the new tasklet so the bookkeeping doesn't pick up our own work.
-        existing_sinks = list(state.sink_nodes())
+        # Only top-level sinks: a sink inside a map scope (a register written
+        # in a kernel and never read) would pull the host sync into the kernel.
+        scope_dict = state.scope_dict()
+        existing_sinks = [sink for sink in state.sink_nodes() if scope_dict[sink] is None]
 
         sorted_streams = sorted(streams)
         tasklet = make_sync_tasklet(state, "gpu_streams_synchronization", sorted_streams)
