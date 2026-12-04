@@ -452,6 +452,46 @@ def test_a_complex_tensor_transpose_runs_as_an_array_call_over_the_pairs():
     np.testing.assert_allclose(c.get(), np.transpose(a, (2, 0, 1)), rtol=1e-12)
 
 
+def complex_scatter() -> dace.SDFG:
+    """``out[idx[i]] = 2 * v[i]`` by a tasklet that writes the window ``out[0:N]``, as qe_vexx_k's frontend builds it."""
+    sdfg = dace.SDFG("complex_scatter")
+    sdfg.add_array("idx", [N], dace.int64)
+    sdfg.add_array("v", [N], dace.complex128)
+    sdfg.add_array("out", [N], dace.complex128)
+    state = sdfg.add_state(is_start_block=True)
+    state.add_mapped_tasklet(
+        "scatter",
+        {"i": "0:N"},
+        {"k": dace.Memlet("idx[i]"), "x": dace.Memlet("v[i]")},
+        "o[k] = 2.0 * x",
+        {"o": dace.Memlet("out[0:N]", dynamic=True)},
+        external_edges=True,
+    )
+    return sdfg
+
+
+# Reproducer (qe_vexx_k): "the complex output window '__out' of 'assign_166_24'" left the SDFG complex
+@pytest.mark.gpu
+@pytest.mark.tile
+@pytest.mark.triton
+def test_a_complex_scatter_writes_both_components_of_its_element():
+    import cupy
+
+    n = 16
+    idx = np.random.default_rng(14).permutation(n)
+    v = random_complex((n,), np.complex128, 15)
+    out = cupy.zeros(n, np.complex128)
+
+    sdfg = complex_scatter()
+    offload_to_gpu(sdfg, tile_programs=True)
+    assert not any(desc.dtype.is_complex() for desc in sdfg.arrays.values())
+    run_triton(sdfg, idx=cupy.asarray(idx), v=cupy.asarray(v), out=out, N=n)
+
+    expected = np.zeros(n, np.complex128)
+    expected[idx] = v * 2.0
+    np.testing.assert_allclose(out.get(), expected, rtol=1e-12)
+
+
 def guarded_by_a_complex_magnitude() -> dace.SDFG:
     """``out = 2 * a`` if ``abs(a[0]) > 1``, else ``a``: the condition reads a complex element."""
     sdfg = dace.SDFG("guarded_by_a_complex_magnitude")
@@ -561,6 +601,7 @@ if __name__ == "__main__":
     test_a_complex_by_real_matmul_runs_as_one_real_product_per_part()
     test_a_batched_complex_matmul_runs_as_an_array_call_over_the_pairs()
     test_a_complex_tensor_transpose_runs_as_an_array_call_over_the_pairs()
+    test_a_complex_scatter_writes_both_components_of_its_element()
     test_interstate_code_reads_a_complex_element_by_its_components(0.5)
     test_interstate_code_reads_a_complex_element_by_its_components(2.0)
     test_a_one_element_complex_array_splits_into_two_scalars()

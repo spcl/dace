@@ -160,6 +160,18 @@ class TaskletRewrite:
     def statement(self, node: ast.stmt) -> None:
         if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
             node = ast.Assign([node.target], ast.BinOp(ast.Name(node.target.id), node.op, node.value))
+        target = node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1 else None
+        if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id in self.windows:
+            # A store into a complex window (a scatter ``w[i] = v``) writes each component
+            index = target.slice.elts if isinstance(target.slice, ast.Tuple) else [target.slice]
+            index = [self.real(i) for i in index]
+            value = self.value(node.value)
+            pair = value if isinstance(value, tuple) else (value, constant(0.0))
+            for part in (0, 1):
+                store = component(ast.Name(target.value.id), index, part)
+                store.ctx = ast.Store()
+                self.statements.append(ast.Assign([store], pair[part]))
+            return
         if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
             if names_in(node) & (OrderedSet(self.pairs) | self.windows | OrderedSet(self.outputs)):
                 raise Refused(f"statement {ast.unparse(node)!r}")
@@ -461,8 +473,6 @@ def plan_tasklet(
         if edge.data.data not in names:
             reals.add(conn)
         elif edge.data.subset.num_elements() != 1:
-            if parts is outputs:
-                raise Refused(f"the complex output window {conn!r} of {node.label!r}")
             windows.add(conn)
         else:
             parts[conn] = (fresh_connector(f"{conn}_re", taken), fresh_connector(f"{conn}_im", taken))
@@ -577,6 +587,9 @@ def lower_tasklet(
     for edge in state.in_edges(node):
         if edge.dst_conn in windows:
             node.in_connectors[edge.dst_conn] = dtypes.pointer(edge_component_type(state, edge))
+    for edge in state.out_edges(node):
+        if edge.src_conn in windows:
+            node.out_connectors[edge.src_conn] = dtypes.pointer(edge_component_type(state, edge))
     used = names_in(ast.parse(code))
     for edge in [e for e in state.in_edges(node) if e.dst_conn in inputs]:
         node.remove_in_connector(edge.dst_conn)
