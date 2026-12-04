@@ -426,11 +426,12 @@ class KernelEmitter(Emitter):
         scope_nodes = state.scope_subgraph(entry)
         for name in sorted({n.data for n in scope_nodes.data_nodes()} - self.allocated):
             desc = sdfg.arrays[name]
-            if not desc.transient:
-                continue
             if desc.storage is dtypes.StorageType.GPU_Global:
-                # A global array the host allocates, which the kernel reaches through an access node of its body
+                # A global array, an argument or one the host allocates, the kernel reaches through an access node of
+                # its body (a fused map writes and reads back an argument inside)
                 self.arrays.add(name)
+                continue
+            if not desc.transient:
                 continue
             produced = any(
                 not e.data.is_empty()

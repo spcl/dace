@@ -1159,6 +1159,40 @@ def test_a_map_indexing_a_register_by_one_parameter_loops_over_its_run_time_exte
     assert np.allclose(out.get(), blk * a[:, :, None])
 
 
+def zeroed_and_copied() -> dace.SDFG:
+    """``scratch[i] = 0; out[i] = 2 * scratch[i] + a[i]`` in one kernel, ``scratch`` an argument the body writes and
+    reads back through an access node of its own, as map fusion leaves cp2k_density_matrix_trs4's zeroing kernel."""
+    gpu = dace.StorageType.GPU_Global
+    sdfg = dace.SDFG("zeroed_and_copied")
+    for name in ("a", "scratch", "out"):
+        sdfg.add_array(name, [N], dace.float64, storage=gpu)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("rows", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
+    zero = state.add_tasklet("zero", {}, {"z"}, "z = 0.0")
+    combine = state.add_tasklet("combine", {"s", "x"}, {"o"}, "o = 2.0 * s + x")
+    scratch = state.add_access("scratch")
+    state.add_nedge(entry, zero, dace.Memlet())
+    state.add_edge(zero, "z", scratch, None, dace.Memlet("scratch[i]"))
+    state.add_edge(scratch, None, combine, "s", dace.Memlet("scratch[i]"))
+    state.add_memlet_path(state.add_access("a"), entry, combine, dst_conn="x", memlet=dace.Memlet("a[i]"))
+    state.add_memlet_path(combine, exit_node, state.add_access("out"), src_conn="o", memlet=dace.Memlet("out[i]"))
+    return sdfg
+
+
+def test_an_argument_a_kernel_body_writes_and_reads_back_is_passed_as_an_array():
+    """cp2k_density_matrix_trs4 zeroes ``scratch_blocks`` and reads it back inside one fused kernel: the launch passed
+    the array as a scalar ("failed to specialize argument of type: ndarray")."""
+    import cupy
+
+    a = np.random.default_rng(8).random(6)
+    scratch, out = cupy.ones(6), cupy.zeros(6)
+
+    with triton_backend():
+        zeroed_and_copied().compile()(a=cupy.asarray(a), scratch=scratch, out=out, N=6)
+
+    assert np.allclose(out.get(), a) and not scratch.get().any()
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -1203,3 +1237,4 @@ if __name__ == "__main__":
     test_a_map_over_more_than_65535_rows_shares_the_first_launch_axis(False)
     test_a_map_over_more_than_65535_rows_shares_the_first_launch_axis(True)
     test_a_map_indexing_a_register_by_one_parameter_loops_over_its_run_time_extent()
+    test_an_argument_a_kernel_body_writes_and_reads_back_is_passed_as_an_array()
