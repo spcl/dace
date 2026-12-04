@@ -249,6 +249,33 @@ def nest_sdfg_subgraph(sdfg: SDFG, subgraph: SubgraphView, start: SDFGState | No
     return return_state
 
 
+def names_used_in(cfg: ControlFlowRegion) -> set[str]:
+    """The symbols and containers that any block, interstate edge or data descriptor of ``cfg`` uses. Unlike
+    ``used_symbols``, a use counts even where an earlier assignment defines the symbol."""
+    names = set()
+    for block in cfg.all_control_flow_blocks():
+        if isinstance(block, SDFGState):
+            names |= block.used_symbols(all_symbols=True) | {n.data for n in block.data_nodes()}
+        else:  # A region's own conditions; its blocks are visited separately
+            names |= block.used_symbols(all_symbols=True, with_contents=False)
+    for edge in cfg.all_interstate_edges():
+        names |= edge.data.read_symbols()
+    for desc in cfg.sdfg.arrays.values():
+        names |= {str(s) for s in desc.free_symbols}
+    return names
+
+
+def assigned_symbol_types(state: SDFGState, nsdfg: SDFG) -> dict[str, dtypes.typeclass]:
+    """The types of the symbols defined at ``state`` and of those ``nsdfg``, called from it, assigns. A declared type
+    wins; the others are inferred as code generation infers them."""
+    types = dict(state.symbols_defined_at_state())
+    for region in nsdfg.all_control_flow_regions():
+        types.update({k: v for k, v in region.new_symbols(types).items() if k not in types})
+    for edge in nsdfg.all_interstate_edges():
+        types.update({k: v for k, v in edge.data.new_symbols(nsdfg, types).items() if k not in types})
+    return types
+
+
 def control_flow_exit(block: ControlFlowBlock) -> ControlFlowBlock | None:
     """
     Finds a block through which control flow leaves ``block`` other than by completing it: a return, or a break or
