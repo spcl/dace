@@ -19,7 +19,7 @@ from typing import NamedTuple
 from dace import SDFG, data, dtypes, subsets, symbolic
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.python import CUPY_STORAGES
-from dace.codegen.python.emit import Emitter, c_modulo, expr, integer_code
+from dace.codegen.python.emit import Emitter, ScalarReads, c_modulo, expr, integer_code, used_names
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.tileops import ops
@@ -328,7 +328,16 @@ class KernelEmitter(Emitter):
 
     def code(self, sdfg: SDFG, text: str) -> str:
         # A scalar is a value in a kernel; an interstate read of a global element is a load as in a tasklet body
-        return self.accesses(sdfg, c_modulo(text))
+        text = c_modulo(text)
+        # A nested connector bound to a global one-element array (cp2k's ``span1``) is read bare: a load of it
+        aliases = {
+            name
+            for name, desc in sdfg.arrays.items()
+            if desc.total_size == 1 and not is_register(desc) and name not in self.values | self.doubles
+        }
+        if aliases & used_names(text):
+            text = ast.unparse(ScalarReads(aliases).visit(ast.parse(text)))
+        return self.accesses(sdfg, text)
 
     def assign(self, sdfg: SDFG, name: str, value: str) -> None:
         if name not in sdfg.symbols:

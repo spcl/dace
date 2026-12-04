@@ -238,6 +238,35 @@ def test_a_floor_of_a_value_calls_the_dialect_floor(tiled: bool):
 
 
 @dace.program
+def repeated_sums(r: dace.float64[R], a: dace.float64[N], out: dace.float64[R, N]):
+    for t in range(R):
+        span = int(r[t])
+        for i in dace.map[0:N]:
+            acc = 0.0
+            for j in range(2 * span + 1):
+                acc = acc + a[i]
+            out[t, i] = acc
+
+
+def test_a_loop_bound_from_a_host_scalar_loads_it_in_the_kernel():
+    """cp2k_grid_integrate bounds a kernel loop by ``2 * span1``, a host scalar the kernel reaches as a one-element
+    array: the bound multiplied the pointer."""
+    import cupy
+
+    r = np.array([1.5, 3.2, 0.1])
+    a = np.random.default_rng(6).random(10)
+    out = cupy.zeros((3, 10))
+    sdfg = repeated_sums.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg, tile_programs=True)
+
+    with triton_backend():
+        sdfg.compile()(r=cupy.asarray(r), a=cupy.asarray(a), out=out, N=10, R=3)
+
+    assert np.allclose(out.get(), np.outer(2 * r.astype(np.int64) + 1, a))
+
+
+@dace.program
 def row_sweeps(alpha: dace.float64, imgIn: dace.float64[W, H], imgOut: dace.float64[W, H]):
     """The row sweeps of Deriche's recursive filter: a forward and a backward one over every row."""
     k = (1.0 - np.exp(-alpha)) * (1.0 - np.exp(-alpha)) / (1.0 + 2.0 * alpha * np.exp(-alpha) - np.exp(2.0 * alpha))
@@ -1071,6 +1100,7 @@ if __name__ == "__main__":
     test_an_infinite_store_spells_infinity_as_a_literal(True)
     test_a_floor_of_a_value_calls_the_dialect_floor(False)
     test_a_floor_of_a_value_calls_the_dialect_floor(True)
+    test_a_loop_bound_from_a_host_scalar_loads_it_in_the_kernel()
     test_a_symbolic_shift_in_a_kernel_is_the_shift_operator()
     test_a_four_dim_map_launches_a_grid_of_three_axes()
     test_a_double_scalar_reaches_a_kernel_in_double_precision()
