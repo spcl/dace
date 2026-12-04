@@ -2920,23 +2920,6 @@ class LoopLift:
                 if any(isinstance(n.desc(sdfg), dt.StructureView) for n in loop_state.data_nodes()):
                     return refuse(Refusal.UNSUPPORTED_BODY, f"loop body contains a StructureView in state {loop_state}")
 
-        # A library node's transient of symbolic size stays sequential: its expansion may lower the copies before the
-        # GPU privatization gives each iteration its own slice (doitgen's GPU regression)
-        for loop_state in loop_states:
-            for library in loop_state.nodes():
-                if not isinstance(library, nodes.LibraryNode):
-                    continue
-                for edge in loop_state.all_edges(library):
-                    access = edge.dst if edge.src is library else edge.src
-                    if not isinstance(access, nodes.AccessNode):
-                        continue
-                    desc = access.desc(sdfg)
-                    if desc.transient and any(not isinstance(size, (int, sp.Integer)) for size in desc.shape):
-                        return refuse(
-                            Refusal.UNSUPPORTED_BODY,
-                            f"library node {library} in state {loop_state} uses the symbolic-size transient {access.data}",
-                        )
-
         # A loop that provably runs at most once carries no cross-iteration dependence, so it is
         # trivially DOALL -- accept here, skipping the dependence analysis below (which a clamped
         # ``Max``/``Min`` bound would otherwise confound). This maps the single-iteration middle
