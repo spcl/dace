@@ -601,6 +601,59 @@ def map_body_has_foreign_language_tasklet(state: SDFGState, map_entry: dace.node
     return False
 
 
+def copies_a_slice_per_lane(subset: subsets.Subset | None, lane_vars: tuple[str, ...]) -> bool:
+    """True if ``subset`` spans more than one element in a dim whose start no lane variable drives.
+
+    A widened access spans the tile width only in the dims a lane variable starts, so this holds the
+    same before and after widening.
+    """
+    if not isinstance(subset, subsets.Range):
+        return False
+    for dim, size in zip(subset.ranges, subset.size()):
+        starts = symbolic.free_symbols_and_functions(dim[0])
+        if symbolic.simplify(size) != 1 and not any(var in starts for var in lane_vars):
+            return True
+    return False
+
+
+def map_body_copies_a_slice(state: SDFGState, map_entry: dace.nodes.MapEntry) -> bool:
+    """True if the map's body copies a slice from one access node to another per iteration (recursively).
+
+    The tile passes widen a copy as one element a lane: a slice copy (``padded[R:R+N, k] = in_grid[:, 0]``
+    in a map over ``k``) widens into a box its source does not match, and the kernel then moves a whole
+    global array into one register tile (conv_2d).
+    """
+    params = tuple(map_entry.map.params)
+    body = dict.fromkeys(map_body_nodes(state, map_entry))
+    graphs: list[tuple[SDFGState, tuple[str, ...]]] = [(state, params)]
+    for node in body:
+        if isinstance(node, dace.nodes.NestedSDFG):
+            lanes = _inner_lane_vars(params, node)
+            graphs += [
+                (s, lanes) for s in node.sdfg.all_control_flow_blocks(recursive=True) if isinstance(s, SDFGState)
+            ]
+    # Before the body is nested, a copy runs from an access node outside the map through its entry or exit
+    scope = body | {map_entry: None, state.exit_node(map_entry): None}
+    for graph, lanes in graphs:
+        for edge in graph.edges():
+            if edge.data.is_empty():
+                continue
+            if graph is state:
+                if edge.src not in scope or edge.dst not in scope:
+                    continue
+                path = graph.memlet_path(edge)
+                ends = (path[0].src, path[-1].dst)
+            else:
+                ends = (edge.src, edge.dst)
+            if not all(isinstance(end, dace.nodes.AccessNode) for end in ends):
+                continue
+            if copies_a_slice_per_lane(edge.data.subset, lanes) or copies_a_slice_per_lane(
+                edge.data.other_subset, lanes
+            ):
+                return True
+    return False
+
+
 def map_body_has_library_node(state: SDFGState, map_entry: dace.nodes.MapEntry) -> bool:
     """True if the map's body contains an OPAQUE library node (recursively, incl. nested SDFGs).
 
@@ -908,6 +961,8 @@ def is_vectorizable_map(
     if map_body_has_library_node(state, map_entry):
         return False
     if map_body_has_foreign_language_tasklet(state, map_entry):
+        return False
+    if map_body_copies_a_slice(state, map_entry):
         return False
     if map_body_has_lane_varying_loop(state, map_entry):
         return False

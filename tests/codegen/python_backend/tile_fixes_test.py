@@ -127,6 +127,29 @@ def test_a_map_body_of_one_pass_through_array_is_not_nested():
     tile_program_sdfg(edge_padded_conv, positive=("N", "R"), nonnegative_symbols=["N", "R"])
 
 
+def test_a_map_copying_a_column_per_iteration_stays_scalar():
+    """``padded[R:R+N, k] = in_grid[:, 0]`` in a map over ``k`` copies a column each iteration: widened as one element
+    a lane, its target grew to a box the source column does not fill, and the kernel moved all of ``in_grid`` into
+    one register tile."""
+    import cupy
+
+    n, r = 40, 2
+    rng = np.random.default_rng(3)
+    in_grid, w_box = rng.standard_normal((n, n)), rng.standard_normal((2 * r + 1, 2 * r + 1))
+    out_grid = cupy.zeros((n, n))
+
+    with triton_backend():
+        sdfg = tile_program_sdfg(edge_padded_conv, positive=("N", "R"), nonnegative_symbols=["N", "R"])
+        sdfg.compile()(in_grid=cupy.asarray(in_grid), out_grid=out_grid, w_box=cupy.asarray(w_box), N=n, R=r)
+
+    padded = np.pad(in_grid, r, mode="edge")
+    expected = np.zeros((n, n))
+    for di in range(2 * r + 1):
+        for dj in range(2 * r + 1):
+            expected += w_box[di, dj] * padded[di : di + n, dj : dj + n]
+    assert np.allclose(out_grid.get(), expected)
+
+
 @dace.program
 def row_sweeps(alpha: dace.float64, imgIn: dace.float64[W, H], imgOut: dace.float64[W, H]):
     """The row sweeps of Deriche's recursive filter: a forward and a backward one over every row."""
@@ -877,6 +900,7 @@ if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
     test_a_map_body_of_one_pass_through_array_is_not_nested()
+    test_a_map_copying_a_column_per_iteration_stays_scalar()
     test_a_symbolic_shift_in_a_kernel_is_the_shift_operator()
     test_a_four_dim_map_launches_a_grid_of_three_axes()
     test_a_double_scalar_reaches_a_kernel_in_double_precision()
