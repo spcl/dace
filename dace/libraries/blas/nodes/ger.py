@@ -10,7 +10,7 @@ from dace import library
 from dace import memlet as mm
 from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
-from dace.libraries.blas import blas_helpers, gpu_dialect, vendor
+from dace.libraries.blas import blas_helpers, vendor
 from dace.libraries.blas.blas_helpers import operand
 from dace.properties import SymbolicProperty
 from dace.sdfg import SDFG, SDFGState
@@ -49,7 +49,7 @@ def ger_call(node, state, sdfg, environment=None) -> SDFG:
     res, x, y = (operand(node, state, sdfg, c) for c in ("_res", "_x", "_y"))
     prefix = blas_helpers.blas_prefix(res.desc.dtype)
     if environment is not None and prefix is not None:
-        layout = gpu_dialect.required_layout(node, res)
+        layout = blas_helpers.require_layout(node, res)
         return ger_gpu_call(node, state, sdfg, environment, layout, res, x, y)
     layout = blas_helpers.matrix_layout(res)
     if layout is None or prefix is None:
@@ -68,17 +68,19 @@ def ger_call(node, state, sdfg, environment=None) -> SDFG:
 def ger_gpu_call(node, state, sdfg, environment, layout, res, x, y) -> SDFG:
     """The column-major vendor ``?ger``. A row-major ``_res`` is its transpose in column-major order, which is the
     outer product of ``y`` and ``x``: the two vectors and the two dimensions swap."""
-    gpu = gpu_dialect.gpu_call(res.desc.dtype)
+    gpu = blas_helpers.cublas_dtype(res.desc.dtype)
     routine = gpu.routine("geru" if res.desc.dtype.is_complex() else "ger")
-    scalars, arg = gpu_dialect.scalar_pointers(gpu, res.desc.dtype, **blas_helpers.scales(node, alpha=node.alpha))
+    scalars, arg = blas_helpers.cublas_scalar_pointers(
+        gpu, res.desc.dtype, **blas_helpers.scales(node, alpha=node.alpha)
+    )
     (m, n), (lda,) = res.shape, layout.leading
     first, second = (("__y", y), ("__x", x)) if layout.row_major else (("__x", x), ("__y", y))
     rows, cols = (n, m) if layout.row_major else (m, n)
     call = (
-        f"{routine}({gpu_dialect.HANDLE}, {sym2cpp(rows)}, {sym2cpp(cols)}, {arg['alpha']}, {gpu.pointer(first[0])}, {sym2cpp(first[1].strides[0])}, "
+        f"{routine}({blas_helpers.CUBLAS_HANDLE}, {sym2cpp(rows)}, {sym2cpp(cols)}, {arg['alpha']}, {gpu.pointer(first[0])}, {sym2cpp(first[1].strides[0])}, "
         f"{gpu.pointer(second[0])}, {sym2cpp(second[1].strides[0])}, {gpu.pointer('__res')}, {sym2cpp(lda)})"
     )
-    code = gpu_dialect.call_code(gpu, environment, node, scalars, call)
+    code = blas_helpers.cublas_call_code(environment, node, scalars, call)
     return blas_helpers.in_place_call(node, state, sdfg, "_A", "_res", code)
 
 

@@ -4,7 +4,7 @@ from dace import SDFG, SDFGState, library, properties
 from dace import memlet as mm
 from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
-from dace.libraries.blas import blas_helpers, gpu_dialect, vendor
+from dace.libraries.blas import blas_helpers, vendor
 from dace.libraries.blas.blas_helpers import operand
 from dace.libraries.blas.nodes.symv import stored_and_mirrored
 from dace.sdfg import nodes
@@ -60,7 +60,7 @@ def symm_call(node, state, sdfg, environment=None) -> SDFG:
     a, b, c = (operand(node, state, sdfg, conn) for conn in ("_A", "_B", "_Cout"))
     prefix = blas_helpers.blas_prefix(a.desc.dtype)
     if environment is not None and prefix is not None:
-        layout = gpu_dialect.required_layout(node, a, b, c)
+        layout = blas_helpers.require_layout(node, a, b, c)
     else:
         layout = blas_helpers.matrix_layout(a, b, c)
     if layout is None or prefix is None:
@@ -69,17 +69,17 @@ def symm_call(node, state, sdfg, environment=None) -> SDFG:
     if environment is not None:
         # Row-major C = A B is column-major C^T = B^T A^T = B^T A: the side and the stored triangle flip, the
         # dimensions swap
-        gpu = gpu_dialect.gpu_call(a.desc.dtype)
+        gpu = blas_helpers.cublas_dtype(a.desc.dtype)
         values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
-        scalars, arg = gpu_dialect.scalar_pointers(gpu, a.desc.dtype, **values)
+        scalars, arg = blas_helpers.cublas_scalar_pointers(gpu, a.desc.dtype, **values)
         right, upper = node.side != layout.row_major, node.uplo != layout.row_major
         rows, cols = (n, m) if layout.row_major else (m, n)
         call = (
-            f"{gpu.routine('symm')}({gpu_dialect.HANDLE}, {gpu_dialect.side(right)}, {gpu_dialect.fill(upper)}, {sym2cpp(rows)}, {sym2cpp(cols)}, "
+            f"{gpu.routine('symm')}({blas_helpers.CUBLAS_HANDLE}, {blas_helpers.cublas_side(right)}, {blas_helpers.cublas_fill(upper)}, {sym2cpp(rows)}, {sym2cpp(cols)}, "
             f"{arg['alpha']}, {gpu.pointer('__A')}, {sym2cpp(lda)}, {gpu.pointer('__B')}, {sym2cpp(ldb)}, {arg['beta']}, "
             f"{gpu.pointer('__Cout')}, {sym2cpp(ldc)})"
         )
-        code = gpu_dialect.call_code(gpu, environment, node, scalars, call)
+        code = blas_helpers.cublas_call_code(environment, node, scalars, call)
         overwrites = blas_helpers.is_literal_scale(node, "beta", node.beta, 0)
         return blas_helpers.in_place_call(node, state, sdfg, "_Cin", "_Cout", code, overwrites=overwrites)
     values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)

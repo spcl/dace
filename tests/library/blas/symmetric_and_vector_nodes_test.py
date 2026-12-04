@@ -15,6 +15,7 @@ IMPLEMENTATIONS = [
     # The vendor library of this build's GPU backend, resolved only when a GPU test runs.
     pytest.param("gpu", marks=pytest.mark.gpu),
 ]
+GPU_IMPLEMENTATIONS = ("cuBLAS", "hipBLAS")
 rng = np.random.default_rng(42)
 
 
@@ -47,9 +48,6 @@ def run(
     sdfg(**device)
     for array_name, value in outputs.values():
         value[...] = device[array_name].get()
-
-
-GPU_IMPLEMENTATIONS = ("cuBLAS", "hipBLAS")
 
 
 def build(
@@ -94,6 +92,17 @@ def symmetric_from(a: np.ndarray, upper: bool) -> np.ndarray:
     """The symmetric matrix of which ``a`` holds the upper or the lower triangle."""
     triangle = np.triu(a) if upper else np.tril(a)
     return triangle + triangle.T - np.diag(np.diag(a))
+
+
+def zeros(shapes: dict[str, tuple]) -> dict[str, tuple[str, np.ndarray]]:
+    """One zero array per connector, named as the connector."""
+    return {c: (c.strip("_").lower(), np.zeros(shape)) for c, shape in shapes.items()}
+
+
+def tasklet_code(sdfg: dace.SDFG) -> str:
+    """The code of every tasklet of the expanded ``sdfg``."""
+    sdfg.expand_library_nodes()
+    return "".join(t.code.as_string for t, _ in sdfg.all_nodes_recursive() if isinstance(t, dace.nodes.Tasklet))
 
 
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
@@ -245,51 +254,40 @@ def test_complex_ger_does_not_conjugate(implementation, order):
     np.testing.assert_allclose(res, a + 1.5 * np.outer(x, y))
 
 
-@pytest.mark.parametrize(
-    "node,inputs,routine,arguments",
-    [
-        (
-            Symm("symm", side=False, uplo=False),
-            {"_A": (4, 4), "_B": (4, 3), "_Cin": (4, 3)},
-            "hipblasDsymm",
-            "HIPBLAS_SIDE_RIGHT, HIPBLAS_FILL_MODE_UPPER, 3, 4",
-        ),
-        (
-            Syrk("syrk", uplo=False, transA=False),
-            {"_A": (4, 2), "_Cin": (4, 4)},
-            "hipblasDsyrk",
-            "HIPBLAS_FILL_MODE_UPPER, HIPBLAS_OP_T, 4, 2",
-        ),
-        (
-            Symv("symv", uplo=True),
-            {"_A": (4, 4), "_x": (4,), "_yin": (4,)},
-            "hipblasDsymv",
-            "HIPBLAS_FILL_MODE_LOWER, 4",
-        ),
-        (Ger("ger", m=4, n=3), {"_A": (4, 3), "_x": (4,), "_y": (3,)}, "hipblasDger", "3, 4"),
-    ],
-)
-def test_hipblas_call_of_a_row_major_operand(node, inputs, routine, arguments):
-    """hipBLAS is column-major, so a row-major operand reaches it transposed: the side, the triangle and the
-    transposition flip and the dimensions swap. No ROCm device is needed to read the generated call."""
-    output = {Symm: "_Cout", Syrk: "_Cout", Symv: "_yout", Ger: "_res"}[type(node)]
-    output_shape = inputs.get("_Cin", inputs.get("_yin", inputs.get("_A")))
-    values = {c: (c.strip("_").lower(), np.zeros(shape)) for c, shape in inputs.items()}
-    sdfg = build(type(node).__name__, node, "hipBLAS", values, {output: ("out", np.zeros(output_shape))})
-    sdfg.expand_library_nodes()
-    code = "".join(t.code.as_string for t, _ in sdfg.all_nodes_recursive() if isinstance(t, dace.nodes.Tasklet))
-    call = code[code.index(f"{routine}(") :]
-    assert call.startswith(f"{routine}(__dace_hipblas_handle, {arguments}"), call[:120]
-
-
 VENDOR_NODES = {
-    "scal": (lambda: Scal("scal"), {"_x": (4,)}, ("_res", (4,))),
-    "ger": (lambda: Ger("ger", m=4, n=3), {"_A": (4, 3), "_x": (4,), "_y": (3,)}, ("_res", (4, 3))),
-    "symv": (lambda: Symv("symv"), {"_A": (4, 4), "_x": (4,), "_yin": (4,)}, ("_yout", (4,))),
-    "symm": (lambda: Symm("symm"), {"_A": (4, 4), "_B": (4, 3), "_Cin": (4, 3)}, ("_Cout", (4, 3))),
-    "syrk": (lambda: Syrk("syrk"), {"_A": (4, 2), "_Cin": (4, 4)}, ("_Cout", (4, 4))),
+    "scal": (lambda **kw: Scal("scal", **kw), {"_x": (4,)}, ("_res", (4,))),
+    "ger": (lambda **kw: Ger("ger", m=4, n=3, **kw), {"_A": (4, 3), "_x": (4,), "_y": (3,)}, ("_res", (4, 3))),
+    "symv": (lambda **kw: Symv("symv", **kw), {"_A": (4, 4), "_x": (4,), "_yin": (4,)}, ("_yout", (4,))),
+    "symm": (lambda **kw: Symm("symm", **kw), {"_A": (4, 4), "_B": (4, 3), "_Cin": (4, 3)}, ("_Cout", (4, 3))),
+    "syrk": (lambda **kw: Syrk("syrk", **kw), {"_A": (4, 2), "_Cin": (4, 4)}, ("_Cout", (4, 4))),
 }
 VENDOR_ROUTINES = {"OpenBLAS": "cblas_d{}(", "MKL": "cblas_d{}(", "cuBLAS": "cublasD{}(", "hipBLAS": "hipblasD{}("}
+
+
+def vendor_sdfg(name: str, implementation: str, **properties) -> dace.SDFG:
+    """An SDFG with the ``VENDOR_NODES`` node ``name``, zero operands and ``properties`` set."""
+    make, inputs, (output, shape) = VENDOR_NODES[name]
+    return build(
+        f"{name}_vendor", make(**properties), implementation, zeros(inputs), {output: ("out", np.zeros(shape))}
+    )
+
+
+@pytest.mark.parametrize(
+    "name,properties,arguments",
+    [
+        ("symm", {"side": False, "uplo": False}, "HIPBLAS_SIDE_RIGHT, HIPBLAS_FILL_MODE_UPPER, 3, 4"),
+        ("syrk", {"uplo": False, "transA": False}, "HIPBLAS_FILL_MODE_UPPER, HIPBLAS_OP_T, 4, 2"),
+        ("symv", {"uplo": True}, "HIPBLAS_FILL_MODE_LOWER, 4"),
+        ("ger", {}, "3, 4"),
+    ],
+)
+def test_hipblas_call_of_a_row_major_operand(name, properties, arguments):
+    """hipBLAS is column-major, so a row-major operand reaches it transposed: the side, the triangle and the
+    transposition flip and the dimensions swap. No ROCm device is needed to read the generated call."""
+    code = tasklet_code(vendor_sdfg(name, "hipBLAS", **properties))
+    routine = f"hipblasD{name}"
+    call = code[code.index(f"{routine}(") :]
+    assert call.startswith(f"{routine}(__dace_hipblas_handle, {arguments}"), call[:120]
 
 
 @pytest.mark.parametrize("implementation", list(VENDOR_ROUTINES))
@@ -297,12 +295,8 @@ VENDOR_ROUTINES = {"OpenBLAS": "cblas_d{}(", "MKL": "cblas_d{}(", "cuBLAS": "cub
 def test_vendor_expansion_calls_the_library(implementation, name):
     """A vendor expansion calls its library rather than falling back to the pure loops. Expanding needs neither the
     library nor a device."""
-    make, inputs, (output, shape) = VENDOR_NODES[name]
-    values = {c: (c.strip("_").lower(), np.zeros(s)) for c, s in inputs.items()}
-    sdfg = build(f"{name}_vendor", make(), implementation, values, {output: ("out", np.zeros(shape))})
-    sdfg.expand_library_nodes()
-    code = "".join(t.code.as_string for t, _ in sdfg.all_nodes_recursive() if isinstance(t, dace.nodes.Tasklet))
-    assert VENDOR_ROUTINES[implementation].format(name) in code
+    sdfg = vendor_sdfg(name, implementation)
+    assert VENDOR_ROUTINES[implementation].format(name) in tasklet_code(sdfg)
     assert not any(isinstance(n, dace.nodes.MapEntry) for n, _ in sdfg.all_nodes_recursive())
 
 
@@ -319,8 +313,7 @@ def test_vendor_call_prints_a_symbolic_extent_as_cpp(implementation):
     node.implementation = implementation
     state.add_edge(state.add_read("x"), None, node, "_x", dace.Memlet("x"))
     state.add_edge(node, "_res", state.add_write("res"), None, dace.Memlet("res"))
-    sdfg.expand_library_nodes()
-    code = "".join(t.code.as_string for t, _ in sdfg.all_nodes_recursive() if isinstance(t, dace.nodes.Tasklet))
+    code = tasklet_code(sdfg)
     call = code[code.index(VENDOR_ROUTINES[implementation].format("scal")) :]
     assert "(N * N), " in call and "**" not in call, call
 
@@ -351,13 +344,9 @@ def test_in_place_update_does_not_copy_the_operand(implementation):
 def test_beta_zero_does_not_copy_the_accumulator(implementation, name):
     """With beta == 0 the vendor routine overwrites the accumulator, so it is not copied first; any other beta reads
     it. Expanding needs neither the library nor a device."""
-    make, inputs, (output, shape) = VENDOR_NODES[name]
     labels = {}
     for beta in (0, 0.5):
-        node = make()
-        node.beta = beta
-        values = {c: (c.strip("_").lower(), np.zeros(s)) for c, s in inputs.items()}
-        sdfg = build(f"{name}_beta", node, implementation, values, {output: ("out", np.zeros(shape))})
+        sdfg = vendor_sdfg(name, implementation, beta=beta)
         sdfg.expand_library_nodes()
         labels[beta] = copy_states(sdfg)
     assert labels == {0: [], 0.5: [f"{name}_copy"]}
@@ -436,23 +425,17 @@ def test_symv_of_one_element(implementation):
 
 
 SCALE = dace.symbol("scale", dace.float64)
-SYMBOLIC_SCALES = {
-    "scal": (lambda: Scal("scal", a=SCALE), {"_x": (7,)}, "_res", (7,)),
-    "ger": (lambda: Ger("ger", alpha=SCALE), {"_A": (4, 3), "_x": (4,), "_y": (3,)}, "_res", (4, 3)),
-    "symv": (lambda: Symv("symv", alpha=SCALE), {"_A": (4, 4), "_x": (4,), "_yin": (4,)}, "_yout", (4,)),
-    "symm": (lambda: Symm("symm", alpha=SCALE), {"_A": (4, 4), "_B": (4, 3), "_Cin": (4, 3)}, "_Cout", (4, 3)),
-    "syrk": (lambda: Syrk("syrk", alpha=SCALE), {"_A": (4, 3), "_Cin": (4, 4)}, "_Cout", (4, 4)),
-}
 
 
 @pytest.mark.parametrize("implementation", ["pure", pytest.param("OpenBLAS", marks=pytest.mark.lapack)])
-@pytest.mark.parametrize("name", list(SYMBOLIC_SCALES))
+@pytest.mark.parametrize("name", list(VENDOR_NODES))
 def test_a_symbolic_scale_reaches_the_nested_call(implementation, name):
     """The vendor scalars are C++ text in a nested SDFG, whose code no symbol inference reads."""
-    make, inputs, output, shape = SYMBOLIC_SCALES[name]
+    make, inputs, (output, shape) = VENDOR_NODES[name]
+    node = make(a=SCALE) if name == "scal" else make(alpha=SCALE)
     arrays = {connector: (connector[1:], rng.standard_normal(extents)) for connector, extents in inputs.items()}
     result = np.zeros(shape)
-    sdfg = build(f"symbolic_scale_{name}", make(), implementation, arrays, {output: (output[1:], result)})
+    sdfg = build(f"symbolic_scale_{name}", node, implementation, arrays, {output: (output[1:], result)})
     sdfg.add_symbol("scale", dace.float64)
 
     sdfg(scale=0.0, **dict([*arrays.values(), (output[1:], result)]))
@@ -526,7 +509,7 @@ if __name__ == "__main__":
             test_symm_of_a_single_column_next_to_a_full_matrix(implementation, order)
         test_syrk_of_a_single_column(implementation)
         test_symv_of_one_element(implementation)
-        for name in SYMBOLIC_SCALES:
+        for name in VENDOR_NODES:
             test_a_symbolic_scale_reaches_the_nested_call(implementation, name)
     test_extents_equal_only_at_run_time_warn()
     test_extents_proved_different_are_rejected()

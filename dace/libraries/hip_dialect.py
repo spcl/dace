@@ -17,6 +17,8 @@ from dace.transformation.transformation import ExpandTransformation
 
 #: Runtime and data-type names every library shares.
 RUNTIME = (
+    ("make_cuDoubleComplex", "make_hipDoubleComplex"),
+    ("make_cuComplex", "make_hipFloatComplex"),
     ("cuDoubleComplex", "hipDoubleComplex"),
     ("cuComplex", "hipComplex"),
     ("CUDA_R_", "HIP_R_"),
@@ -30,6 +32,7 @@ RUNTIME = (
 #: cuBLAS to hipBLAS. hipBLAS has no tensor-op algorithm; its default picks one where the device has it.
 BLAS = (
     ("CUBLAS_GEMM_DEFAULT_TENSOR_OP", "HIPBLAS_GEMM_DEFAULT"),
+    ("Cublas", "Hipblas"),
     ("cublas", "hipblas"),
     ("CUBLAS_", "HIPBLAS_"),
 ) + RUNTIME

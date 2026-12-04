@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import warnings
 from copy import deepcopy as dc
 from numbers import Real
@@ -248,7 +248,8 @@ def operand(node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG",
         dims = subset.squeeze()
         size = subset.size()
     # One element squeezes every dimension away and has no stride to walk
-    return Operand(desc, size, [desc.strides[d] * edge.data.subset[d][2] for d in dims] or [1])
+    strides = stepped_strides(desc, edge.data.subset)
+    return Operand(desc, size, [strides[d] for d in dims] or [1])
 
 
 def extents_agree(*shapes: list) -> bool:
@@ -298,11 +299,6 @@ def matrix_layout(*matrices: Operand) -> MatrixLayout | None:
 def stepped_strides(desc: "dace.data.Array", subset: "dace.subsets.Range") -> list:
     """The strides ``subset`` walks ``desc`` by: a memlet step scales them."""
     return [stride * rng[2] for stride, rng in zip(desc.strides, subset.ranges)]
-
-
-def lapack_order(desc: "dace.data.Array") -> str:
-    """The LAPACKE layout constant of the matrix ``desc``."""
-    return "LAPACK_ROW_MAJOR" if desc.strides[-1] == 1 else "LAPACK_COL_MAJOR"
 
 
 def blas_prefix(dtype: dtypes.typeclass) -> str | None:
@@ -532,4 +528,82 @@ def add_fill(state: "dace.SDFGState", name: str, value=0) -> None:
         state.add_write(name),
         None,
         dace.Memlet.from_array(name, sdfg.arrays[name]),
+    )
+
+
+# cuBLAS calls: the hipBLAS expansions are the same calls renamed (dace.libraries.hip_dialect)
+
+#: The handle variable the environment's ``handle_setup_code`` puts in scope.
+CUBLAS_HANDLE = "__dace_cublas_handle"
+
+
+def cublas_op(trans: bool) -> str:
+    return "CUBLAS_OP_T" if trans else "CUBLAS_OP_N"
+
+
+def cublas_fill(upper: bool) -> str:
+    return "CUBLAS_FILL_MODE_UPPER" if upper else "CUBLAS_FILL_MODE_LOWER"
+
+
+def cublas_side(right: bool) -> str:
+    return "CUBLAS_SIDE_RIGHT" if right else "CUBLAS_SIDE_LEFT"
+
+
+class CublasDtype(NamedTuple):
+    """How a cuBLAS call spells one data type: the routine letter and the pointer cast."""
+
+    #: The BLAS letter of the data type (``D`` for ``double``).
+    letter: str
+    #: Cast for a pointer operand, empty for a real type.
+    cast: str
+
+    def routine(self, name: str) -> str:
+        return f"cublas{self.letter}{name}"
+
+    def pointer(self, connector: str) -> str:
+        return f"{self.cast}{connector}"
+
+
+def cublas_dtype(dtype: dtypes.typeclass) -> CublasDtype | None:
+    """The cuBLAS spelling of ``dtype``, or None if cuBLAS has no routines for it."""
+    letter = blas_prefix(dtype)
+    if letter is None:
+        return None
+    cuda_type = cublas_type_metadata(dtype)[1]
+    cast = f"({cuda_type}*)" if dtype.is_complex() else ""
+    return CublasDtype(letter, cast)
+
+
+def cublas_scalar_pointers(call: CublasDtype, dtype: dtypes.typeclass, **values) -> tuple[str, dict[str, str]]:
+    """Declares each of ``values`` as a host scalar of ``dtype``; returns the declarations and, per name, the pointer
+    argument passing it to the vendor routine, which takes every scalar by address."""
+    declarations, _ = scalar_arguments(dtype, **values)
+    return declarations, {name: call.pointer(f"&__{name}") for name in values}
+
+
+def require_layout(node, *matrices: Operand) -> MatrixLayout:
+    """The common row- or column-major layout of ``matrices``. The vendor libraries take nothing else, so any other
+    layout is an error rather than a silent fallback."""
+    layout = matrix_layout(*matrices)
+    if layout is None:
+        strides = [list(m.strides) for m in matrices]
+        raise ValueError(
+            f"{node.label}: cuBLAS/hipBLAS need every matrix in one row- or column-major layout, got strides {strides}"
+        )
+    return layout
+
+
+def cublas_call_code(environment: type, node, scalars: str, routine_call: str) -> str:
+    """The tasklet body running ``routine_call``: handle setup, then the call with its scalars read from the host.
+
+    The handle is created in device pointer mode (``dace_cublas.h``), so a call passing a host address would have the
+    GPU dereference it.
+    """
+    check = "dace::blas::CheckCublasError"
+    return (
+        environment.handle_setup_code(node)
+        + f"{check}(cublasSetPointerMode({CUBLAS_HANDLE}, CUBLAS_POINTER_MODE_HOST));\n"
+        + scalars
+        + f"{check}({routine_call});\n"
+        + f"{check}(cublasSetPointerMode({CUBLAS_HANDLE}, CUBLAS_POINTER_MODE_DEVICE));\n"
     )
