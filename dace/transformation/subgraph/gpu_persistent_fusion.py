@@ -8,8 +8,8 @@ from dace.ordered import OrderedSet
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.sdfg import scope_bound_names
 from dace.sdfg.state import AbstractControlFlowRegion
+from dace.sdfg.symbol_repo import scope_bound_names
 from dace.transformation.transformation import SubgraphTransformation
 
 
@@ -198,7 +198,7 @@ class GPUPersistentKernel(SubgraphTransformation):
                 new_symbols.add(k)
                 if k in sdfg.symbols and k not in kernel_sdfg.symbols:
                     kernel_sdfg.add_symbol(k, sdfg.symbols[k])
-        # A loop iterator is bound by its loop, not an SDFG symbol
+        # Loop iterators are not SDFG symbols
         scoped = scope_bound_names(kernel_sdfg)
         for blk in subgraph_blocks:
             if isinstance(blk, AbstractControlFlowRegion):

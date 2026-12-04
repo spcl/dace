@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
+import ctypes
 import json
 
 import numpy as np
@@ -72,7 +73,7 @@ def test_symbols_is_a_read_only_view_of_the_params():
     sdfg.add_symbol("N", dace.int64)
     with pytest.raises(TypeError):
         sdfg.symbols["M"] = dace.int64
-    sdfg.symbol_repo.add("M", dace.int32)
+    sdfg.add_symbol("M", dace.int32)
     assert sdfg.symbols == {"N": dace.int64, "M": dace.int32}
 
 
@@ -126,7 +127,7 @@ def test_nested_sdfg_round_trips_its_own_repo():
 
 # Reproducer: Fix the second round of symbol-registry review findings (88205a5616)
 def test_scopes_of_removed_owners_are_ignored():
-    """A transformation that removes a scope's owner removes its names with it; nothing else has to clean up."""
+    """Scopes of removed owners are ignored by validation and serialization."""
     sdfg = loop_in_loop_sdfg()
     outer, inner, entry = scope_owners(sdfg)
     with pytest.raises(ValueError, match="does not bind"):
@@ -134,11 +135,11 @@ def test_scopes_of_removed_owners_are_ignored():
     edge = outer.edges()[0].data
     outer.remove_node(inner)
     sdfg.validate()
-    # A failed change to an owner that declares nothing leaves no scope behind
+    # A failed change leaves no empty scope
     with pytest.raises(KeyError):
         sdfg.symbol_repo.set_type("k", dace.int32, at=edge)
     assert edge not in sdfg.symbol_repo.scopes
-    # Saving leaves out the scopes of removed owners
+    # Serialization drops scopes of removed owners
     loaded = reloaded(sdfg)
     assert list(loaded.symbol_repo.scopes) == [loaded.start_block]
 
@@ -151,8 +152,7 @@ def test_edge_scopes_declare_no_facts():
 
 
 def test_dynamic_map_range_round_trips():
-    """A map whose range reads a scalar binds a dynamic input; the map body nested in it declares that input with
-    the scalar's type, so the SDFG loads back."""
+    """A dynamic map input declared in the nested body round-trips."""
 
     @dace.program
     def dynamic_range(inp: dace.int32[4, 2], out: dace.float64[5, 5]):
@@ -171,6 +171,59 @@ def test_dynamic_map_range_round_trips():
     assert json.dumps(loaded.to_json()) == json.dumps(sdfg.to_json())
 
 
+def declared_program(name: str) -> dace.SDFG:
+    """Copies a prefix and zeroes the suffix under declared ``0 < N`` and ``M <= N`` facts."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.set_symbol_assumptions("N", POSITIVE)
+    sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol("M"), symbolic.symbol("N")))
+    sdfg.add_array("A", ["N"], dace.float64)
+    sdfg.add_array("B", ["N"], dace.float64)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "copy",
+        {"i": "0:N"},
+        {"a": dace.Memlet("A[i]")},
+        "b = a if i < M else 0.0",
+        {"b": dace.Memlet("B[i]")},
+        external_edges=True,
+    )
+    return sdfg
+
+
+def test_call_checks_declared_assumptions():
+    csdfg = declared_program("declared_checked_call").compile()
+    A, B = np.arange(8, dtype=np.float64), np.zeros(8)
+    csdfg(A=A, B=B, M=5, N=8)
+    assert np.array_equal(B[:5], A[:5])
+    with pytest.raises(ValueError, match=r"M <= N"):
+        csdfg(A=A, B=B, M=9, N=8)
+    with pytest.raises(ValueError, match=r"0 < N"):
+        csdfg(A=np.zeros(0), B=np.zeros(0), M=0, N=0)
+
+
+def test_init_refuses_values_that_break_declared_assumptions():
+    sdfg = declared_program("declared_checked_init")
+    csdfg = sdfg.compile()
+    init = csdfg._lib.get_symbol(f"__dace_init_{sdfg.name}", restype=ctypes.c_void_p)
+    assert init(ctypes.c_longlong(9), ctypes.c_longlong(8)) is None
+
+
+def test_divisibility_relations_require_integer_symbols():
+    sdfg = dace.SDFG("float_divides")
+    sdfg.add_symbol("a", dace.float64)
+    sdfg.add_symbol("b", dace.float64)
+    relation = symbolic.Relation(
+        symbolic.RelationKind.DIVIDES,
+        symbolic.symbol("a"),
+        symbolic.symbol("b"),
+    )
+    with pytest.raises(TypeError, match="integer symbols"):
+        sdfg.add_symbol_relation(relation)
+    assert not sdfg.symbol_repo.params.relations
+
+
 if __name__ == "__main__":
     test_params_and_facts_round_trip()
     test_symbols_is_a_read_only_view_of_the_params()
@@ -181,3 +234,6 @@ if __name__ == "__main__":
     test_scopes_of_removed_owners_are_ignored()
     test_edge_scopes_declare_no_facts()
     test_dynamic_map_range_round_trips()
+    test_call_checks_declared_assumptions()
+    test_init_refuses_values_that_break_declared_assumptions()
+    test_divisibility_relations_require_integer_symbols()

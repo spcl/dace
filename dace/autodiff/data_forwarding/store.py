@@ -556,7 +556,7 @@ def get_assign_tasklet(
                 memlet_access_iterators.append(str(element[0]))
             else:
                 # This is a range tuple we need to add an iterator for
-                # A map parameter that neither the SDFG nor an earlier dimension uses
+                # Picks a map parameter name unused by the SDFG and earlier dimensions
                 free_symbol, index = "si", 0
                 while free_symbol in param_dict or forward_state.sdfg.is_name_used(free_symbol):
                     free_symbol, index = f"si_{index}", index + 1

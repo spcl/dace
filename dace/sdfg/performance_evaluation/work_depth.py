@@ -62,8 +62,7 @@ math_funcs = set()
 
 @dataclass(slots=True)
 class AnalysisFacts:
-    """What the analysis may assume: the facts of the analyzed SDFG, the user's assumptions, and the signs of the
-    unknowns the analysis introduces. ``facts`` is rebuilt when an unknown is added."""
+    """Facts of the analysis: the SDFG's facts, the user's assumptions, and the signs of introduced unknowns."""
 
     sdfg: SDFG
     relations: list[Relation]
@@ -1027,7 +1026,6 @@ def control_flow_region_work_depth(
                 )
                 fallback = True
                 executions = loop.start_block.executions
-                executions = executions
 
             # Recursively get the work and depth of the loop body
             loop_work, loop_depth = control_flow_region_work_depth(
@@ -1642,7 +1640,7 @@ def analyze_sdfg(
     pipeline = FixedPointPipeline([StrictSymbolSSA()])
     pipeline.apply_pass(sdfg, {})
     static_symbol_mapping = get_static_symbols(sdfg)
-    # A symbol that is the size of a data container is positive
+    # Data container sizes are positive
     sizes = [predicate_relation(Predicate.POSITIVE, size) for size in sorted(get_array_size_symbols(sdfg), key=str)]
     context = AnalysisFacts(sdfg, [*sizes, *assumption_relations(assumptions or [])])
 

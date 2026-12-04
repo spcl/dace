@@ -1058,8 +1058,7 @@ class NestedSDFG(CodeNode):
             self.sdfg.validate(references, **context)
 
     def validate_assumed_facts(self, state: "dace.sdfg.SDFGState") -> None:
-        """Raises if a predicate or relation the nested SDFG assumes about its mapped symbols is not provable, under the
-        facts at this node, for the values the node maps them to."""
+        """Raises if a fact the nested SDFG declares for its mapped symbols is not provable at this node."""
         # Avoid import loop
         from dace.sdfg.state import SymbolResolver
 
@@ -1116,7 +1115,7 @@ class ExitNode(Node):
 # ------------------------------------------------------------------------------
 
 
-def _dynamic_input_type(entry: "EntryNode", sdfg, edge) -> dtypes.typeclass:
+def dynamic_input_type(entry: "EntryNode", sdfg, edge) -> dtypes.typeclass:
     """The type of a dynamic scope input: its connector's, or the data's while the connector is still untyped."""
     connector = entry.in_connectors[edge.dst_conn]
     return connector if connector is not None and connector.type is not None else sdfg.arrays[edge.data.data].dtype
@@ -1191,7 +1190,7 @@ class MapEntry(EntryNode):
         dyn_inputs = self.dynamic_input_connectors
         for e in state.in_edges(self):
             if e.dst_conn in dyn_inputs:
-                result[e.dst_conn] = _dynamic_input_type(self, sdfg, e)
+                result[e.dst_conn] = dynamic_input_type(self, sdfg, e)
 
         # Add map params
         known = {**symbols, **_constant_types(sdfg), **result}
@@ -1721,7 +1720,7 @@ class ConsumeEntry(EntryNode):
         # Try to get connector type from connector
         for e in state.in_edges(self):
             if e.dst_conn in dyn_inputs:
-                result[e.dst_conn] = _dynamic_input_type(self, sdfg, e)
+                result[e.dst_conn] = dynamic_input_type(self, sdfg, e)
 
         return result
 

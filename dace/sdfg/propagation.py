@@ -260,8 +260,8 @@ class AffineSMemlet(SeparableMemletPattern):
         if self.param is None:  # and self.constant_min is None:
             return False
 
-        # The ends of the image swap with the sign of the multiplier
-        self.negative = _is_negative(self.multiplier, facts)
+        # Swaps the ends for a negative multiplier
+        self.negative = is_negative(self.multiplier, facts)
         return self.negative is not symbolic.Truth.UNKNOWN
 
     def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
@@ -376,10 +376,10 @@ class ModuloSMemlet(SeparableMemletPattern):
             return False
         params = variable_context[-1]
         self.subexpr, self.modulo = cast(tuple[sympy.Expr, sympy.Expr], dexpr.args)
-        # A modulo of the parameters only; a constant one is a constant index
+        # Requires a parameter-dependent dividend and a parameter-free modulo
         if self.modulo.has(*params) or not self.subexpr.has(*params):
             return False
-        # A positive modulo wraps into [0, modulo - 1]
+        # Positive modulo: [0, modulo - 1]
         if not symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, sympy.Integer(0), self.modulo), facts):
             return False
 
@@ -479,14 +479,14 @@ class GenericSMemlet(SeparableMemletPattern):
             # (e.g., dynamic map ranges).
             return False
 
-        # The ends of the image are the images of the ends of a range of known direction under a monotone expression
-        if any(_is_negative(r[2], facts) is symbolic.Truth.UNKNOWN for r in node_range):
+        # Maps the range ends through a monotone expression
+        if any(is_negative(r[2], facts) is symbolic.Truth.UNKNOWN for r in node_range):
             return False
         dexpr = dim_exprs[0]
         begin, end = (dexpr[0], dexpr[1]) if isinstance(dexpr, tuple) else (dexpr, dexpr)
         begin, end = symbolic.pystr_to_symbolic(begin), symbolic.pystr_to_symbolic(end)
-        self.begin_trend = [_trend(begin, param, facts) for param in self.params]
-        self.end_trend = [_trend(end, param, facts) for param in self.params]
+        self.begin_trend = [trend_of(begin, param, facts) for param in self.params]
+        self.end_trend = [trend_of(end, param, facts) for param in self.params]
         return Trend.UNKNOWN not in self.begin_trend + self.end_trend
 
     def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
@@ -504,7 +504,7 @@ class GenericSMemlet(SeparableMemletPattern):
             else:
                 raise NotImplementedError
 
-            if _is_negative(node_rs, facts) is symbolic.Truth.TRUE:
+            if is_negative(node_rs, facts) is symbolic.Truth.TRUE:
                 node_rb, node_re, node_rs = ascending_range(node_rb, node_re, node_rs)
 
             # Get true range end
@@ -536,7 +536,7 @@ class GenericSMemlet(SeparableMemletPattern):
             else:
                 rb, re = (dim_exprs, dim_exprs)
 
-            # A decreasing expression reaches its ends at the opposite ends of the range
+            # Swaps the ends for a decreasing expression
             firstindex = neg_firstindex if self.begin_trend[idx] is Trend.DECREASING else pos_firstindex
             lastindex = neg_lastindex if self.end_trend[idx] is Trend.DECREASING else pos_lastindex
             result_begin = (rb if result_begin is None else result_begin).subs(self.params[idx], firstindex)
@@ -557,10 +557,10 @@ class Trend(enum.Enum):
     UNKNOWN = enum.auto()
 
 
-_FLIPPED = {Trend.INCREASING: Trend.DECREASING, Trend.DECREASING: Trend.INCREASING}
+FLIPPED_TREND = {Trend.INCREASING: Trend.DECREASING, Trend.DECREASING: Trend.INCREASING}
 
 
-def _combined(trends: list[Trend]) -> Trend:
+def combined_trend(trends: list[Trend]) -> Trend:
     """The trend of a sum or extremum of terms with the given trends."""
     varying = set(trends) - {Trend.CONSTANT}
     if not varying:
@@ -568,39 +568,39 @@ def _combined(trends: list[Trend]) -> Trend:
     return varying.pop() if len(varying) == 1 else Trend.UNKNOWN
 
 
-def _trend(expr: sympy.Expr, param: sympy.Symbol, facts: symbolic.Facts) -> Trend:
+def trend_of(expr: sympy.Expr, param: sympy.Symbol, facts: symbolic.Facts) -> Trend:
     """The monotonicity of ``expr`` in ``param``, where ``facts`` hold; ``UNKNOWN`` unless proven."""
     if not expr.has(param):
         return Trend.CONSTANT
     if expr == param:
         return Trend.INCREASING
     if isinstance(expr, (sympy.Add, sympy.Min, sympy.Max)):
-        return _combined([_trend(arg, param, facts) for arg in expr.args])
+        return combined_trend([trend_of(arg, param, facts) for arg in expr.args])
     if isinstance(expr, (symbolic.int_floor, symbolic.int_ceil)):
         numerator, denominator = cast(tuple[sympy.Expr, sympy.Expr], expr.args)
         if denominator.has(param) or not symbolic.provably_le(sympy.Integer(1), denominator, facts):
             return Trend.UNKNOWN
-        return _trend(numerator, param, facts)
+        return trend_of(numerator, param, facts)
     if isinstance(expr, (sympy.floor, sympy.ceiling)):
-        return _trend(expr.args[0], param, facts)
+        return trend_of(expr.args[0], param, facts)
     if isinstance(expr, sympy.Mul):
         varying = [arg for arg in expr.args if arg.has(param)]
         if len(varying) != 1:
             return Trend.UNKNOWN
-        trend = _trend(varying[0], param, facts)
+        trend = trend_of(varying[0], param, facts)
         coefficient = sympy.Mul(*(arg for arg in expr.args if not arg.has(param)))
-        sign = _is_negative(coefficient, facts)
+        sign = is_negative(coefficient, facts)
         if trend is Trend.UNKNOWN or sign is symbolic.Truth.UNKNOWN:
             return Trend.UNKNOWN
-        return _FLIPPED.get(trend, trend) if sign is symbolic.Truth.TRUE else trend
+        return FLIPPED_TREND.get(trend, trend) if sign is symbolic.Truth.TRUE else trend
     if isinstance(expr, sympy.Pow) and expr.exp.is_Integer and expr.exp > 0:
-        # An odd power is increasing everywhere, an even one only where its base is nonnegative
+        # Odd powers increase everywhere; even powers only over a nonnegative base
         if expr.exp % 2 == 1 or symbolic.provably_nonnegative(expr.base, facts):
-            return _trend(expr.base, param, facts)
+            return trend_of(expr.base, param, facts)
     return Trend.UNKNOWN
 
 
-def _is_negative(expr: symbolic.SymbolicType, facts: symbolic.Facts) -> symbolic.Truth:
+def is_negative(expr: symbolic.SymbolicType, facts: symbolic.Facts) -> symbolic.Truth:
     """Whether ``expr`` is negative; ``FALSE`` when it is provably nonnegative."""
     return symbolic.ask(
         symbolic.Relation(symbolic.RelationKind.LT, cast(sympy.Expr, sympy.sympify(expr)), sympy.Integer(0)), facts
@@ -2012,7 +2012,7 @@ def propagate_memlet(
     if isinstance(entry_node, nodes.MapEntry):
         from dace.sdfg.state import StateSubgraphView, SymbolResolver
 
-        # The memlets are united as images of the map's body, so the map runs
+        # Facts inside the map
         state = dfg_state.graph if isinstance(dfg_state, StateSubgraphView) else dfg_state
         facts = (symbols if symbols is not None else SymbolResolver()).facts_in_scope(state, entry_node)
         mapnode = entry_node.map

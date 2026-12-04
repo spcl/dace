@@ -13,8 +13,9 @@ from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_datadesc_names, replace_properties_dict
-from dace.sdfg.sdfg import is_scope_bound_name, scope_bound_names
+from dace.sdfg.sdfg import is_scope_bound_name
 from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, ReturnBlock, cfg_tree_list
+from dace.sdfg.symbol_repo import move_scopes, scope_bound_names
 from dace.sdfg.tasklet_utils import tasklet_replace_code, token_replace_dict
 from dace.transformation import helpers, transformation
 
@@ -396,7 +397,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         # and dropping it from the compiled signature (which left an uninitialized callback pointer -> crash).
         inner_assignments |= set(non_identity_mapping.keys())
 
-        # Loop variables bind their names without declaring them as symbols
+        # Loop variables are not declared symbols
         allnames = set(outer_symbols.keys()) | set(sdfg.arrays.keys()) | outer_assignments
         # Declared in the parent below, which a scope binding the name there forbids
         allnames |= {
@@ -530,8 +531,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         outer_state.parent_graph.add_nodes_from(nsdfg.nodes())
         for ise in nsdfg.edges():
             outer_state.parent_graph.add_edge(ise.src, ise.dst, ise.data)
-        # The loops, scope entries and interstate edges move as they are, so their declarations move with them
-        sdfg.symbol_repo.scopes.update(nsdfg.symbol_repo.scopes)
+        move_scopes(nsdfg, sdfg)
         sdfg.symbol_repo.runtime_assumptions.update(nsdfg.symbol_repo.runtime_assumptions)
 
         #######################################################

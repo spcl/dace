@@ -17,7 +17,7 @@ from typing import Any, cast
 
 import sympy
 
-from dace import SDFG, data, subsets, symbolic
+from dace import SDFG, data, subsets, symbolic, symbolic_facts
 from dace.frontend.python import astutils
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
@@ -52,7 +52,7 @@ def exponent_relaxes_to_ipow(exp: symbolic.SymbolicType, facts: symbolic.Facts) 
 
 class PowToIpow(ast.NodeTransformer):
     """Rewrites ``base ** exp`` to ``ipow(base, exp)`` where :func:`relaxed_exponent` proves ``exp`` a non-negative
-    integer, leaving every other node as written."""
+    integer."""
 
     def __init__(self, relaxer: "PowerRelaxer", facts_of: FactsOf):
         self.relaxer, self.facts_of = relaxer, facts_of
@@ -63,7 +63,7 @@ class PowToIpow(ast.NodeTransformer):
             return node
         try:
             exp = symbolic.pystr_to_symbolic(astutils.unparse(node.right))
-        except Exception:  # noqa: BLE001 -- a non-symbolic exponent stays ``pow``
+        except (sympy.SympifyError, SyntaxError, TypeError):  # a non-symbolic exponent stays a power
             return node
         if not isinstance(exp, sympy.Basic):
             return node
@@ -99,14 +99,12 @@ class PowerRelaxer:
             return cast(sympy.Expr, ipow(base, result if not result.free_symbols else exp))
 
         relaxed = core.replace(sympy.Pow, to_ipow)
-        # Index arithmetic rounds a power whose exponent might be negative (the frontend sizes ``arange(R**i)`` as
-        # ``ceiling(R**i)``). An integer ``ipow`` leaves nothing to round, and a rounding left in place prints as libm
-        # ``ceil``: a double where C needs an integer bound.
+        # Drops a floor or ceiling around an integer ``ipow``
         return relaxed.replace(
             lambda node: (
                 isinstance(node, (sympy.ceiling, sympy.floor))
                 and node.args[0].has(ipow)
-                and symbolic._integral(node.args[0])
+                and symbolic_facts.with_integers(node.args[0], facts.integers).is_integer is True
             ),
             lambda node: node.args[0],
         )
@@ -165,9 +163,7 @@ class PowerRelaxer:
     def visit_sdfg(self, sdfg: SDFG) -> None:
         relaxed_arrays: set[str] = set()
         self.visit_region(sdfg, relaxed_arrays)
-        # Every descriptor, not only those an access node reached: a nested SDFG's argument may have no access node
-        # of its own at this level, and left un-relaxed it no longer matches the parent's relaxed descriptor
-        # (validation compares the two structurally).
+        # Relaxes every descriptor, including those without access nodes
         for name, desc in sdfg.arrays.items():
             if name not in relaxed_arrays and isinstance(desc, data.Array):
                 relaxed_arrays.add(name)

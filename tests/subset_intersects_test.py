@@ -1,11 +1,11 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import dace
 from dace import subsets
 from dace.symbolic import Truth
 
 
-def _positive(*names: dace.symbol) -> dace.symbolic.Facts:
+def positive_facts(*names: dace.symbol) -> dace.symbolic.Facts:
     """The facts that the integers ``names`` are positive."""
     relations = [dace.symbolic.predicate_relation(dace.symbolic.Predicate.POSITIVE, name) for name in names]
     return dace.symbolic.Facts(relations, frozenset(str(name) for name in names))
@@ -13,7 +13,7 @@ def _positive(*names: dace.symbol) -> dace.symbolic.Facts:
 
 def test_intersects_symbolic():
     N, M = dace.symbol("N"), dace.symbol("M")
-    facts = _positive(N, M)
+    facts = positive_facts(N, M)
     rng1 = subsets.Range([(0, N - 1, 1), (0, M - 1, 1)])
     rng2 = subsets.Range([(0, 0, 1), (0, 0, 1)])
     rng3_1 = subsets.Range([(N, N, 1), (0, 1, 1)])
@@ -56,7 +56,7 @@ def test_intersects_constant():
 
 def test_covers_symbolic():
     N, M = dace.symbol("N"), dace.symbol("M")
-    facts = _positive(N, M)
+    facts = positive_facts(N, M)
     rng1 = subsets.Range([(0, N - 1, 1), (0, M - 1, 1)])
     rng2 = subsets.Range([(0, 0, 1), (0, 0, 1)])
     rng3_1 = subsets.Range([(N, N, 1), (0, 1, 1)])
@@ -88,7 +88,7 @@ def test_min_bound_is_answered_alike_by_the_method_and_the_helper():
     """A ``Min`` bound from anti-dependence chunking: neither form may raise, and neither may call the
     overlapping windows disjoint."""
     i, length = dace.symbol("_loop_it"), dace.symbol("LEN_1D")
-    facts = _positive(length)
+    facts = positive_facts(length)
     upper = dace.symbolic.pystr_to_symbolic("Min(LEN_1D - 2, _loop_it + 4095)")
     rng1 = subsets.Range([(i + 1, upper, 1)])
     rng2 = subsets.Range([(i, upper - 1, 1)])

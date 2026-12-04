@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import atexit
 import copy
@@ -11,9 +11,7 @@ import types
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import (
-    Any,
-)
+from typing import Any
 
 import numpy
 import sympy
@@ -183,9 +181,8 @@ class RewriteSympyEquality(ast.NodeTransformer):
         return self.generic_visit(node)
 
 
-def _decide(condition: sympy.Basic, scope: dict[str, Any]) -> symbolic.Truth:
-    """Whether a comparison holds under what the program's own symbols (the symbols of ``scope``) were declared
-    with, as the frontend declares them in the SDFG."""
+def decide(condition: sympy.Basic, scope: dict[str, Any]) -> symbolic.Truth:
+    """Whether a comparison holds under the declarations of the symbols in ``scope``."""
     relation = symbolic.comparison_relation(condition)
     if relation is None:
         return symbolic.Truth.UNKNOWN
@@ -256,7 +253,7 @@ class ConditionalCodeResolver(ast.NodeTransformer):
 
             # Check symbolic conditions separately
             if isinstance(result, sympy.Basic):
-                truth = _decide(result, self.globals_and_locals)
+                truth = decide(result, self.globals_and_locals)
                 if truth is not symbolic.Truth.UNKNOWN:
                     return node.body if truth is symbolic.Truth.TRUE else node.orelse
                 if result == True:

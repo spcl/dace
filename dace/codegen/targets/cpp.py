@@ -783,7 +783,7 @@ def _check_neighbor_conflicts(dfg, edge):
     Returns True if there are no conflicts, False if there may be.
     """
     outer = propagation.propagate_memlet(dfg, edge.data, edge.dst, False)
-    # The propagated subsets are outside the map
+    # Facts outside the map
     facts = SymbolResolver().facts_at(dfg, dfg.entry_node(edge.dst))
     siblings = dfg.in_edges(edge.dst)
     for sibling in siblings:

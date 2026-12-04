@@ -53,6 +53,9 @@ def staying_descriptor_symbols(sdfg: SDFG, states: list[SDFGState], moved: Colle
     return found
 
 
+from dace.sdfg.symbol_repo import move_scopes
+
+
 def nest_sdfg_subgraph(
     sdfg: SDFG, subgraph: SubgraphView, start: ControlFlowBlock | None = None, keep_outside: Collection[str] = ()
 ) -> SDFGState:
@@ -418,6 +421,7 @@ def nest_sdfg_subgraph(
         cnode = new_state.add_nested_sdfg(
             nsdfg, read_set, write_set, mapping, bound_inside=outright_counters | outright_assigned
         )
+        move_scopes(sdfg, nsdfg)
         for s in strictly_defined_symbols:
             if s in sdfg.symbols:
                 # The subgraph owns the symbol now: it keeps its declared type there, or codegen infers one from
@@ -797,6 +801,21 @@ def nest_state_subgraph(
     # Create the nested SDFG
     nsdfg = SDFG(name or "nested_" + state.label)
 
+    # Scope symbols are declared with their types before the descriptors, which would declare them default-typed.
+    # Only what the moved nodes or their containers name: an unused one would become a free symbol outside.
+    symbols_at_top = state.symbols_defined_at(top_scopenode)
+    if isinstance(top_scopenode, nodes.EntryNode):
+        symbols_at_top.update(top_scopenode.new_symbols(sdfg, state, symbols_at_top))
+    used_symbols = StateSubgraphView(state, subgraph.nodes()).used_symbols(all_symbols=False)
+    nested_data = {n.data for n in subgraph.nodes() if isinstance(n, nodes.AccessNode)}
+    nested_data |= {e.data.data for e in [*inputs, *outputs] if e.data.data is not None}
+    used_symbols |= {str(s) for name in nested_data for s in sdfg.arrays[name].free_symbols}
+    # Ordered: this drives ``add_symbol`` order, which is the nested SDFG's symbol order.
+    for v in dict.fromkeys([*symbols_at_top, *sdfg.symbols]):
+        if v in nsdfg.symbols or v in bound_inside or v not in used_symbols:
+            continue
+        nsdfg.add_symbol(v, (sdfg.symbols[v] if v in sdfg.symbols else symbols_at_top[v]).dtype)
+
     # Transients are added to the nested graph as-is. Copied, not shared: the parent keeps its own
     # descriptor whenever the transient has another user (below), and one descriptor object living
     # in two SDFGs is what validation rejects as a duplicate reference.
@@ -842,19 +861,6 @@ def nest_state_subgraph(
         new_name = nested_names[name]
         output_names[edge] = new_name
     ###################
-
-    # Add scope symbols to the nested SDFG with their original data types
-    symbols_at_top = state.symbols_defined_at(top_scopenode)
-    if isinstance(top_scopenode, nodes.EntryNode):
-        symbols_at_top.update(top_scopenode.new_symbols(sdfg, state, symbols_at_top))
-    # Ordered: this drives ``add_symbol`` order, which is the nested SDFG's symbol order.
-    # Only what the moved nodes or their containers name: an unused one would become a free symbol outside.
-    used_symbols = StateSubgraphView(state, subgraph.nodes()).used_symbols(all_symbols=False)
-    used_symbols |= {str(s) for desc in nsdfg.arrays.values() for s in desc.free_symbols}
-    for v in dict.fromkeys([*symbols_at_top, *sdfg.symbols]):
-        if v in nsdfg.symbols or v in bound_inside or v not in used_symbols:
-            continue
-        nsdfg.add_symbol(v, (sdfg.symbols[v] if v in sdfg.symbols else symbols_at_top[v]).dtype)
 
     # Add constants to nested SDFG, declared as here: inlining it back then finds them the same and keeps one copy
     for cstname, (csttype, cstval) in sdfg.constant_declarations().items():
@@ -930,6 +936,7 @@ def nest_state_subgraph(
         dict.fromkeys([*output_names.values(), *output_arrays]),
         bound_inside=bound_inside,
     )
+    move_scopes(sdfg, nsdfg)
 
     # Reconnect memlets to nested SDFG. Each map holds the boundary edge that CLAIMED the nested
     # connector, not a bare marker: every later edge folding onto the same connector is dropped, and
@@ -2902,7 +2909,7 @@ def _change_sdfg_type(sdfg: SDFG, from_type: typeclass, to_type: typeclass, swap
     # Swap symbols
     for sym_name, sym_type in sdfg.symbols.items():
         if sym_type == from_type:
-            sdfg.symbol_repo.set_type(sym_name, to_type)
+            sdfg.set_symbol_type(sym_name, to_type)
             swaps_count += 1
 
     # Swap array types

@@ -8,8 +8,7 @@ from collections import defaultdict
 from copy import deepcopy as dcpy
 
 import dace
-import dace.subsets as subsets
-from dace import dtypes, symbolic
+from dace import dtypes, subsets, symbolic
 from dace.properties import Property, ShapeProperty, make_properties
 from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_node
@@ -159,7 +158,7 @@ class StencilTiling(transformation.SubgraphTransformation):
         # 1.1: There has to be more than one outermost scope map entry
         if len(map_entries) <= 1:
             return False
-        # The maps may differ in their ranges, so only what holds around them is assumed
+        # Facts outside the maps
         facts = SymbolResolver().facts_at(graph, map_entries[0])
 
         # 1.2: check basic constraints:
@@ -326,7 +325,7 @@ class StencilTiling(transformation.SubgraphTransformation):
         subgraph = self.subgraph_view(sdfg)
         graph: SDFGState = subgraph.graph
         map_entries = helpers.get_outermost_scope_maps(sdfg, graph, subgraph)
-        # The maps may differ in their ranges, so only what holds around them is assumed
+        # Facts outside the maps
         facts = SymbolResolver().facts_at(graph, map_entries[0])
 
         result = StencilTiling.topology(sdfg, graph, map_entries)

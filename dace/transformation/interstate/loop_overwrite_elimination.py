@@ -1,9 +1,7 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Eliminates loop overwriting data containers"""
 
 import copy
-
-import sympy
 
 from dace import nodes, symbolic
 from dace import sdfg as sd
@@ -59,8 +57,14 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
             return False
         # Keeping the last iteration runs the body once, so the loop must provably run at least once.
         start = loop_analysis.get_init_assignment(self.loop)
-        runs = (loop_analysis.get_loop_end(self.loop) - start) * loop_analysis.get_loop_stride(self.loop) >= 0
-        if not (runs is True or runs is sympy.true):
+        end = loop_analysis.get_loop_end(self.loop)
+        stride = loop_analysis.get_loop_stride(self.loop)
+        facts = SymbolResolver().facts_at(graph)
+        if not any(
+            symbolic.provably_nonnegative(sign * stride, facts)
+            and symbolic.provably_le(sign * start, sign * end, facts)
+            for sign in (1, -1)
+        ):
             return False
 
         # Check if any continue, break, or return statements are present in the loop.
@@ -177,12 +181,11 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
                         return False
 
                     src_subset = copy.deepcopy(e.data.get_src_subset(e, state))
-                    # Pin the read to the iterate ``apply`` will actually keep, NOT to ``end`` -- see
-                    # ``_last_iteration``. Testing ``end`` examined an index the loop may never reach.
+                    # Pins the read to the iterate ``apply`` keeps (``_last_iteration``), not to ``end``
                     src_subset.replace({self.loop.loop_variable: last_iteration})
-                    # None of write_subsets may lie within the new subset: refuse unless the facts prove they are disjoint,
-                    # since an undecided overlap may be a real loop-carried dependency.
-                    facts = SymbolResolver().facts_at(state, dn)
+                    # None of write_subsets may lie within the new subset: refuses unless the facts prove them disjoint.
+                    # The loop's facts, not the read's: a write in a sibling loop may rebind a name the read's loops bound
+                    facts = SymbolResolver().facts_at(self.loop)
                     if any(
                         intersects(ws_ss, src_subset, facts) is not symbolic.Truth.FALSE
                         for ws_ss in write_subsets[dn.data]

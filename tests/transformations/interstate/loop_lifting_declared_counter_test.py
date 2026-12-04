@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A state machine may count with a declared symbol; once lifted, the loop binds it, and an iterator is never a
-declared symbol. Left declared, the lifted SDFG no longer validated ("bound by a loop or map scope")."""
+"""LoopLifting removes the declaration of a symbol the lifted loop binds as iterator."""
 
 import numpy as np
 

@@ -1,11 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A copy edge that names only the OTHER container says nothing about the subset it reads here.
-
-``p[0]`` is written in the first state and copied to ``a[k]`` in the second; that copy's memlet is ``a[k]`` with no
-``other_subset``. Comparing ``p[0]`` against ``a[k]`` (the other container's subset) is meaningless, and with ``k``
-known positive it is "provably disjoint" -- so state fusion took the read for independent of the write and merged it
-into the wrong ``p`` node (a TSVC s118 miscompile: the write-back ran before the reduction).
-"""
+"""Copies without ``other_subset`` read their shape from zero, not the other container's indices."""
 
 import dace
 from dace.symbolic import Predicate
@@ -35,7 +29,7 @@ def test_a_read_through_a_copy_without_other_subset_intersects_the_write():
 
 
 def test_an_ordering_edge_is_no_access():
-    """An empty Memlet into ``p`` only orders: it neither writes nor reads ``p``, so it cannot intersect ``p[0]``."""
+    """An empty Memlet does not intersect ``p[0]``."""
     for fusion in (StateFusion, StateFusionExtended):
         sdfg, first, second = write_then_copy_out()
         written = next(n for n in first.data_nodes() if n.data == "p")

@@ -956,13 +956,11 @@ def consolidate_edges_scope(
 
     if not connectors_to_remove:
         return 0
-    # Per retained (write-side) connector, the exact subset of each write folded into it
-    # so far. ``sbs.union`` only computes a bounding box, so checking a new candidate
-    # against the already-widened outer subset would false-positive once enough merges
-    # have coarsened it -- track the precise per-write subsets instead.
+    # Per retained (write-side) connector, the exact subset of each write folded into it so far; ``sbs.union`` only
+    # computes a bounding box, so candidates are checked against the precise per-write subsets
     merged_write_subsets: dict[str, list[sbs.Subset]] = collections.defaultdict(list)
 
-    # The outer side of the scope
+    # Facts outside the scope
     facts = (symbols if symbols is not None else SymbolResolver()).facts_at(
         state, scope_node if isinstance(scope_node, nd.EntryNode) else state.entry_node(scope_node)
     )
@@ -2506,9 +2504,7 @@ def prune_symbols(sdfg: SDFG):
                 free_symbols = node.sdfg.free_symbols
                 defined_symbols = declared_symbols - free_symbols
                 for s in defined_symbols:
-                    node.sdfg.symbol_repo.remove(s)
-                    if s in node.symbol_mapping:
-                        del node.symbol_mapping[s]
+                    node.sdfg.remove_symbol(s)
 
 
 def make_dynamic_map_inputs_unique(sdfg: SDFG):

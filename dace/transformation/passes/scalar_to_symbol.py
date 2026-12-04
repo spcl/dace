@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Scalar to symbol promotion functionality."""
 
 import ast
@@ -866,12 +866,11 @@ def remove_scalar_reads(sdfg: sd.SDFG, array_names: dict[str, str]):
                         # Set symbol mapping
                         dst.sdfg.remove_data(e.dst_conn, validate=False)
                         dst.remove_in_connector(e.dst_conn)
-                        dst.sdfg.symbol_repo.add(tmp_symname, sdfg.arrays[node.data].dtype)
-                        # A symbol, not its name: ConstantPropagation keeps a non-symbolic mapping value as a
-                        # constant and substitutes it into the body, leaving the parent's name unmapped there.
+                        dst.sdfg.add_symbol(tmp_symname, sdfg.arrays[node.data].dtype)
+                        # A symbol, not its name: ConstantPropagation keeps a non-symbolic mapping value as a constant
                         dst.symbol_mapping[tmp_symname] = symbolic.pystr_to_symbolic(symname)
                     elif isinstance(dst, nodes.EntryNode) and e.dst_conn and not e.dst_conn.startswith("IN_"):
-                        # Dynamic scope input: the scope reads the symbol instead, in its entry and everything inside
+                        # Dynamic scope input: replaced by the symbol in the whole scope
                         state.scope_subgraph(dst).replace_dict({e.dst_conn: symname})
                     elif isinstance(dst, (nodes.EntryNode, nodes.ExitNode)):
                         # Skip

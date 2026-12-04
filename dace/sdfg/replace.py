@@ -50,7 +50,7 @@ def _internal_replace(sym, symrepl):
     if not newrepl:
         return sym
 
-    return sym.subs(newrepl)
+    return symbolic.subs_folded(sym, newrepl)
 
 
 def symbol_names(exprs: Iterable[Any]) -> dict[str, None] | None:

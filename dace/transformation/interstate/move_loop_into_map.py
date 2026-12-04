@@ -1057,7 +1057,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
 
         # nest map's content in sdfg
         map_subgraph = body.scope_subgraph(map_entry, include_entry=False, include_exit=False)
-        # The loop moves into the nested SDFG, which binds its iterator there
+        # The nested SDFG binds the iterator
         nsdfg = helpers.nest_state_subgraph(sdfg, body, map_subgraph, bound_inside={itervar})
         nested_state: SDFGState = nsdfg.sdfg.nodes()[0]
 
@@ -1069,7 +1069,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             self.loop.init_statement,
             self.loop.update_statement,
             self.loop.inverted,
-            nsdfg,
+            nsdfg.sdfg,
             self.loop.update_before_condition,
         )
         inner_loop.add_node(nested_state, is_start_block=True)
@@ -1093,7 +1093,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
         graph.remove_node(self.loop)
 
         if itervar in sdfg.symbols:
-            sdfg.symbol_repo.remove(itervar)
+            sdfg.remove_symbol(itervar)
         # The replicated loop binds its iterator inside the nest now, which therefore neither declares nor maps it
         if itervar in nsdfg.sdfg.symbols:
             nsdfg.sdfg.remove_symbol(itervar)
