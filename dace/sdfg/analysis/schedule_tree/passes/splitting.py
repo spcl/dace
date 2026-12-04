@@ -314,9 +314,9 @@ def _local_renames(a: tn.MapScope, b: tn.MapScope, index: AccessIndex) -> dict[s
         result = []
         for node in scope.preorder_traversal():
             for memlet in memlets_of(node, "in_memlets") + memlets_of(node, "out_memlets") + memlets_of(node, "memlet"):
-                result.append(memlet.data)
+                result.extend([memlet.data])
             if isinstance(node, tn.CopyNode):
-                result.append(node.target)
+                result.extend([node.target])
         return result
 
     xs, ys = names(a), names(b)
