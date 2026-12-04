@@ -5,8 +5,8 @@ from dace import SDFG, SDFGState, library, nodes, properties
 from dace import memlet as mm
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries.standard import block_reduce
-from dace.libraries.standard.block_reduce import spread_over_lanes
-from dace.libraries.standard.helper import broadcast_indices, broadcast_map_expansion, in_kernel_block_or
+from dace.libraries.standard.block_reduce import in_kernel_block_or, spread_over_lanes
+from dace.libraries.standard.helper import broadcast_indices, broadcast_map_expansion
 from dace.transformation.transformation import ExpandTransformation
 
 

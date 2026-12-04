@@ -10,8 +10,7 @@ import enum
 import dace
 from dace import SDFG, library, properties
 from dace.libraries.standard import block_reduce
-from dace.libraries.standard.block_reduce import spread_over_lanes
-from dace.libraries.standard.helper import in_kernel_block_or
+from dace.libraries.standard.block_reduce import in_kernel_block_or, spread_over_lanes
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation.transformation import ExpandTransformation

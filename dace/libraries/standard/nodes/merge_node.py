@@ -6,8 +6,8 @@ taken from its own memlet, which covers Fortran's scalar ``MERGE`` variants too.
 import dace
 from dace import library, nodes
 from dace.libraries.standard import block_reduce
-from dace.libraries.standard.block_reduce import spread_over_lanes
-from dace.libraries.standard.helper import broadcast_indices, broadcast_map_expansion, in_kernel_block_or
+from dace.libraries.standard.block_reduce import in_kernel_block_or, spread_over_lanes
+from dace.libraries.standard.helper import broadcast_indices, broadcast_map_expansion
 from dace.transformation.transformation import ExpandTransformation
 
 

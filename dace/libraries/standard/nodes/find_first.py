@@ -35,9 +35,9 @@ from dace.libraries.standard.block_reduce import (
     add_block_lane_map,
     block_allreduce_code,
     block_redop,
+    schedule_dispatch,
 )
 from dace.libraries.standard.environments.cub import BlockCollectives, DetectScratch
-from dace.libraries.standard.helper import schedule_dispatch
 from dace.libraries.standard.pure_components import chain, counted_loop, operand_array, tasklet_state
 from dace.memlet import Memlet
 from dace.optionals import required

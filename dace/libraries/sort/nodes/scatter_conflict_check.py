@@ -32,8 +32,9 @@ its size):
 import dace
 from dace import dtypes, library, nodes, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
+from dace.libraries.standard.block_reduce import schedule_dispatch
 from dace.libraries.standard.environments.cub import DetectScratch
-from dace.libraries.standard.helper import schedule_dispatch, single_core_expansion
+from dace.libraries.standard.helper import single_core_expansion
 from dace.libraries.standard.pure_components import chain, counted_loop, element, operand_array, tasklet_state
 from dace.memlet import Memlet
 from dace.optionals import required

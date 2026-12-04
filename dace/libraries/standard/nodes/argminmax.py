@@ -15,16 +15,11 @@ from dace.libraries.standard.block_reduce import (
     BLOCK_COLLECTIVE_THREADS,
     block_allreduce_code,
     block_tasklet_sdfg,
+    in_kernel_block_or,
     linear_element,
 )
 from dace.libraries.standard.environments.cub import BlockCollectives
-from dace.libraries.standard.helper import (
-    connector_array,
-    fortran_axis,
-    in_kernel_block_or,
-    map_ranges,
-    reduced_coordinates,
-)
+from dace.libraries.standard.helper import connector_array, fortran_axis, map_ranges, reduced_coordinates
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.symbolic import symstr

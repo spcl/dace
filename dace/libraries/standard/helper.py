@@ -268,19 +268,6 @@ def auto_dispatch(
     return library_cls.implementations[impl_name].expansion(node, parent_state, parent_state.sdfg)
 
 
-def select_implementation_by_schedule(node: nodes.LibraryNode, parent_state: dace.SDFGState) -> str:
-    """The lowering an ``'Auto'`` node takes: a thread-block collective inside a GPU kernel, else
-    :func:`implementation_by_schedule`. A query; :func:`schedule_dispatch` commits the pick.
-
-    :param node: the library node being expanded.
-    :param parent_state: state containing ``node``.
-    :returns: a key of the node's ``implementations``.
-    """
-    from dace.libraries.standard.block_reduce import in_kernel_block_implementation
-
-    return in_kernel_block_implementation(node, parent_state) or implementation_by_schedule(node)
-
-
 def implementation_by_schedule(node: nodes.LibraryNode) -> str:
     """The lowering of ``node`` outside a GPU kernel: ``CUDA`` on a GPU schedule, ``pure`` when ``Sequential`` or
     not yet inferred (``Default``: a caller expanding a graph it still transforms), ``CPU`` otherwise. A node
@@ -299,28 +286,6 @@ def implementation_by_schedule(node: nodes.LibraryNode) -> str:
     if name in implementations:
         return name
     return "pure" if "pure" in implementations else "CPU"
-
-
-def schedule_dispatch(auto_cls: type, node: nodes.LibraryNode, parent_state: dace.SDFGState):
-    """Expand ``node`` through the lowering :func:`select_implementation_by_schedule` picks, carrying its
-    environments onto ``auto_cls`` (the ``'Auto'`` expansion) so a CUDA pick still links its library.
-
-    :param auto_cls: the calling ``'Auto'`` expansion class.
-    :param node: the library node being expanded.
-    :param parent_state: state containing ``node``.
-    :returns: whatever the picked expansion returns.
-    """
-    from dace.libraries.standard.block_reduce import in_kernel_block_implementation, release_kernel_block_size
-
-    block = in_kernel_block_implementation(node, parent_state)
-    if block is not None:
-        # The block collective's lane map now sets the block size of the kernels around it
-        release_kernel_block_size(node, parent_state)
-    name = block or implementation_by_schedule(node)
-    expansion = auto_dispatch(node, parent_state, lambda *_: name, type(node))
-    # after the dispatch: an expansion may fill its environments inside ``expansion()``
-    auto_cls.environments = list(type(node).implementations[name].environments)
-    return expansion
 
 
 #: An enclosing loop of provably fewer than this many trips pays the fork/join of a library node
@@ -578,31 +543,3 @@ def connector_array(
     strides = [stride * step for stride, (_, _, step) in zip(desc.strides, memlet.subset)]
     sdfg.add_array(name, shape, dtype or desc.dtype, desc.storage, strides=strides)
     return shape
-
-
-def in_kernel_block_or(fallback: type) -> type:
-    """The ``'Auto'`` lowering of a node whose only other choice is ``fallback``: the thread-block collective inside a
-    GPU kernel (:func:`~dace.libraries.standard.block_reduce.in_kernel_block_implementation`), ``fallback`` anywhere
-    else."""
-
-    class ExpandBlockOr(ExpandTransformation):
-        environments: list[type] = []
-
-        @staticmethod
-        def expansion(node, parent_state, parent_sdfg, *args, **kwargs):
-            from dace.libraries.standard.block_reduce import in_kernel_block_implementation, release_kernel_block_size
-
-            block = in_kernel_block_implementation(node, parent_state)
-            if block is None:
-                ExpandBlockOr.environments = list(fallback.environments)
-                return fallback.expansion(node, parent_state, parent_sdfg, *args, **kwargs)
-            release_kernel_block_size(node, parent_state)
-            node.implementation = block
-            chosen = type(node).implementations[block]
-            expanded = chosen.expansion(node, parent_state, parent_sdfg)
-            # after the expansion: it may fill its environments inside ``expansion()``
-            ExpandBlockOr.environments = list(chosen.environments)
-            return expanded
-
-    ExpandBlockOr.__name__ = ExpandBlockOr.__qualname__ = f"{fallback.__name__}BlockOr"
-    return library.expansion(ExpandBlockOr)

@@ -28,8 +28,8 @@ import re
 import dace
 from dace import SDFG, dtypes, library, symbolic
 from dace.libraries.standard import block_reduce
-from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
-from dace.libraries.standard.helper import collapse_to_elements, schedule_dispatch
+from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, schedule_dispatch
+from dace.libraries.standard.helper import collapse_to_elements
 from dace.libraries.standard.pure_components import chain, counted_loop, tasklet_state
 from dace.memlet import Memlet
 from dace.properties import CodeBlock, EnumProperty, Property, SDFGReferenceProperty, SymbolicProperty

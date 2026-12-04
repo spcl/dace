@@ -11,7 +11,7 @@ import pytest
 
 import dace
 from dace import dtypes
-from dace.libraries.standard.helper import select_implementation_by_schedule
+from dace.libraries.standard.block_reduce import select_implementation_by_schedule
 from dace.libraries.standard.nodes.arg_reduce import ArgReduce
 from dace.libraries.standard.nodes.find_first import FindFirst
 from dace.sdfg import nodes
