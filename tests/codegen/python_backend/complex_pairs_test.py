@@ -190,9 +190,9 @@ def element_buffer_program() -> dace.SDFG:
 @pytest.mark.gpu
 @pytest.mark.tile
 @pytest.mark.triton
-def test_a_complex_buffer_of_one_element_widens_to_a_pair_tile():
-    """The float pair of a one-element complex buffer, which every memlet takes whole, is one value per lane: it
-    widens to a ``[T, 2]`` pair tile."""
+def test_a_complex_buffer_of_one_element_splits_into_a_value_per_part():
+    """A one-element complex buffer is read and written per part, as a complex scalar is: it splits into two real
+    values, which the tile pipeline widens as any per-lane temporary."""
     import cupy
 
     n = 70
@@ -200,13 +200,7 @@ def test_a_complex_buffer_of_one_element_widens_to_a_pair_tile():
 
     sdfg = element_buffer_program()
     VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
-    shapes = [
-        tuple(desc.shape)
-        for nested in sdfg.all_sdfgs_recursive()
-        for name, desc in nested.arrays.items()
-        if name == "element"
-    ]
-    assert shapes and all(len(shape) == 2 and shape[0] != 1 and shape[1] == 2 for shape in shapes)
+    assert not any("element" in nested.arrays for nested in sdfg.all_sdfgs_recursive())
     run_triton(sdfg, a=cupy.asarray(a), b=b, N=n)
 
     np.testing.assert_allclose(b.get(), a * 2 + 1j, rtol=1e-12)
@@ -356,10 +350,133 @@ def test_a_nested_complex_scalar_bound_to_a_one_element_array_pairs_to_the_same_
     assert inner.arrays["s"].shape == outer.arrays["y"].shape == (1, 2)
 
 
+@dace.program
+def complex_linear_algebra(
+    a: dace.complex128[N, N], b: dace.complex128[N], inverse: dace.complex128[N, N], x: dace.complex128[N]
+):
+    inverse[:] = np.linalg.inv(a)
+    x[:] = np.linalg.solve(a, b)
+
+
+# Reproducer (qe_cegterg): Inv, Solve and Einsum on complex data left the SDFG complex
+@pytest.mark.gpu
+@pytest.mark.tile
+@pytest.mark.triton
+def test_linear_algebra_on_complex_data_runs_as_array_calls_over_the_pairs():
+    import cupy
+
+    n = 6
+    a = random_complex((n, n), np.complex128, 7) + n * np.eye(n)
+    b = random_complex((n,), np.complex128, 8)
+    inverse, x = cupy.zeros((n, n), np.complex128), cupy.zeros(n, np.complex128)
+    sdfg = complex_linear_algebra.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg, tile_programs=True)
+
+    assert not any(desc.dtype.is_complex() for desc in sdfg.arrays.values())
+    run_triton(sdfg, a=cupy.asarray(a), b=cupy.asarray(b), inverse=inverse, x=x, N=n)
+
+    np.testing.assert_allclose(inverse.get(), np.linalg.inv(a), rtol=1e-10)
+    np.testing.assert_allclose(x.get(), np.linalg.solve(a, b), rtol=1e-10)
+
+
+@dace.program
+def complex_times_real(a: dace.complex128[N, N], b: dace.float64[N, N], c: dace.complex128[N, N]):
+    c[:] = a @ b
+
+
+# Reproducer (qe_cegterg): "'_MatMult_' mixes complex and real operands" left the SDFG complex
+@pytest.mark.gpu
+@pytest.mark.tile
+@pytest.mark.triton
+def test_a_complex_by_real_matmul_runs_as_one_real_product_per_part():
+    import cupy
+
+    n = 12
+    a, b = random_complex((n, n), np.complex128, 9), np.random.default_rng(10).random((n, n))
+    c = cupy.zeros((n, n), np.complex128)
+
+    sdfg = triton_program(complex_times_real)
+    products = [
+        type(node).__name__ for node, parent in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.LibraryNode)
+    ]
+    assert products == ["Gemm"] * 2
+    run_triton(sdfg, a=cupy.asarray(a), b=cupy.asarray(b), c=c, N=n)
+
+    np.testing.assert_allclose(c.get(), a @ b, rtol=1e-10)
+
+
+def guarded_by_a_complex_magnitude() -> dace.SDFG:
+    """``out = 2 * a`` if ``abs(a[0]) > 1``, else ``a``: the condition reads a complex element."""
+    sdfg = dace.SDFG("guarded_by_a_complex_magnitude")
+    sdfg.add_array("a", [N], dace.complex128)
+    sdfg.add_array("out", [N], dace.complex128)
+    start = sdfg.add_state(is_start_block=True)
+    doubled, kept = sdfg.add_state("doubled"), sdfg.add_state("kept")
+    sdfg.add_edge(start, doubled, dace.InterstateEdge("abs(a[0]) > 1.0"))
+    sdfg.add_edge(start, kept, dace.InterstateEdge("not (abs(a[0]) > 1.0)"))
+    for state, code in ((doubled, "o = 2.0 * i"), (kept, "o = i")):
+        state.add_mapped_tasklet(
+            "copy", {"j": "0:N"}, {"i": dace.Memlet("a[j]")}, code, {"o": dace.Memlet("out[j]")}, external_edges=True
+        )
+    return sdfg
+
+
+# Reproducer (qe_cegterg): "interstate code 'abs(__inl9_ys[...])' reads ['__inl9_ys']" left the SDFG complex
+@pytest.mark.gpu
+@pytest.mark.tile
+@pytest.mark.triton
+@pytest.mark.parametrize("scale", [0.5, 2.0])
+def test_interstate_code_reads_a_complex_element_by_its_components(scale: float):
+    import cupy
+
+    sdfg = guarded_by_a_complex_magnitude()
+    a = random_complex((5,), np.complex128, 11) * scale
+    out = cupy.zeros(5, np.complex128)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg, tile_programs=True)
+
+    assert not any(desc.dtype.is_complex() for desc in sdfg.arrays.values())
+    run_triton(sdfg, a=cupy.asarray(a), out=out, N=5)
+
+    np.testing.assert_allclose(out.get(), 2.0 * a if abs(a[0]) > 1.0 else a, rtol=1e-12)
+
+
+def one_element_conjugate() -> dace.SDFG:
+    """``t[0] = conj(a[j]); out[j] = t[0] + a[j]`` in a map, ``t`` a one-element complex array."""
+    sdfg = dace.SDFG("one_element_conjugate")
+    sdfg.add_array("a", [N], dace.complex128)
+    sdfg.add_array("out", [N], dace.complex128)
+    sdfg.add_transient("t", [1], dace.complex128)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("conjugate", {"j": "0:N"})
+    conjugate = state.add_tasklet("conjugate", {"x"}, {"c"}, "c = np.conj(x)")
+    add = state.add_tasklet("add", {"c", "y"}, {"o"}, "o = c + y")
+    a, t, out = state.add_read("a"), state.add_access("t"), state.add_write("out")
+    state.add_memlet_path(a, entry, conjugate, dst_conn="x", memlet=dace.Memlet("a[j]"))
+    state.add_memlet_path(a, entry, add, dst_conn="y", memlet=dace.Memlet("a[j]"))
+    state.add_edge(conjugate, "c", t, None, dace.Memlet("t[0]"))
+    state.add_edge(t, None, add, "c", dace.Memlet("t[0]"))
+    state.add_memlet_path(add, exit_node, out, src_conn="o", memlet=dace.Memlet("out[j]"))
+    return sdfg
+
+
+# Reproducer (qe_cegterg): a one-element complex array became a pair a kernel read and wrote whole, by index
+# (``pair[0] = re``), which Triton refuses ("conj___inl9_a_slice is not defined"); it splits as a scalar does
+def test_a_one_element_complex_array_splits_into_two_scalars():
+    sdfg = one_element_conjugate()
+
+    assert ComplexToRealPairs().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+
+    assert "t" not in sdfg.arrays
+    assert all(desc.total_size == 1 for name, desc in sdfg.arrays.items() if name.startswith("t_"))
+
+
 if __name__ == "__main__":
     test_complex_elementwise_ops_run_as_float_pair_tiles_and_match_numpy()
     test_a_complex_tile_is_loaded_and_stored_whole_as_a_pair_tile()
-    test_a_complex_buffer_of_one_element_widens_to_a_pair_tile()
+    test_a_complex_buffer_of_one_element_splits_into_a_value_per_part()
     test_a_complex_element_a_kernel_adds_outside_its_tiles_is_added_part_by_part()
     test_a_tile_dsl_without_split_and_join_refuses_a_pair_tile("cutile")
     test_a_tile_dsl_without_split_and_join_refuses_a_pair_tile("tilelang")
@@ -371,3 +488,8 @@ if __name__ == "__main__":
     test_a_gemm_adds_the_c_it_reads_from_another_array()
     test_a_complex_power_is_refused_and_leaves_the_sdfg_unchanged()
     test_a_nested_complex_scalar_bound_to_a_one_element_array_pairs_to_the_same_shape()
+    test_linear_algebra_on_complex_data_runs_as_array_calls_over_the_pairs()
+    test_a_complex_by_real_matmul_runs_as_one_real_product_per_part()
+    test_interstate_code_reads_a_complex_element_by_its_components(0.5)
+    test_interstate_code_reads_a_complex_element_by_its_components(2.0)
+    test_a_one_element_complex_array_splits_into_two_scalars()

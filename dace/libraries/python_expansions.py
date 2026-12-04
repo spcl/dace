@@ -28,6 +28,7 @@ from dace.libraries.blas.nodes.ger import Ger
 from dace.libraries.fft.nodes.fft import FFT, IFFT, normalize_fft_axes
 from dace.libraries.linalg.nodes.cholesky import Cholesky
 from dace.libraries.linalg.nodes.eigh import Eigh
+from dace.libraries.linalg.nodes.inv import Inv
 from dace.libraries.linalg.nodes.lu import LU, LUSolve
 from dace.libraries.linalg.nodes.solve import Solve
 from dace.libraries.linalg.nodes.tensordot import TensorDot
@@ -265,6 +266,10 @@ def lu(o: Operands) -> str:
 def lu_solve(o: Operands) -> str:
     module = "cupyx.scipy.linalg" if o.xp == "cupy" else "scipy.linalg"
     return o.store("_x", f"{module}.lu_solve(({o['_lu']}, {o['_piv']}), {o['_b']}, trans={o.node.trans})")
+
+
+def inv(o: Operands) -> str:
+    return o.store("_aout", f"{o.xp}.linalg.inv({o['_ain']})")
 
 
 def solve(o: Operands) -> str:
@@ -540,6 +545,7 @@ for node_type, body in (
     (Einsum, einsum),
     (Cholesky, cholesky),
     (Eigh, eigh),
+    (Inv, inv),
     (Solve, solve),
     (TriangularSolve, triangular_solve),
     (LU, lu),
