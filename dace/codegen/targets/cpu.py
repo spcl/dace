@@ -3920,6 +3920,25 @@ class CPUCodeGen(TargetCodeGenerator):
             )
         return lines
 
+    def bind_reference_reductions(self, sdfg: SDFG, reductions: list[tuple]) -> tuple[list[tuple], str]:
+        """``reductions`` of a worksharing loop under a team, each argument scalar of ``sdfg`` (which the outlined body
+        binds by reference) reduced as the one element of a local pointer bound to it; returns them and the pointer
+        declarations, which precede the map's pragma."""
+        out, lines = [], ""
+        for op_str, target, name, declare in reductions:
+            desc = sdfg.arrays[name]
+            if "[" in target or not isinstance(desc, data.Scalar) or desc.transient:
+                out.append((op_str, target, name, declare))
+                continue
+            alias = f"__rr_{sdfg.cfg_id}_{name}"
+            lines += f"{desc.dtype.ctype}* {alias} = &{target};\n"
+            self._frame.reduction_aliases[(sdfg.cfg_id, name)] = alias
+            self._dispatcher.defined_vars.add(
+                alias, DefinedType.Pointer, dtypes.pointer(desc.dtype).ctype, allow_shadowing=True
+            )
+            out.append((op_str, f"{alias}[0:1]", name, declare))
+        return out, lines
+
     def one_element_reductions(
         self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry, reductions: list[tuple]
     ) -> tuple[list[tuple], list[tuple]]:
@@ -4866,16 +4885,14 @@ class CPUCodeGen(TargetCodeGenerator):
             if omp_reductions and not range_private and not in_persistent:
                 omp_reductions, held_reductions = self.one_element_reductions(sdfg, state_dfg, node, omp_reductions)
             # Under a team the clause takes only a variable the compiler sees shared: a scalar an outlined body binds
-            # by reference (``double& x``) clang refuses ("reduction variable must be shared"), so it stays atomic
+            # by reference (``double& x``) clang refuses ("reduction variable must be shared"), so the clause reduces
+            # it through a local pointer as its one element (``p[0:1]``), whose base may be private
+            references = ""
             if in_persistent and sdfg.parent_nsdfg_node is not None:
-                omp_reductions = [
-                    r
-                    for r in omp_reductions
-                    if "[" in r[1] or not isinstance(sdfg.arrays[r[2]], data.Scalar) or sdfg.arrays[r[2]].transient
-                ]
+                omp_reductions, references = self.bind_reference_reductions(sdfg, omp_reductions)
             if omp_reductions:
                 declares = []
-                aliases = (
+                aliases = references + (
                     "" if range_private else self._bind_reduction_aliases(sdfg, [d for _o, _c, d, _x in omp_reductions])
                 )
                 for op_str, clause_target, _dname, declare in omp_reductions:
