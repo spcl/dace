@@ -6,6 +6,8 @@ whose maps carry the default schedule. Schedule inference has already run by the
 expands, so those maps reach codegen as host loops over ``GPU_Global`` memory (npbench nbody).
 """
 
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 
@@ -14,6 +16,7 @@ from dace import dtypes
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
 from dace.libraries.standard.nodes.reduce import ExpandReducePure, Reduce
 from dace.sdfg import nodes
+from dace.transformation.passes.gpu_specialization.privatize_scatter_per_block import PrivatizeScatterPerBlock
 
 N = dace.symbol("N")
 
@@ -47,9 +50,11 @@ def test_the_pure_fallback_is_scheduled_as_a_kernel():
     assert schedules, "the fallback emitted no map at all"
     outer = {label for label, (_, top) in schedules.items() if top}
     assert outer, "the fallback emitted no outermost map to launch"
+    # Inside the kernel a map runs per thread or over a block's lanes (eight outputs of 256 rows split over blocks).
+    inside = {dtypes.ScheduleType.Sequential, dtypes.ScheduleType.GPU_ThreadBlock}
     for label, (schedule, top) in schedules.items():
-        expected = dtypes.ScheduleType.GPU_Device if top else dtypes.ScheduleType.Sequential
-        assert schedule is expected, f"map {label} is {schedule.name}, not {expected.name}"
+        expected = {dtypes.ScheduleType.GPU_Device} if top else inside
+        assert schedule in expected, f"map {label} is {schedule.name}, not one of {sorted(s.name for s in expected)}"
     sdfg.validate()
 
 
@@ -150,6 +155,93 @@ def test_a_whole_reduction_with_gaps_keeps_its_axes():
     sdfg.validate()
 
 
+def gpu_reduce_leading_axis(
+    rows: int | dace.symbol, cols: int | dace.symbol, wcr: str = "lambda x, y: max(x, y)"
+) -> dace.SDFG:
+    """``out[j] = max_i A[i, j]``: viterbi's step, a reduction over the leading axis that keeps ``cols`` outputs."""
+    sdfg = dace.SDFG("gpu_reduce_leading_axis")
+    sdfg.add_array("A", [rows, cols], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("out", [cols], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    node = Reduce("reduce_leading", wcr=wcr, axes=[0], identity=None)
+    node.implementation = "pure"
+    state.add_node(node)
+    state.add_edge(state.add_access("A"), None, node, "_in", dace.Memlet(f"A[0:{rows}, 0:{cols}]"))
+    state.add_edge(node, "_out", state.add_access("out"), None, dace.Memlet(f"out[0:{cols}]"))
+    node.add_in_connector("_in")
+    node.add_out_connector("_out")
+    sdfg.validate()
+    return sdfg
+
+
+def map_labels(sdfg: dace.SDFG) -> dict[str, nodes.Map]:
+    return {node.map.label: node.map for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)}
+
+
+def test_few_outputs_split_the_reduced_axis_over_blocks():
+    """8192 outputs, each folding 8192 rows: one thread per output with an atomic per element was 8192 threads and a
+    chain of 8192 atomics each (7.6 ms per viterbi step). Each block now folds one output's share of the rows in
+    registers, with one atomic per block."""
+    sdfg = gpu_reduce_leading_axis(8192, 8192)
+    sdfg.expand_library_nodes()
+    maps = map_labels(sdfg)
+    assert "reduce_output" not in maps, "a known size that splits keeps no one-thread-per-output path"
+    grid, lanes = maps["reduce_split_grid"], maps["reduce_lanes"]
+    assert grid.schedule is dtypes.ScheduleType.GPU_Device
+    assert lanes.schedule is dtypes.ScheduleType.GPU_ThreadBlock
+    assert lanes.range.num_elements() == BLOCK_COLLECTIVE_THREADS
+    assert grid.range.num_elements() >= 8192, "every output needs at least one block"
+    sdfg.validate()
+
+
+def test_a_split_output_is_not_privatized_as_a_scatter():
+    """A block of the split writes one output, which its grid index alone picks: the code generator folds it in
+    registers, so the per-block privatization must not name a [blocks, outputs] global buffer the kernel never uses."""
+    sdfg = gpu_reduce_leading_axis(8192, 8192)
+    sdfg.expand_library_nodes()
+    with dace.config.set_temporary("compiler", "cuda", "device_multiprocessors", value=132):
+        assert PrivatizeScatterPerBlock().apply_pass(sdfg, {}) is None
+    assert not any(name.endswith("_block_private") for _, name, _ in sdfg.arrays_recursive())
+
+
+def test_many_short_outputs_keep_one_thread_per_output():
+    """A wide array of short rows already fills the device with one thread per output: no split."""
+    sdfg = gpu_reduce_leading_axis(4, 1 << 20)
+    sdfg.expand_library_nodes()
+    maps = map_labels(sdfg)
+    assert "reduce_split_grid" not in maps and "reduce_output" in maps, maps
+    sdfg.validate()
+
+
+def test_symbolic_sizes_choose_the_split_at_run_time():
+    sdfg = gpu_reduce_leading_axis(N, N)
+    sdfg.expand_library_nodes()
+    maps = map_labels(sdfg)
+    assert {"reduce_split_grid", "reduce_output"} <= set(maps), maps
+    conditions = [
+        edge.data.condition.as_string
+        for nested, _ in sdfg.all_nodes_recursive()
+        if isinstance(nested, nodes.NestedSDFG)
+        for edge in nested.sdfg.all_interstate_edges()
+        if not edge.data.is_unconditional()
+    ]
+    assert len(conditions) == 2, conditions
+    sdfg.validate()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("wcr, fold", [("lambda x, y: max(x, y)", np.max), ("lambda x, y: x + y", np.sum)])
+def test_a_split_leading_axis_reduction_matches_numpy(wcr: str, fold: Callable[..., np.ndarray]):
+    import cupy  # deferred: only GPU runners have it
+
+    rows, cols = 3000, 77
+    values = np.random.default_rng(20261204).uniform(-1.0, 1.0, size=(rows, cols))
+    start = np.full(cols, -np.inf) if fold is np.max else np.zeros(cols)
+    out = cupy.asarray(start)
+    gpu_reduce_leading_axis(rows, cols, wcr)(A=cupy.asarray(values), out=out)
+    np.testing.assert_allclose(cupy.asnumpy(out), fold(values, axis=0), rtol=1e-12, atol=1e-12)
+
+
 @pytest.mark.gpu
 def test_a_whole_reduction_over_several_axes_sums_every_element():
     import cupy
@@ -179,4 +271,7 @@ if __name__ == "__main__":
     test_an_evenly_strided_whole_reduction_is_still_flat()
     test_a_whole_reduction_with_gaps_keeps_its_axes()
     test_a_whole_reduction_over_several_axes_sums_every_element()
+    test_few_outputs_split_the_reduced_axis_over_blocks()
+    test_many_short_outputs_keep_one_thread_per_output()
+    test_symbolic_sizes_choose_the_split_at_run_time()
     test_a_whole_array_product_accumulates_onto_the_output()
