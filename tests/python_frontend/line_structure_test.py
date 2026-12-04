@@ -4,6 +4,7 @@ import numpy as np
 import dace
 
 N = dace.symbol("N")
+
 # fmt: off
 
 
