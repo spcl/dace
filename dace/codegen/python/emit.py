@@ -360,13 +360,15 @@ class ScalarReads(ast.NodeTransformer):
 class Emitter:
     """Writes the lines of the function, one block of the SDFG tree at a time."""
 
-    __slots__ = ("sdfg", "lines", "depth", "allocated", "loops", "view_edges", "kernels", "pending")
+    __slots__ = ("sdfg", "lines", "depth", "allocated", "loops", "view_edges", "kernels", "pending", "result")
 
     def __init__(self, sdfg: SDFG):
         self.sdfg = sdfg
         self.lines: list[str] = []
         self.depth = 0
         self.allocated: set[str] = set()
+        #: The value every exit of the function returns: its ``__return`` arrays
+        self.result = ""
         #: Per enclosing ``while``-form loop, the lines a ``continue`` runs first.
         self.loops: list[list[str]] = []
         #: The edges of the current state that bind a view to the container it views, which move no data.
@@ -399,15 +401,24 @@ class Emitter:
     def function(self) -> str:
         sdfg = self.sdfg
         arglist = arguments(sdfg)
-        with self.block(f"def {sdfg.name}({', '.join(arglist)}):"):
+        # A caller that passes no ``__return`` array gets one allocated and returned
+        returns = [name for name in arglist if name.startswith("__return")]
+        parameters = [name for name in arglist if name not in returns] + [f"{name}=None" for name in returns]
+        self.result = f" {', '.join(returns)}" if returns else ""
+        with self.block(f"def {sdfg.name}({', '.join(parameters)}):"):
+            for name in returns:
+                with self.block(f"if {name} is None:"):
+                    self.line(f"{name} = {allocation(arglist[name])}")
             for name, desc in arglist.items():
-                if isinstance(desc, data.Scalar) and name in sdfg.arrays:
+                if isinstance(desc, data.Scalar) and name in sdfg.arrays and name not in returns:
                     self.line(f"{name} = np.asarray({name}, np.{desc.dtype.as_numpy_dtype().name}).reshape(1)")
             self.constants(sdfg)
             self.allocated |= kernel_containers(sdfg)
             self.allocate_ready(sdfg, set(arglist) | set(sdfg.constants))
             self.plan_allocations(sdfg)
             self.region(sdfg, sdfg)
+            if returns:
+                self.line(f"return{self.result}")
         return "\n".join(self.lines)
 
     def constants(self, sdfg: SDFG) -> None:
@@ -485,7 +496,7 @@ class Emitter:
                 self.line(text)
             self.line("continue")
         elif isinstance(block, ReturnBlock):
-            self.line("return")
+            self.line(f"return{self.result}")
         elif isinstance(block, ControlFlowRegion):
             self.region(sdfg, block)
         else:
