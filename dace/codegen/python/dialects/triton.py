@@ -137,6 +137,9 @@ class Triton(Dialect):
         return f"tl.{ {dtypes.bool_: 'int1'}.get(dtype, dtype.to_string()) }"
 
     def cast(self, value: str, dtype: dtypes.typeclass) -> str:
+        if dtype == dtypes.float64 and is_constant(value) and isinstance(ast.literal_eval(value), float):
+            # A float literal is a constexpr, which ``tl.cast`` makes an fp32 first: 1e-12 would arrive as 9.99999996e-13
+            return f"tl.full([], {value}, tl.float64)"
         return f"tl.cast({value}, {self.cast_type(dtype)})"
 
     def full(self, widths: list[int], value: str, dtype: dtypes.typeclass) -> str:

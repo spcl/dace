@@ -84,6 +84,10 @@ left_shift, right_shift, bitwise_and, bitwise_or, bitwise_xor, bitwise_invert = 
 double = np.float64
 int8_t, int16_t, int64_t = np.int8, np.int16, np.int64
 uint8_t, uint16_t, uint64_t = np.uint8, np.uint16, np.uint64
+# The DaCe spellings of a cast, which vectorization writes into host tasklets (``float64(1e-12)``)
+float16, float32, float64 = np.float16, np.float32, np.float64
+int8, int16, int32, int64 = np.int8, np.int16, np.int32, np.int64
+uint8, uint16, uint32, uint64 = np.uint8, np.uint16, np.uint32, np.uint64
 inf, nan = math.inf, math.nan
 
 

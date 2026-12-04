@@ -815,12 +815,26 @@ class KernelAccesses(ast.NodeTransformer):
         return ast.Call(ast.parse(self.dialect["pow"], mode="eval").body, [node.left, node.right], [])
 
     def element_type(self, node: ast.AST) -> dtypes.typeclass | None:
-        """The type of the array element ``node`` reads, through nested ternaries; ``None`` for anything else."""
+        """The type of the value ``node`` computes from array elements and registers, through nested ternaries and
+        arithmetic; ``None`` where the DSL's own literal rules decide it."""
         found = self.container(node)
         if found is not None:
             return found[1].dtype
+        if isinstance(node, ast.Name) and node.id in self.sdfg.arrays:
+            return self.sdfg.arrays[node.id].dtype
         if isinstance(node, ast.IfExp):
             return self.element_type(node.body) or self.element_type(node.orelse)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            return self.element_type(node.operand)
+        if isinstance(node, ast.BinOp):
+            left, right = self.element_type(node.left), self.element_type(node.right)
+            if left is not None and right is not None:
+                return dtypes.result_type_of(left, right)
+            typed, other = (left, node.right) if left is not None else (right, node.left)
+            # A float literal against an integer is the DSL's default float, which this cannot name
+            if typed is None or (typed not in dtypes.FLOAT_TYPES and is_float_literal(other)):
+                return None
+            return typed
         return None
 
     def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
@@ -836,11 +850,20 @@ class KernelAccesses(ast.NodeTransformer):
                     ast.parse(self.dialect["where"], mode="eval").body, [node.test, node.body, node.orelse], []
                 )
             return node
-        if isinstance(node.body, ast.Constant):
-            node.body = ast.parse(self.dialect.cast(ast.unparse(node.body), dtype), mode="eval").body
-        if isinstance(node.orelse, ast.Constant):
-            node.orelse = ast.parse(self.dialect.cast(ast.unparse(node.orelse), dtype), mode="eval").body
+        node.body, node.orelse = self.typed_arm(node.body, dtype), self.typed_arm(node.orelse, dtype)
         return node
+
+    def typed_arm(self, arm: ast.expr, dtype: dtypes.typeclass) -> ast.expr:
+        """``arm`` with its literals cast to ``dtype``, through the arms of a nested ternary (``(1e-12 if a >= 0 else
+        -1e-12) if |a| < 1e-12 else a``), whose literals would otherwise take the DSL's default float type."""
+        if isinstance(arm, ast.IfExp):
+            arm.body, arm.orelse = self.typed_arm(arm.body, dtype), self.typed_arm(arm.orelse, dtype)
+            return arm
+        if isinstance(arm, ast.Constant) or (
+            isinstance(arm, ast.UnaryOp) and isinstance(arm.op, ast.USub) and isinstance(arm.operand, ast.Constant)
+        ):
+            return ast.parse(self.dialect.cast(ast.unparse(arm), dtype), mode="eval").body
+        return arm
 
     def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
         found = self.container(node)
@@ -871,6 +894,13 @@ class KernelAccesses(ast.NodeTransformer):
         store = self.dialect.atomic_add if target in self.windows and self.windows[target][2] else self.dialect.store
         text = store(name, self.offset(node.targets[0], desc), ast.unparse(node.value), None)
         return ast.parse(text, mode="exec").body[0]
+
+
+def is_float_literal(node: ast.AST) -> bool:
+    """Whether ``node`` is a float number literal, signed or not."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        node = node.operand
+    return isinstance(node, ast.Constant) and isinstance(node.value, float)
 
 
 def per_lane(text: str, dialect: Dialect, widths: list[int]) -> str:

@@ -770,6 +770,49 @@ def test_a_value_the_next_iteration_tests_keeps_its_guard():
     assert np.array_equal(out.get(), np.argmin(d, axis=1))
 
 
+@dace.program
+def guarded_reciprocal(a: dace.float64[N], out: dace.float64[N]):
+    for i in dace.map[0:N]:
+        with dace.tasklet:
+            x << a[i]
+            y >> out[i]
+            y = 1.0 / ((1e-12 if 1.0 + x >= 0.0 else -1e-12) if abs(1.0 + x) < 1e-12 else 1.0 + x)
+
+
+def test_a_literal_ternary_against_a_computed_double_takes_its_type():
+    """srad: the literals of ``(1e-12 if d >= 0 else -1e-12) if |d| < 1e-12 else d`` are DSL floats (fp32), the other
+    arm a double, and a ternary with a dynamic condition takes one type. The literals take the double's type, exactly
+    (a cast of the fp32 constexpr would turn 1e-12 into 9.99999996e-13)."""
+    import cupy
+
+    a = np.array([0.5, -1.0, -1.0 + 1e-13, -1.0 - 1e-13, 2.0])
+    out = cupy.zeros(5)
+    sdfg = guarded_reciprocal.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg, tile_programs=True)
+    with triton_backend():
+        sdfg.compile()(a=cupy.asarray(a), out=out, N=5)
+    d = 1.0 + a
+    expected = 1.0 / np.where(np.abs(d) < 1e-12, np.where(d >= 0.0, 1e-12, -1e-12), d)
+    assert np.array_equal(out.get(), expected)
+
+
+def test_a_host_tasklet_casts_by_the_dace_type_name():
+    """srad: vectorization types a literal ITE arm of a host scalar as ``float64(1e-12)``, a name the host module
+    never bound."""
+    sdfg = dace.SDFG("host_cast")
+    sdfg.add_array("a", [1], dace.float64)
+    sdfg.add_array("b", [1], dace.float64)
+    state = sdfg.add_state()
+    tasklet = state.add_tasklet("cast", {"x"}, {"y"}, "y = ITE(x < 0.0, float64(1e-12), x)")
+    state.add_edge(state.add_read("a"), None, tasklet, "x", dace.Memlet("a[0]"))
+    state.add_edge(tasklet, "y", state.add_write("b"), None, dace.Memlet("b[0]"))
+    a, b = np.array([-3.0]), np.zeros(1)
+    with triton_backend():
+        sdfg.compile()(a=a, b=b)
+    assert b[0] == 1e-12
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -796,3 +839,5 @@ if __name__ == "__main__":
     test_a_value_one_branch_computes_first_is_written_unguarded()
     test_both_arms_writing_one_array_through_two_connectors_stay_ordered()
     test_a_value_the_next_iteration_tests_keeps_its_guard()
+    test_a_literal_ternary_against_a_computed_double_takes_its_type()
+    test_a_host_tasklet_casts_by_the_dace_type_name()
