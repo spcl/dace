@@ -16,6 +16,8 @@ from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
 from typing import NamedTuple
 
+import numpy as np
+
 from dace import SDFG, data, dtypes, subsets, symbolic
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.python import CUPY_STORAGES
@@ -370,6 +372,19 @@ class KernelEmitter(Emitter):
         )
         tree = accesses.visit(ast.parse(code))
         return ast.unparse(ast.fix_missing_locations(tree))
+
+    def constant(self, sdfg: SDFG, name: str, value: object) -> None:
+        if not isinstance(value, np.ndarray):
+            super().constant(sdfg, name, value)
+            return
+        # A kernel builds no array; the SDFG's constants include its parents', which the kernel need not read
+        texts = [n.code.as_string for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.Tasklet)]
+        texts += [e.data.condition.as_string for e in sdfg.all_interstate_edges(recursive=True)]
+        texts += [str(v) for e in sdfg.all_interstate_edges(recursive=True) for v in e.data.assignments.values()]
+        if any(name in used_names(text) for text in texts) or any(
+            n.data == name for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.AccessNode)
+        ):
+            raise CodegenError(f"Python backend: a tile kernel reads the constant array {name!r}")
 
     def allocate(self, name: str, desc: data.Data) -> None:
         if not is_register(desc):

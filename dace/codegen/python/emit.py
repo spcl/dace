@@ -413,11 +413,16 @@ class Emitter:
     def constants(self, sdfg: SDFG) -> None:
         """Bind the constants of ``sdfg``, which neither the caller passes nor a state writes."""
         for name, value in sdfg.constants.items():
-            if isinstance(value, np.ndarray):
-                self.line(f"{name} = np.asarray({value.tolist()!r}, np.{value.dtype.name})")
-            else:
-                # A NumPy scalar becomes a plain number, which a tile kernel can also take
-                self.line(f"{name} = {value.item() if isinstance(value, np.generic) else value!r}")
+            self.constant(sdfg, name, value)
+            # A constant holds its value already: no allocation may replace it
+            self.allocated.add(name)
+
+    def constant(self, sdfg: SDFG, name: str, value: object) -> None:
+        if isinstance(value, np.ndarray):
+            self.line(f"{name} = np.asarray({value.tolist()!r}, np.{value.dtype.name})")
+        else:
+            # A NumPy scalar becomes a plain number, which a tile kernel can also take
+            self.line(f"{name} = {value.item() if isinstance(value, np.generic) else value!r}")
 
     def plan_allocations(self, sdfg: SDFG) -> None:
         """Place every transient the function entry cannot allocate: ahead of the first block that uses it, in the

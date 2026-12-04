@@ -267,6 +267,39 @@ def test_a_loop_bound_from_a_host_scalar_loads_it_in_the_kernel():
 
 
 @dace.program
+def weighted_and_repeated(r: dace.float64[1], a: dace.float64[N], out: dace.float64[N], w: dace.int64[1, 2]):
+    w[:] = np.arange(2)[None, :] * 2
+    span = int(r[0])
+    for i in dace.map[0:N]:
+        acc = 0.0
+        for j in range(2 * span + 1):
+            acc = acc + a[i]
+        out[i] = acc
+
+
+def test_a_kernel_binds_no_array_constant_of_its_parent():
+    """qe_vexx_k has the array constant ``np.arange(2)[None, :]`` on the host: every kernel body with a nested SDFG
+    bound it by ``np.asarray``, which Triton refuses ("Unsupported function referenced")."""
+    import cupy
+
+    a = np.random.default_rng(7).random(10)
+    out, w = cupy.zeros(10), cupy.zeros((1, 2), np.int64)
+    sdfg = weighted_and_repeated.to_sdfg(simplify=True)
+    # The array the parse lifted out of ``np.arange(2)[None, :]`` is a constant, as the bench folds it
+    for name, (_, _, evaluate, _) in weighted_and_repeated.resolver.closure_arrays.items():
+        sdfg.arrays[name].transient = True
+        sdfg.add_constant(name, evaluate(), sdfg.arrays[name])
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg, tile_programs=True)
+
+    with triton_backend():
+        sdfg.compile()(r=cupy.asarray([1.5]), a=cupy.asarray(a), out=out, w=w, N=10)
+
+    assert np.allclose(out.get(), 3 * a)
+    assert np.array_equal(w.get(), [[0, 2]])
+
+
+@dace.program
 def row_sweeps(alpha: dace.float64, imgIn: dace.float64[W, H], imgOut: dace.float64[W, H]):
     """The row sweeps of Deriche's recursive filter: a forward and a backward one over every row."""
     k = (1.0 - np.exp(-alpha)) * (1.0 - np.exp(-alpha)) / (1.0 + 2.0 * alpha * np.exp(-alpha) - np.exp(2.0 * alpha))
@@ -1101,6 +1134,7 @@ if __name__ == "__main__":
     test_a_floor_of_a_value_calls_the_dialect_floor(False)
     test_a_floor_of_a_value_calls_the_dialect_floor(True)
     test_a_loop_bound_from_a_host_scalar_loads_it_in_the_kernel()
+    test_a_kernel_binds_no_array_constant_of_its_parent()
     test_a_symbolic_shift_in_a_kernel_is_the_shift_operator()
     test_a_four_dim_map_launches_a_grid_of_three_axes()
     test_a_double_scalar_reaches_a_kernel_in_double_precision()
