@@ -10,7 +10,7 @@ import pytest
 import dace
 from dace import symbolic
 from dace.codegen.exceptions import CodegenError
-from dace.codegen.python.emit import PRELUDE, generate
+from dace.codegen.python.emit import PRELUDE, expr, generate
 from dace.libraries.standard import Reduce
 from dace.sdfg.state import LoopRegion
 
@@ -539,6 +539,14 @@ def test_an_interstate_condition_calls_the_square_root_sympy_prints(n: int, expe
     assert out[0] == expected
 
 
+# Reproducer: a symbolic right shift reached host Python and Triton as an undefined function call.
+def test_a_symbolic_right_shift_reaches_python_as_an_operator():
+    source = expr(symbolic.pystr_to_symbolic("right_shift(N, 2)"))
+
+    assert eval(source, {"N": 33}) == 8
+    assert "right_shift" not in source
+
+
 if __name__ == "__main__":
     test_loops_maps_and_branches_compute_what_numpy_does()
     test_a_counted_loop_is_a_python_for_over_a_range()
@@ -551,6 +559,7 @@ if __name__ == "__main__":
     test_an_in_out_connector_of_a_nested_sdfg_binds_once()
     test_a_rebuild_of_equal_size_runs_the_new_code()
     test_a_cpp_tasklet_is_refused()
+    test_a_symbolic_right_shift_reaches_python_as_an_operator()
     test_a_symbol_only_the_step_of_a_library_input_names_is_an_argument()
     test_a_step_the_program_assigns_is_no_argument()
     test_positional_arguments_bind_in_the_order_of_the_program_signature()

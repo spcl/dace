@@ -85,6 +85,8 @@ BINARY_OPS = {
     "&": infix_op("&"),
     "|": infix_op("|"),
     "^": infix_op("^"),
+    ">>": infix_op(">>"),
+    "<<": infix_op("<<"),
     "min": call_op("std::min", "{f[minimum]}({a}, {b})", "m"),
     "max": call_op("std::max", "{f[maximum]}({a}, {b})", "M"),
     # ``PowerOperatorExpansion`` rewrites a literal integer exponent above 1 to multiplies upstream, so a ``**`` that

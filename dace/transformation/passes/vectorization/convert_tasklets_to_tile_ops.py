@@ -84,6 +84,8 @@ _SUPPORTED_BINOPS = {
     "&",
     "|",
     "^",
+    ">>",
+    "<<",
 }
 
 #: Binops in function-call form ``op(a, b)``, not infix. ``**`` keeps its own infix case below.
