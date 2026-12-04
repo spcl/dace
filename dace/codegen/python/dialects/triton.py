@@ -99,6 +99,8 @@ class Triton(Dialect):
     decorator = "@triton.jit"
     narrows_doubles = True
     pairs = True
+    # Only the first launch axis takes more than 65535 programs; the map dims share it
+    max_grid_axes = 1
     module = "tl"
 
     def define(self, name: str, kernel: KernelEmitter, arrays: list[str], symbols: list[str], grid: list[str]) -> str:

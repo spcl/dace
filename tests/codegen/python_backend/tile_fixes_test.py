@@ -1008,6 +1008,33 @@ def test_a_kernel_copy_of_an_array_to_itself_over_one_subset_moves_nothing():
     np.testing.assert_allclose(out.get(), 2 * a, rtol=1e-12)
 
 
+@dace.program
+def doubled_rows_of_four(a: dace.float64[N, 4]):
+    for i, j in dace.map[0:N, 0:4]:
+        a[i, j] = 2 * a[i, j]
+
+
+# Reproducer (cfd at M): a two-dim map of N x 4 launched N programs on the second axis, which CUDA limits to 65535:
+# "Triton Error [CUDA]: invalid argument"
+@pytest.mark.parametrize("tiled", [False, True])
+def test_a_map_over_more_than_65535_rows_shares_the_first_launch_axis(tiled: bool):
+    import cupy
+
+    rows = 70000
+    a = np.random.default_rng(8).random((rows, 4))
+    device = cupy.asarray(a)
+
+    sdfg = doubled_rows_of_four.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg, tile_programs=True)
+    if tiled:
+        VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+    with triton_backend():
+        sdfg.compile()(a=device, N=rows)
+
+    np.testing.assert_allclose(device.get(), 2 * a, rtol=1e-12)
+
+
 if __name__ == "__main__":
     test_a_lane_index_stored_into_a_narrower_result_is_cast_by_its_tile()
     test_a_map_whose_nested_body_stops_being_tileable_keeps_no_tile_main_mark()
@@ -1045,3 +1072,5 @@ if __name__ == "__main__":
     test_a_literal_a_conditional_write_takes_is_of_its_element_type()
     test_a_kernel_copies_a_global_slice_into_a_register_array_element_by_element()
     test_a_kernel_copy_of_an_array_to_itself_over_one_subset_moves_nothing()
+    test_a_map_over_more_than_65535_rows_shares_the_first_launch_axis(False)
+    test_a_map_over_more_than_65535_rows_shares_the_first_launch_axis(True)

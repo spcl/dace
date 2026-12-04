@@ -136,6 +136,8 @@ class Dialect:
     module = ""
     #: The functions spelled other than ``<module>.<name>``.
     functions: dict[str, str] = {}
+    #: The axes of a kernel launch; a map with more dims fuses the rest into the last axis.
+    max_grid_axes = MAX_GRID_AXES
     #: The indentation of the kernel body: one under the ``def``, more under a launch context.
     body_depth = 1
     #: Whether a double scalar argument arrives as a single-precision one (Triton types every Python float so).
@@ -416,10 +418,10 @@ class KernelEmitter(Emitter):
             else:
                 self.allocate(name, desc)
         params = list(entry.map.params)
-        # A launch has three axes: the outer map dims share the last one, the first of them fastest
-        fused = self.dialect.program_id(MAX_GRID_AXES - 1)
+        # A launch has a few axes: the outer map dims share the last one, the first of them fastest
+        fused = self.dialect.program_id(self.dialect.max_grid_axes - 1)
         for axis, (param, (begin, end, step)) in enumerate(zip(reversed(params), reversed(entry.map.range))):
-            if axis < MAX_GRID_AXES - 1 or len(params) <= MAX_GRID_AXES:
+            if axis < self.dialect.max_grid_axes - 1 or len(params) <= self.dialect.max_grid_axes:
                 self.line(f"{param} = {expr(begin)} + {self.dialect.program_id(axis)} * {expr(step)}")
             elif axis < len(params) - 1:
                 self.line(f"{param} = {expr(begin)} + ({fused} % {tiles(begin, end, step)}) * {expr(step)}")
