@@ -2,7 +2,7 @@
 """HIP as a dialect of the CUDA libraries.
 
 The GPU library expansions are written against the CUDA libraries, which their HIP counterparts mirror name for name,
-so a HIP expansion is the CUDA expansion with its code renamed through a table such as ``FFT``, applied in order.
+so a HIP expansion is the CUDA expansion with its code renamed through a table such as ``BLAS`` or ``FFT``, applied in order.
 """
 
 import ctypes.util
@@ -14,6 +14,28 @@ import shutil
 
 from dace import nodes
 from dace.transformation.transformation import ExpandTransformation
+
+#: Runtime and data-type names every library shares.
+RUNTIME = (
+    ("make_cuDoubleComplex", "make_hipDoubleComplex"),
+    ("make_cuComplex", "make_hipFloatComplex"),
+    ("cuDoubleComplex", "hipDoubleComplex"),
+    ("cuComplex", "hipComplex"),
+    ("CUDA_R_", "HIP_R_"),
+    ("CUDA_C_", "HIP_C_"),
+    ("cudaMalloc", "hipMalloc"),
+    ("cudaMemcpy", "hipMemcpy"),
+    ("cudaMemset", "hipMemset"),
+    ("cudaFree", "hipFree"),
+)
+
+#: cuBLAS to hipBLAS. hipBLAS has no tensor-op algorithm; its default picks one where the device has it.
+BLAS = (
+    ("CUBLAS_GEMM_DEFAULT_TENSOR_OP", "HIPBLAS_GEMM_DEFAULT"),
+    ("Cublas", "Hipblas"),
+    ("cublas", "hipblas"),
+    ("CUBLAS_", "HIPBLAS_"),
+) + RUNTIME
 
 #: cuFFT to hipFFT: a prefix swap, except the inverse direction.
 FFT = (

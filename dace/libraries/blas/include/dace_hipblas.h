@@ -1,11 +1,14 @@
-// Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 #pragma once
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>  // for __float2half
-#include <hip/amd_detail/amd_hip_complex.h> // for hip*Complex
-
-#include <rocblas.h>
+#define HIPBLAS_V2  // hipComplex / hipDoubleComplex
+#if __has_include(<hipblas/hipblas.h>)
+#include <hipblas/hipblas.h>
+#else
+#include <hipblas.h>
+#endif
 
 #include <cstddef>    // size_t
 #include <stdexcept>  // std::runtime_error
@@ -16,24 +19,24 @@ namespace dace {
 
 namespace blas {
 
-static void CheckRocblasError(rocblas_status const& status) {
-  if (status != rocblas_status_success) {
-    throw std::runtime_error("rocBLAS failed with error code: " +
+static void CheckHipblasError(hipblasStatus_t const& status) {
+  if (status != HIPBLAS_STATUS_SUCCESS) {
+    throw std::runtime_error("hipBLAS failed with error code: " +
                              std::to_string(status));
   }
 }
 
-static rocblas_handle CreateRocblasHandle() {
-  rocblas_handle handle;
-  CheckRocblasError(rocblas_create_handle(&handle));
+static hipblasHandle_t CreateHipblasHandle() {
+  hipblasHandle_t handle;
+  CheckHipblasError(hipblasCreate(&handle));
   return handle;
 }
 
 /**
- * Class for ROCBLAS constants. Contains preallocated values for zero, one,
+ * Class for HIPBLAS constants. Contains preallocated values for zero, one,
  * custom alpha and custom beta values.
  **/
-class _RocblasConstants {
+class _HipblasConstants {
  public:
   __half const* HalfZero() const { return (__half*)zero_; }
   float const* FloatZero() const { return (float*)zero_; }
@@ -64,58 +67,58 @@ class _RocblasConstants {
     return (hipDoubleComplex*)custom_beta_;
   }
 
-  _RocblasConstants() {
+  _HipblasConstants() {
     // Allocate constant zero with the largest used size
-    (void)hipMalloc(&zero_, sizeof(hipDoubleComplex) * 1);
-    (void)hipMemset(zero_, 0, sizeof(hipDoubleComplex) * 1);
+    hipMalloc(&zero_, sizeof(hipDoubleComplex) * 1);
+    hipMemset(zero_, 0, sizeof(hipDoubleComplex) * 1);
 
     // Allocate constant one
-    (void)hipMalloc(&half_pone_, sizeof(__half) * 1);
+    hipMalloc(&half_pone_, sizeof(__half) * 1);
     __half half_pone = __float2half(1.0f);
-    (void)hipMemcpy(half_pone_, &half_pone, sizeof(__half) * 1,
+    hipMemcpy(half_pone_, &half_pone, sizeof(__half) * 1,
                hipMemcpyHostToDevice);
-    (void)hipMalloc(&float_pone_, sizeof(float) * 1);
+    hipMalloc(&float_pone_, sizeof(float) * 1);
     float float_pone = 1.0f;
-    (void)hipMemcpy(float_pone_, &float_pone, sizeof(float) * 1,
+    hipMemcpy(float_pone_, &float_pone, sizeof(float) * 1,
                hipMemcpyHostToDevice);
-    (void)hipMalloc(&double_pone_, sizeof(double) * 1);
+    hipMalloc(&double_pone_, sizeof(double) * 1);
     double double_pone = 1.0;
-    (void)hipMemcpy(double_pone_, &double_pone, sizeof(double) * 1,
+    hipMemcpy(double_pone_, &double_pone, sizeof(double) * 1,
                hipMemcpyHostToDevice);
-    (void)hipMalloc(&complex64_pone_, sizeof(hipComplex) * 1);
+    hipMalloc(&complex64_pone_, sizeof(hipComplex) * 1);
     hipComplex complex64_pone = make_hipFloatComplex(1.0f, 0.0f);
-    (void)hipMemcpy(complex64_pone_, &complex64_pone, sizeof(hipComplex) * 1,
+    hipMemcpy(complex64_pone_, &complex64_pone, sizeof(hipComplex) * 1,
                hipMemcpyHostToDevice);
-    (void)hipMalloc(&complex128_pone_, sizeof(hipDoubleComplex) * 1);
+    hipMalloc(&complex128_pone_, sizeof(hipDoubleComplex) * 1);
     hipDoubleComplex complex128_pone = make_hipDoubleComplex(1.0, 0.0);
-    (void)hipMemcpy(complex128_pone_, &complex128_pone, sizeof(hipDoubleComplex) * 1,
+    hipMemcpy(complex128_pone_, &complex128_pone, sizeof(hipDoubleComplex) * 1,
                hipMemcpyHostToDevice);
 
     // Allocate custom factors and default to zero
-    (void)hipMalloc(&custom_alpha_, sizeof(hipDoubleComplex) * 1);
-    (void)hipMemset(custom_alpha_, 0, sizeof(hipDoubleComplex) * 1);
-    (void)hipMalloc(&custom_beta_, sizeof(hipDoubleComplex) * 1);
-    (void)hipMemset(custom_beta_, 0, sizeof(hipDoubleComplex) * 1);
+    hipMalloc(&custom_alpha_, sizeof(hipDoubleComplex) * 1);
+    hipMemset(custom_alpha_, 0, sizeof(hipDoubleComplex) * 1);
+    hipMalloc(&custom_beta_, sizeof(hipDoubleComplex) * 1);
+    hipMemset(custom_beta_, 0, sizeof(hipDoubleComplex) * 1);
   }
 
-  _RocblasConstants(_RocblasConstants const&) = delete;
+  _HipblasConstants(_HipblasConstants const&) = delete;
 
-  ~_RocblasConstants() {
-    (void)hipFree(zero_);
-    (void)hipFree(half_pone_);
-    (void)hipFree(float_pone_);
-    (void)hipFree(double_pone_);
-    (void)hipFree(complex64_pone_);
-    (void)hipFree(complex128_pone_);
-    (void)hipFree(custom_alpha_);
-    (void)hipFree(custom_beta_);
+  ~_HipblasConstants() {
+    hipFree(zero_);
+    hipFree(half_pone_);
+    hipFree(float_pone_);
+    hipFree(double_pone_);
+    hipFree(complex64_pone_);
+    hipFree(complex128_pone_);
+    hipFree(custom_alpha_);
+    hipFree(custom_beta_);
   }
 
-  _RocblasConstants& operator=(_RocblasConstants const&) = delete;
+  _HipblasConstants& operator=(_HipblasConstants const&) = delete;
 
-  void CheckError(rocblas_status const& status) {
-    if (status != rocblas_status_success) {
-      throw std::runtime_error("rocBLAS failed with error code: " +
+  void CheckError(hipblasStatus_t const& status) {
+    if (status != HIPBLAS_STATUS_SUCCESS) {
+      throw std::runtime_error("hipBLAS failed with error code: " +
                                std::to_string(status));
     }
   }
@@ -131,41 +134,41 @@ class _RocblasConstants {
 };
 
 /**
- * ROCBLAS wrapper class for DaCe. Once constructed, the class can be used to
- * get or create the ROCBLAS library handle (rocblas_handle), or get pre-allocated
- * constants (see ``_RocblasConstants`` class) for ROCBLAS calls. One per process,
+ * HIPBLAS wrapper class for DaCe. Once constructed, the class can be used to
+ * get or create the HIPBLAS library handle (hipblasHandle_t), or get pre-allocated
+ * constants (see ``_HipblasConstants`` class) for HIPBLAS calls. One per process,
  * like the GPU itself.
- * The class is constructed when the ROCBLAS DaCe library is used.
+ * The class is constructed when the HIPBLAS DaCe library is used.
  **/
-class RocblasHandle {
+class HipblasHandle {
  public:
-  RocblasHandle() = default;
-  RocblasHandle(RocblasHandle const&) = delete;
+  HipblasHandle() = default;
+  HipblasHandle(HipblasHandle const&) = delete;
 
-  rocblas_handle& Get() {
+  hipblasHandle_t& Get() {
     if (!handle_) {
-      auto handle = CreateRocblasHandle();
-      rocblas_set_pointer_mode(handle, rocblas_pointer_mode_device);
+      auto handle = CreateHipblasHandle();
+      hipblasSetPointerMode(handle, HIPBLAS_POINTER_MODE_DEVICE);
       handle_ = handle;
     }
     return *handle_;
   }
 
-  _RocblasConstants& Constants() {
+  _HipblasConstants& Constants() {
     if (!constants_) constants_.emplace();
     return *constants_;
   }
 
   // A destructor that throws terminates the process. Teardown failures have nowhere left to go, so
   // they are dropped rather than turned into a crash that hides whatever the program computed.
-  ~RocblasHandle() {
-    if (handle_) CheckRocblasError(rocblas_destroy_handle(*handle_));
+  ~HipblasHandle() {
+    if (handle_) CheckHipblasError(hipblasDestroy(*handle_));
   }
 
-  RocblasHandle& operator=(RocblasHandle const&) = delete;
+  HipblasHandle& operator=(HipblasHandle const&) = delete;
 
-  std::optional<rocblas_handle> handle_;
-  std::optional<_RocblasConstants> constants_;
+  std::optional<hipblasHandle_t> handle_;
+  std::optional<_HipblasConstants> constants_;
 };
 
 }  // namespace blas
