@@ -366,7 +366,14 @@ class DaceNodeBackwardImplementations:
             Required gradient: dx (∂L/∂x)
             Generated code: ``dx_gradient = dy_gradient * (2*x + 2)``
         """
-        output_exprs, indexed_objects_map = ad_utils.code_to_exprs(code_str, tasklet, sdfg.symbols)
+        connector_dtypes = {
+            edge.dst_conn: sdfg.arrays[edge.data.data].dtype
+            for edge in forward_state.in_edges(tasklet)
+            if edge.dst_conn and edge.data.data and edge.data.data in sdfg.arrays
+        }
+        output_exprs, indexed_objects_map = ad_utils.code_to_exprs(
+            code_str, tasklet, sdfg.symbols, connector_dtypes=connector_dtypes
+        )
 
         # for each output that an input is used in, there will be an entry for the expression of the
         # grad in this list in the final code snippet. When we generate the final code for the
@@ -432,14 +439,14 @@ class DaceNodeBackwardImplementations:
                 # symbolically differentiate the output w.r.t inp
                 diff_expr = output_expr.diff(inp_expr)
 
+                if diff_expr.atoms(sp.Derivative):
+                    # the final result contains a call to sp.Derivative
+                    raise AutoDiffException(f"Unable to symbolically differentiate expression: {diff_expr}")
+
                 # do common subexpression elimination
                 sub_expressions, diff_expr = sp.cse(diff_expr, symbols=symbol_generator)
 
                 diff_expr = diff_expr[0]
-
-                if diff_expr.atoms(sp.Derivative):
-                    # the final result contains a call to sp.Derivative
-                    raise AutoDiffException(f"Unable to symbolically differentiate expression: {diff_expr.expr}")
 
                 if output_conn not in result.given_grad_names:
                     # pick a name for the input gradient
