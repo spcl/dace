@@ -164,6 +164,7 @@ class CanonStats:
         self.settled: list[tuple[str, str, str, str]] = []
         self.remaining: list[tuple[str, str]] = []
         self.stage = ("", "")
+        self.stage_started = 0.0
         self.depth: Counter = Counter()
         self.seen: set[int] = set()
         # Keeps every snapshot loop alive, so an ``id`` never names two loops.
@@ -190,9 +191,11 @@ class CanonStats:
 
     def stage_start(self, label: str, unit: Any) -> None:
         self.stage = (label, type(unit).__name__)
+        self.stage_started = time.perf_counter()
 
     def stage_done(self, sdfg: Any) -> None:
         """Attribute the loops gone since the last snapshot to the stage that just ran."""
+        self.seconds[f"stage:{self.stage[0]}"] += time.perf_counter() - self.stage_started
         now = loops_of(sdfg)
         unit = self.stage[1]
         for key, loop in self.loops.items():
@@ -225,6 +228,11 @@ class CanonStats:
             "seconds": round(self.seconds["total"], 6),
             "z3_seconds": round(self.seconds["z3"], 6),
             "isl_seconds": round(self.seconds["isl"], 6),
+            "stage_seconds": {
+                key.removeprefix("stage:"): round(value, 6)
+                for key, value in sorted(self.seconds.items())
+                if key.startswith("stage:")
+            },
             "loops_in": self.loops_in,
             "outcomes": dict(sorted(outcomes.items())),
             "classes": dict(sorted(classes.items())),
