@@ -35,6 +35,7 @@ from dace.sdfg.validation import validate_declared_symbols
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.scopes import AccessInstances, AllocationScopes, CodegenAnalysisPipeline
 from dace.transformation.passes.canonicalize import supply_num_threads
+from dace.transformation.passes.persistent_transients import reassigned_symbols
 
 #: Scalar constants of these types are written as ``constexpr float``: their vendor types have no constexpr
 #: constructor.
@@ -1014,6 +1015,8 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
 
         # Symbols-and-constants stays here: it is memoized on this code generator, not on the SDFG.
         fsyms = {sdfg.cfg_id: self.symbols_and_constants(sdfg) for sdfg in top_sdfg.all_sdfgs_recursive()}
+        # Free is not constant: a size symbol the tree also assigns changes between the hoist point and the use
+        reassigned = {sdfg.cfg_id: reassigned_symbols(sdfg) for sdfg in top_sdfg.all_sdfgs_recursive()}
 
         for sdfg, name, desc in top_sdfg.arrays_recursive(include_nested_data=True):
             if isinstance(desc, data.DistributedDescriptor):
@@ -1176,10 +1179,12 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                     and not utils.is_nonfree_sym_dependent(
                         first_node_instance, desc, first_state_instance, fsyms[sdfg.cfg_id]
                     )
+                    and not {str(s) for s in desc.free_symbols} & reassigned[sdfg.cfg_id]
                 ):
                     # Placing it at the one state that uses it re-allocates the buffer on every iteration of
                     # the enclosing loop; the SDFG entry dominates that state, so one buffer serves them all.
-                    # Only the PLACEMENT moves -- ``desc.lifetime`` stays Scope.
+                    # Only the PLACEMENT moves -- ``desc.lifetime`` stays Scope. A size the tree assigns stays
+                    # at the use: at the entry it would keep its first value (QE cegterg's growing subspace).
                     alloc_scope = sdfg
                     alloc_state = curstate
                 else:
@@ -1630,6 +1635,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         self._initcode.getvalue(),
                         self._exitcode.getvalue(),
                         has_state=bool(self.statestruct),
+                        has_context=any(field.endswith(" *gpu_context;") for field in self.statestruct),
                     )
             else:
                 if params:
