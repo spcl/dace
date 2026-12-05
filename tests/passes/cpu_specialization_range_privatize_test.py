@@ -892,6 +892,43 @@ int main() {
     assert run.stdout.strip() == "2"
 
 
+def test_an_index_a_sequential_loop_computes_per_iteration_is_range_privatized():
+    """ls3df_fragment_patch_density's flat index: computed in the sequential map around the write, not in the
+    parallel map's own scope. Refused, every thread held an array-section copy of all of ``out``."""
+    sdfg = dace.SDFG("rp_window")
+    sdfg.add_array("off", [N], dace.int64)
+    sdfg.add_array("out", [M], dace.float64)
+    sdfg.add_scalar("flat", dace.int64, transient=True)
+    state = sdfg.add_state()
+    outer_entry, outer_exit = state.add_map("window", {"i": "0:N"}, schedule=dace.ScheduleType.CPU_Multicore)
+    inner_entry, inner_exit = state.add_map("cell", {"z": "0:K"}, schedule=dace.ScheduleType.Sequential)
+    index = state.add_tasklet("index", {"o"}, {"f"}, "f = o + z")
+    flat = state.add_access("flat")
+    body = dace.SDFG("body")
+    body.add_scalar("fi", dace.int64)
+    body.add_array("acc", [M], dace.float64)
+    head, write = body.add_state("head", is_start_block=True), body.add_state("write")
+    body.add_edge(head, write, dace.InterstateEdge(assignments={"a": "fi"}))
+    one = write.add_tasklet("one", {}, {"v"}, "v = 1.0")
+    write.add_edge(one, "v", write.add_access("acc"), None, dace.Memlet("acc[a]", wcr="lambda x, y: x + y"))
+    nest = state.add_nested_sdfg(body, {"fi"}, {"acc"}, symbol_mapping={"M": "M"})
+    state.add_memlet_path(
+        state.add_access("off"), outer_entry, inner_entry, index, dst_conn="o", memlet=dace.Memlet("off[i]")
+    )
+    state.add_edge(index, "f", flat, None, dace.Memlet("flat[0]"))
+    state.add_edge(flat, None, nest, "fi", dace.Memlet("flat[0]"))
+    state.add_memlet_path(
+        nest,
+        inner_exit,
+        outer_exit,
+        state.add_access("out"),
+        src_conn="acc",
+        memlet=dace.Memlet("out[0:M]", wcr="lambda x, y: x + y", dynamic=True),
+    )
+    sdfg.validate()
+    assert "out" in range_private_accumulators(state, outer_entry)
+
+
 if __name__ == "__main__":
     for p, m in [("sorted", MV), ("random", MV), ("reversed", MV), ("equal", MV), ("extremes", MV), ("random", 100003)]:
         test_float_sum_matches_add_at(p, m)
@@ -932,3 +969,4 @@ if __name__ == "__main__":
     test_a_cached_order_restarts_when_nested_execution_serializes_the_team()
     test_an_index_the_loop_rewrites_is_inspected_every_execution()
     test_an_order_too_large_for_the_memory_updates_atomically()
+    test_an_index_a_sequential_loop_computes_per_iteration_is_range_privatized()
