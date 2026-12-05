@@ -3,6 +3,7 @@
 
 #include <map>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -35,7 +36,7 @@ class PlanCache {
   PlanCache& operator=(PlanCache const&) = delete;
 
   ~PlanCache() {
-    for (auto& entry : plans_) destroy_(entry.second);
+    for (std::pair<const std::vector<long long>, Plan>& entry : plans_) destroy_(entry.second);
   }
 
   // The plan for `key`, made by `make()` on first use. `destroy` is taken here, not at construction, so a program
@@ -44,7 +45,7 @@ class PlanCache {
   Plan Get(std::vector<long long> const& key, Destroy destroy, Make make) {
     std::lock_guard<std::mutex> lock(mutex_);
     destroy_ = destroy;
-    auto found = plans_.find(key);
+    typename std::map<std::vector<long long>, Plan>::iterator found = plans_.find(key);
     if (found != plans_.end()) return found->second;
     Plan plan = make();
     plans_.emplace(key, plan);
@@ -56,6 +57,19 @@ class PlanCache {
   Destroy destroy_ = nullptr;
   std::map<std::vector<long long>, Plan> plans_;
 };
+
+namespace {
+
+// A unit without program state (DaCe's CPF) keeps its plans here. Internal linkage: a function-template static with
+// external linkage is one object per process, shared by every loaded program, and two programs may bind the same
+// planner symbols to different libraries (FFTW3, or MKL's FFTW3 interface once MKL is loaded).
+template <typename Plan>
+PlanCache<Plan>& Plans() {
+  static PlanCache<Plan> cache;
+  return cache;
+}
+
+}  // namespace
 
 }  // namespace fft
 

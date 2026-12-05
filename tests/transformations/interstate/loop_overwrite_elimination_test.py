@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests loop overwrite elimination transformations."""
 
 from copy import deepcopy
@@ -326,7 +326,8 @@ def test_overwrite_elimination_tmp2():
         tmp = dace.ndarray(shape=(2,), dtype=dace.float32)
         for i in range(10):
             tmp[1] = B[i]
-            A[0] = tmp[0]
+            # Reads tmp[1] too: dead dataflow elimination drops an unread tmp[1] write before the transformation runs
+            A[0] = tmp[0] + tmp[1]
 
     _test_for_unchanged_behavior(tester, 1, 0)
 

@@ -36,7 +36,7 @@ def run(program, implementation: str, gpu: bool = False, **arguments):
     sdfg.name = f"{sdfg.name}_{implementation}"
     if gpu:
         sdfg.apply_gpu_transformations()
-    for node, _ in sdfg.all_nodes_recursive():
+    for node, parent in sdfg.all_nodes_recursive():
         if isinstance(node, (FFT, IFFT)):
             node.implementation = implementation
     with warnings.catch_warnings():
@@ -138,7 +138,7 @@ def test_the_real_input_family_keeps_half_the_spectrum_on_the_gpu(vendor):
 
 def test_a_real_transform_outputs_the_halved_shape_and_real_type():
     sdfg = rfft_of_rows.to_sdfg(simplify=False)
-    node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, FFT))
+    node = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, FFT))
     assert node.half_spectrum
     assert node.axes == [1]
     inverse = irfft_to_an_odd_length.to_sdfg(simplify=False)
@@ -322,7 +322,7 @@ def test_a_typed_extent_is_not_resized_to_itself():
         return np.fft.fft(x)
 
     sdfg = typed_extent.to_sdfg(simplify=True)
-    assert not any(isinstance(node, nodes.MapEntry) for node, _ in sdfg.all_nodes_recursive())
+    assert not any(isinstance(node, nodes.MapEntry) for node, parent in sdfg.all_nodes_recursive())
 
 
 def test_a_one_point_axis_is_a_scaled_copy():

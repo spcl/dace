@@ -10,12 +10,14 @@ import warnings
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
-from dace import SDFG, Memlet, SDFGState, data, dtypes, library, nodes, properties, symbolic
+from dace import SDFG, Memlet, SDFGState, cpf_lowering, data, dtypes, library, nodes, properties, subsets, symbolic
 from dace import transformation as xf
 from dace.codegen.common import sym2cpp
 from dace.frontend.python.replacements.utils import normalize_axes
 from dace.libraries import hip_dialect
 from dace.libraries.fft import environments as env
+from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import call_scratch_lifetime, cpu_transfer_parallelizes, scratch_storage
 from dace.sdfg import utils as sdutil
 
 
@@ -94,8 +96,8 @@ def pure_sdfg(node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG
 
 
 def declare_factor_symbols(sdfg: SDFG, node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG) -> None:
-    # Declare what the factor names, typed as where the node sits -- a symbol in scope there, or the scalar container
-    # the factor reads -- rather than as inference's default integer
+    """Declares in ``sdfg`` what the factor of ``node`` names, typed as where the node sits -- a symbol in scope there,
+    or the scalar container the factor reads -- rather than as inference's default integer."""
     names = sorted(str(s) for s in symbolic.pystr_to_symbolic(node.factor).free_symbols)
     if any(name not in sdfg.symbols for name in names):
         defined = parent_state.symbols_defined_at(node)
@@ -135,6 +137,14 @@ COMPLEX_TYPES = (dtypes.complex64, dtypes.complex128)
 
 #: The most axes one cuFFT / hipFFT plan transforms.
 MAX_GPU_FFT_RANK = 3
+
+#: Points of one execute per FFTW thread: a smaller transform runs on fewer threads, a 2048-point one on one, since the
+#: threads' wake-up and synchronization outweigh the work (FFTW's manual: threads pay off for large transforms only).
+FFT_POINTS_PER_THREAD = 16384
+
+#: Plans one FFTW call site of a C unit keeps; a call whose key finds none and no free slot plans, runs and destroys
+#: its own plan.
+FFTW_C_PLANS_PER_CALL = 16
 
 
 class FFTTransform(NamedTuple):
@@ -226,12 +236,15 @@ def vendor_fft_sdfg(
     sdfg.add_array(
         "_out", outdesc.shape, outdesc.dtype, storage=outdesc.storage, strides=outdesc.strides, offset=outdesc.offset
     )
-    # Explicit on the GPU: the maps sit at host level next to a host-side library call.
-    schedule = (
-        dtypes.ScheduleType.GPU_Device
-        if outdesc.storage == dtypes.StorageType.GPU_Global
-        else dtypes.ScheduleType.Default
-    )
+    # Explicit on the GPU: the maps sit at host level next to a host-side library call. On the CPU the expansion runs
+    # after the parallel axes were decided, so its maps decide as a CPU transfer does: their own OpenMP region unless
+    # small or re-entered by a parallel map or a long loop (QE vexx's normalize after the batched inverse FFT).
+    if outdesc.storage == dtypes.StorageType.GPU_Global:
+        schedule = dtypes.ScheduleType.GPU_Device
+    elif cpu_transfer_parallelizes(node, parent_state, outdesc.total_size):
+        schedule = dtypes.ScheduleType.CPU_Multicore
+    else:
+        schedule = dtypes.ScheduleType.Sequential
     # Divide in floating point: ``1/N`` over an integer extent symbol is C integer division.
     scale = (
         ""
@@ -248,7 +261,9 @@ def vendor_fft_sdfg(
 
     source, state = "_inp", None
     if stage:
-        sdfg.add_transient("__staged", staged.shape, staged.dtype, storage=staged.storage, strides=staged.strides)
+        lifetime = call_scratch_lifetime(node, parent_state, parent_sdfg, *staged.shape)
+        storage = scratch_storage(staged.storage, lifetime)
+        sdfg.add_transient("__staged", staged.shape, staged.dtype, storage, strides=staged.strides, lifetime=lifetime)
         # The cast names the type: ``decltype(o)`` would be a reference to the target element.
         state = elementwise(
             None, "stage", "_inp", "__staged", indesc.shape, f"o = dace.{read_type.to_string()}(i){scale}"
@@ -268,6 +283,9 @@ def dense_block_order(
 ) -> tuple[list[int], list[symbolic.SymbolicType]] | None:
     """An order of ``axes``, slowest first, in which every descriptor lays them out as one dense block.
 
+    Compared through :func:`~dace.symbolic.relax_ipow`, since canonicalization respells a packed stride ``N**2`` as
+    ``ipow(N, 2)``.
+
     :param descs: The descriptors, all sharing the order (a plan maps one logical axis on both sides).
     :param axes: The axes.
     :return: The order and each descriptor's element stride, or ``None``.
@@ -279,7 +297,7 @@ def dense_block_order(
         for desc in descs:
             step = span = desc.strides[order[-1]]
             for axis in reversed(order):
-                if symbolic.equal(desc.strides[axis], span) is not True:
+                if symbolic.equal(symbolic.relax_ipow(desc.strides[axis]), symbolic.relax_ipow(span)) is not True:
                     break
                 span = span * desc.shape[axis]
             else:
@@ -289,6 +307,12 @@ def dense_block_order(
         if len(steps) == len(descs):
             return list(order), steps
     return None
+
+
+def plan_cache(plan_type: str, field: str) -> str:
+    """The plan cache the code calls: the program state's ``field``, or a per-unit static cache in a CPF unit, which
+    has no program state."""
+    return f"dace::fft::Plans<{plan_type}>()" if cpf_lowering.standalone() else f"__state->{field}"
 
 
 def fftw3_call(transform: FFTTransform, threaded: bool | None = None) -> nodes.Tasklet | None:
@@ -353,10 +377,18 @@ def fftw3_call(transform: FFTTransform, threaded: bool | None = None) -> nodes.T
         else ""
     )
     threaded = fftw3.threaded(transform.double) if threaded is None else threaded
-    # A threaded FFTW plans for the program's OpenMP team, or for one thread inside a parallel region. Only a new
-    # plan, under the cache's lock, initializes the threads, which FFTW allows repeatedly.
+    # A threaded FFTW plans for as much of the program's OpenMP team as its size pays for, or for one thread inside a
+    # parallel region. Only a new plan, under the cache's lock, initializes the threads, which FFTW allows repeatedly.
     team = f"{prefix}_init_threads();\n{pin}{prefix}_plan_with_nthreads(__threads);" if threaded else ""
-    threads = "omp_in_parallel() ? 1 : omp_get_max_threads()" if threaded else "1"
+    # One execute's points: the transformed extents times the planned batch
+    points = " * ".join(f"(long long)({entry[0]})" for entry in dims + howmany) or "1"
+    share = f"({points}) / {FFT_POINTS_PER_THREAD}"
+    threads = (
+        f"omp_in_parallel() ? 1 : (int)({share} < 1 ? 1 : ({share} < omp_get_max_threads() ? {share} "
+        ": omp_get_max_threads()))"
+        if threaded
+        else "1"
+    )
     # The cache is shared by every transform of this precision, so the key names the transform kind too.
     kind_key = (
         f"{['dft', 'dft_r2c', 'dft_c2r'].index(kind)}, {int(transform.inverse)}, {int(bool(looped))}, {len(dims)}"
@@ -364,22 +396,82 @@ def fftw3_call(transform: FFTTransform, threaded: bool | None = None) -> nodes.T
     key = ", ".join([kind_key] + [value for entry in dims + howmany for value in entry])
     # An empty transform is numpy's empty result, and the planners return no plan for it
     empty = " || ".join(f"({sym2cpp(n)}) == 0" for n in (*transform.lengths, *(src.shape[d] for d in batch)))
-    code = f"""
+    plan = (
+        f"{prefix}_plan_guru64_{kind}({len(dims)}, __dims, {len(howmany)}, {'__howmany' if howmany else 'NULL'}, "
+        f"({in_t} *)__in, ({out_t} *)__out, {sign}{flags})"
+    )
+    execute = f"{loop_open}{prefix}_execute_{kind}(__plan, ({in_t} *)__in{in_offset}, ({out_t} *)__out{out_offset});"
+    if cpf_lowering.standalone_c():
+        # C has no templated plan cache: each call site keeps a table of its plans, kind, sign, rank and flags fixed
+        # by the site, the rest the key. Lookup and planning share one lock, since FFTW's planner is not thread-safe;
+        # the new-array execute runs outside it. A cached plan lives until the process ends, so no thread destroys a
+        # plan another executes; past the table's slots, a call destroys the plan it made.
+        threads_c = (
+            f"static int __threads_ready = 0;\n"
+            f"        if (!__threads_ready) __threads_ready = {prefix}_init_threads();\n"
+            f"        {prefix}_plan_with_nthreads(__threads);\n        "
+            if threaded
+            else ""
+        )
+        # A plan runs on new arrays of its planned alignment only, unless planned FFTW_UNALIGNED
+        aligned = (
+            "0, 0"
+            if looped
+            else f"(long long){prefix}_alignment_of(({real_t} *)__in), (long long){prefix}_alignment_of(({real_t} *)__out)"
+        )
+        key_c = f"{key}, (long long)((const void *)__in == (const void *)__out), (long long)__threads, {aligned}"
+        code = f"""
     if (!({empty})) {{
     {iodims("__dims", dims)}
     {iodims("__howmany", howmany)}
     const int __threads = {threads};
-    {prefix}_plan __plan = __state->{prefix}_plans.Get(
+    const long long __key[] = {{{key_c}}};
+    static struct {{ long long key[sizeof __key / sizeof __key[0]]; {prefix}_plan plan; }} __plans[{FFTW_C_PLANS_PER_CALL}];
+    static int __planned = 0;
+    {prefix}_plan __plan = NULL;
+    int __cached = 0;
+    #pragma omp critical(dace_fftw_planner)
+    {{
+        for (int __p = 0; __p < __planned && !__cached; ++__p) {{
+            if (memcmp(__plans[__p].key, __key, sizeof __key) == 0) {{
+                __plan = __plans[__p].plan;
+                __cached = 1;
+            }}
+        }}
+        if (!__cached) {{
+        {threads_c}__plan = {plan};
+        if (__plan && __planned < {FFTW_C_PLANS_PER_CALL}) {{
+            memcpy(__plans[__planned].key, __key, sizeof __key);
+            __plans[__planned++].plan = __plan;
+            __cached = 1;
+        }}
+        }}
+    }}
+    if (!__plan)
+        throw std::runtime_error("FFTW returned no plan for this transform layout");
+    {execute}
+    if (!__cached) {{
+        #pragma omp critical(dace_fftw_planner)
+        {prefix}_destroy_plan(__plan);
+    }}
+    }}
+    """
+    else:
+        code = f"""
+    if (!({empty})) {{
+    {iodims("__dims", dims)}
+    {iodims("__howmany", howmany)}
+    const int __threads = {threads};
+    {prefix}_plan __plan = {plan_cache(f"{prefix}_plan", f"{prefix}_plans")}.Get(
         {{{key}, (long long)((const void *)__in == (const void *)__out), (long long)__threads, {alignment}}},
         {prefix}_destroy_plan, [&] {{
             {team}
-            {prefix}_plan __made = {prefix}_plan_guru64_{kind}({len(dims)}, __dims, {len(howmany)},
-                {"__howmany" if howmany else "NULL"}, ({in_t} *)__in, ({out_t} *)__out, {sign}{flags});
+            {prefix}_plan __made = {plan};
             if (!__made)
                 throw std::runtime_error("FFTW returned no plan for this transform layout");
             return __made;
         }});
-    {loop_open}{prefix}_execute_{kind}(__plan, ({in_t} *)__in{in_offset}, ({out_t} *)__out{out_offset});
+    {execute}
     }}
     """
     return nodes.Tasklet(
@@ -490,7 +582,7 @@ def cufft_call(transform: FFTTransform) -> nodes.Tasklet | None:
     # A plan's work area serves one transform at a time: each stream gets its own plan
     key.append("(long long)reinterpret_cast<uintptr_t>(__dace_current_stream)")
     check = (
-        "auto __check = [](const char *what, cufftResult result) { "
+        "void (*__check)(const char *, cufftResult) = [](const char *what, cufftResult result) { "
         'if (result != CUFFT_SUCCESS) throw std::runtime_error(std::string("cuFFT ") + '
         'what + " failed with status " + std::to_string((int)result)); };'
     )
@@ -503,7 +595,7 @@ def cufft_call(transform: FFTTransform) -> nodes.Tasklet | None:
     for (int __k = 0; __k < {rank}; ++__k)
         __empty = __empty || __key[__k] == 0;
     if (!__empty) {{
-    cufftHandle __plan = __state->cufft_plans.Get({{std::begin(__key), std::end(__key)}}, [](cufftHandle plan) {{
+    cufftHandle __plan = {plan_cache("cufftHandle", "cufft_plans")}.Get({{std::begin(__key), std::end(__key)}}, [](cufftHandle plan) {{
         cufftDestroy(plan);
     }}, [&] {{
         cufftHandle __made;
@@ -592,6 +684,165 @@ class MKLIFFTExpansion(ExpandMKL):
 
 
 ##################################################################################################
+# In-kernel expansion: one thread block transforms the node's lines (dace/cuda/block_fft.cuh)
+##################################################################################################
+
+
+def block_operands(node: FourierTransform, state: SDFGState, sdfg: SDFG) -> tuple[data.Array, data.Array]:
+    """The input and output as the node's memlets see them: the subset's extents, the container's strides. Unit
+    extents stay, so ``axes`` index them as they index the container."""
+    from dace.libraries.blas.blas_helpers import stepped_strides  # avoid import loop
+
+    views = []
+    for edge in (sdutil.in_edge_with_name(node, state, "_inp"), sdutil.out_edge_with_name(node, state, "_out")):
+        desc = sdfg.arrays[edge.data.data]
+        views.append(
+            data.Array(
+                desc.dtype,
+                edge.data.subset.size(),
+                storage=desc.storage,
+                strides=stepped_strides(desc, edge.data.subset),
+            )
+        )
+    return views[0], views[1]
+
+
+def block_axis(node: FourierTransform, out: data.Data) -> int | None:
+    """The one axis a block transforms: the transformed axis of extent other than one, else the first."""
+    axes = normalize_fft_axes(len(out.shape), node.axes)
+    long_axes = [a for a in axes if symbolic.equal(out.shape[a], 1) is not True]
+    if len(long_axes) > 1 or not axes:
+        return None
+    return long_axes[0] if long_axes else axes[0]
+
+
+def operand_footprint(state: SDFGState, edge, access: nodes.Node) -> tuple[str, object] | None:
+    """The container a node's operand edge reaches through views and the subset of it the operand covers, or
+    ``None`` when the view chain is not one view over its container's elements."""
+    desc = state.sdfg.arrays[edge.data.data]
+    if not (isinstance(access, nodes.AccessNode) and isinstance(state.sdfg.arrays[access.data], data.View)):
+        return edge.data.data, edge.data.subset
+    view_edges = sdutil.get_all_view_edges(state, access)
+    root = sdutil.get_last_view_node(state, access)
+    if root is None or len(view_edges) != 1 or view_edges[0].data.data != root.data:
+        return None
+    # The operand must cover its whole view, so the view's footprint in the container is the operand's.
+    if any(symbolic.equal(a, b) is not True for a, b in zip(edge.data.subset.size(), desc.shape)):
+        return None
+    return root.data, view_edges[0].data.subset
+
+
+def operand_overlap(node: FourierTransform, state: SDFGState) -> str:
+    """``'disjoint'`` operands, ``'same'`` elements, or ``'overlap'`` for any other (or unprovable) sharing."""
+    inp = sdutil.in_edge_with_name(node, state, "_inp")
+    out = sdutil.out_edge_with_name(node, state, "_out")
+    a, b = operand_footprint(state, inp, inp.src), operand_footprint(state, out, out.dst)
+    if a is None or b is None:
+        names = {inp.data.data, out.data.data}
+        roots = {sdutil.get_last_view_node(state, n) for n in (inp.src, out.dst) if isinstance(n, nodes.AccessNode)}
+        return "overlap" if len(names) < 2 or None in roots or len({r.data for r in roots}) < 2 else "disjoint"
+    if a[0] != b[0]:
+        return "disjoint"
+    if a[1] == b[1]:
+        src, dst = block_operands(node, state, state.sdfg)
+        same_strides = all(symbolic.equal(x, y) is True for x, y in zip(src.strides, dst.strides))
+        return "same" if same_strides else "overlap"
+    disjoint = subsets.intersects(a[1], b[1], state.sdfg.facts()) is symbolic.Truth.FALSE
+    return "disjoint" if disjoint else "overlap"
+
+
+def block_refusal(node: FourierTransform, state: SDFGState, sdfg: SDFG) -> str | None:
+    """Why the in-kernel block FFT cannot take ``node``, or ``None`` if it can."""
+    if node.half_spectrum:
+        return "a half-spectrum transform changes the extent of its last axis"
+    src, out = block_operands(node, state, sdfg)
+    if out.dtype not in COMPLEX_TYPES:
+        return f"the output is {out.dtype}, not complex64 or complex128"
+    if len(src.shape) != len(out.shape) or any(symbolic.equal(a, b) is not True for a, b in zip(src.shape, out.shape)):
+        return "the input and output extents differ"
+    if operand_overlap(node, state) == "overlap":
+        return "the input and output share memory other than element for element"
+    if block_axis(node, out) is None:
+        return "more than one axis is transformed"
+    return None
+
+
+def block_fft_sdfg(node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG) -> SDFG:
+    """A ``GPU_ThreadBlock`` lane map around one ``dace::block_fft::transform`` call over every line of the node."""
+    from dace.codegen.common import sym2cpp  # avoid import loop
+    from dace.libraries.fft.algorithms.dft import in_floating_point
+    from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS, add_block_lane_map
+
+    reason = block_refusal(node, parent_state, parent_sdfg)
+    if reason is not None:
+        raise ValueError(f"{node.label}: no in-kernel block FFT, {reason}")
+    src, out = block_operands(node, parent_state, parent_sdfg)
+    axis = block_axis(node, out)
+    batch = [d for d in range(len(out.shape)) if d != axis]
+    in_place = operand_overlap(node, parent_state) == "same"
+
+    def line_start(desc: data.Array) -> str:
+        """``[&](l)``: the offset of line ``l``, its batch index unravelled in C order."""
+        terms, rest = [], "__l"
+        for d in reversed(batch):
+            extent = sym2cpp(out.shape[d])
+            terms.append(f"(({rest}) % ({extent})) * ({sym2cpp(desc.strides[d])})")
+            rest = f"({rest}) / ({extent})"
+        return f"[&](long long __l) -> long long {{ return {' + '.join(terms) or '0'}; }}"
+
+    lines = functools.reduce(operator.mul, (out.shape[d] for d in batch), 1)
+    real = "double" if out.dtype == dtypes.complex128 else "float"
+    code = (
+        f"dace::block_fft::transform<{out.dtype.ctype}, {'true' if in_place else 'false'}>(__in, __out, "
+        f"{sym2cpp(out.shape[axis])}, {sym2cpp(lines)}, "
+        f"{sym2cpp(src.strides[axis])}, {sym2cpp(out.strides[axis])}, {line_start(src)}, {line_start(out)}, "
+        f"{'true' if isinstance(node, IFFT) else 'false'}, ({real})({sym2cpp(in_floating_point(node.factor))}), "
+        f"{BLOCK_COLLECTIVE_THREADS});"
+    )
+    sdfg = SDFG(f"{node.label}_block")
+    sdfg.add_datadesc("_inp", src)
+    sdfg.add_datadesc("_out", out)
+    declare_factor_symbols(sdfg, node, parent_state, parent_sdfg)
+    state = sdfg.add_state(f"{node.label}_block_state")
+    tasklet = state.add_tasklet(
+        f"{node.label}_block_fft",
+        {"__in": dtypes.pointer(src.dtype)},
+        {"__out": dtypes.pointer(out.dtype)},
+        code,
+        language=dtypes.Language.CPP,
+    )
+    entry, exit_node = add_block_lane_map(state, f"{node.label}_block_lanes")
+    state.add_memlet_path(
+        state.add_read("_inp"), entry, tasklet, dst_conn="__in", memlet=Memlet.from_array("_inp", src)
+    )
+    state.add_memlet_path(
+        tasklet, exit_node, state.add_write("_out"), src_conn="__out", memlet=Memlet.from_array("_out", out)
+    )
+    return sdfg
+
+
+class ExpandBlockFFT(xf.ExpandTransformation):
+    """In-kernel FFT by ONE thread block: radix-2 for a power-of-two length, a direct DFT otherwise."""
+
+    runs_inside_kernel = True
+    environments = [CUDA, env.BlockFFT]
+
+    @staticmethod
+    def expansion(node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG) -> SDFG:
+        return block_fft_sdfg(node, parent_state, parent_sdfg)
+
+
+@library.register_expansion(FFT, "CUDA (block strided)")
+class BlockFFTExpansion(ExpandBlockFFT):
+    pass
+
+
+@library.register_expansion(IFFT, "CUDA (block strided)")
+class BlockIFFTExpansion(ExpandBlockFFT):
+    pass
+
+
+##################################################################################################
 # Helper functions
 ##################################################################################################
 
@@ -605,7 +856,7 @@ def connector_view(desc: data.Data, subset) -> data.Data:
     """
     if not isinstance(desc, data.Array) or subset is None or subset.size() == list(desc.shape):
         return desc
-    strides = [stride * step for stride, (_, _, step) in zip(desc.strides, subset.ndrange())]
+    strides = [stride * bounds[2] for stride, bounds in zip(desc.strides, subset.ndrange())]
     return data.Array(desc.dtype, subset.size(), storage=desc.storage, strides=strides)
 
 

@@ -1,0 +1,123 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""A scratch array two level loops overwrite at each iteration's start is each loop's own: both lift to maps (ICON
+velocity tendencies' ``acc_dwa``), and a level map CPU specialization runs in order keeps its proof in the comment."""
+
+import numpy as np
+
+import dace
+from dace.codegen.cpf import render
+from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+NB, NP, NL, NE = (dace.symbol(s, dace.int64, positive=True) for s in ("NB", "NP", "NL", "NE"))
+
+
+@dace.program
+def level_sums(
+    w: dace.float64[NB, NE, NL, NP],
+    awv: dace.float64[NB, 3, NP],
+    idx: dace.int64[NB, 3, NP],
+    blk: dace.int64[NB, 3, NP],
+    z: dace.float64[NB, NL, NP],
+    z2: dace.float64[NB, NL, NP],
+):
+    for jk in range(NL):
+        acc = np.zeros((NB, NP), dtype=np.float64)
+        for n in range(3):
+            for b in range(NB):
+                for p in range(NP):
+                    acc[b, p] += awv[b, n, p] * w[blk[b, n, p], idx[b, n, p], jk, p]
+        z[:, jk, :] = acc
+    for jk in range(NL):
+        acc = np.zeros((NB, NP), dtype=np.float64)
+        for n in range(3):
+            for b in range(NB):
+                for p in range(NP):
+                    acc[b, p] += awv[b, n, p] * z[blk[b, n, p], jk, p]
+        z2[:, jk, :] = acc
+
+
+@dace.program
+def carried_sums(a: dace.float64[NL, NP], z: dace.float64[NL, NP], z2: dace.float64[NL, NP]):
+    acc = np.zeros((NP,), dtype=np.float64)
+    for jk in range(NL):
+        acc[:] = 0.0
+        for p in range(NP):
+            acc[p] += a[jk, p]
+        z[jk, :] = acc
+    for jk in range(NL):
+        for p in range(NP):
+            acc[p] += a[jk, p]
+        z2[jk, :] = acc
+
+
+def reference(w, awv, idx, blk, nl):
+    nb, np_ = awv.shape[0], awv.shape[2]
+    z, z2 = np.zeros((nb, nl, np_)), np.zeros((nb, nl, np_))
+    lanes = np.arange(np_)[None, :]
+    for jk in range(nl):
+        z[:, jk, :] = sum(awv[:, n, :] * w[blk[:, n, :], idx[:, n, :], jk, lanes] for n in range(3))
+    for jk in range(nl):
+        z2[:, jk, :] = sum(awv[:, n, :] * z[blk[:, n, :], jk, lanes] for n in range(3))
+    return z, z2
+
+
+def operands():
+    rng = np.random.default_rng(0)
+    nb, np_, nl, ne = 3, 5, 4, 3
+    return (
+        rng.random((nb, ne, nl, np_)),
+        rng.random((nb, 3, np_)),
+        rng.integers(0, ne, (nb, 3, np_)),
+        rng.integers(0, nb, (nb, 3, np_)),
+        nb,
+        np_,
+        nl,
+        ne,
+    )
+
+
+def test_two_level_loops_sharing_a_scratch_row_both_become_maps():
+    """Reproducer: the frontend bound both ``acc`` to one container, so LoopToMap refused each level loop (every
+    iteration writes the same elements of acc)."""
+    sdfg = level_sums.to_sdfg()
+    canonicalize(sdfg)
+    assert not any(isinstance(r, LoopRegion) for r in sdfg.all_control_flow_regions(recursive=True))
+    w, awv, idx, blk, nb, np_, nl, ne = operands()
+    z, z2 = np.zeros((nb, nl, np_)), np.zeros((nb, nl, np_))
+    sdfg(w=w, awv=awv, idx=idx, blk=blk, z=z, z2=z2, NB=nb, NP=np_, NL=nl, NE=ne)
+    ref_z, ref_z2 = reference(w, awv, idx, blk, nl)
+    assert np.allclose(z, ref_z) and np.allclose(z2, ref_z2)
+
+
+def test_a_demoted_level_loop_keeps_its_proof():
+    """Reproducer: CPU specialization ran the level map in order and its comment read ``unknown``, though the map
+    was proven parallel."""
+    sdfg = level_sums.to_sdfg()
+    canonicalize(sdfg)
+    finalize_for_target(sdfg, "cpu")
+    code = render(sdfg, language="c++").code
+    assert "// unknown" not in code and "// sequential" not in code, code
+    lines = [line.strip() for line in code.splitlines()]
+    level = next(n for n, line in enumerate(lines) if line.startswith("for (") and "< NL)" in line)
+    assert lines[level - 1].startswith("// parallel -- "), lines[level - 1]
+    assert "not parallelized: its levels run in order" in lines[level - 1], lines[level - 1]
+
+
+def test_a_row_carried_from_one_loop_into_the_next_stays_one_row():
+    """The second loop adds to what the first left in ``acc``: it does not start by overwriting it, so the two
+    loops share it and the values carry over."""
+    sdfg = carried_sums.to_sdfg()
+    canonicalize(sdfg)
+    a = np.random.default_rng(1).random((4, 5))
+    z, z2 = np.zeros((4, 5)), np.zeros((4, 5))
+    sdfg(a=a, z=z, z2=z2, NL=4, NP=5)
+    assert np.allclose(z, a)
+    assert np.allclose(z2, a[-1] + np.cumsum(a, axis=0))
+
+
+if __name__ == "__main__":
+    test_two_level_loops_sharing_a_scratch_row_both_become_maps()
+    test_a_demoted_level_loop_keeps_its_proof()
+    test_a_row_carried_from_one_loop_into_the_next_stays_one_row()

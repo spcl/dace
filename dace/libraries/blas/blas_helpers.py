@@ -1,10 +1,17 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import warnings
 from copy import deepcopy as dc
-from typing import Any
+from numbers import Real
+from typing import Any, NamedTuple
 
 import numpy as np
 
-from dace import data, dtypes
+import dace
+from dace import data, dtypes, subsets, symbolic
+from dace.codegen.common import sym2cpp
+from dace.libraries.standard.nodes.fill import node as fill
+from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
 
 
 def matrix_view(subset) -> tuple[list[Any], list[int]]:
@@ -104,6 +111,24 @@ def to_cublas_computetype(dtype: dtypes.typeclass) -> str:
     return types[dtype]
 
 
+def packed_unit_extent(shape, strides) -> list:
+    """``strides`` with the free stride of a single row or column replaced by a packed matrix's.
+
+    A dimension of extent 1 is never stepped over, so its stride is free, but BLAS still checks the
+    leading dimension against the other extent: the ``(1, K)`` row an ``abij,ab->aij`` einsum lowers
+    to reached ``cblas_zgemm`` with ``lda = 1 < K``, which OpenBLAS refuses without computing anything
+    (npbench vexx_k's augmentation). Both strides 1 name a single row or column whose extents may be
+    symbolic; the row-major form with the column count as the row stride is exact for either.
+    """
+    *batch, s_rows, s_cols = strides
+    rows, cols = shape[-2:]
+    if symbolic.equal_valued(1, cols) and symbolic.equal_valued(1, s_rows):
+        s_cols = rows
+    elif symbolic.equal_valued(1, s_cols) and (symbolic.equal_valued(1, rows) or symbolic.equal_valued(1, s_rows)):
+        s_rows = cols
+    return [*batch, s_rows, s_cols]
+
+
 def get_gemm_opts(a_strides, b_strides, c_strides) -> dict[str, Any]:
     """
     Returns GEMM argument order, transposition, and leading dimensions
@@ -192,3 +217,441 @@ def check_access(schedule: dtypes.ScheduleType, *descs: data.Data):
     for desc in descs:
         if not dtypes.can_access(schedule, desc.storage):
             raise ValueError(f"Schedule mismatch: {schedule} cannot access {desc.storage}")
+
+
+def validate_level1_vector_to_scalar(node, sdfg, state, op_name: str):
+    """Shared validation for BLAS Level-1 nodes whose shape is
+    ``vector -> scalar`` (``ASUM``, ``NRM2``, ``IAMAX``, ``DOT``, ...).
+
+    Every such node takes one rank-1 input and writes a single-element
+    output; the only thing that differs across the operations is the
+    error-message name and the post-validation work the caller does
+    with the descriptor / stride / length.  Returns the same canonical
+    tuple every per-op ``validate`` was constructing by hand.
+
+    :param node: the library node being validated.
+    :param sdfg: parent SDFG.
+    :param state: parent state.
+    :param op_name: short operation name used in error messages
+        (``"ASUM"``, ``"NRM2"``, ...).
+    :returns: ``((desc_x, stride_x), desc_res, n)``.
+    :raises ValueError: arity / rank / output-size mismatches.
+    """
+    import copy as _copy
+
+    in_edges = state.in_edges(node)
+    out_edges = state.out_edges(node)
+    if len(in_edges) != 1 or len(out_edges) != 1:
+        raise ValueError(f"{op_name} expects one input and one output")
+    in_memlet = in_edges[0].data
+    desc_x = sdfg.arrays[in_memlet.data]
+    desc_res = sdfg.arrays[out_edges[0].data.data]
+    squeezed = _copy.deepcopy(in_memlet.subset)
+    sqdims = squeezed.squeeze()
+    if len(squeezed.size()) != 1:
+        raise ValueError(f"{op_name} only supported on 1-D arrays")
+    stride_x = desc_x.strides[sqdims[0]]
+    n = squeezed.num_elements()
+    if out_edges[0].data.subset.num_elements() != 1:
+        raise ValueError(f"Output of {op_name} must be a single element")
+    return (desc_x, stride_x), desc_res, n
+
+
+def promote_operands(node, state, connectors, dtype: dtypes.typeclass) -> None:
+    """Feed ``node`` a copy of every operand on ``connectors`` whose element type is not ``dtype``,
+    cast to ``dtype``.
+
+    A vendor BLAS routine takes ONE element type for all its matrices, and the expansions name it
+    after one operand while casting every pointer to it. A real matrix times a complex one (npbench
+    cegterg's ``deeq @ ps``) then reads the real buffer as complex numbers: the OpenBLAS build rejects
+    the pointer, the cuBLAS C-style casts compile and return wrong numbers. NumPy promotes
+    the operands to the result type, so the copy is exactly that promotion. The copy covers the
+    memlet's subset only, with the same size, so every shape and matrix-view rule reading the
+    connector sees what it saw before; it is contiguous, so the leading dimension is its own.
+
+    :param node: The library node whose inputs are promoted.
+    :param state: The state containing ``node``.
+    :param connectors: The input connectors that carry matrix or vector operands.
+    :param dtype: The element type the vendor call computes in.
+    """
+    from dace import Memlet  # Avoid import loop
+    from dace.libraries.standard.helper import call_scratch_lifetime, scratch_storage
+    from dace.symbolic import symstr
+
+    sdfg = state.sdfg
+    for edge in [e for e in state.in_edges(node) if e.dst_conn in connectors]:
+        src_desc = sdfg.arrays[edge.data.data]
+        if src_desc.dtype == dtype:
+            continue
+        subset = edge.data.subset
+        shape = subset.size()
+        lifetime = call_scratch_lifetime(node, state, sdfg, *shape)
+        name, desc = sdfg.add_transient(
+            f"{node.label}{edge.dst_conn}_as_{dtype.to_string()}",
+            shape,
+            dtype,
+            storage=scratch_storage(src_desc.storage, lifetime),
+            lifetime=lifetime,
+            find_new_name=True,
+        )
+        params = [f"__promote{d}" for d in range(len(shape))]
+        index = ", ".join(
+            f"{symstr(begin)} + ({symstr(step)}) * {p}" for (begin, _, step), p in zip(subset.ranges, params)
+        )
+        # A device-resident operand is cast by a kernel: host code cannot read GPU_Global memory.
+        schedule = (
+            dtypes.ScheduleType.GPU_Device
+            if src_desc.storage == dtypes.StorageType.GPU_Global
+            else dtypes.ScheduleType.Default
+        )
+        entry, exit_ = state.add_map(
+            f"{name}_cast", {p: f"0:{symstr(n)}" for p, n in zip(params, shape)}, schedule=schedule
+        )
+        cast = state.add_tasklet(f"{name}_cast", {"__inp"}, {"__out"}, "__out = __inp")
+        promoted = state.add_access(name)
+        state.add_memlet_path(
+            edge.src,
+            entry,
+            cast,
+            src_conn=edge.src_conn,
+            dst_conn="__inp",
+            memlet=Memlet(data=edge.data.data, subset=index),
+        )
+        state.add_memlet_path(
+            cast, exit_, promoted, src_conn="__out", memlet=Memlet(data=name, subset=", ".join(params))
+        )
+        state.add_edge(promoted, None, node, edge.dst_conn, Memlet.from_array(name, desc))
+        state.remove_edge(edge)
+
+
+class Operand(NamedTuple):
+    """The data on a BLAS connector, in its matrix view on ``node.matrix_connectors``, otherwise squeezed."""
+
+    desc: data.Data
+    shape: list
+    strides: list
+
+
+def operand(node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG", connector: str) -> Operand:
+    """The data on ``connector``; a genuine ``(N, 1)`` matrix keeps both dimensions, a vector any of its forms.
+
+    :param node: The node, whose ``matrix_connectors`` name its matrices.
+    :param state: The state of the node.
+    :param sdfg: The SDFG of the state.
+    :param connector: The connector.
+    :return: The descriptor, and the shape and strides the node reads it by.
+    """
+    if connector in node.in_connectors:
+        edge = sdutil.in_edge_with_name(node, state, connector)
+    else:
+        edge = sdutil.out_edge_with_name(node, state, connector)
+    desc = sdfg.arrays[edge.data.data]
+    if connector in node.matrix_connectors:
+        size, dims = matrix_view(edge.data.subset)
+    else:
+        subset = dc(edge.data.subset)
+        dims = subset.squeeze()
+        size = subset.size()
+    # One element squeezes every dimension away and has no stride to walk
+    return Operand(desc, size, [desc.strides[d] * edge.data.subset[d][2] for d in dims] or [1])
+
+
+def extents_agree(*shapes: list) -> bool:
+    """Whether ``shapes`` can be one shape: an extent proved different cannot, an unproved one warns as Gemm does.
+
+    :param shapes: The shapes.
+    :return: False if a rank or an extent differs.
+    """
+    first, *others = shapes
+    if any(len(other) != len(first) for other in others):
+        return False
+    results = [symbolic.equal(a, b) for other in others for a, b in zip(first, other)]
+    if None in results:
+        warnings.warn(f"Extents {shapes} may not match", UserWarning, stacklevel=2)
+    return False not in results
+
+
+def require_one_dtype(node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG", *connectors: str) -> None:
+    """Raise unless the data on every one of ``connectors`` has one element type: one BLAS routine reads them all."""
+    types = {connector: operand(node, state, sdfg, connector).desc.dtype for connector in connectors}
+    if len(set(types.values())) > 1:
+        raise ValueError(f"{node.label}: every operand needs one element type, got {types}")
+
+
+class MatrixLayout(NamedTuple):
+    """How BLAS reads matrices: all in row-major or all in column-major order, each with its leading dimension."""
+
+    row_major: bool
+    leading: list
+
+
+def leading_dimension(matrix: Operand, axis: int) -> Any:
+    """The stride of ``axis``. A single row or column never steps it, so its stride is free but BLAS still checks it
+    against the other extent."""
+    return matrix.shape[1 - axis] if symbolic.equal_valued(1, matrix.shape[axis]) else matrix.strides[axis]
+
+
+def matrix_layout(*matrices: Operand) -> MatrixLayout | None:
+    """The common layout of ``matrices``, or ``None`` if one has no contiguous dimension or they differ."""
+    if all(m.strides[1] == 1 for m in matrices):
+        return MatrixLayout(True, [leading_dimension(m, 0) for m in matrices])
+    if all(m.strides[0] == 1 for m in matrices):
+        return MatrixLayout(False, [leading_dimension(m, 1) for m in matrices])
+    return None
+
+
+def stepped_strides(desc: "dace.data.Array", subset: "dace.subsets.Range") -> list:
+    """The strides ``subset`` walks ``desc`` by: a memlet step scales them."""
+    return [stride * rng[2] for stride, rng in zip(desc.strides, subset.ranges)]
+
+
+def stepped_descriptor(desc: "dace.data.Array", subset: "dace.subsets.Range") -> "dace.data.Array":
+    """``desc`` in the strides ``subset`` walks it by, for an expansion that lays its connector out with them: the
+    descriptor itself under a unit step, else a copy."""
+    if all(step == 1 for _, _, step in subset.ranges):
+        return desc
+    stepped = dc(desc)
+    stepped.strides = tuple(stepped_strides(desc, subset))
+    return stepped
+
+
+def lapack_order(desc: "dace.data.Array") -> str:
+    """The LAPACKE layout constant of the matrix ``desc``."""
+    return "LAPACK_ROW_MAJOR" if desc.strides[-1] == 1 else "LAPACK_COL_MAJOR"
+
+
+def blas_prefix(dtype: dtypes.typeclass) -> str | None:
+    """The BLAS letter of ``dtype`` (``D`` for ``double``), or ``None`` if BLAS has no routines for it."""
+    try:
+        func, _, _ = cublas_type_metadata(dtype)
+    except TypeError:
+        return None
+    return None if func == "H" else func
+
+
+#: The optional scalar inputs of a BLAS node: a scale that is no real literal is data, and reaches the node here.
+SCALE_CONNECTORS = ("_alpha", "_beta")
+
+
+def real_scale(value: Any) -> Any:
+    """``value`` for a symbolic scale property, which would read a complex number as a symbol named ``I``."""
+    if isinstance(value, (complex, np.complexfloating)):
+        raise ValueError(f"The complex scale {value} is data: wire it to a scale connector with connect_scale")
+    return value
+
+
+def connect_scale(sdfg: "dace.SDFG", state: "dace.SDFGState", node: nodes.LibraryNode, name: str, value: Any) -> Any:
+    """Wires a scale that is no real literal to the connector ``_{name}`` of ``node``.
+
+    :param sdfg: The SDFG of the state.
+    :param state: The state of the node.
+    :param node: The node.
+    :param name: ``alpha`` or ``beta``.
+    :param value: A real literal, a complex number, a symbolic expression, or the name of a scalar container.
+    :return: The value of the node's property: ``value`` for a real literal, which needs no connector, otherwise 1.
+    """
+    if isinstance(value, Real):
+        return value
+    connector = f"_{name}"
+    node.add_in_connector(connector)
+    if isinstance(value, str) and value in sdfg.arrays:
+        state.add_edge(state.add_read(value), None, node, connector, dace.Memlet(value))
+        return 1
+    complex_value = isinstance(value, (complex, np.complexfloating))
+    dtype = dtypes.complex128 if complex_value else dtypes.float64
+    code = f"__out = dace.complex128({value.real}, {value.imag})" if complex_value else f"__out = {value}"
+    scalar = sdfg.add_scalar(f"__scale_{name}", dtype, transient=True, find_new_name=True)[0]
+    tasklet = state.add_tasklet(f"{name}_value", {}, {"__out"}, code)
+    access = state.add_access(scalar)
+    state.add_edge(tasklet, "__out", access, None, dace.Memlet(scalar))
+    state.add_edge(access, None, node, connector, dace.Memlet(scalar))
+    return 1
+
+
+def is_literal_scale(node: nodes.LibraryNode, name: str, value: Any, number: int) -> bool:
+    """Whether the scale ``name`` is known to equal ``number``: a wired scale is known only at run time."""
+    return f"_{name}" not in node.in_connectors and symbolic.equal_valued(number, value)
+
+
+def scale_term(node: nodes.LibraryNode, name: str, value: Any) -> tuple[str, dict[str, "dace.Memlet"]]:
+    """The scale ``name`` as a Python tasklet term, and the tasklet inputs the term needs."""
+    if f"_{name}" in node.in_connectors:
+        return f"__{name}", {f"__{name}": dace.Memlet(f"_{name}[0]")}
+    return f"({value})", {}
+
+
+def scale_text(node: nodes.LibraryNode, name: str, value: Any, pattern: str = "_{name}") -> Any:
+    """The scale ``name`` for a vendor call: the tasklet connector ``pattern`` names if wired, otherwise ``value``."""
+    return pattern.format(name=name) if f"_{name}" in node.in_connectors else value
+
+
+def scales(node: nodes.LibraryNode, **values: Any) -> dict[str, Any]:
+    """:func:`scale_text` of each of ``values``, as :func:`in_place_call` names the connectors."""
+    return {name: scale_text(node, name, value, "_{name}_value") for name, value in values.items()}
+
+
+def data_in_edges(node: nodes.LibraryNode, state: "dace.SDFGState") -> list:
+    """The input edges of ``node`` that carry operands, not scales or ordering (empty memlets)."""
+    return [edge for edge in state.in_edges(node) if edge.dst_conn not in SCALE_CONNECTORS and not edge.data.is_empty()]
+
+
+def data_out_edges(node: nodes.LibraryNode, state: "dace.SDFGState") -> list:
+    """The output edges of ``node`` that carry results, not ordering (empty memlets)."""
+    return [edge for edge in state.out_edges(node) if not edge.data.is_empty()]
+
+
+def add_scale_scalars(nsdfg: "dace.SDFG", node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG") -> None:
+    """Declares each scale wired to ``node`` as a scalar of the nested SDFG ``nsdfg``."""
+    for connector in SCALE_CONNECTORS:
+        if connector in node.in_connectors:
+            desc = sdfg.arrays[sdutil.in_edge_with_name(node, state, connector).data.data]
+            nsdfg.add_scalar(connector, desc.dtype)
+
+
+def scalar_arguments(dtype: dtypes.typeclass, **values: Any) -> tuple[str, dict[str, str]]:
+    """Declares each of ``values`` as a scalar of ``dtype``; returns the declarations and, per name, the argument
+    passing it to CBLAS: the value itself to a real routine, its address to a complex one."""
+    declarations = "".join(
+        f"{dtype.ctype} __{name} = {dtype.ctype}({sym2cpp(value)});\n" for name, value in values.items()
+    )
+    if dtype in (dtypes.complex64, dtypes.complex128):
+        return declarations, {name: f"&__{name}" for name in values}
+    return declarations, {name: f"__{name}" for name in values}
+
+
+def reject_overlapping_output(
+    node: nodes.LibraryNode, state: "dace.SDFGState", output: str, accumulator: str | None = None
+) -> None:
+    """Raise if ``output`` provably overlaps an input: expansions write it before reading that input, and BLAS forbids
+    the overlap. An overlap the subsets cannot prove stays allowed.
+
+    :param node: The node.
+    :param state: The state of the node.
+    :param output: The output connector.
+    :param accumulator: The input the node updates in place, legal on exactly the output's subset.
+    """
+    write = sdutil.out_edge_with_name(node, state, output).data
+    for edge in state.in_edges(node):
+        read = edge.data
+        if read.data != write.data or (edge.dst_conn == accumulator and read.subset == write.subset):
+            continue
+        if subsets.intersects(read.subset, write.subset, state.sdfg.facts()) is symbolic.Truth.TRUE:
+            raise ValueError(f"{node.label}: {output} overlaps {edge.dst_conn} on {read.data}")
+
+
+def connector_sdfg(node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG") -> "dace.SDFG":
+    """A nested SDFG with one array per connector of ``node``, in the shape and strides of its :func:`operand`."""
+    nsdfg = dace.SDFG(f"{node.label}_sdfg")
+    for connector in dict.fromkeys([*node.in_connectors, *node.out_connectors]):
+        if connector in SCALE_CONNECTORS:
+            continue
+        desc, shape, strides = operand(node, state, sdfg, connector)
+        nsdfg.add_array(connector, shape, desc.dtype, desc.storage, strides=strides)
+    add_scale_scalars(nsdfg, node, state, sdfg)
+    # A C++ tasklet hides the symbols it names from inference: declare what the node reads, typed as where it sits
+    defined = state.symbols_defined_at(node)
+    for name in sorted(node.free_symbols - nsdfg.symbols.keys()):
+        if name in defined:
+            nsdfg.add_symbol(name, defined[name])
+        elif isinstance(sdfg.arrays.get(name), data.Scalar):
+            nsdfg.add_symbol(name, sdfg.arrays[name].dtype)
+    return nsdfg
+
+
+def same_memory(node: nodes.LibraryNode, state: "dace.SDFGState", source: str, target: str) -> bool:
+    """Whether connectors ``source`` and ``target`` of ``node`` carry the same data and subset."""
+    read = sdutil.in_edge_with_name(node, state, source).data
+    write = sdutil.out_edge_with_name(node, state, target).data
+    return read.data == write.data and read.subset == write.subset
+
+
+def in_place_call(
+    node: nodes.LibraryNode,
+    state: "dace.SDFGState",
+    sdfg: "dace.SDFG",
+    source: str,
+    target: str,
+    code: str,
+    overwrites: bool = False,
+) -> "dace.SDFG":
+    """A nested SDFG for a BLAS routine that updates an operand in place: copies connector ``source`` to ``target``,
+    then runs ``code``, which reads the other inputs and updates ``target``, each by its connector's name with one
+    more leading underscore (``__A`` for ``_A``): a tasklet connector named as the array would shadow it.
+
+    The copy is skipped when ``source`` and ``target`` already share memory, or when the routine ``overwrites``
+    ``target`` without reading it (``beta == 0``).
+    """
+    nsdfg = connector_sdfg(node, state, sdfg)
+    # The source stays a tasklet input even when unused, so the outer graph keeps its read
+    reads = {f"{c}_value" if c in SCALE_CONNECTORS else f"_{c}": c for c in node.in_connectors}
+    if source == target and f"_{source}" in reads:  # one connector both read and written (Gemv's ``_y``)
+        reads[f"_{source}_in"] = reads.pop(f"_{source}")
+    if overwrites or source == target or same_memory(node, state, source, target):
+        call_state = nsdfg.add_state(f"{node.label}_call")
+    else:
+        copy_state = nsdfg.add_state(f"{node.label}_copy")
+        copy_state.add_nedge(
+            copy_state.add_read(source),
+            copy_state.add_write(target),
+            dace.Memlet.from_array(source, nsdfg.arrays[source]),
+        )
+        call_state = nsdfg.add_state_after(copy_state, f"{node.label}_call")
+        # The call reads ``target`` too, so the copy into it is not dead
+        reads[f"_{target}_before"] = target
+    # Pointers even for one element, whose memlet would bind a value
+    pointers = {
+        connector: nsdfg.arrays[name].dtype if name in SCALE_CONNECTORS else dtypes.pointer(nsdfg.arrays[name].dtype)
+        for connector, name in reads.items()
+    }
+    written = {f"_{target}": dtypes.pointer(nsdfg.arrays[target].dtype)}
+    tasklet = call_state.add_tasklet(node.label, pointers, written, code, language=dtypes.Language.CPP)
+    for connector, name in reads.items():
+        call_state.add_edge(
+            call_state.add_read(name), None, tasklet, connector, dace.Memlet.from_array(name, nsdfg.arrays[name])
+        )
+    call_state.add_edge(
+        tasklet, f"_{target}", call_state.add_write(target), None, dace.Memlet.from_array(target, nsdfg.arrays[target])
+    )
+    return nsdfg
+
+
+def add_nested_mapped_tasklet(
+    state: "dace.SDFGState",
+    label: str,
+    outer: dict[str, str],
+    inner: dict[str, str],
+    inputs: dict[str, "dace.Memlet"],
+    code: str,
+    outputs: dict[str, "dace.Memlet"],
+    schedule: dtypes.ScheduleType = dtypes.ScheduleType.Default,
+) -> None:
+    """``add_mapped_tasklet`` over ``inner`` nested in a map over ``outer``, whose parameters ``inner``'s ranges may
+    name: a map over a triangle. The inner map is sequential: on a GPU, a thread-block map cannot take a range that
+    depends on the outer parameter. ``schedule`` is the outer map's."""
+    outer_entry, outer_exit = state.add_map(label, outer, schedule=schedule)
+    inner_entry, inner_exit = state.add_map(f"{label}_inner", inner, schedule=dtypes.ScheduleType.Sequential)
+    tasklet = state.add_tasklet(label, set(inputs), set(outputs), code)
+    if not inputs:
+        state.add_nedge(outer_entry, inner_entry, dace.Memlet())
+        state.add_nedge(inner_entry, tasklet, dace.Memlet())
+    # Copies: callers share one scale memlet across the tasklets they add, and validation rejects a shared memlet
+    for connector, memlet in inputs.items():
+        state.add_memlet_path(
+            state.add_read(memlet.data), outer_entry, inner_entry, tasklet, dst_conn=connector, memlet=dc(memlet)
+        )
+    for connector, memlet in outputs.items():
+        state.add_memlet_path(
+            tasklet, inner_exit, outer_exit, state.add_write(memlet.data), src_conn=connector, memlet=dc(memlet)
+        )
+
+
+def add_fill(state: "dace.SDFGState", name: str, value=0) -> None:
+    """Writes ``value`` to all of ``name`` with a Fill library node."""
+    sdfg = state.sdfg
+    state.add_edge(
+        fill.FillLibraryNode(f"fill_{name}", value=value),
+        fill.FillLibraryNode.OUTPUT_CONNECTOR_NAME,
+        state.add_write(name),
+        None,
+        dace.Memlet.from_array(name, sdfg.arrays[name]),
+    )

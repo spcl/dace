@@ -23,6 +23,7 @@ from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.transformation import helpers as xfh
 from dace.transformation import transformation
+from dace.transformation.passes.normalize_wcr import NormalizeWCR
 
 
 @dataclass(slots=True)
@@ -49,12 +50,15 @@ def single_meaningful_state(region: ControlFlowRegion) -> SDFGState | None:
 
 
 def sibling_maps(state: SDFGState) -> list[MapEntry] | None:
-    """The top-level maps of ``state`` when everything else at the top level is an access node, else ``None``."""
+    """The top-level maps of ``state`` when everything else at the top level is an access node, else ``None``. A copy
+    between two access nodes is no map, and would run unguarded."""
     scope = state.scope_dict()
     top = [n for n in state.nodes() if scope[n] is None]
     entries = [n for n in top if isinstance(n, MapEntry)]
     exits = {state.exit_node(me) for me in entries}
     if not entries or any(not isinstance(n, AccessNode) for n in top if n not in exits and n not in entries):
+        return None
+    if any(isinstance(e.src, AccessNode) and isinstance(e.dst, AccessNode) for e in state.edges()):
         return None
     if any(all(isinstance(n, AccessNode) for n in state.all_nodes_between(me, state.exit_node(me))) for me in entries):
         return None
@@ -139,12 +143,18 @@ class MoveIfIntoMap(transformation.MultiStateTransformation):
         """Whether the guard's names can enter the body of ``entry`` without clashing with names already there."""
         state = match.branch_state
         scope = state.scope_subgraph(entry, include_entry=False, include_exit=False)
-        names = {e.data.data for e in scope.edges() if e.data.data is not None}
+        # The body's boundary edges too: a body node reading straight from the entry already holds the name as a
+        # connector once the body is nested, and the guard's own path into it would be a second edge on it.
+        edges = (*scope.edges(), *state.out_edges(entry), *state.in_edges(state.exit_node(entry)))
+        names = {e.data.data for e in edges if e.data.data is not None}
         symbols = set(scope.free_symbols)
         for node in scope.nodes():
             if isinstance(node, NestedSDFG):
                 names |= node.sdfg.arrays.keys()
                 symbols |= node.sdfg.symbols.keys()
+                # The moved guard reads the parent's value; a body that rebinds the name reads another
+                if any(str(node.symbol_mapping.get(name, name)) != name for name in match.symbols):
+                    return False
         return not (match.reads | match.locals) & names and not match.assigned & symbols
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
@@ -157,6 +167,8 @@ class MoveIfIntoMap(transformation.MultiStateTransformation):
         enclosing, state = match.enclosing, match.branch_state
         for entry in sibling_maps(state):
             nsdfg = single_body_nsdfg(state, entry)
+            # The nest repeats a body reduction on its boundary; surface it the way NormalizeWCR does
+            NormalizeWCR().normalize_nested_node(state, nsdfg)
             self.guard_inner_body(match, cond_block, nsdfg)
             for name in sorted(match.reads):
                 nsdfg.add_in_connector(name)
@@ -180,7 +192,7 @@ class MoveIfIntoMap(transformation.MultiStateTransformation):
         """Wraps the body of ``nsdfg`` in a copy of the condition, preceded by a copy of the guard chain."""
         declare_guard_names(match, nsdfg)
         inner, enclosing = nsdfg.sdfg, match.enclosing
-        moved = wrap_in_condition(inner, cond_block)
+        moved = wrap_in_condition(inner, cond_block.label, cond_block.branches[0][0].as_string)
         guard_edges = [e for s in match.chain for e in enclosing.out_edges(s)]
         if all(s.is_empty() for s in match.chain) and not any(e.data.assignments for e in guard_edges):
             inner.add_node(moved, is_start_block=True, ensure_unique_name=True)
@@ -246,6 +258,9 @@ def private_to_guard(match: GuardMatch) -> bool:
     outside_reads, outside_syms = outside_guard(match)
     if any(not enclosing.arrays[n].transient for n in match.locals):
         return False
+    # ``declare_guard_names`` drops the parent's value of an assigned symbol, which the guard may read
+    if match.assigned & enclosing.parent_nsdfg_node.symbol_mapping.keys():
+        return False
     if match.locals & (body_reads | body_writes | outside_reads) or match.reads & body_writes:
         return False
     return not match.assigned & outside_syms and (match.symbols | match.assigned) <= enclosing.symbols.keys()
@@ -280,15 +295,15 @@ def declare_guard_names(match: GuardMatch, nsdfg: NestedSDFG) -> None:
         nsdfg.symbol_mapping.pop(name, None)
 
 
-def wrap_in_condition(inner: sd.SDFG, cond_block: ConditionalBlock) -> ConditionalBlock:
-    """Moves every block of ``inner`` into the one branch of a copy of ``cond_block``, which is returned unattached."""
-    body = ControlFlowRegion(label=f"{cond_block.label}_body")
+def wrap_in_condition(inner: sd.SDFG, label: str, condition: str) -> ConditionalBlock:
+    """Moves every block of ``inner`` into the one branch of a new ``if condition``, which is returned unattached."""
+    body = ControlFlowRegion(label=f"{label}_body")
     blocks, edges, start = list(inner.nodes()), list(inner.edges()), inner.start_block
     inner.remove_nodes_from(blocks)
     for b in blocks:
         body.add_node(b, is_start_block=b is start)
     for e in edges:
         body.add_edge(e.src, e.dst, e.data)
-    moved = ConditionalBlock(label=f"{cond_block.label}_moved")
-    moved.add_branch(CodeBlock(cond_block.branches[0][0].as_string), body)
+    moved = ConditionalBlock(label=f"{label}_moved")
+    moved.add_branch(CodeBlock(condition), body)
     return moved

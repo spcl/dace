@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import warnings
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -47,7 +48,7 @@ def compile_with(program, implementation: str, gpu: bool = False) -> dace.SDFG:
     sdfg.name = f"{sdfg.name}_{implementation}"
     if gpu:
         sdfg.apply_gpu_transformations()
-    nodes = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, (FFT, IFFT))]
+    nodes = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, (FFT, IFFT))]
     assert nodes, "the program lost its FFT library nodes"
     for node in nodes:
         node.implementation = implementation
@@ -441,7 +442,7 @@ def test_a_batch_of_two_dense_axes_goes_to_fftw3_as_one_dimension():
 
     sdfg = compile_with(transform_a_batch_of_two_dense_axes, "FFTW3")
     sdfg.expand_library_nodes()
-    code = "".join(n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet))
+    code = "".join(n.code.as_string for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet))
     assert "fftw_iodim64 __howmany[1] = {{24, 8, 8}};" in code
     x = rng_complex((4, 6, 8))
     np.testing.assert_allclose(sdfg(x=x.copy()), np.fft.fft(x, axis=-1), rtol=1e-12, atol=1e-12)
@@ -473,17 +474,40 @@ def test_a_threaded_planner_is_detected_per_precision():
     previous = os.environ.get("FFTW_ROOT")
     with tempfile.TemporaryDirectory() as root:
         os.mkdir(os.path.join(root, "lib"))
+        os.mkdir(os.path.join(root, "include"))
+        open(os.path.join(root, "include", "fftw3.h"), "w").close()
         for lib in ("libfftw3.so", "libfftw3_omp.so", "libfftw3f.so"):
             open(os.path.join(root, "lib", lib), "w").close()
         os.environ["FFTW_ROOT"] = root
+        fftw3.fftw_install.cache_clear()
         try:
             assert fftw3.FFTW3.is_installed()
             assert fftw3.threaded(double=True) and not fftw3.threaded(double=False)
         finally:
+            fftw3.fftw_install.cache_clear()
             if previous is None:
                 del os.environ["FFTW_ROOT"]
             else:
                 os.environ["FFTW_ROOT"] = previous
+
+
+def test_a_distro_fftw3_comes_from_the_loader():
+    """Without an install prefix the loader's libraries are the install and the header is on the default include path."""
+    installed = {"fftw3", "fftw3_omp", "fftw3f"}
+    fftw3.fftw_install.cache_clear()
+    try:
+        with (
+            mock.patch.object(fftw3, "search_path_prefixes", list),
+            mock.patch.object(fftw3.os.path, "isfile", lambda path: path == "/usr/include/fftw3.h"),
+            mock.patch.object(
+                fftw3.ctypes.util, "find_library", lambda lib: f"lib{lib}.so" if lib in installed else None
+            ),
+        ):
+            assert fftw3.FFTW3.cmake_libraries() == ["libfftw3_omp.so", "libfftw3.so", "libfftw3f.so"]
+            assert fftw3.FFTW3.cmake_includes() == []
+            assert fftw3.threaded(double=True) and not fftw3.threaded(double=False)
+    finally:
+        fftw3.fftw_install.cache_clear()
 
 
 @pytest.mark.parametrize("threaded", [True, False])
@@ -500,7 +524,7 @@ def test_a_program_plans_after_a_threaded_one_was_unloaded():
     ``init_threads`` registered, and the next plan of any program segfaulted in the planner."""
     if not fftw3.threaded(True):
         pytest.skip("no threaded FFTW planner")
-    core = next(lib for lib in fftw3.libraries() if os.path.basename(lib).startswith("libfftw3."))
+    core = next(lib for lib in fftw3.fftw_install()[1] if os.path.basename(lib).startswith("libfftw3."))
     holder = ctypes.CDLL(core)
     for n in (30, 31):
 
@@ -626,7 +650,7 @@ def expansion_tasklets(program, implementation: str) -> list[str]:
     """The tasklet labels of the nested SDFG each FFT / IFFT node of ``program`` expands to, in state order."""
     sdfg = compile_with(program, implementation)
     sdfg.expand_library_nodes(recursive=False)
-    nested = next(node.sdfg for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.NestedSDFG))
+    nested = next(node.sdfg for node, parent in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.NestedSDFG))
     return [
         node.label
         for state in nested.bfs_nodes(nested.start_block)
@@ -667,7 +691,7 @@ def test_a_unit_factor_adds_no_normalization_pass():
     state.add_edge(state.add_read("x"), None, node, "_inp", dace.Memlet("x[0:64]"))
     state.add_edge(node, "_out", state.add_write("y"), None, dace.Memlet("y[0:64]"))
     sdfg.expand_library_nodes(recursive=False)
-    nested = next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
+    nested = next(n.sdfg for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
     labels = [n.label for st in nested.states() for n in st.nodes() if isinstance(n, dace.nodes.Tasklet)]
     assert labels == ["fftw3_fft"]
 
@@ -692,7 +716,7 @@ def test_hipfft_is_the_cufft_code_renamed():
     state.add_edge(state.add_read("x"), None, node, "_inp", dace.Memlet("x[0:64]"))
     state.add_edge(node, "_out", state.add_write("y"), None, dace.Memlet("y[0:64]"))
     sdfg.expand_library_nodes(recursive=False)
-    code = "\n".join(n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet))
+    code = "\n".join(n.code.as_string for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet))
     assert "hipfftXtExec(" in code and "HIPFFT_BACKWARD" in code
     assert "cufft" not in code.lower()
 
@@ -703,10 +727,10 @@ def test_set_fast_implementations_lowers_fft_to_the_cpu_vendor():
     sdfg = fft_1d_round_trip.to_sdfg(simplify=True)
     auto_optimize.set_fast_implementations(sdfg, dtypes.DeviceType.CPU)
     expected = "MKL" if intel_mkl.IntelMKL.is_installed() else "FFTW3"
-    nodes = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, (FFT, IFFT))]
+    nodes = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, (FFT, IFFT))]
     assert [n.implementation for n in nodes] == [expected, expected]
     sdfg.expand_library_nodes()
-    code = "".join(t.code.as_string for t, _ in sdfg.all_nodes_recursive() if isinstance(t, dace.nodes.Tasklet))
+    code = "".join(t.code.as_string for t, parent in sdfg.all_nodes_recursive() if isinstance(t, dace.nodes.Tasklet))
     assert "fftw_execute_dft(" in code
 
 
@@ -714,10 +738,8 @@ def test_the_gpu_fast_library_list_names_the_vendor_fft():
     """cuFFT ships with CUDA and hipFFT with the ROCm packages that ship rocBLAS: each is listed on its backend."""
     lists = {}
     for backend in ("cuda", "hip"):
-        get_gpu_backend.cache_clear()
         with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
             lists[backend] = auto_optimize.find_fast_library(dtypes.DeviceType.GPU)
-    get_gpu_backend.cache_clear()
     assert "cuFFT" in lists["cuda"] and "hipFFT" not in lists["cuda"]
     assert "hipFFT" in lists["hip"] and "cuFFT" not in lists["hip"]
 
@@ -802,6 +824,7 @@ if __name__ == "__main__":
     test_a_unit_factor_adds_no_normalization_pass()
     test_a_gpu_plan_is_cached_per_stream()
     test_a_threaded_planner_is_detected_per_precision()
+    test_a_distro_fftw3_comes_from_the_loader()
     test_a_threaded_fftw_plans_for_the_team(True)
     test_a_threaded_fftw_plans_for_the_team(False)
     test_a_program_plans_after_a_threaded_one_was_unloaded()

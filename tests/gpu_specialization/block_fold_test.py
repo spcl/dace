@@ -1,0 +1,128 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""A kernel whose block folds a wide reduction (``OwnerAxesToThreads.reduce_across_block``, QE ``vexx_k``'s
+``contrib = sum(qr * weight, axis=(1, 2))``): the fold reads a register accumulator of the output's rank, a kernel that
+stores more than its accumulations keeps its per-thread loop, and no kernel fuses into one split into lanes."""
+
+import numpy as np
+import pytest
+
+import dace
+from dace.codegen import cpf
+from dace.codegen.python.prepare import require_python_tasklets
+from dace.transformation.dataflow.map_fusion_vertical import MapFusionVertical
+from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+A, H, B, N = (dace.symbol(s, dtype=dace.int64) for s in ("A", "H", "B", "N"))
+
+
+@dace.program
+def box_sums(Q: dace.float64[A, H, H, B], W: dace.float64[A, H, H], out: dace.float64[A, B]):
+    src = Q * W[:, :, :, None]
+    for k0 in range(A):
+        for k3 in range(B):
+            out[k0, k3] = 0
+            for j1 in range(H):
+                for j2 in range(H):
+                    out[k0, k3] = out[k0, k3] + src[k0, j1, j2, k3]
+
+
+@dace.program
+def stored_column_sums(S: dace.float64[A, B], E: dace.float64[A], src: dace.float64[A, B], out: dace.float64[B]):
+    src[:] = S * E[:, None]
+    for k1 in range(B):
+        out[k1] = 0
+        for j0 in range(A):
+            out[k1] = out[k1] + src[j0, k1]
+
+
+@dace.program
+def two_kernels(X: dace.float64[N], Y: dace.float64[N, 32]):
+    tmp = np.empty((N,), dace.float64)
+    for i in dace.map[0:N]:
+        tmp[i] = 2.0 * X[i]
+    for b in dace.map[0:N]:
+        for t in dace.map[0:32]:
+            Y[b, t] = tmp[b] + t
+
+
+def offloaded(program) -> dace.SDFG:
+    sdfg = program.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu", validate=True)
+    return sdfg
+
+
+def folds(sdfg: dace.SDFG) -> list[str]:
+    return [
+        n.label
+        for n, parent in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.Tasklet) and "_block_fold" in n.label
+    ]
+
+
+def test_a_block_fold_into_a_two_dimensional_output_reads_its_whole_accumulator():
+    sdfg = offloaded(box_sums)
+    assert folds(sdfg)
+    assert cpf.render(sdfg, language="cuda").device_code
+
+
+def test_a_kernel_storing_its_reduced_operand_keeps_the_per_thread_loop():
+    sdfg = offloaded(stored_column_sums)
+    assert not folds(sdfg)
+    assert cpf.render(sdfg, language="cuda").device_code
+
+
+@pytest.mark.parametrize("lanes", [True, False])
+def test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(lanes: bool):
+    sdfg = two_kernels.to_sdfg(simplify=True)
+    for node, parent in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.MapEntry):
+            inner = node.map.params == ["t"]
+            node.map.schedule = (
+                (dace.ScheduleType.GPU_ThreadBlock if lanes else dace.ScheduleType.Sequential)
+                if inner
+                else dace.ScheduleType.GPU_Device
+            )
+    assert sdfg.apply_transformations(MapFusionVertical) == (0 if lanes else 1)
+
+
+@pytest.mark.gpu
+def test_a_block_fold_into_a_two_dimensional_output_matches_numpy_on_the_gpu():
+    cupy = pytest.importorskip("cupy")
+    rng = np.random.default_rng(0)
+    Q, W = rng.random((3, 20, 20, 50)), rng.random((3, 20, 20))
+    out = cupy.zeros((3, 50))
+    offloaded(box_sums)(Q=cupy.asarray(Q), W=cupy.asarray(W), out=out, A=3, H=20, B=50)
+    assert np.allclose(cupy.asnumpy(out), np.einsum("aijb,aij->ab", Q, W))
+
+
+@pytest.mark.gpu
+def test_a_kernel_storing_its_reduced_operand_matches_numpy_on_the_gpu():
+    cupy = pytest.importorskip("cupy")
+    rng = np.random.default_rng(1)
+    S, E = rng.random((700, 40)), rng.random(700)
+    src, out = cupy.zeros((700, 40)), cupy.zeros(40)
+    offloaded(stored_column_sums)(S=cupy.asarray(S), E=cupy.asarray(E), src=src, out=out, A=700, B=40)
+    assert np.allclose(cupy.asnumpy(src), S * E[:, None])
+    assert np.allclose(cupy.asnumpy(out), (S * E[:, None]).sum(axis=0))
+
+
+# Reproducer: the Python (Triton) backend refused a block fold: "tasklet 'contrib_block_fold' is CPP, not Python"
+def test_a_tile_program_keeps_the_per_owner_loop_instead_of_a_cpp_block_fold():
+    sdfg = box_sums.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg, tile_programs=True)
+    assert not folds(sdfg)
+    require_python_tasklets(sdfg)
+
+
+if __name__ == "__main__":
+    test_a_block_fold_into_a_two_dimensional_output_reads_its_whole_accumulator()
+    test_a_kernel_storing_its_reduced_operand_keeps_the_per_thread_loop()
+    test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(True)
+    test_a_kernel_fuses_into_another_only_if_both_or_neither_split_into_lanes(False)
+    test_a_block_fold_into_a_two_dimensional_output_matches_numpy_on_the_gpu()
+    test_a_kernel_storing_its_reduced_operand_matches_numpy_on_the_gpu()
+    test_a_tile_program_keeps_the_per_owner_loop_instead_of_a_cpp_block_fold()

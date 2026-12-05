@@ -1,0 +1,92 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""A map folding each column down its rows becomes a loop over rows around a map over the columns."""
+
+import copy
+
+import numpy as np
+
+import dace
+from dace.libraries.standard.nodes.reduce import Reduce
+from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.cpu_specialization.interchange_column_folds import InterchangeColumnFolds
+
+N, K = (dace.symbol(name, dace.int64, positive=True) for name in ("N", "K"))
+
+
+@dace.program
+def column_argmax(scores: dace.float64[N, K], out: dace.int64[K]):
+    for k in range(K):
+        best = scores[0, k]
+        out[k] = 0
+        for r in range(1, N):
+            if best == best and (scores[r, k] != scores[r, k] or scores[r, k] > best):
+                best = scores[r, k]
+                out[k] = r
+
+
+@dace.program
+def row_argmax(scores: dace.float64[K, N], out: dace.int64[K]):
+    for k in range(K):
+        best = scores[k, 0]
+        out[k] = 0
+        for r in range(1, N):
+            if best == best and (scores[k, r] != scores[k, r] or scores[k, r] > best):
+                best = scores[k, r]
+                out[k] = r
+
+
+@dace.program
+def column_max_and_argmax(scores: dace.float64[N, K], out: dace.int64[K], top: dace.float64[K]):
+    for k in range(K):
+        best = scores[0, k]
+        out[k] = 0
+        for r in range(1, N):
+            if best == best and (scores[r, k] != scores[r, k] or scores[r, k] > best):
+                best = scores[r, k]
+                out[k] = r
+    top[:] = np.max(scores, axis=0)
+
+
+def run(program: dace.frontend.python.parser.DaceProgram, axis: int) -> int | None:
+    sdfg = program.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    applied = InterchangeColumnFolds().apply_pass(copy.deepcopy(sdfg), {})
+    finalize_for_target(sdfg, "cpu")
+    rng = np.random.default_rng(3)
+    # few distinct values: ties, where the first row must win
+    scores = rng.integers(0, 5, (40, 40)).astype(np.float64)
+    out = np.full(40, -1, np.int64)
+    sdfg(scores=scores, out=out, N=40, K=40)
+    np.testing.assert_array_equal(out, np.argmax(scores, axis=axis))
+    return applied
+
+
+# Reproducer: viterbi's np.max(scores, axis=0) read the 512 MiB scores again after the argmax fold had its maximum
+# (viterbi, XL, ault19 vit2 927325)
+def test_a_column_max_takes_the_maximum_the_fold_carries():
+    sdfg = column_max_and_argmax.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    finalize_for_target(sdfg, "cpu")
+    assert not [n for n, owner in sdfg.all_nodes_recursive() if isinstance(n, Reduce)], "the maximum is reduced again"
+    scores = np.random.default_rng(5).random((40, 30))
+    out, top = np.full(30, -1, np.int64), np.zeros(30)
+    sdfg(scores=scores, out=out, top=top, N=40, K=30)
+    np.testing.assert_array_equal(out, np.argmax(scores, axis=0))
+    np.testing.assert_array_equal(top, np.max(scores, axis=0))
+
+
+# Reproducer: viterbi's column argmax walked log_trans down a column per map iteration, 31.9 s vs numba 2.1 s
+# (viterbi, XL, ault19 vit1 927324)
+def test_a_column_fold_moves_its_rows_outside_the_map():
+    assert run(column_argmax, 0) == 1
+
+
+def test_a_row_fold_keeps_its_rows_inside_the_map():
+    assert run(row_argmax, 1) is None
+
+
+if __name__ == "__main__":
+    test_a_column_fold_moves_its_rows_outside_the_map()
+    test_a_row_fold_keeps_its_rows_inside_the_map()
+    test_a_column_max_takes_the_maximum_the_fold_carries()

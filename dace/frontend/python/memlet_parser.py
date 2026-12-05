@@ -9,7 +9,7 @@ from dace.frontend.python import astutils
 from dace.frontend.python.astutils import rname
 from dace.frontend.python.common import DaceSyntaxError
 from dace.memlet import Memlet
-from dace.symbolic import SymbolicType, pystr_to_symbolic
+from dace.symbolic import SymbolicType, pystr_to_symbolic, shapes_equal
 
 MemletType = ast.Call | ast.Attribute | ast.Subscript | ast.Name
 
@@ -100,7 +100,7 @@ def _fill_missing_slices(das, ast_ndslice, array, indices):
 
     for dim in ast_ndslice:
         if isinstance(dim, (str, list, slice)):
-            dim = ast.Name(id=dim)
+            dim = ast.Name(id=dim, ctx=ast.Load())
 
         if isinstance(dim, tuple):
             rb = _parse_dim_atom(das, dim[0] or 0)
@@ -166,7 +166,7 @@ def _fill_missing_slices(das, ast_ndslice, array, indices):
                 # Boolean array indexing
                 if len(ast_ndslice) > 1:
                     raise IndexError(f'Invalid indexing into array "{dim.id}". Only one boolean array is allowed.')
-                if tuple(desc.shape) != tuple(array.shape):
+                if not shapes_equal(desc.shape, array.shape):
                     raise IndexError(
                         f'Invalid indexing into array "{dim.id}". Shape of boolean index must match original array.'
                     )
@@ -315,13 +315,17 @@ def ParseMemlet(
 
     try:
         subset, new_axes, arrdims, slice_dims = parse_memlet_subset(array, node, das, parsed_slice)
-    except IndexError:
+    except IndexError as reason:
+        # the raising site names the construct it rejected; reporting only the rank sends a reader
+        # looking at dimensionality when the cause is a boolean mask's position or its shape
+        detail = str(reason).strip()
         raise DaceSyntaxError(
             visitor,
             node,
             "Failed to parse memlet expression due to dimensionality. "
-            f"Array dimensions: {array.shape}, expression in code: {astutils.unparse(node)}",
-        )
+            f"Array dimensions: {array.shape}, expression in code: {astutils.unparse(node)}"
+            + (f" Rejected by: {detail}" if detail else ""),
+        ) from reason
 
     # If undefined, default number of accesses is the slice size
     if num_accesses is None:

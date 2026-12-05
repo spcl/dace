@@ -28,6 +28,9 @@ def getAcc(pos: dc.float64[N, 3], mass: dc.float64[N], G: dc.float64, softening:
     z = pos[:, 2:3]
 
     # matrix that stores all pairwise particle separations: r_j - r_i
+    # Broadcast a row against a column, as the npbench numpy reference does. ``np.add.outer`` on
+    # these (N, 1) slices yields (N, 1, N, 1) -- numpy rejects that shape at the matmul below, and
+    # it only ever worked here because the frontend used to drop the length-1 axis.
     dx = x.T - x
     dy = y.T - y
     dz = z.T - z
