@@ -197,16 +197,18 @@ def row_moves_along_level(owner: SDFG, state: SDFGState, entry: nodes.MapEntry, 
 def plane_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
     """Whether the innermost parameter of ``planes`` indexes some access directly, and on every access that indexes an
     array by both it and ``param``, at a provably smaller stride: the thread axis a GPU wants is the plane's, not the
-    level's (:func:`level_is_more_contiguous` with the roles swapped). Every plane's innermost axis must also be wide:
-    a literal or ``SMALL`` extent (a warp-sized tile) leaves the level map the better grid. And every plane must write
-    a plane (:func:`writes_its_plane`): a map reducing into the level's own element is a block reduction, its level map
-    the kernel it belongs to."""
+    level's (:func:`level_is_more_contiguous` with the roles swapped). A plane whose innermost axis is a literal or
+    ``SMALL`` extent (a warp-sized tile) is per-level work and decides nothing; with no wide plane the level map is the
+    better grid. newdxx_g's atom map holds a three-wide plane beside planes over every G-vector: the small plane kept
+    the atom map the kernel, ``nat`` threads each walking every G-vector. And every wide plane must write a plane
+    (:func:`writes_its_plane`): a map reducing into the level's own element is a block reduction, its level map the
+    kernel it belongs to."""
     homed = False
     for owner, state, entry in planes:
         begin, end, _ = entry.map.range[-1]
         extent = symbolic.pystr_to_symbolic(end - begin)
         if not symbolic.issymbolic(extent) or symbolic.is_small(extent, owner.facts()):
-            return False
+            continue
         if not writes_its_plane(state, entry):
             return False
         inner = entry.map.params[-1]
