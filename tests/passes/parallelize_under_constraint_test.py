@@ -260,6 +260,25 @@ def test_guarded_region_counts_as_parallel():
     assert _has_map(sdfg), "the parallel-branch Map must be present"
 
 
+def test_guards_off_keeps_symbolic_stride_store_sequential():
+    """Config ``optimizer.canonicalization.guards`` off (the assumption ablation): no entry guard is emitted, so
+    the ``S != 0`` store stays one sequential loop and still computes the strided store."""
+    sdfg = symbolic_stride_store.to_sdfg(simplify=True)
+    with dace.config.set_temporary("optimizer", "canonicalization", "guards", value=False):
+        canonicalize(sdfg, validate=True)
+    conditionals = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
+    assert not conditionals, f"guards off must emit no guard conditional: {conditionals}"
+    assert not _has_map(sdfg), "without the S != 0 guard the store must not become a Map"
+    assert _sequential_loops(sdfg), "the store loop must stay sequential"
+    n, s = 16, 2
+    src = np.arange(n, dtype=np.float64)
+    dst = np.zeros(s * n)
+    sdfg(src=src, dst=dst, scale=2.0, N=n, S=s)
+    exp = np.zeros(s * n)
+    exp[::s] = src * 2.0
+    assert np.allclose(dst, exp), "value mismatch on the unguarded symbolic-stride store"
+
+
 if __name__ == "__main__":
     test_symbolic_stride_specializes_if_par_else_seq()
     test_value_preserving_under_nonzero_stride()
@@ -269,3 +288,4 @@ if __name__ == "__main__":
     test_value_preserving_symbolic_stride_store()
     test_assume_constraint_emits_only_map()
     test_guarded_region_counts_as_parallel()
+    test_guards_off_keeps_symbolic_stride_store_sequential()

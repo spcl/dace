@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from dace import SDFG, data, properties, symbolic
+from dace.config import Config
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import ControlFlowRegion, SDFGState
@@ -943,7 +944,10 @@ def derive_parallelism(
     # statement rounds never saw inside a nest: as symbols, the dependence tests below read them as the table lookups
     # they are
     s += [(label, PromoteNestedScalars()), (label, PropagateAndPrune())]
-    s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards))]
+    # The guard ablation (config ``guards`` off) drops the three passes that version a loop behind an entry guard
+    guards = Config.get_bool("optimizer", "canonicalization", "guards")
+    if guards:
+        s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards))]
     # Accumulators become reduction loops, then derive again.
     s += [
         (label, PromoteNestedScalars()),
@@ -972,7 +976,7 @@ def derive_parallelism(
             ),
         )
     ]
-    if scatter_to_guarded_maps:
+    if scatter_to_guarded_maps and guards:
         s += [(label, SymbolPropagation())]
         s += [
             (
@@ -982,7 +986,8 @@ def derive_parallelism(
         ]
     # The third guarded derivation: a loop over the segments of a pointer array is lifted behind the entry guard that
     # checks the data facts its segment confinement rests on (nfa_frontier's components).
-    s += [(label, _ThenIfChanged([(SegmentConfinedLoops(), True)], symbol_phase()))]
+    if guards:
+        s += [(label, _ThenIfChanged([(SegmentConfinedLoops(), True)], symbol_phase()))]
     # Wavefront: map what now maps, then skew the nests left sequential on a carried dependence.
     s += [(label, RevertNonReductionWCR()), *_inline_single_state(label)]
     # The accumulator steps leave the increment's tasklet a plain copy

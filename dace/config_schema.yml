@@ -141,6 +141,15 @@ required:
                             Bounds the wrapping-modulo peel to 1..peel_limit iterations
                             (0 disables). Seeds ``BestEffortLoopPeeling.peel_limit``.
 
+                    guards:
+                        type: bool
+                        default: true
+                        title: Emit guarded parallel loops
+                        description: >
+                            Let canonicalization version a loop behind a runtime entry guard
+                            (ParallelizeUnderConstraint, ScatterToGuardedMaps, SegmentConfinedLoops).
+                            False keeps such loops sequential, for an ablation.
+
                     smt:
                         type: bool
                         default: true
