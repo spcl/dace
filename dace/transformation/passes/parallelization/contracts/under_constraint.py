@@ -38,6 +38,8 @@ Constraint types:
 from copy import deepcopy as dcpy
 from dataclasses import dataclass
 
+import sympy
+
 from dace import SDFG, Memlet, dtypes, subsets, symbolic
 from dace.optionals import required
 from dace.ordered import OrderedSet
@@ -54,6 +56,51 @@ from dace.transformation.passes.loop_specialization import (
 )
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
 from dace.transformation.transformation import explicit_cf_compatible
+
+
+def zero_stride_symbol(condition: str) -> str | None:
+    """Symbol name when ``condition`` is ``sym != 0``, else ``None``."""
+    try:
+        expr = symbolic.pystr_to_symbolic(condition)
+    except Exception:  # pylint: disable=broad-exception-caught
+        return None
+    if not isinstance(expr, sympy.Ne):
+        return None
+    lhs, rhs = expr.args
+    if rhs == 0 and isinstance(lhs, sympy.Symbol):
+        return str(lhs)
+    if lhs == 0 and isinstance(rhs, sympy.Symbol):
+        return str(rhs)
+    return None
+
+
+def lift_zero_stride_reduction(conditional: ConditionalBlock, condition: str, owner: SDFG) -> bool:
+    """When ``condition`` is ``sym != 0``, substitute ``sym = 0`` in the else arm and lift it to a parallel
+    ``Reduce`` if :class:`LoopToReduce` matches; otherwise restore the pinned sequential fallback untouched."""
+    from dace.transformation.passes.loop_to_reduce import LoopToReduce
+
+    sym_name = zero_stride_symbol(condition)
+    if sym_name is None or len(conditional.branches) != 2:
+        return False
+    else_cond, seq_region = conditional.branches[1]
+    if else_cond is not None or len(seq_region.nodes()) != 1:
+        return False
+    seq_loop = next(iter(seq_region.nodes()))
+    if not isinstance(seq_loop, LoopRegion):
+        return False
+
+    backup = dcpy(seq_loop)
+    seq_loop.replace_dict({sym_name: "0"})
+    seq_loop.pinned_sequential = False
+    seq_loop.pinned_by = ""
+    seq_loop.specialization_hint = ""
+    lifted = LoopToReduce(only=[seq_loop]).apply_pass(owner, {})
+    if lifted:
+        return True
+
+    seq_region.remove_node(seq_loop)
+    seq_region.add_node(backup, is_start_block=True)
+    return False
 
 
 def attached(block: ControlFlowBlock, sdfg: SDFG) -> bool:
@@ -97,9 +144,10 @@ class ParallelizeUnderConstraint(ppl.Pass):
 
     CATEGORY: str = "Optimization Preparation"
 
-    def __init__(self, assume_constraint: bool = False):
+    def __init__(self, assume_constraint: bool = False, lift_reductions: bool = True):
         super().__init__()
         self.assume_constraint = assume_constraint
+        self.lift_reductions = lift_reductions
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -171,7 +219,11 @@ class ParallelizeUnderConstraint(ppl.Pass):
                 def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, own: SDFG) -> None:
                     ParallelizeLoops().parallelize_loop(own, par_loop, proven=True)
 
-                specialize_loop_under_condition(loop, condition, parallelize, owner, assume=self.assume_constraint)
+                conditional = specialize_loop_under_condition(
+                    loop, condition, parallelize, owner, assume=self.assume_constraint
+                )
+                if conditional is not None and self.lift_reductions:
+                    lift_zero_stride_reduction(conditional, condition, owner)
                 facts = ScopeFacts(sd)
                 specialized += 1
         return specialized or None

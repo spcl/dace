@@ -155,7 +155,8 @@ def test_a_time_loop_names_the_flow_dependence_alike_on_cpu_and_gpu():
 
 
 def test_a_fallback_arm_that_sums_into_one_element_says_it_is_a_reduction():
-    """Finding 7: the ``inc == 0`` arm said only that it keeps the order, hiding the reduction."""
+    """Finding 7: under default lifting the ``inc == 0`` arm lifts to a parallel reduction; when lifting is disabled,
+    the sequential fallback names the reduction explicitly."""
     inc = dace.symbol("inc")
 
     @dace.program
@@ -163,9 +164,16 @@ def test_a_fallback_arm_that_sums_into_one_element_says_it_is_a_reduction():
         for i in range(N):
             a[i * inc] = a[i * inc] + b[i]
 
-    (line,) = [
-        line.strip() for line in bench_c(strided, "cpf_review2_guard").splitlines() if "// sequential --" in line
-    ]
+    lifted = bench_c(strided, "cpf_review2_guard")
+    assert "// reduction: + of b[0:N] over axis 0 into a[0]" in lifted, lifted
+    assert "// sequential --" not in lifted, lifted
+
+    sdfg = strided.to_sdfg(simplify=True)
+    sdfg.name = "cpf_review2_guard_nolift"
+    canonicalize(sdfg, validate=True, validate_all=False, target="cpu", lift=False)
+    finalize_for_target(sdfg, "cpu", validate=True)
+    unlifted = render(sdfg, language="c", llm_friendly=True).code
+    (line,) = [line.strip() for line in unlifted.splitlines() if "// sequential --" in line]
     assert "(the loop then makes a sum into a[0]): a reduction, kept in order here because" in line, line
     assert line.endswith("parallel with reduction(+:a[0]) if a different rounding is acceptable"), line
 

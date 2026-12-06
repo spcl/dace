@@ -22,6 +22,7 @@ import numpy as np
 
 import dace
 from dace import Memlet
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize import canonicalize
@@ -102,12 +103,26 @@ def test_symbolic_stride_specializes_if_par_else_seq():
     cond, par_region, seq_region = _specialize_conditional(sdfg)
     assert "inc" in cond and "!= 0" in cond, f"true branch must be guarded by inc != 0: {cond!r}"
     assert _has_map(par_region), "the inc != 0 branch must be the loop lifted to a Map"
-    assert _sequential_loops(seq_region), "the else branch must keep the original sequential loop"
-    # The fallback loop is pinned so no later parallelizer lifts it back to a Map.
-    assert all(l.pinned_sequential for l in _sequential_loops(seq_region))
+    reduces = [n for n, parent in seq_region.all_nodes_recursive() if isinstance(n, Reduce)]
+    assert reduces, "the inc == 0 branch of an associative sum must lift to a parallel Reduce"
+    assert not _sequential_loops(seq_region), "lifting inc == 0 leaves no sequential loop in the else branch"
     assert all(e.data.wcr is None for s in par_region.states() for e in s.edges()), (
         "the parallel-branch Map must carry no WCR"
     )
+
+
+def test_value_preserving_under_zero_stride_reduction():
+    """At ``inc == 0``, ``a[i * inc] += b[i]`` reduces ``b`` into ``a[0]`` via the lifted parallel ``Reduce``."""
+    n = 64
+    rng = np.random.default_rng(1)
+    a0, b = rng.standard_normal(n), rng.standard_normal(n)
+    sdfg = affine_stride_rmw.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    got = a0.copy()
+    sdfg(a=got, b=b, inc=0, N=n)
+    exp = a0.copy()
+    exp[0] += float(np.sum(b))
+    assert np.allclose(got, exp), "value mismatch at inc=0 reduction arm"
 
 
 # Reproducer: fix(vectorize): TSVC corpus 567->570 passing, 0 failures (multidim C++ ABI + reroll/guards... (4f8076186d)
@@ -246,18 +261,19 @@ def test_assume_constraint_emits_only_map():
 
 
 def test_guarded_region_counts_as_parallel():
-    """The DEFAULT ``if cond: par else: seq`` guard pins its sequential fallback, so a
-    parallelism counter that excludes ``pinned_sequential`` loops sees no residual
-    sequential loop -- the guarded region counts as fully parallelized (its parallel Map
-    is present, its fallback is the pinned collision/violation path, not a real loop)."""
-    sdfg = affine_stride_rmw.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)  # default: guarded (if cond: par else: seq)
+    """The DEFAULT ``if cond: par else: seq`` guard pins a non-reducible fallback (plain store) and lifts a
+    reducible ``inc == 0`` fallback to ``Reduce``, so neither leaves any residual sequential loop."""
+    store_sdfg = symbolic_stride_store.to_sdfg(simplify=True)
+    canonicalize(store_sdfg, validate=True)
+    store_loops = _sequential_loops(store_sdfg)
+    assert any(loop.pinned_sequential for loop in store_loops), "the plain-store fallback loop must be pinned"
+    assert not [loop for loop in store_loops if not loop.pinned_sequential]
+    assert _has_map(store_sdfg), "the parallel-branch Map must be present"
 
-    all_loops = _sequential_loops(sdfg)
-    assert any(l.pinned_sequential for l in all_loops), "the specialize fallback loop must be pinned"
-    residual = [l for l in all_loops if not l.pinned_sequential]
-    assert not residual, f"guarded region must count as parallel; residual sequential loops: {residual}"
-    assert _has_map(sdfg), "the parallel-branch Map must be present"
+    rmw_sdfg = affine_stride_rmw.to_sdfg(simplify=True)
+    canonicalize(rmw_sdfg, validate=True)
+    assert not _sequential_loops(rmw_sdfg), "s171 lifts both arms (Map and Reduce), leaving no sequential loop"
+    assert _has_map(rmw_sdfg), "the parallel-branch Map must be present"
 
 
 def test_guards_off_keeps_symbolic_stride_store_sequential():

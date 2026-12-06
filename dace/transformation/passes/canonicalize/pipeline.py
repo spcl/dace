@@ -879,6 +879,7 @@ def derive_parallelism(
     target: str,
     validate: bool = False,
     wavefront: bool = True,
+    lift: bool = True,
 ) -> Stages:
     """LoopToMap, rescue the loops it refused, LoopToMap again, guarded and reduction loops, wavefront skew."""
     label = DERIVE_PARALLELISM
@@ -947,7 +948,7 @@ def derive_parallelism(
     # The guard ablation (config ``guards`` off) drops the three passes that version a loop behind an entry guard
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
     if guards:
-        s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards))]
+        s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards, lift_reductions=lift))]
     # Accumulators become reduction loops, then derive again.
     s += [
         (label, PromoteNestedScalars()),
@@ -1208,6 +1209,7 @@ def build_stages(
         target,
         validate,
         wavefront,
+        lift=lift,
     )
     s += recompose(lift, lift_copy, target)
     s += finish()

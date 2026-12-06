@@ -898,8 +898,8 @@ def test_a_row_recurrence_is_proven_through_its_row_copy():
 
 
 def test_a_guarded_loop_names_its_guard_on_both_arms():
-    """s171: ``a[i*inc]`` is injective, so the loop is parallel, exactly when ``inc != 0``. The parallel arm says it
-    is parallel under that guard, and the sequential arm says it is the fallback for when the guard fails."""
+    """s171: ``a[i*inc]`` is injective, so the loop is parallel under ``inc != 0`` and lifts to a reduction under
+    ``inc == 0``; when lifting is disabled, both arms carry the guard comment."""
     inc = dace.symbol("inc")
 
     @dace.program
@@ -914,13 +914,17 @@ def test_a_guarded_loop_names_its_guard_on_both_arms():
         for n, parent in sdfg.all_nodes_recursive()
         if isinstance(n, nodes.MapEntry)
     ]
-    loops = [loop.specialization_hint.splitlines()[0] for loop in loops_of(sdfg)]
     assert any(
         re.match(
             r"parallel -- guarded by if \(inc != 0\) \(one test per call\): when it holds, no iteration writes", line
         )
         for line in maps
     ), maps
+    assert not loops_of(sdfg), "s171's inc == 0 arm lifts to Reduce when lifting is enabled"
+
+    nolift_sdfg = s171.to_sdfg(simplify=True)
+    canonicalize(nolift_sdfg, validate=True, validate_all=False, target="cpu", lift=False)
+    loops = [loop.specialization_hint.splitlines()[0] for loop in loops_of(nolift_sdfg)]
     assert any(
         re.match(
             r"sequential -- the else arm of if \(inc != 0\), taken when inc == 0 \(the loop then makes a sum into a\[0\]\): a reduction, kept in order here because .*",
