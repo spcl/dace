@@ -744,6 +744,11 @@ def specialize_before_offload(sdfg: SDFG) -> None:
     recompute_fuse_for_gpu(sdfg)
     # Before the offload reads a map around a small GEMM as a host loop of vendor calls.
     SpecializeSmallGemms(dtypes.DeviceType.GPU).apply_pass(sdfg, {})
+    from dace.transformation.passes.gpu_specialization.gate_inner_loop_scatter_guards import (
+        GateInnerLoopScatterGuards,
+    )
+
+    GateInnerLoopScatterGuards().apply_pass(sdfg, {})
     # While schedules are Default, and before the species maps unroll into nests the lane analysis does not enter:
     # a loop (or the whole body) over maps sharing their lane axes becomes one kernel with the loop inside.
     InterchangeLoopsIntoLaneMaps(target="gpu").apply_pass(sdfg, {})
@@ -908,6 +913,13 @@ def finalize_stages(sdfg: SDFG, device: dtypes.DeviceType, specialize: bool = Tr
 def specialize_schedules(sdfg: SDFG, device: dtypes.DeviceType) -> None:
     """The target's specialization passes of :func:`finalize_stages`, which decide the schedules the library
     selection then reads."""
+    from dace.transformation.passes.gpu_specialization.gate_inner_loop_scatter_guards import (
+        GateInnerLoopScatterGuards,
+    )
+
+    # Version tiny inner-loop scatter guards whose fallback already has parallel maps before lane-map interchange / GPU
+    # specialization, so small inner scatters take the unguarded lane-parallel loop with zero per-iteration syncs.
+    GateInnerLoopScatterGuards().apply_pass(sdfg, {})
     if device == dtypes.DeviceType.CPU:
         # While canonicalization's maps are still Default: a demoted level map's plane maps are decided top-level.
         demote_strided_level_maps(sdfg)

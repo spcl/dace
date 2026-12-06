@@ -1159,6 +1159,79 @@ def flat_index_bound(desc: data.Array) -> symbolic.SymbolicType:
     return symbolic.simplify(1 + sum((s - 1) * st for s, st in zip(desc.shape, desc.strides)))
 
 
+def expr_identifiers(expr: str) -> set[str]:
+    """Every ``ast.Name`` identifier appearing anywhere in ``expr``."""
+    return {node.id for node in ast.walk(ast.parse(expr, mode="eval").body) if isinstance(node, ast.Name)}
+
+
+def expr_has_subscript(expr: str) -> bool:
+    """Whether ``expr`` contains any array subscript."""
+    return any(isinstance(node, ast.Subscript) for node in ast.walk(ast.parse(expr, mode="eval").body))
+
+
+def project_independent_map_dims(
+    plan: JointGuardPlan, loop: LoopRegion, write: JointScatterWrite
+) -> tuple[tuple[tuple[str, symbolic.SymbolicType], ...], tuple[int, ...]]:
+    """Drop crossed map dims that act only as independent injective affine target indices.
+
+    If a crossed map parameter ``p`` is absent from ``write.mask_expr``, appears in only one
+    target dimension ``d``, and ``write.dim_exprs[d]`` is injective affine in ``p`` alone (free
+    of subscripts, ``loop.loop_variable``, and all other crossed map parameters), then distinct
+    values of ``p`` always address distinct slices of ``write.target``. Collisions depend solely
+    on the remaining map parameters and target dimensions.
+    """
+    all_target_dims = tuple(range(len(write.dim_exprs)))
+    if not plan.map_dims:
+        return (), all_target_dims
+
+    mask_ids = expr_identifiers(write.mask_expr) if write.mask_expr is not None else set()
+    dim_ids = [expr_identifiers(expr) for expr in write.dim_exprs]
+    dim_subscripts = [expr_has_subscript(expr) for expr in write.dim_exprs]
+    all_varying = {loop.loop_variable} | {param for param, extent in plan.map_dims}
+
+    active_dims: list[tuple[str, symbolic.SymbolicType]] = []
+    dropped_target_dims: set[int] = set()
+    for param, extent in plan.map_dims:
+        if param in mask_ids:
+            active_dims.append((param, extent))
+            continue
+        referencing = [dim for dim, ids in enumerate(dim_ids) if param in ids]
+        if len(referencing) != 1:
+            active_dims.append((param, extent))
+            continue
+        target_dim = referencing[0]
+        other_varying = all_varying - {param}
+        if (
+            target_dim in dropped_target_dims
+            or dim_subscripts[target_dim]
+            or (dim_ids[target_dim] & other_varying)
+            or not value_is_injective_affine(write.dim_exprs[target_dim], param)
+        ):
+            active_dims.append((param, extent))
+            continue
+        dropped_target_dims.add(target_dim)
+
+    kept_target_dims = tuple(dim for dim in all_target_dims if dim not in dropped_target_dims)
+    if not kept_target_dims:
+        return plan.map_dims, all_target_dims
+    return tuple(active_dims), kept_target_dims
+
+
+def compact_projected_layout(
+    desc: data.Array, kept_target_dims: tuple[int, ...]
+) -> tuple[list[symbolic.SymbolicType], symbolic.SymbolicType]:
+    """Compute compact row-major strides and flat domain bound for ``kept_target_dims``."""
+    if len(kept_target_dims) == len(desc.shape):
+        return [desc.strides[dim] for dim in kept_target_dims], flat_index_bound(desc)
+    compact_strides: list[symbolic.SymbolicType] = []
+    stride: symbolic.SymbolicType = symbolic.pystr_to_symbolic(1)
+    for dim in reversed(kept_target_dims):
+        compact_strides.append(stride)
+        stride = symbolic.simplify(stride * desc.shape[dim])
+    compact_strides.reverse()
+    return compact_strides, stride
+
+
 def joint_scatter_key(
     plan: JointGuardPlan, loop: LoopRegion, write: JointScatterWrite
 ) -> tuple[str, symbolic.SymbolicType] | None:
@@ -1169,12 +1242,9 @@ def joint_scatter_key(
     iteration is sent to ``domain + k`` instead -- past every real slot and distinct per iteration,
     so it can collide with nothing, which is what "this iteration writes nothing" has to mean here.
 
-    ``plan.map_dims`` names the map scopes the guard was hoisted out of. The key covers those too,
-    one entry per (scope point, iteration), flattened so the conflict check still reads a single
-    dimension. That widens the question from "is this loop injective" to "is the whole parallel
-    space injective" -- which is what those maps' own parallelism already rests on -- and since the
-    slot value carries every dimension of the target, two points differing only in a crossed map
-    param hold different keys and cannot read as a collision.
+    ``plan.map_dims`` names the map scopes the guard was hoisted out of. Crossed map parameters
+    that only index a dedicated target dimension injectively are projected out (they cannot cause
+    collisions), while any remaining crossed map scopes stay flattened into the key array.
 
     :returns: ``(key array name, exclusive bound on its values)``, or ``None`` when the loop's trip
               count is not derivable.
@@ -1187,14 +1257,16 @@ def joint_scatter_key(
         return None
     trip = symbolic.simplify(symbolic.int_floor(end - init, lstride) + 1)
     desc = sdfg.arrays[write.target]
-    domain = flat_index_bound(desc)
+    active_map_dims, kept_target_dims = project_independent_map_dims(plan, loop, write)
+    key_strides, domain = compact_projected_layout(desc, kept_target_dims)
 
     entries = trip
-    for _param, extent in plan.map_dims:
+    for param_name, extent in active_map_dims:
         entries = symbolic.simplify(entries * extent)
-    key_name, _ = sdfg.add_array(
+    key_name, key_desc = sdfg.add_array(
         f"_scatter_joint_key_{write.target}", [entries], dtypes.int64, transient=True, find_new_name=True
     )
+    del key_desc
     parent = plan.host_region
     fill_state = parent.add_state_before(
         plan.anchor, f"_scatter_joint_key_fill_{key_name}", is_start_block=plan.anchor is parent.start_block
@@ -1223,14 +1295,17 @@ def joint_scatter_key(
 
         return astutils.unparse(Pull().visit(ast.parse(expr, mode="eval").body))
 
-    linear = " + ".join(f"({to_connectors(x)}) * ({desc.strides[d]})" for d, x in enumerate(write.dim_exprs))
-    # One point per (crossed map point, iteration), addressed row-major with the iteration
-    # innermost. With nothing crossed this is just ``__jk``, the un-hoisted key.
-    ranges = {param: f"0:{extent}" for param, extent in plan.map_dims}
+    linear = " + ".join(
+        f"({to_connectors(write.dim_exprs[dim])}) * ({dim_stride})"
+        for dim, dim_stride in zip(kept_target_dims, key_strides)
+    )
+    # One point per (active crossed map point, iteration), addressed row-major with the iteration
+    # innermost. With nothing active this is just ``__jk``, the un-hoisted key.
+    ranges = {param: f"0:{extent}" for param, extent in active_map_dims}
     ranges["__jk"] = f"0:{trip}"
     slot = symbolic.pystr_to_symbolic("__jk")
     span = trip
-    for param, extent in reversed(plan.map_dims):
+    for param, extent in reversed(active_map_dims):
         slot = slot + symbolic.pystr_to_symbolic(param) * span
         span = symbolic.simplify(span * extent)
     # A masked-off point still needs a slot of its own, past every real one.

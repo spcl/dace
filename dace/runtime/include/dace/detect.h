@@ -38,6 +38,9 @@ inline long long find_first_chunk(long long span, bool parallel) {
   return chunk;
 }
 
+//: Minimum elements before spawning an OpenMP team for duplicate or positivity scans.
+static constexpr long long DETECT_OMP_MIN_ELEMENTS = 16384;
+
 /**
  * Duplicate detection over a scatter index: tagged-write + verify, O(n), no sort.
  * Returns 1 if any duplicate was found, 0 otherwise. ``owner`` needs no initialization;
@@ -52,13 +55,13 @@ inline long long detect_collision(const T* idx, long long n, TagT* owner, long l
 #else
   if (parallel) return 1;
 #endif
-#pragma omp parallel for if (parallel : parallel)
+#pragma omp parallel for if (parallel : parallel && n >= DETECT_OMP_MIN_ELEMENTS)
   for (long long i = 0; i < n; ++i) {
     const long long v = static_cast<long long>(idx[i]);
     if (v >= 0 && v < capacity) owner[v] = static_cast<TagT>(i);
   }
   long long c = 0;
-#pragma omp parallel for simd if (parallel : parallel) reduction(| : c)
+#pragma omp parallel for simd if (parallel : parallel && n >= DETECT_OMP_MIN_ELEMENTS) reduction(| : c)
   for (long long i = 0; i < n; ++i) {
     const long long v = static_cast<long long>(idx[i]);
     if (v >= 0 && v < capacity) c |= (static_cast<long long>(owner[v]) != i) ? 1LL : 0LL;
@@ -76,7 +79,7 @@ inline long long detect_collision(const T* idx, long long n, bool parallel = tru
   if (parallel) return 1;
 #endif
   long long mx = 0;
-#pragma omp parallel for simd if (parallel : parallel) reduction(max : mx)
+#pragma omp parallel for simd if (parallel : parallel && n >= DETECT_OMP_MIN_ELEMENTS) reduction(max : mx)
   for (long long i = 0; i < n; ++i) {
     const long long v = static_cast<long long>(idx[i]);
     mx = v > mx ? v : mx;
@@ -89,7 +92,7 @@ inline long long detect_collision(const T* idx, long long n, bool parallel = tru
 template <typename T>
 inline long long detect_all_positive(const T* a, long long n, bool parallel = true) {
   long long ok = 1;
-#pragma omp parallel for simd if (parallel : parallel) reduction(min : ok)
+#pragma omp parallel for simd if (parallel : parallel && n >= DETECT_OMP_MIN_ELEMENTS) reduction(min : ok)
   for (long long i = 0; i < n; ++i) {
     const long long flag = a[i] > 0 ? 1 : 0;
     ok = flag < ok ? flag : ok;

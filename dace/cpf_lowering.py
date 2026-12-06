@@ -966,12 +966,12 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "    if (parallel) return 1;\n"
     "#endif\n"
     "    int64_t c = 0;\n"
-    "    #pragma omp parallel for if (parallel : parallel)\n"
+    "    #pragma omp parallel for if (parallel : parallel && n >= 16384)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
     "        const int64_t v = idx[i];\n"
     "        if (v >= 0 && v < capacity) owner[v] = static_cast<TagT>(i);\n"
     "    }\n"
-    "    #pragma omp parallel for simd if (parallel : parallel) reduction(| : c)\n"
+    "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(| : c)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
     "        const int64_t v = idx[i];\n"
     "        if (v >= 0 && v < capacity) c |= (static_cast<int64_t>(owner[v]) != i) ? 1LL : 0LL;\n"
@@ -989,7 +989,7 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "    if (parallel) return 1;\n"
     "#endif\n"
     "    int64_t mx = 0;\n"
-    "    #pragma omp parallel for simd if (parallel : parallel) reduction(max : mx)\n"
+    "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(max : mx)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
     "        const int64_t v = idx[i];\n"
     "        mx = v > mx ? v : mx;\n"
@@ -3770,12 +3770,12 @@ def c_detect_collision_definition(name: str, index: str, tag: str) -> str:
             % (name, C_SCALAR_SPELLINGS[index], C_SCALAR_SPELLINGS[tag]),
             *COLLISION_SERIAL_EXIT,
             "    long long c = 0;",
-            "    #pragma omp parallel for if (parallel : parallel)",
+            "    #pragma omp parallel for if (parallel : parallel && n >= 16384)",
             "    for (long long i = 0; i < n; ++i) {",
             "        const long long v = (long long)idx[i];",
             "        if (v >= 0 && v < capacity) owner[v] = (%s)i;" % C_SCALAR_SPELLINGS[tag],
             "    }",
-            "    #pragma omp parallel for simd if (parallel : parallel) reduction(| : c)",
+            "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(| : c)",
             "    for (long long i = 0; i < n; ++i) {",
             "        const long long v = (long long)idx[i];",
             "        if (v >= 0 && v < capacity) c |= ((long long)owner[v] != i) ? 1LL : 0LL;",
@@ -3804,7 +3804,7 @@ def c_detect_collision_sized_definition(name: str, index: str, tagged: str) -> s
             % (name, C_SCALAR_SPELLINGS[index]),
             *COLLISION_SERIAL_EXIT,
             "    long long mx = 0;",
-            "    #pragma omp parallel for simd if (parallel : parallel) reduction(max : mx)",
+            "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(max : mx)",
             "    for (long long i = 0; i < n; ++i) {",
             "        const long long v = (long long)idx[i];",
             "        mx = v > mx ? v : mx;",
