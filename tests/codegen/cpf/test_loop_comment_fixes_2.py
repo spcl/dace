@@ -342,7 +342,7 @@ def early_exit(a: dace.float64[N], b: dace.float64[N]):
 def test_a_chunked_early_exit_says_its_blocks_are_searched_in_parallel():
     """Finding 15: the chunked early-exit loop said only that iterations after the exit must not run."""
     code = bench_c(early_exit, "cpf_review2_early")
-    (line,) = [line.strip() for line in code.splitlines() if "// sequential -- early exit (break)" in line]
+    (line,) = [line.strip() for line in code.splitlines() if "// unknown -- early exit (break)" in line]
     assert "; blocks of " in line and "searched in parallel for the first exit (find-first)" in line, line
 
 

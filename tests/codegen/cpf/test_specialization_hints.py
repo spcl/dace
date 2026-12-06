@@ -411,14 +411,14 @@ def test_a_proven_carried_dependence_is_rendered_as_a_proof_and_names_it():
 
 
 # Reproducer: CPF loop hints: every class with its reason in plain words; unknown names the failed check... (5ed26ff46e)
-def test_an_early_exit_is_sequential_with_its_cause_and_never_a_proven_dependence():
+def test_an_early_exit_is_unknown_with_its_cause_and_never_a_proven_dependence():
     """``LoopToMap`` refuses a loop with a ``break`` at the control-flow check, long before it asks anything about
-    data. The order is still required -- no iteration after the exit may run -- so the loop is ``sequential`` and the
-    comment names the exit. Calling it a proven dependence would send a reader looking for a recurrence that is not
-    there."""
+    data. An unlifted early exit lies outside the analyzable domain, so the loop is ``unknown`` and runs in order (no
+    iteration after the exit may run), and the comment names the exit. Calling it a proven dependence would send a
+    reader looking for a recurrence that is not there."""
     rendered = comment_lines(named(breaking_sdfg("cpf_kind_unknown")))
-    assert "// " + EARLY_EXIT.format(statement="break") in rendered, rendered
-    assert not [line for line in rendered if line.startswith("// unknown")], rendered
+    exit_line = "// " + EARLY_EXIT.format(statement="break")
+    assert exit_line in rendered and exit_line.startswith("// unknown -- "), rendered
     assert not [line for line in rendered if line.startswith(f"// {PROVEN_PREFIX}")], rendered
 
 
@@ -530,11 +530,12 @@ def test_a_counter_is_a_proven_carry_never_unknown(guarded: bool):
 
 
 # Reproducer: CPF loop hints: every class with its reason in plain words; unknown names the failed check... (5ed26ff46e)
-def test_a_while_loop_is_sequential_and_says_why():
-    """A while loop has no iteration variable to split the work by, and each test of its condition reads what the
-    previous iteration computed, so it is ``sequential`` with that reason, never an open ``unknown``."""
+def test_a_while_loop_is_unknown_and_says_why():
+    """A while loop has no iteration variable to split the work by, so it lies outside the analyzable domain: it is
+    ``unknown``, runs in order, and says why (each test of its condition reads what the previous iteration
+    computed)."""
     rendered = comment_lines(named(unexamined_sdfg("cpf_kind_unexamined")))
-    assert "// " + WHILE_LOOP in rendered, rendered
+    assert "// " + WHILE_LOOP in rendered and WHILE_LOOP.startswith("unknown -- "), rendered
     assert not [line for line in rendered if line.startswith(f"// {PROVEN_PREFIX}")]
 
 
@@ -1318,9 +1319,9 @@ if __name__ == "__main__":
     test_a_parallel_map_says_it_is_parallel()
     test_a_multi_dimensional_map_names_every_loop_it_renders_as()
     test_a_proven_carried_dependence_is_rendered_as_a_proof_and_names_it()
-    test_an_early_exit_is_sequential_with_its_cause_and_never_a_proven_dependence()
+    test_an_early_exit_is_unknown_with_its_cause_and_never_a_proven_dependence()
     test_an_access_under_a_data_dependent_branch_proves_no_carried_dependence()
-    test_a_while_loop_is_sequential_and_says_why()
+    test_a_while_loop_is_unknown_and_says_why()
     test_a_wavefront_names_its_diagonal_and_its_front()
     test_a_tiled_wavefront_names_all_three_of_its_axes()
     test_naming_the_loops_does_not_move_a_line_of_code()
