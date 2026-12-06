@@ -132,8 +132,9 @@ test_cases: dict[str, tuple[DaceProgram, int, int, dict[str, int], SymbolicType]
         64,
         {"N": 128},
         # The unexpanded Reduce is estimated with compulsory misses: the 1024-byte
-        # input is ceiling(1024 / 64) = 16 lines, the 8-byte result 1 line.
-        128.0 / (17 * 64.0),
+        # input is ceiling(1024 / 64) = 16 lines and the 8-byte result 1 line, and the
+        # surrounding copy tasklet touches the result line once more (18 misses).
+        128.0 / (18 * 64.0),
     ),
 }
 
