@@ -1363,6 +1363,18 @@ class OffloadToAccelerator(ppl.Pass):
                 )
                 if linked and self.wide_maps(state, entry, inner) < 2:
                     continue
+                # A nested part walking a wide map (an expanded Reduce: init state, then the reduction) cannot collapse
+                # and stays a row kernel walking the row on each thread: softmax's max and sum keep one kernel, whose
+                # rows WarpTiling or BlockTileKernels then give to a warp or block
+                nested_maps = [
+                    node
+                    for child in children
+                    if isinstance(child, nodes.NestedSDFG)
+                    for node, parent in child.sdfg.all_nodes_recursive()
+                    if isinstance(node, nodes.MapEntry)
+                ]
+                if linked and self.wide_maps(state, entry, nested_maps) > 0:
+                    continue
                 # A transient between parts that a part also names inside its inner map (a scan input filled
                 # element by element through an access node in the fill map): MapFission widens that inner memlet
                 # once per scope it crosses, so the parts stay one kernel
