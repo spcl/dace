@@ -335,7 +335,7 @@ def symmetric_fft_sdfg(
     sdfg = SDFG(f"{node.label}_{'c2r' if inverse else 'r2c'}")
     for name, desc in (("_inp", src), ("_out", out)):
         sdfg.add_array(name, desc.shape, desc.dtype, storage=desc.storage, strides=desc.strides, offset=desc.offset)
-    sdfg.add_datadesc("__real", real_desc)
+    sdfg.add_datadesc("__realpart", real_desc)
     sdfg.add_datadesc("__half", half_desc)
     if out.storage == dtypes.StorageType.GPU_Global:
         schedule = dtypes.ScheduleType.GPU_Device
@@ -357,17 +357,17 @@ def symmetric_fft_sdfg(
         return state
 
     index = ", ".join(f"__i{d}" for d in range(len(shape)))
-    signal_name, spectrum_name = ("__half", "__real") if inverse else ("__real", "__half")
+    signal_name, spectrum_name = ("__half", "__realpart") if inverse else ("__realpart", "__half")
     if inverse:
         # The half spectrum is the first n // 2 + 1 points of the last transformed axis, read where they lie
         first = mapped(None, "stage_half", half_shape, {"i": Memlet(f"_inp[{index}]")}, f"o = i{scale}", "__half")
     else:
-        first = mapped(None, "stage_real", shape, {"i": Memlet(f"_inp[{index}]")}, f"o = i.real{scale}", "__real")
+        first = mapped(None, "stage_real", shape, {"i": Memlet(f"_inp[{index}]")}, f"o = i.real{scale}", "__realpart")
     state = sdfg.add_state_after(first, "fft")
     state.add_edge(state.add_read(signal_name), None, tasklet, "__in", Memlet.from_array(signal_name, signal))
     state.add_edge(tasklet, "__out", state.add_write(spectrum_name), None, Memlet.from_array(spectrum_name, spectrum))
     if inverse:
-        mapped(state, "widen", shape, {"i": Memlet(f"__real[{index}]")}, f"o = {complex_name}(i, 0.0)", "_out")
+        mapped(state, "widen", shape, {"i": Memlet(f"__realpart[{index}]")}, f"o = {complex_name}(i, 0.0)", "_out")
     else:
         # X[k] on the stored half, conj X[-k] (every transformed axis negated modulo its extent) on the rest
         mirrored = ", ".join(
