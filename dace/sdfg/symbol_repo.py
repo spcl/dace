@@ -440,6 +440,7 @@ class SymbolRepo:
                     DataFactKind.COLUMN_INJECTIVE,
                     DataFactKind.SYMMETRIC_ADJACENCY,
                     DataFactKind.HERMITIAN,
+                    DataFactKind.ZERO_TAIL,
                 )
                 if fact.kind not in elementwise and len(desc.shape) != 1:
                     raise InvalidSDFGError(
