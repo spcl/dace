@@ -12,7 +12,7 @@ from dace.sdfg import infer_types, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.sdfg import interstate_bound_names
+from dace.sdfg.sdfg import interstate_bound_names, memoize_facts
 from dace.sdfg.state import ControlFlowBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -202,6 +202,11 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         return pipeline_results[ap.ControlFlowBlockReachability.__name__][region.cfg_id]
 
     def apply(self, region, pipeline_results):
+        # Only dataflow is removed, so one facts derivation per SDFG serves every coverage proof
+        with memoize_facts(region.sdfg):
+            return self.eliminate(region, pipeline_results)
+
+    def eliminate(self, region, pipeline_results):
         """
         Removes unreachable dataflow throughout SDFG states.
 
