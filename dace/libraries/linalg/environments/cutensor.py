@@ -14,10 +14,11 @@ class cuTensor:
     cmake_packages = ["CUDA"]
     cmake_variables = {}
     cmake_includes = []
-    cmake_libraries = ["cutensor"]
+    # Resolved by cutensor.cmake, which says why
+    cmake_libraries = ["${DACE_CUTENSOR_LIBRARY}"]
     cmake_compile_flags = []
     cmake_link_flags = []
-    cmake_files = []
+    cmake_files = ["cutensor"]
 
     headers = {"frame": ["dace/dace_cutensor.h"], "cuda": ["dace/dace_cutensor.h"]}
     state_fields = ["dace::linalg::CuTensorHandle cutensor_handle;"]
