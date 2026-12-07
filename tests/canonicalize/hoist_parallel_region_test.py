@@ -307,6 +307,53 @@ def test_the_team_counts_the_iterations_of_a_sequential_map_inside_the_shared_on
     assert team.map.omp_team_work == sympy.Max(0, M * K)
 
 
+def column_dot_sdfg(name, begin):
+    """``for it in 0:N { map i in 0:M: out[i] = dot(b[begin:K]) }``: a tasklet reading a slice of ``K - begin`` elements."""
+    M, K = dace.symbol("M"), dace.symbol("K")
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("out", [M], dace.float64)
+    sdfg.add_array("b", [K], dace.float64)
+    state = loop_region(sdfg, "outer", "N").add_state("body", is_start_block=True)
+    state.add_mapped_tasklet(
+        "dot",
+        {"i": "0:M"},
+        {"v": dace.Memlet(f"b[{begin}:K]")},
+        "r = v[0]",
+        {"r": dace.Memlet("out[i]")},
+        schedule=dtypes.ScheduleType.CPU_Multicore,
+        external_edges=True,
+    )
+    sdfg.validate()
+    return sdfg
+
+
+def team_of(sdfg):
+    (team,) = [
+        n
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, nd.MapEntry) and n.map.schedule == dtypes.ScheduleType.CPU_Persistent
+    ]
+    return team
+
+
+# Reproducer: trmm's worksharing map over N columns holds a dot over a column slice, and the team took one thread per
+# 1024 COLUMNS -- one thread at N < 2048, 12 s where the machine finishes in under one
+def test_the_team_counts_the_elements_a_body_tasklet_reads_per_iteration():
+    """Each iteration reads K elements at once, so the team takes one thread per ``parallel_min_work_per_thread`` of
+    the ``M * K`` element reads, not of the M iterations."""
+    M, K = dace.symbol("M"), dace.symbol("K")
+    sdfg = column_dot_sdfg("sized_team_slice", "0")
+    assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
+    assert team_of(sdfg).map.omp_team_work == sympy.Max(0, M * sympy.Max(1, K))
+
+
+def test_a_slice_whose_length_moves_with_the_loop_leaves_the_team_at_its_default_size():
+    """``b[it:K]`` shortens with the loop, so no symbol ahead of the region bounds the work per iteration."""
+    sdfg = column_dot_sdfg("unsized_team_slice", "it")
+    assert HoistParallelRegion().apply_pass(sdfg, {}) == 1
+    assert team_of(sdfg).map.omp_team_work == 0
+
+
 def test_a_row_whose_length_moves_with_the_loop_leaves_the_team_at_its_default_size():
     """``for it in 0:N { map i in it:N }``: no symbol ahead of the region bounds the row (a wavefront's rows are
     longest in the middle of the range), and a team sized too small costs more than the barriers of a large one."""
