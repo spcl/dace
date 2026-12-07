@@ -171,6 +171,16 @@ def join(values: list[Value]) -> Value:
     return values[0] if values and all(v == values[0] for v in values) and values[0].kind != "other" else OTHER
 
 
+def bounded(subset: subsets.Subset) -> subsets.Subset:
+    """``subset`` with every index of the form ``x mod c`` widened to the whole of ``0 .. c - 1``."""
+    ranges = []
+    for begin, end, step in subset.ndrange():
+        if begin == end and isinstance(begin, sympy.Mod) and begin.args[1].is_Integer and begin.args[1] > 0:
+            begin, end = 0, begin.args[1] - 1
+        ranges.append((begin, end, step))
+    return subsets.Range(ranges)
+
+
 def is_sum(edge: MultiConnectorEdge) -> bool:
     """Whether the memlet of ``edge`` is a sum WCR."""
     return edge.data.wcr is not None and detect_reduction_type(edge.data.wcr) == dtypes.ReductionType.Sum
@@ -348,20 +358,35 @@ class Proof:
         for root in self.written - self.persistent:
             self.values.setdefault(root, OTHER)
 
-    def accessed(self, root: str):
-        """``(state, node, subset, is_store)`` of every read and every full-value store of the container ``root``."""
+    def accessed(self, root: str, facts: symbolic.Facts):
+        """``(state, node, subset, is_store)`` of every read and every full-value store of the container ``root``, in
+        the coordinates of ``root``. An access through a view reads all of ``root`` and stores all of it only when
+        the view spans ``root`` and the store fills the view."""
+        whole = subsets.Range.from_array(self.sdfg.arrays[root])
         for state in self.states:
             for dn in state.data_nodes():
                 if self.name_root(dn.data) != root:
                     continue
                 full = subsets.Range.from_array(self.sdfg.arrays[dn.data])
+                spans = dn.data == root or any(
+                    "views" in (e.src_conn, e.dst_conn)
+                    and root in (e.src.data, e.dst.data)
+                    and e.data.subset is not None
+                    and e.data.subset.covers_precise(whole, facts)
+                    for e in state.all_edges(dn)
+                )
                 for edge in state.out_edges(dn):
                     if not edge.data.is_empty() and "views" not in (edge.src_conn, edge.dst_conn):
-                        yield state, dn, edge.data.get_src_subset(edge, state) or full, False
+                        read = edge.data.get_src_subset(edge, state) or full
+                        yield state, dn, bounded(read) if dn.data == root else whole, False
                 for edge in state.in_edges(dn):
                     if not edge.data.is_empty() and "views" not in (edge.src_conn, edge.dst_conn):
                         if edge.data.wcr is None and not edge.data.dynamic:
-                            yield state, dn, edge.data.get_dst_subset(edge, state) or full, True
+                            stored = edge.data.get_dst_subset(edge, state) or full
+                            if dn.data == root:
+                                yield state, dn, stored, True
+                            elif spans and stored.covers_precise(full, facts):
+                                yield state, dn, whole, True
 
     def ancestry(self, state: SDFGState) -> list[Any]:
         """``state`` and every block that contains it, up to the loop."""
@@ -389,8 +414,8 @@ class Proof:
     def covered(self, root: str) -> bool:
         """Whether every element of the container ``root`` that the loop reads was stored earlier in the same
         iteration, by stores that run on every path to the read."""
-        events = list(self.accessed(root))
         facts = SymbolResolver().facts_at(self.loop)
+        events = list(self.accessed(root, facts))
         stores = [e for e in events if e[3]]
         for state, dn, subset, is_store in events:
             if is_store:
