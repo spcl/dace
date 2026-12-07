@@ -53,10 +53,26 @@ def gather_twice(
 N = dace.symbol("N", dtype=dace.int64, positive=True)
 M = dace.symbol("M", dtype=dace.int64, positive=True)
 L = dace.symbol("L", dtype=dace.int64, positive=True)
+K = dace.symbol("K", dtype=dace.int64, positive=True)
+
+
+# idx maps N sources to K targets: no neighbour table, so SymmetricScatterToGather leaves the copies to fold
+@dace.program
+def scatter_twice(val: dace.float64[N, M], idx: dace.int64[L, N], out: dace.float64[M, K], out2: dace.float64[M, K]):
+    for jk in range(M):
+        for n in range(L):
+            v0 = val[:, jk].copy()
+            for i in range(N):
+                out[jk, idx[n, i]] = out[jk, idx[n, i]] + v0[i]
+            v1 = val[:, jk].copy()
+            for i in range(N):
+                out2[jk, idx[n, i]] = out2[jk, idx[n, i]] + 2.0 * v1[i]
 
 
 @dace.program
-def scatter_twice(val: dace.float64[N, M], idx: dace.int64[L, N], out: dace.float64[M, N], out2: dace.float64[M, N]):
+def scatter_twice_over_neighbours(
+    val: dace.float64[N, M], idx: dace.int64[L, N], out: dace.float64[M, N], out2: dace.float64[M, N]
+):
     for jk in range(M):
         for n in range(L):
             v0 = val[:, jk].copy()
@@ -136,11 +152,11 @@ def test_two_copies_of_one_column_that_canonicalization_folds_are_passed_once():
     assert aliased == ["loop_body: val ['v0', 'v1']"]
     library = build_standalone(result.code, result.sdfg.name, language="c")
     rng = np.random.default_rng(8)
-    sizes = {"N": 32, "M": 4, "L": 3}
+    sizes = {"N": 32, "M": 4, "L": 3, "K": 32}
     val = rng.random((sizes["N"], sizes["M"]))
-    idx = rng.integers(0, sizes["N"], (sizes["L"], sizes["N"]), dtype=np.int64)
-    expected = np.zeros((sizes["M"], sizes["N"]))
-    expected2 = np.zeros((sizes["M"], sizes["N"]))
+    idx = rng.integers(0, sizes["K"], (sizes["L"], sizes["N"]), dtype=np.int64)
+    expected = np.zeros((sizes["M"], sizes["K"]))
+    expected2 = np.zeros((sizes["M"], sizes["K"]))
     for jk in range(sizes["M"]):
         for n in range(sizes["L"]):
             np.add.at(expected[jk], idx[n], val[:, jk])
@@ -148,6 +164,34 @@ def test_two_copies_of_one_column_that_canonicalization_folds_are_passed_once():
     got = {"out": np.zeros_like(expected), "out2": np.zeros_like(expected2)}
     call_standalone(library, result.sdfg, {"val": val, "idx": idx, **got, **sizes})
     assert_matches({"out": expected, "out2": expected2}, got)
+
+
+# Reproducer: integration-1207, the scifix2-icon guarded SymmetricScatterToGather versions this scatter
+def test_two_column_scatters_over_a_neighbour_table_compute_what_numpy_computes_on_both_versions() -> None:
+    sdfg = scatter_twice_over_neighbours.to_sdfg(simplify=True)
+    sdfg.name = "cpf_scatter_twice_over_neighbours"
+    canonicalize(sdfg, target="cpu")
+    finalize_for_target(sdfg, "cpu")
+    assert "idx_asymmetric_total" in sdfg.arrays
+    result = render(sdfg, language="c")
+    library = build_standalone(result.code, result.sdfg.name, language="c")
+    rng = np.random.default_rng(11)
+    sizes = {"N": 32, "M": 4, "L": 2}
+    val = rng.random((sizes["N"], sizes["M"]))
+    ring = np.arange(sizes["N"])
+    for idx in (
+        rng.integers(0, sizes["N"], (2, sizes["N"])),
+        np.stack([(ring + 1) % sizes["N"], (ring - 1) % sizes["N"]]),
+    ):
+        expected = np.zeros((sizes["M"], sizes["N"]))
+        expected2 = np.zeros((sizes["M"], sizes["N"]))
+        for jk in range(sizes["M"]):
+            for n in range(sizes["L"]):
+                np.add.at(expected[jk], idx[n], val[:, jk])
+                np.add.at(expected2[jk], idx[n], 2.0 * val[:, jk])
+        got = {"out": np.zeros_like(expected), "out2": np.zeros_like(expected2)}
+        call_standalone(library, result.sdfg, {"val": val, "idx": idx.astype(np.int64), **got, **sizes})
+        assert_matches({"out": expected, "out2": expected2}, got)
 
 
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
@@ -195,5 +239,6 @@ if __name__ == "__main__":
     os.environ.setdefault("OMP_NUM_THREADS", "4")
     test_a_helper_reading_one_array_at_two_places_takes_it_once()
     test_two_copies_of_one_column_that_canonicalization_folds_are_passed_once()
+    test_two_column_scatters_over_a_neighbour_table_compute_what_numpy_computes_on_both_versions()
     test_neighbouring_columns_read_inside_a_map_are_passed_once()
     test_a_self_copy_lowered_at_codegen_passes_its_array_once()
