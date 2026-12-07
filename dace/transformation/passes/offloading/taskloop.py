@@ -56,6 +56,7 @@ def is_device_wide_libnode(node: nodes.Node, state: SDFGState | None = None) -> 
         and state is not None
         and gpu_block_implementation(node, state, state.sdfg) is not None
         and not few_iterations_of_large_work(node, state)
+        and not result_wider_than_its_maps(node, state)
     ):
         return False
     return state is None or not small_operands(node, state)
@@ -82,6 +83,34 @@ def few_iterations_of_large_work(node: nodes.LibraryNode, state: SDFGState) -> b
         for edge in state.all_edges(node)
         if not edge.data.is_empty()
     )
+
+
+def axis_volume(subset: subsets.Subset) -> int:
+    """Elements in ``subset`` with every axis whose length is not a literal (a size symbol, a data-dependent run)
+    counted as :data:`NOMINAL_EXTENT`: the shapes decide."""
+    volume = 1
+    for length in subset.size():
+        length = symbolic.pystr_to_symbolic(length)
+        volume *= int(length) if length.is_number else NOMINAL_EXTENT
+    return volume
+
+
+def result_wider_than_its_maps(node: nodes.LibraryNode, state: SDFGState) -> bool:
+    """Whether one call of ``node`` writes more elements than the maps around it, across nested SDFGs, run
+    iterations (:func:`axis_volume`): a matrix product per group under a map over groups. One block per iteration
+    would run a device-scale product, so the host issues the device-wide call per iteration instead. A map already
+    on the device decides."""
+    from dace.transformation.helpers import get_parent_map_and_loop_scopes  # Avoid import loop
+
+    maps = [
+        scope for scope in get_parent_map_and_loop_scopes(state.sdfg, node, state) if isinstance(scope, nodes.MapEntry)
+    ]
+    if not maps or any(entry.map.schedule in dtypes.GPU_SCHEDULES for entry in maps):
+        return False
+    iterations = 1
+    for entry in maps:
+        iterations *= axis_volume(entry.map.range)
+    return any(axis_volume(edge.data.subset) > iterations for edge in state.out_edges(node) if not edge.data.is_empty())
 
 
 def along_small_axes(subset: subsets.Subset, desc: data.Data, facts: symbolic.Facts) -> bool:

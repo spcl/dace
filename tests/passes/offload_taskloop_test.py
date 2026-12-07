@@ -19,6 +19,7 @@ import pytest
 
 import dace
 from dace import dtypes
+from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.properties import CodeBlock
 from dace.sdfg import dealias, infer_types, nodes
@@ -497,6 +498,29 @@ def test_few_iterations_of_a_large_library_node_left_to_selection_launch_from_th
     state.add_memlet_path(reduce_node, exit_node, state.add_write("B"), memlet=dace.Memlet("B[i]"), src_conn="_out")
 
     assert is_taskloop_map(state, entry, state.scope_children()) is (rows == "8")
+
+
+@pytest.mark.parametrize("rows", ["1", "M"])
+def test_regression_grouped_gemm_a_product_wider_than_its_map_launches_from_the_host(rows):
+    """grouped_gemm: a map over ``G`` groups, each an ``M x N`` product, ran one block per group (13 s on GH200 against
+    23 ms for a host loop of vendor GEMMs). One row per group is narrower than the map and stays its kernel."""
+    sdfg = dace.SDFG("map_over_group_products")
+    for name in ("G", "M", "N", "K"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("A", ["G", rows, "K"], dace.float64)
+    sdfg.add_array("B", ["G", "K", "N"], dace.float64)
+    sdfg.add_array("C", ["G", rows, "N"], dace.float64)
+    state = sdfg.add_state("body")
+    entry, exit_node = state.add_map("groups", dict(g="0:G"))
+    gemm = Gemm("gemm")
+    state.add_node(gemm)
+    state.add_memlet_path(state.add_read("A"), entry, gemm, dst_conn="_a", memlet=dace.Memlet(f"A[g, 0:{rows}, 0:K]"))
+    state.add_memlet_path(state.add_read("B"), entry, gemm, dst_conn="_b", memlet=dace.Memlet("B[g, 0:K, 0:N]"))
+    state.add_memlet_path(
+        gemm, exit_node, state.add_write("C"), src_conn="_c", memlet=dace.Memlet(f"C[g, 0:{rows}, 0:N]")
+    )
+
+    assert is_taskloop_map(state, entry, state.scope_children()) is (rows == "M")
 
 
 def test_a_map_around_an_in_kernel_library_node_is_still_the_kernel():
@@ -1224,6 +1248,8 @@ if __name__ == "__main__":
     test_a_map_around_a_library_node_left_to_selection_with_a_block_lowering_is_the_kernel()
     test_few_iterations_of_a_large_library_node_left_to_selection_launch_from_the_host("8")
     test_few_iterations_of_a_large_library_node_left_to_selection_launch_from_the_host("M")
+    test_regression_grouped_gemm_a_product_wider_than_its_map_launches_from_the_host("1")
+    test_regression_grouped_gemm_a_product_wider_than_its_map_launches_from_the_host("M")
     test_a_map_around_an_in_kernel_library_node_is_still_the_kernel()
     test_a_map_around_a_library_node_over_small_operands_is_the_kernel(True)
     test_a_map_around_a_library_node_over_small_operands_is_the_kernel(False)
