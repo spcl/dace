@@ -437,8 +437,9 @@ def clamp_of(block: ControlFlowBlock, values: dict[str, sp.Basic]) -> tuple[str,
         return None
     left, right = relation.lhs, relation.rhs
     current = values[name]
-    # A flag (``s = a > b``) is no number to clamp
-    if any(isinstance(v, sp.logic.boolalg.Boolean) for v in (left, right, current, bound)):
+    # A flag (``s = a > b``) is no number to clamp; a plain symbol is a ``Boolean`` too, so test the boolean forms
+    flags = (sp.core.relational.Relational, sp.logic.boolalg.BooleanFunction, sp.logic.boolalg.BooleanAtom)
+    if any(isinstance(v, flags) for v in (left, right, current, bound)):
         return None
     if not any(symbolic.simplify(left - x) == 0 for x in (sp.Symbol(name), current)) and str(left) != name:
         return None
