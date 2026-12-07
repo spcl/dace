@@ -40,13 +40,20 @@ FOLDS = {
 }
 
 
-def block_redop(redtype: dtypes.ReductionType, ctype: str) -> str:
+#: The NaN-propagating max / min folds (``b if (b != b or b > a) else a``): a NaN anywhere in the run is the result.
+NAN_PROPAGATING_FOLDS = {
+    dtypes.ReductionType.Min: "(({b} != {b}) || ({b} < {a}) ? {b} : {a})",
+    dtypes.ReductionType.Max: "(({b} != {b}) || ({a} < {b}) ? {b} : {a})",
+}
+
+
+def block_redop(redtype: dtypes.ReductionType, ctype: str, folds: dict[dtypes.ReductionType, str] = FOLDS) -> str:
     """A CUB-compatible binary functor EXPRESSION folding ``redtype`` at ``ctype``.
 
     A lambda rather than ``dace::_wcr_fixed``: it needs no runtime header, so the same text builds against the
     DaCe runtime and in a standalone CPF unit. A reduction without a fold here keeps the runtime functor.
     """
-    fold = FOLDS.get(redtype)
+    fold = folds.get(redtype)
     if fold is None:
         return f"dace::_wcr_fixed<dace::ReductionType::{redtype.name}, {ctype}>()"
     return (
