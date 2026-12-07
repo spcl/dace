@@ -19,7 +19,9 @@ import dace
 from dace import symbolic
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.gpu_specialization.gate_inner_loop_scatter_guards import (
+    GPU_INNER_SCATTER_GUARD_MIN_ELEMENTS,
     GateInnerLoopScatterGuards,
 )
 
@@ -152,6 +154,22 @@ def test_gate_inner_loop_scatter_guards_below_and_above_threshold(min_elements: 
         dst = np.zeros_like(ref)
         compiled(coeff=coeff, s_idx=s_idx, s_blk=s_blk, src=src, dst=dst, NB=nb, NLEV=nlev, NPROMA=nproma)
         assert np.allclose(dst, ref), f"mismatch for min_elements={min_elements}, colliding={colliding}"
+
+
+def test_gpu_offload_gates_the_inner_guard_at_the_gpu_threshold() -> None:
+    """The GPU gates an inner scatter guard far below the CPU threshold: the unguarded loop is serial in one thread."""
+    sdfg = zekin_projected_scatter.to_sdfg()
+    sdfg.name = "zekin_gated_gpu"
+    canonicalize(sdfg, target="gpu", validate=True)
+    offload_to_gpu(sdfg)
+
+    gate_blocks = [
+        block
+        for block in sdfg.all_control_flow_blocks()
+        if isinstance(block, ConditionalBlock) and block.label.startswith("_scatter_guard_profitability_")
+    ]
+    assert len(gate_blocks) == 1
+    assert f">= {GPU_INNER_SCATTER_GUARD_MIN_ELEMENTS}" in gate_blocks[0].branches[0][0].as_string
 
 
 if __name__ == "__main__":

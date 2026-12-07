@@ -28,6 +28,9 @@ from dace.transformation.passes.loop_specialization import version_block
 
 #: Minimum checked elements before paying per-iteration inner-loop scatter guards.
 INNER_SCATTER_GUARD_MIN_ELEMENTS = 1024
+#: The same on the GPU: a guard costs one stream synchronization (tens of microseconds), the unguarded fallback walks the
+#: elements one after the other in one thread per level (icon zekin: 256 elements a trip, 1 ms a launch).
+GPU_INNER_SCATTER_GUARD_MIN_ELEMENTS = 32
 
 
 def conflict_check_length(state: SDFGState, check_node: ScatterConflictCheck) -> symbolic.SymbolicType | None:
