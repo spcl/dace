@@ -334,8 +334,9 @@ class ParallelizeLoops(ppl.Pass):
         sd = loop.sdfg
         xform.loop = loop
         facts: list[array_facts.ArrayFact] = []
+        vouched: list[str] = []
         expanded: list[str] | None = None
-        if not proven and not self.probe(xform, loop, facts):
+        if not proven and not self.probe(xform, loop, facts, vouched):
             expanded = self.rescuing_buffers(xform, loop, facts)
             if expanded is None:
                 return False
@@ -386,6 +387,8 @@ class ParallelizeLoops(ppl.Pass):
         # through the cursor), so nothing could lift this map's loop again.
         if proven or self.permissive or xform.contract_arrays:
             node.map.proven_parallel = True
+        # An update of a container no two iterations write alike is no reduction: ``accumulates`` reads this
+        node.map.conflict_free_writes = sorted((xform.contract_arrays | set(vouched)) - xform.assume_wcr)
         if facts:
             note = FACTS_NOTE.format(facts="; ".join(f.describe() for f in facts))
             node.specialization_hint = "\n".join(h for h in (node.specialization_hint, note) if h)
@@ -445,16 +448,18 @@ class ParallelizeLoops(ppl.Pass):
             if self.accepts(loop, probe):
                 return probe.assume_wcr
 
-    def probe(self, xform: LoopLift, loop: LoopRegion, facts: list[array_facts.ArrayFact]) -> bool:
+    def probe(
+        self, xform: LoopLift, loop: LoopRegion, facts: list[array_facts.ArrayFact], vouched: list[str] | None = None
+    ) -> bool:
         """``LoopToMap``'s probe of the matched ``loop``, retried with each container it refuses on for non-unique
         stores that the array facts prove conflict-free (:func:`array_facts.conflict_free_under_facts`) vouched
-        for. The facts used are appended to ``facts``."""
+        for. The facts used are appended to ``facts``, the containers they vouched for to ``vouched``."""
         sd = loop.sdfg
         if xform.probe(self.permissive):
             if xform.solver_facts is not None:
                 facts.extend(xform.solver_facts.used)
             return True
-        vouched, vouched_reads = xform.contract_arrays, xform.contract_reads
+        vouched_arrays, vouched_reads = xform.contract_arrays, xform.contract_reads
         used: list[array_facts.ArrayFact] = []
         try:
             # A conditional write is refused as dynamic when its index is not the iterator's: the same proof settles it
@@ -477,12 +482,14 @@ class ParallelizeLoops(ppl.Pass):
                     # The contract's disjointness is a Z3 proof
                     xform.used_solver = True
                     facts.extend(used)
+                    if vouched is not None:
+                        vouched.extend(sorted(xform.contract_arrays - vouched_arrays))
                     if xform.solver_facts is not None:
                         facts.extend(f for f in xform.solver_facts.used if f not in facts)
                     return True
             return False
         finally:
-            xform.contract_arrays, xform.contract_reads = vouched, vouched_reads
+            xform.contract_arrays, xform.contract_reads = vouched_arrays, vouched_reads
 
     def accepts(
         self,

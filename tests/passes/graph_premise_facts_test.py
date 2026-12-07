@@ -9,6 +9,7 @@ import pytest
 import dace
 from dace import symbolic
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.parallelization.contracts import guarded_scatter
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
@@ -32,6 +33,12 @@ def coo_to_dense(rows: dace.int64[NNZ], cols: dace.int64[NNZ], vals: dace.float6
         dense[rows[k], cols[k]] = vals[k]
 
 
+@dace.program
+def coo_add_to_dense(rows: dace.int64[NNZ], cols: dace.int64[NNZ], vals: dace.float64[NNZ], dense: dace.float64[M, N]):
+    for k in range(NNZ):
+        dense[rows[k], cols[k]] = dense[rows[k], cols[k]] + vals[k]
+
+
 def unique_pairs(partner: str) -> symbolic.DataFact:
     return symbolic.DataFact(symbolic.DataFactKind.UNIQUE_PAIRS, segments=partner)
 
@@ -52,6 +59,28 @@ def test_unique_pairs_map_a_coo_scatter():
     sdfg(rows=rows, cols=cols, vals=vals, dense=dense, M=3, N=4, NNZ=6)
     ref = np.zeros((3, 4))
     ref[rows, cols] = vals
+    assert np.array_equal(dense, ref)
+
+
+def test_a_coo_update_mapped_on_unique_pairs_stays_a_plain_update():
+    """Reproducer: SciPy's ``coo_todense`` adds ``vals[k]`` into ``dense[rows[k], cols[k]]``. The pair fact maps the
+    loop with a plain read-modify-write, and the accumulator pass then made it a WCR sum anyway (the index is no affine
+    function of ``k``), which the CPU lowered to range-private accumulators. The lift records ``dense`` as
+    conflict-free on the map, so the update stays a plain store."""
+    sdfg = coo_add_to_dense.to_sdfg(simplify=True)
+    sdfg.add_data_assumption("rows", unique_pairs("cols"))
+    canonicalize(sdfg, target="cpu")
+    entries = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    assert [e.map.conflict_free_writes for e in entries] == [["dense"]]
+    wcr = [e.data.data for sd in sdfg.all_sdfgs_recursive() for st in sd.states() for e in st.edges() if e.data.wcr]
+    assert wcr == []
+    rows = np.array([0, 0, 1, 2, 2, 1], dtype=np.int64)
+    cols = np.array([1, 2, 0, 0, 3, 3], dtype=np.int64)
+    vals = np.arange(6, dtype=np.float64) + 1
+    dense = np.ones((3, 4))
+    sdfg(rows=rows, cols=cols, vals=vals, dense=dense, M=3, N=4, NNZ=6)
+    ref = np.ones((3, 4))
+    ref[rows, cols] += vals
     assert np.array_equal(dense, ref)
 
 
@@ -106,6 +135,7 @@ def test_graph_facts_survive_serialization():
 
 if __name__ == "__main__":
     test_unique_pairs_map_a_coo_scatter()
+    test_a_coo_update_mapped_on_unique_pairs_stays_a_plain_update()
     test_declared_unique_pairs_need_no_joint_key_guard()
     test_a_coo_scatter_without_the_pair_fact_stays_sequential()
     test_a_pair_fact_with_another_partner_keeps_the_scatter_sequential()

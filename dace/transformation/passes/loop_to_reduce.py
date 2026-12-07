@@ -865,7 +865,9 @@ def accumulates(state: SDFGState, tasklet: nodes.Tasklet, refusals: dict[LoopReg
             rename = mapped
             scope = outer.entry_node(nsdfg)
             while scope is not None:
-                if not all(separates(rename.get(param), param) for param in scope.map.params):
+                # The lift proved the update of each target conflict-free across this map (array facts, a contract)
+                proven = targets <= set(scope.map.conflict_free_writes)
+                if not proven and not all(separates(rename.get(param), param) for param in scope.map.params):
                     return not private_to_scope(outer, scope, targets)
                 scope = outer.entry_node(scope)
             block = outer
