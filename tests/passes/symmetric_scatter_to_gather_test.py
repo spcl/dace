@@ -2,7 +2,10 @@
 """A neighbour scatter ``out[T[k, e]] += v[e]`` over every slot ``k`` of a table declared ``SYMMETRIC_ADJACENCY``
 (each entity lists each neighbour as often as the neighbour lists it, ICON's ``cells%neighbor_idx``) is the gather
 ``out[e] += v[T[k, e]]``: each entity owns its element, and no atomic or private copy is needed. Without the fact a
-hoisted O(n * degree^2) entry check versions the loop; an asymmetric table takes the scatter."""
+hoisted O(n * degree^2) entry check versions the loop; an asymmetric table takes the scatter. A GPU keeps the atomic
+scatter, which costs less there than the gather's indirect loads."""
+
+import re
 
 import numpy as np
 import pytest
@@ -94,18 +97,22 @@ def test_a_declared_symmetric_scatter_is_an_owner_gather_without_atomics():
 
 def test_an_undeclared_scatter_is_versioned_on_a_hoisted_symmetry_check():
     rendering = render_cpu(False, "symmetric_gather_guarded_cpu")
-    assert "nbr_idx_asymmetric" in rendering.code, rendering.code
+    code = rendering.code
+    # The count starts at zero before its reduction (a nested zero once became ``count = count + 0``, so the
+    # check read an uninitialized count and a symmetric table took the scatter).
+    zeroed = re.search(r"nbr_idx_asymmetric_total = (?!nbr_idx_asymmetric_total)[^;]+;", code)
+    assert zeroed is not None and zeroed.start() < code.index("reduction(+:nbr_idx_asymmetric_total)"), code
     run(rendering, *ring(4, 6, (1, -1, 12)))
     run(rendering, *ring(4, 6, (1, 2, 3)))  # asymmetric: the scatter runs
 
 
-def test_a_declared_symmetric_scatter_has_no_gpu_atomic():
+def test_a_gpu_keeps_the_atomic_scatter_of_a_declared_symmetric_table():
     code = render_gpu(program(True), "symmetric_gather_declared_gpu").device_code
-    assert "atomic" not in code, code
+    assert "cpf_gpu_atomic(out" in code, code
 
 
 if __name__ == "__main__":
     test_a_symmetric_adjacency_fact_needs_a_table_shaped_like_its_blocks()
     test_a_declared_symmetric_scatter_is_an_owner_gather_without_atomics()
     test_an_undeclared_scatter_is_versioned_on_a_hoisted_symmetry_check()
-    test_a_declared_symmetric_scatter_has_no_gpu_atomic()
+    test_a_gpu_keeps_the_atomic_scatter_of_a_declared_symmetric_table()

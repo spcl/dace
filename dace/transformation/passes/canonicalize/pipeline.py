@@ -884,10 +884,13 @@ def derive_parallelism(
 ) -> Stages:
     """LoopToMap, rescue the loops it refused, LoopToMap again, guarded and reduction loops, wavefront skew."""
     label = DERIVE_PARALLELISM
-    # A scatter through a symmetric neighbour table becomes its gather before any loop is judged (declared, or
-    # versioned on a hoisted check when guards are on)
-    scatter_guards = Config.get_bool("optimizer", "canonicalization", "guards")
-    s: Stages = [(label, SymmetricScatterToGather(guards=scatter_guards, assume=assume_parallel_guards))]
+    s: Stages = []
+    # On a CPU a scatter through a symmetric neighbour table becomes its gather before any loop is judged (declared,
+    # or versioned on a hoisted check when guards are on). A GPU keeps the scatter: its atomics on mostly distinct
+    # elements cost less than the gather's indirect loads (icon_scatter L on GH200: gather 0.77x).
+    if target == "cpu":
+        scatter_guards = Config.get_bool("optimizer", "canonicalization", "guards")
+        s += [(label, SymmetricScatterToGather(guards=scatter_guards, assume=assume_parallel_guards))]
     s += [(label, SymbolSSA())]
     # SSA leaves one definition per name, which is when propagation can substitute it (``j = j_0 + 1`` into ``b[j]``)
     s += [(label, PropagateSymbols())]

@@ -345,11 +345,11 @@ def swap(match: AdjacencyScatter) -> None:
 
 
 def blocked_check_sdfg(degree, blocks, nproma, btype: dtypes.typeclass, itype: dtypes.typeclass) -> SDFG:
-    """``bad[0]``: the slots of ``(blk, idx)`` that name an entity out of range, or a neighbour listed a different
-    number of times in the two directions."""
+    """Adds to ``bad[0]`` the slots of ``(blk, idx)`` that name an entity out of range, or a neighbour listed a
+    different number of times in the two directions. The caller zeroes ``bad[0]``: a zero inside the nest next to
+    the sum would make memlet propagation give the nest's border memlet the sum's WCR, and the zero an update."""
 
     def check(bad: dace.int64[1], blk: btype[degree, blocks, nproma], idx: itype[degree, blocks, nproma]):
-        bad[0] = 0
         for b, p in dace.map[0:blocks, 0:nproma]:
             miss = 0
             for k in range(degree):
@@ -376,7 +376,6 @@ def flat_check_sdfg(degree, count, itype: dtypes.typeclass) -> SDFG:
     """:func:`blocked_check_sdfg` of a table over one entity coordinate."""
 
     def check(bad: dace.int64[1], idx: itype[degree, count]):
-        bad[0] = 0
         for e in dace.map[0:count]:
             miss = 0
             for k in range(degree):
@@ -433,6 +432,9 @@ def symmetry_guard(match: AdjacencyScatter) -> tuple[str, LoopRegion]:
             f"runtime check: one pass over the neighbour tables {', '.join(match.tables)} (O(entities * degree^2)) "
             f"counts the slots out of range or listed a different number of times in the two directions into {count}"
         )
+    zero = region.add_state_before(state, f"{count}_zero", is_start_block=region.start_block is state)
+    seed = zero.add_tasklet("zero", {}, {f"{count}_seed"}, f"{count}_seed = 0")
+    zero.add_edge(seed, f"{count}_seed", zero.add_write(total), None, Memlet(f"{total}[0]"))
     nest(state, inner, tables, {"bad": f"{total}[0]"})
     return f"{count} == 0", host
 
