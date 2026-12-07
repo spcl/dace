@@ -88,6 +88,11 @@ class FourierTransform(nodes.LibraryNode):
         "real transform while it is 0 and the complex one otherwise. Empty: the premise holds unconditionally.",
     )
 
+    @property
+    def free_symbols(self) -> set[str]:
+        # The guarded expansion branches on the entry check's symbol: scopes that nest the node must pass it in
+        return super().free_symbols | ({self.premise_guard} if self.premise_guard else set())
+
     def __init__(self, name, *args, schedule=None, axes=None, half_spectrum=False, **kwargs):
         super().__init__(name, *args, schedule=schedule, inputs={"_inp"}, outputs={"_out"}, **kwargs)
         self.axes = axes

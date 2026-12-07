@@ -431,14 +431,14 @@ def add_check(sdfg: SDFG, premises: list[Premise]) -> str:
             {"__k": f"0:{extent}"},
             copy.deepcopy(reads),
             f"s[p] = __k\nif q != p:\n    s[q] = __k\nif q != ({neg_index('p', premise.grid)}):\n    b = 1",
-            {"s": Memlet(whole, dynamic=True), "b": copy.deepcopy(total)},
+            {"s": Memlet(whole, dynamic=True, volume=2), "b": copy.deepcopy(total)},
             external_edges=True,
         )
         state = sdfg.add_state_after(state, "hermitian_check_once")
         state.add_mapped_tasklet(
             "once",
             {"__k": f"0:{extent}"},
-            {**copy.deepcopy(reads), "s": Memlet(whole, dynamic=True)},
+            {**copy.deepcopy(reads), "s": Memlet(whole, dynamic=True, volume=2)},
             "if s[p] != __k or s[q] != __k:\n    b = 1",
             {"b": copy.deepcopy(total)},
             external_edges=True,
