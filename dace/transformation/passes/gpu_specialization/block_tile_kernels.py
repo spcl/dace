@@ -30,8 +30,10 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, Memlet, SDFGState, cpf_lowering, data, dtypes, properties
+from dace import SDFG, Memlet, SDFGState, cpf_lowering, data, dtypes, properties, symbolic
 from dace import graphlib as nx
+from dace.codegen.common import gpu_warp_size
+from dace.config import Config
 from dace.cpf_lowering import LoopClass, Reason, reason_of
 from dace.frontend import operations
 from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
@@ -56,11 +58,15 @@ BLOCK_TILE_HINT = (
     f"{LoopClass.PARALLEL.prefix}{Reason.BLOCK_TILE.value}: the lanes of the one thread block that runs each iteration of the kernel loop; "
     "the lane-strided loops below split that iteration's work across them"
 )
-#: How the lanes of a block-tiled kernel share out a map strided across them, for a CPF reader.
-LANE_STRIDED = (
-    f"lane-strided, lane t of the block's {BLOCK_COLLECTIVE_THREADS} takes iterations t, "
-    f"t + {BLOCK_COLLECTIVE_THREADS}, t + {2 * BLOCK_COLLECTIVE_THREADS}, ..."
-)
+
+
+def lane_strided(lanes: int) -> str:
+    """How the ``lanes`` lanes of a block-tiled kernel share out a map strided across them, for a CPF reader."""
+    return f"lane-strided, lane t of the block's {lanes} takes iterations t, t + {lanes}, t + {2 * lanes}, ..."
+
+
+#: How the lanes of a full block share out a map strided across them.
+LANE_STRIDED = lane_strided(BLOCK_COLLECTIVE_THREADS)
 #: Added to :data:`LANE_STRIDED` for a reduction.
 LANE_PARTIALS = ", each lane into its own partial; a block reduction then combines the lanes' partials"
 
@@ -128,6 +134,33 @@ def reduces_in_loop(state: SDFGState, kernel: nodes.MapEntry, inner: nodes.MapEn
     scopes = xfh.get_parent_map_and_loop_scopes(state.sdfg, inner, state)
     below = scopes[: scopes.index(kernel)] if kernel in scopes else scopes
     return any(isinstance(scope, LoopRegion) for scope in below)
+
+
+def loaded_symbols(sdfg: SDFG) -> set[str]:
+    """The symbols an interstate edge of ``sdfg`` assigns from a container (``lo = row_ptr[j]``)."""
+    names = set(sdfg.arrays)
+    loaded: set[str] = set()
+    for edge in sdfg.all_interstate_edges():
+        for symbol, value in edge.data.assignments.items():
+            if names & set(symbolic.symbols_in_code(value)):
+                loaded.add(symbol)
+    return loaded
+
+
+def loaded_bound_lanes() -> int:
+    """The lanes of a block whose inner map's range is read from memory (``gpu_loaded_bound_lanes``), a warp at least."""
+    return max(Config.get("optimizer", "canonicalization", "gpu_loaded_bound_lanes"), gpu_warp_size())
+
+
+def bounded_by_memory(state: SDFGState, inner: nodes.MapEntry) -> bool:
+    """Whether ``inner`` is one-dimensional and a bound of it is read from memory (a CSR row ``row_ptr[i] :
+    row_ptr[i + 1]``), by an interstate edge of its SDFG or the one around it, or through a dynamic map input. A
+    further axis (ragged attention's heads) multiplies the extent past one warp."""
+    if len(inner.map.params) != 1:
+        return False
+    sdfg = state.sdfg
+    loaded = loaded_symbols(sdfg) | (loaded_symbols(sdfg.parent_sdfg) if sdfg.parent_sdfg is not None else set())
+    return bool({str(s) for s in inner.map.range.free_symbols} & (loaded | set(inner.in_connectors)))
 
 
 def coalesced_by_the_kernel(state: SDFGState, kernel: nodes.MapEntry, inner: nodes.MapEntry) -> bool:
@@ -588,13 +621,17 @@ class BlockTileKernels(ppl.Pass):
                 }
                 for owner, entry in strided
             }
+            # A range read from memory is a sparse row, tens of iterations long: a full block would idle most of its
+            # lanes (Bell and Garland's CSR-vector kernel), so such rows get a narrower one.
+            ragged = bool(strided) and all(bounded_by_memory(owner, inner) for owner, inner in strided)
+            lanes = loaded_bound_lanes() if ragged else BLOCK_COLLECTIVE_THREADS
             # WarpTiling strides the non-serial maps; the serial pinning re-applies to each lane's loop.
             for owner, inner in strided:
                 inner.map.schedule = dtypes.ScheduleType.Default
-                inner.specialization_hint = lane_strided_hint(owner, inner)
+                inner.specialization_hint = lane_strided_hint(owner, inner, lane_strided(lanes))
             WarpTiling.apply_to(
                 state.sdfg,
-                options={"warp_size": BLOCK_COLLECTIVE_THREADS, "replicate_maps": False},
+                options={"warp_size": lanes, "replicate_maps": False},
                 verify=False,
                 mapentry=kernel,
             )
