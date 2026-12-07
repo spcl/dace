@@ -734,6 +734,8 @@ def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = Fal
 
 def specialize_before_offload(sdfg: SDFG) -> None:
     """The GPU rewrites of :func:`offload_to_gpu` that run while the schedules are still ``Default``."""
+    # Before the rewrites below split and fuse the maps that define the symbols an extent is read from
+    BoundDataDependentExtents().apply_pass(sdfg, {})
     # Before the offload makes each copy of a chain its own transfer: independent copies are one kernel.
     FuseCopyChains().apply_pass(sdfg, {})
     # Before the offload reads a map around a device-wide scan as a host loop of launches.

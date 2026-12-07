@@ -9,7 +9,7 @@ import pytest
 import sympy
 
 import dace
-from dace import dtypes
+from dace import dtypes, symbolic
 from dace.sdfg.state import LoopRegion
 from dace.transformation.helpers import nest_state_subgraph
 from dace.transformation.passes.canonicalize.finalize import force_loop_scoped_registers
@@ -17,6 +17,7 @@ from dace.transformation.passes.move_array_out_of_kernel import (
     MoveArrayOutOfKernel,
     lifted_layout,
     prepend_subscript_indices,
+    slope_sign,
     tile_extent,
 )
 
@@ -1258,11 +1259,16 @@ def test_an_extent_a_thread_reads_is_sized_by_its_maximum_over_the_kernel():
     sdfg.validate()
 
 
-def test_an_extent_shrinking_with_a_count_a_thread_reads_is_not_sized_by_its_maximum():
-    """``NX - n`` at the largest ``n`` is the smallest extent any thread needs: the other threads would overrun it."""
+def test_an_extent_shrinking_with_a_count_a_thread_reads_is_sized_by_the_minimum_count():
+    """``NX - n`` at the largest ``n`` is the smallest extent any thread needs: the other threads would overrun it,
+    so the lifted array is sized at the smallest ``n``."""
     sdfg = kernel_with_a_per_thread_count(extent="NX - n")
-    assert lift(sdfg) is None
-    assert "n_max" not in sdfg.symbols
+    assert lift(sdfg) == 1
+    shape_symbols = {
+        str(sym) for dim in sdfg.arrays["buf"].shape for sym in dace.symbolic.pystr_to_symbolic(dim).free_symbols
+    }
+    assert "n_min" in shape_symbols and "n_max" not in shape_symbols, sdfg.arrays["buf"].shape
+    sdfg.validate()
 
 
 @pytest.mark.gpu
@@ -1544,12 +1550,11 @@ def kernels_over_per_thread_counts(names: tuple[str, ...], shape: str = "cnt + 1
     return sdfg
 
 
-def test_an_extent_shrinking_with_a_thread_count_is_not_sized_by_its_maximum():
+def test_an_extent_shrinking_with_a_thread_count_is_folded_by_its_minimum():
     sdfg = kernels_over_per_thread_counts(("counts",), "NX - cnt")
-    pass_ = MoveArrayOutOfKernel()
-    pass_.raise_on_unsupported = False
-    pass_.apply_pass(sdfg, {})
-    assert not any("_fold" in name for name in sdfg.arrays)
+    assert lift(sdfg) == 1
+    folds = [name for name in sdfg.arrays if "_fold" in name]
+    assert folds, list(sdfg.arrays)
 
 
 def test_two_kernels_reading_one_count_name_fold_their_own_bound():
@@ -1591,6 +1596,15 @@ def test_a_copy_into_a_lifted_array_naming_only_its_source_gains_the_kernel_inde
     pass_.raise_on_unsupported = False
     assert pass_.apply_pass(sdfg, {})
     assert copy_edge.data.dst_subset.dims() == 2 and "i" in {str(s) for s in copy_edge.data.dst_subset.free_symbols}
+
+
+def test_slope_sign_of_a_max_min_and_sum_takes_the_sign_their_terms_share() -> None:
+    facts = symbolic.Facts([], frozenset(), frozenset(), frozenset(), frozenset())
+    assert slope_sign(sympy.Max(0, N + 1), N, facts) == 1
+    assert slope_sign(sympy.Min(0, -N), N, facts) == -1
+    assert slope_sign(N - B_I, N, facts) == 1
+    assert slope_sign(B_I + 1, N, facts) == 0
+    assert slope_sign(sympy.Max(N, -N), N, facts) is None
 
 
 if __name__ == "__main__":
@@ -1656,13 +1670,14 @@ if __name__ == "__main__":
     test_a_scratch_clamped_at_zero_by_the_kernel_parameter_is_one_slice_of_its_largest_size()
     test_an_extent_a_thread_reads_through_an_index_it_reads_is_folded_through_both_reads()
     test_an_extent_read_below_a_nest_whose_edge_names_one_element_is_folded_at_the_index_the_nest_reads()
-    test_an_extent_shrinking_with_a_count_a_thread_reads_is_not_sized_by_its_maximum()
+    test_an_extent_shrinking_with_a_count_a_thread_reads_is_sized_by_the_minimum_count()
     test_an_extent_a_thread_reads_runs_on_the_device()
     test_an_extent_a_thread_reads_through_an_index_runs_on_the_device()
     for layout in LAYOUTS:
         test_a_nest_behind_a_view_of_a_lifted_array_steps_as_the_view_does(layout)
     test_a_slice_a_tasklet_walks_by_pointer_stays_consecutive()
-    test_an_extent_shrinking_with_a_thread_count_is_not_sized_by_its_maximum()
+    test_an_extent_shrinking_with_a_thread_count_is_folded_by_its_minimum()
     test_two_kernels_reading_one_count_name_fold_their_own_bound()
     test_an_extent_the_kernel_itself_stores_is_not_folded_before_the_launch()
     test_a_copy_into_a_lifted_array_naming_only_its_source_gains_the_kernel_index()
+    test_slope_sign_of_a_max_min_and_sum_takes_the_sign_their_terms_share()

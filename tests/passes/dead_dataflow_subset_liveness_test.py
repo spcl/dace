@@ -7,6 +7,7 @@ import numpy as np
 import dace
 from dace.sdfg import nodes
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes import dead_dataflow_elimination
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 
 N = dace.symbol("N")
@@ -59,6 +60,24 @@ def test_a_fill_of_rows_no_later_read_sees_is_dead():
     want = c.copy()
     sdfg(c=c, v=np.ones(4), N=n)
     assert np.allclose(c, want)
+
+
+def test_the_rebound_symbols_of_an_sdfg_are_walked_once_for_all_its_states():
+    # Reproducer: warpx_field_gather (5523 states) spent most of GPU canonicalization re-walking the SDFG per state
+    sdfg = dump_row_sdfg("0:N")
+    walks = [0]
+    original = dead_dataflow_elimination.bound_names
+
+    def counting(target: dace.SDFG) -> set[str]:
+        walks[0] += 1
+        return original(target)
+
+    dead_dataflow_elimination.bound_names = counting
+    try:
+        ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+    finally:
+        dead_dataflow_elimination.bound_names = original
+    assert walks[0] == 1, walks[0]
 
 
 def test_a_fill_a_later_read_covers_is_kept():
@@ -214,6 +233,7 @@ def test_a_transient_source_removed_with_its_dead_copy_is_not_visited():
 
 if __name__ == "__main__":
     test_a_fill_of_rows_no_later_read_sees_is_dead()
+    test_the_rebound_symbols_of_an_sdfg_are_walked_once_for_all_its_states()
     test_a_fill_a_later_read_covers_is_kept()
     test_a_write_a_loop_body_reads_on_its_next_trip_is_kept()
     test_a_fill_a_loop_bound_read_may_see_is_kept()

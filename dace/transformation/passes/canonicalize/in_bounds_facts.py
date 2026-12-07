@@ -7,6 +7,7 @@ import sympy
 
 from dace import SDFG, symbolic
 from dace.sdfg import nodes
+from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import BreakBlock, ContinueBlock, LoopRegion, ReturnBlock, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -90,40 +91,42 @@ def declare_in_bounds_extents(sdfg: SDFG) -> dict[str, int]:
     """Declare on ``sdfg`` (the root) the single-symbol lower bounds its always-executed accesses imply; returns them."""
     names = frozenset(sdfg.free_symbols)
     bounds: dict[str, int] = {}
-    for nested in sdfg.all_sdfgs_recursive():
-        node = nested.parent_nsdfg_node
-        if node is not None and any(str(v) != k for k, v in node.symbol_mapping.items() if k in names):
-            continue
-        for state in nested.states():
-            if not always_runs(state):
+    # The graph is only read here, so one facts derivation per SDFG serves every proof
+    with memoize_facts(sdfg):
+        for nested in sdfg.all_sdfgs_recursive():
+            node = nested.parent_nsdfg_node
+            if node is not None and any(str(v) != k for k, v in node.symbol_mapping.items() if k in names):
                 continue
-            scopes = state.scope_dict()
-            for an in state.data_nodes():
-                if scopes[an] is not None:
+            for state in nested.states():
+                if not always_runs(state):
                     continue
-                shape = nested.arrays[an.data].shape
-                for edge in state.all_edges(an):
-                    memlet = edge.data
-                    if memlet.is_empty() or memlet.dynamic or memlet.data != an.data:
+                scopes = state.scope_dict()
+                for an in state.data_nodes():
+                    if scopes[an] is not None:
                         continue
-                    # A nested SDFG's subset is propagated over its branches; its own accesses are visited with it.
-                    other = edge.dst if edge.src is an else edge.src
-                    if isinstance(other, nodes.NestedSDFG):
-                        continue
-                    # A map's memlet is propagated over its range, which may be empty
-                    if isinstance(other, nodes.ExitNode):
-                        other = state.entry_node(other)
-                    if isinstance(other, nodes.EntryNode) and not scope_runs(state, other):
-                        continue
-                    subset = memlet.src_subset if edge.src is an else memlet.dst_subset
-                    subset = subset if subset is not None else memlet.subset
-                    if subset is None or len(subset) != len(shape):
-                        continue
-                    for (begin, end, _), extent in zip(subset.ndrange(), shape):
-                        for slack in (begin, extent - 1 - end):
-                            found = single_symbol_bound(symbolic.pystr_to_symbolic(str(slack)), names)
-                            if found is not None and found[1] > bounds.get(found[0], -(1 << 62)):
-                                bounds[found[0]] = found[1]
+                    shape = nested.arrays[an.data].shape
+                    for edge in state.all_edges(an):
+                        memlet = edge.data
+                        if memlet.is_empty() or memlet.dynamic or memlet.data != an.data:
+                            continue
+                        # A nested SDFG's subset is propagated over its branches; its own accesses are visited with it.
+                        other = edge.dst if edge.src is an else edge.src
+                        if isinstance(other, nodes.NestedSDFG):
+                            continue
+                        # A map's memlet is propagated over its range, which may be empty
+                        if isinstance(other, nodes.ExitNode):
+                            other = state.entry_node(other)
+                        if isinstance(other, nodes.EntryNode) and not scope_runs(state, other):
+                            continue
+                        subset = memlet.src_subset if edge.src is an else memlet.dst_subset
+                        subset = subset if subset is not None else memlet.subset
+                        if subset is None or len(subset) != len(shape):
+                            continue
+                        for (begin, end, _), extent in zip(subset.ndrange(), shape):
+                            for slack in (begin, extent - 1 - end):
+                                found = single_symbol_bound(symbolic.pystr_to_symbolic(str(slack)), names)
+                                if found is not None and found[1] > bounds.get(found[0], -(1 << 62)):
+                                    bounds[found[0]] = found[1]
     for name, low in sorted(bounds.items()):
         relation = symbolic.comparison_relation(sympy.Ge(symbolic.symbol(name), low))
         if relation is not None and low > 1:
