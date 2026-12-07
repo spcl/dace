@@ -20,7 +20,9 @@ import pytest
 
 import dace
 from dace.sdfg import nodes
+from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -117,6 +119,41 @@ def same_guard_inside_inner_map(A: dace.float64[N], B: dace.float64[N, M], C: da
         for j in range(M):
             if F > 0:
                 B[i, j] = t + C[j]
+
+
+@dace.program
+def refilled_scratch(A: dace.float64[N], W: dace.float64[3], B: dace.float64[N]):
+    counts = np.zeros(3, dtype=np.float64)
+    for i in range(N):
+        c = A[i]
+        counts[0] = c
+        counts[1] = c * 2.0
+        counts[2] = c * 3.0
+        s = 0.0
+        for k in range(8):
+            s = s * 0.5 + counts[0] * W[0]
+        if s > 0.0:
+            B[i] = s + counts @ W
+        else:
+            B[i] = -s
+
+
+@dace.program
+def produced_outside(A: dace.float64[N], W: dace.float64[3], B: dace.float64[N]):
+    scaled = A * 2.0
+    for i in range(N):
+        s = 0.0
+        for k in range(8):
+            s = s * 0.5 + scaled[i] * W[0]
+        B[i] = s
+
+
+@dace.program
+def initialized_carry(A: dace.float64[N], B: dace.float64[N]):
+    t = np.zeros(1, dtype=np.float64)
+    for i in range(N):
+        B[i] = t[0]
+        t[0] = A[i]
 
 
 # Reproducer: LoopToMap: carried-local-transient and nested-header-container fixes (e1bceef71f)
@@ -347,6 +384,57 @@ def test_a_write_inside_a_map_stores_only_its_own_elements():
     )
     sdfg.validate()
     assert "t" in read_before_written(outer, {"t"})
+
+
+# Reproducer: distribution_search (CPF SciComp): the ``counts = np.zeros(3)`` ahead of the loop that refills it every
+# iteration kept ``counts`` shared, and the 144-iteration loop of independent root searches ran on one thread
+def test_a_scratch_array_only_zero_filled_outside_the_loop_is_private():
+    """The fill is the only access outside the loop and nothing reads it: every iteration writes ``counts`` before it
+    reads it, so each takes its own copy and the outer loop becomes a map."""
+    sdfg = refilled_scratch.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True, target="cpu")
+    loops = [
+        r.loop_variable
+        for sd in sdfg.all_sdfgs_recursive()
+        for r in sd.all_control_flow_regions()
+        if isinstance(r, LoopRegion)
+    ]
+    assert n_maps(sdfg) > 0 and "_loop_it_0" not in loops, loops
+    rng = np.random.default_rng(1)
+    a, w = rng.random(8), rng.random(3)
+    b = np.zeros(8)
+    sdfg(A=a, W=w, B=b, N=8)
+    ref = np.zeros(8)
+    for i, c in enumerate(a):
+        s = c * w[0] * sum(0.5**j for j in range(8))
+        ref[i] = s + c * (w[0] + 2.0 * w[1] + 3.0 * w[2]) if s > 0.0 else -s
+    assert np.allclose(b, ref)
+
+
+def test_an_array_produced_outside_the_loop_and_read_in_it_stays_shared():
+    """The loop only reads ``scaled``, which a state ahead of it writes: privatizing it would hand every iteration
+    an uninitialized copy."""
+    sdfg = produced_outside.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True, target="cpu")
+    rng = np.random.default_rng(3)
+    a, w = rng.random(8), rng.random(3)
+    b = np.zeros(8)
+    sdfg(A=a, W=w, B=b, N=8)
+    ref = np.zeros(8)
+    for i, v in enumerate(2.0 * a):
+        ref[i] = v * w[0] * sum(0.5**j for j in range(8))
+    assert np.allclose(b, ref)
+
+
+def test_a_zero_fill_the_loop_reads_before_writing_keeps_its_value():
+    """The loop reads ``t[0]`` before writing it, so the first iteration needs the fill and later ones the previous
+    iteration's value."""
+    sdfg = initialized_carry.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True, target="cpu")
+    a = np.random.default_rng(2).random(8)
+    b = np.zeros(8)
+    sdfg(A=a, B=b, N=8)
+    assert np.array_equal(b, np.concatenate(([0.0], a[:-1])))
 
 
 if __name__ == "__main__":

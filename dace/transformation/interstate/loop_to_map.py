@@ -1675,6 +1675,12 @@ def observable_locals(loop: LoopRegion, candidates: set[str], ctx: Optional["Lif
     return observable
 
 
+def only_written(state: SDFGState, name: str) -> bool:
+    """Whether ``state`` writes ``name`` and never reads it: an initialization nothing consumes, which a loop that
+    writes ``name`` before each read leaves dead (``counts = np.zeros(3)`` ahead of a loop that refills it)."""
+    return all(all(e.data.is_empty() for e in state.out_edges(n)) for n in state.data_nodes() if n.data == name)
+
+
 def split_loop_containers(sdfg: SDFG, loop_states: OrderedSet, ctx: "LiftContext") -> tuple[set[str], set[str]]:
     """The containers the loop's states access, split into the ones live outside the loop (every non-transient, and
     each transient ``ctx.access_states`` finds outside) and the loop-local transients."""
@@ -1688,7 +1694,9 @@ def split_loop_containers(sdfg: SDFG, loop_states: OrderedSet, ctx: "LiftContext
                 # ``.get``, not ``[]``: ``access_states`` is a ``defaultdict`` and indexing
                 # it would INSERT an empty entry for every name probed.
                 holders = ctx.access_states.get(n.data)
-                if holders is not None and any(st not in loop_states for st in holders):
+                if holders is not None and any(
+                    st not in loop_states and not only_written(st, n.data) for st in holders
+                ):
                     shared.add(n.data)
                 else:
                     local.add(n.data)
@@ -3699,6 +3707,7 @@ class LoopLift:
         # through a connector is an argument here, and stays one.
         constant_set = {name for name in rw_set if name in sdfg.constants_prop and sdfg.arrays[name].transient}
         unique_set = set()
+        filled: set[str] = set()
         outside_reads: set[str] | None = None
         for name in rw_set - constant_set:
             if not sdfg.arrays[name].transient:
@@ -3721,15 +3730,21 @@ class LoopLift:
                 # per transient over every state and node of the SDFG, and it does not even stop at
                 # the first hit: the ``break`` leaves the node loop, not the state loop.
                 holders = lift_ctx.access_states.get(name)
-                found = holders is not None and any(st not in states for st in holders)
+                outside = [st for st in holders if st not in states] if holders is not None else []
             else:
-                found = False
-                for state in sdfg.states():
-                    if state in states:
-                        continue
-                    if any(isinstance(node, nodes.AccessNode) and node.data == name for node in state.nodes()):
-                        found = True
-                        break
+                outside = [
+                    state
+                    for state in sdfg.states()
+                    if state not in states
+                    and any(isinstance(node, nodes.AccessNode) and node.data == name for node in state.nodes())
+                ]
+            found = any(not only_written(st, name) for st in outside)
+            # Written outside and never read there: the nest gets its own copy, and the outside writes stay on the
+            # original, if every iteration writes it before it reads it (else the loop reads those writes)
+            if outside and not found:
+                found = bool(carried_local_transients(self.loop, {name}, lift_ctx))
+                if not found:
+                    filled.add(name)
 
             iatl_name = name
             if name in view_to_data:
@@ -4109,7 +4124,7 @@ class LoopLift:
         # and the loop's states just left the SDFG, so ``body`` is the only state that can still name
         # one. Scan it, and let ``remove_data`` rescan the whole SDFG only when it would raise anyway.
         body_data = None if lift_ctx is None else {n.data for n in body.data_nodes()}
-        for name in unique_set:
+        for name in unique_set - filled:
             if name in sdfg.arrays:
                 sdfg.remove_data(name, validate=body_data is None or name in body_data)
                 internalized.add(name)
