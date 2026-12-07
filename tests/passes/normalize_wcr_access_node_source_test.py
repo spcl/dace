@@ -177,6 +177,35 @@ def test_pass_rewrites_tasklet_source_wcr_too():
     assert np.isclose(acc[0], src.sum())
 
 
+def test_a_conditional_tasklet_wcr_keeps_its_tasklet_source():
+    """Reproducer (the HERMITIAN premise check, ``if violated: b = 1``): a private scalar for a tasklet whose WCR
+    write is dynamic was added to the target on every iteration, unset where the tasklet wrote nothing."""
+    n = 32
+    sdfg = dace.SDFG("conditional_tasklet_wcr")
+    sdfg.add_array("src", [n], dace.float64)
+    sdfg.add_array("acc", [1], dace.int64)
+    st = sdfg.add_state("m")
+    me, mx = st.add_map("m", {"i": f"0:{n}"})
+    t = st.add_tasklet("count", {"_in"}, {"_out"}, "if _in > 0:\n    _out = 1")
+    st.add_memlet_path(st.add_read("src"), me, t, dst_conn="_in", memlet=dace.Memlet(data="src", subset="i"))
+    st.add_memlet_path(
+        t,
+        mx,
+        st.add_write("acc"),
+        src_conn="_out",
+        memlet=dace.Memlet(data="acc", subset="0", wcr="lambda a, b: a + b", dynamic=True),
+    )
+    sdfg.validate()
+
+    NormalizeWCR().apply_pass(sdfg, {})
+
+    assert "Tasklet" in _wcr_source_classes(sdfg)
+    src = np.random.default_rng(3).uniform(-1.0, 1.0, size=n)
+    acc = np.zeros(1, dtype=np.int64)
+    sdfg(src=src, acc=acc)
+    assert acc[0] == np.count_nonzero(src > 0)
+
+
 def test_pass_no_op_on_canonical_access_node_source_wcr():
     """An SDFG that already places WCR on AccessNode -> MapExit edges is left
     unchanged (the pass only rewrites CodeNode-source WCR)."""
