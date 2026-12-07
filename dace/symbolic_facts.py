@@ -72,6 +72,8 @@ class DataFactKind(enum.Enum):
     SEGMENT_INJECTIVE = enum.auto()
     #: Every entry lies in ``[lo, hi]``; a side that is None is open.
     BOUNDED = enum.auto()
+    #: Every entry is ``> 0``.
+    POSITIVE = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -107,6 +109,8 @@ class DataFact(NamedTuple):
             return f"{array} injective within each segment of {self.segments}"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
+        if self.kind is DataFactKind.POSITIVE:
+            return f"{array} positive"
         return f"{array} nonnegative"
 
 

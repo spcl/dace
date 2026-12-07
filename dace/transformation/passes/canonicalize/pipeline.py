@@ -102,6 +102,7 @@ from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeD
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
+from dace.transformation.passes.canonicalize.narrow_index_arrays import NarrowIndexArrays
 from dace.transformation.passes.canonicalize.nest_to_contraction import NestToContraction
 from dace.transformation.passes.canonicalize.normalize_floor_division import NormalizeFloorDivision
 from dace.transformation.passes.canonicalize.normalize_loop_and_map_origin import NormalizeLoopAndMapOrigin
@@ -123,6 +124,7 @@ from dace.transformation.passes.canonicalize.segment_confined_loops import Segme
 from dace.transformation.passes.canonicalize.select_branch_maps import SelectBranchMaps
 from dace.transformation.passes.canonicalize.select_same_element_stores import SelectSameElementStores
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
+from dace.transformation.passes.canonicalize.sign_premises import SignPremises
 from dace.transformation.passes.canonicalize.sink_last_only_scan_store import SinkLastOnlyScanStore
 from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFlatIterators
 from dace.transformation.passes.canonicalize.split_loop_local_transients import SplitLoopLocalTransients
@@ -1672,6 +1674,10 @@ def canonicalize_under_authority(
         stages=stages,
         wavefront=wavefront,
     ).apply_pass(sdfg, {})
+    # Premise rewrites of the final form: sign tests and clips a sign premise decides, and int32 copies of index
+    # arrays a range premise bounds; last, as a copy hides the original's facts from the passes before.
+    SignPremises().apply_pass(sdfg, {})
+    NarrowIndexArrays().apply_pass(sdfg, {})
     # The guard stage runs last, so nothing cleans up after it: on kernels whose old entry was
     # empty it leaves a redundant empty state between guard and body, which a second canonicalize
     # then removes -- a difference that is only in run 1.
