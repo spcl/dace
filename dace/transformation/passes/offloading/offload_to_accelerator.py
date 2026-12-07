@@ -20,7 +20,7 @@ from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.memlet_utils import can_memlet_be_turned_into_a_map, memlet_to_map
 from dace.sdfg.narrowing import as_expr
 from dace.sdfg.propagation import propagate_memlet
@@ -42,7 +42,7 @@ from dace.sdfg.utils import require_structured_control_flow
 from dace.symbolic_facts import is_small_extent
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapFission, TrivialMapElimination
-from dace.transformation.helpers import isolate_nested_sdfg, isolate_small_map_axes
+from dace.transformation.helpers import isolate_nested_sdfg, isolate_small_map_axes, nest_sdfg_subgraph
 from dace.transformation.interstate.map_loop_interchange import isolate_map
 from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
@@ -229,6 +229,8 @@ class OffloadToAccelerator(ppl.Pass):
         if self.fission_kernels_over_maps(sdfg):
             self.cache_scopes(sdfg)
         self.assign_schedules(sdfg)
+        if self.lift_serial_loops_beside_kernels(sdfg):
+            self.cache_scopes(sdfg)
         if self.isolate_host_library_nodes(sdfg):
             self.cache_scopes(sdfg)
         if self.read_launch_ranges_on_host(sdfg):
@@ -1277,6 +1279,45 @@ class OffloadToAccelerator(ppl.Pass):
         for state in sdfg.states():
             walk(state, None, True)
         return kernels
+
+    def lift_serial_loops_beside_kernels(self, sdfg: SDFG) -> bool:
+        """Run a map-free loop that sits in a loop with kernels as ONE size-1 kernel.
+
+        Left as host code, the loop's arrays are copied at its boundary, and its boundary is inside the outer loop:
+        sparse Cholesky's column loop hands a kernel the ``work`` and ``Lc_data`` arrays, then copies both to the
+        host, runs the scatter loop over a column, and copies both back, once per column. As one kernel the loop
+        reads the arrays where the neighbouring kernels left them and no copy is needed.
+
+        :returns: whether any loop was wrapped.
+        """
+        lifted = False
+        for loop in list(sdfg.all_control_flow_regions()):
+            if not isinstance(loop, LoopRegion) or loop.sdfg is not sdfg or not self.serial_loop_beside_kernels(loop):
+                continue
+            state = nest_sdfg_subgraph(sdfg, SubgraphView(loop.parent_graph, [loop]))
+            body = OrderedSet(node for node in state.nodes() if isinstance(node, nodes.NestedSDFG))
+            self._wrap_region_in_size1_map(state, body)
+            lifted = True
+        return lifted
+
+    def serial_loop_beside_kernels(self, loop: LoopRegion) -> bool:
+        """Whether ``loop`` holds no map, library node, nested SDFG or jump, touches an array, and an enclosing loop
+        holds device work."""
+        body = list(loop.all_nodes_recursive())
+        if any(isinstance(node, (nodes.MapEntry, nodes.LibraryNode, nodes.NestedSDFG)) for node, _ in body):
+            return False
+        if any(isinstance(block, (BreakBlock, ContinueBlock, ReturnBlock)) for block in loop.all_control_flow_blocks()):
+            return False
+        if not any(isinstance(node, nodes.AccessNode) and is_array(node.data, loop.sdfg) for node, _ in body):
+            return False
+        outer = loop.parent_graph
+        while outer is not None and not isinstance(outer, SDFG):
+            if isinstance(outer, LoopRegion) and any(
+                self.is_device_work(node) for node, _ in outer.all_nodes_recursive()
+            ):
+                return True
+            outer = outer.parent_graph
+        return False
 
     def fission_kernels_over_maps(self, sdfg: SDFG) -> bool:
         """Split a kernel whose body holds a map beside other work into one kernel per part, each collapsed with the

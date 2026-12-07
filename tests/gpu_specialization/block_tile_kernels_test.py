@@ -584,6 +584,65 @@ def test_a_lane_strided_map_in_a_loop_waits_for_every_lane_before_its_next_trip(
     np.testing.assert_array_equal(cupy.asnumpy(device), np.sort(key, axis=1))
 
 
+R = dace.symbol("R")
+
+
+@dace.program
+def stencil_taps(inp: dace.float64[M, M], w: dace.float64[2 * R + 1, 2 * R + 1], out: dace.float64[M, M]):
+    for i in range(R, M - R):
+        for j in range(R, M - R):
+            acc = 0.0
+            for di in range(2 * R + 1):
+                for dj in range(2 * R + 1):
+                    acc = acc + w[di, dj] * inp[i + di - R, j + dj - R]
+            out[i, j] = acc
+
+
+# Reproducer: conv_2d ran a 256-lane block reduction per tap row for each of its output points
+def test_a_reduction_inside_a_loop_of_the_kernel_is_each_threads_own():
+    """The taps' sum sits in a loop over the tap rows: lanes would pay one block reduction (and its barriers) per
+    row for ``2 * R + 1`` taps, so each thread folds its point's taps itself."""
+    sdfg = canonical_gpu(stencil_taps)
+    assert not [m for m in maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock) if "__tid" in m.map.params]
+
+
+A, G, K2 = (dace.symbol(s) for s in ("A", "G", "K2"))
+
+
+@dace.program
+def staged_then_reduced(x: dace.float64[A, G], w: dace.float64[G], nk: dace.int64[A], out: dace.float64[A, K2]):
+    for a in range(A):
+        if nk[a] > 0:
+            tmp = np.empty([G], dtype=np.float64)
+            for g in range(G):
+                tmp[g] = x[a, g] * w[g]
+            for k in range(nk[a]):
+                acc = 0.0
+                for g in range(G):
+                    acc = acc + tmp[g] * (k + 1)
+                out[a, k] += acc
+
+
+# Reproducer: newdxx_g's atom kernel stayed one thread per atom, the whole G-long staging and reduction serial
+def test_a_staged_row_the_next_map_reads_whole_is_the_blocks_not_a_lanes():
+    """``tmp`` is written by one lane-strided map and read whole by the next, a barrier apart: the lanes share one copy
+    per block and the kernel tiles, in place of staying one thread per iteration."""
+    sdfg = canonical_gpu(staged_then_reduced)
+    assert [m for m in maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock) if "__tid" in m.map.params]
+
+
+@pytest.mark.gpu
+def test_a_staged_row_the_next_map_reads_whole_matches_numpy():
+    cupy = pytest.importorskip("cupy")
+    rng = np.random.default_rng(5)
+    x, w = rng.random((3, 700)), rng.random(700)
+    out = cupy.ones((3, 5))
+    nk = cupy.asarray(np.array([5, 0, 3]))
+    canonical_gpu(staged_then_reduced)(x=cupy.asarray(x), w=cupy.asarray(w), nk=nk, out=out, A=3, G=700, K2=5)
+    expected = 1.0 + (x * w).sum(axis=1)[:, None] * np.arange(1, 6) * (np.arange(5) < np.array([5, 0, 3])[:, None])
+    np.testing.assert_allclose(cupy.asnumpy(out), expected, rtol=1e-12)
+
+
 def kernel_summing_columns(transposed: bool) -> tuple[dace.SDFGState, dace.nodes.MapEntry, dace.nodes.MapEntry]:
     """A kernel over ``j`` whose inner map sums ``A[i, j]`` over ``i`` (``A[j, i]`` when ``transposed``)."""
     sdfg = dace.SDFG("column_sum_kernel" + ("_transposed" if transposed else ""))
@@ -636,4 +695,6 @@ if __name__ == "__main__":
     for sizes in SIZES:
         test_the_block_lowerings_compute_what_numpy_does(*sizes)
     test_a_lane_strided_map_in_a_loop_waits_for_every_lane_before_its_next_trip()
+    test_a_reduction_inside_a_loop_of_the_kernel_is_each_threads_own()
+    test_a_staged_row_the_next_map_reads_whole_is_the_blocks_not_a_lanes()
     test_an_inner_map_the_kernel_threads_already_coalesce_is_not_strided_across_the_lanes()

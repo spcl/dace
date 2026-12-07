@@ -1,0 +1,70 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""A map-free loop in a loop with kernels runs as ONE size-1 kernel, so its arrays never leave the device.
+
+Sparse Cholesky's column loop launches kernels and then runs a scatter loop over the column. As host code that loop
+costs a copy of every array it touches in each direction per column. The tests read the graph only and need no GPU.
+"""
+
+import dace
+from dace import dtypes
+from dace.sdfg import nodes
+from dace.sdfg.state import LoopRegion
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
+
+N = dace.symbol("N")
+
+
+@dace.program
+def recurrence_after_kernel(A: dace.float64[N], B: dace.float64[N]):
+    for t in range(4):
+        A[:] = A * 2.0
+        for i in range(1, N):
+            B[i] = B[i - 1] + A[i]
+
+
+@dace.program
+def recurrence_alone(A: dace.float64[N], B: dace.float64[N]):
+    for i in range(1, N):
+        B[i] = B[i - 1] + A[i]
+
+
+def offload(program: dace.program) -> dace.SDFG:
+    sdfg = program.to_sdfg(simplify=True)
+    ppl.Pipeline([ControlFlowRaising(), OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    return sdfg
+
+
+def loops_in_kernels(sdfg: dace.SDFG) -> tuple[int, int]:
+    """The recurrence loops under a size-1 ``GPU_Device`` map, and those left as host code."""
+    inside = outside = 0
+    for state in sdfg.states():
+        scopes = state.scope_dict()
+        for node in state.nodes():
+            if not isinstance(node, nodes.NestedSDFG):
+                continue
+            holds = any(isinstance(region, LoopRegion) for region in node.sdfg.all_control_flow_regions())
+            entry = scopes[node]
+            under_kernel = entry is not None and entry.map.schedule == dtypes.ScheduleType.GPU_Device
+            inside += holds and under_kernel
+    for region in sdfg.all_control_flow_regions():
+        if isinstance(region, LoopRegion) and region.sdfg is sdfg and region.loop_variable == "i":
+            outside += 1
+    return inside, outside
+
+
+def test_a_recurrence_loop_beside_a_kernel_becomes_a_kernel():
+    inside, outside = loops_in_kernels(offload(recurrence_after_kernel))
+    assert inside == 1 and outside == 0
+
+
+def test_a_recurrence_loop_with_no_kernel_beside_it_stays_host_code():
+    inside, outside = loops_in_kernels(offload(recurrence_alone))
+    assert inside == 0 and outside == 1
+
+
+if __name__ == "__main__":
+    test_a_recurrence_loop_beside_a_kernel_becomes_a_kernel()
+    test_a_recurrence_loop_with_no_kernel_beside_it_stays_host_code()

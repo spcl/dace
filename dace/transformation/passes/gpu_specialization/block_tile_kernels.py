@@ -115,7 +115,19 @@ def strided_maps(state: SDFGState, kernel: nodes.MapEntry) -> list[tuple[SDFGSta
         and (inner.map.range.size()[-1] < BLOCK_COLLECTIVE_THREADS) != True
         and not all(xfh.small_map_axes(inner_state, inner, resolver))
         and not coalesced_by_the_kernel(inner_state, kernel, inner)
+        and not reduces_in_loop(inner_state, kernel, inner)
     ]
+
+
+def reduces_in_loop(state: SDFGState, kernel: nodes.MapEntry, inner: nodes.MapEntry) -> bool:
+    """Whether ``inner`` reduces (a write-conflict-resolved output) inside a loop of the kernel: striding it would run
+    one block reduction, with its barriers, per iteration of that loop, and a short extent (conv_2d's ``2 * R + 1``
+    taps) leaves most lanes idle; each thread walking the loop and the reduction itself is faster."""
+    if not any(edge.data.wcr is not None for edge in state.out_edges(state.exit_node(inner))):
+        return False
+    scopes = xfh.get_parent_map_and_loop_scopes(state.sdfg, inner, state)
+    below = scopes[: scopes.index(kernel)] if kernel in scopes else scopes
+    return any(isinstance(scope, LoopRegion) for scope in below)
 
 
 def coalesced_by_the_kernel(state: SDFGState, kernel: nodes.MapEntry, inner: nodes.MapEntry) -> bool:
@@ -237,7 +249,8 @@ def give_blocks_their_containers(state: SDFGState, kernel: nodes.MapEntry, strid
             if not reads_outside(owner, name, inner):
                 continue
             touched = [node for node in inner_state.data_nodes() if node.data == name and node not in inner]
-            if any(inner_state.out_degree(node) > 0 or inner_state.in_degree(node) > 1 for node in touched):
+            # A reader in the same state waits at the barrier :func:`fence_after` puts behind the strided map
+            if any(inner_state.in_degree(node) > 1 for node in touched):
                 continue
             try:
                 plan = plan_lift(name, owner, (kernel, state), mover.layout == "coalesced")
@@ -309,15 +322,17 @@ def updates_shared(node: nodes.Tasklet, state: SDFGState, private: LanePrivate) 
     )
 
 
-def accumulates_outside(state: SDFGState, edges, skipped: set[nodes.Node]) -> bool:
+def accumulates_outside(state: SDFGState, edges, skipped: set[nodes.Node], private: LanePrivate) -> bool:
     """Whether a write-conflict-resolved edge leaves a node outside the strided maps: every lane would add.
-    In canonical form a WCR is ``tasklet -wcr-> MapExit* -wcr-> access node``, so a map exit only relays
-    the tasklet's write (checked where the tasklet is); any other source accumulates here. An idempotent
-    reduction (``max``, ``min``, logical or bitwise ``and``/``or``) is not one: once per lane is once."""
+    In canonical form a WCR is ``tasklet -wcr-> MapExit* -wcr-> access node``, so a map exit or a nested SDFG
+    only relays the tasklet's write (checked where the tasklet is); any other source accumulates here. An idempotent
+    reduction (``max``, ``min``, logical or bitwise ``and``/``or``) is not one: once per lane is once. Nor is a
+    lane-private container: each lane folds into its own copy."""
     return any(
         edge.data.wcr is not None
         and edge.src not in skipped
-        and not isinstance(edge.src, nodes.MapExit)
+        and not isinstance(edge.src, (nodes.MapExit, nodes.NestedSDFG))
+        and (state.sdfg, edge.data.data) not in private
         and operations.detect_reduction_type(edge.data.wcr) not in IDEMPOTENT_REDUCTIONS
         for edge in edges
     )
@@ -429,7 +444,7 @@ def single_lane_nodes(
     for s, entry in strided:
         skipped |= set(s.scope_subgraph(entry).nodes())
     scope = state.scope_subgraph(kernel)
-    if accumulates_outside(state, scope.edges(), skipped):
+    if accumulates_outside(state, scope.edges(), skipped, private):
         return None
     shared_by_lanes = {
         (st.sdfg, edge.data.data)
@@ -455,7 +470,7 @@ def single_lane_nodes(
                 for inner in node.sdfg.states():
                     if inner in on_lane_zero:
                         continue
-                    if accumulates_outside(inner, inner.edges(), skipped):
+                    if accumulates_outside(inner, inner.edges(), skipped, private):
                         return None
                     pending.append((inner, inner.nodes()))
             elif isinstance(node, nodes.LibraryNode):
