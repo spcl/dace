@@ -75,6 +75,11 @@ class DataFactKind(enum.Enum):
     #: The entries are pairwise distinct among the positions where the container ``segments`` names (the coloring, of
     #: the same extent, nonnegative) holds one value: a write index injective within each color class (FEM assembly).
     COLOR_INJECTIVE = enum.auto()
+    #: One half of a valid level schedule, declared on two containers: on the row order ``Q`` with ``segments`` the
+    #: level pointers ``P`` (level ``l`` holds the rows ``Q[P[l] .. P[l + 1]]``, none twice), and on the column
+    #: indices ``J`` with ``segments`` the row pointers ``R`` of the CSR pattern it orders: every nonzero ``(i, j)``,
+    #: ``j != i``, has ``level(j) < level(i)``.
+    LEVEL_SCHEDULE = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -110,6 +115,8 @@ class DataFact(NamedTuple):
             return f"{array} injective within each segment of {self.segments}"
         if self.kind is DataFactKind.COLOR_INJECTIVE:
             return f"{array} injective within each color of {self.segments}"
+        if self.kind is DataFactKind.LEVEL_SCHEDULE:
+            return f"{array} level-scheduled with {self.segments}"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         return f"{array} nonnegative"
