@@ -2415,6 +2415,46 @@ def test_a_staging_copy_read_after_the_loop_is_kept():
     assert np.allclose(out, [11.0, 11.0])
 
 
+# Reproducer: the privatized row sum of a transient filled outside its nest (``y = np.zeros_like(x)``) reads y in, so
+# no pass drops the fill as dead (DeadFillElimination did, the rows then summed onto stale values).
+def test_a_row_sum_seeded_by_an_outer_fill_reads_the_fill():
+    nnz = dace.symbol("nnz")
+
+    @dace.program
+    def csr_steps(
+        ptr: dace.int64[N + 1], idx: dace.int64[nnz], val: dace.float64[nnz], x: dace.float64[N], steps: dace.int64
+    ):
+        for t in range(steps):
+            y = np.zeros_like(x)
+            for i in range(N):
+                for k in range(ptr[i], ptr[i + 1]):
+                    y[i] += val[k] * x[idx[k]]
+            x[:] = 0.5 * y
+
+    sdfg = csr_steps.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True, nonnegative_symbols=["N", "nnz", "steps"])
+    hidden = [
+        (node.label, name)
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.NestedSDFG)
+        for name in node.out_connectors
+        if name not in node.in_connectors
+        for state in node.sdfg.states()
+        for read in state.data_nodes()
+        if read.data == name and state.out_degree(read) > 0
+    ]
+    assert not hidden, hidden
+    rng = np.random.default_rng(0)
+    ptr = np.sort(rng.integers(0, 400, 51))
+    ptr[0], ptr[-1] = 0, 400
+    idx, val, x = rng.integers(0, 50, 400), rng.random(400), rng.random(50)
+    expected = x.copy()
+    for t in range(5):
+        expected = 0.5 * np.array([val[ptr[i] : ptr[i + 1]] @ expected[idx[ptr[i] : ptr[i + 1]]] for i in range(50)])
+    sdfg(ptr=ptr, idx=idx, val=val, x=x, steps=5, N=50, nnz=400)
+    assert np.allclose(x, expected)
+
+
 if __name__ == "__main__":
     test_two_scatters_through_a_loop_assigned_index_are_not_accumulators()
     test_a_sum_chain_over_the_accumulator_is_a_reduction()
@@ -2506,3 +2546,4 @@ if __name__ == "__main__":
     test_a_map_fanning_the_accumulator_out_to_another_reader_is_no_pure_update(False)
     test_a_map_fanning_the_accumulator_out_to_another_reader_is_no_pure_update(True)
     test_a_staging_copy_read_after_the_loop_is_kept()
+    test_a_row_sum_seeded_by_an_outer_fill_reads_the_fill()

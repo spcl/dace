@@ -23,6 +23,7 @@ import sympy
 
 from dace import SDFG, SDFGState, data, dtypes, nodes, properties, subsets, symbolic
 from dace import memlet as mm
+from dace.codegen.targets.framecode import written_before_read
 from dace.ordered import OrderedSet
 from dace.sdfg import graph as gr
 from dace.sdfg.propagation import propagate_subset
@@ -58,9 +59,10 @@ def expose_as_input(sdfg: SDFG, name: str) -> None:
     others = [n for n in state.data_nodes() if n.data == name and state.in_degree(n) > 0]
     if len(written) != 1 or len(others) != 1:
         return
-    # A transient is the program's own intermediate (bicgstab's row sums): reading it in would carry a value from an
-    # earlier iteration into the row and keep it an N-sized buffer filled by a loop of its own
-    if state.sdfg.arrays[state.memlet_path(written[0])[-1].dst.data].transient:
+    # A transient the nest seeds itself (bicgstab's row sums) reads no outer value: reading it in would make the row
+    # sum an N-sized buffer filled by a loop of its own. One seeded outside (``y = np.zeros_like(x)``) is read in.
+    outer = state.sdfg.arrays[state.memlet_path(written[0])[-1].dst.data]
+    if outer.transient and written_before_read(sdfg, name, list(sdfg.states())):
         return
     entries = []
     entry = state.entry_node(node)
@@ -1709,7 +1711,6 @@ def _lift_wcr_scalar(parent: ControlFlowRegion, loop: LoopRegion, info: _Reducti
         init_state.add_edge(
             seed_r, None, seed_w, None, mm.Memlet(data=info.accum, subset=copy.deepcopy(info.accum_subset))
         )
-        expose_as_input(root, info.accum)
     else:
         seed = init_state.add_tasklet("seed", set(), {"_out"}, f"_out = {info.accum}")
         init_state.add_edge(
@@ -1803,6 +1804,9 @@ def _lift_wcr_scalar(parent: ControlFlowRegion, loop: LoopRegion, info: _Reducti
         cond = e.data.condition.as_string if e.data.condition is not None else "1"
         parent.add_edge(wb_state, e.dst, dace.InterstateEdge(condition=cond, assignments=assigns))
     parent.remove_node(loop)
+    # Once wired: whether the nest writes the accumulator ahead of the seed depends on the edges into it
+    if accum_in_arrays:
+        expose_as_input(root, info.accum)
 
 
 def _state_in_nested_loop(state: SDFGState, loop: LoopRegion) -> bool:
@@ -1973,7 +1977,6 @@ def _lift_wcr_scalar_retarget(
         None,
         mm.Memlet(data=accum_name, subset=copy.deepcopy(accum_subset)),
     )
-    expose_as_input(root, accum_name)
 
     accum_sink = wcr_edge.dst
     wcr_state.remove_edge(wcr_edge)
@@ -2005,6 +2008,7 @@ def _lift_wcr_scalar_retarget(
     for e in out_edges:
         parent.remove_edge(e)
         parent.add_edge(wb_state, e.dst, e.data)
+    expose_as_input(root, accum_name)
 
 
 def _extract_multi_state_chain(loop: LoopRegion, sdfg: SDFG):
@@ -2231,7 +2235,6 @@ def _lift_multi_state_chain(parent: ControlFlowRegion, loop: LoopRegion, info):
         None,
         mm.Memlet(data=accum_name, subset=copy.deepcopy(accum_subset)),
     )
-    expose_as_input(root, accum_name)
 
     wb_state = parent.add_state(loop.label + "_priv_wb")
     wb_state.add_edge(
@@ -2250,3 +2253,4 @@ def _lift_multi_state_chain(parent: ControlFlowRegion, loop: LoopRegion, info):
     for e in out_edges:
         parent.remove_edge(e)
         parent.add_edge(wb_state, e.dst, e.data)
+    expose_as_input(root, accum_name)
