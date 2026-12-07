@@ -160,7 +160,7 @@ class GuardDisjointSegments(ppl.Pass):
 
             condition = add_segment_check(loop.sdfg, check_host(loop, fact), fact)
             # Unpinned: overlapping segments still map, with atomic updates
-            specialize_loop_under_condition(loop, condition, parallelize, pin=False)
+            specialize_loop_under_condition(loop, condition, parallelize, loop.sdfg, pin=False)
             versioned += 1
         return versioned or None
 
@@ -208,11 +208,22 @@ def footprints(loop: LoopRegion, name: str) -> tuple[list[subsets.Subset], list[
     return stores, loads
 
 
+def overlap_forced(read: tuple[Any, Any], written: tuple[Any, Any], facts: symbolic.Facts) -> bool:
+    """Whether the read hull meets the written one whenever the nest writes two elements: a separation only an empty
+    or one-element write satisfies versions nothing (``a[i] = a[0] + b[i]``, TSVC s118, a triangular sweep)."""
+    span = written[1] - written[0]
+    return all(
+        symbolic.provably_nonnegative(gap, facts) or symbolic.provably_nonnegative(gap - span + 1, facts)
+        for gap in (written[1] - read[0], read[1] - written[0])
+    )
+
+
 def separation(loop: LoopRegion, name: str) -> str | None:
     """The condition under which no element ``loop`` reads of the one-dimensional ``name`` is one it writes, other
     than the very element an iteration updates: the hull of every read lies before or after the hull of every write,
     each swept over the whole nest (``offs[up] + (2 * nc)**3 <= offs[up + 1]`` in mg's prolongation). The hulls read
-    only names fixed before ``loop``; ``None`` when one cannot be bounded so."""
+    only names fixed before ``loop``; ``None`` when one cannot be bounded so, or when the hulls meet whenever
+    the nest writes two elements (:func:`overlap_forced`)."""
     if len(loop.sdfg.arrays[name].shape) != 1:
         return None
     bounds, found = nest_bounds(loop), footprints(loop, name)
@@ -243,7 +254,7 @@ def separation(loop: LoopRegion, name: str) -> str | None:
         read = hull(load)
         for store in stores:
             written = hull(store)
-            if read is None or written is None:
+            if read is None or written is None or overlap_forced(read, written, facts):
                 return None
             clauses.append(
                 f"(({symbolic.symstr(written[1])}) < ({symbolic.symstr(read[0])}) or "
@@ -322,7 +333,7 @@ class GuardDisjointFootprints(ppl.Pass):
                     if region is not None and region.loop_variable:
                         lifter.parallelize_loop(region.sdfg, region, contract_reads=contract)
 
-            specialize_loop_under_condition(loop, condition, parallelize, pin=False)
+            specialize_loop_under_condition(loop, condition, parallelize, loop.sdfg, pin=False)
             done.append(loop)
             versioned += 1
         return versioned or None

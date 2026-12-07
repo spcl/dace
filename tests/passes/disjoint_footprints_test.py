@@ -12,6 +12,7 @@ import dace
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate import loop_to_map
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.parallelization.contracts.disjoint_segments import GuardDisjointFootprints
 
 T = dace.symbol("T")
 L = dace.symbol("L")
@@ -154,8 +155,47 @@ def test_a_branch_on_a_flag_is_no_clamp():
     assert loop_to_map.clamp_bindings(sdfg) == {}
 
 
+def scan_rows(A: dace.float64[T, 16], out: dace.float64[T, 16]):
+    for i in dace.map[0:T]:
+        tmp = np.empty((16,), dtype=np.float64)
+        for j in dace.map[0:16]:
+            tmp[j] = A[i, j] * 2.0
+        for j in range(1, 16):
+            tmp[j] = tmp[j] * tmp[j - 1] + 1.0
+        for j in dace.map[0:16]:
+            out[i, j] = tmp[15 - j]
+
+
+# Reproducer: integration-1207, force_map_scoped_registers + thomas: the footprint guard privatized a nested loop's
+# scratch transient against the top-level SDFG (KeyError: 'tmp')
+def test_a_guarded_scan_inside_a_map_keeps_its_scratch_row():
+    sdfg = dace.program(scan_rows).to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    A = np.random.default_rng(0).random((8, 16))
+    out = np.zeros_like(A)
+    sdfg(A=A, out=out, T=8)
+    tmp = 2.0 * A
+    for j in range(1, 16):
+        tmp[:, j] = tmp[:, j] * tmp[:, j - 1] + 1.0
+    assert np.allclose(out, tmp[:, ::-1])
+
+
+def fixed_read(a: dace.float64[T], b: dace.float64[T]):
+    for i in range(T):
+        a[i] = a[0] + b[i]
+
+
+# Reproducer: integration-1207, loop_peeling knob + TSVC s118 + sgs lower sweep: the footprint guard versioned nests
+# on a check only an empty loop passes (``T - 1 < 0``)
+def test_a_check_only_an_empty_loop_passes_versions_nothing():
+    sdfg = dace.program(fixed_read).to_sdfg(simplify=True)
+    assert GuardDisjointFootprints().apply_pass(sdfg, {}) is None
+
+
 if __name__ == "__main__":
     test_a_prolongation_of_a_packed_hierarchy_maps_behind_one_separation_check()
     test_overlapping_levels_take_the_original_nest()
     test_the_gpu_form_maps_the_prolongation_whole()
     test_a_branch_on_a_flag_is_no_clamp()
+    test_a_guarded_scan_inside_a_map_keeps_its_scratch_row()
+    test_a_check_only_an_empty_loop_passes_versions_nothing()
