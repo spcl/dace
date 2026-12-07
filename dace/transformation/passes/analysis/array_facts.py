@@ -7,7 +7,8 @@ A fact is a property of an array's contents at one program point:
   (a permutation, the output of a counting-sort scatter);
 * ``NONDECREASING``: ``A[x] <= A[y]`` for ``lo <= x <= y <= hi`` (a prefix sum, CSR row pointers);
 * ``NONNEGATIVE``: every entry is ``>= 0``;
-* ``BOUNDED``: every entry lies in ``[lo, hi]`` (an index array every store into which is in range).
+* ``BOUNDED``: every entry lies in ``[lo, hi]`` (an index array every store into which is in range);
+* ``ZERO_TAIL``: along the last axis the zero entries form a suffix (band occupations that end in exact zeros).
 
 Facts are derived from the producer blocks preceding the reading loop (:func:`facts_at`), and enter the
 consumer's conflict query as axioms instantiated over the array reads the query contains

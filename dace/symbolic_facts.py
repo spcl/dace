@@ -72,6 +72,10 @@ class DataFactKind(enum.Enum):
     SEGMENT_INJECTIVE = enum.auto()
     #: Every entry lies in ``[lo, hi]``; a side that is None is open.
     BOUNDED = enum.auto()
+    #: Along the last axis, within ``[lo, hi]``, the zero entries form a suffix: ``A[.., x] == 0`` implies
+    #: ``A[.., y] == 0`` for ``x <= y`` (band occupations that fall to exactly zero past the last occupied band). On a
+    #: container of more than one dimension it holds for every row.
+    ZERO_TAIL = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -107,6 +111,8 @@ class DataFact(NamedTuple):
             return f"{array} injective within each segment of {self.segments}"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
+        if self.kind is DataFactKind.ZERO_TAIL:
+            return f"{array} zero from its first zero on, on [{self.lo}, {self.hi}] of its last axis"
         return f"{array} nonnegative"
 
 

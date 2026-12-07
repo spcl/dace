@@ -1455,7 +1455,7 @@ class SDFG(ControlFlowRegion):
         self._symbol_repo.set_data_facts(name, facts)
 
     def check_data_fact(self, name: str, fact: symbolic.DataFact) -> None:
-        """Raises if ``fact`` cannot hold for container ``name``: a kind other than ``NONNEGATIVE`` or ``BOUNDED`` on a
+        """Raises if ``fact`` cannot hold for container ``name``: a kind other than ``NONNEGATIVE``, ``BOUNDED`` or ``ZERO_TAIL`` on a
         container that is not one-dimensional, segments naming no container, or a sentinel-free ``INJECTIVE`` whose
         value range is provably smaller than the container's extent.
 
@@ -1466,7 +1466,11 @@ class SDFG(ControlFlowRegion):
         if desc is None:
             raise KeyError(f'Container "{name}" does not exist')
         problems = []
-        elementwise = (symbolic.DataFactKind.NONNEGATIVE, symbolic.DataFactKind.BOUNDED)
+        elementwise = (
+            symbolic.DataFactKind.NONNEGATIVE,
+            symbolic.DataFactKind.BOUNDED,
+            symbolic.DataFactKind.ZERO_TAIL,
+        )
         if fact.kind not in elementwise and len(desc.shape) != 1:
             problems.append(f"{fact.kind.name} needs a one-dimensional container, not shape {desc.shape}")
         if fact.segments is not None and fact.segments not in self._arrays:
