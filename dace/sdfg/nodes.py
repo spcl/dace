@@ -1437,6 +1437,13 @@ class Map:
         "parallelism: a map is independent whether or not this is set.",
         serialize_if=lambda m: m.proven_parallel,
     )
+    conflict_free_writes = ListProperty(
+        element_type=str,
+        category="Semantics",
+        desc="Containers whose read-modify-writes no two iterations collide on, by the array-fact proof or "
+        "contract the map's loop lifted on: an update of one is no reduction across the map",
+        serialize_if=lambda m: bool(m.conflict_free_writes),
+    )
     tile_widths = ListProperty(
         element_type=int,
         default=None,

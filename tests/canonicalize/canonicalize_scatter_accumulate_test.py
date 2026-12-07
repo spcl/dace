@@ -10,8 +10,8 @@ scatter-add, a particle deposition all repeat indices by construction.
 
 The trap is content-driven, not size-driven: ONE repeated entry is enough, at any length. The
 tests below pin the value against a numpy oracle (the thing a structural assertion cannot see),
-and pin the structure so a future guard cannot creep back in: an accumulate must reach codegen as
-a WCR write with no tag buffer and no trap.
+and pin the structure: the accumulate is versioned on the conflict check (every run-time-checkable
+loop is), distinct indices take a plain map, and a repeated index takes a WCR map. No trap.
 
 The last two tests pin the MECHANISM rather than this kernel. What cost the WCR was not the
 scatter at all -- it was two interstate symbols carrying one address, which makes
@@ -113,14 +113,15 @@ def test_permutation_indices_still_match_oracle():
     assert np.allclose(got, _oracle(bins, src, ip))
 
 
-def test_accumulate_lifts_to_a_wcr_map_without_a_guard():
-    """Structure: a parallel Map whose indirect write carries the WCR, no tag buffer, no loop.
+def test_accumulate_is_versioned_with_a_wcr_map_fallback():
+    """Structure: the conflict check versions the accumulate, and its fallback is a parallel Map whose indirect write
+    carries the WCR, no loop.
 
-    Without the WCR the same Map is a write-write race that only the removed trap concealed, so
-    the WCR assertion is the one that keeps the parallelization honest.
+    Without the WCR the fallback Map is a write-write race, so the WCR assertion is the one that keeps the
+    parallelization honest.
     """
     sdfg = _canonicalized()
-    assert not _guard_descriptors(sdfg), "an accumulate must not allocate a conflict-check buffer"
+    assert _guard_descriptors(sdfg), "the accumulate is versioned on its conflict check"
     assert not [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     assert [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
     wcr_writes = [
@@ -189,7 +190,7 @@ def test_two_names_for_one_address_still_becomes_a_wcr():
 
     ``AugAssignToWCR`` decides "same slot" by comparing the load and store subsets syntactically,
     so a second name for one address reads as a second location and the accumulate stays a plain
-    write -- which the scatter stage then guards, and the guard aborts. Any future pass that mints
+    write -- which the scatter stage then guards with a sequential fallback loop. Any future pass that mints
     a duplicate symbol re-creates that, so the invariant is pinned here rather than at the one
     producer that happened to trip it.
     """
@@ -197,7 +198,7 @@ def test_two_names_for_one_address_still_becomes_a_wcr():
     alias = _alias_the_store_subscript(sdfg)
     assert alias in {s for sd in sdfg.all_sdfgs_recursive() for s in sd.symbols}
     canonicalize(sdfg, target="cpu")
-    assert not _guard_descriptors(sdfg)
+    assert not [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     assert [
         e
         for sd in sdfg.all_sdfgs_recursive()

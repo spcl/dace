@@ -965,6 +965,18 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "#else\n"
     "    if (parallel) return 1;\n"
     "#endif\n"
+    "    // Tag + verify a birthday-sized prefix first: a repeating index ends the check there.\n"
+    "    int64_t head = 1024 + static_cast<int64_t>(4.0 * std::sqrt(static_cast<double>(capacity)));\n"
+    "    if (head > n) head = n;\n"
+    "    for (int64_t i = 0; i < head; ++i) {\n"
+    "        const int64_t v = idx[i];\n"
+    "        if (v >= 0 && v < capacity) owner[v] = static_cast<TagT>(i);\n"
+    "    }\n"
+    "    for (int64_t i = 0; i < head; ++i) {\n"
+    "        const int64_t v = idx[i];\n"
+    "        if (v >= 0 && v < capacity && static_cast<int64_t>(owner[v]) != i) return 1;\n"
+    "    }\n"
+    "    if (head == n) return 0;\n"
     "    int64_t c = 0;\n"
     "    #pragma omp parallel for if (parallel : parallel && n >= 16384)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
@@ -3783,6 +3795,30 @@ COLLISION_SERIAL_EXIT = (
     "    if (parallel) return 1;",
     "#endif",
 )
+
+
+def collision_prefix_probe(tag: str) -> tuple[str, ...]:
+    """Tag + verify a birthday-sized prefix first, as ``dace::detect_collision`` does: a repeating index ends the
+    check there, and a prefix spanning the whole index array is the answer.
+
+    :param tag: the tag array's C spelling.
+    :returns: the probe's lines.
+    """
+    return (
+        "    long long head = 1024 + (long long)(4.0 * sqrt((double)capacity));",
+        "    if (head > n) head = n;",
+        "    for (long long i = 0; i < head; ++i) {",
+        "        const long long v = (long long)idx[i];",
+        "        if (v >= 0 && v < capacity) owner[v] = (%s)i;" % tag,
+        "    }",
+        "    for (long long i = 0; i < head; ++i) {",
+        "        const long long v = (long long)idx[i];",
+        "        if (v >= 0 && v < capacity && (long long)owner[v] != i) return 1;",
+        "    }",
+        "    if (head == n) return 0;",
+    )
+
+
 OPENMP_HEADER = ("#ifdef _OPENMP", "#include <omp.h>", "#endif")
 
 
@@ -3803,6 +3839,7 @@ def c_detect_collision_definition(name: str, index: str, tag: str) -> str:
             "static inline long long %s(const %s *idx, long long n, %s *owner, long long capacity, bool parallel) {"
             % (name, C_SCALAR_SPELLINGS[index], C_SCALAR_SPELLINGS[tag]),
             *COLLISION_SERIAL_EXIT,
+            *collision_prefix_probe(C_SCALAR_SPELLINGS[tag]),
             "    long long c = 0;",
             "    #pragma omp parallel for if (parallel : parallel && n >= 16384)",
             "    for (long long i = 0; i < n; ++i) {",

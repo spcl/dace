@@ -1610,6 +1610,19 @@ def fact_axioms(facts: list[ArrayFact], arrays: dict[str, Any], terms: list[Any]
                         inside = z.And(seg[r] <= x, x < seg[r + 1], seg[r] <= y, y < seg[r + 1])
                         axioms.append(z.Implies(z.And(x != y, inside), arr[x] != arr[y]))
             continue
+        if fact.kind is FactKind.UNIQUE_PAIRS:
+            if fact.segments not in reads:
+                continue
+            other = z.Array(fact.segments, z.IntSort(), z.IntSort())
+            # The fact is universal, so any index term may instantiate it: the reads of either array
+            terms_at = list({x.sexpr(): x for x in idx + reads[fact.segments]}.values())
+            axioms += [
+                z.Implies(x != y, z.Or(arr[x] != arr[y], other[x] != other[y]))
+                for x in terms_at
+                for y in terms_at
+                if x is not y
+            ]
+            continue
         for x in idx:
             ax = arr[x]
             if fact.kind is FactKind.NONNEGATIVE:

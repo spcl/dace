@@ -41,6 +41,12 @@ inline long long find_first_chunk(long long span, bool parallel) {
 //: Minimum elements before spawning an OpenMP team for duplicate or positivity scans.
 static constexpr long long DETECT_OMP_MIN_ELEMENTS = 16384;
 
+//: Prefix detect_collision probes serially first: floor plus a multiple of sqrt(capacity). By the birthday
+//: bound, indices drawn from capacity slots repeat within ~sqrt(capacity) entries, so a repeating index ends
+//: the check there instead of after two full passes.
+static constexpr long long DETECT_PREFIX_FLOOR = 1024;
+static constexpr double DETECT_PREFIX_SCALE = 4.0;
+
 /**
  * Duplicate detection over a scatter index: tagged-write + verify, O(n), no sort.
  * Returns 1 if any duplicate was found, 0 otherwise. ``owner`` needs no initialization;
@@ -55,6 +61,18 @@ inline long long detect_collision(const T* idx, long long n, TagT* owner, long l
 #else
   if (parallel) return 1;
 #endif
+  // Tag + verify a prefix: a duplicate there ends the check, a prefix spanning all of idx is the answer.
+  long long head = DETECT_PREFIX_FLOOR + (long long)(DETECT_PREFIX_SCALE * std::sqrt((double)capacity));
+  if (head > n) head = n;
+  for (long long i = 0; i < head; ++i) {
+    const long long v = static_cast<long long>(idx[i]);
+    if (v >= 0 && v < capacity) owner[v] = static_cast<TagT>(i);
+  }
+  for (long long i = 0; i < head; ++i) {
+    const long long v = static_cast<long long>(idx[i]);
+    if (v >= 0 && v < capacity && static_cast<long long>(owner[v]) != i) return 1;
+  }
+  if (head == n) return 0;
 #pragma omp parallel for if (parallel : parallel && n >= DETECT_OMP_MIN_ELEMENTS)
   for (long long i = 0; i < n; ++i) {
     const long long v = static_cast<long long>(idx[i]);

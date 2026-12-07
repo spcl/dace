@@ -105,6 +105,9 @@ class DataFactKind(enum.Enum):
     #: ``A[.., y] == 0`` for ``x <= y`` (band occupations that fall to exactly zero past the last occupied band). On a
     #: container of more than one dimension it holds for every row.
     ZERO_TAIL = enum.auto()
+    #: The pairs ``(A[x], B[x])``, ``B`` the container ``segments`` names, are pairwise distinct (a COO list after
+    #: ``sum_duplicates``, a mesh edge list): a store into ``C[A[x], B[x]]`` meets no other iteration's.
+    UNIQUE_PAIRS = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -168,6 +171,8 @@ class DataFact(NamedTuple):
         if self.kind is DataFactKind.HERMITIAN and self.partners is not None:
             plus, minus = self.partners
             return f"{array} conjugate-symmetric through {plus} (G) and {minus} (-G) on the grid {self.grid}"
+        if self.kind is DataFactKind.UNIQUE_PAIRS:
+            return f"pairs ({array}, {self.segments}) distinct"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         if self.kind is DataFactKind.POSITIVE:
