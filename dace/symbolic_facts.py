@@ -72,6 +72,11 @@ class DataFactKind(enum.Enum):
     SEGMENT_INJECTIVE = enum.auto()
     #: Every entry lies in ``[lo, hi]``; a side that is None is open.
     BOUNDED = enum.auto()
+    #: One half of a valid level schedule, declared on two containers: on the row order ``Q`` with ``segments`` the
+    #: level pointers ``P`` (level ``l`` holds the rows ``Q[P[l] .. P[l + 1]]``, none twice), and on the column
+    #: indices ``J`` with ``segments`` the row pointers ``R`` of the CSR pattern it orders: every nonzero ``(i, j)``,
+    #: ``j != i``, has ``level(j) < level(i)``.
+    LEVEL_SCHEDULE = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -105,6 +110,8 @@ class DataFact(NamedTuple):
             return f"{array} nondecreasing on [{self.lo}, {self.hi}]"
         if self.kind is DataFactKind.SEGMENT_INJECTIVE:
             return f"{array} injective within each segment of {self.segments}"
+        if self.kind is DataFactKind.LEVEL_SCHEDULE:
+            return f"{array} level-scheduled with {self.segments}"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         return f"{array} nonnegative"

@@ -83,6 +83,7 @@ from dace.transformation.passes.canonicalize.induction_variable_substitution imp
 )
 from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
 from dace.transformation.passes.canonicalize.join_index_sets import JoinIndexSets
+from dace.transformation.passes.canonicalize.level_scheduled_loops import LevelScheduledLoops
 from dace.transformation.passes.canonicalize.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.lift_counter_scan import LiftCounterScan
 from dace.transformation.passes.canonicalize.lift_inv import LiftInv
@@ -989,6 +990,9 @@ def derive_parallelism(
     # checks the data facts its segment confinement rests on (nfa_frontier's components).
     if guards:
         s += [(label, _ThenIfChanged([(SegmentConfinedLoops(), True)], symbol_phase()))]
+    # A level-scheduled row loop (sparse triangular solve) lifts on a declared level schedule, else behind the entry
+    # guard that checks it (the pass reads config ``guards`` itself).
+    s += [(label, _ThenIfChanged([(LevelScheduledLoops(), True)], symbol_phase()))]
     # Wavefront: map what now maps, then skew the nests left sequential on a carried dependence.
     s += [(label, RevertNonReductionWCR()), *_inline_single_state(label)]
     # The accumulator steps leave the increment's tasklet a plain copy

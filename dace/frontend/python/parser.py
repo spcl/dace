@@ -201,14 +201,17 @@ def infer_symbols_from_datadescriptor(
 
 
 #: ``@dace.program(facts=...)``: a container name to the facts assumed of it, or ``"csr"`` to the
-#: ``(row_ptr, col_idx[, values])`` names of one CSR matrix or a list of them.
+#: ``(row_ptr, col_idx[, values])`` names of one CSR matrix or a list of them, or ``"level_schedule"`` to the
+#: ``(row_ptr, col_idx, order, level_ptr)`` names of one valid level schedule or a list of them.
 FactsSpec = Mapping[str, symbolic.DataFact | Sequence[symbolic.DataFact] | Sequence[str] | Sequence[Sequence[str]]]
 
 
 def register_data_facts(sdfg: SDFG, facts: FactsSpec) -> None:
     """Assumes ``facts`` of the containers ``sdfg`` takes (:meth:`SDFG.add_data_assumption`). A ``"csr"`` entry that
     names no container gives each ``(row_ptr, col_idx[, values])`` group ``row_ptr`` nondecreasing over its extent and
-    ``col_idx`` injective within each segment of ``row_ptr`` (a pattern matrix has no ``values``).
+    ``col_idx`` injective within each segment of ``row_ptr`` (a pattern matrix has no ``values``). A
+    ``"level_schedule"`` entry gives each ``(row_ptr, col_idx, order, level_ptr)`` group the two ``LEVEL_SCHEDULE``
+    facts: ``order`` cut at ``level_ptr`` is a valid level schedule of that CSR pattern.
 
     :raise KeyError: If a fact names a container ``sdfg`` does not have.
     :raise InconsistentAssumptionsError: If a fact cannot hold for its container.
@@ -222,6 +225,12 @@ def register_data_facts(sdfg: SDFG, facts: FactsSpec) -> None:
                 sdfg.add_data_assumption(
                     col_idx, symbolic.DataFact(symbolic.DataFactKind.SEGMENT_INJECTIVE, segments=row_ptr)
                 )
+            continue
+        if name == "level_schedule" and name not in sdfg.arrays:
+            kind = symbolic.DataFactKind.LEVEL_SCHEDULE
+            for row_ptr, col_idx, order, level_ptr in [value] if isinstance(value[0], str) else value:
+                sdfg.add_data_assumption(order, symbolic.DataFact(kind, segments=level_ptr))
+                sdfg.add_data_assumption(col_idx, symbolic.DataFact(kind, segments=row_ptr))
             continue
         for fact in [value] if isinstance(value, symbolic.DataFact) else value:
             sdfg.add_data_assumption(name, fact)
