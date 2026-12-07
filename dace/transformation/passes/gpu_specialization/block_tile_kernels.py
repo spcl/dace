@@ -30,7 +30,7 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, Memlet, SDFGState, cpf_lowering, data, dtypes, properties, symbolic
+from dace import SDFG, Memlet, SDFGState, cpf_lowering, data, dtypes, properties, subsets, symbolic
 from dace import graphlib as nx
 from dace.codegen.common import gpu_warp_size
 from dace.config import Config
@@ -123,6 +123,37 @@ def strided_maps(state: SDFGState, kernel: nodes.MapEntry) -> list[tuple[SDFGSta
         and not coalesced_by_the_kernel(inner_state, kernel, inner)
         and not reduces_in_loop(inner_state, kernel, inner)
     ]
+
+
+def flatten_collapsed_map(state: SDFGState, entry: nodes.MapEntry) -> nodes.MapEntry:
+    """Wrap the collapsed (rectangular, several-parameter) map at ``entry`` in a one-parameter map over its row-major
+    flattened space, and return it, so the lanes stride all of its iterations, not its last axis alone (a ragged row
+    ``i`` over a few heads ``h`` would leave all but ``h`` lanes idle). ``entry`` keeps the iteration of one flat
+    index, ``i = int_floor(f, H)`` and ``h = f % H``. Returns ``entry`` itself when it has one parameter or a range
+    that reads another of its parameters."""
+    params = entry.map.params
+    if len(params) < 2 or {str(s) for s in entry.map.range.free_symbols} & set(params):
+        return entry
+    sizes = entry.map.range.size()
+    flat = f"flat_{'_'.join(params)}"
+    points = []
+    for axis, (begin, end, step) in enumerate(entry.map.range):
+        del end  # the extent is ``sizes[axis]``
+        inner = symbolic.pystr_to_symbolic(" * ".join(f"({n})" for n in sizes[axis + 1 :]) or "1")
+        index = f"int_floor({flat}, {inner})" if inner != 1 else flat
+        index = index if axis == 0 else f"({index}) % ({sizes[axis]})"
+        point = symbolic.pystr_to_symbolic(f"({begin}) + ({step}) * ({index})")
+        points.append((point, point, 1))
+    total = " * ".join(f"({n})" for n in sizes)
+    flat_entry, flat_exit = state.add_map(f"{entry.map.label}_flat", {flat: f"0:{total}"})
+    for edge in state.in_edges(entry):
+        xfh.reconnect_edge_through_map(state, edge, flat_entry, True)
+    for edge in state.out_edges(state.exit_node(entry)):
+        xfh.reconnect_edge_through_map(state, edge, flat_exit, False)
+    flat_entry.specialization_hint, entry.specialization_hint = entry.specialization_hint, None
+    entry.map.range = subsets.Range(points)
+    entry.map.schedule = dtypes.ScheduleType.Sequential
+    return flat_entry
 
 
 def reduces_in_loop(state: SDFGState, kernel: nodes.MapEntry, inner: nodes.MapEntry) -> bool:
@@ -612,6 +643,8 @@ class BlockTileKernels(ppl.Pass):
             if lanes is None:
                 continue
             single, waiting, blocks = lanes
+            # The lane counterpart of OpenMP collapse(n): lanes stride the flattened space of a collapsed map.
+            strided = [(owner, flatten_collapsed_map(owner, inner)) for owner, inner in strided]
             private = lane_private_containers(state, kernel)
             shared = {
                 entry: {
