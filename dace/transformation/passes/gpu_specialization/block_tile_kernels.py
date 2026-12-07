@@ -115,7 +115,19 @@ def strided_maps(state: SDFGState, kernel: nodes.MapEntry) -> list[tuple[SDFGSta
         and (inner.map.range.size()[-1] < BLOCK_COLLECTIVE_THREADS) != True
         and not all(xfh.small_map_axes(inner_state, inner, resolver))
         and not coalesced_by_the_kernel(inner_state, kernel, inner)
+        and not reduces_in_loop(inner_state, kernel, inner)
     ]
+
+
+def reduces_in_loop(state: SDFGState, kernel: nodes.MapEntry, inner: nodes.MapEntry) -> bool:
+    """Whether ``inner`` reduces (a write-conflict-resolved output) inside a loop of the kernel: striding it would run
+    one block reduction, with its barriers, per iteration of that loop, and a short extent (conv_2d's ``2 * R + 1``
+    taps) leaves most lanes idle; each thread walking the loop and the reduction itself is faster."""
+    if not any(edge.data.wcr is not None for edge in state.out_edges(state.exit_node(inner))):
+        return False
+    scopes = xfh.get_parent_map_and_loop_scopes(state.sdfg, inner, state)
+    below = scopes[: scopes.index(kernel)] if kernel in scopes else scopes
+    return any(isinstance(scope, LoopRegion) for scope in below)
 
 
 def coalesced_by_the_kernel(state: SDFGState, kernel: nodes.MapEntry, inner: nodes.MapEntry) -> bool:

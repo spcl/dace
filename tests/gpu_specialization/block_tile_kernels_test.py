@@ -584,6 +584,28 @@ def test_a_lane_strided_map_in_a_loop_waits_for_every_lane_before_its_next_trip(
     np.testing.assert_array_equal(cupy.asnumpy(device), np.sort(key, axis=1))
 
 
+R = dace.symbol("R")
+
+
+@dace.program
+def stencil_taps(inp: dace.float64[M, M], w: dace.float64[2 * R + 1, 2 * R + 1], out: dace.float64[M, M]):
+    for i in range(R, M - R):
+        for j in range(R, M - R):
+            acc = 0.0
+            for di in range(2 * R + 1):
+                for dj in range(2 * R + 1):
+                    acc = acc + w[di, dj] * inp[i + di - R, j + dj - R]
+            out[i, j] = acc
+
+
+# Reproducer: conv_2d ran a 256-lane block reduction per tap row for each of its output points
+def test_a_reduction_inside_a_loop_of_the_kernel_is_each_threads_own():
+    """The taps' sum sits in a loop over the tap rows: lanes would pay one block reduction (and its barriers) per
+    row for ``2 * R + 1`` taps, so each thread folds its point's taps itself."""
+    sdfg = canonical_gpu(stencil_taps)
+    assert not [m for m in maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock) if "__tid" in m.map.params]
+
+
 def kernel_summing_columns(transposed: bool) -> tuple[dace.SDFGState, dace.nodes.MapEntry, dace.nodes.MapEntry]:
     """A kernel over ``j`` whose inner map sums ``A[i, j]`` over ``i`` (``A[j, i]`` when ``transposed``)."""
     sdfg = dace.SDFG("column_sum_kernel" + ("_transposed" if transposed else ""))
@@ -636,4 +658,5 @@ if __name__ == "__main__":
     for sizes in SIZES:
         test_the_block_lowerings_compute_what_numpy_does(*sizes)
     test_a_lane_strided_map_in_a_loop_waits_for_every_lane_before_its_next_trip()
+    test_a_reduction_inside_a_loop_of_the_kernel_is_each_threads_own()
     test_an_inner_map_the_kernel_threads_already_coalesce_is_not_strided_across_the_lanes()
