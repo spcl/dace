@@ -149,6 +149,12 @@ def index_loaded_injectively(sdfg: SDFG, write_subset, outer_params: set) -> boo
             continue
         edge, value = found[0]
         load = symbolic.pystr_to_symbolic(value)
+        if (
+            isinstance(load, symbolic.Subscript)
+            and len(load.args) == 3
+            and column_entry_injective(sdfg, edge, load, params)
+        ):
+            return True
         if not isinstance(load, symbolic.Subscript) or len(load.args) != 2:
             continue
         array, index = str(load.args[0]), load.args[1]
@@ -273,6 +279,64 @@ def enclosing_map_ranges(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> list
         seen.add(id(entry))
         ranges += [(str(p), lo, hi) for p, (lo, hi, unused) in zip(entry.map.params, entry.map.range)]
     return ranges
+
+
+def column_entry_injective(sdfg: SDFG, edge, load: symbolic.Subscript, params: set[str]) -> bool:
+    """Whether ``load``, bound on ``edge``, reads ``X[r, c]`` of an input ``X`` that holds distinct entries in each
+    column (``COLUMN_INJECTIVE``), ``r`` one to one in the map parameters ``params`` and ``c`` fixed while they vary,
+    read here or through a connector binding one such element of the caller's ``X``: distinct outer iterations load
+    distinct entries of one column (one corner of LULESH's ``nodelist``)."""
+    array = str(load.args[0])
+    if array not in sdfg.arrays or not read_only_outward(sdfg, array):
+        return False
+    inside = {r.loop_variable for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)}
+    inside |= {name for e in sdfg.all_interstate_edges(recursive=True) for name in e.data.assignments}
+    if column_point(sdfg, load.args[1], load.args[2], params, inside) and column_injective(sdfg, edge.src, array):
+        return True
+    node, state = sdfg.parent_nsdfg_node, sdfg.parent
+    if node is None or state is None:
+        return False
+    edges = [e for e in state.in_edges(node) if e.dst_conn == array and e.data.data is not None]
+    if len(edges) != 1 or edges[0].data.subset is None or edges[0].data.subset.num_elements() != 1:
+        return False
+    source = state.memlet_path(edges[0])[0].src
+    if (
+        not isinstance(source, nodes.AccessNode)
+        or source.data != edges[0].data.data
+        or edges[0].data.subset.dims() != 2
+    ):
+        return False
+    row, col = (first for first, last, step in edges[0].data.subset.ndrange())
+    outer = sdfg.parent_sdfg
+    return (
+        column_point(outer, row, col, params, set())
+        and read_only_outward(outer, source.data)
+        and column_injective(outer, state, source.data)
+    )
+
+
+def column_point(sdfg: SDFG, row, col, params: set[str], inside: set[str]) -> bool:
+    """Whether ``row`` is one to one in the map parameters ``params`` and ``col`` names none of them nor a symbol of
+    ``inside`` (the loop variables and assigned symbols of ``sdfg``)."""
+    # Avoid an import loop: the vectorization package imports this module.
+    from dace.transformation.passes.vectorization.utils.injectivity import write_subset_is_injective
+
+    fixed = {str(s) for s in symbolic.pystr_to_symbolic(col).free_symbols}
+    if fixed & inside or params & _index_syms_across_nesting(sdfg, fixed):
+        return False
+    names = [str(s) for s in symbolic.pystr_to_symbolic(row).free_symbols]
+    varying = [n for n in names if params & _index_syms_across_nesting(sdfg, {n})]
+    if not varying or not params <= _index_syms_across_nesting(sdfg, set(varying)):
+        return False
+    return write_subset_is_injective(subsets.Range([(row, row, 1)]), varying)
+
+
+def column_injective(sdfg: SDFG, block, name: str) -> bool:
+    """Whether the array facts on entry to ``block`` hold each column of ``name`` injective."""
+    # Avoid an import loop: the facts reach the canonicalization.
+    from dace.transformation.passes.analysis import array_facts
+
+    return any(f.kind is array_facts.FactKind.COLUMN_INJECTIVE for f in array_facts.facts_at(sdfg, block, [name]))
 
 
 def injective_entries(sdfg: SDFG, block, name: str) -> bool:

@@ -90,6 +90,9 @@ class DataFactKind(enum.Enum):
     #: same set, ``A[k, e]`` (or ``(B[k, e], A[k, e])`` with ``segments`` naming the block table ``B`` of a blocked
     #: ``(blocks, nproma)`` set), and ``e`` lists ``f`` as often as ``f`` lists ``e`` (ICON's cell neighbours).
     SYMMETRIC_ADJACENCY = enum.auto()
+    #: Of a two-dimensional container: the entries are pairwise distinct within each column along the first axis
+    #: (``A[x, c] != A[y, c]`` for ``x != y``); two columns may share values (LULESH's per-corner node lists).
+    COLUMN_INJECTIVE = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -136,6 +139,8 @@ class DataFact(NamedTuple):
         if self.kind is DataFactKind.SYMMETRIC_ADJACENCY:
             blocks = f" with blocks {self.segments}" if self.segments is not None else ""
             return f"{array} a symmetric adjacency{blocks}"
+        if self.kind is DataFactKind.COLUMN_INJECTIVE:
+            return f"{array} injective within each column"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         return f"{array} nonnegative"

@@ -1455,11 +1455,11 @@ class SDFG(ControlFlowRegion):
         self._symbol_repo.set_data_facts(name, facts)
 
     def check_data_fact(self, name: str, fact: symbolic.DataFact) -> None:
-        """Raises if ``fact`` cannot hold for container ``name``: a kind other than ``NONNEGATIVE``, ``BOUNDED`` or
-        ``ROW_INJECTIVE`` on a container that is not one-dimensional (``SYMMETRIC_ADJACENCY``: not at least
-        two-dimensional, or a block table of another shape), segments naming no container, a coloring without a color
-        container of the same shape, or a sentinel-free ``INJECTIVE`` whose value range is provably smaller than the
-        container's extent.
+        """Raises if ``fact`` cannot hold for container ``name``: a kind other than ``NONNEGATIVE``, ``BOUNDED``,
+        ``ROW_INJECTIVE`` or ``COLUMN_INJECTIVE`` on a container that is not one-dimensional (``SYMMETRIC_ADJACENCY``:
+        not at least two-dimensional, or a block table of another shape), a ``COLUMN_INJECTIVE`` on one that is not
+        two-dimensional, segments naming no container, a coloring without a color container of the same shape, or a
+        sentinel-free ``INJECTIVE`` whose value range is provably smaller than the container's extent.
 
         :raise KeyError: If the container does not exist.
         :raise InconsistentAssumptionsError: If the fact cannot hold.
@@ -1472,6 +1472,7 @@ class SDFG(ControlFlowRegion):
             symbolic.DataFactKind.NONNEGATIVE,
             symbolic.DataFactKind.BOUNDED,
             symbolic.DataFactKind.ROW_INJECTIVE,
+            symbolic.DataFactKind.COLUMN_INJECTIVE,
         )
         if fact.kind is symbolic.DataFactKind.SYMMETRIC_ADJACENCY:
             blocks = self._arrays.get(fact.segments) if fact.segments is not None else desc
@@ -1481,6 +1482,8 @@ class SDFG(ControlFlowRegion):
                 )
         elif fact.kind not in elementwise and len(desc.shape) != 1:
             problems.append(f"{fact.kind.name} needs a one-dimensional container, not shape {desc.shape}")
+        if fact.kind is symbolic.DataFactKind.COLUMN_INJECTIVE and len(desc.shape) != 2:
+            problems.append(f"COLUMN_INJECTIVE needs a two-dimensional container, not shape {desc.shape}")
         if fact.segments is not None and fact.segments not in self._arrays:
             problems.append(f'segments "{fact.segments}" is not a container')
         coloring = self._arrays.get(fact.segments) if fact.kind is symbolic.DataFactKind.COLOR_INJECTIVE else desc

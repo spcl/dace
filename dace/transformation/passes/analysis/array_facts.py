@@ -9,6 +9,7 @@ A fact is a property of an array's contents at one program point:
 * ``NONNEGATIVE``: every entry is ``>= 0``;
 * ``BOUNDED``: every entry lies in ``[lo, hi]`` (an index array every store into which is in range);
 * ``ROW_INJECTIVE``: the entries of each row along the last axis are pairwise distinct (declared only);
+* ``COLUMN_INJECTIVE``: the entries of each column along the first axis are pairwise distinct (declared or checked);
 * ``DISJOINT_SEGMENTS``: ``A[x] + width <= A[y]`` for ``lo <= x < y <= hi`` (box offsets, a prefix sum of sizes).
 
 Facts are derived from the producer blocks preceding the reading loop (:func:`facts_at`), and enter the
@@ -1478,7 +1479,7 @@ def conflict_free_under_facts(
     read gets the facts known of it on entry to ``loop`` (:func:`facts_at`). Every read of ``name``
     is shown clear of the stores of the other iterations in the same way. With ``accumulating``, the read-modify-writes
     of ``name`` are reductions (a WCR the caller will make): they may meet one another, and the reads they make of
-    their own element are no reads. ``assumed`` are facts a runtime guard will check before the loop.
+    their own element are no reads. ``assumed`` are facts a runtime check establishes before ``loop``.
     """
     if not smt_dependence.has_z3():
         return None
@@ -1592,6 +1593,9 @@ def fact_axioms(facts: list[ArrayFact], arrays: dict[str, Any], terms: list[Any]
         if fact.kind is FactKind.ROW_INJECTIVE:
             axioms += row_injective_axioms(fact.array, terms)
             continue
+        if fact.kind is FactKind.COLUMN_INJECTIVE:
+            axioms += column_injective_axioms(fact.array, terms)
+            continue
         if fact.kind is FactKind.SEGMENT_INJECTIVE:
             if fact.segments not in reads:
                 continue
@@ -1641,6 +1645,24 @@ def row_injective_axioms(name: str, terms: list[Any]) -> list:
     pairs = list(reads.values())
     return [
         z.Implies(z.And(a.arg(0).arg(1) == b.arg(0).arg(1), a.arg(1) != b.arg(1)), a != b)
+        for x, a in enumerate(pairs)
+        for b in pairs[x + 1 :]
+    ]
+
+
+def column_injective_axioms(name: str, terms: list[Any]) -> list:
+    """``A[x][c] != A[y][c]`` for ``x != y``, over every pair of two-dimensional reads ``A[x][c]`` in ``terms``."""
+    z = required(z3)
+    reads: dict[str, Any] = {}
+    pending = list(terms)
+    while pending:
+        term = pending.pop()
+        pending += term.children()
+        if z.is_select(term) and z.is_select(term.arg(0)) and str(term.arg(0).arg(0)) == name:
+            reads.setdefault(term.sexpr(), term)
+    pairs = list(reads.values())
+    return [
+        z.Implies(z.And(a.arg(1) == b.arg(1), a.arg(0).arg(1) != b.arg(0).arg(1)), a != b)
         for x, a in enumerate(pairs)
         for b in pairs[x + 1 :]
     ]
