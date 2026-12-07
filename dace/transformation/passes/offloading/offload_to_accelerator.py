@@ -3188,9 +3188,13 @@ class OffloadToAccelerator(ppl.Pass):
         pieces: dict[int, OrderedSet[nodes.Node]] = {}
         for node in partition:
             pieces.setdefault(reentries[node], OrderedSet()).add(node)
-        for piece in pieces.values():
+        result: list[OrderedSet[nodes.Node]] = []
+        for key in sorted(pieces):
+            piece = pieces[key]
             self._remove_all_outer_access_nodes_from_group(state, piece)
-        return [pieces[key] for key in sorted(pieces) if pieces[key]]
+            # Dropping an access node a later piece reads can cut a path through it: split what is left again.
+            result += self.convex_pieces(state, piece)
+        return result
 
     def _remove_all_outer_access_nodes_from_group(self, state: SDFGState, group: MutableSet[nodes.Node]):
         def outer(group: MutableSet[nodes.Node]) -> OrderedSet[nodes.Node]:
