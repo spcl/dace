@@ -352,6 +352,7 @@ def add_level_check(
     scheduled = fresh("__lvl_rows")
     found[scheduled] = f"{levels}[{count}] - {levels}[0]"
     cutoff = f"{scheduled} >= {ROWS_PER_LEVEL} * {list(found)[0]}"
+    positions: dict[str, str] = {}
     if validity:
         validate = ControlFlowRegion("lvl_check_valid_body", sdfg=sdfg)
         # The O(nnz) check runs only when the O(levels) cut-off admits the doall
@@ -359,50 +360,58 @@ def add_level_check(
         branch.add_branch(cutoff, validate)
         check.add_node(branch)
         check.add_edge(occupied, branch, InterstateEdge(assignments=dict(found)))
-        level, seen = array(rows), array(rows)
-        # Every row starts in no level, seen by no level
+        level, owner = array(rows), array(rows)
+        # A level pointer that falls lets two levels claim one position
+        monotone = occupied.start_block
+        count_if(monotone, "lvl_falls", bad, "__hi < __lo", {"__lo": f"{levels}[{lv}]", "__hi": f"{levels}[{lv} + 1]"})
+        # Every row starts in no level
         i = fresh("__lvl_i")
         clear = counted(validate, "lvl_check_clear", i, "0", str(rows))
         compute(
-            clear.add_state("clear", is_start_block=True),
-            "lvl_clear",
-            "__out = -1\n__none = 0",
-            {},
-            {"__out": f"{level}[{i}]", "__none": f"{seen}[{i}]"},
+            clear.add_state("clear", is_start_block=True), "lvl_clear", "__out = -1", {}, {"__out": f"{level}[{i}]"}
         )
-        # Each scheduled row gets its level and counts how often it is scheduled
-        lv, t, row = fresh("__lvl_l"), fresh("__lvl_t"), fresh("__lvl_row")
-        assign = counted(validate, "lvl_check_assign", lv, "0", str(count))
-        members = bound_loop(assign, "lvl_check_members", t, levels, lv)[1]
-        bind = members.add_state("bind", is_start_block=True)
-        mark = members.add_state("mark")
-        members.add_edge(bind, mark, InterstateEdge(assignments={row: f"{order}[{t}]"}))
+        # Each position learns its level: contiguous stores, no atomics
+        lv, t = fresh("__lvl_l"), fresh("__lvl_t")
+        spread = counted(validate, "lvl_check_spread", lv, "0", str(count))
+        members = bound_loop(spread, "lvl_check_members", t, levels, lv)[1]
         compute(
-            mark,
-            "lvl_mark",
-            f"__out = {lv}\n__once = 1",
+            members.add_state("spread", is_start_block=True),
+            "lvl_spread",
+            f"__out = {lv}",
             {},
-            {"__out": f"{level}[{row}]", "__once": f"{seen}[{row}]"},
-            ("__once",),
+            {"__out": f"{owner}[{t}]"},
         )
-        # Every dependence of a scheduled row lies in an earlier level
-        r, k, col = fresh("__lvl_r"), fresh("__lvl_k"), fresh("__lvl_col")
-        depend = counted(validate, "lvl_check_depend", r, "0", str(rows))
-        twice = depend.add_state("twice", is_start_block=True)
-        count_if(twice, "lvl_twice", bad, "__times > 1", {"__times": f"{seen}[{r}]"})
+        # Each scheduled row gets the level of its position, over the positions so the work balances
+        first, last, t, row = fresh("__lvl_p0"), fresh("__lvl_p1"), fresh("__lvl_t"), fresh("__lvl_row")
+        assign = counted(validate, "lvl_check_assign", t, first, last)
+        bind = assign.add_state("bind", is_start_block=True)
+        mark = assign.add_state("mark")
+        assign.add_edge(bind, mark, InterstateEdge(assignments={row: f"{order}[{t}]"}))
+        compute(mark, "lvl_mark", "__out = __lv", {"__lv": f"{owner}[{t}]"}, {"__out": f"{level}[{row}]"})
+        # A row in two levels keeps one of them, so the other position disagrees. A row twice in one level is
+        # computed twice from the same earlier levels, the same value as the sequential sweep.
+        t, r, k, col = fresh("__lvl_t"), fresh("__lvl_r"), fresh("__lvl_k"), fresh("__lvl_col")
+        depend = counted(validate, "lvl_check_depend", t, first, last)
+        bind = depend.add_state("bind", is_start_block=True)
+        once = depend.add_state("once")
+        depend.add_edge(bind, once, InterstateEdge(assignments={r: f"{order}[{t}]"}))
+        count_if(once, "lvl_once", bad, "__got != __own", {"__got": f"{level}[{r}]", "__own": f"{owner}[{t}]"})
         entry, nonzeros = bound_loop(depend, "lvl_check_nonzeros", k, indptr, r)
-        depend.add_edge(twice, entry, InterstateEdge())
+        depend.add_edge(once, entry, InterstateEdge())
         bind = nonzeros.add_state("bind", is_start_block=True)
         earlier = nonzeros.add_state("earlier")
         nonzeros.add_edge(bind, earlier, InterstateEdge(assignments={col: f"{indices}[{k}]"}))
+        # Every dependence of a scheduled row lies in an earlier level (an unscheduled one, -1, too)
         count_if(
             earlier,
             "lvl_earlier",
             bad,
-            f"{col} != {r} and __own >= 0 and __dep >= __own",
-            {"__own": f"{level}[{r}]", "__dep": f"{level}[{col}]"},
+            f"{col} != {r} and __dep >= __own",
+            {"__own": f"{owner}[{t}]", "__dep": f"{level}[{col}]"},
         )
-        validate.add_edge(clear, assign, InterstateEdge())
+        validate.add_edge(clear, spread, InterstateEdge())
+        positions = {first: f"{levels}[0]", last: f"{levels}[{count}]"}
+        validate.add_edge(spread, assign, InterstateEdge(assignments=positions))
         validate.add_edge(assign, depend, InterstateEdge())
     check.add_edge(start, occupied, InterstateEdge())
 
@@ -415,21 +424,26 @@ def add_level_check(
         parent.remove_edge(edge)
     nbad = fresh("__lvl_bad")
     after = {nbad: f"{bad}[0]"} if validity else found
-    for name in [*found, *after]:
+    for name in {**found, **after, **positions}:
         sdfg.add_symbol(name, dtypes.int64)
     parent.add_edge(check, anchor, InterstateEdge(assignments=after))
-    loops = [occupied, *([clear, assign, depend] if validity else [])]
+    loops = [occupied, *([clear, spread, assign, depend] if validity else [])]
     return (f"{cutoff} and {nbad} == 0" if validity else cutoff), loops
+
+
+#: The check loops whose stores race only on a schedule the check rejects
+PROVEN_CHECKS = ("lvl_check_spread", "lvl_check_assign")
 
 
 def lift_checks(occupied: LoopRegion, *validity: LoopRegion) -> None:
     """Make the check loops doalls (a GPU kernel each, so only the results cross to the host). Their counts are
-    reductions. The level stores race only for a row scheduled twice, which its count flags: the doall never runs."""
+    reductions. The position stores race only under a falling level pointer, the level stores only for a row in two
+    levels; the counts flag both, so the doall never runs."""
     from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
     sdfg = occupied.sdfg
     for loop in (occupied, *validity):
-        ParallelizeLoops(propagate=False).parallelize_loop(sdfg, loop, proven=loop.label == "lvl_check_assign")
+        ParallelizeLoops(propagate=False).parallelize_loop(sdfg, loop, proven=loop.label in PROVEN_CHECKS)
 
 
 def skip_when_empty(loop: LoopRegion) -> None:

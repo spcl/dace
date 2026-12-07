@@ -146,7 +146,15 @@ def test_a_declared_level_schedule_versions_the_row_loop_on_the_cutoff_alone():
 def test_an_undeclared_level_schedule_is_checked_once_before_the_level_loop():
     sdfg = canonical({})
     assert len(level_maps(sdfg)) == 1
-    assert checks(sdfg) == {"lvl_zero", "lvl_occupied", "lvl_clear", "lvl_mark", "lvl_twice", "lvl_earlier"}
+    assert checks(sdfg) == {
+        "lvl_zero",
+        "lvl_occupied",
+        "lvl_falls",
+        "lvl_clear",
+        "lvl_spread",
+        "lvl_once",
+        "lvl_earlier",
+    }
     args = inputs(1200, width=600)
     assert np.allclose(solve(sdfg, args), reference(args))
 
@@ -188,7 +196,7 @@ def test_the_validity_check_runs_only_when_the_cutoff_admits_the_doall():
     [(condition, body)] = valid.branches
     assert f"{ROWS_PER_LEVEL} * __lvl_nonempty" in condition.as_string and "__lvl_bad" not in condition.as_string
     inside = {n.label for n, parent in body.all_nodes_recursive() if isinstance(n, nodes.Tasklet)}
-    assert inside == {"lvl_clear", "lvl_mark", "lvl_twice", "lvl_earlier"}
+    assert inside == {"lvl_clear", "lvl_spread", "lvl_once", "lvl_earlier"}
     # The cut-off count runs right before the branch, outside it
     [edge] = valid.parent_graph.in_edges(valid)
     before = {n.label for n, parent in edge.src.all_nodes_recursive() if isinstance(n, nodes.Tasklet)}
