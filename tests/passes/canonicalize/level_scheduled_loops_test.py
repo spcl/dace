@@ -12,6 +12,7 @@ from dace import symbolic
 from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg import tasklet_utils as tutil
+from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.helpers.isolation import exit_code
@@ -147,6 +148,19 @@ def test_the_entry_guard_traps_on_a_row_scheduled_with_its_dependence():
     assert exit_code(sdfg, {**args, "N": args["b"].size, "NNZ": args["L_indices"].size}) == -signal.SIGABRT
 
 
+# Reproducer: an empty level cost its doall barrier (sptrsv_level CPU 1.5 ms -> 456 ms, GH200 job 5556811)
+def test_the_row_doall_runs_only_for_a_nonempty_level():
+    sdfg = canonical({"level_schedule": [SCHEDULE]})
+    branches = [
+        block
+        for block in sdfg.all_control_flow_blocks()
+        if isinstance(block, ConditionalBlock) and block.label.endswith("_nonempty")
+    ]
+    assert len(branches) == 1
+    inside = [n for n, parent in branches[0].all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    assert level_maps(sdfg)[0] in inside
+
+
 # Reproducer: level-schedule premise kind (scifix-levels)
 def test_without_guards_or_facts_the_row_loop_stays_sequential():
     assert level_maps(canonical({}, guards=False)) == []
@@ -158,4 +172,5 @@ if __name__ == "__main__":
     test_a_declared_level_schedule_lifts_the_row_loop_without_a_guard()
     test_an_undeclared_level_schedule_lifts_behind_its_entry_guard()
     test_the_entry_guard_traps_on_a_row_scheduled_with_its_dependence()
+    test_the_row_doall_runs_only_for_a_nonempty_level()
     test_without_guards_or_facts_the_row_loop_stays_sequential()

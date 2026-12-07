@@ -18,7 +18,14 @@ from dace.config import Config
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import tasklet_utils as tutil
-from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.state import (
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SDFGState,
+    SymbolResolver,
+)
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 
@@ -339,6 +346,25 @@ def add_level_guard(sdfg: SDFG, anchor: ControlFlowBlock, schedule: Schedule) ->
     parent.add_edge(guard, anchor, InterstateEdge())
 
 
+def skip_when_empty(loop: LoopRegion) -> None:
+    """Run ``loop`` only when its range is not empty: most levels of a schedule sized for one row a level are empty,
+    and the doall of each would still cost its barrier (82654 barriers on a 971-level matrix)."""
+    start, end = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
+    parent = loop.parent_graph
+    branch = ConditionalBlock(f"{loop.label}_nonempty", sdfg=loop.sdfg, parent=parent)
+    body = ControlFlowRegion(f"{loop.label}_nonempty_body", sdfg=loop.sdfg)
+    branch.add_branch(f"({start}) <= ({end})", body)
+    was_start = parent.start_block is loop
+    incoming, outgoing = list(parent.in_edges(loop)), list(parent.out_edges(loop))
+    parent.add_node(branch, is_start_block=was_start)
+    for edge in incoming:
+        parent.add_edge(edge.src, branch, edge.data)
+    for edge in outgoing:
+        parent.add_edge(branch, edge.dst, edge.data)
+    parent.remove_node(loop)
+    body.add_node(loop, is_start_block=True)
+
+
 class LevelScheduledLoops(ppl.Pass):
     """Lift every row loop :class:`LevelLoop` proves level-scheduled: on the declared ``LEVEL_SCHEDULE`` facts, else
     behind the entry guard that checks the schedule (config ``guards``)."""
@@ -378,6 +404,7 @@ class LevelScheduledLoops(ppl.Pass):
                     continue
                 add_level_guard(sdfg, anchor_of(region, schedule), schedule)
                 provenance = "the check before the loop traps unless the schedule is valid"
+            skip_when_empty(region)
             var = region.loop_variable
             before = OrderedSet(id(n) for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
             if ParallelizeLoops(propagate=False).parallelize_loop(sdfg, region, proven=True):
