@@ -435,6 +435,32 @@ def build_guard_states(
     return check_state, trap_state, count_name, trap_sym
 
 
+def insert_row_injective_guard(sdfg: SDFG, source: str) -> str:
+    """Check once, at ``sdfg``'s entry, that each row of the two-dimensional integer input ``source``, which nothing
+    writes, holds pairwise distinct entries (``ROW_INJECTIVE``): one ``ScatterConflictCheck`` per row, O(rows * cols)
+    in all. A scatter through a whole copy of any one row is then conflict-free. Returns the symbol counting the rows
+    that hold a value twice, bound on the guard's exit; a second call for ``source`` returns the same symbol."""
+    total = f"__row_guard_dups_{source}"
+    if total in sdfg.symbols:
+        return total
+    rows, cols = sdfg.arrays[source].shape
+    row = f"__row_guard_r_{source}"
+    original_start = sdfg.start_block
+    init = sdfg.add_state(f"_row_guard_init_{source}", is_start_block=True)
+    loop = LoopRegion(f"_row_guard_{source}", f"{row} < {rows}", row, f"{row} = 0", f"{row} = {row} + 1", sdfg=sdfg)
+    sdfg.add_node(loop)
+    sdfg.add_symbol(total, dtypes.int64)
+    window = ScatterIndexSlice(dim=1, offset="0", extent=str(cols), stride="1", fixed={0: row})
+    check, no_trap, count, flag = build_guard_states(sdfg, source, emit_trap=False, index_slice=window, region=loop)
+    found = loop.add_state(f"_row_guard_found_{source}")
+    summed = loop.add_state(f"_row_guard_sum_{source}")
+    loop.add_edge(check, found, dace.InterstateEdge(assignments={flag: count}))
+    loop.add_edge(found, summed, dace.InterstateEdge(assignments={total: f"{total} + {flag}"}))
+    sdfg.add_edge(init, loop, dace.InterstateEdge(assignments={total: "0"}))
+    sdfg.add_edge(loop, original_start, dace.InterstateEdge())
+    return total
+
+
 def scatter_index_domain(sdfg: SDFG, idx_name: str) -> symbolic.SymbolicType | None:
     """Exclusive upper bound on ``idx_name``'s runtime values, or ``None`` when unknown.
 
@@ -606,6 +632,7 @@ __all__ = [
     "GuardScatterConflicts",
     "ScatterIndexSlice",
     "build_guard_states",
+    "insert_row_injective_guard",
     "insert_scatter_guard",
     "names_are_free_symbols",
     "scatter_index_domain",

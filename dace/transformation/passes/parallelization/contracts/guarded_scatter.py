@@ -68,12 +68,14 @@ from dace.sdfg.state import (
 )
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
+from dace.transformation.dataflow.wcr_conversion import read_only_outward
 from dace.transformation.interstate.loop_to_map import Refusal, stores_may_meet
-from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.loop_specialization import label_arms, version_block
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
     build_guard_states,
+    insert_row_injective_guard,
     insert_scatter_guard,
     value_is_injective_affine,
 )
@@ -203,6 +205,18 @@ class ScatterToGuardedMaps(ppl.Pass):
                     # The count is bound where the guard was hoisted to, so the dispatch goes there too.
                     joint_anchors[id(loop)] = plan.anchor
 
+        # A whole copy of one row of a two-dimensional input nothing writes (qe_cegterg's ``gmap = nlk[k, :npw]``)
+        # is injective when every row of that input is: checked once at the entry, O(rows * cols), not per copy.
+        row_guarded: dict[tuple[int, str], str] = {}
+        if self.emit_unparallelized_else_branch:
+            for loop in scatter_loops:
+                if _owning_sdfg(sdfg, loop) is not sdfg:
+                    continue
+                for idx_name in sorted(_scatter_idx_arrays_for_loop(loop, sdfg) & idx_arrays):
+                    source = row_guard_source(sdfg, loop, idx_name)
+                    if source is not None:
+                        row_guarded[(id(loop), idx_name)] = insert_row_injective_guard(sdfg, source)
+
         # An index array rewritten inside a loop that also encloses its scatter is checked right
         # before that scatter, on the window it reads: a guard hoisted to the definition would run
         # once, after the enclosing loop, on a stale array (nfa_frontier).
@@ -211,7 +225,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         for loop in scatter_loops:
             owner_sdfg = _owning_sdfg(sdfg, loop)
             for idx_name, (_targets, window) in _scatter_idx_targets_for_loop(loop, owner_sdfg, window_1d=True).items():
-                if idx_name not in idx_arrays:
+                if idx_name not in idx_arrays or (id(loop), idx_name) in row_guarded:
                     continue
                 if (
                     idx_name not in sdfg.arrays
@@ -244,7 +258,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         # the loop's own immediate owning sdfg would turn that sdfg's trivial single-state
         # LoopToMap wrapper multi-state, blocking the later inline+collapse of the surrounding
         # map nest.
-        sliced_dup_syms: dict = {}
+        sliced_dup_syms: dict = dict(row_guarded)
         for loop, idx_name, index_slice in sliced_guards:
             owner_sdfg = _owning_sdfg(sdfg, loop)
             host_region = _hoist_slice_region(sdfg, owner_sdfg, index_slice)
@@ -1793,6 +1807,18 @@ def _write_index_input_connectors(nsdfg_node: nodes.NestedSDFG, out_conn: str) -
             if isinstance(tree, ast.Subscript) and isinstance(tree.value, ast.Name) and tree.value.id in in_conns:
                 idx_conns.add(tree.value.id)
     return idx_conns
+
+
+def row_guard_source(sdfg: SDFG, loop: LoopRegion, idx_name: str) -> str | None:
+    """The two-dimensional integer input of ``sdfg`` that nothing writes and of which ``idx_name``, read by ``loop``,
+    is a whole copy of one row (:func:`~dace.transformation.passes.analysis.array_facts.row_copy_source`)."""
+    from dace.libraries.sort.nodes._helpers import is_integer_dtype
+
+    source = array_facts.row_copy_source(loop, idx_name, sdfg.arrays[idx_name])
+    desc = sdfg.arrays.get(source) if source is not None else None
+    if desc is None or desc.transient or len(desc.shape) != 2 or not is_integer_dtype(desc.dtype):
+        return None
+    return source if read_only_outward(sdfg, source) else None
 
 
 def privatize_clone_local_transients(owner_sdfg: SDFG, loop: LoopRegion, clone: LoopRegion) -> None:
