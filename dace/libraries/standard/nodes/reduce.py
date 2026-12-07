@@ -1234,14 +1234,28 @@ class ExpandReduceCUDABlock(pm.ExpandTransformation):
         return tnode
 
 
+def nan_propagating_type(wcr: str) -> dtypes.ReductionType | None:
+    """``Max`` / ``Min`` when ``wcr`` is ArgMaxLift's NaN-propagating fold of that reduction, else ``None``."""
+    # Avoid import loop
+    from dace.transformation.passes.canonicalize.arg_max_lift import NAN_PROPAGATING_WCR
+
+    spelled = ast.unparse(ast.parse(wcr))
+    return next((rt for rt, fold in NAN_PROPAGATING_WCR.items() if ast.unparse(ast.parse(fold)) == spelled), None)
+
+
+def block_reduction_type(wcr: str) -> dtypes.ReductionType:
+    """The reduction type the block lowering folds ``wcr`` as: a NaN-propagating fold is its ``Max`` / ``Min``."""
+    return nan_propagating_type(wcr) or detect_reduction_type(wcr)
+
+
 def block_strided_refusal(node: "Reduce", state: SDFGState, sdfg: SDFG) -> str | None:
     """Why :class:`ExpandReduceCUDABlockStrided` cannot lower ``node``, or ``None`` if it can.
 
     The reduced region must be ONE run for a strided walk to cover it exactly (``squeeze`` drops the
     axes the subset pins to a point, and one axis must remain), the output one element, and the op a
-    built-in with an identity to pad the final partial chunk with.
+    built-in (or a NaN-propagating max / min) with an identity to pad the final partial chunk with.
     """
-    redtype = detect_reduction_type(node.wcr)
+    redtype = block_reduction_type(node.wcr)
     if redtype == dtypes.ReductionType.Custom:
         return "a Custom WCR is not supported."
     if redtype in ExpandReduceCUDABlock._SPECIAL_RTYPES:
@@ -1272,8 +1286,8 @@ class ExpandReduceCUDABlockStrided(pm.ExpandTransformation):
     stride 1, ``[i, 0:out_channels, j, k]`` at stride ``(h-k+1)*(w-k+1)``).
 
     Refuses -- and so falls back to ``pure``, slower but never wrong -- when the reduced region is
-    not a single run, when the reduction is ``Custom`` or a ``*_Location`` argmin/argmax, or when the
-    op has no identity to pad the final partial chunk with.
+    not a single run, when the reduction is ``Custom`` (but a NaN-propagating max / min) or a ``*_Location``
+    argmin/argmax, or when the op has no identity to pad the final partial chunk with.
     """
 
     runs_inside_kernel = True
@@ -1284,6 +1298,8 @@ class ExpandReduceCUDABlockStrided(pm.ExpandTransformation):
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         from dace.libraries.standard.block_reduce import (
             BLOCK_COLLECTIVE_THREADS,
+            FOLDS,
+            NAN_PROPAGATING_FOLDS,
             add_block_lane_map,
             block_redop,
             block_reduce_code,
@@ -1297,7 +1313,7 @@ class ExpandReduceCUDABlockStrided(pm.ExpandTransformation):
         out_edge = node.output_edge(state)
         in_desc = sdfg.arrays[in_edge.data.data]
         out_desc = sdfg.arrays[out_edge.data.data]
-        redtype = detect_reduction_type(node.wcr)
+        redtype = block_reduction_type(node.wcr)
         insubset = dcpy(in_edge.data.subset)
         kept = insubset.squeeze()
         count = insubset.num_elements()
@@ -1307,7 +1323,8 @@ class ExpandReduceCUDABlockStrided(pm.ExpandTransformation):
         ctype = dtype.ctype
         identity = dtypes.reduction_identity(dtype, redtype)
         initial = node.identity if node.identity is not None else identity
-        redop = block_redop(redtype, ctype)
+        nan_propagating = nan_propagating_type(node.wcr) is not None
+        redop = block_redop(redtype, ctype, NAN_PROPAGATING_FOLDS if nan_propagating else FOLDS)
 
         idstr = global_code_id(sdfg, state, node)
         code = block_reduce_code(
