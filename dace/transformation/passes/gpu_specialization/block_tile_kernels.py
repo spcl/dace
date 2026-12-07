@@ -179,7 +179,8 @@ def loaded_symbols(sdfg: SDFG) -> set[str]:
 
 
 def loaded_bound_lanes() -> int:
-    """The lanes of a block whose inner map's range is read from memory (``gpu_loaded_bound_lanes``), a warp at least."""
+    """The lanes of a block whose collapsed inner map's range is read from memory (``gpu_loaded_bound_lanes``), a warp
+    at least."""
     return max(Config.get("optimizer", "canonicalization", "gpu_loaded_bound_lanes"), gpu_warp_size())
 
 
@@ -669,7 +670,9 @@ class BlockTileKernels(ppl.Pass):
                 continue
             single, waiting, blocks = lanes
             # The lane counterpart of OpenMP collapse(n): lanes stride the flattened space of a collapsed map.
-            strided = [(owner, flatten_collapsed_map(owner, inner)) for owner, inner in strided]
+            collapsed = [(owner, flatten_collapsed_map(owner, inner)) for owner, inner in strided]
+            flattened = any(after[1] is not before[1] for after, before in zip(collapsed, strided))
+            strided = collapsed
             private = lane_private_containers(state, kernel)
             shared = {
                 entry: {
@@ -680,8 +683,13 @@ class BlockTileKernels(ppl.Pass):
                 for owner, entry in strided
             }
             # A range read from memory is a sparse row, tens of iterations long: a full block would idle most of its
-            # lanes (Bell and Garland's CSR-vector kernel), so such rows get a narrower one.
-            width = loaded_bound_lanes() if folds_rows(state, strided) else BLOCK_COLLECTIVE_THREADS
+            # lanes, so a row folded into one element takes a warp (Bell and Garland's CSR-vector kernel) and a
+            # collapsed ragged map, several axes long, gpu_loaded_bound_lanes.
+            width = BLOCK_COLLECTIVE_THREADS
+            if flattened and all(bounded_by_memory(owner, inner) for owner, inner in strided):
+                width = loaded_bound_lanes()
+            elif folds_rows(state, strided):
+                width = gpu_warp_size()
             # WarpTiling strides the non-serial maps; the serial pinning re-applies to each lane's loop.
             for owner, inner in strided:
                 inner.map.schedule = dtypes.ScheduleType.Default
