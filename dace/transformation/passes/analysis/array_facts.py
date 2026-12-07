@@ -10,8 +10,7 @@ A fact is a property of an array's contents at one program point:
 * ``BOUNDED``: every entry lies in ``[lo, hi]`` (an index array every store into which is in range);
 * ``ROW_INJECTIVE``: the entries of each row along the last axis are pairwise distinct (declared only);
 * ``COLUMN_INJECTIVE``: the entries of each column along the first axis are pairwise distinct (declared or checked);
-* ``DISJOINT_SEGMENTS``: ``A[x] + width <= A[y]`` for ``lo <= x < y <= hi`` (box offsets, a prefix sum of sizes);
-* ``ZERO_TAIL``: along the last axis the zero entries form a suffix (band occupations that end in exact zeros).
+* ``DISJOINT_SEGMENTS``: ``A[x] + width <= A[y]`` for ``lo <= x < y <= hi`` (box offsets, a prefix sum of sizes).
 
 Facts are derived from the producer blocks preceding the reading loop (:func:`facts_at`), and enter the
 consumer's conflict query as axioms instantiated over the array reads the query contains
