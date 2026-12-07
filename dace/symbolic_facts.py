@@ -72,6 +72,10 @@ class DataFactKind(enum.Enum):
     SEGMENT_INJECTIVE = enum.auto()
     #: Every entry lies in ``[lo, hi]``; a side that is None is open.
     BOUNDED = enum.auto()
+    #: Of a neighbour table ``A`` of shape ``(degree, *entities)``: slot ``k`` of entity ``e`` names an entity of the
+    #: same set, ``A[k, e]`` (or ``(B[k, e], A[k, e])`` with ``segments`` naming the block table ``B`` of a blocked
+    #: ``(blocks, nproma)`` set), and ``e`` lists ``f`` as often as ``f`` lists ``e`` (ICON's cell neighbours).
+    SYMMETRIC_ADJACENCY = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -105,6 +109,9 @@ class DataFact(NamedTuple):
             return f"{array} nondecreasing on [{self.lo}, {self.hi}]"
         if self.kind is DataFactKind.SEGMENT_INJECTIVE:
             return f"{array} injective within each segment of {self.segments}"
+        if self.kind is DataFactKind.SYMMETRIC_ADJACENCY:
+            blocks = f" with blocks {self.segments}" if self.segments is not None else ""
+            return f"{array} a symmetric adjacency{blocks}"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         return f"{array} nonnegative"

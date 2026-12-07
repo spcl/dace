@@ -164,6 +164,7 @@ from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
+from dace.transformation.passes.parallelization.contracts.symmetric_gather import SymmetricScatterToGather
 from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
 from dace.transformation.passes.parallelization.parallelize import Parallelize
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
@@ -883,7 +884,11 @@ def derive_parallelism(
 ) -> Stages:
     """LoopToMap, rescue the loops it refused, LoopToMap again, guarded and reduction loops, wavefront skew."""
     label = DERIVE_PARALLELISM
-    s: Stages = [(label, SymbolSSA())]
+    # A scatter through a symmetric neighbour table becomes its gather before any loop is judged (declared, or
+    # versioned on a hoisted check when guards are on)
+    scatter_guards = Config.get_bool("optimizer", "canonicalization", "guards")
+    s: Stages = [(label, SymmetricScatterToGather(guards=scatter_guards, assume=assume_parallel_guards))]
+    s += [(label, SymbolSSA())]
     # SSA leaves one definition per name, which is when propagation can substitute it (``j = j_0 + 1`` into ``b[j]``)
     s += [(label, PropagateSymbols())]
     # SSA leaves single definitions, which the hoist moves to the start before the loops are judged
