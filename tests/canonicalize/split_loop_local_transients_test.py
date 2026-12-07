@@ -9,6 +9,7 @@ from dace.codegen.cpf import render
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.canonicalize.split_loop_local_transients import SplitLoopLocalTransients
 
 NB, NP, NL, NE = (dace.symbol(s, dace.int64, positive=True) for s in ("NB", "NP", "NL", "NE"))
 
@@ -117,7 +118,47 @@ def test_a_row_carried_from_one_loop_into_the_next_stays_one_row():
     assert np.allclose(z2, a[-1] + np.cumsum(a, axis=0))
 
 
+# SplitLoopLocalTransients derives the SDFG facts once, not once per access of every loop and array: each coverage
+# proof used to call ``sdfg.facts()``, which walks the SDFG, so an SDFG with thousands of states stalled for minutes.
+LOOPS = 3
+
+
+def shared_scratch() -> dace.SDFG:
+    """``LOOPS`` loops, each overwriting the whole transient ``t`` first and then copying it into ``out``."""
+    sdfg = dace.SDFG("shared_scratch")
+    sdfg.add_array("src", [4], dace.float64)
+    sdfg.add_array("out", [4], dace.float64)
+    sdfg.add_transient("t", [4], dace.float64)
+    for k in range(LOOPS):
+        loop = LoopRegion(f"loop{k}", f"i{k} < 2", f"i{k}", f"i{k} = 0", f"i{k} = i{k} + 1")
+        sdfg.add_node(loop, is_start_block=k == 0)
+        if k:
+            sdfg.add_edge(sdfg.nodes()[-2], loop, dace.InterstateEdge())
+        state = loop.add_state("body", is_start_block=True)
+        state.add_nedge(state.add_read("src"), state.add_access("t"), dace.Memlet("src[0:4]"))
+        state.add_nedge(state.nodes()[-1], state.add_write("out"), dace.Memlet("t[0:4]"))
+    return sdfg
+
+
+def test_facts_derived_once() -> None:
+    sdfg = shared_scratch()
+    derived = [0]
+    original = dace.SDFG.derive_facts
+
+    def counting(self: dace.SDFG, assigned=None):
+        derived[0] += 1
+        return original(self, assigned)
+
+    dace.SDFG.derive_facts = counting
+    try:
+        SplitLoopLocalTransients().apply_pass(sdfg, {})
+    finally:
+        dace.SDFG.derive_facts = original
+    assert derived[0] == 1, derived[0]
+
+
 if __name__ == "__main__":
     test_two_level_loops_sharing_a_scratch_row_both_become_maps()
     test_a_demoted_level_loop_keeps_its_proof()
     test_a_row_carried_from_one_loop_into_the_next_stays_one_row()
+    test_facts_derived_once()
