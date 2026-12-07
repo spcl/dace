@@ -400,10 +400,29 @@ def test_a_copy_beside_the_maps_into_a_view_of_shared_data_is_not_replicated():
     assert not smi.collect_replicated_reads(state, state.scope_children()[None], {"tmp"}, {})
 
 
+# Reproducer: icon_zekin_gather_scatter (CPF SciComp): 53 levels were cut into four tiles of 16, four threads of 24 busy
+def test_a_tile_never_leaves_a_thread_without_one_while_the_axis_has_a_position_each():
+    """An axis with fewer than ``MIN_TILE`` positions per thread is cut into tiles of ``ceil(size / P)``; a longer one
+    keeps tiles that are a multiple of ``MIN_TILE``."""
+    size = dace.symbol("size")
+    cut = smi.Cut([], size, True, 8)
+    tile = smi.tile_size(cut)
+    threads = smi.THREADS_SYMBOL
+    for positions, team in [(53, 24), (53, 64), (96, 24), (20000, 24), (768, 12)]:
+        value = int(tile.subs({size: positions, threads: team}))
+        tiles = -(-positions // value)
+        if positions >= team * smi.MIN_TILE:
+            assert value % smi.MIN_TILE == 0, (positions, team, value)
+        else:
+            assert tiles >= min(positions, team) // 2 and tiles <= team, (positions, team, value)
+    assert int(tile.subs({size: 53, threads: 24})) == 3
+
+
 if __name__ == "__main__":
     test_a_distance_zero_carry_is_tiled()
     test_the_tiles_cover_the_axis_exactly_once()
     test_a_tile_size_is_one_ceiling_division()
+    test_a_tile_never_leaves_a_thread_without_one_while_the_axis_has_a_position_each()
     test_the_finalized_kernel_matches_the_reference(column_scan, reference_column_scan, ("aa", "bb"), "num_s231")
     test_the_finalized_kernel_matches_the_reference(diagonal_carry, reference_diagonal_carry, ("aa", "bb"), "num_s119")
     test_the_finalized_kernel_matches_the_reference(skewed_carry, reference_skewed_carry, ("a", "b"), "num_skew")
