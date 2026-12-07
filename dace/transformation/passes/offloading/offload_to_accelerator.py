@@ -3168,8 +3168,22 @@ class OffloadToAccelerator(ppl.Pass):
                     for e in state.in_edges(node)
                 )
             )
+            # Likewise an access node a code node outside reads: the exit would end its path at that node, not at data.
+            read_outside = OrderedSet(
+                node
+                for node in group
+                if isinstance(node, nodes.AccessNode)
+                and any(
+                    e.dst not in group and not isinstance(e.dst, nodes.AccessNode) and not e.data.is_empty()
+                    for e in state.out_edges(node)
+                )
+            )
             outer_nodes = self._get_entry_nodes(state, group) | self._get_exit_nodes(state, group)
-            return OrderedSet(node for node in outer_nodes if isinstance(node, nodes.AccessNode)) | written_outside
+            return (
+                OrderedSet(node for node in outer_nodes if isinstance(node, nodes.AccessNode))
+                | written_outside
+                | read_outside
+            )
 
         nodes_to_remove = outer(group)
         while nodes_to_remove:
