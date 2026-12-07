@@ -452,6 +452,32 @@ def _rebase_views(
     return followed
 
 
+def restate_bare_reads(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: data.Data) -> None:
+    """
+    Rewrites the bare reads of ``name`` in the meta code of ``sdfg`` when its descriptor turns from a scalar into an
+    array or back: ``_same_container`` takes a scalar and a length-one array for one container, but a bare name reads
+    the value of the first and the address of the second.
+
+    :param sdfg: The SDFG that holds the container.
+    :param name: The name of the container.
+    :param old_desc: How the container was described before.
+    :param new_desc: How it is described now.
+    :note: This function operates in-place, and does not descend into nested SDFGs.
+    """
+    # Avoid import loop
+    from dace.transformation.passes.length_one_array_scalar_conversion import (
+        rewrite_code_slots,
+        rewrite_refs,
+        rewrite_refs_to_element,
+    )
+
+    was_scalar, is_scalar = isinstance(old_desc, data.Scalar), isinstance(new_desc, data.Scalar)
+    if was_scalar and not is_scalar:
+        rewrite_code_slots(sdfg, lambda text: rewrite_refs_to_element(text, {name: name}))
+    elif is_scalar and not was_scalar:
+        rewrite_code_slots(sdfg, lambda text: rewrite_refs(text, {name: name}))
+
+
 def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: data.Data) -> None:
     """
     Restates the descriptor of every connector below that stands for one of this SDFG's containers.
@@ -496,6 +522,7 @@ def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: dat
                 if isinstance(inner_desc, data.Array) and isinstance(replacement, data.Array):
                     replacement.offset = copy.deepcopy(inner_desc.offset)
                 node.sdfg.arrays[connector] = replacement
+                restate_bare_reads(node.sdfg, connector, inner_desc, replacement)
 
                 # Add any symbol the replacement uses that the nested SDFG does not have, binding
                 # it to the parent's of the same name.
@@ -1383,6 +1410,7 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
                             sdfg.arrays[connector] = sdfg.arrays[connector].as_structure()
 
                         sdfg.arrays[connector].transient = False
+                        restate_bare_reads(sdfg, connector, old_desc, sdfg.arrays[connector])
 
                         # A nested SDFG below is connected to this container and described it the way
                         # it was written before. Nothing about the container changed -- the shape is
