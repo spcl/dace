@@ -15,8 +15,9 @@ container holds if every write to it establishes the property from the propertie
   ``A[minus] = conj(v)`` gives it under the premise that ``minus`` is ``-plus`` on G and ``v`` is real where the two
   meet (:attr:`~dace.symbolic_facts.DataFactKind.HERMITIAN`, QE's gamma-only ``psi``, ``nl``, ``nlm``).
 
-The premise is Declared (``@dace.program(facts=...)``) or, with guards on, Guarded: an O(n) check at entry versions
-each top-level loop that holds a rewritten FFT, the unchanged loop as the fallback. The nodes keep the premise and its
+The premise is Declared (``@dace.program(facts=...)``) or, with guards on, Guarded: an O(n) check at entry sets a
+symbol, and each rewritten FFT runs the real transform while it is 0, the complex one otherwise
+(``FourierTransform.premise_guard``). The nodes keep the premise and its
 provenance (``FourierTransform.premise``).
 """
 
@@ -33,10 +34,9 @@ from dace import SDFG, Memlet, data, dtypes, symbolic
 from dace.config import Config
 from dace.libraries.fft.nodes import FFT, IFFT
 from dace.sdfg import nodes
-from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import ControlFlowRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 
 #: Calls a real or conjugate-symmetric operand passes through unchanged in kind.
 KEEPING_CALLS = frozenset({"conj", "complex64", "complex128", "float32", "float64", "int32", "int64"})
@@ -417,30 +417,29 @@ def add_check(sdfg: SDFG, premises: list[Premise]) -> str:
     premises = [p for p in premises if p.values is not None or (p.plus, p.minus) not in indexed]
     for premise in premises:
         grid_size = symbolic.symstr(product(premise.grid))
-        seen = sdfg.add_array(
-            "hermitian_seen", [product(premise.grid)], dtypes.int32, transient=True, find_new_name=True
+        # Each index stores its own position at G and -G: a grid point hit twice keeps one owner, so the other
+        # position reads back a different one (no scratch to clear, no counting reduction over the grid)
+        owner = sdfg.add_array(
+            "hermitian_owner", [product(premise.grid)], dtypes.int64, transient=True, find_new_name=True
         )[0]
         extent = symbolic.symstr(sdfg.arrays[premise.plus].shape[0])
-        state = sdfg.add_state_after(last, "hermitian_check_clear")
+        whole = f"{owner}[0:{grid_size}]"
+        reads = {"p": Memlet(f"{premise.plus}[__k]"), "q": Memlet(f"{premise.minus}[__k]")}
+        state = sdfg.add_state_after(last, "hermitian_check_owners")
         state.add_mapped_tasklet(
-            "clear", {"__g": f"0:{grid_size}"}, {}, "o = 0", {"o": Memlet(f"{seen}[__g]")}, external_edges=True
-        )
-        state = sdfg.add_state_after(state, "hermitian_check_pairs")
-        code = f"s[p] = 1\nif q != p:\n    s[q] = 1\nif q != ({neg_index('p', premise.grid)}):\n    b = 1"
-        state.add_mapped_tasklet(
-            "pairs",
+            "owners",
             {"__k": f"0:{extent}"},
-            {"p": Memlet(f"{premise.plus}[__k]"), "q": Memlet(f"{premise.minus}[__k]")},
-            code,
-            {"s": Memlet(f"{seen}[0:{grid_size}]", wcr="lambda a, b: a + b", dynamic=True), "b": copy.deepcopy(total)},
+            copy.deepcopy(reads),
+            f"s[p] = __k\nif q != p:\n    s[q] = __k\nif q != ({neg_index('p', premise.grid)}):\n    b = 1",
+            {"s": Memlet(whole, dynamic=True), "b": copy.deepcopy(total)},
             external_edges=True,
         )
         state = sdfg.add_state_after(state, "hermitian_check_once")
         state.add_mapped_tasklet(
             "once",
-            {"__g": f"0:{grid_size}"},
-            {"s": Memlet(f"{seen}[__g]")},
-            "if s > 1:\n    b = 1",
+            {"__k": f"0:{extent}"},
+            {**copy.deepcopy(reads), "s": Memlet(whole, dynamic=True)},
+            "if s[p] != __k or s[q] != __k:\n    b = 1",
             {"b": copy.deepcopy(total)},
             external_edges=True,
         )
@@ -500,13 +499,6 @@ def mark(lattice: Lattice, text: str) -> list[nodes.LibraryNode]:
     return marked
 
 
-def clear(region: ControlFlowRegion) -> None:
-    for pair in fft_nodes(region):
-        node = pair[1]
-        node.input_real = node.input_hermitian = False
-        node.premise = ""
-
-
 @transformation.explicit_cf_compatible
 class ConjugateSymmetricFFT(ppl.Pass):
     """Mark the FFTs whose input is real or conjugate-symmetric under the HERMITIAN premise (see the module)."""
@@ -538,25 +530,8 @@ class ConjugateSymmetricFFT(ppl.Pass):
             return None
         if not guarded:
             return len(marked)
-        hosts = []
-        for state, node in fft_nodes(sdfg):
-            host = state
-            while host.parent_graph is not sdfg:
-                host = host.parent_graph
-            if node in marked and host not in hosts:
-                hosts.append(host)
-        if any(not isinstance(h, LoopRegion) for h in hosts):
-            # shortcut: a guarded premise versions top-level loops only; a top-level transform stays complex
-            clear(sdfg)
-            return None
+        # The version sits at each call (the expansion branches on the symbol), so the loops keep their schedule
         symbol = add_check(sdfg, guarded)
-        labels = (
-            f"premise-checked: the FFTs run real-to-complex / complex-to-real while {symbol} == 0",
-            f"fallback for inputs the premise check rejects ({symbol} != 0): complex FFTs",
-        )
-        for host in hosts:
-            conditional = specialize_loop_under_condition(
-                host, f"{symbol} == 0", lambda *args: None, sdfg, pin=False, labels=labels
-            )
-            clear(conditional.branches[1][1])
+        for node in marked:
+            node.premise_guard = symbol
         return len(marked)
