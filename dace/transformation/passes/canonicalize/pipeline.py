@@ -164,6 +164,7 @@ from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
+from dace.transformation.passes.parallelization.contracts.keyed_scatter import KeyedScatterSchedule
 from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
 from dace.transformation.passes.parallelization.parallelize import Parallelize
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
@@ -949,6 +950,8 @@ def derive_parallelism(
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
     if guards:
         s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards, lift_reductions=lift))]
+    # Declared sorted or colored keys schedule an accumulating scatter without atomics, checked when guards are on
+    s += [(label, KeyedScatterSchedule(check=guards and not assume_parallel_guards))]
     # Accumulators become reduction loops, then derive again.
     s += [
         (label, PromoteNestedScalars()),

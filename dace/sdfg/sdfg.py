@@ -1456,7 +1456,8 @@ class SDFG(ControlFlowRegion):
 
     def check_data_fact(self, name: str, fact: symbolic.DataFact) -> None:
         """Raises if ``fact`` cannot hold for container ``name``: a kind other than ``NONNEGATIVE`` or ``BOUNDED`` on a
-        container that is not one-dimensional, segments naming no container, or a sentinel-free ``INJECTIVE`` whose
+        container that is not one-dimensional, segments naming no container, a coloring without a color container of the
+        same shape, or a sentinel-free ``INJECTIVE`` whose
         value range is provably smaller than the container's extent.
 
         :raise KeyError: If the container does not exist.
@@ -1471,6 +1472,9 @@ class SDFG(ControlFlowRegion):
             problems.append(f"{fact.kind.name} needs a one-dimensional container, not shape {desc.shape}")
         if fact.segments is not None and fact.segments not in self._arrays:
             problems.append(f'segments "{fact.segments}" is not a container')
+        coloring = self._arrays.get(fact.segments) if fact.kind is symbolic.DataFactKind.COLOR_INJECTIVE else desc
+        if coloring is None or (coloring is not desc and list(coloring.shape) != list(desc.shape)):
+            problems.append(f"a coloring needs a color container of shape {desc.shape}")
         if (
             fact.kind is symbolic.DataFactKind.INJECTIVE
             and fact.sentinel is None
