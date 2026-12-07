@@ -243,17 +243,16 @@ def test_overwriting_scatter_keeps_the_whole_guard():
     )
 
 
-def test_accumulating_scatter_is_exempt_and_stays_right_under_duplicates():
-    """The exempt side. ``A[IDX[k]] = A[IDX[k]] + B[k]`` reaches codegen as a race-free WCR
-    accumulate -- a tree reduction (``reduction(+:A[...])``) from the new CPU codegen, ``reduce_atomic``
-    from the old one -- which is correct for ANY index array, so a guard here would abort on inputs the
-    program computes right.
+def test_accumulating_scatter_is_versioned_and_stays_right_under_duplicates():
+    """``A[IDX[k]] = A[IDX[k]] + B[k]`` is versioned on the conflict check: distinct indices take a plain Map, a
+    repeated one the race-free WCR accumulate -- a tree reduction (``reduction(+:A[...])``) from the new CPU codegen,
+    ``reduce_atomic`` from the old one -- which is correct for ANY index array. The check never traps: it would abort
+    on inputs the program computes right.
 
-    The race-free combine is asserted in the emitted text because it IS the exemption's premise: drop
-    it and the same unguarded Map becomes a race. The numbers are asserted against the
-    duplicate-index reference so the exemption can never be widened into a wrong answer."""
+    The race-free combine is asserted in the emitted text because the fallback rests on it: drop it and that Map
+    becomes a race. The numbers are asserted against the duplicate-index reference, which takes the fallback."""
     sdfg = cpu_canon(unique_scatter.to_sdfg(simplify=True))
-    assert not guard_check_nodes(sdfg), "an accumulation must not pay for a conflict check"
+    assert len(guard_check_nodes(sdfg)) == 1, "the accumulation is versioned on one conflict check"
     assert not guard_trap_tasklets(sdfg), "an accumulation must not be able to abort"
     code = "\n".join(c.code for c in sdfg.generate_code())
     assert "reduce_atomic" in code or re.search(r"reduction\(\+:A\[", code), (

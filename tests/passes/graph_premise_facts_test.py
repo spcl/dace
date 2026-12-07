@@ -8,7 +8,7 @@ import pytest
 
 import dace
 from dace import symbolic
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.parallelization.contracts import guarded_scatter
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
@@ -84,6 +84,35 @@ def test_a_coo_update_mapped_on_unique_pairs_stays_a_plain_update():
     assert np.array_equal(dense, ref)
 
 
+def scope_has_wcr(state: dace.SDFGState, entry: dace.nodes.MapEntry) -> bool:
+    scope = state.scope_subgraph(entry)
+    nested = [n.sdfg for n in scope.nodes() if isinstance(n, dace.nodes.NestedSDFG)]
+    inner = [e for sd in nested for sub in sd.all_sdfgs_recursive() for st in sub.states() for e in st.edges()]
+    return any(e.data.wcr for e in scope.edges() + inner)
+
+
+def test_a_coo_update_without_the_pair_fact_is_versioned_on_its_joint_key():
+    """Reproducer: without the fact, the accumulator passes made the update a reduction before the scatter guard ran,
+    so the run-time check never versioned it. The guard now runs first: distinct (row, col) keys take a plain map, a
+    repeated key the reduction."""
+    sdfg = coo_add_to_dense.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    assert sum(isinstance(r, ConditionalBlock) for r in sdfg.all_control_flow_regions(recursive=True)) == 1
+    bodies = [
+        (n.map.conflict_free_writes, scope_has_wcr(parent, n))
+        for n, parent in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.MapEntry) and n.map.label == "single_state_body_map"
+    ]
+    assert sorted(bodies) == [([], True), (["dense"], False)]
+    vals = np.arange(6, dtype=np.float64) + 1
+    for rows, cols in (([0, 0, 1, 2, 2, 1], [1, 2, 0, 0, 3, 3]), ([0, 0, 1, 2, 0, 1], [1, 2, 0, 0, 1, 0])):
+        dense = np.ones((3, 4))
+        sdfg(rows=np.array(rows), cols=np.array(cols), vals=vals, dense=dense, M=3, N=4, NNZ=6)
+        ref = np.ones((3, 4))
+        np.add.at(ref, (np.array(rows), np.array(cols)), vals)
+        assert np.array_equal(dense, ref)
+
+
 def test_declared_unique_pairs_need_no_joint_key_guard():
     """The guarded counterpart of the fact is the joint-key check (``scatter_joint_index_guard_test``); with the fact
     declared the loop is parallel as it stands, so the guarding pass keys nothing."""
@@ -136,6 +165,7 @@ def test_graph_facts_survive_serialization():
 if __name__ == "__main__":
     test_unique_pairs_map_a_coo_scatter()
     test_a_coo_update_mapped_on_unique_pairs_stays_a_plain_update()
+    test_a_coo_update_without_the_pair_fact_is_versioned_on_its_joint_key()
     test_declared_unique_pairs_need_no_joint_key_guard()
     test_a_coo_scatter_without_the_pair_fact_stays_sequential()
     test_a_pair_fact_with_another_partner_keeps_the_scatter_sequential()
