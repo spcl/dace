@@ -1906,10 +1906,15 @@ def observable_locals(loop: LoopRegion, candidates: set[str], ctx: Optional["Lif
     return observable
 
 
-def only_written(state: SDFGState, name: str) -> bool:
-    """Whether ``state`` writes ``name`` and never reads it: an initialization nothing consumes, which a loop that
-    writes ``name`` before each read leaves dead (``counts = np.zeros(3)`` ahead of a loop that refills it)."""
-    return all(all(e.data.is_empty() for e in state.out_edges(n)) for n in state.data_nodes() if n.data == name)
+def dead_small_fill(state: SDFGState, name: str) -> bool:
+    """Whether ``state`` writes ``name`` and never reads it, and ``name`` has a literal or ``SMALL`` size: an
+    initialization nothing consumes, which a loop that writes ``name`` before each read leaves dead (``counts =
+    np.zeros(3)`` ahead of a loop that refills it). A problem-sized buffer stays shared: a copy per concurrent iteration
+    multiplies its footprint by the thread count (icon_aes_graupel's level loop overflowed the thread stacks)."""
+    if not all(all(e.data.is_empty() for e in state.out_edges(n)) for n in state.data_nodes() if n.data == name):
+        return False
+    size = symbolic.pystr_to_symbolic(state.sdfg.arrays[name].total_size)
+    return size.is_number or symbolic.is_small(size, state.sdfg.facts())
 
 
 def split_loop_containers(sdfg: SDFG, loop_states: OrderedSet, ctx: "LiftContext") -> tuple[set[str], set[str]]:
@@ -1926,7 +1931,7 @@ def split_loop_containers(sdfg: SDFG, loop_states: OrderedSet, ctx: "LiftContext
                 # it would INSERT an empty entry for every name probed.
                 holders = ctx.access_states.get(n.data)
                 if holders is not None and any(
-                    st not in loop_states and not only_written(st, n.data) for st in holders
+                    st not in loop_states and not dead_small_fill(st, n.data) for st in holders
                 ):
                     shared.add(n.data)
                 else:
@@ -4053,7 +4058,7 @@ class LoopLift:
                     if state not in states
                     and any(isinstance(node, nodes.AccessNode) and node.data == name for node in state.nodes())
                 ]
-            found = any(not only_written(st, name) for st in outside)
+            found = any(not dead_small_fill(st, name) for st in outside)
             # Written outside and never read there: the nest gets its own copy, and the outside writes stay on the
             # original, if every iteration writes it before it reads it (else the loop reads those writes)
             if outside and not found:
