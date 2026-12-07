@@ -172,8 +172,8 @@ from dace.transformation.passes.parallelization.contracts.disjoint_segments impo
     GuardDisjointSegments,
 )
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
-from dace.transformation.passes.parallelization.contracts.keyed_scatter import KeyedScatterSchedule
 from dace.transformation.passes.parallelization.contracts.injective_columns import InjectiveColumnScatters
+from dace.transformation.passes.parallelization.contracts.keyed_scatter import KeyedScatterSchedule
 from dace.transformation.passes.parallelization.contracts.symmetric_gather import SymmetricScatterToGather
 from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
 from dace.transformation.passes.parallelization.parallelize import Parallelize
