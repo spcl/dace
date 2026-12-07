@@ -9,7 +9,7 @@ import pytest
 import dace
 import dace.libraries.fft as fftlib
 from dace.libraries.fft.nodes import FFT, IFFT
-from dace.sdfg.state import ConditionalBlock
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 B, NPW, NR, N1, N2, N3 = (dace.symbol(name) for name in ("B", "NPW", "NR", "N1", "N2", "N3"))
@@ -79,15 +79,19 @@ def gamma_data(rng: np.random.Generator) -> dict[str, np.ndarray]:
     return {"psi": psi, "nl": nl, "nlm": nlm, "phi": phi, "fac": rng.uniform(0.5, 2.0, nl.size)}
 
 
-def ingested(declared: bool, guards: bool) -> dace.SDFG:
+def ingested(declared: bool, guards: bool, stages: tuple[str, ...] | None = ("ingest",)) -> dace.SDFG:
     sdfg = gamma_exchange.to_sdfg(simplify=False)
     if declared:
         grid = tuple(dace.symbolic.pystr_to_symbolic(n) for n in ("N3", "N2", "N1"))
         fact = dace.symbolic.DataFact(dace.symbolic.DataFactKind.HERMITIAN, partners=("nl", "nlm"), grid=grid)
         sdfg.add_data_assumption("psi", fact)
     with dace.config.set_temporary("optimizer", "canonicalization", "guards", value=guards):
-        canonicalize(sdfg, target="cpu", validate=True, stages=["ingest"])
+        canonicalize(sdfg, target="cpu", validate=True, stages=stages)
     return sdfg
+
+
+def loop_count(sdfg: dace.SDFG) -> int:
+    return sum(isinstance(region, LoopRegion) for region in sdfg.all_control_flow_regions(recursive=True))
 
 
 def transforms(sdfg: dace.SDFG) -> list[tuple[str, bool]]:
@@ -98,7 +102,7 @@ def transforms(sdfg: dace.SDFG) -> list[tuple[str, bool]]:
     ]
 
 
-def run(sdfg: dace.SDFG, data: dict[str, np.ndarray]) -> np.ndarray:
+def run(sdfg: dace.SDFG, data: dict[str, np.ndarray], **outputs: np.ndarray) -> np.ndarray:
     for kind in (fftlib.FFT, fftlib.IFFT):
         kind.default_implementation = "FFTW3"
     try:
@@ -108,7 +112,7 @@ def run(sdfg: dace.SDFG, data: dict[str, np.ndarray]) -> np.ndarray:
             kind.default_implementation = "pure"
     out = np.zeros_like(data["psi"])
     sizes = dict(B=2, NPW=data["nl"].size, NR=data["phi"].size, N1=GRID[2], N2=GRID[1], N3=GRID[0])
-    sdfg(**{name: value.copy() for name, value in data.items()}, out=out, **sizes)
+    sdfg(**{name: value.copy() for name, value in data.items()}, out=out, **outputs, **sizes)
     return out
 
 
@@ -140,26 +144,56 @@ def test_without_facts_or_guards_every_transform_stays_complex():
     assert [flag for kind, flag in transforms(sdfg)] == [False] * 4
 
 
-def test_a_guarded_premise_versions_the_loop_under_the_entry_check():
+def test_a_guarded_premise_checks_at_entry_and_versions_each_call():
+    """Reproducer (qe_vexx_gamma at L, GH200): versioning the band loop on the check kept the loop sequential in both
+    copies, 2x slower than no premise; the version now sits at each FFT call and the loops stay as they are."""
     sdfg = ingested(declared=False, guards=True)
-    (conditional,) = [block for block in sdfg.nodes() if isinstance(block, ConditionalBlock)]
-    assert [conditional.branches[0][0].as_string] == ["(hermitian_violations == 0)"]
-    assert sorted(flag for kind, flag in transforms(sdfg)) == [False] * 4 + [True] * 4
+    assert sdfg.start_block.label == "hermitian_check"
+    assumed = [e.data.assignments for e in sdfg.edges() if "hermitian_violations" in e.data.assignments]
+    assert assumed == [{"hermitian_violations": "hermitian_violations_count"}]
+    assert not any(isinstance(block, ConditionalBlock) for block in sdfg.nodes())
+    assert loop_count(sdfg) == loop_count(ingested(declared=False, guards=False))
+    assert transforms(sdfg) == [("IFFT", True), ("FFT", True), ("IFFT", True), ("FFT", True)]
+    guards = [node.premise_guard for node, parent in sdfg.all_nodes_recursive() if isinstance(node, (FFT, IFFT))]
+    assert guards == ["hermitian_violations"] * 4
 
 
 @pytest.mark.fftw
 @pytest.mark.parametrize("declared", [True, False])
 def test_the_real_transforms_match_numpy(declared: bool):
     data = gamma_data(np.random.default_rng(3))
-    got = run(ingested(declared=declared, guards=not declared), data)
+    got = run(ingested(declared=declared, guards=not declared, stages=None), data)
     np.testing.assert_allclose(got, reference(**data), atol=1e-11)
 
 
 @pytest.mark.fftw
-def test_the_guarded_fallback_runs_data_the_check_rejects():
+@pytest.mark.parametrize("bad", [False, True])
+def test_the_entry_check_counts_violations_after_canonicalize(bad: bool):
+    """Reproducer: the check's ``if violated: b = 1`` count lost its WCR in canonicalize and summed unset privates, so
+    gamma data took the complex fallback."""
     data = gamma_data(np.random.default_rng(4))
-    data["psi"][:, 0] += 0.5j  # G = 0 is its own negation: psi there must be real
-    got = run(ingested(declared=False, guards=True), data)
+    if bad:
+        data["nl"][2], data["nlm"][2] = data["nlm"][1], data["nl"][1]
+    sdfg = ingested(declared=False, guards=True, stages=None)
+    sdfg.add_array("count", [1], dace.int64)
+    (last,) = [block for block in sdfg.nodes() if sdfg.out_degree(block) == 0]
+    probe = sdfg.add_state_after(last, "probe")
+    tasklet = probe.add_tasklet("probe", {}, {"o"}, "o = hermitian_violations")
+    probe.add_edge(tasklet, "o", probe.add_write("count"), None, dace.Memlet("count[0]"))
+    count = np.full(1, -1, np.int64)
+    run(sdfg, data, count=count)
+    assert (count[0] > 0) == bad
+
+
+@pytest.mark.fftw
+@pytest.mark.parametrize("violation", ["imaginary_at_g0", "point_hit_twice"])
+def test_the_guarded_fallback_runs_data_the_check_rejects(violation: str):
+    data = gamma_data(np.random.default_rng(4))
+    if violation == "imaginary_at_g0":
+        data["psi"][:, 0] += 0.5j  # G = 0 is its own negation: psi there must be real
+    else:
+        data["nl"][2], data["nlm"][2] = data["nlm"][1], data["nl"][1]  # G of index 2 is -G of index 1
+    got = run(ingested(declared=False, guards=True, stages=None), data)
     np.testing.assert_allclose(got, reference(**data), atol=1e-11)
 
 
@@ -167,7 +201,10 @@ if __name__ == "__main__":
     test_hermitian_fact_validates_and_round_trips()
     test_a_declared_premise_runs_every_transform_real()
     test_without_facts_or_guards_every_transform_stays_complex()
-    test_a_guarded_premise_versions_the_loop_under_the_entry_check()
+    test_a_guarded_premise_checks_at_entry_and_versions_each_call()
     test_the_real_transforms_match_numpy(True)
     test_the_real_transforms_match_numpy(False)
-    test_the_guarded_fallback_runs_data_the_check_rejects()
+    test_the_entry_check_counts_violations_after_canonicalize(False)
+    test_the_entry_check_counts_violations_after_canonicalize(True)
+    test_the_guarded_fallback_runs_data_the_check_rejects("imaginary_at_g0")
+    test_the_guarded_fallback_runs_data_the_check_rejects("point_hit_twice")

@@ -3,6 +3,7 @@
 Implements Forward and Inverse Fast Fourier Transform (FFT) library nodes
 """
 
+import copy
 import functools
 import itertools
 import operator
@@ -18,6 +19,7 @@ from dace.libraries import hip_dialect
 from dace.libraries.fft import environments as env
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import call_scratch_lifetime, cpu_transfer_parallelizes, scratch_storage
+from dace.sdfg import state as cfg_state
 from dace.sdfg import utils as sdutil
 
 
@@ -78,6 +80,18 @@ class FourierTransform(nodes.LibraryNode):
         category="Premises",
         desc="Why input_real or input_hermitian holds, and its provenance (Proven, Declared or Guarded).",
     )
+    premise_guard = properties.Property(
+        dtype=str,
+        default="",
+        category="Premises",
+        desc="A Guarded premise: the symbol the entry check sets (0 = the premise holds); the expansion runs the "
+        "real transform while it is 0 and the complex one otherwise. Empty: the premise holds unconditionally.",
+    )
+
+    @property
+    def free_symbols(self) -> set[str]:
+        # The guarded expansion branches on the entry check's symbol: scopes that nest the node must pass it in
+        return super().free_symbols | ({self.premise_guard} if self.premise_guard else set())
 
     def __init__(self, name, *args, schedule=None, axes=None, half_spectrum=False, **kwargs):
         super().__init__(name, *args, schedule=schedule, inputs={"_inp"}, outputs={"_out"}, **kwargs)
@@ -234,6 +248,8 @@ def vendor_fft_sdfg(
         strides=outdesc.strides if indesc.shape == outdesc.shape else None,
     )
     symmetric = symmetric_fft_sdfg(node, parent_state, parent_sdfg, call, transform)
+    if symmetric is not None and node.premise_guard:
+        return checked_fft_sdfg(node, parent_state, parent_sdfg, call, backend, symmetric)
     if symmetric is not None:
         return symmetric
     tasklet = None
@@ -298,6 +314,36 @@ def vendor_fft_sdfg(
     if scale and not stage:
         elementwise(state, "normalize", "_out", "_out", outdesc.shape, f"o = i{scale}")
     declare_factor_symbols(sdfg, node, parent_state, parent_sdfg)
+    return sdfg
+
+
+def checked_fft_sdfg(
+    node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG, call: VendorCall, backend: str, symmetric: SDFG
+) -> SDFG:
+    """``symmetric`` while the entry check's ``node.premise_guard`` is 0, else the complex transform: the version
+    sits at the call, so the loops around it keep their schedule."""
+    flags = (node.input_real, node.input_hermitian)
+    node.input_real = node.input_hermitian = False
+    try:
+        plain = vendor_fft_sdfg(node, parent_state, parent_sdfg, call, backend)
+    finally:
+        node.input_real, node.input_hermitian = flags
+    sdfg = SDFG(f"{node.label}_checked")
+    for name in ("_inp", "_out"):
+        sdfg.add_datadesc(name, copy.deepcopy(symmetric.arrays[name]))
+    sdfg.add_symbol(node.premise_guard, dtypes.int64)
+    for inner in (symmetric, plain):
+        for name in sorted(inner.free_symbols - sdfg.symbols.keys()):
+            sdfg.add_symbol(name, inner.symbols.get(name, dtypes.int64))
+    branches = cfg_state.ConditionalBlock("premise_checked")
+    sdfg.add_node(branches, is_start_block=True)
+    for condition, inner in ((f"{node.premise_guard} == 0", symmetric), (None, plain)):
+        region = cfg_state.ControlFlowRegion(f"{inner.name}_region")
+        state = region.add_state(is_start_block=True)
+        nest = state.add_nested_sdfg(inner, {"_inp"}, {"_out"})
+        state.add_edge(state.add_read("_inp"), None, nest, "_inp", Memlet.from_array("_inp", sdfg.arrays["_inp"]))
+        state.add_edge(nest, "_out", state.add_write("_out"), None, Memlet.from_array("_out", sdfg.arrays["_out"]))
+        branches.add_branch(condition, region)
     return sdfg
 
 
