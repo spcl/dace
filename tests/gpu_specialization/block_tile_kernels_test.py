@@ -610,9 +610,7 @@ A, G, K2 = (dace.symbol(s) for s in ("A", "G", "K2"))
 
 
 @dace.program
-def staged_then_reduced(
-    x: dace.float64[A, G], w: dace.float64[G], nk: dace.int64[A], out: dace.float64[A, K2]
-):
+def staged_then_reduced(x: dace.float64[A, G], w: dace.float64[G], nk: dace.int64[A], out: dace.float64[A, K2]):
     for a in range(A):
         if nk[a] > 0:
             tmp = np.empty([G], dtype=np.float64)

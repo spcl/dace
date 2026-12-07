@@ -1312,7 +1312,9 @@ class OffloadToAccelerator(ppl.Pass):
             return False
         outer = loop.parent_graph
         while outer is not None and not isinstance(outer, SDFG):
-            if isinstance(outer, LoopRegion) and any(self.is_device_work(node) for node, _ in outer.all_nodes_recursive()):
+            if isinstance(outer, LoopRegion) and any(
+                self.is_device_work(node) for node, _ in outer.all_nodes_recursive()
+            ):
                 return True
             outer = outer.parent_graph
         return False
