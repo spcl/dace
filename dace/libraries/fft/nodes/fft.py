@@ -59,6 +59,26 @@ class FourierTransform(nodes.LibraryNode):
         desc="The complex side keeps only the non-negative frequencies of the last transformed axis (rfft/irfft).",
     )
 
+    input_real = properties.Property(
+        dtype=bool,
+        default=False,
+        category="Premises",
+        desc="Every input element is real, though the type is complex: a vendor runs the real-to-complex transform.",
+    )
+    input_hermitian = properties.Property(
+        dtype=bool,
+        default=False,
+        category="Premises",
+        desc="The input is conjugate-symmetric over the transformed axes (X[-k] = conj X[k]), so an inverse transform "
+        "is real: a vendor runs the complex-to-real transform of the half spectrum.",
+    )
+    premise = properties.Property(
+        dtype=str,
+        default="",
+        category="Premises",
+        desc="Why input_real or input_hermitian holds, and its provenance (Proven, Declared or Guarded).",
+    )
+
     def __init__(self, name, *args, schedule=None, axes=None, half_spectrum=False, **kwargs):
         super().__init__(name, *args, schedule=schedule, inputs={"_inp"}, outputs={"_out"}, **kwargs)
         self.axes = axes
@@ -213,6 +233,9 @@ def vendor_fft_sdfg(
         storage=outdesc.storage,
         strides=outdesc.strides if indesc.shape == outdesc.shape else None,
     )
+    symmetric = symmetric_fft_sdfg(node, parent_state, parent_sdfg, call, transform)
+    if symmetric is not None:
+        return symmetric
     tasklet = None
     stage = indesc.dtype != read_type or transform.real_output
     if complex_type in COMPLEX_TYPES:
@@ -274,6 +297,86 @@ def vendor_fft_sdfg(
     state.add_edge(tasklet, "__out", state.add_write("_out"), None, Memlet.from_array("_out", sdfg.arrays["_out"]))
     if scale and not stage:
         elementwise(state, "normalize", "_out", "_out", outdesc.shape, f"o = i{scale}")
+    declare_factor_symbols(sdfg, node, parent_state, parent_sdfg)
+    return sdfg
+
+
+def symmetric_fft_sdfg(
+    node: FourierTransform, parent_state: SDFGState, parent_sdfg: SDFG, call: VendorCall, transform: FFTTransform
+) -> SDFG | None:
+    """A complex transform whose input premise halves it: the real-to-complex transform of a real input, mirrored to
+    the full spectrum, or the complex-to-real transform of a conjugate-symmetric input's half spectrum, widened back
+    to complex. ``None`` when no premise applies or the vendor cannot plan the half-spectrum layout.
+
+    :param transform: The complex transform the node asks for.
+    """
+    from dace.libraries.fft.algorithms.dft import in_floating_point, is_unit, real_of  # avoid loop
+
+    src, out, axes, inverse = transform.src, transform.out, transform.axes, transform.inverse
+    applies = node.input_hermitian if inverse else node.input_real
+    if not applies or node.half_spectrum or src.dtype not in COMPLEX_TYPES or out.dtype != src.dtype:
+        return None
+    shape = list(out.shape)
+    if list(src.shape) != shape:
+        return None
+    last = axes[-1]
+    half_shape = list(shape)
+    half_shape[last] = symbolic.pystr_to_symbolic(f"({symbolic.symstr(shape[last])}) // 2 + 1")
+    real_type = real_of(src.dtype)
+    lifetime = call_scratch_lifetime(node, parent_state, parent_sdfg, *shape)
+    storage = scratch_storage(out.storage, lifetime)
+    real_desc = data.Array(real_type, shape, storage=storage, transient=True, lifetime=lifetime)
+    half_desc = data.Array(src.dtype, half_shape, storage=storage, transient=True, lifetime=lifetime)
+    signal, spectrum = (half_desc, real_desc) if inverse else (real_desc, half_desc)
+    tasklet = call(FFTTransform(signal, spectrum, axes, inverse, True))
+    if tasklet is None:
+        return None
+
+    sdfg = SDFG(f"{node.label}_{'c2r' if inverse else 'r2c'}")
+    for name, desc in (("_inp", src), ("_out", out)):
+        sdfg.add_array(name, desc.shape, desc.dtype, storage=desc.storage, strides=desc.strides, offset=desc.offset)
+    sdfg.add_datadesc("__realpart", real_desc)
+    sdfg.add_datadesc("__half", half_desc)
+    if out.storage == dtypes.StorageType.GPU_Global:
+        schedule = dtypes.ScheduleType.GPU_Device
+    elif cpu_transfer_parallelizes(node, parent_state, out.total_size):
+        schedule = dtypes.ScheduleType.CPU_Multicore
+    else:
+        schedule = dtypes.ScheduleType.Sequential
+    float_name = f"dace.{real_type.to_string()}"
+    scale = "" if is_unit(node.factor) else f" * {float_name}({symbolic.symstr(in_floating_point(node.factor))})"
+    complex_name = f"dace.{src.dtype.to_string()}"
+
+    def mapped(after: SDFGState | None, label: str, extents: list, inputs: dict, code: str, dst: str) -> SDFGState:
+        state = sdfg.add_state(label, is_start_block=True) if after is None else sdfg.add_state_after(after, label)
+        ranges = {f"__i{d}": f"0:{symbolic.symstr(e)}" for d, e in enumerate(extents)}
+        out_index = ", ".join(ranges)
+        state.add_mapped_tasklet(
+            label, ranges, inputs, code, {"o": Memlet(f"{dst}[{out_index}]")}, schedule=schedule, external_edges=True
+        )
+        return state
+
+    index = ", ".join(f"__i{d}" for d in range(len(shape)))
+    signal_name, spectrum_name = ("__half", "__realpart") if inverse else ("__realpart", "__half")
+    if inverse:
+        # The half spectrum is the first n // 2 + 1 points of the last transformed axis, read where they lie
+        first = mapped(None, "stage_half", half_shape, {"i": Memlet(f"_inp[{index}]")}, f"o = i{scale}", "__half")
+    else:
+        first = mapped(None, "stage_real", shape, {"i": Memlet(f"_inp[{index}]")}, f"o = i.real{scale}", "__realpart")
+    state = sdfg.add_state_after(first, "fft")
+    state.add_edge(state.add_read(signal_name), None, tasklet, "__in", Memlet.from_array(signal_name, signal))
+    state.add_edge(tasklet, "__out", state.add_write(spectrum_name), None, Memlet.from_array(spectrum_name, spectrum))
+    if inverse:
+        mapped(state, "widen", shape, {"i": Memlet(f"__realpart[{index}]")}, f"o = {complex_name}(i, 0.0)", "_out")
+    else:
+        # X[k] on the stored half, conj X[-k] (every transformed axis negated modulo its extent) on the rest
+        mirrored = ", ".join(
+            f"({symbolic.symstr(e)} - __i{d}) % ({symbolic.symstr(e)})" if d in axes else f"__i{d}"
+            for d, e in enumerate(shape)
+        )
+        stored = f"({symbolic.symstr(shape[last])}) // 2"
+        code = f"if __i{last} <= {stored}:\n    o = h[{index}]\nelse:\n    o = conj(h[{mirrored}])"
+        mapped(state, "mirror", shape, {"h": Memlet.from_array("__half", half_desc)}, code, "_out")
     declare_factor_symbols(sdfg, node, parent_state, parent_sdfg)
     return sdfg
 

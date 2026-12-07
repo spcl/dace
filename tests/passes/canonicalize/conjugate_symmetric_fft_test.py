@@ -1,0 +1,173 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""``ConjugateSymmetricFFT``: under the HERMITIAN premise (QE gamma-point storage: ``psi`` through ``nl`` at G and its
+conjugate through ``nlm`` at -G) the gamma exchange's complex FFTs run real-to-complex / complex-to-real. Declared
+facts mark them, guards version the loop under an entry check, and without either they stay complex."""
+
+import numpy as np
+import pytest
+
+import dace
+import dace.libraries.fft as fftlib
+from dace.libraries.fft.nodes import FFT, IFFT
+from dace.sdfg.state import ConditionalBlock
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+B, NPW, NR, N1, N2, N3 = (dace.symbol(name) for name in ("B", "NPW", "NR", "N1", "N2", "N3"))
+GRID = (3, 4, 5)
+
+
+@dace.program
+def gamma_exchange(
+    psi: dace.complex128[B, NPW],
+    nl: dace.int32[NPW],
+    nlm: dace.int32[NPW],
+    phi: dace.float64[NR],
+    fac: dace.float64[NPW],
+    out: dace.complex128[B, NPW],
+):
+    facb = np.zeros(NR, dtype=np.float64)
+    facb[nl] = fac
+    facb[nlm] = fac
+    psic = np.zeros(NR, dtype=np.complex128)
+    temp = np.zeros(NR, dtype=np.complex128)
+    rhoc = np.zeros(NR, dtype=np.complex128)
+    rhocg = np.zeros(NR, dtype=np.complex128)
+    vc = np.zeros(NR, dtype=np.complex128)
+    vcr = np.zeros(NR, dtype=np.complex128)
+    rg = np.zeros(NR, dtype=np.complex128)
+    for b in range(B):
+        psic[:] = 0.0
+        psic[nl] = psi[b, :]
+        psic[nlm] = np.conj(psi[b, :])
+        temp[:] = np.fft.ifftn(psic.reshape((N3, N2, N1)), axes=(-3, -2, -1)).reshape((NR,))
+        rhoc[:] = phi * temp
+        rhocg[:] = np.fft.fftn(rhoc.reshape((N3, N2, N1)), axes=(-3, -2, -1)).reshape((NR,))
+        vc[:] = facb * rhocg
+        vcr[:] = np.fft.ifftn(vc.reshape((N3, N2, N1)), axes=(-3, -2, -1)).reshape((NR,))
+        rg[:] = np.fft.fftn((vcr * phi).reshape((N3, N2, N1)), axes=(-3, -2, -1)).reshape((NR,))
+        out[b, :] = rg[nl]
+
+
+def reference(psi, nl, nlm, phi, fac):
+    out = np.zeros_like(psi)
+    facb = np.zeros(phi.size)
+    facb[nl] = fac
+    facb[nlm] = fac
+    for b in range(psi.shape[0]):
+        psic = np.zeros(phi.size, dtype=np.complex128)
+        psic[nl] = psi[b]
+        psic[nlm] = np.conj(psi[b])
+        temp = np.fft.ifftn(psic.reshape(GRID)).ravel()
+        vcr = np.fft.ifftn((facb * np.fft.fftn((phi * temp).reshape(GRID)).ravel()).reshape(GRID)).ravel()
+        out[b] = np.fft.fftn((vcr * phi).reshape(GRID)).ravel()[nl]
+    return out
+
+
+def half_grid() -> tuple[np.ndarray, np.ndarray]:
+    """One grid point of every +-G pair (G = -G once), and the point of -G."""
+    flat = np.arange(int(np.prod(GRID)))
+    neg = np.ravel_multi_index(tuple(-i % n for i, n in zip(np.unravel_index(flat, GRID), GRID)), GRID)
+    keep = flat <= neg
+    return flat[keep].astype(np.int32), neg[keep].astype(np.int32)
+
+
+def gamma_data(rng: np.random.Generator) -> dict[str, np.ndarray]:
+    nl, nlm = half_grid()
+    psi = rng.standard_normal((2, nl.size)) + 1j * rng.standard_normal((2, nl.size))
+    psi[:, nl == nlm] = psi[:, nl == nlm].real
+    phi = rng.standard_normal(int(np.prod(GRID)))
+    return {"psi": psi, "nl": nl, "nlm": nlm, "phi": phi, "fac": rng.uniform(0.5, 2.0, nl.size)}
+
+
+def ingested(declared: bool, guards: bool) -> dace.SDFG:
+    sdfg = gamma_exchange.to_sdfg(simplify=False)
+    if declared:
+        grid = tuple(dace.symbolic.pystr_to_symbolic(n) for n in ("N3", "N2", "N1"))
+        fact = dace.symbolic.DataFact(dace.symbolic.DataFactKind.HERMITIAN, partners=("nl", "nlm"), grid=grid)
+        sdfg.add_data_assumption("psi", fact)
+    with dace.config.set_temporary("optimizer", "canonicalization", "guards", value=guards):
+        canonicalize(sdfg, target="cpu", validate=True, stages=["ingest"])
+    return sdfg
+
+
+def transforms(sdfg: dace.SDFG) -> list[tuple[str, bool]]:
+    return [
+        (type(node).__name__, node.input_real or node.input_hermitian)
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, (FFT, IFFT))
+    ]
+
+
+def run(sdfg: dace.SDFG, data: dict[str, np.ndarray]) -> np.ndarray:
+    for kind in (fftlib.FFT, fftlib.IFFT):
+        kind.default_implementation = "FFTW3"
+    try:
+        sdfg.expand_library_nodes()
+    finally:
+        for kind in (fftlib.FFT, fftlib.IFFT):
+            kind.default_implementation = "pure"
+    out = np.zeros_like(data["psi"])
+    sizes = dict(B=2, NPW=data["nl"].size, NR=data["phi"].size, N1=GRID[2], N2=GRID[1], N3=GRID[0])
+    sdfg(**{name: value.copy() for name, value in data.items()}, out=out, **sizes)
+    return out
+
+
+def test_hermitian_fact_validates_and_round_trips():
+    sdfg = gamma_exchange.to_sdfg(simplify=False)
+    grid = (N3, N2, N1)
+    fact = dace.symbolic.DataFact(dace.symbolic.DataFactKind.HERMITIAN, partners=("nl", "nlm"), grid=grid)
+    sdfg.add_data_assumption("psi", fact)
+    loaded = dace.SDFG.from_json(sdfg.to_json())
+    assert loaded.data_assumptions("psi") == (fact,)
+    loaded.replace_dict({"nlm": "minus"})
+    assert loaded.data_assumptions("psi")[0].partners == ("nl", "minus")
+    with pytest.raises(dace.symbolic.InconsistentAssumptionsError):
+        sdfg.add_data_assumption("phi", dace.symbolic.DataFact(dace.symbolic.DataFactKind.HERMITIAN))
+    with pytest.raises(dace.symbolic.InconsistentAssumptionsError):
+        sdfg.add_data_assumption(
+            "phi", dace.symbolic.DataFact(dace.symbolic.DataFactKind.HERMITIAN, partners=("nl", "x"), grid=grid)
+        )
+
+
+def test_a_declared_premise_runs_every_transform_real():
+    sdfg = ingested(declared=True, guards=False)
+    assert transforms(sdfg) == [("IFFT", True), ("FFT", True), ("IFFT", True), ("FFT", True)]
+    assert not any(isinstance(block, ConditionalBlock) for block in sdfg.nodes())
+
+
+def test_without_facts_or_guards_every_transform_stays_complex():
+    sdfg = ingested(declared=False, guards=False)
+    assert [flag for kind, flag in transforms(sdfg)] == [False] * 4
+
+
+def test_a_guarded_premise_versions_the_loop_under_the_entry_check():
+    sdfg = ingested(declared=False, guards=True)
+    (conditional,) = [block for block in sdfg.nodes() if isinstance(block, ConditionalBlock)]
+    assert [conditional.branches[0][0].as_string] == ["(hermitian_violations == 0)"]
+    assert sorted(flag for kind, flag in transforms(sdfg)) == [False] * 4 + [True] * 4
+
+
+@pytest.mark.fftw
+@pytest.mark.parametrize("declared", [True, False])
+def test_the_real_transforms_match_numpy(declared: bool):
+    data = gamma_data(np.random.default_rng(3))
+    got = run(ingested(declared=declared, guards=not declared), data)
+    np.testing.assert_allclose(got, reference(**data), atol=1e-11)
+
+
+@pytest.mark.fftw
+def test_the_guarded_fallback_runs_data_the_check_rejects():
+    data = gamma_data(np.random.default_rng(4))
+    data["psi"][:, 0] += 0.5j  # G = 0 is its own negation: psi there must be real
+    got = run(ingested(declared=False, guards=True), data)
+    np.testing.assert_allclose(got, reference(**data), atol=1e-11)
+
+
+if __name__ == "__main__":
+    test_hermitian_fact_validates_and_round_trips()
+    test_a_declared_premise_runs_every_transform_real()
+    test_without_facts_or_guards_every_transform_stays_complex()
+    test_a_guarded_premise_versions_the_loop_under_the_entry_check()
+    test_the_real_transforms_match_numpy(True)
+    test_the_real_transforms_match_numpy(False)
+    test_the_guarded_fallback_runs_data_the_check_rejects()

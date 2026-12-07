@@ -1473,6 +1473,7 @@ class SDFG(ControlFlowRegion):
             symbolic.DataFactKind.BOUNDED,
             symbolic.DataFactKind.ROW_INJECTIVE,
             symbolic.DataFactKind.COLUMN_INJECTIVE,
+            symbolic.DataFactKind.HERMITIAN,
         )
         if fact.kind is symbolic.DataFactKind.SYMMETRIC_ADJACENCY:
             blocks = self._arrays.get(fact.segments) if fact.segments is not None else desc
@@ -1484,11 +1485,12 @@ class SDFG(ControlFlowRegion):
             problems.append(f"{fact.kind.name} needs a one-dimensional container, not shape {desc.shape}")
         if fact.kind is symbolic.DataFactKind.COLUMN_INJECTIVE and len(desc.shape) != 2:
             problems.append(f"COLUMN_INJECTIVE needs a two-dimensional container, not shape {desc.shape}")
-        if fact.segments is not None and fact.segments not in self._arrays:
-            problems.append(f'segments "{fact.segments}" is not a container')
+        problems += [f'"{other}" is not a container' for other in fact.containers() if other not in self._arrays]
         coloring = self._arrays.get(fact.segments) if fact.kind is symbolic.DataFactKind.COLOR_INJECTIVE else desc
         if coloring is None or (coloring is not desc and list(coloring.shape) != list(desc.shape)):
             problems.append(f"a coloring needs a color container of shape {desc.shape}")
+        if fact.kind is symbolic.DataFactKind.HERMITIAN and (fact.partners is None or not fact.grid):
+            problems.append("HERMITIAN needs its partner index arrays and the grid shape")
         if (
             fact.kind is symbolic.DataFactKind.INJECTIVE
             and fact.sentinel is None

@@ -3713,7 +3713,8 @@ class SymbolResolver:
             if expr is not None and expr.is_Symbol:
                 inverse[str(expr)] = symbolic.symbol(inner)
         for fact in self.data_facts_at(state, outer):
-            if not fact.names() <= inverse.keys():
+            # Partner containers are named in the caller's SDFG; the HERMITIAN premise is read there only
+            if not fact.names() <= inverse.keys() or fact.partners is not None:
                 continue
             segments = None
             if fact.segments is not None:

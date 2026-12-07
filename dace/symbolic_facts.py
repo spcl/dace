@@ -93,6 +93,12 @@ class DataFactKind(enum.Enum):
     #: Of a two-dimensional container: the entries are pairwise distinct within each column along the first axis
     #: (``A[x, c] != A[y, c]`` for ``x != y``); two columns may share values (LULESH's per-corner node lists).
     COLUMN_INJECTIVE = enum.auto()
+    #: ``partners = (plus, minus)`` name two index arrays into a C-order grid of shape ``grid``: ``plus`` is
+    #: injective, ``minus[i]`` is the grid point of ``-plus[i]`` (every axis negated modulo its extent), the images
+    #: meet only where ``plus[i] == minus[i]``, and there every row of ``A`` (its last axis indexed by ``i``) is real.
+    #: So scattering a row through ``plus`` and its conjugate through ``minus`` into a zeroed grid gives a
+    #: conjugate-symmetric grid, whose inverse Fourier transform is real (QE's gamma-only ``psi``, ``nl``, ``nlm``).
+    HERMITIAN = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -105,19 +111,31 @@ class DataFact(NamedTuple):
     sentinel: int | None = None
     segments: str | None = None
     width: sympy.Expr | None = None
+    partners: tuple[str, str] | None = None
+    grid: tuple[sympy.Expr, ...] | None = None
 
     def replaced(self, mapping, renames: dict[str, str] | None = None) -> "DataFact":
-        """This fact with its bounds' symbols replaced, as ``symbolic.replace_symbols`` does, and ``segments``
-        renamed by ``renames``."""
+        """This fact with its bounds', width's and grid's symbols replaced, as ``symbolic.replace_symbols`` does, and
+        the containers it names renamed by ``renames``."""
         bound = [None if b is None else symbolic.replace_symbols(b, mapping) for b in (self.lo, self.hi, self.width)]
-        segments = (
-            self.segments if renames is None or self.segments is None else renames.get(self.segments, self.segments)
+        names = renames or {}
+        segments = None if self.segments is None else names.get(self.segments, self.segments)
+        partners = (
+            None
+            if self.partners is None
+            else (names.get(self.partners[0], self.partners[0]), names.get(self.partners[1], self.partners[1]))
         )
-        return DataFact(self.kind, bound[0], bound[1], self.sentinel, segments, bound[2])
+        grid = None if self.grid is None else tuple(symbolic.replace_symbols(e, mapping) for e in self.grid)
+        return DataFact(self.kind, bound[0], bound[1], self.sentinel, segments, bound[2], partners, grid)
 
     def names(self) -> set[str]:
-        """The symbols the bounds and the width name."""
-        return {str(s) for b in (self.lo, self.hi, self.width) if b is not None for s in b.free_symbols}
+        """The symbols the bounds, the width and the grid name."""
+        exprs = [b for b in (self.lo, self.hi, self.width) if b is not None] + list(self.grid or ())
+        return {str(s) for b in exprs for s in b.free_symbols}
+
+    def containers(self) -> list[str]:
+        """The other containers this fact names."""
+        return ([self.segments] if self.segments is not None else []) + list(self.partners or ())
 
     def text(self, array: str) -> str:
         if self.kind is DataFactKind.INJECTIVE:
@@ -141,6 +159,9 @@ class DataFact(NamedTuple):
             return f"{array} a symmetric adjacency{blocks}"
         if self.kind is DataFactKind.COLUMN_INJECTIVE:
             return f"{array} injective within each column"
+        if self.kind is DataFactKind.HERMITIAN and self.partners is not None:
+            plus, minus = self.partners
+            return f"{array} conjugate-symmetric through {plus} (G) and {minus} (-G) on the grid {self.grid}"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         return f"{array} nonnegative"
