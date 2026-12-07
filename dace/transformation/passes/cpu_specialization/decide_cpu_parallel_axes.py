@@ -893,8 +893,9 @@ class DecideCpuParallelAxes(ppl.Pass):
                 self.visit_region(node.sdfg, in_parallel, enclosing)
 
     def version_stripes(self, state: SDFGState, entry: nodes.MapEntry, indexing: set[str], axis: str) -> None:
-        """Version the fold at ``entry`` on the stripe count: stripes of ``axis`` give every thread work only when
-        ``axis`` is long (s176's ``a[i]``), and a short one (kmeans' clusters) would run on a few threads. The map
+        """Version the fold at ``entry`` on the stripe count: stripes of ``axis``, times the other indexing axes they
+        collapse with, give every thread work only when they are many (s176's ``a[i]``), and a short ``axis`` alone
+        (kmeans' clusters) would run on a few threads. The map
         goes into a nested SDFG whose one state becomes ``if (stripes >= threads) {stripes} else {reduced axes
         shared out}`` (:func:`stripe_inside_reduced_axes`, :func:`share_out_reduced_axes`): one check, before
         the map."""
@@ -902,9 +903,13 @@ class DecideCpuParallelAxes(ppl.Pass):
         from dace.transformation.passes.loop_specialization import version_block
 
         sdfg = state.sdfg
-        extent = entry.map.range.size()[entry.map.params.index(axis)]
+        sizes = dict(zip(entry.map.params, entry.map.range.size(), strict=True))
         tile = stripe_tile(state, entry, axis)
-        condition = f"int_ceil({symbolic.symstr(extent)}, {symbolic.symstr(tile)}) >= {symbolic.NUM_THREADS_SYMBOL}"
+        # The other indexing axes collapse with the stripes and share out with them: qe_regterg's S[k, i] over k and
+        # a few stripes of i fills the team
+        shares = [f"int_ceil({symbolic.symstr(sizes[axis])}, {symbolic.symstr(tile)})"]
+        shares += [f"({symbolic.symstr(sizes[p])})" for p in entry.map.params if p in indexing and p != axis]
+        condition = f"{' * '.join(shares)} >= {symbolic.NUM_THREADS_SYMBOL}"
         nested = nest_state_subgraph(sdfg, state, state.scope_subgraph(entry), name=f"{entry.map.label}_versions")
         inner = nested.sdfg
         if symbolic.NUM_THREADS_SYMBOL not in inner.symbols:
