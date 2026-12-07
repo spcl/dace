@@ -1311,6 +1311,13 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     :raises ValueError: If a connector is read and written through different windows of its container.
     :note: This function operates in-place.
     """
+    # Avoid import loop
+    from dace.transformation.passes.length_one_array_scalar_conversion import (
+        rewrite_code_slots,
+        rewrite_refs,
+        rewrite_refs_to_element,
+    )
+
     if sdfg.parent is None:
         return
     if symbols is None:
@@ -1383,6 +1390,14 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
                             sdfg.arrays[connector] = sdfg.arrays[connector].as_structure()
 
                         sdfg.arrays[connector].transient = False
+
+                        # A scalar and a length-one array are one container to ``_same_container``, but a bare name in
+                        # meta code reads the value of one and the address of the other.
+                        adopted = sdfg.arrays[connector]
+                        if isinstance(old_desc, data.Scalar) and not isinstance(adopted, data.Scalar):
+                            rewrite_code_slots(sdfg, lambda text: rewrite_refs_to_element(text, {connector: connector}))
+                        elif not isinstance(old_desc, data.Scalar) and isinstance(adopted, data.Scalar):
+                            rewrite_code_slots(sdfg, lambda text: rewrite_refs(text, {connector: connector}))
 
                         # A nested SDFG below is connected to this container and described it the way
                         # it was written before. Nothing about the container changed -- the shape is
