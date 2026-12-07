@@ -83,29 +83,34 @@ class DataFactKind(enum.Enum):
     #: Of a container of any rank: the entries are pairwise distinct within each row along the last axis
     #: (``A[r, x] != A[r, y]`` for ``x != y``); two rows may share values (per-k-point G-to-grid maps).
     ROW_INJECTIVE = enum.auto()
+    #: The segments ``[A[x], A[x] + width)`` for ``lo <= x <= hi`` ascend without overlap: ``A[x] + width <= A[y]``
+    #: for ``lo <= x < y <= hi`` (box offsets of an owner-computes block scatter, a prefix sum of sizes >= ``width``).
+    DISJOINT_SEGMENTS = enum.auto()
 
 
 class DataFact(NamedTuple):
-    """A fact about the contents of one container; ``lo``, ``hi`` are symbolic, ``segments`` names a container."""
+    """A fact about the contents of one container; ``lo``, ``hi`` and ``width`` are symbolic, ``segments`` names a
+    container."""
 
     kind: DataFactKind
     lo: sympy.Expr | None = None
     hi: sympy.Expr | None = None
     sentinel: int | None = None
     segments: str | None = None
+    width: sympy.Expr | None = None
 
     def replaced(self, mapping, renames: dict[str, str] | None = None) -> "DataFact":
         """This fact with its bounds' symbols replaced, as ``symbolic.replace_symbols`` does, and ``segments``
         renamed by ``renames``."""
-        bound = [None if b is None else symbolic.replace_symbols(b, mapping) for b in (self.lo, self.hi)]
+        bound = [None if b is None else symbolic.replace_symbols(b, mapping) for b in (self.lo, self.hi, self.width)]
         segments = (
             self.segments if renames is None or self.segments is None else renames.get(self.segments, self.segments)
         )
-        return DataFact(self.kind, bound[0], bound[1], self.sentinel, segments)
+        return DataFact(self.kind, bound[0], bound[1], self.sentinel, segments, bound[2])
 
     def names(self) -> set[str]:
-        """The symbols the bounds name."""
-        return {str(s) for b in (self.lo, self.hi) if b is not None for s in b.free_symbols}
+        """The symbols the bounds and the width name."""
+        return {str(s) for b in (self.lo, self.hi, self.width) if b is not None for s in b.free_symbols}
 
     def text(self, array: str) -> str:
         if self.kind is DataFactKind.INJECTIVE:
@@ -122,6 +127,8 @@ class DataFact(NamedTuple):
             return f"{array} level-scheduled with {self.segments}"
         if self.kind is DataFactKind.ROW_INJECTIVE:
             return f"{array} injective within each row"
+        if self.kind is DataFactKind.DISJOINT_SEGMENTS:
+            return f"{array} starts ascending disjoint segments of width {self.width} on [{self.lo}, {self.hi}]"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         return f"{array} nonnegative"
@@ -130,6 +137,11 @@ class DataFact(NamedTuple):
 def permutation(lo: sympy.Expr, hi: sympy.Expr) -> DataFact:
     """``permutation(lo..hi)``: every value in ``[lo, hi]`` once (over an array of extent ``hi - lo + 1``)."""
     return DataFact(DataFactKind.INJECTIVE, sympy.sympify(lo), sympy.sympify(hi))
+
+
+def disjoint_segments(lo: sympy.Expr, hi: sympy.Expr, width: sympy.Expr) -> DataFact:
+    """``A[x] + width <= A[y]`` for ``lo <= x < y <= hi``: the segments ``[A[x], A[x] + width)`` ascend disjoint."""
+    return DataFact(DataFactKind.DISJOINT_SEGMENTS, sympy.sympify(lo), sympy.sympify(hi), width=sympy.sympify(width))
 
 
 class Truth(enum.Enum):
@@ -913,12 +925,13 @@ def prove(query: Relation, facts: Facts) -> Truth:
 
 
 def residual_bounds(difference: sympy.Expr, facts: Facts) -> list[sympy.Expr]:
-    """Zero, and each residual (``>= 0``) scaled by 1 and by every positive factor that cancels one of its slacks in
-    ``difference``: the slack ``N - 1 - i`` of ``i <= N - 1`` bounds ``2 * N - 2`` only twice over."""
+    """Zero, and each residual (``>= 0``) scaled by 1 and by every positive factor that cancels one of its terms in
+    ``difference``: the slack ``N - 1 - i`` of ``i <= N - 1`` bounds ``2 * N - 2`` only twice over, and ``2 * a[k] - 1``
+    bounds ``a[k]`` half over (``0 <= a[k]`` once ``x = a[k]`` and ``0 <= 2 * x - 1``)."""
     bounds: list[sympy.Expr] = [sympy.Integer(0)]
     for residual in facts.residuals:
-        slacks = [s for s in residual.free_symbols if isinstance(s, sympy.Dummy)]
-        factors = {difference.coeff(s) / residual.coeff(s) for s in slacks if residual.coeff(s) != 0}
+        terms = [term.as_coeff_Mul() for term in sympy.Add.make_args(residual)]
+        factors = {difference.coeff(rest) / scale for scale, rest in terms if not rest.is_number and scale != 0}
         bounds += [factor * residual for factor in [sympy.Integer(1), *factors] if factor.is_positive]
     return list(dict.fromkeys(bounds))
 

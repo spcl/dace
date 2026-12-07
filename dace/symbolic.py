@@ -58,6 +58,7 @@ from dace.symbolic_facts import (  # noqa: F401
     ask,
     cached_proof,
     comparison_relation,
+    disjoint_segments,
     holds,
     is_small,
     is_small_extent,

@@ -25,7 +25,7 @@ from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.narrowing import as_basic
-from dace.sdfg.sdfg import scope_bound_names
+from dace.sdfg.sdfg import interstate_bound_names, scope_bound_names
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -85,9 +85,13 @@ def _check_range(subset, a, itersym, b, step, span=None, memo: dict | None = Non
         # every iteration rewrites element 0. tsvc_2_5 ``wf_diff_skew`` is the wavefront it
         # parallelized; the branch only ever fired on a 0-based range, which is never injective.
         m = rb.match(a * itersym + b)
+        if m is None and rb.has(sp.Mul):
+            # A product hides the slope: ``2*nc*(2*i*nc + j)`` is ``2*nc*j + 4*i*nc**2``
+            rb = sp.expand(rb)
+            m = rb.match(a * itersym + b)
         if m is None:
             continue
-        if (abs(m[a]) >= 1) != True:
+        if (abs(m[a]) >= 1) != True and not slope_covers_width(m[a] * step, rb, sp.sympify(re_)):
             continue
         if span is not None and not symbolic.slabs_disjoint(
             m[a] * step, rb, _align_itersym(sp.sympify(re_), itersym), rs, m[a] * span
@@ -98,6 +102,16 @@ def _check_range(subset, a, itersym, b, step, span=None, memo: dict | None = Non
     if memo is not None:
         memo[key] = found
     return found
+
+
+def slope_covers_width(stride: Any, begin: Any, end: Any) -> bool:
+    """Whether the range ``begin:end+1`` provably fits in ``|stride|``, a symbolic slope such as ``4 * nc**2`` whose
+    distance from 0 is unknown: where the slope is 0 the range is empty, so iterations still store apart."""
+    width = end - begin + 1
+    return any(
+        symbolic.provably_nonnegative(symbolic.simplify(bound - width), symbolic.Facts.none())
+        for bound in (stride, -stride)
+    )
 
 
 def moves_within_an_iteration(subset: subsets.Subset | None, itersym, varying: set[str]) -> bool:
@@ -135,6 +149,13 @@ def pinned_once_swept(
             if isinstance(node, nodes.MapEntry):
                 for param, rng in zip(node.map.params, node.map.range):
                     note(param, subsets.Range([rng]))
+    hull = swept_hull(
+        subset,
+        [(name, as_basic(rng[0][0]), as_basic(rng[0][1])) for name, rng in reversed(ranges.items()) if rng is not None],
+        facts,
+    )
+    if hull is not None:
+        subset = hull
     for _ in range(len(ranges)):
         named = sorted(n for n in subset.free_symbols if ranges.get(n) is not None)
         if not named:
@@ -145,6 +166,95 @@ def pinned_once_swept(
     return subsets.Range(
         [rng for rng in subset.ndrange() if not varying & {s.name for b in rng[:2] for s in sp.sympify(b).free_symbols}]
     )
+
+
+def swept_hull(
+    subset: subsets.Subset, bounds: list[tuple[str, Any, Any]], facts: symbolic.Facts
+) -> subsets.Range | None:
+    """The box ``subset`` sweeps while each ``(name, lo, hi)`` of ``bounds`` (innermost first) runs, each dimension
+    from the least value of its begin to the largest of its end (:func:`value_interval`). The slopes may be symbols
+    whose sign follows from the ranges being nonempty (``2 * nc * j + k`` over ``j, k`` in ``[0, 2 * nc - 1]``),
+    which propagation cannot widen over, and a clamp ``Min(nc - 1, Max(0, e))`` stays in its own range whatever
+    ``e``. ``None`` when a dimension cannot be bounded so."""
+    if not bounds:
+        return None
+    nonempty = facts.with_relations(symbolic.Relation(symbolic.RelationKind.LE, lo, hi) for unused, lo, hi in bounds)
+    dims = []
+    for begin, end, unused in subset.ndrange():
+        low = value_interval(sp.sympify(begin), bounds, nonempty)[0]
+        high = value_interval(sp.sympify(end), bounds, nonempty)[1]
+        if low is None or high is None:
+            return None
+        dims.append((low, high, 1))
+    return subsets.Range(dims)
+
+
+def value_interval(value: Any, bounds: list[tuple[str, Any, Any]], facts: symbolic.Facts) -> tuple[Any, Any]:
+    """The least and largest value of ``value`` while ``bounds`` run, either ``None`` where unknown, by interval
+    arithmetic: an affine part exactly (:func:`array_facts.extreme`), a sum termwise, a product of a fixed factor and
+    a bounded one scaled, a ``Max`` at least any argument's least and a ``Min`` at most any argument's largest, so
+    ``Min(nc - 1, Max(0, e))`` lies in ``[Min(nc - 1, 0), nc - 1]`` whatever ``e``."""
+    names = {name for name, unused, unused2 in bounds}
+    if not names & {str(x) for x in value.free_symbols}:
+        return value, value
+    # An extremum or a division is no affine part: bound it structurally
+    if not value.has(sp.Min, sp.Max, sp.floor, sp.Mod) and not value.atoms(sp.Function):
+        try:
+            exact = array_facts.extreme(value, bounds, False, facts), array_facts.extreme(value, bounds, True, facts)
+        except (TypeError, ValueError):
+            exact = (None, None)
+        if None not in exact:
+            return exact
+    if isinstance(value, sp.Add):
+        parts = [value_interval(term, bounds, facts) for term in value.args]
+        lows, highs = [p[0] for p in parts], [p[1] for p in parts]
+        return (None if None in lows else sp.Add(*lows)), (None if None in highs else sp.Add(*highs))
+    if isinstance(value, sp.Mul):
+        fixed = [f for f in value.args if not names & {str(x) for x in f.free_symbols}]
+        moving = [f for f in value.args if names & {str(x) for x in f.free_symbols}]
+        if len(moving) != 1:
+            return None, None
+        low, high = value_interval(moving[0], bounds, facts)
+        if low is None or high is None:
+            return None, None
+        scale = sp.Mul(*fixed)
+        direction = array_facts.sign(scale, facts)
+        if direction is not None:
+            return (scale * low, scale * high) if direction > 0 else (scale * high, scale * low)
+        return extremum([scale * low, scale * high], False, facts), extremum([scale * low, scale * high], True, facts)
+    if isinstance(value, (sp.Min, sp.Max)):
+        parts = [value_interval(arg, bounds, facts) for arg in value.args]
+        lows, highs = [p[0] for p in parts], [p[1] for p in parts]
+        upper = isinstance(value, sp.Max)
+        # A Max is at least its arguments' least values, a Min at most their largest
+        bounded = [x for x in (lows if upper else highs) if x is not None]
+        partial = extremum(bounded, upper, facts) if bounded else None
+        whole = highs if upper else lows
+        full = None if None in whole else extremum(whole, upper, facts)
+        return (partial, full) if upper else (full, partial)
+    return None, None
+
+
+def extremum(values: list[Any], upper: bool, facts: symbolic.Facts) -> Any:
+    """The largest (``upper``) or least of ``values``, those another one provably dominates left out; an unevaluated
+    ``Max``/``Min`` of the rest (evaluating one compares its arguments pairwise, slowly). Values that hold an extremum
+    are kept unproven."""
+
+    def above(a: Any, b: Any) -> bool:
+        # ``a`` dominates ``b``
+        low, high = (b, a) if upper else (a, b)
+        return symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, low, high), facts)
+
+    kept: list[Any] = []
+    for value in dict.fromkeys(values):
+        plain = not sp.sympify(value).has(sp.Min, sp.Max)
+        rivals = [k for k in kept if plain and not sp.sympify(k).has(sp.Min, sp.Max)]
+        if any(above(k, value) for k in rivals):
+            continue
+        kept = [k for k in kept if k not in rivals or not above(value, k)] + [value]
+    if len(kept) == 1:
+        return kept[0]
+    return sp.Max(*kept, evaluate=False) if upper else sp.Min(*kept, evaluate=False)
 
 
 def through_symbol_mapping(subset: subsets.Subset, nsdfg_node: nodes.NestedSDFG) -> subsets.Subset:
@@ -259,10 +369,89 @@ class Access(NamedTuple):
         return self.memlet.wcr
 
 
+def clamp_bindings(sdfg: SDFG) -> dict[str, sp.Basic]:
+    """The symbols ``sdfg``'s top-level chain sets once and then clamps, with their final values as ``Min``/``Max``:
+    ``ci = e; if e < 0: ci = 0; if ci > nc - 1: ci = nc - 1`` binds ``ci`` to ``Min(Max(e, 0), nc - 1)`` (mg's
+    prolongation). Each clamp is a one-branch conditional on ``s < c`` (or ``<=``, a ``Max``) or ``s > c`` (a ``Min``),
+    ``s`` the symbol or its value so far, whose branch sets the symbol to ``c`` and reads it nowhere else; nothing
+    else reads the symbol before its last clamp."""
+    chain: list[ControlFlowBlock] = []
+    block: ControlFlowBlock | None = sdfg.start_block
+    while block is not None and block not in chain:
+        chain.append(block)
+        out = sdfg.out_edges(block)
+        block = out[0].dst if len(out) == 1 and out[0].data.is_unconditional() else None
+    if block is not None or len(chain) != sdfg.number_of_nodes():
+        return {}
+    values: dict[str, sp.Basic] = {}
+    final: dict[str, int] = {}
+    reads: dict[str, list[int]] = defaultdict(list)
+    for position, block in enumerate(chain):
+        clamp = clamp_of(block, values)
+        if clamp is not None:
+            name, value = clamp
+            values[name], final[name] = value, position
+            continue
+        inside = block.free_symbols if isinstance(block, SDFGState) else block.used_symbols(all_symbols=False)
+        for name in {str(x) for x in inside}:
+            reads[name].append(position)
+        if isinstance(block, ControlFlowRegion) and interstate_bound_names(block) & values.keys():
+            for name in interstate_bound_names(block) & values.keys():
+                final[name] = -1
+        for edge in sdfg.out_edges(block):
+            for name in edge.data.read_symbols():
+                reads[name].append(position)
+            for name, text in edge.data.assignments.items():
+                values[name] = symbolic.pystr_to_symbolic(text) if name not in values else None
+                final[name] = position if name not in final else -1
+    return {
+        name: value
+        for name, value in values.items()
+        if value is not None
+        and final.get(name, -1) >= 0
+        and isinstance(value, (sp.Min, sp.Max))
+        and all(position > final[name] for position in reads.get(name, ()))
+    }
+
+
+def clamp_of(block: ControlFlowBlock, values: dict[str, sp.Basic]) -> tuple[str, sp.Basic] | None:
+    """``(s, Max(v, c))`` or ``(s, Min(v, c))`` when ``block`` clamps ``s``, whose value so far is ``v`` (see
+    :func:`clamp_bindings`)."""
+    if not isinstance(block, ConditionalBlock) or len(block.branches) != 1 or block.branches[0][0] is None:
+        return None
+    condition, branch = block.branches[0]
+    sets = [(e, n, t) for e in branch.all_interstate_edges() for n, t in e.data.assignments.items()]
+    if len(sets) != 1 or not all(isinstance(b, SDFGState) for b in branch.nodes()):
+        return None
+    edge, name, text = sets[0]
+    if name not in values or values[name] is None or not edge.data.is_unconditional():
+        return None
+    if any(name in {str(x) for x in st.free_symbols} for st in branch.nodes()):
+        return None
+    try:
+        relation = symbolic.pystr_to_symbolic(condition.as_string)
+        bound = symbolic.pystr_to_symbolic(text)
+    except Exception:
+        return None
+    if name in {str(x) for x in bound.free_symbols} or not isinstance(relation, sp.core.relational.Relational):
+        return None
+    left, right = relation.lhs, relation.rhs
+    current = values[name]
+    if not any(symbolic.simplify(left - x) == 0 for x in (sp.Symbol(name), current)) and str(left) != name:
+        return None
+    if symbolic.simplify(right - bound) != 0:
+        return None
+    if isinstance(relation, (sp.StrictLessThan, sp.LessThan)):
+        return name, sp.Max(current, bound, evaluate=False)
+    if isinstance(relation, (sp.StrictGreaterThan, sp.GreaterThan)):
+        return name, sp.Min(current, bound, evaluate=False)
+    return None
+
+
 def nested_bindings(state: SDFGState, ns: nodes.NestedSDFG) -> dict[str, sp.Basic]:
-    """The symbols ``ns`` assigns exactly once, with their values in the namespace outside it where they read only
-    symbols and the arrays it receives or the constant tables it reads (named as the outer containers): ``target = imelt[jm]``. A value that reads
-    anything else is left out."""
+    """The symbols ``ns`` assigns exactly once, or clamps (:func:`clamp_bindings`), with their values in the namespace
+    outside it where they read only symbols and the arrays it receives or the constant tables it reads (named as the
+    outer containers): ``target = imelt[jm]``. A value that reads anything else is left out."""
     outer = {e.dst_conn: e.data.data for e in state.in_edges(ns) if e.dst_conn} | {
         e.src_conn: e.data.data for e in state.out_edges(ns) if e.src_conn
     }
@@ -273,20 +462,24 @@ def nested_bindings(state: SDFGState, ns: nodes.NestedSDFG) -> dict[str, sp.Basi
     outer |= {name: name for name in top.constants}
     counts: Counter = Counter(name for edge in ns.sdfg.all_interstate_edges() for name in edge.data.assignments)
     found: dict[str, sp.Basic] = {}
-    for edge in ns.sdfg.all_interstate_edges():
-        for name, text in edge.data.assignments.items():
-            if counts[name] != 1:
-                continue
-            try:
-                value = symbolic.pystr_to_symbolic(text)
-            except Exception:
-                continue
-            arrays = {str(a.args[0]) for a in value.atoms(symbolic.Subscript)}
-            if arrays <= outer.keys():
-                found[name] = value.replace(
-                    lambda x: isinstance(x, symbolic.Subscript),
-                    lambda x: symbolic.Subscript(sp.Symbol(outer[str(x.args[0])]), *x.args[1:]),
-                )
+    values = [
+        (name, text)
+        for edge in ns.sdfg.all_interstate_edges()
+        for name, text in edge.data.assignments.items()
+        if counts[name] == 1
+    ]
+    values += [(name, value) for name, value in clamp_bindings(ns.sdfg).items()]
+    for name, text in values:
+        try:
+            value = text if isinstance(text, sp.Basic) else symbolic.pystr_to_symbolic(text)
+        except Exception:
+            continue
+        arrays = {str(a.args[0]) for a in value.atoms(symbolic.Subscript)}
+        if arrays <= outer.keys():
+            found[name] = value.replace(
+                lambda x: isinstance(x, symbolic.Subscript),
+                lambda x: symbolic.Subscript(sp.Symbol(outer[str(x.args[0])]), *x.args[1:]),
+            )
     return found
 
 
@@ -350,13 +543,29 @@ def exact_accesses(
             if write
             else state.out_edges_by_connector(scope, "OUT_" + suffix)
         )
-        joins = [(ie.src, ie.src_conn) if write else (ie.dst, ie.dst_conn) for ie in inner]
         if any(ie.data.is_empty() or ie.data.data != e.data.data for ie in inner):
             return None
+        joins = []
+        for ie in inner:
+            node, conn, chain = (ie.src, ie.src_conn, [entry]) if write else (ie.dst, ie.dst_conn, [entry])
+            # Through nested maps down to the nested SDFG (a map per loop of a nest not yet collapsed)
+            while isinstance(node, nodes.MapExit if write else nodes.MapEntry) and conn:
+                deeper = list(
+                    state.in_edges_by_connector(node, "IN_" + conn[len("OUT_") :])
+                    if write
+                    else state.out_edges_by_connector(node, "OUT_" + conn[len("IN_") :])
+                )
+                if len(deeper) != 1 or deeper[0].data.is_empty() or deeper[0].data.data != e.data.data:
+                    return None
+                chain.append(state.entry_node(node) if write else node)
+                node, conn = (deeper[0].src, deeper[0].src_conn) if write else (deeper[0].dst, deeper[0].dst_conn)
+            joins.append((node, conn, chain))
     else:
         return None
+    if entry is None:
+        joins = [(joins[0][0], joins[0][1], [])]
     found: dict[tuple[str, str, str], Access] = {}
-    for ns, conn in joins:
+    for ns, conn, chain in joins:
         if not isinstance(ns, nodes.NestedSDFG):
             return None
         mapped = {s: sp.sympify(v) for s, v in ns.symbol_mapping.items()}
@@ -414,12 +623,30 @@ def exact_accesses(
             if any(x is None for dim in ranges for x in dim):
                 return None
             outer = through_symbol_mapping(subsets.Range(ranges), ns)
-            scope_params = set() if entry is None else set(entry.map.params)
+            scope_params = {p for scope_entry in chain for p in scope_entry.map.params}
             guard = None if block is None else access_guard(block, ns, bindings, assigned, scope_params)
-            access = memlet.Memlet(data=e.data.data, subset=outer, wcr=wcr)
-            if entry is not None:
-                access = propagate_memlet(state, access, entry, False, symbols=symbols)
+            # Propagation gives up on a clamped index, slowly: the hull bounds it directly
+            clamped = any(sp.sympify(b).has(sp.Min, sp.Max) for dim in outer.ndrange() for b in dim[:2])
+            # No volume for a clamped box: its count builds extrema slowly and no caller reads it
+            access = (
+                memlet.Memlet(data=e.data.data, subset=outer, wcr=wcr, volume=1, dynamic=True)
+                if clamped
+                else memlet.Memlet(data=e.data.data, subset=outer, wcr=wcr)
+            )
+            for scope_entry in [] if clamped else reversed(chain):
+                access = propagate_memlet(state, access, scope_entry, False, symbols=symbols)
                 access.wcr = wcr
+            # Propagation gives up on a symbolic slope too: the hull still bounds the access
+            if chain and (clamped or access.subset.num_elements() == outer_desc.total_size):
+                swept = [
+                    (p, as_basic(r[0]), as_basic(r[1]))
+                    for scope_entry in chain
+                    for p, r in zip(scope_entry.map.params, scope_entry.map.range)
+                ]
+                facts = symbols.facts_at(state, entry) if symbols is not None else symbolic.Facts.none()
+                hull = swept_hull(outer, list(reversed(swept)), facts)
+                if hull is not None:
+                    access = memlet.Memlet(data=e.data.data, subset=hull, wcr=wcr, volume=1, dynamic=True)
             found[(str(access.subset), str(wcr), str(guard))] = Access(access, guard, update)
     return list(found.values()) or None
 
@@ -1774,6 +2001,87 @@ def loop_varying_symbols(loop: ControlFlowRegion) -> set[str]:
     return varying
 
 
+def head_assignments(region: LoopRegion) -> dict[str, str]:
+    """What the sole unconditional edge out of ``region``'s start state assigns, less what that state or the loop
+    header reads: every iteration of ``region`` sets these before it uses them."""
+    head = region.start_block
+    edges = region.out_edges(head) if isinstance(head, SDFGState) else []
+    if len(edges) != 1 or not edges[0].data.is_unconditional():
+        return {}
+    header = {str(x) for x in region.loop_condition.get_free_symbols()} | {region.loop_variable}
+    if region.update_statement is not None:
+        header |= {str(x) for x in region.update_statement.get_free_symbols()}
+    return {
+        name: str(value)
+        for name, value in edges[0].data.assignments.items()
+        if name not in header and name not in head.free_symbols
+    }
+
+
+def invariant_heads(loop: LoopRegion) -> dict[str, str]:
+    """The symbols that hold one value wherever ``loop`` uses them, with that value: assigned once in ``loop``, at the
+    head of a loop ``R`` in it (:func:`head_assignments`), read only inside ``R``, to a value that reads no varying
+    symbol, no iterator and no container ``loop`` writes (mg's ``off = offs[up]`` in the innermost of its ``i, j, k``
+    loops). The value is not known before ``loop``: a test of it may not be hoisted."""
+    varying = loop_varying_symbols(loop)
+    counts = Counter(name for e in loop.all_interstate_edges() for name in e.data.assignments)
+    holders: dict[str, tuple[str, LoopRegion]] = {}
+    for region in [loop, *(r for r in loop.all_control_flow_regions() if isinstance(r, LoopRegion))]:
+        for name, value in head_assignments(region).items():
+            if counts[name] == 1:
+                holders[name] = (value, region)
+    if not holders:
+        return {}
+    # Every read outside the holding loop would see a stale value
+    for block in loop.all_control_flow_blocks():
+        outside = [name for name, (unused, region) in holders.items() if not in_region(block, region)]
+        for name in set(outside) & header_reads(block):
+            del holders[name]
+    for edge in loop.all_interstate_edges():
+        for name in [n for n, (unused, region) in holders.items() if not in_region(edge.src, region)]:
+            if name in edge.data.read_symbols():
+                del holders[name]
+    written = set(loop.read_and_write_sets()[1])
+    invariant: dict[str, str] = {}
+    changed = True
+    while changed:
+        changed = False
+        for name, (value, unused) in holders.items():
+            read = set(symbolic.free_symbols_and_functions(value))
+            if name not in invariant and not read & ((varying - invariant.keys()) | written | {loop.loop_variable}):
+                invariant[name] = value
+                changed = True
+    return invariant
+
+
+def iteration_varying_symbols(loop: LoopRegion) -> set[str]:
+    """:func:`loop_varying_symbols` less :func:`invariant_heads`: two iterations see the same value of those, so the
+    dependence tests may compare subsets that name them (only dependence tests use this)."""
+    return loop_varying_symbols(loop) - invariant_heads(loop).keys()
+
+
+def header_reads(block: ControlFlowBlock) -> set[str]:
+    """The symbols ``block`` reads itself: a state's, or a loop's or conditional's header (not its body)."""
+    if isinstance(block, SDFGState):
+        return {str(x) for x in block.free_symbols}
+    codes = []
+    if isinstance(block, LoopRegion):
+        codes = [block.loop_condition, block.init_statement, block.update_statement]
+    elif isinstance(block, ConditionalBlock):
+        codes = [condition for condition, unused in block.branches]
+    return {str(x) for code in codes if code is not None for x in code.get_free_symbols()}
+
+
+def in_region(block: ControlFlowBlock, region: ControlFlowRegion) -> bool:
+    """Whether ``block`` lies inside ``region``, at any depth of its control flow (not through nested SDFGs)."""
+    current = block.parent_graph
+    while current is not None and not isinstance(current, SDFG):
+        if current is region:
+            return True
+        current = current.parent_graph
+    return current is region
+
+
 def _read_write_dims_disjoint(
     read: subsets.Subset, write: subsets.Subset, itersym, step, start, varying: set[str]
 ) -> bool:
@@ -2870,7 +3178,7 @@ class LoopLift:
         closed_forms = self.closed_forms
         closed = frozenset(closed_forms or ())
         # Fixed for the whole loop, so computed once and shared with every dependence test below.
-        varying = loop_varying_symbols(self.loop) - closed
+        varying = iteration_varying_symbols(self.loop) - closed
         self.solver_facts = SolverFacts(self.loop, facts, varying)
         # A loop known parallel since it was marked is mapped whatever its scale: the CPU specialization sequentializes
         # a small map, a loop it never sees.
@@ -3203,6 +3511,9 @@ class LoopLift:
                         if (
                             not _check_range(src_subset, a, itersym, b, step, memo=ranges)
                             and not self.waives(data, permissive)
+                            and data not in self.contract_reads
+                            # The element a write of this iteration stores, which no other iteration's write meets
+                            and not any(src_subset == m.subset and m.wcr is None for m in write_memlets[data])
                             # A non-affine read no write of another iteration reaches (a bitonic stage's comparator pairs)
                             and not all(
                                 _smt_proves_disjoint_boxes(

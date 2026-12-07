@@ -173,7 +173,7 @@ def scope_from_json(obj: dict[str, Any], context: dict[str, Any] | None) -> Scop
 
 def data_fact_to_json(fact: DataFact) -> dict[str, Any]:
     result: dict[str, Any] = {"kind": fact.kind.name}
-    for key, bound in (("lo", fact.lo), ("hi", fact.hi)):
+    for key, bound in (("lo", fact.lo), ("hi", fact.hi), ("width", fact.width)):
         if bound is not None:
             result[key] = symbolic.serialize_symbolic(bound)
     if fact.sentinel is not None:
@@ -184,8 +184,10 @@ def data_fact_to_json(fact: DataFact) -> dict[str, Any]:
 
 
 def data_fact_from_json(obj: dict[str, Any]) -> DataFact:
-    lo, hi = (as_expr(symbolic.deserialize_symbolic(obj[key])) if key in obj else None for key in ("lo", "hi"))
-    return DataFact(DataFactKind[obj["kind"]], lo, hi, obj.get("sentinel"), obj.get("segments"))
+    lo, hi, width = (
+        as_expr(symbolic.deserialize_symbolic(obj[key])) if key in obj else None for key in ("lo", "hi", "width")
+    )
+    return DataFact(DataFactKind[obj["kind"]], lo, hi, obj.get("sentinel"), obj.get("segments"), width)
 
 
 def inconsistent(name: str, declared: SymbolInfo, added: SymbolInfo) -> InconsistentAssumptionsError:

@@ -4,6 +4,7 @@
 import ast
 import copy
 from collections.abc import Sequence
+from typing import Any
 
 import sympy
 
@@ -14,7 +15,7 @@ from dace.ordered import OrderedSet
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_state
-from dace.sdfg.state import LoopRegion, SymbolResolver, is_written
+from dace.sdfg.state import LoopRegion, SymbolResolver, is_written, numeric_expression
 from dace.transformation import transformation
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 
@@ -95,17 +96,25 @@ def _index_syms_across_nesting(sdfg: SDFG, names: set) -> set:
 
 
 def outer_maps_vary_index(
-    sdfg: SDFG, write_subset, data_name: str, outer_params: set, inner_params: Sequence[str] = ()
+    sdfg: SDFG,
+    write_subset,
+    data_name: str,
+    outer_params: set,
+    inner_params: Sequence[str] = (),
+    ranges: Sequence[tuple[str, Any, Any]] | None = None,
 ) -> bool:
     """Whether every map parameter of ``outer_params``, outside ``sdfg``, varies the index of a write to
     ``data_name``, one to one wherever ``write_subset`` names it: ``int_floor(i, 1000)`` names ``i`` and repeats.
     One to one jointly with what varies inside one outer iteration (``inner_params``, the maps around the write in
     ``sdfg``, and ``sdfg``'s loops and assigned symbols): ``s[i + j]`` over an outer ``i`` and an inner ``j`` names
-    ``i``, yet iterations ``i`` and ``i + 1`` both write ``s[i + 1]``."""
+    ``i``, yet iterations ``i`` and ``i + 1`` both write ``s[i + 1]``. ``ranges`` are the ranges of every map around
+    the write, innermost first, when the caller knows them (:func:`owns_segment`)."""
     names = {str(s) for s in write_subset.free_symbols}
     index_syms = _index_syms_across_nesting(sdfg, names) | boundary_write_index_syms(sdfg, data_name)
     if any(str(it) not in index_syms for it in outer_params):
-        return index_loaded_injectively(sdfg, write_subset, outer_params)
+        return index_loaded_injectively(sdfg, write_subset, outer_params) or (
+            ranges is not None and owns_segment(sdfg, write_subset, {str(p) for p in outer_params}, ranges)
+        )
     params = {str(it) for it in outer_params}
     varying = [name for name in names if params & _index_syms_across_nesting(sdfg, {name})]
     inside = OrderedSet(inner_params)
@@ -153,6 +162,117 @@ def index_loaded_injectively(sdfg: SDFG, write_subset, outer_params: set) -> boo
         if injective_entries(sdfg, edge.src, array) or loaded_from_injective_point(sdfg, array, params):
             return True
     return False
+
+
+def owns_segment(sdfg: SDFG, write_subset, params: set[str], ranges: Sequence[tuple[str, Any, Any]]) -> bool:
+    """Whether a dimension of ``write_subset`` is ``s + r`` with ``s`` loaded once per call, on an unconditional edge
+    of ``sdfg``'s top level, from ``T[e]``: ``T`` is not written and its segments of width ``W`` are disjoint (a
+    ``DISJOINT_SEGMENTS`` fact over all of ``T``), ``e`` is one to one in the parameters of ``params`` it names, ``r``
+    one to one in the others, and ``0 <= r < W`` over ``ranges``. Two iterations then write distinct elements: in
+    distinct segments, or at distinct offsets of one (lavaMD's ``fv[box_offsets[l] + j] += v``, ``j < ppb``)."""
+    # Avoid an import loop: the vectorization package imports this module, and the facts reach the canonicalization.
+    from dace.transformation.passes.analysis import array_facts
+    from dace.transformation.passes.vectorization.utils.injectivity import write_subset_is_injective
+
+    for begin, end, unused in write_subset.ndrange():
+        if begin != end:
+            continue
+        expr = symbolic.pystr_to_symbolic(str(begin))
+        for start in sorted(expr.free_symbols, key=str):
+            found = segment_start(sdfg, str(start))
+            if found is None:
+                continue
+            owner, block, array, index = found
+            desc = owner.arrays[array]
+            rest = symbolic.simplify(expr - start)
+            if start in rest.free_symbols:
+                continue
+            by_index = [str(n) for n in index.free_symbols if params & _index_syms_across_nesting(sdfg, {str(n)})]
+            others = params - _index_syms_across_nesting(sdfg, set(by_index))
+            by_rest = [str(n) for n in rest.free_symbols if others & _index_syms_across_nesting(sdfg, {str(n)})]
+            if not others <= _index_syms_across_nesting(sdfg, set(by_rest)):
+                continue
+            if by_index and not write_subset_is_injective(subsets.Range([(index, index, 1)]), by_index):
+                continue
+            if by_rest and not write_subset_is_injective(subsets.Range([(rest, rest, 1)]), by_rest):
+                continue
+            low, high = array_facts.extreme(rest, ranges, False), array_facts.extreme(rest, ranges, True)
+            if low is None or high is None:
+                continue
+            facts = SymbolResolver().facts_at(block)
+            for fact in array_facts.facts_at(owner, block, [array]):
+                if fact.kind is not array_facts.FactKind.DISJOINT_SEGMENTS or fact.width is None:
+                    continue
+                relations = [
+                    (symbolic.RelationKind.EQ, fact.lo, 0),
+                    (symbolic.RelationKind.EQ, fact.hi, desc.shape[0] - 1),
+                    (symbolic.RelationKind.LE, 0, low),
+                    (symbolic.RelationKind.LT, high, fact.width),
+                ]
+                if all(
+                    symbolic.holds(symbolic.Relation(kind, *map(symbolic.pystr_to_symbolic, (lhs, rhs))), facts)
+                    for kind, lhs, rhs in relations
+                ):
+                    return True
+    return False
+
+
+def segment_start(sdfg: SDFG, name: str) -> tuple[SDFG, Any, str, Any] | None:
+    """``(owner, block, T, e)`` when symbol ``name`` of ``sdfg``, or the symbol it is passed down from, is assigned
+    once, on an unconditional top-level edge of its SDFG, the load ``T[e]`` of a one-dimensional container nothing
+    writes: ``T`` of ``owner`` read where ``block`` runs, or the caller's ``T[e]`` that connector binds alone."""
+    owner = sdfg
+    while True:
+        assigned = [(e, e.data.assignments[name]) for e in owner.all_interstate_edges() if name in e.data.assignments]
+        if assigned:
+            break
+        node = owner.parent_nsdfg_node
+        outer = numeric_expression(node.symbol_mapping.get(name)) if node is not None else None
+        if outer is None or not outer.is_Symbol:
+            return None
+        owner, name = owner.parent_sdfg, str(outer)
+    if len(assigned) != 1 or assigned[0][0] not in owner.edges() or not assigned[0][0].data.is_unconditional():
+        return None
+    load = symbolic.pystr_to_symbolic(assigned[0][1])
+    if not isinstance(load, symbolic.Subscript) or len(load.args) != 2:
+        return None
+    array, index = str(load.args[0]), load.args[1]
+    desc = owner.arrays.get(array)
+    if desc is None or len(desc.shape) != 1:
+        return None
+    node, state = owner.parent_nsdfg_node, owner.parent
+    edges = [] if node is None or desc.transient else [e for e in state.in_edges(node) if e.dst_conn == array]
+    if len(edges) == 1 and edges[0].data.data is not None and edges[0].data.subset.num_elements() == 1:
+        # The connector binds one element of the caller's container, which the facts there describe while the
+        # caller's state does not write it
+        outer = edges[0].data.data
+        if len(state.sdfg.arrays[outer].shape) != 1 or any(
+            dn.data == outer and is_written(state, dn) for dn in state.data_nodes()
+        ):
+            return None
+        return state.sdfg, state, outer, edges[0].data.subset[0][0]
+    if not read_only_outward(owner, array):
+        return None
+    return owner, assigned[0][0].src, array, index
+
+
+def enclosing_map_ranges(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> list[tuple[str, Any, Any]]:
+    """``(parameter, lo, hi)`` of every map around ``node``, innermost first: in ``state``, then around ``sdfg``."""
+    scope = state.scope_dict()
+    entries = []
+    entry = scope.get(node)
+    while entry is not None:
+        entries.append(entry)
+        entry = scope.get(entry)
+    entries += [e for e in get_parent_map_and_loop_scopes(sdfg, node, state) if isinstance(e, nodes.MapEntry)]
+    seen: set[int] = set()
+    ranges = []
+    for entry in entries:
+        if id(entry) in seen:
+            continue
+        seen.add(id(entry))
+        ranges += [(str(p), lo, hi) for p, (lo, hi, unused) in zip(entry.map.params, entry.map.range)]
+    return ranges
 
 
 def injective_entries(sdfg: SDFG, block, name: str) -> bool:
@@ -1288,7 +1408,8 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
                 if isinstance(scope, nodes.MapEntry):
                     outer_map_params |= set(scope.map.params)
             outer_map_params -= set(params)
-            if not outer_maps_vary_index(sdfg, sub, self.output.data, outer_map_params, params):
+            ranges = enclosing_map_ranges(sdfg, graph, self.tasklet)
+            if not outer_maps_vary_index(sdfg, sub, self.output.data, outer_map_params, params, ranges):
                 return False
         # The tasklet must already READ BACK the destination element (same data, same subset), so
         # ``__out`` already equals ``dest <op> incoming`` and dropping the WCR keeps the accumulate.
@@ -1466,7 +1587,8 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
             # (``_loop_it_1`` -> body ``_loop_it_2``) is still recognised as varying the write
             # (an injective per-element in-place RMW like s212 ``b[i] += a[i+1]*d[i]``), not a
             # cross-iteration reduction that must keep its WCR.
-            if not outer_maps_vary_index(sdfg, edge.data.subset, edge.data.data, outer_map_params, params):
+            ranges = enclosing_map_ranges(sdfg, graph, edge.src)
+            if not outer_maps_vary_index(sdfg, edge.data.subset, edge.data.data, outer_map_params, params, ranges):
                 return False
 
         return True

@@ -164,6 +164,10 @@ from dace.transformation.passes.minimize_stride_permutation import MinimizeStrid
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
+from dace.transformation.passes.parallelization.contracts.disjoint_segments import (
+    GuardDisjointFootprints,
+    GuardDisjointSegments,
+)
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.contracts.keyed_scatter import KeyedScatterSchedule
 from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
@@ -951,6 +955,8 @@ def derive_parallelism(
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
     if guards:
         s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards, lift_reductions=lift))]
+        # A loop that updates one segment of a container per iteration, on a check that the segments are disjoint
+        s += [(label, GuardDisjointSegments())]
     # Declared sorted or colored keys schedule an accumulating scatter without atomics, checked when guards are on
     s += [(label, KeyedScatterSchedule(check=guards and not assume_parallel_guards))]
     # Accumulators become reduction loops, then derive again.
@@ -992,6 +998,8 @@ def derive_parallelism(
     # The third guarded derivation: a loop over the segments of a pointer array is lifted behind the entry guard that
     # checks the data facts its segment confinement rests on (nfa_frontier's components).
     if guards:
+        # A nest that reads one part of a container and writes another, on an O(1) check that the parts are apart
+        s += [(label, GuardDisjointFootprints())]
         s += [(label, _ThenIfChanged([(SegmentConfinedLoops(), True)], symbol_phase()))]
     # A level-scheduled row loop (sparse triangular solve) lifts on a declared level schedule, else behind the entry
     # guard that checks it (the pass reads config ``guards`` itself).
