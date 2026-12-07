@@ -241,18 +241,19 @@ def capacity(extent: Any, facts: symbolic.Facts, known: dict[Any, int | None]) -
     return result
 
 
-def set_capacities(sdfg: SDFG, assigned: set[str]) -> int:
-    """Give every per-iteration transient of ``sdfg`` its capacity, or none of them: one left over stays on the host."""
-    sized = {
+def sized_arrays(sdfg: SDFG, assigned: set[str]) -> dict[str, dt.Array]:
+    """The transients of ``sdfg`` whose extent names a symbol of ``assigned``: sized per iteration."""
+    return {
         name: desc
         for name, desc in sdfg.arrays.items()
         if isinstance(desc, dt.Array) and desc.transient and {str(s) for s in desc.free_symbols} & assigned
     }
-    if not sized:
-        return 0
+
+
+def local_relations(sdfg: SDFG, assigned: set[str], nonempty: set[str]) -> tuple[list[symbolic.Relation], set[str]]:
+    """What the accesses and single assignments of ``sdfg`` alone imply, and the names it assigns once per path."""
     ranges, values, single = one_value_per_path(sdfg)
-    nonempty = {str(parsed(extent)) for desc in sized.values() for extent in desc.shape}
-    nonempty |= {str(value) for name, value in values.items() if name in nonempty}
+    nonempty = nonempty | {str(value) for name, value in values.items() if name in nonempty}
     relations = guaranteed_relations(sdfg, ranges, nonempty, assigned)
     for name, value in values.items():
         target = symbolic.symbol(name)
@@ -260,6 +261,49 @@ def set_capacities(sdfg: SDFG, assigned: set[str]) -> int:
             symbolic.Relation(symbolic.RelationKind.LE, target, value),
             symbolic.Relation(symbolic.RelationKind.LE, value, target),
         ]
+    return relations, single
+
+
+def ancestry(sdfg: SDFG) -> list[SDFG]:
+    """``sdfg`` and the SDFGs around it, innermost first."""
+    chain = [sdfg]
+    while chain[-1].parent_sdfg is not None:
+        chain.append(chain[-1].parent_sdfg)
+    return chain
+
+
+def same_meaning(sdfg: SDFG, other: SDFG, names: set[str], assigned_of: dict[SDFG, set[str]]) -> bool:
+    """Whether ``names`` are the same values in ``sdfg`` and ``other``, one nested in the other: each nest between
+    them maps every name to itself and assigns none of them."""
+    up, down = ancestry(sdfg), ancestry(other)
+    if other in up:
+        hops = up[: up.index(other)]
+    elif sdfg in down:
+        hops = down[: down.index(sdfg)]
+    else:
+        return False
+    return all(
+        str(hop.parent_nsdfg_node.symbol_mapping.get(name)) == name and name not in assigned_of[hop]
+        for hop in hops
+        for name in names
+    )
+
+
+def set_capacities(
+    sdfg: SDFG,
+    assigned: set[str],
+    sized: dict[str, dt.Array],
+    pool: dict[SDFG, tuple[list[symbolic.Relation], set[str]]],
+    assigned_of: dict[SDFG, set[str]],
+) -> int:
+    """Give every per-iteration transient of ``sized`` the capacity the facts show, when it has one. The facts are
+    those of ``sdfg`` and of the SDFGs around and inside it (``pool``): a copy in a nest of ``pol[0:n, rel[i] + 2]``
+    bounds the ``span`` its parent sizes ``rel`` by."""
+    relations, single = pool[sdfg]
+    relations = list(relations)
+    for other, (others, _) in pool.items():
+        if other is not sdfg:
+            relations += [r for r in others if same_meaning(sdfg, other, symbolic.relation_names(r), assigned_of)]
     relations = [
         relation
         for relation in dict.fromkeys(relations)
@@ -269,16 +313,18 @@ def set_capacities(sdfg: SDFG, assigned: set[str]) -> int:
     facts = symbolic.Facts(relations, integers)
     known: dict[Any, int | None] = {}
     sizes = {name: [capacity(extent, facts, known) for extent in desc.shape] for name, desc in sized.items()}
-    owned = {n: e for n, e in sizes.items() if not isinstance(sized[n], dt.View)}
-    if any(None in extents or prod(extents) > THREAD_CAPACITY for extents in owned.values()):
-        return 0
+    # An array with no capacity keeps its extent: ``MoveArrayOutOfKernel`` folds the bound of its symbols before the
+    # launch
+    resized = 0
     for name, extents in sizes.items():
-        if None in extents:
+        owned = not isinstance(sized[name], dt.View)
+        if None in extents or (owned and prod(extents) > THREAD_CAPACITY):
             continue
         sized[name].total_size = prod(extents)
-        if not isinstance(sized[name], dt.View):
+        if owned:
             sized[name].lifetime = dtypes.AllocationLifetime.SDFG
-    return len(sizes)
+        resized += 1
+    return resized
 
 
 def extent_upper_bound(extent: Any, assigned: set[str], nonnegative: set[str]) -> Any | None:
@@ -530,6 +576,12 @@ class BoundDataDependentExtents(ppl.Pass):
                             owner.add_symbol(symbol, owner.parent_sdfg.symbols[symbol])
                             owner.parent_nsdfg_node.symbol_mapping[symbol] = symbol
                 resized += 1
-            if nested.parent_nsdfg_node is not None:
-                resized += set_capacities(nested, assigned)
+        nests = [nested for nested in sdfg.all_sdfgs_recursive() if nested.parent_nsdfg_node is not None]
+        assigned_of = {nested: interstate_bound_names(nested) for nested in nests}
+        sized_of = {nested: sized_arrays(nested, assigned_of[nested]) for nested in nests}
+        nonempty = {str(parsed(extent)) for sized in sized_of.values() for desc in sized.values() for extent in desc.shape}
+        pool = {nested: local_relations(nested, assigned_of[nested], nonempty) for nested in nests}
+        for nested in nests:
+            if sized_of[nested]:
+                resized += set_capacities(nested, assigned_of[nested], sized_of[nested], pool, assigned_of)
         return resized or None

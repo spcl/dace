@@ -417,7 +417,7 @@ def assigns_symbol(sdfg: SDFG, name: str) -> bool:
 @dataclass(slots=True)
 class ExtentBound:
     """A host symbol bounding an extent symbol assigned inside the kernel: ``max(0, container[index])`` over the
-    kernel's iterations, ``container`` and ``index`` in the kernel SDFG's names. ``index`` reads the containers in
+    kernel's iterations (the minimum, when ``lower``), ``container`` and ``index`` in the kernel SDFG's names. ``index`` reads the containers in
     ``reads`` (``row_bin[rows[b]]``) through their connectors, :func:`read_connector`."""
 
     symbol: str
@@ -428,6 +428,8 @@ class ExtentBound:
     on_device: bool
     reads: list[str]
     folded: bool = False
+    #: The bound is the minimum, for an extent that shrinks as the symbol grows.
+    lower: bool = False
 
 
 def read_connector(container: str) -> str:
@@ -523,6 +525,20 @@ def inline_kernel_reads(
     return text, reads
 
 
+def slope_sign(extent: symbolic.SymbolicType, symbol: sympy.Symbol, facts: symbolic.Facts) -> int | None:
+    """``1`` if ``extent`` never shrinks as ``symbol`` grows, ``-1`` if it never grows, ``0`` if it does not name it,
+    ``None`` if neither is provable. A ``Max``, ``Min`` or sum takes the sign its terms share."""
+    if symbol not in extent.free_symbols:
+        return 0
+    if isinstance(extent, (sympy.Max, sympy.Min, sympy.Add)):
+        signs = {slope_sign(term, symbol, facts) for term in extent.args} - {0}
+        return signs.pop() if len(signs) == 1 else None
+    slope = sympy.diff(extent, symbol)
+    if symbolic.provably_nonnegative(slope, facts):
+        return 1
+    return -1 if symbolic.provably_nonnegative(-slope, facts) else None
+
+
 def extent_bounds(desc: dt.Array, hierarchy: list[SDFG], kernel: Scope) -> list[ExtentBound] | None:
     """A host bound for every shape symbol of ``desc`` the kernel assigns, or ``None`` if one has none: each must be
     assigned one integer element read of data the kernel's SDFG holds in device memory or in memory the host code
@@ -537,13 +553,13 @@ def extent_bounds(desc: dt.Array, hierarchy: list[SDFG], kernel: Scope) -> list[
     for sym in sorted({str(s) for d in desc.shape for s in symbolic.pystr_to_symbolic(d).free_symbols}):
         if not any(assigns_symbol(sdfg, sym) for sdfg in hierarchy[:-1]):
             continue
-        # The maximum of ``sym`` bounds only an extent that grows with it
-        for extent in map(symbolic.pystr_to_symbolic, desc.shape):
-            if any(
-                str(s) == sym and not symbolic.provably_nonnegative(sympy.diff(extent, s), facts)
-                for s in extent.free_symbols
-            ):
-                return None
+        # The maximum of ``sym`` bounds an extent that grows with it, the minimum one that shrinks
+        signs = {
+            slope_sign(extent, symbolic.symbol(sym), facts) for extent in map(symbolic.pystr_to_symbolic, desc.shape)
+        } - {0}
+        if len(signs) != 1 or None in signs:
+            return None
+        lower = signs.pop() < 0
         read = kernel_assigned_read(hierarchy, sym)
         located = read and read_in_kernel_sdfg(hierarchy, *read)
         inlined = located and inline_kernel_reads(hierarchy, located[1])
@@ -562,21 +578,24 @@ def extent_bounds(desc: dt.Array, hierarchy: list[SDFG], kernel: Scope) -> list[
         in_kernel = state.scope_subgraph(entry).data_nodes()
         if any(state.in_degree(n) > 0 and n.data in (container, *reads) for n in in_kernel):
             return None
-        bound = f"{sym}_max"
+        bound = f"{sym}_{'min' if lower else 'max'}"
         into_kernel = state.parent_graph.in_edges(state)
         if any(bound in e.data.assignments for e in into_kernel) and not any(b.bound == bound for b in result):
             # Already folded for an array this kernel lifted before
-            result.append(ExtentBound(sym, bound, container, index, ctype, on_device, list(reads), folded=True))
+            result.append(
+                ExtentBound(sym, bound, container, index, ctype, on_device, list(reads), folded=True, lower=lower)
+            )
             continue
         bound = utils.find_new_name(bound, taken)
         taken.add(bound)
-        result.append(ExtentBound(sym, bound, container, index, ctype, on_device, list(reads)))
+        result.append(ExtentBound(sym, bound, container, index, ctype, on_device, list(reads), lower=lower))
     return result
 
 
 def compute_bound(extent: ExtentBound, kernel: Scope) -> None:
     """Assign ``extent.bound`` before the kernel's state: the maximum, and at least 0, of the element read over the
-    kernel's iterations, folded where the data lives (a device map for device data)."""
+    kernel's iterations (the minimum, and at most the type's largest value, when ``extent.lower``), folded where the
+    data lives (a device map for device data)."""
     entry, kernel_state = kernel
     sdfg = kernel_state.sdfg
     storage = dtypes.StorageType.GPU_Global if extent.on_device else dtypes.StorageType.CPU_Heap
@@ -592,7 +611,7 @@ def compute_bound(extent: ExtentBound, kernel: Scope) -> None:
         f"seed_{extent.bound}",
         {"__s": "0:1"},
         {},
-        "o = 0",
+        f"o = {np.iinfo(extent.dtype.type).max if extent.lower else 0}",
         {"o": Memlet(f"{fold}[0]")},
         schedule=schedule,
         external_edges=True,
@@ -613,7 +632,7 @@ def compute_bound(extent: ExtentBound, kernel: Scope) -> None:
         params,
         inputs,
         code,
-        {"o": Memlet(f"{fold}[0]", wcr="lambda a, b: max(a, b)")},
+        {"o": Memlet(f"{fold}[0]", wcr=f"lambda a, b: {'min' if extent.lower else 'max'}(a, b)")},
         schedule=schedule,
         external_edges=True,
     )
