@@ -16,6 +16,9 @@
 #if __has_include(<unistd.h>)
 #include <unistd.h>
 #endif
+#if __has_include(<sys/resource.h>)
+#include <sys/resource.h>
+#endif
 
 #include "reduction.h"
 
@@ -61,17 +64,24 @@ constexpr int64_t kCutSearch = 4096;
 // Most iterations of a chunk the sample ahead of the pre-pass visits.
 constexpr int64_t kSampleIterations = 1024;
 
-// Whether an order of ``n`` iterations fits in the memory the system has free (true where it cannot tell): its keys
-// and the permutation a sort adds take ``2 n`` int64, held to half the free memory to leave the node room.
+// Whether an order of ``n`` iterations fits in the memory this process may still take (true where it cannot tell):
+// the memory the system has free, and at most the ``RLIMIT_DATA`` soft limit (a harness's heap cap, which ``new``
+// meets as ``std::bad_alloc``). Its keys and the permutation a sort adds take ``2 n`` int64, held to half of it.
 inline bool fits_in_memory(int64_t n) {
+  int64_t bytes = std::numeric_limits<int64_t>::max();
 #if defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
   const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
   if (pages > 0 && page > 0) {
-    return n / page < pages / int64_t(4 * sizeof(int64_t));
+    bytes = int64_t(pages) * page;
   }
 #endif
-  (void)n;
-  return true;
+#if defined(RLIMIT_DATA)
+  rlimit data;
+  if (getrlimit(RLIMIT_DATA, &data) == 0 && data.rlim_cur != RLIM_INFINITY) {
+    bytes = std::min<int64_t>(bytes, int64_t(data.rlim_cur));
+  }
+#endif
+  return n < bytes / int64_t(4 * sizeof(int64_t));
 }
 
 // The stride at which a chunk of ``n`` iterations is sampled.

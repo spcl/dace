@@ -893,6 +893,44 @@ int main() {
     assert run.stdout.strip() == "2"
 
 
+def test_an_order_past_the_data_limit_updates_atomically():
+    """Reproducer (dbcsr at L under the bench's 120 GiB RLIMIT_DATA: 10^10 keys fit the free memory, not the cap):
+    ``new`` threw ``std::bad_alloc`` and the kernel aborted. The keys now also fit the soft data limit, or are skipped."""
+    import subprocess
+    import tempfile
+
+    include = os.path.join(os.path.dirname(dace.__file__), "runtime", "include", "dace")
+    source = """
+#include <cstdio>
+#include <sys/resource.h>
+#include "range_private.h"
+int main() {
+  rlimit data;
+  getrlimit(RLIMIT_DATA, &data);
+  data.rlim_cur = rlim_t(48) << 20;
+  setrlimit(RLIMIT_DATA, &data);
+  dace::range_private::Order order(2, int64_t(1) << 23, 1);
+  int skipped = 0;
+  const bool atomic[1] = {true};
+  const int64_t rows[1] = {int64_t(1) << 40};
+#pragma omp parallel num_threads(2) reduction(+ : skipped)
+  {
+    const int64_t lo[1] = {1}, hi[1] = {0}, updates[1] = {0};
+    skipped += order.sampled_atomic(omp_get_thread_num(), 2, lo, hi, updates, 1, atomic, rows);
+  }
+  std::printf("%d\\n", skipped);
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        cpp, exe = os.path.join(tmp, "order.cpp"), os.path.join(tmp, "order")
+        with open(cpp, "w") as f:
+            f.write("#include <omp.h>\n" + source)
+        subprocess.run(["g++", "-std=c++20", "-fopenmp", "-I", include, cpp, "-o", exe], check=True)
+        run = subprocess.run([exe], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() == "2"
+
+
 def test_an_array_with_fewer_rows_than_a_chunk_updates_skips_the_pre_pass():
     """Reproducer (histogram_equalization, azimint_naive: 4096 or 1000 rows, 10^7 updates): the pre-pass recomputed
     every index only to learn that each thread writes nearly all rows. A team whose samples show no more rows than
@@ -1006,5 +1044,6 @@ if __name__ == "__main__":
     test_a_cached_order_restarts_when_nested_execution_serializes_the_team()
     test_an_index_the_loop_rewrites_is_inspected_every_execution()
     test_an_order_too_large_for_the_memory_updates_atomically()
+    test_an_order_past_the_data_limit_updates_atomically()
     test_an_array_with_fewer_rows_than_a_chunk_updates_skips_the_pre_pass()
     test_an_index_a_sequential_loop_computes_per_iteration_is_range_privatized()
