@@ -10,6 +10,7 @@ import numpy as np
 
 import dace
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.interstate import loop_to_map
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 T = dace.symbol("T")
@@ -136,7 +137,25 @@ def test_the_gpu_form_maps_the_prolongation_whole():
     assert [r for r in fallback.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
 
 
+# Reproducer: integration-1207, cloudsc: clamp_bindings subtracted a flag's relation (symbol - StrictGreaterThan)
+def test_a_branch_on_a_flag_is_no_clamp():
+    sdfg = dace.SDFG("flag_branch")
+    sdfg.add_symbol("a", dace.int64)
+    sdfg.add_symbol("b", dace.int64)
+    start = sdfg.add_state("start", is_start_block=True)
+    branch = ConditionalBlock("on_flag")
+    body = ControlFlowRegion("set_flag")
+    first = body.add_state("first", is_start_block=True)
+    body.add_edge(first, body.add_state("second"), dace.InterstateEdge(assignments={"s": "1"}))
+    branch.add_branch(dace.properties.CodeBlock("s < 1"), body)
+    sdfg.add_node(branch)
+    sdfg.add_edge(start, branch, dace.InterstateEdge(assignments={"s": "a > b"}))
+    sdfg.add_edge(branch, sdfg.add_state("end"), dace.InterstateEdge())
+    assert loop_to_map.clamp_bindings(sdfg) == {}
+
+
 if __name__ == "__main__":
     test_a_prolongation_of_a_packed_hierarchy_maps_behind_one_separation_check()
     test_overlapping_levels_take_the_original_nest()
     test_the_gpu_form_maps_the_prolongation_whole()
+    test_a_branch_on_a_flag_is_no_clamp()
