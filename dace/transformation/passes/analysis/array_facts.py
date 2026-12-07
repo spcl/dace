@@ -8,7 +8,8 @@ A fact is a property of an array's contents at one program point:
 * ``NONDECREASING``: ``A[x] <= A[y]`` for ``lo <= x <= y <= hi`` (a prefix sum, CSR row pointers);
 * ``NONNEGATIVE``: every entry is ``>= 0``;
 * ``BOUNDED``: every entry lies in ``[lo, hi]`` (an index array every store into which is in range);
-* ``ROW_INJECTIVE``: the entries of each row along the last axis are pairwise distinct (declared only).
+* ``ROW_INJECTIVE``: the entries of each row along the last axis are pairwise distinct (declared only);
+* ``COLUMN_INJECTIVE``: the entries of each column along the first axis are pairwise distinct (declared or checked).
 
 Facts are derived from the producer blocks preceding the reading loop (:func:`facts_at`), and enter the
 consumer's conflict query as axioms instantiated over the array reads the query contains
@@ -1234,7 +1235,7 @@ def runs_at_most_once(loop: LoopRegion, bounds: tuple[Any, Any, Any]) -> bool:
 
 
 def conflict_free_under_facts(
-    sdfg: SDFG, loop: LoopRegion, name: str, accumulating: bool = False
+    sdfg: SDFG, loop: LoopRegion, name: str, accumulating: bool = False, assumed: tuple[ArrayFact, ...] = ()
 ) -> list[ArrayFact] | None:
     """The facts under which the solver proves that no two iterations of ``loop`` store into one element of
     ``name``, whose reads of other iterations' stores the solver also excludes (:func:`read_bounds`); ``None`` if there are
@@ -1246,7 +1247,7 @@ def conflict_free_under_facts(
     read gets the facts known of it on entry to ``loop`` (:func:`facts_at`). Every read of ``name``
     is shown clear of the stores of the other iterations in the same way. With ``accumulating``, the read-modify-writes
     of ``name`` are reductions (a WCR the caller will make): they may meet one another, and the reads they make of
-    their own element are no reads.
+    their own element are no reads. ``assumed`` are facts a runtime check establishes before ``loop``.
     """
     if not smt_dependence.has_z3():
         return None
@@ -1279,7 +1280,7 @@ def conflict_free_under_facts(
         return None
     # A table of compile-time constants (``FoldConstantTables``) is read as it is, not as an array with facts
     tables = {n: table for n in sorted(arrays) if (table := constant_table(sdfg, n)) is not None}
-    facts = facts_at(sdfg, loop, sorted(arrays - tables.keys()))
+    facts = facts_at(sdfg, loop, sorted(arrays - tables.keys())) + list(assumed)
     start, end, step = bounds
     # Reductions of one operator combine in any order: only a plain store, or another operator, must stay clear of one
     if len({w for w in reductions if w is not None}) > 1:
@@ -1322,6 +1323,9 @@ def fact_axioms(facts: list[ArrayFact], arrays: dict[str, Any], terms: list[Any]
         lo, hi = bound
         if fact.kind is FactKind.ROW_INJECTIVE:
             axioms += row_injective_axioms(fact.array, terms)
+            continue
+        if fact.kind is FactKind.COLUMN_INJECTIVE:
+            axioms += column_injective_axioms(fact.array, terms)
             continue
         if fact.kind is FactKind.SEGMENT_INJECTIVE:
             if fact.segments not in reads:
@@ -1370,6 +1374,24 @@ def row_injective_axioms(name: str, terms: list[Any]) -> list:
     pairs = list(reads.values())
     return [
         z.Implies(z.And(a.arg(0).arg(1) == b.arg(0).arg(1), a.arg(1) != b.arg(1)), a != b)
+        for x, a in enumerate(pairs)
+        for b in pairs[x + 1 :]
+    ]
+
+
+def column_injective_axioms(name: str, terms: list[Any]) -> list:
+    """``A[x][c] != A[y][c]`` for ``x != y``, over every pair of two-dimensional reads ``A[x][c]`` in ``terms``."""
+    z = required(z3)
+    reads: dict[str, Any] = {}
+    pending = list(terms)
+    while pending:
+        term = pending.pop()
+        pending += term.children()
+        if z.is_select(term) and z.is_select(term.arg(0)) and str(term.arg(0).arg(0)) == name:
+            reads.setdefault(term.sexpr(), term)
+    pairs = list(reads.values())
+    return [
+        z.Implies(z.And(a.arg(1) == b.arg(1), a.arg(0).arg(1) != b.arg(0).arg(1)), a != b)
         for x, a in enumerate(pairs)
         for b in pairs[x + 1 :]
     ]

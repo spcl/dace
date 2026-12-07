@@ -82,6 +82,26 @@ def _collect_nested_lane_accesses(body: SDFGState, nsdfg: nodes.NestedSDFG, read
                 bucket.append((name, sbs.Range(rewritten)))
 
 
+def scatters_off_lane(body: SDFGState, nsdfg: nodes.NestedSDFG, mparams: set[str]) -> bool:
+    """Whether ``nsdfg`` stores into a container of ``body`` without WCR at a position that names symbols but no map
+    parameter (``fx[nodelist[e, c]]`` through a symbol it loads): the lanes then write apart only by a property of the
+    index data for one loop iteration, which the interchange no longer keeps apart."""
+    written = {e.src_conn for e in body.out_edges(nsdfg) if e.src_conn and e.data.data is not None}
+    mapping = {k: symbolic.free_symbol_names([v]) for k, v in nsdfg.symbol_mapping.items()}
+    for state in nsdfg.sdfg.states():
+        for node in state.data_nodes():
+            if node.data not in written:
+                continue
+            for edge in state.in_edges(node):
+                sub = None if edge.data.data is None else edge.data.get_dst_subset(edge, state)
+                if sub is None or edge.data.wcr is not None:
+                    continue
+                names = {o for n in map(str, sub.free_symbols) for o in mapping.get(n, {n: None})}
+                if names and not names & mparams:
+                    return True
+    return False
+
+
 def _differs_on_map_axis(read: sbs.Subset, write: sbs.Subset, mparams: set[str]) -> bool:
     """True if ``read`` and ``write`` address a different position on some dimension indexed by
     a map parameter.
@@ -1037,6 +1057,8 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
                     lane_writes.append((dst.data, sub))
         for node in subgraph.nodes():
             if isinstance(node, nodes.NestedSDFG):
+                if scatters_off_lane(body, node, mparams):
+                    return False
                 _collect_nested_lane_accesses(body, node, lane_reads, lane_writes)
         for wdata, wsub in lane_writes:
             for rdata, rsub in lane_reads:

@@ -75,6 +75,9 @@ class DataFactKind(enum.Enum):
     #: Of a container of any rank: the entries are pairwise distinct within each row along the last axis
     #: (``A[r, x] != A[r, y]`` for ``x != y``); two rows may share values (per-k-point G-to-grid maps).
     ROW_INJECTIVE = enum.auto()
+    #: Of a two-dimensional container: the entries are pairwise distinct within each column along the first axis
+    #: (``A[x, c] != A[y, c]`` for ``x != y``); two columns may share values (LULESH's per-corner node lists).
+    COLUMN_INJECTIVE = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -110,6 +113,8 @@ class DataFact(NamedTuple):
             return f"{array} injective within each segment of {self.segments}"
         if self.kind is DataFactKind.ROW_INJECTIVE:
             return f"{array} injective within each row"
+        if self.kind is DataFactKind.COLUMN_INJECTIVE:
+            return f"{array} injective within each column"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         return f"{array} nonnegative"

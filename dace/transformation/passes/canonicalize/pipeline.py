@@ -164,6 +164,7 @@ from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
+from dace.transformation.passes.parallelization.contracts.injective_columns import InjectiveColumnScatters
 from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
 from dace.transformation.passes.parallelization.parallelize import Parallelize
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
@@ -947,6 +948,9 @@ def derive_parallelism(
     s += [(label, PromoteNestedScalars()), (label, PropagateAndPrune())]
     # The guard ablation (config ``guards`` off) drops the three passes that version a loop behind an entry guard
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
+    # A scatter through per-column injective index tables: the short corner loop goes outside, each corner's element
+    # loop maps without atomics (declared ``COLUMN_INJECTIVE``, or behind a check that the columns increase)
+    s += [(label, InjectiveColumnScatters(guards=guards))]
     if guards:
         s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards, lift_reductions=lift))]
     # Accumulators become reduction loops, then derive again.

@@ -425,7 +425,13 @@ class SymbolRepo:
                 raise InvalidSDFGError(f'Data facts name "{name}", which is not a container the SDFG takes', sdfg, None)
             for fact in facts:
                 if (
-                    fact.kind not in (DataFactKind.NONNEGATIVE, DataFactKind.BOUNDED, DataFactKind.ROW_INJECTIVE)
+                    fact.kind
+                    not in (
+                        DataFactKind.NONNEGATIVE,
+                        DataFactKind.BOUNDED,
+                        DataFactKind.ROW_INJECTIVE,
+                        DataFactKind.COLUMN_INJECTIVE,
+                    )
                     and len(desc.shape) != 1
                 ):
                     raise InvalidSDFGError(
