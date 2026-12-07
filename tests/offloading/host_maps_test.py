@@ -504,6 +504,32 @@ def test_a_map_in_a_row_loop_under_a_carried_pin_stays_on_the_host():
     assert list(maps_pinned_by_host_loops(sdfg)) == [entry]
 
 
+def test_regression_sparse_cholesky_a_map_around_a_data_dependent_map_in_a_row_loop_stays_a_kernel():
+    """sparse_cholesky: the column loop's update map over ``K = lengths[i]`` children, each scattering over a range
+    read from data, was pinned to the host with its inner map and copied the arrays back per child (13 s on GH200
+    against 0.75 s as a kernel). A map around maps is device work, so the sequential loop launches it."""
+    sdfg, copy_out = row_loop_under_pin()
+    body = next(state for state in sdfg.states() if state.label == "body")
+    outer, outer_exit = body.add_map("children", {"k": "0:K"})
+    inner, inner_exit = body.add_map("scatter", {"q": "0:K"})
+    update = body.add_tasklet("update", {"a"}, {"b"}, "b = a")
+    body.add_memlet_path(body.add_read("A"), outer, inner, update, dst_conn="a", memlet=dace.Memlet("A[q]"))
+    body.add_memlet_path(
+        update,
+        inner_exit,
+        outer_exit,
+        body.add_write("B"),
+        src_conn="b",
+        memlet=dace.Memlet("B[q]", wcr="lambda x, y: x + y"),
+    )
+    body.remove_nodes_from(list(body.scope_subgraph(copy_out).nodes()))
+    body.remove_nodes_from([n for n in body.data_nodes() if body.degree(n) == 0])
+
+    assert list(maps_pinned_by_host_loops(sdfg)) == []
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    assert map_schedules(sdfg)["children"] == dace.ScheduleType.GPU_Device
+
+
 def test_a_row_map_kept_on_the_host_runs_on_one_thread():
     """The row map stays ``Sequential`` on the host, as the CPU rule decides its range read from data inside a
     sequential loop. As ``CPU_Multicore`` it forked a team per row for the few elements of the row (amg_setup's
