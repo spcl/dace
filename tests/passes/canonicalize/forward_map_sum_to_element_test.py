@@ -5,6 +5,7 @@ outer map collapses into one map with a reduction axis."""
 import numpy as np
 
 import dace
+from dace.transformation.passes.canonicalize.forward_map_sum_to_element import ForwardMapSumToElement
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N, M = (dace.symbol(s, dace.int64, positive=True) for s in "NM")
@@ -81,7 +82,30 @@ def test_an_update_that_scales_the_element_is_not_a_sum_into_it():
     assert np.allclose(out, ref)
 
 
+def test_dropping_the_seed_read_drops_its_source_node_kept_in_scope_by_an_empty_memlet():
+    """Reproducer (qe_regterg GPU, zero premises): the element a privatized accumulator was seeded from stayed as an
+    access node with only the empty memlet that held it in the outer map; block tiling later nested that scope,
+    dropped the memlet, and validation refused the isolated node."""
+    sdfg = dace.SDFG("seed_read_anchor")
+    sdfg.add_array("X", [N], dace.float64)
+    sdfg.add_array("Y", [N], dace.float64)
+    state = sdfg.add_state()
+    outer_entry, outer_exit = state.add_map("outer", {"i": "0:N"})
+    inner_entry, inner_exit = state.add_map("inner", {"j": "0:1"})
+    tasklet = state.add_tasklet("seed", {"x"}, {"y"}, "y = x")
+    source = state.add_access("X")
+    state.add_nedge(outer_entry, source, dace.Memlet())
+    state.add_memlet_path(source, inner_entry, tasklet, dst_conn="x", memlet=dace.Memlet("X[i]"))
+    state.add_memlet_path(
+        tasklet, inner_exit, outer_exit, state.add_write("Y"), src_conn="y", memlet=dace.Memlet("Y[i]")
+    )
+    read = next(e for e in state.in_edges(tasklet))
+    ForwardMapSumToElement.drop_read(state, read)
+    assert source not in state.nodes()
+
+
 if __name__ == "__main__":
     test_a_row_sum_added_to_its_element_is_one_map_with_a_reduction_axis()
     test_a_nonzero_seed_keeps_its_value()
     test_an_update_that_scales_the_element_is_not_a_sum_into_it()
+    test_dropping_the_seed_read_drops_its_source_node_kept_in_scope_by_an_empty_memlet()

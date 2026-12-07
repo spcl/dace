@@ -205,8 +205,15 @@ class ForwardMapSumToElement(ppl.Pass):
             in_conn = "IN_" + read.src_conn[len("OUT_") :]
             for e in list(state.in_edges_by_connector(src, in_conn)):
                 state.remove_edge(e)
-                if isinstance(e.src, nodes.AccessNode) and state.degree(e.src) == 0:
-                    state.remove_node(e.src)
+                # An empty memlet that only kept the node in its scope orders nothing once the node feeds nothing:
+                # kept, it became isolated when a later pass nested the scope (qe_regterg's GPU block tiling)
+                feeder = e.src
+                if (
+                    isinstance(feeder, nodes.AccessNode)
+                    and state.out_degree(feeder) == 0
+                    and all(edge.data.is_empty() for edge in state.in_edges(feeder))
+                ):
+                    state.remove_node(feeder)
             src.remove_out_connector(read.src_conn)
             src.remove_in_connector(in_conn)
 
