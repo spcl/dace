@@ -11,11 +11,12 @@ upstream LULESH builds it); it is never proven, since ``idx`` is an input.
 
 from typing import Any
 
-from dace import SDFG, Memlet, dtypes, symbolic
+from dace import SDFG, InterstateEdge, Memlet, dtypes, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import read_only_outward
+from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.loop_to_map import Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
@@ -99,8 +100,10 @@ def increasing_columns_check(sdfg: SDFG, before: LoopRegion, idx: str) -> str:
     zero = region.add_state_before(scan, f"{count}_zero", is_start_block=region.start_block is scan)
     init = zero.add_tasklet(f"{count}_zero", {}, {"__out": None}, "__out = 0")
     zero.add_edge(init, "__out", zero.add_write(total), None, Memlet(f"{total}[0]"))
-    row, col = f"{count}_r", f"{count}_c"
-    entry, exit_ = scan.add_map(f"{count}_scan", {row: f"0:{rows} - 1", col: f"0:{cols}"})
+    # One flat dimension: a GPU grid caps its y extent at 65535, below a row count of size L
+    flat = f"{count}_k"
+    row, col = f"{flat} // {cols}", f"{flat} % {cols}"
+    entry, exit_ = scan.add_map(f"{count}_scan", {flat: f"0:({rows} - 1) * {cols}"})
     entry.specialization_hint = (
         f"runtime check: one pass over {idx} (O(n)) counts into {count} the positions where a column of {idx} does "
         f"not increase; the corner loops after it branch on {count}"
@@ -115,6 +118,33 @@ def increasing_columns_check(sdfg: SDFG, before: LoopRegion, idx: str) -> str:
         step, exit_, scan.add_write(total), src_conn="__out", memlet=Memlet(f"{total}[0]", wcr="lambda a, b: a + b")
     )
     return count
+
+
+def fold_into_previous(conditional: ConditionalBlock) -> None:
+    """Append each arm of ``conditional`` to the same arm of the conditional on the same check right before it, so
+    the nests the check covers stay adjacent, and fusable, on both arms (LULESH scatters ``fx``, ``fy``, ``fz``)."""
+    region = conditional.parent_graph
+    edges = region.in_edges(conditional)
+    if len(edges) != 1 or not isinstance(edges[0].src, ConditionalBlock):
+        return
+    link, previous = edges[0].data, edges[0].src
+    if region.out_degree(previous) != 1 or not link.is_unconditional() or link.assignments:
+        return
+    if len(previous.branches) != 2 or len(conditional.branches) != 2:
+        return
+    (check, parallel), (otherwise, fallback) = previous.branches
+    (next_check, next_parallel), (next_otherwise, next_fallback) = conditional.branches
+    if otherwise is not None or next_otherwise is not None:
+        return
+    if not ConditionFusion.conditions_are_equal(check, next_check):
+        return
+    if len(parallel.sink_nodes()) != 1 or len(fallback.sink_nodes()) != 1:
+        return
+    ConditionFusion.splice_after(parallel, next_parallel, InterstateEdge())
+    ConditionFusion.splice_after(fallback, next_fallback, InterstateEdge())
+    for edge in region.out_edges(conditional):
+        region.add_edge(previous, edge.dst, edge.data)
+    region.remove_node(conditional)
 
 
 def pin_corner_loop(outer: LoopRegion, idx: str) -> None:
@@ -217,6 +247,7 @@ class InjectiveColumnScatters(ppl.Pass):
             if isinstance(conditional, ConditionalBlock):
                 fallback = conditional.branches[-1][1].nodes()[0]
                 interchange(fallback, fallback.nodes()[0])
+                fold_into_previous(conditional)
             return True
         return False
 
