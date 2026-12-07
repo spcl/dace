@@ -171,6 +171,37 @@ def test_an_invalid_schedule_runs_the_sequential_arm_and_matches_it():
     assert exit_code(sdfg, run, [(args["x"], reference(args))]) == 0
 
 
+def sequential_arm_taken(args: dict[str, np.ndarray]) -> bool:
+    """Whether the canonical solve without facts runs its sequential arm on ``args``: the test marks that arm with a
+    store to an extra output ``taken``."""
+    sdfg = canonical({})
+    [version] = versions(sdfg)
+    fallback = version.branches[1][1]
+    sdfg.add_array("taken", [1], dace.int64)
+    mark = fallback.add_state_before(fallback.start_block, "mark_sequential_arm")
+    tasklet = mark.add_tasklet("mark", {}, {"__out"}, "__out = 1")
+    mark.add_edge(tasklet, "__out", mark.add_write("taken"), None, dace.Memlet("taken[0]"))
+    taken = np.zeros(1, np.int64)
+    solve(sdfg, {**args, "taken": taken})
+    return bool(taken[0])
+
+
+# Reproducer: the validity check rejects a row scheduled in two levels (coordinator 12-07)
+def test_a_row_in_two_levels_sends_the_run_to_the_sequential_arm():
+    args = inputs(1200, width=600)
+    assert not sequential_arm_taken(copy.deepcopy(args))
+    # A level-0 row no level-1 row reads also takes the first level-1 position: only the row's two levels are wrong
+    first, second = args["level_ptr"][1], args["level_ptr"][2]
+    read = {
+        int(j)
+        for r in args["perm"][first:second]
+        for j in args["L_indices"][args["L_indptr"][r] : args["L_indptr"][r + 1]]
+    }
+    unread = next(int(r) for r in args["perm"][:first] if int(r) not in read)
+    args["perm"][first] = unread
+    assert sequential_arm_taken(args)
+
+
 # Reproducer: CPU cut-off (sptrsv_level at S: 85 rows a level, doall 0.13x on GH200, job 5556953)
 def test_the_doall_runs_only_when_the_levels_average_the_cutoff_rows():
     sdfg = canonical({"level_schedule": [SCHEDULE]})
@@ -227,6 +258,7 @@ if __name__ == "__main__":
     test_a_declared_level_schedule_versions_the_row_loop_on_the_cutoff_alone()
     test_an_undeclared_level_schedule_is_checked_once_before_the_level_loop()
     test_an_invalid_schedule_runs_the_sequential_arm_and_matches_it()
+    test_a_row_in_two_levels_sends_the_run_to_the_sequential_arm()
     test_the_doall_runs_only_when_the_levels_average_the_cutoff_rows()
     test_the_validity_check_runs_only_when_the_cutoff_admits_the_doall()
     test_the_row_doall_runs_only_for_a_nonempty_level()
