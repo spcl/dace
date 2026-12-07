@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import numpy as np
 import pytest
@@ -314,18 +314,6 @@ def test_a_boundary_copy_named_by_a_moved_transient_is_restated_on_the_outer_con
     assert np.array_equal(B, 2 * A), B
 
 
-if __name__ == "__main__":
-    test_simple_program()
-    test_simple_sdfg()
-    test_index_propagation_in_tiled_sdfg()
-    test_simple_sdfg_map()
-    test_simple_sdfg_program()
-    test_badscope()
-    test_tiled_program()
-    test_nest_scalar_with_none_subset_boundary()
-    test_nesting_a_map_body_whose_last_write_feeds_the_exit_adds_no_self_copy()
-
-
 @dace.program
 def interior_double(A: dace.float64[N], B: dace.float64[N]):
     for i in dace.map[1 : N - 1]:
@@ -374,3 +362,49 @@ def test_a_transient_a_map_outside_the_nest_reads_stays_in_the_parent():
     a, u, v = np.random.rand(16), np.zeros(16), np.zeros(16)
     sdfg(a=a, u=u, v=v, N=16)
     assert np.allclose(u, (a + 1.0) * 2.0) and np.allclose(v, (a + 1.0) * 3.0)
+
+
+def test_nesting_a_map_body_drops_a_node_whose_edges_all_cross_the_boundary():
+    """qe_regterg: a read of ``A`` ordered after the map entry and copied to the exit has no edge inside the nest, so
+    it was left an isolated node there."""
+    sdfg = dace.SDFG("nest_boundary_only_node")
+    sdfg.add_array("A", [N], dace.float64)
+    state = sdfg.add_state()
+    me, mx = state.add_map("m", dict(i="0:N"))
+    t = state.add_tasklet("t", {}, {"o"}, "o = i")
+    passing = state.add_access("A")
+    a_out = state.add_write("A")
+    state.add_nedge(me, t, dace.Memlet())
+    state.add_nedge(me, passing, dace.Memlet())
+    for conn, src, src_conn in (("1", t, "o"), ("2", passing, None)):
+        mx.add_in_connector(f"IN_{conn}")
+        mx.add_out_connector(f"OUT_{conn}")
+        state.add_edge(src, src_conn, mx, f"IN_{conn}", dace.Memlet("A[i]"))
+        state.add_edge(mx, f"OUT_{conn}", a_out, None, dace.Memlet("A[0:N]"))
+    sdfg.validate()
+
+    nest_state_subgraph(sdfg, state, state.scope_subgraph(me, False, False))
+
+    sdfg.validate()
+    A = np.zeros(8)
+    sdfg(A=A, N=8)
+    assert np.array_equal(A, np.arange(8, dtype=np.float64))
+
+
+if __name__ == "__main__":
+    test_simple_program()
+    test_simple_sdfg()
+    test_index_propagation_in_tiled_sdfg()
+    test_simple_sdfg_map()
+    test_simple_sdfg_program()
+    test_badscope()
+    test_tiled_program()
+    test_nest_scalar_with_none_subset_boundary()
+    # test_nesting_a_top_level_subgraph_consolidates_nothing needs pytest's monkeypatch fixture
+    test_nesting_a_map_body_whose_last_write_feeds_the_exit_adds_no_self_copy()
+    test_nesting_a_map_keeps_the_ordering_edge_that_orders_an_earlier_read_before_it()
+    test_a_view_on_the_nesting_boundary_is_an_array_inside_the_nested_sdfg()
+    test_a_boundary_copy_named_by_a_moved_transient_is_restated_on_the_outer_container()
+    test_a_nest_of_a_partial_write_claims_it_as_dynamic()
+    test_a_transient_a_map_outside_the_nest_reads_stays_in_the_parent()
+    test_nesting_a_map_body_drops_a_node_whose_edges_all_cross_the_boundary()

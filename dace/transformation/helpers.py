@@ -904,6 +904,11 @@ def nest_state_subgraph(
         new_edge = copy.deepcopy(edge.data)
         new_edge.data = name
         edges_to_rename.append((nstate.add_edge(edge.src, edge.src_conn, node, None, new_edge), edge.data.data))
+    # A node whose every edge crossed the boundary (an ordering edge in, a copy of its connector out) does nothing
+    # inside, where it would stay isolated: the connector already is that container (qe_regterg's warp tiling)
+    for node in subgraph.nodes():
+        if isinstance(node, nodes.AccessNode) and nstate.degree(node) == 0:
+            nstate.remove_node(node)
 
     # Rename memlet paths inside nested SDFG to the nested data names
     for new_edge, outer_name in edges_to_rename:

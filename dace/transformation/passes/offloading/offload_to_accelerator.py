@@ -48,7 +48,11 @@ from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import sequential_reason
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
+    data_derived,
+    sequential_reason,
+    short_loop,
+)
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
     ConvertScalarsToLengthOneArrays,
@@ -142,6 +146,16 @@ def in_a_loop(block) -> bool:
             return True
         region = region.parent_graph
     return False
+
+
+def few_trips(loop: LoopRegion, facts: symbolic.Facts) -> bool:
+    """Whether ``loop`` runs few trips: a ``SMALL`` or short literal count (:func:`short_loop`), or a segment both
+    of whose ends are read from data (a CSR row ``indptr[j]:indptr[j + 1]``)."""
+    if short_loop(loop, facts):
+        return True
+    ends = (loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop))
+    names = [{str(s) for s in symbolic.free_symbols_and_functions(end)} for end in ends if end is not None]
+    return len(names) == 2 and all(names) and all(data_derived(loop.sdfg, used) for used in names)
 
 
 #: Storage of a container that lives in the scope that allocates it, a register or a thread block's shared memory.
@@ -1281,12 +1295,13 @@ class OffloadToAccelerator(ppl.Pass):
         return kernels
 
     def lift_serial_loops_beside_kernels(self, sdfg: SDFG) -> bool:
-        """Run a map-free loop that sits in a loop with kernels as ONE size-1 kernel.
+        """Run a short map-free loop that sits in a loop with kernels as ONE size-1 kernel.
 
         Left as host code, the loop's arrays are copied at its boundary, and its boundary is inside the outer loop:
         sparse Cholesky's column loop hands a kernel the ``work`` and ``Lc_data`` arrays, then copies both to the
         host, runs the scatter loop over a column, and copies both back, once per column. As one kernel the loop
-        reads the arrays where the neighbouring kernels left them and no copy is needed.
+        reads the arrays where the neighbouring kernels left them and no copy is needed. One GPU thread runs a long
+        loop far slower than the host does, so a long loop stays host code (:meth:`serial_loop_beside_kernels`).
 
         :returns: whether any loop was wrapped.
         """
@@ -1301,9 +1316,14 @@ class OffloadToAccelerator(ppl.Pass):
         return lifted
 
     def serial_loop_beside_kernels(self, loop: LoopRegion) -> bool:
-        """Whether ``loop`` holds no map, library node, nested SDFG, view or jump, touches an array, and an enclosing
-        loop holds device work. A view stays out: it is bound to its array by a ``views`` edge in the graph around the
-        loop, which the nested SDFG's connector would cut."""
+        """Whether ``loop`` holds no map, library node, nested SDFG, view or jump, touches an array, the innermost loop
+        around it holds device work, and every loop of its nest runs few trips (:func:`few_trips`).
+
+        A view stays out: it is bound to its array by a ``views`` edge in the graph around the loop, which the nested
+        SDFG's connector would cut. A loop inside a host loop with no device work is part of that host loop:
+        amg_setup's aggregation scans a row of ``S`` per node, and as a kernel it launched once per node and copied
+        ``agg`` per node.
+        """
         body = list(loop.all_nodes_recursive())
         if any(isinstance(node, (nodes.MapEntry, nodes.LibraryNode, nodes.NestedSDFG)) for node, _ in body):
             return False
@@ -1317,13 +1337,19 @@ class OffloadToAccelerator(ppl.Pass):
         if not any(isinstance(node, nodes.AccessNode) and is_array(node.data, loop.sdfg) for node, _ in body):
             return False
         outer = loop.parent_graph
-        while outer is not None and not isinstance(outer, SDFG):
-            if isinstance(outer, LoopRegion) and any(
-                self.is_device_work(node) for node, _ in outer.all_nodes_recursive()
-            ):
-                return True
+        while not isinstance(outer, (LoopRegion, SDFG)):
             outer = outer.parent_graph
-        return False
+        if not isinstance(outer, LoopRegion) or not any(
+            self.is_device_work(node) for node, parent in outer.all_nodes_recursive()
+        ):
+            return False
+        # Cost rule: one thread only for a short nest, where it saves the copies; a long nest runs on the host.
+        facts = SymbolResolver().facts_at(loop)
+        return all(
+            few_trips(region, facts)
+            for region in loop.all_control_flow_regions(recursive=True)
+            if isinstance(region, LoopRegion)
+        )
 
     def fission_kernels_over_maps(self, sdfg: SDFG) -> bool:
         """Split a kernel whose body holds a map beside other work into one kernel per part, each collapsed with the
