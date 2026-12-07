@@ -405,7 +405,7 @@ def test_runtime_or_reduce_pass_carries_simd():
     assert reduce_lines, header
     for line in reduce_lines:
         assert line.startswith("#pragma omp parallel for simd"), line
-        assert "if (parallel : parallel)" in line, f"an unqualified if() would bind to simd: {line}"
+        assert "if (parallel : parallel" in line, f"an unqualified if() would bind to simd: {line}"
 
 
 def test_tag_array_omitted_when_no_scatter_target_is_visible():

@@ -42,11 +42,11 @@ from tests.helpers.isolation import MISMATCH, exit_code
 ZERO_TRIP_LEN = 64
 
 
-def _canonicalized(name: str, tag: str):
+def _canonicalized(name: str, tag: str, **options):
     """The CPU-canonicalized SDFG for one TSVC kernel, plus its ``(arrays, call_kwargs)``."""
     kernel = tsvc.collect(name=name)[0]
     sdfg = tsvc.to_sdfg(kernel, tag=tag, simplify=True)
-    canonicalize(sdfg, validate=True, validate_all=False, **cpu_params(4))
+    canonicalize(sdfg, validate=True, validate_all=False, **cpu_params(4), **options)
     return sdfg, tsvc.make_inputs(kernel, seed=1234)
 
 
@@ -123,6 +123,7 @@ def test_s174_zero_trip_count_does_not_abort():
 def test_s171_symbolic_stride_guard_is_kept():
     """The counterpart soundness bound: ``s171`` (``a[i * inc] = ...``) has a stride guard whose
     predicate is NOT statically provable, so the guarded fallback must SURVIVE. Closing it would
-    be a miscompile, so this pins that the discharge stays narrow."""
-    sdfg, _ = _canonicalized("s171_d_single", "guardclose_kept")
+    be a miscompile, so this pins that the discharge stays narrow. Lifting is off: the ``inc == 0`` arm would
+    otherwise lift to a Reduce and leave no fallback loop to count."""
+    sdfg, _ = _canonicalized("s171_d_single", "guardclose_kept", lift=False)
     assert guarded_fallback_loops(sdfg) == 1, "s171 unprovable stride guard was wrongly dropped"

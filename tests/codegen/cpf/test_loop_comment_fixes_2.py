@@ -24,12 +24,13 @@ M = dace.symbol("M")
 T = dace.symbol("T")
 
 
-def bench_c(program: dace.program, name: str, range_privatize: bool = True) -> str:
+def bench_c(program: dace.program, name: str, range_privatize: bool = True, lift: bool = True) -> str:
     """``program`` as the bench renders it for the CPU: canonicalized, finalized, LLM-friendly C; without
-    ``range_privatize``, a scatter keeps the array-section clause it has where range privatization refuses."""
+    ``range_privatize``, a scatter keeps the array-section clause it has where range privatization refuses; without
+    ``lift``, a guard's zero-stride arm stays the sequential loop and does not lift to a reduction."""
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
-    canonicalize(sdfg, validate=True, validate_all=False, target="cpu")
+    canonicalize(sdfg, validate=True, validate_all=False, target="cpu", lift=lift)
     finalize_for_target(sdfg, "cpu", validate=True)
     if not range_privatize:
         for node, parent in sdfg.all_nodes_recursive():
@@ -375,7 +376,7 @@ def test_the_closing_line_names_fallback_arms_and_units_without_loops():
         for i in range(N):
             a[i * inc] = a[i * inc] + b[i]
 
-    assert cpf_summary.CLOSING_WITH_FALLBACKS in bench_c(strided_closing, "cpf_review2_closing_guard")
+    assert cpf_summary.CLOSING_WITH_FALLBACKS in bench_c(strided_closing, "cpf_review2_closing_guard", lift=False)
     loop_free = bench_c(max_reduce, "cpf_review2_closing_library")
     assert cpf_summary.CLOSING_NO_LOOPS in loop_free and cpf_summary.CLOSING not in loop_free, loop_free
 

@@ -1301,10 +1301,16 @@ class OffloadToAccelerator(ppl.Pass):
         return lifted
 
     def serial_loop_beside_kernels(self, loop: LoopRegion) -> bool:
-        """Whether ``loop`` holds no map, library node, nested SDFG or jump, touches an array, and an enclosing loop
-        holds device work."""
+        """Whether ``loop`` holds no map, library node, nested SDFG, view or jump, touches an array, and an enclosing
+        loop holds device work. A view stays out: it is bound to its array by a ``views`` edge in the graph around the
+        loop, which the nested SDFG's connector would cut."""
         body = list(loop.all_nodes_recursive())
         if any(isinstance(node, (nodes.MapEntry, nodes.LibraryNode, nodes.NestedSDFG)) for node, _ in body):
+            return False
+        if any(
+            isinstance(node, nodes.AccessNode) and isinstance(loop.sdfg.arrays[node.data], data.View)
+            for node, _ in body
+        ):
             return False
         if any(isinstance(block, (BreakBlock, ContinueBlock, ReturnBlock)) for block in loop.all_control_flow_blocks()):
             return False
