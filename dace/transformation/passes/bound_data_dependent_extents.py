@@ -55,18 +55,40 @@ def stored_value(state: SDFGState, edge: Any) -> tuple[Any, nodes.Tasklet] | Non
     for inner in state.in_edges(source):
         if inner.data.is_empty():
             continue
-        if not isinstance(inner.src, nodes.AccessNode) or state.in_degree(inner.src) != 1:
+        # Through the scope entry a fission left between the tasklet and the array it reads
+        origin = state.memlet_path(inner)[0].src
+        if not isinstance(origin, nodes.AccessNode) or state.in_degree(origin) != 1:
             return None
-        operand = stored_value(state, state.in_edges(inner.src)[0])
+        operand = stored_value(state, state.in_edges(origin)[0])
         if operand is None:
             return None
         value = value.subs(symbolic.symbol(inner.dst_conn), operand[0])
     return value, source
 
 
+def bound_outer_range(sdfg: SDFG, name: str) -> Interval | None:
+    """The values of the argument ``name`` of a nested SDFG that its parent passes whole, in names the nest shares
+    with the parent (:func:`element_range` of the parent's array); ``None`` otherwise."""
+    node, state = sdfg.parent_nsdfg_node, sdfg.parent
+    if node is None or sdfg.arrays[name].transient:
+        return None
+    edges = [edge for edge in state.in_edges(node) if edge.dst_conn == name]
+    if len(edges) != 1:
+        return None
+    memlet = state.memlet_path(edges[0])[0].data
+    outer = sdfg.parent_sdfg.arrays[memlet.data]
+    if symbolic.equal(memlet.subset.num_elements(), outer.total_size) is not True:
+        return None
+    found = element_range(sdfg.parent_sdfg, memlet.data)
+    names = {str(s) for bound in found or () for s in symbolic.pystr_to_symbolic(bound).free_symbols}
+    return found if all(str(node.symbol_mapping.get(n)) == n for n in names) else None
+
+
 def element_range(sdfg: SDFG, name: str) -> Interval | None:
     """The values of the array ``name``, stored by one map as an affine function of its parameter."""
     edges = array_facts.write_edges(sdfg, name)
+    if not edges:
+        return bound_outer_range(sdfg, name)
     stored = stored_value(*edges[0]) if len(edges) == 1 else None
     if stored is None:
         return None
@@ -292,13 +314,18 @@ def same_meaning(sdfg: SDFG, other: SDFG, names: set[str], assigned_of: dict[SDF
 def set_capacities(
     sdfg: SDFG,
     assigned: set[str],
-    sized: dict[str, dt.Array],
-    pool: dict[SDFG, tuple[list[symbolic.Relation], set[str]]],
-    assigned_of: dict[SDFG, set[str]],
+    pool: dict[SDFG, tuple[list[symbolic.Relation], set[str]]] | None = None,
+    assigned_of: dict[SDFG, set[str]] | None = None,
 ) -> int:
-    """Give every per-iteration transient of ``sized`` the capacity the facts show, when it has one. The facts are
-    those of ``sdfg`` and of the SDFGs around and inside it (``pool``): a copy in a nest of ``pol[0:n, rel[i] + 2]``
-    bounds the ``span`` its parent sizes ``rel`` by."""
+    """Give every per-iteration transient of ``sdfg`` the capacity the facts show, when it has one. The facts are
+    those of ``sdfg`` and of the SDFGs around and inside it (``pool``, each with the names it assigns,
+    ``assigned_of``): a copy in a nest of ``pol[0:n, rel[i] + 2]`` bounds the ``span`` its parent sizes ``rel`` by."""
+    sized = sized_arrays(sdfg, assigned)
+    if not sized:
+        return 0
+    if pool is None or assigned_of is None:
+        nonempty = {str(parsed(extent)) for desc in sized.values() for extent in desc.shape}
+        pool, assigned_of = {sdfg: local_relations(sdfg, assigned, nonempty)}, {sdfg: assigned}
     relations, single = pool[sdfg]
     relations = list(relations)
     for other, (others, _) in pool.items():
@@ -578,10 +605,13 @@ class BoundDataDependentExtents(ppl.Pass):
                 resized += 1
         nests = [nested for nested in sdfg.all_sdfgs_recursive() if nested.parent_nsdfg_node is not None]
         assigned_of = {nested: interstate_bound_names(nested) for nested in nests}
-        sized_of = {nested: sized_arrays(nested, assigned_of[nested]) for nested in nests}
-        nonempty = {str(parsed(extent)) for sized in sized_of.values() for desc in sized.values() for extent in desc.shape}
+        nonempty = {
+            str(parsed(extent))
+            for nested in nests
+            for desc in sized_arrays(nested, assigned_of[nested]).values()
+            for extent in desc.shape
+        }
         pool = {nested: local_relations(nested, assigned_of[nested], nonempty) for nested in nests}
         for nested in nests:
-            if sized_of[nested]:
-                resized += set_capacities(nested, assigned_of[nested], sized_of[nested], pool, assigned_of)
+            resized += set_capacities(nested, assigned_of[nested], pool, assigned_of)
         return resized or None

@@ -218,6 +218,8 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         reachable: dict[ControlFlowBlock, set[ControlFlowBlock]] = self.region_reachability(region, pipeline_results)
         access_sets: dict[ControlFlowBlock, tuple[set[str], set[str]]] = pipeline_results[ap.AccessSets.__name__]
         result: dict[SDFGState, set[str]] = defaultdict(set)
+        # Rebound symbols and interstate reads of the SDFG, walked once for all states (removals only shrink them)
+        shared: dict[str, set[str]] = {}
 
         # Traverse region backwards
         try:
@@ -246,7 +248,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
 
                 # Subset liveness: a write into a transient that no later read can see is dead on its own
                 later_blocks = list(descendants.unordered() if isinstance(descendants, ReachSet) else descendants)
-                removed_writes = self.remove_unread_writes(sdfg, state, later_blocks, access_sets)
+                removed_writes = self.remove_unread_writes(sdfg, state, later_blocks, access_sets, shared)
                 if removed_writes:
                     result[state].update(removed_writes)
 
@@ -434,6 +436,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         state: SDFGState,
         descendants: list[ControlFlowBlock],
         access_sets: dict[ControlFlowBlock, tuple[set[str], set[str]]],
+        shared: dict[str, set[str]],
     ) -> list[MultiConnectorEdge]:
         """Remove each write into a transient whose subset provably intersects no later plain read of it: in this state
         (any reader not upstream of the write) or in a block reachable from it. A read naming a rebound symbol, or one
@@ -442,8 +445,6 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         :returns: the removed write edges.
         """
         removed = []
-        bound: set[str] | None = None
-        edge_reads: set[str] | None = None
         later: dict[str, list[subsets.Range] | None] = {}
         # Copy sources removed with their copy below, which this loop may not reach yet
         dropped: dict[nodes.AccessNode, None] = {}
@@ -469,13 +470,17 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                     subsets.Range.from_array(desc), sdfg.facts()
                 ):
                     continue
-                bound = bound_names(sdfg) if bound is None else bound
+                if "bound" not in shared:
+                    shared["bound"] = bound_names(sdfg)
+                bound = shared["bound"]
                 if not known_range(written, bound):
                     continue
                 # An interstate edge reads a container as a whole: its condition and assignments index it outside dataflow
-                if edge_reads is None:
-                    edge_reads = {n for e in sdfg.all_interstate_edges() for n in e.data.used_arrays(sdfg.arrays)}
-                if node.data in edge_reads:
+                if "edge_reads" not in shared:
+                    shared["edge_reads"] = {
+                        n for e in sdfg.all_interstate_edges() for n in e.data.used_arrays(sdfg.arrays)
+                    }
+                if node.data in shared["edge_reads"]:
                     continue
                 reads = self.later_reads(state, node, bound, descendants, access_sets, later)
                 if reads is None or not all(provably_disjoint(written, read) for read in reads):

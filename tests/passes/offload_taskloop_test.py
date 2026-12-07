@@ -25,7 +25,7 @@ from dace.sdfg import dealias, infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
-from dace.transformation.passes.offloading.taskloop import is_taskloop_map, taskloop_maps
+from dace.transformation.passes.offloading.taskloop import is_taskloop_map, small_operands, taskloop_maps
 
 #: The ICON blocking triple the taskloop shape is named after.
 NBLKS, NPROMA, NLEV = 4, 8, 6
@@ -533,6 +533,44 @@ def test_a_map_around_a_library_node_over_small_operands_is_the_kernel(small):
     state.add_memlet_path(reduce_node, exit_node, state.add_write("B"), memlet=dace.Memlet("B[i]"), src_conn="_out")
 
     assert is_taskloop_map(state, entry, state.scope_children()) is not small
+
+
+def per_task_extent_body(assigned_in_body: bool) -> tuple[nodes.LibraryNode, "dace.SDFGState"]:
+    """A map over ``N`` tasks around a nest that sums ``A[0:K]``, ``K`` read from ``ks`` inside the nest, or a symbol
+    the nest is given when not ``assigned_in_body``."""
+    inner = dace.SDFG("task_body")
+    inner.add_symbol("K", dace.int64)
+    inner.add_array("ks", [1], dace.int64)
+    inner.add_array("A", [64], dace.float64)
+    inner.add_array("out", [1], dace.float64)
+    first = inner.add_state("first", is_start_block=True)
+    state = inner.add_state_after(first, "sum", assignments={"K": "ks[0]"} if assigned_in_body else {})
+    reduce_node = state.add_reduce("lambda a, b: a + b", None, 0.0)
+    reduce_node.implementation = "GPUAuto"  # a device-wide call the host issues
+    state.add_edge(state.add_read("A"), None, reduce_node, "_in", dace.Memlet("A[0:K]"))
+    state.add_edge(reduce_node, "_out", state.add_write("out"), None, dace.Memlet("out[0]"))
+
+    sdfg = dace.SDFG("per_task_extent")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("K", dace.int64)
+    sdfg.add_array("ks", [1], dace.int64)
+    sdfg.add_array("A", [64], dace.float64)
+    sdfg.add_array("out", ["N"], dace.float64)
+    outer = sdfg.add_state("body")
+    entry, exit_node = outer.add_map("tasks", dict(t="0:N"))
+    nest = outer.add_nested_sdfg(inner, {"ks", "A"}, {"out"}, symbol_mapping={} if assigned_in_body else {"K": "K"})
+    outer.add_memlet_path(outer.add_read("ks"), entry, nest, dst_conn="ks", memlet=dace.Memlet("ks[0]"))
+    outer.add_memlet_path(outer.add_read("A"), entry, nest, dst_conn="A", memlet=dace.Memlet("A[0:64]"))
+    outer.add_memlet_path(nest, exit_node, outer.add_write("out"), src_conn="out", memlet=dace.Memlet("out[t]"))
+    return reduce_node, state
+
+
+@pytest.mark.parametrize("assigned_in_body", [True, False])
+def test_a_library_node_over_an_extent_the_task_body_assigns_is_one_threads_work(assigned_in_body):
+    """CP2K's per-task spans: an extent read from data inside the body is bounded by one task's data, so the call runs
+    on the thread; the same extent given to the body from outside is a launch constant of unknown size."""
+    node, state = per_task_extent_body(assigned_in_body)
+    assert small_operands(node, state) is assigned_in_body
 
 
 def test_the_staged_row_of_a_launched_library_node_is_device_memory():
@@ -1189,6 +1227,8 @@ if __name__ == "__main__":
     test_a_map_around_an_in_kernel_library_node_is_still_the_kernel()
     test_a_map_around_a_library_node_over_small_operands_is_the_kernel(True)
     test_a_map_around_a_library_node_over_small_operands_is_the_kernel(False)
+    test_a_library_node_over_an_extent_the_task_body_assigns_is_one_threads_work(True)
+    test_a_library_node_over_an_extent_the_task_body_assigns_is_one_threads_work(False)
     test_the_staged_row_of_a_launched_library_node_is_device_memory()
     test_a_tasklet_beside_a_launched_library_node_becomes_a_kernel(True)
     test_a_tasklet_beside_a_launched_library_node_becomes_a_kernel(False)

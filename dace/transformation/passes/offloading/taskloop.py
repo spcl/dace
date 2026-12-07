@@ -8,6 +8,7 @@ from dace import data, dtypes, subsets, symbolic
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.narrowing import as_basic
+from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.sdfg.utils import has_literal_capacity
 from dace.subsets import Range
@@ -93,19 +94,25 @@ def along_small_axes(subset: subsets.Subset, desc: data.Data, facts: symbolic.Fa
     return bool(spans) and all(symbolic.is_small(extent, facts) for extent in spans)
 
 
-def per_iteration_scale(size: symbolic.SymbolicType, facts: symbolic.Facts) -> bool:
-    """Whether ``size`` names symbols only that no check at program entry reads (values the body reads from data, such
-    as a per-task extent): its scale is that of one iteration's data, never of the problem."""
-    names = {str(free) for free in as_basic(size).free_symbols}
-    return bool(names) and not names & facts.parameters
+def per_iteration_names(state: SDFGState) -> set[str]:
+    """The symbols that nests of ``state``'s SDFG assign inside a map: values the body computes per iteration, each
+    bounded by the data of one iteration (a per-task extent), never by the problem."""
+    names: set[str] = set()
+    sdfg = state.sdfg
+    while sdfg.parent_nsdfg_node is not None:
+        if sdfg.parent.entry_node(sdfg.parent_nsdfg_node) is not None:
+            names |= interstate_bound_names(sdfg)
+        sdfg = sdfg.parent_sdfg
+    return names
 
 
 def small_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
     """Whether ``node`` has an in-kernel lowering and every memlet of it moves a subset, or one of a container, whose
-    size names ``SMALL`` symbols only, is a literal, or is of per-iteration scale (:func:`per_iteration_scale`), or a
-    subset along ``SMALL`` axes only, and some size names one."""
+    size names ``SMALL`` symbols only, is a literal, or names only symbols the body assigns per iteration
+    (:func:`per_iteration_names`), or a subset along ``SMALL`` axes only, and some size names one."""
     arrays = state.sdfg.arrays
     facts = SymbolResolver().facts_at(state)
+    per_iteration = per_iteration_names(state)
     owned = any(not e.data.is_empty() and has_literal_capacity(arrays[e.data.data]) for e in state.all_edges(node))
     named = False
     for edge in state.all_edges(node):
@@ -117,7 +124,8 @@ def small_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
             continue
         sizes = [edge.data.subset.num_elements(), desc.total_size]
         small = [symbolic.is_small(size, facts) for size in sizes] + [along_small_axes(edge.data.subset, desc, facts)]
-        local = per_iteration_scale(sizes[0], facts)
+        names = {str(free) for free in as_basic(sizes[0]).free_symbols}
+        local = bool(names) and names <= per_iteration
         owned = owned or local
         if not any(small) and not local and not symbolic.pystr_to_symbolic(sizes[0]).is_number:
             return False
