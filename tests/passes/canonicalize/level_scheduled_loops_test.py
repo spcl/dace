@@ -177,6 +177,24 @@ def test_the_doall_runs_only_when_the_levels_average_the_cutoff_rows():
     )
 
 
+# Reproducer: the O(nnz) check ran before the O(levels) cut-off rejected the doall (nofacts S 0.54x CPU, GH200 5558348)
+def test_the_validity_check_runs_only_when_the_cutoff_admits_the_doall():
+    sdfg = canonical({})
+    [valid] = [
+        b
+        for b in sdfg.all_control_flow_blocks()
+        if isinstance(b, ConditionalBlock) and b.label.endswith("lvl_check_valid")
+    ]
+    [(condition, body)] = valid.branches
+    assert f"{ROWS_PER_LEVEL} * __lvl_nonempty" in condition.as_string and "__lvl_bad" not in condition.as_string
+    inside = {n.label for n, parent in body.all_nodes_recursive() if isinstance(n, nodes.Tasklet)}
+    assert inside == {"lvl_clear", "lvl_mark", "lvl_twice", "lvl_earlier"}
+    # The cut-off count runs right before the branch, outside it
+    [edge] = valid.parent_graph.in_edges(valid)
+    before = {n.label for n, parent in edge.src.all_nodes_recursive() if isinstance(n, nodes.Tasklet)}
+    assert "lvl_occupied" in before
+
+
 # Reproducer: an empty level cost its doall barrier (sptrsv_level CPU 1.5 ms -> 456 ms, GH200 job 5556811)
 def test_the_row_doall_runs_only_for_a_nonempty_level():
     sdfg = canonical({"level_schedule": [SCHEDULE]})
@@ -202,5 +220,6 @@ if __name__ == "__main__":
     test_an_undeclared_level_schedule_is_checked_once_before_the_level_loop()
     test_an_invalid_schedule_runs_the_sequential_arm_and_matches_it()
     test_the_doall_runs_only_when_the_levels_average_the_cutoff_rows()
+    test_the_validity_check_runs_only_when_the_cutoff_admits_the_doall()
     test_the_row_doall_runs_only_for_a_nonempty_level()
     test_without_guards_or_facts_the_row_loop_stays_sequential()

@@ -273,10 +273,10 @@ def add_level_check(
     """Splice before ``anchor`` the checks the row doall runs under; return the condition naming their results and
     the check loops (:func:`lift_checks`).
 
-    Always the O(levels) cost cut-off: the scheduled rows average at least :data:`ROWS_PER_LEVEL` a nonempty level.
-    With ``validity``, also the O(nnz) check that ``schedule`` is valid: ``order`` names no row twice, and every
-    nonzero ``(i, j)``, ``j != i``, of a scheduled row ``i`` has ``level(j) < level(i)``. A failed check traps
-    nothing: the sequential arm runs."""
+    First the O(levels) cost cut-off: the scheduled rows average at least :data:`ROWS_PER_LEVEL` a nonempty level.
+    With ``validity``, and only when the cut-off holds, the O(nnz) check that ``schedule`` is valid: ``order`` names
+    no row twice, and every nonzero ``(i, j)``, ``j != i``, of a scheduled row ``i`` has ``level(j) < level(i)``. A
+    failed check traps nothing: the sequential arm runs."""
     levels, order, indptr, indices = schedule.levels, schedule.order, schedule.indptr, schedule.indices
     rows = symbolic.simplify(sdfg.arrays[indptr].shape[0] - 1)
     count = symbolic.simplify(sdfg.arrays[levels].shape[0] - 1)
@@ -298,19 +298,28 @@ def add_level_check(
         return loop
 
     def compute(
-        state: SDFGState, label: str, code: str, reads: dict[str, str], writes: dict[str, str], sums: tuple = ()
+        state: SDFGState,
+        label: str,
+        code: str,
+        reads: dict[str, str],
+        writes: dict[str, str],
+        sums: tuple = (),
+        dynamic: bool = False,
     ) -> None:
         """A tasklet ``code`` reading and writing one element each, ``{connector: "array[index]"}``; the ``sums``
-        connectors add into their element (a reduction, so the loop around stays a doall)."""
+        connectors add into their element (a reduction, so the loop around stays a doall), ``dynamic`` ones only
+        when the code writes them."""
         tasklet = state.add_tasklet(label, dict.fromkeys(reads), dict.fromkeys(writes), code)
         for connector, element in reads.items():
             state.add_edge(state.add_read(element.split("[", 1)[0]), None, tasklet, connector, Memlet(element))
         for connector, element in writes.items():
-            memlet = Memlet(element, wcr="lambda a, b: a + b" if connector in sums else None)
+            memlet = Memlet(element, wcr="lambda a, b: a + b" if connector in sums else None, dynamic=dynamic)
             state.add_edge(tasklet, connector, state.add_write(element.split("[", 1)[0]), None, memlet)
 
     def count_if(state: SDFGState, label: str, total: str, condition: str, reads: dict[str, str]) -> None:
-        compute(state, label, f"__add = 1 if ({condition}) else 0", reads, {"__add": f"{total}[0]"}, ("__add",))
+        # Adds only on a hit: an atomic add of 0 per nonzero, all into one element, cost most of the check
+        code = f"if {condition}:\n    __add = 1"
+        compute(state, label, code, reads, {"__add": f"{total}[0]"}, ("__add",), dynamic=True)
 
     def bound_loop(
         parent: ControlFlowRegion, label: str, var: str, pointer: str, segment: str
@@ -329,7 +338,6 @@ def add_level_check(
     nonempty, bad = array(1), array(1)
     start = check.add_state("lvl_check_start", is_start_block=True)
     compute(start, "lvl_zero", "__a = 0\n__b = 0", {}, {"__a": f"{nonempty}[0]", "__b": f"{bad}[0]"})
-    blocks: list[ControlFlowBlock] = [start]
     # The cut-off: how many levels hold a row
     lv = fresh("__lvl_l")
     occupied = counted(check, "lvl_check_occupied", lv, "0", str(count))
@@ -340,12 +348,21 @@ def add_level_check(
         "__hi > __lo",
         {"__lo": f"{levels}[{lv}]", "__hi": f"{levels}[{lv} + 1]"},
     )
-    blocks.append(occupied)
+    found = {fresh("__lvl_nonempty"): f"{nonempty}[0]"}
+    scheduled = fresh("__lvl_rows")
+    found[scheduled] = f"{levels}[{count}] - {levels}[0]"
+    cutoff = f"{scheduled} >= {ROWS_PER_LEVEL} * {list(found)[0]}"
     if validity:
+        validate = ControlFlowRegion("lvl_check_valid_body", sdfg=sdfg)
+        # The O(nnz) check runs only when the O(levels) cut-off admits the doall
+        branch = ConditionalBlock("lvl_check_valid", sdfg=sdfg, parent=check)
+        branch.add_branch(cutoff, validate)
+        check.add_node(branch)
+        check.add_edge(occupied, branch, InterstateEdge(assignments=dict(found)))
         level, seen = array(rows), array(rows)
         # Every row starts in no level, seen by no level
         i = fresh("__lvl_i")
-        clear = counted(check, "lvl_check_clear", i, "0", str(rows))
+        clear = counted(validate, "lvl_check_clear", i, "0", str(rows))
         compute(
             clear.add_state("clear", is_start_block=True),
             "lvl_clear",
@@ -355,7 +372,7 @@ def add_level_check(
         )
         # Each scheduled row gets its level and counts how often it is scheduled
         lv, t, row = fresh("__lvl_l"), fresh("__lvl_t"), fresh("__lvl_row")
-        assign = counted(check, "lvl_check_assign", lv, "0", str(count))
+        assign = counted(validate, "lvl_check_assign", lv, "0", str(count))
         members = bound_loop(assign, "lvl_check_members", t, levels, lv)[1]
         bind = members.add_state("bind", is_start_block=True)
         mark = members.add_state("mark")
@@ -370,7 +387,7 @@ def add_level_check(
         )
         # Every dependence of a scheduled row lies in an earlier level
         r, k, col = fresh("__lvl_r"), fresh("__lvl_k"), fresh("__lvl_col")
-        depend = counted(check, "lvl_check_depend", r, "0", str(rows))
+        depend = counted(validate, "lvl_check_depend", r, "0", str(rows))
         twice = depend.add_state("twice", is_start_block=True)
         count_if(twice, "lvl_twice", bad, "__times > 1", {"__times": f"{seen}[{r}]"})
         entry, nonzeros = bound_loop(depend, "lvl_check_nonzeros", k, indptr, r)
@@ -385,9 +402,9 @@ def add_level_check(
             f"{col} != {r} and __own >= 0 and __dep >= __own",
             {"__own": f"{level}[{r}]", "__dep": f"{level}[{col}]"},
         )
-        blocks += [clear, assign, depend]
-    for first, second in zip(blocks, blocks[1:]):
-        check.add_edge(first, second, InterstateEdge())
+        validate.add_edge(clear, assign, InterstateEdge())
+        validate.add_edge(assign, depend, InterstateEdge())
+    check.add_edge(start, occupied, InterstateEdge())
 
     parent = anchor.parent_graph
     was_start = parent.start_block is anchor
@@ -396,16 +413,13 @@ def add_level_check(
     for edge in incoming:
         parent.add_edge(edge.src, check, edge.data)
         parent.remove_edge(edge)
-    found = {fresh("__lvl_bad"): f"{bad}[0]", fresh("__lvl_nonempty"): f"{nonempty}[0]"}
-    scheduled = fresh("__lvl_rows")
-    found[scheduled] = f"{levels}[{count}] - {levels}[0]"
-    for name in found:
+    nbad = fresh("__lvl_bad")
+    after = {nbad: f"{bad}[0]"} if validity else found
+    for name in [*found, *after]:
         sdfg.add_symbol(name, dtypes.int64)
-    parent.add_edge(check, anchor, InterstateEdge(assignments=found))
-    nbad, nlevels = list(found)[:2]
-    cutoff = f"{scheduled} >= {ROWS_PER_LEVEL} * {nlevels}"
+    parent.add_edge(check, anchor, InterstateEdge(assignments=after))
     loops = [occupied, *([clear, assign, depend] if validity else [])]
-    return (f"{nbad} == 0 and {cutoff}" if validity else cutoff), loops
+    return (f"{cutoff} and {nbad} == 0" if validity else cutoff), loops
 
 
 def lift_checks(occupied: LoopRegion, *validity: LoopRegion) -> None:
