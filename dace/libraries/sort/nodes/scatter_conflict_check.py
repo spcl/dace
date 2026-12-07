@@ -36,6 +36,7 @@ from dace.libraries.standard.helper import schedule_dispatch, single_core_expans
 from dace.libraries.standard.pure_components import chain, counted_loop, element, operand_array, tasklet_state
 from dace.memlet import Memlet
 from dace.optionals import required
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.transformation.transformation import ExpandTransformation
 
 from . import _helpers
@@ -139,8 +140,9 @@ def _tagcount_call(n: str, src: str, omp: bool, owner: tuple[str, str] | None) -
     return f"{OUTPUT_CONNECTOR_NAME} = {call};\n"
 
 
-#: Loop variable and runtime tag-array size of the ``pure`` check, symbols of its own nested SDFG.
+#: Loop variables and runtime tag-array size of the ``pure`` check, symbols of its own nested SDFG.
 CHECK_INDEX = "conflict_i"
+EARLIER_INDEX = "conflict_j"
 CAPACITY = "conflict_capacity"
 #: The tag array the ``pure`` check allocates itself when no ``_owner_out`` is wired.
 OWN_TAGS = "tags"
@@ -170,10 +172,27 @@ def sized_tags(nsdfg: dace.SDFG, n: str) -> list:
     return [start, sweep]
 
 
+def pairs_loop(nsdfg: dace.SDFG, n: str) -> dace.sdfg.state.LoopRegion:
+    """Flag a position whose value an earlier position holds: no tag array, so a GPU thread allocates nothing."""
+    loop = counted_loop("pairs", CHECK_INDEX, "0", n)
+    earlier = counted_loop("pairs_earlier", EARLIER_INDEX, "0", CHECK_INDEX)
+    reads = {
+        "x": Memlet(element(nsdfg, INPUT_CONNECTOR_NAME, CHECK_INDEX)),
+        "y": Memlet(element(nsdfg, INPUT_CONNECTOR_NAME, EARLIER_INDEX)),
+        "f": Memlet("flag[0]"),
+    }
+    body = tasklet_state(nsdfg, "pairs_body", "nf = 1 if x == y else f", reads, {"nf": Memlet("flag[0]")})
+    chain(earlier, [body])
+    chain(loop, [earlier])
+    return loop
+
+
 @library.expansion
 class ExpandPure(ExpandTransformation):
     """The serial tagged-write + verify as SDFG components: tag every in-range slot with the last position that
-    names it, then flag a position whose slot carries another position's tag."""
+    names it, then flag a position whose slot carries another position's tag. Inside a GPU kernel without a wired
+    tag array it compares every pair instead: a tag array sized by ``max(idx)`` would be a device-heap allocation,
+    which HIP does not have, and an in-kernel check runs on one thread's small window."""
 
     environments: list[type] = []
 
@@ -186,14 +205,20 @@ class ExpandPure(ExpandTransformation):
         for conn, edge in edges.items():
             operand_array(nsdfg, conn, edge, sdfg)
         n = symbolic.symstr(required(edges[INPUT_CONNECTOR_NAME].data.subset).num_elements())
+        nsdfg.add_scalar("flag", dtypes.int64, transient=True)
+        clear = tasklet_state(nsdfg, "clear", "f = 0", {}, {"f": Memlet("flag[0]")})
+        done = tasklet_state(
+            nsdfg, "write_back", "c = f", {"f": Memlet("flag[0]")}, {"c": Memlet(f"{OUTPUT_CONNECTOR_NAME}[0]")}
+        )
+        if SCRATCH_CONNECTOR_NAME not in edges and is_devicelevel_gpu(sdfg, state, node):
+            chain(nsdfg, [clear, pairs_loop(nsdfg, n), done])
+            return nsdfg
         blocks = [] if SCRATCH_CONNECTOR_NAME in edges else sized_tags(nsdfg, n)
         tags = SCRATCH_CONNECTOR_NAME if SCRATCH_CONNECTOR_NAME in edges else OWN_TAGS
         capacity = symbolic.symstr(nsdfg.arrays[tags].total_size)
         whole = Memlet(f"{tags}[0:{capacity}]", dynamic=True)
         in_range = f"v >= 0 and v < {capacity}"
-        nsdfg.add_scalar("flag", dtypes.int64, transient=True)
         tag = index_loop("tag", n, f"v = x\nif {in_range}:\n    t[v] = {CHECK_INDEX}", {}, {"t": whole}, nsdfg)
-        clear = tasklet_state(nsdfg, "clear", "f = 0", {}, {"f": Memlet("flag[0]")})
         verify = index_loop(
             "verify",
             n,
@@ -201,9 +226,6 @@ class ExpandPure(ExpandTransformation):
             {"t": whole, "f": Memlet("flag[0]")},
             {"nf": Memlet("flag[0]")},
             nsdfg,
-        )
-        done = tasklet_state(
-            nsdfg, "write_back", "c = f", {"f": Memlet("flag[0]")}, {"c": Memlet(f"{OUTPUT_CONNECTOR_NAME}[0]")}
         )
         chain(nsdfg, [*blocks, tag, clear, verify, done])
         if blocks:
