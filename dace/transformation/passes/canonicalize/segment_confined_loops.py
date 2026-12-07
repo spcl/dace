@@ -13,7 +13,7 @@ from dace.sdfg import nodes
 from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis import array_facts, loop_analysis
 
 #: What a lifted segment loop is, for a CPF reader: what the proof covers (accesses to the arrays the loop writes; reads
 #: of the others are free) and the data facts the trapping checks before the loop rest on.
@@ -23,9 +23,13 @@ SEGMENT_HINT = (
 )
 
 
-def segment_hint(var: str, proof: "Proof") -> str:
-    """:data:`SEGMENT_HINT` for ``proof``, naming every data fact its entry guard checks."""
-    checked = [f"{pointer} is nondecreasing" for pointer in sorted(OrderedSet([proof.pointer, *proof.secondary]))]
+def segment_hint(var: str, proof: "Proof", declared: frozenset[str] = frozenset()) -> str:
+    """:data:`SEGMENT_HINT` for ``proof``, naming every data fact its entry guard checks; the ``declared`` pointers'
+    order is assumed, not checked."""
+    checked = [
+        f"{pointer} is nondecreasing" + (" (declared)" if pointer in declared else "")
+        for pointer in sorted(OrderedSet([proof.pointer, *proof.secondary]))
+    ]
     checked += [
         f"{array}[{rows}[{var}] .. {rows}[{var} + 1]] lies inside the segment"
         for array, rows in sorted(proof.index_facts)
@@ -549,8 +553,25 @@ def sequential_order(region: ControlFlowRegion) -> dict | None:
     return order if len(order) == region.number_of_nodes() else None
 
 
-def add_entry_guard(sdfg: SDFG, loop: LoopRegion, proof: Proof) -> None:
-    """Prepend, before ``loop``, loops of trapping guards that check the data facts ``proof`` relies on."""
+def declared_monotone(loop: LoopRegion, proof: Proof) -> frozenset[str]:
+    """The pointers of ``proof`` declared nondecreasing over ``[0, n]``, ``n`` the trip count of ``loop``: the
+    whole range the monotone check reads."""
+    count = loop_analysis.get_loop_end(loop) + 1
+    found = []
+    for pointer in sorted({proof.pointer} | proof.secondary):
+        for fact in array_facts.declared_facts(loop, pointer):
+            if fact.kind is not symbolic.DataFactKind.NONDECREASING or fact.lo is None or fact.hi is None:
+                continue
+            hi, n = symbolic.equalize_symbols_across(fact.hi, count)
+            if symbolic.simplify(fact.lo) == 0 and symbolic.simplify(hi - n).is_nonnegative:
+                found.append(pointer)
+                break
+    return frozenset(found)
+
+
+def add_entry_guard(sdfg: SDFG, loop: LoopRegion, proof: Proof, declared: frozenset[str] = frozenset()) -> None:
+    """Prepend, before ``loop``, loops of trapping guards that check the data facts ``proof`` relies on, but the
+    order of the ``declared`` pointers."""
     parent = loop.parent_graph
     count = str(symbolic.simplify(loop_analysis.get_loop_end(loop) + 1))
 
@@ -578,7 +599,7 @@ def add_entry_guard(sdfg: SDFG, loop: LoopRegion, proof: Proof) -> None:
         return region, var
 
     checks: list[LoopRegion] = []
-    for pointer in sorted({proof.pointer} | proof.secondary):
+    for pointer in sorted(({proof.pointer} | proof.secondary) - declared):
         region, c = component_loop(f"monotone_{pointer}")
         guard_state(region, "monotone", "__lo > __hi", {"__lo": f"{pointer}[{c}]", "__hi": f"{pointer}[{c} + 1]"})
         checks.append(region)
@@ -668,7 +689,8 @@ class SegmentConfinedLoops(ppl.Pass):
             if proof is None:
                 continue
             var = region.loop_variable
-            add_entry_guard(sdfg, region, proof)
+            declared = declared_monotone(region, proof)
+            add_entry_guard(sdfg, region, proof, declared)
             before = OrderedSet(
                 id(node) for node, parent in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)
             )
@@ -676,7 +698,7 @@ class SegmentConfinedLoops(ppl.Pass):
                 # The map this lift made, and only it; a note an earlier pass left on it stays below the class.
                 for node, parent in sdfg.all_nodes_recursive():
                     if isinstance(node, nodes.MapEntry) and id(node) not in before and var in node.map.params:
-                        hint = segment_hint(var, proof)
+                        hint = segment_hint(var, proof, declared)
                         node.specialization_hint = "\n".join(h for h in (hint, node.specialization_hint) if h)
                 lifted += 1
         return lifted or None

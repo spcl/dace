@@ -189,6 +189,43 @@ def test_the_hint_states_the_checks_its_proof_rests_on():
     ), hint
 
 
+def test_a_declared_nondecreasing_pointer_drops_its_entry_check():
+    """Reproducer (scifix-yamlfacts): ``comp_ptr`` and ``start_ptr`` declared nondecreasing over their extent (the
+    nfa_frontier manifest's facts) need no monotone check; the confinement checks stay."""
+    sdfg = frontier_walk.to_sdfg(simplify=False)
+    for pointer in ("comp_ptr", "start_ptr"):
+        sdfg.add_data_assumption(
+            pointer,
+            dace.symbolic.DataFact(dace.symbolic.DataFactKind.NONDECREASING, dace.symbolic.pystr_to_symbolic(0), C),
+        )
+    canonicalize(sdfg, target="cpu")
+    (entry,) = segment_maps(sdfg)
+    guards = {n.label for n, parent in sdfg.all_nodes_recursive() if tutil.is_abort_guard(n)}
+    assert "check_monotone" not in guards and "check_member" in guards, guards
+    hint = entry.specialization_hint.splitlines()[0]
+    assert "comp_ptr is nondecreasing (declared)" in hint and "start_ptr is nondecreasing (declared)" in hint, hint
+    finalize_for_target(sdfg, "cpu")
+    comp_ptr, row_ptr, col_idx, start_ptr, start_idx = graph()
+    visits, sizes = np.zeros(row_ptr.size - 1, np.int64), np.zeros(comp_ptr.size - 1, np.int64)
+    sdfg(
+        comp_ptr=comp_ptr,
+        row_ptr=row_ptr,
+        col_idx=col_idx,
+        start_ptr=start_ptr,
+        start_idx=start_idx,
+        visits=visits,
+        sizes=sizes,
+        C=comp_ptr.size - 1,
+        NS=row_ptr.size - 1,
+        NE=col_idx.size,
+        NSTART=start_idx.size,
+        T=5,
+    )
+    want_visits, want_sizes = reference(comp_ptr, row_ptr, col_idx, start_ptr, start_idx, 5)
+    assert np.array_equal(visits, want_visits)
+    assert np.array_equal(sizes, want_sizes)
+
+
 N = dace.symbol("N")
 knob = dace.symbol("knob", dace.float64)
 
@@ -308,5 +345,7 @@ if __name__ == "__main__":
     test_a_component_loop_lifts_behind_its_entry_guard_and_computes_the_reference()
     test_a_write_one_past_a_member_keeps_the_loop()
     test_the_hint_names_the_pointer_array()
+    test_the_hint_states_the_checks_its_proof_rests_on()
+    test_a_declared_nondecreasing_pointer_drops_its_entry_check()
     test_a_loop_whose_interstate_value_is_a_comparison_canonicalizes()
     test_a_worklist_count_never_reset_per_component_keeps_the_loop()
