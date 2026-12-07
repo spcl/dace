@@ -22,6 +22,7 @@ from dace.sdfg.state import LoopRegion, SDFGState
 from dace.symbolic_facts import DataFactKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize import sign_premises
 
 INT32_RANGE = (-(2**31), 2**31 - 1)
 
@@ -167,7 +168,7 @@ class NarrowIndexArrays(ppl.Pass):
 
         :returns: The copy of each narrowed array, or ``None`` if none qualifies.
         """
-        written = {n.data for state in sdfg.states() for n in state.data_nodes() if state.in_degree(n) > 0}
+        written = sign_premises.written_containers(sdfg)
         narrowed: dict[str, str] = {}
         for name, desc in list(sdfg.arrays.items()):
             if desc.transient or name in written or not isinstance(desc, data.Array) or desc.dtype != dtypes.int64:

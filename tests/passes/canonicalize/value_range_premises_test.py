@@ -138,6 +138,16 @@ def test_swept_bounded_index_array_is_read_through_an_int32_copy() -> None:
     assert np.allclose(x, expected)
 
 
+# Reproducer (bicgstab): an empty memlet that only orders the index array's read is no write to it.
+def test_ordering_edge_into_the_index_array_is_no_write() -> None:
+    sdfg = csr_sweeps.to_sdfg(simplify=True)
+    state = next(st for st in sdfg.states() if any(n.data == "x" for n in st.data_nodes()))
+    state.add_nedge(state.add_access("val"), state.add_access("idx"), dace.Memlet())
+    narrowed = NarrowIndexArrays().apply_pass(sdfg, {})
+    assert narrowed is not None and list(narrowed) == ["idx"]
+    sdfg.validate()
+
+
 # Reproducer: one sweep, or three, never pays for the copy; nor does an unbounded array.
 def test_copy_is_skipped_below_the_break_even() -> None:
     assert NarrowIndexArrays().apply_pass(gather_once.to_sdfg(simplify=True), {}) is None
@@ -152,4 +162,5 @@ if __name__ == "__main__":
     test_declared_sign_premises_fold_abs_clip_and_test()
     test_proven_clip_folds_without_facts()
     test_swept_bounded_index_array_is_read_through_an_int32_copy()
+    test_ordering_edge_into_the_index_array_is_no_write()
     test_copy_is_skipped_below_the_break_even()

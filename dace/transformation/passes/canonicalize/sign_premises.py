@@ -199,7 +199,13 @@ def positive_symbols(sdfg: SDFG, signs: Signs) -> frozenset[str]:
 
 
 def written_containers(sdfg: SDFG) -> set[str]:
-    return {n.data for state in sdfg.states() for n in state.data_nodes() if state.in_degree(n) > 0}
+    # An empty memlet into an access node only orders it: no write
+    return {
+        n.data
+        for state in sdfg.states()
+        for n in state.data_nodes()
+        if any(not e.data.is_empty() for e in state.in_edges(n))
+    }
 
 
 def fold_sdfg(
