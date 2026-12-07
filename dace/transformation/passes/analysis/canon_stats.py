@@ -22,7 +22,13 @@ from typing import Any
 #: Stage units whose disappearing loops are guarded loops: a parallel version behind a runtime check, or one whose
 #: premise is trapped at entry.
 GUARDED = frozenset(
-    {"ScatterToGuardedMaps", "ParallelizeUnderConstraint", "SegmentConfinedLoops", "GuardDisjointSegments"}
+    {
+        "ScatterToGuardedMaps",
+        "ParallelizeUnderConstraint",
+        "SegmentConfinedLoops",
+        "GuardDisjointSegments",
+        "GuardDisjointFootprints",
+    }
 )
 
 #: The detailed outcome of a loop -> its outcome in the paper's vocabulary (parallel, reduction, guarded, wavefront,

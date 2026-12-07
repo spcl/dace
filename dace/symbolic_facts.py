@@ -908,12 +908,13 @@ def prove(query: Relation, facts: Facts) -> Truth:
 
 
 def residual_bounds(difference: sympy.Expr, facts: Facts) -> list[sympy.Expr]:
-    """Zero, and each residual (``>= 0``) scaled by 1 and by every positive factor that cancels one of its slacks in
-    ``difference``: the slack ``N - 1 - i`` of ``i <= N - 1`` bounds ``2 * N - 2`` only twice over."""
+    """Zero, and each residual (``>= 0``) scaled by 1 and by every positive factor that cancels one of its terms in
+    ``difference``: the slack ``N - 1 - i`` of ``i <= N - 1`` bounds ``2 * N - 2`` only twice over, and ``2 * a[k] - 1``
+    bounds ``a[k]`` half over (``0 <= a[k]`` once ``x = a[k]`` and ``0 <= 2 * x - 1``)."""
     bounds: list[sympy.Expr] = [sympy.Integer(0)]
     for residual in facts.residuals:
-        slacks = [s for s in residual.free_symbols if isinstance(s, sympy.Dummy)]
-        factors = {difference.coeff(s) / residual.coeff(s) for s in slacks if residual.coeff(s) != 0}
+        terms = [term.as_coeff_Mul() for term in sympy.Add.make_args(residual)]
+        factors = {difference.coeff(rest) / scale for scale, rest in terms if not rest.is_number and scale != 0}
         bounds += [factor * residual for factor in [sympy.Integer(1), *factors] if factor.is_positive]
     return list(dict.fromkeys(bounds))
 

@@ -947,19 +947,53 @@ def nonnegative_containers(
     return known - (set(assumed) - candidates)
 
 
-def extreme(value: Any, ranges: list[tuple[str, Any, Any]], upper: bool) -> Any | None:
+def extreme(
+    value: Any, ranges: list[tuple[str, Any, Any]], upper: bool, facts: symbolic.Facts | None = None
+) -> Any | None:
     """The largest (``upper``) or smallest value of ``value`` while each ``(name, lo, hi)`` of ``ranges``, innermost
     first, ranges over ``[lo, hi]`` (which may read the names of the ranges after it); None unless ``value`` is
-    affine in each of them with an integer slope."""
+    affine in each of them with an integer slope, or with a slope whose sign ``facts`` prove (``2 * nc``)."""
     for name, lo, hi in ranges:
         sym = next((s for s in value.free_symbols if str(s) == name), None)
         if sym is None:
             continue
         slope = symbolic.simplify(value.diff(sym))
-        if not slope.is_Integer:
+        if slope.is_Integer:
+            rising = slope > 0
+        elif facts is not None and sym not in slope.free_symbols:
+            direction = sign(slope, facts)
+            if direction is not None:
+                rising = direction > 0
+            else:
+                # Sign unknown: the extreme is at whichever end is further
+                pick = sympy.Max if upper else sympy.Min
+                value = value.subs(sym, 0) + pick(slope * lo, slope * hi)
+                continue
+        else:
             return None
-        value = value.subs(sym, hi if (slope > 0) == upper else lo)
+        value = value.subs(sym, hi if rising == upper else lo)
     return value
+
+
+def sign(value: Any, facts: symbolic.Facts) -> int | None:
+    """``1`` when ``value`` is provably nonnegative, ``-1`` when nonpositive, else ``None``; a product by the signs of
+    its factors and an even power as nonnegative (``4 * nc**2``), which the facts alone do not order."""
+    value = sympy.sympify(value)
+    if value.is_number:
+        return None if not value.is_real else 1 if value >= 0 else -1
+    if isinstance(value, sympy.Mul):
+        signs = [sign(factor, facts) for factor in value.args]
+        if None in signs:
+            return None
+        return 1 if signs.count(-1) % 2 == 0 else -1
+    if isinstance(value, sympy.Pow) and value.exp.is_Integer and value.exp > 0:
+        return 1 if value.exp % 2 == 0 else sign(value.base, facts)
+    zero = sympy.Integer(0)
+    if symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, zero, value), facts):
+        return 1
+    if symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, value, zero), facts):
+        return -1
+    return None
 
 
 #: The conditional expressions a tasklet's right-hand side spells a select with: ``(condition, then, else)``.

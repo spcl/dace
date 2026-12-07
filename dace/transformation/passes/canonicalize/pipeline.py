@@ -163,7 +163,10 @@ from dace.transformation.passes.minimize_stride_permutation import MinimizeStrid
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
-from dace.transformation.passes.parallelization.contracts.disjoint_segments import GuardDisjointSegments
+from dace.transformation.passes.parallelization.contracts.disjoint_segments import (
+    GuardDisjointFootprints,
+    GuardDisjointSegments,
+)
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
 from dace.transformation.passes.parallelization.parallelize import Parallelize
@@ -991,6 +994,8 @@ def derive_parallelism(
     # The third guarded derivation: a loop over the segments of a pointer array is lifted behind the entry guard that
     # checks the data facts its segment confinement rests on (nfa_frontier's components).
     if guards:
+        # A nest that reads one part of a container and writes another, on an O(1) check that the parts are apart
+        s += [(label, GuardDisjointFootprints())]
         s += [(label, _ThenIfChanged([(SegmentConfinedLoops(), True)], symbol_phase()))]
     # Wavefront: map what now maps, then skew the nests left sequential on a carried dependence.
     s += [(label, RevertNonReductionWCR()), *_inline_single_state(label)]

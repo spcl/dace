@@ -298,6 +298,15 @@ def test_an_order_on_a_symbol_bound_to_an_array_element_is_kept():
     assert ask(Relation(RelationKind.LE, ONE, sympy.Max(0, M)), bound) is Truth.UNKNOWN
 
 
+def test_a_scaled_order_on_an_array_element_bounds_the_element():
+    """``x = a[i]`` and ``0 <= 2 * x - 1`` leave the residual ``2 * a[i] - 1``, half of which bounds ``a[i]``."""
+    # Reproducer: mg_vcycle's prolongation hull kept ``Min(nc*a, nc*b)`` for ``nc = ns[up + 1]`` over a nonempty
+    # ``range(2 * nc)``, an unreadable separation check lift_trivial_if spent seconds on.
+    element = symbolic.pystr_to_symbolic("a[i]")
+    facts = facts_of(Relation(RelationKind.EQ, M, element), Relation(RelationKind.LE, ZERO, 2 * M - 1))
+    assert ask(Relation(RelationKind.LE, ZERO, M), facts) is Truth.TRUE
+
+
 def test_facts_about_unrelated_symbols_share_one_simplification():
     """Facts differing only in symbols an expression does not reach simplify it through one cached entry."""
     iterator_range = [Relation(RelationKind.LE, ONE, ITERATOR), Relation(RelationKind.LE, ITERATOR, N - 2)]
