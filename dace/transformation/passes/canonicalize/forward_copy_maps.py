@@ -214,8 +214,12 @@ def state_local(sdfg: SDFG, name: str, by_state: dict[SDFGState, list[nodes.Acce
     for state, held in by_state.items():
         if len(held) != 1:
             return False
+        # A write-conflict-resolved edge folds into the value an earlier state left, so it does not start the value
         if not any(
-            not e.data.is_empty() and not e.data.dynamic and same_extent(e.data.get_dst_subset(e, state), whole)
+            not e.data.is_empty()
+            and not e.data.dynamic
+            and e.data.wcr is None
+            and same_extent(e.data.get_dst_subset(e, state), whole)
             for e in state.in_edges(held[0])
         ):
             return False

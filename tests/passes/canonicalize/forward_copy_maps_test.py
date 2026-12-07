@@ -210,6 +210,45 @@ def test_a_halo_gather_written_with_wcr_is_kept():
     assert "padded" in sdfg.arrays
 
 
+def test_a_seed_copy_folded_into_by_a_wcr_state_is_kept():
+    """``peak = src`` in one state, ``peak = max(peak, rows)`` as a WCR then a read in the next (jagged_softmax)."""
+    sdfg = dace.SDFG("seed_then_wcr_max")
+    sdfg.add_array("src", [N], dace.float64)
+    sdfg.add_array("rows", [N], dace.float64)
+    sdfg.add_array("out", [N], dace.float64)
+    sdfg.add_transient("peak", [N], dace.float64)
+    seed, fold = sdfg.add_state("seed"), sdfg.add_state("fold")
+    sdfg.add_edge(seed, fold, dace.InterstateEdge())
+    seed.add_mapped_tasklet(
+        "copy", {"i": "0:N"}, {"v": dace.Memlet("src[i]")}, "o = v", {"o": dace.Memlet("peak[i]")}, external_edges=True
+    )
+    peak = fold.add_access("peak")
+    fold.add_mapped_tasklet(
+        "fold",
+        {"i": "0:N"},
+        {"v": dace.Memlet("rows[i]")},
+        "o = v",
+        {"o": dace.Memlet("peak[i]", wcr="lambda a, b: max(a, b)")},
+        external_edges=True,
+        output_nodes={"peak": peak},
+    )
+    fold.add_mapped_tasklet(
+        "store",
+        {"i": "0:N"},
+        {"v": dace.Memlet("peak[i]")},
+        "o = v",
+        {"o": dace.Memlet("out[i]")},
+        external_edges=True,
+        input_nodes={"peak": peak},
+    )
+    sdfg.validate()
+    ForwardCopyMaps().apply_pass(sdfg, {})
+    src, rows = np.arange(6.0), np.full(6, 2.5)
+    out = np.zeros(6)
+    sdfg(src=src, rows=rows, out=out, N=6)
+    assert np.array_equal(out, np.maximum(src, rows))
+
+
 if __name__ == "__main__":
     test_a_transposed_column_copy_is_read_from_the_column()
     test_a_reader_that_writes_the_column_keeps_the_copy()
@@ -219,3 +258,4 @@ if __name__ == "__main__":
     test_a_halo_gather_the_readers_cannot_recompute_is_kept("o = 2.0 * v", False)
     test_a_halo_gather_the_readers_cannot_recompute_is_kept("o = math.sqrt(v) * math.exp(v)", False)
     test_a_halo_gather_written_with_wcr_is_kept()
+    test_a_seed_copy_folded_into_by_a_wcr_state_is_kept()
