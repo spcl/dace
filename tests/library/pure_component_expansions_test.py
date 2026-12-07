@@ -182,7 +182,7 @@ def test_the_pure_strided_scan_guards_its_stride_with_a_python_abort():
     assert sum(is_abort_guard(n) for n, _ in sut.all_nodes_recursive()) == 1
 
 
-def conflict_sdfg(implementation: str, owner: bool) -> dace.SDFG:
+def conflict_graph(implementation: str, owner: bool) -> tuple[dace.SDFG, ScatterConflictCheck]:
     sdfg = dace.SDFG(f"conflict_{implementation}_{owner}")
     sdfg.add_array("idx", [N], dace.int32)
     sdfg.add_array("count", [1], dace.int64)
@@ -202,7 +202,11 @@ def conflict_sdfg(implementation: str, owner: bool) -> dace.SDFG:
         state.add_edge(
             node, ScatterConflictCheck.SCRATCH_CONNECTOR_NAME, state.add_write("owner"), None, dace.Memlet("owner[0:M]")
         )
-    return expanded(sdfg)
+    return sdfg, node
+
+
+def conflict_sdfg(implementation: str, owner: bool) -> dace.SDFG:
+    return expanded(conflict_graph(implementation, owner)[0])
 
 
 INDICES = {
@@ -229,6 +233,24 @@ def test_the_pure_conflict_check_is_python_loops_flagging_what_the_cpu_check_fla
 
 def test_a_duplicate_index_is_flagged_by_the_pure_check():
     assert run_conflict(conflict_sdfg("pure", True), INDICES["a duplicate"]) == 1
+
+
+# Reproducer: edge_laplacian CPU nofacts 0.60x of zero, the check made two full passes over indices that
+# repeat in their first entries (scifix2-graph)
+def test_a_duplicate_in_the_first_entries_ends_the_cpu_check_before_it_tags_the_rest():
+    sdfg, node = conflict_graph("CPU", True)
+    sdfg.arrays["owner"].transient = False
+    node.schedule = dace.ScheduleType.Sequential
+    expanded(sdfg)
+    late = 5
+    idx = np.zeros(4 * 1024, np.int32)
+    idx[-1] = late
+    owner = np.full(LENGTH, -1, np.int64)
+    count = np.full(1, -1, np.int64)
+
+    sdfg(idx=idx, count=count, owner=owner, N=len(idx), M=LENGTH)
+
+    assert count[0] == 1 and owner[late] == -1
 
 
 # Reproducer: TTGT element-type check read edges of a node outside the state, KeyError (fbcd26e340)
