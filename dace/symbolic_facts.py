@@ -72,6 +72,14 @@ class DataFactKind(enum.Enum):
     SEGMENT_INJECTIVE = enum.auto()
     #: Every entry lies in ``[lo, hi]``; a side that is None is open.
     BOUNDED = enum.auto()
+    #: The pairs ``(A[x], B[x])``, ``B`` the container ``segments`` names, are pairwise distinct (a COO list after
+    #: ``sum_duplicates``, a mesh edge list): a store into ``C[A[x], B[x]]`` meets no other iteration's.
+    UNIQUE_PAIRS = enum.auto()
+    #: ``A[x] != B[x]`` for every ``x``, ``B`` the container ``segments`` names (an edge list without self-loops).
+    NO_SELF_LOOPS = enum.auto()
+    #: The CSR pattern of row pointers ``segments`` and column indices ``A`` equals its transpose (an undirected
+    #: graph, a FEM stiffness pattern): row ``i`` holds column ``j`` exactly when row ``j`` holds column ``i``.
+    SYMMETRIC_PATTERN = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -105,6 +113,12 @@ class DataFact(NamedTuple):
             return f"{array} nondecreasing on [{self.lo}, {self.hi}]"
         if self.kind is DataFactKind.SEGMENT_INJECTIVE:
             return f"{array} injective within each segment of {self.segments}"
+        if self.kind is DataFactKind.UNIQUE_PAIRS:
+            return f"pairs ({array}, {self.segments}) distinct"
+        if self.kind is DataFactKind.NO_SELF_LOOPS:
+            return f"{array} != {self.segments} elementwise"
+        if self.kind is DataFactKind.SYMMETRIC_PATTERN:
+            return f"CSR pattern ({self.segments}, {array}) symmetric"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         return f"{array} nonnegative"

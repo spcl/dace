@@ -1,0 +1,114 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Graph premises: ``UNIQUE_PAIRS`` makes a COO scatter ``dense[rows[k], cols[k]]`` collision-free, so the loop maps
+with no runtime check; ``NO_SELF_LOOPS`` and ``SYMMETRIC_PATTERN`` are declared, validated and serialized like the
+other data facts."""
+
+import numpy as np
+import pytest
+
+import dace
+from dace import symbolic
+from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.parallelization.contracts import guarded_scatter
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+
+M = dace.symbol("M")
+N = dace.symbol("N")
+NNZ = dace.symbol("NNZ")
+
+
+def loop_variables(sdfg: dace.SDFG) -> set[str]:
+    return {
+        r.loop_variable
+        for sd in sdfg.all_sdfgs_recursive()
+        for r in sd.all_control_flow_regions()
+        if isinstance(r, LoopRegion)
+    }
+
+
+@dace.program
+def coo_to_dense(rows: dace.int64[NNZ], cols: dace.int64[NNZ], vals: dace.float64[NNZ], dense: dace.float64[M, N]):
+    for k in range(NNZ):
+        dense[rows[k], cols[k]] = vals[k]
+
+
+def unique_pairs(partner: str) -> symbolic.DataFact:
+    return symbolic.DataFact(symbolic.DataFactKind.UNIQUE_PAIRS, segments=partner)
+
+
+def test_unique_pairs_map_a_coo_scatter():
+    """No (row, col) pair repeats, so two iterations never store into one element of ``dense``, though ``rows`` and
+    ``cols`` each repeat values: the loop maps without the joint-key guard."""
+    sdfg = coo_to_dense.to_sdfg(simplify=True)
+    sdfg.add_data_assumption("rows", unique_pairs("cols"))
+    ParallelizeLoops().apply_pass(sdfg, {})
+    assert "k" not in loop_variables(sdfg)
+    notes = [n.specialization_hint for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    assert any("pairs (rows, cols) distinct (declared)" in (n or "") for n in notes)
+    rows = np.array([0, 0, 1, 2, 2, 1], dtype=np.int64)
+    cols = np.array([1, 2, 0, 0, 3, 3], dtype=np.int64)
+    vals = np.arange(6, dtype=np.float64) + 1
+    dense = np.zeros((3, 4))
+    sdfg(rows=rows, cols=cols, vals=vals, dense=dense, M=3, N=4, NNZ=6)
+    ref = np.zeros((3, 4))
+    ref[rows, cols] = vals
+    assert np.array_equal(dense, ref)
+
+
+def test_declared_unique_pairs_need_no_joint_key_guard():
+    """The guarded counterpart of the fact is the joint-key check (``scatter_joint_index_guard_test``); with the fact
+    declared the loop is parallel as it stands, so the guarding pass keys nothing."""
+
+    def keyed(declared: bool) -> bool:
+        sdfg = coo_to_dense.to_sdfg(simplify=True)
+        if declared:
+            sdfg.add_data_assumption("rows", unique_pairs("cols"))
+        guarded_scatter.ScatterToGuardedMaps(emit_unparallelized_else_branch=True).apply_pass(sdfg, {})
+        return any(name.startswith("_scatter_joint_key") for sd in sdfg.all_sdfgs_recursive() for name in sd.arrays)
+
+    assert keyed(declared=False) and not keyed(declared=True)
+
+
+def test_a_coo_scatter_without_the_pair_fact_stays_sequential():
+    sdfg = coo_to_dense.to_sdfg(simplify=True)
+    ParallelizeLoops().apply_pass(sdfg, {})
+    assert "k" in loop_variables(sdfg)
+
+
+def test_a_pair_fact_with_another_partner_keeps_the_scatter_sequential():
+    """The pair fact names its partner: stated of ``(rows, vals)`` it says nothing of ``(rows, cols)``."""
+    sdfg = coo_to_dense.to_sdfg(simplify=True)
+    sdfg.add_data_assumption("rows", unique_pairs("vals"))
+    ParallelizeLoops().apply_pass(sdfg, {})
+    assert "k" in loop_variables(sdfg)
+
+
+@pytest.mark.parametrize("kind", ["UNIQUE_PAIRS", "NO_SELF_LOOPS"])
+def test_a_pair_fact_must_name_an_existing_partner(kind: str):
+    sdfg = coo_to_dense.to_sdfg(simplify=True)
+    fact = symbolic.DataFact(symbolic.DataFactKind[kind], segments="missing")
+    with pytest.raises(symbolic.InconsistentAssumptionsError):
+        sdfg.add_data_assumption("rows", fact)
+
+
+def test_graph_facts_survive_serialization():
+    sdfg = coo_to_dense.to_sdfg(simplify=True)
+    facts = [
+        unique_pairs("cols"),
+        symbolic.DataFact(symbolic.DataFactKind.NO_SELF_LOOPS, segments="cols"),
+        symbolic.DataFact(symbolic.DataFactKind.SYMMETRIC_PATTERN, segments="cols"),
+    ]
+    for fact in facts:
+        sdfg.add_data_assumption("rows", fact)
+    loaded = dace.SDFG.from_json(sdfg.to_json())
+    assert list(loaded.data_assumptions("rows")) == facts
+
+
+if __name__ == "__main__":
+    test_unique_pairs_map_a_coo_scatter()
+    test_declared_unique_pairs_need_no_joint_key_guard()
+    test_a_coo_scatter_without_the_pair_fact_stays_sequential()
+    test_a_pair_fact_with_another_partner_keeps_the_scatter_sequential()
+    test_a_pair_fact_must_name_an_existing_partner("UNIQUE_PAIRS")
+    test_a_pair_fact_must_name_an_existing_partner("NO_SELF_LOOPS")
+    test_graph_facts_survive_serialization()
