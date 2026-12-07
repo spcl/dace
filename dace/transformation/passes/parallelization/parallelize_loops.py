@@ -293,7 +293,12 @@ class ParallelizeLoops(ppl.Pass):
         return applied or None
 
     def parallelize_loop(
-        self, sdfg: SDFG, loop: LoopRegion, proven: bool = False, contract_arrays: frozenset[str] = frozenset()
+        self,
+        sdfg: SDFG,
+        loop: LoopRegion,
+        proven: bool = False,
+        contract_arrays: frozenset[str] = frozenset(),
+        contract_reads: frozenset[str] = frozenset(),
     ) -> bool:
         """Lift ONE loop the way :meth:`apply_pass` lifts each candidate, then run its post-lift steps.
 
@@ -304,10 +309,12 @@ class ParallelizeLoops(ppl.Pass):
                        that rules out colliding writes. A loop over ``SMALL`` symbols still stays a loop.
         :param contract_arrays: containers whose write conflicts the caller has proven absent; the dependence
                                 test still checks every other container.
+        :param contract_reads: containers whose reads the caller has proven clear of other iterations' writes.
         :returns: whether ``loop`` was lifted.
         """
         xform = LoopLift()
         xform.contract_arrays = contract_arrays
+        xform.contract_reads = contract_reads
         if not self.lift(xform, loop, {}, proven):
             return False
         self.finish(sdfg)

@@ -72,29 +72,34 @@ class DataFactKind(enum.Enum):
     SEGMENT_INJECTIVE = enum.auto()
     #: Every entry lies in ``[lo, hi]``; a side that is None is open.
     BOUNDED = enum.auto()
+    #: The segments ``[A[x], A[x] + width)`` for ``lo <= x <= hi`` ascend without overlap: ``A[x] + width <= A[y]``
+    #: for ``lo <= x < y <= hi`` (box offsets of an owner-computes block scatter, a prefix sum of sizes >= ``width``).
+    DISJOINT_SEGMENTS = enum.auto()
 
 
 class DataFact(NamedTuple):
-    """A fact about the contents of one container; ``lo``, ``hi`` are symbolic, ``segments`` names a container."""
+    """A fact about the contents of one container; ``lo``, ``hi`` and ``width`` are symbolic, ``segments`` names a
+    container."""
 
     kind: DataFactKind
     lo: sympy.Expr | None = None
     hi: sympy.Expr | None = None
     sentinel: int | None = None
     segments: str | None = None
+    width: sympy.Expr | None = None
 
     def replaced(self, mapping, renames: dict[str, str] | None = None) -> "DataFact":
         """This fact with its bounds' symbols replaced, as ``symbolic.replace_symbols`` does, and ``segments``
         renamed by ``renames``."""
-        bound = [None if b is None else symbolic.replace_symbols(b, mapping) for b in (self.lo, self.hi)]
+        bound = [None if b is None else symbolic.replace_symbols(b, mapping) for b in (self.lo, self.hi, self.width)]
         segments = (
             self.segments if renames is None or self.segments is None else renames.get(self.segments, self.segments)
         )
-        return DataFact(self.kind, bound[0], bound[1], self.sentinel, segments)
+        return DataFact(self.kind, bound[0], bound[1], self.sentinel, segments, bound[2])
 
     def names(self) -> set[str]:
-        """The symbols the bounds name."""
-        return {str(s) for b in (self.lo, self.hi) if b is not None for s in b.free_symbols}
+        """The symbols the bounds and the width name."""
+        return {str(s) for b in (self.lo, self.hi, self.width) if b is not None for s in b.free_symbols}
 
     def text(self, array: str) -> str:
         if self.kind is DataFactKind.INJECTIVE:
@@ -105,6 +110,8 @@ class DataFact(NamedTuple):
             return f"{array} nondecreasing on [{self.lo}, {self.hi}]"
         if self.kind is DataFactKind.SEGMENT_INJECTIVE:
             return f"{array} injective within each segment of {self.segments}"
+        if self.kind is DataFactKind.DISJOINT_SEGMENTS:
+            return f"{array} starts ascending disjoint segments of width {self.width} on [{self.lo}, {self.hi}]"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         return f"{array} nonnegative"
@@ -113,6 +120,11 @@ class DataFact(NamedTuple):
 def permutation(lo: sympy.Expr, hi: sympy.Expr) -> DataFact:
     """``permutation(lo..hi)``: every value in ``[lo, hi]`` once (over an array of extent ``hi - lo + 1``)."""
     return DataFact(DataFactKind.INJECTIVE, sympy.sympify(lo), sympy.sympify(hi))
+
+
+def disjoint_segments(lo: sympy.Expr, hi: sympy.Expr, width: sympy.Expr) -> DataFact:
+    """``A[x] + width <= A[y]`` for ``lo <= x < y <= hi``: the segments ``[A[x], A[x] + width)`` ascend disjoint."""
+    return DataFact(DataFactKind.DISJOINT_SEGMENTS, sympy.sympify(lo), sympy.sympify(hi), width=sympy.sympify(width))
 
 
 class Truth(enum.Enum):

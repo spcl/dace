@@ -163,6 +163,7 @@ from dace.transformation.passes.minimize_stride_permutation import MinimizeStrid
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
+from dace.transformation.passes.parallelization.contracts.disjoint_segments import GuardDisjointSegments
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
 from dace.transformation.passes.parallelization.parallelize import Parallelize
@@ -949,6 +950,8 @@ def derive_parallelism(
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
     if guards:
         s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards, lift_reductions=lift))]
+        # A loop that updates one segment of a container per iteration, on a check that the segments are disjoint
+        s += [(label, GuardDisjointSegments())]
     # Accumulators become reduction loops, then derive again.
     s += [
         (label, PromoteNestedScalars()),
