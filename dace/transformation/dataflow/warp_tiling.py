@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 
 import numpy as np
@@ -205,7 +205,10 @@ class WarpTiling(xf.SingleStateTransformation):
                         nstate.add_edge(
                             accumulator_source(nstate, nmap, out_edge.data.data), None, wrt, "__acc", acc_memlet
                         )
+                        # Every lane writes its fold once: a plain element write, a value connector even into a
+                        # length-1 array (a dynamic one would infer a pointer)
                         out_edge.data.wcr = None
+                        out_edge.data.dynamic = False
                         nstate.add_edge(wrt, "__out", out_edge.dst, None, out_edge.data)
                     else:  # More than one element: mapped tasklet
                         # Could be a parallel summation

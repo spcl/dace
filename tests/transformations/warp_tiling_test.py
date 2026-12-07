@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests WarpTiling and fusion on the softmax operator."""
 
 import numpy as np
@@ -76,12 +76,16 @@ def test_warp_softmax(vector_length=1):
     assert np.allclose(out, reg_out, rtol=1e-4, atol=1e-6)
 
 
-def warp_matvec_plus() -> dace.SDFG:
-    """``y[i] = b[i] + A[i, :] @ x`` with a register accumulator in the kernel body itself (not nested)."""
+def warp_matvec_plus(length_one: bool = False) -> dace.SDFG:
+    """``y[i] = b[i] + A[i, :] @ x`` with a register accumulator in the kernel body itself (not nested), a length-1
+    array with ``length_one``."""
     sdfg = dace.SDFG("warp_matvec_plus")
     for name, shape in (("A", ["M", "N"]), ("x", ["N"]), ("b", ["M"]), ("y", ["M"])):
         sdfg.add_array(name, shape, dace.float64, storage=dace.StorageType.GPU_Global)
-    sdfg.add_scalar("acc", dace.float64, transient=True, storage=dace.StorageType.Register)
+    if length_one:
+        sdfg.add_array("acc", [1], dace.float64, transient=True, storage=dace.StorageType.Register)
+    else:
+        sdfg.add_scalar("acc", dace.float64, transient=True, storage=dace.StorageType.Register)
     state = sdfg.add_state()
     rows, rows_exit = state.add_map("rows", dict(i="0:M"), schedule=dace.ScheduleType.GPU_Device)
     cols, cols_exit = state.add_map("cols", dict(j="0:N"))
@@ -95,7 +99,8 @@ def warp_matvec_plus() -> dace.SDFG:
     state.add_memlet_path(A, rows, cols, mult, dst_conn="a", memlet=dace.Memlet("A[i, j]"))
     state.add_memlet_path(x, rows, cols, mult, dst_conn="v", memlet=dace.Memlet("x[j]"))
     state.add_nedge(acc_init, cols, dace.Memlet())
-    state.add_memlet_path(mult, cols_exit, acc, src_conn="out", memlet=dace.Memlet("acc[0]", wcr="lambda a, b: a + b"))
+    sum_into = dace.Memlet("acc[0]", wcr="lambda a, b: a + b", dynamic=length_one)
+    state.add_memlet_path(mult, cols_exit, acc, src_conn="out", memlet=sum_into)
     state.add_edge(acc, None, store, "inp", dace.Memlet("acc[0]"))
     state.add_memlet_path(store, rows_exit, y, src_conn="out", memlet=dace.Memlet("y[i]"))
     sdfg.validate()
@@ -126,6 +131,24 @@ def test_warp_reduction_counts_the_initial_value_once():
     np.testing.assert_allclose(y.get(), b + A @ x, rtol=1e-12)
 
 
+def test_warp_reduction_into_a_length_one_array_writes_a_value():
+    """The lane fold into a length-1 accumulator array is a plain element write: a dynamic one inferred a pointer
+    connector, emitted ``acc = ...`` and did not compile (sptrsv_level's row sum after scalar promotion)."""
+    # Reproducer: lanereduce kept the dynamic flag of the WCR memlet it replaces (scifix-levels 12-07)
+    sdfg, rows = warp_matvec_plus(length_one=True)
+    WarpTiling.apply_to(sdfg, mapentry=rows, verify=False)
+    sdfg.validate()
+    dace.sdfg.infer_types.infer_connector_types(sdfg)
+    ((fold, state),) = (
+        (node, parent)
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.Tasklet) and node.label == "lanereduce"
+    )
+    (out,) = state.out_edges(fold)
+    assert not out.data.dynamic and out.data.wcr is None
+    assert fold.out_connectors["__out"] == dace.float64
+
+
 def test_warp_tiling_skips_an_ordering_edge_into_a_tasklet():
     """An inner map exit ordered before a tasklet by an empty edge (bout_arakawa's GPU kernel) is lane-strided."""
     sdfg = dace.SDFG("warp_ordering_edge_into_tasklet")
@@ -151,4 +174,5 @@ def test_warp_tiling_skips_an_ordering_edge_into_a_tasklet():
 if __name__ == "__main__":
     test_warp_softmax()
     test_warp_reduction_counts_the_initial_value_once()
+    test_warp_reduction_into_a_length_one_array_writes_a_value()
     test_warp_tiling_skips_an_ordering_edge_into_a_tasklet()
