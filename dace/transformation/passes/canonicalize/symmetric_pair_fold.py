@@ -36,11 +36,12 @@ Contraction (``newdxx_g``), a loop over ``g`` between the pair loops::
                 a = a + E                   # E = X(s, g) * y, y free of g
             acc = acc + a * F               # F free of i and j
 
-becomes, with ``M[i, j] = M[j, i] = sum_g X(T[c, j, i], g) F`` built on the triangle before the host::
+becomes, with ``M[i, j] = sum_g X(T[c, j, i], g) F`` built for ``j >= i`` before the host (a rectangle masked to
+``j >= i``, so the pairs stay one parallel space)::
 
     for i in range(n):
         for j in range(n):
-            acc = acc + y * M[i, j]
+            acc = acc + y * M[min(i, j), max(i, j)]
 
 Legality: ``T`` is not written and ``T[..., p, q] == T[..., q, p]`` holds, by a declared
 ``SYMMETRIC_LAST_TWO_AXES`` fact or by a run-time check before the program (O(size of ``T``)) that versions the host;
@@ -777,30 +778,38 @@ def rewrite_contraction(fold: Fold, provenance: str) -> None:
     fi, fj, fg = rows.loop_variable, f"__fold_j_{matrix}", f"__fold_g_{matrix}"
     s_new = sdfg.find_new_symbol(f"__fold_{fold.s}")
     sdfg.add_symbol(s_new, sdfg.symbols.get(fold.s, dtypes.int64))
-    cols = loop(f"fold_{matrix}_cols", fj, fi, end, sdfg)
+    # A rectangle masked to j >= i: the pairs stay one rectangular parallel space (a triangle collapses no further
+    # than its rows, 19 in QE)
+    cols = loop(f"fold_{matrix}_cols", fj, 0, end, sdfg)
     rows.add_node(cols, is_start_block=True)
-    zero = cols.add_state("fold_m_zero", is_start_block=True)
+    upper = ControlFlowRegion(f"fold_{matrix}_upper", sdfg=sdfg)
+    mask = ConditionalBlock(f"fold_{matrix}_mask", sdfg=sdfg)
+    mask.add_branch(CodeBlock(f"{fj} >= {fi}"), upper)
+    cols.add_node(mask, is_start_block=True)
+    zero = upper.add_state("fold_m_zero", is_start_block=True)
     clear = zero.add_tasklet("fold_m_zero", {}, {"__out": None}, "__out = 0")
     zero.add_edge(clear, "__out", zero.add_write(partial), None, Memlet(f"{partial}[0]"))
     start = loop_analysis.get_init_assignment(middle)
     sums = loop(f"fold_{matrix}_sum", fg, start, counted(middle, start), sdfg)
-    cols.add_node(sums)
+    upper.add_node(sums)
     tree = ast.parse(fold.rhs.strip(), mode="eval")
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id in (i, j):
             node.id = fi if node.id == i else fj
-    cols.add_edge(zero, sums, InterstateEdge(assignments={s_new: ast.unparse(tree)}))
+    upper.add_edge(zero, sums, InterstateEdge(assignments={s_new: ast.unparse(tree)}))
     total = sympy.Symbol("__fold_total", complex=True)
     step = sums.add_state("fold_m_step", is_start_block=True)
     moved = {**renamed(leaves, {g: fg, fold.s: s_new}), total: Memlet(f"{partial}[0]")}
     emit(step, total + fold.term.x, moved, Memlet(f"{partial}[0]"), "fold_m_step")
-    store = cols.add_state("fold_m_store")
-    cols.add_edge(sums, store, InterstateEdge())
-    value = store.add_read(partial)
-    for target in (f"{fi}, {fj}", f"{fj}, {fi}"):
-        store.add_edge(
-            value, None, store.add_write(matrix), None, Memlet(data=partial, subset="0", other_subset=target)
-        )
+    store = upper.add_state("fold_m_store")
+    upper.add_edge(sums, store, InterstateEdge())
+    store.add_edge(
+        store.add_read(partial),
+        None,
+        store.add_write(matrix),
+        None,
+        Memlet(data=partial, subset="0", other_subset=f"{fi}, {fj}"),
+    )
 
     acc = next(s for s, m in leaves.items() if m.data == fold.acc)
     fk = f"__fold_k_{matrix}"
@@ -808,7 +817,7 @@ def rewrite_contraction(fold: Fold, provenance: str) -> None:
     apply_loop.specialization_hint = symmetric_note(fold.table, provenance)
     apply_state = apply_loop.add_state("fold_apply", is_start_block=True)
     entry = sympy.Symbol("__fold_entry", complex=True)
-    kept = {**renamed(leaves, {j: fk}), acc: leaves[acc], entry: Memlet(f"{matrix}[{i}, {fk}]")}
+    kept = {**renamed(leaves, {j: fk}), acc: leaves[acc], entry: Memlet(f"{matrix}[Min({i}, {fk}), Max({i}, {fk})]")}
     emit(apply_state, acc + fold.term.rest * entry, kept, copy.deepcopy(leaves[acc]), "fold_apply")
     outer = fold.outer
     in_edges, out_edges = list(outer.in_edges(middle)), list(outer.out_edges(middle))

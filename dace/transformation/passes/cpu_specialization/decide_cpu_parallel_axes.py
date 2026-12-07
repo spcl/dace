@@ -480,7 +480,8 @@ def collapse_leading_axes(state: SDFGState, entry: nodes.MapEntry, resolver: Sym
     """Share out the leading axes of a parallel map together (an OpenMP ``collapse``) until their iterations provably
     fill ``ITERATIONS_PER_THREAD`` per core: an elementwise map over ``(nblocks, 1024, k)`` shares out ``nblocks``
     alone otherwise. In a map that writes no write-conflict-resolved output, the innermost (contiguous) axis never
-    joins the collapse: it moves into an inner ``Sequential`` map, which ``MarkSIMDMaps`` vectorizes. Of the maps that
+    joins the collapse: it moves into an inner ``Sequential`` map, which ``MarkSIMDMaps`` vectorizes, unless the body
+    runs a long loop of its own (:func:`nested_loop_work`), which does not vectorize. Of the maps that
     reduce, only a data-dependent scatter into an output no axis indexes (:func:`scatters_unindexed`) is collapsed,
     over every axis it needs, the innermost included: it does not vectorize, and ``addusxx_g``'s scatter over
     ``(ntyp, nat, ngms)`` would otherwise share out its one or two species alone. An axis whose range reads an earlier
@@ -489,18 +490,22 @@ def collapse_leading_axes(state: SDFGState, entry: nodes.MapEntry, resolver: Sym
     :returns: whether ``entry`` was collapsed.
     """
     from dace.transformation.dataflow import MapExpansion  # Avoid an import cycle
-    from dace.transformation.passes.mark_simd_maps import map_has_wcr
 
     params, ranges = entry.map.params, entry.map.range
-    reduces = map_has_wcr(state, entry)
+    # Its outputs, not its body: a sum into an iteration's own scalar (newdxx_g's sum over G per pair) conflicts with
+    # no other iteration
+    reduces = any(edge.data.wcr is not None for edge in state.in_edges(state.exit_node(entry)))
     if reduces and not scatters_unindexed(state, entry):
         return False
-    if entry.map.collapse > 1 or len(params) < (2 if reduces else 3):
-        return False
     team, facts = ITERATIONS_PER_THREAD * topology().physical_cores, resolver.facts_at(state, entry)
+    # A body that runs a long loop of its own does not vectorize, so its innermost axis joins too (newdxx_g's folded
+    # pair map over 19 x 19 projector pairs, each a sum over the G vectors)
+    whole = reduces or nested_loop_work(state, entry, facts)
+    if entry.map.collapse > 1 or len(params) < (2 if whole else 3):
+        return False
     sizes, depth = ranges.size(), 1
     trips = sizes[0]
-    last = len(params) if reduces else len(params) - 1
+    last = len(params) if whole else len(params) - 1
     while depth < last and not fills_team(trips, team, facts):
         if set(subsets.Range([ranges[depth]]).free_symbols) & set(params[:depth]):
             break

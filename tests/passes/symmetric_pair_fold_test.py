@@ -138,6 +138,8 @@ def test_a_declared_symmetric_table_folds_the_bilinear_pair_sum():
 def test_a_declared_symmetric_table_folds_the_contraction_over_g():
     sdfg = ingested(contraction, {"T": [SYMMETRIC]}, guards=False)
     assert folded_loops(sdfg)
+    # The pairs stay a rectangle masked to j >= i, so CPU specialization can collapse both axes
+    assert any(isinstance(b, ConditionalBlock) and b.label.endswith("_mask") for b in sdfg.all_control_flow_blocks())
     values = data()
     out = np.ones(5, dtype=np.complex128)
     expected = contraction_reference(values["Q"], values["T"], values["c"], values["w"], out)
