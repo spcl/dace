@@ -435,6 +435,7 @@ class SymbolRepo:
                 elementwise = (
                     DataFactKind.NONNEGATIVE,
                     DataFactKind.BOUNDED,
+                    DataFactKind.POSITIVE,
                     DataFactKind.ROW_INJECTIVE,
                     DataFactKind.COLUMN_INJECTIVE,
                     DataFactKind.SYMMETRIC_ADJACENCY,

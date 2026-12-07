@@ -877,6 +877,8 @@ def element_range(fact: Any, sym_cache: dict[str, Any]) -> tuple[Any, Any] | Non
     for a fact that is not a range."""
     if fact.kind is symbolic.DataFactKind.NONNEGATIVE:
         return required(z3).IntVal(0), None
+    if fact.kind is symbolic.DataFactKind.POSITIVE:
+        return required(z3).IntVal(1), None
     if fact.kind is not symbolic.DataFactKind.BOUNDED:
         return None
     bounds = [

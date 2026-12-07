@@ -99,11 +99,13 @@ class DataFactKind(enum.Enum):
     #: So scattering a row through ``plus`` and its conjugate through ``minus`` into a zeroed grid gives a
     #: conjugate-symmetric grid, whose inverse Fourier transform is real (QE's gamma-only ``psi``, ``nl``, ``nlm``).
     HERMITIAN = enum.auto()
+    #: Every entry is ``> 0``.
+    POSITIVE = enum.auto()
 
 
 class DataFact(NamedTuple):
-    """A fact about the contents of one container; ``lo``, ``hi`` and ``width`` are symbolic, ``segments`` names a
-    container."""
+    """A fact about the contents of one container; ``lo``, ``hi``, ``width`` and ``grid`` are symbolic, ``segments``
+    and ``partners`` name containers."""
 
     kind: DataFactKind
     lo: sympy.Expr | None = None
@@ -164,6 +166,8 @@ class DataFact(NamedTuple):
             return f"{array} conjugate-symmetric through {plus} (G) and {minus} (-G) on the grid {self.grid}"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
+        if self.kind is DataFactKind.POSITIVE:
+            return f"{array} positive"
         return f"{array} nonnegative"
 
 

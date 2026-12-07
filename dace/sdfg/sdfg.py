@@ -1456,10 +1456,11 @@ class SDFG(ControlFlowRegion):
 
     def check_data_fact(self, name: str, fact: symbolic.DataFact) -> None:
         """Raises if ``fact`` cannot hold for container ``name``: a kind other than ``NONNEGATIVE``, ``BOUNDED``,
-        ``ROW_INJECTIVE`` or ``COLUMN_INJECTIVE`` on a container that is not one-dimensional (``SYMMETRIC_ADJACENCY``:
-        not at least two-dimensional, or a block table of another shape), a ``COLUMN_INJECTIVE`` on one that is not
-        two-dimensional, segments naming no container, a coloring without a color container of the same shape, or a
-        sentinel-free ``INJECTIVE`` whose value range is provably smaller than the container's extent.
+        ``POSITIVE``, ``ROW_INJECTIVE``, ``COLUMN_INJECTIVE`` or ``HERMITIAN`` on a container that is not
+        one-dimensional (``SYMMETRIC_ADJACENCY``: not at least two-dimensional, or a block table of another shape), a
+        ``COLUMN_INJECTIVE`` on one that is not two-dimensional, a named container that does not exist, a coloring
+        without a color container of the same shape, a ``HERMITIAN`` without partners and grid, or a sentinel-free
+        ``INJECTIVE`` whose value range is provably smaller than the container's extent.
 
         :raise KeyError: If the container does not exist.
         :raise InconsistentAssumptionsError: If the fact cannot hold.
@@ -1471,6 +1472,7 @@ class SDFG(ControlFlowRegion):
         elementwise = (
             symbolic.DataFactKind.NONNEGATIVE,
             symbolic.DataFactKind.BOUNDED,
+            symbolic.DataFactKind.POSITIVE,
             symbolic.DataFactKind.ROW_INJECTIVE,
             symbolic.DataFactKind.COLUMN_INJECTIVE,
             symbolic.DataFactKind.HERMITIAN,
