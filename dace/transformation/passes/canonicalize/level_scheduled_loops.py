@@ -163,7 +163,9 @@ class LevelLoop:
         found: OrderedSet = OrderedSet()
         for inner in state.out_edges_by_connector(entry, "OUT_" + edge.dst_conn[len("IN_") :]):
             nested = inner.dst
-            if not isinstance(nested, nodes.NestedSDFG) or inner.data.is_empty():
+            # Indices inside are absolute only when the nested SDFG receives the whole array
+            whole = array_facts.covers_whole(inner.data.subset, state.sdfg.arrays[edge.data.data])
+            if not isinstance(nested, nodes.NestedSDFG) or inner.data.is_empty() or not whole:
                 return None
             layers = [
                 nested_symbol_bindings(state, nested),
