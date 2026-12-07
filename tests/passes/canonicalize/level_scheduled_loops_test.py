@@ -1,8 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The row loop of a level-scheduled sparse triangular solve lifts to a doall on a declared valid level schedule, or
-behind the O(nnz) entry guard that checks it (sptrsv_level)."""
+"""The row loop of a level-scheduled sparse triangular solve is versioned: a doall when the levels hold enough rows
+and the schedule is valid (declared, or checked once at run time), else the sequential loop (sptrsv_level)."""
 
-import signal
+import copy
 
 import numpy as np
 import pytest
@@ -11,9 +11,9 @@ import dace
 from dace import symbolic
 from dace.config import Config
 from dace.sdfg import nodes
-from dace.sdfg import tasklet_utils as tutil
-from dace.sdfg.state import ConditionalBlock
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.level_scheduled_loops import ROWS_PER_LEVEL
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.helpers.isolation import exit_code
 
@@ -46,10 +46,14 @@ def sptrsv_level(
             x[row] = s / diag
 
 
-def inputs(n: int = 40) -> dict[str, np.ndarray]:
-    """A random lower-triangular CSR matrix with a unit-dominant diagonal, and its level schedule."""
+def inputs(n: int = 40, width: int = 0) -> dict[str, np.ndarray]:
+    """A random lower-triangular CSR matrix with a dominant diagonal, and its level schedule. With ``width``, row ``i``
+    depends on rows of block ``i // width - 1`` only, so every level holds ``width`` rows."""
     rng = np.random.default_rng(7)
-    rows = [sorted({int(j) for j in rng.integers(0, i, size=min(i, 3))} | {i}) for i in range(n)]
+    rows = []
+    for i in range(n):
+        low, high = (0, i) if not width else (max(0, (i // width - 1) * width), (i // width) * width)
+        rows.append(sorted({int(j) for j in rng.integers(low, high, size=min(high - low, 3))} | {i}))
     indptr = np.cumsum([0] + [len(r) for r in rows]).astype(np.int64)
     indices = np.array([j for r in rows for j in r], dtype=np.int64)
     data = np.where(indices == np.repeat(np.arange(n), np.diff(indptr)), 4.0, rng.random(indices.size))
@@ -93,12 +97,21 @@ def level_maps(sdfg: dace.SDFG) -> list[nodes.MapEntry]:
     ]
 
 
-def level_guards(sdfg: dace.SDFG) -> set[str]:
+def checks(sdfg: dace.SDFG) -> set[str]:
+    """The tasklets of the run-time checks the row doall is versioned on."""
     return {
         node.label
         for node, parent in sdfg.all_nodes_recursive()
-        if tutil.is_abort_guard(node) and node.label.startswith("check_level")
+        if isinstance(node, nodes.Tasklet) and node.label.startswith("lvl_")
     }
+
+
+def versions(sdfg: dace.SDFG) -> list[ConditionalBlock]:
+    return [
+        block
+        for block in sdfg.all_control_flow_blocks()
+        if isinstance(block, ConditionalBlock) and block.label.endswith("_specialize")
+    ]
 
 
 def solve(sdfg: dace.SDFG, args: dict[str, np.ndarray]) -> np.ndarray:
@@ -121,31 +134,47 @@ def test_a_declared_level_schedule_is_two_facts_on_the_order_and_the_pattern():
 
 
 # Reproducer: level-schedule premise kind (scifix-levels)
-def test_a_declared_level_schedule_lifts_the_row_loop_without_a_guard():
+def test_a_declared_level_schedule_versions_the_row_loop_on_the_cutoff_alone():
     sdfg = canonical({"level_schedule": [SCHEDULE]})
     assert len(level_maps(sdfg)) == 1 and "declared" in level_maps(sdfg)[0].specialization_hint
-    assert level_guards(sdfg) == set()
-    args = inputs()
-    assert np.allclose(solve(sdfg, args), reference(args))
+    assert checks(sdfg) == {"lvl_zero", "lvl_occupied"}
+    for args in (inputs(), inputs(1200, width=600)):
+        assert np.allclose(solve(copy.deepcopy(sdfg), args), reference(args))
 
 
 # Reproducer: level-schedule premise kind (scifix-levels)
-def test_an_undeclared_level_schedule_lifts_behind_its_entry_guard():
+def test_an_undeclared_level_schedule_is_checked_once_before_the_level_loop():
     sdfg = canonical({})
     assert len(level_maps(sdfg)) == 1
-    assert level_guards(sdfg) == {"check_level_once", "check_level_earlier"}
-    args = inputs()
+    assert checks(sdfg) == {"lvl_zero", "lvl_occupied", "lvl_clear", "lvl_mark", "lvl_twice", "lvl_earlier"}
+    args = inputs(1200, width=600)
     assert np.allclose(solve(sdfg, args), reference(args))
 
 
-# Reproducer: level-schedule premise kind (scifix-levels)
-def test_the_entry_guard_traps_on_a_row_scheduled_with_its_dependence():
+# Reproducer: Guarded means versioned (coordinator 12-07): a failed check runs the sequential loop, no abort
+def test_an_invalid_schedule_runs_the_sequential_arm_and_matches_it():
     sdfg = canonical({})
     finalize_for_target(sdfg, "cpu")
-    args = inputs()
-    # Row perm[1] moves into level 0, beside a row it may depend on: merge the first two levels
+    args = inputs(1200, width=600)
+    # Merge the two levels: rows of level 1 now share a level with the rows they read. The levels still hold enough
+    # rows for the doall, so only the validity check sends the run to the sequential arm, which solves in perm order.
     args["level_ptr"][1] = args["level_ptr"][2]
-    assert exit_code(sdfg, {**args, "N": args["b"].size, "NNZ": args["L_indices"].size}) == -signal.SIGABRT
+    run = {**args, "N": args["b"].size, "NNZ": args["L_indices"].size}
+    assert exit_code(sdfg, run, [(args["x"], reference(args))]) == 0
+
+
+# Reproducer: CPU cut-off (sptrsv_level at S: 85 rows a level, doall 0.13x on GH200, job 5556953)
+def test_the_doall_runs_only_when_the_levels_average_the_cutoff_rows():
+    sdfg = canonical({"level_schedule": [SCHEDULE]})
+    [version] = versions(sdfg)
+    condition = version.branches[0][0].as_string
+    assert f"{ROWS_PER_LEVEL} * __lvl_nonempty" in condition
+    assert level_maps(sdfg)[0] in [n for n, parent in version.branches[0][1].all_nodes_recursive()]
+    fallback = [n for n, parent in version.branches[1][1].all_nodes_recursive()]
+    assert version.branches[1][0] is None and not set(level_maps(sdfg)) & set(fallback)
+    assert any(
+        isinstance(n, LoopRegion) and n.pinned_sequential for n in version.branches[1][1].all_control_flow_regions()
+    )
 
 
 # Reproducer: an empty level cost its doall barrier (sptrsv_level CPU 1.5 ms -> 456 ms, GH200 job 5556811)
@@ -169,8 +198,9 @@ def test_without_guards_or_facts_the_row_loop_stays_sequential():
 
 if __name__ == "__main__":
     test_a_declared_level_schedule_is_two_facts_on_the_order_and_the_pattern()
-    test_a_declared_level_schedule_lifts_the_row_loop_without_a_guard()
-    test_an_undeclared_level_schedule_lifts_behind_its_entry_guard()
-    test_the_entry_guard_traps_on_a_row_scheduled_with_its_dependence()
+    test_a_declared_level_schedule_versions_the_row_loop_on_the_cutoff_alone()
+    test_an_undeclared_level_schedule_is_checked_once_before_the_level_loop()
+    test_an_invalid_schedule_runs_the_sequential_arm_and_matches_it()
+    test_the_doall_runs_only_when_the_levels_average_the_cutoff_rows()
     test_the_row_doall_runs_only_for_a_nonempty_level()
     test_without_guards_or_facts_the_row_loop_stays_sequential()

@@ -17,7 +17,6 @@ from dace import SDFG, InterstateEdge, Memlet, dtypes, symbolic
 from dace.config import Config
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
-from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.state import (
     ConditionalBlock,
     ControlFlowBlock,
@@ -33,7 +32,7 @@ from dace.transformation.passes.analysis import array_facts, loop_analysis
 LEVEL_HINT = (
     "parallel -- level-scheduled: the rows {order}[{var}] of one level of {levels} depend only on rows of earlier "
     "levels in the CSR pattern ({indptr}, {indices}), so {target} is written once per row and read only at rows "
-    "already final; {provenance}"
+    "already final; schedule {provenance}"
 )
 
 
@@ -261,13 +260,26 @@ def anchor_of(loop: LoopRegion, schedule: Schedule) -> ControlFlowBlock:
     return anchor
 
 
-def add_level_guard(sdfg: SDFG, anchor: ControlFlowBlock, schedule: Schedule) -> None:
-    """Splice before ``anchor`` the O(nnz) check that traps unless ``schedule`` is valid: ``order`` names no row
-    twice, and every nonzero ``(i, j)``, ``j != i``, of a scheduled row ``i`` has ``level(j) < level(i)``."""
+#: The fewest rows a nonempty level must hold, on average, for the row doall to pay its barrier (CPU) or launch (GPU).
+#: Measured on GH200: a CPU barrier of 72 threads costs ~12.6 us and a row ~25 ns sequentially, breaking even near 500
+#: rows a level; a GPU launch ~3.6 us against ~30 ns a row, near 120. At 85 rows a level (thermal1) the doall lost on
+#: both (0.13x CPU, 0.59x GPU), at 991 (thermal2) it won (1.05x CPU, 5.1x GPU).
+ROWS_PER_LEVEL = 512
+
+
+def add_level_check(
+    sdfg: SDFG, anchor: ControlFlowBlock, schedule: Schedule, validity: bool
+) -> tuple[str, list[LoopRegion]]:
+    """Splice before ``anchor`` the checks the row doall runs under; return the condition naming their results and
+    the check loops (:func:`lift_checks`).
+
+    Always the O(levels) cost cut-off: the scheduled rows average at least :data:`ROWS_PER_LEVEL` a nonempty level.
+    With ``validity``, also the O(nnz) check that ``schedule`` is valid: ``order`` names no row twice, and every
+    nonzero ``(i, j)``, ``j != i``, of a scheduled row ``i`` has ``level(j) < level(i)``. A failed check traps
+    nothing: the sequential arm runs."""
     levels, order, indptr, indices = schedule.levels, schedule.order, schedule.indptr, schedule.indices
     rows = symbolic.simplify(sdfg.arrays[indptr].shape[0] - 1)
     count = symbolic.simplify(sdfg.arrays[levels].shape[0] - 1)
-    level = sdfg.add_transient(sdfg.temp_data_name(), (rows,), dtypes.int64, find_new_name=True)[0]
     taken: OrderedSet = OrderedSet()
 
     def fresh(base: str) -> str:
@@ -277,73 +289,133 @@ def add_level_guard(sdfg: SDFG, anchor: ControlFlowBlock, schedule: Schedule) ->
         taken.add(name)
         return name
 
+    def array(size: Any) -> str:
+        return sdfg.add_transient(sdfg.temp_data_name(), (size,), dtypes.int64, find_new_name=True)[0]
+
     def counted(parent: ControlFlowRegion, label: str, var: str, first: str, end: str) -> LoopRegion:
         loop = LoopRegion(label, f"{var} < {end}", var, f"{var} = {first}", f"{var} = {var} + 1")
         parent.add_node(loop, is_start_block=parent.number_of_nodes() == 0)
         return loop
 
-    def store(state: SDFGState, label: str, value: str, element: str) -> None:
-        tasklet = state.add_tasklet(label, {}, {"__out": None}, f"__out = {value}")
-        state.add_edge(tasklet, "__out", state.add_write(level), None, Memlet(f"{level}[{element}]"))
-
-    def check(state: SDFGState, label: str, condition: str, reads: dict[str, str]) -> None:
-        guard = tutil.add_abort_guard(state, label, condition, dict.fromkeys(reads))
+    def compute(
+        state: SDFGState, label: str, code: str, reads: dict[str, str], writes: dict[str, str], sums: tuple = ()
+    ) -> None:
+        """A tasklet ``code`` reading and writing one element each, ``{connector: "array[index]"}``; the ``sums``
+        connectors add into their element (a reduction, so the loop around stays a doall)."""
+        tasklet = state.add_tasklet(label, dict.fromkeys(reads), dict.fromkeys(writes), code)
         for connector, element in reads.items():
-            state.add_edge(state.add_read(level), None, guard, connector, Memlet(f"{level}[{element}]"))
+            state.add_edge(state.add_read(element.split("[", 1)[0]), None, tasklet, connector, Memlet(element))
+        for connector, element in writes.items():
+            memlet = Memlet(element, wcr="lambda a, b: a + b" if connector in sums else None)
+            state.add_edge(tasklet, connector, state.add_write(element.split("[", 1)[0]), None, memlet)
 
-    def bound_loop(parent: ControlFlowRegion, label: str, var: str, pointer: str, segment: str) -> LoopRegion:
-        """``for var in [pointer[segment], pointer[segment + 1])``, its bounds bound on the edge before it."""
+    def count_if(state: SDFGState, label: str, total: str, condition: str, reads: dict[str, str]) -> None:
+        compute(state, label, f"__add = 1 if ({condition}) else 0", reads, {"__add": f"{total}[0]"}, ("__add",))
+
+    def bound_loop(
+        parent: ControlFlowRegion, label: str, var: str, pointer: str, segment: str
+    ) -> tuple[SDFGState, LoopRegion]:
+        """``for var in [pointer[segment], pointer[segment + 1])``, its bounds bound on the edge from the state
+        returned with it."""
         first, last = fresh("__lvl_first"), fresh("__lvl_last")
-        bind = parent.add_state(f"{label}_bind", is_start_block=True)
+        bind = parent.add_state(f"{label}_bind", is_start_block=parent.number_of_nodes() == 0)
         loop = LoopRegion(label, f"{var} < {last}", var, f"{var} = {first}", f"{var} = {var} + 1")
         parent.add_node(loop)
         assignments = {first: f"{pointer}[{segment}]", last: f"{pointer}[{segment} + 1]"}
         parent.add_edge(bind, loop, InterstateEdge(assignments=assignments))
-        return loop
+        return bind, loop
 
-    guard = ControlFlowRegion("level_schedule_check", sdfg=sdfg)
-    # Every row starts in no level
-    i = fresh("__lvl_i")
-    clear = counted(guard, "lvl_check_clear", i, "0", str(rows))
-    store(clear.add_state("clear", is_start_block=True), "lvl_clear", "-1", i)
-    # Each scheduled row gets its level, once
-    lv, t, row = fresh("__lvl_l"), fresh("__lvl_t"), fresh("__lvl_row")
-    assign = counted(guard, "lvl_check_assign", lv, "0", str(count))
-    members = bound_loop(assign, "lvl_check_members", t, levels, lv)
-    bind = members.add_state("bind", is_start_block=True)
-    once = members.add_state("once")
-    members.add_edge(bind, once, InterstateEdge(assignments={row: f"{order}[{t}]"}))
-    check(once, "check_level_once", "__seen >= 0", {"__seen": row})
-    mark = members.add_state("mark")
-    members.add_edge(once, mark, InterstateEdge())
-    store(mark, "lvl_mark", lv, row)
-    # Every dependence of a scheduled row lies in an earlier level
-    r, k, col = fresh("__lvl_r"), fresh("__lvl_k"), fresh("__lvl_col")
-    depend = counted(guard, "lvl_check_depend", r, "0", str(rows))
-    nonzeros = bound_loop(depend, "lvl_check_nonzeros", k, indptr, r)
-    bind = nonzeros.add_state("bind", is_start_block=True)
-    earlier = nonzeros.add_state("earlier")
-    nonzeros.add_edge(bind, earlier, InterstateEdge(assignments={col: f"{indices}[{k}]"}))
-    check(
-        earlier,
-        "check_level_earlier",
-        f"{col} != {r} and __own >= 0 and __dep >= __own",
-        {"__own": r, "__dep": col},
+    check = ControlFlowRegion("level_schedule_check", sdfg=sdfg)
+    nonempty, bad = array(1), array(1)
+    start = check.add_state("lvl_check_start", is_start_block=True)
+    compute(start, "lvl_zero", "__a = 0\n__b = 0", {}, {"__a": f"{nonempty}[0]", "__b": f"{bad}[0]"})
+    blocks: list[ControlFlowBlock] = [start]
+    # The cut-off: how many levels hold a row
+    lv = fresh("__lvl_l")
+    occupied = counted(check, "lvl_check_occupied", lv, "0", str(count))
+    count_if(
+        occupied.add_state("occupied", is_start_block=True),
+        "lvl_occupied",
+        nonempty,
+        "__hi > __lo",
+        {"__lo": f"{levels}[{lv}]", "__hi": f"{levels}[{lv} + 1]"},
     )
-    previous = None
-    for block in (clear, assign, depend):
-        if previous is not None:
-            guard.add_edge(previous, block, InterstateEdge())
-        previous = block
+    blocks.append(occupied)
+    if validity:
+        level, seen = array(rows), array(rows)
+        # Every row starts in no level, seen by no level
+        i = fresh("__lvl_i")
+        clear = counted(check, "lvl_check_clear", i, "0", str(rows))
+        compute(
+            clear.add_state("clear", is_start_block=True),
+            "lvl_clear",
+            "__out = -1\n__none = 0",
+            {},
+            {"__out": f"{level}[{i}]", "__none": f"{seen}[{i}]"},
+        )
+        # Each scheduled row gets its level and counts how often it is scheduled
+        lv, t, row = fresh("__lvl_l"), fresh("__lvl_t"), fresh("__lvl_row")
+        assign = counted(check, "lvl_check_assign", lv, "0", str(count))
+        members = bound_loop(assign, "lvl_check_members", t, levels, lv)[1]
+        bind = members.add_state("bind", is_start_block=True)
+        mark = members.add_state("mark")
+        members.add_edge(bind, mark, InterstateEdge(assignments={row: f"{order}[{t}]"}))
+        compute(
+            mark,
+            "lvl_mark",
+            f"__out = {lv}\n__once = 1",
+            {},
+            {"__out": f"{level}[{row}]", "__once": f"{seen}[{row}]"},
+            ("__once",),
+        )
+        # Every dependence of a scheduled row lies in an earlier level
+        r, k, col = fresh("__lvl_r"), fresh("__lvl_k"), fresh("__lvl_col")
+        depend = counted(check, "lvl_check_depend", r, "0", str(rows))
+        twice = depend.add_state("twice", is_start_block=True)
+        count_if(twice, "lvl_twice", bad, "__times > 1", {"__times": f"{seen}[{r}]"})
+        entry, nonzeros = bound_loop(depend, "lvl_check_nonzeros", k, indptr, r)
+        depend.add_edge(twice, entry, InterstateEdge())
+        bind = nonzeros.add_state("bind", is_start_block=True)
+        earlier = nonzeros.add_state("earlier")
+        nonzeros.add_edge(bind, earlier, InterstateEdge(assignments={col: f"{indices}[{k}]"}))
+        count_if(
+            earlier,
+            "lvl_earlier",
+            bad,
+            f"{col} != {r} and __own >= 0 and __dep >= __own",
+            {"__own": f"{level}[{r}]", "__dep": f"{level}[{col}]"},
+        )
+        blocks += [clear, assign, depend]
+    for first, second in zip(blocks, blocks[1:]):
+        check.add_edge(first, second, InterstateEdge())
 
     parent = anchor.parent_graph
     was_start = parent.start_block is anchor
     incoming = list(parent.in_edges(anchor))
-    parent.add_node(guard, is_start_block=was_start)
+    parent.add_node(check, is_start_block=was_start)
     for edge in incoming:
-        parent.add_edge(edge.src, guard, edge.data)
+        parent.add_edge(edge.src, check, edge.data)
         parent.remove_edge(edge)
-    parent.add_edge(guard, anchor, InterstateEdge())
+    found = {fresh("__lvl_bad"): f"{bad}[0]", fresh("__lvl_nonempty"): f"{nonempty}[0]"}
+    scheduled = fresh("__lvl_rows")
+    found[scheduled] = f"{levels}[{count}] - {levels}[0]"
+    for name in found:
+        sdfg.add_symbol(name, dtypes.int64)
+    parent.add_edge(check, anchor, InterstateEdge(assignments=found))
+    nbad, nlevels = list(found)[:2]
+    cutoff = f"{scheduled} >= {ROWS_PER_LEVEL} * {nlevels}"
+    loops = [occupied, *([clear, assign, depend] if validity else [])]
+    return (f"{nbad} == 0 and {cutoff}" if validity else cutoff), loops
+
+
+def lift_checks(occupied: LoopRegion, *validity: LoopRegion) -> None:
+    """Make the check loops doalls (a GPU kernel each, so only the results cross to the host). Their counts are
+    reductions. The level stores race only for a row scheduled twice, which its count flags: the doall never runs."""
+    from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+
+    sdfg = occupied.sdfg
+    for loop in (occupied, *validity):
+        ParallelizeLoops(propagate=False).parallelize_loop(sdfg, loop, proven=loop.label == "lvl_check_assign")
 
 
 def skip_when_empty(loop: LoopRegion) -> None:
@@ -366,8 +438,9 @@ def skip_when_empty(loop: LoopRegion) -> None:
 
 
 class LevelScheduledLoops(ppl.Pass):
-    """Lift every row loop :class:`LevelLoop` proves level-scheduled: on the declared ``LEVEL_SCHEDULE`` facts, else
-    behind the entry guard that checks the schedule (config ``guards``)."""
+    """Version every row loop :class:`LevelLoop` proves level-scheduled: a row doall, run when the levels hold enough
+    rows (:data:`ROWS_PER_LEVEL`) and the schedule is valid, else the loop as it was. A declared ``LEVEL_SCHEDULE``
+    fact stands for the validity check; without one, the check runs once before the level loop (config ``guards``)."""
 
     CATEGORY: str = "Parallelization"
 
@@ -378,8 +451,9 @@ class LevelScheduledLoops(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """:returns: how many loops were lifted, or ``None`` if none were."""
+        """:returns: how many loops were versioned, or ``None`` if none were."""
         from dace.transformation.interstate.loop_to_map import LoopToMap
+        from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
         from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
         guards = Config.get_bool("optimizer", "canonicalization", "guards")
@@ -398,19 +472,35 @@ class LevelScheduledLoops(ppl.Pass):
             probe.contract_arrays = probe.contract_reads = frozenset({target})
             if not ParallelizeLoops().accepts(region, probe):
                 continue
-            provenance = "declared"
-            if not declared(region, schedule):
-                if not guards:
-                    continue
-                add_level_guard(sdfg, anchor_of(region, schedule), schedule)
-                provenance = "the check before the loop traps unless the schedule is valid"
-            skip_when_empty(region)
-            var = region.loop_variable
-            before = OrderedSet(id(n) for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
-            if ParallelizeLoops(propagate=False).parallelize_loop(sdfg, region, proven=True):
-                hint = LEVEL_HINT.format(var=var, provenance=provenance, **schedule._asdict())
-                for node, parent in sdfg.all_nodes_recursive():
+            validity = not declared(region, schedule)
+            if validity and not guards:
+                continue
+            anchor = anchor_of(region, schedule)
+            condition, loops = add_level_check(sdfg, anchor, schedule, validity)
+            provenance = "checked once before the level loop" if validity else "declared"
+            hint = LEVEL_HINT.format(var=region.loop_variable, provenance=provenance, **schedule._asdict())
+
+            def parallelize(
+                par_anchor: ControlFlowBlock, par_region: ControlFlowRegion, owner: SDFG, hint: str = hint
+            ) -> None:
+                # The row loop's clone in the versioned copy of the anchor (the copy keeps labels)
+                par_loop = next(
+                    r
+                    for r in [par_anchor, *par_anchor.all_control_flow_regions()]
+                    if isinstance(r, LoopRegion) and r.label == row_label
+                )
+                var = par_loop.loop_variable
+                before = OrderedSet(id(n) for n, parent in owner.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+                skip_when_empty(par_loop)
+                ParallelizeLoops(propagate=False).parallelize_loop(owner, par_loop, proven=True)
+                for node, parent in owner.all_nodes_recursive():
                     if isinstance(node, nodes.MapEntry) and id(node) not in before and var in node.map.params:
                         node.specialization_hint = "\n".join(h for h in (hint, node.specialization_hint) if h)
-                lifted += 1
+
+            row_label = region.label
+            # One decision for the whole sweep: the parallel arm is a host loop of row doalls, the other the sweep as
+            # it was, so the offload sees no host work beside a kernel
+            specialize_loop_under_condition(anchor, condition, parallelize, sdfg)
+            lift_checks(*loops)
+            lifted += 1
         return lifted or None
