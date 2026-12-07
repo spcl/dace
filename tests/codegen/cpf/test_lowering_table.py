@@ -315,7 +315,8 @@ C_INSTANCE_CASES = sorted(
         for operation in ("sum", "product", "min", "max")
         for types in ("float64_float64_float64", "int8_int64_int64")
     ]
-    + ["cpf_detect_collision_int32_int64", "cpf_detect_collision_sized_int64", "cpf_sort_int64", "cpf_sort_float32"]
+    + ["cpf_detect_collision_int32_int64", "cpf_detect_collision_sized_int64", "cpf_detect_collision_rows_int32_int64"]
+    + ["cpf_sort_int64", "cpf_sort_float32"]
 )
 
 
@@ -1093,12 +1094,14 @@ def test_c_dispatch_macros_evaluate_each_argument_once(name, call, expected):
     )
 
 
-#: The two statements ``ExpandScatterConflictCheckPure`` / ``...CPU`` write, copied here rather
+#: The three statements ``ScatterConflictCheck``'s ``CPU`` expansion writes, copied here rather
 #: than imported for the reason :data:`FIND_FIRST_STATEMENT` is: a change to the expansion's
 #: spelling must break this file instead of turning the C rewrite into a silent no-op.
 DETECT_COLLISION_STATEMENTS = {
     "tagged": "_count_out = dace::detect_collision(_idx_in, (n), _owner_out, (cap), false);",
     "sized": "_count_out = dace::detect_collision(_idx_in, (n), false);",
+    # One row: the per-row check then answers what the whole-array check does, so every case below applies.
+    "rows": "_count_out = dace::detect_collision(_idx_in, (n), (1), _owner_out, (cap), false);",
 }
 
 #: The typed names a duplicate-check site offers. Both arrays are ``int64_t``.
@@ -1113,6 +1116,10 @@ DETECT_COLLISION_C_FORMS = {
     "sized": (
         "_count_out = cpf_detect_collision_sized_int64(_idx_in, (n), false);",
         "cpf_detect_collision_sized_int64",
+    ),
+    "rows": (
+        "_count_out = cpf_detect_collision_rows_int64_int64(_idx_in, (n), (1), _owner_out, (cap), false);",
+        "cpf_detect_collision_rows_int64_int64",
     ),
 }
 
@@ -1149,7 +1156,7 @@ def test_c_rewrites_the_duplicate_check_into_a_call_typed_for_its_arrays(arity):
 def test_c_leaves_an_unrecognized_duplicate_check_call_for_verify():
     """A call of an arity the rewrite does not know stays ``dace::``-qualified, so CPF's own gate
     names the construct rather than emitting C that does not compile."""
-    unknown = "_count_out = dace::detect_collision(_idx_in, (n), _owner_out, (cap), false, 7);"
+    unknown = "_count_out = dace::detect_collision(_idx_in, (n), (1), _owner_out, (cap), false, 7);"
     assert cpf_lowering.rewrite_native_code(unknown, Dialect.STANDALONE_C) == unknown
 
 

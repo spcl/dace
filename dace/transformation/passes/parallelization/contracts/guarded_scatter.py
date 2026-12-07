@@ -129,10 +129,24 @@ class ScatterToGuardedMaps(ppl.Pass):
         "that contract. Takes precedence over ``emit_unparallelized_else_branch``.",
     )
 
-    def __init__(self, emit_unparallelized_else_branch: bool = False, assume_no_conflicts: bool = False):
+    check_key_rows = properties.Property(
+        dtype=bool,
+        default=True,
+        desc="When True, a joint write whose key has row axes (``A[k, idx[k, i]]`` under a parallel ``k``) is "
+        "checked row by row. When False its loop is left sequential inside the parallel rows, with no check "
+        "(the GPU form: the per-row check has no device expansion).",
+    )
+
+    def __init__(
+        self,
+        emit_unparallelized_else_branch: bool = False,
+        assume_no_conflicts: bool = False,
+        check_key_rows: bool = True,
+    ):
         super().__init__()
         self.emit_unparallelized_else_branch = emit_unparallelized_else_branch
         self.assume_no_conflicts = assume_no_conflicts
+        self.check_key_rows = check_key_rows
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -162,6 +176,9 @@ class ScatterToGuardedMaps(ppl.Pass):
                 if not writes_own_index(loop, _owning_sdfg(sdfg, loop))
                 and needs_contract(sdfg, loop, joint_writes, probes, refusals)
             ]
+        if not self.check_key_rows:
+            rowed = {id(loop) for loop, write in joint_writes if key_has_rows(sdfg, loop, write)}
+            scatter_loops = [loop for loop in scatter_loops if id(loop) not in rowed]
         kept = set(map(id, scatter_loops))
         sliced_guards = [g for g in sliced_guards if id(g[0]) in kept]
         joint_writes = [w for w in joint_writes if id(w[0]) in kept]
@@ -1185,18 +1202,23 @@ def expr_has_subscript(expr: str) -> bool:
 
 def project_independent_map_dims(
     plan: JointGuardPlan, loop: LoopRegion, write: JointScatterWrite
-) -> tuple[tuple[tuple[str, symbolic.SymbolicType], ...], tuple[int, ...]]:
-    """Drop crossed map dims that act only as independent injective affine target indices.
+) -> tuple[
+    tuple[tuple[str, symbolic.SymbolicType], ...], tuple[int, ...], tuple[tuple[str, symbolic.SymbolicType], ...]
+]:
+    """Drop crossed map dims that act as injective affine target indices.
 
-    If a crossed map parameter ``p`` is absent from ``write.mask_expr``, appears in only one
-    target dimension ``d``, and ``write.dim_exprs[d]`` is injective affine in ``p`` alone (free
-    of subscripts, ``loop.loop_variable``, and all other crossed map parameters), then distinct
-    values of ``p`` always address distinct slices of ``write.target``. Collisions depend solely
-    on the remaining map parameters and target dimensions.
+    If a crossed map parameter ``p`` is absent from ``write.mask_expr`` and some target dimension
+    ``d`` is injective affine in ``p`` alone (free of subscripts, ``loop.loop_variable``, and all
+    other crossed map parameters), then distinct values of ``p`` always address distinct slices of
+    ``write.target``, and dimension ``d`` leaves the key. When ``p`` appears in no other dimension
+    the key is the same for every ``p`` and ``p`` leaves it too. When it does (``A[k, idx[k, i]]``),
+    ``p`` becomes a row axis of the key: one row per value of ``p``, checked for duplicates alone.
+
+    :returns: ``(active map dims, kept target dims, row map dims)``.
     """
     all_target_dims = tuple(range(len(write.dim_exprs)))
     if not plan.map_dims:
-        return (), all_target_dims
+        return (), all_target_dims, ()
 
     mask_ids = expr_identifiers(write.mask_expr) if write.mask_expr is not None else set()
     dim_ids = [expr_identifiers(expr) for expr in write.dim_exprs]
@@ -1204,31 +1226,39 @@ def project_independent_map_dims(
     all_varying = {loop.loop_variable} | {param for param, extent in plan.map_dims}
 
     active_dims: list[tuple[str, symbolic.SymbolicType]] = []
+    row_dims: list[tuple[str, symbolic.SymbolicType]] = []
     dropped_target_dims: set[int] = set()
     for param, extent in plan.map_dims:
         if param in mask_ids:
             active_dims.append((param, extent))
             continue
         referencing = [dim for dim, ids in enumerate(dim_ids) if param in ids]
-        if len(referencing) != 1:
-            active_dims.append((param, extent))
-            continue
-        target_dim = referencing[0]
         other_varying = all_varying - {param}
-        if (
-            target_dim in dropped_target_dims
-            or dim_subscripts[target_dim]
-            or (dim_ids[target_dim] & other_varying)
-            or not value_is_injective_affine(write.dim_exprs[target_dim], param)
-        ):
+        plain = [
+            dim
+            for dim in referencing
+            if dim not in dropped_target_dims
+            and not dim_subscripts[dim]
+            and not (dim_ids[dim] & other_varying)
+            and value_is_injective_affine(write.dim_exprs[dim], param)
+        ]
+        if not plain or (len(referencing) > 1 and write.mask_expr is not None):
             active_dims.append((param, extent))
             continue
-        dropped_target_dims.add(target_dim)
+        dropped_target_dims.add(plain[0])
+        if len(referencing) > 1:
+            row_dims.append((param, extent))
 
     kept_target_dims = tuple(dim for dim in all_target_dims if dim not in dropped_target_dims)
     if not kept_target_dims:
-        return plan.map_dims, all_target_dims
-    return tuple(active_dims), kept_target_dims
+        return plan.map_dims, all_target_dims, ()
+    return tuple(active_dims), kept_target_dims, tuple(row_dims)
+
+
+def key_has_rows(root: SDFG, loop: LoopRegion, write: JointScatterWrite) -> bool:
+    """Whether the guard of ``write`` would check its key row by row (see :func:`project_independent_map_dims`)."""
+    plan = joint_guard_plan(root, loop, write)
+    return plan is not None and bool(project_independent_map_dims(plan, loop, write)[2])
 
 
 def compact_projected_layout(
@@ -1248,7 +1278,7 @@ def compact_projected_layout(
 
 def joint_scatter_key(
     plan: JointGuardPlan, loop: LoopRegion, write: JointScatterWrite
-) -> tuple[str, symbolic.SymbolicType] | None:
+) -> tuple[str, symbolic.SymbolicType, symbolic.SymbolicType] | None:
     """Materialize the flat target slot ``loop`` writes on each iteration, and return it.
 
     The key array is what the existing one-dimensional conflict check then runs on: two entries are
@@ -1258,10 +1288,12 @@ def joint_scatter_key(
 
     ``plan.map_dims`` names the map scopes the guard was hoisted out of. Crossed map parameters
     that only index a dedicated target dimension injectively are projected out (they cannot cause
-    collisions), while any remaining crossed map scopes stay flattened into the key array.
+    collisions), while any remaining crossed map scopes stay flattened into the key array. A row
+    axis (see :func:`project_independent_map_dims`) is laid out outermost, so each of its values
+    owns one contiguous row of the key.
 
-    :returns: ``(key array name, exclusive bound on its values)``, or ``None`` when the loop's trip
-              count is not derivable.
+    :returns: ``(key array name, exclusive bound on its values, row count)``, or ``None`` when the
+              loop's trip count is not derivable.
     """
     sdfg = plan.host_sdfg
     init = loop_analysis.get_init_assignment(loop)
@@ -1271,8 +1303,12 @@ def joint_scatter_key(
         return None
     trip = symbolic.simplify(symbolic.int_floor(end - init, lstride) + 1)
     desc = sdfg.arrays[write.target]
-    active_map_dims, kept_target_dims = project_independent_map_dims(plan, loop, write)
+    active_map_dims, kept_target_dims, row_dims = project_independent_map_dims(plan, loop, write)
     key_strides, domain = compact_projected_layout(desc, kept_target_dims)
+    rows = symbolic.pystr_to_symbolic(1)
+    for param_name, extent in row_dims:
+        rows = symbolic.simplify(rows * extent)
+    active_map_dims = row_dims + active_map_dims
 
     entries = trip
     for param_name, extent in active_map_dims:
@@ -1356,7 +1392,7 @@ def joint_scatter_key(
         memlet=mm.Memlet(data=key_name, subset=subsets.Range([(slot, slot, 1)])),
     )
 
-    return key_name, (domain if write.mask_expr is None else symbolic.simplify(domain + entries))
+    return key_name, (domain if write.mask_expr is None else symbolic.simplify(domain + entries)), rows
 
 
 def guard_joint_scatter_write(root: SDFG, loop: LoopRegion, write: JointScatterWrite, emit_trap: bool) -> str | None:
@@ -1376,10 +1412,10 @@ def guard_joint_scatter_write(root: SDFG, loop: LoopRegion, write: JointScatterW
     built = joint_scatter_key(plan, loop, write)
     if built is None:
         return None
-    key_name, bound = built
+    key_name, bound, rows = built
     parent, anchor = plan.host_region, plan.anchor
     check_state, trap_state, count_name, trap_sym = build_guard_states(
-        plan.host_sdfg, key_name, emit_trap=emit_trap, region=parent, domain=bound
+        plan.host_sdfg, key_name, emit_trap=emit_trap, region=parent, domain=bound, rows=rows
     )
     # ``joint_scatter_key`` already put the fill immediately before ``anchor``, so the order is
     # fill -> check -> [trap] -> anchor.

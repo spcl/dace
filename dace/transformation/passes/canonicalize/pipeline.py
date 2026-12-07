@@ -1011,7 +1011,11 @@ def derive_parallelism(
         s += [
             (
                 label,
-                ScatterToGuardedMaps(emit_unparallelized_else_branch=True, assume_no_conflicts=assume_parallel_guards),
+                ScatterToGuardedMaps(
+                    emit_unparallelized_else_branch=True,
+                    assume_no_conflicts=assume_parallel_guards,
+                    check_key_rows=target == "cpu",
+                ),
             )
         ]
     # The third guarded derivation: a loop over the segments of a pointer array is lifted behind the entry guard that

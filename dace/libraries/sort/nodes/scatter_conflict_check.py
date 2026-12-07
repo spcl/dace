@@ -30,7 +30,7 @@ its size):
 """
 
 import dace
-from dace import dtypes, library, nodes, symbolic
+from dace import dtypes, library, nodes, properties, symbolic
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.libraries.standard.helper import schedule_dispatch, single_core_expansion
 from dace.libraries.standard.pure_components import chain, counted_loop, element, operand_array, tasklet_state
@@ -120,7 +120,7 @@ def _owner(
     return SCRATCH_CONNECTOR_NAME, sym2cpp(required(edge.data.subset).num_elements())
 
 
-def _tagcount_call(n: str, src: str, omp: bool, owner: tuple[str, str] | None) -> str:
+def tagcount_call(n: str, src: str, omp: bool, owner: tuple[str, str] | None, rows: str = "1") -> str:
     """C++ calling :cpp:func:`dace::detect_collision` (``dace/runtime/include/dace/detect.h``).
 
     The tagged-write + verify algorithm, why two passes are the floor and why out-of-range values
@@ -132,6 +132,9 @@ def _tagcount_call(n: str, src: str, omp: bool, owner: tuple[str, str] | None) -
     costs an extra reduction pass plus an allocation. ``omp`` toggles the parallel form.
     """
     par = "true" if omp else "false"
+    if rows != "1":
+        tag, cap = required(owner)
+        return f"{OUTPUT_CONNECTOR_NAME} = dace::detect_collision({src}, ({n}), ({rows}), {tag}, ({cap}), {par});\n"
     if owner is None:
         call = f"dace::detect_collision({src}, ({n}), {par})"
     else:
@@ -218,6 +221,23 @@ class ExpandPure(ExpandTransformation):
         capacity = symbolic.symstr(nsdfg.arrays[tags].total_size)
         whole = Memlet(f"{tags}[0:{capacity}]", dynamic=True)
         in_range = f"v >= 0 and v < {capacity}"
+        if node.rows != 1:
+            # Stamp each slot with its row: a slot already stamped by the same row is a duplicate.
+            row = f"({CHECK_INDEX} // (({n}) // ({symbolic.symstr(node.rows)})))"
+            fill = counted_loop("fill", CHECK_INDEX, "0", capacity)
+            chain(fill, [tasklet_state(nsdfg, "fill_body", f"t[{CHECK_INDEX}] = -1", {}, {"t": whole})])
+            stamp = index_loop(
+                "stamp",
+                n,
+                f"v = x\nnf = f\nif {in_range}:\n    if t[v] == {row}:\n        nf = 1\n    tw[v] = {row}",
+                {"t": whole, "f": Memlet("flag[0]")},
+                {"tw": whole, "nf": Memlet("flag[0]")},
+                nsdfg,
+            )
+            chain(nsdfg, [*blocks, fill, clear, stamp, done])
+            if blocks:
+                nsdfg.edges_between(blocks[-1], fill)[0].data.assignments[CAPACITY] = "top + 1"
+            return nsdfg
         tag = index_loop("tag", n, f"v = x\nif {in_range}:\n    t[v] = {CHECK_INDEX}", {}, {"t": whole}, nsdfg)
         verify = index_loop(
             "verify",
@@ -248,7 +268,7 @@ class ExpandCPU(ExpandTransformation):
         n = _length(node, state)
         owner = _owner(node, state, owner_desc)
         omp = node.schedule != dace.ScheduleType.Sequential and not libnode_is_sequential(node, state, sdfg)
-        body = _tagcount_call(n, INPUT_CONNECTOR_NAME, omp=omp, owner=owner)
+        body = tagcount_call(n, INPUT_CONNECTOR_NAME, omp=omp, owner=owner, rows=sym2cpp(node.rows))
         return nodes.Tasklet(
             node.name,
             {INPUT_CONNECTOR_NAME: None},
@@ -287,6 +307,8 @@ class ExpandCUDA(ExpandTransformation):
 
             ExpandCUDA.environments = [DetectScratch]
         in_desc, _in, _out, owner_desc = _validate(node, state, sdfg)
+        if node.rows != 1:
+            raise NotImplementedError(f"{node.label}: the per-row check has no device expansion")
         n, ct = _length(node, state), in_desc.dtype.ctype
         owner = _owner(node, state, owner_desc)
 
@@ -366,8 +388,15 @@ class ScatterConflictCheck(nodes.LibraryNode):
     }
     default_implementation = "Auto"
 
-    def __init__(self, name: str = "ScatterConflictCheck", *args, **kwargs):
+    rows = properties.SymbolicProperty(
+        default=1,
+        desc="Consecutive rows ``_idx_in`` splits into, each checked alone: a value may repeat across rows. Over 1, "
+        "``_owner_out`` must be wired (it sizes the per-thread markers) and there is no device expansion.",
+    )
+
+    def __init__(self, name: str = "ScatterConflictCheck", *args, rows: symbolic.SymbolicType = 1, **kwargs):
         super().__init__(name, *args, inputs={INPUT_CONNECTOR_NAME}, outputs={OUTPUT_CONNECTOR_NAME}, **kwargs)
+        self.rows = rows
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState):
         _validate(self, state, sdfg)

@@ -7,7 +7,8 @@ array (``NLEV * NPROMA``) and the owner table (``NB * NLEV * NPROMA``), even tho
 independent injective affine axis that cannot cause collisions. These tests verify:
 
 1. Independent injective crossed map dims are projected out of the joint key and owner domain.
-2. Crossed map dims that also appear in another dim (e.g. ``s_blk[jb, jk, jc]``) are NOT projected.
+2. A crossed map dim that also appears in another dim (e.g. ``s_blk[jb, jk, jc]``) becomes a row axis of
+   the key: each ``jk`` row is checked alone, so the owner spans one row.
 3. :class:`GateInnerLoopScatterGuards` gates inner-loop dispatch guards behind ``min_elements``
    while preserving exact semantics both below and above the threshold.
 """
@@ -17,6 +18,7 @@ import pytest
 
 import dace
 from dace import symbolic
+from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.gpu_specialization.gate_inner_loop_scatter_guards import (
@@ -106,8 +108,9 @@ def test_independent_injective_map_dim_projected_from_joint_key() -> None:
         assert np.allclose(dst, ref), f"mismatch for colliding={colliding}"
 
 
-def test_coupled_map_dim_is_not_projected_from_joint_key() -> None:
-    """When ``s_blk`` also reads ``jk``, ``jk`` must remain in the joint key and owner domain."""
+def test_coupled_map_dim_becomes_a_row_axis_of_the_joint_key() -> None:
+    """When ``s_blk`` also reads ``jk``, the key keeps one row per ``jk`` and each row is checked alone, so the
+    owner spans one row's slots ``(NB * NPROMA,)``, not ``(NB * NLEV * NPROMA,)``."""
     sdfg = coupled_level_scatter.to_sdfg()
     canonicalize(sdfg, target="cpu", validate=True)
 
@@ -119,11 +122,30 @@ def test_coupled_map_dim_is_not_projected_from_joint_key() -> None:
     key_shape = sdfg.arrays[key_names[0]].shape
     owner_shape = sdfg.arrays[owner_names[0]].shape
     assert len(key_shape) == 1 and symbolic.simplify(key_shape[0] - NLEV * NPROMA) == 0, (
-        f"expected unprojected key (NLEV * NPROMA,), got {key_shape}"
+        f"expected one key row per level (NLEV * NPROMA,), got {key_shape}"
     )
-    assert len(owner_shape) == 1 and symbolic.simplify(owner_shape[0] - NB * NLEV * NPROMA) == 0, (
-        f"expected full owner (NB * NLEV * NPROMA,), got {owner_shape}"
+    assert len(owner_shape) == 1 and symbolic.simplify(owner_shape[0] - NB * NPROMA) == 0, (
+        f"expected one row's owner (NB * NPROMA,), got {owner_shape}"
     )
+    (check,) = [n for n, state in sdfg.all_nodes_recursive() if isinstance(n, ScatterConflictCheck)]
+    assert symbolic.simplify(check.rows - NLEV) == 0
+
+    compiled = sdfg.compile()
+    for colliding in (False, True):
+        nb, nlev, nproma = 4, 5, 8
+        coeff, s_idx, s_blk, src, ref = make_zekin_inputs(nb, nlev, nproma, colliding=colliding)
+        dst = np.zeros_like(ref)
+        compiled(
+            coeff=coeff,
+            s_idx=np.ascontiguousarray(np.repeat(s_idx[:, None, :], nlev, axis=1)),
+            s_blk=np.ascontiguousarray(np.repeat(s_blk[:, None, :], nlev, axis=1)),
+            src=src,
+            dst=dst,
+            NB=nb,
+            NLEV=nlev,
+            NPROMA=nproma,
+        )
+        assert np.allclose(dst, ref), f"mismatch for colliding={colliding}"
 
 
 @pytest.mark.parametrize("min_elements", [1024, 4])
@@ -155,4 +177,7 @@ def test_gate_inner_loop_scatter_guards_below_and_above_threshold(min_elements: 
 
 
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    test_independent_injective_map_dim_projected_from_joint_key()
+    test_coupled_map_dim_becomes_a_row_axis_of_the_joint_key()
+    test_gate_inner_loop_scatter_guards_below_and_above_threshold(1024)
+    test_gate_inner_loop_scatter_guards_below_and_above_threshold(4)

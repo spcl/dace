@@ -88,6 +88,48 @@ inline long long detect_collision(const T* idx, long long n, bool parallel = tru
   return detect_collision(idx, n, owner.get(), mx + 1, parallel);
 }
 
+/**
+ * Duplicate detection within each of ``rows`` consecutive rows of ``idx`` (``n / rows`` values each), O(n):
+ * a value may repeat across rows, not inside one. Threads take blocks of rows, each with its own marker of
+ * ``capacity`` slots filled with -1 once per call and stamped with the row, so no reset between rows.
+ * Thread 0 uses ``owner``. Returns 1 if a row holds a duplicate, 0 otherwise; values outside
+ * ``[0, capacity)`` are skipped.
+ */
+template <typename T, typename TagT>
+inline long long detect_collision(const T* idx, long long n, long long rows, TagT* owner, long long capacity,
+                                  bool parallel) {
+  // Same one-thread rule as the tag-array overload.
+#ifdef _OPENMP
+  if (parallel && omp_get_max_threads() == 1) return 1;
+#else
+  if (parallel) return 1;
+#endif
+  const long long cols = rows > 0 ? n / rows : 0;
+  long long c = 0;
+#pragma omp parallel if (parallel : parallel && n >= DETECT_OMP_MIN_ELEMENTS) reduction(| : c)
+  {
+    std::unique_ptr<TagT[]> own;
+    TagT* mark = owner;
+#ifdef _OPENMP
+    if (omp_get_thread_num() != 0) {
+      own.reset(new TagT[static_cast<size_t>(capacity)]);
+      mark = own.get();
+    }
+#endif
+    for (long long v = 0; v < capacity; ++v) mark[v] = static_cast<TagT>(-1);
+#pragma omp for schedule(static)
+    for (long long r = 0; r < rows; ++r) {
+      for (long long i = r * cols; i < (r + 1) * cols; ++i) {
+        const long long v = static_cast<long long>(idx[i]);
+        if (v < 0 || v >= capacity) continue;
+        if (static_cast<long long>(mark[v]) == r) c = 1;
+        mark[v] = static_cast<TagT>(r);
+      }
+    }
+  }
+  return c;
+}
+
 // Whether every element of `a` is strictly positive: 1 if all are, 0 if any is not.
 template <typename T>
 inline long long detect_all_positive(const T* a, long long n, bool parallel = true) {
