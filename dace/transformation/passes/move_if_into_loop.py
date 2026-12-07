@@ -118,14 +118,27 @@ def scatters_injectively(loop: LoopRegion) -> bool:
     return False
 
 
+def enclosed_in_loop(cb: ConditionalBlock) -> bool:
+    """Whether ``cb`` sits inside a ``LoopRegion``, directly or under enclosing single-branch conditionals, so moving
+    ``cb`` into its inner loops can perfect that enclosing loop nest."""
+    block: ControlFlowBlock | None = cb.parent_graph
+    while block is not None and not isinstance(block, SDFG):
+        if isinstance(block, LoopRegion):
+            return True
+        if isinstance(block, ConditionalBlock) and len(block.branches) != 1:
+            return False
+        block = block.parent_graph
+    return False
+
+
 def pays(cb: ConditionalBlock, loops: list[LoopRegion]) -> bool:
-    """Whether moving ``cb`` into ``loops`` can pay: ``cb`` is the body of a loop (the move perfects the nest), a
-    loop beside ``cb`` runs one of their ranges, so fission and fusion can join the two, or one of ``loops`` scatters
-    injectively along its variable (:func:`scatters_injectively`), so it can own the scatter once it joins the nest
-    around ``cb``. A guard alone around its loops stays: inside, it splits the loop body it guards and keeps the body's
-    temporaries (velocity's ``z_w_v`` under ``if not lvn_only``)."""
+    """Whether moving ``cb`` into ``loops`` can pay: ``cb`` is inside a loop nest (directly or under enclosing
+    single-branch guards, so the move perfects the nest), a loop beside ``cb`` runs one of their ranges, so fission
+    and fusion can join the two, or one of ``loops`` scatters injectively along its variable
+    (:func:`scatters_injectively`). A top-level guard alone around its loops stays: inside, it splits the loop body it
+    guards and keeps the body's temporaries (velocity's ``z_w_v`` under ``if not lvn_only``)."""
     parent = cb.parent_graph
-    if isinstance(parent, LoopRegion):
+    if enclosed_in_loop(cb):
         return True
     ranges = [r for r in (loop_range(lp) for lp in loops) if r is not None]
     for block in parent.nodes():
