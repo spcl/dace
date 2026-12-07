@@ -174,7 +174,8 @@ def owns_segment(sdfg: SDFG, write_subset, params: set[str], ranges: Sequence[tu
     """Whether a dimension of ``write_subset`` is ``s + r`` with ``s`` loaded once per call, on an unconditional edge
     of ``sdfg``'s top level, from ``T[e]``: ``T`` is not written and its segments of width ``W`` are disjoint (a
     ``DISJOINT_SEGMENTS`` fact over all of ``T``), ``e`` is one to one in the parameters of ``params`` it names, ``r``
-    one to one in the others, and ``0 <= r < W`` over ``ranges``. Two iterations then write distinct elements: in
+    one to one in the others, and ``0 <= r < W`` over ``ranges``; or ``T`` is ``NONDECREASING`` over all of it and
+    ``0 <= r < T[e + 1] - T[e]``, ``T[e + 1]`` loaded the same way (a ragged row of offsets). Two iterations then write distinct elements: in
     distinct segments, or at distinct offsets of one (lavaMD's ``fv[box_offsets[l] + j] += v``, ``j < ppb``)."""
     # Avoid an import loop: the vectorization package imports this module, and the facts reach the canonicalization.
     from dace.transformation.passes.analysis import array_facts
@@ -207,13 +208,21 @@ def owns_segment(sdfg: SDFG, write_subset, params: set[str], ranges: Sequence[tu
                 continue
             facts = SymbolResolver().facts_at(block)
             for fact in array_facts.facts_at(owner, block, [array]):
-                if fact.kind is not array_facts.FactKind.DISJOINT_SEGMENTS or fact.width is None:
+                if fact.kind is array_facts.FactKind.DISJOINT_SEGMENTS and fact.width is not None:
+                    width = fact.width
+                elif fact.kind is array_facts.FactKind.NONDECREASING:
+                    # A ragged segment ``[T[e], T[e + 1])``: ``r`` stays below ``T[e + 1] - T[e]``
+                    width = next_segment_start(sdfg, high, owner, array, index)
+                    if width is None:
+                        continue
+                    width -= start
+                else:
                     continue
                 relations = [
                     (symbolic.RelationKind.EQ, fact.lo, 0),
                     (symbolic.RelationKind.EQ, fact.hi, desc.shape[0] - 1),
                     (symbolic.RelationKind.LE, 0, low),
-                    (symbolic.RelationKind.LT, high, fact.width),
+                    (symbolic.RelationKind.LT, high, width),
                 ]
                 if all(
                     symbolic.holds(symbolic.Relation(kind, *map(symbolic.pystr_to_symbolic, (lhs, rhs))), facts)
@@ -221,6 +230,21 @@ def owns_segment(sdfg: SDFG, write_subset, params: set[str], ranges: Sequence[tu
                 ):
                     return True
     return False
+
+
+def next_segment_start(sdfg: SDFG, bound: Any, owner: SDFG, array: str, index: Any) -> Any | None:
+    """The symbol of ``bound`` that :func:`segment_start` finds loaded from ``array[index + 1]`` of ``owner``, the end
+    of the segment ``array[index]`` starts; None if no symbol of ``bound`` is."""
+    for name in sorted(bound.free_symbols, key=str):
+        found = segment_start(sdfg, str(name))
+        if (
+            found is not None
+            and found[0] is owner
+            and found[2] == array
+            and symbolic.simplify(found[3] - index - 1) == 0
+        ):
+            return name
+    return None
 
 
 def segment_start(sdfg: SDFG, name: str) -> tuple[SDFG, Any, str, Any] | None:
@@ -257,6 +281,20 @@ def segment_start(sdfg: SDFG, name: str) -> tuple[SDFG, Any, str, Any] | None:
         ):
             return None
         return state.sdfg, state, outer, edges[0].data.subset[0][0]
+    if len(edges) == 1 and edges[0].data.data is not None:
+        # A window of the caller's container in the caller's index space (the connector is that container): the load
+        # is the caller's ``T[e]``, with the facts there, while the caller's state does not write it
+        outer = edges[0].data.data
+        mapping = {symbolic.pystr_to_symbolic(k): symbolic.pystr_to_symbolic(v) for k, v in node.symbol_mapping.items()}
+        outer_desc = state.sdfg.arrays[outer]
+        same_space = (
+            len(outer_desc.shape) == 1
+            and symbolic.simplify(sympy.sympify(desc.shape[0]).subs(mapping) - outer_desc.shape[0]) == 0
+            and list(desc.offset) == list(outer_desc.offset)
+        )
+        if not same_space or any(dn.data == outer and is_written(state, dn) for dn in state.data_nodes()):
+            return None
+        return state.sdfg, state, outer, sympy.sympify(index).subs(mapping)
     if not read_only_outward(owner, array):
         return None
     return owner, assigned[0][0].src, array, index
