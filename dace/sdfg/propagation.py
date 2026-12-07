@@ -1272,10 +1272,11 @@ def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data, f
 
     result = copy.deepcopy(existing)
 
-    if incoming.wcr is not None:
-        if result.wcr is not None and result.wcr != incoming.wcr:
+    # The border carries a WCR only if every write does: a plain write among them makes it a plain write
+    if result.wcr != incoming.wcr:
+        if result.wcr is not None and incoming.wcr is not None:
             warnings.warn("Memlet appears with more than one type of write-conflict resolution.")
-        result.wcr = incoming.wcr
+        result.wcr = None
 
     if result.dynamic and result.volume == 0:
         pass
@@ -1325,10 +1326,11 @@ def _merge_border_memlet_upper_bound(
 
     result = copy.deepcopy(existing)
 
-    if incoming.wcr is not None:
-        if result.wcr is not None and result.wcr != incoming.wcr:
+    # The border carries a WCR only if every write does: a plain write among them makes it a plain write
+    if result.wcr != incoming.wcr:
+        if result.wcr is not None and incoming.wcr is not None:
             warnings.warn("Memlet appears with more than one type of write-conflict resolution.")
-        result.wcr = incoming.wcr
+        result.wcr = None
 
     if result.dynamic and result.volume == 0:
         pass
@@ -1435,6 +1437,9 @@ def _propagate_border_memlet_candidates(
     array_name = next((memlet.data for memlet in memlets if memlet.data is not None), connector)
     array = arrays[array_name]
     propagated = propagate_subset(memlets, array, params, rng, facts, use_dst=(direction == "out"))
+    # ``propagate_subset`` keeps the first memlet's WCR: the border has one only if every candidate shares it
+    if any(memlet.wcr != memlets[0].wcr for memlet in memlets):
+        propagated.wcr = None
 
     if any(memlet.dynamic and memlet.volume == 0 for memlet in memlets):
         propagated.dynamic = True

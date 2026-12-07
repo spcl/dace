@@ -615,6 +615,61 @@ def test_nested_sdfg_own_constant_is_not_the_outer_symbol_of_the_same_name():
     assert memlet.dynamic
 
 
+SUM = "lambda x, y: x + y"
+
+
+def border_of_a_zeroed_sum(layout: str, zero_wcr: str | None) -> dace.Memlet:
+    """A nest zeroes ``bad[0]`` (``zero_wcr`` on that store) and adds ``a[0]`` to it; the outer write's memlet."""
+    N = dace.symbol("N")
+    inner = dace.SDFG(f"zeroed_sum_{layout}")
+    inner.add_array("a", [N], dace.int64)
+    inner.add_array("bad", [1], dace.int64)
+    if layout == "branches":
+        branches = dace.sdfg.state.ConditionalBlock("pick")
+        inner.add_node(branches, is_start_block=True)
+        zero_region = dace.sdfg.state.ControlFlowRegion("zero_branch", sdfg=inner)
+        sum_region = dace.sdfg.state.ControlFlowRegion("sum_branch", sdfg=inner)
+        branches.add_branch(dace.properties.CodeBlock("N > 4"), zero_region)
+        branches.add_branch(None, sum_region)
+        zero = zero_region.add_state("zero", is_start_block=True)
+        total = sum_region.add_state("sum", is_start_block=True)
+    elif layout == "states":
+        zero = inner.add_state("zero", is_start_block=True)
+        total = inner.add_state_after(zero, "sum")
+    else:
+        zero = total = inner.add_state("zero_then_sum", is_start_block=True)
+    # The sum's write node comes first, so a rule keeping the first candidate's WCR keeps the sum's
+    adder = total.add_tasklet("add", {"x"}, {"y"}, "y = x")
+    total.add_edge(total.add_read("a"), None, adder, "x", dace.Memlet("a[0]"))
+    total.add_edge(adder, "y", total.add_write("bad"), None, dace.Memlet("bad[0]", wcr=SUM))
+    tasklet = zero.add_tasklet("zero", {}, {"y"}, "y = 0")
+    zeroed = zero.add_write("bad")
+    zero.add_edge(tasklet, "y", zeroed, None, dace.Memlet("bad[0]", wcr=zero_wcr))
+    if layout == "one_state":
+        zero.add_nedge(zeroed, adder, dace.Memlet())
+    outer = dace.SDFG(f"zeroed_sum_outer_{layout}")
+    outer.add_array("A", [N], dace.int64)
+    outer.add_array("out", [1], dace.int64)
+    state = outer.add_state()
+    nest = state.add_nested_sdfg(inner, {"a"}, {"bad"}, {"N": "N"})
+    state.add_edge(state.add_read("A"), None, nest, "a", dace.Memlet("A[0:N]"))
+    state.add_edge(nest, "bad", state.add_write("out"), None, dace.Memlet("out[0]"))
+    propagate_memlets_sdfg(outer)
+    return state.out_edges(nest)[0].data
+
+
+@pytest.mark.parametrize("layout", ["states", "one_state", "branches"])
+def test_a_plain_store_beside_a_sum_makes_the_nest_write_plain(layout: str) -> None:
+    """The nest's write of a zeroed count is a plain write: as the sum's WCR, the zero became an update and later
+    passes read the count uninitialized (SymmetricScatterToGather's check, icon_scatter)."""
+    assert border_of_a_zeroed_sum(layout, None).wcr is None
+
+
+@pytest.mark.parametrize("layout", ["states", "one_state", "branches"])
+def test_writes_with_one_wcr_keep_it_on_the_nest_write(layout: str) -> None:
+    assert border_of_a_zeroed_sum(layout, SUM).wcr == SUM
+
+
 if __name__ == "__main__":
     test_undefined_symbol_propagation()
     test_conditional()
@@ -643,3 +698,9 @@ if __name__ == "__main__":
     test_nested_sdfg_own_symbol_is_not_the_outer_symbol_of_the_same_name()
     test_widened_border_memlet_is_dynamic()
     test_nested_sdfg_own_constant_is_not_the_outer_symbol_of_the_same_name()
+    test_a_plain_store_beside_a_sum_makes_the_nest_write_plain("states")
+    test_writes_with_one_wcr_keep_it_on_the_nest_write("states")
+    test_a_plain_store_beside_a_sum_makes_the_nest_write_plain("one_state")
+    test_writes_with_one_wcr_keep_it_on_the_nest_write("one_state")
+    test_a_plain_store_beside_a_sum_makes_the_nest_write_plain("branches")
+    test_writes_with_one_wcr_keep_it_on_the_nest_write("branches")
