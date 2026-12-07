@@ -106,6 +106,10 @@ class DataFactKind(enum.Enum):
     UNIQUE_PAIRS = enum.auto()
     #: Of a container of rank two or more: ``A[..., p, q] == A[..., q, p]`` (QE's pair index ``ijtoh``).
     SYMMETRIC_LAST_TWO_AXES = enum.auto()
+    #: Along the last axis, within ``[lo, hi]``, the zero entries form a suffix: ``A[.., x] == 0`` implies
+    #: ``A[.., y] == 0`` for ``x <= y`` (band occupations that fall to exactly zero past the last occupied band). On a
+    #: container of more than one dimension it holds for every row.
+    ZERO_TAIL = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -177,6 +181,8 @@ class DataFact(NamedTuple):
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         if self.kind is DataFactKind.POSITIVE:
             return f"{array} positive"
+        if self.kind is DataFactKind.ZERO_TAIL:
+            return f"{array} zero from its first zero on, on [{self.lo}, {self.hi}] of its last axis"
         return f"{array} nonnegative"
 
 
