@@ -724,20 +724,23 @@ def nondecreasing_check(sdfg: SDFG, before: LoopRegion, pointer: str, low: str, 
         before, f"{count}_check", is_start_block=region.start_block is before, assignments={count: f"{total}[0]"}
     )
     zero = region.add_state_before(scan, f"{count}_zero", is_start_block=region.start_block is scan)
-    init = zero.add_tasklet(f"{count}_zero", {}, {"out"}, "out = 0")
-    zero.add_edge(init, "out", zero.add_write(total), None, Memlet(f"{total}[0]"))
+    # Dunder connector names: a kernel array may be called ``out``, ``lo`` or ``hi``
+    init = zero.add_tasklet(f"{count}_zero", {}, {"__out": None}, "__out = 0")
+    zero.add_edge(init, "__out", zero.add_write(total), None, Memlet(f"{total}[0]"))
     index = f"{count}_c"
     entry, exit_ = scan.add_map(f"{count}_scan", {index: f"{low}:{high}"})
     entry.specialization_hint = (
         f"runtime check: one pass over {pointer}[{low}:{high} + 1] (O(n)) counts the positions where {pointer} "
         f"decreases into {count}; the loops after it branch on {count}"
     )
-    step = scan.add_tasklet(f"{count}_step", {"lo", "hi"}, {"out"}, "out = 1 if hi < lo else 0")
+    step = scan.add_tasklet(
+        f"{count}_step", {"__lo": None, "__hi": None}, {"__out": None}, "__out = 1 if __hi < __lo else 0"
+    )
     source = scan.add_read(pointer)
-    scan.add_memlet_path(source, entry, step, dst_conn="lo", memlet=Memlet(f"{pointer}[{index}]"))
-    scan.add_memlet_path(source, entry, step, dst_conn="hi", memlet=Memlet(f"{pointer}[{index} + 1]"))
+    scan.add_memlet_path(source, entry, step, dst_conn="__lo", memlet=Memlet(f"{pointer}[{index}]"))
+    scan.add_memlet_path(source, entry, step, dst_conn="__hi", memlet=Memlet(f"{pointer}[{index} + 1]"))
     scan.add_memlet_path(
-        step, exit_, scan.add_write(total), src_conn="out", memlet=Memlet(f"{total}[0]", wcr="lambda a, b: a + b")
+        step, exit_, scan.add_write(total), src_conn="__out", memlet=Memlet(f"{total}[0]", wcr="lambda a, b: a + b")
     )
     return count
 

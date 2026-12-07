@@ -26,7 +26,10 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize import canonicalize
-from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
+from dace.transformation.passes.parallelization.contracts.under_constraint import (
+    ParallelizeUnderConstraint,
+    nondecreasing_check,
+)
 
 N = dace.symbol("N")
 S = dace.symbol("S")
@@ -295,6 +298,36 @@ def test_guards_off_keeps_symbolic_stride_store_sequential():
     assert np.allclose(dst, exp), "value mismatch on the unguarded symbolic-stride store"
 
 
+def test_nondecreasing_check_tolerates_kernel_arrays_named_like_connectors():
+    """Reproducer: grouped_gemm and ragged_hstu_attention own an array ``out``; the monotone-offsets
+    guard named its tasklet connectors ``out``/``lo``/``hi`` and failed validation."""
+    sdfg = dace.SDFG("descents_name_clash")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("offsets", [N + 1], dace.int64)
+    for name in ("out", "lo", "hi"):
+        sdfg.add_array(name, [N], dace.float64)
+    loop = LoopRegion("seg", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    copy = body.add_tasklet("copy", {"__a": None, "__b": None}, {"__o": None}, "__o = __a + __b")
+    body.add_edge(body.add_read("lo"), None, copy, "__a", Memlet("lo[i]"))
+    body.add_edge(body.add_read("hi"), None, copy, "__b", Memlet("hi[i]"))
+    body.add_edge(copy, "__o", body.add_write("out"), None, Memlet("out[i]"))
+    count = nondecreasing_check(sdfg, loop, "offsets", "0", "N")
+    done = sdfg.add_state_after(loop, "done")
+    sdfg.add_array("descents", [1], dace.int64)
+    write = done.add_tasklet("store", {}, {"__c": None}, f"__c = {count}")
+    done.add_edge(write, "__c", done.add_write("descents"), None, Memlet("descents[0]"))
+    sdfg.validate()
+    n = 8
+    offsets = np.array([0, 2, 4, 3, 5, 6, 6, 1, 9], dtype=np.int64)
+    out, lo, hi = np.zeros(n), np.arange(n, dtype=np.float64), np.ones(n)
+    descents = np.zeros(1, dtype=np.int64)
+    sdfg(offsets=offsets, out=out, lo=lo, hi=hi, descents=descents, N=n)
+    assert descents[0] == 2, "two positions where offsets decreases"
+    assert np.allclose(out, lo + hi)
+
+
 if __name__ == "__main__":
     test_symbolic_stride_specializes_if_par_else_seq()
     test_value_preserving_under_nonzero_stride()
@@ -305,3 +338,4 @@ if __name__ == "__main__":
     test_assume_constraint_emits_only_map()
     test_guarded_region_counts_as_parallel()
     test_guards_off_keeps_symbolic_stride_store_sequential()
+    test_nondecreasing_check_tolerates_kernel_arrays_named_like_connectors()
