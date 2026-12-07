@@ -142,6 +142,12 @@ def clamped_histogram(r: dace.float64[N], out: dace.int64[M]):
 
 
 @dace.program
+def image_histogram(img: dace.int64[K, N], out: dace.int64[M]):
+    for i, j in dace.map[0:K, 0:N]:
+        out[img[i, j]] += 1
+
+
+@dace.program
 def scatter_hashed(idx: dace.int64[N], val: dace.float64[N], out: dace.float64[M]):
     for i in dace.map[0:N]:
         out[(idx[i] * 7 + 3) % M] += val[i]
@@ -445,6 +451,23 @@ def test_integer_histogram_is_exact(pattern):
     out = np.arange(MV, dtype=np.int64)
     ref = out + np.bincount(idx, minlength=MV)
     _run(sdfg, idx=idx, out=out, N=NV, M=MV)
+    assert np.array_equal(out, ref)
+
+
+@pytest.mark.parametrize("m", [MV, 1 << 18])
+def test_an_image_histogram_divides_once_per_row_run(m):
+    """Regression (histogram_equalization 1.8x behind Numba): the body loop recomputed its chunk bound and divided
+    both pixel indices every iteration. A few bins keep the index order (one run per row), many bins sort it."""
+    sdfg, code = _specialize(image_histogram, f"image_{m}", threads=8)
+    _assert_range_privatized(sdfg, code)
+    assert "__rp0_k < __rp0_order.first(" not in code, "the chunk bounds are loop invariant locals"
+    assert "for (int64_t __rp0_c1 = __rp0_r; __rp0_c1 < __rp0_r + __rp0_run; ++__rp0_c1)" in code, code
+    assert "% (N)" not in code[code.index("for (int64_t __rp0_c1 = __rp0_r") :], "no division inside a run"
+    k, n = 1023, 2050
+    img = _indices("random", (k, n), m)
+    out = np.arange(m, dtype=np.int64)
+    ref = out + np.bincount(img.ravel(), minlength=m)
+    _run(sdfg, img=img, out=out, K=k, N=n, M=m)
     assert np.array_equal(out, ref)
 
 
@@ -977,6 +1000,8 @@ if __name__ == "__main__":
     test_complex_sum_matches_add_at()
     for p in ("sorted", "random", "equal"):
         test_integer_histogram_is_exact(p)
+    test_an_image_histogram_divides_once_per_row_run(MV)
+    test_an_image_histogram_divides_once_per_row_run(1 << 18)
     test_min_max_start_at_the_identity_and_are_exact(scatter_min, np.minimum)
     test_min_max_start_at_the_identity_and_are_exact(scatter_max, np.maximum)
     test_product_starts_at_one()

@@ -4143,8 +4143,7 @@ class CPUCodeGen(TargetCodeGenerator):
         self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, index: str, counter: str | None = None
     ) -> list[str]:
         """Declarations of the parameters of ``node`` at the linear iteration ``index`` of its range, the last
-        parameter running fastest. With ``counter``, the positions are the counters
-        :meth:`range_private_odometer` steps, which the loop advances first."""
+        parameter running fastest. With ``counter``, the positions are the counters ``{counter}{d}``."""
         lines, stride = [], ""
         sizes = node.map.range.size(for_codegen=True)
         for d, (var, (begin, end, step), size, ctype) in reversed(
@@ -4160,8 +4159,6 @@ class CPUCodeGen(TargetCodeGenerator):
                 position = f"(({index}{stride}) % ({cpp.sym2cpp(size)}))"
             lines.append(f"const {ctype} {var} = {cpp.sym2cpp(begin)} + {cpp.sym2cpp(step)} * {position};")
             stride += f" / ({cpp.sym2cpp(size)})"
-        if counter is not None:
-            lines.append(self.range_private_odometer(node, counter)[1])
         return lines[::-1]
 
     @staticmethod
@@ -4301,8 +4298,12 @@ class CPUCodeGen(TargetCodeGenerator):
             for site in sites:
                 types = self._range_private_locals(site, {})
                 visit += ["{", *self._range_private_site(sdfg, site, types, row), "}"]
-        first, last = f"{order}.first({prefix}_t, {prefix}_T)", f"{order}.first({prefix}_t + 1, {prefix}_T)"
+        # The chunk bounds are locals: a call in the loop condition is reloaded and divided again every iteration,
+        # since the accumulator's stores may alias the order's members
+        first, last = f"{prefix}_first", f"{prefix}_last"
         lines += [
+            f"const int64_t {first} = {order}.first({prefix}_t, {prefix}_T);",
+            f"const int64_t {last} = {order}.first({prefix}_t + 1, {prefix}_T);",
             # A sample of the chunk first: where it already spans too many rows for private copies to pay, every
             # thread updates the shared rows atomically, and neither the pre-pass nor an order is needed
             f"int64_t {prefix}_slo[{g}], {prefix}_shi[{g}], {prefix}_sn[{g}];",
@@ -4349,13 +4350,38 @@ class CPUCodeGen(TargetCodeGenerator):
         if plan["standalone"]:
             return self.standalone_range_private_loop(sdfg, state, node, plan)
         p = plan["prefix"]
-        lines = [
-            f"for (int64_t {p}_k = {p}_order.first({p}_t, {p}_T); {p}_k < {p}_order.first({p}_t + 1, {p}_T); "
-            f"++{p}_k) {{",
-            f"const int64_t {p}_i = {p}_order[{p}_k];",
-            *self.range_private_params(sdfg, state, node, f"{p}_i"),
+        # Bounds hoisted as in the pre-pass: the arranged chunk, read once
+        bounds = [
+            f"const int64_t {p}_first = {p}_order.first({p}_t, {p}_T);",
+            f"const int64_t {p}_last = {p}_order.first({p}_t + 1, {p}_T);",
         ]
-        return "\n".join(lines + ["{"] * (len(node.map.params) - 1))
+        if len(node.map.params) == 1:
+            lines = [
+                *bounds,
+                f"for (int64_t {p}_k = {p}_first; {p}_k < {p}_last; ++{p}_k) {{",
+                f"const int64_t {p}_i = {p}_order[{p}_k];",
+            ]
+            return "\n".join(lines + self.range_private_params(sdfg, state, node, f"{p}_i"))
+        # A run of consecutive iterations along the last parameter (the rest of its row in index order, one
+        # iteration in a sorted order) is an inner loop: one division per run, not two per pixel of a histogram
+        sizes = [cpp.sym2cpp(size) for size in node.map.range.size(for_codegen=True)]
+        final, outer, stride = len(sizes) - 1, [], f" / ({sizes[-1]})"
+        for d in reversed(range(final)):
+            position = f"{p}_i{stride}" if d == 0 else f"({p}_i{stride}) % ({sizes[d]})"
+            outer.append(f"const int64_t {p}_c{d} = {position};")
+            stride += f" / ({sizes[d]})"
+        lines = [
+            *bounds,
+            f"const bool {p}_runs = {p}_order.identity();",
+            f"for (int64_t {p}_k = {p}_first, {p}_run = 1; {p}_k < {p}_last; {p}_k += {p}_run) {{",
+            f"const int64_t {p}_i = {p}_order[{p}_k];",
+            *outer[::-1],
+            f"const int64_t {p}_r = {p}_i % ({sizes[final]});",
+            f"{p}_run = {p}_runs ? std::min<int64_t>({p}_last - {p}_k, ({sizes[final]}) - {p}_r) : 1;",
+            f"for (int64_t {p}_c{final} = {p}_r; {p}_c{final} < {p}_r + {p}_run; ++{p}_c{final}) {{",
+            *self.range_private_params(sdfg, state, node, f"{p}_i", f"{p}_c"),
+        ]
+        return "\n".join(lines + ["{"] * (len(node.map.params) - 2))
 
     def _close_range_private(
         self, plan: dict, result: CodeIOStream, cfg: ControlFlowRegion, state_id: int, node: nodes.MapExit
@@ -4404,7 +4430,10 @@ class CPUCodeGen(TargetCodeGenerator):
     ) -> list[str]:
         """The body of the index pre-pass over iteration ``{p}_j``: the map's parameters at that iteration, then
         every write site's index computation folding its row into ``{p}_lo``, ``{p}_hi`` and ``{p}_cnt``."""
-        lines = self.range_private_params(sdfg, state, node, f"{p}_j", f"{p}_d")
+        lines = [
+            self.range_private_odometer(node, f"{p}_d")[1],
+            *self.range_private_params(sdfg, state, node, f"{p}_j", f"{p}_d"),
+        ]
         for i, sites in enumerate(groups):
             lo, hi, count = f"{p}_lo[{i}]", f"{p}_hi[{i}]", f"{p}_cnt[{i}]"
             row = (
@@ -4640,6 +4669,7 @@ class CPUCodeGen(TargetCodeGenerator):
         lines = [
             *self.range_private_odometer(node, f"{p}_c", f"{p}_first", f"{p}_last")[0],
             f"for (int64_t {p}_k = {p}_first; {p}_k < {p}_last; ++{p}_k) {{",
+            self.range_private_odometer(node, f"{p}_c")[1],
             *self.range_private_params(sdfg, state, node, f"{p}_k", f"{p}_c"),
         ]
         return "\n".join(lines + ["{"] * (len(node.map.params) - 1))

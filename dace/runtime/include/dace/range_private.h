@@ -191,6 +191,9 @@ class Order {
   // The iteration at position ``k`` of the chosen order.
   int64_t operator[](int64_t k) const { return perm_ ? perm_[k] : k; }
 
+  // Whether the chosen order is the index order: then position ``k`` is iteration ``k``.
+  bool identity() const { return !perm_; }
+
   // Every thread of the team, ahead of its pre-pass, with a sample of its chunk: every ``step``-th iteration wrote
   // rows ``[lo[g], hi[g]]`` of group ``g``, ``updates[g]`` times. Whether the samples already show that every
   // thread will update every group atomically (the rows its sample spans exceed ``kRowsPerUpdate`` per update of
