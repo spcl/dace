@@ -746,6 +746,19 @@ def lane_refusal(loop: LoopRegion, sdfg: sd.SDFG, facts: LaneFacts, axis: bool =
                 continue
             if isinstance(node, nodes.AccessNode):
                 top_names.add(node.data)
+                # A copy through the exit of a transparent map moves the whole lane axis from every lane
+                leaving = next(
+                    (
+                        e
+                        for e in state.out_edges(node)
+                        if isinstance(e.dst, nodes.MapExit)
+                        and not e.data.is_empty()
+                        and e.data.other_subset is not None
+                    ),
+                    None,
+                )
+                if leaving is not None:
+                    return f"a copy of {node.data} leaves map {leaving.dst.map.label} through its exit"
                 for e in state.out_edges(node):
                     if isinstance(e.dst, nodes.AccessNode) and not e.data.is_empty():
                         if axis and is_view_binding(state, e):
