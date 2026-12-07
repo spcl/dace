@@ -247,6 +247,31 @@ def test_a_zeroing_a_diagonal_write_only_bounds_stays():
     assert np.allclose(aa, np.eye(5))
 
 
+NPW = dace.symbol("NPW")
+
+
+@dace.program
+def two_scatters(fac: dace.float64[NPW], nl: dace.int32[NPW], nlm: dace.int32[NPW], out: dace.float64[N]):
+    facb = np.zeros(N, dtype=np.float64)
+    facb[nl] = fac
+    facb[nlm] = fac
+    out[:] = facb
+
+
+def test_a_scatter_a_later_scatter_only_bounds_stays():
+    """Reproducer (qe_vexx_gamma's facb): the store through ``nlm`` takes ``facb[0:N]`` with volume 1, which was taken
+    for what it writes, so the store through ``nl`` looked overwritten and went."""
+    sdfg = two_scatters.to_sdfg()
+    with dace.config.set_temporary("optimizer", "canonicalization", "guards", value=False):
+        canonicalize(sdfg)
+    fac = np.array([1.0, 2.0, 3.0])
+    nl = np.array([0, 1, 2], dtype=np.int32)
+    nlm = np.array([0, 5, 4], dtype=np.int32)
+    out = np.zeros(6)
+    sdfg(fac=fac, nl=nl, nlm=nlm, out=out, N=6, NPW=3)
+    assert np.allclose(out, [1.0, 2.0, 3.0, 0.0, 3.0, 2.0])
+
+
 def nest_updates_then_store() -> dace.SDFG:
     """``x[0] += 1; y[0] = x[0]`` in a nested SDFG (``x`` in and out, ``y`` out), then ``x[0] = 5`` overwriting ``x``,
     in one state; ``y`` stays live, so the nest does."""
@@ -296,4 +321,5 @@ if __name__ == "__main__":
     test_an_argument_write_later_writes_cover_goes()
     test_an_argument_read_between_its_writes_keeps_both()
     test_a_zeroing_a_diagonal_write_only_bounds_stays()
+    test_a_scatter_a_later_scatter_only_bounds_stays()
     test_a_nested_sdfg_write_stays_though_covered()
