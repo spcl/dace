@@ -44,6 +44,7 @@ collision the abort fires before any consumer reads the corrupted output.
 
 import ast
 import copy
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
@@ -68,6 +69,7 @@ from dace.sdfg.state import (
 )
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
+from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate.loop_to_map import Refusal, stores_may_meet
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.loop_specialization import label_arms, version_block
@@ -383,9 +385,19 @@ def needs_contract(
     def apart(first: subsets.Subset, second: subsets.Subset) -> bool:
         return lanes_apart(first, second, bindings, loop)
 
-    return not stores_may_meet(loop, targets, apart) and lifts(
-        loop, owner, frozenset(targets), probes, own_slot_reads(loop, owner, targets, bindings)
-    )
+    # An update's unchecked form is already parallel (a reduction): its check pays only where it runs once, outside
+    # every enclosing loop and map
+    if updates_only(loop, targets) and get_parent_map_and_loop_scopes(root, loop, None):
+        return False
+    reads = own_slot_reads(loop, owner, targets, bindings)
+    return not stores_may_meet(loop, targets, apart) and lifts(loop, owner, frozenset(targets), probes, reads)
+
+
+def updates_only(loop: LoopRegion, targets: Iterable[str]) -> bool:
+    """Whether ``loop`` only read-modify-writes each of ``targets`` (``A[idx[i]] += v``): unchecked, it is a reduction."""
+    from dace.transformation.passes.loop_to_reduce import only_read_modify_written  # avoid an import cycle
+
+    return bool(targets) and all(only_read_modify_written(loop, name) for name in targets)
 
 
 def scatter_targets(root: SDFG, loop: LoopRegion, joint_writes: list) -> set[str]:
@@ -1904,12 +1916,10 @@ def _wrap_loop_in_dispatcher(
         wrapper, see :func:`joint_guard_plan`). ``loop`` is still the one lifted and pinned.
     :param meaning: What the guard's symbols are (:func:`guard_meaning`), for the arms' class lines.
     """
-    from dace.transformation.passes.loop_to_reduce import only_read_modify_written  # avoid an import cycle
-
     block = loop if block is None else block
     if block not in parent.nodes():
         return
-    reduces = bool(targets) and all(only_read_modify_written(loop, name) for name in targets)
+    reduces = updates_only(loop, targets)
 
     # Pin the fallback so no later parallelizer re-lifts it, and so a parallelism
     # counter can treat this guarded region as fully parallel (the pinned clone is

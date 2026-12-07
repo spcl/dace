@@ -39,6 +39,16 @@ def coo_add_to_dense(rows: dace.int64[NNZ], cols: dace.int64[NNZ], vals: dace.fl
         dense[rows[k], cols[k]] = dense[rows[k], cols[k]] + vals[k]
 
 
+L = dace.symbol("L")
+
+
+@dace.program
+def nested_scatter_add(idx: dace.int64[NNZ], vals: dace.float64[L, NNZ], hist: dace.float64[L, N]):
+    for j in range(L):
+        for k in range(NNZ):
+            hist[j, idx[k]] = hist[j, idx[k]] + vals[j, k]
+
+
 def unique_pairs(partner: str) -> symbolic.DataFact:
     return symbolic.DataFact(symbolic.DataFactKind.UNIQUE_PAIRS, segments=partner)
 
@@ -113,6 +123,25 @@ def test_a_coo_update_without_the_pair_fact_is_versioned_on_its_joint_key():
         assert np.array_equal(dense, ref)
 
 
+def test_a_scatter_update_inside_another_loop_stays_one_reduction():
+    """Reproducer: versioned inside the ``j`` loop, the update paid one conflict check per ``j`` (icon_scatter on the
+    GPU: a host check per launch, 6400x slower), while unchecked it is a reduction anyway. Only an update whose check
+    runs once per call is versioned."""
+    from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
+
+    sdfg = nested_scatter_add.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    assert not [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, ScatterConflictCheck)]
+    idx = np.array([0, 2, 0, 1], dtype=np.int64)
+    vals = np.arange(8, dtype=np.float64).reshape(2, 4).copy()
+    hist = np.zeros((2, 3))
+    sdfg(idx=idx, vals=vals, hist=hist, L=2, N=3, NNZ=4)
+    ref = np.zeros((2, 3))
+    for j in range(2):
+        np.add.at(ref[j], idx, vals[j])
+    assert np.array_equal(hist, ref)
+
+
 def test_declared_unique_pairs_need_no_joint_key_guard():
     """The guarded counterpart of the fact is the joint-key check (``scatter_joint_index_guard_test``); with the fact
     declared the loop is parallel as it stands, so the guarding pass keys nothing."""
@@ -166,6 +195,7 @@ if __name__ == "__main__":
     test_unique_pairs_map_a_coo_scatter()
     test_a_coo_update_mapped_on_unique_pairs_stays_a_plain_update()
     test_a_coo_update_without_the_pair_fact_is_versioned_on_its_joint_key()
+    test_a_scatter_update_inside_another_loop_stays_one_reduction()
     test_declared_unique_pairs_need_no_joint_key_guard()
     test_a_coo_scatter_without_the_pair_fact_stays_sequential()
     test_a_pair_fact_with_another_partner_keeps_the_scatter_sequential()
