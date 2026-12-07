@@ -353,6 +353,7 @@ def build_guard_states(
     index_slice: ScatterIndexSlice | None = None,
     region: SDFG | None = None,
     domain: symbolic.SymbolicType | None = None,
+    rows: symbolic.SymbolicType = 1,
 ) -> tuple[SDFGState, SDFGState | None, str, str]:
     """Build (but do not splice) the guard states: check, [trap].
 
@@ -379,6 +380,7 @@ def build_guard_states(
         Defaults to deriving it from the scatter targets (:func:`scatter_index_domain`), which only
         works for an index array that literally appears in a write subset -- a synthesized key array
         does not, and must state its own bound.
+    :param rows: Consecutive rows of ``idx_name`` checked each alone (``ScatterConflictCheck.rows``).
     :returns: ``(check_state, trap_state, count_name, trap_sym)``.
     """
     from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
@@ -406,7 +408,7 @@ def build_guard_states(
     check_state = region.add_state(f"_scatter_guard_check_{idx_name}")
     idx_read = check_state.add_read(idx_name)
     count_write = check_state.add_write(count_name)
-    check_node = ScatterConflictCheck(f"conflict_check_{idx_name}")
+    check_node = ScatterConflictCheck(f"conflict_check_{idx_name}", rows=rows)
     check_state.add_node(check_node)
     check_state.add_edge(
         idx_read,

@@ -404,7 +404,8 @@ def test_runtime_or_reduce_pass_carries_simd():
     reduce_lines = [ln.strip() for ln in header.splitlines() if "reduction(| : c)" in ln]
     assert reduce_lines, header
     for line in reduce_lines:
-        assert line.startswith("#pragma omp parallel for simd"), line
+        # The per-row check reduces over a parallel REGION whose rows stamp a marker: no loop to vectorize.
+        assert line.startswith("#pragma omp parallel for simd") or " for" not in line, line
         assert "if (parallel : parallel" in line, f"an unqualified if() would bind to simd: {line}"
 
 
