@@ -715,12 +715,13 @@ def ingest(target: str) -> Stages:
         (INGEST, LiftBreakToFindFirst(chunk=FIND_FIRST_CHUNK[target])),
         # While the counter is still a symbol the frontend bumps on an edge: later it becomes a scalar in the dataflow
         (INGEST, LiftCounterScan()),
-        # A weight that ends in zeros makes the loop iterations from its first zero on no-ops: the loop stops there
-        (INGEST, ZeroTailLoopBound(check=Config.get_bool("optimizer", "canonicalization", "guards"))),
     ]
     s += [(INGEST, StructuralCleanup()), (INGEST, ConjugateSymmetricFFT())]
     # While each pair sum is still its source nest: one read through a symmetric table folds onto j >= i
-    return s + [(INGEST, FoldSymmetricPairs())]
+    s += [(INGEST, FoldSymmetricPairs())]
+    # A weight that ends in zeros makes the loop iterations from its first zero on no-ops: the loop stops there. After
+    # the fold, whose source nest the zero-tail version would hide
+    return s + [(INGEST, ZeroTailLoopBound(check=Config.get_bool("optimizer", "canonicalization", "guards")))]
 
 
 def normalize_statements(
