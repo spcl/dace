@@ -856,35 +856,49 @@ def test_the_wrapper_leaves_an_ordering_edge_without_a_connector():
 def rows_over_a_libnode_body(span: str) -> tuple:
     """The npbench spmv shape: a row map whose body reads ``k = bounds[1]`` on an INTERSTATE EDGE and sums ``a[span]``.
 
-    Over ``k:N`` the sum grows with the problem, so the ``Reduce`` is a device-wide call the host issues and the row
-    map is a taskloop whatever the config says: its body is host code, edge assignment included. Over ``0:k`` the
-    span is one row's data, which a thread sums whole.
+    A kernel in the body reads ``bounds`` too, so the body is bound to the device copy. Over ``k:N`` the sum grows
+    with the problem, so the ``Reduce`` is a device-wide call the host issues and the row map is a taskloop whatever
+    the config says: its body is host code, edge assignment included. Over ``0:k`` the span is one row's data, which
+    a thread sums whole, so the ``Reduce`` is left to selection.
     """
     inner = dace.SDFG("row_body_rows_over_a_libnode_body")
     inner.add_symbol("N", dace.int64)
     inner.add_array("a", ["N"], dace.float64)
     inner.add_array("res", [1], dace.float64)
     inner.add_array("bounds", [2], dace.int64)
+    inner.add_array("seen", [2], dace.int64)
     inner.add_symbol("k", dace.int64)
     pick = inner.add_state("pick", is_start_block=True)
     compute = inner.add_state("compute")
     inner.add_edge(pick, compute, dace.InterstateEdge(assignments=dict(k="bounds[1]")))
     reduce_node = compute.add_reduce("lambda a, b: a + b", None, 0.0)
-    reduce_node.implementation = "GPUAuto"  # a device-wide call the host issues
+    if span == "k:N":
+        reduce_node.implementation = "GPUAuto"  # a device-wide call the host issues
     compute.add_edge(compute.add_read("a"), None, reduce_node, "_in", dace.Memlet(f"a[{span}]"))
     compute.add_edge(reduce_node, "_out", compute.add_write("res"), None, dace.Memlet("res[0]"))
+    compute.add_mapped_tasklet(
+        "see",
+        {"j": "0:2"},
+        {"b": dace.Memlet("bounds[j]")},
+        "o = b",
+        {"o": dace.Memlet("seen[j]")},
+        external_edges=True,
+    )
 
     sdfg = dace.SDFG("rows_over_a_libnode_body")
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", [8, "N"], dace.float64)
     sdfg.add_array("B", [8], dace.float64)
+    sdfg.add_array("S", [8, 2], dace.int64)
     sdfg.add_array("bounds", [2], dace.int64)
     state = sdfg.add_state("rows")
     entry, exit_node = state.add_map("rows", dict(i="0:8"))
-    nested = state.add_nested_sdfg(inner, dict(a=None, bounds=None), dict(res=None), symbol_mapping=dict(N="N"))
+    outputs = dict(res=None, seen=None)
+    nested = state.add_nested_sdfg(inner, dict(a=None, bounds=None), outputs, symbol_mapping=dict(N="N"))
     state.add_memlet_path(state.add_read("A"), entry, nested, dst_conn="a", memlet=dace.Memlet("A[i, 0:N]"))
     state.add_memlet_path(state.add_read("bounds"), entry, nested, dst_conn="bounds", memlet=dace.Memlet("bounds[0:2]"))
     state.add_memlet_path(nested, exit_node, state.add_write("B"), src_conn="res", memlet=dace.Memlet("B[i]"))
+    state.add_memlet_path(nested, exit_node, state.add_write("S"), src_conn="seen", memlet=dace.Memlet("S[i, 0:2]"))
     # Assembled with slice connectors; restate them under the nested SDFG contract.
     dealias.convert_legacy_nested_sdfgs(sdfg)
     sdfg.validate()
