@@ -196,17 +196,18 @@ class ForwardMapSumToElement(ppl.Pass):
 
     @staticmethod
     def drop_read(state: SDFGState, read: MultiConnectorEdge) -> None:
-        """Remove ``read`` and, when nothing else uses it, the path that brought the element to it."""
+        """Remove ``read`` and, when nothing else uses it, the path that brought the element to it, through every
+        enclosing map entry."""
         state.remove_edge(read)
         src = read.src
+        if isinstance(src, nodes.AccessNode) and state.degree(src) == 0:
+            state.remove_node(src)
         if isinstance(src, nodes.MapEntry) and read.src_conn is not None:
             if any(e.src_conn == read.src_conn for e in state.out_edges(src)):
                 return
             in_conn = "IN_" + read.src_conn[len("OUT_") :]
             for e in list(state.in_edges_by_connector(src, in_conn)):
-                state.remove_edge(e)
-                if isinstance(e.src, nodes.AccessNode) and state.degree(e.src) == 0:
-                    state.remove_node(e.src)
+                ForwardMapSumToElement.drop_read(state, e)
             src.remove_out_connector(read.src_conn)
             src.remove_in_connector(in_conn)
 
