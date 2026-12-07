@@ -11,6 +11,7 @@ Krylov solver, the time steps of a stencil) and never writes it. A single sweep 
 The copy is a map at program entry; every read of the array, through nested SDFGs too, then reads the copy.
 """
 
+import ast
 from typing import Any
 
 import sympy
@@ -58,12 +59,43 @@ def trip_count_below_break_even(loop: LoopRegion) -> bool:
     return bool(count.is_number and count <= BREAK_EVEN_SWEEPS)
 
 
-def sweeping_loop(state: SDFGState) -> LoopRegion | None:
-    """The outermost sequential loop around ``state`` whose trip count is not provably at most the break-even."""
+def names_in(code: str) -> set[str]:
+    return {n.id for n in ast.walk(ast.parse(code)) if isinstance(n, ast.Name)}
+
+
+def varying_names(loop: LoopRegion) -> set[str]:
+    """The iterator of ``loop`` and every name in it whose value follows the iterator: the iterator of an inner loop
+    whose bounds read one (CSR's ``k`` from ``ptr[i]``), an interstate assignment that reads one."""
+    varying = {loop.loop_variable}
+    changed = True
+    while changed:
+        changed = False
+        for region in loop.all_control_flow_regions():
+            if isinstance(region, LoopRegion) and region.loop_variable and region.loop_variable not in varying:
+                bounds = (region.init_statement, region.loop_condition, region.update_statement)
+                if any(code is not None and names_in(code.as_string) & varying for code in bounds):
+                    varying.add(region.loop_variable)
+                    changed = True
+            for edge in region.edges():
+                for target, value in edge.data.assignments.items():
+                    if target not in varying and names_in(value) & varying:
+                        varying.add(target)
+                        changed = True
+    return varying
+
+
+def sweeping_loop(region: Any, subscript: set[str]) -> LoopRegion | None:
+    """The outermost sequential loop that is or holds ``region`` (the graph a read is in), reads the same entries on
+    every trip (no name of the read's ``subscript`` follows its iterator), and is not provably at most the
+    break-even long: every trip sweeps the array again."""
     found = None
-    region = state.parent_graph
     while region is not None and not isinstance(region, SDFG):
-        if isinstance(region, LoopRegion) and not trip_count_below_break_even(region):
+        if (
+            isinstance(region, LoopRegion)
+            and region.loop_variable
+            and not subscript & varying_names(region)
+            and not trip_count_below_break_even(region)
+        ):
             found = region
         region = region.parent_graph
     return found
@@ -100,6 +132,8 @@ def narrow(sdfg: SDFG, name: str, bounds: tuple[int, int], loop: LoopRegion) -> 
                     if edge.data.data == name:
                         edge.data.data = copy
                     retype_nested(state, edge)
+    for edge in sdfg.all_interstate_edges():
+        edge.data.replace(name, copy, replace_keys=False)
     entry_state = sdfg.add_state_before(sdfg.start_block, f"narrow_{name}", is_start_block=True)
     params = [f"__n{i}" for i in range(len(desc.shape))]
     index = ", ".join(params)
@@ -141,8 +175,20 @@ class NarrowIndexArrays(ppl.Pass):
             bounds = bounded_by_premise(sdfg, name)
             if bounds is None:
                 continue
-            reads = [st for st in sdfg.states() for n in st.data_nodes() if n.data == name and st.out_degree(n) > 0]
-            loops = [loop for loop in map(sweeping_loop, reads) if loop is not None]
+            # Each read: the graph it is in and the names its subscript reads
+            reads = [
+                (st.parent_graph, {str(f) for e in st.out_edges(n) for f in e.data.subset.free_symbols})
+                for st in sdfg.states()
+                for n in st.data_nodes()
+                if n.data == name and st.out_degree(n)
+            ]
+            reads += [
+                (region, set(e.data.free_symbols) - {name})
+                for region in sdfg.all_control_flow_regions()
+                for e in region.edges()
+                if name in e.data.free_symbols
+            ]
+            loops = [loop for loop in (sweeping_loop(*read) for read in reads) if loop is not None]
             if loops:
                 narrowed[name] = narrow(sdfg, name, bounds, loops[0])
         return narrowed or None

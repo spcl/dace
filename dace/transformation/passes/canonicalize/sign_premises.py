@@ -180,15 +180,36 @@ def declared(sdfg: SDFG, written: set[str]) -> Signs:
     return Signs(frozenset(nonneg), frozenset(pos))
 
 
+def positive_symbols(sdfg: SDFG, signs: Signs) -> frozenset[str]:
+    """``signs.pos`` and the interstate symbols every assignment of which is positive under it (``s = p[i]``)."""
+    assignments: dict[str, list[str]] = {}
+    for edge in sdfg.all_interstate_edges():
+        for name, value in edge.data.assignments.items():
+            assignments.setdefault(name, []).append(value)
+    pos = set(signs.pos)
+    changed = True
+    while changed:
+        changed = False
+        for name, values in assignments.items():
+            known = Signs(signs.nonneg, frozenset(pos))
+            if name not in pos and all(positive(ast.parse(v, mode="eval").body, known) for v in values):
+                pos.add(name)
+                changed = True
+    return frozenset(pos)
+
+
 def written_containers(sdfg: SDFG) -> set[str]:
     return {n.data for state in sdfg.states() for n in state.data_nodes() if state.in_degree(n) > 0}
 
 
-def fold_sdfg(sdfg: SDFG, given: Signs, origin: dict[str, str], results: dict[str, int]) -> None:
+def fold_sdfg(
+    sdfg: SDFG, given: Signs, origin: dict[str, str], results: dict[str, int], outer: nodes.MapEntry | None = None
+) -> None:
     """Fold every tasklet of ``sdfg`` under ``given`` (the premises of the containers its parent hands it), then
-    recurse; ``origin`` maps a premised name to its provenance."""
+    recurse; ``origin`` maps a premised name to its provenance, ``outer`` is the map around ``sdfg`` in its parent."""
     proven = array_facts.nonnegative_containers(sdfg, given.nonneg)
-    known = Signs(frozenset(proven | given.nonneg), given.pos)
+    pos = positive_symbols(sdfg, Signs(frozenset(proven | given.nonneg), given.pos))
+    known = Signs(frozenset(proven | given.nonneg | pos), pos)
     # Proven without the declared premises, or only from them
     bare = array_facts.nonnegative_containers(sdfg, frozenset(n for n in given.nonneg if origin.get(n) == "proven"))
     for name in proven - given.nonneg:
@@ -206,7 +227,8 @@ def fold_sdfg(sdfg: SDFG, given: Signs, origin: dict[str, str], results: dict[st
                 for conn, data in inner.items():
                     if data in origin:
                         origin.setdefault(conn, origin[data])
-                fold_sdfg(node.sdfg, passed, origin, results)
+                around = scopes[node]
+                fold_sdfg(node.sdfg, passed, origin, results, around if isinstance(around, nodes.MapEntry) else outer)
                 continue
             if not isinstance(node, nodes.Tasklet) or node.language != dtypes.Language.Python:
                 continue
@@ -223,9 +245,9 @@ def fold_sdfg(sdfg: SDFG, given: Signs, origin: dict[str, str], results: dict[st
             if not folder.count:
                 continue
             node.code = CodeBlock("\n".join(astutils.unparse(stmt) for stmt in code), dtypes.Language.Python)
-            results[node.label] = folder.count
-            entry = scopes[node]
-            if isinstance(entry, nodes.MapEntry):
+            results[node.label] = results.get(node.label, 0) + folder.count
+            entry = scopes[node] if isinstance(scopes[node], nodes.MapEntry) else outer
+            if entry is not None:
                 used = sorted({d for d in conns.values() if d in known.nonneg})
                 provenance = sorted({origin.get(d, "declared") for d in used}) or ["proven"]
                 hint = SIGN_HINT.format(
