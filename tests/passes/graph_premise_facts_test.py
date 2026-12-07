@@ -7,7 +7,7 @@ import pytest
 
 import dace
 from dace import symbolic
-from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.parallelization.contracts import guarded_scatter
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
@@ -46,6 +46,21 @@ def nested_scatter_add(idx: dace.int64[NNZ], vals: dace.float64[L, NNZ], hist: d
     for j in range(L):
         for k in range(NNZ):
             hist[j, idx[k]] = hist[j, idx[k]] + vals[j, k]
+
+
+E = dace.symbol("E")
+
+
+@dace.program
+def edge_laplacian(src: dace.int64[E], dst: dace.int64[E], w: dace.float64[E], x: dace.float64[N], lx: dace.float64[N]):
+    flux = np.empty_like(w)
+    for e in range(E):
+        flux[e] = w[e] * (x[src[e]] - x[dst[e]])
+    for e in range(E):
+        lx[src[e]] = lx[src[e]] + flux[e]
+    back = -flux
+    for e in range(E):
+        lx[dst[e]] = lx[dst[e]] + back[e]
 
 
 def unique_pairs(partner: str) -> symbolic.DataFact:
@@ -135,6 +150,43 @@ def test_a_top_level_scatter_update_without_the_fact_is_versioned_on_the_cpu_onl
     wcr = {e.data.data for sd in sdfg.all_sdfgs_recursive() for st in sd.states() for e in st.edges() if e.data.wcr}
     assert len(checks) == (1 if target == "cpu" else 0)
     assert "dense" in wcr, "the unchecked form is the WCR reduction (atomics on the GPU)"
+
+
+def test_a_checked_scatter_shares_one_conditional_with_its_producers():
+    """Reproducer: edge_laplacian CPU without facts ran 9% behind the unversioned form (Daint 5560465). Hoisting split
+    each dispatch in two conditionals, the fallback with the producers and the checked map alone under the opposite
+    guard, so the fallback kept storing ``-flux`` for a checked map it never runs. One conditional now holds both, and
+    the fallback stores no ``back``."""
+    from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
+
+    sdfg = edge_laplacian.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    checks = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, ScatterConflictCheck)]
+    fallbacks = [
+        body
+        for block in sdfg.all_control_flow_blocks(recursive=True)
+        if isinstance(block, ConditionalBlock)
+        for condition, body in block.branches
+        if condition is not None and "> 0" in condition.as_string
+    ]
+    states = [
+        st for body in fallbacks for st in body.all_control_flow_blocks(recursive=True) if isinstance(st, SDFGState)
+    ]
+    stored = {n.data for st in states for n in st.data_nodes() if st.in_degree(n)}
+    assert len(checks) == 2 and len(fallbacks) == 2 and "back" not in stored, (len(checks), len(fallbacks), stored)
+    rng = np.random.default_rng(0)
+    for src, dst in (
+        (np.array([0, 1, 2, 3], dtype=np.int64), np.array([4, 5, 6, 7], dtype=np.int64)),
+        (rng.integers(0, 8, 40), rng.integers(0, 8, 40)),
+    ):
+        w = rng.uniform(0.5, 1.5, len(src))
+        x = rng.uniform(0, 1, 8)
+        lx = np.zeros(8)
+        sdfg(src=src, dst=dst, w=w, x=x, lx=lx, E=len(src), N=8)
+        ref = np.zeros(8)
+        np.add.at(ref, src, w * (x[src] - x[dst]))
+        np.add.at(ref, dst, -w * (x[src] - x[dst]))
+        assert np.allclose(lx, ref)
 
 
 def test_a_scatter_update_inside_another_loop_stays_one_reduction():
