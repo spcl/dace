@@ -7,7 +7,8 @@ A fact is a property of an array's contents at one program point:
   (a permutation, the output of a counting-sort scatter);
 * ``NONDECREASING``: ``A[x] <= A[y]`` for ``lo <= x <= y <= hi`` (a prefix sum, CSR row pointers);
 * ``NONNEGATIVE``: every entry is ``>= 0``;
-* ``BOUNDED``: every entry lies in ``[lo, hi]`` (an index array every store into which is in range).
+* ``BOUNDED``: every entry lies in ``[lo, hi]`` (an index array every store into which is in range);
+* ``ROW_INJECTIVE``: the entries of each row along the last axis are pairwise distinct (declared only).
 
 Facts are derived from the producer blocks preceding the reading loop (:func:`facts_at`), and enter the
 consumer's conflict query as axioms instantiated over the array reads the query contains
@@ -378,6 +379,75 @@ def injective_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> A
     lo, hi = value_range(store.value, store.itervar, start, end)
     origin = f"scatter {writers[0].label} after fill {writers[1].label}"
     return ArrayFact(FactKind.INJECTIVE, name, lo, hi, sentinel, origin)
+
+
+def writer_chain(block: ControlFlowBlock, name: str) -> list[ControlFlowBlock]:
+    """:func:`preceding_chain` of ``block``, continued past the start of each enclosing loop that does not write
+    ``name`` until a block writing ``name`` is in it: what ran before such a loop still holds ``name`` inside it."""
+    chain = preceding_chain(block)[0]
+    start = chain[-1] if chain else block
+    while not any(writes(b, name) for b in chain):
+        region = start.parent_graph
+        if not isinstance(region, LoopRegion) or writes(region, name) or assigns(region, name):
+            break
+        outer = preceding_chain(region)[0]
+        chain += outer
+        start = outer[-1] if outer else region
+    return chain
+
+
+def row_copy_source(block: ControlFlowBlock, name: str, desc: dt.Data) -> str | None:
+    """The container whose single row the one-dimensional ``name`` is a whole copy of on entry to ``block``, stored
+    by the nearest writer before it (:func:`writer_chain`), one state: ``name[:] = src[r, a:b]``, or a map storing
+    ``src[r, c*i + b]`` (``c != 0``) unchanged on iteration ``i``, with ``r`` the same on every iteration (one
+    k-point's G-to-grid map); else ``None``."""
+    writers = [b for b in writer_chain(block, name) if writes(b, name)]
+    if len(desc.shape) != 1 or not writers or not isinstance(writers[0], SDFGState):
+        return None
+    state = writers[0]
+    edges = write_edges(state, name)
+    if len(edges) != 1 or edges[0][1].data.wcr is not None or not covers_whole(accessed(edges[0][1], name), desc):
+        return None
+    edge = edges[0][1]
+    param = None
+    if isinstance(edge.src, nodes.AccessNode):
+        read, source = edge, edge.src.data
+    else:
+        node, inner = producer(state, edge)
+        entry = state.entry_node(node) if node is not None else None
+        if not isinstance(node, (nodes.Tasklet, nodes.NestedSDFG)) or entry is None or len(entry.map.params) != 1:
+            return None
+        if state.entry_node(entry) is not None or accessed(inner, name).num_elements() != 1:
+            return None
+        read = copied_connector(node, state, inner.src_conn, desc.dtype)
+        if read is None or not isinstance(read.src, (nodes.AccessNode, nodes.MapEntry)):
+            return None
+        source, param = read.data.data, entry.map.params[0]
+    src = state.sdfg.arrays.get(source)
+    row = accessed(read, source)
+    if src is None or row is None or len(row) != len(src.shape) or src.dtype != desc.dtype:
+        return None
+    # Every axis but the last is one element no iteration moves; the last moves with the iteration when mapped
+    *fixed, (first, last, step) = row.ndrange()
+    if any(lo != hi or param in map(str, symbolic.pystr_to_symbolic(str(lo)).free_symbols) for lo, hi, unit in fixed):
+        return None
+    if param is not None:
+        coefficients = symbolic.affine_coefficients(str(first), param)
+        if first != last or coefficients is None or not coefficients[0].is_Integer or coefficients[0] == 0:
+            return None
+    return source
+
+
+def row_copy_fact(block: ControlFlowBlock, name: str, desc: dt.Data) -> ArrayFact | None:
+    """``INJECTIVE`` of ``name`` on entry to ``block`` when it is a whole copy of one row (:func:`row_copy_source`) of
+    a container declared ``ROW_INJECTIVE``."""
+    source = row_copy_source(block, name, desc)
+    writer = next((b for b in writer_chain(block, name) if writes(b, name)), None)
+    if source is None or writer is None:
+        return None
+    if not any(f.kind is FactKind.ROW_INJECTIVE for f in declared_facts(writer, source)):
+        return None
+    return ArrayFact(FactKind.INJECTIVE, name, origin=f"copy {writer.label} of one row of {source}")
 
 
 def prove_never_equal(value: Any, constant: int, itervar: str, start: Any, end: Any, step: Any) -> bool | None:
@@ -958,7 +1028,7 @@ def facts_at(
         desc = sdfg.arrays.get(name)
         if desc is None:
             continue
-        fact = injective_fact(chain, name, desc)
+        fact = injective_fact(chain, name, desc) or row_copy_fact(block, name, desc)
         if fact is None:
             if nonneg is None:
                 nonneg = nonnegative_containers(sdfg)
@@ -1250,6 +1320,9 @@ def fact_axioms(facts: list[ArrayFact], arrays: dict[str, Any], terms: list[Any]
         if any(b is not None and not z.is_int(b) for b in bound):
             continue
         lo, hi = bound
+        if fact.kind is FactKind.ROW_INJECTIVE:
+            axioms += row_injective_axioms(fact.array, terms)
+            continue
         if fact.kind is FactKind.SEGMENT_INJECTIVE:
             if fact.segments not in reads:
                 continue
@@ -1282,6 +1355,24 @@ def fact_axioms(facts: list[ArrayFact], arrays: dict[str, Any], terms: list[Any]
                 elif fact.kind is FactKind.NONDECREASING:
                     axioms.append(z.Implies(z.And(lo <= x, x <= y, y <= hi), ax <= ay))
     return axioms
+
+
+def row_injective_axioms(name: str, terms: list[Any]) -> list:
+    """``A[r][x] != A[r][y]`` for ``x != y``, over every pair of two-dimensional reads ``A[r][x]`` in ``terms``."""
+    z = required(z3)
+    reads: dict[str, Any] = {}
+    pending = list(terms)
+    while pending:
+        term = pending.pop()
+        pending += term.children()
+        if z.is_select(term) and z.is_select(term.arg(0)) and str(term.arg(0).arg(0)) == name:
+            reads.setdefault(term.sexpr(), term)
+    pairs = list(reads.values())
+    return [
+        z.Implies(z.And(a.arg(0).arg(1) == b.arg(0).arg(1), a.arg(1) != b.arg(1)), a != b)
+        for x, a in enumerate(pairs)
+        for b in pairs[x + 1 :]
+    ]
 
 
 def prove_disjoint_under_facts(

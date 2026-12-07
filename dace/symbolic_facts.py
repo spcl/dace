@@ -80,6 +80,9 @@ class DataFactKind(enum.Enum):
     #: indices ``J`` with ``segments`` the row pointers ``R`` of the CSR pattern it orders: every nonzero ``(i, j)``,
     #: ``j != i``, has ``level(j) < level(i)``.
     LEVEL_SCHEDULE = enum.auto()
+    #: Of a container of any rank: the entries are pairwise distinct within each row along the last axis
+    #: (``A[r, x] != A[r, y]`` for ``x != y``); two rows may share values (per-k-point G-to-grid maps).
+    ROW_INJECTIVE = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -117,6 +120,8 @@ class DataFact(NamedTuple):
             return f"{array} injective within each color of {self.segments}"
         if self.kind is DataFactKind.LEVEL_SCHEDULE:
             return f"{array} level-scheduled with {self.segments}"
+        if self.kind is DataFactKind.ROW_INJECTIVE:
+            return f"{array} injective within each row"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         return f"{array} nonnegative"
