@@ -72,6 +72,9 @@ class DataFactKind(enum.Enum):
     SEGMENT_INJECTIVE = enum.auto()
     #: Every entry lies in ``[lo, hi]``; a side that is None is open.
     BOUNDED = enum.auto()
+    #: The entries are pairwise distinct among the positions where the container ``segments`` names (the coloring, of
+    #: the same extent, nonnegative) holds one value: a write index injective within each color class (FEM assembly).
+    COLOR_INJECTIVE = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -105,6 +108,8 @@ class DataFact(NamedTuple):
             return f"{array} nondecreasing on [{self.lo}, {self.hi}]"
         if self.kind is DataFactKind.SEGMENT_INJECTIVE:
             return f"{array} injective within each segment of {self.segments}"
+        if self.kind is DataFactKind.COLOR_INJECTIVE:
+            return f"{array} injective within each color of {self.segments}"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         return f"{array} nonnegative"
