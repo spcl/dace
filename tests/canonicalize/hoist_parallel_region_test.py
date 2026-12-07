@@ -1686,7 +1686,7 @@ def test_strip_mine_cuts_the_columns_above_an_inner_small_axis():
     [
         (768, 12, 64),  # one round of cache tiles is too few: one thread's share
         (4096, 12, 176),  # two rounds: an even share of 24 tiles, rounded up to a vector boundary
-        (37, 24, 16),  # a share of two positions: one minimal tile
+        (37, 24, 2),  # a share of two positions: the share itself, so every thread gets a tile (0f255abf7e)
         (100000, 24, 256),  # many rounds: the cache tile
     ],
 )
