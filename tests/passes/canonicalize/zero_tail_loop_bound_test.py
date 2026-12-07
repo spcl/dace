@@ -68,6 +68,23 @@ def weighted_scalar(occ: dace.float64[NB], v: dace.float64[NB], out: dace.float6
         out[0] = out[0] + occ[j] * v[j]
 
 
+@dace.program(facts=TAIL)
+def stale_prefix(occ: dace.float64[NB], x: dace.float64[NB, L], y: dace.float64[L], out: dace.float64[L]):
+    tmp = np.empty([L], dtype=np.float64)
+    for j in range(NB):
+        tmp[j] = occ[j] * x[j, 0]
+        out[0 : j + 1] = out[0 : j + 1] + tmp[0 : j + 1] * y[0 : j + 1]
+
+
+@dace.program(facts=TAIL)
+def stale_branch(occ: dace.float64[NB], x: dace.float64[NB, L], y: dace.float64[L], out: dace.float64[L]):
+    tmp = np.empty([L], dtype=np.float64)
+    for j in range(NB):
+        if j % 2 == 0:
+            tmp[:] = occ[j] * (x[j, :] * y)
+        out[:] = out + tmp
+
+
 def ingested(program, check: bool) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=False)
     for stage, unit in ingest("cpu"):
@@ -197,6 +214,33 @@ def test_a_leaf_loop_is_not_cut():
     assert not cut_loops(ingested(weighted_scalar, check=True))
 
 
+# Reproducer: zero tail loop bound, scifix2-qe-tail (a partial write of a temporary read in full: the tail iterations
+# still add what earlier iterations left in the rest of it)
+def test_a_partial_write_of_a_temporary_that_is_read_wider_keeps_every_iteration():
+    sdfg = ingested(stale_prefix, check=False)
+    assert not cut_loops(sdfg)
+    occ, x, y = bands(3, total=6, length=6, seed=12, poison=False)
+    tmp, want = np.zeros(6), np.zeros(6)
+    for j in range(6):
+        tmp[j] = occ[j] * x[j, 0]
+        want[: j + 1] += tmp[: j + 1] * y[: j + 1]
+    assert np.allclose(run(sdfg, occ, x, y), want)
+
+
+# Reproducer: zero tail loop bound, scifix2-qe-tail (a write in one branch does not dominate the read: odd iterations
+# past the tail still add the temporary an earlier even one left)
+def test_a_write_in_one_branch_of_a_temporary_read_after_it_keeps_every_iteration():
+    sdfg = ingested(stale_branch, check=False)
+    assert not cut_loops(sdfg)
+    occ, x, y = bands(3, total=6, length=5, seed=13, poison=False)
+    tmp, want = np.zeros(5), np.zeros(5)
+    for j in range(6):
+        if j % 2 == 0:
+            tmp = occ[j] * (x[j] * y)
+        want += tmp
+    assert np.allclose(run(sdfg, occ, x, y), want)
+
+
 # Reproducer: zero tail loop bound, scifix2-qe-tail
 def test_the_whole_canonicalization_keeps_the_weighted_sum():
     sdfg = weighted_sum.to_sdfg(simplify=False)
@@ -215,4 +259,6 @@ if __name__ == "__main__":
     test_a_loop_that_overwrites_its_output_keeps_every_iteration()
     test_a_body_that_is_not_a_multiple_of_the_weight_keeps_every_iteration()
     test_a_leaf_loop_is_not_cut()
+    test_a_partial_write_of_a_temporary_that_is_read_wider_keeps_every_iteration()
+    test_a_write_in_one_branch_of_a_temporary_read_after_it_keeps_every_iteration()
     test_the_whole_canonicalization_keeps_the_weighted_sum()

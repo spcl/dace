@@ -27,6 +27,7 @@ leaf loop saves no more than the check costs.
 import ast
 from typing import Any, NamedTuple
 
+import networkx as nx
 import sympy
 
 from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
@@ -40,12 +41,12 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import (
     BreakBlock,
-    ConditionalBlock,
     ContinueBlock,
     ControlFlowRegion,
     LoopRegion,
     ReturnBlock,
     SDFGState,
+    SymbolResolver,
     is_written,
 )
 from dace.transformation import pass_pipeline as ppl
@@ -173,20 +174,6 @@ def join(values: list[Value]) -> Value:
 def is_sum(edge: MultiConnectorEdge) -> bool:
     """Whether the memlet of ``edge`` is a sum WCR."""
     return edge.data.wcr is not None and detect_reduction_type(edge.data.wcr) == dtypes.ReductionType.Sum
-
-
-def ordered_states(region: ControlFlowRegion):
-    """The states of ``region`` in program order, branches and inner regions in place."""
-    if region.number_of_nodes() == 0:
-        return
-    for block in region.bfs_nodes(region.start_block):
-        if isinstance(block, SDFGState):
-            yield block
-        elif isinstance(block, ConditionalBlock):
-            for condition, arm in block.branches:
-                yield from ordered_states(arm)
-        else:
-            yield from ordered_states(block)
 
 
 class Proof:
@@ -361,14 +348,58 @@ class Proof:
         for root in self.written - self.persistent:
             self.values.setdefault(root, OTHER)
 
-    def written_first(self, root: str) -> bool:
-        """Whether the first state to touch the container ``root`` stores to it before it reads any of it."""
-        for state in ordered_states(self.loop):
-            touched = [dn for dn in state.data_nodes() if self.name_root(dn.data) == root]
-            if touched:
-                return any(state.in_degree(dn) for dn in touched) and not any(
-                    state.out_degree(dn) and not state.in_degree(dn) for dn in touched
-                )
+    def accessed(self, root: str):
+        """``(state, node, subset, is_store)`` of every read and every full-value store of the container ``root``."""
+        for state in self.states:
+            for dn in state.data_nodes():
+                if self.name_root(dn.data) != root:
+                    continue
+                full = subsets.Range.from_array(self.sdfg.arrays[dn.data])
+                for edge in state.out_edges(dn):
+                    if not edge.data.is_empty() and "views" not in (edge.src_conn, edge.dst_conn):
+                        yield state, dn, edge.data.get_src_subset(edge, state) or full, False
+                for edge in state.in_edges(dn):
+                    if not edge.data.is_empty() and "views" not in (edge.src_conn, edge.dst_conn):
+                        if edge.data.wcr is None and not edge.data.dynamic:
+                            yield state, dn, edge.data.get_dst_subset(edge, state) or full, True
+
+    def ancestry(self, state: SDFGState) -> list[Any]:
+        """``state`` and every block that contains it, up to the loop."""
+        chain: list[Any] = [state]
+        while chain[-1] is not self.loop:
+            chain.append(chain[-1].parent_graph)
+        return chain
+
+    def dominates(self, write: SDFGState, read: SDFGState, write_node, read_node) -> bool:
+        """Whether ``write`` runs before ``read`` on every path through an iteration."""
+        chain = self.ancestry(read)
+        region = write.parent_graph
+        if not any(block is region for block in chain):
+            return False
+        block = chain[[b is region for b in chain].index(True) - 1]
+        if block is write:
+            return nx.has_path(write.nx, write_node, read_node)
+        idom = nx.immediate_dominators(region.nx, region.start_block)
+        while block is not region.start_block:
+            block = idom[block]
+            if block is write:
+                return True
+        return write is region.start_block
+
+    def covered(self, root: str) -> bool:
+        """Whether every element of the container ``root`` that the loop reads was stored earlier in the same
+        iteration, by stores that run on every path to the read."""
+        events = list(self.accessed(root))
+        facts = SymbolResolver().facts_at(self.loop)
+        stores = [e for e in events if e[3]]
+        for state, dn, subset, is_store in events:
+            if is_store:
+                continue
+            if not any(
+                self.dominates(ws, state, wn, dn) and w_subset.covers_precise(subset, facts)
+                for ws, wn, w_subset, w_store in stores
+            ):
+                return False
         return True
 
     def holds(self) -> bool:
@@ -376,7 +407,7 @@ class Proof:
             return False
         self.settle()
         self.seal()
-        if any(v.kind != "other" and not self.written_first(r) for r, v in self.values.items()):
+        if any(v.kind != "other" and not self.covered(r) for r, v in self.values.items()):
             return False
         self.memo.clear()
         return all(
