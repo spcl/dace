@@ -122,6 +122,21 @@ def test_a_coo_update_without_the_pair_fact_is_versioned_on_its_joint_key():
         assert np.array_equal(dense, ref)
 
 
+@pytest.mark.parametrize("target", ["cpu", "gpu"])
+def test_a_top_level_scatter_update_without_the_fact_is_versioned_on_the_cpu_only(target: str):
+    """Reproducer: the GPU took the CPU's versioning too, an entry check per call (coo_todense 0.68 to 1.29 ms,
+    edge_laplacian 17.5 to 35.1 ms on Daint 5559266) in front of the atomics it ran before. On the GPU the update
+    stays the WCR reduction with no check; on the CPU it is versioned on one."""
+    from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
+
+    sdfg = coo_add_to_dense.to_sdfg(simplify=True)
+    canonicalize(sdfg, target=target)
+    checks = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, ScatterConflictCheck)]
+    wcr = {e.data.data for sd in sdfg.all_sdfgs_recursive() for st in sd.states() for e in st.edges() if e.data.wcr}
+    assert len(checks) == (1 if target == "cpu" else 0)
+    assert "dense" in wcr, "the unchecked form is the WCR reduction (atomics on the GPU)"
+
+
 def test_a_scatter_update_inside_another_loop_stays_one_reduction():
     """Reproducer: versioned inside the ``j`` loop, the update paid one conflict check per ``j`` (icon_scatter on the
     GPU: a host check per launch, 6400x slower), while unchecked it is a reduction anyway. Only an update whose check
@@ -187,6 +202,8 @@ if __name__ == "__main__":
     test_unique_pairs_map_a_coo_scatter()
     test_a_coo_update_mapped_on_unique_pairs_stays_a_plain_update()
     test_a_coo_update_without_the_pair_fact_is_versioned_on_its_joint_key()
+    test_a_top_level_scatter_update_without_the_fact_is_versioned_on_the_cpu_only("cpu")
+    test_a_top_level_scatter_update_without_the_fact_is_versioned_on_the_cpu_only("gpu")
     test_a_scatter_update_inside_another_loop_stays_one_reduction()
     test_declared_unique_pairs_need_no_joint_key_guard()
     test_a_coo_scatter_without_the_pair_fact_stays_sequential()

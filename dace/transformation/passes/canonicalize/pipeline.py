@@ -949,14 +949,19 @@ def derive_parallelism(
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
     if guards:
         s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards, lift_reductions=lift))]
-    # Before the accumulators become reductions: a scatter update (``A[idx[i]] += v``) is versioned on the check that
-    # its slots are distinct (a plain map), its fallback still the loop the reduction passes below lift.
+    # Before the accumulators become reductions: on the CPU a scatter update (``A[idx[i]] += v``) is versioned on the
+    # check that its slots are distinct (a plain map), its fallback still the loop the reduction passes below lift. On
+    # the GPU the update stays the reduction: atomics, no entry check.
     if scatter_to_guarded_maps and guards:
         s += [(label, SymbolPropagation())]
         s += [
             (
                 label,
-                ScatterToGuardedMaps(emit_unparallelized_else_branch=True, assume_no_conflicts=assume_parallel_guards),
+                ScatterToGuardedMaps(
+                    emit_unparallelized_else_branch=True,
+                    assume_no_conflicts=assume_parallel_guards,
+                    version_updates=target == "cpu",
+                ),
             )
         ]
     # Accumulators become reduction loops, then derive again.
