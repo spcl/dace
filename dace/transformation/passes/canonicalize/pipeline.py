@@ -130,6 +130,7 @@ from dace.transformation.passes.canonicalize.split_read_points import SplitReadP
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
+from dace.transformation.passes.canonicalize.symmetric_pair_fold import FoldSymmetricPairs
 from dace.transformation.passes.canonicalize.truncate_interstate_divisions import TruncateInterstateIntegerDivisions
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops, UntileMaps
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
@@ -703,7 +704,9 @@ def ingest(target: str) -> Stages:
         # While the counter is still a symbol the frontend bumps on an edge: later it becomes a scalar in the dataflow
         (INGEST, LiftCounterScan()),
     ]
-    return s + [(INGEST, StructuralCleanup())]
+    s += [(INGEST, StructuralCleanup())]
+    # While each pair sum is still its source nest: one read through a symmetric table folds onto j >= i
+    return s + [(INGEST, FoldSymmetricPairs())]
 
 
 def normalize_statements(
