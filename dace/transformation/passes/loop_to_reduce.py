@@ -27,7 +27,15 @@ from dace.ordered import OrderedSet
 from dace.sdfg import graph as gr
 from dace.sdfg.propagation import propagate_subset
 from dace.sdfg.sdfg import forget_all_facts, memoize_facts
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver, is_written
+from dace.sdfg.state import (
+    BreakBlock,
+    ConditionalBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    ReturnBlock,
+    SymbolResolver,
+    is_written,
+)
 from dace.symbolic import AND, OR, Subscript, bitwise_and, bitwise_or
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
@@ -193,8 +201,8 @@ class LoopToReduce(ppl.Pass):
 
 
 def writes_only_accumulators(loop: LoopRegion) -> bool:
-    """Whether ``loop``'s body is one compute state whose every write is one loop-invariant element: several running
-    sums (cp2k trs4's three traces), each a reduction of its own once the loop is split."""
+    """Whether ``loop``'s body is one compute state whose every write is one element invariant in its perfect nest:
+    several running sums (cp2k trs4's three traces), each a reduction of its own once the nest is split."""
     state = _single_compute_state(loop)
     if state is None:
         return False
@@ -206,8 +214,8 @@ def writes_only_accumulators(loop: LoopRegion) -> bool:
     ]
     from dace.transformation.interstate.loop_to_map import loop_varying_symbols  # avoid an import cycle
 
-    # A slot indexed by a symbol the body assigns (``b[idx[i]]``) is a scatter, not an accumulator
-    varying = loop_varying_symbols(loop) | {loop.loop_variable}
+    # A slot indexed by a symbol the body assigns (``b[idx[i]]``) or by a loop of its perfect nest is no accumulator
+    varying = loop_varying_symbols(loop) | {level.loop_variable for level in perfect_nest(loop)}
     # One loop-invariant element each: a scalar, a length-1 array or a fixed slot ``out[k]``
     return len(written) > 1 and all(
         subset is not None
@@ -217,21 +225,39 @@ def writes_only_accumulators(loop: LoopRegion) -> bool:
     )
 
 
-def nested_in_loop(region: ControlFlowRegion) -> bool:
-    """Whether a ``LoopRegion`` encloses ``region`` within its SDFG."""
+def perfect_nest(loop: LoopRegion) -> list[LoopRegion]:
+    """``loop`` and every loop around it whose body is the loop it encloses and nothing else, innermost first."""
+    nest = [loop]
+    while isinstance(nest[-1].parent_graph, LoopRegion) and len(nest[-1].parent_graph.nodes()) == 1:
+        nest.append(nest[-1].parent_graph)
+    return nest
+
+
+def enclosing_loop(region: ControlFlowRegion) -> LoopRegion | None:
+    """The innermost ``LoopRegion`` around ``region`` within its SDFG."""
     parent = region.parent_graph
     while parent is not None and not isinstance(parent, SDFG):
         if isinstance(parent, LoopRegion):
-            return True
+            return parent
         parent = parent.parent_graph
+    return None
+
+
+def breaks_out(loop: LoopRegion) -> bool:
+    """Whether ``loop`` returns or holds a break of its own: it runs in order, never as a map."""
+    for block in loop.all_control_flow_blocks():
+        if isinstance(block, ReturnBlock):
+            return True
+        if isinstance(block, BreakBlock) and enclosing_loop(block) is loop:
+            return True
     return False
 
 
 def distribute_accumulator_loops(sdfg: SDFG) -> int:
-    """Split every loop of ``sdfg`` that :func:`writes_only_accumulators` into one loop per independent accumulator
-    (:class:`~dace.transformation.passes.loop_fission.LoopFission`).
+    """Split every loop of ``sdfg`` that :func:`writes_only_accumulators`, with its perfect nest, into one nest per
+    independent accumulator (:class:`~dace.transformation.passes.loop_fission.LoopFission`).
 
-    :returns: The number of loops split.
+    :returns: The number of nests split.
     """
     count = 0
     changed = True
@@ -240,10 +266,17 @@ def distribute_accumulator_loops(sdfg: SDFG) -> int:
         for loop in list(sdfg.all_control_flow_regions(recursive=True)):
             if not isinstance(loop, LoopRegion):
                 continue
-            # Split inside an outer loop, the sums leave two loops in its body, which then stays sequential
-            if nested_in_loop(loop):
+            nest = perfect_nest(loop)
+            # Split inside an outer loop, the sums leave two loops in its body, which then stays sequential; a loop
+            # that breaks out runs in order anyway (cp2k trs4's purification loop around its three traces)
+            outer = enclosing_loop(nest[-1])
+            if outer is not None and not breaks_out(outer):
                 continue
             if writes_only_accumulators(loop) and LoopFission.can_fission(loop) and LoopFission.fission(loop):
+                # Each split leaves the level above a body of independent loops to split in turn
+                for level in nest[1:]:
+                    if not LoopFission.fission(level):
+                        break
                 count += 1
                 changed = True
                 break

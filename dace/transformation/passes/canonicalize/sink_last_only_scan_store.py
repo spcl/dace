@@ -359,7 +359,7 @@ class SinkLastOnlyScanStore(ppl.Pass):
         if empty:
             exits = list(loop.parent_graph.out_edges(loop))
             if exits:
-                if len(exits) != 1 or not exits[0].data.is_unconditional() or exits[0].data.assignments:
+                if len(exits) != 1 or not exits[0].data.is_unconditional():
                     return 0
                 exit_edge = exits[0]
         for level in nest:
@@ -370,7 +370,9 @@ class SinkLastOnlyScanStore(ppl.Pass):
         after = loop.parent_graph.add_state_after(loop, label=f"{loop.label}_last", condition=condition)
         if exit_edge is not None:
             bypass = properties.CodeBlock(f"not ({runs})")
-            loop.parent_graph.add_edge(loop, exit_edge.dst, InterstateEdge(condition=bypass))
+            # Both paths meet before the exit edge, so its assignments (cp2k trs4 reads its traces there) run once
+            join = loop.parent_graph.add_state_after(after, label=f"{loop.label}_join")
+            loop.parent_graph.add_edge(loop, join, InterstateEdge(condition=bypass))
         after.executions = 1
         after.dynamic_executions = False
         for state, edge, acc, last in stores:
