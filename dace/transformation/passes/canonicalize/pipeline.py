@@ -170,6 +170,7 @@ from dace.transformation.passes.parallelization.contracts.disjoint_segments impo
 )
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.contracts.keyed_scatter import KeyedScatterSchedule
+from dace.transformation.passes.parallelization.contracts.symmetric_gather import SymmetricScatterToGather
 from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
 from dace.transformation.passes.parallelization.parallelize import Parallelize
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
@@ -889,7 +890,14 @@ def derive_parallelism(
 ) -> Stages:
     """LoopToMap, rescue the loops it refused, LoopToMap again, guarded and reduction loops, wavefront skew."""
     label = DERIVE_PARALLELISM
-    s: Stages = [(label, SymbolSSA())]
+    s: Stages = []
+    # On a CPU a scatter through a symmetric neighbour table becomes its gather before any loop is judged (declared,
+    # or versioned on a hoisted check when guards are on). A GPU keeps the scatter: its atomics on mostly distinct
+    # elements cost less than the gather's indirect loads (icon_scatter L on GH200: gather 0.77x).
+    if target == "cpu":
+        scatter_guards = Config.get_bool("optimizer", "canonicalization", "guards")
+        s += [(label, SymmetricScatterToGather(guards=scatter_guards, assume=assume_parallel_guards))]
+    s += [(label, SymbolSSA())]
     # SSA leaves one definition per name, which is when propagation can substitute it (``j = j_0 + 1`` into ``b[j]``)
     s += [(label, PropagateSymbols())]
     # SSA leaves single definitions, which the hoist moves to the start before the loops are judged

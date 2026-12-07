@@ -86,6 +86,10 @@ class DataFactKind(enum.Enum):
     #: The segments ``[A[x], A[x] + width)`` for ``lo <= x <= hi`` ascend without overlap: ``A[x] + width <= A[y]``
     #: for ``lo <= x < y <= hi`` (box offsets of an owner-computes block scatter, a prefix sum of sizes >= ``width``).
     DISJOINT_SEGMENTS = enum.auto()
+    #: Of a neighbour table ``A`` of shape ``(degree, *entities)``: slot ``k`` of entity ``e`` names an entity of the
+    #: same set, ``A[k, e]`` (or ``(B[k, e], A[k, e])`` with ``segments`` naming the block table ``B`` of a blocked
+    #: ``(blocks, nproma)`` set), and ``e`` lists ``f`` as often as ``f`` lists ``e`` (ICON's cell neighbours).
+    SYMMETRIC_ADJACENCY = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -129,6 +133,9 @@ class DataFact(NamedTuple):
             return f"{array} injective within each row"
         if self.kind is DataFactKind.DISJOINT_SEGMENTS:
             return f"{array} starts ascending disjoint segments of width {self.width} on [{self.lo}, {self.hi}]"
+        if self.kind is DataFactKind.SYMMETRIC_ADJACENCY:
+            blocks = f" with blocks {self.segments}" if self.segments is not None else ""
+            return f"{array} a symmetric adjacency{blocks}"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         return f"{array} nonnegative"

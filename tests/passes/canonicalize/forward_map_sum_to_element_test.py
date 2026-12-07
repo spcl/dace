@@ -5,6 +5,7 @@ outer map collapses into one map with a reduction axis."""
 import numpy as np
 
 import dace
+from dace.transformation.passes.canonicalize.forward_map_sum_to_element import ForwardMapSumToElement
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N, M = (dace.symbol(s, dace.int64, positive=True) for s in "NM")
@@ -35,6 +36,41 @@ def row_dot_scaled_update(a: dace.float64[N, M], b: dace.float64[M], idx: dace.i
         for j in range(M):
             acc = acc + a[idx[i], j] * b[j]
         out[i] = 2.0 * out[i] + acc
+
+
+def privatized_sum_in_two_maps() -> dace.SDFG:
+    """``out[i, j]`` copied into ``acc``, ``acc += a[i, j, k]`` over a map on ``k``, ``out[i, j] = acc``, inside a map on
+    ``i`` and a map on ``j``: the element reaches the copy through two map entries."""
+    sdfg = dace.SDFG("privatized_sum_in_two_maps")
+    sdfg.add_array("a", [N, M, 3], dace.float64)
+    sdfg.add_array("out", [N, M], dace.float64)
+    sdfg.add_scalar("acc", dace.float64, transient=True)
+    state = sdfg.add_state()
+    outer_entry, outer_exit = state.add_map("outer", {"i": "0:N"})
+    inner_entry, inner_exit = state.add_map("inner", {"j": "0:M"})
+    sum_entry, sum_exit = state.add_map("sum", {"k": "0:3"})
+    seed, summed = state.add_access("acc"), state.add_access("acc")
+    term = state.add_tasklet("term", {"__in"}, {"__out"}, "__out = __in")
+    state.add_memlet_path(
+        state.add_read("out"), outer_entry, inner_entry, seed, memlet=dace.Memlet("out[i, j]", other_subset="0")
+    )
+    state.add_nedge(seed, sum_entry, dace.Memlet())
+    state.add_memlet_path(
+        state.add_read("a"),
+        outer_entry,
+        inner_entry,
+        sum_entry,
+        term,
+        dst_conn="__in",
+        memlet=dace.Memlet("a[i, j, k]"),
+    )
+    state.add_memlet_path(
+        term, sum_exit, summed, src_conn="__out", memlet=dace.Memlet("acc[0]", wcr="lambda x, y: x + y")
+    )
+    state.add_memlet_path(
+        summed, inner_exit, outer_exit, state.add_write("out"), memlet=dace.Memlet("out[i, j]", other_subset="0")
+    )
+    return sdfg
 
 
 def maps(sdfg: dace.SDFG) -> list[dace.nodes.MapEntry]:
@@ -81,7 +117,23 @@ def test_an_update_that_scales_the_element_is_not_a_sum_into_it():
     assert np.allclose(out, ref)
 
 
+def test_a_privatized_element_read_through_two_map_entries_leaves_no_dangling_connector():
+    """Reproducer (icon_scatter's symmetric gather): the dropped read of ``out`` freed only the innermost map entry's
+    connectors, so the outer entry kept a dangling ``OUT_out`` and validation failed after fusion."""
+    sdfg = privatized_sum_in_two_maps()
+    sdfg.validate()
+    assert ForwardMapSumToElement().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert "acc" not in sdfg.arrays
+    rng = np.random.default_rng(0)
+    a, out = rng.random((4, 5, 3)), rng.random((4, 5))
+    ref = out + a.sum(axis=2)
+    sdfg(a=a, out=out, N=4, M=5)
+    assert np.allclose(out, ref)
+
+
 if __name__ == "__main__":
+    test_a_privatized_element_read_through_two_map_entries_leaves_no_dangling_connector()
     test_a_row_sum_added_to_its_element_is_one_map_with_a_reduction_axis()
     test_a_nonzero_seed_keeps_its_value()
     test_an_update_that_scales_the_element_is_not_a_sum_into_it()
