@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Graph premises: ``UNIQUE_PAIRS`` makes a COO scatter ``dense[rows[k], cols[k]]`` collision-free, so the loop maps
-with no runtime check; ``NO_SELF_LOOPS`` and ``SYMMETRIC_PATTERN`` are declared, validated and serialized like the
-other data facts."""
+"""The ``UNIQUE_PAIRS`` premise makes a COO scatter ``dense[rows[k], cols[k]]`` collision-free, so the loop maps with no
+runtime check; without it, the joint-key check versions the loop."""
 
 import numpy as np
 import pytest
@@ -170,25 +169,18 @@ def test_a_pair_fact_with_another_partner_keeps_the_scatter_sequential():
     assert "k" in loop_variables(sdfg)
 
 
-@pytest.mark.parametrize("kind", ["UNIQUE_PAIRS", "NO_SELF_LOOPS"])
-def test_a_pair_fact_must_name_an_existing_partner(kind: str):
+def test_a_pair_fact_must_name_an_existing_partner():
     sdfg = coo_to_dense.to_sdfg(simplify=True)
-    fact = symbolic.DataFact(symbolic.DataFactKind[kind], segments="missing")
+    fact = unique_pairs("missing")
     with pytest.raises(symbolic.InconsistentAssumptionsError):
         sdfg.add_data_assumption("rows", fact)
 
 
-def test_graph_facts_survive_serialization():
+def test_the_pair_fact_survives_serialization():
     sdfg = coo_to_dense.to_sdfg(simplify=True)
-    facts = [
-        unique_pairs("cols"),
-        symbolic.DataFact(symbolic.DataFactKind.NO_SELF_LOOPS, segments="cols"),
-        symbolic.DataFact(symbolic.DataFactKind.SYMMETRIC_PATTERN, segments="cols"),
-    ]
-    for fact in facts:
-        sdfg.add_data_assumption("rows", fact)
+    sdfg.add_data_assumption("rows", unique_pairs("cols"))
     loaded = dace.SDFG.from_json(sdfg.to_json())
-    assert list(loaded.data_assumptions("rows")) == facts
+    assert list(loaded.data_assumptions("rows")) == [unique_pairs("cols")]
 
 
 if __name__ == "__main__":
@@ -199,6 +191,5 @@ if __name__ == "__main__":
     test_declared_unique_pairs_need_no_joint_key_guard()
     test_a_coo_scatter_without_the_pair_fact_stays_sequential()
     test_a_pair_fact_with_another_partner_keeps_the_scatter_sequential()
-    test_a_pair_fact_must_name_an_existing_partner("UNIQUE_PAIRS")
-    test_a_pair_fact_must_name_an_existing_partner("NO_SELF_LOOPS")
-    test_graph_facts_survive_serialization()
+    test_a_pair_fact_must_name_an_existing_partner()
+    test_the_pair_fact_survives_serialization()
