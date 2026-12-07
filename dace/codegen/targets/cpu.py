@@ -4243,6 +4243,7 @@ class CPUCodeGen(TargetCodeGenerator):
             for names in groups.values()
         ]
         atomic_groups = [str(all(plan["flags"][n] is not None for n in names)).lower() for names in groups.values()]
+        row_counts = [cpp.sym2cpp(sdfg.arrays[names[0]].shape[0]) for names in groups.values()]
         g = len(groups)
         # An order an enclosing loop leaves invariant lives in the state struct; its pre-pass reruns once a state
         # ahead of that loop sets the stale flag, or for a different team
@@ -4266,6 +4267,7 @@ class CPUCodeGen(TargetCodeGenerator):
         lines += [
             f"const int64_t {prefix}_rb[{g}] = {{{', '.join(f'(int64_t)({b})' for b in row_bytes)}}};",
             f"const bool {prefix}_at[{g}] = {{{', '.join(atomic_groups)}}};",
+            f"const int64_t {prefix}_rows[{g}] = {{{', '.join(f'(int64_t)({r})' for r in row_counts)}}};",
             f"#pragma omp parallel num_threads({prefix}_nt)" + ("" if condition is None else f" if({condition})"),
             "{",
             f"const int {prefix}_t = omp_get_thread_num();",
@@ -4316,7 +4318,7 @@ class CPUCodeGen(TargetCodeGenerator):
             f"{prefix}_n[{prefix}_g]; }}",
             "}",
             f"if (!{order}.sampled_atomic({prefix}_t, {prefix}_T, {prefix}_slo, {prefix}_shi, {prefix}_sn, "
-            f"{prefix}_step, {prefix}_at)) {{",
+            f"{prefix}_step, {prefix}_at, {prefix}_rows)) {{",
             f"for (int64_t {prefix}_k = {first}; {prefix}_k < {last}; ++{prefix}_k) {{",
             *visit,
             f"{order}.note({prefix}_t, {prefix}_k, {prefix}_lo, {prefix}_hi, {prefix}_n);",

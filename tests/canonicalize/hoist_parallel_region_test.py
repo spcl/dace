@@ -1929,6 +1929,8 @@ if __name__ == "__main__":
     test_minimal_loop_over_map_hoists()
     test_the_team_is_sized_to_the_work_one_trip_shares_out()
     test_the_team_counts_the_iterations_of_a_sequential_map_inside_the_shared_one()
+    test_the_team_counts_the_elements_a_body_tasklet_reads_per_iteration()
+    test_a_slice_whose_length_moves_with_the_loop_leaves_the_team_at_its_default_size()
     test_a_row_whose_length_moves_with_the_loop_leaves_the_team_at_its_default_size()
     test_second_run_adds_no_second_team()
     test_nested_sdfg_inside_the_map_keeps_its_parent_pointers(pytest.MonkeyPatch())

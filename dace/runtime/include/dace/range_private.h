@@ -198,19 +198,33 @@ class Order {
   // atomic. Every thread gets the same answer. The pre-pass keeps one key per iteration; an order whose keys exceed
   // the free memory is not built either when every group can update atomically (dbcsr's 10^11 block pairs).
   bool sampled_atomic(int t, int nthreads, const int64_t* lo, const int64_t* hi, const int64_t* updates, int64_t step,
-                      const bool* atomic) {
-    bool mine = true, atomics = true;
+                      const bool* atomic, const int64_t* rows) {
+    bool mine = true, atomics = true, small = true;
     for (int g = 0; g < groups_; ++g) {
       mine = mine && atomic[g] && lo[g] <= hi[g] && hi[g] - lo[g] + 1 > kRowsPerUpdate * updates[g] * step;
       atomics = atomics && atomic[g];
+      small = small && rows[g] <= updates[g] * step;
     }
     stats_[t].sampled = mine;
+    stats_[t].small = small;
 #pragma omp barrier
-    bool all = true;
+    bool all = true, every_small = true;
     for (int s = 0; s < nthreads; ++s) {
       all = all && stats_[s].sampled;
+      every_small = every_small && stats_[s].small;
     }
     if (all) {
+      return true;
+    }
+    if (every_small) {
+      // Every row of every group takes no more updates than a chunk makes: each thread takes private copies of all
+      // rows, which costs less than the pre-pass that would narrow them.
+      Stats& stats = stats_[t];
+      for (int g = 0; g < groups_; ++g) {
+        stats.lo[g] = 0;
+        stats.hi[g] = rows[g] - 1;
+        stats.updates[g] = updates[g] * step;
+      }
       return true;
     }
     if (t == 0 && !keys_ && (!atomics || fits_in_memory(std::max<int64_t>(n_, 1)))) {
@@ -473,8 +487,8 @@ class Order {
     // The last key of the even chunk, and the start ``own`` moves it to.
     int64_t dkmax = std::numeric_limits<int64_t>::min(), cut = 0;
     bool moved = false;
-    // Whether the thread's sample alone decides for atomic updates.
-    bool sampled = false;
+    // Whether the thread's sample alone decides for atomic updates, or for private copies of every row.
+    bool sampled = false, small = false;
     std::vector<int64_t> lo, hi, updates, dlo, dhi, count, sorted_lo, sorted_hi, sorted_updates;
     std::vector<char> owned;
   };

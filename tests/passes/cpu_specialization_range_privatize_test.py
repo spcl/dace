@@ -347,8 +347,8 @@ def test_a_sparse_random_scatter_over_a_large_array_matches_add_at():
     assert "__rp0_order.arrange(__rp0_t, __rp0_T, __rp0_rb, __rp0_at);" in code
     assert "const bool __rp0_at[1] = {true};" in code
     assert (
-        "if (!__rp0_order.sampled_atomic(__rp0_t, __rp0_T, __rp0_slo, __rp0_shi, __rp0_sn, __rp0_step, __rp0_at)) {"
-        in code
+        "if (!__rp0_order.sampled_atomic(__rp0_t, __rp0_T, __rp0_slo, __rp0_shi, __rp0_sn, __rp0_step, __rp0_at, "
+        "__rp0_rows)) {" in code
     )
     n, m = 1 << 16, 1 << 21
     idx = _indices("random", n, m)
@@ -874,10 +874,11 @@ int main() {
   dace::range_private::Order order(2, int64_t(1) << 55, 1);
   int skipped = 0;
   const bool atomic[1] = {true};
+  const int64_t rows[1] = {int64_t(1) << 40};
 #pragma omp parallel num_threads(2) reduction(+ : skipped)
   {
     const int64_t lo[1] = {1}, hi[1] = {0}, updates[1] = {0};
-    skipped += order.sampled_atomic(omp_get_thread_num(), 2, lo, hi, updates, 1, atomic);
+    skipped += order.sampled_atomic(omp_get_thread_num(), 2, lo, hi, updates, 1, atomic, rows);
   }
   std::printf("%d\\n", skipped);
 }
@@ -890,6 +891,42 @@ int main() {
         run = subprocess.run([exe], capture_output=True, text=True, check=False)
     assert run.returncode == 0, run.stderr
     assert run.stdout.strip() == "2"
+
+
+def test_an_array_with_fewer_rows_than_a_chunk_updates_skips_the_pre_pass():
+    """Reproducer (histogram_equalization, azimint_naive: 4096 or 1000 rows, 10^7 updates): the pre-pass recomputed
+    every index only to learn that each thread writes nearly all rows. A team whose samples show no more rows than
+    updates per chunk now takes private copies of all rows at once, without the pre-pass or its keys."""
+    import subprocess
+    import tempfile
+
+    include = os.path.join(os.path.dirname(dace.__file__), "runtime", "include", "dace")
+    source = """
+#include <cstdio>
+#include "range_private.h"
+int main() {
+  dace::range_private::Order order(2, 1 << 20, 1);
+  int skipped = 0, spans = 0;
+  const bool atomic[1] = {true};
+  const int64_t rows[1] = {256};
+#pragma omp parallel num_threads(2) reduction(+ : skipped, spans)
+  {
+    const int t = omp_get_thread_num();
+    const int64_t lo[1] = {0}, hi[1] = {255}, updates[1] = {1024};
+    skipped += order.sampled_atomic(t, 2, lo, hi, updates, 8, atomic, rows);
+    spans += order.lo(t, 0) == 0 && order.hi(t, 0) == 255 && order.updates(t, 0) == 8192 && !order.owned(t, 0);
+  }
+  std::printf("%d %d\\n", skipped, spans);
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        cpp, exe = os.path.join(tmp, "order.cpp"), os.path.join(tmp, "order")
+        with open(cpp, "w") as f:
+            f.write("#include <omp.h>\n" + source)
+        subprocess.run(["g++", "-std=c++20", "-fopenmp", "-I", include, cpp, "-o", exe], check=True)
+        run = subprocess.run([exe], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.split() == ["2", "2"]
 
 
 def test_an_index_a_sequential_loop_computes_per_iteration_is_range_privatized():
@@ -969,4 +1006,5 @@ if __name__ == "__main__":
     test_a_cached_order_restarts_when_nested_execution_serializes_the_team()
     test_an_index_the_loop_rewrites_is_inspected_every_execution()
     test_an_order_too_large_for_the_memory_updates_atomically()
+    test_an_array_with_fewer_rows_than_a_chunk_updates_skips_the_pre_pass()
     test_an_index_a_sequential_loop_computes_per_iteration_is_range_privatized()
