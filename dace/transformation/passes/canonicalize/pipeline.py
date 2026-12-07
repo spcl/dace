@@ -45,6 +45,7 @@ from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import
     HoistAssignmentsToLoopBodyHead,
 )
 from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseNoOpCast
+from dace.transformation.passes.canonicalize.conjugate_symmetric_fft import ConjugateSymmetricFFT
 from dace.transformation.passes.canonicalize.constant_store_to_logical_reduction import ConstantStoreToLogicalReduction
 from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
 from dace.transformation.passes.canonicalize.dead_overwritten_writes import DeadOverwrittenWrites
@@ -703,7 +704,8 @@ def ingest(target: str) -> Stages:
         # While the counter is still a symbol the frontend bumps on an edge: later it becomes a scalar in the dataflow
         (INGEST, LiftCounterScan()),
     ]
-    return s + [(INGEST, StructuralCleanup())]
+    # While the frontend's one-map-per-statement form shows the mirror scatters: the FFTs the HERMITIAN premise halves
+    return s + [(INGEST, StructuralCleanup()), (INGEST, ConjugateSymmetricFFT())]
 
 
 def normalize_statements(

@@ -1466,11 +1466,12 @@ class SDFG(ControlFlowRegion):
         if desc is None:
             raise KeyError(f'Container "{name}" does not exist')
         problems = []
-        elementwise = (symbolic.DataFactKind.NONNEGATIVE, symbolic.DataFactKind.BOUNDED)
-        if fact.kind not in elementwise and len(desc.shape) != 1:
+        any_rank = (symbolic.DataFactKind.NONNEGATIVE, symbolic.DataFactKind.BOUNDED, symbolic.DataFactKind.HERMITIAN)
+        if fact.kind not in any_rank and len(desc.shape) != 1:
             problems.append(f"{fact.kind.name} needs a one-dimensional container, not shape {desc.shape}")
-        if fact.segments is not None and fact.segments not in self._arrays:
-            problems.append(f'segments "{fact.segments}" is not a container')
+        problems += [f'"{other}" is not a container' for other in fact.containers() if other not in self._arrays]
+        if fact.kind is symbolic.DataFactKind.HERMITIAN and (fact.partners is None or not fact.grid):
+            problems.append("HERMITIAN needs its partner index arrays and the grid shape")
         if (
             fact.kind is symbolic.DataFactKind.INJECTIVE
             and fact.sentinel is None
