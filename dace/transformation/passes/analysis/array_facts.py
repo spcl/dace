@@ -1297,9 +1297,48 @@ def stored_accesses(state: SDFGState, edge: Any) -> list[tuple[subsets.Subset, A
     the subset of ``edge``."""
     from dace.transformation.interstate.loop_to_map import exact_accesses  # avoid an import loop
 
+    point = tasklet_point_store(state, edge)
     return [(a.subset, a.guard, a.wcr, a.update) for a in exact_accesses(state, edge) or []] or [
-        (edge.data.subset, None, edge.data.wcr, False)
+        (edge.data.subset if point is None else point, None, edge.data.wcr, False)
     ]
+
+
+def tasklet_point_store(state: SDFGState, edge: Any) -> subsets.Range | None:
+    """The element a Python tasklet stores into a one-dimensional container through ``out[k] = ...``, ``k`` an
+    input connector that reads one element ``idx[p]``: ``idx[p]``. ``None`` unless every use of ``out`` is such a
+    store and ``k`` is never rebound (``facb[nl] = fac``, qe_vexx_k)."""
+    tasklet = edge.src
+    if (
+        not isinstance(tasklet, nodes.Tasklet)
+        or tasklet.language is not dtypes.Language.Python
+        or edge.data.wcr is not None
+        or edge.data.subset.dims() != 1
+    ):
+        return None
+    code = tasklet.code.code
+    tree = ast.Module(body=code if isinstance(code, list) else [code], type_ignores=[])
+    stores = [t for s in tree.body if isinstance(s, ast.Assign) for t in s.targets]
+    subscripted = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == edge.src_conn
+    ]
+    uses = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == edge.src_conn]
+    # Every use of ``out`` is a plain store ``out[k] = ...``, all with one ``k``
+    if len(uses) != len(subscripted) or not all(
+        any(n is t for t in stores) and isinstance(n.slice, ast.Name) for n in subscripted
+    ):
+        return None
+    keys = list(dict.fromkeys(n.slice.id for n in subscripted))
+    if len(keys) != 1:
+        return None
+    key = keys[0]
+    rebound = any(isinstance(n, ast.Name) and n.id == key and isinstance(n.ctx, ast.Store) for n in ast.walk(tree))
+    feeds = [e for e in state.in_edges_by_connector(tasklet, key) if not e.data.is_empty()]
+    if rebound or len(feeds) != 1 or feeds[0].data.subset.num_elements() != 1:
+        return None
+    element = symbolic.pystr_to_symbolic(f"{feeds[0].data.data}[{feeds[0].data.subset}]")
+    return subsets.Range([(element, element, 1)])
 
 
 def write_bounds(
