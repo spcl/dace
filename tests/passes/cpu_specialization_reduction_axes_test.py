@@ -11,6 +11,7 @@ import numpy as np
 import dace
 from dace import dtypes, symbolic
 from dace.sdfg import nodes
+from dace.sdfg.state import ConditionalBlock
 from dace.symbolic import Scale
 from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
@@ -273,6 +274,45 @@ def test_stripes_beside_a_second_indexing_axis_collapse_with_it():
     np.testing.assert_allclose(out, h.sum(axis=0))
 
 
+# Reproducer: the version test counted the stripes of i alone, so S[k, i] over many k and a short i took the copies:
+# OpenMP's array reduction over the few projectors j (qe_regterg CPU zero config, 17.8 ms to 42.6 ms on GH200)
+def test_the_stripe_count_includes_the_indexing_axes_collapsed_with_the_stripes():
+    """``S[k, i] += A[k, j] * B[j, i]``: ``k`` and ``i`` index the write, ``i`` is cut into stripes collapsed with
+    ``k``. With ``K = 64`` rows and one stripe of ``I = 8``, the stripes give 16 threads work."""
+    K, I, J = (dace.symbol(name, dace.int64, positive=True) for name in ("K", "I", "J"))
+    sdfg = dace.SDFG("cpu_reduction_axes_rows_and_stripes")
+    sdfg.add_symbol(symbolic.NUM_THREADS_SYMBOL, dace.int64)
+    sdfg.add_array("A", [K, J], dace.float64)
+    sdfg.add_array("B", [J, I], dace.float64)
+    sdfg.add_array("S", [K, I], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "project",
+        {"k": "0:K", "i": "0:I", "j": "0:J"},
+        {"a": dace.Memlet("A[k, j]"), "b": dace.Memlet("B[j, i]")},
+        "s = a * b",
+        {"s": dace.Memlet("S[k, i]", wcr="lambda x, y: x + y")},
+        schedule=dtypes.ScheduleType.CPU_Multicore,
+        external_edges=True,
+    )
+    sdfg.openmp_array_reductions = True
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
+    [versioned] = [
+        block
+        for block in sdfg.all_control_flow_blocks(recursive=True)
+        if isinstance(block, ConditionalBlock) and block.label.endswith("stripes_or_copies")
+    ]
+    condition = symbolic.pystr_to_symbolic(versioned.branches[0][0].as_string)
+    at = {symbolic.symbol(name): value for name, value in (("K", 64), ("I", 8), ("J", 64))}
+    at[symbolic.symbol(symbolic.NUM_THREADS_SYMBOL)] = 16
+    assert bool(condition.subs(at)), condition
+
+    rng = np.random.default_rng(20261207)
+    a, b = rng.random((64, 64)), rng.random((64, 8))
+    s = np.zeros((64, 8))
+    sdfg(A=a, B=b, S=s, K=64, I=8, J=64)
+    np.testing.assert_allclose(s, a @ b, rtol=1e-12)
+
+
 npoints, dim, nclusters, niter = (
     dace.symbol(name, dace.int64, positive=True) for name in ("npoints", "dim", "nclusters", "niter")
 )
@@ -464,5 +504,6 @@ if __name__ == "__main__":
     test_a_guarded_fold_inside_the_column_stripes_needs_no_atomic()
     test_only_an_element_per_iteration_counts_as_owned()
     test_stripes_beside_a_second_indexing_axis_collapse_with_it()
+    test_the_stripe_count_includes_the_indexing_axes_collapsed_with_the_stripes()
     test_a_fold_into_a_flattened_element_the_axes_own_needs_no_atomic()
     test_a_flattened_index_is_owned_only_when_the_strides_nest()

@@ -1459,7 +1459,8 @@ class SDFG(ControlFlowRegion):
         ``POSITIVE``, ``ROW_INJECTIVE``, ``COLUMN_INJECTIVE``, ``HERMITIAN`` or ``ZERO_TAIL`` on a container that is not
         one-dimensional (``SYMMETRIC_ADJACENCY``: not at least two-dimensional, or a block table of another shape), a
         ``COLUMN_INJECTIVE`` on one that is not two-dimensional, a named container that does not exist, a coloring
-        without a color container of the same shape, a ``HERMITIAN`` without partners and grid, or a sentinel-free
+        without a color container of the same shape, a ``HERMITIAN`` without partners and grid, a
+        ``SYMMETRIC_LAST_TWO_AXES`` on one whose last two extents are provably unequal, or a sentinel-free
         ``INJECTIVE`` whose value range is provably smaller than the container's extent.
 
         :raise KeyError: If the container does not exist.
@@ -1484,6 +1485,11 @@ class SDFG(ControlFlowRegion):
                 problems.append(
                     f"a neighbour table needs shape (degree, *entities) shared by its blocks, not {desc.shape}"
                 )
+        elif fact.kind is symbolic.DataFactKind.SYMMETRIC_LAST_TWO_AXES:
+            if len(desc.shape) < 2 or symbolic.holds(
+                symbolic.Relation(symbolic.RelationKind.NE, desc.shape[-2], desc.shape[-1]), self.facts()
+            ):
+                problems.append(f"{fact.kind.name} needs two equal last axes, not shape {desc.shape}")
         elif fact.kind not in elementwise and len(desc.shape) != 1:
             problems.append(f"{fact.kind.name} needs a one-dimensional container, not shape {desc.shape}")
         if fact.kind is symbolic.DataFactKind.COLUMN_INJECTIVE and len(desc.shape) != 2:

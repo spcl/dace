@@ -108,6 +108,8 @@ class DataFactKind(enum.Enum):
     #: The pairs ``(A[x], B[x])``, ``B`` the container ``segments`` names, are pairwise distinct (a COO list after
     #: ``sum_duplicates``, a mesh edge list): a store into ``C[A[x], B[x]]`` meets no other iteration's.
     UNIQUE_PAIRS = enum.auto()
+    #: Of a container of rank two or more: ``A[..., p, q] == A[..., q, p]`` (QE's pair index ``ijtoh``).
+    SYMMETRIC_LAST_TWO_AXES = enum.auto()
 
 
 class DataFact(NamedTuple):
@@ -173,6 +175,8 @@ class DataFact(NamedTuple):
             return f"{array} conjugate-symmetric through {plus} (G) and {minus} (-G) on the grid {self.grid}"
         if self.kind is DataFactKind.UNIQUE_PAIRS:
             return f"pairs ({array}, {self.segments}) distinct"
+        if self.kind is DataFactKind.SYMMETRIC_LAST_TWO_AXES:
+            return f"{array} symmetric in its last two axes"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
         if self.kind is DataFactKind.POSITIVE:

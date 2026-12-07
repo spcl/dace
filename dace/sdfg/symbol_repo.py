@@ -442,7 +442,10 @@ class SymbolRepo:
                     DataFactKind.HERMITIAN,
                     DataFactKind.ZERO_TAIL,
                 )
-                if fact.kind not in elementwise and len(desc.shape) != 1:
+                if fact.kind is DataFactKind.SYMMETRIC_LAST_TWO_AXES:
+                    if len(desc.shape) < 2:
+                        raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs rank two or more', sdfg, None)
+                elif fact.kind not in elementwise and len(desc.shape) != 1:
                     raise InvalidSDFGError(
                         f'{fact.kind.name} of "{name}" needs a one-dimensional container', sdfg, None
                     )

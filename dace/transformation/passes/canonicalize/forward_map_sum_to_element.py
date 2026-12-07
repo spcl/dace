@@ -200,7 +200,13 @@ class ForwardMapSumToElement(ppl.Pass):
         enclosing map entry."""
         state.remove_edge(read)
         src = read.src
-        if isinstance(src, nodes.AccessNode) and state.degree(src) == 0:
+        # An empty memlet that only kept the node in its scope orders nothing once the node feeds nothing: kept, it
+        # became isolated when a later pass nested the scope (qe_regterg's GPU block tiling)
+        if (
+            isinstance(src, nodes.AccessNode)
+            and state.out_degree(src) == 0
+            and all(edge.data.is_empty() for edge in state.in_edges(src))
+        ):
             state.remove_node(src)
         if isinstance(src, nodes.MapEntry) and read.src_conn is not None:
             if any(e.src_conn == read.src_conn for e in state.out_edges(src)):

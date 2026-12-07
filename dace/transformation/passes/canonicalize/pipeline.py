@@ -134,6 +134,7 @@ from dace.transformation.passes.canonicalize.split_read_points import SplitReadP
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
+from dace.transformation.passes.canonicalize.symmetric_pair_fold import FoldSymmetricPairs
 from dace.transformation.passes.canonicalize.truncate_interstate_divisions import TruncateInterstateIntegerDivisions
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops, UntileMaps
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
@@ -717,8 +718,9 @@ def ingest(target: str) -> Stages:
         # A weight that ends in zeros makes the loop iterations from its first zero on no-ops: the loop stops there
         (INGEST, ZeroTailLoopBound(check=Config.get_bool("optimizer", "canonicalization", "guards"))),
     ]
-    # While the frontend's one-map-per-statement form shows the mirror scatters: the FFTs the HERMITIAN premise halves
-    return s + [(INGEST, StructuralCleanup()), (INGEST, ConjugateSymmetricFFT())]
+    s += [(INGEST, StructuralCleanup()), (INGEST, ConjugateSymmetricFFT())]
+    # While each pair sum is still its source nest: one read through a symmetric table folds onto j >= i
+    return s + [(INGEST, FoldSymmetricPairs())]
 
 
 def normalize_statements(
