@@ -49,6 +49,19 @@ def columns(a: dace.float64[N, K], b: dace.float64[N], w: dace.float64[K], c: da
                 b[i] = b[i] * 0.5 + a[i, k]
 
 
+M = dace.symbol("M")
+C = dace.symbol("C")
+
+
+# Each color's keys are distinct, so the map over one color writes ``y`` without a conflict; across colors they repeat.
+@dace.program
+def colored_scatter(y: dace.float64[M], v: dace.float64[N], key: dace.int64[N], color: dace.int64[N]):
+    for c in range(C):
+        for i in dace.map[0:N]:
+            if color[i] == c:
+                y[key[i]] = y[key[i]] + v[i]
+
+
 def canonical(prog) -> dace.SDFG:
     sdfg = prog.to_sdfg(simplify=False)
     with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
@@ -102,6 +115,22 @@ def test_the_cost_model_counts_the_kernel_launches_the_interchange_saves(trips, 
     """One launch per map per trip before, one after; a symbolic trip count is as large as any other extent."""
     loop = loop_over_maps(f"launches_{trips}_{maps}", trips, maps)[1]
     assert launches_saved(loop) == saved
+
+
+# Reproducer: the color loop moved into the map, lanes of different colors stored to one key at once (lost updates).
+def test_a_color_loop_stays_outside_a_scatter_whose_keys_repeat_across_colors():
+    sdfg = colored_scatter.to_sdfg(simplify=True)
+    assert MoveLoopIntoMapGated(target="gpu").apply_pass(sdfg, {}) is None
+    assert len(top_level_loops(sdfg)) == 1
+    colors, width = 4, 1024
+    key = np.tile(np.arange(width), colors)
+    color = np.repeat(np.arange(colors), width)
+    v = np.random.default_rng(0).random(colors * width)
+    y = np.zeros(width)
+    sdfg(y=y, v=v, key=key, color=color, N=colors * width, M=width, C=colors)
+    want = np.zeros(width)
+    np.add.at(want, key, v)
+    np.testing.assert_allclose(y, want, rtol=1e-13, atol=0)
 
 
 def test_a_single_launch_loop_is_not_worth_a_kernel_of_its_own():
@@ -380,3 +409,28 @@ def test_a_host_map_launching_a_wide_kernel_stays_on_the_host():
     sdfg.validate()
     assert PromoteHostMapsToKernels().apply_pass(sdfg, {}) is None
     assert me.map.schedule == dace.ScheduleType.Sequential
+
+
+if __name__ == "__main__":
+    test_canonicalize_moves_a_loop_over_branching_maps_into_one_map()
+    test_the_loop_stays_outside_when_its_own_axis_is_contiguous(columns)
+    test_the_loop_stays_outside_when_its_own_axis_is_contiguous(single_map_columns)
+    test_the_cost_model_counts_the_kernel_launches_the_interchange_saves("1", 1, 0)
+    test_the_cost_model_counts_the_kernel_launches_the_interchange_saves("1", 2, 1)
+    test_the_cost_model_counts_the_kernel_launches_the_interchange_saves("3", 2, 5)
+    test_the_cost_model_counts_the_kernel_launches_the_interchange_saves("K", 1, float("inf"))
+    test_a_color_loop_stays_outside_a_scatter_whose_keys_repeat_across_colors()
+    test_a_single_launch_loop_is_not_worth_a_kernel_of_its_own()
+    test_small_lanes_do_not_take_the_loop_inside(False)
+    test_small_lanes_do_not_take_the_loop_inside(True)
+    test_the_column_form_runs_as_one_kernel_and_matches_numpy()
+    test_a_loop_around_a_single_iteration_kernel_moves_into_it()
+    test_the_offloaded_graph_stage_leaves_a_loop_around_a_wide_kernel_alone()
+    test_the_lane_map_over_kernels_is_a_host_loop_until_it_is_promoted()
+    test_a_nested_argument_without_storage_of_its_own_does_not_block_the_kernel()
+    test_a_host_scalar_the_body_only_reads_does_not_block_the_kernel()
+    test_a_constant_in_host_storage_does_not_block_the_kernel()
+    test_the_carry_in_a_single_iteration_kernel_matches_numpy()
+    test_small_lanes_stay_a_host_loop()
+    test_the_outermost_of_nested_host_maps_is_the_kernel_whatever_the_node_order()
+    test_a_host_map_launching_a_wide_kernel_stays_on_the_host()

@@ -82,6 +82,11 @@ def _collect_nested_lane_accesses(body: SDFGState, nsdfg: nodes.NestedSDFG, read
                 bucket.append((name, sbs.Range(rewritten)))
 
 
+def pins_lane(subset: sbs.Subset, mparams: set[str]) -> bool:
+    """Whether some dimension of ``subset`` is indexed by a map parameter."""
+    return any(names_of(token) & mparams for dim in subset.ndrange() for token in dim)
+
+
 def _differs_on_map_axis(read: sbs.Subset, write: sbs.Subset, mparams: set[str]) -> bool:
     """True if ``read`` and ``write`` address a different position on some dimension indexed by
     a map parameter.
@@ -1042,6 +1047,14 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             for rdata, rsub in lane_reads:
                 if rdata == wdata and _differs_on_map_axis(rsub, wsub, mparams):
                     return False
+        # A container the map hands on without conflict resolution is shared by all lanes: the loop order kept lanes
+        # of different iterations apart, the interchange runs them at once. Every access to it must stay in its lane,
+        # by a map parameter, or two lanes may meet on one element (a scatter ``y[idx[i]]`` injective per color only).
+        exported = OrderedSet(e.data.data for e in body.out_edges(map_exit) if e.data.data and e.data.wcr is None)
+        if symbolic.simplify(map_entry.map.range.num_elements()) != 1 and any(
+            access[0] in exported and not pins_lane(access[1], mparams) for access in map_accesses(body, map_entry)
+        ):
+            return False
 
         return True
 
