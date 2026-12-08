@@ -1,5 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Lower bounds on extent symbols that the program's own accesses imply."""
+"""Premises the program itself implies, recorded as facts in the symbol repository.
+
+:class:`InferPremises` runs one small pass per fact source: :class:`InferInBoundsExtents` (lower bounds on extent
+symbols that always-executed accesses imply) and :class:`InferDtypeBounds` (unsigned arrays are nonnegative). Facts only
+grow, so a rerun adds nothing it already recorded. Canonicalization runs it at ingest and again once normalization has
+exposed accesses the frontend form hides. Properties of input values (injectivity, monotonicity, symmetry, zero tails,
+level schedules) are never inferred: only a declaration states them.
+"""
 
 from typing import Any
 
@@ -9,6 +16,7 @@ from dace import SDFG, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import BreakBlock, ContinueBlock, LoopRegion, ReturnBlock, SDFGState
+from dace.sdfg.symbol_repo import UNSIGNED_TYPES
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
@@ -87,7 +95,7 @@ def single_symbol_bound(slack: sympy.Expr, names: frozenset[str]) -> tuple[str, 
     return str(sym), int(sympy.ceiling(-c / a))
 
 
-def declare_in_bounds_extents(sdfg: SDFG) -> dict[str, int]:
+def infer_in_bounds_extents(sdfg: SDFG) -> dict[str, int]:
     """Declare on ``sdfg`` (the root) the single-symbol lower bounds its always-executed accesses imply; returns them."""
     names = frozenset(sdfg.free_symbols)
     bounds: dict[str, int] = {}
@@ -134,9 +142,21 @@ def declare_in_bounds_extents(sdfg: SDFG) -> dict[str, int]:
     return {name: low for name, low in bounds.items() if low > 1}
 
 
+def infer_dtype_bounds(sdfg: SDFG) -> int:
+    """Declare ``NONNEGATIVE`` on every unsigned argument array of ``sdfg`` (the root); returns how many were new."""
+    added = 0
+    for name, desc in sdfg.arrays.items():
+        fact = symbolic.DataFact(symbolic.DataFactKind.NONNEGATIVE)
+        if desc.transient or desc.dtype not in UNSIGNED_TYPES or fact in sdfg.data_assumptions(name):
+            continue
+        sdfg.add_data_assumption(name, fact)
+        added += 1
+    return added
+
+
 @transformation.explicit_cf_compatible
-class DeclareInBoundsExtents(ppl.Pass):
-    """:func:`declare_in_bounds_extents` as a recipe unit, for the accesses lifting and parallelization surface."""
+class InferInBoundsExtents(ppl.Pass):
+    """:func:`infer_in_bounds_extents` as a recipe unit, for the accesses lifting and parallelization surface."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -146,5 +166,34 @@ class DeclareInBoundsExtents(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> None:
-        declare_in_bounds_extents(sdfg)
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, int] | None:
+        return infer_in_bounds_extents(sdfg) or None
+
+
+@transformation.explicit_cf_compatible
+class InferDtypeBounds(ppl.Pass):
+    """:func:`infer_dtype_bounds` as a recipe unit: the value range a dtype fixes."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Symbols
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        return infer_dtype_bounds(sdfg) or None
+
+
+class InferPremises(ppl.Pipeline):
+    """Every premise the program implies, one subpass per source (module docstring)."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def __init__(self):
+        super().__init__([InferInBoundsExtents(), InferDtypeBounds()])
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, Any] | None:
+        """Run the subpasses on results of their own."""
+        return super().apply_pass(sdfg, {})

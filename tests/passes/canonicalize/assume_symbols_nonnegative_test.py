@@ -35,7 +35,6 @@ from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import (
     declare_nonnegative_symbols,
     insert_assumption_guards,
     insert_symbol_nonnegative_guard,
-    set_symbol_nonnegative_assumptions,
 )
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.tracked_assumptions import record_assumption, tracked_assumptions
@@ -129,11 +128,9 @@ def test_noop_without_signed_int_symbols():
 
 
 def test_pass_wrapper_matches_helper():
-    """The wrapper reports BOTH halves of the contract it applies: the symbols it re-declared
-    nonnegative plus the guard state it emitted. ``axpy`` has one signed-integer free symbol
-    (``N``), so a first application counts 1 + 1; a second changes nothing."""
+    """The wrapper reports the guard state it emitted: a first application counts 1, a second changes nothing."""
     sdfg = _axpy_sdfg()
-    assert AssumeSymbolsNonnegative().apply_pass(sdfg, {}) == 2
+    assert AssumeSymbolsNonnegative().apply_pass(sdfg, {}) == 1
     assert AssumeSymbolsNonnegative().apply_pass(sdfg, {}) is None
 
 
@@ -207,7 +204,9 @@ def test_a_reparsed_map_bound_keeps_the_assumption():
     assert entries
     entries[0].map.range = subsets.Range.from_string(str(entries[0].map.range))
     assert not _plain_map_bound_symbols(sdfg)
-    assert set_symbol_nonnegative_assumptions(sdfg) is None
+    predicates = dict(sdfg.symbol_repo.params.predicates)
+    declare_nonnegative_symbols(sdfg, {"N"})
+    assert dict(sdfg.symbol_repo.params.predicates) == predicates
 
 
 def test_a_positive_size_stays_positive():
@@ -225,7 +224,7 @@ def test_a_positive_size_stays_positive():
     node = state.add_nested_sdfg(inner, {"x"}, set(), {"P": size})
     state.add_edge(state.add_read("x"), None, node, "x", dace.Memlet.from_array("x", sdfg.arrays["x"]))
     state.add_mapped_tasklet("touch", {"i": "0:P"}, {"a": dace.Memlet("x[i]")}, "pass", {}, external_edges=True)
-    assert set_symbol_nonnegative_assumptions(sdfg) is None
+    declare_nonnegative_symbols(sdfg, {"P"})
     sdfg.validate()
     assert all(g.symbol_repo.params.predicates["P"] == positive for g in sdfg.all_sdfgs_recursive())
 

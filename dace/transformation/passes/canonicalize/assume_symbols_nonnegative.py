@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Emit a runtime guard that aborts if an assumption canonicalization relied on is violated by the values passed at the
-SDFG boundary."""
+SDFG boundary, and record the caller's nonnegativity declarations as facts."""
 
 from collections.abc import Iterable
 from typing import Any
@@ -27,10 +27,6 @@ SIGN_PREDICATES = frozenset(
 )
 
 
-#: Attribute under which the root SDFG records the symbols its caller knows to be nonnegative.
-NONNEGATIVE_ATTR = "_declared_nonnegative_symbols"
-
-
 def root_of(sdfg: SDFG) -> SDFG:
     while sdfg.parent_sdfg is not None:
         sdfg = sdfg.parent_sdfg
@@ -38,28 +34,20 @@ def root_of(sdfg: SDFG) -> SDFG:
 
 
 def declare_nonnegative_symbols(sdfg: SDFG, names: Iterable[str]) -> None:
-    """Record on the root of ``sdfg`` the symbols its caller knows to be nonnegative: the only ones canonicalization
-    assumes nonnegative."""
-    vars(root_of(sdfg))[NONNEGATIVE_ATTR] = frozenset(names)
-
-
-def declared_nonnegative_symbols(sdfg: SDFG) -> frozenset[str]:
-    """The names :func:`declare_nonnegative_symbols` recorded on the root of ``sdfg``; none when nothing was."""
-    return vars(root_of(sdfg)).get(NONNEGATIVE_ATTR, frozenset())
-
-
-def names_still_plain(sdfg: SDFG) -> dict[str, None]:
-    """The signed-integer symbols ``sdfg`` declares with no sign predicate yet: the ones
-    :func:`set_symbol_nonnegative_assumptions` would assume nonnegative (one level of ``sdfg``)."""
-    predicates = sdfg.symbol_repo.params.predicates
-    declared = declared_nonnegative_symbols(sdfg)
-    return dict.fromkeys(
-        name
-        for name in sorted(sdfg.free_symbols)
-        if name in declared
-        and sdfg.symbols.get(name) in SIGNED_INTEGER_DTYPES
-        and not predicates.get(name, frozenset()) & SIGN_PREDICATES
-    )
+    """Record in the facts of the root of ``sdfg`` that the symbols (and integer scalar arguments) its caller names are
+    nonnegative: the only ones canonicalization assumes nonnegative. A symbol with a sign fact keeps it."""
+    root = root_of(sdfg)
+    predicates = root.symbol_repo.params.predicates
+    for name in sorted(names):
+        if name in root.symbols:
+            declared = predicates.get(name, frozenset())
+            if root.symbols[name] in SIGNED_INTEGER_DTYPES and not declared & SIGN_PREDICATES:
+                root.set_symbol_assumptions(name, declared | {symbolic.Predicate.NONNEGATIVE})
+        elif (
+            name in root.arrays and not root.arrays[name].transient and root.arrays[name].dtype in SIGNED_INTEGER_DTYPES
+        ):
+            # A scalar promoted to a symbol later carries the fact on (ScalarToSymbolPromotion)
+            root.add_data_assumption(name, symbolic.DataFact(symbolic.DataFactKind.NONNEGATIVE))
 
 
 def sized_symbols(sdfg: SDFG) -> list[sympy.Symbol]:
@@ -92,36 +80,6 @@ def passed_through(node: nodes.NestedSDFG, name: str) -> bool:
     return value is not None and str(value) == name
 
 
-def set_symbol_nonnegative_assumptions(sdfg: SDFG) -> int | None:
-    """Register as nonnegative, in the symbol repository of the root of ``sdfg``, every signed-integer symbol it
-    declares that the caller named (:func:`declare_nonnegative_symbols`); no other symbol is assumed anything."""
-    root = root_of(sdfg)
-    predicates = root.symbol_repo.params.predicates
-    updated = 0
-    for name in names_still_plain(root):
-        root.set_symbol_assumptions(name, predicates.get(name, frozenset()) | {symbolic.Predicate.NONNEGATIVE})
-        updated += 1
-    return updated or None
-
-
-@xf.explicit_cf_compatible
-class SetSymbolNonnegativeAssumptions(ppl.Pass):
-    """Set the SymPy ``nonnegative=True`` assumption on the SDFG's signed-integer free symbols
-    (:func:`set_symbol_nonnegative_assumptions`) -- the compile-time nonnegativity contract, WITHOUT the runtime guard
-    state."""
-
-    CATEGORY: str = "Optimization Preparation"
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Descriptors | ppl.Modifies.Memlets | ppl.Modifies.InterstateEdges
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
-        return set_symbol_nonnegative_assumptions(sdfg)
-
-
 #: Label of the guard state.
 GUARD_STATE_LABEL = "_assume_nonneg_syms"
 
@@ -145,11 +103,7 @@ class AssumeSymbolConstraints(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
-        # Set the compile-time nonnegativity assumption on the symbols (so a downstream proof sees ``s >= 0``) AND emit
-        # the runtime trap that checks it.
-        assumed = set_symbol_nonnegative_assumptions(sdfg)
-        guarded = insert_assumption_guards(sdfg)
-        return (assumed or 0) + (guarded or 0) or None
+        return insert_assumption_guards(sdfg)
 
 
 def is_assumption_guard_block(block: ControlFlowBlock) -> bool:
@@ -161,12 +115,10 @@ def is_assumption_guard_block(block: ControlFlowBlock) -> bool:
 def _signed_integer_free_symbols(sdfg: SDFG) -> list[str]:
     """Sorted names of the SDFG's signed-integer argument symbols that canonicalization assumed nonnegative."""
     predicates = root_of(sdfg).symbol_repo.params.predicates
-    declared = declared_nonnegative_symbols(sdfg)
     args = {
         name
         for name in sdfg.used_symbols(all_symbols=False)
-        if name in declared
-        or predicates.get(name, frozenset()) & {symbolic.Predicate.NONNEGATIVE, symbolic.Predicate.POSITIVE}
+        if predicates.get(name, frozenset()) & {symbolic.Predicate.NONNEGATIVE, symbolic.Predicate.POSITIVE}
     }
     sized = sized_names(sdfg) | {
         s.name for relation in tracked_assumptions(sdfg) for s in as_basic(relation).free_symbols

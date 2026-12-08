@@ -262,7 +262,7 @@ accepts all of them. The fused Map keeps the first Map's range (`rename_map_para
 `symbolic.equal` already identifies `int_floor` with `floor` everywhere, but the emitted `int_floor` truncates on
 negative numerators. For `0:x//2` both spellings give an empty map whenever `x < 0`. For `0:x//2 + 1` they differ at
 `x = -1`: truncation gives one iteration and floor gives none. An extent symbol is nonnegative in canon
-(`set_symbol_nonnegative_assumptions`), but nothing here proves `x >= 0` per range.
+(`declare_nonnegative_symbols`), but nothing here proves `x >= 0` per range.
 Tests: `map_fusion_safe_subcases_test.py` (`test_floor_and_int_floor_spell_one_range`,
 `test_maps_over_one_extent_in_two_spellings_fuse` (numeric), `test_maps_over_different_floors_stay_apart`).
 

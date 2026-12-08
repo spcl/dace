@@ -67,7 +67,6 @@ from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNeste
 from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.canonicalize import prune_and_inline_nested_sdfgs as prune_and_inline
 from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import (
-    SetSymbolNonnegativeAssumptions,
     insert_assumption_guards,
 )
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
@@ -939,9 +938,7 @@ class VectorizeMultiDim(ppl.Pipeline):
         # Full prep before tiling: tidy the CFG, expand literal integer powers, split to one op per tasklet,
         # drop the ``math.`` prefix. InlineSDFGs is not run: it would flatten the body NSDFGs the walker needs.
         passes += [
-            # Dtype casts stay as 1-input cast tasklets lowered to ``TileUnop(op='cast')``. Signed-integer free
-            # symbols are assumed nonnegative so ``x ** N`` classifies as ``ipow``.
-            SetSymbolNonnegativeAssumptions(),
+            # Dtype casts stay as 1-input cast tasklets lowered to ``TileUnop(op='cast')``.
             # Expand a literal-integer power to repeated multiplies: ``**`` has no ISA form and falls back to the
             # per-lane pure loop, while the product lowers to SIMD multiplies. Other exponents stay ``**``.
             PowerOperatorExpansion(),
@@ -1151,7 +1148,7 @@ class VectorizeMultiDim(ppl.Pipeline):
         # (SDFG returns with tile lib nodes present).
         if self._expand_tile_nodes:
             sdfg.expand_library_nodes(predicate=_expandable_during_vectorization)
-        # Runtime check of the nonnegativity SetSymbolNonnegativeAssumptions assumed. parallelize() input has
+        # Runtime check of the declared nonnegativity of the symbols. parallelize() input has
         # no guard yet; on canonical input the existing guard makes this a no-op.
         insert_assumption_guards(sdfg)
         # Exit sweep + postcondition: passes above mint nested SDFGs (Nest, LoopToMap, lib-node

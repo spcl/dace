@@ -27,7 +27,6 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import set_symbol_nonnegative_assumptions
 from dace.transformation.passes.relax_integer_powers import exponent_relaxes_to_ipow
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, RemainderStrategy
@@ -116,22 +115,20 @@ def test_exponent_classifier_reuses_relax_proof():
     relaxation both use -- accepts a non-negative integer and rejects a fractional / unprovable
     exponent."""
     sdfg = symbolic_power.to_sdfg(simplify=True)
-    set_symbol_nonnegative_assumptions(sdfg)  # S is a size symbol -> nonnegative
     assert exponent_relaxes_to_ipow(dace.symbolic.pystr_to_symbolic("S"), sdfg.facts()) is True
     assert exponent_relaxes_to_ipow(dace.symbolic.pystr_to_symbolic("3"), sdfg.facts()) is True
     assert exponent_relaxes_to_ipow(dace.symbolic.pystr_to_symbolic("1.5"), sdfg.facts()) is False
     assert exponent_relaxes_to_ipow(dace.symbolic.pystr_to_symbolic("-2"), sdfg.facts()) is False
 
 
-def test_set_symbol_nonnegative_assumptions():
-    """``set_symbol_nonnegative_assumptions`` registers a size symbol the caller declared nonnegative in the SDFG's
+def test_declare_nonnegative_symbols_records_the_fact():
+    """``declare_nonnegative_symbols`` registers a size symbol the caller declared nonnegative in the SDFG's
     facts, so a size-power proof can conclude ``>= 0``."""
     from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import declare_nonnegative_symbols
 
     sdfg = symbolic_power.to_sdfg(simplify=True)
     assert dace.symbolic.Predicate.NONNEGATIVE not in sdfg.symbol_repo.params.predicates.get("S", frozenset())
     declare_nonnegative_symbols(sdfg, {"S"})
-    set_symbol_nonnegative_assumptions(sdfg)
     assert dace.symbolic.Predicate.NONNEGATIVE in sdfg.symbol_repo.params.predicates["S"]
 
 

@@ -1,11 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""An access every execution makes is in bounds, so it bounds the extent symbols below."""
+"""InferPremises records what the program itself implies: always-executed accesses bound extent symbols, unsigned
+arrays are nonnegative."""
 
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
 from dace.sdfg.symbol_repo import program_assumptions
-from dace.transformation.passes.canonicalize.in_bounds_facts import declare_in_bounds_extents
+from dace.transformation.passes.analysis.infer_premises import InferPremises, infer_in_bounds_extents
+from dace.transformation.passes.fusion_inline import InlineControlFlowRegions
 
 
 def write_at(parent, index: str) -> None:
@@ -24,7 +26,7 @@ def sdfg_over(name: str) -> dace.SDFG:
 def test_an_always_executed_access_bounds_its_extent():
     sdfg = sdfg_over("always")
     write_at(sdfg, "NZ - 2")
-    assert declare_in_bounds_extents(sdfg) == {"NZ": 2}
+    assert infer_in_bounds_extents(sdfg) == {"NZ": 2}
     assert any("NZ" in str(relation) for relation in program_assumptions(sdfg))
 
 
@@ -35,7 +37,7 @@ def test_an_access_in_a_branch_bounds_nothing():
     arm = ControlFlowRegion("arm", sdfg=sdfg)
     guard.add_branch(CodeBlock("NZ > 3"), arm)
     write_at(arm, "NZ - 2")
-    assert declare_in_bounds_extents(sdfg) == {}
+    assert infer_in_bounds_extents(sdfg) == {}
 
 
 def test_an_access_after_a_possible_return_bounds_nothing():
@@ -48,7 +50,7 @@ def test_an_access_after_a_possible_return_bounds_nothing():
     after = sdfg.add_state_after(guard, "after")
     tasklet = after.add_tasklet("one", {}, {"o"}, "o = 1")
     after.add_edge(tasklet, "o", after.add_write("A"), None, dace.Memlet("A[NZ - 2]"))
-    assert declare_in_bounds_extents(sdfg) == {}
+    assert infer_in_bounds_extents(sdfg) == {}
 
 
 def read_under_map(name: str, extent: str) -> dace.SDFG:
@@ -83,9 +85,38 @@ def write_in_nested_under_map(name: str) -> dace.SDFG:
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_an_access_under_a_map_that_may_not_run_bounds_nothing():
     """With ``M == 0`` neither map runs, so ``NZ == 1`` is a valid input and no bound on ``NZ`` holds."""
-    assert declare_in_bounds_extents(read_under_map("possibly_empty_map", "M")) == {}
-    assert declare_in_bounds_extents(write_in_nested_under_map("possibly_empty_nested")) == {}
-    assert declare_in_bounds_extents(read_under_map("nonempty_map", "4")) == {"NZ": 3}
+    assert infer_in_bounds_extents(read_under_map("possibly_empty_map", "M")) == {}
+    assert infer_in_bounds_extents(write_in_nested_under_map("possibly_empty_nested")) == {}
+    assert infer_in_bounds_extents(read_under_map("nonempty_map", "4")) == {"NZ": 3}
+
+
+def test_a_fact_hidden_by_a_region_is_inferred_only_after_normalization():
+    sdfg = sdfg_over("hidden")
+    wrapper = ControlFlowRegion("wrapper", sdfg=sdfg)
+    sdfg.add_node(wrapper, is_start_block=True)
+    write_at(wrapper, "NZ - 2")
+    assert InferPremises().apply_pass(sdfg, {}) is None
+    assert not any("NZ" in str(relation) for relation in program_assumptions(sdfg))
+    inline = InlineControlFlowRegions()
+    inline.no_inline_named_regions = False
+    inline.no_inline_unstructured = False
+    inline.apply_pass(sdfg, {})
+    assert InferPremises().apply_pass(sdfg, {}) == {"InferInBoundsExtents": {"NZ": 2}}
+    assert any("NZ" in str(relation) for relation in program_assumptions(sdfg))
+    assert InferPremises().apply_pass(sdfg, {}) == {"InferInBoundsExtents": {"NZ": 2}}
+    assert len([r for r in program_assumptions(sdfg) if "NZ" in str(r)]) == 1
+
+
+def test_an_unsigned_argument_array_is_nonnegative_and_a_signed_one_is_not():
+    sdfg = dace.SDFG("dtype_bounds")
+    sdfg.add_array("U", [4], dace.uint32)
+    sdfg.add_array("S", [4], dace.int32)
+    sdfg.add_array("T", [4], dace.uint32, transient=True)
+    sdfg.add_state()
+    assert InferPremises().apply_pass(sdfg, {}) == {"InferDtypeBounds": 1}
+    assert [f.kind for f in sdfg.data_assumptions("U")] == [dace.symbolic.DataFactKind.NONNEGATIVE]
+    assert sdfg.data_assumptions("S") == () and sdfg.data_assumptions("T") == ()
+    assert InferPremises().apply_pass(sdfg, {}) is None
 
 
 if __name__ == "__main__":
@@ -93,3 +124,5 @@ if __name__ == "__main__":
     test_an_access_in_a_branch_bounds_nothing()
     test_an_access_after_a_possible_return_bounds_nothing()
     test_an_access_under_a_map_that_may_not_run_bounds_nothing()
+    test_a_fact_hidden_by_a_region_is_inferred_only_after_normalization()
+    test_an_unsigned_argument_array_is_nonnegative_and_a_signed_one_is_not()

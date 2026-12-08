@@ -26,6 +26,7 @@ from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.move_map_invariant_if_up import MoveMapInvariantIfUp
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
 from dace.transformation.passes.analysis import canon_stats
+from dace.transformation.passes.analysis.infer_premises import InferPremises
 from dace.transformation.passes.array_elimination import ArrayElimination
 from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
     AssignmentAndCopyKernelToMemsetAndMemcpy,
@@ -35,7 +36,6 @@ from dace.transformation.passes.canonicalize.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import (
     AssumeSymbolConstraints,
     declare_nonnegative_symbols,
-    set_symbol_nonnegative_assumptions,
 )
 from dace.transformation.passes.canonicalize.carried_accumulation import CarriedAccumulationToWCR
 from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import (
@@ -71,7 +71,6 @@ from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
 from dace.transformation.passes.canonicalize.hoist_iv_updates import HoistInductionVariableUpdates
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
-from dace.transformation.passes.canonicalize.in_bounds_facts import DeclareInBoundsExtents, declare_in_bounds_extents
 from dace.transformation.passes.canonicalize.induction_variable_substitution import (
     InductionVariableSubstitution,
     LoopCarriedRotationSubstitution,
@@ -1049,7 +1048,7 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     conditions; lift what fusion exposed; the final tidy."""
     label = RECOMPOSE
     # The maps' propagated memlets show always-executed accesses the frontend form hides, and fusion proves with them
-    s: Stages = [(label, DeclareInBoundsExtents())]
+    s: Stages = [(label, InferPremises())]
     if target == "cpu":
         # Normalization has exposed the last-only scans; fusion has not yet hidden their isolated producers.
         s += [(label, DeadCarriedStoreElimination(peel=False))]
@@ -1581,8 +1580,7 @@ def canonicalize_recorded(sdfg: SDFG, nonnegative_symbols: Iterable[str] | None,
     """:func:`canonicalize` after its ``stats`` argument."""
     if nonnegative_symbols is not None:
         declare_nonnegative_symbols(sdfg, nonnegative_symbols)
-    set_symbol_nonnegative_assumptions(sdfg)
-    declare_in_bounds_extents(sdfg)
+    InferPremises().apply_pass(sdfg, {})
     # Every stage below recovers loop bounds from STRING-backed properties, which means re-parsing them
     authority = {name: dtype for nested in sdfg.all_sdfgs_recursive() for name, dtype in nested.symbols.items()}
     with symbolic.serialization_symbol_dtypes(authority):

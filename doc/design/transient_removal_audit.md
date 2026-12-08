@@ -132,7 +132,7 @@ pattern fixed above for `access_bounds`.
   numeric coefficient for the data-read symbol. lavamd's `neighbor_offsets` extent `(1 + count) * particles_per_box`
   has the coefficient `particles_per_box`, a signature symbol, so it gets no capacity even once `count` is bounded.
   The sound rule: accept a coefficient whose free symbols are all argument extents, which are nonnegative under
-  `SetSymbolNonnegativeAssumptions`.
+  `declare_nonnegative_symbols`.
 - `bound_data_dependent_extents.py:301` (`access_bounds`) keeps a relation only when the symbol's coefficient is
   exactly 1. `nl[l, 0:2 * count]` gives `2 * count <= w`, which bounds `count` by `w // 2`; dropping it is sound but
   loses the bound.

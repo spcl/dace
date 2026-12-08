@@ -31,7 +31,6 @@ from dace.libraries.standard.nodes.scan import ScanOp, in_connector, out_connect
 from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import (
     declare_nonnegative_symbols,
     insert_assumption_guards,
-    set_symbol_nonnegative_assumptions,
 )
 from dace.transformation.passes.scatter_conflict_guard import insert_scatter_guard
 from tests.codegen.cpf.conftest import (
@@ -890,7 +889,6 @@ def assumption_guard_sdfg(name: str) -> dace.SDFG:
     state.add_memlet_path(tasklet, exit_node, state.add_write("out"), src_conn="y", memlet=dace.Memlet("out[i]"))
     # Canonicalization assumes only what the caller declares nonnegative
     declare_nonnegative_symbols(sdfg, {"N"})
-    set_symbol_nonnegative_assumptions(sdfg)
     insert_assumption_guards(sdfg)
     return sdfg
 
