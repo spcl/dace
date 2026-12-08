@@ -22,6 +22,7 @@ from dace.transformation.passes.parallelization.contracts.guarded_scatter import
     detect_scatter_loops_and_idx_arrays,
 )
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
+from tests.corpus.measure_parallelization import guarded_fallback_loop_set
 
 N = dace.symbol("N")
 K = dace.symbol("K")
@@ -152,7 +153,14 @@ def _count_map_entries(sdfg: dace.SDFG) -> int:
 
 
 def _count_loop_regions(sdfg: dace.SDFG) -> int:
-    return sum(1 for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable)
+    """The loops on the parallel path: the original loop a guard keeps as its sequential fallback (the default since
+    ae53fea0b0) does not count, as in the corpus measurement."""
+    fallbacks = guarded_fallback_loop_set(sdfg)
+    return sum(
+        1
+        for r in sdfg.all_control_flow_regions()
+        if isinstance(r, LoopRegion) and r.loop_variable and all(r is not f for f in fallbacks)
+    )
 
 
 def _make_permutation(n: int, seed: int) -> np.ndarray:

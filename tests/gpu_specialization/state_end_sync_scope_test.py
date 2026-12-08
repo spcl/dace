@@ -1,8 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The state-end sync tasklet waits only on top-level sinks, never on a sink inside a kernel scope."""
+"""The state-end Sync node waits only on top-level sinks, never on a sink inside a kernel scope."""
 
 import dace
 from dace import nodes
+from dace.libraries.standard.nodes.sync import Sync
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import add_stream_array, insert_state_end_syncs
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
 
@@ -26,10 +27,10 @@ def kernel_with_dangling_register() -> tuple[dace.SDFG, dace.SDFGState]:
 
 
 def test_state_end_sync_ignores_sinks_inside_a_kernel():
-    """The sync tasklet is top-level and none of its predecessors sits inside the kernel map."""
+    """The sync node is top-level and none of its predecessors sits inside the kernel map."""
     sdfg, state = kernel_with_dangling_register()
     insert_state_end_syncs(sdfg, {state: {0}}, {})
-    syncs = [n for n in state.nodes() if isinstance(n, nodes.Tasklet) and n.label == "gpu_streams_synchronization"]
+    syncs = [n for n in state.nodes() if isinstance(n, Sync)]
     assert len(syncs) == 1
     scope_dict = state.scope_dict()
     assert scope_dict[syncs[0]] is None
