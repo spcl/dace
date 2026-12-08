@@ -26,15 +26,13 @@ from dace.memlet import Memlet
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
-from dace.sdfg.construction_utils import (
-    assert_connector_role_matches_edges,
-    move_branch_cfg_up_discard_conditions,
-)
+from dace.sdfg.construction_utils import assert_connector_role_matches_edges
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.fuse_identical_connectors import fuse_identical_connectors_around_branches
+from dace.transformation.helpers import move_branch_cfg_up_discard_conditions
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
     SameWriteSetIfElseToITECFG,
     arm_accesses_are_in_range_unguarded,

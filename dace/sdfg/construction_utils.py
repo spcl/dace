@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import copy
 
@@ -257,76 +257,6 @@ def move_state_before(graph: ControlFlowRegion, state_to_move: dace.SDFGState, t
         graph.remove_edge(e)
 
     return state_to_move
-
-
-def move_branch_cfg_up_discard_conditions(if_block: ConditionalBlock, body_to_take: ControlFlowRegion):
-    """
-    Moves a branch of a conditional block up in the control flow graph (CFG),
-    replacing the conditional with the selected branch, discarding
-    the conditional check and other branches.
-
-    This operation:
-    - Copies all nodes and edges from the selected branch (`body_to_take`) into
-      the parent graph of the conditional.
-    - Connects all incoming edges of the original conditional block to the
-      start of the selected branch.
-    - Connects all outgoing edges of the original conditional block to the
-      end of the selected branch.
-    - Removes the original conditional block from the graph.
-
-    Parameters:
-        -if_block : ConditionalBlock
-            The conditional block in the CFG whose branch is to be promoted.
-        -body_to_take : ControlFlowRegion
-            The branch of the conditional block to be moved up. Must be one of the
-            branches of `if_block`.
-    """
-    # Sanity check the ensure passed arguments are correct
-    bodies = {b for _, b in if_block.branches}
-    assert body_to_take in bodies
-    assert isinstance(if_block, ConditionalBlock)
-
-    graph = if_block.parent_graph
-
-    node_map = dict()
-    # Save end and start blocks for reconnections
-    new_start_block = None
-    new_end_block = None
-
-    # Read before the copy loop: the first copied node lands in ``graph`` disconnected,
-    # which makes ``graph.start_block`` ambiguous for every later iteration.
-    body_start_block = body_to_take.start_block
-    if_block_is_start = graph.start_block is if_block
-
-    for node in body_to_take.nodes():
-        # Copy over nodes
-        copynode = copy.deepcopy(node)
-        node_map[node] = copynode
-        # Check if we need to have a new start state
-        start_block_case = (body_start_block is node) and if_block_is_start
-        if body_start_block is node:
-            assert new_start_block is None
-            new_start_block = copynode
-        if body_to_take.out_degree(node) == 0:
-            assert new_end_block is None
-            new_end_block = copynode
-        # ``ensure_unique_name``: the copy keeps the branch's label, and the destination may
-        # already hold a block of that name -- two arms spliced into one parent, or one arm
-        # spliced beside an earlier copy of itself. A duplicate block name is an invalid SDFG,
-        # and it is caught far downstream, at whichever pass validates next.
-        graph.add_node(copynode, is_start_block=start_block_case, ensure_unique_name=True)
-
-    for edge in body_to_take.edges():
-        src = node_map[edge.src]
-        dst = node_map[edge.dst]
-        graph.add_edge(src, dst, copy.deepcopy(edge.data))
-
-    for ie in graph.in_edges(if_block):
-        graph.add_edge(ie.src, required(new_start_block), copy.deepcopy(ie.data))
-    for oe in graph.out_edges(if_block):
-        graph.add_edge(required(new_end_block), oe.dst, copy.deepcopy(oe.data))
-
-    graph.remove_node(if_block)
 
 
 def insert_non_transient_data_through_parent_scopes(
@@ -608,10 +538,6 @@ def generate_assignment_as_tasklet_in_state(state: dace.SDFGState, lhs: str, rhs
     return tasklet
 
 
-def get_num_parent_map_scopes(root_sdfg: dace.SDFG, node: dace.nodes.MapEntry, parent_state: dace.SDFGState):
-    return len(get_parent_maps(root_sdfg, node, parent_state))
-
-
 def get_parent_map_and_loop_scopes_cfg(
     root_cfg: ControlFlowRegion,
     node: dace.nodes.MapEntry | ControlFlowRegion | dace.nodes.Tasklet | ConditionalBlock,
@@ -644,49 +570,6 @@ def get_parent_map_and_loop_scopes_cfg(
         parent_graph = parent_graph.parent_graph
 
     return parent_scopes
-
-
-def get_parent_maps(root_sdfg: dace.SDFG, node: dace.nodes.MapEntry, parent_state: dace.SDFGState):
-
-    def _get_parent_state(sdfg: dace.SDFG, nsdfg_node: dace.nodes.NestedSDFG):
-        for n, g in sdfg.all_nodes_recursive():
-            if n == nsdfg_node:
-                return g
-        return None
-
-    maps = []
-    scope_dict = parent_state.scope_dict()
-    cur_node: dace.nodes.Node = node
-    enclosing = scope_dict[cur_node]
-    while enclosing is not None:
-        if isinstance(enclosing, dace.nodes.MapEntry):
-            maps.append((cur_node, parent_state))
-        cur_node = enclosing
-        enclosing = scope_dict[cur_node]
-
-    parent_graph = parent_state.parent_graph
-    while parent_graph != parent_state.sdfg:
-        if isinstance(parent_graph, LoopRegion):
-            pass
-        parent_graph = parent_graph.parent_graph
-
-    # Check parent nsdfg
-    parent_nsdfg_node = parent_state.sdfg.parent_nsdfg_node
-    parent_nsdfg_parent_state = _get_parent_state(root_sdfg, parent_nsdfg_node)
-
-    while parent_nsdfg_node is not None:
-        scope_dict = required(parent_nsdfg_parent_state).scope_dict()
-        cur_node = parent_nsdfg_node
-        enclosing = scope_dict[cur_node]
-        while enclosing is not None:
-            if isinstance(enclosing, dace.nodes.MapEntry):
-                maps.append((cur_node, parent_state))
-            cur_node = enclosing
-            enclosing = scope_dict[cur_node]
-        parent_nsdfg_node = required(parent_nsdfg_parent_state).sdfg.parent_nsdfg_node
-        parent_nsdfg_parent_state = parent_state.sdfg.parent_graph
-
-    return maps
 
 
 def _find_new_name(base: str, existing_names: set[str]) -> str:
@@ -777,24 +660,6 @@ def duplicate_memlets_sharing_single_in_connector(
     if applied:
         propagate_memlets_state(state.sdfg, state)
     return applied
-
-
-def array_is_used_in_sdfg_states(
-    sdfg: dace.SDFG, states_to_skip: set[dace.SDFGState], arr_name: str, read_only: bool = False
-):
-    for st in sdfg.states():
-        if st in states_to_skip:
-            continue
-
-        read_set, write_set = st.read_and_write_sets()
-        if read_only:
-            if arr_name in read_set:
-                return True
-        else:
-            if arr_name in read_set or arr_name in write_set:
-                return True
-
-    return False
 
 
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.

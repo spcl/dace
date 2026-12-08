@@ -26,11 +26,11 @@ from dace.properties import CodeBlock
 from dace.sdfg.construction_utils import (
     copy_graph_contents,
     copy_state_contents,
-    move_branch_cfg_up_discard_conditions,
     move_state_after,
     move_state_before,
 )
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.transformation.helpers import move_branch_cfg_up_discard_conditions
 
 
 def _build_scalar_add_state(sdfg: dace.SDFG, state_label: str, lhs: str, rhs: str, out: str) -> dace.SDFGState:
