@@ -29,9 +29,10 @@ def lists(rng: random.Random, count: int) -> list[list[int]]:
 def cases() -> list[dict]:
     """One dict per case: kind, the Python arguments (``subjects`` by name and ``args``), and the Lean term."""
     rng = random.Random(0)
-    out: list[dict] = []
-    for s in (0, 1, 5, 63, 64, 100):
-        out.append({"kind": "small", "inputs": {"s": s}, "args": {"bound": 64}, "lean": f"Premise.Small 64 {s}"})
+    out: list[dict] = [
+        {"kind": "small", "inputs": {"s": s}, "args": {"bound": 64}, "lean": f"Premise.Small 64 {s}"}
+        for s in (0, 1, 5, 63, 64, 100)
+    ]
     for a in lists(rng, 40):
         term = f"[{', '.join(f'({x} : Int)' for x in a)}]" if a else "([] : List Int)"
         for kind, lean in (
