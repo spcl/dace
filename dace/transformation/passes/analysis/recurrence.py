@@ -535,3 +535,25 @@ def scan_update(tasklet: nodes.Tasklet) -> ScanUpdate | None:
     number = numbers[0]
     # A float literal parses at double precision, so float() gives back the exact value written
     return ScanUpdate(op, out_conn, names, str(int(number)) if number.is_Integer else repr(float(number)))
+
+
+def carried_fold(expr: Any, carry: str) -> tuple[ScanOp, Any] | None:
+    """``(op, rest)`` with ``expr == carry OP rest`` and ``rest`` free of ``carry``, ``OP`` associative, or ``None``.
+
+    ``carry`` must be one bare argument of the head: ``s + a + b`` folds ``a + b``, ``s - y`` folds ``-y``, while
+    ``y - s``, ``s * s`` and ``s + s * y`` read the carry other than as the fold's accumulator and are refused, as is a
+    division ``s / y``.
+    """
+    op = SCAN_HEADS.get(type(expr))
+    sym = symbolic.pystr_to_symbolic(carry)
+    if op is None or list(expr.args).count(sym) != 1:
+        return None
+    rest = type(expr)(*(arg for arg in expr.args if arg != sym))
+    if sym in rest.free_symbols:
+        return None
+    # ``s / y`` is not ``s * (1 / y)`` on integers, whose division truncates
+    if op is ScanOp.PRODUCT and any(
+        isinstance(arg, sympy.Pow) and arg.exp.is_negative for arg in sympy.Mul.make_args(rest)
+    ):
+        return None
+    return op, rest

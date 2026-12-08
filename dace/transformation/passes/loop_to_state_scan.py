@@ -21,13 +21,13 @@ The pass lifts only a loop whose other carried symbols are sum or product reduct
 carries nothing a map cannot.
 """
 
-import ast
 from typing import Any
 
 import sympy
 
 import dace
 from dace import SDFG, dtypes, symbolic
+from dace.libraries.standard.nodes.scan import ScanOp
 from dace.libraries.standard.nodes.state_scan import INIT_CONNECTOR, OUT_CONNECTOR, StateScan, StateScanKind
 from dace.memlet import Memlet
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
@@ -44,21 +44,17 @@ from dace.transformation.passes.analysis.finite_state import (
     step_slices,
     straight_chain,
 )
+from dace.transformation.passes.analysis.recurrence import carried_fold
 
 
 def is_reduction(loop: LoopRegion, symbol: str) -> bool:
-    """Whether ``symbol``'s only assignment in ``loop`` is ``symbol = symbol + e`` or ``symbol * e``, either way
-    round, with ``e`` free of ``symbol``."""
+    """Whether ``symbol``'s only assignment in ``loop`` is a sum or product fold ``symbol = symbol + e`` or
+    ``symbol * e``, either way round, with ``e`` free of ``symbol`` (:func:`~recurrence.carried_fold`)."""
     rhs = [value for lhs, value in assignments_in(loop) if lhs == symbol]
     if len(rhs) != 1:
         return False
-    expr = ast.parse(rhs[0], mode="eval").body
-    if not isinstance(expr, ast.BinOp) or not isinstance(expr.op, (ast.Add, ast.Mult)):
-        return False
-    sides = [expr.left, expr.right]
-    carried = [side for side in sides if isinstance(side, ast.Name) and side.id == symbol]
-    others = [side for side in sides if side not in carried]
-    return len(carried) == 1 and all(symbol not in names(ast.unparse(side)) for side in others)
+    fold = carried_fold(symbolic.pystr_to_symbolic(rhs[0]), symbol)
+    return fold is not None and fold[0] in (ScanOp.SUM, ScanOp.PRODUCT)
 
 
 def folds_only(loop: LoopRegion, symbol: str) -> bool:

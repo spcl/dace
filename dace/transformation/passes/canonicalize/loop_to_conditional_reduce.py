@@ -13,24 +13,18 @@ import numpy as np
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.frontend import operations
+from dace.libraries.standard.nodes.scan import ScanOp
 from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_range
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
-from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import scalar_like
 from dace.subsets import Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.recurrence import carried_fold, tasklet_symbolic_output
 from dace.transformation.passes.canonicalize.split_statements import value_edges
-
-#: AST binop class -> associative reduction operator string.
-BINOP_TO_OP: dict[type, str] = {
-    ast.Add: "+",
-    ast.Sub: "-",
-    ast.Mult: "*",
-}
 
 #: Reduction operator string -> WCR lambda, to take the identity from :func:`~dace.dtypes.reduction_identity`.
 OP_TO_WCR: dict[str, str] = {
@@ -49,19 +43,23 @@ def _identity_value(op_str: str, dtype: dtypes.typeclass) -> Any:
     return ident.item() if isinstance(ident, np.generic) else ident
 
 
-def binary_update(tasklet: nodes.Tasklet) -> tuple[str, str, str, str] | None:
-    """``(out, op, lhs, rhs)`` of a Python tasklet ``out = lhs OP rhs`` over two connectors, ``OP`` in
-    :data:`BINOP_TO_OP`."""
-    assign = tasklet_assignment(tasklet)
-    if assign is None or not isinstance(assign.targets[0], ast.Name):
+def fold_operator(tasklet: nodes.Tasklet, acc_conn: str, addend_conn: str) -> tuple[str, str] | None:
+    """``(out, op)`` of a tasklet ``out = acc OP addend``, ``op`` in :data:`OP_TO_WCR`: ``acc + x``, ``acc - x``
+    or ``acc * x`` (:func:`~recurrence.carried_fold`), either way round where the operator commutes."""
+    if len(tasklet.out_connectors) != 1:
         return None
-    rhs = assign.value
-    if not isinstance(rhs, ast.BinOp):
+    out_conn = next(iter(tasklet.out_connectors))
+    expr = tasklet_symbolic_output(tasklet, out_conn)
+    fold = None if expr is None else carried_fold(expr, acc_conn)
+    if fold is None:
         return None
-    op_str = BINOP_TO_OP.get(type(rhs.op))
-    if op_str is None or not (isinstance(rhs.left, ast.Name) and isinstance(rhs.right, ast.Name)):
-        return None
-    return assign.targets[0].id, op_str, rhs.left.id, rhs.right.id
+    op, rest = fold
+    addend = symbolic.pystr_to_symbolic(addend_conn)
+    if op is ScanOp.SUM and rest in (addend, -addend):
+        return out_conn, "+" if rest == addend else "-"
+    if op is ScanOp.PRODUCT and rest == addend:
+        return out_conn, "*"
+    return None
 
 
 class _Match(NamedTuple):
@@ -157,14 +155,6 @@ class LoopToConditionalReduce(ppl.Pass):
         upd_tasklet = self._walk_back_to_update_tasklet(true_state, sink)
         if upd_tasklet is None:
             return None
-        update = binary_update(upd_tasklet)
-        if update is None:
-            return None
-        out_conn, op_str, lhs_name, rhs_name = update
-        identity_value = _identity_value(op_str, sdfg.arrays[acc_name].dtype)
-        if identity_value is None:
-            return None
-
         # Which tasklet input is the accumulator and which the addend, by the source each traces back to.
         in_edges = value_edges(true_state.in_edges(upd_tasklet))
         if len(in_edges) != 2:
@@ -179,10 +169,13 @@ class LoopToConditionalReduce(ppl.Pass):
                 addend_in_conn = e.dst_conn
         if acc_in_conn is None or addend_in_conn is None or acc_in_conn == addend_in_conn:
             return None
-        if dict.fromkeys([acc_in_conn, addend_in_conn]) != dict.fromkeys([lhs_name, rhs_name]):
+        # ``acc - x1 - x2`` is order-independent, ``x1 - acc - x2`` is not: the fold refuses the latter
+        update = fold_operator(upd_tasklet, acc_in_conn, addend_in_conn)
+        if update is None:
             return None
-        # ``acc - x1 - x2`` is order-independent, ``x1 - acc - x2`` is not.
-        if op_str == "-" and acc_in_conn != lhs_name:
+        out_conn, op_str = update
+        identity_value = _identity_value(op_str, sdfg.arrays[acc_name].dtype)
+        if identity_value is None:
             return None
         # The mask scalar has the accumulator's type: a narrowing addend would be cut before the update, not after it.
         addend_edge = next(e for e in in_edges if e.dst_conn == addend_in_conn)
