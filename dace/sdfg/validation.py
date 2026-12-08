@@ -670,12 +670,12 @@ def validate_token_memlets(
     """
     from dace import data as dt
     from dace.sdfg import nodes as nd
-    from dace.sdfg.state import StateSubgraphView  # Avoid import loop
 
     token_names = {name: None for name, desc in sdfg.arrays.items() if isinstance(desc, dt.NonMaterial)}
     token_nodes = [node for node in state.nodes() if isinstance(node, nd.AccessNode) and node.data in token_names]
-    structural_nodes = [node for node in state.nodes() if node not in token_nodes]
-    scope = StateSubgraphView(state, structural_nodes).scope_dict() if token_nodes else {}
+    # Scopes of the whole state: without its tokens, a code node a token alone feeds becomes a source and the scope
+    # walk would start it at the top level, inside a map.
+    scope = state.scope_dict() if token_nodes else {}
     for node in token_nodes:
         incoming = list(state.in_edges(node))
         outgoing = list(state.out_edges(node))
