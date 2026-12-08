@@ -942,12 +942,16 @@ def auto_optimize(
     transformed = True
     sdfg.apply_transformations_repeated(TrivialMapElimination, validate=validate, validate_all=validate_all)
 
-    while transformed:
-        sdfg.simplify(validate=False, validate_all=validate_all)
-        l2ms = ParallelizeLoops().apply_pass(sdfg, {}) or 0
-        if validate_all:
-            sdfg.validate()
-        transformed = l2ms > 0
+    # The CPU lifts a loop that refills a problem-sized buffer, its private copies on the heap (see the config entry)
+    with config.set_temporary(
+        "optimizer", "canonicalization", "private_large_fills", value=device == dtypes.DeviceType.CPU
+    ):
+        while transformed:
+            sdfg.simplify(validate=False, validate_all=validate_all)
+            l2ms = ParallelizeLoops().apply_pass(sdfg, {}) or 0
+            if validate_all:
+                sdfg.validate()
+            transformed = l2ms > 0
 
     # Collapse maps and eliminate trivial dimensions
     sdfg.simplify()

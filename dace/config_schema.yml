@@ -158,7 +158,7 @@ required:
                         description: >
                             Let LoopToMap give each iteration its own copy of a problem-sized buffer that is only
                             zero-filled outside the loop and written before it is read inside, on the heap rather than
-                            the thread stack. ``canonicalize`` sets it for the CPU target; the GPU keeps such a loop
+                            the thread stack. ``canonicalize`` and ``auto_optimize`` set it for the CPU target; the GPU keeps such a loop
                             sequential, as a host map around kernels cannot be offloaded.
 
                     smt:

@@ -22,6 +22,7 @@ import dace
 from dace import dtypes
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
+from dace.transformation.auto.auto_optimize import auto_optimize
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
@@ -449,6 +450,22 @@ def test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_is_private_on_
     assert np.allclose(b, ref)
 
 
+# Reproducer: qe_vloc_psi_k_acc auto_optimize on the CPU (the baseline) kept the loop sequential, 10x slower than before
+def test_auto_optimize_lifts_a_loop_refilling_a_problem_sized_buffer_on_the_cpu():
+    sdfg = refilled_problem_sized_scratch.to_sdfg(simplify=True)
+    auto_optimize(sdfg, dace.DeviceType.CPU)
+    assert not sequential_loops(sdfg)
+    rows = [desc for sd in sdfg.all_sdfgs_recursive() for name, desc in sd.arrays.items() if name == "row"]
+    assert rows and all(desc.storage == dtypes.StorageType.CPU_Heap for desc in rows)
+    a = np.random.default_rng(4).random((6, 5))
+    b = np.zeros((6, 5))
+    sdfg(A=a, B=b, N=6, M=5)
+    ref = np.zeros((6, 5))
+    ref[:, 1] = a[:, 1] * 2.0
+    ref[:, 2:] = a[:, 2:] * 2.0 + a[:, 1:-1] * 2.0
+    assert np.allclose(b, ref)
+
+
 def test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_stays_shared_on_the_gpu():
     sdfg = refilled_problem_sized_scratch.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, target="gpu")
@@ -497,6 +514,7 @@ if __name__ == "__main__":
     test_a_write_inside_a_map_stores_only_its_own_elements()
     test_a_scratch_array_only_zero_filled_outside_the_loop_is_private()
     test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_is_private_on_the_heap_on_the_cpu()
+    test_auto_optimize_lifts_a_loop_refilling_a_problem_sized_buffer_on_the_cpu()
     test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_stays_shared_on_the_gpu()
     test_an_array_produced_outside_the_loop_and_read_in_it_stays_shared()
     test_a_zero_fill_the_loop_reads_before_writing_keeps_its_value()
