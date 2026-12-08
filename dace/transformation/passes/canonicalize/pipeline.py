@@ -8,8 +8,7 @@ from typing import Any
 from dace import SDFG, data, properties, symbolic
 from dace.config import Config, set_temporary
 from dace.ordered import OrderedSet
-from dace.sdfg import nodes
-from dace.sdfg.state import ControlFlowRegion, SDFGState
+from dace.sdfg.state import ControlFlowRegion
 from dace.sdfg.utils import specialize_scalars, specialize_symbols
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
@@ -26,8 +25,7 @@ from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.move_map_invariant_if_up import MoveMapInvariantIfUp
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
-from dace.transformation.passes import scalar_to_symbol
-from dace.transformation.passes.analysis import array_facts, canon_stats
+from dace.transformation.passes.analysis import canon_stats
 from dace.transformation.passes.array_elimination import ArrayElimination
 from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
     AssignmentAndCopyKernelToMemsetAndMemcpy,
@@ -74,17 +72,14 @@ from dace.transformation.passes.canonicalize.fuse_consecutive_loops import FuseC
 from dace.transformation.passes.canonicalize.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
-from dace.transformation.passes.canonicalize.hoist_element_seed import HoistElementSeed
 from dace.transformation.passes.canonicalize.hoist_iv_updates import HoistInductionVariableUpdates
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
 from dace.transformation.passes.canonicalize.in_bounds_facts import DeclareInBoundsExtents, declare_in_bounds_extents
-from dace.transformation.passes.canonicalize.indicator_product_to_scatter import IndicatorProductToScatter
 from dace.transformation.passes.canonicalize.induction_variable_substitution import (
     InductionVariableSubstitution,
     LoopCarriedRotationSubstitution,
 )
 from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
-from dace.transformation.passes.canonicalize.join_index_sets import JoinIndexSets
 from dace.transformation.passes.canonicalize.level_scheduled_loops import LevelScheduledLoops
 from dace.transformation.passes.canonicalize.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.lift_counter_scan import LiftCounterScan
@@ -131,7 +126,6 @@ from dace.transformation.passes.canonicalize.sign_premises import SignPremises
 from dace.transformation.passes.canonicalize.sink_last_only_scan_store import SinkLastOnlyScanStore
 from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFlatIterators
 from dace.transformation.passes.canonicalize.split_loop_local_transients import SplitLoopLocalTransients
-from dace.transformation.passes.canonicalize.split_read_points import SplitReadPoints
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
@@ -143,7 +137,6 @@ from dace.transformation.passes.canonicalize.zero_tail_loop_bound import ZeroTai
 from dace.transformation.passes.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
 from dace.transformation.passes.constant_propagation import ConstantPropagation
-from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 from dace.transformation.passes.dead_fill_elimination import DeadFillElimination
 from dace.transformation.passes.dead_row_elimination import DeadRowElimination
@@ -176,7 +169,6 @@ from dace.transformation.passes.parallelization.contracts.disjoint_segments impo
 )
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.contracts.injective_columns import InjectiveColumnScatters
-from dace.transformation.passes.parallelization.contracts.keyed_scatter import KeyedScatterSchedule
 from dace.transformation.passes.parallelization.contracts.symmetric_gather import SymmetricScatterToGather
 from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
 from dace.transformation.passes.parallelization.parallelize import Parallelize
@@ -822,53 +814,6 @@ def recurrence_lifts(interchange_carry_with_map: bool, target: str, only: list |
     ]
 
 
-class PromoteNestedScalars(ppl.Pass):
-    """:class:`ScalarToSymbolPromotion` in every SDFG nested in the one given, for the scalars copied from a constant table
-    only (CloudSC's ``iphase_index = iphase[jm]`` that a branch reads): as symbols, the dependence tests read them as the
-    table lookups they are. A scalar that holds data a loop writes (a guard on ``zqxn[jn]``) stays data."""
-
-    CATEGORY: str = "Canonicalization"
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Everything
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    @staticmethod
-    def copied_from_table(nested: SDFG, name: str) -> bool:
-        """Whether every write of the scalar ``name`` of ``nested`` is a copy of an element of a constant table, or the
-        result of a tasklet that reads nothing else."""
-
-        def table_only(state: SDFGState, node: nodes.Node) -> bool:
-            if isinstance(node, nodes.AccessNode):
-                return array_facts.constant_table(nested, node.data) is not None
-            if not isinstance(node, nodes.Tasklet):
-                return False
-            reads = [edge for edge in state.in_edges(node) if not edge.data.is_empty()]
-            return bool(reads) and all(table_only(state, state.memlet_path(edge)[0].src) for edge in reads)
-
-        writers = [
-            (state, edge.src)
-            for state in nested.states()
-            for node in state.data_nodes()
-            if node.data == name
-            for edge in state.in_edges(node)
-        ]
-        return bool(writers) and all(table_only(state, src) for state, src in writers)
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """:return: how many scalars were promoted, or ``None`` when none was."""
-        promoted = 0
-        for nested in [sd for sd in sdfg.all_sdfgs_recursive() if sd is not sdfg]:
-            promote = ScalarToSymbolPromotion()
-            promote.transients_only = False
-            found = scalar_to_symbol.find_promotable_scalars(nested, transients_only=False)
-            promote.ignore = {name for name in found if not self.copied_from_table(nested, name)}
-            promoted += len(promote.apply_pass(nested, {}) or ())
-        return promoted or None
-
-
 def derive_parallelism(
     peel_limit: int,
     scatter_to_guarded_maps: bool,
@@ -950,7 +895,7 @@ def derive_parallelism(
     # The first lift nested loop bodies, whose scratch scalars (``iphase_index = iphase[jm]`` read by a branch) the
     # statement rounds never saw inside a nest: as symbols, the dependence tests below read them as the table lookups
     # they are
-    s += [(label, PromoteNestedScalars()), (label, PropagateAndPrune())]
+    s += [(label, PropagateAndPrune())]
     # The guard ablation (config ``guards`` off) drops the three passes that version a loop behind an entry guard
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
     # A scatter through per-column injective index tables: the short corner loop goes outside, each corner's element
@@ -960,8 +905,6 @@ def derive_parallelism(
         s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards, lift_reductions=lift))]
         # A loop that updates one segment of a container per iteration, on a check that the segments are disjoint
         s += [(label, GuardDisjointSegments())]
-    # Declared sorted or colored keys schedule an accumulating scatter without atomics, checked when guards are on
-    s += [(label, KeyedScatterSchedule(check=guards and not assume_parallel_guards))]
     # On the CPU before the accumulators become reductions: a scatter update (``A[idx[i]] += v``) is versioned on the
     # check that its slots are distinct (a plain map), its fallback still the loop the reduction passes below lift. On
     # the GPU after them, as before update versioning: an update (an operator chain too) is the reduction, atomics with
@@ -984,7 +927,6 @@ def derive_parallelism(
         s += guarded_scatters
     # Accumulators become reduction loops, then derive again.
     s += [
-        (label, PromoteNestedScalars()),
         (label, FuseChainedScalarReductions()),
         (label, AccumulatorCopyChainToWCR()),
         (label, ParallelizeLoops(propagate=False, hold_sibling_chains=True)),
@@ -1088,9 +1030,8 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
 def after_fusion_units(lift: bool, lift_copy: bool, target: str) -> list[ppl.Pass]:
     """Fresh units that lift and tidy what fusion exposed: they close every round of maximal fusion, and a caller that
     chose the fusions itself runs them once before the ``finish`` stages."""
-    # A block loop over one tile's points is untiled only once fusion made its nest perfect; the remainder block
-    # computed after it then joins it once its invariant scalars are one
-    units: list[ppl.Pass] = [UntileMaps(), MergeDuplicateScalars(), JoinIndexSets()]
+    # A block loop over one tile's points is untiled only once fusion made its nest perfect
+    units: list[ppl.Pass] = [UntileMaps(), MergeDuplicateScalars()]
     # A reduction fused over one element leaves its init map
     units += [PatternApplyOnceEverywhere([TrivialMapElimination()])]
     # Out of phase: these matchers need the fused map form (contractions split over maps, durbin's unary copy).
@@ -1122,12 +1063,9 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     s: Stages = [(label, DeclareInBoundsExtents())]
     if target == "cpu":
         # Normalization has exposed the last-only scans; fusion has not yet hidden their isolated producers.
-        s += [(label, SinkLastOnlyScanStore()), (label, RecomputeElementwiseReads())]
+        s += [(label, SinkLastOnlyScanStore())]
     # Before fusion: the WCR map it leaves fuses with the matrix's producer
     s += [(label, FuseElementwiseIntoGemv())]
-    # Before fusion: the scatter by label replaces the one-hot matrix product, so fusion sees the matrix unread
-    if lift:
-        s += [(label, IndicatorProductToScatter())]
     s += [
         (label, CascadeInterstateEdgeAssignmentsUp()),
         # A per-iteration assignment between two body states keeps them, and the maps in them, apart
@@ -1189,8 +1127,6 @@ def finish() -> Stages:
         # The terminal inlining and the folds above leave nests perfect that fusion saw imperfect (a selecting map
         # merged under its condition's prep)
         (FINISH, PatternApplyOnceEverywhere([MapCollapse()])),
-        # A row read at a few constant points computes each point alone, into its own temporary
-        (FINISH, SplitReadPoints()),
         # Collapsed, a nest writing whole rows nothing reads is one map whose row axis shrinks
         (FINISH, DeadRowElimination()),
         # A row cut to the one element read leaves a one-iteration map whose parameter still indexes the temporary
@@ -1205,8 +1141,6 @@ def finish() -> Stages:
         (FINISH, MergeDuplicateReads()),
         # A reduction staged in a scalar and copied to one element writes that element (velocity's vcflmax[jb])
         (FINISH, ForwardScalarToElement()),
-        # The constant such an element starts from is one fill over the blocks, not a store between their kernels
-        (FINISH, HoistElementSeed()),
         # ``x = max(x, Reduce(max, A))`` is the Reduce folding onto x (velocity's max_vcfl_dyn)
         (FINISH, FoldCombineIntoReduce()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
