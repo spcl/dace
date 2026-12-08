@@ -73,10 +73,15 @@ inline long long detect_collision(const T* idx, long long n, TagT* owner, long l
     if (v >= 0 && v < capacity && static_cast<long long>(owner[v]) != i) return 1;
   }
   if (head == n) return 0;
+  // Tag stores race by design (the last writer wins): relaxed atomics, ordered before pass 2 by the barrier that ends
+  // the loop.
 #pragma omp parallel for if (parallel : parallel && n >= DETECT_OMP_MIN_ELEMENTS)
   for (long long i = 0; i < n; ++i) {
     const long long v = static_cast<long long>(idx[i]);
-    if (v >= 0 && v < capacity) owner[v] = static_cast<TagT>(i);
+    if (v >= 0 && v < capacity) {
+#pragma omp atomic write
+      owner[v] = static_cast<TagT>(i);
+    }
   }
   long long c = 0;
 #pragma omp parallel for simd if (parallel : parallel && n >= DETECT_OMP_MIN_ELEMENTS) reduction(| : c)

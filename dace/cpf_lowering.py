@@ -978,10 +978,15 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "    }\n"
     "    if (head == n) return 0;\n"
     "    int64_t c = 0;\n"
+    "    // Tag stores race by design (the last writer wins): relaxed atomics, ordered before pass 2 by the barrier\n"
+    "    // that ends the loop.\n"
     "    #pragma omp parallel for if (parallel : parallel && n >= 16384)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
     "        const int64_t v = idx[i];\n"
-    "        if (v >= 0 && v < capacity) owner[v] = static_cast<TagT>(i);\n"
+    "        if (v >= 0 && v < capacity) {\n"
+    "            #pragma omp atomic write\n"
+    "            owner[v] = static_cast<TagT>(i);\n"
+    "        }\n"
     "    }\n"
     "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(| : c)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
@@ -3841,10 +3846,15 @@ def c_detect_collision_definition(name: str, index: str, tag: str) -> str:
             *COLLISION_SERIAL_EXIT,
             *collision_prefix_probe(C_SCALAR_SPELLINGS[tag]),
             "    long long c = 0;",
+            "    // Tag stores race by design (the last writer wins): relaxed atomics, ordered before pass 2 by the",
+            "    // barrier that ends the loop.",
             "    #pragma omp parallel for if (parallel : parallel && n >= 16384)",
             "    for (long long i = 0; i < n; ++i) {",
             "        const long long v = (long long)idx[i];",
-            "        if (v >= 0 && v < capacity) owner[v] = (%s)i;" % C_SCALAR_SPELLINGS[tag],
+            "        if (v >= 0 && v < capacity) {",
+            "            #pragma omp atomic write",
+            "            owner[v] = (%s)i;" % C_SCALAR_SPELLINGS[tag],
+            "        }",
             "    }",
             "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(| : c)",
             "    for (long long i = 0; i < n; ++i) {",
@@ -4615,12 +4625,21 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "//: index array; only the 0/1 flag crosses back to the host. Values outside [0, capacity) are skipped:\n"
     "//: the guarded scatter never writes those slots. The tag buffer is device scratch (get_scratch) and\n"
     "//: needs no initialization: pass 2 reads only slots pass 1 wrote.\n"
+    "//: Tag stores race by design (the last writer wins), so each is atomic: relaxed on HIP, an exchange on CUDA,\n"
+    "//: which has no relaxed-store intrinsic before 12.8. The kernel boundary orders pass 1 before pass 2.\n"
+    "__device__ __forceinline__ void cpf_tag_store(int64_t *slot, int64_t value) {\n"
+    "#if defined(__HIP_PLATFORM_AMD__)\n"
+    "    __hip_atomic_store(slot, value, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);\n"
+    "#else\n"
+    "    atomicExch(reinterpret_cast<unsigned long long *>(slot), static_cast<unsigned long long>(value));\n"
+    "#endif\n"
+    "}\n"
     "template <typename T>\n"
     "__global__ void detect_tag_kernel(const T *idx, int64_t n, int64_t *owner, int64_t capacity) {\n"
     "    const int64_t stride = gridDim.x * blockDim.x;\n"
     "    for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
     "        const int64_t v = idx[i];\n"
-    "        if (v >= 0 && v < capacity) owner[v] = i;\n"
+    "        if (v >= 0 && v < capacity) cpf_tag_store(&owner[v], i);\n"
     "    }\n"
     "}\n"
     "template <typename T>\n"
@@ -4629,8 +4648,8 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "    const int64_t stride = gridDim.x * blockDim.x;\n"
     "    for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
     "        const int64_t v = idx[i];\n"
-    "        // One write of the same value per tripping lane: no fold is needed for a flag.\n"
-    "        if (v >= 0 && v < capacity && owner[v] != i) { *flag = 1ull; return; }\n"
+    "        // Tripping lanes all set the same bit: an atomic OR, no fold.\n"
+    "        if (v >= 0 && v < capacity && owner[v] != i) { atomicOr(flag, 1ull); return; }\n"
     "    }\n"
     "}\n"
     "//: The check without a capacity: open addressing over 2n slots (at least), keyed by value. A slot holding\n"
@@ -4648,7 +4667,7 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "        while (true) {\n"
     "            const unsigned long long seen = atomicCAS(&keys[slot], ~0ull, key);\n"
     "            if (seen == ~0ull) break;\n"
-    "            if (seen == key) { *flag = 1ull; break; }\n"
+    "            if (seen == key) { atomicOr(flag, 1ull); break; }\n"
     "            slot = (slot + 1) & mask;\n"
     "        }\n"
     "    }\n"

@@ -44,6 +44,25 @@ struct MaxOp {
 }  // namespace detect_detail
 
 /**
+ * A tag store of pass 1. Stores to one slot race by design (the last writer wins), so each is atomic: relaxed on HIP,
+ * an exchange on CUDA, which has no relaxed-store intrinsic before 12.8. The kernel boundary orders pass 1 before
+ * pass 2.
+ */
+template <typename TagT>
+__device__ __forceinline__ void detect_tag_store(TagT* slot, TagT value) {
+#if defined(__HIP_PLATFORM_AMD__)
+  __hip_atomic_store(slot, value, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+  static_assert(sizeof(TagT) == 4 || sizeof(TagT) == 8, "a device tag is 4 or 8 bytes wide");
+  if constexpr (sizeof(TagT) == 8) {
+    atomicExch(reinterpret_cast<unsigned long long*>(slot), static_cast<unsigned long long>(value));
+  } else {
+    atomicExch(reinterpret_cast<unsigned int*>(slot), static_cast<unsigned int>(value));
+  }
+#endif
+}
+
+/**
  * Pass 1 of the collision check: tag every in-range slot with the index that wrote it.
  *
  * The last-writer-wins race is benign and load-bearing -- see :cpp:func:`dace::detect_collision`
@@ -54,7 +73,7 @@ __global__ void detect_tag_kernel(const T* idx, long long n, TagT* owner, long l
   const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
   for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
     const long long v = static_cast<long long>(idx[i]);
-    if (v >= 0 && v < capacity) owner[v] = (TagT)i;
+    if (v >= 0 && v < capacity) detect_tag_store(&owner[v], (TagT)i);
   }
 }
 
@@ -178,7 +197,7 @@ __global__ void detect_hash_kernel(const T* idx, long long n, unsigned long long
       const unsigned long long seen = atomicCAS(&keys[slot], ~0ull, key);
       if (seen == ~0ull) break;
       if (seen == key) {
-        *flag = 1ull;
+        atomicOr(flag, 1ull);
         break;
       }
       slot = (slot + 1) & mask;
