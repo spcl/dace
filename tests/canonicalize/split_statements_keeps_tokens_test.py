@@ -34,6 +34,8 @@ def loop_of_two_statements() -> tuple[dace.SDFG, LoopRegion, list[list[int]]]:
     return sdfg, loop, [first, second]
 
 
+# Reproducer (never remove): split_statements pruned its loop copies outside the SDFG ('NoneType' has no 'arrays'), and a
+# copy dropping a shared token removed its descriptor; CI qe_vexx and CloudSC normalize_statements (fix 95be349331)
 def test_split_statements_keeps_the_token_of_the_copy_that_keeps_it():
     sdfg, loop, groups = loop_of_two_statements()
     split_statements_in_order(loop, groups)

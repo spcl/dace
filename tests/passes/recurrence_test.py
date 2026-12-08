@@ -25,6 +25,7 @@ def test_scan_update_refuses_what_the_rewrite_cannot_replace_by_its_delta():
         assert scan_update(tasklet(code)) is None, code
 
 
+# Reproducer (never remove): carried_fold read ``s / y`` as a product scan (recurrence model, 1fe46d55d4)
 def test_carried_fold_takes_the_carry_as_one_bare_argument():
     y = symbolic.symbol("y")
     assert carried_fold(symbolic.pystr_to_symbolic("s - y"), "s") == (ScanOp.SUM, -y)
@@ -33,6 +34,8 @@ def test_carried_fold_takes_the_carry_as_one_bare_argument():
         assert carried_fold(symbolic.pystr_to_symbolic(text), "s") is None, text
 
 
+# Reproducer (never remove): reduction_fold missed bitwise or/and, whose dace heads are per-type subclasses matched
+# only by isinstance (loop_to_reduce interstate path, 05ae04e3f3)
 def test_reduction_fold_takes_the_operators_that_reduce_but_do_not_scan():
     a = symbolic.pystr_to_symbolic("A[i]")
     assert reduction_fold(symbolic.pystr_to_symbolic("s | A[i]"), "s") == ("lambda a, b: a | b", a)

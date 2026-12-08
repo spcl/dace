@@ -35,6 +35,8 @@ def map_beside_ordered_tasklets() -> tuple[dace.SDFG, dace.SDFGState, nodes.MapE
     return sdfg, state, entry
 
 
+# Reproducer (never remove): MapToForLoop(inline_after) moved its state through remove_node, dropping the __dep token
+# descriptor; CloudSC finalize KeyError '__dep_0' (ault job 933235, fix d699944afc)
 def test_map_to_for_loop_keeps_the_ordering_token_of_the_moved_state():
     sdfg, state, entry = map_beside_ordered_tasklets()
     token = next(n.data for n in state.data_nodes() if n.data.startswith("__dep_"))
