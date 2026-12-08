@@ -1228,16 +1228,17 @@ def split_statements_in_order(loop: LoopRegion, groups: list[list[int]]) -> None
     state = required(loop_fission.single_compute_state(loop))
     cidx = list(loop.nodes()).index(state)
     clones: list[LoopRegion] = []
-    # Over the statement groups in order: each gets a copy of the loop pruned to its own nodes
-    for gi, keep in enumerate(groups):
+    # Over the statement groups in order: each gets a copy of the loop
+    for gi in range(len(groups)):
         clone = copy.deepcopy(loop)
         clone.label = f"{loop.label}_stmt{gi}"
-        cstate = list(clone.nodes())[cidx]
-        kept = dict.fromkeys(keep)
-        # Over the copy's nodes: those of other statements go
-        cstate.remove_nodes_from([n for k, n in enumerate(cstate.nodes()) if k not in kept])
         clones.append(clone)
     loop_fission.splice_clones(loop, clones)
+    # Each copy keeps its group's nodes; pruned once spliced, as removal reads the SDFG's descriptors (tokens)
+    for clone, keep in zip(clones, groups, strict=True):
+        cstate = list(clone.nodes())[cidx]
+        kept = dict.fromkeys(keep)
+        cstate.remove_nodes_from([n for k, n in enumerate(cstate.nodes()) if k not in kept])
 
 
 def body_reads_and_writes(states: list[SDFGState], local: Any) -> tuple[dict[str, None], dict[str, None]] | None:

@@ -1859,14 +1859,19 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
     def detach_node(self, node):
         """Removes ``node``, its edges and its adjacent tokens, without keeping the order it carried (see
-        :meth:`remove_node`). Removes the descriptor of a removed token."""
+        :meth:`remove_node`). Removes the descriptor of a removed token with its last access: copies of a state (loop
+        fission, unrolling) share token names."""
         if node not in self._nodes:
             return
         for token in self.adjacent_tokens(node):
             self.detach_node(token)
         self.release_node(node)
         if isinstance(node, nd.AccessNode) and isinstance(self.sdfg.arrays.get(node.data), dt.NonMaterial):
-            self.sdfg.remove_data(node.data)
+            name = node.data
+            if not any(
+                isinstance(n, nd.AccessNode) and n.data == name for st in self.sdfg.states() for n in st.nodes()
+            ):
+                self.sdfg.remove_data(name, validate=False)
 
     def release_node(self, node: nd.Node) -> None:
         """Takes ``node`` and its edges out of the graph and the region tree, and nothing else: its descriptor stays."""
