@@ -32,6 +32,7 @@ import sympy
 
 from dace import SDFG, InterstateEdge, data, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.nodes.reduce import Reduce
+from dace.libraries.standard.nodes.scan import ScanOp
 from dace.memlet import Memlet
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
@@ -49,6 +50,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.loop_to_map import LoopLift
 from dace.transformation.passes.analysis.loop_analysis import get_init_assignment, get_loop_end, get_loop_stride
+from dace.transformation.passes.analysis.recurrence import carried_fold
 from dace.transformation.passes.buffer_expansion import BufferExpansion
 from dace.transformation.passes.canonicalize.lift_break_to_find_first import linear_chain, names_in, written_data
 from dace.transformation.passes.canonicalize.loop_to_stream_compaction import LoopToStreamCompaction
@@ -100,22 +102,12 @@ class CounterMatch(NamedTuple):
     multi: bool = False
 
 
-def additive_terms(node: ast.expr, sign: int = 1) -> list[tuple[int, ast.expr]]:
-    """The terms of a sum of ``+`` and ``-``, each with its sign."""
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
-        right = sign if isinstance(node.op, ast.Add) else -sign
-        return additive_terms(node.left, sign) + additive_terms(node.right, right)
-    return [(sign, node)]
-
-
 def step_of(counter: str, rhs: str) -> str | None:
-    """``s`` of ``counter + s`` (in any order of the terms of a sum) when ``s`` does not read ``counter``."""
-    terms = additive_terms(ast.parse(rhs, mode="eval").body)
-    own = [sign for sign, term in terms if isinstance(term, ast.Name) and term.id == counter]
-    rest = [(sign, term) for sign, term in terms if not (isinstance(term, ast.Name) and term.id == counter)]
-    if own != [1] or not rest or any(counter in names_in(ast.unparse(term)) for sign, term in rest):
+    """``s`` of ``counter + s`` (:func:`~recurrence.carried_fold`) when ``s`` does not read ``counter``, as code."""
+    fold = carried_fold(symbolic.pystr_to_symbolic(rhs), counter)
+    if fold is None or fold[0] is not ScanOp.SUM:
         return None
-    return " + ".join(f"({ast.unparse(term)})" if sign > 0 else f"-({ast.unparse(term)})" for sign, term in rest)
+    return symbolic.symstr(fold[1])
 
 
 def writers(state: SDFGState, containers: set[str] | frozenset[str]) -> set[nodes.Node]:
