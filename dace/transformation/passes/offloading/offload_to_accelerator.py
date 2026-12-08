@@ -1317,7 +1317,8 @@ class OffloadToAccelerator(ppl.Pass):
 
     def serial_loop_beside_kernels(self, loop: LoopRegion) -> bool:
         """Whether ``loop`` holds no map, library node, nested SDFG, view or jump, touches an array, the innermost loop
-        around it holds device work, and every loop of its nest runs few trips (:func:`few_trips`).
+        around it holds device work, and it sweeps a slice of an array or every loop of its nest runs few trips
+        (:func:`few_trips`).
 
         A view stays out: it is bound to its array by a ``views`` edge in the graph around the loop, which the nested
         SDFG's connector would cut. A loop inside a host loop with no device work is part of that host loop:
@@ -1343,13 +1344,16 @@ class OffloadToAccelerator(ppl.Pass):
             self.is_device_work(node) for node, parent in outer.all_nodes_recursive()
         ):
             return False
-        # Cost rule: one thread only for a short nest, where it saves the copies; a long nest runs on the host.
+        # Cost rule: one thread for a short nest, or for one sweeping a slice of an array (more dimensions than
+        # loops), whose copies would move the whole array; any other long nest runs on the host
+        levels = [region for region in loop.all_control_flow_regions(recursive=True) if isinstance(region, LoopRegion)]
+        if any(
+            isinstance(node, nodes.AccessNode) and len(loop.sdfg.arrays[node.data].shape) > len(levels)
+            for node, parent in body
+        ):
+            return True
         facts = SymbolResolver().facts_at(loop)
-        return all(
-            few_trips(region, facts)
-            for region in loop.all_control_flow_regions(recursive=True)
-            if isinstance(region, LoopRegion)
-        )
+        return all(few_trips(region, facts) for region in levels)
 
     def fission_kernels_over_maps(self, sdfg: SDFG) -> bool:
         """Split a kernel whose body holds a map beside other work into one kernel per part, each collapsed with the
