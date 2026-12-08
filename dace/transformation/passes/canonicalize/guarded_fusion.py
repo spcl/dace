@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Guarded fusion of adjacent-range sibling loops, and the symbolic and value-key helpers it shares."""
+"""Fusion of sibling loops over adjacent ranges (identical bodies, or guarded differing ones), and the symbolic and
+value-key helpers they share."""
 
+import re
 from collections.abc import Callable, Container
 from typing import Any
 
@@ -8,6 +10,7 @@ import sympy
 
 import dace
 from dace import symbolic
+from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.narrowing import as_expr
@@ -16,6 +19,19 @@ from dace.transformation.passes.analysis import loop_analysis
 
 #: Interned value keys: two nodes with one id compute one value, in any body they appear in.
 ValueIds = dict[tuple, int]
+
+#: Per-SDFG context: data name -> states referencing an AccessNode for it.
+ScratchIndex = dict[str, OrderedSet[SDFGState]]
+
+#: Iterator- and scratch-name-independent key of a body node: ``(kind, payload)``.
+NodeKey = tuple[str, str]
+
+#: Placeholder the iteration variable is normalised to when comparing two loop bodies.
+ITER_PLACEHOLDER = "__lv__"
+
+#: Placeholder every body-local scratch transient name is normalised to, so two bodies differing only in a
+#: frontend-generated intermediate name compare equal.
+SCRATCH_PLACEHOLDER = "__scratch__"
 
 
 def ceil_to_int_floor(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
@@ -154,7 +170,441 @@ def provably_ordered(low: symbolic.SymbolicType, high: symbolic.SymbolicType, fa
     return bool(symbolic.simplify(int_floor_to_sympy(nhigh - nlow)).is_nonnegative)
 
 
-__all__ = ["GuardedFusionPlan", "plan_guarded_fusion", "commit_guarded_fusion"]
+def normalize_iterator(text: str, loop_var: str) -> str:
+    """Replace whole-word occurrences of ``loop_var`` in ``text`` with the
+    canonical placeholder so two bodies differing only in iterator name match."""
+    return re.sub(r"\b%s\b" % re.escape(loop_var), ITER_PLACEHOLDER, text)
+
+
+def canonical_data(name: str, local_scratch: dict[str, None]) -> str:
+    """Map a body-local scratch transient to the canonical placeholder; leave
+    carried / external names (accumulator, arrays) untouched."""
+    return SCRATCH_PLACEHOLDER if name in local_scratch else name
+
+
+def body_node_key(node: nodes.Node, loop_var: str, local_scratch: dict[str, None]) -> NodeKey:
+    """A structural key for a body node, iterator- and scratch-name-independent."""
+    if isinstance(node, nodes.AccessNode):
+        return ("access", canonical_data(node.data, local_scratch))
+    return ("tasklet", normalize_iterator(node.code.as_string.strip(), loop_var))
+
+
+#: Associative+commutative reduction ops eligible for split-accumulator tail folding, mapped to their identity.
+SPLIT_ACC_IDENTITY: dict[str, tuple[str, float]] = {"Add": ("+", 0.0), "Mul": ("*", 1.0)}
+
+
+def assoc_op(node: nodes.Node) -> str | None:
+    """Op string (``'+'`` or ``'*'``) if ``node`` is a binary associative+commutative tasklet; else ``None``."""
+    if not isinstance(node, nodes.Tasklet):
+        return None
+    code = node.code.as_string.strip()
+    if "=" not in code:
+        return None
+    lhs, rhs = code.split("=", 1)
+    if lhs.strip() != "__out":
+        return None
+    try:
+        expr = symbolic.pystr_to_symbolic(rhs.strip())
+    except Exception:
+        return None
+    conns = dict.fromkeys(node.in_connectors)
+    if len(conns) != 2 or dict.fromkeys(str(s) for s in expr.free_symbols) != conns:
+        return None
+    if len(expr.args) != 2 or not all(arg.is_Symbol for arg in expr.args):
+        return None
+    info = SPLIT_ACC_IDENTITY.get(type(expr).__name__)
+    return info[0] if info is not None else None
+
+
+def scalar_identity_init(state: SDFGState) -> tuple[str, str] | None:
+    """If ``state`` only initializes one transient scalar to ``0.0`` (``'+'``) or ``1.0`` (``'*'``),
+    return ``(name, op)``; else ``None``."""
+    all_nodes = list(state.nodes())
+    if len(all_nodes) != 2 or len(state.edges()) != 1:
+        return None
+    edge = state.edges()[0]
+    if not (isinstance(edge.src, nodes.Tasklet) and isinstance(edge.dst, nodes.AccessNode)):
+        return None
+    desc = state.sdfg.arrays.get(edge.dst.data)
+    if desc is None or not desc.transient or desc.shape != (1,):
+        return None
+    code = edge.src.code.as_string.strip()
+    if "=" not in code:
+        return None
+    lhs, rhs = code.split("=", 1)
+    if lhs.strip() != edge.src_conn:
+        return None
+    try:
+        val = float(rhs.strip())
+    except ValueError:
+        return None
+    if val == 0.0:
+        return edge.dst.data, "+"
+    if val == 1.0:
+        return edge.dst.data, "*"
+    return None
+
+
+def is_copy(node: nodes.Tasklet, conn: str | None) -> bool:
+    """Whether ``node`` is ``__out = <its one input>``."""
+    lhs, eq, rhs = node.code.as_string.strip().partition("=")
+    return bool(eq) and lhs.strip() == "__out" and rhs.strip().strip("()").strip() == conn
+
+
+def single_carried_scalar_op(state: SDFGState, name: str) -> str | None:
+    """Op string if ``state`` carries scalar ``name`` via exactly ``name = name OP x``; else ``None``."""
+    acc_nodes = [n for n in state.nodes() if isinstance(n, nodes.AccessNode) and n.data == name]
+    src = [n for n in acc_nodes if state.in_degree(n) == 0]
+    snk = [n for n in acc_nodes if state.out_degree(n) == 0]
+    if len(acc_nodes) != 2 or len(src) != 1 or len(snk) != 1 or state.out_degree(src[0]) != 1:
+        return None
+    node = state.out_edges(src[0])[0].dst
+    op = assoc_op(node)
+    if op is None:
+        return None
+    while node is not snk[0]:
+        outs = state.out_edges(node)
+        if len(outs) != 1:
+            return None
+        node = outs[0].dst
+        if node is not snk[0]:
+            if isinstance(node, nodes.AccessNode):
+                desc = state.sdfg.arrays.get(node.data)
+                if desc is None or not desc.transient or state.in_degree(node) != 1:
+                    return None
+            elif isinstance(node, nodes.Tasklet):
+                # Only a copy may follow the op: acc = g(acc OP x) is no reduction, so splitting it is unsound.
+                if state.in_degree(node) != 1 or not is_copy(node, state.in_edges(node)[0].dst_conn):
+                    return None
+            else:
+                return None
+    return op
+
+
+def fold_split_accumulator(
+    first: LoopRegion, init_state: SDFGState, second: LoopRegion, post: SDFGState, apply: bool
+) -> bool:
+    """Whether ``first (acc OP= f(i)) -> init_state (tail = id) -> second (tail OP= f(i)) -> post (... acc OP tail)``
+    fuses into one loop, and, with ``apply``, fuse it.
+
+    Hand-unrolled reductions often accumulate the remainder into a fresh ``tail = 0.0`` and add ``tail`` into the final
+    sum after the remainder loop. Redirecting ``second`` into ``acc`` and dropping the redundant ``+ tail`` exposes the
+    adjacent-loop merge.
+    """
+    cfg = first.parent_graph
+    links = cfg.edges_between(first, init_state)
+    out2 = cfg.out_edges(second)
+    if len(links) != 1 or len(out2) != 1 or out2[0].dst is not post or second is first:
+        return False
+    link1 = links[0]
+    if link1.data.condition is not None and link1.data.condition.as_string not in ("1", "True"):
+        return False
+    if len(cfg.in_edges(init_state)) != 1 or len(cfg.out_edges(init_state)) != 1:
+        return False
+    link2 = cfg.out_edges(init_state)[0]
+    if link2.data.assignments or (
+        link2.data.condition is not None and link2.data.condition.as_string not in ("1", "True")
+    ):
+        return False
+    if link2.dst is not second or len(cfg.in_edges(second)) != 1:
+        return False
+    # ``WhileToFor`` leaves the first loop's exit-value assignment to ``i`` on ``link1`` when
+    # ``init_state`` sits between the two loops; it is dead when ``second`` immediately
+    # re-initializes ``i`` and ``init_state`` never reads ``i``.
+    if link1.data.assignments:
+        if set(link1.data.assignments) != {second.loop_variable}:
+            return False
+        if second.loop_variable in init_state.used_symbols(all_symbols=True):
+            return False
+    if out2[0].data.assignments or not out2[0].data.is_unconditional() or len(cfg.in_edges(post)) != 1:
+        return False
+    scratch_index = scratch_index_of(first.sdfg)
+
+    init_info = scalar_identity_init(init_state)
+    if init_info is None:
+        return False
+    tail, op = init_info
+
+    for loop in (first, second):
+        if not loop.loop_variable:
+            return False
+        stride = loop_analysis.get_loop_stride(loop)
+        if stride is None or symbolic.simplify(stride) != 1:
+            return False
+        if loop_analysis.get_init_assignment(loop) is None or loop_analysis.get_loop_end(loop) is None:
+            return False
+    facts = SymbolResolver().facts_at(first.parent_graph)
+    first_end_excl = symbolic.simplify(as_expr(symbolic.pystr_to_symbolic(loop_analysis.get_loop_end(first))) + 1)
+    second_start = loop_analysis.get_init_assignment(second)
+    if not symbolically_equal(first_end_excl, second_start, facts):
+        return False
+
+    s1 = single_body_state(first)
+    s2 = single_body_state(second)
+    if s1 is None or s2 is None:
+        return False
+    if single_carried_scalar_op(s2, tail) != op:
+        return False
+    # ``tail`` must appear ONLY in init_state, s2, and post (never on interstate edges).
+    if scratch_index.get(tail) != OrderedSet([init_state, s2, post]):
+        return False
+    sdfg = first.sdfg
+    if any(tail in e.data.free_symbols for e in sdfg.all_interstate_edges(recursive=True)):
+        return False
+
+    # Find the matching carried scalar ``acc`` in ``s1`` (same op, same dtype, not ``tail``).
+    tail_desc = sdfg.arrays.get(tail)
+    acc_candidates = [
+        name
+        for name in dict.fromkeys(n.data for n in s1.nodes() if isinstance(n, nodes.AccessNode) and n.data != tail)
+        if sdfg.arrays.get(name) is not None
+        and sdfg.arrays[name].transient
+        and sdfg.arrays[name].shape == (1,)
+        and sdfg.arrays[name].dtype == tail_desc.dtype
+        and single_carried_scalar_op(s1, name) == op
+    ]
+    if len(acc_candidates) != 1:
+        return False
+    acc = acc_candidates[0]
+    if acc in {n.data for n in s2.nodes() if isinstance(n, nodes.AccessNode)}:
+        return False
+    if any(acc in e.data.free_symbols for e in sdfg.all_interstate_edges(recursive=True)):
+        return False
+    # Redirecting ``second`` into ``acc`` changes ``acc``'s post-loop value, so ``acc`` must
+    # not be read in any state other than ``s1`` and ``post`` (pre-loop init states only write it).
+    for st in scratch_index.get(acc, ()):
+        if st in (s1, post):
+            continue
+        if any(isinstance(n, nodes.AccessNode) and n.data == acc and st.out_degree(n) > 0 for n in st.nodes()):
+            return False
+
+    # Verify ``s1`` and ``s2`` compute identical bodies once ``tail`` is mapped to ``acc``.
+    ids: ValueIds = {}
+    sig1 = state_signature(s1, first.loop_variable, body_scratch(first, s1, scratch_index), ids)
+    sig2 = state_signature(s2, second.loop_variable, body_scratch(second, s2, scratch_index), ids, rename={tail: acc})
+    if sig1 is None or sig1 != sig2:
+        return False
+
+    names = (first, second) if first.loop_variable != second.loop_variable else ()
+    if any(loop_analysis.counter_used_outside_loop(l.loop_variable, l, l.sdfg) for l in names):
+        return False
+
+    # In ``post``, both ``acc`` and ``tail`` must enter the SAME single connected ``op``-tree
+    # as single-consumer read-only leaves, and ``acc`` must not be read anywhere after ``post``
+    # without going through that fold.
+    tail_nodes = [n for n in post.nodes() if isinstance(n, nodes.AccessNode) and n.data == tail]
+    acc_nodes = [n for n in post.nodes() if isinstance(n, nodes.AccessNode) and n.data == acc]
+    if len(tail_nodes) != 1 or len(acc_nodes) != 1:
+        return False
+    tail_leaf, acc_leaf = tail_nodes[0], acc_nodes[0]
+    if (
+        post.in_degree(tail_leaf) != 0
+        or post.out_degree(tail_leaf) != 1
+        or post.in_degree(acc_leaf) != 0
+        or post.out_degree(acc_leaf) != 1
+    ):
+        return False
+    tail_tasklet = post.out_edges(tail_leaf)[0].dst
+    if assoc_op(tail_tasklet) != op or post.in_degree(tail_tasklet) != 2 or post.out_degree(tail_tasklet) != 1:
+        return False
+    used_outside_post = {
+        n.data for st in sdfg.states() if st is not post for n in st.nodes() if isinstance(n, nodes.AccessNode)
+    }
+    root_ops: dict = {}
+    for leaf in (acc_leaf, tail_leaf):
+        cur: nodes.Node = leaf
+        last_op: nodes.Node | None = None
+        while True:
+            outs = post.out_edges(cur)
+            if len(outs) != 1:
+                break
+            t = outs[0].dst
+            if assoc_op(t) != op or post.in_degree(t) != 2 or post.out_degree(t) != 1:
+                break
+            nxt = post.out_edges(t)[0].dst
+            if not isinstance(nxt, nodes.AccessNode):
+                return False
+            last_op = t
+            cur = nxt
+            desc = sdfg.arrays.get(cur.data)
+            if (desc is not None and not desc.transient) or cur.data in used_outside_post:
+                break
+        if last_op is None:
+            return False
+        root_ops[last_op] = None
+    if len(root_ops) != 1:
+        return False
+
+    if not apply:
+        return True
+
+    # Commit:
+    # 1. Rename ``tail`` -> ``acc`` inside ``s2``.
+    for n in s2.nodes():
+        if isinstance(n, nodes.AccessNode) and n.data == tail:
+            n.data = acc
+    for e in s2.edges():
+        if e.data is not None and e.data.data == tail:
+            e.data.data = acc
+
+    # 2. Splice ``tail`` out of ``tail_tasklet`` in ``post`` (``other OP tail -> dst`` becomes ``other -> dst``).
+    other_edge = next(e for e in post.in_edges(tail_tasklet) if e.src is not tail_leaf)
+    out_edge = post.out_edges(tail_tasklet)[0]
+    new_mem = dace.Memlet(
+        data=out_edge.data.data,
+        subset=out_edge.data.subset,
+        other_subset=other_edge.data.subset,
+    )
+    post.add_edge(other_edge.src, other_edge.src_conn, out_edge.dst, out_edge.dst_conn, new_mem)
+    post.remove_node(tail_tasklet)
+    post.remove_node(tail_leaf)
+
+    # 3. Drop ``init_state`` and fuse ``first`` + ``second``.
+    cfg.remove_node(init_state)
+    merge_adjacent(cfg, first, second)
+    return True
+
+
+def single_body_state(loop: LoopRegion) -> SDFGState | None:
+    """The loop's one non-empty body state, or ``None`` if the body is not a
+    single compute state (empty connective states are tolerated, their edges
+    must not decide or assign anything: those are not compared)."""
+    blocks = list(loop.nodes())
+    if not all(isinstance(b, SDFGState) for b in blocks):
+        return None
+    non_empty = [b for b in blocks if b.nodes()]
+    if len(non_empty) != 1:
+        return None
+    if any(e.data.assignments or not e.data.is_unconditional() for e in loop.edges()):
+        return None
+    return non_empty[0]
+
+
+def bodies_match(first: LoopRegion, second: LoopRegion, scratch_index: ScratchIndex) -> bool:
+    """Whether the two loops' single body states compute the same values into the same places,
+    up to their iteration variable and body-local scratch names."""
+    s1 = single_body_state(first)
+    s2 = single_body_state(second)
+    if s1 is None or s2 is None:
+        return False
+    ids: ValueIds = {}
+    sig1 = state_signature(s1, first.loop_variable, body_scratch(first, s1, scratch_index), ids)
+    sig2 = state_signature(s2, second.loop_variable, body_scratch(second, s2, scratch_index), ids)
+    return sig1 is not None and sig1 == sig2
+
+
+def body_scratch(loop: LoopRegion, body_state: SDFGState, scratch_index: ScratchIndex) -> dict[str, None]:
+    """Transient data names used ONLY inside ``body_state`` -- i.e. not referenced by any other block of the owning
+    SDFG (not carried across iterations, not read/written outside the loop)."""
+    root = loop
+    while root.parent_graph is not None:
+        root = root.parent_graph
+    local: dict[str, None] = {}
+    for n in body_state.nodes():
+        if isinstance(n, nodes.AccessNode) and len(scratch_index.get(n.data, ())) == 1:
+            desc = root.arrays.get(n.data)
+            if desc is not None and desc.transient:
+                local[n.data] = None
+    return local
+
+
+def state_signature(
+    state: SDFGState,
+    loop_var: str,
+    local_scratch: dict[str, None],
+    ids: ValueIds,
+    rename: dict[str, str] | None = None,
+) -> list[int] | None:
+    """The sorted value keys of ``state``'s sinks, ``None`` if a node's meaning is not in its key:
+    scope, nested SDFG and library nodes carry it in properties and contents."""
+    rmap = rename or {}
+
+    def data_name(name: str) -> str:
+        return canonical_data(rmap.get(name, name), local_scratch)
+
+    def node_key(node: nodes.Node) -> NodeKey | None:
+        if not isinstance(node, (nodes.AccessNode, nodes.Tasklet)):
+            return None
+        if isinstance(node, nodes.AccessNode) and node.data in local_scratch:
+            desc = state.sdfg.arrays[node.data]
+            return ("scratch", f"{desc.dtype} {desc.shape}")
+        if isinstance(node, nodes.AccessNode):
+            return ("access", data_name(node.data))
+        return body_node_key(node, loop_var, local_scratch)
+
+    def edge_key(memlet: dace.Memlet) -> tuple:
+        subsets = (
+            "" if s is None else normalize_iterator(str(s), loop_var) for s in (memlet.subset, memlet.other_subset)
+        )
+        return (data_name(memlet.data) if memlet.data else "", *subsets, str(memlet.wcr))
+
+    keys = value_keys(state, node_key, edge_key, ids, {})
+    return None if keys is None else sorted(keys[n] for n in state.sink_nodes())
+
+
+def merge_adjacent(cfg: ControlFlowRegion, first: LoopRegion, second: LoopRegion) -> None:
+    """Extend ``first`` over the union range and splice ``second`` out."""
+    var = first.loop_variable
+    facts = SymbolResolver().facts_at(first.parent_graph)
+    start = symbolic.pystr_to_symbolic(loop_analysis.get_init_assignment(first))
+    adjacent = symbolic.pystr_to_symbolic(loop_analysis.get_init_assignment(second))
+    new_end_excl = symbolic.simplify(as_expr(symbolic.pystr_to_symbolic(loop_analysis.get_loop_end(second))) + 1)
+    if not provably_ordered(start, adjacent, facts):
+        first.init_statement = dace.properties.CodeBlock(f"{var} = {symbolic.symstr(sympy.Min(start, adjacent))}")
+    if not provably_ordered(adjacent, new_end_excl, facts):
+        new_end_excl = sympy.Max(adjacent, new_end_excl)
+    first.loop_condition = dace.properties.CodeBlock(f"{var} < ({symbolic.symstr(new_end_excl)})")
+    # Independent within each range says nothing across them (``A[i + K] = A[i]`` over ``[0, K)`` and ``[K, 2K)``).
+    first.known_parallel = False
+
+    out_edges = list(cfg.out_edges(second))
+    cfg.remove_node(second)  # also drops the ``first -> second`` link edge
+    for e in out_edges:
+        cfg.add_edge(first, e.dst, e.data)
+
+
+def scratch_index_of(sdfg: dace.SDFG) -> ScratchIndex:
+    """Map every AccessNode data name in ``sdfg`` to the states referencing it."""
+    index: ScratchIndex = {}
+    for st in sdfg.states():
+        for n in st.nodes():
+            if isinstance(n, nodes.AccessNode):
+                index.setdefault(n.data, OrderedSet()).add(st)
+    return index
+
+
+def adjacent_identical(first: LoopRegion, second: LoopRegion) -> bool:
+    """Whether ``first`` then ``second`` are unit-stride, structurally identical, cover adjacent index ranges
+    ``[A, B)`` and ``[B, C)``, and nothing outside reads the iterator value the fusion changes. Such a pair runs the
+    same bodies in the same order as the one loop over ``[A, C)``, so no dependence can break."""
+    for loop in (first, second):
+        if not loop.loop_variable or loop.inverted:
+            return False
+        stride = loop_analysis.get_loop_stride(loop)
+        if stride is None or symbolic.simplify(stride) != 1:
+            return False
+        if loop_analysis.get_init_assignment(loop) is None or loop_analysis.get_loop_end(loop) is None:
+            return False
+    # Adjacency: first's exclusive end (last value + 1) == second's start.
+    facts = SymbolResolver().facts_at(first.parent_graph)
+    first_end_excl = symbolic.simplify(as_expr(symbolic.pystr_to_symbolic(loop_analysis.get_loop_end(first))) + 1)
+    if not symbolically_equal(first_end_excl, loop_analysis.get_init_assignment(second), facts):
+        return False
+    if not bodies_match(first, second, scratch_index_of(first.sdfg)):
+        return False
+    # A shared name exits with the value it had after ``second``, which the fused loop keeps.
+    names = (first, second) if first.loop_variable != second.loop_variable else ()
+    return not any(loop_analysis.counter_used_outside_loop(l.loop_variable, l, l.sdfg) for l in names)
+
+
+__all__ = [
+    "GuardedFusionPlan",
+    "plan_guarded_fusion",
+    "commit_guarded_fusion",
+    "adjacent_identical",
+    "merge_adjacent",
+    "fold_split_accumulator",
+]
 
 # # Guarded fusion: the same adjacent-range rewrite for loops whose bodies DIFFER.
 

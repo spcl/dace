@@ -3,8 +3,8 @@
 
 Two directly-consecutive, identical-bodied, unit-stride loops over adjacent ranges (``[A, B)`` then ``[B, C)``) are the
 main-body / remainder split of a hand-tiled loop: joined, a tiled reduction lifts to a single ``Reduce`` (exact)
-instead of two un-chained ``Reduce`` nodes writing the same accumulator (half-sum). ``FuseLoops`` fuses loops over ONE
-iteration space, so the cases that expect an adjacent-range join are the ones it may not cover.
+instead of two un-chained ``Reduce`` nodes writing the same accumulator (half-sum). ``FuseLoops`` (``LoopFusion``) joins
+them, and folds the split accumulator ``tail = 0; loop; acc + tail``.
 """
 
 import os
