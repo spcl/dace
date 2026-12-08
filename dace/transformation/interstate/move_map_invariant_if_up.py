@@ -910,6 +910,8 @@ class MoveMapInvariantIfUp(ppl.Pass):
         outer_cb.add_branch(cond, wrap)
 
         skipped = copy.deepcopy(st)
+        # A copy outside the graph has no SDFG of its own; removing nodes from it looks up their descriptors
+        skipped.sdfg = st.sdfg
         for ns in [skipped.node(node_id) for node_id in conditionals]:
             # What a guard writes through an access node in the body reaches only the exit (``_equal_guards_at``)
             results = {e.dst for e in skipped.out_edges(ns) if isinstance(e.dst, AccessNode)}

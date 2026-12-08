@@ -1550,7 +1550,8 @@ def isolate_nested_sdfg(
         if node not in kept:
             state.remove_node(node)
     if post_state is state:
-        for node in replicated:
+        # A replicated token went with the code it ordered when that code moved out
+        for node in (n for n in replicated if n in state):
             for edge in list(state.in_edges(node)):
                 state.remove_edge(edge)
 
