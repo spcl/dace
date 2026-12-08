@@ -918,7 +918,9 @@ int main() {
 
 def test_an_order_past_the_data_limit_updates_atomically():
     """Reproducer (dbcsr at L under the bench's 120 GiB RLIMIT_DATA: 10^10 keys fit the free memory, not the cap):
-    ``new`` threw ``std::bad_alloc`` and the kernel aborted. The keys now also fit the soft data limit, or are skipped."""
+    ``new`` threw ``std::bad_alloc`` and the kernel aborted. The keys now also fit the soft data limit, or are skipped.
+    The worker thread's stack counts against that limit too: CI's ``OMP_STACKSIZE=64M`` failed the thread creation,
+    so the program runs with a 1 MiB OpenMP stack."""
     import subprocess
     import tempfile
 
@@ -949,7 +951,9 @@ int main() {
         with open(cpp, "w") as f:
             f.write("#include <omp.h>\n" + source)
         subprocess.run(["g++", "-std=c++20", "-fopenmp", "-I", include, cpp, "-o", exe], check=True)
-        run = subprocess.run([exe], capture_output=True, text=True, check=False)
+        run = subprocess.run(
+            [exe], capture_output=True, text=True, check=False, env={**os.environ, "OMP_STACKSIZE": "1M"}
+        )
     assert run.returncode == 0, run.stderr
     assert run.stdout.strip() == "2"
 
