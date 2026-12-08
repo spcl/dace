@@ -180,6 +180,15 @@ required:
                             Make a one-dimensional kernel's inner map whose range is read from memory (a CSR row)
                             a GPU_ThreadBlock_Dynamic map (``DynamicRowKernels``), its block sized by
                             compiler.cuda.dynamic_map_block_size, instead of a thread block per outer iteration.
+
+                    gpu_loaded_bound_lanes:
+                        type: int
+                        default: 128
+                        title: Lanes of a GPU kernel's data-bounded inner map
+                        description: >
+                            Threads of the block that runs one iteration of a kernel whose one-dimensional inner map
+                            has a range read from memory (a CSR row), in place of the 256 of other block-tiled
+                            kernels (``BlockTileKernels``). Raised to the warp size at least.
     compiler:
         type: dict
         title: Compiler

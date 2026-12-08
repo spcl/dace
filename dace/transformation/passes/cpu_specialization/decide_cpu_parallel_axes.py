@@ -53,7 +53,12 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT, prove
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.helpers import share_out_past_leading_small_axes, small_map_axes
+from dace.transformation.dataflow.wcr_conversion import enclosing_map_ranges, outer_maps_vary_index
+from dace.transformation.helpers import (
+    get_parent_map_and_loop_scopes,
+    share_out_past_leading_small_axes,
+    small_map_axes,
+)
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.owner_axes import (
     injective_scatter_params,
@@ -593,6 +598,48 @@ def mark_owned_folds_nonatomic(state: SDFGState, entry: nodes.MapEntry) -> None:
         edge.data.wcr_nonatomic = True
 
 
+def mark_segment_folds_nonatomic(state: SDFGState, entry: nodes.MapEntry) -> None:
+    """Marks non-atomic the folds a nested body of the parallel map ``entry`` makes, at any depth, into a container
+    every iteration of ``entry`` owns its part of (:func:`~dace.transformation.dataflow.wcr_conversion.
+    outer_maps_vary_index`: HSTU attention's ``out[offsets[b] + i, h, :] +=`` inside a map over ``b``, ``offsets``
+    nondecreasing). Every fold of the container must be proven, through maps that each fold alone walks in order
+    (``Sequential``) or that own their elements too; a body may still update it in many places."""
+    params = set(entry.map.params)
+    for body in state.scope_children()[entry]:
+        if not isinstance(body, nodes.NestedSDFG):
+            continue
+        folds: dict[str, list] = {}
+        proven: dict[str, bool] = {}
+        for inner in body.sdfg.all_sdfgs_recursive():
+            for inner_state in inner.states():
+                for edge in inner_state.edges():
+                    name = edge.data.data
+                    if edge.data.wcr is None or name not in body.sdfg.arrays or inner.arrays[name].transient:
+                        continue
+                    folds.setdefault(name, []).append(edge)
+                    if isinstance(edge.src, (nodes.MapExit, nodes.NestedSDFG)):
+                        continue
+                    proven[name] = proven.get(name, True) and fold_owned(inner, inner_state, edge, params)
+        for name, edges in folds.items():
+            if proven.get(name, False):
+                for edge in edges:
+                    edge.data.wcr_nonatomic = True
+
+
+def fold_owned(sdfg: SDFG, state: SDFGState, edge, params: set[str]) -> bool:
+    """Whether the fold ``edge`` writes an element only the iteration of ``params`` it runs in writes, every map
+    between them walking it in order or owning its element too."""
+    owners = set(params)
+    for scope in get_parent_map_and_loop_scopes(sdfg, edge.src, state):
+        if not isinstance(scope, nodes.MapEntry) or params & set(scope.map.params):
+            continue
+        if scope.map.schedule != dtypes.ScheduleType.Sequential:
+            owners |= set(scope.map.params)
+    ranges = enclosing_map_ranges(sdfg, state, edge.src)
+    inner = [p for p, unused, unused2 in ranges if p not in owners]
+    return outer_maps_vary_index(sdfg, edge.data.subset, edge.data.data, owners, inner, ranges)
+
+
 def small_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> bool:
     """Whether every axis indexing ``entry``'s reduced outputs is SMALL and some reduced axis is not: sharing the
     indexing axes out would leave the threads idle."""
@@ -832,6 +879,10 @@ class DecideCpuParallelAxes(ppl.Pass):
             if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.CPU_Multicore
         ]
         split += sum(collapse_leading_axes(state, entry, resolver) for entry, state in parallel)
+        # Once every schedule is final, so the maps a fold walks in order are known
+        for node, state in sdfg.all_nodes_recursive():
+            if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.CPU_Multicore:
+                mark_segment_folds_nonatomic(state, node)
         return (self.pinned + split) or None
 
     def visit_region(self, region: ControlFlowRegion, in_parallel: bool, enclosing: dtypes.ScheduleType | None) -> None:
