@@ -1456,7 +1456,7 @@ class SDFG(ControlFlowRegion):
 
     def check_data_fact(self, name: str, fact: symbolic.DataFact) -> None:
         """Raises if ``fact`` cannot hold for container ``name``: a kind other than ``NONNEGATIVE``, ``BOUNDED``,
-        ``POSITIVE``, ``ROW_INJECTIVE``, ``COLUMN_INJECTIVE`` or ``HERMITIAN`` on a container that is not
+        ``POSITIVE``, ``ROW_INJECTIVE``, ``COLUMN_INJECTIVE``, ``HERMITIAN`` or ``ZERO_TAIL`` on a container that is not
         one-dimensional (``SYMMETRIC_ADJACENCY``: not at least two-dimensional, or a block table of another shape), a
         ``COLUMN_INJECTIVE`` on one that is not two-dimensional, a named container that does not exist, a coloring
         without a color container of the same shape, a ``HERMITIAN`` without partners and grid, a
@@ -1477,6 +1477,7 @@ class SDFG(ControlFlowRegion):
             symbolic.DataFactKind.ROW_INJECTIVE,
             symbolic.DataFactKind.COLUMN_INJECTIVE,
             symbolic.DataFactKind.HERMITIAN,
+            symbolic.DataFactKind.ZERO_TAIL,
         )
         if fact.kind is symbolic.DataFactKind.SYMMETRIC_ADJACENCY:
             blocks = self._arrays.get(fact.segments) if fact.segments is not None else desc

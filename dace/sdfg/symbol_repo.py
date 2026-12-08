@@ -440,6 +440,7 @@ class SymbolRepo:
                     DataFactKind.COLUMN_INJECTIVE,
                     DataFactKind.SYMMETRIC_ADJACENCY,
                     DataFactKind.HERMITIAN,
+                    DataFactKind.ZERO_TAIL,
                 )
                 if fact.kind is DataFactKind.SYMMETRIC_LAST_TWO_AXES:
                     if len(desc.shape) < 2:

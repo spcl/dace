@@ -139,6 +139,7 @@ from dace.transformation.passes.canonicalize.symmetric_pair_fold import FoldSymm
 from dace.transformation.passes.canonicalize.truncate_interstate_divisions import TruncateInterstateIntegerDivisions
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops, UntileMaps
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
+from dace.transformation.passes.canonicalize.zero_tail_loop_bound import ZeroTailLoopBound
 from dace.transformation.passes.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
 from dace.transformation.passes.constant_propagation import ConstantPropagation
@@ -722,6 +723,8 @@ def ingest(target: str) -> Stages:
         (INGEST, LiftBreakToFindFirst(chunk=FIND_FIRST_CHUNK[target])),
         # While the counter is still a symbol the frontend bumps on an edge: later it becomes a scalar in the dataflow
         (INGEST, LiftCounterScan()),
+        # A weight that ends in zeros makes the loop iterations from its first zero on no-ops: the loop stops there
+        (INGEST, ZeroTailLoopBound(check=Config.get_bool("optimizer", "canonicalization", "guards"))),
     ]
     s += [(INGEST, StructuralCleanup()), (INGEST, ConjugateSymmetricFFT())]
     # While each pair sum is still its source nest: one read through a symmetric table folds onto j >= i
