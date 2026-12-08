@@ -1,10 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A short map-free loop in a loop with kernels runs as ONE size-1 kernel, so its arrays never leave the device; a
-long one, or one inside a host loop without device work, stays host code.
+"""A short map-free loop in a loop with kernels, or one sweeping a slice of an array, runs as ONE size-1 kernel, so
+its arrays never leave the device; any other long one, or one inside a host loop without device work, stays host code.
 
 Sparse Cholesky's column loop launches kernels and then runs a scatter loop over the column. As host code that loop
 costs a copy of every array it touches in each direction per column. One GPU thread runs a long loop far slower than
-the host, and amg_setup's row loops of a host aggregation loop launched one kernel per row. The tests read the graph
+the host unless the copies would move a whole array per sweep of its slice, and amg_setup's row loops of a host aggregation loop launched one kernel per row. The tests read the graph
 only and need no GPU.
 """
 
@@ -26,6 +26,14 @@ def recurrence_after_kernel(A: dace.float64[N], B: dace.float64[N]):
         A[:] = A * 2.0
         for i in range(1, N):
             B[i] = B[i - 1] + A[i]
+
+
+@dace.program
+def row_recurrence_after_kernel(A: dace.float64[N, N]):
+    for t in range(4):
+        A[:, :] = A * 2.0
+        for i in range(1, N):
+            A[0, i] = A[0, i] + A[0, i - 1]
 
 
 @dace.program
@@ -93,6 +101,11 @@ def test_a_long_recurrence_beside_a_kernel_stays_host_code():
     assert inside == 0 and outside == 1
 
 
+def test_a_recurrence_over_a_row_of_a_matrix_beside_a_kernel_becomes_a_kernel():
+    inside, outside = loops_in_kernels(offload(row_recurrence_after_kernel))
+    assert inside == 1 and outside == 0
+
+
 def test_a_recurrence_loop_with_no_kernel_beside_it_stays_host_code():
     inside, outside = loops_in_kernels(offload(recurrence_alone))
     assert inside == 0 and outside == 1
@@ -106,5 +119,6 @@ def test_a_row_loop_inside_a_host_loop_stays_host_code():
 if __name__ == "__main__":
     test_a_row_loop_beside_a_kernel_becomes_a_kernel()
     test_a_long_recurrence_beside_a_kernel_stays_host_code()
+    test_a_recurrence_over_a_row_of_a_matrix_beside_a_kernel_becomes_a_kernel()
     test_a_recurrence_loop_with_no_kernel_beside_it_stays_host_code()
     test_a_row_loop_inside_a_host_loop_stays_host_code()
