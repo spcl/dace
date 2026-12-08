@@ -13,7 +13,7 @@ from dace import dtypes
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
 N = dace.symbol("N")

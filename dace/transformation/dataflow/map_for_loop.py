@@ -374,14 +374,7 @@ class MapToForLoop(transformation.SingleStateTransformation):
                     was_start = parent_cfr.start_block is graph
                     target_state = parent_cfr.add_state(label=f"{graph.label}_for_inline")
                     # Move ``graph``'s INTRA-state dataflow to ``target_state``.
-                    nodes_to_move = list(graph.nodes())
-                    edges_to_move = [(e.src, e.src_conn, e.dst, e.dst_conn, e.data) for e in graph.edges()]
-                    for n in nodes_to_move:
-                        graph.remove_node(n)
-                    for n in nodes_to_move:
-                        target_state.add_node(n)
-                    for src, sc, dst, dc, data in edges_to_move:
-                        target_state.add_edge(src, sc, dst, dc, data)
+                    graph.move_contents_to(target_state)
                     # Reparent every existing ``graph -> *`` INTERSTATE edge to
                     # ``target_state -> *``. Otherwise the placeholder ``graph``
                     # would end up with both the new ``graph -> target_state``

@@ -1864,6 +1864,12 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             return
         for token in self.adjacent_tokens(node):
             self.detach_node(token)
+        self.release_node(node)
+        if isinstance(node, nd.AccessNode) and isinstance(self.sdfg.arrays.get(node.data), dt.NonMaterial):
+            self.sdfg.remove_data(node.data)
+
+    def release_node(self, node: nd.Node) -> None:
+        """Takes ``node`` and its edges out of the graph and the region tree, and nothing else: its descriptor stays."""
         self._clear_scopedict_cache()
         self.forget_bound_names()
         # A node already added to another state (and so re-parented) moved: nothing leaves the tree.
@@ -1871,8 +1877,18 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         released = subtree_regions(node) if owned else []
         super().remove_node(node)
         unregister_regions(self, node, released)
-        if isinstance(node, nd.AccessNode) and isinstance(self.sdfg.arrays.get(node.data), dt.NonMaterial):
-            self.sdfg.remove_data(node.data)
+
+    def move_contents_to(self, target: "SDFGState") -> None:
+        """Moves every node and edge of this state into ``target`` of the same SDFG. A move removes nothing: tokens
+        keep their descriptors, and no ordering is added (as :meth:`remove_node` adds for a removed node)."""
+        edges = [(e.src, e.src_conn, e.dst, e.dst_conn, e.data) for e in self.edges()]
+        moved = list(self.nodes())
+        for node in moved:
+            self.release_node(node)
+        for node in moved:
+            target.add_node(node)
+        for edge in edges:
+            target.add_edge(*edge)
 
     def splice_node(self, node: nd.Node) -> None:
         """Bypasses a node with only structural memlets or non-material token reads/writes.

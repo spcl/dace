@@ -3,11 +3,8 @@
 
 import dace
 from dace import nodes
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
-    add_stream_array,
-    get_gpu_stream_array_name,
-    insert_state_end_syncs,
-)
+from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import add_stream_array, insert_state_end_syncs
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
 
 
 def kernel_with_dangling_register() -> tuple[dace.SDFG, dace.SDFGState]:
@@ -24,7 +21,7 @@ def kernel_with_dangling_register() -> tuple[dace.SDFG, dace.SDFGState]:
     state.add_memlet_path(a, entry, tasklet, dst_conn="x", memlet=dace.Memlet("A[i]"))
     state.add_memlet_path(tasklet, exit_, b, src_conn="y", memlet=dace.Memlet("B[i]"))
     state.add_edge(tasklet, "r", reg, None, dace.Memlet("reg[0]"))
-    add_stream_array(sdfg, get_gpu_stream_array_name(), 1, transient=True)
+    add_stream_array(sdfg, GPU_STREAM_ARRAY, 1, transient=True)
     return sdfg, state
 
 

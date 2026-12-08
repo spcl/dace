@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 R, N = dace.symbol("R"), dace.symbol("N")
 
