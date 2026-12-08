@@ -18,6 +18,7 @@ from dace.sdfg.narrowing import as_range
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.tasklet_utils import tasklet_assignment
+from dace.sdfg.utils import scalar_like
 from dace.subsets import Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
@@ -76,11 +77,6 @@ class _Match(NamedTuple):
     out_conn: str
     op_str: str
     identity_value: object
-
-
-def single_element(desc: data.Data | None) -> bool:
-    """Whether ``desc`` is a scalar or a one-element array."""
-    return isinstance(desc, data.Scalar) or (isinstance(desc, data.Array) and tuple(desc.shape) == (1,))
 
 
 def names_seen_outside(state: SDFGState, sdfg: SDFG) -> dict[str, None]:
@@ -246,7 +242,7 @@ class LoopToConditionalReduce(ppl.Pass):
         sinks = {
             n.data: n for n in true_state.data_nodes() if true_state.in_degree(n) > 0 and true_state.out_degree(n) == 0
         }
-        acc_candidates = [name for name in sources if name in sinks and single_element(sdfg.arrays.get(name))]
+        acc_candidates = [name for name in sources if name in sinks and scalar_like(sdfg.arrays.get(name))]
         if len(acc_candidates) != 1:
             return None
         acc_name = acc_candidates[0]

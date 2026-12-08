@@ -34,7 +34,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_expr, as_range
 from dace.sdfg.nodes import AccessNode, Node, Tasklet
 from dace.sdfg.state import SDFGState
-from dace.sdfg.utils import data_out_edges
+from dace.sdfg.utils import data_out_edges, scalar_like
 from dace.subsets import Subset
 from dace.symbolic import ONE, equal, has_one_marker
 from dace.transformation import pass_pipeline as ppl
@@ -1527,7 +1527,7 @@ class InsertTileLoadStore(ppl.Pass):
                 desc = sdfg.arrays.get(e.dst.data)
                 if desc is None or not desc.transient:
                     continue
-                if not (isinstance(desc, data.Scalar) or (isinstance(desc, data.Array) and tuple(desc.shape) == (1,))):
+                if not (scalar_like(desc)):
                     continue
                 if e.dst.data not in to_resize:
                     to_resize.append(e.dst.data)

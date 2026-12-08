@@ -30,6 +30,7 @@ from dace.sdfg.state import (
     SDFGState,
     is_written,
 )
+from dace.sdfg.utils import scalar_like
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
@@ -222,7 +223,7 @@ class GuardReadWiring(ast.NodeTransformer):
         if node.id not in self.sdfg.arrays:
             return node
         desc = self.sdfg.arrays[node.id]
-        if not (isinstance(desc, data.Scalar) or (isinstance(desc, data.Array) and tuple(desc.shape) == (1,))):
+        if not (scalar_like(desc)):
             self.refused = True
             return node
         return ast.copy_location(self.connector(node.id, node.id, subsets.Range([(0, 0, 1)])), node)

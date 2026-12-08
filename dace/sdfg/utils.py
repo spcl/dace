@@ -3381,6 +3381,11 @@ def subscript_index_symbols(code: ast.AST | list[ast.AST], containers: Container
     return names
 
 
+def scalar_like(desc: dt.Data | None) -> bool:
+    """Whether ``desc`` is a ``Scalar`` or a one-element ``Array`` of shape ``(1,)``."""
+    return isinstance(desc, dt.Scalar) or (isinstance(desc, dt.Array) and tuple(desc.shape) == (1,))
+
+
 def data_in_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge]:
     """The in-edges of ``node`` that carry data (no empty ordering memlets)."""
     return [e for e in state.in_edges(node) if not e.data.is_empty()]

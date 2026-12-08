@@ -32,6 +32,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, StateSubgraphView
+from dace.sdfg.utils import scalar_like
 from dace.transformation.passes.analysis import loop_analysis, smt_body
 from dace.transformation.passes.analysis.finite_state import StepSlice, step_dataflow
 
@@ -45,10 +46,6 @@ def value_type(arrays: Mapping[str, data.Data], symbols: Mapping[str, Any], name
     if dtype is None or not numpy.issubdtype(dtype.type, numpy.integer):
         return None
     return dtype.bytes * 8, bool(numpy.issubdtype(dtype.type, numpy.signedinteger))
-
-
-def is_scalar(desc: data.Data) -> bool:
-    return isinstance(desc, data.Scalar) or (isinstance(desc, data.Array) and tuple(desc.shape) == (1,))
 
 
 class RegionEncoder:
@@ -88,7 +85,7 @@ class RegionEncoder:
     def is_value(self, name: str) -> bool:
         """Whether ``name`` is an integer symbol or scalar, as opposed to an array or a function."""
         desc = self.arrays.get(name)
-        return value_type(self.arrays, self.symbols, name) is not None and (desc is None or is_scalar(desc))
+        return value_type(self.arrays, self.symbols, name) is not None and (desc is None or scalar_like(desc))
 
     def is_input_index(self, index: str, env: dict[str, Any]) -> bool:
         """Whether an element read at ``index`` is an input: its index names only the loop variable and values
@@ -145,7 +142,7 @@ class RegionEncoder:
         desc = self.arrays.get(name)
         if desc is None or edge.data.is_empty():
             return None
-        if is_scalar(desc):
+        if scalar_like(desc):
             return env[name] if name in env else self.variable(name, name)
         if not self.is_input_index(str(edge.data.subset), env):
             return None
@@ -158,7 +155,7 @@ class RegionEncoder:
         state = self.slices[state]
         for node in sdutil.dfs_topological_sort(state):
             if isinstance(node, nodes.AccessNode):
-                if not is_scalar(self.arrays[node.data]) and state.in_degree(node) > 0:
+                if not scalar_like(self.arrays[node.data]) and state.in_degree(node) > 0:
                     return None
                 for edge in state.in_edges(node):
                     if isinstance(edge.src, nodes.AccessNode):

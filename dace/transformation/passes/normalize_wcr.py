@@ -65,7 +65,7 @@ from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.sdfg.utils import enclosing_loops
+from dace.sdfg.utils import enclosing_loops, scalar_like
 from dace.symbolic import symbol
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
@@ -757,7 +757,7 @@ class NormalizeWCR(ppl.Pass):
     @staticmethod
     def partial_descriptor(inner: data.Data) -> data.Data:
         """A Scope-lifetime transient matching ``inner`` element-wise: a Scalar for one element, else a copy."""
-        if isinstance(inner, data.Scalar) or (isinstance(inner, data.Array) and tuple(inner.shape) == (1,)):
+        if scalar_like(inner):
             return data.Scalar(
                 inner.dtype,
                 transient=True,

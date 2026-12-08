@@ -32,10 +32,11 @@ from dataclasses import dataclass
 
 import sympy
 
-from dace import SDFG, data, dtypes, symbolic
+from dace import SDFG, dtypes, symbolic
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.utils import scalar_like
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 
 
@@ -73,11 +74,6 @@ class Subscript:
 
     array: str
     indices: tuple[str, ...]
-
-
-def is_scalar(desc: data.Data) -> bool:
-    """Whether ``desc`` holds one value."""
-    return isinstance(desc, data.Scalar) or (isinstance(desc, data.Array) and tuple(desc.shape) == (1,))
 
 
 def subscripts(text: str) -> list[Subscript]:
@@ -198,7 +194,7 @@ def step_slice(loop: LoopRegion, symbol: str) -> tuple[frozenset[str], frozenset
         if grown == needed:
             break
         needed = grown
-    if any(name in containers and not is_scalar(containers[name]) for name in needed):
+    if any(name in containers and not scalar_like(containers[name]) for name in needed):
         return None
     return frozenset(needed), frozenset(name for name in reads - defined if name in containers)
 

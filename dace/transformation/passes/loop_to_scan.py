@@ -85,7 +85,7 @@ from dace.sdfg.state import (
 # Re-export the supported associative ops via :class:`ScanOp`; the matcher recognises
 # the same four ops the libnode expansions cover.
 from dace.sdfg.tasklet_utils import tasklet_assignment
-from dace.sdfg.utils import data_in_edges, data_out_edges
+from dace.sdfg.utils import data_in_edges, data_out_edges, scalar_like
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
@@ -2287,7 +2287,7 @@ def _find_scalar_carry_candidates(state: SDFGState, sdfg: SDFG) -> list[str]:
         desc = sdfg.arrays.get(n.data)
         if desc is None or not desc.transient:
             continue
-        is_scalar = isinstance(desc, data.Scalar) or (isinstance(desc, data.Array) and tuple(desc.shape) == (1,))
+        is_scalar = scalar_like(desc)
         if not is_scalar:
             continue
         candidates.add(n.data)
