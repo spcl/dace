@@ -23,7 +23,7 @@ import numpy as np
 import dace
 from dace.libraries.standard.nodes.copy.common import OUTPUT_CONNECTOR_NAME
 from dace.libraries.tileops import TileGather
-from dace.transformation.passes.parallelize import parallelize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
@@ -42,7 +42,7 @@ def broadcast_scalar(a: dace.float64[N]):
 def _vectorized(tag):
     sdfg = broadcast_scalar.to_sdfg(simplify=True)
     sdfg.name = tag
-    parallelize(sdfg, validate=True, validate_all=False)
+    canonicalize(sdfg, validate=True)
     VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), target_isa=ISA.SCALAR)).apply_pass(sdfg, {})
     sdfg.validate()
     return sdfg

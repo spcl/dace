@@ -101,7 +101,7 @@ def test_run_pipeline_reports_how_the_offload_phase_was_checked():
         with contextlib.redirect_stdout(buffer):
             run_pipeline(
                 sdfg,
-                "parallelize",
+                "canon_cpu",
                 Path(dump),
                 tag="probe",
                 numeric_check=lambda _sdfg, phase: checked.append(phase),

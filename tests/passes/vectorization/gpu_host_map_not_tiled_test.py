@@ -8,7 +8,7 @@ import dace
 from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
-from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
 N, NNZ = dace.symbol("N"), dace.symbol("NNZ")
 
@@ -38,7 +38,7 @@ def test_a_host_map_gets_no_device_tile_ops():
     assert len(maps) == 1, [m.map.label for m in maps]
     maps[0].map.schedule = dace.ScheduleType.Sequential
 
-    VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
 
     maps = row_sum_maps(sdfg)
     assert len(maps) == 1, f"the host map was split: {[m.map.label for m in maps]}"

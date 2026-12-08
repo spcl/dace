@@ -16,7 +16,7 @@ import dace
 from dace.config import set_temporary
 from dace.sdfg import nodes
 from dace.transformation.passes.vectorization.config import VectorizeConfig
-from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
 ROWS, COLS = 8, 16
 
@@ -60,7 +60,7 @@ def flux_reread_kernel() -> dace.SDFG:
 
 def test_the_vectorized_kernel_write_still_feeds_the_copy_out():
     sdfg = flux_reread_kernel()
-    VectorizeGPU(VectorizeConfig(widths=(2,), validate=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), validate=True)).apply_pass(sdfg, {})
     copies = [
         (state, n)
         for state in sdfg.states()
@@ -77,7 +77,7 @@ def test_the_vectorized_kernel_write_still_feeds_the_copy_out():
 @pytest.mark.gpu
 def test_the_vectorized_kernel_result_reaches_the_host():
     sdfg = flux_reread_kernel()
-    VectorizeGPU(VectorizeConfig(widths=(2,), validate=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), validate=True)).apply_pass(sdfg, {})
     rng = np.random.default_rng(0)
     lf = rng.random((ROWS + 1, COLS))
     rf = np.zeros((ROWS + 1, COLS))

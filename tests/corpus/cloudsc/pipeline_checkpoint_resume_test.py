@@ -28,7 +28,7 @@ from dace.sdfg.state import SDFGState
 from tests.corpus.cloudsc.pipelines import load_checkpoint, run_pipeline, uniquely_named, variant_phases
 
 #: The phases the ``parallelize`` pipeline checkpoints, in order: read from the pipeline, never restated
-PHASES = tuple(name for name, _ in variant_phases("parallelize"))
+PHASES = tuple(name for name, _ in variant_phases("canon_cpu"))
 
 
 @dace.program
@@ -95,7 +95,7 @@ def drive(base_sdfg, inputs, dump: Path, resume: bool, capture=None):
         assert np.allclose(c, ref_c), phase_name
 
     sdfg = run_pipeline(
-        copy.deepcopy(base_sdfg), "parallelize", dump, tag="resume_probe", numeric_check=numeric_check, resume=resume
+        copy.deepcopy(base_sdfg), "canon_cpu", dump, tag="resume_probe", numeric_check=numeric_check, resume=resume
     )
     return sdfg, executed
 

@@ -17,7 +17,7 @@ legs are the five recipes this branch ships for CloudSC:
   ``finalize_for_target(..., 'gpu')``, RUN ON THE DEVICE.
 * ``vectorize_canonical_cpu`` -- ``VectorizeCPUMultiDim`` on top of the CPU-canonicalized graph,
   run multicore on the host.
-* ``vectorize_canonical_gpu`` -- ``VectorizeGPU`` on top of the ``canonicalize_gpu`` leg's offloaded
+* ``vectorize_canonical_gpu`` -- ``VectorizeGPUMultiDim`` on top of the ``canonicalize_gpu`` leg's offloaded
   graph, RUN ON THE DEVICE.
 
 The two device legs deliberately use the two different offload recipes this branch ships, over the
@@ -59,8 +59,7 @@ from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
-from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
-from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim, VectorizeGPUMultiDim
 from tests.corpus.cloudsc.generate_data_for_cloudsc import (
     CLOUDSC_CONSTANTS,
     IEEE_CPU_ARGS,
@@ -279,7 +278,7 @@ def test_gpu_offload_of_canonical_cpu_is_numerically_correct(reference_bundle, c
 @pytest.mark.gpu
 @pytest.mark.integration
 def test_vectorize_on_canonical_gpu_is_numerically_correct(reference_bundle, canonical_gpu_file):
-    """``VectorizeGPU`` on the offloaded ``canonicalize(target='gpu')`` graph emitted tile ops inside
+    """``VectorizeGPUMultiDim`` on the offloaded ``canonicalize(target='gpu')`` graph emitted tile ops inside
     device kernels, and the result still matches the un-transformed reference."""
     require_gpu()
     inputs, reference_out = reference_bundle
@@ -287,7 +286,7 @@ def test_vectorize_on_canonical_gpu_is_numerically_correct(reference_bundle, can
 
     offload_cloudsc_to_gpu(sdfg)
     with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
-        VectorizeGPU(VectorizeConfig(widths=(GPU_VECTOR_WIDTH,))).apply_pass(sdfg, {})
+        VectorizeGPUMultiDim(VectorizeConfig(widths=(GPU_VECTOR_WIDTH,))).apply_pass(sdfg, {})
     sdfg.validate()
 
     tiles = tile_nodes(sdfg)

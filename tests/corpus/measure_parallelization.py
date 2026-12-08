@@ -64,7 +64,6 @@ from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 from dace.transformation.passes.parallelization_prep import DEFAULT_PEEL_LIMIT
-from dace.transformation.passes.parallelize import parallelize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
@@ -342,7 +341,6 @@ CORPORA: dict[str, tuple[Callable, Callable]] = {
 #:
 #: * ``canon``          -- the production canonicalize recipe.
 #: * ``canon+vec``      -- canonicalize, then the multi-dimensional CPU vectorizer.
-#: * ``parallelize+vec``-- the lighter ``parallelize`` recipe, then the vectorizer.
 #: * ``autoopt``        -- upstream ``auto_optimize`` for CPU: the baseline canonicalize is
 #:                         measured AGAINST, so the two recipes are counted by one metric on
 #:                         one SDFG build.
@@ -350,7 +348,7 @@ CORPORA: dict[str, tuple[Callable, Callable]] = {
 #: The vectorizer runs at a fixed width with the scalar ISA so the measurement
 #: is machine-independent: what is being compared is how much of each corpus
 #: each recipe leaves parallel, not the throughput of a particular target.
-CONFIGS = ("canon", "canon+vec", "parallelize+vec", "autoopt")
+CONFIGS = ("canon", "canon+vec", "autoopt")
 
 
 def _vectorize(sdfg):
@@ -378,9 +376,6 @@ def apply_config(sdfg, config: str, params: dict):
     elif config == "canon+vec":
         canonicalize(sdfg, validate=True, validate_all=False, **params)
         cpu_specialize(sdfg)
-        _vectorize(sdfg)
-    elif config == "parallelize+vec":
-        parallelize(sdfg, validate=True, validate_all=False)
         _vectorize(sdfg)
     elif config == "autoopt":
         # ``expand=False``: expanding library nodes to their fast vendor calls swaps the construct

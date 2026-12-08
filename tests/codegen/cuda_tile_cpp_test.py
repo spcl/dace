@@ -19,7 +19,7 @@ from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import RemainderStrategy
-from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
 pytestmark = [pytest.mark.gpu, pytest.mark.cuda_tile, pytest.mark.tile]
 
@@ -56,7 +56,7 @@ def test_a_vectorized_map_with_a_ragged_tail_is_one_tile_kernel():
     sdfg.apply_transformations_repeated(LoopToMap)
     sdfg.simplify()
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(4,))).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,))).apply_pass(sdfg, {})
     sdfg.name = "cuda_tile_scale_add"
     x, y, z = cupy.arange(1000, dtype=np.float32), cupy.ones(1000, np.float32), cupy.zeros(1000, np.float32)
 
@@ -165,7 +165,7 @@ def test_a_cpp_tasklet_in_a_tile_kernel_is_refused():
     sdfg.apply_transformations_repeated(LoopToMap)
     sdfg.simplify()
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(4,))).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,))).apply_pass(sdfg, {})
     entry, state = next(
         (n, s)
         for n, s in sdfg.all_nodes_recursive()
@@ -196,7 +196,7 @@ def vectorized_gpu_sdfg(program, name: str, tile_programs: bool = False) -> dace
     sdfg.apply_transformations_repeated(LoopToMap)
     sdfg.simplify()
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=tile_programs)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=tile_programs)).apply_pass(sdfg, {})
     sdfg.name = name
     return sdfg
 
@@ -205,7 +205,7 @@ def two_dim_tile_sdfg(program, name: str) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(4, 4), tile_programs=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4, 4), tile_programs=True)).apply_pass(sdfg, {})
     sdfg.name = name
     return sdfg
 
@@ -298,7 +298,7 @@ def test_two_kernels_of_one_file_share_one_prelude_and_floor_their_tile_starts()
     canonicalize(sdfg, target="gpu", validate_all=False)
     offload_to_gpu(sdfg)
     config = VectorizeConfig(widths=(4,), tile_programs=True, remainder_strategy=RemainderStrategy.MASKED_TAIL)
-    VectorizeGPU(config).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(config).apply_pass(sdfg, {})
     sdfg.name = "cuda_tile_snapshot_and_stencil"
     rng = np.random.default_rng(5)
     initial_a, b, c = rng.random(1000), rng.random(1000), rng.random(1000)

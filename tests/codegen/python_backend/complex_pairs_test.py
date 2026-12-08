@@ -14,7 +14,7 @@ from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
 from dace.transformation.passes.vectorization.config import VectorizeConfig
-from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
 N = dace.symbol("N")
 R = dace.symbol("R")
@@ -24,7 +24,7 @@ def triton_program(program: dace.frontend.python.parser.DaceProgram) -> dace.SDF
     sdfg = program.to_sdfg(simplify=True)
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg, tile_programs=True)
-    VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
     return sdfg
 
 
@@ -199,7 +199,7 @@ def test_a_complex_buffer_of_one_element_splits_into_a_value_per_part():
     a, b = random_complex((n,), np.complex128, 10), cupy.zeros(n, np.complex128)
 
     sdfg = element_buffer_program()
-    VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
     assert not any("element" in nested.arrays for nested in sdfg.all_sdfgs_recursive())
     run_triton(sdfg, a=cupy.asarray(a), b=b, N=n)
 
@@ -258,7 +258,7 @@ def test_library_calls_on_complex_data_run_as_array_calls_over_the_pairs(tiled: 
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg, tile_programs=True)
     if tiled:
-        VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+        VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
     assert not any(desc.dtype.is_complex() for desc in sdfg.arrays.values())
     run_triton(sdfg, a=cupy.asarray(a), out=out, total=total, N=n)
 

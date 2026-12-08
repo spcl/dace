@@ -29,7 +29,7 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
-from dace.transformation.passes.parallelize import parallelize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.branch_normalization import BranchNormalization
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
@@ -70,10 +70,10 @@ def reference(a, b, c, d, e):
 
 
 def branch_lowered(tag):
-    """SDFG after the vectorizer's branch-lowering front only (no tiling)."""
+    """The frontend SDFG after the vectorizer's branch-lowering front only (no tiling): canonicalization would
+    lower the two-arm branch first, so the front runs on the branch as the frontend builds it."""
     sdfg = both_arms_nested.to_sdfg(simplify=True)
     sdfg.name = tag
-    parallelize(sdfg, validate=True, validate_all=False)
     for cleaner in (SameWriteSetIfElseToITECFG(), BranchNormalization()):
         cleaner.apply_pass(sdfg, {})
     return sdfg
@@ -109,7 +109,7 @@ def test_value_preserving():
 
     sdfg = both_arms_nested.to_sdfg(simplify=True)
     sdfg.name = "branch_guard_value"
-    parallelize(sdfg, validate=True, validate_all=False)
+    canonicalize(sdfg, validate=True)
     VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), target_isa=ISA.SCALAR)).apply_pass(sdfg, {})
     sdfg.validate()
 

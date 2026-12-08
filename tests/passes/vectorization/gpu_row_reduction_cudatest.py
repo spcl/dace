@@ -15,7 +15,7 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
-from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
 L, M = dace.symbol("L"), dace.symbol("M")
 
@@ -33,7 +33,7 @@ def vectorized_row_sums() -> dace.SDFG:
     sdfg = row_sums.to_sdfg(simplify=True)
     canonicalize(sdfg, validate=True, target="gpu")
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(2,))).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,))).apply_pass(sdfg, {})
     sdfg.validate()
     return sdfg
 

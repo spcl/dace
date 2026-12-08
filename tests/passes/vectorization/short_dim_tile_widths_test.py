@@ -96,11 +96,11 @@ def test_a_one_row_gpu_map_runs_one_wide_row_tiles_in_triton():
     import cupy
 
     from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
-    from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+    from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
     sdfg = scale_rows_sdfg("one_row_triton", "1")
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(16, 16), tile_programs=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(16, 16), tile_programs=True)).apply_pass(sdfg, {})
     a = np.random.default_rng(3).random((1, 13))
     b = cupy.zeros((1, 13))
 

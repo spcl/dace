@@ -40,7 +40,7 @@ from dace.transformation.dataflow import MapFusion
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
-from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
 N = dace.symbol("N")
 tsteps = dace.symbol("tsteps")
@@ -141,7 +141,9 @@ def _vectorized(prog, name=None, assume_even=False, fuse=False, tile_group=TileG
         sdfg.apply_transformations_repeated([MapFusion])
         sdfg.simplify()
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(2,), assume_even=assume_even, tile_group=tile_group)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), assume_even=assume_even, tile_group=tile_group)).apply_pass(
+        sdfg, {}
+    )
     if name:
         sdfg.name = name
     return sdfg

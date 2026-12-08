@@ -42,8 +42,7 @@ from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import RemainderStrategy
-from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
-from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeMultiDim
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim, VectorizeMultiDim
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -148,7 +147,7 @@ def test_assume_even_opts_out_of_branched_tail():
     :func:`test_default_gpu_k1_is_branched_tail`.)"""
     from dace.transformation.passes.vectorization.fuse_branched_tail_remainder import FuseBranchedTailRemainder
 
-    even = VectorizeGPU(VectorizeConfig(widths=(2,), assume_even=True))
+    even = VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), assume_even=True))
     assert not any(isinstance(p, FuseBranchedTailRemainder) for p in even.passes), (
         "assume_even pipeline must NOT contain the branched-tail fuse pass"
     )
@@ -165,7 +164,7 @@ def test_default_gpu_k1_is_branched_tail():
     :func:`test_default_gpu_k1_peels_a_masked_tail` pins WHICH branched strategy."""
     from dace.transformation.passes.vectorization.fuse_branched_tail_remainder import FuseBranchedTailRemainder
 
-    default = VectorizeGPU(VectorizeConfig(widths=(2,)))
+    default = VectorizeGPUMultiDim(VectorizeConfig(widths=(2,)))
     assert any(isinstance(p, FuseBranchedTailRemainder) for p in default.passes), (
         "GPU K=1 default must be branched (fuse pass present)"
     )
@@ -179,14 +178,14 @@ def test_default_gpu_k1_peels_a_masked_tail():
     from dace.transformation.passes.vectorization.fuse_branched_tail_remainder import FuseBranchedTailRemainder
     from dace.transformation.passes.vectorization.split_map_for_tile_remainder import SplitMapForTileRemainder
 
-    default = VectorizeGPU(VectorizeConfig(widths=(2,)))
+    default = VectorizeGPUMultiDim(VectorizeConfig(widths=(2,)))
     assert [p.tail_mode for p in default.passes if isinstance(p, SplitMapForTileRemainder)] == ["masked_branch"], (
         "GPU K=1 default must peel a MASKED tail (tail_mode='masked_branch')"
     )
     assert any(isinstance(p, FuseBranchedTailRemainder) for p in default.passes)
 
     # The explicit opt-in to the scalar-tail variant still peels a scalar tail.
-    scalar = VectorizeGPU(VectorizeConfig(widths=(2,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL))
+    scalar = VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL))
     assert [p.tail_mode for p in scalar.passes if isinstance(p, SplitMapForTileRemainder)] == ["scalar"]
 
 
@@ -197,7 +196,7 @@ def test_default_gpu_fuses_a_masked_tile_remainder():
     from dace.libraries.tileops import TileMaskGen
 
     sdfg = _prep(_stencil16_2d)
-    VectorizeGPU(VectorizeConfig(widths=(2,))).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,))).apply_pass(sdfg, {})
     sdfg.validate()
     assert len(_top_maps(sdfg)) == 1, "the default must fuse to a single map"
     conds = _conditionals(sdfg)
@@ -225,7 +224,7 @@ def test_fusion_reads_each_boundary_descriptor_from_the_array_its_edge_carries()
     from dace.transformation.passes.vectorization.fuse_branched_tail_remainder import FuseBranchedTailRemainder
 
     sdfg = _prep(_add16)
-    unfused = VectorizeGPU(VectorizeConfig(widths=(2,)))
+    unfused = VectorizeGPUMultiDim(VectorizeConfig(widths=(2,)))
     assert isinstance(unfused.passes[-1], FuseBranchedTailRemainder)
     unfused.passes = unfused.passes[:-1]
     unfused.apply_pass(sdfg, {})
@@ -244,7 +243,7 @@ def test_default_gpu_emits_widened_load_and_no_scalar_tail():
     from dace.transformation.passes.vectorization.split_map_for_tile_remainder import SCALAR_TAIL_MARKER
 
     sdfg = _prep(_stencil16_2d)
-    VectorizeGPU(VectorizeConfig(widths=(2,))).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,))).apply_pass(sdfg, {})
     sdfg.expand_library_nodes()
     cu = "\n".join(c.clean_code for c in sdfg.generate_code() if c.title == "CUDA")
     assert cu.count("__global__ void") == 1, "the default must emit exactly ONE kernel"
@@ -261,11 +260,11 @@ def test_branched_tail_provably_nondivisible_does_not_raise():
     the fused path under ``branched_tail`` (the GPU K=1 default) -- one fused map over the ORIGINAL
     [1:1023) range."""
     with pytest.raises(ValueError, match="provably not a multiple of tile width 8"):
-        VectorizeGPU(VectorizeConfig(widths=(8,), assume_even=True)).apply_pass(_prep(_add16_literal), {})
+        VectorizeGPUMultiDim(VectorizeConfig(widths=(8,), assume_even=True)).apply_pass(_prep(_add16_literal), {})
 
     sdfg = _prep(_add16_literal)
     # One thread's tile, so the map strides by W; a block tile strides by the block's W * threads.
-    VectorizeGPU(
+    VectorizeGPUMultiDim(
         VectorizeConfig(widths=(8,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL, tile_group=TileGroup.THREAD)
     ).apply_pass(sdfg, {})
     sdfg.validate()
@@ -282,7 +281,9 @@ def test_branched_tail_structure_if_vector_else_scalar():
     tile ops (masked copies and TileBinop) and NO scalar tasklet; the ``else`` branch holds a
     Sequential loop with the scalar tasklet."""
     sdfg = _prep(_add16)
-    VectorizeGPU(VectorizeConfig(widths=(8,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(8,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)).apply_pass(
+        sdfg, {}
+    )
     sdfg.validate()
     assert len(_top_maps(sdfg)) == 1
     conds = _conditionals(sdfg)
@@ -361,7 +362,9 @@ def test_branched_tail_emits_single_kernel():
     """The emitted device (``.cu``) TU contains exactly ONE ``__global__`` kernel for the fused
     region -- the two-kernel remainder is folded into one -- with a split-residue-free bound."""
     sdfg = _prep(_add16)
-    VectorizeGPU(VectorizeConfig(widths=(8,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(8,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)).apply_pass(
+        sdfg, {}
+    )
     sdfg.expand_library_nodes()
     cu = "\n".join(c.clean_code for c in sdfg.generate_code() if c.title == "CUDA")
     assert cu.count("__global__ void") == 1, "branched_tail must emit exactly ONE kernel for the tiled region"
@@ -390,7 +393,9 @@ def test_branched_tail_where_literal_arm_typed_not_bare_double():
     explicit fp16 dtype assertions below.
     """
     sdfg = _prep(_where16)
-    VectorizeGPU(VectorizeConfig(widths=(2,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)).apply_pass(
+        sdfg, {}
+    )
 
     ites = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, TileITE)]
     assert len(ites) == 1, f"expected exactly one TileITE for the tiled interior; got {len(ites)}"
@@ -437,9 +442,9 @@ def test_branched_tail_elementwise_bitexact(width):
 
         sdfg = _prep(_add16)
         sdfg.name = f"bt_add16_w{width}"
-        VectorizeGPU(VectorizeConfig(widths=(width,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)).apply_pass(
-            sdfg, {}
-        )
+        VectorizeGPUMultiDim(
+            VectorizeConfig(widths=(width,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)
+        ).apply_pass(sdfg, {})
         sdfg.expand_library_nodes()
         cu = "\n".join(c.clean_code for c in sdfg.generate_code() if c.title == "CUDA")
         assert cu.count("__global__ void") == 1
@@ -471,9 +476,9 @@ def test_branched_tail_neighbor_stencil_bitexact(width):
 
         sdfg = _prep(_neighbor16)
         sdfg.name = f"bt_neighbor16_w{width}"
-        VectorizeGPU(VectorizeConfig(widths=(width,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)).apply_pass(
-            sdfg, {}
-        )
+        VectorizeGPUMultiDim(
+            VectorizeConfig(widths=(width,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)
+        ).apply_pass(sdfg, {})
         sdfg.expand_library_nodes()
         cu = "\n".join(c.clean_code for c in sdfg.generate_code() if c.title == "CUDA")
         assert cu.count("__global__ void") == 1
@@ -505,9 +510,9 @@ def test_branched_tail_outer_param_bitexact(width):
 
         sdfg = _prep(_add16_2d)
         sdfg.name = f"bt_add16_2d_w{width}"
-        VectorizeGPU(VectorizeConfig(widths=(width,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)).apply_pass(
-            sdfg, {}
-        )
+        VectorizeGPUMultiDim(
+            VectorizeConfig(widths=(width,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)
+        ).apply_pass(sdfg, {})
         # Pin the fused shape: un-fused, this kernel would still be numerically right, so a bare
         # value check would pass without ever exercising the merge.
         assert len(_top_maps(sdfg)) == 1, "the prefix-param pair must fuse to a single map"
@@ -545,7 +550,7 @@ def test_default_masked_tail_stencil_bitexact(width):
 
         sdfg = _prep(_stencil16_2d_odd)
         sdfg.name = f"bmt_stencil16_w{width}"
-        VectorizeGPU(VectorizeConfig(widths=(width,))).apply_pass(sdfg, {})
+        VectorizeGPUMultiDim(VectorizeConfig(widths=(width,))).apply_pass(sdfg, {})
         assert len(_top_maps(sdfg)) == 1, "the default must fuse to a single map"
         assert len(_conditionals(sdfg)) == 1, "the fused body must be one if(full-tile)/else(masked)"
         sdfg.expand_library_nodes()
@@ -583,9 +588,9 @@ def test_branched_tail_where_literal_arm_bitexact():
 
         sdfg = _prep(_where16)
         sdfg.name = "bt_where16"
-        VectorizeGPU(VectorizeConfig(widths=(2,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)).apply_pass(
-            sdfg, {}
-        )
+        VectorizeGPUMultiDim(
+            VectorizeConfig(widths=(2,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)
+        ).apply_pass(sdfg, {})
         sdfg.expand_library_nodes()
         shutil.rmtree(os.path.join(".dacecache", sdfg.name), ignore_errors=True)
         csr = sdfg.compile()

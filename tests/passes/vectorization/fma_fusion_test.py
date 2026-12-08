@@ -28,7 +28,7 @@ from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA
 from dace.transformation.passes.vectorization.fuse_multiply_add import FuseMultiplyAdd
 from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import VectorizeCPUMultiDim
-from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 from tests.gpu_device_compile import PACKED_HALF_FMA, device_compile
 
 N = dace.symbol("N")
@@ -180,7 +180,7 @@ def test_gpu_fma_runs_fp16():
     sdfg.apply_transformations_repeated(LoopToMap)
     sdfg.simplify()
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(8,), fuse_multiply_add=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(8,), fuse_multiply_add=True)).apply_pass(sdfg, {})
     assert _count(sdfg, TileFMA) >= 1
     sdfg.name = "fma_gpu_run_f16"
     n = 64

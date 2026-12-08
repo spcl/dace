@@ -1,16 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""CloudSC e2e pipeline driver: parallelize / canon_cpu / canon_gpu, phase-checkpointed.
+"""CloudSC e2e pipeline driver: canon_cpu / canon_gpu, phase-checkpointed.
 
-``parallelize`` is the default pipeline (``ParallelizePipeline``): specialize -> ShortLoopUnroll ->
-UniqueLoopIterators -> PrivatizeScalars -> simplify -> ParallelizeLoops ->
-2x(StateFusionExtended -> FuseMaps). The canon variants run the full
-canonicalization recipe instead, with peeling and anti-dependence breaking on (their defaults).
+Both variants run the full canonicalization recipe, with peeling and anti-dependence breaking on (their defaults).
 ``canon_gpu`` runs every GPU knob but does not offload; the cutoff is structural (``offload_to_gpu``
 absent from ``build_stages``), so the graph stays CPU-runnable and the numeric check compiles it for
 the host.
 
 GPU offload is a separate OPT-IN phase (``offload=True``), appended after the variant's own phases for
-EVERY variant (see :data:`OFFLOAD_VARIANTS`) -- including ``canon_cpu``, so that all three offloaded
+EVERY variant (see :data:`OFFLOAD_VARIANTS`) -- including ``canon_cpu``, so that both offloaded
 recipes can be benchmarked against each other and the fastest kept. Its check depends on the host:
 where a GPU is actually usable (:func:`gpu_is_runnable`) the offloaded graph is RUN ON THE DEVICE and
 ``numeric_check`` compares it to the same reference as every other phase; where there is no GPU it
@@ -18,10 +15,7 @@ falls back to ``validate()`` + CUDA code generation. The printed line names whic
 so a structural-only run can never be read as a numeric one. Every earlier phase is unaffected.
 
 The recipe is grouped into PHASES (consecutive stages sharing a stage label -- so canon's
-``loop_to_x`` Loop2X lifts and its ``parallelize`` Loop2Map each form one phase; the parallelize
-variant is classified into ``unroll`` / ``unique_iterators`` / ``simplify`` / ``parallelize`` /
-``fuse`` by
-:data:`_PARALLELIZE_PHASE`). At each phase boundary
+``loop_to_x`` Loop2X lifts and its ``parallelize`` Loop2Map each form one phase). At each phase boundary
 ``run_pipeline`` validates, runs ``numeric_check`` against the un-transformed reference, and saves a
 ``.sdfgz`` checkpoint. A checkpoint on disk therefore means "this phase passed"; a re-run loads the
 furthest good checkpoint and resumes past it (the multi-minute ``simplify`` / build is not repeated).
@@ -49,16 +43,12 @@ from dace.codegen.common import get_gpu_backend
 from dace.config import set_temporary
 from dace.sdfg import nodes
 from dace.sdfg.utils import specialize_symbols
-from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.canonicalize.pipeline import build_stages
-from dace.transformation.passes.parallelization_prep import DEFAULT_UNROLL_LIMIT
-from dace.transformation.passes.parallelize import ParallelizePipeline
-from dace.transformation.passes.pattern_matching import PatternMatchAndApply
 
 Stage = tuple[str, Callable[[dace.SDFG], None]]
 Phase = tuple[str, list[Stage]]
 
-VARIANTS: tuple[str, ...] = ("parallelize", "canon_cpu", "canon_gpu")
+VARIANTS: tuple[str, ...] = ("canon_cpu", "canon_gpu")
 
 #: Numeric-check regimes; parameters resolved lazily by :func:`_regime_params`.
 _REGIME_NAMES: tuple[str, ...] = ("ieee", "o3")
@@ -313,76 +303,6 @@ def omp_parallel_for_count(sdfg: dace.SDFG) -> int:
     return sum(obj.code.count("#pragma omp parallel for") for obj in generate_code(sdfg) if obj.language == "cpp")
 
 
-def _stage_pass_names(unit) -> set:
-    """The transformation type names a pass runs -- unwrapping the two composites so a
-    ``PatternMatchAndApplyRepeated([LoopToMap()])`` reads as LoopToMap and a ``Pipeline([...])`` as
-    its members, not as the wrapper. Avoids getattr: both always set the attribute read here."""
-    if isinstance(unit, PatternMatchAndApply):
-        return {type(t).__name__ for t in unit.transformations}
-    # ``type is`` and not isinstance: SimplifyPass IS a Pipeline subclass, and unwrapping it would
-    # report its two dozen members instead of the one stage the recipe named.
-    if type(unit) is Pipeline:
-        return {type(sub).__name__ for sub in unit.passes}
-    return {type(unit).__name__}
-
-
-#: Parallelize-pipeline pass -> phase label. One entry per stage the pipeline runs; a pass reaching
-#: :func:`_parallelize_phase_of` unlisted here trips its assert rather than landing in a catch-all,
-#: so a stage added upstream cannot silently be filed on the wrong side of the
-#: :data:`_REASSOC_PHASES` tolerance boundary. ``FindSingleUseData`` is FuseMaps's declared
-#: dependency and rides along inside its Pipeline.
-_PARALLELIZE_PHASE: dict[str, str] = {
-    "ShortLoopUnroll": "unroll",
-    # Runs immediately after the unroll and repairs it (one name carrying N values), so it
-    # belongs to that phase rather than opening one of its own. A pure renaming: bit-exact
-    # side of the tolerance boundary.
-    "SymbolSSA": "unroll",
-    "UniqueLoopIterators": "unique_iterators",
-    "SimplifyPass": "simplify",
-    "PrivatizeScalars": "privatize",
-    "ParallelizeLoops": "parallelize",
-    # Close the new map bodies' induction variables and settle the CFG: value-preserving parallelize tail.
-    "IvSubstitutionFissionFixpoint": "parallelize",
-    "StructuralCleanup": "parallelize",
-    "FuseStates": "fuse",
-    "FuseMaps": "fuse",
-    "FuseLoops": "fuse",
-    "MergeGuards": "fuse",
-    "FindSingleUseData": "fuse",
-}
-
-
-def _parallelize_phase_of(names: set) -> str:
-    """Classify a parallelize-pipeline pass into a phase label."""
-    unknown = names - set(_PARALLELIZE_PHASE)
-    assert not unknown, f"parallelize stage {sorted(unknown)} is unclassified -- add it to _PARALLELIZE_PHASE"
-    phases = {_PARALLELIZE_PHASE[n] for n in names}
-    assert len(phases) == 1, f"parallelize stage {sorted(names)} spans phases {sorted(phases)}"
-    return phases.pop()
-
-
-def _parallelize_phases() -> list[Phase]:
-    """The parallelize pipeline (single source of truth: ``ParallelizePipeline._stages()``) grouped
-    into ``unroll`` / ``unique_iterators`` / ``simplify`` / ``parallelize`` / ``fuse`` phases, so the
-    numeric check runs at each of those boundaries."""
-    stages = ParallelizePipeline(unroll_limit=DEFAULT_UNROLL_LIMIT)._stages()
-    flat: list[tuple[str, Stage]] = []
-    for unit in stages:
-        names = _stage_pass_names(unit)
-        phase = _parallelize_phase_of(names)
-        label = next(iter(names)) if len(names) == 1 else "+".join(sorted(names))
-        # Carry the phase label as the group key; keep the transform name for per-stage reporting.
-        flat.append((phase, (label, lambda sdfg, u=unit: u.apply_pass(sdfg, {}))))
-    # Group by the phase key (first element), preserving the (label, fn) stage tuples.
-    phases: list[Phase] = []
-    for phase, stage in flat:
-        if phases and phases[-1][0] == phase:
-            phases[-1][1].append(stage)
-        else:
-            phases.append((phase, [stage]))
-    return phases
-
-
 #: The four canon super-phases, in pipeline order: the recipe's phases (normalize statements, lift semantics,
 #: derive parallelism, recompose), under the names the tolerance boundary reads.
 _CANON_ORDER: tuple[str, ...] = ("normalize", "loop_to_x", "parallelize", "finalize")
@@ -430,18 +350,13 @@ def variant_phases(
 ) -> list[Phase]:
     """The full ordered phase list for ``variant``.
 
-    ``parallelize`` starts at the specialization alone and then runs its own phases (unroll /
-    simplify / parallelize / fuse) -- it unrolls BEFORE it simplifies, so :func:`pretreat_stages`,
-    which simplifies first, would defeat it. The canon variants take that pretreat as part of their
-    ``start`` phase, then their four coarse phases.
+    Each variant takes the specialization and :func:`pretreat_stages` as its ``start`` phase, then the four
+    coarse phases.
 
     ``offload`` appends the terminal :data:`OFFLOAD_PHASE` for the :data:`OFFLOAD_VARIANTS`; every
     earlier phase is byte-identical to the ``offload=False`` plan."""
-    if variant == "parallelize":
-        phases: list[Phase] = [("start", specialize_stage(constants))]
-        phases += _parallelize_phases()
-    elif variant == "canon_cpu":
-        phases = [("start", specialize_stage(constants) + pretreat_stages())]
+    if variant == "canon_cpu":
+        phases: list[Phase] = [("start", specialize_stage(constants) + pretreat_stages())]
         phases += _canon_coarse_phases("cpu", assume_parallel_guards)
     elif variant == "canon_gpu":
         phases = [("start", specialize_stage(constants) + pretreat_stages())]
@@ -697,7 +612,7 @@ def _main() -> int:
     from tests.corpus.cloudsc.generate_data_for_cloudsc import SPECIES_CONSTANTS, build_cloudsc_sdfg
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--variant", choices=VARIANTS, default="parallelize", help="canon_* are heavy (many phases)")
+    ap.add_argument("--variant", choices=VARIANTS, default="canon_cpu", help="each variant runs many phases")
     ap.add_argument("--numeric", action="store_true", help="wire per-phase numeric check vs the un-transformed ref")
     ap.add_argument("--regime", choices=list(_REGIME_NAMES), default="ieee", help="numeric-check build regime")
     ap.add_argument("--no-resume", dest="resume", action="store_false", help="ignore saved checkpoints")

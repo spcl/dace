@@ -15,7 +15,6 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.transformation.passes.canonicalize.pipeline import IvSubstitutionFissionFixpoint, StructuralCleanup
-from dace.transformation.passes.parallelize import ParallelizePipeline
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, BranchMode, RemainderStrategy
 from dace.transformation.passes.vectorization.vectorize_multi_dim import (
@@ -69,17 +68,8 @@ def _stage_names(stages) -> list:
     return names
 
 
-def test_parallelize_closes_induction_variables_for_the_vectorizer():
-    """The vectorizer no longer substitutes induction variables itself, so each recipe it accepts as
-    input must. While an IV is live every statement in the body reads the same counter, so the body
-    is one dependence component: the statement fission the tile emitter needs is illegal."""
-    names = _stage_names(ParallelizePipeline()._stages())
-    assert "InductionVariableSubstitution" in names
-    assert names.index("InductionVariableSubstitution") > names.index("ParallelizeLoops")
-
-
 def test_the_vectorizer_reruns_no_recipe_pass():
-    """Canonicalize (or ParallelizePipeline) runs first, so the vectorizer re-derives nothing: no
+    """Canonicalize runs first, so the vectorizer re-derives nothing: no
     loop parallelization, no IV substitution, no structural cleanup, no unrolling. A re-run pays for
     the recipe twice (on CloudSC the entry prep alone was 12% of the pass), and ``ShortLoopUnroll``
     would additionally delete the very map the tiler was called to widen."""

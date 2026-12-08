@@ -26,7 +26,7 @@ from dace.transformation.passes.vectorization import widen_accesses
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import RemainderStrategy
 from dace.transformation.passes.vectorization.utils.tasklets import LANE_ID_MATERIALISER_PREFIX
-from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
 pytestmark = [
     pytest.mark.gpu,
@@ -128,7 +128,7 @@ def test_a_vectorized_map_with_a_ragged_tail_runs_as_one_masked_kernel(dialect: 
     sdfg.apply_transformations_repeated(LoopToMap)
     sdfg.simplify()
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(4,))).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,))).apply_pass(sdfg, {})
     x, y, z = (cupy.arange(1000, dtype=np.float32), cupy.ones(1000, np.float32), cupy.zeros(1000, np.float32))
 
     with tile_backend(dialect):
@@ -302,7 +302,7 @@ def test_a_row_gather_over_a_two_dim_tile_reads_every_indexed_row(dialect: str):
 
     sdfg = rows_gathered.to_sdfg(simplify=True)
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(4, 4), tile_programs=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4, 4), tile_programs=True)).apply_pass(sdfg, {})
     rng = np.random.default_rng(9)
     permutation, x, y = rng.permutation(8), rng.random((8, 12)), cupy.zeros((8, 12))
 
@@ -323,7 +323,7 @@ def vectorized_gpu_sdfg(program, tile_programs: bool = False) -> dace.SDFG:
     sdfg.apply_transformations_repeated(LoopToMap)
     sdfg.simplify()
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=tile_programs)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=tile_programs)).apply_pass(sdfg, {})
     return sdfg
 
 
@@ -771,7 +771,7 @@ def test_a_scalar_index_argument_reaches_a_tile_kernel_as_a_symbol(dialect: str)
     sdfg = offset_gathered_sum.to_sdfg(simplify=True)
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
     rng = np.random.default_rng(5)
     a, aa, permutation = rng.random(600), rng.random((600, 600)), rng.permutation(600).astype(np.int32)
     out = cupy.zeros(1)
@@ -795,7 +795,7 @@ def canonical_tile_sdfg(program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
     return sdfg
 
 
@@ -1222,7 +1222,7 @@ def test_a_scatter_combined_by_a_max_leaves_the_map_untiled():
         if isinstance(edge.data, dace.Memlet) and edge.data.wcr is not None:
             edge.data.wcr = "lambda x, y: max(x, y)"
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
 
     assert not any(isinstance(node, TileOp) for node, parent in sdfg.all_nodes_recursive())
 
@@ -1418,7 +1418,7 @@ def two_dim_tile_sdfg(program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(4, 4), tile_programs=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4, 4), tile_programs=True)).apply_pass(sdfg, {})
     return sdfg
 
 
@@ -1521,7 +1521,7 @@ def test_a_two_dim_tile_without_masked_remainder_still_rejects_a_non_divisible_e
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
     config = VectorizeConfig(widths=(4, 4), tile_programs=True, assume_even=assume_even, remainder_strategy=remainder)
-    VectorizeGPU(config).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(config).apply_pass(sdfg, {})
     a = cupy.zeros((601, 601))
     with tile_backend("triton"):
         compiled = sdfg.compile()
@@ -1545,7 +1545,7 @@ def segment_sums_sdfg(tile_programs: bool) -> dace.SDFG:
     sdfg = segment_sums.to_sdfg(simplify=True)
     canonicalize(sdfg, target="gpu", nonnegative_symbols=["S", "E"])
     offload_to_gpu(sdfg, tile_programs=tile_programs)
-    VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=tile_programs)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=tile_programs)).apply_pass(sdfg, {})
     return sdfg
 
 

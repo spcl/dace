@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``VectorizeGPU`` — CUDA half2 (FP16x2) vectorization entry.
+"""``VectorizeGPUMultiDim`` — CUDA half2 (FP16x2) vectorization entry.
 
 The lowering-selection + header contract is covered by
 ``passes/test_cuda_tile_lowering.py``; here we drive the full pipeline on a few
@@ -27,7 +27,7 @@ from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import ISA, RemainderStrategy
 from dace.transformation.passes.vectorization.vectorize_cpu_multi_dim import TILE_NODE_TYPES
-from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -116,7 +116,7 @@ def where_bf16(x: dace.bfloat16[N], y: dace.bfloat16[N]):
 def _prep(prog):
     """@dace.program -> simplify + LoopToMap + simplify, THEN GPU-offload (the caller-side recipe).
 
-    ``VectorizeGPU`` assumes an already-offloaded SDFG -- it does NOT offload / schedule itself --
+    ``VectorizeGPUMultiDim`` assumes an already-offloaded SDFG -- it does NOT offload / schedule itself --
     so the test mirrors the production canonicalize-GPU path (``finalize_for_target(sdfg, 'gpu')``
     -> :func:`offload_to_gpu`) that moves the SDFG onto the device (``GPU_Device`` maps, ``GPU_Global``
     storage, block sizes) BEFORE the vectorizer runs.
@@ -137,7 +137,7 @@ def test_assume_even_single_strided_gpu_map_no_mask():
     lanes for each of the 128 threads of four warps -- with no remainder split and no ``TileMaskGen`` (so no
     mismatched thread-block sizes on GPU). ``assume_even`` is opt-in: the GPU K=1 default is ``branched_masked_tail``."""
     sdfg = _prep(_add16)
-    VectorizeGPU(VectorizeConfig(widths=(2,), assume_even=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), assume_even=True)).apply_pass(sdfg, {})
     maps = _inner_maps(sdfg)
     assert len(maps) == 1, f"assume_even must not split the map; got {len(maps)} maps"
     m = maps[0]
@@ -157,7 +157,7 @@ def test_a_block_tile_bounds_its_lanes_only_where_nothing_else_keeps_it_inside_i
     lanes. A masked tail needs no bounds: its full-tile branch is guarded and its remainder is masked."""
     sdfg = _prep(_add16)
 
-    VectorizeGPU(VectorizeConfig(widths=(2,), assume_even=assume_even)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), assume_even=assume_even)).apply_pass(sdfg, {})
 
     tiles = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, TILE_NODE_TYPES)]
     assert tiles and all(bool(n.lane_bounds) is bounded for n in tiles)
@@ -170,7 +170,7 @@ def test_deferred_tile_nodes_are_cuda_stamped(group: TileGroup, implementation: 
     ``CUDA`` ISA, ready for a later ``expand_library_nodes()`` (or ``compile()``). A block tile lowers ``block``,
     each thread running the half2 call on its two lanes; a thread tile is one thread's ``cuda`` call."""
     sdfg = _prep(_add16)
-    VectorizeGPU(VectorizeConfig(widths=(2,), tile_group=group)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), tile_group=group)).apply_pass(sdfg, {})
     tiles = [n for n, node_state in sdfg.all_nodes_recursive() if isinstance(n, TILE_NODE_TYPES)]
     assert tiles, "expected tile lib nodes to remain (deferred expansion)"
     for n in tiles:
@@ -184,7 +184,7 @@ def test_scalar_cast_constant_broadcasts():
     scalar cast feeding a binop -- vectorizes to one ``TileBinop`` per branch arm (the
     scalar is cast to the tile precision and broadcast into the tile), and compiles."""
     sdfg = _prep(_scale_const16)
-    VectorizeGPU(VectorizeConfig(widths=(2,))).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,))).apply_pass(sdfg, {})
     binops = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, TileBinop)]
     # ONE per branch arm: the K=1 remainder default is ``branched_masked_tail`` (640c9e8d9), whose
     # else-arm is a MASKED tile body rather than a scalar lane loop, so the multiply is a tile op in
@@ -204,7 +204,9 @@ def test_a_narrow_float_outside_numpy_s_hierarchy_still_vectorizes():
     including the ``-> bool`` a comparison's result IS. ``np.where(x > 0, ...)`` on a bfloat16
     array therefore died in validation, on the same path fp16 takes without complaint."""
     sdfg = _prep(where_bf16)
-    VectorizeGPU(VectorizeConfig(widths=(2,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)).apply_pass(
+        sdfg, {}
+    )
     assert [n for n, node_state in sdfg.all_nodes_recursive() if isinstance(n, TILE_NODE_TYPES)], (
         "the bfloat16 comparison did not reach the tile path at all"
     )
@@ -221,7 +223,7 @@ def test_gpu_half2_emits_tile_ops_in_device_tu():
     ``dace::float16`` tiles of width 2, and pulls in the cuda.h header (the
     ``'cuda'`` env key), so the half2 intrinsics are in scope on device."""
     sdfg = _prep(_add16)
-    VectorizeGPU(VectorizeConfig(widths=(2,))).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,))).apply_pass(sdfg, {})
     sdfg.expand_library_nodes()  # default defers expansion; lower for codegen
     cu = "\n".join(c.clean_code for c in sdfg.generate_code() if c.title == "CUDA")
     assert "dace/tile_ops/cuda.h" in cu, "cuda.h not included in the device TU"
@@ -235,7 +237,7 @@ def test_gpu_half2_compiles(name, prog):
     """The half2 GPU vectorization of an elementwise / stencil fp16 kernel
     compiles end-to-end with the backend's compiler (deferred expand -> compile)."""
     sdfg = _prep(prog)
-    VectorizeGPU(VectorizeConfig(widths=(2,))).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,))).apply_pass(sdfg, {})
     sdfg.expand_library_nodes()
     shutil.rmtree(os.path.join(".dacecache", sdfg.name), ignore_errors=True)
     sdfg.compile()  # raises CompilationError on failure
@@ -249,7 +251,7 @@ def test_the_device_file_defines_each_index_helper_once():
     import re
 
     sdfg = _prep(_vsum16)
-    VectorizeGPU(VectorizeConfig(widths=(2,), assume_even=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), assume_even=True)).apply_pass(sdfg, {})
     sdfg.expand_library_nodes()
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
         device = [obj.clean_code for obj in sdfg.generate_code() if "cuda" in obj.target.target_name]
@@ -271,7 +273,7 @@ def test_gpu_reduction_uses_gpu_expansion():
     from dace.sdfg.nodes import MapExit
 
     sdfg = _prep(_vsum16)
-    VectorizeGPU(VectorizeConfig(widths=(2,), assume_even=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), assume_even=True)).apply_pass(sdfg, {})
     # The reduction stays a map-exit WCR (an in-edge to a MapExit carrying a CR).
     wcr_exits = [
         (st, n)
@@ -306,7 +308,7 @@ def test_a_scatter_add_tile_adds_its_lanes_atomically():
 
     sdfg = _histogram.to_sdfg(simplify=True)
     offload_to_gpu(sdfg)
-    VectorizeGPU(VectorizeConfig(widths=(4,))).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,))).apply_pass(sdfg, {})
     rng = np.random.default_rng(9)
     src, ip, bins = rng.random(1000), rng.integers(0, 17, 1000), cupy.zeros(17)
     expected = np.zeros(17)
@@ -358,7 +360,7 @@ def test_gpu_vectorize_width_gt2_numeric(width):
     sdfg = _prep(_add16)
     rng = np.random.default_rng(42)
     sdfg.name = f"add16_w{width}"
-    VectorizeGPU(VectorizeConfig(widths=(width,), assume_even=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(width,), assume_even=True)).apply_pass(sdfg, {})
     maps = _inner_maps(sdfg)
     assert len(maps) == 1, f"assume_even keeps one map; got {len(maps)}"
     n = 8 * width  # a multiple of the width (assume_even)
@@ -396,7 +398,7 @@ def test_gpu_multidim_k2_runs():
     rng = np.random.default_rng(42)
     sdfg = _prep(_add16)
     sdfg.name = "add16_k2"
-    VectorizeGPU(VectorizeConfig(widths=(2, 2))).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2, 2))).apply_pass(sdfg, {})
     n = 16  # a multiple of 2 on both tiled axes (assume_even)
     A = rng.random((n, n)).astype(np.float16)
     B = rng.random((n, n)).astype(np.float16)
@@ -414,7 +416,7 @@ def test_gpu_vectorize_sum_numeric(group: TileGroup):
 
     sdfg = _prep(_vsum16)
     sdfg.name = f"vsum16_{group.name.lower()}"
-    VectorizeGPU(VectorizeConfig(widths=(2,), assume_even=True, tile_group=group)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(2,), assume_even=True, tile_group=group)).apply_pass(sdfg, {})
     tiles = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, TILE_NODE_TYPES)]
     assert tiles and all(node.group is TileGroup.THREAD for node in tiles)
     n = 1000

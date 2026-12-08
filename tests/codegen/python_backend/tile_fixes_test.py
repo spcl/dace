@@ -14,7 +14,7 @@ from dace import graphlib as nx
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
-from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
 pytestmark = [
     pytest.mark.gpu,
@@ -43,7 +43,7 @@ def tile_program_sdfg(program, positive: tuple[str, ...] = (), **canonicalize_ar
         sdfg.set_symbol_assumptions(name, frozenset({dace.symbolic.Predicate.POSITIVE}))
     canonicalize(sdfg, target="gpu", **canonicalize_args)
     offload_to_gpu(sdfg, tile_programs=True)
-    VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+    VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
     return sdfg
 
 
@@ -203,7 +203,7 @@ def test_an_infinite_store_spells_infinity_as_a_literal(tiled: bool):
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg, tile_programs=True)
     if tiled:
-        VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+        VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
 
     with triton_backend():
         sdfg.compile()(a=cupy.asarray(a), out=out, N=300)
@@ -229,7 +229,7 @@ def test_a_floor_of_a_value_calls_the_dialect_floor(tiled: bool):
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg, tile_programs=True)
     if tiled:
-        VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+        VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
 
     with triton_backend():
         sdfg.compile()(a=cupy.asarray(a), out=out, N=300)
@@ -1116,7 +1116,7 @@ def test_a_map_over_more_than_65535_rows_shares_the_first_launch_axis(tiled: boo
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg, tile_programs=True)
     if tiled:
-        VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
+        VectorizeGPUMultiDim(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
     with triton_backend():
         sdfg.compile()(a=device, N=rows)
 

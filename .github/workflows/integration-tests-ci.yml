@@ -66,7 +66,6 @@ jobs:
           "$ROOT/tests/canonicalize/cloudsc_canonicalize_test.py" \
           "$ROOT/tests/canonicalize/cloudsc_canonicalize_staged_test.py" \
           "$ROOT/tests/corpus/cloudsc/pipeline_checkpoint_resume_test.py" \
-          "$ROOT/tests/corpus/cloudsc/cloudsc_parallel_pipeline_test.py"
 
   # A separate runner from ``cloudsc``: the target pipelines each canonicalize and rebuild
   # the dwarf, so sharing a job would put both under one timeout and make either failure look like

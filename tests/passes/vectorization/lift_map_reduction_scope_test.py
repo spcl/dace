@@ -73,7 +73,7 @@ def test_trmm_has_no_map_param_in_its_signature():
     """
     from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 
-    for config in ("canon+vec", "parallelize+vec"):
+    for config in ("canon+vec",):
         base, checker = mp.CORPORA["poly"][1]("trmm")
         sd = copy.deepcopy(base)
         mp.apply_config(sd, config, mp.cpu_params(4))
