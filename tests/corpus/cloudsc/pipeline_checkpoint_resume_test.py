@@ -28,7 +28,7 @@ from dace.sdfg.state import SDFGState
 from tests.corpus.cloudsc.pipelines import load_checkpoint, run_pipeline, uniquely_named, variant_phases
 
 #: The phases the ``parallelize`` pipeline checkpoints, in order: read from the pipeline, never restated
-PHASES = tuple(name for name, _ in variant_phases("canon_cpu"))
+PHASES = tuple(name for name, stages in variant_phases("canon_cpu"))
 
 
 @dace.program
