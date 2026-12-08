@@ -37,7 +37,6 @@ from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import (
     declare_nonnegative_symbols,
     set_symbol_nonnegative_assumptions,
 )
-from dace.transformation.passes.canonicalize.batch_gathered_products import BatchGatheredProducts
 from dace.transformation.passes.canonicalize.carried_accumulation import CarriedAccumulationToWCR
 from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import (
     CascadeInterstateEdgeAssignmentsUp,
@@ -118,13 +117,11 @@ from dace.transformation.passes.canonicalize.select_branch_maps import SelectBra
 from dace.transformation.passes.canonicalize.select_same_element_stores import SelectSameElementStores
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
 from dace.transformation.passes.canonicalize.sign_premises import SignPremises
-from dace.transformation.passes.canonicalize.sink_last_only_scan_store import SinkLastOnlyScanStore
 from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFlatIterators
 from dace.transformation.passes.canonicalize.split_loop_local_transients import SplitLoopLocalTransients
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
-from dace.transformation.passes.canonicalize.symmetric_pair_fold import FoldSymmetricPairs
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops, UntileMaps
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.canonicalize.zero_tail_loop_bound import ZeroTailLoopBound
@@ -687,7 +684,7 @@ def ingest(target: str) -> Stages:
     ]
     s += [(INGEST, StructuralCleanup()), (INGEST, ConjugateSymmetricFFT())]
     # While each pair sum is still its source nest: one read through a symmetric table folds onto j >= i
-    return s + [(INGEST, FoldSymmetricPairs())]
+    return s + [(INGEST, LoopToSymmetrize(pairs=True))]
 
 
 def normalize_statements(
@@ -780,7 +777,7 @@ def lift_semantics(lift: bool, lift_copy: bool, interchange_carry_with_map: bool
         s += [(label, MaskGuardedAccumulation())]
         s += [(label, LoopToTranspose()), (label, LoopToEinsum())]
     s += [
-        (label, SinkLastOnlyScanStore()),
+        (label, DeadCarriedStoreElimination(peel=False)),
         (label, LoopToReduce()),
         (label, LiftPreprocess()),
         (label, LoopToScan(interchange_carry_with_map=interchange_carry_with_map, target=target)),
@@ -790,7 +787,7 @@ def lift_semantics(lift: bool, lift_copy: bool, interchange_carry_with_map: bool
     ]
     if target == "gpu":
         # One guard per nest, then its gathered products become one batched call the compaction below feeds
-        s += [(label, MergeGuards()), (label, BatchGatheredProducts())]
+        s += [(label, MergeGuards()), (label, LoopToEinsum(gathered=True))]
     s += [(label, LoopToStreamCompaction())]
     return s
 
@@ -1055,7 +1052,7 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     s: Stages = [(label, DeclareInBoundsExtents())]
     if target == "cpu":
         # Normalization has exposed the last-only scans; fusion has not yet hidden their isolated producers.
-        s += [(label, SinkLastOnlyScanStore())]
+        s += [(label, DeadCarriedStoreElimination(peel=False))]
     # Before fusion: the WCR map it leaves fuses with the matrix's producer
     s += [(label, FuseElementwiseIntoGemv())]
     s += [
@@ -1089,7 +1086,7 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
 
 def finish() -> Stages:
     """The terminal bookkeeping: late dead stores, symbols, derived annotations, guards, hints, and views."""
-    s: Stages = [(FINISH, StructuralCleanup()), (FINISH, SinkLastOnlyScanStore())]
+    s: Stages = [(FINISH, StructuralCleanup()), (FINISH, DeadCarriedStoreElimination(peel=False))]
     # A guard fusion left alone in a map body that reads no map parameter goes above the map, one clean map per branch
     # (owner ruling 12-02, r4); after fusion, so moving ifs into maps still joins them with their producers first
     s += [(HOIST_GUARDS, MoveMapInvariantIfUp()), *rail(HOIST_GUARDS)]
