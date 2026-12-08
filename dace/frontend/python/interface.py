@@ -39,6 +39,7 @@ def program(
     recompile: bool = True,
     constant_functions=False,
     facts: parser.FactsSpec | None = None,
+    premises: parser.premise_spec.PremisesSpec | None = None,
     **kwargs,
 ) -> Callable[..., parser.DaceProgram]: ...
 
@@ -56,6 +57,7 @@ def program(
     constant_functions=False,
     use_explicit_cf=True,
     facts: parser.FactsSpec | None = None,
+    premises: parser.premise_spec.PremisesSpec | None = None,
     **kwargs,
 ) -> Callable[..., parser.DaceProgram]:
     """
@@ -84,6 +86,8 @@ def program(
     :param use_explicit_cf: If True, makes use of explicit control flow constructs.
     :param facts: Facts assumed of the contents of the arguments when the program is called, registered as data
                   assumptions of the parsed SDFG (see :func:`~dace.frontend.python.parser.register_data_facts`).
+    :param premises: Input contracts of the arguments (:data:`~dace.premises.spec.PremisesSpec`): stated, checkable,
+                     and assumed by canonicalization where their kind has facts.
     :note: If arguments are defined with type hints, the program can be compiled
            ahead-of-time with ``.compile()``.
     """
@@ -103,6 +107,7 @@ def program(
         distributed_compilation=distributed_compilation,
         use_explicit_cf=use_explicit_cf,
         facts=facts,
+        premises=premises,
     )
 
 
