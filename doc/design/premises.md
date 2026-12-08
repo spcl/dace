@@ -149,7 +149,7 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 * Declared by. `disjoint_segments()` helper (`symbolic_facts.py:194`). No production caller. Passes copy a declared fact into nested SDFGs (`disjoint_segments.py:90-102`).
 * Derived by. `segments_fact` from a running sum of widths (`array_facts.py:748-807`), `checked_fact` and `flag_fact` after a `GuardDisjointSegments` check (`:810-858`), `segment_hypotheses` as a hypothesis the solver proves under (`:1519-1553`).
 * Consumed by. `fact_axioms` (`array_facts.py:1625`), `wcr_conversion` (`:209-210`, the width bounds the store row), `GuardDisjointSegments` (`disjoint_segments.py`).
-* Run-time check. `add_segment_check`: one parallel pass counting pairs with `T[x+1] < T[x] + W`, O(len(T)) (`disjoint_segments.py:54-75`). A second guard, `GuardDisjointFootprints`, is O(1) (`disjoint_segments.py:268`).
+* Run-time check. `add_segment_check`: one parallel pass counting pairs with `T[x+1] < T[x] + W`, O(len(T)) (`disjoint_segments.py:54-75`). The footprints case, `GuardDisjointSegments(footprints=True)`, is O(1) (`disjoint_segments.py:268`).
 * Declared today. Never declared. Only derived and checked.
 
 ### SYMMETRIC_ADJACENCY

@@ -153,7 +153,6 @@ from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
 from dace.transformation.passes.parallelization.contracts.disjoint_segments import (
-    GuardDisjointFootprints,
     GuardDisjointSegments,
 )
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
@@ -946,7 +945,7 @@ def derive_parallelism(
     # checks the data facts its segment confinement rests on (nfa_frontier's components).
     if guards:
         # A nest that reads one part of a container and writes another, on an O(1) check that the parts are apart
-        s += [(label, GuardDisjointFootprints())]
+        s += [(label, GuardDisjointSegments(footprints=True))]
         s += [(label, _ThenIfChanged([(SegmentConfinedLoops(), True)], symbol_phase()))]
     # A level-scheduled row loop (sparse triangular solve) lifts on a declared level schedule, else behind the entry
     # guard that checks it (the pass reads config ``guards`` itself).
