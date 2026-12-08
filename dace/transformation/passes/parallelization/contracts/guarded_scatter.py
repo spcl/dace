@@ -138,8 +138,8 @@ class ScatterToGuardedMaps(ppl.Pass):
         dtype=bool,
         default=True,
         desc="When True, a joint write whose key has row axes (``A[k, idx[k, i]]`` under a parallel ``k``) is "
-        "checked row by row. When False its loop is left sequential inside the parallel rows, with no check "
-        "(the GPU form: the per-row check has no device expansion).",
+        "checked row by row (on the device, one hash table keyed by row and value). When False its loop is left "
+        "sequential inside the parallel rows, with no check.",
     )
 
     version_updates = properties.Property(

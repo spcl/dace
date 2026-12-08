@@ -1002,7 +1002,7 @@ def derive_parallelism(
                 ScatterToGuardedMaps(
                     emit_unparallelized_else_branch=True,
                     assume_no_conflicts=assume_parallel_guards,
-                    check_key_rows=target == "cpu",
+                    check_key_rows=True,
                     version_updates=target == "cpu",
                 ),
             ),
