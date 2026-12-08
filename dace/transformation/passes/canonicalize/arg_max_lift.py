@@ -272,6 +272,38 @@ def bound_expression(text: str, bindings: dict[str, str]) -> ast.expr | None:
     return tree
 
 
+def replace_loop(
+    parent: ControlFlowRegion,
+    loop: ControlFlowBlock,
+    first: ControlFlowBlock,
+    last: ControlFlowBlock,
+    drop: tuple[str, ...] = (),
+    bind: dict[str, str] | None = None,
+) -> None:
+    """Put ``first .. last`` in ``loop``'s place: the edges into ``loop`` lose their binds of ``drop``, and ``bind``,
+    when given, rebinds symbols on a state after ``last``."""
+    for edge in list(parent.in_edges(loop)):
+        data = edge.data
+        if drop:
+            kept = {name: value for name, value in (data.assignments or {}).items() if name not in drop}
+            data = dace.InterstateEdge(condition=data.condition, assignments=kept)
+        parent.add_edge(edge.src, first, data)
+        parent.remove_edge(edge)
+    if bind is not None:
+        bind_state = parent.add_state(f"{loop.label}_bind")
+        parent.add_edge(last, bind_state, dace.InterstateEdge(assignments=bind))
+        last = bind_state
+    for edge in list(parent.out_edges(loop)):
+        parent.add_edge(last, edge.dst, edge.data)
+        parent.remove_edge(edge)
+    parent.remove_node(loop)
+
+
+def reduce_wcr(op: dtypes.ReductionType) -> str:
+    """The WCR of a Max or Min fold."""
+    return f"lambda a, b: {op.name.lower()}(a, b)"
+
+
 def neutral_extreme(numeric_type: type, op: dtypes.ReductionType) -> int | float:
     """The neutral element of a Max (most negative value) or Min (most positive value) over ``numeric_type``."""
     limits = np.finfo(numeric_type) if np.issubdtype(numeric_type, np.floating) else np.iinfo(numeric_type)
@@ -480,7 +512,7 @@ class ArgMaxLift(ppl.Pass):
             if idx_carrier_name is not None and idx_carrier_name not in sdfg.symbols:
                 return None
             # A strided gather (s318) is ONLY lowered on the combined transform+index path
-            # (``_rewrite_with_transform_and_index``), whose ArgReduce reads the strided slice directly.
+            # (``_rewrite_with_index``), whose ArgReduce reads the strided slice directly.
             has_transform_and_index = transform is not None and idx_carrier_name is not None
             if not unit_coeff and not has_transform_and_index:
                 return None
@@ -814,33 +846,22 @@ class ArgMaxLift(ppl.Pass):
 
         argmax_state = m.parent.add_state(outer_loop.label + "_argreduce2d")
 
-        # Re-route inbound edges, dropping pre-loop seeds of every carrier.
-        for ie in list(m.parent.in_edges(outer_loop)):
-            new_assigns = dict(ie.data.assignments or {})
-            for k in (m.carrier_name, *m.idx_names):
-                new_assigns.pop(k, None)
-            m.parent.add_edge(
-                ie.src, argmax_state, dace.InterstateEdge(condition=ie.data.condition, assignments=new_assigns)
-            )
-            m.parent.remove_edge(ie)
-
         assignments = {m.carrier_name: val_buf}
         for t, (name, dim) in enumerate(zip(m.idx_names, m.shape, strict=True)):
             inside = m.shape[t + 1 :]
             stride = symbolic.symstr(symbolic.simplify(functools.reduce(operator.mul, inside))) if inside else None
             position = f"int_floor({idx_buf}, {stride})" if stride is not None else idx_buf
             assignments[name] = position if t == 0 else f"py_mod({position}, {symbolic.symstr(dim)})"
-        bind_state = m.parent.add_state(outer_loop.label + "_argreduce2d_bind")
-        m.parent.add_edge(argmax_state, bind_state, dace.InterstateEdge(assignments=assignments))
-        for oe in list(m.parent.out_edges(outer_loop)):
-            m.parent.add_edge(bind_state, oe.dst, oe.data)
-            m.parent.remove_edge(oe)
-        m.parent.remove_node(outer_loop)
+        # The pre-loop seeds of every carrier go; the bind state rebinds them.
+        replace_loop(
+            m.parent, outer_loop, argmax_state, argmax_state, drop=(m.carrier_name, *m.idx_names), bind=assignments
+        )
 
         wv = argmax_state.add_write(val_buf)
         wi = argmax_state.add_write(idx_buf)
-        op = "max" if m.op == dtypes.ReductionType.Max else "min"
-        node = ArgReduce(name=f"{outer_loop.label}_argreduce2d", op=op, tie="last" if m.last_wins else "first")
+        node = ArgReduce(
+            name=f"{outer_loop.label}_argreduce2d", op=m.op.name.lower(), tie="last" if m.last_wins else "first"
+        )
         argmax_state.add_node(node)
         read = argmax_state.add_read(m.input_array)
         in_memlet = mm.Memlet(data=m.input_array, subset=subsets.Range([(0, dim - 1, 1) for dim in desc.shape]))
@@ -1391,12 +1412,10 @@ class ArgMaxLift(ppl.Pass):
     def _rewrite(self, m: _Match, sdfg: SDFG) -> None:
         """Replace the loop with a :class:`Reduce` (value-only) or
         :class:`ArgReduce` (value + index) libnode."""
-        if m.transform is not None and m.idx_carrier_name is not None:
-            return self._rewrite_with_transform_and_index(m, sdfg)
-        if m.transform is not None:
-            return self._rewrite_with_transform(m, sdfg)
         if m.idx_carrier_name is not None:
             return self._rewrite_with_index(m, sdfg)
+        if m.transform is not None:
+            return self._rewrite_with_transform(m, sdfg)
         start = symbolic.simplify(m.iter_start)
         end = symbolic.simplify(m.iter_end)
 
@@ -1426,29 +1445,17 @@ class ArgMaxLift(ppl.Pass):
                 None,
                 mm.Memlet(data=out_name, subset=copy.deepcopy(output_subset)),
             )
-        # Re-route inbound edges.
-        for ie in list(m.parent.in_edges(m.loop)):
-            new_assigns = dict(ie.data.assignments or {})
-            if m.carrier_kind == "symbol" and m.carrier_name in new_assigns and not m.keeps_seed:
-                del new_assigns[m.carrier_name]
-            new_iedge = dace.InterstateEdge(condition=ie.data.condition, assignments=new_assigns)
-            m.parent.add_edge(ie.src, entry, new_iedge)
-            m.parent.remove_edge(ie)
-
-        if m.carrier_kind == "symbol":
-            # Insert a bind state AFTER the reduce so the carrier symbol gets re-materialised from the transient scalar
-            # before any downstream state references it.
-            bind_state = m.parent.add_state(m.loop.label + "_argmax_bind")
-            m.parent.add_edge(reduce_state, bind_state, dace.InterstateEdge(assignments={m.carrier_name: out_name}))
-            for oe in list(m.parent.out_edges(m.loop)):
-                m.parent.add_edge(bind_state, oe.dst, oe.data)
-                m.parent.remove_edge(oe)
-        else:
-            for oe in list(m.parent.out_edges(m.loop)):
-                m.parent.add_edge(reduce_state, oe.dst, oe.data)
-                m.parent.remove_edge(oe)
-
-        m.parent.remove_node(m.loop)
+        # A symbol carrier is rebound from the transient scalar after the reduce, before any downstream state reads it;
+        # its pre-loop bind goes unless the fold keeps the seed.
+        symbol_carrier = m.carrier_kind == "symbol"
+        replace_loop(
+            m.parent,
+            m.loop,
+            entry,
+            reduce_state,
+            drop=(m.carrier_name,) if symbol_carrier and not m.keeps_seed else (),
+            bind={m.carrier_name: out_name} if symbol_carrier else None,
+        )
 
         # Inputs / outputs for the libnode.
         read = reduce_state.add_read(m.input_array)
@@ -1457,20 +1464,17 @@ class ArgMaxLift(ppl.Pass):
         # For scalar / length-1 array carriers the pre-loop init ``x = a[0]`` is already in a prior state writing to the
         # same AccessNode; the libnode's ``identity=None`` semantics fold that pre-existing value into the running
         # reduction (WCR-Max).
-        wcr_str = "lambda a, b: max(a, b)" if m.op == dtypes.ReductionType.Max else "lambda a, b: min(a, b)"
-        # Identity (accumulator seed) for the reduction.
-        if m.carrier_kind == "symbol" and not m.keeps_seed:
-            numeric_type = sdfg.arrays[m.input_array].dtype.type
-            identity = neutral_extreme(numeric_type, m.op)
+        if symbol_carrier and not m.keeps_seed:
+            identity = neutral_extreme(sdfg.arrays[m.input_array].dtype.type, m.op)
         else:
             identity = None
-        node = Reduce(name=f"{m.loop.label}_argmax_reduce", wcr=wcr_str, axes=[0], identity=identity)
+        node = Reduce(name=f"{m.loop.label}_argmax_reduce", wcr=reduce_wcr(m.op), axes=[0], identity=identity)
         node.add_in_connector("_in")
         node.add_out_connector("_out")
         reduce_state.add_node(node)
         # The slice is in ARRAY-POSITION space, so a SHIFTED gather (``a[i + 1]``) reduces over exactly the elements its
         # unshifted form would.
-        iter_lo = self._seed_iteration(m, start) if m.carrier_kind == "symbol" and not m.keeps_seed else start
+        iter_lo = self._seed_iteration(m, start) if symbol_carrier and not m.keeps_seed else start
         pos_lo, pos_hi = self._gather_range(m, iter_lo, end)
         input_memlet = mm.Memlet(data=m.input_array, subset=subsets.Range([(pos_lo, pos_hi, m.stride)]))
         reduce_state.add_edge(read, None, node, "_in", input_memlet)
@@ -1478,57 +1482,49 @@ class ArgMaxLift(ppl.Pass):
         reduce_state.add_edge(node, "_out", write, None, output_memlet)
 
     def _rewrite_with_index(self, m: _Match, sdfg: SDFG) -> None:
-        """Replace an argmax/argmin-with-index loop (TSVC s315) with a two-output ``ArgReduce``."""
-        start = symbolic.simplify(m.iter_start)
+        """Replace an argmax/argmin-with-index loop (TSVC s315; with a transform over an affine gather, s318
+        ``max(|a[inc*i]|)``) by one two-output ``ArgReduce`` reading the slice ``a[pos_lo : pos_hi : coeff]``, the
+        transform applied per element; ``index := iter_lo + idx_buf``."""
         end = symbolic.simplify(m.iter_end)
-        arr_dtype = sdfg.arrays[m.input_array].dtype
+        # Iterations covered, INCLUDING the seed at ``i = start-1``, where the index carrier still holds its init value.
+        iter_lo = self._seed_iteration(m, symbolic.simplify(m.iter_start))
+        n_elems = symbolic.simplify(end - iter_lo + 1)
+        pos_lo, pos_hi = self._gather_range(m, iter_lo, end)
 
+        arr_dtype = sdfg.arrays[m.input_array].dtype
         val_buf, _ = sdfg.add_scalar(f"_argmax_val_{m.loop.label}", arr_dtype, transient=True, find_new_name=True)
         idx_buf, _ = sdfg.add_scalar(f"_argmax_idx_{m.loop.label}", dtypes.int64, transient=True, find_new_name=True)
-
-        # Include the seed ``a[start-1]`` in the slice.
-        slice_lo = self._seed_iteration(m, start)
-        lo_is_zero = bool(symbolic.simplify(slice_lo + m.idx_offset) == 0)
-
         argmax_state = m.parent.add_state(m.loop.label + "_argreduce")
 
-        # Re-route inbound edges, dropping pre-loop binds of BOTH carriers.
-        for ie in list(m.parent.in_edges(m.loop)):
-            new_assigns = dict(ie.data.assignments or {})
-            new_assigns.pop(m.carrier_name, None)
-            new_assigns.pop(required(m.idx_carrier_name), None)
-            m.parent.add_edge(
-                ie.src, argmax_state, dace.InterstateEdge(condition=ie.data.condition, assignments=new_assigns)
-            )
-            m.parent.remove_edge(ie)
-
-        # Bind state: re-materialise both carrier symbols from the scalars (bare names).
-        idx_rhs = (
-            idx_buf if lo_is_zero else f"({symbolic.symstr(symbolic.simplify(slice_lo + m.idx_offset))} + {idx_buf})"
-        )
-        bind_state = m.parent.add_state(m.loop.label + "_argreduce_bind")
-        m.parent.add_edge(
+        # The arg-reduce over the slice subsumes the pre-loop binds of BOTH carriers; the bind state rebinds them.
+        index_lo = symbolic.simplify(iter_lo + m.idx_offset)
+        idx_rhs = idx_buf if index_lo == 0 else f"({symbolic.symstr(index_lo)} + {idx_buf})"
+        idx_carrier = required(m.idx_carrier_name)
+        replace_loop(
+            m.parent,
+            m.loop,
             argmax_state,
-            bind_state,
-            dace.InterstateEdge(assignments={m.carrier_name: val_buf, required(m.idx_carrier_name): idx_rhs}),
+            argmax_state,
+            drop=(m.carrier_name, idx_carrier),
+            bind={m.carrier_name: val_buf, idx_carrier: idx_rhs},
         )
-        for oe in list(m.parent.out_edges(m.loop)):
-            m.parent.add_edge(bind_state, oe.dst, oe.data)
-            m.parent.remove_edge(oe)
-        m.parent.remove_node(m.loop)
 
-        wv = argmax_state.add_write(val_buf)
-        wi = argmax_state.add_write(idx_buf)
-        op = "max" if m.op == dtypes.ReductionType.Max else "min"
-        node = ArgReduce(name=f"{m.loop.label}_argreduce", op=op, tie="last" if m.last_wins else "first")
+        node = ArgReduce(
+            name=f"{m.loop.label}_argreduce",
+            op=m.op.name.lower(),
+            transform=m.transform or "",
+            tie="last" if m.last_wins else "first",
+        )
         argmax_state.add_node(node)
-        read = argmax_state.add_read(m.input_array)
-        # Array positions: a shifted gather (``a[i + 1]``, an origin-normalized ``range(1, n)``) reads its own slice
-        pos_lo, pos_hi = self._gather_range(m, slice_lo, end)
-        in_memlet = mm.Memlet(data=m.input_array, subset=subsets.Range([(pos_lo, pos_hi, 1)]))
-        argmax_state.add_edge(read, None, node, "_in", in_memlet)
-        argmax_state.add_edge(node, "_out_val", wv, None, mm.Memlet(data=val_buf, subset=subsets.Range([(0, 0, 1)])))
-        argmax_state.add_edge(node, "_out_idx", wi, None, mm.Memlet(data=idx_buf, subset=subsets.Range([(0, 0, 1)])))
+        # ``volume`` is stated rather than left to the subset: a subset counts itself as ``ceiling((hi - lo + 1) /
+        # step)``, which a symbolic stride (s318's ``inc``) leaves unresolved.
+        in_memlet = mm.Memlet(
+            data=m.input_array, subset=subsets.Range([(pos_lo, pos_hi, m.gather_coeff)]), volume=n_elems
+        )
+        argmax_state.add_edge(argmax_state.add_read(m.input_array), None, node, "_in", in_memlet)
+        for conn, buf in (("_out_val", val_buf), ("_out_idx", idx_buf)):
+            out_memlet = mm.Memlet(data=buf, subset=subsets.Range([(0, 0, 1)]))
+            argmax_state.add_edge(node, conn, argmax_state.add_write(buf), None, out_memlet)
 
     def _rewrite_with_transform(self, m: _Match, sdfg: SDFG) -> None:
         """Replace a transformed value-only reduction (TSVC s3113, ``maxv = max(|a[i]|)``) with: a map materialising
@@ -1559,31 +1555,21 @@ class ArgMaxLift(ppl.Pass):
         out_dtype = sdfg.symbols[m.carrier_name]
         out_name, _ = sdfg.add_scalar(f"_argf_val_{m.loop.label}", out_dtype, transient=True, find_new_name=True)
         reduce_state = m.parent.add_state(m.loop.label + "_argf_reduce")
-
-        # Re-route inbound edges to the materialise state, dropping the pre-loop
-        # carrier seed (the reduce over buf subsumes it).
-        for ie in list(m.parent.in_edges(m.loop)):
-            new_assigns = dict(ie.data.assignments or {})
-            new_assigns.pop(m.carrier_name, None)
-            m.parent.add_edge(
-                ie.src, mat_state, dace.InterstateEdge(condition=ie.data.condition, assignments=new_assigns)
-            )
-            m.parent.remove_edge(ie)
         m.parent.add_edge(mat_state, reduce_state, dace.InterstateEdge())
-
-        # Bind state: carrier := reduced value.
-        bind_state = m.parent.add_state(m.loop.label + "_argf_bind")
-        m.parent.add_edge(reduce_state, bind_state, dace.InterstateEdge(assignments={m.carrier_name: out_name}))
-        for oe in list(m.parent.out_edges(m.loop)):
-            m.parent.add_edge(bind_state, oe.dst, oe.data)
-            m.parent.remove_edge(oe)
-        m.parent.remove_node(m.loop)
+        # The reduce over buf subsumes the pre-loop carrier seed.
+        replace_loop(
+            m.parent,
+            m.loop,
+            mat_state,
+            reduce_state,
+            drop=(m.carrier_name,),
+            bind={m.carrier_name: out_name},
+        )
 
         read = reduce_state.add_read(buf)
         write = reduce_state.add_write(out_name)
-        wcr_str = "lambda a, b: max(a, b)" if m.op == dtypes.ReductionType.Max else "lambda a, b: min(a, b)"
         identity = neutral_extreme(arr_dtype.type, m.op)
-        node = Reduce(name=f"{m.loop.label}_argf_reduce", wcr=wcr_str, axes=[0], identity=identity)
+        node = Reduce(name=f"{m.loop.label}_argf_reduce", wcr=reduce_wcr(m.op), axes=[0], identity=identity)
         node.add_in_connector("_in")
         node.add_out_connector("_out")
         reduce_state.add_node(node)
@@ -1591,70 +1577,6 @@ class ArgMaxLift(ppl.Pass):
             read, None, node, "_in", mm.Memlet(data=buf, subset=subsets.Range([(0, symbolic.simplify(n_elems - 1), 1)]))
         )
         reduce_state.add_edge(node, "_out", write, None, mm.Memlet(data=out_name, subset=subsets.Range([(0, 0, 1)])))
-
-    def _rewrite_with_transform_and_index(self, m: _Match, sdfg: SDFG) -> None:
-        """Replace a transformed argmax/argmin with index over an affine gather (TSVC s318, ``max(|a[inc*i]|)``) by one
-        ``ArgReduce`` reading the strided slice ``a[pos_lo : pos_hi : coeff]`` directly, ``transform`` applied per
-        element; ``index := iter_lo + idx_buf``."""
-        start = symbolic.simplify(m.iter_start)
-        end = symbolic.simplify(m.iter_end)
-        arr_dtype = sdfg.arrays[m.input_array].dtype
-        coeff = m.gather_coeff
-
-        # Iterations covered, INCLUDING the seed at ``i = start-1`` (where the index carrier still holds its init
-        # value).
-        iter_lo = self._seed_iteration(m, start)
-        n_elems = symbolic.simplify(end - iter_lo + 1)
-        # Array position of ``buf[j]``: pos(i) = base + coeff*i, i = iter_lo + j.
-        pos_lo, pos_hi = self._gather_range(m, iter_lo, end)
-
-        val_buf, _ = sdfg.add_scalar(f"_argfi_val_{m.loop.label}", arr_dtype, transient=True, find_new_name=True)
-        idx_buf, _ = sdfg.add_scalar(f"_argfi_idx_{m.loop.label}", dtypes.int64, transient=True, find_new_name=True)
-
-        argmax_state = m.parent.add_state(m.loop.label + "_argfi_reduce")
-
-        # Re-route inbound edges, dropping the pre-loop binds of BOTH carriers (the arg-reduce over
-        # the slice subsumes them).
-        for ie in list(m.parent.in_edges(m.loop)):
-            new_assigns = dict(ie.data.assignments or {})
-            new_assigns.pop(m.carrier_name, None)
-            new_assigns.pop(required(m.idx_carrier_name), None)
-            m.parent.add_edge(
-                ie.src, argmax_state, dace.InterstateEdge(condition=ie.data.condition, assignments=new_assigns)
-            )
-            m.parent.remove_edge(ie)
-
-        # Bind state: value carrier := val_buf
-        index_lo = symbolic.simplify(iter_lo + m.idx_offset)
-        idx_rhs = idx_buf if index_lo == 0 else f"({symbolic.symstr(index_lo)} + {idx_buf})"
-        bind_state = m.parent.add_state(m.loop.label + "_argfi_bind")
-        m.parent.add_edge(
-            argmax_state,
-            bind_state,
-            dace.InterstateEdge(assignments={m.carrier_name: val_buf, required(m.idx_carrier_name): idx_rhs}),
-        )
-        for oe in list(m.parent.out_edges(m.loop)):
-            m.parent.add_edge(bind_state, oe.dst, oe.data)
-            m.parent.remove_edge(oe)
-        m.parent.remove_node(m.loop)
-
-        wv = argmax_state.add_write(val_buf)
-        wi = argmax_state.add_write(idx_buf)
-        op = "max" if m.op == dtypes.ReductionType.Max else "min"
-        read = argmax_state.add_read(m.input_array)
-        # ``volume`` is stated rather than left to the subset: a subset counts itself as ``ceiling((hi - lo + 1) /
-        # step)``, which a symbolic stride (s318's ``inc``) leaves unresolved.
-        in_memlet = mm.Memlet(data=m.input_array, subset=subsets.Range([(pos_lo, pos_hi, coeff)]), volume=n_elems)
-        node = ArgReduce(
-            name=f"{m.loop.label}_argfi_argreduce",
-            op=op,
-            transform=m.transform,
-            tie="last" if m.last_wins else "first",
-        )
-        argmax_state.add_node(node)
-        argmax_state.add_edge(read, None, node, "_in", in_memlet)
-        argmax_state.add_edge(node, "_out_val", wv, None, mm.Memlet(data=val_buf, subset=subsets.Range([(0, 0, 1)])))
-        argmax_state.add_edge(node, "_out_idx", wi, None, mm.Memlet(data=idx_buf, subset=subsets.Range([(0, 0, 1)])))
 
     # predicate index (TSVC s331)
 
@@ -1822,16 +1744,8 @@ class ArgMaxLift(ppl.Pass):
             external_edges=True,
         )
 
-        bind_state = m.parent.add_state(m.loop.label + "_predidx_bind")
-        for ie in list(m.parent.in_edges(m.loop)):
-            m.parent.add_edge(ie.src, init_state, ie.data)
-            m.parent.remove_edge(ie)
         m.parent.add_edge(init_state, map_state, dace.InterstateEdge())
-        m.parent.add_edge(map_state, bind_state, dace.InterstateEdge(assignments={m.idx_carrier: priv}))
-        for oe in list(m.parent.out_edges(m.loop)):
-            m.parent.add_edge(bind_state, oe.dst, oe.data)
-            m.parent.remove_edge(oe)
-        m.parent.remove_node(m.loop)
+        replace_loop(m.parent, m.loop, init_state, map_state, bind={m.idx_carrier: priv})
 
     # Partial reductions: a fold into one element, nested to any depth.
 
@@ -2237,13 +2151,7 @@ class ArgMaxLift(ppl.Pass):
         else:
             block = state
         m.parent.add_node(block, is_start_block=m.parent.start_block is loop)
-        for edge in list(m.parent.in_edges(loop)):
-            m.parent.add_edge(edge.src, block, edge.data)
-            m.parent.remove_edge(edge)
-        for edge in list(m.parent.out_edges(loop)):
-            m.parent.add_edge(block, edge.dst, edge.data)
-            m.parent.remove_edge(edge)
-        m.parent.remove_node(loop)
+        replace_loop(m.parent, loop, block, block)
 
         node = Reduce(name=f"{loop.label}_reduce", wcr=m.wcr, axes=None, identity=None)
         node.add_in_connector("_in")
@@ -2507,15 +2415,8 @@ class ArgMaxLift(ppl.Pass):
         first, last = (init, bind_state) if m.column is None else (m.column, m.column)
         if m.column is not None:
             parent.add_node(m.column, is_start_block=parent.start_block is loop)
-        for edge in list(parent.in_edges(loop)):
-            parent.add_edge(edge.src, first, edge.data)
-            parent.remove_edge(edge)
-        for edge in list(parent.out_edges(loop)):
-            parent.add_edge(last, edge.dst, edge.data)
-            parent.remove_edge(edge)
-        if m.column is not None:
             loop.remove_node(m.column)
-        parent.remove_node(loop)
+        replace_loop(parent, loop, first, last)
 
 
 __all__ = ["ArgMaxLift"]
