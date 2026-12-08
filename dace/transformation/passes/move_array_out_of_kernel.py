@@ -852,16 +852,21 @@ def pass_out_through_nests(plan: LiftPlan) -> None:
 
 
 def restride_views(
-    sdfg: SDFG, name: str, old: list[symbolic.SymbolicType], new: list[symbolic.SymbolicType]
+    sdfg: SDFG,
+    name: str,
+    old: list[symbolic.SymbolicType],
+    new: list[symbolic.SymbolicType],
+    bound: dict[sympy.Symbol, sympy.Symbol],
 ) -> list[tuple[str, list[symbolic.SymbolicType], list[symbolic.SymbolicType]]]:
     """Views of ``name`` in ``sdfg`` scale their strides as the lift scaled ``old`` to ``new``: one factor for every
-    axis, the packed extent of the map dimensions placed inside them (1 when they are outside).
+    axis, the packed extent of the map dimensions placed inside them (1 when they are outside), after the extent
+    symbols the lift bounded (``bound``) take their bounds, as the strides of ``new`` do.
 
     :returns: Each view that changed, with its strides before and after.
     """
-    factor = symbolic.simplify(symbolic.pystr_to_symbolic(new[-1]) / old[-1])
+    factor = symbolic.simplify(symbolic.pystr_to_symbolic(new[-1]) / symbolic.pystr_to_symbolic(old[-1]).subs(bound))
     restrided = []
-    if factor == 1:
+    if factor == 1 and not bound:
         return restrided
     scaled, pending = {name}, [name]
     while pending:
@@ -881,8 +886,8 @@ def restride_views(
                         before = list(view.strides)
                         view.set_shape(
                             view.shape,
-                            strides=[st * factor for st in before],
-                            total_size=view.total_size * factor,
+                            strides=[symbolic.pystr_to_symbolic(st).subs(bound) * factor for st in before],
+                            total_size=symbolic.pystr_to_symbolic(view.total_size).subs(bound) * factor,
                         )
                         restrided.append((other.data, before, list(view.strides)))
                         scaled.add(other.data)
@@ -891,7 +896,11 @@ def restride_views(
 
 
 def restride_connected_nests(
-    sdfg: SDFG, name: str, old: list[symbolic.SymbolicType], new: list[symbolic.SymbolicType]
+    sdfg: SDFG,
+    name: str,
+    old: list[symbolic.SymbolicType],
+    new: list[symbolic.SymbolicType],
+    bound: dict[sympy.Symbol, sympy.Symbol],
 ) -> None:
     """Nests connected to ``name`` that describe it with its own strides ``old`` take ``new``, so their window stays a
     plain slice of the lifted array that ``dealias`` widens; so do the views of it in each of them.
@@ -913,20 +922,27 @@ def restride_connected_nests(
                                 edge.data.subset = subsets.Range.from_array(outer)
                                 edge.data.volume = edge.data.subset.num_elements()
                     inner.set_shape(inner.shape, strides=new, total_size=inner.total_size)
-                    restride_nests(node.sdfg, conn, old, new)
+                    restride_nests(node.sdfg, conn, old, new, bound)
 
 
-def restride_nests(sdfg: SDFG, name: str, old: list[symbolic.SymbolicType], new: list[symbolic.SymbolicType]) -> None:
+def restride_nests(
+    sdfg: SDFG,
+    name: str,
+    old: list[symbolic.SymbolicType],
+    new: list[symbolic.SymbolicType],
+    bound: dict[sympy.Symbol, sympy.Symbol],
+) -> None:
     """Restride the views of ``name`` in ``sdfg`` and the nests connected to ``name`` or to one of those views."""
-    for data, before, after in [(name, old, new), *restride_views(sdfg, name, old, new)]:
-        restride_connected_nests(sdfg, data, before, after)
+    for data, before, after in [(name, old, new), *restride_views(sdfg, name, old, new, bound)]:
+        restride_connected_nests(sdfg, data, before, after, bound)
 
 
 def move_array(plan: LiftPlan) -> None:
     """Give the planned transient one slice per kernel iteration and allocate it outside the kernel."""
     bind_bounds(plan)
     own_strides = list(plan.desc.strides)
-    restride_nests(plan.owner, plan.name, own_strides, list(plan.layout.strides[-len(own_strides) :]))
+    bound = {symbolic.symbol(b.symbol): symbolic.symbol(b.bound) for b in plan.bounds}
+    restride_nests(plan.owner, plan.name, own_strides, list(plan.layout.strides[-len(own_strides) :]), bound)
     scopes: dict[SDFGState, dict[nodes.EntryNode, None]] = {}
     for state, edge, prefix, scope in plan.edits:
         prefix_memlet(state, edge, plan.name, prefix)

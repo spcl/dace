@@ -1578,6 +1578,70 @@ def test_a_nest_behind_a_view_of_a_lifted_array_steps_as_the_view_does(layout):
     sdfg.validate()
 
 
+def kernel_viewing_its_count_sized_scratch() -> dace.SDFG:
+    """``for b: n = counts[b]; buf = empty((2, n + 1)); tab = view of buf; o[b] = tab[1, n]``."""
+    body = dace.SDFG("count_view_body")
+    body.add_symbol("b", dace.int64)
+    body.add_array("counts", [NX], dace.int32, storage=GLOBAL)
+    body.add_array("o", [NX], dace.float64, storage=GLOBAL)
+    body.add_transient("buf", [2, "n + 1"], dace.float64, storage=REGISTER)
+    body.add_view("tab", [2, "n + 1"], dace.float64, storage=REGISTER)
+    load = body.add_state("load", is_start_block=True)
+    use = body.add_state("use")
+    body.add_edge(load, use, dace.InterstateEdge(assignments={"n": "counts[b]"}))
+    buf = use.add_access("buf")
+    fill = use.add_tasklet("fill", {}, {"v"}, "v = 2.0")
+    use.add_edge(fill, "v", buf, None, dace.Memlet("buf[1, n]"))
+    tab = use.add_access("tab")
+    use.add_edge(buf, None, tab, "views", dace.Memlet("buf[0:2, 0:n + 1]"))
+    take = use.add_tasklet("take", {"x"}, {"y"}, "y = x")
+    use.add_edge(tab, None, take, "x", dace.Memlet("tab[1, n]"))
+    use.add_edge(take, "y", use.add_write("o"), None, dace.Memlet("o[b]"))
+
+    sdfg = dace.SDFG("count_sized_scratch_view")
+    sdfg.add_array("counts", [NX], dace.int32, storage=GLOBAL)
+    sdfg.add_array("out", [NX], dace.float64, storage=GLOBAL)
+    state = sdfg.add_state("kernel")
+    me, mx = state.add_map("kernel", {"b": "0:NX"}, schedule=GPU_DEVICE)
+    me.map.gpu_block_size = [32, 1, 1]
+    nsdfg = state.add_nested_sdfg(body, {"counts": None}, {"o": None}, symbol_mapping={"b": "b", "NX": "NX"})
+    state.add_memlet_path(state.add_read("counts"), me, nsdfg, dst_conn="counts", memlet=dace.Memlet("counts[0:NX]"))
+    state.add_memlet_path(nsdfg, mx, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[b]"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_view_of_a_scratch_sized_by_a_count_takes_the_strides_of_the_bounded_scratch(layout):
+    """The lifted scratch is sized by ``n_max``: its view stepped by the thread's own ``n + 1``, so a nest behind it
+    wrote another row than the one its reader walked (cp2k_grid_integrate, tasks with fewer than the most points)."""
+    sdfg = kernel_viewing_its_count_sized_scratch()
+    assert lift(sdfg, layout) == 1
+
+    kernel = next(st for st in sdfg.states() if st.label == "kernel")
+    body = next(n for n in kernel.nodes() if isinstance(n, dace.nodes.NestedSDFG)).sdfg
+    assert list(body.arrays["tab"].strides) == list(body.arrays["buf"].strides)[-2:], body.arrays["tab"].strides
+    assert "n" not in {
+        str(sym)
+        for stride in body.arrays["tab"].strides
+        for sym in dace.symbolic.pystr_to_symbolic(stride).free_symbols
+    }
+    sdfg.validate()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_view_of_a_scratch_sized_by_a_count_runs_on_the_device(layout):
+    cp = pytest.importorskip("cupy")
+    sdfg = kernel_viewing_its_count_sized_scratch()
+    lift(sdfg, layout)
+    counts = cp.asarray(np.array([3, 0, 7, 1, 5], dtype=np.int32))
+    out = cp.zeros(5)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        sdfg(counts=counts, out=out, NX=5)
+    assert np.allclose(cp.asnumpy(out), 2.0)
+
+
 def test_a_slice_a_tasklet_walks_by_pointer_stays_consecutive():
     """A C++ tasklet below a nest spells the strides it walks ``buf`` by, so the lift keeps them."""
     inner = dace.SDFG("walker")
@@ -1792,6 +1856,9 @@ if __name__ == "__main__":
     test_an_extent_named_by_a_sequential_map_runs_on_the_device()
     for layout in LAYOUTS:
         test_a_nest_behind_a_view_of_a_lifted_array_steps_as_the_view_does(layout)
+    for layout in LAYOUTS:
+        test_a_view_of_a_scratch_sized_by_a_count_takes_the_strides_of_the_bounded_scratch(layout)
+        test_a_view_of_a_scratch_sized_by_a_count_runs_on_the_device(layout)
     test_a_slice_a_tasklet_walks_by_pointer_stays_consecutive()
     test_an_extent_shrinking_with_a_thread_count_is_folded_by_its_minimum()
     test_two_kernels_reading_one_count_name_fold_their_own_bound()
