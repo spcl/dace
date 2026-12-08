@@ -151,6 +151,16 @@ required:
                             check the declared sorted or colored keys KeyedScatterSchedule relies on (False trusts them).
                             False keeps such loops sequential, for an ablation.
 
+                    private_large_fills:
+                        type: bool
+                        default: false
+                        title: Privatize a problem-sized buffer a loop refills
+                        description: >
+                            Let LoopToMap give each iteration its own copy of a problem-sized buffer that is only
+                            zero-filled outside the loop and written before it is read inside, on the heap rather than
+                            the thread stack. ``canonicalize`` sets it for the CPU target; the GPU keeps such a loop
+                            sequential, as a host map around kernels cannot be offloaded.
+
                     smt:
                         type: bool
                         default: true

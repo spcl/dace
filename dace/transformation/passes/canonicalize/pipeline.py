@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from dace import SDFG, data, properties, symbolic
-from dace.config import Config
+from dace.config import Config, set_temporary
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import ControlFlowRegion, SDFGState
@@ -1714,25 +1714,26 @@ def canonicalize_under_authority(
     wavefront: bool = True,
 ) -> SDFG:
     """The body of :func:`canonicalize`, run with the SDFG's symbol dtypes already in scope."""
-    CanonicalizationPipeline(
-        validate=validate,
-        validate_all=validate_all,
-        unroll_limit=unroll_limit,
-        peel_limit=peel_limit,
-        target=target,
-        interchange_carry_with_map=interchange_carry_with_map,
-        scatter_to_guarded_maps=scatter_to_guarded_maps,
-        normalize_loop_and_map_origin=normalize_loop_and_map_origin,
-        assume_parallel_guards=assume_parallel_guards,
-        perfect_loop_nesting=perfect_loop_nesting,
-        specialize_constants=specialize_constants,
-        lift=lift,
-        lift_copy=lift_copy,
-        semantic_lifting=semantic_lifting,
-        dump_dir=dump_dir,
-        stages=stages,
-        wavefront=wavefront,
-    ).apply_pass(sdfg, {})
+    with set_temporary("optimizer", "canonicalization", "private_large_fills", value=target == "cpu"):
+        CanonicalizationPipeline(
+            validate=validate,
+            validate_all=validate_all,
+            unroll_limit=unroll_limit,
+            peel_limit=peel_limit,
+            target=target,
+            interchange_carry_with_map=interchange_carry_with_map,
+            scatter_to_guarded_maps=scatter_to_guarded_maps,
+            normalize_loop_and_map_origin=normalize_loop_and_map_origin,
+            assume_parallel_guards=assume_parallel_guards,
+            perfect_loop_nesting=perfect_loop_nesting,
+            specialize_constants=specialize_constants,
+            lift=lift,
+            lift_copy=lift_copy,
+            semantic_lifting=semantic_lifting,
+            dump_dir=dump_dir,
+            stages=stages,
+            wavefront=wavefront,
+        ).apply_pass(sdfg, {})
     # Premise rewrites of the final form: sign tests and clips a sign premise decides, and int32 copies of index
     # arrays a range premise bounds; last, as a copy hides the original's facts from the passes before.
     SignPremises().apply_pass(sdfg, {})

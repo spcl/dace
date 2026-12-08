@@ -18,6 +18,7 @@ import sympy as sp
 from dace import data as dt
 from dace import dtypes, memlet, nodes, properties, subsets, symbolic
 from dace import sdfg as sd
+from dace.config import Config
 from dace.cpf_lowering import LoopClass
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias
@@ -1906,15 +1907,23 @@ def observable_locals(loop: LoopRegion, candidates: set[str], ctx: Optional["Lif
     return observable
 
 
-def dead_small_fill(state: SDFGState, name: str) -> bool:
-    """Whether ``state`` writes ``name`` and never reads it, and ``name`` has a literal or ``SMALL`` size: an
-    initialization nothing consumes, which a loop that writes ``name`` before each read leaves dead (``counts =
-    np.zeros(3)`` ahead of a loop that refills it). A problem-sized buffer stays shared: a copy per concurrent iteration
-    multiplies its footprint by the thread count (icon_aes_graupel's level loop overflowed the thread stacks)."""
+def problem_sized(sdfg: SDFG, name: str) -> bool:
+    """Whether ``name`` has neither a literal nor a ``SMALL`` size."""
+    size = symbolic.pystr_to_symbolic(sdfg.arrays[name].total_size)
+    return not (size.is_number or symbolic.is_small(size, sdfg.facts()))
+
+
+def dead_fill(state: SDFGState, name: str) -> bool:
+    """Whether ``state`` writes ``name`` and never reads it: an initialization nothing consumes, which a loop that
+    writes ``name`` before each read leaves dead (``counts = np.zeros(3)`` ahead of a loop that refills it). A
+    problem-sized buffer stays shared unless ``optimizer.canonicalization.private_large_fills`` is set (the CPU
+    target, where each copy goes to the heap): on the thread stacks a copy per concurrent iteration overflowed
+    them (icon_aes_graupel's level loop), and on the GPU it left a host map around kernels."""
     if not all(all(e.data.is_empty() for e in state.out_edges(n)) for n in state.data_nodes() if n.data == name):
         return False
-    size = symbolic.pystr_to_symbolic(state.sdfg.arrays[name].total_size)
-    return size.is_number or symbolic.is_small(size, state.sdfg.facts())
+    return Config.get_bool("optimizer", "canonicalization", "private_large_fills") or not problem_sized(
+        state.sdfg, name
+    )
 
 
 def split_loop_containers(sdfg: SDFG, loop_states: OrderedSet, ctx: "LiftContext") -> tuple[set[str], set[str]]:
@@ -1930,9 +1939,7 @@ def split_loop_containers(sdfg: SDFG, loop_states: OrderedSet, ctx: "LiftContext
                 # ``.get``, not ``[]``: ``access_states`` is a ``defaultdict`` and indexing
                 # it would INSERT an empty entry for every name probed.
                 holders = ctx.access_states.get(n.data)
-                if holders is not None and any(
-                    st not in loop_states and not dead_small_fill(st, n.data) for st in holders
-                ):
+                if holders is not None and any(st not in loop_states and not dead_fill(st, n.data) for st in holders):
                     shared.add(n.data)
                 else:
                     local.add(n.data)
@@ -4058,7 +4065,7 @@ class LoopLift:
                     if state not in states
                     and any(isinstance(node, nodes.AccessNode) and node.data == name for node in state.nodes())
                 ]
-            found = any(not dead_small_fill(st, name) for st in outside)
+            found = any(not dead_fill(st, name) for st in outside)
             # Written outside and never read there: the nest gets its own copy, and the outside writes stay on the
             # original, if every iteration writes it before it reads it (else the loop reads those writes)
             if outside and not found:
@@ -4137,6 +4144,15 @@ class LoopLift:
                 root_data_name = name.split(".")[0]
                 name = root_data_name
             nsdfg.arrays[name] = copy.deepcopy(sdfg.arrays[name])
+
+        # A loop the relaxed fill rule lifts takes every problem-sized private copy to the per-iteration heap, not the
+        # pinned thread stack: an explicit storage escapes the register default of a map body, and a state lifetime
+        # escapes ``force_map_scoped_registers``
+        if any(name in filled and problem_sized(sdfg, name) for name in unique_set):
+            for name in unique_set:
+                if type(nsdfg.arrays.get(name)) is dt.Array and problem_sized(sdfg, name):
+                    nsdfg.arrays[name].storage = dtypes.StorageType.CPU_Heap
+                    nsdfg.arrays[name].lifetime = dtypes.AllocationLifetime.State
 
         # Add NestedSDFG node
         declare_lifted_symbols(nsdfg, sdfg, self.loop, lift_ctx)

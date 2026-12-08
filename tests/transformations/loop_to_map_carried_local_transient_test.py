@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace import dtypes
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
@@ -143,7 +144,8 @@ def refilled_problem_sized_scratch(A: dace.float64[N, M], B: dace.float64[N, M])
     row = np.zeros(M, dtype=np.float64)
     for i in range(N):
         row[1:] = A[i, 1:] * 2.0
-        B[i, 1:] = row[1:] + 1.0
+        for j in range(1, M):
+            B[i, j] = row[j] + row[j - 1]
 
 
 @dace.program
@@ -419,23 +421,38 @@ def test_a_scratch_array_only_zero_filled_outside_the_loop_is_private():
     assert np.allclose(b, ref)
 
 
-# Reproducer: icon_aes_graupel (CPF SciComp): the level loop took a private copy of each nvec-sized buffer zero-filled
-# ahead of it, overflowed the 512 MiB OpenMP thread stacks (SIGSEGV) and left the GPU offload a host map it refuses
-def test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_stays_shared():
-    """``row`` grows with ``M``: a copy per iteration would multiply it by the thread count, so the loop keeps it."""
-    sdfg = refilled_problem_sized_scratch.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True, target="cpu")
-    loops = [
+def sequential_loops(sdfg: dace.SDFG) -> list[str]:
+    return [
         r.loop_variable
         for sd in sdfg.all_sdfgs_recursive()
         for r in sd.all_control_flow_regions()
         if isinstance(r, LoopRegion)
     ]
-    assert "_loop_it_0" in loops, loops
+
+
+# Reproducer: icon_aes_graupel (CPF SciComp): the level loop took a private copy of each nvec-sized buffer zero-filled
+# ahead of it, overflowed the 512 MiB OpenMP thread stacks (SIGSEGV) and left the GPU offload a host map it refuses.
+# qe_vloc_psi_k_acc: keeping the loop sequential made its FFTs run one at a time (4.3x slower on the CPU)
+def test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_is_private_on_the_heap_on_the_cpu():
+    """``row`` grows with ``M``: each iteration of the CPU map gets its own copy, on the heap, not the thread stack."""
+    sdfg = refilled_problem_sized_scratch.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True, target="cpu")
+    assert not sequential_loops(sdfg)
+    rows = [desc for sd in sdfg.all_sdfgs_recursive() for name, desc in sd.arrays.items() if name == "row"]
+    assert rows and all(desc.storage == dtypes.StorageType.CPU_Heap for desc in rows)
     a = np.random.default_rng(4).random((6, 5))
     b = np.zeros((6, 5))
     sdfg(A=a, B=b, N=6, M=5)
-    assert np.allclose(b[:, 1:], a[:, 1:] * 2.0 + 1.0) and not b[:, 0].any()
+    ref = np.zeros((6, 5))
+    ref[:, 1] = a[:, 1] * 2.0
+    ref[:, 2:] = a[:, 2:] * 2.0 + a[:, 1:-1] * 2.0
+    assert np.allclose(b, ref)
+
+
+def test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_stays_shared_on_the_gpu():
+    sdfg = refilled_problem_sized_scratch.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True, target="gpu")
+    assert sequential_loops(sdfg)
 
 
 def test_an_array_produced_outside_the_loop_and_read_in_it_stays_shared():
@@ -479,6 +496,7 @@ if __name__ == "__main__":
     test_a_read_inside_a_map_that_only_an_ordering_edge_enters_is_checked()
     test_a_write_inside_a_map_stores_only_its_own_elements()
     test_a_scratch_array_only_zero_filled_outside_the_loop_is_private()
-    test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_stays_shared()
+    test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_is_private_on_the_heap_on_the_cpu()
+    test_a_problem_sized_buffer_only_zero_filled_outside_the_loop_stays_shared_on_the_gpu()
     test_an_array_produced_outside_the_loop_and_read_in_it_stays_shared()
     test_a_zero_fill_the_loop_reads_before_writing_keeps_its_value()
