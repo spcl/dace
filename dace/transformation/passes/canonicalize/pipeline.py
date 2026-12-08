@@ -36,7 +36,6 @@ from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.canonicalize.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import (
     AssumeSymbolConstraints,
-    SetSymbolNonnegativeAssumptions,
     declare_nonnegative_symbols,
     set_symbol_nonnegative_assumptions,
 )
@@ -607,27 +606,6 @@ class PhaseFixpoint(ppl.Pass):
         return rounds or None
 
 
-@transformation.explicit_cf_compatible
-class SimplifyAsParsed(ppl.Pass):
-    """The frontend's ``to_sdfg(simplify=True)``: each nested SDFG simplified before its parent."""
-
-    CATEGORY: str = "Canonicalization"
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Everything
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
-        return set()
-
-    def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> bool | None:
-        nested = [node.sdfg for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.NestedSDFG)]
-        changed = [SimplifyPass().apply_pass(sd, {}) is not None for sd in [*reversed(nested), sdfg]]
-        return any(changed) or None
-
-
 def matching_condition_fusion() -> ConditionFusion:
     """ConditionFusion of consecutive conditionals on one predicate only, no cartesian product of branches."""
     fusion = ConditionFusion()
@@ -691,15 +669,10 @@ def ingest(target: str) -> Stages:
     s: Stages = [
         # Before any copy becomes a map: ``return b`` of an argument hands back ``b``, with no ``__return`` copy left
         (INGEST, NormalizeReturnedArguments()),
-        # The contract's compile-time half from the start: every proof below reads the sizes as nonnegative (a
-        # symbolic loop step ``n3`` orients its map); ``AssumeSymbolConstraints`` adds the runtime check at the end
-        (INGEST, SetSymbolNonnegativeAssumptions()),
         # Before any pass parses an assignment: a frontend's integer ``/`` is C's, not sympy's
         (INGEST, TruncateInterstateIntegerDivisions()),
         (INGEST, ControlFlowRaising()),
         (INGEST, RequireStructuredControlFlow()),
-        # Once the control flow is structured: simplify does not converge on a graph that is not
-        (INGEST, SimplifyAsParsed()),
         (INGEST, RemoveViews()),
         (INGEST, EliminateTrivialTasklets()),
         (INGEST, FoldScalarReadCopies()),

@@ -596,6 +596,14 @@ class ZeroTailLoopBound(ppl.Pass):
 
         :returns: The number of loops cut, or ``None`` if none.
         """
+        # Only a declared ZERO_TAIL fact is a premise: without one no loop is cut, so skip the per-loop proof
+        if not any(
+            fact.kind is symbolic.DataFactKind.ZERO_TAIL
+            for sd in sdfg.all_sdfgs_recursive()
+            for name in sd.arrays
+            for fact in sd.symbol_repo.data_facts(name)
+        ):
+            return None
         done = 0
         for sd in sdfg.all_sdfgs_recursive():
             for loop in [r for r in sd.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]:
