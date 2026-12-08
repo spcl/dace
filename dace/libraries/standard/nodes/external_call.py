@@ -349,6 +349,25 @@ class ExternalCall(nodes.LibraryNode):
         if renames:
             self.standalone_sdfg.replace_dict(renames)
 
+    def has_side_effects(self, sdfg: dace.SDFG) -> bool:
+        """A linked library is opaque, so its call may do anything; the reference nest has the side effects of its own
+        nodes. Without a nest to inspect (one never serialized), the call is taken to have them."""
+        if self.implementation == "ExternCall" or self.standalone_sdfg is None:
+            return True
+        return any(
+            isinstance(node, nodes.CodeNode) and node.has_side_effects(parent.sdfg)
+            for node, parent in self.standalone_sdfg.all_nodes_recursive()
+        )
+
+    def has_ordered_side_effects(self, sdfg: dace.SDFG) -> bool:
+        """As :meth:`has_side_effects`, for side effects that must keep their order."""
+        if self.implementation == "ExternCall" or self.standalone_sdfg is None:
+            return True
+        return any(
+            isinstance(node, nodes.CodeNode) and node.has_ordered_side_effects(parent.sdfg)
+            for node, parent in self.standalone_sdfg.all_nodes_recursive()
+        )
+
     @property
     def standalone_sdfg(self) -> dace.SDFG | None:
         """The nest the ``DaceReference`` expansion copies; kept in memory only, never serialized."""
