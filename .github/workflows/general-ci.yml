@@ -149,9 +149,10 @@ jobs:
     - uses: ./.github/actions/setup-dace
       with:
         python-version: '3.14'
+        # libfftw3-dev: the canonicalize FFT tests (conjugate_symmetric_fft_test.py) build FFTW calls
         apt-packages: >-
           libyaml-dev cmake
-          libblas-dev libopenblas-dev liblapacke-dev liblapack-dev
+          libblas-dev libopenblas-dev liblapacke-dev liblapack-dev libfftw3-dev
         pip-packages: pytest-xdist
         groups: testing
 
