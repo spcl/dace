@@ -11,7 +11,7 @@ from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate.loop_fusion import LoopFusion
-from dace.transformation.passes.canonicalize.materialize_loop_exit_symbols import MaterializeLoopExitSymbols
+from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
 from dace.transformation.passes.canonicalize.perfect_loop_nesting import distribute_loops
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
@@ -249,14 +249,14 @@ def test_while_to_for_needs_the_condition_symbol_to_enter_and_stay_as_its_expres
 
 def test_exit_symbol_of_a_loop_that_runs_no_iteration():
     expected, got = run_both(
-        exit_reader("exit_empty", 5), lambda s: MaterializeLoopExitSymbols().apply_pass(s, {}), N=3
+        exit_reader("exit_empty", 5), lambda s: InductionVariableSubstitution().apply_pass(s, {}), N=3
     )
     assert expected == got == 3
 
 
 def test_exit_symbol_leaves_a_later_assignment_alone():
     sdfg = exit_reader("exit_reassigned", 0, {"k": "0"})
-    expected, got = run_both(sdfg, lambda s: MaterializeLoopExitSymbols().apply_pass(s, {}), N=3)
+    expected, got = run_both(sdfg, lambda s: InductionVariableSubstitution().apply_pass(s, {}), N=3)
     assert expected == got == 0
 
 
@@ -271,7 +271,7 @@ def test_exit_symbol_of_a_counter_a_branch_also_bumps_stays_a_read():
     loop.add_node(guard)
     loop.add_edge(next(b for b in loop.nodes() if b.label == "tail"), guard, InterstateEdge())
     sdfg.reset_cfg_list()
-    expected, got = run_both(sdfg, lambda s: MaterializeLoopExitSymbols().apply_pass(s, {}), N=3)
+    expected, got = run_both(sdfg, lambda s: InductionVariableSubstitution().apply_pass(s, {}), N=3)
     assert expected == got == 11
 
 

@@ -95,14 +95,13 @@ from dace.transformation.passes.canonicalize.loop_to_symmetrize import LoopToSym
 from dace.transformation.passes.canonicalize.loop_to_transpose import LoopToTranspose
 from dace.transformation.passes.canonicalize.loop_to_triangular_solve import LoopToTriangularSolve
 from dace.transformation.passes.canonicalize.mask_guarded_accumulation import MaskGuardedAccumulation
-from dace.transformation.passes.canonicalize.materialize_loop_exit_symbols import MaterializeLoopExitSymbols
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
 from dace.transformation.passes.canonicalize.narrow_index_arrays import NarrowIndexArrays
 from dace.transformation.passes.canonicalize.nest_to_contraction import NestToContraction
-from dace.transformation.passes.canonicalize.normalize_floor_division import NormalizeFloorDivision
+from dace.transformation.passes.canonicalize.normalize_integer_division import NormalizeIntegerDivision
 from dace.transformation.passes.canonicalize.normalize_loop_and_map_origin import NormalizeLoopAndMapOrigin
 from dace.transformation.passes.canonicalize.normalize_map_body import NormalizeMapBody
 from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
@@ -130,7 +129,6 @@ from dace.transformation.passes.canonicalize.split_statements import SplitStatem
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
 from dace.transformation.passes.canonicalize.symmetric_pair_fold import FoldSymmetricPairs
-from dace.transformation.passes.canonicalize.truncate_interstate_divisions import TruncateInterstateIntegerDivisions
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops, UntileMaps
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.canonicalize.zero_tail_loop_bound import ZeroTailLoopBound
@@ -662,7 +660,7 @@ def ingest(target: str) -> Stages:
         # Before any copy becomes a map: ``return b`` of an argument hands back ``b``, with no ``__return`` copy left
         (INGEST, NormalizeReturnedArguments()),
         # Before any pass parses an assignment: a frontend's integer ``/`` is C's, not sympy's
-        (INGEST, TruncateInterstateIntegerDivisions()),
+        (INGEST, NormalizeIntegerDivision()),
         (INGEST, ControlFlowRaising()),
         (INGEST, RequireStructuredControlFlow()),
         (INGEST, RemoveViews()),
@@ -750,7 +748,7 @@ def normalize_statements(
     ]
     # The round splits an if/else storing two elements per arm into one chain per element: each is a select now
     s += [(label, SelectSameElementStores())]
-    s += [(label, MaterializeLoopExitSymbols()), (label, CascadeInterstateEdgeAssignmentsUp())]
+    s += [(label, CascadeInterstateEdgeAssignmentsUp())]
     # Out of the loops, then to the start: an if/else that only assigns symbols is one assignment, and every
     # straight-line assignment runs first (VT's block bounds, ``cfl_w_limit``), so no state stands between the maps
     s += [(label, HoistSymbolAssignments())]
@@ -1113,7 +1111,8 @@ def finish() -> Stages:
         (FINISH, PruneUnreferencedTransients()),
         (FINISH, InlineControlFlowRegions()),
         (FINISH, AssumeSymbolConstraints()),
-        (FINISH, NormalizeFloorDivision()),
+        # Again: passes since ingest apply ``//`` to compound sympy expressions, which leaves a floor
+        (FINISH, NormalizeIntegerDivision()),
         # Spelled for the code generator once nothing analyzes the form any more: the runtime call is opaque to the
         # symbolic and SMT reasoning that sees a floored ``Mod`` through
         (FINISH, RewriteModuloToPyMod()),
