@@ -1,4 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import copy
+
 import numpy as np
 import pytest
 
@@ -109,7 +111,8 @@ def test_a_token_in_a_gpu_kernel_gets_no_copy_and_no_code():
     InsertExplicitCopies().apply_pass(sdfg, {})
     assert copies_touching_tokens(sdfg) == []
     tokens = [name for name, desc in sdfg.arrays.items() if isinstance(desc, dace.data.NonMaterial)]
-    source = "\n".join(code_object.code for code_object in codegen.generate_code(sdfg))
+    # A copy: CUDA stream assignment is not idempotent, a second code generation of one SDFG fails (also untokened)
+    source = "\n".join(code_object.code for code_object in codegen.generate_code(copy.deepcopy(sdfg)))
     assert tokens and not any(name in source for name in tokens)
 
     a = cupy.arange(8, dtype=cupy.int32)
