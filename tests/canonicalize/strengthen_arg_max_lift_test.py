@@ -6,7 +6,7 @@ of several equal extremes depending on the guard's strictness: a strict ``>`` /
 ``<`` never updates on a tie, so it keeps the FIRST occurrence; a non-strict
 ``>=`` / ``<=`` DOES update, so it keeps the LAST. The default ``ArgReduce`` scan
 (``tie='first'``) is strict and so first-occurrence only, while ``ArgMaxLift`` maps
-BOTH ``ast.Gt`` and ``ast.GtE`` to Max (see ``CMP_AST_TO_RTYPE``).
+BOTH ``ast.Gt`` and ``ast.GtE`` to Max (see ``recurrence.GUARDED_FOLDS``).
 
 ArgMaxLift resolves this with ``ArgReduce(tie='last')`` for the non-strict shape, a
 forward scan with the same non-strict comparison, so both forms lift and each keeps

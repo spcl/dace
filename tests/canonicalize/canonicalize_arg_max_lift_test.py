@@ -243,7 +243,7 @@ def test_refuses_non_comparison_condition():
 
 
 def test_refuses_subtraction_op():
-    """``Sub`` is not in :data:`CMP_AST_TO_RTYPE`; only ``>``, ``<``, ``>=``, ``<=``."""
+    """``Sub`` is not in :data:`~dace.transformation.passes.analysis.recurrence.GUARDED_FOLDS`; only ``>``, ``<``, ``>=``, ``<=``."""
 
     @dace.program
     def kernel_refuses_subtraction_op(a: dace.float64[N], result: dace.float64[1]):

@@ -35,15 +35,14 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.recurrence import (
+    GUARDED_FOLDS,
+    MIRRORED_CMP,
+    GuardedUpdate,
+    extreme_wcr,
+    guarded_update,
+)
 from dace.transformation.passes.canonicalize.induction_variable_substitution import staged_iedge_rhs
-
-#: Map AST comparison op class -> DaCe reduction type.
-CMP_AST_TO_RTYPE: dict[type[ast.cmpop], dtypes.ReductionType] = {
-    ast.Gt: dtypes.ReductionType.Max,
-    ast.GtE: dtypes.ReductionType.Max,
-    ast.Lt: dtypes.ReductionType.Min,
-    ast.LtE: dtypes.ReductionType.Min,
-}
 
 #: ``(start, end, conditional block, guard, true branch)`` of an ascending, break-free guarded loop.
 LoopSkeleton = tuple[
@@ -69,10 +68,6 @@ STRICT_WCR: dict[dtypes.ReductionType, str] = {
     dtypes.ReductionType.Max: "lambda a, b: max(a, b)",
     dtypes.ReductionType.Min: "lambda a, b: min(a, b)",
 }
-
-
-#: The comparison that holds with its operands swapped.
-MIRRORED_CMP: dict[type, type] = {ast.Gt: ast.Lt, ast.GtE: ast.LtE, ast.Lt: ast.Gt, ast.LtE: ast.GtE}
 
 
 class PartialReduction(NamedTuple):
@@ -297,11 +292,6 @@ def replace_loop(
         parent.add_edge(last, edge.dst, edge.data)
         parent.remove_edge(edge)
     parent.remove_node(loop)
-
-
-def reduce_wcr(op: dtypes.ReductionType) -> str:
-    """The WCR of a Max or Min fold."""
-    return f"lambda a, b: {op.name.lower()}(a, b)"
 
 
 def neutral_extreme(numeric_type: type, op: dtypes.ReductionType) -> int | float:
@@ -597,7 +587,7 @@ class ArgMaxLift(ppl.Pass):
             and self._resolve_gather_iedge(loop, cond_block, carrier_name, loop.loop_variable, sdfg) is not None
         ):
             gather_sym_name, carrier_name, op_ast = carrier_name, gather_sym_name, MIRRORED_CMP[op_ast]
-        op = CMP_AST_TO_RTYPE[op_ast]
+        op = GUARDED_FOLDS[op_ast]
 
         # The gather ``arr[b + c*i]``: the inline subscript, or an interstate binding one level back.
         if inline_gather is not None:
@@ -696,7 +686,7 @@ class ArgMaxLift(ppl.Pass):
         # applies: under the default 'infer' the guard's strictness picks the occurrence -- a non-strict guard (``>=`` /
         # ``<=``) keeps the LAST one in row-major order (``tie='last'``).
         last_wins = self._resolve_last_wins(op_ast, True)
-        op = CMP_AST_TO_RTYPE[op_ast]
+        op = GUARDED_FOLDS[op_ast]
 
         loop_vars = [loop.loop_variable for loop in loops]
         if len(set(loop_vars)) != len(loop_vars):
@@ -882,7 +872,7 @@ class ArgMaxLift(ppl.Pass):
         if not (isinstance(tree, ast.Compare) and len(tree.ops) == 1 and len(tree.comparators) == 1):
             return None, None, None, None
         op_cls = type(tree.ops[0])
-        if op_cls not in CMP_AST_TO_RTYPE:
+        if op_cls not in GUARDED_FOLDS:
             return None, None, None, None
         transform, lhs_name = self._extract_transform(tree.left)
         rhs_name = self._extract_name(tree.comparators[0])
@@ -901,7 +891,7 @@ class ArgMaxLift(ppl.Pass):
         if not (isinstance(tree, ast.Compare) and len(tree.ops) == 1 and len(tree.comparators) == 1):
             return None
         op_cls = type(tree.ops[0])
-        if op_cls not in CMP_AST_TO_RTYPE:
+        if op_cls not in GUARDED_FOLDS:
             return None
         carrier = self._extract_name(tree.comparators[0])
         if carrier is None:
@@ -1468,7 +1458,7 @@ class ArgMaxLift(ppl.Pass):
             identity = neutral_extreme(sdfg.arrays[m.input_array].dtype.type, m.op)
         else:
             identity = None
-        node = Reduce(name=f"{m.loop.label}_argmax_reduce", wcr=reduce_wcr(m.op), axes=[0], identity=identity)
+        node = Reduce(name=f"{m.loop.label}_argmax_reduce", wcr=extreme_wcr(m.op), axes=[0], identity=identity)
         node.add_in_connector("_in")
         node.add_out_connector("_out")
         reduce_state.add_node(node)
@@ -1569,7 +1559,7 @@ class ArgMaxLift(ppl.Pass):
         read = reduce_state.add_read(buf)
         write = reduce_state.add_write(out_name)
         identity = neutral_extreme(arr_dtype.type, m.op)
-        node = Reduce(name=f"{m.loop.label}_argf_reduce", wcr=reduce_wcr(m.op), axes=[0], identity=identity)
+        node = Reduce(name=f"{m.loop.label}_argf_reduce", wcr=extreme_wcr(m.op), axes=[0], identity=identity)
         node.add_in_connector("_in")
         node.add_out_connector("_out")
         reduce_state.add_node(node)
@@ -2009,24 +1999,22 @@ class ArgMaxLift(ppl.Pass):
         except (TypeError, ValueError, SyntaxError):
             return False
 
-    def carrier_compare(
+    def carrier_guard(
         self, node: ast.expr, carrier: str, carrier_subset: subsets.Range, sdfg: SDFG
-    ) -> tuple[CompareOp, ast.Subscript] | None:
-        """``(OP, gather)`` of a comparison read as ``gather OP carrier[K]`` (``carrier[K] < gather`` gives ``>``)."""
-        if not (isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1):
-            return None
-        op, left, right = type(node.ops[0]), node.left, node.comparators[0]
-        if op not in CMP_AST_TO_RTYPE:
-            return None
-        for gather, other, read_op in ((left, right, op), (right, left, MIRRORED_CMP[op])):
-            if (
-                isinstance(gather, ast.Subscript)
-                and isinstance(gather.value, ast.Name)
-                and not self.is_carrier_element(gather, carrier, carrier_subset, sdfg)
-                and self.is_carrier_element(other, carrier, carrier_subset, sdfg)
-            ):
-                return read_op, gather
-        return None
+    ) -> GuardedUpdate | None:
+        """``node`` as the guard ``gather OP carrier[K]`` of a guarded update, ``gather`` another array's element."""
+
+        def is_carrier(candidate: ast.expr) -> bool:
+            return self.is_carrier_element(candidate, carrier, carrier_subset, sdfg)
+
+        def is_gather(candidate: ast.expr) -> bool:
+            return (
+                isinstance(candidate, ast.Subscript)
+                and isinstance(candidate.value, ast.Name)
+                and not is_carrier(candidate)
+            )
+
+        return guarded_update(node, is_gather, is_carrier)
 
     def partial_fold(
         self,
@@ -2047,11 +2035,8 @@ class ArgMaxLift(ppl.Pass):
 
         def compare(node: ast.expr) -> tuple[dtypes.ReductionType, bool, ast.Subscript] | None:
             """``(op, strict, gather)`` of ``gather > carrier`` / ``carrier < gather`` / ... ."""
-            parsed = self.carrier_compare(node, carrier, carrier_subset, sdfg)
-            if parsed is None:
-                return None
-            op, gather = parsed
-            return CMP_AST_TO_RTYPE[op], op in (ast.Gt, ast.Lt), gather
+            found = self.carrier_guard(node, carrier, carrier_subset, sdfg)
+            return None if found is None else (found.op, found.strict, found.value)
 
         if isinstance(value, bool):
             # ``any`` / ``all`` over boolean data: the guard is the element, or its negation.
@@ -2204,7 +2189,7 @@ class ArgMaxLift(ppl.Pass):
         if parsed is None:
             return None
         op_ast, gather, seed = parsed
-        source = gather.value.id  # type: ignore[attr-defined]  -- carrier_compare returns a Name-valued subscript
+        source = gather.value.id  # type: ignore[attr-defined]  -- carrier_guard returns a Name-valued subscript
         if source not in sdfg.arrays or sdfg.arrays[source].dtype != sdfg.arrays[carrier].dtype:
             return None
         if not self.same_element(value, gather):
@@ -2229,7 +2214,7 @@ class ArgMaxLift(ppl.Pass):
             wired_gather=wired_gather,
             wired_seed=wired_seed,
             inputs=dict(wiring.reads.values()),
-            op=CMP_AST_TO_RTYPE[op_ast],
+            op=GUARDED_FOLDS[op_ast],
             last_wins=self._resolve_last_wins(op_ast, True),
             start=extents[0][0],
             end=extents[0][1],
@@ -2243,16 +2228,16 @@ class ArgMaxLift(ppl.Pass):
         only by the comparison, and the masks read nothing the loop writes."""
         carrier, carrier_subset, scratch, index = writes[0], writes[1], writes[3], writes[4]
         conjuncts = tree.values if isinstance(tree, ast.BoolOp) and isinstance(tree.op, ast.And) else [tree]
-        compares = [c for c in conjuncts if self.carrier_compare(c, carrier, carrier_subset, sdfg) is not None]
-        if len(compares) != 1:
+        guards = [(c, self.carrier_guard(c, carrier, carrier_subset, sdfg)) for c in conjuncts]
+        guards = [(c, found) for c, found in guards if found is not None]
+        if len(guards) != 1:
             return None
-        compare = compares[0]
-        op_ast, gather = required(self.carrier_compare(compare, carrier, carrier_subset, sdfg))
+        compare, found = guards[0]
         read = {n.id for c in conjuncts if c is not compare for n in ast.walk(c) if isinstance(n, ast.Name)}
-        read |= {n.id for n in ast.walk(gather) if isinstance(n, ast.Name)}
+        read |= {n.id for n in ast.walk(found.value) if isinstance(n, ast.Name)}
         if read & {carrier, index, *scratch}:
             return None
-        return op_ast, gather, compare.comparators[0] if compare.left is gather else compare.left  # type: ignore[attr-defined]
+        return found.compare, found.value, found.carry
 
     @staticmethod
     def bound(expr: str, bindings: dict[str, str]) -> str:

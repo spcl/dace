@@ -591,3 +591,59 @@ def reduction_fold(expr: Any, carry: str) -> tuple[str, Any] | None:
     if fold is not None and fold[0] == REDUCE_WCR[sympy.Mul] and carried_fold(expr, carry) is None:
         return None  # a division
     return fold
+
+
+# The guarded update ``if value OP carry: carry = value``: a Max (``>``) or Min (``<``) fold of ``value``
+
+#: The fold a guard ``value OP carry`` selects.
+GUARDED_FOLDS: dict[type[ast.cmpop], dtypes.ReductionType] = {
+    ast.Gt: dtypes.ReductionType.Max,
+    ast.GtE: dtypes.ReductionType.Max,
+    ast.Lt: dtypes.ReductionType.Min,
+    ast.LtE: dtypes.ReductionType.Min,
+}
+
+#: The comparison that holds with its operands swapped.
+MIRRORED_CMP: dict[type[ast.cmpop], type[ast.cmpop]] = {
+    ast.Gt: ast.Lt,
+    ast.GtE: ast.LtE,
+    ast.Lt: ast.Gt,
+    ast.LtE: ast.GtE,
+}
+
+
+class GuardedUpdate(NamedTuple):
+    """A guard read as ``value OP carry``, whichever side the carry was written on."""
+
+    compare: type[ast.cmpop]
+    value: ast.expr
+    carry: ast.expr
+
+    @property
+    def op(self) -> dtypes.ReductionType:
+        return GUARDED_FOLDS[self.compare]
+
+    @property
+    def strict(self) -> bool:
+        """A strict guard keeps the carry on a tie: the first extreme wins."""
+        return self.compare in (ast.Gt, ast.Lt)
+
+
+def guarded_update(guard: ast.expr, is_value: Any, is_carry: Any) -> GuardedUpdate | None:
+    """``guard`` as ``value OP carry`` for the one ordering whose operands ``is_value`` and ``is_carry`` accept, or
+    ``None`` when it is no single ordering comparison of the two."""
+    if not (isinstance(guard, ast.Compare) and len(guard.ops) == 1 and len(guard.comparators) == 1):
+        return None
+    compare = type(guard.ops[0])
+    if compare not in GUARDED_FOLDS:
+        return None
+    left, right = guard.left, guard.comparators[0]
+    for value, carry, read in ((left, right, compare), (right, left, MIRRORED_CMP[compare])):
+        if is_value(value) and is_carry(carry):
+            return GuardedUpdate(read, value, carry)
+    return None
+
+
+def extreme_wcr(op: dtypes.ReductionType) -> str:
+    """The WCR of a Max or Min fold."""
+    return f"lambda a, b: {op.name.lower()}(a, b)"

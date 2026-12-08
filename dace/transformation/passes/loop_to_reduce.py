@@ -52,7 +52,7 @@ from dace.transformation.interstate.loop_to_map import (
     smt_proves_disjoint_boxes,
 )
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.analysis.recurrence import reduction_fold
+from dace.transformation.passes.analysis.recurrence import extreme_wcr, guarded_update, reduction_fold
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.loop_fission import LoopFission, single_compute_state
@@ -63,9 +63,6 @@ from dace.transformation.passes.parallelization.parallelize_loops import rescuin
 _REDUCE_WCR = {op: f"lambda a, b: {op}(a, b)" for op in ("min", "max")}
 _REDUCE_WCR |= {op: f"lambda a, b: a {op} b" for op in ("+", "*", "^", "&", "|")}
 _REDUCE_WCR |= {"or": _REDUCE_WCR["|"], "and": _REDUCE_WCR["&"]}
-# Guard `lhs <cmp> rhs` with body `sym = arr[i]`: reduction = max iff guard fires when arr > sym.
-_CMP_GT = (ast.Gt, ast.GtE)
-_CMP_LT = (ast.Lt, ast.LtE)
 
 
 def expose_as_input(sdfg: SDFG, name: str) -> None:
@@ -1173,28 +1170,15 @@ def _cmp_to_wcr(cond, target: str, array: str) -> str | None:
         tree = ast.parse(cond.as_string, mode="eval").body
     except (SyntaxError, TypeError, ValueError):
         return None
-    if not isinstance(tree, ast.Compare) or len(tree.ops) != 1:
-        return None
-    op_type = type(tree.ops[0])
-    if op_type not in _CMP_GT and op_type not in _CMP_LT:
-        return None
 
-    def _is_target(n):
-        return isinstance(n, ast.Name) and n.id == target
+    def is_target(node: ast.expr) -> bool:
+        return isinstance(node, ast.Name) and node.id == target
 
-    def _is_array(n):
-        return isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == array
+    def is_array(node: ast.expr) -> bool:
+        return isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == array
 
-    left, right = tree.left, tree.comparators[0]
-    if _is_target(left) and _is_array(right):
-        array_on_left = False
-    elif _is_array(left) and _is_target(right):
-        array_on_left = True
-    else:
-        return None
-    is_gt = op_type in _CMP_GT
-    arr_is_larger = array_on_left == is_gt
-    return "lambda a, b: max(a, b)" if arr_is_larger else "lambda a, b: min(a, b)"
+    found = guarded_update(tree, is_array, is_target)
+    return None if found is None else extreme_wcr(found.op)
 
 
 def _extract_any_pattern(
