@@ -8,7 +8,6 @@ import dace
 from dace import library, nodes, properties
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.helper import CURRENT_STREAM_NAME
-from dace.libraries.standard.nodes.fill.common import python_literal
 
 
 @library.node
@@ -85,11 +84,6 @@ class FillLibraryNode(nodes.LibraryNode):
             )
 
         return name, desc, subset
-
-    def scalar_code(self, state) -> str | None:
-        _, out, _ = self.validate(state.sdfg, state)
-        value = self.VALUE_CONNECTOR_NAME if self.value_edge(state) else python_literal(self.value, out.dtype)
-        return f"{self.OUTPUT_CONNECTOR_NAME} = {value}"
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState) -> tuple[str, dace.data.Data, dace.subsets.Range]:
         """Validate wiring and resolve the output edge.
