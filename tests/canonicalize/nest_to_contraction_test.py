@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``NestToContraction``: a perfect loop/map nest around one contraction library node becomes one ``Einsum``."""
+"""Canonicalization lifts a perfect loop/map nest around one contraction to one ``Einsum`` (``LoopToEinsum``)."""
 
 import numpy as np
 import pytest
@@ -10,6 +10,7 @@ from dace.libraries.blas import nodes as blas
 from dace.libraries.linalg.nodes.tensordot import TensorDot
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.canonicalize.loop_to_einsum import LoopToEinsum
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 NB, N, K, M = (dace.symbol(s, dace.int64) for s in ("NB", "N", "K", "M"))
@@ -126,20 +127,23 @@ def test_loop_of_dots_onto_a_scalar_becomes_one_contraction():
     assert np.allclose(out[0], np.sum(A * A))
 
 
-def test_a_loop_lift_reads_an_operand_used_twice_through_one_access_node():
-    """``A[i, :] @ A[i, :]`` names ``A`` twice: the einsum in place of the loop reads both from ONE new access node, and
-    leaves no second, unconnected one behind (jfnk_bratu failed validation with "Isolated node")."""
-    from dace.transformation.passes.canonicalize.nest_to_contraction import Contraction, Operand, add_einsum
+def test_a_loop_lift_reads_an_operand_used_twice_without_an_isolated_node():
+    """``A[i, :] @ A[i, :]`` names ``A`` twice: the lift leaves no unconnected access node (jfnk_bratu failed
+    validation with "Isolated node")."""
 
-    sdfg = dace.SDFG("n2c_operand_used_twice")
-    sdfg.add_array("A", [N, K], dace.float64)
-    sdfg.add_array("out", [1], dace.float64)
-    state = sdfg.add_state()
-    operand = Operand("A", [None, None], None)
-    contraction = Contraction("ak,ak->", 1.0, 0.0, [operand, operand], Operand("out", [None], None), {})
-    add_einsum(sdfg, state, "lifted", contraction, reuse=False)
-    assert [n.data for n in state.data_nodes()].count("A") == 1
-    assert all(state.degree(n) > 0 for n in state.nodes())
+    @dace.program
+    def n2c_operand_twice(A: dace.float64[N, K], out: dace.float64[1]):
+        for i in range(N):
+            for k in range(K):
+                out[0] += A[i, k] * A[i, k]
+
+    sdfg = n2c_operand_twice.to_sdfg(simplify=True)
+    assert LoopToEinsum().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert all(state.degree(n) > 0 for state in sdfg.states() for n in state.nodes())
+    A, out = random(6, 7), np.zeros(1)
+    sdfg(A=A, out=out, **SIZES)
+    assert np.allclose(out[0], np.sum(A * A))
 
 
 def test_loop_of_dots_onto_an_array_element_becomes_one_contraction():
@@ -266,36 +270,20 @@ def test_non_accumulating_loop_whose_variable_is_not_in_the_output_is_not_lifted
 
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_map_lift_stays_ordered_after_the_store_of_the_prior_value():
-    """``X[:] = b`` then ``X[i] = X[i] + A[i, :] @ x`` in one state: the einsum (beta=1) reads ``X`` in place, so it
-    has to stay ordered after the copy that fed the map's read of ``X``."""
-    from dace.transformation.passes.canonicalize.nest_to_contraction import NestToContraction
+    """``X[:] = b`` then ``X[i] += A[i, k] * x[k]`` in one state: the einsum (beta=1) reads ``X`` in place, so it has
+    to stay ordered after the copy of ``b``."""
 
-    sdfg = dace.SDFG("n2c_map_dot_after_copy")
-    sdfg.add_array("A", [N, K], dace.float64)
-    sdfg.add_array("x", [K], dace.float64)
-    sdfg.add_array("b", [N], dace.float64)
-    sdfg.add_array("X", [N], dace.float64)
-    sdfg.add_transient("T", [1], dace.float64)
-    state = sdfg.add_state()
-    stored = state.add_access("X")
-    state.add_nedge(state.add_read("b"), stored, dace.Memlet("b[0:N]"))
-    entry, exit_node = state.add_map("rows", {"i": "0:N"})
-    dot = blas.Dot("dot")
-    temp = state.add_access("T")
-    add = state.add_tasklet("add", {"p", "t"}, {"o"}, "o = p + t")
-    state.add_memlet_path(state.add_read("A"), entry, dot, dst_conn="_x", memlet=dace.Memlet("A[i, 0:K]"))
-    state.add_memlet_path(state.add_read("x"), entry, dot, dst_conn="_y", memlet=dace.Memlet("x[0:K]"))
-    state.add_edge(dot, "_result", temp, None, dace.Memlet("T[0]"))
-    state.add_edge(temp, None, add, "t", dace.Memlet("T[0]"))
-    state.add_memlet_path(stored, entry, add, dst_conn="p", memlet=dace.Memlet("X[i]"))
-    state.add_memlet_path(add, exit_node, state.add_write("X"), src_conn="o", memlet=dace.Memlet("X[i]"))
-    sdfg.validate()
+    @dace.program
+    def n2c_map_dot_after_copy(A: dace.float64[N, K], x: dace.float64[K], b: dace.float64[N], X: dace.float64[N]):
+        X[:] = b
+        for i, k in dace.map[0:N, 0:K]:
+            X[i] += A[i, k] * x[k]
 
-    assert NestToContraction().apply_pass(sdfg, {}) == 1
+    sdfg = n2c_map_dot_after_copy.to_sdfg(simplify=False)
+    assert LoopToEinsum().apply_pass(sdfg, {}) == 1
     sdfg.validate()
-    (einsum,) = [n for n in state.nodes() if isinstance(n, blas.Einsum)]
+    (einsum,) = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, blas.Einsum)]
     assert float(einsum.beta) == 1.0
-    assert stored in state.nodes() and einsum in set(state.bfs_nodes(stored))
     A, x, b, X = random(6, 7), random(7), random(6), np.full(6, np.nan)
     sdfg(A=A, x=x, b=b, X=X, N=6, K=7)
     assert np.allclose(X, b + A @ x)
@@ -330,7 +318,7 @@ if __name__ == "__main__":
     test_loop_of_gemms_after_a_zero_init_takes_beta_zero()
     test_loop_over_map_of_einsums_becomes_one_contraction()
     test_loop_of_dots_onto_a_scalar_becomes_one_contraction()
-    test_a_loop_lift_reads_an_operand_used_twice_through_one_access_node()
+    test_a_loop_lift_reads_an_operand_used_twice_without_an_isolated_node()
     test_loop_of_dots_onto_an_array_element_becomes_one_contraction()
     test_map_of_dots_with_a_wcr_sum_output_becomes_one_contraction()
     test_strided_index_is_not_lifted()

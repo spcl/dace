@@ -55,7 +55,7 @@ from dace.transformation import helpers, transformation
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
-from dace.transformation.passes.canonicalize.fuse_consecutive_loops import symbolically_equal
+from dace.transformation.passes.canonicalize.guarded_fusion import symbolically_equal
 from dace.transformation.passes.iteration_domain import loop_trip_count, same_trip_count
 from dace.transformation.passes.loop_fission import linear_blocks, single_compute_state
 

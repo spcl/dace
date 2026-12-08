@@ -10,10 +10,10 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_nested_sdfg, propagate_memlets_scope
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.tasklet_utils import copy_input_connector
 from dace.subsets import Range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.lift_loop_carried_reduction import copy_input_connector
 
 #: Why the pass pins a loop: the recomputation of elementwise reads looks for it
 PINNED_BY = (

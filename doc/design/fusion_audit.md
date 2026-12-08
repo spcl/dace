@@ -6,7 +6,7 @@ Status 2026-11-18. Static audit: nothing here was compiled or run. Line numbers 
 
 | Pass | Runs in | Call site |
 |---|---|---|
-| `FuseConsecutiveLoops` | canon, `normalize_statements` | `canonicalize/pipeline.py:816` |
+| `FuseLoops` (`LoopFusion`), also after `UntileLoops` | canon, `normalize_statements` | `canonicalize/pipeline.py:730` |
 | `FuseChainedScalarReductions` | canon, `derive_parallelism` | `pipeline.py:954` |
 | `FuseLoops` (`LoopFusion`), GPU after `ReorderStateForLoopFusion` | canon, `derive_parallelism` and every fusion round | `pipeline.py:997-998`, `:1021` |
 | `FuseElementwiseIntoGemv` | canon, `recompose` | `pipeline.py:1089` |

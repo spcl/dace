@@ -946,6 +946,11 @@ class LoopToEinsum(ppl.Pass):
             None,
             Memlet(data=out_array, subset=copy.deepcopy(out_subset)),
         )
+        # A source the einsum does not read (the prior value of an accumulated ``X``) still orders the nest after its
+        # producer: beta=1 reads ``X`` in place through the output edge.
+        for src in dict.fromkeys(e.src for e in state.in_edges(entry)):
+            if isinstance(src, nodes.AccessNode) and not state.edges_between(src, node):
+                state.add_nedge(src, node, Memlet())
         state.remove_nodes_from(scope.nodes())
 
     def _replace_with_transpose(self, parent: ControlFlowRegion, loop: LoopRegion, spec: TransposeSpec) -> None:

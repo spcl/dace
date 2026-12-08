@@ -17,7 +17,7 @@ from dace.subsets import Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.state_fusion import StateFusion
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.fuse_consecutive_loops import ValueIds, value_keys
+from dace.transformation.passes.canonicalize.guarded_fusion import ValueIds, value_keys
 from dace.transformation.passes.canonicalize.split_statements import value_edges
 from dace.transformation.transformation import explicit_cf_compatible
 

@@ -349,7 +349,7 @@ def test_unroll_reduction_11_accs_value_and_reduce():
     """A sum reduction hand-unrolled into 11 partial accumulators (over a
     strided main body) plus a step-1 remainder is a *tiled reduction*: re-roll
     collapses the 11-lane main body to a single-accumulator unit-stride loop,
-    and ``FuseConsecutiveLoops`` re-joins that loop with its adjacent remainder
+    and the loop fusion re-joins that loop with its adjacent remainder
     so the whole thing lifts to ONE ``Reduce`` over ``a[0:N]`` -- exact, not the
     former half-sum (two un-chained reduces writing the same accumulator)."""
     n = 25  # remainder 3

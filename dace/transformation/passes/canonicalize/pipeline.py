@@ -68,7 +68,6 @@ from dace.transformation.passes.canonicalize.forward_scalar_accumulator import F
 from dace.transformation.passes.canonicalize.forward_scalar_to_element import ForwardScalarToElement
 from dace.transformation.passes.canonicalize.forward_store_to_load import ForwardStoreToLoad
 from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import FuseChainedScalarReductions
-from dace.transformation.passes.canonicalize.fuse_consecutive_loops import FuseConsecutiveLoops
 from dace.transformation.passes.canonicalize.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
@@ -84,7 +83,6 @@ from dace.transformation.passes.canonicalize.level_scheduled_loops import LevelS
 from dace.transformation.passes.canonicalize.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.lift_counter_scan import LiftCounterScan
 from dace.transformation.passes.canonicalize.lift_inv import LiftInv
-from dace.transformation.passes.canonicalize.lift_loop_carried_reduction import LiftLoopCarriedReduction
 from dace.transformation.passes.canonicalize.loop_to_conditional_reduce import LoopToConditionalReduce
 from dace.transformation.passes.canonicalize.loop_to_einsum import LoopToEinsum
 from dace.transformation.passes.canonicalize.loop_to_getrf_nopivot import LoopToGetrfNoPivot
@@ -100,7 +98,6 @@ from dace.transformation.passes.canonicalize.merge_duplicate_scalars import Merg
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
 from dace.transformation.passes.canonicalize.narrow_index_arrays import NarrowIndexArrays
-from dace.transformation.passes.canonicalize.nest_to_contraction import NestToContraction
 from dace.transformation.passes.canonicalize.normalize_integer_division import NormalizeIntegerDivision
 from dace.transformation.passes.canonicalize.normalize_loop_and_map_origin import NormalizeLoopAndMapOrigin
 from dace.transformation.passes.canonicalize.normalize_map_body import NormalizeMapBody
@@ -725,7 +722,7 @@ def normalize_statements(
         (label, PruneAndInlineNestedSDFGs(multistate=True)),
     ]
     s += [(label, NormalizeNegativeStride()), (label, EliminateTrivialTasklets()), (label, StructuralCleanup())]
-    s += [(label, RerollUnrolledLoops()), (label, UntileLoops()), (label, FuseConsecutiveLoops())]
+    s += [(label, RerollUnrolledLoops()), (label, UntileLoops()), (label, FuseLoops())]
     if unroll_limit > 0:
         s += [(label, ShortLoopUnroll(unroll_limit))]
     # A constant lookup table reads as its values: an affine one as its line, any other one by unrolling the few-trip
@@ -783,7 +780,7 @@ def lift_semantics(lift: bool, lift_copy: bool, interchange_carry_with_map: bool
         s += [(label, AssignmentAndCopyKernelToMemsetAndMemcpy())]
     if lift:
         s += [(label, MaskGuardedAccumulation())]
-        s += [(label, LoopToTranspose()), (label, LoopToEinsum()), (label, NestToContraction())]
+        s += [(label, LoopToTranspose()), (label, LoopToEinsum())]
     s += [
         (label, SinkLastOnlyScanStore()),
         (label, LoopToReduce()),
@@ -796,7 +793,7 @@ def lift_semantics(lift: bool, lift_copy: bool, interchange_carry_with_map: bool
     if target == "gpu":
         # One guard per nest, then its gathered products become one batched call the compaction below feeds
         s += [(label, MergeGuards()), (label, BatchGatheredProducts())]
-    s += [(label, LoopToStreamCompaction()), (label, LiftLoopCarriedReduction())]
+    s += [(label, LoopToStreamCompaction())]
     return s
 
 
@@ -808,7 +805,6 @@ def recurrence_lifts(interchange_carry_with_map: bool, target: str, only: list |
         LoopToStateScan(only=only),
         ArgMaxLift(only=only),
         LoopToConditionalReduce(only=only),
-        LiftLoopCarriedReduction(only=only),
     ]
 
 

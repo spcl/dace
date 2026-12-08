@@ -360,6 +360,16 @@ def tasklet_assignment(tasklet: "dace.nodes.Tasklet") -> ast.Assign | None:
     return single_assignment(tasklet.code.as_string)
 
 
+def copy_input_connector(tasklet: "dace.nodes.Tasklet") -> str | None:
+    """The input connector of the pure copy ``__out = __inp`` the tasklet is, else ``None``."""
+    stmt = tasklet_assignment(tasklet)
+    if stmt is None:
+        return None
+    if isinstance(stmt.value, ast.Name) and stmt.value.id in tasklet.in_connectors:
+        return stmt.value.id
+    return None
+
+
 def replace_code(
     code_str: str,
     code_lang: dace.dtypes.Language,

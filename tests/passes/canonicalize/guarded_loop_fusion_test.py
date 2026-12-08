@@ -1,9 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Unit tests for guarded fusion -- ``plan_guarded_fusion`` / ``commit_guarded_fusion``.
 
-``FuseConsecutiveLoops`` joins two adjacent-range loops only when their bodies are IDENTICAL,
-because then the merge is free: widen one bound, drop the twin. Guarded fusion is the same
-adjacent-range rewrite for loops whose bodies DIFFER -- the merged loop picks a body per
+Guarded fusion is the adjacent-range rewrite (widen one bound, drop the twin) for loops whose bodies DIFFER -- the merged loop picks a body per
 iteration from a ``ConditionalBlock`` keyed on the iterator.
 
 It is a plan/commit pair rather than a pass because the rewrite is not unconditionally
@@ -31,7 +29,7 @@ import pytest
 import dace
 from dace import symbolic
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.transformation.passes.canonicalize.fuse_consecutive_loops import commit_guarded_fusion, plan_guarded_fusion
+from dace.transformation.passes.canonicalize.guarded_fusion import commit_guarded_fusion, plan_guarded_fusion
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 

@@ -11,10 +11,9 @@ from dace.optionals import required
 from dace.sdfg import SDFGState
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.tasklet_utils import tasklet_assignment
+from dace.sdfg.tasklet_utils import copy_input_connector, tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
-from dace.transformation.passes.canonicalize.lift_loop_carried_reduction import copy_input_connector
 from dace.transformation.passes.canonicalize.split_statements import value_edges
 from dace.transformation.transformation import explicit_cf_compatible
 

@@ -34,7 +34,7 @@ from dace.transformation.interstate.loop_to_map import (
     unindex_flow_region,
 )
 from dace.transformation.passes.analysis import array_facts, loop_analysis
-from dace.transformation.passes.canonicalize.fuse_consecutive_loops import plan_guarded_fusion
+from dace.transformation.passes.canonicalize.guarded_fusion import plan_guarded_fusion
 
 
 class ProbeSession:
