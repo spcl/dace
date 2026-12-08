@@ -53,9 +53,16 @@ def test_ordering_neighbors_resolve_tokens_and_empty_edges():
     before, after = state.ordering_neighbors(by_label["middle"])
     assert before == [by_label["first"], entry] and after == [by_label["last"]]
 
-    # A replacement takes the order over
-    state.detach_node(by_label["middle"])
-    other = state.add_tasklet("other", {}, {}, "")
+    # A replacement takes the data edges and the order over
+    middle = by_label["middle"]
+    reads = [(e.src, e.data) for e in state.in_edges(middle) if e.dst_conn == "a"]
+    writes = [(e.dst, e.data) for e in state.out_edges(middle) if e.src_conn == "x"]
+    state.detach_node(middle)
+    other = state.add_tasklet("other", {"a"}, {"x"}, "x = a")
+    for src, memlet in reads:
+        state.add_edge(src, None, other, "a", memlet)
+    for dst, memlet in writes:
+        state.add_edge(other, "x", dst, None, memlet)
     state.carry_order(before, after, [other], [other])
     assert all(reaches(state, b, other) for b in before) and reaches(state, other, by_label["last"])
     sdfg.validate()

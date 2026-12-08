@@ -1824,6 +1824,40 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             if src in self._nodes and dst in self._nodes and src is not dst and not self.edges_between(src, dst):
                 self.add_order(src, dst)
 
+    def release_order(
+        self, node: nd.Node
+    ) -> tuple[list[tuple[nd.Node, nd.Node, mm.Memlet]], list[nd.Node], list[nd.Node]]:
+        """Takes ``node`` out (:meth:`release_node`) and returns the order it carried, for :meth:`restore_order`: its
+        ordering edges (empty memlets and token edges; the tokens stay in the state) and its
+        :meth:`ordering_neighbors`."""
+        before, after = self.ordering_neighbors(node)
+        tokens = self.adjacent_tokens(node)
+        edges = [
+            (e.src, e.dst, e.data)
+            for e in self.all_edges(node)
+            if e.data.is_empty() or e.src in tokens or e.dst in tokens
+        ]
+        self.release_node(node)
+        return edges, before, after
+
+    def restore_order(
+        self,
+        node: nd.Node,
+        order: tuple[list[tuple[nd.Node, nd.Node, mm.Memlet]], list[nd.Node], list[nd.Node]],
+        firsts: Sequence[nd.Node],
+        lasts: Sequence[nd.Node],
+    ) -> None:
+        """Gives the order :meth:`release_order` took from ``node`` to its replacements: its ordering edges, tokens
+        included, move to ``firsts[0]`` and ``lasts[0]``, and the other replacements are ordered against the same
+        neighbors (:meth:`carry_order`)."""
+        edges, before, after = order
+        for src, dst, memlet in edges:
+            if dst is node:
+                self.add_edge(src, None, firsts[0], None, memlet)
+            else:
+                self.add_edge(lasts[0], None, dst, None, memlet)
+        self.carry_order(before, after, firsts[1:], lasts[1:])
+
     def keep_order_through(self, removed: Sequence[nd.Node]) -> None:
         """Before ``removed`` leave the state: order each live node before the live nodes it reached only through
         them, by empty edges (one predecessor or successor) or through one empty ``order_hub`` tasklet. Skips

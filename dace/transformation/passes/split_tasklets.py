@@ -14,6 +14,7 @@ import dace
 from dace import SDFG, properties, subsets, symbolic
 from dace import graphlib as nx
 from dace.ordered import OrderedSet
+from dace.sdfg import utils as sdutil
 from dace.sdfg.nodes import CodeBlock
 from dace.sdfg.state import SymbolResolver
 from dace.sdfg.type_inference import infer_types
@@ -622,7 +623,7 @@ def plan_output(
 def output_edges(tasklet: dace.nodes.Tasklet, state: dace.SDFGState) -> dict[str, Any] | None:
     edges: dict[str, Any] = {}
     for edge in state.out_edges(tasklet):
-        if edge.src_conn is None and edge.data.is_empty():
+        if edge.src_conn is None and sdutil.is_ordering_memlet(state.sdfg, edge.data):
             continue
         if edge.src_conn in edges or edge.data.data is None:
             return None
@@ -782,11 +783,10 @@ def emit_output_split(tasklet: dace.nodes.Tasklet, state: dace.SDFGState, plans:
     """Replace ``tasklet`` by one tasklet per plan, in plan order, wired to its edges as they are now."""
     out_edges = {edge.src_conn: edge for edge in state.out_edges(tasklet) if edge.src_conn is not None}
     original_in_edges = list(state.in_edges(tasklet))
-    before, after = state.ordering_neighbors(tasklet)
     scope_entry = state.entry_node(tasklet)
     read_outputs = OrderedSet(name for plan in plans for name in plan.cross_reads)
     # The split tasklets take over the data edges here and the order (empty edges and tokens) below
-    state.detach_node(tasklet)
+    order = state.release_order(tasklet)
     produced: dict[str, dace.nodes.AccessNode] = {}
     emitted: list[dace.nodes.Tasklet] = []
     for plan in plans:
@@ -799,7 +799,7 @@ def emit_output_split(tasklet: dace.nodes.Tasklet, state: dace.SDFGState, plans:
         connect_inputs(state, split, plan, original_in_edges, out_edges, produced, scope_entry)
         write_output(state, split, plan, out_edges[plan.out_conn], produced, read_outputs)
         emitted.append(split)
-    state.carry_order(before, after, emitted, emitted)
+    state.restore_order(tasklet, order, emitted, emitted)
     # Inside a scope every split tasklet hangs off the scope entry; only a state's top level can fall apart.
     if scope_entry is None:
         chain_islands(state, emitted)
@@ -1170,8 +1170,7 @@ class SplitTasklets(ppl.Pass):
             available_symbols |= OrderedSet(tasklet.free_symbols)
             # The split tasklets take over the data edges; the order (empty edges and tokens) moves to the first and
             # last of them below
-            before, after = state.ordering_neighbors(tasklet)
-            state.detach_node(tasklet)
+            order = state.release_order(tasklet)
             # Variables assigned by a comparison / boolean SSA statement hold a bool;
             # their split transient must be typed bool (mask / ITE-cond contract), not
             # the numeric ``input_type``.
@@ -1318,7 +1317,7 @@ class SplitTasklets(ppl.Pass):
                         dace.memlet.Memlet.from_array(dataname=array_name, datadesc=state.sdfg.arrays[array_name]),
                     )
 
-            state.carry_order(before, after, added_tasklets[:1], added_tasklets[-1:])
+            state.restore_order(tasklet, order, added_tasklets[:1], added_tasklets[-1:])
 
             # Anchor every sub-tasklet that ended up with NO incoming edge into the
             # original scope. A symbol-only SSA statement (``__t1 = double(N)``) has no
