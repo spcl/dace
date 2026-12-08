@@ -523,7 +523,7 @@ def scan_update(tasklet: nodes.Tasklet) -> ScanUpdate | None:
         return None
     out_conn = next(iter(tasklet.out_connectors))
     expr = tasklet_symbolic_output(tasklet, out_conn)
-    op = SCAN_HEADS.get(type(expr))
+    op = next((value for head, value in SCAN_HEADS.items() if isinstance(expr, head)), None)
     if op is None or len(expr.args) != 2:
         return None
     names = tuple(sorted(str(arg) for arg in expr.args if isinstance(arg, sympy.Symbol)))
@@ -537,6 +537,21 @@ def scan_update(tasklet: nodes.Tasklet) -> ScanUpdate | None:
     return ScanUpdate(op, out_conn, names, str(int(number)) if number.is_Integer else repr(float(number)))
 
 
+def split_fold(expr: Any, carry: str, heads: dict[type, Any]) -> tuple[Any, Any] | None:
+    """``(heads[head], rest)`` with ``expr == carry OP rest``, ``carry`` one bare argument of the head and ``rest``
+    free of it, or ``None``."""
+    # ``isinstance``: dace's operator heads are subclassed per operand type
+    op = next((value for head, value in heads.items() if isinstance(expr, head)), None)
+    sym = symbolic.pystr_to_symbolic(carry)
+    if op is None or list(expr.args).count(sym) != 1:
+        return None
+    others = [arg for arg in expr.args if arg != sym]
+    rest = others[0] if len(others) == 1 else expr.func(*others)
+    if sym in rest.free_symbols:
+        return None
+    return op, rest
+
+
 def carried_fold(expr: Any, carry: str) -> tuple[ScanOp, Any] | None:
     """``(op, rest)`` with ``expr == carry OP rest`` and ``rest`` free of ``carry``, ``OP`` associative, or ``None``.
 
@@ -544,16 +559,35 @@ def carried_fold(expr: Any, carry: str) -> tuple[ScanOp, Any] | None:
     ``y - s``, ``s * s`` and ``s + s * y`` read the carry other than as the fold's accumulator and are refused, as is a
     division ``s / y``.
     """
-    op = SCAN_HEADS.get(type(expr))
-    sym = symbolic.pystr_to_symbolic(carry)
-    if op is None or list(expr.args).count(sym) != 1:
+    fold = split_fold(expr, carry, SCAN_HEADS)
+    if fold is None:
         return None
-    rest = type(expr)(*(arg for arg in expr.args if arg != sym))
-    if sym in rest.free_symbols:
-        return None
+    op, rest = fold
     # ``s / y`` is not ``s * (1 / y)`` on integers, whose division truncates
     if op is ScanOp.PRODUCT and any(
         isinstance(arg, sympy.Pow) and arg.exp.is_negative for arg in sympy.Mul.make_args(rest)
     ):
         return None
     return op, rest
+
+
+#: The fold heads a reduction takes, beside the scan's, with their WCR: bitwise and logical and/or reduce but do not
+#: scan.
+REDUCE_WCR: dict[type, str] = {
+    sympy.Add: "lambda a, b: a + b",
+    sympy.Mul: "lambda a, b: a * b",
+    sympy.Max: "lambda a, b: max(a, b)",
+    sympy.Min: "lambda a, b: min(a, b)",
+    symbolic.OR: "lambda a, b: a | b",
+    symbolic.bitwise_or: "lambda a, b: a | b",
+    symbolic.AND: "lambda a, b: a & b",
+    symbolic.bitwise_and: "lambda a, b: a & b",
+}
+
+
+def reduction_fold(expr: Any, carry: str) -> tuple[str, Any] | None:
+    """``(wcr, rest)`` of ``expr == carry OP rest`` for a reduction operator of :data:`REDUCE_WCR`, or ``None``."""
+    fold = split_fold(expr, carry, REDUCE_WCR)
+    if fold is not None and fold[0] == REDUCE_WCR[sympy.Mul] and carried_fold(expr, carry) is None:
+        return None  # a division
+    return fold

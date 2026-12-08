@@ -4,7 +4,7 @@
 import dace
 from dace import symbolic
 from dace.libraries.standard.nodes.scan import ScanOp
-from dace.transformation.passes.analysis.recurrence import carried_fold, scan_update
+from dace.transformation.passes.analysis.recurrence import carried_fold, reduction_fold, scan_update
 
 
 def tasklet(code: str) -> dace.nodes.Tasklet:
@@ -31,7 +31,17 @@ def test_carried_fold_takes_the_carry_as_one_bare_argument():
         assert carried_fold(symbolic.pystr_to_symbolic(text), "s") is None, text
 
 
+def test_reduction_fold_takes_the_operators_that_reduce_but_do_not_scan():
+    a = symbolic.pystr_to_symbolic("A[i]")
+    assert reduction_fold(symbolic.pystr_to_symbolic("s | A[i]"), "s") == ("lambda a, b: a | b", a)
+    assert reduction_fold(symbolic.pystr_to_symbolic("s and A[i]"), "s") == ("lambda a, b: a & b", a)
+    assert reduction_fold(symbolic.pystr_to_symbolic("max(s, A[i])"), "s") == ("lambda a, b: max(a, b)", a)
+    for text in ("s / A[i]", "A[i] - s", "s ^ A[i]"):
+        assert reduction_fold(symbolic.pystr_to_symbolic(text), "s") is None, text
+
+
 if __name__ == "__main__":
     test_scan_update_reads_the_operator_from_the_value()
     test_scan_update_refuses_what_the_rewrite_cannot_replace_by_its_delta()
     test_carried_fold_takes_the_carry_as_one_bare_argument()
+    test_reduction_fold_takes_the_operators_that_reduce_but_do_not_scan()

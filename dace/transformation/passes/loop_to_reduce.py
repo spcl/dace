@@ -41,7 +41,7 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.sdfg.utils import enclosing_loops, innermost_loop
-from dace.symbolic import AND, OR, Subscript, bitwise_and, bitwise_or
+from dace.symbolic import Subscript
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, sole_access
@@ -52,6 +52,7 @@ from dace.transformation.interstate.loop_to_map import (
     smt_proves_disjoint_boxes,
 )
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.recurrence import reduction_fold
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.loop_fission import LoopFission, single_compute_state
@@ -1569,29 +1570,12 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
 
         # ``pystr_to_symbolic`` renders ``B[i]`` as ``Subscript(B, i)`` (head, indices).
         if cond is None:
-            # Top-level op must be a 2-arg commutative reduction.
-            if isinstance(expr, sympy.Add) and len(expr.args) == 2:
-                wcr = "lambda a, b: a + b"
-            elif isinstance(expr, sympy.Mul) and len(expr.args) == 2:
-                wcr = "lambda a, b: a * b"
-            elif isinstance(expr, (OR, bitwise_or)) and len(expr.args) == 2:
-                wcr = "lambda a, b: a | b"
-            elif isinstance(expr, (AND, bitwise_and)) and len(expr.args) == 2:
-                wcr = "lambda a, b: a & b"
-            else:
+            # ``sym = sym OP arr[f(i)]``: the shared fold model (:func:`~recurrence.reduction_fold`)
+            fold = reduction_fold(expr, target)
+            if fold is None:
                 return None
-
-            target_sym = symbolic.pystr_to_symbolic(target)
-            arr_call = None
-            other = None
-            for arg in expr.args:
-                if isinstance(arg, Subscript) and symbolic.arrays(arg) & sdfg.arrays.keys():
-                    if arr_call is not None:
-                        return None
-                    arr_call = arg
-                else:
-                    other = arg
-            if arr_call is None or other != target_sym:
+            wcr, arr_call = fold
+            if not (isinstance(arr_call, Subscript) and symbolic.arrays(arr_call) & sdfg.arrays.keys()):
                 return None
         else:
             # Conditional-iedge path.
