@@ -37,9 +37,6 @@ def segment (idx seg : List Int) (r : Nat) : List Int :=
 /-- `segment_injective`: the entries of `idx` are pairwise distinct within each segment of `seg`. -/
 def SegmentInjective (idx seg : List Int) : Prop := ∀ r, r < seg.length - 1 → (segment idx seg r).Nodup
 
-/-- `csr`: row pointers start at 0 and do not decrease; column indices are distinct within each row. -/
-def Csr (ptr idx : List Int) : Prop := ptr.head? = some 0 ∧ Nondecreasing ptr ∧ SegmentInjective idx ptr
-
 /-- `relation`: the stated comparison itself, a decidable proposition over the symbols' values. -/
 def Relation (p : Prop) [Decidable p] : Prop := p
 
@@ -52,14 +49,11 @@ instance (a : List Int) : Decidable (Injective a) := by unfold Injective; infer_
 instance (a : List Int) : Decidable (Permutation a) := by unfold Permutation; infer_instance
 instance (lo hi : Int) (a : List Int) : Decidable (Bounded lo hi a) := by unfold Bounded; infer_instance
 instance (idx seg : List Int) : Decidable (SegmentInjective idx seg) := by unfold SegmentInjective; infer_instance
-instance (ptr idx : List Int) : Decidable (Csr ptr idx) := by unfold Csr; infer_instance
 
 example : Small 64 3 := by decide
 example : ¬ Small 64 64 := by decide
 example : MuchLess 64 3 128 := by decide
 example : Permutation [2, 0, 1] := by decide
 example : ¬ Injective [1, 2, 1] := by decide
-example : Csr [0, 2, 3] [4, 1, 4] := by decide
-example : ¬ Csr [0, 2, 3] [4, 4, 1] := by decide
 
 end Premise

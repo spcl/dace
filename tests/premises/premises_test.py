@@ -74,9 +74,9 @@ def test_relations_parse_and_check(text, values, holds):
 
 def test_arguments_and_subjects_are_validated():
     with pytest.raises(ValueError, match="missing"):
-        premises.use("bounded", "a", lo=0)
+        premises.use("bounded", "a", low=0)
     with pytest.raises(ValueError, match="takes 2 arrays"):
-        premises.use("csr", "p")
+        premises.use("segment_injective", "p")
 
 
 def test_shaping_makes_or_breaks_a_premise():
@@ -99,7 +99,8 @@ def test_assume_records_the_facts_canonicalization_reads():
     for premise in (
         premises.use("small", "k"),
         premises.use("injective", "idx"),
-        premises.use("csr", "ptr", "col"),
+        premises.use("nondecreasing", "ptr"),
+        premises.use("segment_injective", "col", "ptr"),
         premises.use("relation", "N", expr="N % 4 == 0"),
     ):
         premise.spec.assume(premise, sdfg)

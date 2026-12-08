@@ -30,7 +30,7 @@ def cases() -> list[dict]:
     """One dict per case: kind, the Python arguments (``subjects`` by name and ``args``), and the Lean term."""
     rng = random.Random(0)
     out: list[dict] = [
-        {"kind": "small", "inputs": {"s": s}, "args": {"bound": 64}, "lean": f"Premise.Small 64 {s}"}
+        {"kind": "small", "inputs": {"s": s}, "args": {"below": 64}, "lean": f"Premise.Small 64 {s}"}
         for s in (0, 1, 5, 63, 64, 100)
     ]
     for a in lists(rng, 40):
@@ -44,7 +44,12 @@ def cases() -> list[dict]:
         ):
             out.append({"kind": kind, "inputs": {"a": a}, "args": {}, "lean": f"Premise.{lean} {term}"})
         out.append(
-            {"kind": "bounded", "inputs": {"a": a}, "args": {"lo": 0, "hi": 3}, "lean": f"Premise.Bounded 0 3 {term}"}
+            {
+                "kind": "bounded",
+                "inputs": {"a": a},
+                "args": {"low": 0, "high": 3},
+                "lean": f"Premise.Bounded 0 3 {term}",
+            }
         )
     for draw in range(40):
         rows = rng.randint(1, 4)
@@ -57,7 +62,6 @@ def cases() -> list[dict]:
         idx = [rng.randint(0, 3) for entry in range(ptr[-1])]
         lp = f"[{', '.join(f'({x} : Int)' for x in ptr)}]"
         li = f"[{', '.join(f'({x} : Int)' for x in idx)}]" if idx else "([] : List Int)"
-        out.append({"kind": "csr", "inputs": {"p": ptr, "i": idx}, "args": {}, "lean": f"Premise.Csr {lp} {li}"})
         out.append(
             {
                 "kind": "segment_injective",

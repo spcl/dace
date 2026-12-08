@@ -52,7 +52,7 @@ class Subject(enum.Enum):
     ARRAY = enum.auto()
     #: A symbol or an array: ``positive``, ``nonnegative``.
     VALUE = enum.auto()
-    #: Several arrays in a fixed role order: ``segment_injective`` (indices, segments), ``csr``.
+    #: Several arrays in a fixed role order: ``segment_injective`` (indices, segments).
     ARRAYS = enum.auto()
     #: Symbols related by one expression: ``relation``.
     SYMBOLS = enum.auto()

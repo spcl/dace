@@ -5,7 +5,7 @@
    "s": 0
   },
   "args": {
-   "bound": 64
+   "below": 64
   },
   "lean": "Premise.Small 64 0",
   "holds": false
@@ -16,7 +16,7 @@
    "s": 1
   },
   "args": {
-   "bound": 64
+   "below": 64
   },
   "lean": "Premise.Small 64 1",
   "holds": true
@@ -27,7 +27,7 @@
    "s": 5
   },
   "args": {
-   "bound": 64
+   "below": 64
   },
   "lean": "Premise.Small 64 5",
   "holds": true
@@ -38,7 +38,7 @@
    "s": 63
   },
   "args": {
-   "bound": 64
+   "below": 64
   },
   "lean": "Premise.Small 64 63",
   "holds": true
@@ -49,7 +49,7 @@
    "s": 64
   },
   "args": {
-   "bound": 64
+   "below": 64
   },
   "lean": "Premise.Small 64 64",
   "holds": false
@@ -60,7 +60,7 @@
    "s": 100
   },
   "args": {
-   "bound": 64
+   "below": 64
   },
   "lean": "Premise.Small 64 100",
   "holds": false
@@ -116,8 +116,8 @@
    "a": []
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 ([] : List Int)",
   "holds": true
@@ -185,8 +185,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(0 : Int)]",
   "holds": true
@@ -260,8 +260,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(1 : Int), (1 : Int)]",
   "holds": true
@@ -341,8 +341,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(0 : Int), (1 : Int), (2 : Int)]",
   "holds": true
@@ -422,8 +422,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(2 : Int), (0 : Int), (1 : Int)]",
   "holds": true
@@ -503,8 +503,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(3 : Int), (2 : Int), (1 : Int)]",
   "holds": true
@@ -584,8 +584,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(-1 : Int), (0 : Int), (5 : Int)]",
   "holds": false
@@ -671,8 +671,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(4 : Int), (-2 : Int), (2 : Int), (6 : Int)]",
   "holds": false
@@ -758,8 +758,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(4 : Int), (2 : Int), (5 : Int), (3 : Int)]",
   "holds": false
@@ -851,8 +851,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(1 : Int), (6 : Int), (0 : Int), (2 : Int), (0 : Int)]",
   "holds": false
@@ -920,8 +920,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(2 : Int)]",
   "holds": true
@@ -1013,8 +1013,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(0 : Int), (2 : Int), (-1 : Int), (-1 : Int), (3 : Int)]",
   "holds": false
@@ -1100,8 +1100,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(6 : Int), (-1 : Int), (3 : Int), (4 : Int)]",
   "holds": false
@@ -1181,8 +1181,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(1 : Int), (6 : Int), (5 : Int)]",
   "holds": false
@@ -1268,8 +1268,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(6 : Int), (2 : Int), (-2 : Int), (6 : Int)]",
   "holds": false
@@ -1337,8 +1337,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(-1 : Int)]",
   "holds": false
@@ -1436,8 +1436,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(4 : Int), (-2 : Int), (5 : Int), (3 : Int), (1 : Int), (3 : Int)]",
   "holds": false
@@ -1535,8 +1535,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(-1 : Int), (1 : Int), (1 : Int), (1 : Int), (0 : Int), (6 : Int)]",
   "holds": false
@@ -1622,8 +1622,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(-1 : Int), (-1 : Int), (3 : Int), (6 : Int)]",
   "holds": false
@@ -1709,8 +1709,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(-1 : Int), (2 : Int), (6 : Int), (2 : Int)]",
   "holds": false
@@ -1808,8 +1808,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(-1 : Int), (6 : Int), (3 : Int), (6 : Int), (1 : Int), (6 : Int)]",
   "holds": false
@@ -1901,8 +1901,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(2 : Int), (5 : Int), (-1 : Int), (4 : Int), (3 : Int)]",
   "holds": false
@@ -1994,8 +1994,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(1 : Int), (2 : Int), (0 : Int), (1 : Int), (0 : Int)]",
   "holds": true
@@ -2063,8 +2063,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(2 : Int)]",
   "holds": true
@@ -2150,8 +2150,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(-1 : Int), (-1 : Int), (0 : Int), (0 : Int)]",
   "holds": false
@@ -2219,8 +2219,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(-1 : Int)]",
   "holds": false
@@ -2318,8 +2318,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(6 : Int), (4 : Int), (6 : Int), (2 : Int), (6 : Int), (1 : Int)]",
   "holds": false
@@ -2393,8 +2393,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(4 : Int), (2 : Int)]",
   "holds": false
@@ -2480,8 +2480,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(5 : Int), (3 : Int), (-1 : Int), (3 : Int)]",
   "holds": false
@@ -2573,8 +2573,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(-1 : Int), (5 : Int), (3 : Int), (1 : Int), (1 : Int)]",
   "holds": false
@@ -2642,8 +2642,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(2 : Int)]",
   "holds": true
@@ -2711,8 +2711,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(1 : Int)]",
   "holds": true
@@ -2792,8 +2792,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(0 : Int), (3 : Int), (4 : Int)]",
   "holds": false
@@ -2861,8 +2861,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(-1 : Int)]",
   "holds": false
@@ -2936,8 +2936,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(1 : Int), (-2 : Int)]",
   "holds": false
@@ -3029,8 +3029,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(6 : Int), (-1 : Int), (-2 : Int), (-1 : Int), (1 : Int)]",
   "holds": false
@@ -3122,8 +3122,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(-1 : Int), (4 : Int), (-1 : Int), (3 : Int), (-1 : Int)]",
   "holds": false
@@ -3191,8 +3191,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(-2 : Int)]",
   "holds": false
@@ -3266,8 +3266,8 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(0 : Int), (-1 : Int)]",
   "holds": false
@@ -3353,30 +3353,10 @@
    ]
   },
   "args": {
-   "lo": 0,
-   "hi": 3
+   "low": 0,
+   "high": 3
   },
   "lean": "Premise.Bounded 0 3 [(1 : Int), (-2 : Int), (-2 : Int), (6 : Int)]",
-  "holds": false
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    1,
-    0,
-    2,
-    2,
-    3
-   ],
-   "i": [
-    2,
-    2,
-    3
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(1 : Int), (0 : Int), (2 : Int), (2 : Int), (3 : Int)] [(2 : Int), (2 : Int), (3 : Int)]",
   "holds": false
  },
  {
@@ -3400,24 +3380,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    1,
-    0,
-    3
-   ],
-   "i": [
-    0,
-    3,
-    1
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(1 : Int), (0 : Int), (3 : Int)] [(0 : Int), (3 : Int), (1 : Int)]",
-  "holds": false
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -3434,28 +3396,6 @@
   "args": {},
   "lean": "Premise.SegmentInjective [(0 : Int), (3 : Int), (1 : Int)] [(1 : Int), (0 : Int), (3 : Int)]",
   "holds": true
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    2,
-    5,
-    6
-   ],
-   "i": [
-    1,
-    0,
-    1,
-    1,
-    2,
-    2
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (2 : Int), (5 : Int), (6 : Int)] [(1 : Int), (0 : Int), (1 : Int), (1 : Int), (2 : Int), (2 : Int)]",
-  "holds": false
  },
  {
   "kind": "segment_injective",
@@ -3480,23 +3420,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    3
-   ],
-   "i": [
-    0,
-    3,
-    3
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (3 : Int)] [(0 : Int), (3 : Int), (3 : Int)]",
-  "holds": false
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -3511,29 +3434,6 @@
   },
   "args": {},
   "lean": "Premise.SegmentInjective [(0 : Int), (3 : Int), (3 : Int)] [(0 : Int), (3 : Int)]",
-  "holds": false
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    1,
-    2,
-    5,
-    7
-   ],
-   "i": [
-    0,
-    3,
-    0,
-    2,
-    0,
-    2,
-    1
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(1 : Int), (2 : Int), (5 : Int), (7 : Int)] [(0 : Int), (3 : Int), (0 : Int), (2 : Int), (0 : Int), (2 : Int), (1 : Int)]",
   "holds": false
  },
  {
@@ -3560,26 +3460,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    3,
-    5
-   ],
-   "i": [
-    2,
-    1,
-    2,
-    3,
-    3
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (3 : Int), (5 : Int)] [(2 : Int), (1 : Int), (2 : Int), (3 : Int), (3 : Int)]",
-  "holds": false
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -3600,19 +3480,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    0
-   ],
-   "i": []
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (0 : Int)] ([] : List Int)",
-  "holds": true
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [],
@@ -3623,25 +3490,6 @@
   },
   "args": {},
   "lean": "Premise.SegmentInjective ([] : List Int) [(0 : Int), (0 : Int)]",
-  "holds": true
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    1,
-    2,
-    3
-   ],
-   "i": [
-    3,
-    3,
-    0
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (1 : Int), (2 : Int), (3 : Int)] [(3 : Int), (3 : Int), (0 : Int)]",
   "holds": true
  },
  {
@@ -3662,30 +3510,6 @@
   "args": {},
   "lean": "Premise.SegmentInjective [(3 : Int), (3 : Int), (0 : Int)] [(0 : Int), (1 : Int), (2 : Int), (3 : Int)]",
   "holds": true
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    1,
-    3,
-    3,
-    4,
-    7
-   ],
-   "i": [
-    1,
-    3,
-    3,
-    0,
-    0,
-    3,
-    2
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(1 : Int), (3 : Int), (3 : Int), (4 : Int), (7 : Int)] [(1 : Int), (3 : Int), (3 : Int), (0 : Int), (0 : Int), (3 : Int), (2 : Int)]",
-  "holds": false
  },
  {
   "kind": "segment_injective",
@@ -3712,28 +3536,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    1,
-    3,
-    3,
-    6
-   ],
-   "i": [
-    0,
-    1,
-    0,
-    3,
-    3,
-    2
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(1 : Int), (3 : Int), (3 : Int), (6 : Int)] [(0 : Int), (1 : Int), (0 : Int), (3 : Int), (3 : Int), (2 : Int)]",
-  "holds": false
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -3756,21 +3558,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    1,
-    1
-   ],
-   "i": [
-    0
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(1 : Int), (1 : Int)] [(0 : Int)]",
-  "holds": false
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -3786,21 +3573,6 @@
   "holds": true
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    1,
-    1
-   ],
-   "i": [
-    1
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(1 : Int), (1 : Int)] [(1 : Int)]",
-  "holds": false
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -3813,25 +3585,6 @@
   },
   "args": {},
   "lean": "Premise.SegmentInjective [(1 : Int)] [(1 : Int), (1 : Int)]",
-  "holds": true
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    2,
-    3,
-    3
-   ],
-   "i": [
-    3,
-    0,
-    0
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (2 : Int), (3 : Int), (3 : Int)] [(3 : Int), (0 : Int), (0 : Int)]",
   "holds": true
  },
  {
@@ -3852,27 +3605,6 @@
   "args": {},
   "lean": "Premise.SegmentInjective [(3 : Int), (0 : Int), (0 : Int)] [(0 : Int), (2 : Int), (3 : Int), (3 : Int)]",
   "holds": true
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    1,
-    3,
-    3,
-    5
-   ],
-   "i": [
-    2,
-    0,
-    1,
-    2,
-    0
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(1 : Int), (3 : Int), (3 : Int), (5 : Int)] [(2 : Int), (0 : Int), (1 : Int), (2 : Int), (0 : Int)]",
-  "holds": false
  },
  {
   "kind": "segment_injective",
@@ -3896,19 +3628,6 @@
   "holds": true
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    0
-   ],
-   "i": []
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (0 : Int)] ([] : List Int)",
-  "holds": true
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [],
@@ -3920,26 +3639,6 @@
   "args": {},
   "lean": "Premise.SegmentInjective ([] : List Int) [(0 : Int), (0 : Int)]",
   "holds": true
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    2,
-    4,
-    4
-   ],
-   "i": [
-    3,
-    3,
-    3,
-    2
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (2 : Int), (4 : Int), (4 : Int)] [(3 : Int), (3 : Int), (3 : Int), (2 : Int)]",
-  "holds": false
  },
  {
   "kind": "segment_injective",
@@ -3962,25 +3661,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    1,
-    4
-   ],
-   "i": [
-    0,
-    1,
-    1,
-    2
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (1 : Int), (4 : Int)] [(0 : Int), (1 : Int), (1 : Int), (2 : Int)]",
-  "holds": false
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -3997,26 +3677,6 @@
   },
   "args": {},
   "lean": "Premise.SegmentInjective [(0 : Int), (1 : Int), (1 : Int), (2 : Int)] [(0 : Int), (1 : Int), (4 : Int)]",
-  "holds": false
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    2,
-    4,
-    4
-   ],
-   "i": [
-    0,
-    0,
-    2,
-    1
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (2 : Int), (4 : Int), (4 : Int)] [(0 : Int), (0 : Int), (2 : Int), (1 : Int)]",
   "holds": false
  },
  {
@@ -4040,25 +3700,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    2,
-    4
-   ],
-   "i": [
-    1,
-    2,
-    0,
-    3
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (2 : Int), (4 : Int)] [(1 : Int), (2 : Int), (0 : Int), (3 : Int)]",
-  "holds": true
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -4078,23 +3719,6 @@
   "holds": true
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    1,
-    0,
-    2
-   ],
-   "i": [
-    0,
-    2
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(1 : Int), (0 : Int), (2 : Int)] [(0 : Int), (2 : Int)]",
-  "holds": false
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -4110,30 +3734,6 @@
   "args": {},
   "lean": "Premise.SegmentInjective [(0 : Int), (2 : Int)] [(1 : Int), (0 : Int), (2 : Int)]",
   "holds": true
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    1,
-    2,
-    4,
-    7,
-    7
-   ],
-   "i": [
-    3,
-    3,
-    2,
-    2,
-    0,
-    3,
-    0
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(1 : Int), (2 : Int), (4 : Int), (7 : Int), (7 : Int)] [(3 : Int), (3 : Int), (2 : Int), (2 : Int), (0 : Int), (3 : Int), (0 : Int)]",
-  "holds": false
  },
  {
   "kind": "segment_injective",
@@ -4157,30 +3757,6 @@
   },
   "args": {},
   "lean": "Premise.SegmentInjective [(3 : Int), (3 : Int), (2 : Int), (2 : Int), (0 : Int), (3 : Int), (0 : Int)] [(1 : Int), (2 : Int), (4 : Int), (7 : Int), (7 : Int)]",
-  "holds": false
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    3,
-    3,
-    5,
-    7
-   ],
-   "i": [
-    1,
-    1,
-    3,
-    0,
-    0,
-    0,
-    1
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (3 : Int), (3 : Int), (5 : Int), (7 : Int)] [(1 : Int), (1 : Int), (3 : Int), (0 : Int), (0 : Int), (0 : Int), (1 : Int)]",
   "holds": false
  },
  {
@@ -4208,24 +3784,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    1,
-    0,
-    3
-   ],
-   "i": [
-    3,
-    2,
-    3
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(1 : Int), (0 : Int), (3 : Int)] [(3 : Int), (2 : Int), (3 : Int)]",
-  "holds": false
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -4241,29 +3799,6 @@
   },
   "args": {},
   "lean": "Premise.SegmentInjective [(3 : Int), (2 : Int), (3 : Int)] [(1 : Int), (0 : Int), (3 : Int)]",
-  "holds": false
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    1,
-    4,
-    4,
-    6
-   ],
-   "i": [
-    2,
-    1,
-    3,
-    1,
-    2,
-    0
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (1 : Int), (4 : Int), (4 : Int), (6 : Int)] [(2 : Int), (1 : Int), (3 : Int), (1 : Int), (2 : Int), (0 : Int)]",
   "holds": false
  },
  {
@@ -4290,19 +3825,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    0
-   ],
-   "i": []
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (0 : Int)] ([] : List Int)",
-  "holds": true
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [],
@@ -4314,30 +3836,6 @@
   "args": {},
   "lean": "Premise.SegmentInjective ([] : List Int) [(0 : Int), (0 : Int)]",
   "holds": true
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    1,
-    1,
-    4,
-    7
-   ],
-   "i": [
-    0,
-    1,
-    1,
-    0,
-    1,
-    3,
-    3
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (1 : Int), (1 : Int), (4 : Int), (7 : Int)] [(0 : Int), (1 : Int), (1 : Int), (0 : Int), (1 : Int), (3 : Int), (3 : Int)]",
-  "holds": false
  },
  {
   "kind": "segment_injective",
@@ -4364,26 +3862,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    1,
-    1,
-    1,
-    4
-   ],
-   "i": [
-    3,
-    3,
-    3,
-    2
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(1 : Int), (1 : Int), (1 : Int), (4 : Int)] [(3 : Int), (3 : Int), (3 : Int), (2 : Int)]",
-  "holds": false
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -4401,28 +3879,6 @@
   },
   "args": {},
   "lean": "Premise.SegmentInjective [(3 : Int), (3 : Int), (3 : Int), (2 : Int)] [(1 : Int), (1 : Int), (1 : Int), (4 : Int)]",
-  "holds": false
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    3,
-    4,
-    5,
-    5
-   ],
-   "i": [
-    2,
-    2,
-    0,
-    1,
-    2
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (3 : Int), (4 : Int), (5 : Int), (5 : Int)] [(2 : Int), (2 : Int), (0 : Int), (1 : Int), (2 : Int)]",
   "holds": false
  },
  {
@@ -4448,26 +3904,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    3,
-    5
-   ],
-   "i": [
-    3,
-    0,
-    0,
-    0,
-    0
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (3 : Int), (5 : Int)] [(3 : Int), (0 : Int), (0 : Int), (0 : Int), (0 : Int)]",
-  "holds": false
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -4488,22 +3924,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    1,
-    1
-   ],
-   "i": [
-    3
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (1 : Int), (1 : Int)] [(3 : Int)]",
-  "holds": true
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -4518,27 +3938,6 @@
   "args": {},
   "lean": "Premise.SegmentInjective [(3 : Int)] [(0 : Int), (1 : Int), (1 : Int)]",
   "holds": true
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    1,
-    2,
-    5
-   ],
-   "i": [
-    3,
-    0,
-    0,
-    0,
-    3
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (1 : Int), (2 : Int), (5 : Int)] [(3 : Int), (0 : Int), (0 : Int), (0 : Int), (3 : Int)]",
-  "holds": false
  },
  {
   "kind": "segment_injective",
@@ -4562,26 +3961,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    2,
-    5
-   ],
-   "i": [
-    3,
-    3,
-    1,
-    0,
-    0
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (2 : Int), (5 : Int)] [(3 : Int), (3 : Int), (1 : Int), (0 : Int), (0 : Int)]",
-  "holds": false
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -4602,25 +3981,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    2,
-    4
-   ],
-   "i": [
-    3,
-    2,
-    2,
-    3
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (2 : Int), (4 : Int)] [(3 : Int), (2 : Int), (2 : Int), (3 : Int)]",
-  "holds": true
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -4638,28 +3998,6 @@
   "args": {},
   "lean": "Premise.SegmentInjective [(3 : Int), (2 : Int), (2 : Int), (3 : Int)] [(0 : Int), (2 : Int), (4 : Int)]",
   "holds": true
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    3,
-    3,
-    4,
-    5
-   ],
-   "i": [
-    2,
-    0,
-    0,
-    3,
-    3
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (3 : Int), (3 : Int), (4 : Int), (5 : Int)] [(2 : Int), (0 : Int), (0 : Int), (3 : Int), (3 : Int)]",
-  "holds": false
  },
  {
   "kind": "segment_injective",
@@ -4684,24 +4022,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    3,
-    3
-   ],
-   "i": [
-    1,
-    2,
-    3
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (3 : Int), (3 : Int)] [(1 : Int), (2 : Int), (3 : Int)]",
-  "holds": true
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [
@@ -4718,23 +4038,6 @@
   "args": {},
   "lean": "Premise.SegmentInjective [(1 : Int), (2 : Int), (3 : Int)] [(0 : Int), (3 : Int), (3 : Int)]",
   "holds": true
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    3
-   ],
-   "i": [
-    0,
-    0,
-    3
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (3 : Int)] [(0 : Int), (0 : Int), (3 : Int)]",
-  "holds": false
  },
  {
   "kind": "segment_injective",
@@ -4754,20 +4057,6 @@
   "holds": false
  },
  {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    0,
-    0
-   ],
-   "i": []
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (0 : Int), (0 : Int)] ([] : List Int)",
-  "holds": true
- },
- {
   "kind": "segment_injective",
   "inputs": {
    "i": [],
@@ -4779,23 +4068,6 @@
   },
   "args": {},
   "lean": "Premise.SegmentInjective ([] : List Int) [(0 : Int), (0 : Int), (0 : Int)]",
-  "holds": true
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    2,
-    2
-   ],
-   "i": [
-    2,
-    1
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (2 : Int), (2 : Int)] [(2 : Int), (1 : Int)]",
   "holds": true
  },
  {
@@ -4814,29 +4086,6 @@
   "args": {},
   "lean": "Premise.SegmentInjective [(2 : Int), (1 : Int)] [(0 : Int), (2 : Int), (2 : Int)]",
   "holds": true
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    0,
-    3,
-    3,
-    3,
-    6
-   ],
-   "i": [
-    2,
-    0,
-    2,
-    1,
-    3,
-    2
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(0 : Int), (3 : Int), (3 : Int), (3 : Int), (6 : Int)] [(2 : Int), (0 : Int), (2 : Int), (1 : Int), (3 : Int), (2 : Int)]",
-  "holds": false
  },
  {
   "kind": "segment_injective",
@@ -4859,21 +4108,6 @@
   },
   "args": {},
   "lean": "Premise.SegmentInjective [(2 : Int), (0 : Int), (2 : Int), (1 : Int), (3 : Int), (2 : Int)] [(0 : Int), (3 : Int), (3 : Int), (3 : Int), (6 : Int)]",
-  "holds": false
- },
- {
-  "kind": "csr",
-  "inputs": {
-   "p": [
-    1,
-    1
-   ],
-   "i": [
-    3
-   ]
-  },
-  "args": {},
-  "lean": "Premise.Csr [(1 : Int), (1 : Int)] [(3 : Int)]",
   "holds": false
  },
  {

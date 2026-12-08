@@ -33,7 +33,6 @@ class Builtin(str, enum.Enum):
     PERMUTATION = "permutation"
     BOUNDED = "bounded"
     SEGMENT_INJECTIVE = "segment_injective"
-    CSR = "csr"
     RELATION = "relation"
 
 
@@ -62,13 +61,13 @@ def is_array(sdfg: SDFG, name: str) -> bool:
 
 
 def small_holds(premise: PremiseUse, inputs: Mapping[str, object]) -> bool:
-    return 1 <= scalar(premise, inputs) < int(premise.args["bound"])
+    return 1 <= scalar(premise, inputs) < int(premise.args["below"])
 
 
 def small_assume(premise: PremiseUse, sdfg: SDFG) -> None:
     name = premise.subjects[0]
     sdfg.set_symbol_scale(name, symbolic.Scale.SMALL)
-    bound = sympy.Integer(int(premise.args["bound"]))
+    bound = sympy.Integer(int(premise.args["below"]))
     sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LT, symbolic.symbol(name), bound))
 
 
@@ -79,7 +78,7 @@ register(
         lean("Small"),
         "`{0}` is small: 1 <= {0} < {bound}, far below every problem size",
         small_holds,
-        params={"bound": SMALL_BOUND},
+        params={"below": SMALL_BOUND},
         assume=small_assume,
     )
 )
@@ -196,14 +195,14 @@ register(
 
 
 def bounded_assume(premise: PremiseUse, sdfg: SDFG) -> None:
-    lo, hi = (symbolic.pystr_to_symbolic(str(premise.args[side])) for side in ("lo", "hi"))
+    lo, hi = (symbolic.pystr_to_symbolic(str(premise.args[side])) for side in ("low", "high"))
     sdfg.add_data_assumption(premise.subjects[0], symbolic.DataFact(symbolic.DataFactKind.BOUNDED, lo, hi))
 
 
 def bounded_holds(premise: PremiseUse, inputs: Mapping[str, object]) -> bool:
     values = array(premise, inputs)
     scope = {name: value for name, value in inputs.items() if np.ndim(value) == 0}
-    lo, hi = (int(sympy.sympify(str(premise.args[side])).subs(scope)) for side in ("lo", "hi"))
+    lo, hi = (int(sympy.sympify(str(premise.args[side])).subs(scope)) for side in ("low", "high"))
     return bool(((values >= lo) & (values <= hi)).all())
 
 
@@ -214,12 +213,12 @@ register(
         lean("Bounded"),
         "every entry of `{0}` lies in [{lo}, {hi}]",
         bounded_holds,
-        params={"lo": None, "hi": None},
+        params={"low": None, "high": None},
         assume=bounded_assume,
     )
 )
 
-# segment_injective, csr
+# segment_injective
 
 
 def segment_injective_holds(premise: PremiseUse, inputs: Mapping[str, object]) -> bool:
@@ -244,36 +243,6 @@ register(
     )
 )
 
-
-def csr_holds(premise: PremiseUse, inputs: Mapping[str, object]) -> bool:
-    indptr = array(premise, inputs, 0)
-    if indptr.size == 0 or indptr[0] != 0 or (np.diff(indptr) < 0).any():
-        return False
-    swapped = PremiseUse(premise.spec, premise.subjects[1::-1])
-    return segment_injective_holds(swapped, inputs)
-
-
-def csr_assume(premise: PremiseUse, sdfg: SDFG) -> None:
-    indptr, indices = premise.subjects
-    zero = sympy.Integer(0)
-    sdfg.add_data_assumption(
-        indptr, symbolic.DataFact(symbolic.DataFactKind.NONDECREASING, zero, extent_minus_one(sdfg, indptr))
-    )
-    sdfg.add_data_assumption(indices, symbolic.DataFact(symbolic.DataFactKind.SEGMENT_INJECTIVE, segments=indptr))
-
-
-register(
-    PremiseSpec(
-        Builtin.CSR.value,
-        Subject.ARRAYS,
-        lean("Csr"),
-        "`{0}` and `{1}` are a CSR matrix's row pointers and column indices: `{0}` starts at 0 and is nondecreasing, "
-        "and the column indices within each row are distinct",
-        csr_holds,
-        roles=("indptr", "indices"),
-        assume=csr_assume,
-    )
-)
 
 # relation: one comparison or divisibility between symbol expressions
 
