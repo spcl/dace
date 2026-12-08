@@ -756,7 +756,7 @@ def _scatter_idx_targets_for_loop(
                 # Form 4: a tasklet writing through its index input.
                 for arr, dim_nodes in _tasklet_indexed_write(state, e, loop_var, sdfg).items():
                     found.setdefault(arr, dim_nodes)
-                if not slot_follows_index(e.data.subset, bindings.keys() | chained.keys()):
+                if not slot_follows_index(e.data.subset, bindings.keys() | chained.keys(), loop_var):
                     return {}
                 # Each store is checked alone, so a second slot of one target can meet the first in another iteration
                 # A second slot apart from the first by a constant (QE vexx's ``temppsic_nc_d[nl - 1, 0, ..]`` and
@@ -876,15 +876,17 @@ def reads_within_slot(region: LoopRegion, sdfg: SDFG, name: str, slot: subsets.S
     return True
 
 
-def slot_follows_index(subset: subsets.Subset, names: set[str]) -> bool:
+def slot_follows_index(subset: subsets.Subset, names: set[str], loop_var: str) -> bool:
     """Whether the slot of ``subset`` is one-to-one in each loaded index of ``names`` it reads: distinct indices say
-    nothing of ``out[k % 4]``."""
-    return all(
-        value_is_injective_affine(str(begin), str(sym))
-        for begin, _, _ in subset.ndrange()
-        for sym in symbolic.pystr_to_symbolic(begin).free_symbols
-        if str(sym) in names
-    )
+    nothing of ``out[k % 4]``, nor of ``out[i + k]``, where the loop variable moves the slot as well."""
+    for begin, _, _ in subset.ndrange():
+        free = {str(sym) for sym in symbolic.pystr_to_symbolic(begin).free_symbols}
+        loaded = free & names
+        if loaded and loop_var in free:
+            return False
+        if not all(value_is_injective_affine(str(begin), name) for name in loaded):
+            return False
+    return True
 
 
 def index_read_injective(subscript: ast.AST, region: LoopRegion) -> bool:

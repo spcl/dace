@@ -985,12 +985,14 @@ def derive_parallelism(
         s += [(label, GuardDisjointSegments())]
     # Declared sorted or colored keys schedule an accumulating scatter without atomics, checked when guards are on
     s += [(label, KeyedScatterSchedule(check=guards and not assume_parallel_guards))]
-    # Before the accumulators become reductions: on the CPU a scatter update (``A[idx[i]] += v``) is versioned on the
+    # On the CPU before the accumulators become reductions: a scatter update (``A[idx[i]] += v``) is versioned on the
     # check that its slots are distinct (a plain map), its fallback still the loop the reduction passes below lift. On
-    # the GPU the update stays the reduction: atomics, no entry check.
+    # the GPU after them, as before update versioning: an update (an operator chain too) is the reduction, atomics with
+    # no entry check, and only what stays a loop is guarded.
+    guarded_scatters: Stages = []
     if scatter_to_guarded_maps and guards:
-        s += [(label, SymbolPropagation())]
-        s += [
+        guarded_scatters = [
+            (label, SymbolPropagation()),
             (
                 label,
                 ScatterToGuardedMaps(
@@ -999,8 +1001,10 @@ def derive_parallelism(
                     check_key_rows=target == "cpu",
                     version_updates=target == "cpu",
                 ),
-            )
+            ),
         ]
+    if target == "cpu":
+        s += guarded_scatters
     # Accumulators become reduction loops, then derive again.
     s += [
         (label, PromoteNestedScalars()),
@@ -1029,6 +1033,8 @@ def derive_parallelism(
             ),
         )
     ]
+    if target != "cpu":
+        s += guarded_scatters
     # The third guarded derivation: a loop over the segments of a pointer array is lifted behind the entry guard that
     # checks the data facts its segment confinement rests on (nfa_frontier's components).
     if guards:
