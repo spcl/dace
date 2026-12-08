@@ -519,6 +519,31 @@ def test_literal_delta_product_negative_constant():
     assert np.allclose(out, expected)
 
 
+def test_literal_delta_subtraction_is_a_sum_scan():
+    """``out[i+1] = out[i] - 0.25`` is the sum scan of ``-0.25``: the update is classified on its value, so a
+    subtraction of a literal is the same carried update as an addition of its negation."""
+
+    @dace.program
+    def lit(out: dace.float64[N + 1]):
+        for i in range(N):
+            out[i + 1] = out[i] - 0.25
+
+    sdfg = lit.to_sdfg(simplify=True)
+    LiftPreprocess().apply_pass(sdfg, {})
+    res = LoopToScan().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert res == 1
+
+    n = 16
+    out = np.zeros(n + 1)
+    out[0] = 0.5
+    expected = out.copy()
+    for i in range(n):
+        expected[i + 1] = expected[i] - 0.25
+    sdfg(out=out, N=n)
+    assert np.allclose(out, expected)
+
+
 def test_tsvc_s222_self_referential_delta_refused():
     """TSVC s222 shape: ``e[i] = e[i-1] * e[i-1]`` -- the delta input IS the carry. The
     matcher requires two distinct inputs; with both inputs resolving to the same carry,

@@ -93,23 +93,12 @@ from dace.transformation.passes.analysis.recurrence import (
     Leaf,
     carry_distance_kind,
     classify_subset,
+    scan_update,
     split_recurrence,
     value_walk,
 )
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
-
-#: Map AST BinOp class -> ScanOp.
-_BINOP_TO_SCAN_OP = {
-    ast.Add: ScanOp.SUM,
-    ast.Mult: ScanOp.PRODUCT,
-}
-
-#: Map ``Call(Name(...))`` callee -> ScanOp (for ``max`` / ``min``).
-_CALL_TO_SCAN_OP = {
-    "max": ScanOp.MAX,
-    "min": ScanOp.MIN,
-}
 
 #: Prefix for the per-iteration transient buffers the rewrite allocates.
 _DELTA_BUF_PREFIX = "_scan_in_"
@@ -1898,9 +1887,9 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
                             carry_read = ie
             # BinOp primary tasklet (the accumulate): two inputs, one is the
             # carrier at offset 0.
-            if kind is None and isinstance(rhs, ast.BinOp) and len(primary_in_edges) == 2:
-                op = _BINOP_TO_SCAN_OP.get(type(rhs.op))
-                if op == ScanOp.SUM:
+            update = scan_update(primary)
+            if kind is None and update is not None and update.literal is None and len(primary_in_edges) == 2:
+                if update.op == ScanOp.SUM:
                     for ie in primary_in_edges:
                         src_name, src_subset = _resolve_input(state, ie)
                         if src_name != carrier or src_subset is None:
@@ -2405,31 +2394,11 @@ def _trace_back_to_rmw_tasklet(state: SDFGState, write_an: nodes.AccessNode, acc
         return None, None, None, None, None
     tasklet = src
 
-    # Parse the tasklet body: ``__out = __acc OP __delta`` (or ``op(a, b)`` call).
-    assign = tasklet_assignment(tasklet)
-    if assign is None or not isinstance(assign.targets[0], ast.Name):
+    # The tasklet body: ``__out = __acc OP __delta`` (or ``op(a, b)`` call)
+    update = scan_update(tasklet)
+    if update is None or update.literal is not None:
         return None, None, None, None, None
-    out_conn = assign.targets[0].id
-    rhs = assign.value
-    op = None
-    name_a, name_b = None, None
-    if isinstance(rhs, ast.BinOp):
-        op = _BINOP_TO_SCAN_OP.get(type(rhs.op))
-        if op is None:
-            return None, None, None, None, None
-        if not (isinstance(rhs.left, ast.Name) and isinstance(rhs.right, ast.Name)):
-            return None, None, None, None, None
-        name_a, name_b = rhs.left.id, rhs.right.id
-    elif isinstance(rhs, ast.Call) and isinstance(rhs.func, ast.Name) and len(rhs.args) == 2:
-        op = _CALL_TO_SCAN_OP.get(rhs.func.id)
-        if op is None or not all(isinstance(a, ast.Name) for a in rhs.args):
-            return None, None, None, None, None
-        first, second = rhs.args
-        if not (isinstance(first, ast.Name) and isinstance(second, ast.Name)):
-            return None, None, None, None, None
-        name_a, name_b = first.id, second.id
-    else:
-        return None, None, None, None, None
+    out_conn, op = update.out_conn, update.op
 
     # Identify which input connector is the accumulator by tracing each input
     # edge's source back: the one whose source AN is ``acc_name`` is __acc.
@@ -2447,7 +2416,7 @@ def _trace_back_to_rmw_tasklet(state: SDFGState, write_an: nodes.AccessNode, acc
             delta_conn = e.dst_conn
     if acc_conn is None or delta_conn is None:
         return None, None, None, None, None
-    if {acc_conn, delta_conn} != {name_a, name_b}:
+    if {acc_conn, delta_conn} != set(update.operands):
         return None, None, None, None, None
     return tasklet, acc_conn, delta_conn, out_conn, op
 
@@ -3038,41 +3007,19 @@ def _find_scan_update_tasklet(
     anything past that is the delta-extension chain and stays in place after the rewrite.
     """
     for node in state.nodes():
-        assign = tasklet_assignment(node) if isinstance(node, nodes.Tasklet) else None
-        if assign is None:
+        update = scan_update(node) if isinstance(node, nodes.Tasklet) else None
+        if update is None:
             continue
-        rhs = assign.value
-        if isinstance(rhs, ast.BinOp):
-            op = _BINOP_TO_SCAN_OP.get(type(rhs.op))
-        elif isinstance(rhs, ast.Call) and isinstance(rhs.func, ast.Name) and len(rhs.args) == 2:
-            op = _CALL_TO_SCAN_OP.get(rhs.func.id)
-        else:
-            op = None
-        if op is None:
-            continue
+        op = update.op
         in_edges = [e for e in state.in_edges(node) if e.data is not None and not e.data.is_empty()]
         out_edges = [e for e in state.out_edges(node) if e.data is not None and not e.data.is_empty()]
         if len(out_edges) != 1:
             continue
-        # The rewrite replaces the whole expression by the delta: every input must be a bare operand of ``op``
-        operands = (rhs.left, rhs.right) if isinstance(rhs, ast.BinOp) else rhs.args
-        if sum(isinstance(operand, ast.Name) for operand in operands) != len(in_edges):
+        # The rewrite replaces the whole expression by the delta: every input must be a bare operand of ``op``.
+        # ``carry OP delta`` has two data inputs; ``carry + literal`` one (TSVC s242 ``a[i] = a[i-1] + 0.5 + ...``).
+        if sorted(e.dst_conn for e in in_edges) != list(update.operands):
             continue
-        # v1/v2: ``carry + delta`` (two data inputs). v3: ``carry + literal``
-        # (one data input + a numeric constant on the other side of the binop;
-        # e.g. TSVC s242 ``a[i] = a[i-1] + 0.5 + ...``). The Call (``max``/``min``)
-        # form keeps the two-data-input requirement -- literal arms to ``max``
-        # would degenerate to ``out[i] = max(out[start], literal)`` which is
-        # better lifted as a plain reduction, not a scan.
-        if len(in_edges) not in (1, 2):
-            continue
-        literal_delta = None
-        if len(in_edges) == 1:
-            if not isinstance(rhs, ast.BinOp):
-                continue
-            literal_delta = _binop_literal_operand(rhs)
-            if literal_delta is None:
-                continue
+        literal_delta = update.literal
         carry_edge = None
         delta_edge = None
         carry_anchor = None
@@ -3131,49 +3078,10 @@ def _find_scan_update_tasklet(
     return None
 
 
-def _binop_literal_operand(rhs: ast.BinOp) -> str | None:
-    """If exactly one operand of ``rhs`` is a numeric literal (``ast.Constant``
-    of int/float, optionally negated via ``ast.UnaryOp(USub, Constant)``),
-    return its source-text form. Otherwise return ``None``.
-
-    Symmetric: ``carry + 0.5`` and ``0.5 + carry`` both match. The associative
-    ops we support (``+``, ``*``, ``min``, ``max``) all commute, so operand
-    order is irrelevant for the scan semantics.
-    """
-
-    def _as_literal_str(n) -> str | None:
-        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
-            return repr(n.value)
-        if (
-            isinstance(n, ast.UnaryOp)
-            and isinstance(n.op, ast.USub)
-            and isinstance(n.operand, ast.Constant)
-            and isinstance(n.operand.value, (int, float))
-            and not isinstance(n.operand.value, bool)
-        ):
-            return f"-{n.operand.value!r}"
-        return None
-
-    left_lit = _as_literal_str(rhs.left)
-    right_lit = _as_literal_str(rhs.right)
-    if left_lit is not None and right_lit is None:
-        return left_lit
-    if right_lit is not None and left_lit is None:
-        return right_lit
-    return None
-
-
 def _tasklet_scan_op(node):
     """The associative ``ScanOp`` ``node`` applies, or ``None`` if it is not one of them."""
-    assign = tasklet_assignment(node) if isinstance(node, nodes.Tasklet) else None
-    if assign is None:
-        return None
-    rhs = assign.value
-    if isinstance(rhs, ast.BinOp):
-        return _BINOP_TO_SCAN_OP.get(type(rhs.op))
-    if isinstance(rhs, ast.Call) and isinstance(rhs.func, ast.Name) and len(rhs.args) == 2:
-        return _CALL_TO_SCAN_OP.get(rhs.func.id)
-    return None
+    update = scan_update(node) if isinstance(node, nodes.Tasklet) else None
+    return None if update is None else update.op
 
 
 def _is_pure_copy_tasklet(node) -> bool:

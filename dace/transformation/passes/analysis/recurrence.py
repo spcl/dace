@@ -15,6 +15,7 @@ import sympy
 
 from dace import SDFG, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.libraries.standard.nodes.scan import ScanOp
 from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_basic, as_expr, free_symbols
 from dace.sdfg.state import SDFGState, SymbolResolver
@@ -490,3 +491,47 @@ def split_linear_fractional(expr: Any, carry: str, k_r: Any, k_w: Any, trip: Any
     if any(code is None for code in codes):
         return None
     return codes[0], codes[1], codes[2], k_r, codes[3]
+
+
+#: The associative update heads a plain scan or reduction folds with.
+SCAN_HEADS = {sympy.Add: ScanOp.SUM, sympy.Mul: ScanOp.PRODUCT, sympy.Max: ScanOp.MAX, sympy.Min: ScanOp.MIN}
+
+
+class ScanUpdate(NamedTuple):
+    """A tasklet whose value is ``a OP b`` for an associative ``OP``.
+
+    :param op: The operator.
+    :param out_conn: The output connector the value goes to.
+    :param operands: The input connectors combined, in connector order.
+    :param literal: The numeric second operand of ``a + c`` or ``a * c`` as Python source, else ``None``.
+    """
+
+    op: ScanOp
+    out_conn: str
+    operands: tuple[str, ...]
+    literal: str | None
+
+
+def scan_update(tasklet: nodes.Tasklet) -> ScanUpdate | None:
+    """Classify ``tasklet``'s value (:func:`tasklet_symbolic_output`) as one associative update of bare operands.
+
+    Each operand is an input connector, or, for ``+`` and ``*``, one integer or float literal (``a - 0.5`` is
+    ``a + -0.5``). Anything else (a cast, a nested operation, a third operand) is not an update the scan rewrite
+    can replace by its delta, so it is refused.
+    """
+    if len(tasklet.out_connectors) != 1:
+        return None
+    out_conn = next(iter(tasklet.out_connectors))
+    expr = tasklet_symbolic_output(tasklet, out_conn)
+    op = SCAN_HEADS.get(type(expr))
+    if op is None or len(expr.args) != 2:
+        return None
+    names = tuple(sorted(str(arg) for arg in expr.args if isinstance(arg, sympy.Symbol)))
+    numbers = [arg for arg in expr.args if isinstance(arg, (sympy.Integer, sympy.Float))]
+    if len(names) == 2:
+        return ScanUpdate(op, out_conn, names, None)
+    if len(names) != 1 or len(numbers) != 1 or op not in (ScanOp.SUM, ScanOp.PRODUCT):
+        return None
+    number = numbers[0]
+    # A float literal parses at double precision, so float() gives back the exact value written
+    return ScanUpdate(op, out_conn, names, str(int(number)) if number.is_Integer else repr(float(number)))
