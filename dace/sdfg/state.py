@@ -881,9 +881,9 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
             subgraph_read_set = collections.defaultdict(list)  # read and write set of this subgraph.
             subgraph_write_set = collections.defaultdict(list)
             for n in utils.dfs_topological_sort(subgraph, sources=subgraph.source_nodes()):
-                if not isinstance(n, nd.AccessNode) or isinstance(n.desc(self.sdfg), dt.NonMaterial):
-                    # Read and writes can only be done through access nodes, so ignore every other node. A
-                    #  non-materialized access node (a token) only orders code nodes and carries no data.
+                if not isinstance(n, nd.AccessNode):
+                    # Read and writes can only be done through access nodes,
+                    #  so ignore every other node.
                     continue
 
                 # Get a list of all incoming (writes) and outgoing (reads) edges of the

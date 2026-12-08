@@ -1392,8 +1392,8 @@ def test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type():
     assert np.array_equal(A, np.array([1.0] + [7.0] * 9))
 
 
-# Reproducer (never remove): the read and write sets counted a token, written and read at [0] every iteration, as a
-# loop-carried container, which could keep LoopToMap from lifting the loop (review of #2812)
+# A token in the body orders two tasklets within one iteration: LoopToMap must still lift the loop and keep the
+# token inside the nested body (review of #2812).
 def test_a_dependency_token_in_the_body_does_not_block_the_map():
     """A token orders two tasklets within one iteration and carries no data across iterations."""
     sdfg = dace.SDFG("loop_to_map_token")
@@ -1462,6 +1462,7 @@ if __name__ == "__main__":
     test_dynamic_write_slab_separated_by_iteration_var()
     test_refuse_when_body_assigns_loop_range_symbol()
     test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type()
+    test_a_dependency_token_in_the_body_does_not_block_the_map()
 
 
 def branchy_symbol_loop() -> dace.SDFG:
@@ -1499,4 +1500,3 @@ def test_conditional_body_does_not_crash_the_match():
     sdfg(A=A)
     expected = np.array([(i + 1) if i % 2 == 0 else (i + 2) for i in range(20)], dtype=np.float64)
     assert np.allclose(A, expected)
-    test_a_dependency_token_in_the_body_does_not_block_the_map()
