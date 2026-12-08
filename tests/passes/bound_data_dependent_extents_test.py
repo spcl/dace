@@ -372,3 +372,24 @@ if __name__ == "__main__":
     test_a_loop_of_no_trips_bounds_nothing()
     test_a_symbol_assigned_twice_in_one_arm_bounds_nothing()
     test_bounds_set_then_overwritten_before_any_read_bound_a_trip_count_extent()
+
+
+def test_a_truncated_store_has_no_affine_range_and_does_not_crash():
+    """Reproducer (warpx_esirkepov_deposition on the GPU): the cell index ``o = trunc(x + 0.5)`` reached the parser,
+    where SymPy's polynomial ``trunc(f, p)`` took the call and raised ``TypeError`` out of the offload. ``trunc`` is
+    C's one-argument truncation: the store is no affine function of ``i``, so it has no range."""
+    sdfg = dace.SDFG("truncated_cells")
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_array("x", ["n"], dace.float64)
+    sdfg.add_transient("cells", ["n"], dace.int64)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    fill.add_mapped_tasklet(
+        "cell",
+        {"i": "0:n"},
+        {"v": dace.Memlet("x[i]")},
+        "o = trunc(v + 0.5)",
+        {"o": dace.Memlet("cells[i]")},
+        external_edges=True,
+    )
+    assert element_range(sdfg, "cells") is None
+    assert str(dace.symbolic.pystr_to_symbolic("trunc(v + 0.5)")) == "trunc(v + 0.5)"

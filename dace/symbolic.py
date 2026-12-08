@@ -3911,6 +3911,8 @@ _PYSTR2SYM_locals = {
     "poly": sympy.Symbol("poly"),
     # sympy's exponential integral ``E1`` would swallow a variable of that name (an extent ``E1``)
     "E1": sympy.Symbol("E1"),
+    # sympy's polynomial ``trunc(f, p)`` would swallow C's one-argument ``trunc`` (a truncating cast)
+    "trunc": sympy.Function("trunc"),
     "Is": Is,
     "IsNot": IsNot,
     "BitwiseAnd": bitwise_and,
