@@ -56,7 +56,7 @@ from dace.transformation.passes.loop_specialization import (
     invariant_host,
     specialize_loop_under_condition,
 )
-from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, loop_parallelizes, parallelize_loop
 from dace.transformation.passes.symbol_propagation import consistent_bindings, resolve_bindings
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -206,10 +206,10 @@ class ParallelizeUnderConstraint(ppl.Pass):
                 # Confirm the only blocker is the constrained condition: LoopToMap refuses it outright but accepts
                 # with conflicts waived on the strided targets alone; any other write or read must prove itself.
                 probe = LoopToMap()
-                if refusal is None and ParallelizeLoops().accepts(loop, probe):
+                if refusal is None and loop_parallelizes(loop, probe):
                     continue
                 probe.contract_arrays = frozenset(self.strided_targets(loop, sd, facts))
-                if not ParallelizeLoops().accepts(loop, probe):
+                if not loop_parallelizes(loop, probe):
                     continue
 
                 # Specialize: the true branch is the loop lifted to a plain
@@ -217,7 +217,7 @@ class ParallelizeUnderConstraint(ppl.Pass):
                 # and the else branch keeps the original sequential loop for when
                 # the condition fails at runtime.
                 def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, own: SDFG) -> None:
-                    ParallelizeLoops().parallelize_loop(own, par_loop, proven=True)
+                    parallelize_loop(own, par_loop, proven=True)
 
                 conditional = specialize_loop_under_condition(
                     loop, condition, parallelize, owner, assume=self.assume_constraint
@@ -244,7 +244,7 @@ class ParallelizeUnderConstraint(ppl.Pass):
             ):
                 return False
             probe = LoopToMap()
-            if ParallelizeLoops().accepts(loop, probe):
+            if loop_parallelizes(loop, probe):
                 return False
             refusal = probe.last_refusal
         if refusal is None or refusal.kind is not Refusal.NON_UNIQUE_WRITE or not refusal.container:
@@ -255,13 +255,13 @@ class ParallelizeUnderConstraint(ppl.Pass):
         position, condition = found
         probe = LoopToMap()
         probe.contract_arrays = probe.contract_reads = frozenset({refusal.container})
-        if not ParallelizeLoops().accepts(loop, probe):
+        if not loop_parallelizes(loop, probe):
             return False
 
         def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, own: SDFG) -> None:
             # The clone runs only where the branch does not: it stores nothing there
             drop_block(list(par_loop.all_control_flow_blocks())[position])
-            ParallelizeLoops().parallelize_loop(own, par_loop, proven=True)
+            parallelize_loop(own, par_loop, proven=True)
 
         # The loop's own SDFG: a nested one has its own containers
         specialize_loop_under_condition(loop, f"not ({condition})", parallelize, loop.sdfg)
@@ -287,21 +287,21 @@ class ParallelizeUnderConstraint(ppl.Pass):
         if distance is None or (loop.pinned_sequential and guarded_by(loop, distance.condition)):
             return False
         pinned = loop.pinned_sequential
-        if refusal is None and not pinned and ParallelizeLoops().accepts(loop, LoopToMap()):
+        if refusal is None and not pinned and loop_parallelizes(loop, LoopToMap()):
             return False
         # The write is one-to-one and the check rules out the read meeting another iteration's write
         probe = LoopToMap()
         probe.contract_arrays = probe.contract_reads = frozenset({distance.array})
         loop.pinned_sequential = False
         try:
-            accepted = ParallelizeLoops().accepts(loop, probe)
+            accepted = loop_parallelizes(loop, probe)
         finally:
             loop.pinned_sequential = pinned
         if not accepted:
             return False
 
         def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, own: SDFG) -> None:
-            ParallelizeLoops().parallelize_loop(own, par_loop, proven=True)
+            parallelize_loop(own, par_loop, proven=True)
 
         host = None if self.assume_constraint else invariant_host(loop, distance.condition)
         flag = None if host is None else evaluate_before(host, f"{distance.array}_independent", distance.condition)
@@ -335,11 +335,11 @@ class ParallelizeUnderConstraint(ppl.Pass):
             return False
         pointer, targets = segments
         first, last = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
-        if refusal is None and ParallelizeLoops().accepts(loop, LoopToMap()):
+        if refusal is None and loop_parallelizes(loop, LoopToMap()):
             return False
         probe = LoopToMap()
         probe.contract_arrays = frozenset(targets)
-        if not ParallelizeLoops().accepts(loop, probe):
+        if not loop_parallelizes(loop, probe):
             return False
         low, high = symbolic.symstr(first), symbolic.symstr(last + 1)
         host = pointer_check_host(loop, pointer, OrderedSet(symbolic.free_symbol_names([first, last])))
@@ -349,7 +349,7 @@ class ParallelizeUnderConstraint(ppl.Pass):
         count = checks[key]
 
         def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, own: SDFG) -> None:
-            ParallelizeLoops().parallelize_loop(own, par_loop, proven=True)
+            parallelize_loop(own, par_loop, proven=True)
 
         where = "" if host is loop else f", checked once before the {host.loop_variable} loop"
         written = ", ".join(sorted(targets))

@@ -42,6 +42,8 @@ from dace.transformation.passes.parallelization.parallelize_loops import (
     ParallelizeLoops,
     candidate_loops,
     loop_order_key,
+    loop_parallelizes,
+    parallelize_loop,
 )
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
@@ -426,7 +428,7 @@ def test_lifting_one_loop_leaves_the_sdfg_the_sweep_leaves():
 
     single = one_sweep.to_sdfg(simplify=True)
     (loop,) = candidate_loops(single)
-    assert ParallelizeLoops().parallelize_loop(single, loop)
+    assert parallelize_loop(single, loop)
 
     single.validate()
     assert single.hash_sdfg() == swept.hash_sdfg()
@@ -437,7 +439,7 @@ def test_a_loop_the_probe_refuses_is_left_untouched():
     before = sdfg.hash_sdfg()
     (loop,) = candidate_loops(sdfg)
 
-    assert not ParallelizeLoops().parallelize_loop(sdfg, loop)
+    assert not parallelize_loop(sdfg, loop)
     assert sdfg.hash_sdfg() == before
 
 
@@ -447,7 +449,7 @@ def test_a_proven_lift_is_taken_where_the_probe_refuses():
     (loop,) = candidate_loops(sdfg)
     assert not LoopToMap.can_be_applied_to(sdfg, loop=loop), "fixture broken: the probe accepts the scatter"
 
-    assert ParallelizeLoops().parallelize_loop(sdfg, loop, proven=True)
+    assert parallelize_loop(sdfg, loop, proven=True)
     assert loop_count(sdfg) == 0
     sdfg.validate()
 
@@ -1374,12 +1376,12 @@ def test_a_container_assumed_private_is_left_out_of_the_dependence_test():
     xform = LoopToMap()
     xform.lift_context = build_lift_context(sdfg)
 
-    assert not ParallelizeLoops().accepts(loop, xform)
+    assert not loop_parallelizes(loop, xform)
     assert xform.last_refusal.container == "arr"
     assert loop_facts_of(xform.lift_context.loop_facts, loop).refusal_witness == ("write", "arr")
-    assert ParallelizeLoops().accepts(loop, xform, frozenset({"arr"}))
+    assert loop_parallelizes(loop, xform, frozenset({"arr"}))
     assert xform.assume_private == frozenset()
-    assert not ParallelizeLoops().accepts(loop, xform)
+    assert not loop_parallelizes(loop, xform)
     assert sdfg.hash_sdfg() == before
 
 
@@ -1518,7 +1520,7 @@ def rows_of_a_flattened_array(A: dace.float64[20 * WN], B: dace.float64[WN, 20])
 
 def outer_loop_lifts(program) -> bool:
     sdfg = program.to_sdfg(simplify=True)
-    return ParallelizeLoops().accepts(next(b for b in sdfg.nodes() if isinstance(b, LoopRegion)))
+    return loop_parallelizes(next(b for b in sdfg.nodes() if isinstance(b, LoopRegion)))
 
 
 def test_a_write_offset_by_an_inner_iterator_lifts_only_if_its_sweep_fits_the_stride():

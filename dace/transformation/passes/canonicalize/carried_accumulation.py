@@ -12,7 +12,7 @@ from dace.transformation.interstate.loop_to_map import Refusal
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.eliminate_copy_back import EliminateCopyBack
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import rescuing_wcr
 
 
 def updated_in_state(state: SDFGState) -> set[str]:
@@ -131,7 +131,7 @@ class CarriedAccumulationToWCR(ppl.Pass):
                 if not updated:
                     continue
                 # The refused containers whose updates, as WCR, let the loop map; none when the loop maps without
-                names = ParallelizeLoops().rescuing_wcr(
+                names = rescuing_wcr(
                     loop,
                     lambda r: (
                         r.kind is Refusal.NON_UNIQUE_WRITE

@@ -9,7 +9,7 @@ import dace
 from dace import symbolic
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, loop_parallelizes
 
 K = dace.symbol("K")
 N = dace.symbol("N")
@@ -44,7 +44,7 @@ def row_counts_sdfg() -> dace.SDFG:
 def test_a_scratch_array_filled_over_its_clamped_extent_is_private_per_iteration():
     sdfg = row_counts_sdfg()
     loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion))
-    assert ParallelizeLoops().accepts(loop)
+    assert loop_parallelizes(loop)
     ParallelizeLoops().apply_pass(sdfg, {})
     assert not any(isinstance(r, LoopRegion) for r in sdfg.all_control_flow_regions(recursive=True))
     a = np.random.default_rng(5).normal(size=(6, 11))

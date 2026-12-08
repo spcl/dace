@@ -35,7 +35,7 @@ from dace.transformation.interstate.loop_to_map import LoopRefusal, LoopToMap, R
 from dace.transformation.passes.analysis import array_facts, canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.canonicalize.nest_to_contraction import contraction_types
 from dace.transformation.passes.parallelization.facts import SolverFacts
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, ProbeSession
+from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, loop_parallelizes
 
 # Three classes, named by the first word of every loop hint: ``parallel`` and ``sequential`` are settled and need no
 # further dependence reasoning, ``unknown`` is the only open one.
@@ -175,7 +175,7 @@ def refusal_reason(loop: LoopRegion, session: Any = None) -> LoopRefusal | str |
     pinned = loop.pinned_sequential
     loop.pinned_sequential = False
     try:
-        applicable = ParallelizeLoops().accepts(loop, probe, session=session)
+        applicable = loop_parallelizes(loop, probe, session=session)
     except Exception as error:  # pylint: disable=broad-exception-caught
         # A comment must not be able to fail the compilation that asked for it.
         return f"{NEVER_EXAMINED}: the dependence test failed ({type(error).__name__}), a compiler bug to report"

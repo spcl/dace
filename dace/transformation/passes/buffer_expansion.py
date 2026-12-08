@@ -41,7 +41,7 @@ from dace.sdfg.state import LoopRegion, SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, ProbeSession
+from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, loop_parallelizes
 from dace.transformation.passes.scalar_fission import (
     AccessIndex,
     MustDefinition,
@@ -321,7 +321,7 @@ class BufferExpansion(ppl.Pass):
         """
         with contextlib.redirect_stdout(io.StringIO()):
             xform = LoopToMap()
-            accepted = ParallelizeLoops().accepts(loop, xform, assume_private, session=session)
+            accepted = loop_parallelizes(loop, xform, assume_private, session=session)
         return accepted, None if accepted or xform.last_refusal is None else xform.last_refusal.container
 
     @staticmethod

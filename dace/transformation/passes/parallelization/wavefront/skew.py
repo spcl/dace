@@ -55,7 +55,7 @@ from dace.transformation.passes.canonicalize.annotate_loop_kinds import (
 )
 from dace.transformation.passes.canonicalize.fresh_names import lowest_free_suffix
 from dace.transformation.passes.canonicalize.privatize_reduction_accumulator import privatize_reduction_accumulator
-from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, parallelize_loop
 from dace.transformation.passes.parallelization.wavefront import polyhedron as poly
 from dace.transformation.passes.parallelization.wavefront.dependences import Dependences, provably, subset_params
 from dace.transformation.passes.parallelization.wavefront.statements import (
@@ -631,7 +631,7 @@ class WavefrontSkew(ppl.Pass):
         that holds the map, nested body included, which is all the rewrite of the nest changed."""
         itervar = loop.loop_variable
         privatize_body_reductions(loop)
-        ParallelizeLoops(propagate=False).parallelize_loop(sdfg, loop, proven=True)
+        parallelize_loop(sdfg, loop, proven=True, propagate=False)
         for node, _ in scope.all_nodes_recursive():
             if isinstance(node, nodes.MapEntry) and itervar in node.map.params and not node.specialization_hint:
                 node.specialization_hint = hint

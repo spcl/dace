@@ -200,10 +200,11 @@ class ParallelizeLoops(ppl.Pass):
     level sweeps with the SDFGs already nested in maps. Outermost first because deepest-first lifts an inner loop
     into a nested SDFG whose outer memlet propagates wider, and the enclosing loop then fails ``LoopToMap``'s
     ``a*i+b`` write check. Every ``apply`` follows a full probe of the loop against the current graph; the one
-    exception is :meth:`parallelize_loop` with ``proven=True``, for a caller whose own proof replaces the probe.
+    exception is :func:`parallelize_loop` with ``proven=True``, for a caller whose own proof replaces the probe.
 
     The probes of one SDFG share its :class:`LiftContext` (types, access index, block order), patched after each
-    lift. Memlets are propagated once, at the end. Code that lifts ONE given loop calls :meth:`parallelize_loop`.
+    lift. Memlets are propagated once, at the end. Code that lifts ONE given loop calls :func:`parallelize_loop`;
+    code that asks whether a loop would lift calls :func:`loop_parallelizes`.
     """
 
     CATEGORY: str = "Optimization Preparation"
@@ -290,260 +291,8 @@ class ParallelizeLoops(ppl.Pass):
                 if not self.propagate:
                     propagate_lifted(unpropagated, xform.symbol_resolver)
             if applied:
-                self.finish(sdfg)
+                finish(sdfg, self.propagate)
         return applied or None
-
-    def parallelize_loop(
-        self,
-        sdfg: SDFG,
-        loop: LoopRegion,
-        proven: bool = False,
-        contract_arrays: frozenset[str] = frozenset(),
-        contract_reads: frozenset[str] = frozenset(),
-    ) -> bool:
-        """Lift ONE loop the way :meth:`apply_pass` lifts each candidate, then run its post-lift steps.
-
-        :param sdfg: the SDFG to prune and propagate after the lift; it must contain ``loop``.
-        :param loop: the loop to lift, in ``sdfg`` or one of its nested SDFGs.
-        :param proven: skip the ``LoopToMap`` probe. Only for a caller holding an independence proof
-                       the probe cannot reconstruct: a wavefront legality proof, or a runtime guard
-                       that rules out colliding writes. A loop over ``SMALL`` symbols still stays a loop.
-        :param contract_arrays: containers whose write conflicts the caller has proven absent; the dependence
-                                test still checks every other container.
-        :param contract_reads: containers whose reads the caller has proven clear of other iterations' writes.
-        :returns: whether ``loop`` was lifted.
-        """
-        xform = LoopLift()
-        xform.contract_arrays = contract_arrays
-        xform.contract_reads = contract_reads
-        if not self.lift(xform, loop, {}, proven):
-            return False
-        self.finish(sdfg)
-        return True
-
-    def lift(
-        self,
-        xform: LoopLift,
-        loop: LoopRegion,
-        pipeline_results: dict[str, Any],
-        proven: bool = False,
-        before_apply: Callable[[], None] | None = None,
-        unpropagated: list[SDFGState] | None = None,
-    ) -> bool:
-        """Probe ``loop`` against the CURRENT graph and lift it if ``LoopToMap`` accepts it.
-
-        :param xform: the instance to match; its ``lift_context``, when set, supplies the shared analysis.
-        :param proven: skip the probe, see :meth:`parallelize_loop`.
-        :param before_apply: called once the probe accepted, just before the graph changes.
-        :param unpropagated: where to leave the states of the lifted map for the caller to propagate; ``None``
-                             propagates them here.
-        :returns: whether ``loop`` was lifted.
-        """
-        sd = loop.sdfg
-        xform.loop = loop
-        facts: list[array_facts.ArrayFact] = []
-        vouched: list[str] = []
-        expanded: list[str] | None = None
-        if not proven and not self.probe(xform, loop, facts, vouched):
-            expanded = self.rescuing_buffers(xform, loop, facts)
-            if expanded is None:
-                return False
-        # A known-parallel loop is mapped as it is: no sibling chain holds it, and its scale is the CPU specialization's
-        # to settle.
-        known_parallel = loop_analysis.is_known_parallel(loop)
-        if not proven and not known_parallel and self.holds_back(xform, loop):
-            return False
-        if expanded:
-            # avoid an import cycle
-            from dace.transformation.passes.buffer_expansion import expand_iteration_private
-
-            expand_iteration_private(sd, loop, expanded)
-            # The expansion rewrote the loop's subsets and the buffers' shapes: what was derived from them is stale.
-            if xform.lift_context is not None:
-                xform.lift_context.loop_facts.pop(loop, None)
-                xform.lift_context.extent_types = None
-            if xform.symbol_resolver is not None:
-                xform.symbol_resolver.forget_within(sd)
-        # A proof of independence replaces the dependence test, not the scale rule: a SMALL loop stays sequential.
-        if proven and not known_parallel and xform.keep_small_loops_sequential and spans_small_symbols(loop):
-            return False
-        if before_apply is not None:
-            before_apply()
-        end, last = loop_analysis.get_loop_end(loop), last_iteration(loop)
-        # The lifted states are propagated below, whole: the rewrite need not propagate each memlet it routes.
-        propagate_edges, xform.propagate_edges = xform.propagate_edges, False
-        try:
-            with memoize_facts(loop, active=False):
-                xform.rewrite()
-        finally:
-            xform.propagate_edges = propagate_edges
-        # The lift edits ``sd``'s descriptors, symbols and interstate edges, and builds a new nested SDFG. The one
-        # edit outside ``sd``, the symbol mapping of the node nesting it, is not a fact of its parent.
-        forget_facts(sd)
-        # So the probes' resolver, once it forgets ``sd`` and what is nested in it, still holds what every enclosing
-        # SDFG resolved, and the propagation below need not derive their facts again.
-        resolver = xform.symbol_resolver
-        if resolver is not None:
-            resolver.forget_within(sd)
-        node, state = xform.lifted_entry, xform.lifted_state
-        rb, re_, rs = node.map.range[0]
-        if last is not None and last != end and re_ == end:
-            # LoopToMap ends the map at the loop bound; a strided map ends at its last iterate, or the memlets
-            # propagated over it reach past the array (s351: ``range(0, 4 * N, 4)`` reading ``b[i + 3]``).
-            node.map.range = subsets.Range([(rb, last, rs)])
-        # The caller's proof replaced the dependence test, whole or for its contract arrays (a compaction's scatter
-        # through the cursor), so nothing could lift this map's loop again.
-        if proven or self.permissive or xform.contract_arrays:
-            node.map.proven_parallel = True
-        # An update of a container no two iterations write alike is no reduction: ``accumulates`` reads this
-        node.map.conflict_free_writes = sorted((xform.contract_arrays | set(vouched)) - xform.assume_wcr)
-        if facts:
-            note = FACTS_NOTE.format(facts="; ".join(f.describe() for f in facts))
-            node.specialization_hint = "\n".join(h for h in (node.specialization_hint, note) if h)
-        # LoopToMap connects the body's nested SDFG through whole arrays; its per-iteration accesses
-        # (``T[k]``) are what lets a later fusion see one element per iteration. Only this state, so the
-        # cost stays independent of ``propagate``; in a sweep, once it ends.
-        if unpropagated is None:
-            propagate_memlets_state(sd, state, resolver)
-        else:
-            unpropagated.append(state)
-        return True
-
-    def rescuing_buffers(
-        self, xform: LoopLift, loop: LoopRegion, facts: list[array_facts.ArrayFact]
-    ) -> list[str] | None:
-        """After :meth:`probe` refused ``loop``: the buffers whose expansion makes the probe accept it, each one a
-        refusal named and :func:`~dace.transformation.passes.buffer_expansion.rescues` admits, when
-        :attr:`expand_buffers` is set; ``None`` otherwise. Changes nothing."""
-        if not self.expand_buffers:
-            return None
-        # avoid an import cycle
-        from dace.transformation.passes import buffer_expansion
-
-        assumed = xform.assume_private
-        buffers: list[str] = []
-        try:
-            while True:
-                refusal = xform.last_refusal
-                name = None if refusal is None else refusal.container
-                if name is None or name in buffers or not buffer_expansion.rescues(loop.sdfg, loop, name):
-                    return None
-                buffers.append(name)
-                xform.assume_private = assumed | frozenset(buffers)
-                if self.probe(xform, loop, facts):
-                    return buffers
-        finally:
-            xform.assume_private = assumed
-
-    def rescuing_wcr(self, loop: LoopRegion, admits: Callable[[LoopRefusal], bool]) -> frozenset[str] | None:
-        """The containers whose read-modify-writes, as WCR writes (:attr:`LoopLift.assume_wcr`), make :meth:`accepts`
-        take ``loop``: each one a refusal on a dependence a WCR removes, that ``admits``. ``None`` when ``loop`` lifts as
-        it stands or no such set lifts it. Changes nothing."""
-        probe = LoopLift()
-        if self.accepts(loop, probe):
-            return None
-        while True:
-            refusal = probe.last_refusal
-            if (
-                refusal is None
-                or refusal.container is None
-                or refusal.container in probe.assume_wcr
-                or not (refusal.kind.carried or refusal.kind in (Refusal.NON_UNIQUE_WRITE, Refusal.DYNAMIC_WRITE))
-                or not admits(refusal)
-            ):
-                return None
-            probe.assume_wcr = probe.assume_wcr | {refusal.container}
-            if self.accepts(loop, probe):
-                return probe.assume_wcr
-
-    def probe(
-        self, xform: LoopLift, loop: LoopRegion, facts: list[array_facts.ArrayFact], vouched: list[str] | None = None
-    ) -> bool:
-        """``LoopToMap``'s probe of the matched ``loop``, retried with each container it refuses on for non-unique
-        stores that the array facts prove conflict-free (:func:`array_facts.conflict_free_under_facts`) vouched
-        for. The facts used are appended to ``facts``, the containers they vouched for to ``vouched``."""
-        sd = loop.sdfg
-        if xform.probe(self.permissive):
-            if xform.solver_facts is not None:
-                facts.extend(xform.solver_facts.used)
-            return True
-        vouched_arrays, vouched_reads = xform.contract_arrays, xform.contract_reads
-        used: list[array_facts.ArrayFact] = []
-        try:
-            # A conditional write is refused as dynamic when its index is not the iterator's: the same proof settles it
-            while xform.last_refusal is not None and xform.last_refusal.kind in (
-                Refusal.NON_UNIQUE_WRITE,
-                Refusal.DYNAMIC_WRITE,
-                Refusal.OVERLAPPING_WRITES,
-            ):
-                name = xform.last_refusal.container
-                if name is None or name in xform.contract_arrays:
-                    return False
-                proof = array_facts.conflict_free_under_facts(sd, loop, name, name in xform.assume_wcr)
-                if proof is None:
-                    return False
-                used += [f for f in proof if f not in used]
-                # The proof also shows every read clear of the stores of other iterations (``read_bounds``)
-                xform.contract_arrays = xform.contract_arrays | {name}
-                xform.contract_reads = xform.contract_reads | {name}
-                if xform.probe(self.permissive):
-                    # The contract's disjointness is a Z3 proof
-                    xform.used_solver = True
-                    facts.extend(used)
-                    if vouched is not None:
-                        vouched.extend(sorted(xform.contract_arrays - vouched_arrays))
-                    if xform.solver_facts is not None:
-                        facts.extend(f for f in xform.solver_facts.used if f not in facts)
-                    return True
-            return False
-        finally:
-            xform.contract_arrays, xform.contract_reads = vouched_arrays, vouched_reads
-
-    def accepts(
-        self,
-        loop: LoopRegion,
-        xform: LoopLift | None = None,
-        assume_private: frozenset[str] = frozenset(),
-        closed_forms: dict[str, symbolic.SymbolicType] | None = None,
-        session: ProbeSession | None = None,
-    ) -> bool:
-        """Whether a sweep would lift ``loop`` as the graph stands: :meth:`probe` with its array-facts retry, then
-        :meth:`holds_back`. Changes nothing; the one entry for a pass asking whether a loop parallelizes.
-
-        :param xform: the instance to probe with, when the caller supplies the shared analysis (``lift_context``) or
-                      reads the refusal (``last_refusal``) afterwards.
-        :param assume_private: containers the caller would make iteration-private before the lift
-                               (:attr:`LoopLift.assume_private`); the verdict is the one for the rewritten loop.
-        :param closed_forms: symbols the caller would rewrite into closed forms of the iteration
-                             (:attr:`LoopLift.closed_forms`); the verdict is the one for the rewritten loop.
-        :param session: the analysis the caller's probes share (:class:`ProbeSession`), bound to ``xform``.
-        """
-        xform = LoopLift() if xform is None else xform
-        if session is not None:
-            session.bind(xform, loop.sdfg)
-        xform.loop = loop
-        assumed, closed = xform.assume_private, xform.closed_forms
-        xform.assume_private, xform.closed_forms = assume_private, closed_forms
-        try:
-            if not self.probe(xform, loop, []):
-                return False
-            return loop_analysis.is_known_parallel(loop) or not self.holds_back(xform, loop)
-        finally:
-            xform.assume_private, xform.closed_forms = assumed, closed
-
-    def holds_back(self, xform: LoopLift, loop: LoopRegion) -> bool:
-        """Whether to keep ``loop`` a loop although its probe accepted it; asked only after that probe, which refuses
-        most candidates, so a subclass's own check runs on the few that pass.
-
-        :param xform: the probe that accepted ``loop``, with the shared analysis it was given.
-        """
-        return self.hold_sibling_chains and held_sibling(loop, self.permissive, xform)
-
-    def finish(self, sdfg: SDFG) -> None:
-        """The post-lift steps: drop stale nested-SDFG symbol mappings, then propagate memlets if asked."""
-        prune_stale_symbol_mappings(sdfg)
-        if self.propagate:
-            propagate_memlets_sdfg(sdfg)
 
     def sweep(
         self,
@@ -590,12 +339,14 @@ class ParallelizeLoops(ppl.Pass):
             pnode = sd.parent_nsdfg_node
             mapping_keys = None if pnode is None else tuple(pnode.symbol_mapping.keys())
             sites: list[LiftSite] = []
-            if not self.lift(
+            if not lift(
                 xform,
                 loop,
-                pipeline_results,
                 before_apply=lambda: sites.append(LiftSite.capture(loop)),
                 unpropagated=unpropagated,
+                permissive=self.permissive,
+                expand_buffers=self.expand_buffers,
+                hold_sibling_chains=self.hold_sibling_chains,
             ):
                 # ``None``: accepted, then held back (a SMALL range under a proof, a sibling chain)
                 refusals[loop] = xform.last_refusal
@@ -659,15 +410,272 @@ class ParallelizeLoops(ppl.Pass):
         return applied
 
 
+def parallelize_loop(
+    sdfg: SDFG,
+    loop: LoopRegion,
+    proven: bool = False,
+    contract_arrays: frozenset[str] = frozenset(),
+    contract_reads: frozenset[str] = frozenset(),
+    propagate: bool = True,
+    expand_buffers: bool = False,
+) -> bool:
+    """Lift ONE loop the way :class:`ParallelizeLoops` lifts each candidate, then run its post-lift steps.
+
+    :param sdfg: the SDFG to prune and propagate after the lift; it must contain ``loop``.
+    :param loop: the loop to lift, in ``sdfg`` or one of its nested SDFGs.
+    :param proven: skip the ``LoopToMap`` probe. Only for a caller holding an independence proof
+                   the probe cannot reconstruct: a wavefront legality proof, or a runtime guard
+                   that rules out colliding writes. A loop over ``SMALL`` symbols still stays a loop.
+    :param contract_arrays: containers whose write conflicts the caller has proven absent; the dependence
+                            test still checks every other container.
+    :param contract_reads: containers whose reads the caller has proven clear of other iterations' writes.
+    :param propagate: propagate the memlets of ``sdfg`` after the lift (else the caller propagates).
+    :param expand_buffers: lift ``loop`` also when an iteration-private expansion of its scratch buffers rescues it.
+    :returns: whether ``loop`` was lifted.
+    """
+    xform = LoopLift()
+    xform.contract_arrays = contract_arrays
+    xform.contract_reads = contract_reads
+    if not lift(xform, loop, proven, expand_buffers=expand_buffers):
+        return False
+    finish(sdfg, propagate)
+    return True
+
+
+def lift(
+    xform: LoopLift,
+    loop: LoopRegion,
+    proven: bool = False,
+    before_apply: Callable[[], None] | None = None,
+    unpropagated: list[SDFGState] | None = None,
+    permissive: bool = False,
+    expand_buffers: bool = False,
+    hold_sibling_chains: bool = False,
+) -> bool:
+    """Probe ``loop`` against the CURRENT graph and lift it if ``LoopToMap`` accepts it.
+
+    :param xform: the instance to match; its ``lift_context``, when set, supplies the shared analysis.
+    :param proven: skip the probe, see :meth:`parallelize_loop`.
+    :param before_apply: called once the probe accepted, just before the graph changes.
+    :param unpropagated: where to leave the states of the lifted map for the caller to propagate; ``None``
+                         propagates them here.
+    :param permissive: probe in permissive mode, skipping the conservative refusals.
+    :param expand_buffers: lift a refused loop that an iteration-private expansion of its scratch buffers rescues.
+    :param hold_sibling_chains: keep a loop of a sibling chain that also holds a refused loop (:func:`held_sibling`).
+    :returns: whether ``loop`` was lifted.
+    """
+    sd = loop.sdfg
+    xform.loop = loop
+    facts: list[array_facts.ArrayFact] = []
+    vouched: list[str] = []
+    expanded: list[str] | None = None
+    if not proven and not probe(xform, loop, facts, vouched, permissive):
+        expanded = rescuing_buffers(xform, loop, facts, permissive) if expand_buffers else None
+        if expanded is None:
+            return False
+    # A known-parallel loop is mapped as it is: no sibling chain holds it, and its scale is the CPU specialization's
+    # to settle.
+    known_parallel = loop_analysis.is_known_parallel(loop)
+    if not proven and not known_parallel and hold_sibling_chains and held_sibling(loop, permissive, xform):
+        return False
+    if expanded:
+        # avoid an import cycle
+        from dace.transformation.passes.buffer_expansion import expand_iteration_private
+
+        expand_iteration_private(sd, loop, expanded)
+        # The expansion rewrote the loop's subsets and the buffers' shapes: what was derived from them is stale.
+        if xform.lift_context is not None:
+            xform.lift_context.loop_facts.pop(loop, None)
+            xform.lift_context.extent_types = None
+        if xform.symbol_resolver is not None:
+            xform.symbol_resolver.forget_within(sd)
+    # A proof of independence replaces the dependence test, not the scale rule: a SMALL loop stays sequential.
+    if proven and not known_parallel and xform.keep_small_loops_sequential and spans_small_symbols(loop):
+        return False
+    if before_apply is not None:
+        before_apply()
+    end, last = loop_analysis.get_loop_end(loop), last_iteration(loop)
+    # The lifted states are propagated below, whole: the rewrite need not propagate each memlet it routes.
+    propagate_edges, xform.propagate_edges = xform.propagate_edges, False
+    try:
+        with memoize_facts(loop, active=False):
+            xform.rewrite()
+    finally:
+        xform.propagate_edges = propagate_edges
+    # The lift edits ``sd``'s descriptors, symbols and interstate edges, and builds a new nested SDFG. The one
+    # edit outside ``sd``, the symbol mapping of the node nesting it, is not a fact of its parent.
+    forget_facts(sd)
+    # So the probes' resolver, once it forgets ``sd`` and what is nested in it, still holds what every enclosing
+    # SDFG resolved, and the propagation below need not derive their facts again.
+    resolver = xform.symbol_resolver
+    if resolver is not None:
+        resolver.forget_within(sd)
+    node, state = xform.lifted_entry, xform.lifted_state
+    rb, re_, rs = node.map.range[0]
+    if last is not None and last != end and re_ == end:
+        # LoopToMap ends the map at the loop bound; a strided map ends at its last iterate, or the memlets
+        # propagated over it reach past the array (s351: ``range(0, 4 * N, 4)`` reading ``b[i + 3]``).
+        node.map.range = subsets.Range([(rb, last, rs)])
+    # The caller's proof replaced the dependence test, whole or for its contract arrays (a compaction's scatter
+    # through the cursor), so nothing could lift this map's loop again.
+    if proven or permissive or xform.contract_arrays:
+        node.map.proven_parallel = True
+    # An update of a container no two iterations write alike is no reduction: ``accumulates`` reads this
+    node.map.conflict_free_writes = sorted((xform.contract_arrays | set(vouched)) - xform.assume_wcr)
+    if facts:
+        note = FACTS_NOTE.format(facts="; ".join(f.describe() for f in facts))
+        node.specialization_hint = "\n".join(h for h in (node.specialization_hint, note) if h)
+    # LoopToMap connects the body's nested SDFG through whole arrays; its per-iteration accesses
+    # (``T[k]``) are what lets a later fusion see one element per iteration. Only this state, so the
+    # cost stays independent of ``propagate``; in a sweep, once it ends.
+    if unpropagated is None:
+        propagate_memlets_state(sd, state, resolver)
+    else:
+        unpropagated.append(state)
+    return True
+
+
+def rescuing_buffers(
+    xform: LoopLift, loop: LoopRegion, facts: list[array_facts.ArrayFact], permissive: bool = False
+) -> list[str] | None:
+    """After :func:`probe` refused ``loop``: the buffers whose expansion makes the probe accept it, each one a
+    refusal named and :func:`~dace.transformation.passes.buffer_expansion.rescues` admits; ``None`` if there are none.
+    Changes nothing."""
+    # avoid an import cycle
+    from dace.transformation.passes import buffer_expansion
+
+    assumed = xform.assume_private
+    buffers: list[str] = []
+    try:
+        while True:
+            refusal = xform.last_refusal
+            name = None if refusal is None else refusal.container
+            if name is None or name in buffers or not buffer_expansion.rescues(loop.sdfg, loop, name):
+                return None
+            buffers.append(name)
+            xform.assume_private = assumed | frozenset(buffers)
+            if probe(xform, loop, facts, permissive=permissive):
+                return buffers
+    finally:
+        xform.assume_private = assumed
+
+
+def rescuing_wcr(loop: LoopRegion, admits: Callable[[LoopRefusal], bool]) -> frozenset[str] | None:
+    """The containers whose read-modify-writes, as WCR writes (:attr:`LoopLift.assume_wcr`), make :func:`loop_parallelizes`
+    take ``loop``: each one a refusal on a dependence a WCR removes, that ``admits``. ``None`` when ``loop`` lifts as
+    it stands or no such set lifts it. Changes nothing."""
+    xform = LoopLift()
+    if loop_parallelizes(loop, xform):
+        return None
+    while True:
+        refusal = xform.last_refusal
+        if (
+            refusal is None
+            or refusal.container is None
+            or refusal.container in xform.assume_wcr
+            or not (refusal.kind.carried or refusal.kind in (Refusal.NON_UNIQUE_WRITE, Refusal.DYNAMIC_WRITE))
+            or not admits(refusal)
+        ):
+            return None
+        xform.assume_wcr = xform.assume_wcr | {refusal.container}
+        if loop_parallelizes(loop, xform):
+            return xform.assume_wcr
+
+
+def probe(
+    xform: LoopLift,
+    loop: LoopRegion,
+    facts: list[array_facts.ArrayFact],
+    vouched: list[str] | None = None,
+    permissive: bool = False,
+) -> bool:
+    """``LoopToMap``'s probe of the matched ``loop``, retried with each container it refuses on for non-unique
+    stores that the array facts prove conflict-free (:func:`array_facts.conflict_free_under_facts`) vouched
+    for. The facts used are appended to ``facts``, the containers they vouched for to ``vouched``."""
+    sd = loop.sdfg
+    if xform.probe(permissive):
+        if xform.solver_facts is not None:
+            facts.extend(xform.solver_facts.used)
+        return True
+    vouched_arrays, vouched_reads = xform.contract_arrays, xform.contract_reads
+    used: list[array_facts.ArrayFact] = []
+    try:
+        # A conditional write is refused as dynamic when its index is not the iterator's: the same proof settles it
+        while xform.last_refusal is not None and xform.last_refusal.kind in (
+            Refusal.NON_UNIQUE_WRITE,
+            Refusal.DYNAMIC_WRITE,
+            Refusal.OVERLAPPING_WRITES,
+        ):
+            name = xform.last_refusal.container
+            if name is None or name in xform.contract_arrays:
+                return False
+            proof = array_facts.conflict_free_under_facts(sd, loop, name, name in xform.assume_wcr)
+            if proof is None:
+                return False
+            used += [f for f in proof if f not in used]
+            # The proof also shows every read clear of the stores of other iterations (``read_bounds``)
+            xform.contract_arrays = xform.contract_arrays | {name}
+            xform.contract_reads = xform.contract_reads | {name}
+            if xform.probe(permissive):
+                # The contract's disjointness is a Z3 proof
+                xform.used_solver = True
+                facts.extend(used)
+                if vouched is not None:
+                    vouched.extend(sorted(xform.contract_arrays - vouched_arrays))
+                if xform.solver_facts is not None:
+                    facts.extend(f for f in xform.solver_facts.used if f not in facts)
+                return True
+        return False
+    finally:
+        xform.contract_arrays, xform.contract_reads = vouched_arrays, vouched_reads
+
+
+def loop_parallelizes(
+    loop: LoopRegion,
+    xform: LoopLift | None = None,
+    assume_private: frozenset[str] = frozenset(),
+    closed_forms: dict[str, symbolic.SymbolicType] | None = None,
+    session: ProbeSession | None = None,
+) -> bool:
+    """Whether :class:`ParallelizeLoops` would lift ``loop`` as the graph stands: :func:`probe` with its array-facts
+    retry. Changes nothing; the one entry for a pass asking whether a loop parallelizes.
+
+    :param xform: the instance to probe with, when the caller supplies the shared analysis (``lift_context``) or
+                  reads the refusal (``last_refusal``) afterwards.
+    :param assume_private: containers the caller would make iteration-private before the lift
+                           (:attr:`LoopLift.assume_private`); the verdict is the one for the rewritten loop.
+    :param closed_forms: symbols the caller would rewrite into closed forms of the iteration
+                         (:attr:`LoopLift.closed_forms`); the verdict is the one for the rewritten loop.
+    :param session: the analysis the caller's probes share (:class:`ProbeSession`), bound to ``xform``.
+    """
+    xform = LoopLift() if xform is None else xform
+    if session is not None:
+        session.bind(xform, loop.sdfg)
+    xform.loop = loop
+    assumed, closed = xform.assume_private, xform.closed_forms
+    xform.assume_private, xform.closed_forms = assume_private, closed_forms
+    try:
+        return probe(xform, loop, [])
+    finally:
+        xform.assume_private, xform.closed_forms = assumed, closed
+
+
+def finish(sdfg: SDFG, propagate: bool) -> None:
+    """The post-lift steps: drop stale nested-SDFG symbol mappings, then propagate memlets if asked."""
+    prune_stale_symbol_mappings(sdfg)
+    if propagate:
+        propagate_memlets_sdfg(sdfg)
+
+
 def liftable(loop: LoopRegion, permissive: bool, like: LoopLift) -> bool:
     """Whether LoopToMap accepts ``loop`` as the graph stands, its scale aside (a SMALL loop is no wavefront half);
     the probe shares ``like``'s analysis."""
-    probe = LoopLift()
-    probe.keep_small_loops_sequential = False
-    probe.lift_context = like.lift_context
-    probe.symbol_resolver = like.symbol_resolver
-    probe.loop = loop
-    return ParallelizeLoops(permissive=permissive).probe(probe, loop, [])
+    xform = LoopLift()
+    xform.keep_small_loops_sequential = False
+    xform.lift_context = like.lift_context
+    xform.symbol_resolver = like.symbol_resolver
+    xform.loop = loop
+    return probe(xform, loop, [], permissive=permissive)
 
 
 def held_sibling(loop: LoopRegion, permissive: bool, like: LoopLift) -> bool:

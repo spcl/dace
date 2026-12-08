@@ -22,7 +22,11 @@ from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
 from dace.transformation.passes.parallelization.contracts.under_constraint import attached, pointer_check_host
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import (
+    loop_parallelizes,
+    parallelize_loop,
+    rescuing_wcr,
+)
 
 #: Why the corner loop of an interchanged nest stays a loop.
 PINNED_BY = (
@@ -67,7 +71,7 @@ def interchange(outer: LoopRegion, inner: LoopRegion) -> None:
 def scattered(outer: LoopRegion) -> str | None:
     """The one container whose read-modify-writes, as WCR, alone keep ``outer`` from mapping: the iterations of
     ``outer`` then commute up to that reduction, which makes the interchange legal."""
-    names = ParallelizeLoops().rescuing_wcr(
+    names = rescuing_wcr(
         outer, lambda r: r.kind is Refusal.NON_UNIQUE_WRITE and only_read_modify_written(outer, r.container)
     )
     return next(iter(names)) if names is not None and len(names) == 1 else None
@@ -196,7 +200,7 @@ class InjectiveColumnScatters(ppl.Pass):
 
     def declared(self, sdfg: SDFG, outer: LoopRegion, inner: LoopRegion) -> bool:
         """Map the element loop ``inner`` of the interchanged nest when the facts on entry prove it conflict-free."""
-        if not ParallelizeLoops().parallelize_loop(sdfg, inner):
+        if not parallelize_loop(sdfg, inner):
             return False
         pin_corner_loop(outer, ", ".join(column_tables(sdfg, outer)))
         return True
@@ -225,7 +229,7 @@ class InjectiveColumnScatters(ppl.Pass):
             count = checks[key]
 
             def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, own: SDFG) -> None:
-                ParallelizeLoops().parallelize_loop(own, par_loop.nodes()[0], contract_arrays=vouched)
+                parallelize_loop(own, par_loop.nodes()[0], contract_arrays=vouched)
                 pin_corner_loop(par_loop, idx)
                 # The element body runs only on this arm, where the check held: there it assumes the columns distinct
                 for state in par_loop.nodes():
@@ -258,7 +262,7 @@ class InjectiveColumnScatters(ppl.Pass):
 
         probe = LoopToMap()
         probe.contract_arrays = names
-        return ParallelizeLoops().accepts(inner, probe)
+        return loop_parallelizes(inner, probe)
 
 
 __all__ = ["InjectiveColumnScatters", "corner_nest", "increasing_columns_check", "interchange"]

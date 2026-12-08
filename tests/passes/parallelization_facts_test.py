@@ -14,7 +14,7 @@ from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.analysis import smt_dependence
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.parallelization.facts import SolverFacts
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, loop_parallelizes
 
 pytestmark = pytest.mark.skipif(not smt_dependence.has_z3(), reason="needs z3")
 
@@ -73,7 +73,7 @@ def loop_to_map_probe(sdfg: dace.SDFG) -> LoopToMap:
 @pytest.mark.parametrize("program", [strided_store, quadratic_store])
 def test_a_store_injective_only_for_a_positive_coefficient_lifts_under_that_fact(program):
     free = program.to_sdfg(simplify=True)
-    assert not ParallelizeLoops().accepts(only_loop(free)), "without K > 0 the store may repeat"
+    assert not loop_parallelizes(only_loop(free)), "without K > 0 the store may repeat"
 
     sdfg = program.to_sdfg(simplify=True)
     sdfg.set_symbol_assumptions("K", frozenset({symbolic.Predicate.POSITIVE}))

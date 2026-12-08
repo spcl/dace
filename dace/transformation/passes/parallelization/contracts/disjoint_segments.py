@@ -121,7 +121,7 @@ class GuardDisjointSegments(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many loops were versioned, or ``None`` if none were."""
         # avoid an import cycle
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+        from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
 
         versioned = 0
         loops = [
@@ -132,7 +132,7 @@ class GuardDisjointSegments(ppl.Pass):
         ]
         for loop in loops:
             probe = LoopLift()
-            if ParallelizeLoops().accepts(loop, probe):
+            if loop_parallelizes(loop, probe):
                 continue
             refusal = probe.last_refusal
             if refusal is None or refusal.container is None or refusal.kind not in WRITE_REFUSALS:
@@ -141,7 +141,7 @@ class GuardDisjointSegments(ppl.Pass):
             contract = frozenset({name})
             lift = LoopLift()
             lift.contract_arrays = lift.contract_reads = contract
-            if not ParallelizeLoops().accepts(loop, lift):
+            if not loop_parallelizes(loop, lift):
                 continue
             hypotheses = array_facts.segment_hypotheses(loop.sdfg, loop, name)
             fact = next(
@@ -153,8 +153,8 @@ class GuardDisjointSegments(ppl.Pass):
 
             def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, owner: SDFG) -> None:
                 del owner
-                if ParallelizeLoops(propagate=False).parallelize_loop(
-                    par_loop.sdfg, par_loop, contract_arrays=contract, contract_reads=contract
+                if parallelize_loop(
+                    par_loop.sdfg, par_loop, contract_arrays=contract, contract_reads=contract, propagate=False
                 ):
                     assume_in_arm(par_region, fact)
 
@@ -284,7 +284,7 @@ class GuardDisjointFootprints(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many loops were versioned, or ``None`` if none were."""
         # avoid an import cycle
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+        from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
 
         versioned = 0
         loops = [
@@ -299,7 +299,7 @@ class GuardDisjointFootprints(ppl.Pass):
             if any(loop_to_map.in_region(loop, outer) for outer in done):
                 continue
             probe = LoopLift()
-            if ParallelizeLoops().accepts(loop, probe):
+            if loop_parallelizes(loop, probe):
                 continue
             refusal = probe.last_refusal
             if refusal is None or refusal.container is None or refusal.kind is not Refusal.CARRIED_DEPENDENCE:
@@ -308,7 +308,7 @@ class GuardDisjointFootprints(ppl.Pass):
             contract = frozenset({name})
             lift = LoopLift()
             lift.contract_reads = contract
-            if not ParallelizeLoops().accepts(loop, lift):
+            if not loop_parallelizes(loop, lift):
                 continue
             condition = separation(loop, name)
             if condition is None:
@@ -316,10 +316,9 @@ class GuardDisjointFootprints(ppl.Pass):
 
             def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, owner: SDFG) -> None:
                 del owner
-                lifter = ParallelizeLoops(propagate=False)
                 labels = [r.label for r in par_loop.all_control_flow_regions() if isinstance(r, LoopRegion)]
                 # Outermost first: an inner loop lifts inside the map the outer one became
-                if not lifter.parallelize_loop(par_loop.sdfg, par_loop, contract_reads=contract):
+                if not parallelize_loop(par_loop.sdfg, par_loop, contract_reads=contract, propagate=False):
                     return
                 for label in labels[1:]:
                     region = next(
@@ -331,7 +330,7 @@ class GuardDisjointFootprints(ppl.Pass):
                         None,
                     )
                     if region is not None and region.loop_variable:
-                        lifter.parallelize_loop(region.sdfg, region, contract_reads=contract)
+                        parallelize_loop(region.sdfg, region, contract_reads=contract, propagate=False)
 
             specialize_loop_under_condition(loop, condition, parallelize, loop.sdfg, pin=False)
             done.append(loop)

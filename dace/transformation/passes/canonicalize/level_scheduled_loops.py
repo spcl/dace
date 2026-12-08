@@ -439,11 +439,11 @@ def lift_checks(occupied: LoopRegion, *validity: LoopRegion) -> None:
     """Make the check loops doalls (a GPU kernel each, so only the results cross to the host). Their counts are
     reductions. The position stores race only under a falling level pointer, the level stores only for a row in two
     levels; the counts flag both, so the doall never runs."""
-    from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+    from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
 
     sdfg = occupied.sdfg
     for loop in (occupied, *validity):
-        ParallelizeLoops(propagate=False).parallelize_loop(sdfg, loop, proven=loop.label in PROVEN_CHECKS)
+        parallelize_loop(sdfg, loop, proven=loop.label in PROVEN_CHECKS, propagate=False)
 
 
 def skip_when_empty(loop: LoopRegion) -> None:
@@ -482,7 +482,7 @@ class LevelScheduledLoops(ppl.Pass):
         """:returns: how many loops were versioned, or ``None`` if none were."""
         from dace.transformation.interstate.loop_to_map import LoopToMap
         from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
-        from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+        from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
 
         guards = Config.get_bool("optimizer", "canonicalization", "guards")
         lifted = 0
@@ -490,7 +490,7 @@ class LevelScheduledLoops(ppl.Pass):
             if not isinstance(region, LoopRegion) or region.sdfg is not sdfg or LevelLoop(region).segment() is None:
                 continue
             probe = LoopToMap()
-            if ParallelizeLoops().accepts(region, probe) or probe.last_refusal is None:
+            if loop_parallelizes(region, probe) or probe.last_refusal is None:
                 continue
             target = probe.last_refusal.container
             schedule = None if not target else LevelLoop(region).prove(target)
@@ -498,7 +498,7 @@ class LevelScheduledLoops(ppl.Pass):
                 continue
             probe = LoopToMap()
             probe.contract_arrays = probe.contract_reads = frozenset({target})
-            if not ParallelizeLoops().accepts(region, probe):
+            if not loop_parallelizes(region, probe):
                 continue
             validity = not declared(region, schedule)
             if validity and not guards:
@@ -520,7 +520,7 @@ class LevelScheduledLoops(ppl.Pass):
                 var = par_loop.loop_variable
                 before = OrderedSet(id(n) for n, parent in owner.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
                 skip_when_empty(par_loop)
-                ParallelizeLoops(propagate=False).parallelize_loop(owner, par_loop, proven=True)
+                parallelize_loop(owner, par_loop, proven=True, propagate=False)
                 for node, parent in owner.all_nodes_recursive():
                     if isinstance(node, nodes.MapEntry) and id(node) not in before and var in node.map.params:
                         node.specialization_hint = "\n".join(h for h in (hint, node.specialization_hint) if h)

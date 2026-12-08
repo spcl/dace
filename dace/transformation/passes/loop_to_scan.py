@@ -89,7 +89,7 @@ from dace.transformation import transformation as xf
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
 from dace.transformation.passes.analysis import canon_stats, loop_analysis
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
 
 #: Map AST BinOp class -> ScanOp.
 _BINOP_TO_SCAN_OP = {
@@ -387,7 +387,7 @@ class LoopToScan(ppl.Pass):
         """``True`` iff the nested scan's inner loop is a DOALL loop ``LoopToMap``
         would parallelize -- i.e. there is a map to keep instead of lifting."""
         try:
-            return ParallelizeLoops().accepts(inner_loop)
+            return loop_parallelizes(inner_loop)
         except Exception:  # noqa: BLE001 -- oracle refuses exotic shapes -> not a keepable map
             return False
 
@@ -3066,7 +3066,7 @@ def _lift_proven_doall_to_map(loop: LoopRegion, sdfg: SDFG) -> bool:
     its ``SMALL`` range is no failure: it runs in order, so it needs neither the guard nor the specialization.
     """
     try:
-        ParallelizeLoops().parallelize_loop(sdfg, loop, proven=True)
+        parallelize_loop(sdfg, loop, proven=True)
     except Exception:  # noqa: BLE001 -- an exotic body LoopToMap cannot restructure; keep the guard
         return False
     return True

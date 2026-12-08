@@ -178,7 +178,6 @@ def owns_segment(sdfg: SDFG, write_subset, params: set[str], ranges: Sequence[tu
     distinct segments, or at distinct offsets of one (lavaMD's ``fv[box_offsets[l] + j] += v``, ``j < ppb``)."""
     # Avoid an import loop: the vectorization package imports this module, and the facts reach the canonicalization.
     from dace.transformation.passes.analysis import array_facts
-    from dace.transformation.passes.vectorization.utils.injectivity import write_subset_is_injective
 
     for begin, end, unused in write_subset.ndrange():
         if begin != end:
@@ -356,7 +355,6 @@ def column_point(sdfg: SDFG, row, col, params: set[str], inside: set[str]) -> bo
     """Whether ``row`` is one to one in the map parameters ``params`` and ``col`` names none of them nor a symbol of
     ``inside`` (the loop variables and assigned symbols of ``sdfg``)."""
     # Avoid an import loop: the vectorization package imports this module.
-    from dace.transformation.passes.vectorization.utils.injectivity import write_subset_is_injective
 
     fixed = {str(s) for s in symbolic.pystr_to_symbolic(col).free_symbols}
     if fixed & inside or params & _index_syms_across_nesting(sdfg, fixed):

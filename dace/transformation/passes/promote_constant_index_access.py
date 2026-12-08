@@ -108,7 +108,7 @@ from dace.sdfg.state import (
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_to_map import LoopToMap, loop_varying_symbols
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
 from dace.transformation.passes.scalar_fission import (
     WHOLE,
     AccessIndex,
@@ -347,7 +347,7 @@ class PromoteConstantIndexAccess(ppl.Pass):
         xform = LoopToMap()
         with contextlib.redirect_stdout(io.StringIO()):
             try:
-                accepted = ParallelizeLoops().accepts(loop, xform, assume_private)
+                accepted = loop_parallelizes(loop, xform, assume_private)
             except Exception:
                 return False, None
         return accepted, None if accepted or xform.last_refusal is None else xform.last_refusal.container

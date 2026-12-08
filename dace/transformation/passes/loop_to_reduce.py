@@ -54,7 +54,7 @@ from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.loop_fission import LoopFission, single_compute_state
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import rescuing_wcr
 
 #: The WCR of each update operator a ``Reduce`` folds: ``AugAssignToWCR.increment``'s, except subtraction, which is no
 #: fold of the read array over the accumulator.
@@ -668,7 +668,7 @@ def refused_on(loop: LoopRegion, names: set[str], refusals: dict[LoopRegion, Any
                 admitted[refusal.container] = only_read_modify_written(loop, refusal.container)
             return admitted[refusal.container]
 
-        refusals[loop] = ParallelizeLoops().rescuing_wcr(loop, admits)
+        refusals[loop] = rescuing_wcr(loop, admits)
     rescued = refusals[loop]
     return rescued is not None and not rescued.isdisjoint(names)
 

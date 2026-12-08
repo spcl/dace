@@ -33,7 +33,7 @@ from dace.transformation.interstate.loop_to_map import LoopLift, Refusal
 from dace.transformation.passes.analysis import loop_analysis, scopes
 from dace.transformation.passes.canonicalize.carried_accumulation import all_convertible, convert_updates
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
 
 #: Prefixes for the transients and symbol this pass introduces.
 MASK_PREFIX = "compaction_mask_"
@@ -498,7 +498,7 @@ class LoopToStreamCompaction(ppl.Pass):
         outer = levels[0]
         closed = {cursor: step * (symbolic.pystr_to_symbolic(outer.loop.loop_variable) - outer.start)}
         probe = LoopLift()
-        while not ParallelizeLoops().accepts(loop, probe, closed_forms=closed):
+        while not loop_parallelizes(loop, probe, closed_forms=closed):
             refusal = probe.last_refusal
             name = None if refusal is None else refusal.container
             if (
@@ -762,9 +762,8 @@ class LoopToStreamCompaction(ppl.Pass):
 
     def parallelize(self, loop: LoopRegion, sdfg: SDFG, targets: frozenset[str] = frozenset()) -> None:
         """Best effort -- the three-phase form is correct whether or not the phases become Maps."""
-        parallelize = ParallelizeLoops()
-        parallelize.expand_buffers = True  # a scalar each iteration writes before it reads becomes private
-        parallelize.parallelize_loop(sdfg, loop, contract_arrays=targets)
+        # A scalar each iteration writes before it reads becomes private
+        parallelize_loop(sdfg, loop, contract_arrays=targets, expand_buffers=True)
 
 
 def own_scratch(copy_: LoopRegion, original: LoopRegion, sdfg: SDFG) -> None:

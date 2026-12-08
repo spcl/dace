@@ -53,7 +53,11 @@ from dace.transformation.passes.buffer_expansion import BufferExpansion
 from dace.transformation.passes.canonicalize.lift_break_to_find_first import linear_chain, names_in, written_data
 from dace.transformation.passes.canonicalize.loop_to_stream_compaction import LoopToStreamCompaction
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import (
+    loop_parallelizes,
+    parallelize_loop,
+    rescuing_buffers,
+)
 from dace.transformation.passes.scalar_fission import (
     AccessIndex,
     ScalarFission,
@@ -653,12 +657,10 @@ class LiftCounterScan(ppl.Pass):
         probe = LoopLift()
         probe.contract_arrays, probe.contract_reads = arrays, arrays
         closed = {counter: symbolic.pystr_to_symbolic(loop.loop_variable)}
-        parallelize = ParallelizeLoops()
-        parallelize.expand_buffers = True
-        if parallelize.accepts(loop, probe, closed_forms=closed):
+        if loop_parallelizes(loop, probe, closed_forms=closed):
             return True
         probe.loop, probe.closed_forms = loop, closed
-        if parallelize.rescuing_buffers(probe, loop, []) is not None:
+        if rescuing_buffers(probe, loop, []) is not None:
             return True
         self.held_on = probe.last_refusal.container if probe.last_refusal is not None else None
         return False
@@ -694,12 +696,7 @@ class LiftCounterScan(ppl.Pass):
 
     def parallelize(self, loop: LoopRegion, arrays: frozenset[str]) -> None:
         """Lift phase 3 now, on the segment proof: the dependence test cannot see it, so no later sweep would."""
-        xform = LoopLift()
-        xform.contract_arrays, xform.contract_reads = arrays, arrays
-        parallelize = ParallelizeLoops()
-        parallelize.expand_buffers = True
-        if parallelize.lift(xform, loop, {}):
-            parallelize.finish(loop.sdfg)
+        parallelize_loop(loop.sdfg, loop, contract_arrays=arrays, contract_reads=arrays, expand_buffers=True)
 
     def lift(self, sdfg: SDFG, match: CounterMatch) -> None:
         """Rewrite ``match.loop`` into the increments loop, the scan and the loop with the counter bound per iteration."""

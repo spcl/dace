@@ -53,7 +53,7 @@ from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
 from dace.transformation.passes.unique_loop_iterators import freshen_copied_loops
 
 #: Default trip-count threshold below which a constant-trip loop is unrolled
@@ -1233,7 +1233,7 @@ class BestEffortLoopPeeling(ppl.Pass):
         if not candidates or sum(1 for _ in loop.all_control_flow_blocks(recursive=True)) > SPLIT_SEARCH_MAX_BLOCKS:
             return None
         try:
-            if ParallelizeLoops().accepts(loop):
+            if loop_parallelizes(loop):
                 return None
         except Exception:
             pass
@@ -1296,7 +1296,7 @@ class BestEffortLoopPeeling(ppl.Pass):
                 if loop_analysis.loop_provably_at_most_one_iteration(loop):
                     return False
                 clean()
-                return ParallelizeLoops().accepts(loop)
+                return loop_parallelizes(loop)
         except Exception:
             return False
 

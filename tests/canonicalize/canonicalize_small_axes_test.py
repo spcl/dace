@@ -18,7 +18,7 @@ from dace.transformation import helpers as xfh
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, parallelize_loop
 from dace.transformation.passes.parallelization.wavefront.skew import WavefrontSkew
 
 nblks = dace.symbol("nblks", dace.int64, small=True)
@@ -104,14 +104,14 @@ def scaled_loop(extent: str) -> tuple[dace.SDFG, LoopRegion]:
 def test_a_proven_lift_maps_a_small_loop():
     """A caller's independence proof lifts a SMALL loop like any other."""
     sdfg, loop = scaled_loop("nblks")
-    assert ParallelizeLoops().parallelize_loop(sdfg, loop, proven=True)
+    assert parallelize_loop(sdfg, loop, proven=True)
     assert loops(sdfg) == []
     assert [entry.map.params for entry, _ in maps(sdfg)] == [["i"]]
 
 
 def test_a_proven_lift_of_a_large_loop_still_lifts():
     sdfg, loop = scaled_loop("nproma")
-    assert ParallelizeLoops().parallelize_loop(sdfg, loop, proven=True)
+    assert parallelize_loop(sdfg, loop, proven=True)
     assert loops(sdfg) == []
     assert [entry.map.params for entry, _ in maps(sdfg)] == [["i"]]
 

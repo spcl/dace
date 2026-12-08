@@ -50,7 +50,7 @@ from dace.transformation.passes.minimize_stride_permutation import (
     score_accesses,
     stride_difference_sign,
 )
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
 
 #: A plane map with the SDFG whose descriptors its accesses name and the state holding it.
 Plane = tuple[SDFG, SDFGState, nodes.MapEntry]
@@ -578,4 +578,4 @@ def relift_planeless_groups(sdfg: SDFG, groups: list[ControlFlowBlock]) -> None:
     guard inside a sifted block loop)."""
     for group in groups:
         if isinstance(group, LoopRegion) and not block_planes(group) and holds_loop_without_planes(group):
-            ParallelizeLoops().parallelize_loop(sdfg, group, proven=True)
+            parallelize_loop(sdfg, group, proven=True)

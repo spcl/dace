@@ -76,7 +76,7 @@ from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate.loop_to_map import LoopToMap, Refusal, build_lift_context, stores_may_meet
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.loop_specialization import label_arms, version_block
-from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, loop_parallelizes, parallelize_loop
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
     build_guard_states,
@@ -210,7 +210,7 @@ class ScatterToGuardedMaps(ppl.Pass):
                 if parent is None or loop not in parent.nodes():
                     continue
                 targets = frozenset(scatter_targets(sdfg, loop, joint_writes))
-                ParallelizeLoops(propagate=False).parallelize_loop(sdfg, loop, proven=True, contract_arrays=targets)
+                parallelize_loop(sdfg, loop, proven=True, contract_arrays=targets, propagate=False)
             if scatter_loops:
                 propagate_memlets_sdfg(sdfg)
             return (len(idx_arrays) + len(sliced_guards) + len(joint_writes)) or None
@@ -361,7 +361,7 @@ class ScatterToGuardedMaps(ppl.Pass):
                     _wrap_loop_in_dispatcher(parent, loop, cond, targets, meaning=meaning)
                     continue
 
-            ParallelizeLoops(propagate=False).parallelize_loop(sdfg, loop, proven=True, contract_arrays=targets)
+            parallelize_loop(sdfg, loop, proven=True, contract_arrays=targets, propagate=False)
         # One propagation for the whole pass: every lift above skips its own (45 whole-SDFG runs on ls3df_scf).
         if scatter_loops:
             propagate_memlets_sdfg(sdfg)
@@ -399,7 +399,7 @@ def lifts(
             probes.contexts[key] = build_lift_context(owner)
         probe.lift_context = probes.contexts[key]
         probe.symbol_resolver = probes.resolver
-    return ParallelizeLoops().accepts(loop, probe)
+    return loop_parallelizes(loop, probe)
 
 
 def needs_contract(
@@ -2040,7 +2040,7 @@ def _wrap_loop_in_dispatcher(
         # The clone brought its own nested sdfgs along.
         root.reset_cfg_list()
     # ScatterToGuardedMaps propagates once
-    ParallelizeLoops(propagate=False).parallelize_loop(root, loop, proven=True, contract_arrays=targets)
+    parallelize_loop(root, loop, proven=True, contract_arrays=targets, propagate=False)
     # The parallel arm is the else branch, so it runs under the negated guard.
     label_arms(par_branch, seq_branch, f"not ({condition_expr})", meaning=meaning)
 

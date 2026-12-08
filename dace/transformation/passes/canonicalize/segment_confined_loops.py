@@ -14,7 +14,7 @@ from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
-from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
+from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
 
 #: What a lifted segment loop is, for a CPF reader: what the proof covers (accesses to the arrays the loop writes; reads
 #: of the others are free) and the data facts the trapping checks before the loop rest on.
@@ -693,7 +693,7 @@ class SegmentConfinedLoops(ppl.Pass):
             before = OrderedSet(
                 id(node) for node, parent in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)
             )
-            if ParallelizeLoops(propagate=False).parallelize_loop(sdfg, region, proven=True):
+            if parallelize_loop(sdfg, region, proven=True, propagate=False):
                 # The map this lift made, and only it; a note an earlier pass left on it stays below the class.
                 for node, parent in sdfg.all_nodes_recursive():
                     if isinstance(node, nodes.MapEntry) and id(node) not in before and var in node.map.params:
