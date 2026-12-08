@@ -54,6 +54,7 @@ from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.utils import innermost_loop
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT, prove
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import libnode_reads_data_segment
@@ -167,23 +168,9 @@ def data_derived(sdfg: SDFG, names: set[str], seen: set[tuple[int, str]] | None 
     return False
 
 
-def innermost_loop(state: SDFGState) -> LoopRegion | None:
-    """The innermost ``LoopRegion`` enclosing ``state``, crossing nested-SDFG boundaries, or ``None``."""
-    region = state.parent_graph
-    while region is not None:
-        if isinstance(region, LoopRegion):
-            return region
-        if isinstance(region, SDFG):
-            parent = region.parent
-            region = parent.parent_graph if parent is not None else None
-        else:
-            region = region.parent_graph
-    return None
-
-
 def in_sequential_loop(state: SDFGState) -> bool:
     """Whether a ``LoopRegion`` encloses ``state``, crossing nested-SDFG boundaries."""
-    return innermost_loop(state) is not None
+    return innermost_loop(state, across_nested=True) is not None
 
 
 def short_loop(loop: LoopRegion, facts: symbolic.Facts) -> bool:
@@ -245,7 +232,7 @@ def segment_counter(state: SDFGState, name: str) -> bool:
     """Whether ``name`` counts trips of data segments: inside the loop enclosing ``state`` every assignment to it is
     a literal or ``name + literal``, and each increment lies in a loop whose bounds are read from data (``ntouch``
     of a CSR row product), so it is no larger than those segments."""
-    loop = innermost_loop(state)
+    loop = innermost_loop(state, across_nested=True)
     if loop is None or loop.sdfg is not state.sdfg:
         return False
     symbol = symbolic.symbol(name)
@@ -296,7 +283,7 @@ def sequential_reason(state: SDFGState, entry: nodes.MapEntry, count: Any, facts
     data segment times a large extent (``0:notcnv`` bands of ``0:nnr`` grid points) is large work."""
     if small_count(count, facts):
         return SMALL_REASON.format(count=count)
-    loop = innermost_loop(state)
+    loop = innermost_loop(state, across_nested=True)
     if loop is None or short_loop(loop, facts):
         return None
     segments = data_segments(state, entry, facts.small)
@@ -350,7 +337,7 @@ def nested_loop_work(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Fa
 def share_out_past_leading_segments(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Facts) -> None:
     """Collapse the leading data-segment axes of a parallel ``entry`` with its first larger one (an OpenMP
     ``collapse``), as for leading ``SMALL`` axes: the segment alone holds a handful of iterations to share out."""
-    if entry.map.collapse > 1 or innermost_loop(state) is None:
+    if entry.map.collapse > 1 or innermost_loop(state, across_nested=True) is None:
         return
     segments = data_segments(state, entry, facts.small)
     lead = 0

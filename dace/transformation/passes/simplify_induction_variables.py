@@ -28,6 +28,7 @@ from dace.properties import CodeBlock
 from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
+from dace.sdfg.utils import innermost_loop
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
@@ -184,21 +185,14 @@ def fold_self_referential_iedge_ivs(
     return applied
 
 
-def enclosing_loop(block: Any) -> LoopRegion | None:
-    graph = block.parent_graph
-    while graph is not None and not isinstance(graph, LoopRegion):
-        graph = graph.parent_graph
-    return graph
-
-
 def outer_closes_carry(loop: LoopRegion, name: str, per_iter: symbolic.SymbolicType | None) -> bool:
     """Whether folding counter ``name`` in ``loop`` keeps its carry across the loops around ``loop``: none encloses
     it, or one loop, its direct parent and itself in no loop, adds the same ``per_iter`` on every iteration
     (``fold_nested_carried_symbols`` closes it there). A triangular or guarded nest (QE's ``ijh``) does not."""
-    outer = enclosing_loop(loop)
+    outer = innermost_loop(loop)
     if outer is None:
         return True
-    if outer is not loop.parent_graph or enclosing_loop(outer) is not None or per_iter is None:
+    if outer is not loop.parent_graph or innermost_loop(outer) is not None or per_iter is None:
         return False
     inner_edges = OrderedSet(id(edge) for edge in loop.all_interstate_edges())
     assigned = OrderedSet(

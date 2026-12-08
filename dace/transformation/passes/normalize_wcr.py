@@ -65,6 +65,7 @@ from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.utils import enclosing_loops
 from dace.symbolic import symbol
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
@@ -940,17 +941,6 @@ class NormalizeWCR(ppl.Pass):
             return False
         return self.is_fresh_storage(sd, name, desc)
 
-    @staticmethod
-    def enclosing_loops(block) -> list[LoopRegion]:
-        """The LoopRegion ancestors of ``block``, innermost first."""
-        loops: list[LoopRegion] = []
-        cur = block.parent_graph
-        while cur is not None:
-            if isinstance(cur, LoopRegion):
-                loops.append(cur)
-            cur = cur.parent_graph if isinstance(cur, ControlFlowRegion) else None
-        return loops
-
     def seed_placement(self, name: str, states: set[SDFGState]):
         """The block the seed goes before: the innermost enclosing loop summed over (its variable does not index
         ``name``), else the reducing state; ``None`` when ambiguous (several states, several summed loops)."""
@@ -969,9 +959,7 @@ class NormalizeWCR(ppl.Pass):
                 sub = e.data.get_dst_subset(e, state) or e.data.subset
                 if sub is not None:
                     idx_syms |= {str(sym) for sym in sub.free_symbols}
-        summed = [
-            ln for ln in self.enclosing_loops(state) if ln.loop_variable and str(ln.loop_variable) not in idx_syms
-        ]
+        summed = [ln for ln in enclosing_loops(state) if ln.loop_variable and str(ln.loop_variable) not in idx_syms]
         if not summed:
             return state
         return summed[0] if len(summed) == 1 else None
@@ -1031,7 +1019,7 @@ class NormalizeWCR(ppl.Pass):
         window = None
         if not (isinstance(desc, data.Scalar) or tuple(desc.shape) == (1,)):
             # A seed inside loops runs every iteration: it may only reset the window those iterations write.
-            loop_vars = {str(loop.loop_variable) for loop in self.enclosing_loops(before) if loop.loop_variable}
+            loop_vars = {str(loop.loop_variable) for loop in enclosing_loops(before) if loop.loop_variable}
             window = self.written_window(sd, name, next(iter(states)), desc, loop_vars)
             if window is None:
                 if loop_vars:

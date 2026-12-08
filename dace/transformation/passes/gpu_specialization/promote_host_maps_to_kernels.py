@@ -26,7 +26,7 @@ from dace import SDFG, SDFGState, data, dtypes, properties, symbolic
 from dace.libraries.standard.block_reduce import gpu_block_implementation
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.utils import enclosing_loops
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 
@@ -134,20 +134,10 @@ def wide_device_map(node: nodes.Node, state: SDFGState, in_loop: bool, memo: dic
         )
     if isinstance(node, nodes.NestedSDFG):
         return any(
-            wide_device_map(inner, inner_state, in_loop or in_a_loop(inner_state), memo)
+            wide_device_map(inner, inner_state, in_loop or bool(enclosing_loops(inner_state)), memo)
             for inner_state in node.sdfg.states()
             for inner in inner_state.nodes()
         )
-    return False
-
-
-def in_a_loop(block: SDFGState) -> bool:
-    """A ``LoopRegion`` of the block's own SDFG encloses it."""
-    region = block.parent_graph
-    while region is not None and not isinstance(region, SDFG):
-        if isinstance(region, LoopRegion):
-            return True
-        region = region.parent_graph
     return False
 
 

@@ -8,6 +8,7 @@ from dace import SDFG, data, properties, symbolic
 from dace.sdfg import propagation
 from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.utils import enclosing_loops
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap, analyze_lanes, lane_maps
@@ -189,7 +190,7 @@ class MoveLoopIntoMapGated(ppl.Pass):
             for loop in live_loops():
                 if loop in refused or loop in stale or (live is not None and loop not in live):
                     continue
-                around = loop_analysis.enclosing_loops(loop)
+                around = set(enclosing_loops(loop, across_nested=True))
                 if not self.try_interchange(loop, gpu):
                     refused.add(loop)
                     continue

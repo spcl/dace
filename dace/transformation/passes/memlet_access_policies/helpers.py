@@ -13,6 +13,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.utils import enclosing_loops
 from dace.subsets import Range
 from dace.transformation import gpu_helpers
 
@@ -111,17 +112,6 @@ def path_root(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> tuple[nodes
 # ---------------------------------------------------------------------------------------------------------------
 # Enclosing loops and scopes
 # ---------------------------------------------------------------------------------------------------------------
-def enclosing_loops(block) -> list[LoopRegion]:
-    """Loop regions strictly enclosing a state or control flow region within its SDFG, innermost first."""
-    result = []
-    region = block.parent_graph
-    while region is not None and not isinstance(region, SDFG):
-        if isinstance(region, LoopRegion):
-            result.append(region)
-        region = region.parent_graph
-    return result
-
-
 def outer_loop_variables(loop: LoopRegion) -> set[str]:
     """Induction variables of the loops enclosing ``loop`` (the variables an inner cursor can be chained on)."""
     return {outer.loop_variable for outer in enclosing_loops(loop) if outer.loop_variable}

@@ -17,6 +17,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.utils import enclosing_loops
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
@@ -261,16 +262,6 @@ def names_the_box(inner: subsets.Range, mapping: dict[str, Any], box: subsets.Ra
     return True
 
 
-def in_a_loop(sdfg: SDFG, state: SDFGState) -> bool:
-    """Whether ``state`` sits in a loop of ``sdfg``."""
-    block = state.parent_graph
-    while block is not None and block is not sdfg:
-        if isinstance(block, LoopRegion):
-            return True
-        block = block.parent_graph
-    return False
-
-
 #: The state, the edges binding a transient to a nested SDFG, that nested SDFG, its connector, and the edges inside.
 LaneBinding = tuple[SDFGState, list[gr.MultiConnectorEdge[Memlet]], nodes.NestedSDFG, str, list[gr.MultiConnectorEdge]]
 
@@ -307,7 +298,7 @@ def map_bound_nest(sdfg: SDFG, uses: Uses, name: str) -> NestBinding | None:
     if not isinstance(entry, nodes.MapEntry) or sdict[entry] is not None or len(connectors) != 1:
         return None
     # A value read from outside may come from an earlier iteration of a loop around the map
-    if any(e.dst is nest for e in bound) and in_a_loop(sdfg, state):
+    if any(e.dst is nest for e in bound) and enclosing_loops(state):
         return None
     return state, bound, nest, connectors[0]
 

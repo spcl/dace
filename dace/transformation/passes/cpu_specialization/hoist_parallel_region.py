@@ -130,12 +130,12 @@ from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
     ContinueBlock,
-    ControlFlowBlock,
     LoopRegion,
     ReturnBlock,
     SDFGState,
     SymbolResolver,
 )
+from dace.sdfg.utils import enclosing_loops
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import InlineSDFG
@@ -594,15 +594,6 @@ def control_flow_reads_written(sdfg: SDFG, loop: LoopRegion) -> bool:
     )
 
 
-def innermost_loop(block: ControlFlowBlock, loop: LoopRegion) -> LoopRegion:
-    """The innermost loop region strictly enclosing ``block`` inside ``loop`` (``loop`` itself if none is
-    closer)."""
-    region = block.parent_graph
-    while region is not loop and not isinstance(region, LoopRegion):
-        region = region.parent_graph
-    return region
-
-
 def repairs_amortized(loop: LoopRegion, resolver: SymbolResolver, memo: dict[nodes.MapEntry, bool]) -> bool:
     """Whether every statement :func:`share_out_bulk_statements` repairs in ``loop`` runs in a loop that also
     runs a worksharing map, directly or in a loop nested inside it.
@@ -629,10 +620,10 @@ def repairs_amortized(loop: LoopRegion, resolver: SymbolResolver, memo: dict[nod
             and shares_real_work(n, block, resolver, memo)
             for n in top
         ):
-            region = innermost_loop(block, loop)
+            region = (enclosing_loops(block, loop) or [loop])[0]
             covered.add(id(region))
             while region is not loop:
-                region = innermost_loop(region, loop)
+                region = (enclosing_loops(region, loop) or [loop])[0]
                 covered.add(id(region))
         if bulk_copies(block) or any(
             isinstance(n, nodes.Tasklet)
@@ -641,7 +632,7 @@ def repairs_amortized(loop: LoopRegion, resolver: SymbolResolver, memo: dict[nod
             or small_reduction(n, block, resolver)
             for n in top
         ):
-            repaired.add(id(innermost_loop(block, loop)))
+            repaired.add(id((enclosing_loops(block, loop) or [loop])[0]))
     return repaired <= covered
 
 

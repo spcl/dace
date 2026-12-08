@@ -3381,6 +3381,29 @@ def subscript_index_symbols(code: ast.AST | list[ast.AST], containers: Container
     return names
 
 
+def enclosing_loops(
+    block: ControlFlowBlock, stop: ControlFlowRegion | None = None, across_nested: bool = False
+) -> list[LoopRegion]:
+    """The loops enclosing ``block``, innermost first: those of its own SDFG, or also those around the nested SDFG
+    nodes holding it with ``across_nested``. The walk ends below ``stop`` when given."""
+    found: list[LoopRegion] = []
+    region = block.parent_graph
+    while region is not None and region is not stop:
+        if isinstance(region, LoopRegion):
+            found.append(region)
+        if isinstance(region, SDFG):
+            region = region.parent.parent_graph if across_nested and region.parent is not None else None
+        else:
+            region = region.parent_graph
+    return found
+
+
+def innermost_loop(block: ControlFlowBlock, across_nested: bool = False) -> LoopRegion | None:
+    """The loop directly enclosing ``block`` (see :func:`enclosing_loops`), or ``None``."""
+    loops = enclosing_loops(block, across_nested=across_nested)
+    return loops[0] if loops else None
+
+
 def loop_domain_symbols(loop: LoopRegion) -> set[str]:
     """The symbols ``loop``'s iteration domain is written in: its variable and its init, condition and update."""
     names = {str(loop.loop_variable)} if loop.loop_variable else set()

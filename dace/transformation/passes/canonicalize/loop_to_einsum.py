@@ -18,6 +18,7 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.utils import enclosing_loops
 from dace.symbolic import pystr_to_symbolic
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
@@ -845,7 +846,7 @@ class LoopToEinsum(ppl.Pass):
         lifted: set[LoopRegion] = set()
         for loop, root in candidates:
             parent = loop.parent_graph
-            around = loop_analysis.enclosing_loops(loop)
+            around = set(enclosing_loops(loop, across_nested=True))
             if around & lifted or not isinstance(parent, ControlFlowRegion) or loop not in parent.nodes():
                 continue  # already spliced out (defensive)
             spec = match_loop_nest(_nest_of(loop), root, any(outer.sdfg is root for outer in around))
@@ -876,7 +877,7 @@ class LoopToEinsum(ppl.Pass):
                 continue  # swallowed by an earlier lift in the same state (defensive)
             if _scope_boundary_is_ordered(state, entry):
                 continue  # an ordering memlet would be dropped with the scope; refuse
-            repeats = any(outer.sdfg is root for outer in loop_analysis.enclosing_loops(state))
+            repeats = any(outer.sdfg is root for outer in set(enclosing_loops(state, across_nested=True)))
             specs = match_loop_nest(_nest_of_map(state, entry), root, repeats)
             if not isinstance(specs, list) or len(specs) != 1 or specs[0].prepared:
                 continue  # map-form transposes stay maps: no loop scaffold to remove; prepared operands and sums:

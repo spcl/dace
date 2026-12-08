@@ -42,6 +42,7 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.symbol_repo import bound_names
 from dace.sdfg.type_inference import infer_expr_type
+from dace.sdfg.utils import innermost_loop
 from dace.transformation import helpers
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import wcr_operator
@@ -3011,16 +3012,6 @@ def symbols_assigned_before_use(
             refusal.append((f"carried symbol dependency - {carried} read before being assigned", carried))
         return None
     return assigned | {itervar}
-
-
-def innermost_loop(block: ControlFlowBlock) -> LoopRegion | None:
-    """The innermost loop region enclosing ``block`` within its SDFG, or ``None``."""
-    region = block.parent_graph
-    while region is not None and not isinstance(region, SDFG):
-        if isinstance(region, LoopRegion):
-            return region
-        region = region.parent_graph
-    return None
 
 
 def spans_small_symbols(loop: LoopRegion, facts: symbolic.Facts | None = None) -> bool:

@@ -16,6 +16,7 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
 )
+from dace.sdfg.utils import innermost_loop
 from dace.symbolic_facts import Relation, RelationKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -123,16 +124,6 @@ class AccessIndex:
         self.mentioned.clear()
         self.states_of = None
         self.edges_of = None
-
-
-def innermost_loop(block: ControlFlowBlock) -> LoopRegion | None:
-    """The innermost ``LoopRegion`` enclosing ``block``, or ``None``."""
-    region = block.parent_graph
-    while region is not None:
-        if isinstance(region, LoopRegion):
-            return region
-        region = region.parent_graph
-    return None
 
 
 def rename_memlet_tree(state: SDFGState, edge, old: str, new: str, node: nd.AccessNode) -> None:

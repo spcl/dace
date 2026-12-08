@@ -40,6 +40,7 @@ from dace.sdfg.state import (
     SymbolResolver,
     is_written,
 )
+from dace.sdfg.utils import enclosing_loops, innermost_loop
 from dace.symbolic import AND, OR, Subscript, bitwise_and, bitwise_or
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
@@ -245,22 +246,12 @@ def perfect_nest(loop: LoopRegion) -> list[LoopRegion]:
     return nest
 
 
-def enclosing_loop(region: ControlFlowRegion) -> LoopRegion | None:
-    """The innermost ``LoopRegion`` around ``region`` within its SDFG."""
-    parent = region.parent_graph
-    while parent is not None and not isinstance(parent, SDFG):
-        if isinstance(parent, LoopRegion):
-            return parent
-        parent = parent.parent_graph
-    return None
-
-
 def breaks_out(loop: LoopRegion) -> bool:
     """Whether ``loop`` returns or holds a break of its own: it runs in order, never as a map."""
     for block in loop.all_control_flow_blocks():
         if isinstance(block, ReturnBlock):
             return True
-        if isinstance(block, BreakBlock) and enclosing_loop(block) is loop:
+        if isinstance(block, BreakBlock) and innermost_loop(block) is loop:
             return True
     return False
 
@@ -284,7 +275,7 @@ def distribute_accumulator_loops(sdfg: SDFG) -> int:
                 continue
             # Split inside an outer loop, the sums leave two loops in its body, which then stays sequential; a loop
             # that breaks out runs in order anyway (cp2k trs4's purification loop around its three traces)
-            outer = enclosing_loop(nest[-1])
+            outer = innermost_loop(nest[-1])
             if outer is not None and not breaks_out(outer):
                 continue
             if writes_only_accumulators(loop) and LoopFission.can_fission(loop) and LoopFission.fission(loop):
@@ -1838,21 +1829,6 @@ def _lift_wcr_scalar(parent: ControlFlowRegion, loop: LoopRegion, info: _Reducti
         expose_as_input(root, info.accum)
 
 
-def _state_in_nested_loop(state: SDFGState, loop: LoopRegion) -> bool:
-    """True iff ``state`` is inside a ``LoopRegion`` nested within ``loop``.
-
-    The WCR accumulator of a nested reduction belongs to that nested loop, not to
-    the outer one; retargeting the outer loop would leave the accumulator result
-    unreachable for consumers in the outer loop body.
-    """
-    g = state.parent_graph
-    while g is not None and g is not loop:
-        if isinstance(g, LoopRegion):
-            return True
-        g = g.parent_graph
-    return False
-
-
 def _extract_wcr_body(loop: LoopRegion, sdfg: SDFG):
     """Locate a single WCR-bearing write to a constant slot of a non-transient array.
 
@@ -1874,7 +1850,7 @@ def _extract_wcr_body(loop: LoopRegion, sdfg: SDFG):
     candidates = []
     for state in loop.states():
         # A WCR write inside a nested loop is the nested loop's reduction, not ours.
-        if _state_in_nested_loop(state, loop):
+        if enclosing_loops(state, loop):
             continue
         for e in state.edges():
             if e.data is None or e.data.wcr is None:
@@ -2067,7 +2043,7 @@ def _extract_multi_state_chain(loop: LoopRegion, sdfg: SDFG):
         # the outer loop would wrap the init/writeback outside the inner reduction and lose
         # the per-outer-iteration accumulator reset (TSVC s212/s319 family with a guarded
         # recurrence surrounding an inner reduction).
-        if _state_in_nested_loop(state, loop):
+        if enclosing_loops(state, loop):
             continue
         by_data: dict[str, list[nodes.AccessNode]] = {}
         for n in state.nodes():

@@ -1918,7 +1918,7 @@ def _write_index_input_connectors(nsdfg_node: nodes.NestedSDFG, out_conn: str) -
 def row_guard_source(sdfg: SDFG, loop: LoopRegion, idx_name: str) -> str | None:
     """The two-dimensional integer input of ``sdfg`` that nothing writes and of which ``idx_name``, read by ``loop``,
     is a whole copy of one row (:func:`~dace.transformation.passes.analysis.array_facts.row_copy_source`)."""
-    from dace.libraries.sort.nodes._helpers import is_integer_dtype
+    from dace.libraries.sort.nodes.helpers import is_integer_dtype
 
     source = array_facts.row_copy_source(loop, idx_name, sdfg.arrays[idx_name])
     desc = sdfg.arrays.get(source) if source is not None else None

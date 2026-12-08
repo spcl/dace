@@ -12,6 +12,7 @@ from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.utils import innermost_loop
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
@@ -502,13 +503,6 @@ def constant_written(tasklet: nodes.Tasklet) -> int | None:
         value = body[0].value.value
         return int(value) if isinstance(value, (int, float, bool)) else None
     return None
-
-
-def innermost_loop(block) -> LoopRegion | None:
-    region = block.parent_graph
-    while region is not None and not isinstance(region, LoopRegion):
-        region = region.parent_graph
-    return region
 
 
 def region_contains(region: ControlFlowRegion, block) -> bool:

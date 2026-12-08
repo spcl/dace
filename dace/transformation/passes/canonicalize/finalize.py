@@ -27,7 +27,8 @@ from dace.ordered import OrderedSet
 from dace.sdfg import infer_types, nodes
 from dace.sdfg.narrowing import as_range
 from dace.sdfg.scope import is_devicelevel_gpu
-from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, SDFGState
+from dace.sdfg.utils import enclosing_loops
 from dace.transformation import helpers as xfh
 from dace.transformation.auto.auto_optimize import (
     apply_cpu_library_parallelism,
@@ -565,17 +566,6 @@ def force_registers(sdfg: SDFG, host_only: bool = False) -> int:
             sd.arrays[name].storage = dtypes.StorageType.Register(force=True)
             pinned += 1
     return pinned
-
-
-def enclosing_loops(state: SDFGState) -> list[LoopRegion]:
-    """The loops of ``state``'s own SDFG enclosing it, innermost first."""
-    loops = []
-    region = state.parent_graph
-    while region is not None and not isinstance(region, SDFG):
-        if isinstance(region, LoopRegion):
-            loops.append(region)
-        region = region.parent_graph
-    return loops
 
 
 def force_loop_scoped_registers(sdfg: SDFG, sdfgs: list[SDFG] | None = None) -> int:

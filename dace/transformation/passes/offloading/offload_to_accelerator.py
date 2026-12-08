@@ -38,7 +38,7 @@ from dace.sdfg.state import (
     SymbolResolver,
     is_written,
 )
-from dace.sdfg.utils import require_structured_control_flow
+from dace.sdfg.utils import enclosing_loops, require_structured_control_flow
 from dace.symbolic_facts import is_small_extent
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapFission, TrivialMapElimination
@@ -137,16 +137,6 @@ def runs_on_every_path(block) -> bool:
         if isinstance(region, SDFG):
             return True
         region = region.parent_graph
-
-
-def in_a_loop(block) -> bool:
-    """Whether a ``LoopRegion`` of ``block``'s own SDFG encloses it, i.e. whether it may run more than once."""
-    region = block.parent_graph
-    while region is not None and not isinstance(region, SDFG):
-        if isinstance(region, LoopRegion):
-            return True
-        region = region.parent_graph
-    return False
 
 
 def few_trips(loop: LoopRegion, facts: symbolic.Facts) -> bool:
@@ -990,7 +980,7 @@ class OffloadToAccelerator(ppl.Pass):
         sides: dict[str, dict[SDFGState, set[bool]]] = {}
         for state in sdfg.states():
             scopes = self._cached_scopes[state]
-            looped = in_a_loop(state)
+            looped = bool(enclosing_loops(state))
             for node in state.data_nodes():
                 desc = sdfg.arrays.get(node.data)
                 if type(desc) is not data.Array or not desc.transient or is_length1_array(node.data, sdfg):

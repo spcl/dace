@@ -26,6 +26,7 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.memlet_access_policies import CopyOnAccess, LoopCursor
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.utils import enclosing_loops
 from dace.subsets import Range
 from dace.transformation import gpu_helpers
 from dace.transformation.passes.analysis import loop_analysis
@@ -35,7 +36,6 @@ from dace.transformation.passes.memlet_access_policies.assign_loop_cursors impor
 )
 from dace.transformation.passes.memlet_access_policies.helpers import (
     GlobalPath,
-    enclosing_loops,
     flat_addressable_array,
     flat_length,
     inner_symbols,

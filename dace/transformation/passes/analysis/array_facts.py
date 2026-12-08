@@ -47,6 +47,7 @@ from dace.sdfg.state import (
     SymbolResolver,
     is_written,
 )
+from dace.sdfg.utils import enclosing_loops
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.analysis.analysis import covers_full_extent
 from dace.transformation.passes.analysis.smt_dependence import z3
@@ -146,16 +147,6 @@ def inner_iterators(state: SDFGState, stop: ControlFlowRegion) -> set[str]:
             names.add(region.loop_variable)
         region = region.parent_graph
     return names
-
-
-def enclosing_loops(state: SDFGState, stop: ControlFlowRegion) -> bool:
-    """Whether a loop other than ``stop`` encloses ``state`` below ``stop``."""
-    region = state.parent_graph
-    while region is not None and region is not stop:
-        if isinstance(region, LoopRegion):
-            return True
-        region = region.parent_graph
-    return False
 
 
 def runs_once(state: SDFGState, top: ControlFlowRegion) -> bool:

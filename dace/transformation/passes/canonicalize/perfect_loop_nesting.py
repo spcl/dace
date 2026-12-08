@@ -18,6 +18,7 @@ from dace.sdfg.state import (
     is_read,
     is_written,
 )
+from dace.sdfg.utils import enclosing_loops
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
@@ -168,7 +169,7 @@ def distribute_loops(
                 continue
             if diagnostics is not None:
                 diagnostics.append((loop.label,) + parallel_level_diagnostic(loop, groups))
-            refused -= loop_analysis.enclosing_loops(loop)
+            refused -= set(enclosing_loops(loop, across_nested=True))
             # ``add_node`` re-homes each per-group ``copy.deepcopy(loop)`` clone, nested SDFGs included.
             LoopFission._fission_blocks(loop, groups)
             count += 1

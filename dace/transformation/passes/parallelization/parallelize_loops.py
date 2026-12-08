@@ -14,6 +14,7 @@ from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state
 from dace.sdfg.sdfg import forget_facts, memoize_facts
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.utils import enclosing_loops
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.loop_to_map import (
@@ -717,17 +718,6 @@ def propagate_lifted(states: list[SDFGState], resolver: SymbolResolver, within: 
     for state in sorted(present, key=depth, reverse=True):
         if not covered(state):
             propagate_memlets_state(state.sdfg, state, resolver)
-
-
-def enclosing_loops(loop: LoopRegion) -> list[LoopRegion]:
-    """The loops enclosing ``loop`` within its SDFG, innermost first."""
-    found = []
-    region = loop.parent_graph
-    while region is not None and not isinstance(region, SDFG):
-        if isinstance(region, LoopRegion):
-            found.append(region)
-        region = region.parent_graph
-    return found
 
 
 def names_any(refusal: LoopRefusal, names: set[str]) -> bool:

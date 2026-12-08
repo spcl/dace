@@ -27,6 +27,7 @@ from dace.sdfg.state import (
     SDFGState,
     is_written,
 )
+from dace.sdfg.utils import enclosing_loops
 
 if TYPE_CHECKING:
     # Import-time only: ``dace.sdfg.state`` reaches back into this module (LoopRegion.new_symbols does
@@ -248,17 +249,6 @@ def ordered_side_effects(block: ControlFlowBlock) -> list[str]:
     ]
 
 
-def enclosing_loops(block: ControlFlowBlock) -> set[LoopRegion]:
-    """The loops around ``block``, through nested SDFGs."""
-    found: set[LoopRegion] = set()
-    graph = block.parent_graph
-    while graph is not None:
-        if isinstance(graph, LoopRegion):
-            found.add(graph)
-        graph = graph.parent if graph is graph.sdfg else graph.parent_graph
-    return found
-
-
 def provably_runs(loop: LoopRegion, count: int, facts: symbolic.Facts) -> bool:
     """Whether ``loop`` runs at least ``count`` iterations. A loop around it is running, so that loop's range is not
     empty: ``for i in range(N): for j in range(1, N)`` runs at least ``N - 1`` times, whatever ``N`` is."""
@@ -268,7 +258,7 @@ def provably_runs(loop: LoopRegion, count: int, facts: symbolic.Facts) -> bool:
     spare = symbolic.simplify(symbolic.int_floor(end - start, stride) + 1 - count)
     if symbolic.provably_nonnegative(spare, facts):
         return True
-    for outer in enclosing_loops(loop):
+    for outer in enclosing_loops(loop, across_nested=True):
         low, high = get_init_assignment(outer), get_loop_end(outer)
         if (
             low is not None
