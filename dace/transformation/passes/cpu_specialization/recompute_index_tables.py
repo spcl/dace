@@ -23,16 +23,17 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SDFGState
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 
 
 def assigned_value(tasklet: nodes.Tasklet) -> ast.expr | None:
     """The right-hand side of a Python tasklet ``out = expr`` writing its one output, or ``None``."""
-    body = tasklet.code.code if tasklet.language == dtypes.Language.Python else None
-    if not isinstance(body, list) or len(body) != 1 or not isinstance(body[0], ast.Assign):
+    assign = tasklet_assignment(tasklet)
+    if assign is None:
         return None
-    targets = body[0].targets
-    if len(targets) != 1 or not isinstance(targets[0], ast.Name) or list(tasklet.out_connectors) != [targets[0].id]:
+    body, targets = [assign], assign.targets
+    if not isinstance(targets[0], ast.Name) or list(tasklet.out_connectors) != [targets[0].id]:
         return None
     return body[0].value
 

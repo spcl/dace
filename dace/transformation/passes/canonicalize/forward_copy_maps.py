@@ -16,6 +16,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
@@ -41,10 +42,8 @@ def identity(tasklet: nodes.Tasklet) -> bool:
     """Whether ``tasklet`` is ``out = in``."""
     if tasklet.language != dtypes.Language.Python or len(tasklet.in_connectors) != 1:
         return False
-    if len(tasklet.out_connectors) != 1 or len(tasklet.code.code) != 1:
-        return False
-    stmt = tasklet.code.code[0]
-    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+    stmt = tasklet_assignment(tasklet) if len(tasklet.out_connectors) == 1 else None
+    if stmt is None:
         return False
     target, value = stmt.targets[0], stmt.value
     return (

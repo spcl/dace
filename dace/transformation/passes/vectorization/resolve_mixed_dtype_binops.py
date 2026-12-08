@@ -43,9 +43,9 @@ from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
+from dace.sdfg.tasklet_utils import single_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import CodeBlock
-from dace.transformation.passes.vectorization.utils.tasklets import single_assignment
 
 #: Comparison ops produce ``bool`` regardless of operand dtype -- unify the operands but
 #: never cast the output (mirrors ``convert_tasklets_to_tile_ops._COMPARISON_BINOPS``).

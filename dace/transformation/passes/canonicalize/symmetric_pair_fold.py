@@ -69,6 +69,7 @@ from dace.sdfg.state import (
     SDFGState,
     SymbolResolver,
 )
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.symbolic_facts import DataFactKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
@@ -155,10 +156,11 @@ def state_value(state: SDFGState, counter: list[int]) -> StateValue | None:
         if isinstance(node, nodes.Tasklet):
             if node.language is not dtypes.Language.Python or len(node.out_connectors) != 1:
                 return None
-            body = node.code.code
-            if len(body) != 1 or not isinstance(body[0], ast.Assign) or len(body[0].targets) != 1:
+            assign = tasklet_assignment(node)
+            if assign is None:
                 return None
-            target = body[0].targets[0]
+            body = [assign]
+            target = assign.targets[0]
             if not isinstance(target, ast.Name) or target.id not in node.out_connectors:
                 return None
             inputs = {}

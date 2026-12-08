@@ -19,6 +19,7 @@ from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.narrowing import as_basic, as_expr, as_state
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.loop_peeling import LoopPeeling
@@ -1011,11 +1012,8 @@ def staged_iedge_rhs(rhs: str, src_state: SDFGState, sdfg: SDFG) -> symbolic.Sym
         or tasklet.has_side_effects(sdfg)
     ):
         return None
-    code = tasklet.code
-    if code.language is not dtypes.Language.Python or len(code.code) != 1:
-        return None
-    stmt = code.code[0]
-    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+    stmt = tasklet_assignment(tasklet)
+    if stmt is None:
         return None
     if astutils.rname(stmt.targets[0]) != in_edge.src_conn:
         return None
@@ -1344,14 +1342,10 @@ def pure_producer(sdfg: SDFG, tasklet: nodes.Tasklet, out_conn: str | None, loop
         return False  # the code itself moves with the iteration; the clone would need it rewritten
     if tasklet.has_side_effects(sdfg):
         return False
-    try:
-        tree = ast.parse((tasklet.code.as_string or "").strip())
-    except SyntaxError:
+    assign = tasklet_assignment(tasklet)
+    if assign is None:
         return False
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
-        return False
-    assign = tree.body[0]
-    target = assign.targets[0] if len(assign.targets) == 1 else None
+    target = assign.targets[0]
     if not isinstance(target, ast.Name) or target.id != out_conn:
         return False
     for node in ast.walk(assign.value):

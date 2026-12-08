@@ -20,8 +20,8 @@ import dace
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.tasklet_utils import single_assignment
 from dace.transformation.passes.vectorization.utils.map_predicates import map_body_nodes
-from dace.transformation.passes.vectorization.utils.tasklets import single_assignment
 
 _INFIX_OPS = {"+", "-", "*", "/", "&", "|", "^"}
 _FUNCALL_OPS = {"max", "min"}

@@ -19,6 +19,7 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.utils import find_new_name
 
@@ -31,13 +32,8 @@ def single_in(state: SDFGState, node: nodes.Node) -> Any:
 
 def tasklet_expr(tasklet: nodes.Tasklet) -> ast.expr | None:
     """The right-hand side of a one-statement Python tasklet ``out = expr``."""
-    try:
-        body = ast.parse(tasklet.code.as_string.strip()).body
-    except SyntaxError:
-        return None
-    if len(body) != 1 or not isinstance(body[0], ast.Assign) or len(body[0].targets) != 1:
-        return None
-    return body[0].value
+    assign = tasklet_assignment(tasklet)
+    return None if assign is None else assign.value
 
 
 def is_cast_of(expr: ast.expr, name: str) -> bool:

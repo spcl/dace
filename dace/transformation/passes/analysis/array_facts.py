@@ -47,6 +47,7 @@ from dace.sdfg.state import (
     SymbolResolver,
     is_written,
 )
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import enclosing_loops
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.analysis.analysis import covers_full_extent
@@ -173,13 +174,11 @@ def assignment_value(tasklet: nodes.Tasklet) -> str | None:
     """The right-hand side of a tasklet that is one assignment to its single output, else ``None``."""
     if len(tasklet.out_connectors) != 1:
         return None
-    try:
-        body = ast.parse(tasklet.code.as_string).body
-    except SyntaxError:
+    assign = tasklet_assignment(tasklet)
+    if assign is None:
         return None
-    if len(body) != 1 or not isinstance(body[0], ast.Assign) or len(body[0].targets) != 1:
-        return None
-    target = body[0].targets[0]
+    body = [assign]
+    target = assign.targets[0]
     if not isinstance(target, ast.Name) or target.id not in tasklet.out_connectors:
         return None
     return ast.unparse(body[0].value)

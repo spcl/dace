@@ -22,17 +22,16 @@ from dace.frontend.operations import detect_reduction_type
 from dace.memlet import Memlet
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.loop_to_transpose import is_copy_tasklet
 from dace.transformation.transformation import explicit_cf_compatible
 
 
-def tasklet_assignment(tasklet: nodes.Tasklet) -> ast.expr | None:
+def assigned_value(tasklet: nodes.Tasklet) -> ast.expr | None:
     """The value of a one-statement Python tasklet ``out = value``, else None."""
-    if tasklet.code.language != dtypes.Language.Python or len(tasklet.code.code) != 1:
-        return None
-    stmt = tasklet.code.code[0]
-    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+    stmt = tasklet_assignment(tasklet)
+    if stmt is None or not isinstance(stmt.targets[0], ast.Name):
         return None
     return stmt.value
 
@@ -45,7 +44,7 @@ def zero_seed(state: SDFGState, node: nodes.AccessNode) -> nodes.Tasklet | None:
     seed = edges[0].src
     if any(not e.data.is_empty() for e in state.in_edges(seed)) or state.out_degree(seed) != 1:
         return None
-    value = tasklet_assignment(seed)
+    value = assigned_value(seed)
     try:
         return seed if value is not None and ast.literal_eval(value) == 0 else None
     except ValueError:
@@ -54,7 +53,7 @@ def zero_seed(state: SDFGState, node: nodes.AccessNode) -> nodes.Tasklet | None:
 
 def adds_operands(tasklet: nodes.Tasklet) -> bool:
     """Whether ``tasklet`` is ``out = a + b`` over its two input connectors."""
-    value = tasklet_assignment(tasklet)
+    value = assigned_value(tasklet)
     if not isinstance(value, ast.BinOp) or not isinstance(value.op, ast.Add):
         return False
     names = {o.id for o in (value.left, value.right) if isinstance(o, ast.Name)}

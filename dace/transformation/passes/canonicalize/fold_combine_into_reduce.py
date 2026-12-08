@@ -20,7 +20,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.canonicalize.forward_map_sum_to_element import tasklet_assignment
+from dace.transformation.passes.canonicalize.forward_map_sum_to_element import assigned_value
 from dace.transformation.transformation import explicit_cf_compatible
 
 #: The tasklet spelling of each operator a combine may use.
@@ -30,7 +30,7 @@ OPERATORS = {dtypes.ReductionType.Sum: ast.Add, dtypes.ReductionType.Product: as
 
 def combines(tasklet: nodes.Tasklet, operator: dtypes.ReductionType) -> bool:
     """Whether ``tasklet`` is ``out = op(a, b)`` over its two input connectors."""
-    value = tasklet_assignment(tasklet)
+    value = assigned_value(tasklet)
     if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == CALLS.get(operator):
         operands = value.args
     elif isinstance(value, ast.BinOp) and OPERATORS.get(operator) is type(value.op):

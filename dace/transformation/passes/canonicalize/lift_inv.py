@@ -12,6 +12,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_expr, as_map_entry
 from dace.sdfg.state import SDFGState
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.subsets import Range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.split_statements import value_edges
@@ -48,14 +49,8 @@ def is_identity_tasklet(tasklet: nodes.Tasklet, params: list[str]) -> bool:
     if tasklet.code.language != dace.dtypes.Language.Python:
         return False
     out_conn = next(iter(tasklet.out_connectors))
-    try:
-        tree = ast.parse(tasklet.code.as_string.strip())
-    except SyntaxError:
-        return False
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
-        return False
-    assign = tree.body[0]
-    if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
+    assign = tasklet_assignment(tasklet)
+    if assign is None or not isinstance(assign.targets[0], ast.Name):
         return False
     if assign.targets[0].id != out_conn:
         return False

@@ -22,6 +22,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState, is_written
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.sink_last_only_scan_store import PINNED_BY as SINK_PINNED_BY
@@ -29,10 +30,10 @@ from dace.transformation.passes.canonicalize.sink_last_only_scan_store import PI
 
 def one_operation(tasklet: nodes.Tasklet) -> bool:
     """Whether the tasklet is ``out = a OP b`` over its connectors and constants."""
-    body = tasklet.code.code if isinstance(tasklet.code.code, list) else []
-    if len(body) != 1 or not isinstance(body[0], ast.Assign) or not isinstance(body[0].value, ast.BinOp):
+    assign = tasklet_assignment(tasklet)
+    if assign is None or not isinstance(assign.value, ast.BinOp):
         return False
-    operands = (body[0].value.left, body[0].value.right)
+    operands = (assign.value.left, assign.value.right)
     return all(isinstance(o, (ast.Name, ast.Constant)) for o in operands)
 
 

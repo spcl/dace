@@ -33,6 +33,7 @@ from dace.libraries.standard.nodes.scan import (
     ScanOp,
 )
 from dace.sdfg import nodes
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import libnode_is_sequential
 
@@ -72,10 +73,11 @@ def tasklet_expression(tasklet: nodes.Tasklet) -> ast.expr | None:
     """The right-hand side of a single-assignment Python tasklet writing its one output, or ``None``."""
     if tasklet.language is not dtypes.Language.Python or len(tasklet.out_connectors) != 1:
         return None
-    body = tasklet.code.code if isinstance(tasklet.code.code, list) else []
-    if len(body) != 1 or not isinstance(body[0], ast.Assign) or len(body[0].targets) != 1:
+    assign = tasklet_assignment(tasklet)
+    if assign is None:
         return None
-    target = body[0].targets[0]
+    body = [assign]
+    target = assign.targets[0]
     if not isinstance(target, ast.Name) or target.id not in tasklet.out_connectors:
         return None
     return body[0].value

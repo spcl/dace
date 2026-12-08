@@ -17,6 +17,7 @@ from dace import properties
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.vectorization.utils.tasklets import is_vectorizable_tasklet
 
@@ -25,12 +26,8 @@ def _binop_tasklet(tasklet: nodes.Tasklet, op: str) -> tuple[str, list[str]] | N
     # Matches a two-input "__out = __a <op> __b" body; returns (out_conn, [a, b]).
     if len(tasklet.out_connectors) != 1 or len(tasklet.in_connectors) != 2:
         return None
-    if tasklet.language is not dace.dtypes.Language.Python:
-        return None
-    if len(tasklet.code.code) != 1 or not isinstance(tasklet.code.code[0], ast.Assign):
-        return None
-    node = tasklet.code.code[0]
-    if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+    node = tasklet_assignment(tasklet)
+    if node is None or not isinstance(node.targets[0], ast.Name):
         return None
     out_conn = node.targets[0].id
     if out_conn != next(iter(tasklet.out_connectors)):

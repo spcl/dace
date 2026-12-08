@@ -23,7 +23,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import as_outer
-from dace.transformation.passes.canonicalize.forward_map_sum_to_element import tasklet_assignment
+from dace.transformation.passes.canonicalize.forward_map_sum_to_element import assigned_value
 from dace.transformation.transformation import explicit_cf_compatible
 
 
@@ -36,7 +36,7 @@ def constant_seed(state: SDFGState, node: nodes.AccessNode) -> str | None:
         return None
     if any(not e.data.is_empty() for e in state.in_edges(seed)):
         return None
-    value = tasklet_assignment(seed)
+    value = assigned_value(seed)
     if value is None:
         return None
     try:

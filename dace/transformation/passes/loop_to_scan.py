@@ -51,9 +51,6 @@ import dace
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.frontend.python import astutils
-
-# Re-export the supported associative ops via :class:`ScanOp`; the matcher recognises
-# the same four ops the libnode expansions cover.
 from dace.libraries.standard.nodes.scan import (
     COEF2_CONNECTOR_NAME,
     COEF_CONNECTOR_NAME,
@@ -84,6 +81,10 @@ from dace.sdfg.state import (
     block_writes,
     is_written,
 )
+
+# Re-export the supported associative ops via :class:`ScanOp`; the matcher recognises
+# the same four ops the libnode expansions cover.
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
@@ -1792,15 +1793,10 @@ def _walk_back_to_computation(state: SDFGState, sdfg: SDFG, src_node, carrier: s
             cur = ins[0].src
             continue
         if isinstance(cur, nodes.Tasklet):
-            if cur.code.language != dtypes.Language.Python:
+            assign = tasklet_assignment(cur)
+            if assign is None:
                 return None, [], None
-            try:
-                tree = ast.parse((cur.code.as_string or "").strip())
-            except SyntaxError:
-                return None, [], None
-            if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
-                return None, [], None
-            rhs = tree.body[0].value
+            rhs = assign.value
             ie = [e for e in state.in_edges(cur) if e.data is not None and not e.data.is_empty()]
             # Identity-assign: walk through it (its sole input source is the
             # next node back in the chain).
@@ -1909,13 +1905,10 @@ def _match_composite_body(loop: LoopRegion, sdfg: SDFG) -> _CompositeBodyScan | 
                     )
                 continue
             # Parse the primary tasklet's body.
-            try:
-                tree = ast.parse((primary.code.as_string or "").strip())
-            except SyntaxError:
+            assign = tasklet_assignment(primary)
+            if assign is None:
                 continue
-            if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
-                continue
-            rhs = tree.body[0].value
+            rhs = assign.value
             carry_read = None
             # Identity-assign primary: the chain into the carrier is a pure
             # read of carrier at SOME subset. Walk back from primary's input to
@@ -2445,14 +2438,8 @@ def _trace_back_to_rmw_tasklet(state: SDFGState, write_an: nodes.AccessNode, acc
     tasklet = src
 
     # Parse the tasklet body: ``__out = __acc OP __delta`` (or ``op(a, b)`` call).
-    try:
-        tree = ast.parse((tasklet.code.as_string or "").strip())
-    except SyntaxError:
-        return None, None, None, None, None
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
-        return None, None, None, None, None
-    assign = tree.body[0]
-    if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
+    assign = tasklet_assignment(tasklet)
+    if assign is None or not isinstance(assign.targets[0], ast.Name):
         return None, None, None, None, None
     out_conn = assign.targets[0].id
     rhs = assign.value
@@ -2520,14 +2507,10 @@ def _identity_input(state: SDFGState, node) -> Any:
     ins = [e for e in state.in_edges(node) if e.data is not None and not e.data.is_empty()]
     if len(ins) != 1 or len(node.in_connectors) != 1:
         return None
-    try:
-        tree = ast.parse((node.code.as_string or "").strip())
-    except SyntaxError:
+    assign = tasklet_assignment(node)
+    if assign is None:
         return None
-    body = tree.body
-    if len(body) != 1 or not isinstance(body[0], ast.Assign) or len(body[0].targets) != 1:
-        return None
-    target, value = body[0].targets[0], body[0].value
+    target, value = assign.targets[0], assign.value
     if not (isinstance(target, ast.Name) and target.id in node.out_connectors):
         return None
     if not (isinstance(value, ast.Name) and value.id == ins[0].dst_conn):
@@ -3087,15 +3070,10 @@ def _find_scan_update_tasklet(
     anything past that is the delta-extension chain and stays in place after the rewrite.
     """
     for node in state.nodes():
-        if not isinstance(node, nodes.Tasklet) or node.code.language != dtypes.Language.Python:
+        assign = tasklet_assignment(node) if isinstance(node, nodes.Tasklet) else None
+        if assign is None:
             continue
-        try:
-            tree = ast.parse((node.code.as_string or "").strip())
-        except SyntaxError:
-            continue
-        if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
-            continue
-        rhs = tree.body[0].value
+        rhs = assign.value
         if isinstance(rhs, ast.BinOp):
             op = _BINOP_TO_SCAN_OP.get(type(rhs.op))
         elif isinstance(rhs, ast.Call) and isinstance(rhs.func, ast.Name) and len(rhs.args) == 2:
@@ -3219,15 +3197,10 @@ def _binop_literal_operand(rhs: ast.BinOp) -> str | None:
 
 def _tasklet_scan_op(node):
     """The associative ``ScanOp`` ``node`` applies, or ``None`` if it is not one of them."""
-    if not isinstance(node, nodes.Tasklet) or node.code.language != dtypes.Language.Python:
+    assign = tasklet_assignment(node) if isinstance(node, nodes.Tasklet) else None
+    if assign is None:
         return None
-    try:
-        tree = ast.parse((node.code.as_string or "").strip())
-    except SyntaxError:
-        return None
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
-        return None
-    rhs = tree.body[0].value
+    rhs = assign.value
     if isinstance(rhs, ast.BinOp):
         return _BINOP_TO_SCAN_OP.get(type(rhs.op))
     if isinstance(rhs, ast.Call) and isinstance(rhs.func, ast.Name) and len(rhs.args) == 2:

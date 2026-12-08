@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Tasklet Classification Utilities
 
@@ -339,6 +339,25 @@ def python_assignment_names(code: str) -> tuple[str | None, frozenset[str] | Non
     except Exception:
         return lhs, None
     return lhs, frozenset(found)
+
+
+def single_assignment(code: str) -> ast.Assign | None:
+    """The one statement ``target = value`` (a single target) of the Python source ``code``, parsed afresh, else
+    ``None``."""
+    try:
+        body = ast.parse((code or "").strip()).body
+    except SyntaxError:
+        return None
+    if len(body) != 1 or not isinstance(body[0], ast.Assign) or len(body[0].targets) != 1:
+        return None
+    return body[0]
+
+
+def tasklet_assignment(tasklet: "dace.nodes.Tasklet") -> ast.Assign | None:
+    """:func:`single_assignment` of a Python tasklet's code (a fresh tree the caller may change), else ``None``."""
+    if tasklet.code.language != dace.dtypes.Language.Python:
+        return None
+    return single_assignment(tasklet.code.as_string)
 
 
 def replace_code(

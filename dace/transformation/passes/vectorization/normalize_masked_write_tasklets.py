@@ -31,16 +31,16 @@ import ast
 from typing import Any
 
 import dace
-
-# The name is owned by the unparser that gives it meaning, so the producer here and the C++
-# lowering can never drift apart.
 from dace.codegen.cppunparse import CONDITIONAL_WRITE_FUNC
 from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import nodes as nd
 from dace.sdfg.nodes import CodeBlock
+
+# The name is owned by the unparser that gives it meaning, so the producer here and the C++
+# lowering can never drift apart.
+from dace.sdfg.tasklet_utils import single_assignment, tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.vectorization.utils.tasklets import single_assignment
 
 
 class NormalizeMaskedWriteTasklets(ppl.Pass):
@@ -283,14 +283,8 @@ class NormalizeTernaryTasklets(ppl.Pass):
 
     def _normalize_ternary(self, tasklet: nd.Tasklet) -> bool:
         # Rewrite one tasklet's sole assignment in place if its RHS is a ternary.
-        try:
-            body = ast.parse(tasklet.code.as_string).body
-        except (SyntaxError, ValueError):
-            return False
-        if len(body) != 1 or not isinstance(body[0], ast.Assign):
-            return False
-        assign = body[0]
-        if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
+        assign = tasklet_assignment(tasklet)
+        if assign is None or not isinstance(assign.targets[0], ast.Name):
             return False
         if assign.targets[0].id not in tasklet.out_connectors:
             return False

@@ -9,6 +9,7 @@ import dace
 from dace import SDFG, dtypes, nodes, properties, symbolic
 from dace.sdfg import SDFGState
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
@@ -18,15 +19,10 @@ from dace.transformation.passes.loop_to_reduce import chase_forward_to_accum, co
 
 def _is_iv_eligible_tasklet(tasklet: nodes.Tasklet, state: SDFGState, loop: LoopRegion, sdfg: SDFG) -> bool:
     """Whether ``tasklet`` alone (ignoring siblings) satisfies the IV pattern."""
-    if tasklet.code.language != dtypes.Language.Python:
+    assign = tasklet_assignment(tasklet)
+    if assign is None:
         return False
-    try:
-        tree = ast.parse((tasklet.code.as_string or "").strip())
-    except SyntaxError:
-        return False
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
-        return False
-    rhs = tree.body[0].value
+    rhs = assign.value
     if not isinstance(rhs, ast.BinOp) or type(rhs.op) not in (ast.Add, ast.Mult):
         return False
     if isinstance(rhs.left, ast.Name) and isinstance(rhs.right, ast.Constant):

@@ -12,6 +12,7 @@ from typing import Any
 from dace import SDFG, nodes, properties, symbolic
 from dace.sdfg import SDFGState
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.passes.analysis import loop_analysis
@@ -21,10 +22,8 @@ from dace.transformation.transformation import explicit_cf_compatible
 
 def copy_input_connector(tasklet: nodes.Tasklet) -> str | None:
     """The input connector of the pure copy ``__out = __inp`` the tasklet is, else ``None``."""
-    if tasklet.language.name != "Python" or len(tasklet.code.code) != 1:
-        return None
-    stmt = tasklet.code.code[0]
-    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+    stmt = tasklet_assignment(tasklet)
+    if stmt is None:
         return None
     if isinstance(stmt.value, ast.Name) and stmt.value.id in tasklet.in_connectors:
         return stmt.value.id

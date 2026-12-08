@@ -11,6 +11,7 @@ from dace.optionals import required
 from dace.sdfg import SDFGState
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.passes.canonicalize.lift_loop_carried_reduction import copy_input_connector
@@ -24,10 +25,8 @@ FOLDABLE_OPS: dict[type[ast.operator], str] = {ast.Add: "+", ast.Mult: "*"}
 def binop_op(tasklet: nodes.Tasklet) -> type | None:
     """The AST binop type if ``tasklet`` is a single ``__out = a OP b`` with a
     foldable ``OP``; else ``None``."""
-    if tasklet.language.name != "Python" or len(tasklet.code.code) != 1:
-        return None
-    stmt = tasklet.code.code[0]
-    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+    stmt = tasklet_assignment(tasklet)
+    if stmt is None:
         return None
     rhs = stmt.value
     if isinstance(rhs, ast.BinOp) and type(rhs.op) in FOLDABLE_OPS:

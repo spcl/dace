@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Promotes transients that only ever store literals to SDFG constants."""
 
-import ast
 import copy
 from typing import Any
 
@@ -14,6 +13,7 @@ from dace.optionals import required
 from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 
@@ -155,9 +155,10 @@ def literal_written(state: SDFGState, edge: MultiConnectorEdge, constants: dict[
         return None
     if any(not e.data.is_empty() for e in state.in_edges(src)):
         return None
-    stmts = src.code.code
-    if len(stmts) != 1 or not isinstance(stmts[0], ast.Assign) or len(stmts[0].targets) != 1:
+    assign = tasklet_assignment(src)
+    if assign is None:
         return None
+    stmts = [assign]
     if astutils.rname(stmts[0].targets[0]) != conn:
         return None
     try:

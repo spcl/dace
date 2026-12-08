@@ -24,6 +24,7 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
 )
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 
@@ -476,10 +477,11 @@ class SiteSlicer:
         connector or (once code generation inlined them) by container name."""
         if tasklet.code.language != dtypes.Language.Python or len(tasklet.out_connectors) != 1:
             raise Refuse(tasklet.label)
-        body = tasklet.code.code
-        if len(body) != 1 or not isinstance(body[0], ast.Assign) or len(body[0].targets) != 1:
+        assign = tasklet_assignment(tasklet)
+        if assign is None:
             raise Refuse(tasklet.label)
-        target = body[0].targets[0]
+        body = [assign]
+        target = assign.targets[0]
         if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
             target = target.value if target.value.id == written else target
         elif isinstance(target, ast.Name) and target.id in tasklet.out_connectors:

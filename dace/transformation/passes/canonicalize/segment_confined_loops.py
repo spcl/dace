@@ -12,6 +12,7 @@ from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import innermost_loop
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
@@ -340,13 +341,10 @@ class SegmentLoop:
             tasklet = write.edge.src
             if not isinstance(tasklet, nodes.Tasklet) or write.state.in_degree(tasklet) > 0:
                 return False
-            try:
-                body = ast.parse(tasklet.code.as_string).body
-            except SyntaxError:
+            assign = tasklet_assignment(tasklet)
+            if assign is None or not isinstance(assign.value, ast.Name):
                 return False
-            if len(body) != 1 or not isinstance(body[0], ast.Assign) or not isinstance(body[0].value, ast.Name):
-                return False
-            if body[0].value.id not in members:
+            if assign.value.id not in members:
                 return False
         return True
 

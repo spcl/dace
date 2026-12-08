@@ -16,22 +16,18 @@ from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 
 
 def constant_store(tasklet: nodes.Tasklet) -> float | None:
     """The number a ``o = <constant>`` Python tasklet stores, or ``None``."""
-    if tasklet.language != dtypes.Language.Python:
+    assign = tasklet_assignment(tasklet)
+    if assign is None:
         return None
     try:
-        body = ast.parse(tasklet.code.as_string.strip()).body
-    except SyntaxError:
-        return None
-    if len(body) != 1 or not isinstance(body[0], ast.Assign):
-        return None
-    try:
-        value = ast.literal_eval(body[0].value)
+        value = ast.literal_eval(assign.value)
     except ValueError:
         return None
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None

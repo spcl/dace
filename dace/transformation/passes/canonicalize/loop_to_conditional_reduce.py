@@ -17,6 +17,7 @@ from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_range
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.subsets import Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
@@ -50,16 +51,8 @@ def _identity_value(op_str: str, dtype: dtypes.typeclass) -> Any:
 def binary_update(tasklet: nodes.Tasklet) -> tuple[str, str, str, str] | None:
     """``(out, op, lhs, rhs)`` of a Python tasklet ``out = lhs OP rhs`` over two connectors, ``OP`` in
     :data:`BINOP_TO_OP`."""
-    if tasklet.code.language != dtypes.Language.Python:
-        return None
-    try:
-        tree = ast.parse((tasklet.code.as_string or "").strip())
-    except SyntaxError:
-        return None
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
-        return None
-    assign = tree.body[0]
-    if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
+    assign = tasklet_assignment(tasklet)
+    if assign is None or not isinstance(assign.targets[0], ast.Name):
         return None
     rhs = assign.value
     if not isinstance(rhs, ast.BinOp):

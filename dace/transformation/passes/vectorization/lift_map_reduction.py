@@ -38,6 +38,7 @@ from dace.memlet import Memlet
 from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.tasklet_utils import single_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 from dace.transformation.passes.vectorization.utils.map_predicates import map_body_nodes
@@ -46,7 +47,6 @@ from dace.transformation.passes.vectorization.utils.reductions import (
     MapReductionInfo,
     recognize_map_reduction,
 )
-from dace.transformation.passes.vectorization.utils.tasklets import single_assignment
 
 #: Reduction-op token for each ``add_reduce``-friendly ``ReductionType``. Mirrors
 #: the ``+`` / ``*`` restriction of :data:`_WCR_LAMBDA` (see its docstring).
