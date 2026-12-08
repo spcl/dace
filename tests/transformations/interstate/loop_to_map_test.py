@@ -1524,6 +1524,30 @@ def test_a_read_is_judged_against_the_facts_of_the_loop_not_of_the_read():
     assert sdfg.apply_transformations(LoopToMap) == 0
 
 
+# Reproducer (never remove): the read and write sets counted a token, written and read at [0] every iteration, as a
+# loop-carried container, which could keep LoopToMap from lifting the loop (review of #2812)
+def test_a_dependency_token_in_the_body_does_not_block_the_map():
+    """A token orders two tasklets within one iteration and carries no data across iterations."""
+    sdfg = dace.SDFG("loop_to_map_token")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("B", [8], dace.float64)
+    loop = LoopRegion("loop", "i < 8", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    reader = body.add_tasklet("reader", {"a"}, {"b"}, "b = a")
+    writer = body.add_tasklet("writer", {}, {"o"}, "o = 42")
+    body.add_edge(body.add_read("A"), None, reader, "a", dace.Memlet("A[i]"))
+    body.add_edge(reader, "b", body.add_write("B"), None, dace.Memlet("B[i]"))
+    body.add_edge(writer, "o", body.add_write("A"), None, dace.Memlet("A[i]"))
+    body.add_dependency(reader, writer)
+
+    assert sdfg.apply_transformations_repeated(LoopToMap) == 1
+    a = np.arange(8, dtype=np.float64)
+    b = np.zeros(8)
+    sdfg(A=a, B=b)
+    assert np.array_equal(b, np.arange(8)) and np.all(a == 42)
+
+
 if __name__ == "__main__":
     test_nested_write_offset_by_an_inner_iterator_keeps_the_loop()
     test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type()
@@ -1612,3 +1636,4 @@ def test_conditional_body_does_not_crash_the_match():
     assert np.allclose(A, expected)
     test_refusal_reason_follows_block_order_not_memory_addresses()
     test_a_read_is_judged_against_the_facts_of_the_loop_not_of_the_read()
+    test_a_dependency_token_in_the_body_does_not_block_the_map()
