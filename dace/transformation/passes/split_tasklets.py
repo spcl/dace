@@ -782,10 +782,10 @@ def emit_output_split(tasklet: dace.nodes.Tasklet, state: dace.SDFGState, plans:
     """Replace ``tasklet`` by one tasklet per plan, in plan order, wired to its edges as they are now."""
     out_edges = {edge.src_conn: edge for edge in state.out_edges(tasklet) if edge.src_conn is not None}
     original_in_edges = list(state.in_edges(tasklet))
-    ordering_out = [edge for edge in state.out_edges(tasklet) if edge.src_conn is None]
+    before, after = state.ordering_neighbors(tasklet)
     scope_entry = state.entry_node(tasklet)
     read_outputs = OrderedSet(name for plan in plans for name in plan.cross_reads)
-    # The split tasklets take over every edge, so no ordering edge is left to keep
+    # The split tasklets take over the data edges here and the order (empty edges and tokens) below
     state.detach_node(tasklet)
     produced: dict[str, dace.nodes.AccessNode] = {}
     emitted: list[dace.nodes.Tasklet] = []
@@ -798,9 +798,8 @@ def emit_output_split(tasklet: dace.nodes.Tasklet, state: dace.SDFGState, plans:
         )
         connect_inputs(state, split, plan, original_in_edges, out_edges, produced, scope_entry)
         write_output(state, split, plan, out_edges[plan.out_conn], produced, read_outputs)
-        for edge in ordering_out:
-            state.add_edge(split, None, edge.dst, edge.dst_conn, dace.Memlet())
         emitted.append(split)
+    state.carry_order(before, after, emitted, emitted)
     # Inside a scope every split tasklet hangs off the scope entry; only a state's top level can fall apart.
     if scope_entry is None:
         chain_islands(state, emitted)
@@ -1169,17 +1168,9 @@ class SplitTasklets(ppl.Pass):
             available_symbols = OrderedSet(str(s) for s in state.symbols_defined_at(tasklet))
             available_symbols |= OrderedSet(str(s) for s in sdfg.symbols.keys())
             available_symbols |= OrderedSet(tasklet.free_symbols)
-            # The split tasklets take over the edges; the ordering edges move to the first and last of them below
-            ordering_in = [e for e in tasklet_in_edges if e.dst_conn is None and e.data.is_empty()]
-            ordering_out = [e for e in tasklet_output_edges if e.src_conn is None and e.data.is_empty()]
-            # Token edges move to the split tasklets; detaching the tasklet would delete their tokens
-            token_edges = [
-                edge
-                for edge in tasklet_in_edges + tasklet_output_edges
-                if edge.data.data is not None and isinstance(state.sdfg.arrays[edge.data.data], dace.data.NonMaterial)
-            ]
-            for edge in token_edges:
-                state.remove_edge(edge)
+            # The split tasklets take over the data edges; the order (empty edges and tokens) moves to the first and
+            # last of them below
+            before, after = state.ordering_neighbors(tasklet)
             state.detach_node(tasklet)
             # Variables assigned by a comparison / boolean SSA statement hold a bool;
             # their split transient must be typed bool (mask / ITE-cond contract), not
@@ -1327,21 +1318,7 @@ class SplitTasklets(ppl.Pass):
                         dace.memlet.Memlet.from_array(dataname=array_name, datadesc=state.sdfg.arrays[array_name]),
                     )
 
-            for edge in ordering_in:
-                if isinstance(edge.src, dace.nodes.CodeNode) and scope[edge.src] == scope[tasklet]:
-                    state.add_dependency(edge.src, added_tasklets[0])
-                elif not any(e.src is edge.src for e in state.in_edges(added_tasklets[0])):
-                    state.add_edge(edge.src, edge.src_conn, added_tasklets[0], None, dace.memlet.Memlet(None))
-            for edge in ordering_out:
-                if isinstance(edge.dst, dace.nodes.CodeNode) and scope[edge.dst] == scope[tasklet]:
-                    state.add_dependency(added_tasklets[-1], edge.dst)
-                else:
-                    state.add_edge(added_tasklets[-1], None, edge.dst, edge.dst_conn, dace.memlet.Memlet(None))
-            for edge in token_edges:
-                if edge.src is tasklet:
-                    state.add_edge(added_tasklets[-1], None, edge.dst, None, edge.data)
-                else:
-                    state.add_edge(edge.src, None, added_tasklets[0], None, edge.data)
+            state.carry_order(before, after, added_tasklets[:1], added_tasklets[-1:])
 
             # Anchor every sub-tasklet that ended up with NO incoming edge into the
             # original scope. A symbol-only SSA statement (``__t1 = double(N)``) has no

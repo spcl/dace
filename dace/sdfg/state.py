@@ -1791,6 +1791,39 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
                 return
         self.add_nedge(src, dst, mm.Memlet())
 
+    def ordering_neighbors(self, node: nd.Node) -> tuple[list[nd.Node], list[nd.Node]]:
+        """The nodes ordered before and after ``node`` by ordering edges alone: empty memlets, and tokens, resolved to
+        the code node on the token's other side. A node that replaces ``node`` takes this order over through
+        :meth:`carry_order`."""
+        before: dict[nd.Node, None] = {}
+        after: dict[nd.Node, None] = {}
+        tokens = self.adjacent_tokens(node)
+        for edge in self.in_edges(node):
+            if edge.src in tokens:
+                before.update((e.src, None) for e in self.in_edges(edge.src))
+            elif edge.data.is_empty():
+                before[edge.src] = None
+        for edge in self.out_edges(node):
+            if edge.dst in tokens:
+                after.update((e.dst, None) for e in self.out_edges(edge.dst))
+            elif edge.data.is_empty():
+                after[edge.dst] = None
+        return list(before), list(after)
+
+    def carry_order(
+        self,
+        before: Sequence[nd.Node],
+        after: Sequence[nd.Node],
+        firsts: Sequence[nd.Node],
+        lasts: Sequence[nd.Node],
+    ) -> None:
+        """Orders every node of ``before`` ahead of each of ``firsts`` and each of ``lasts`` ahead of every node of
+        ``after`` (:meth:`add_order`), where no edge joins the pair yet: what a removed node's
+        :meth:`ordering_neighbors` ordered, its replacements keep."""
+        for src, dst in [*((b, f) for b in before for f in firsts), *((l, a) for l in lasts for a in after)]:
+            if src in self._nodes and dst in self._nodes and src is not dst and not self.edges_between(src, dst):
+                self.add_order(src, dst)
+
     def keep_order_through(self, removed: Sequence[nd.Node]) -> None:
         """Before ``removed`` leave the state: order each live node before the live nodes it reached only through
         them, by empty edges (one predecessor or successor) or through one empty ``order_hub`` tasklet. Skips
