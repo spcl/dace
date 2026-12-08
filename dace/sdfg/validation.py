@@ -700,7 +700,15 @@ def validate_token_memlets(
                 state_id,
                 state.node_id(node),
             )
-        if scope[write.src] != scope[read.dst]:
+        # The token itself pulls an unconnected endpoint into its partner's scope: inside a map, each endpoint must
+        # also reach that scope through an edge of its own.
+        unanchored = [
+            end
+            for end in (write.src, read.dst)
+            if scope[end] is not None
+            and all(e.data.data in token_names for e in (*state.in_edges(end), *state.out_edges(end)))
+        ]
+        if unanchored or scope[write.src] != scope[read.dst]:
             raise InvalidSDFGNodeError(
                 f'Token "{node.data}" cannot cross a scope boundary',
                 state.parent_graph,

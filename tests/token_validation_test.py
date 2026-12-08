@@ -231,8 +231,12 @@ def test_a_tasklet_fed_only_by_a_token_inside_a_map_validates():
     second = state.add_tasklet("second", {}, {"o": None}, "o = 1.0")
     state.add_nedge(entry, first, Memlet())
     state.add_nedge(first, exit_node, Memlet())
-    state.add_dependency(first, second)
     state.add_memlet_path(second, exit_node, state.add_write("A"), src_conn="o", memlet=Memlet("A[i]"))
+    # As a pass leaves it: ``second`` reaches the map through its write alone, ordered after ``first`` by the token
+    sdfg.add_datadesc("token", dt.Token())
+    token = state.add_access("token")
+    state.add_nedge(first, token, Memlet("token[0]"))
+    state.add_nedge(token, second, Memlet("token[0]"))
     sdfg.validate()
 
 
