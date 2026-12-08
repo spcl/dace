@@ -88,7 +88,7 @@ def test_the_versioning_guard_survives_push_in_and_hoist():
     """``a[i * INC]`` is injective only when ``INC != 0``, so derive-parallelism emits ``if INC != 0: map else: loop``.
     The guard selects between two schedules of one computation; the push-in pass and the hoist must leave it as is."""
     sdfg = strided_update.to_sdfg(simplify=True)
-    canonicalize(sdfg)
+    canonicalize(sdfg, lift=False)  # lifting turns the INC == 0 loop into a Reduce, leaving no loop arm
     guard = versioning_guard(sdfg)
     condition = guard.branches[0][0].as_string
 

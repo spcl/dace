@@ -53,6 +53,14 @@ def row_reductions(a: dace.float64[B, P], out: dace.float64[B]):
             out[i] += a[i, j]
 
 
+@dace.program
+def column_minima(dist: dace.float64[N], graph: dace.float64[N, N], out: dace.float64[N]):
+    """bellman_ford's relaxation: each ``i`` reduces column ``i`` of ``graph``; ``i`` is the contiguous axis."""
+    for i in dace.map[0:N]:
+        best = np.min(dist + graph[:, i])
+        out[i] = best
+
+
 def atom_gathers(atom_plane: bool = False) -> dace.SDFG:
     """newdxx_g's shape: a map over atoms whose nested body sweeps planes over every G-vector, gathering from the
     atom's own row of ``table`` (the level alone) into the atom's slice of ``out`` at an offset the body is handed
@@ -166,6 +174,25 @@ def test_an_atom_map_with_one_per_atom_plane_is_still_demoted():
     assert np.allclose(count, [1.0, 2.0, 3.0])
 
 
+def test_an_atom_map_whose_only_level_invariant_plane_is_small_stays_a_map():
+    """cp2k_grid_integrate's shape: the plane spanning every atom is SMALL and the wide one is bound per atom, so no
+    plane is worth moving outside; demoted, the atoms (cp2k's tasks) ran in order, 619 times slower than numba."""
+    sdfg = atom_gathers(atom_plane=True)
+    for sd in sdfg.all_sdfgs_recursive():
+        sd.set_symbol_scale("G", dace.symbolic.Scale.SMALL)
+    assert demote_strided_level_maps(sdfg) == 0
+
+
+def test_a_level_map_whose_only_plane_reduces_into_its_element_stays_a_map():
+    """The reduction over ``j`` cannot move outside ``i``: demoted, the columns would run in order."""
+    sdfg = canonical(column_minima)
+    assert demote_strided_level_maps(sdfg) == 0
+    rng = np.random.default_rng(0)
+    dist, graph, out = rng.random(9), rng.random((9, 9)), np.zeros(9)
+    sdfg(dist=dist, graph=graph, out=out, N=9)
+    assert np.allclose(out, np.min(dist[:, None] + graph, axis=0))
+
+
 def test_a_level_map_over_contiguous_planes_is_demoted_for_the_gpu():
     """Offloaded as it is, the level map is the kernel and each thread walks whole planes; demoted, the planes are."""
     sdfg = level_planes.to_sdfg(simplify=True)
@@ -200,6 +227,29 @@ def test_a_row_map_reducing_into_its_own_element_stays_the_gpu_kernel():
 
 
 @dace.program
+def row_log_planes(shifted: dace.float64[B, P], total: dace.float64[B], out: dace.float64[B, P]):
+    """cross_entropy_loss's ``log_probs``: per row a ``log`` that only feeds the row's plane."""
+    for i in dace.map[0:B]:
+        t = np.log(total[i])
+        for j in dace.map[0:P]:
+            out[i, j] = shifted[i, j] - t
+
+
+# Reproducer: per-row log demoted the row map to a host loop of plane launches (scifix-patho2)
+def test_a_level_map_with_per_level_work_feeding_its_plane_collapses_for_the_gpu():
+    """Demoted, the per-row ``log`` stays host work beside the plane and the offload launches the plane per row;
+    sunk into the plane, one kernel runs over rows and columns, the columns innermost."""
+    sdfg = canonical(row_log_planes)
+    assert demote_uncoalesced_level_maps(sdfg) == 0
+    tops = [n for s in sdfg.states() for n in s.scope_children()[None] if isinstance(n, dace.nodes.MapEntry)]
+    assert [len(n.map.params) for n in tops] == [2], [n.map for n in tops]
+    rng = np.random.default_rng(4)
+    shifted, total, out = rng.random((5, 7)), rng.random(5) + 1.0, np.zeros((5, 7))
+    sdfg(shifted=shifted, total=total, out=out, B=5, P=7)
+    assert np.allclose(out, shifted - np.log(total)[:, None])
+
+
+@dace.program
 def scale_eight_columns(A: dace.float64[N, 8], C: dace.float64[N, 8]):
     for j in dace.map[0:8]:
         for i in dace.map[0:N]:
@@ -228,7 +278,10 @@ if __name__ == "__main__":
     test_an_atom_map_over_small_planes_stays_a_map()
     test_an_atom_map_gathering_its_own_row_is_demoted()
     test_an_atom_map_with_one_per_atom_plane_is_still_demoted()
+    test_an_atom_map_whose_only_level_invariant_plane_is_small_stays_a_map()
+    test_a_level_map_whose_only_plane_reduces_into_its_element_stays_a_map()
     test_a_level_map_over_contiguous_planes_is_demoted_for_the_gpu()
     test_the_offload_runs_a_demoted_level_loop_inside_its_plane_kernel()
     test_a_map_over_the_contiguous_axis_stays_the_gpu_kernel()
     test_a_row_map_reducing_into_its_own_element_stays_the_gpu_kernel()
+    test_a_level_map_with_per_level_work_feeding_its_plane_collapses_for_the_gpu()

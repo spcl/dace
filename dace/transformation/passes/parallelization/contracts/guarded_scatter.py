@@ -44,6 +44,7 @@ collision the abort fires before any consumer reads the corrupted output.
 
 import ast
 import copy
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
@@ -70,13 +71,16 @@ from dace.sdfg.state import (
 )
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
+from dace.transformation.dataflow.wcr_conversion import read_only_outward
+from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate.loop_to_map import LoopToMap, Refusal, build_lift_context, stores_may_meet
-from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.loop_specialization import label_arms, version_block
 from dace.transformation.passes.parallelization.parallelize_loops import REFUSALS, ParallelizeLoops
 from dace.transformation.passes.scatter_conflict_guard import (
     ScatterIndexSlice,
     build_guard_states,
+    insert_row_injective_guard,
     insert_scatter_guard,
     value_is_injective_affine,
 )
@@ -130,10 +134,34 @@ class ScatterToGuardedMaps(ppl.Pass):
         "that contract. Takes precedence over ``emit_unparallelized_else_branch``.",
     )
 
-    def __init__(self, emit_unparallelized_else_branch: bool = False, assume_no_conflicts: bool = False):
+    check_key_rows = properties.Property(
+        dtype=bool,
+        default=True,
+        desc="When True, a joint write whose key has row axes (``A[k, idx[k, i]]`` under a parallel ``k``) is "
+        "checked row by row. When False its loop is left sequential inside the parallel rows, with no check "
+        "(the GPU form: the per-row check has no device expansion).",
+    )
+
+    version_updates = properties.Property(
+        dtype=bool,
+        default=True,
+        desc="When True, a top-level scatter UPDATE (``A[idx[i]] += v``) is versioned on the check too: distinct "
+        "slots take a plain map, a repeated one the reduction. When False it is left to the reduction passes "
+        "(the GPU form: atomics, no entry check).",
+    )
+
+    def __init__(
+        self,
+        emit_unparallelized_else_branch: bool = False,
+        assume_no_conflicts: bool = False,
+        check_key_rows: bool = True,
+        version_updates: bool = True,
+    ):
         super().__init__()
         self.emit_unparallelized_else_branch = emit_unparallelized_else_branch
         self.assume_no_conflicts = assume_no_conflicts
+        self.check_key_rows = check_key_rows
+        self.version_updates = version_updates
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -158,8 +186,11 @@ class ScatterToGuardedMaps(ppl.Pass):
                 loop
                 for loop in scatter_loops
                 if not writes_own_index(loop, _owning_sdfg(sdfg, loop))
-                and needs_contract(sdfg, loop, joint_writes, probes, refusals)
+                and needs_contract(sdfg, loop, joint_writes, probes, refusals, self.version_updates)
             ]
+        if not self.check_key_rows:
+            rowed = {id(loop) for loop, write in joint_writes if key_has_rows(sdfg, loop, write)}
+            scatter_loops = [loop for loop in scatter_loops if id(loop) not in rowed]
         kept = set(map(id, scatter_loops))
         sliced_guards = [g for g in sliced_guards if id(g[0]) in kept]
         joint_writes = [w for w in joint_writes if id(w[0]) in kept]
@@ -178,7 +209,8 @@ class ScatterToGuardedMaps(ppl.Pass):
                 parent = loop.parent_graph
                 if parent is None or loop not in parent.nodes():
                     continue
-                ParallelizeLoops(propagate=False).parallelize_loop(sdfg, loop, proven=True)
+                targets = frozenset(scatter_targets(sdfg, loop, joint_writes))
+                ParallelizeLoops(propagate=False).parallelize_loop(sdfg, loop, proven=True, contract_arrays=targets)
             if scatter_loops:
                 propagate_memlets_sdfg(sdfg)
             return (len(idx_arrays) + len(sliced_guards) + len(joint_writes)) or None
@@ -203,6 +235,18 @@ class ScatterToGuardedMaps(ppl.Pass):
                     # The count is bound where the guard was hoisted to, so the dispatch goes there too.
                     joint_anchors[id(loop)] = plan.anchor
 
+        # A whole copy of one row of a two-dimensional input nothing writes (qe_cegterg's ``gmap = nlk[k, :npw]``)
+        # is injective when every row of that input is: checked once at the entry, O(rows * cols), not per copy.
+        row_guarded: dict[tuple[int, str], str] = {}
+        if self.emit_unparallelized_else_branch:
+            for loop in scatter_loops:
+                if _owning_sdfg(sdfg, loop) is not sdfg:
+                    continue
+                for idx_name in sorted(_scatter_idx_arrays_for_loop(loop, sdfg) & idx_arrays):
+                    source = row_guard_source(sdfg, loop, idx_name)
+                    if source is not None:
+                        row_guarded[(id(loop), idx_name)] = insert_row_injective_guard(sdfg, source)
+
         # An index array rewritten inside a loop that also encloses its scatter is checked right
         # before that scatter, on the window it reads: a guard hoisted to the definition would run
         # once, after the enclosing loop, on a stale array (nfa_frontier).
@@ -211,7 +255,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         for loop in scatter_loops:
             owner_sdfg = _owning_sdfg(sdfg, loop)
             for idx_name, (_targets, window) in _scatter_idx_targets_for_loop(loop, owner_sdfg, window_1d=True).items():
-                if idx_name not in idx_arrays:
+                if idx_name not in idx_arrays or (id(loop), idx_name) in row_guarded:
                     continue
                 if (
                     idx_name not in sdfg.arrays
@@ -244,7 +288,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         # the loop's own immediate owning sdfg would turn that sdfg's trivial single-state
         # LoopToMap wrapper multi-state, blocking the later inline+collapse of the surrounding
         # map nest.
-        sliced_dup_syms: dict = {}
+        sliced_dup_syms: dict = dict(row_guarded)
         for loop, idx_name, index_slice in sliced_guards:
             owner_sdfg = _owning_sdfg(sdfg, loop)
             host_region = _hoist_slice_region(sdfg, owner_sdfg, index_slice)
@@ -285,6 +329,7 @@ class ScatterToGuardedMaps(ppl.Pass):
             if parent is None or loop not in parent.nodes():
                 continue  # already removed by a sibling lift
             owner_sdfg = _owning_sdfg(sdfg, loop)
+            targets = frozenset(scatter_targets(sdfg, loop, joint_writes))
 
             if self.emit_unparallelized_else_branch and joint_dup_syms.get(id(loop)):
                 # A joint key already answers for every dimension of this loop's writes, so its
@@ -292,7 +337,7 @@ class ScatterToGuardedMaps(ppl.Pass):
                 cond = " + ".join(joint_dup_syms[id(loop)]) + " > 0"
                 anchor = joint_anchors.get(id(loop), loop)
                 meaning = guard_meaning(joint_dup_syms[id(loop)], "two iterations write the same element")
-                _wrap_loop_in_dispatcher(required(anchor).parent_graph, loop, cond, anchor, meaning)
+                _wrap_loop_in_dispatcher(required(anchor).parent_graph, loop, cond, targets, anchor, meaning)
                 continue
 
             if self.emit_unparallelized_else_branch and (dup_count_syms or sliced_dup_syms):
@@ -313,10 +358,10 @@ class ScatterToGuardedMaps(ppl.Pass):
                     cond = " + ".join(loop_idx_syms) + " > 0"
                     guarded = [i for i in loop_idx if i in dup_count_syms or (id(loop), i) in sliced_dup_syms]
                     meaning = guard_meaning(loop_idx_syms, f"{' or '.join(guarded)} holds a value twice")
-                    _wrap_loop_in_dispatcher(parent, loop, cond, meaning=meaning)
+                    _wrap_loop_in_dispatcher(parent, loop, cond, targets, meaning=meaning)
                     continue
 
-            ParallelizeLoops(propagate=False).parallelize_loop(sdfg, loop, proven=True)
+            ParallelizeLoops(propagate=False).parallelize_loop(sdfg, loop, proven=True, contract_arrays=targets)
         # One propagation for the whole pass: every lift above skips its own (45 whole-SDFG runs on ls3df_scf).
         if scatter_loops:
             propagate_memlets_sdfg(sdfg)
@@ -334,14 +379,20 @@ class ContractProbes:
 
 
 def lifts(
-    loop: LoopRegion, owner: SDFG, contract: frozenset[str] = frozenset(), probes: ContractProbes | None = None
+    loop: LoopRegion,
+    owner: SDFG,
+    contract: frozenset[str] = frozenset(),
+    probes: ContractProbes | None = None,
+    reads: frozenset[str] = frozenset(),
 ) -> bool:
     """Whether ``LoopToMap`` lifts ``loop`` with conflicts waived on the ``contract`` arrays only.
 
     :param probes: Analysis shared by the probes of an unchanged graph, filled on first use.
+    :param reads: contract arrays whose reads are waived too: each iteration reads only the element it stores.
     """
     probe = LoopToMap()
     probe.contract_arrays = contract
+    probe.contract_reads = reads
     if probes is not None:
         key = (owner, bool(contract))
         if key not in probes.contexts:
@@ -352,12 +403,18 @@ def lifts(
 
 
 def needs_contract(
-    root: SDFG, loop: LoopRegion, joint_writes: list, probes: ContractProbes | None = None, refusals: dict | None = None
+    root: SDFG,
+    loop: LoopRegion,
+    joint_writes: list,
+    probes: ContractProbes | None = None,
+    refusals: dict | None = None,
+    version_updates: bool = True,
 ) -> bool:
     """Whether ``loop`` is parallel exactly under the scatter contract: refused as it stands (a loop already
     parallel needs no runtime check), and lifted once only its scatter targets' conflicts are waived (any other
     carried dependence, such as a compaction counter, keeps it sequential). ``refusals``, the record a
-    :class:`ParallelizeLoops` before it in a pipeline left, answers the first question."""
+    :class:`ParallelizeLoops` before it in a pipeline left, answers the first question. Without
+    ``version_updates`` an update loop is left to the reduction passes."""
     owner = _owning_sdfg(root, loop)
     if refusals is not None:
         refusal = refusals.get(loop)
@@ -365,16 +422,65 @@ def needs_contract(
             return False
     elif lifts(loop, owner, probes=probes):
         return False
-    targets = {w.target for joint_loop, w in joint_writes if joint_loop is loop}
-    for scattered, _window in _scatter_idx_targets_for_loop(loop, owner).values():
-        targets |= scattered
+    targets = scatter_targets(root, loop, joint_writes)
     # The check proves one store's index one-to-one; the waiver below is of every conflict on its target
     bindings = _collect_indirect_bindings(loop, owner)
 
     def apart(first: subsets.Subset, second: subsets.Subset) -> bool:
         return lanes_apart(first, second, bindings, loop)
 
-    return not stores_may_meet(loop, targets, apart) and lifts(loop, owner, frozenset(targets), probes)
+    # An update's unchecked form is already parallel (a reduction): its check pays only where it runs once, outside
+    # every enclosing loop and map, and where no declared sorted or colored key gives it to KeyedScatterSchedule
+    if updates_only(loop, targets) and (
+        not version_updates or get_parent_map_and_loop_scopes(root, loop, None) or keyed(loop, owner)
+    ):
+        return False
+    reads = own_slot_reads(loop, owner, targets, bindings)
+    return not stores_may_meet(loop, targets, apart) and lifts(loop, owner, frozenset(targets), probes, reads)
+
+
+def keyed(loop: LoopRegion, owner: SDFG) -> bool:
+    """Whether ``loop`` is a keyed sum through a key declared sorted or colored: KeyedScatterSchedule versions it on
+    that fact, and its fallback runs exactly where the fact fails."""
+    from dace.transformation.passes.parallelization.contracts.keyed_scatter import declared_premise, keyed_sum
+
+    match = keyed_sum(loop)
+    return match is not None and declared_premise(owner, match.key) is not None
+
+
+def updates_only(loop: LoopRegion, targets: Iterable[str]) -> bool:
+    """Whether ``loop`` only read-modify-writes each of ``targets`` (``A[idx[i]] += v``): unchecked, it is a reduction."""
+    from dace.transformation.passes.loop_to_reduce import only_read_modify_written  # avoid an import cycle
+
+    return bool(targets) and all(only_read_modify_written(loop, name) for name in targets)
+
+
+def scatter_targets(root: SDFG, loop: LoopRegion, joint_writes: list) -> set[str]:
+    """The containers the scatter writes of ``loop`` store into: the check keeps their slots distinct."""
+    targets = {w.target for joint_loop, w in joint_writes if joint_loop is loop}
+    for scattered, _window in _scatter_idx_targets_for_loop(loop, _owning_sdfg(root, loop)).values():
+        targets |= scattered
+    return targets
+
+
+def own_slot_reads(loop: LoopRegion, owner: SDFG, targets: set[str], bindings: dict) -> frozenset[str]:
+    """The ``targets`` that ``loop`` stores at one slot only and reads only there (``A[idx[i]] += v``), the slot
+    spelled through the loaded indices (``bindings``): once the check shows the slots distinct, an iteration reads no
+    element another one stores."""
+    if any(m.data in targets for e in loop.all_interstate_edges() for m in e.data.get_read_memlets(owner.arrays)):
+        return frozenset()
+    slots: dict[str, set[tuple[str, ...] | None]] = {}
+    for state in loop.states():
+        for node in state.data_nodes():
+            if node.data not in targets:
+                continue
+            for edge in state.in_edges(node) + state.out_edges(node):
+                if edge.data.is_empty():
+                    continue
+                point = point_index_expressions(edge.data.subset)
+                slot = None if point is None else tuple(substitute_indirect_bindings(x, bindings) for x in point)
+                slots.setdefault(node.data, set()).add(slot)
+    return frozenset(name for name, seen in slots.items() if len(seen) == 1 and None not in seen)
 
 
 #: The refusals of a loop whose only conflicts may be its scatter's: colliding stores and the reads among them.
@@ -647,7 +753,7 @@ def _scatter_idx_targets_for_loop(
                 # Form 4: a tasklet writing through its index input.
                 for arr, dim_nodes in _tasklet_indexed_write(state, e, loop_var, sdfg).items():
                     found.setdefault(arr, dim_nodes)
-                if not slot_follows_index(e.data.subset, bindings.keys() | chained.keys()):
+                if not slot_follows_index(e.data.subset, bindings.keys() | chained.keys(), loop_var):
                     return {}
                 # Each store is checked alone, so a second slot of one target can meet the first in another iteration
                 # A second slot apart from the first by a constant (QE vexx's ``temppsic_nc_d[nl - 1, 0, ..]`` and
@@ -767,15 +873,17 @@ def reads_within_slot(region: LoopRegion, sdfg: SDFG, name: str, slot: subsets.S
     return True
 
 
-def slot_follows_index(subset: subsets.Subset, names: set[str]) -> bool:
+def slot_follows_index(subset: subsets.Subset, names: set[str], loop_var: str) -> bool:
     """Whether the slot of ``subset`` is one-to-one in each loaded index of ``names`` it reads: distinct indices say
-    nothing of ``out[k % 4]``."""
-    return all(
-        value_is_injective_affine(str(begin), str(sym))
-        for begin, _, _ in subset.ndrange()
-        for sym in symbolic.pystr_to_symbolic(begin).free_symbols
-        if str(sym) in names
-    )
+    nothing of ``out[k % 4]``, nor of ``out[i + k]``, where the loop variable moves the slot as well."""
+    for begin, _, _ in subset.ndrange():
+        free = {str(sym) for sym in symbolic.pystr_to_symbolic(begin).free_symbols}
+        loaded = free & names
+        if loaded and loop_var in free:
+            return False
+        if not all(value_is_injective_affine(str(begin), name) for name in loaded):
+            return False
+    return True
 
 
 def index_read_injective(subscript: ast.AST, region: LoopRegion) -> bool:
@@ -1156,9 +1264,95 @@ def flat_index_bound(desc: data.Array) -> symbolic.SymbolicType:
     return symbolic.simplify(1 + sum((s - 1) * st for s, st in zip(desc.shape, desc.strides)))
 
 
+def expr_identifiers(expr: str) -> set[str]:
+    """Every ``ast.Name`` identifier appearing anywhere in ``expr``."""
+    return {node.id for node in ast.walk(ast.parse(expr, mode="eval").body) if isinstance(node, ast.Name)}
+
+
+def expr_has_subscript(expr: str) -> bool:
+    """Whether ``expr`` contains any array subscript."""
+    return any(isinstance(node, ast.Subscript) for node in ast.walk(ast.parse(expr, mode="eval").body))
+
+
+def project_independent_map_dims(
+    plan: JointGuardPlan, loop: LoopRegion, write: JointScatterWrite
+) -> tuple[
+    tuple[tuple[str, symbolic.SymbolicType], ...], tuple[int, ...], tuple[tuple[str, symbolic.SymbolicType], ...]
+]:
+    """Drop crossed map dims that act as injective affine target indices.
+
+    If a crossed map parameter ``p`` is absent from ``write.mask_expr`` and some target dimension
+    ``d`` is injective affine in ``p`` alone (free of subscripts, ``loop.loop_variable``, and all
+    other crossed map parameters), then distinct values of ``p`` always address distinct slices of
+    ``write.target``, and dimension ``d`` leaves the key. When ``p`` appears in no other dimension
+    the key is the same for every ``p`` and ``p`` leaves it too. When it does (``A[k, idx[k, i]]``),
+    ``p`` becomes a row axis of the key: one row per value of ``p``, checked for duplicates alone.
+
+    :returns: ``(active map dims, kept target dims, row map dims)``.
+    """
+    all_target_dims = tuple(range(len(write.dim_exprs)))
+    if not plan.map_dims:
+        return (), all_target_dims, ()
+
+    mask_ids = expr_identifiers(write.mask_expr) if write.mask_expr is not None else set()
+    dim_ids = [expr_identifiers(expr) for expr in write.dim_exprs]
+    dim_subscripts = [expr_has_subscript(expr) for expr in write.dim_exprs]
+    all_varying = {loop.loop_variable} | {param for param, extent in plan.map_dims}
+
+    active_dims: list[tuple[str, symbolic.SymbolicType]] = []
+    row_dims: list[tuple[str, symbolic.SymbolicType]] = []
+    dropped_target_dims: set[int] = set()
+    for param, extent in plan.map_dims:
+        if param in mask_ids:
+            active_dims.append((param, extent))
+            continue
+        referencing = [dim for dim, ids in enumerate(dim_ids) if param in ids]
+        other_varying = all_varying - {param}
+        plain = [
+            dim
+            for dim in referencing
+            if dim not in dropped_target_dims
+            and not dim_subscripts[dim]
+            and not (dim_ids[dim] & other_varying)
+            and value_is_injective_affine(write.dim_exprs[dim], param)
+        ]
+        if not plain or (len(referencing) > 1 and write.mask_expr is not None):
+            active_dims.append((param, extent))
+            continue
+        dropped_target_dims.add(plain[0])
+        if len(referencing) > 1:
+            row_dims.append((param, extent))
+
+    kept_target_dims = tuple(dim for dim in all_target_dims if dim not in dropped_target_dims)
+    if not kept_target_dims:
+        return plan.map_dims, all_target_dims, ()
+    return tuple(active_dims), kept_target_dims, tuple(row_dims)
+
+
+def key_has_rows(root: SDFG, loop: LoopRegion, write: JointScatterWrite) -> bool:
+    """Whether the guard of ``write`` would check its key row by row (see :func:`project_independent_map_dims`)."""
+    plan = joint_guard_plan(root, loop, write)
+    return plan is not None and bool(project_independent_map_dims(plan, loop, write)[2])
+
+
+def compact_projected_layout(
+    desc: data.Array, kept_target_dims: tuple[int, ...]
+) -> tuple[list[symbolic.SymbolicType], symbolic.SymbolicType]:
+    """Compute compact row-major strides and flat domain bound for ``kept_target_dims``."""
+    if len(kept_target_dims) == len(desc.shape):
+        return [desc.strides[dim] for dim in kept_target_dims], flat_index_bound(desc)
+    compact_strides: list[symbolic.SymbolicType] = []
+    stride: symbolic.SymbolicType = symbolic.pystr_to_symbolic(1)
+    for dim in reversed(kept_target_dims):
+        compact_strides.append(stride)
+        stride = symbolic.simplify(stride * desc.shape[dim])
+    compact_strides.reverse()
+    return compact_strides, stride
+
+
 def joint_scatter_key(
     plan: JointGuardPlan, loop: LoopRegion, write: JointScatterWrite
-) -> tuple[str, symbolic.SymbolicType] | None:
+) -> tuple[str, symbolic.SymbolicType, symbolic.SymbolicType] | None:
     """Materialize the flat target slot ``loop`` writes on each iteration, and return it.
 
     The key array is what the existing one-dimensional conflict check then runs on: two entries are
@@ -1166,15 +1360,14 @@ def joint_scatter_key(
     iteration is sent to ``domain + k`` instead -- past every real slot and distinct per iteration,
     so it can collide with nothing, which is what "this iteration writes nothing" has to mean here.
 
-    ``plan.map_dims`` names the map scopes the guard was hoisted out of. The key covers those too,
-    one entry per (scope point, iteration), flattened so the conflict check still reads a single
-    dimension. That widens the question from "is this loop injective" to "is the whole parallel
-    space injective" -- which is what those maps' own parallelism already rests on -- and since the
-    slot value carries every dimension of the target, two points differing only in a crossed map
-    param hold different keys and cannot read as a collision.
+    ``plan.map_dims`` names the map scopes the guard was hoisted out of. Crossed map parameters
+    that only index a dedicated target dimension injectively are projected out (they cannot cause
+    collisions), while any remaining crossed map scopes stay flattened into the key array. A row
+    axis (see :func:`project_independent_map_dims`) is laid out outermost, so each of its values
+    owns one contiguous row of the key.
 
-    :returns: ``(key array name, exclusive bound on its values)``, or ``None`` when the loop's trip
-              count is not derivable.
+    :returns: ``(key array name, exclusive bound on its values, row count)``, or ``None`` when the
+              loop's trip count is not derivable.
     """
     sdfg = plan.host_sdfg
     init = loop_analysis.get_init_assignment(loop)
@@ -1184,14 +1377,20 @@ def joint_scatter_key(
         return None
     trip = symbolic.simplify(symbolic.int_floor(end - init, lstride) + 1)
     desc = sdfg.arrays[write.target]
-    domain = flat_index_bound(desc)
+    active_map_dims, kept_target_dims, row_dims = project_independent_map_dims(plan, loop, write)
+    key_strides, domain = compact_projected_layout(desc, kept_target_dims)
+    rows = symbolic.pystr_to_symbolic(1)
+    for param_name, extent in row_dims:
+        rows = symbolic.simplify(rows * extent)
+    active_map_dims = row_dims + active_map_dims
 
     entries = trip
-    for _param, extent in plan.map_dims:
+    for param_name, extent in active_map_dims:
         entries = symbolic.simplify(entries * extent)
-    key_name, _ = sdfg.add_array(
+    key_name, key_desc = sdfg.add_array(
         f"_scatter_joint_key_{write.target}", [entries], dtypes.int64, transient=True, find_new_name=True
     )
+    del key_desc
     parent = plan.host_region
     fill_state = parent.add_state_before(
         plan.anchor, f"_scatter_joint_key_fill_{key_name}", is_start_block=plan.anchor is parent.start_block
@@ -1220,14 +1419,17 @@ def joint_scatter_key(
 
         return astutils.unparse(Pull().visit(ast.parse(expr, mode="eval").body))
 
-    linear = " + ".join(f"({to_connectors(x)}) * ({desc.strides[d]})" for d, x in enumerate(write.dim_exprs))
-    # One point per (crossed map point, iteration), addressed row-major with the iteration
-    # innermost. With nothing crossed this is just ``__jk``, the un-hoisted key.
-    ranges = {param: f"0:{extent}" for param, extent in plan.map_dims}
+    linear = " + ".join(
+        f"({to_connectors(write.dim_exprs[dim])}) * ({dim_stride})"
+        for dim, dim_stride in zip(kept_target_dims, key_strides)
+    )
+    # One point per (active crossed map point, iteration), addressed row-major with the iteration
+    # innermost. With nothing active this is just ``__jk``, the un-hoisted key.
+    ranges = {param: f"0:{extent}" for param, extent in active_map_dims}
     ranges["__jk"] = f"0:{trip}"
     slot = symbolic.pystr_to_symbolic("__jk")
     span = trip
-    for param, extent in reversed(plan.map_dims):
+    for param, extent in reversed(active_map_dims):
         slot = slot + symbolic.pystr_to_symbolic(param) * span
         span = symbolic.simplify(span * extent)
     # A masked-off point still needs a slot of its own, past every real one.
@@ -1264,7 +1466,7 @@ def joint_scatter_key(
         memlet=mm.Memlet(data=key_name, subset=subsets.Range([(slot, slot, 1)])),
     )
 
-    return key_name, (domain if write.mask_expr is None else symbolic.simplify(domain + entries))
+    return key_name, (domain if write.mask_expr is None else symbolic.simplify(domain + entries)), rows
 
 
 def guard_joint_scatter_write(root: SDFG, loop: LoopRegion, write: JointScatterWrite, emit_trap: bool) -> str | None:
@@ -1284,10 +1486,10 @@ def guard_joint_scatter_write(root: SDFG, loop: LoopRegion, write: JointScatterW
     built = joint_scatter_key(plan, loop, write)
     if built is None:
         return None
-    key_name, bound = built
+    key_name, bound, rows = built
     parent, anchor = plan.host_region, plan.anchor
     check_state, trap_state, count_name, trap_sym = build_guard_states(
-        plan.host_sdfg, key_name, emit_trap=emit_trap, region=parent, domain=bound
+        plan.host_sdfg, key_name, emit_trap=emit_trap, region=parent, domain=bound, rows=rows
     )
     # ``joint_scatter_key`` already put the fill immediately before ``anchor``, so the order is
     # fill -> check -> [trap] -> anchor.
@@ -1713,6 +1915,18 @@ def _write_index_input_connectors(nsdfg_node: nodes.NestedSDFG, out_conn: str) -
     return idx_conns
 
 
+def row_guard_source(sdfg: SDFG, loop: LoopRegion, idx_name: str) -> str | None:
+    """The two-dimensional integer input of ``sdfg`` that nothing writes and of which ``idx_name``, read by ``loop``,
+    is a whole copy of one row (:func:`~dace.transformation.passes.analysis.array_facts.row_copy_source`)."""
+    from dace.libraries.sort.nodes._helpers import is_integer_dtype
+
+    source = array_facts.row_copy_source(loop, idx_name, sdfg.arrays[idx_name])
+    desc = sdfg.arrays.get(source) if source is not None else None
+    if desc is None or desc.transient or len(desc.shape) != 2 or not is_integer_dtype(desc.dtype):
+        return None
+    return source if read_only_outward(sdfg, source) else None
+
+
 def privatize_clone_local_transients(owner_sdfg: SDFG, loop: LoopRegion, clone: LoopRegion) -> None:
     """Give ``clone`` its own copy of every transient that only ``loop`` accesses.
 
@@ -1755,7 +1969,12 @@ def guard_meaning(symbols: list[str], fact: str) -> str:
 
 
 def _wrap_loop_in_dispatcher(
-    parent, loop: LoopRegion, condition_expr: str, block: ControlFlowBlock | None = None, meaning: str = ""
+    parent,
+    loop: LoopRegion,
+    condition_expr: str,
+    targets: frozenset[str],
+    block: ControlFlowBlock | None = None,
+    meaning: str = "",
 ) -> None:
     """Replace ``loop`` in ``parent`` with a ``ConditionalBlock`` that picks
     between a sequential clone (taken when ``condition_expr`` is true -- the
@@ -1773,6 +1992,9 @@ def _wrap_loop_in_dispatcher(
     :param condition_expr: The guard expression (e.g. ``"__dup_count > 0"``)
         for the ``True`` branch (sequential clone). The ``False`` branch is
         unguarded.
+    :param targets: The containers the check keeps the slots of distinct. When ``loop`` only
+        read-modify-writes them (``A[idx[i]] += v``), the clone is left unpinned: the accumulator
+        passes make it the reduction it is, so the fallback is the parallel reduction.
     :param block: The block of ``parent`` to clone and dispatch on, when it is not ``loop`` itself
         but a state holding the map nest ``loop`` sits in (a guard hoisted out of a trivial map
         wrapper, see :func:`joint_guard_plan`). ``loop`` is still the one lifted and pinned.
@@ -1781,6 +2003,7 @@ def _wrap_loop_in_dispatcher(
     block = loop if block is None else block
     if block not in parent.nodes():
         return
+    reduces = updates_only(loop, targets)
 
     # Pin the fallback so no later parallelizer re-lifts it, and so a parallelism
     # counter can treat this guarded region as fully parallel (the pinned clone is
@@ -1788,7 +2011,7 @@ def _wrap_loop_in_dispatcher(
     # specialize-family fallbacks carry (loop_specialization.py). Set on ``loop`` for the copy
     # only, so it also lands on the clone when ``loop`` sits inside ``block``.
     was_pinned = loop.pinned_sequential
-    loop.pinned_sequential = True
+    loop.pinned_sequential = not reduces
     sequential_clone = copy.deepcopy(block)
     loop.pinned_sequential = was_pinned
     sequential_clone.label = block.label + "_seq_fallback"
@@ -1816,7 +2039,8 @@ def _wrap_loop_in_dispatcher(
     if block is not loop:
         # The clone brought its own nested sdfgs along.
         root.reset_cfg_list()
-    ParallelizeLoops(propagate=False).parallelize_loop(root, loop, proven=True)  # ScatterToGuardedMaps propagates once
+    # ScatterToGuardedMaps propagates once
+    ParallelizeLoops(propagate=False).parallelize_loop(root, loop, proven=True, contract_arrays=targets)
     # The parallel arm is the else branch, so it runs under the negated guard.
     label_arms(par_branch, seq_branch, f"not ({condition_expr})", meaning=meaning)
 

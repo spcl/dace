@@ -73,7 +73,9 @@ def overwriter(state: SDFGState, written: nodes.AccessNode) -> nodes.AccessNode 
             if isinstance(edge.src, nodes.MapExit):
                 boxes = exact_writes(state, edge.src, name)
                 cover += boxes or []
-            elif isinstance(edge.src, (nodes.Tasklet, nodes.AccessNode)):
+            elif isinstance(edge.src, nodes.Tasklet):
+                cover += exact_writes(state, edge.src, name) or []
+            elif isinstance(edge.src, nodes.AccessNode):
                 subset = edge.data.get_dst_subset(edge, state)
                 if isinstance(subset, subsets.Range):
                     cover.append(subset)
@@ -102,6 +104,9 @@ def exact_writes(state: SDFGState, writer: nodes.Node, name: str) -> list[subset
     boxes = []
     for edge in leaves:
         if edge.data.dynamic or edge.data.wcr is not None or not isinstance(edge.data.subset, subsets.Range):
+            return None
+        # A store through an index array (``x[idx[i]]``) takes all of ``x`` with volume 1: it only bounds the store
+        if edge.data.volume != edge.data.subset.num_elements():
             return None
         ranges = []
         used: list[str] = []

@@ -13,6 +13,13 @@
 #include <type_traits>
 #include <vector>
 
+#if __has_include(<unistd.h>)
+#include <unistd.h>
+#endif
+#if __has_include(<sys/resource.h>)
+#include <sys/resource.h>
+#endif
+
 #include "reduction.h"
 
 namespace dace {
@@ -56,6 +63,26 @@ constexpr int64_t kCutSearch = 4096;
 
 // Most iterations of a chunk the sample ahead of the pre-pass visits.
 constexpr int64_t kSampleIterations = 1024;
+
+// Whether an order of ``n`` iterations fits in the memory this process may still take (true where it cannot tell):
+// the memory the system has free, and at most the ``RLIMIT_DATA`` soft limit (a harness's heap cap, which ``new``
+// meets as ``std::bad_alloc``). Its keys and the permutation a sort adds take ``2 n`` int64, held to half of it.
+inline bool fits_in_memory(int64_t n) {
+  int64_t bytes = std::numeric_limits<int64_t>::max();
+#if defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
+  const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+  if (pages > 0 && page > 0) {
+    bytes = int64_t(pages) * page;
+  }
+#endif
+#if defined(RLIMIT_DATA)
+  rlimit data;
+  if (getrlimit(RLIMIT_DATA, &data) == 0 && data.rlim_cur != RLIM_INFINITY) {
+    bytes = std::min<int64_t>(bytes, int64_t(data.rlim_cur));
+  }
+#endif
+  return n < bytes / int64_t(4 * sizeof(int64_t));
+}
 
 // The stride at which a chunk of ``n`` iterations is sampled.
 inline int64_t sample_step(int64_t n) { return std::max<int64_t>(1, n / kSampleIterations); }
@@ -174,27 +201,50 @@ class Order {
   // The iteration at position ``k`` of the chosen order.
   int64_t operator[](int64_t k) const { return perm_ ? perm_[k] : k; }
 
+  // Whether the chosen order is the index order: then position ``k`` is iteration ``k``.
+  bool identity() const { return !perm_; }
+
   // Every thread of the team, ahead of its pre-pass, with a sample of its chunk: every ``step``-th iteration wrote
   // rows ``[lo[g], hi[g]]`` of group ``g``, ``updates[g]`` times. Whether the samples already show that every
   // thread will update every group atomically (the rows its sample spans exceed ``kRowsPerUpdate`` per update of
   // the whole chunk): then no pre-pass and no order are needed, the unarranged order opens every accumulator
-  // atomic. Every thread gets the same answer.
+  // atomic. Every thread gets the same answer. The pre-pass keeps one key per iteration; an order whose keys exceed
+  // the free memory is not built either when every group can update atomically (dbcsr's 10^11 block pairs).
   bool sampled_atomic(int t, int nthreads, const int64_t* lo, const int64_t* hi, const int64_t* updates, int64_t step,
-                      const bool* atomic) {
-    bool mine = true;
+                      const bool* atomic, const int64_t* rows) {
+    bool mine = true, atomics = true, small = true;
     for (int g = 0; g < groups_; ++g) {
       mine = mine && atomic[g] && lo[g] <= hi[g] && hi[g] - lo[g] + 1 > kRowsPerUpdate * updates[g] * step;
+      atomics = atomics && atomic[g];
+      small = small && rows[g] <= updates[g] * step;
     }
     stats_[t].sampled = mine;
-    if (t == 0 && !keys_) {
+    stats_[t].small = small;
+#pragma omp barrier
+    bool all = true, every_small = true;
+    for (int s = 0; s < nthreads; ++s) {
+      all = all && stats_[s].sampled;
+      every_small = every_small && stats_[s].small;
+    }
+    if (all) {
+      return true;
+    }
+    if (every_small) {
+      // Every row of every group takes no more updates than a chunk makes: each thread takes private copies of all
+      // rows, which costs less than the pre-pass that would narrow them.
+      Stats& stats = stats_[t];
+      for (int g = 0; g < groups_; ++g) {
+        stats.lo[g] = 0;
+        stats.hi[g] = rows[g] - 1;
+        stats.updates[g] = updates[g] * step;
+      }
+      return true;
+    }
+    if (t == 0 && !keys_ && (!atomics || fits_in_memory(std::max<int64_t>(n_, 1)))) {
       keys_.reset(new int64_t[std::max<int64_t>(n_, 1)]);
     }
 #pragma omp barrier
-    bool all = true;
-    for (int s = 0; s < nthreads; ++s) {
-      all = all && stats_[s].sampled;
-    }
-    return all;
+    return !keys_;
   }
 
   // Thread ``t``'s iteration ``k`` writes rows ``[lo[g], hi[g]]`` of group ``g`` (none where ``lo[g] > hi[g]``),
@@ -450,8 +500,8 @@ class Order {
     // The last key of the even chunk, and the start ``own`` moves it to.
     int64_t dkmax = std::numeric_limits<int64_t>::min(), cut = 0;
     bool moved = false;
-    // Whether the thread's sample alone decides for atomic updates.
-    bool sampled = false;
+    // Whether the thread's sample alone decides for atomic updates, or for private copies of every row.
+    bool sampled = false, small = false;
     std::vector<int64_t> lo, hi, updates, dlo, dhi, count, sorted_lo, sorted_hi, sorted_updates;
     std::vector<char> owned;
   };

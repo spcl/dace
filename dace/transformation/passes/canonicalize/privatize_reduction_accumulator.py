@@ -125,8 +125,11 @@ def privatize_reduction_accumulator(
         for n in after_map
     )
 
+    slot_desc = sdfg.arrays[arr_node.data]
+    # A GPU kernel reduces into device memory, so its private scalar lives there too: a host scalar it cannot write
+    storage = slot_desc.storage if slot_desc.storage is dtypes.StorageType.GPU_Global else dtypes.StorageType.Default
     scalar_name, _ = sdfg.add_scalar(
-        f"_priv_{arr_node.data}", dtype=sdfg.arrays[arr_node.data].dtype, transient=True, find_new_name=True
+        f"_priv_{arr_node.data}", dtype=slot_desc.dtype, storage=storage, transient=True, find_new_name=True
     )
     for edge in inner:
         edge.data.data = scalar_name

@@ -82,6 +82,31 @@ def _collect_nested_lane_accesses(body: SDFGState, nsdfg: nodes.NestedSDFG, read
                 bucket.append((name, sbs.Range(rewritten)))
 
 
+def scatters_off_lane(body: SDFGState, nsdfg: nodes.NestedSDFG, mparams: set[str]) -> bool:
+    """Whether ``nsdfg`` stores into a container of ``body`` without WCR at a position that names symbols but no map
+    parameter (``fx[nodelist[e, c]]`` through a symbol it loads): the lanes then write apart only by a property of the
+    index data for one loop iteration, which the interchange no longer keeps apart."""
+    written = {e.src_conn for e in body.out_edges(nsdfg) if e.src_conn and e.data.data is not None}
+    mapping = {k: symbolic.free_symbol_names([v]) for k, v in nsdfg.symbol_mapping.items()}
+    for state in nsdfg.sdfg.states():
+        for node in state.data_nodes():
+            if node.data not in written:
+                continue
+            for edge in state.in_edges(node):
+                sub = None if edge.data.data is None else edge.data.get_dst_subset(edge, state)
+                if sub is None or edge.data.wcr is not None:
+                    continue
+                names = {o for n in map(str, sub.free_symbols) for o in mapping.get(n, {n: None})}
+                if names and not names & mparams:
+                    return True
+    return False
+
+
+def pins_lane(subset: sbs.Subset, mparams: set[str]) -> bool:
+    """Whether some dimension of ``subset`` is indexed by a map parameter."""
+    return any(names_of(token) & mparams for dim in subset.ndrange() for token in dim)
+
+
 def _differs_on_map_axis(read: sbs.Subset, write: sbs.Subset, mparams: set[str]) -> bool:
     """True if ``read`` and ``write`` address a different position on some dimension indexed by
     a map parameter.
@@ -373,7 +398,7 @@ def map_accesses(state: SDFGState, entry: nodes.MapEntry) -> list[tuple[str, sbs
     found = []
     scope = state.scope_subgraph(entry)
     params = OrderedSet(entry.map.params)
-    bound = {}  # nested SDFG -> containers its connector memlets already bind per iteration
+    bound = {}  # nested SDFG -> (container, written) its connector memlets already bind per iteration
     for e in scope.edges():
         if e.data.is_empty():
             continue
@@ -385,7 +410,8 @@ def map_accesses(state: SDFGState, entry: nodes.MapEntry) -> list[tuple[str, sbs
             dims = [(b, x) for b, x, _ in at.data.subset.ndrange() if (names_of(b) | names_of(x)) & params]
             if not dims or not all(same_value(b, x) for b, x in dims):
                 continue
-            bound.setdefault(nested, OrderedSet()).add(at.data.data)
+            # Per direction: a point write connector says nothing of the reads behind a coarse read connector
+            bound.setdefault(nested, OrderedSet()).add((at.data.data, src is nested))
         if is_view_binding(state, e):
             continue  # binds the view to its container and accesses no data
         if isinstance(e.src, nodes.AccessNode) and isinstance(state.sdfg.arrays[e.src.data], dt.View):
@@ -400,7 +426,9 @@ def map_accesses(state: SDFGState, entry: nodes.MapEntry) -> list[tuple[str, sbs
         if isinstance(node, nodes.NestedSDFG):
             skip = bound.get(node, OrderedSet())
             found.extend(
-                access for access in nested_accesses(state, node, lambda name: name, {}) if access[0] not in skip
+                access
+                for access in nested_accesses(state, node, lambda name: name, {})
+                if (access[0], access[2]) not in skip
             )
     return found
 
@@ -718,6 +746,19 @@ def lane_refusal(loop: LoopRegion, sdfg: sd.SDFG, facts: LaneFacts, axis: bool =
                 continue
             if isinstance(node, nodes.AccessNode):
                 top_names.add(node.data)
+                # A copy through the exit of a transparent map moves the whole lane axis from every lane
+                leaving = next(
+                    (
+                        e
+                        for e in state.out_edges(node)
+                        if isinstance(e.dst, nodes.MapExit)
+                        and not e.data.is_empty()
+                        and e.data.other_subset is not None
+                    ),
+                    None,
+                )
+                if leaving is not None:
+                    return f"a copy of {node.data} leaves map {leaving.dst.map.label} through its exit"
                 for e in state.out_edges(node):
                     if isinstance(e.dst, nodes.AccessNode) and not e.data.is_empty():
                         if axis and is_view_binding(state, e):
@@ -1034,11 +1075,21 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
                     lane_writes.append((dst.data, sub))
         for node in subgraph.nodes():
             if isinstance(node, nodes.NestedSDFG):
+                if scatters_off_lane(body, node, mparams):
+                    return False
                 _collect_nested_lane_accesses(body, node, lane_reads, lane_writes)
         for wdata, wsub in lane_writes:
             for rdata, rsub in lane_reads:
                 if rdata == wdata and _differs_on_map_axis(rsub, wsub, mparams):
                     return False
+        # A container the map hands on without conflict resolution is shared by all lanes: the loop order kept lanes
+        # of different iterations apart, the interchange runs them at once. Every access to it must stay in its lane,
+        # by a map parameter, or two lanes may meet on one element (a scatter ``y[idx[i]]`` injective per color only).
+        exported = OrderedSet(e.data.data for e in body.out_edges(map_exit) if e.data.data and e.data.wcr is None)
+        if symbolic.simplify(map_entry.map.range.num_elements()) != 1 and any(
+            access[0] in exported and not pins_lane(access[1], mparams) for access in map_accesses(body, map_entry)
+        ):
+            return False
 
         return True
 

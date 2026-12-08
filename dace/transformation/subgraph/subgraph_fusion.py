@@ -421,11 +421,16 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                             for e in graph.in_edges(n)
                             for l in graph.memlet_tree(e).leaves()
                         ]
-                        # All-pairs check. If memlets are equal then there are no races.
-                        # If they are not, and we cannot know whether they intersect or they do, we do not match.
+                        # All-pairs check. Equal memlets that name every map parameter touch one element per
+                        # iteration: no race. A subset free of a parameter (a whole array propagated out of a nested
+                        # SDFG) is shared by all iterations, so a read and a write of it race once fused.
+                        # If they are not equal, and we cannot know whether they intersect or they do, we do not match.
+                        params = {str(p) for p in map_entries[0].map.params}
                         for ea in in_leaves:
                             for eb in out_leaves:
-                                if ea.data.src_subset == eb.data.dst_subset:  # Equal - no data race
+                                if ea.data.src_subset == eb.data.dst_subset and params <= {
+                                    str(s) for s in ea.data.src_subset.free_symbols
+                                }:
                                     continue
                                 return False  # Otherwise - potential data race
 

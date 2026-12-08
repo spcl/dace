@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from dace import SDFG, data, properties, symbolic
+from dace.config import Config, set_temporary
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import ControlFlowRegion, SDFGState
@@ -21,6 +22,7 @@ from dace.transformation.dataflow.mapreduce import MapReduceFusion, MapWCRFusion
 from dace.transformation.dataflow.perf_loop_nesting import PerfLoopNesting
 from dace.transformation.dataflow.redundant_array import RedundantArray, RedundantMapReadCopy
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
+from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.move_map_invariant_if_up import MoveMapInvariantIfUp
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
@@ -45,6 +47,7 @@ from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import
     HoistAssignmentsToLoopBodyHead,
 )
 from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseNoOpCast
+from dace.transformation.passes.canonicalize.conjugate_symmetric_fft import ConjugateSymmetricFFT
 from dace.transformation.passes.canonicalize.constant_store_to_logical_reduction import ConstantStoreToLogicalReduction
 from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
 from dace.transformation.passes.canonicalize.dead_overwritten_writes import DeadOverwrittenWrites
@@ -83,6 +86,7 @@ from dace.transformation.passes.canonicalize.induction_variable_substitution imp
 )
 from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
 from dace.transformation.passes.canonicalize.join_index_sets import JoinIndexSets
+from dace.transformation.passes.canonicalize.level_scheduled_loops import LevelScheduledLoops
 from dace.transformation.passes.canonicalize.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.lift_counter_scan import LiftCounterScan
 from dace.transformation.passes.canonicalize.lift_inv import LiftInv
@@ -102,6 +106,7 @@ from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeD
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
+from dace.transformation.passes.canonicalize.narrow_index_arrays import NarrowIndexArrays
 from dace.transformation.passes.canonicalize.nest_to_contraction import NestToContraction
 from dace.transformation.passes.canonicalize.normalize_floor_division import NormalizeFloorDivision
 from dace.transformation.passes.canonicalize.normalize_loop_and_map_origin import NormalizeLoopAndMapOrigin
@@ -123,6 +128,7 @@ from dace.transformation.passes.canonicalize.segment_confined_loops import Segme
 from dace.transformation.passes.canonicalize.select_branch_maps import SelectBranchMaps
 from dace.transformation.passes.canonicalize.select_same_element_stores import SelectSameElementStores
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
+from dace.transformation.passes.canonicalize.sign_premises import SignPremises
 from dace.transformation.passes.canonicalize.sink_last_only_scan_store import SinkLastOnlyScanStore
 from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFlatIterators
 from dace.transformation.passes.canonicalize.split_loop_local_transients import SplitLoopLocalTransients
@@ -130,12 +136,15 @@ from dace.transformation.passes.canonicalize.split_read_points import SplitReadP
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
+from dace.transformation.passes.canonicalize.symmetric_pair_fold import FoldSymmetricPairs
 from dace.transformation.passes.canonicalize.truncate_interstate_divisions import TruncateInterstateIntegerDivisions
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops, UntileMaps
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
+from dace.transformation.passes.canonicalize.zero_tail_loop_bound import ZeroTailLoopBound
 from dace.transformation.passes.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
 from dace.transformation.passes.constant_propagation import ConstantPropagation
+from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 from dace.transformation.passes.dead_fill_elimination import DeadFillElimination
 from dace.transformation.passes.dead_row_elimination import DeadRowElimination
@@ -162,7 +171,14 @@ from dace.transformation.passes.minimize_stride_permutation import MinimizeStrid
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
+from dace.transformation.passes.parallelization.contracts.disjoint_segments import (
+    GuardDisjointFootprints,
+    GuardDisjointSegments,
+)
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
+from dace.transformation.passes.parallelization.contracts.injective_columns import InjectiveColumnScatters
+from dace.transformation.passes.parallelization.contracts.keyed_scatter import KeyedScatterSchedule
+from dace.transformation.passes.parallelization.contracts.symmetric_gather import SymmetricScatterToGather
 from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
 from dace.transformation.passes.parallelization.parallelize import Parallelize
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
@@ -612,6 +628,13 @@ class SimplifyAsParsed(ppl.Pass):
         return any(changed) or None
 
 
+def matching_condition_fusion() -> ConditionFusion:
+    """ConditionFusion of consecutive conditionals on one predicate only, no cartesian product of branches."""
+    fusion = ConditionFusion()
+    fusion.matching_only = True
+    return fusion
+
+
 def rail(label: str = CLEANUP) -> Stages:
     """The between-phase cleanup: flatten single-state bodies (an un-inlined body reports whole-array memlets),
     then the structural cleanup."""
@@ -701,8 +724,12 @@ def ingest(target: str) -> Stages:
         (INGEST, LiftBreakToFindFirst(chunk=FIND_FIRST_CHUNK[target])),
         # While the counter is still a symbol the frontend bumps on an edge: later it becomes a scalar in the dataflow
         (INGEST, LiftCounterScan()),
+        # A weight that ends in zeros makes the loop iterations from its first zero on no-ops: the loop stops there
+        (INGEST, ZeroTailLoopBound(check=Config.get_bool("optimizer", "canonicalization", "guards"))),
     ]
-    return s + [(INGEST, StructuralCleanup())]
+    s += [(INGEST, StructuralCleanup()), (INGEST, ConjugateSymmetricFFT())]
+    # While each pair sum is still its source nest: one read through a symmetric table folds onto j >= i
+    return s + [(INGEST, FoldSymmetricPairs())]
 
 
 def normalize_statements(
@@ -878,10 +905,18 @@ def derive_parallelism(
     target: str,
     validate: bool = False,
     wavefront: bool = True,
+    lift: bool = True,
 ) -> Stages:
     """LoopToMap, rescue the loops it refused, LoopToMap again, guarded and reduction loops, wavefront skew."""
     label = DERIVE_PARALLELISM
-    s: Stages = [(label, SymbolSSA())]
+    s: Stages = []
+    # On a CPU a scatter through a symmetric neighbour table becomes its gather before any loop is judged (declared,
+    # or versioned on a hoisted check when guards are on). A GPU keeps the scatter: its atomics on mostly distinct
+    # elements cost less than the gather's indirect loads (icon_scatter L on GH200: gather 0.77x).
+    if target == "cpu":
+        scatter_guards = Config.get_bool("optimizer", "canonicalization", "guards")
+        s += [(label, SymmetricScatterToGather(guards=scatter_guards, assume=assume_parallel_guards))]
+    s += [(label, SymbolSSA())]
     # SSA leaves one definition per name, which is when propagation can substitute it (``j = j_0 + 1`` into ``b[j]``)
     s += [(label, PropagateSymbols())]
     # SSA leaves single definitions, which the hoist moves to the start before the loops are judged
@@ -943,7 +978,37 @@ def derive_parallelism(
     # statement rounds never saw inside a nest: as symbols, the dependence tests below read them as the table lookups
     # they are
     s += [(label, PromoteNestedScalars()), (label, PropagateAndPrune())]
-    s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards))]
+    # The guard ablation (config ``guards`` off) drops the three passes that version a loop behind an entry guard
+    guards = Config.get_bool("optimizer", "canonicalization", "guards")
+    # A scatter through per-column injective index tables: the short corner loop goes outside, each corner's element
+    # loop maps without atomics (declared ``COLUMN_INJECTIVE``, or behind a check that the columns increase)
+    s += [(label, InjectiveColumnScatters(guards=guards))]
+    if guards:
+        s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards, lift_reductions=lift))]
+        # A loop that updates one segment of a container per iteration, on a check that the segments are disjoint
+        s += [(label, GuardDisjointSegments())]
+    # Declared sorted or colored keys schedule an accumulating scatter without atomics, checked when guards are on
+    s += [(label, KeyedScatterSchedule(check=guards and not assume_parallel_guards))]
+    # On the CPU before the accumulators become reductions: a scatter update (``A[idx[i]] += v``) is versioned on the
+    # check that its slots are distinct (a plain map), its fallback still the loop the reduction passes below lift. On
+    # the GPU after them, as before update versioning: an update (an operator chain too) is the reduction, atomics with
+    # no entry check, and only what stays a loop is guarded.
+    guarded_scatters: Stages = []
+    if scatter_to_guarded_maps and guards:
+        guarded_scatters = [
+            (label, SymbolPropagation()),
+            (
+                label,
+                ScatterToGuardedMaps(
+                    emit_unparallelized_else_branch=True,
+                    assume_no_conflicts=assume_parallel_guards,
+                    check_key_rows=target == "cpu",
+                    version_updates=target == "cpu",
+                ),
+            ),
+        ]
+    if target == "cpu":
+        s += guarded_scatters
     # Accumulators become reduction loops, then derive again.
     s += [
         (label, PromoteNestedScalars()),
@@ -972,17 +1037,17 @@ def derive_parallelism(
             ),
         )
     ]
-    if scatter_to_guarded_maps:
-        s += [(label, SymbolPropagation())]
-        s += [
-            (
-                label,
-                ScatterToGuardedMaps(emit_unparallelized_else_branch=True, assume_no_conflicts=assume_parallel_guards),
-            )
-        ]
+    if target != "cpu":
+        s += guarded_scatters
     # The third guarded derivation: a loop over the segments of a pointer array is lifted behind the entry guard that
     # checks the data facts its segment confinement rests on (nfa_frontier's components).
-    s += [(label, _ThenIfChanged([(SegmentConfinedLoops(), True)], symbol_phase()))]
+    if guards:
+        # A nest that reads one part of a container and writes another, on an O(1) check that the parts are apart
+        s += [(label, GuardDisjointFootprints())]
+        s += [(label, _ThenIfChanged([(SegmentConfinedLoops(), True)], symbol_phase()))]
+    # A level-scheduled row loop (sparse triangular solve) lifts on a declared level schedule, else behind the entry
+    # guard that checks it (the pass reads config ``guards`` itself).
+    s += [(label, _ThenIfChanged([(LevelScheduledLoops(), True)], symbol_phase()))]
     # Wavefront: map what now maps, then skew the nests left sequential on a carried dependence.
     s += [(label, RevertNonReductionWCR()), *_inline_single_state(label)]
     # The accumulator steps leave the increment's tasklet a plain copy
@@ -1082,6 +1147,9 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     label = RECOMPOSE
     # The maps' propagated memlets show always-executed accesses the frontend form hides, and fusion proves with them
     s: Stages = [(label, DeclareInBoundsExtents())]
+    if target == "cpu":
+        # Normalization has exposed the last-only scans; fusion has not yet hidden their isolated producers.
+        s += [(label, SinkLastOnlyScanStore()), (label, RecomputeElementwiseReads())]
     # Before fusion: the WCR map it leaves fuses with the matrix's producer
     s += [(label, FuseElementwiseIntoGemv())]
     # Before fusion: the scatter by label replaces the one-hot matrix product, so fusion sees the matrix unread
@@ -1122,6 +1190,9 @@ def finish() -> Stages:
     # A guard fusion left alone in a map body that reads no map parameter goes above the map, one clean map per branch
     # (owner ruling 12-02, r4); after fusion, so moving ifs into maps still joins them with their producers first
     s += [(HOIST_GUARDS, MoveMapInvariantIfUp()), *rail(HOIST_GUARDS)]
+    # A hoisted guard joins the conditional before it on the same predicate: a scatter's checked map lands in the
+    # branch with its producers, so a fallback branch's write only the checked map reads is dead there
+    s += [(HOIST_GUARDS, PatternMatchAndApplyRepeated([matching_condition_fusion()]))]
     s += [
         (FINISH, OptionalArrayInference()),
         (FINISH, ConvertLengthOneArraysToScalars(single_element=True)),
@@ -1200,6 +1271,7 @@ def build_stages(
         target,
         validate,
         wavefront,
+        lift=lift,
     )
     s += recompose(lift, lift_copy, target)
     s += finish()
@@ -1641,25 +1713,30 @@ def canonicalize_under_authority(
     wavefront: bool = True,
 ) -> SDFG:
     """The body of :func:`canonicalize`, run with the SDFG's symbol dtypes already in scope."""
-    CanonicalizationPipeline(
-        validate=validate,
-        validate_all=validate_all,
-        unroll_limit=unroll_limit,
-        peel_limit=peel_limit,
-        target=target,
-        interchange_carry_with_map=interchange_carry_with_map,
-        scatter_to_guarded_maps=scatter_to_guarded_maps,
-        normalize_loop_and_map_origin=normalize_loop_and_map_origin,
-        assume_parallel_guards=assume_parallel_guards,
-        perfect_loop_nesting=perfect_loop_nesting,
-        specialize_constants=specialize_constants,
-        lift=lift,
-        lift_copy=lift_copy,
-        semantic_lifting=semantic_lifting,
-        dump_dir=dump_dir,
-        stages=stages,
-        wavefront=wavefront,
-    ).apply_pass(sdfg, {})
+    with set_temporary("optimizer", "canonicalization", "private_large_fills", value=target == "cpu"):
+        CanonicalizationPipeline(
+            validate=validate,
+            validate_all=validate_all,
+            unroll_limit=unroll_limit,
+            peel_limit=peel_limit,
+            target=target,
+            interchange_carry_with_map=interchange_carry_with_map,
+            scatter_to_guarded_maps=scatter_to_guarded_maps,
+            normalize_loop_and_map_origin=normalize_loop_and_map_origin,
+            assume_parallel_guards=assume_parallel_guards,
+            perfect_loop_nesting=perfect_loop_nesting,
+            specialize_constants=specialize_constants,
+            lift=lift,
+            lift_copy=lift_copy,
+            semantic_lifting=semantic_lifting,
+            dump_dir=dump_dir,
+            stages=stages,
+            wavefront=wavefront,
+        ).apply_pass(sdfg, {})
+    # Premise rewrites of the final form: sign tests and clips a sign premise decides, and int32 copies of index
+    # arrays a range premise bounds; last, as a copy hides the original's facts from the passes before.
+    SignPremises().apply_pass(sdfg, {})
+    NarrowIndexArrays().apply_pass(sdfg, {})
     # The guard stage runs last, so nothing cleans up after it: on kernels whose old entry was
     # empty it leaves a redundant empty state between guard and body, which a second canonicalize
     # then removes -- a difference that is only in run 1.

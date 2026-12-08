@@ -3,6 +3,8 @@
 
 * An ``if/else`` whose arms bind a symbol a later block reads is kept (triangle_count): split into ``if c`` then
   ``if not c``, each binding sits under its own conditional, so the reader sees the symbol as possibly undefined.
+* An ``if/elif/else`` whose arms bind such a symbol is kept too (cp2k_grid_integrate's ``span``): one guarded block
+  per arm leaves the symbol possibly undefined just the same.
 * An arm-entry binding that reads a symbol the in-edge assigns is not hoisted onto that edge (spgemm_hash): the
   assignments of one edge are simultaneous, so the hoisted read would race the assignment.
 * An arm binding a symbol that a ``while`` loop header reads is kept (kmp): lifted, the binding would run where the
@@ -17,8 +19,9 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.vectorization.branch_normalization import BranchNormalization
 
 
-def symbol_bound_in_both_arms() -> dace.SDFG:
-    """``if c > 0: n = 3 else: n = 5`` (no data written in either arm), then ``B[0:n] = A[0:n]``, nested."""
+def symbol_bound_in_both_arms(arms: tuple[tuple[str | None, int], ...] = (("c > 0", 3), (None, 5))) -> dace.SDFG:
+    """``if c > 0: n = 3 else: n = 5`` (no data written in either arm; ``arms`` gives the guards and values), then
+    ``B[0:n] = A[0:n]``, nested."""
     inner = dace.SDFG("arms_bind_n")
     inner.add_array("A", [8], dace.float64)
     inner.add_array("B", [8], dace.float64)
@@ -26,7 +29,7 @@ def symbol_bound_in_both_arms() -> dace.SDFG:
     inner.add_symbol("n", dace.int64)
     cb = ConditionalBlock("pick_n", sdfg=inner, parent=inner)
     inner.add_node(cb, is_start_block=True)
-    for cond, value in (("c > 0", 3), (None, 5)):
+    for cond, value in arms:
         arm = ControlFlowRegion(f"arm_{value}", sdfg=inner, parent=cb)
         first = arm.add_state(f"enter_{value}", is_start_block=True)
         arm.add_edge(first, arm.add_state(f"bound_{value}"), dace.InterstateEdge(assignments={"n": str(value)}))
@@ -57,6 +60,19 @@ def test_if_else_binding_a_symbol_read_after_stays_valid():
     sdfg.validate()
     a = np.arange(1, 9, dtype=np.float64)
     for c, n in ((1, 3), (0, 5)):
+        b = np.zeros(8)
+        sdfg(A=a, B=b, c=c)
+        assert np.array_equal(b[:n], a[:n]) and not b[n:].any(), (c, b)
+
+
+def test_if_elif_else_binding_a_symbol_read_after_stays_valid():
+    sdfg = symbol_bound_in_both_arms((("c > 0", 3), ("c < -5", 4), (None, 5)))
+
+    BranchNormalization().apply_pass(sdfg, {})
+
+    sdfg.validate()
+    a = np.arange(1, 9, dtype=np.float64)
+    for c, n in ((1, 3), (-10, 4), (-2, 5)):
         b = np.zeros(8)
         sdfg(A=a, B=b, c=c)
         assert np.array_equal(b[:n], a[:n]) and not b[n:].any(), (c, b)
@@ -133,6 +149,7 @@ def test_arm_binding_read_by_a_while_header_is_kept():
 
 if __name__ == "__main__":
     test_if_else_binding_a_symbol_read_after_stays_valid()
+    test_if_elif_else_binding_a_symbol_read_after_stays_valid()
     test_arm_binding_reading_an_in_edge_symbol_is_not_hoisted()
     test_arm_binding_read_by_a_while_header_is_kept()
     print("ok")

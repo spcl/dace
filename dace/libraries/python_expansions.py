@@ -10,7 +10,7 @@ away, as the einsum expansion squeezes it.
 
 import ast
 import copy as copy_module
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 
 import numpy as np
 
@@ -28,6 +28,7 @@ from dace.libraries.blas.nodes.ger import Ger
 from dace.libraries.fft.nodes.fft import FFT, IFFT, normalize_fft_axes
 from dace.libraries.linalg.nodes.cholesky import Cholesky
 from dace.libraries.linalg.nodes.eigh import Eigh
+from dace.libraries.linalg.nodes.inv import Inv
 from dace.libraries.linalg.nodes.lu import LU, LUSolve
 from dace.libraries.linalg.nodes.solve import Solve
 from dace.libraries.linalg.nodes.tensordot import TensorDot
@@ -63,10 +64,12 @@ REDUCTIONS = {
 class Operands:
     """The operands of a library node as the expressions its Python tasklet reads and writes."""
 
-    __slots__ = ("node", "state", "sdfg", "inputs", "outputs", "xp", "reads")
+    __slots__ = ("node", "state", "sdfg", "pairs", "inputs", "outputs", "xp", "reads")
 
-    def __init__(self, node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG):
+    def __init__(self, node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG, pairs: Collection[str] = ()):
         self.node, self.state, self.sdfg = node, state, sdfg
+        #: The containers that hold float pairs of complex numbers (``ComplexToRealPairs``): their connectors are arrays
+        self.pairs = pairs
         #: The outputs whose value before the node runs the tasklet reads (:meth:`current`)
         self.reads: list[str] = []
         self.inputs = {e.dst_conn: e for e in state.in_edges(node) if not e.data.is_empty()}
@@ -108,7 +111,8 @@ class Operands:
 
     def single(self, conn: str) -> bool:
         """Whether the output ``conn`` is one element, which the tasklet assigns rather than copies into."""
-        return self.outputs[conn].data.subset.num_elements() == 1
+        edge = self.outputs[conn]
+        return edge.data.subset.num_elements() == 1 and edge.data.data not in self.pairs
 
     def current(self, conn: str) -> str:
         """The value the output ``conn`` holds before the node runs, read through an input connector of its own."""
@@ -122,6 +126,18 @@ class Operands:
         return f'{self.xp}.copyto({self.squeezed(conn, self.outputs[conn])}, {value}, casting="unsafe")'
 
 
+def pair_views(node: nodes.LibraryNode, state: SDFGState, names: Collection[str]) -> str:
+    """The statements that view each connector of ``node`` on a container of ``names``, which ``ComplexToRealPairs``
+    turns into float pairs ``(.., 2)``, as the complex array the node's code takes."""
+    sdfg = state.sdfg
+    edges = [(e.dst_conn, e) for e in state.in_edges(node)] + [(e.src_conn, e) for e in state.out_edges(node)]
+    return "".join(
+        f"{conn} = {conn}.view(np.{sdfg.arrays[e.data.data].dtype.as_numpy_dtype().name})[..., 0]\n"
+        for conn, e in edges
+        if conn is not None and e.data.data in names
+    )
+
+
 def register(
     node_type: type,
     body: Callable[[Operands], str],
@@ -130,10 +146,10 @@ def register(
 ) -> None:
     """Register ``body``, the code of the tasklet a node of ``node_type`` expands to, as its ``implementation``."""
 
-    def expansion(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG) -> nodes.Tasklet:
-        operands = operands_type(node, state, sdfg)
+    def expansion(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG, pairs: Collection[str] = ()) -> nodes.Tasklet:
+        operands = operands_type(node, state, sdfg, pairs)
         # The body may refuse the node, so the graph changes only after it returns
-        code = body(operands)
+        code = pair_views(node, state, pairs) + body(operands)
         # A tasklet cannot read and write one connector name, so the read edge of an in-out connector is renamed in
         # place before the edges move over to the tasklet; ``operands`` keeps it under the node's connector name
         for edge in state.in_edges(node):
@@ -250,6 +266,10 @@ def lu(o: Operands) -> str:
 def lu_solve(o: Operands) -> str:
     module = "cupyx.scipy.linalg" if o.xp == "cupy" else "scipy.linalg"
     return o.store("_x", f"{module}.lu_solve(({o['_lu']}, {o['_piv']}), {o['_b']}, trans={o.node.trans})")
+
+
+def inv(o: Operands) -> str:
+    return o.store("_aout", f"{o.xp}.linalg.inv({o['_ain']})")
 
 
 def solve(o: Operands) -> str:
@@ -525,6 +545,7 @@ for node_type, body in (
     (Einsum, einsum),
     (Cholesky, cholesky),
     (Eigh, eigh),
+    (Inv, inv),
     (Solve, solve),
     (TriangularSolve, triangular_solve),
     (LU, lu),

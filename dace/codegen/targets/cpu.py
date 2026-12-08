@@ -3896,6 +3896,25 @@ class CPUCodeGen(TargetCodeGenerator):
             )
         return lines
 
+    def bind_reference_reductions(self, sdfg: SDFG, reductions: list[tuple]) -> tuple[list[tuple], str]:
+        """``reductions`` of a worksharing loop under a team, each argument scalar of ``sdfg`` (which the outlined body
+        binds by reference) reduced as the one element of a local pointer bound to it; returns them and the pointer
+        declarations, which precede the map's pragma."""
+        out, lines = [], ""
+        for op_str, target, name, declare in reductions:
+            desc = sdfg.arrays[name]
+            if "[" in target or not isinstance(desc, data.Scalar) or desc.transient:
+                out.append((op_str, target, name, declare))
+                continue
+            alias = f"__rr_{sdfg.cfg_id}_{name}"
+            lines += f"{desc.dtype.ctype}* {alias} = &{target};\n"
+            self._frame.reduction_aliases[(sdfg.cfg_id, name)] = alias
+            self._dispatcher.defined_vars.add(
+                alias, DefinedType.Pointer, dtypes.pointer(desc.dtype).ctype, allow_shadowing=True
+            )
+            out.append((op_str, f"{alias}[0:1]", name, declare))
+        return out, lines
+
     def one_element_reductions(
         self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry, reductions: list[tuple]
     ) -> tuple[list[tuple], list[tuple]]:
@@ -4100,8 +4119,7 @@ class CPUCodeGen(TargetCodeGenerator):
         self, sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, index: str, counter: str | None = None
     ) -> list[str]:
         """Declarations of the parameters of ``node`` at the linear iteration ``index`` of its range, the last
-        parameter running fastest. With ``counter``, the positions are the counters
-        :meth:`range_private_odometer` steps, which the loop advances first."""
+        parameter running fastest. With ``counter``, the positions are the counters ``{counter}{d}``."""
         lines, stride = [], ""
         sizes = node.map.range.size(for_codegen=True)
         for d, (var, (begin, end, step), size, ctype) in reversed(
@@ -4117,8 +4135,6 @@ class CPUCodeGen(TargetCodeGenerator):
                 position = f"(({index}{stride}) % ({cpp.sym2cpp(size)}))"
             lines.append(f"const {ctype} {var} = {cpp.sym2cpp(begin)} + {cpp.sym2cpp(step)} * {position};")
             stride += f" / ({cpp.sym2cpp(size)})"
-        if counter is not None:
-            lines.append(self.range_private_odometer(node, counter)[1])
         return lines[::-1]
 
     @staticmethod
@@ -4200,6 +4216,7 @@ class CPUCodeGen(TargetCodeGenerator):
             for names in groups.values()
         ]
         atomic_groups = [str(all(plan["flags"][n] is not None for n in names)).lower() for names in groups.values()]
+        row_counts = [cpp.sym2cpp(sdfg.arrays[names[0]].shape[0]) for names in groups.values()]
         g = len(groups)
         # An order an enclosing loop leaves invariant lives in the state struct; its pre-pass reruns once a state
         # ahead of that loop sets the stale flag, or for a different team
@@ -4223,6 +4240,7 @@ class CPUCodeGen(TargetCodeGenerator):
         lines += [
             f"const int64_t {prefix}_rb[{g}] = {{{', '.join(f'(int64_t)({b})' for b in row_bytes)}}};",
             f"const bool {prefix}_at[{g}] = {{{', '.join(atomic_groups)}}};",
+            f"const int64_t {prefix}_rows[{g}] = {{{', '.join(f'(int64_t)({r})' for r in row_counts)}}};",
             f"#pragma omp parallel num_threads({prefix}_nt)" + ("" if condition is None else f" if({condition})"),
             "{",
             f"const int {prefix}_t = omp_get_thread_num();",
@@ -4256,8 +4274,12 @@ class CPUCodeGen(TargetCodeGenerator):
             for site in sites:
                 types = self._range_private_locals(site, {})
                 visit += ["{", *self._range_private_site(sdfg, site, types, row), "}"]
-        first, last = f"{order}.first({prefix}_t, {prefix}_T)", f"{order}.first({prefix}_t + 1, {prefix}_T)"
+        # The chunk bounds are locals: a call in the loop condition is reloaded and divided again every iteration,
+        # since the accumulator's stores may alias the order's members
+        first, last = f"{prefix}_first", f"{prefix}_last"
         lines += [
+            f"const int64_t {first} = {order}.first({prefix}_t, {prefix}_T);",
+            f"const int64_t {last} = {order}.first({prefix}_t + 1, {prefix}_T);",
             # A sample of the chunk first: where it already spans too many rows for private copies to pay, every
             # thread updates the shared rows atomically, and neither the pre-pass nor an order is needed
             f"int64_t {prefix}_slo[{g}], {prefix}_shi[{g}], {prefix}_sn[{g}];",
@@ -4273,7 +4295,7 @@ class CPUCodeGen(TargetCodeGenerator):
             f"{prefix}_n[{prefix}_g]; }}",
             "}",
             f"if (!{order}.sampled_atomic({prefix}_t, {prefix}_T, {prefix}_slo, {prefix}_shi, {prefix}_sn, "
-            f"{prefix}_step, {prefix}_at)) {{",
+            f"{prefix}_step, {prefix}_at, {prefix}_rows)) {{",
             f"for (int64_t {prefix}_k = {first}; {prefix}_k < {last}; ++{prefix}_k) {{",
             *visit,
             f"{order}.note({prefix}_t, {prefix}_k, {prefix}_lo, {prefix}_hi, {prefix}_n);",
@@ -4304,13 +4326,38 @@ class CPUCodeGen(TargetCodeGenerator):
         if plan["standalone"]:
             return self.standalone_range_private_loop(sdfg, state, node, plan)
         p = plan["prefix"]
-        lines = [
-            f"for (int64_t {p}_k = {p}_order.first({p}_t, {p}_T); {p}_k < {p}_order.first({p}_t + 1, {p}_T); "
-            f"++{p}_k) {{",
-            f"const int64_t {p}_i = {p}_order[{p}_k];",
-            *self.range_private_params(sdfg, state, node, f"{p}_i"),
+        # Bounds hoisted as in the pre-pass: the arranged chunk, read once
+        bounds = [
+            f"const int64_t {p}_first = {p}_order.first({p}_t, {p}_T);",
+            f"const int64_t {p}_last = {p}_order.first({p}_t + 1, {p}_T);",
         ]
-        return "\n".join(lines + ["{"] * (len(node.map.params) - 1))
+        if len(node.map.params) == 1:
+            lines = [
+                *bounds,
+                f"for (int64_t {p}_k = {p}_first; {p}_k < {p}_last; ++{p}_k) {{",
+                f"const int64_t {p}_i = {p}_order[{p}_k];",
+            ]
+            return "\n".join(lines + self.range_private_params(sdfg, state, node, f"{p}_i"))
+        # A run of consecutive iterations along the last parameter (the rest of its row in index order, one
+        # iteration in a sorted order) is an inner loop: one division per run, not two per pixel of a histogram
+        sizes = [cpp.sym2cpp(size) for size in node.map.range.size(for_codegen=True)]
+        final, outer, stride = len(sizes) - 1, [], f" / ({sizes[-1]})"
+        for d in reversed(range(final)):
+            position = f"{p}_i{stride}" if d == 0 else f"({p}_i{stride}) % ({sizes[d]})"
+            outer.append(f"const int64_t {p}_c{d} = {position};")
+            stride += f" / ({sizes[d]})"
+        lines = [
+            *bounds,
+            f"const bool {p}_runs = {p}_order.identity();",
+            f"for (int64_t {p}_k = {p}_first, {p}_run = 1; {p}_k < {p}_last; {p}_k += {p}_run) {{",
+            f"const int64_t {p}_i = {p}_order[{p}_k];",
+            *outer[::-1],
+            f"const int64_t {p}_r = {p}_i % ({sizes[final]});",
+            f"{p}_run = {p}_runs ? std::min<int64_t>({p}_last - {p}_k, ({sizes[final]}) - {p}_r) : 1;",
+            f"for (int64_t {p}_c{final} = {p}_r; {p}_c{final} < {p}_r + {p}_run; ++{p}_c{final}) {{",
+            *self.range_private_params(sdfg, state, node, f"{p}_i", f"{p}_c"),
+        ]
+        return "\n".join(lines + ["{"] * (len(node.map.params) - 2))
 
     def _close_range_private(
         self, plan: dict, result: CodeIOStream, cfg: ControlFlowRegion, state_id: int, node: nodes.MapExit
@@ -4359,7 +4406,10 @@ class CPUCodeGen(TargetCodeGenerator):
     ) -> list[str]:
         """The body of the index pre-pass over iteration ``{p}_j``: the map's parameters at that iteration, then
         every write site's index computation folding its row into ``{p}_lo``, ``{p}_hi`` and ``{p}_cnt``."""
-        lines = self.range_private_params(sdfg, state, node, f"{p}_j", f"{p}_d")
+        lines = [
+            self.range_private_odometer(node, f"{p}_d")[1],
+            *self.range_private_params(sdfg, state, node, f"{p}_j", f"{p}_d"),
+        ]
         for i, sites in enumerate(groups):
             lo, hi, count = f"{p}_lo[{i}]", f"{p}_hi[{i}]", f"{p}_cnt[{i}]"
             row = (
@@ -4595,6 +4645,7 @@ class CPUCodeGen(TargetCodeGenerator):
         lines = [
             *self.range_private_odometer(node, f"{p}_c", f"{p}_first", f"{p}_last")[0],
             f"for (int64_t {p}_k = {p}_first; {p}_k < {p}_last; ++{p}_k) {{",
+            self.range_private_odometer(node, f"{p}_c")[1],
             *self.range_private_params(sdfg, state, node, f"{p}_k", f"{p}_c"),
         ]
         return "\n".join(lines + ["{"] * (len(node.map.params) - 1))
@@ -4842,16 +4893,14 @@ class CPUCodeGen(TargetCodeGenerator):
             if omp_reductions and not range_private and not in_persistent:
                 omp_reductions, held_reductions = self.one_element_reductions(sdfg, state_dfg, node, omp_reductions)
             # Under a team the clause takes only a variable the compiler sees shared: a scalar an outlined body binds
-            # by reference (``double& x``) clang refuses ("reduction variable must be shared"), so it stays atomic
+            # by reference (``double& x``) clang refuses ("reduction variable must be shared"), so the clause reduces
+            # it through a local pointer as its one element (``p[0:1]``), whose base may be private
+            references = ""
             if in_persistent and sdfg.parent_nsdfg_node is not None:
-                omp_reductions = [
-                    r
-                    for r in omp_reductions
-                    if "[" in r[1] or not isinstance(sdfg.arrays[r[2]], data.Scalar) or sdfg.arrays[r[2]].transient
-                ]
+                omp_reductions, references = self.bind_reference_reductions(sdfg, omp_reductions)
             if omp_reductions:
                 declares = []
-                aliases = (
+                aliases = references + (
                     "" if range_private else self._bind_reduction_aliases(sdfg, [d for _o, _c, d, _x in omp_reductions])
                 )
                 for op_str, clause_target, _dname, declare in omp_reductions:

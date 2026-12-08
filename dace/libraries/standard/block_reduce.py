@@ -20,8 +20,10 @@ from dace import SDFG, data, dtypes, library, nodes, subsets, symbolic
 from dace.codegen.common import sym2cpp
 from dace.libraries.standard.helper import auto_dispatch, connector_array, implementation_by_schedule
 from dace.memlet import Memlet
+from dace.sdfg.narrowing import as_basic
 from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.replace import replace_dict
+from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.sdfg.utils import get_last_view_node, has_literal_capacity
 from dace.transformation.helpers import get_internal_scopes, get_parent_map_and_loop_scopes, scope_tree_recursive
@@ -47,13 +49,20 @@ FOLDS = {
 }
 
 
-def block_redop(redtype: dtypes.ReductionType, ctype: str) -> str:
+#: The NaN-propagating max / min folds (``b if (b != b or b > a) else a``): a NaN anywhere in the run is the result.
+NAN_PROPAGATING_FOLDS = {
+    dtypes.ReductionType.Min: "(({b} != {b}) || ({b} < {a}) ? {b} : {a})",
+    dtypes.ReductionType.Max: "(({b} != {b}) || ({a} < {b}) ? {b} : {a})",
+}
+
+
+def block_redop(redtype: dtypes.ReductionType, ctype: str, folds: dict[dtypes.ReductionType, str] = FOLDS) -> str:
     """A CUB-compatible binary functor EXPRESSION folding ``redtype`` at ``ctype``.
 
     A lambda rather than ``dace::_wcr_fixed``: it needs no runtime header, so the same text builds against the
     DaCe runtime and in a standalone CPF unit. A reduction without a fold here keeps the runtime functor.
     """
-    fold = FOLDS.get(redtype)
+    fold = folds.get(redtype)
     if fold is None:
         return f"dace::_wcr_fixed<dace::ReductionType::{redtype.name}, {ctype}>()"
     return (
@@ -150,8 +159,9 @@ def add_block_lane_map(state, label: str, lanes: int = BLOCK_COLLECTIVE_THREADS)
 #: by the problem's feature width, so a thread block is the right amount of machine to point at it.
 #: Every BLAS node has one too (:mod:`dace.libraries.blas.block`), so a map around one product per iteration
 #: (doitgen) is a kernel rather than a host loop; the price is a device-scale product left in a map, which one
-#: block runs slowly (measured ~5e9 FLOP for one in-kernel BatchedMatMul). A node with none belongs in a
-#: device-wide call issued from the host.
+#: block runs slowly (measured ~5e9 FLOP for one in-kernel BatchedMatMul), so a product wider than its map stays a
+#: host call (:func:`~dace.transformation.passes.offloading.taskloop.result_wider_than_its_maps`). A node with none
+#: belongs in a device-wide call issued from the host.
 #:
 #: Deliberately capability-based rather than a list of class names: giving a node a block expansion
 #: is what opts it in, in ONE place, and no size is read. Extents here are symbolic
@@ -183,15 +193,26 @@ def along_small_axes(subset: subsets.Subset, desc: data.Data, facts: symbolic.Fa
     return bool(spans) and all(symbolic.is_small(extent, facts) for extent in spans)
 
 
+def per_iteration_names(state: SDFGState) -> set[str]:
+    """The symbols that nests of ``state``'s SDFG assign inside a map: values the body computes per iteration, each
+    bounded by the data of one iteration (a per-task extent), never by the problem."""
+    names: set[str] = set()
+    sdfg = state.sdfg
+    while sdfg.parent_nsdfg_node is not None:
+        if sdfg.parent.entry_node(sdfg.parent_nsdfg_node) is not None:
+            names |= interstate_bound_names(sdfg)
+        sdfg = sdfg.parent_sdfg
+    return names
+
+
 def small_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
     """Whether ``node`` has an in-kernel lowering and every memlet of it moves a subset, or one of a container, whose
-    size names ``SMALL`` symbols only or is a literal, or a subset along ``SMALL`` axes only, and some size names one."""
+    size names ``SMALL`` symbols only, is a literal, or names only symbols the body assigns per iteration
+    (:func:`per_iteration_names`), or a subset along ``SMALL`` axes only, and some size names one."""
     arrays = state.sdfg.arrays
-    owned = any(not e.data.is_empty() and has_literal_capacity(arrays[e.data.data]) for e in state.all_edges(node))
-    # ``specialize`` becomes a node that has such a lowering
-    if not (IN_KERNEL_IMPLEMENTATIONS | ({"specialize"} if owned else set())) & type(node).implementations.keys():
-        return False
     facts = SymbolResolver().facts_at(state)
+    per_iteration = per_iteration_names(state)
+    owned = any(not e.data.is_empty() and has_literal_capacity(arrays[e.data.data]) for e in state.all_edges(node))
     named = False
     for edge in state.all_edges(node):
         if edge.data.is_empty():
@@ -202,9 +223,15 @@ def small_operands(node: nodes.LibraryNode, state: SDFGState) -> bool:
             continue
         sizes = [edge.data.subset.num_elements(), desc.total_size]
         small = [symbolic.is_small(size, facts) for size in sizes] + [along_small_axes(edge.data.subset, desc, facts)]
-        if not any(small) and not symbolic.pystr_to_symbolic(sizes[0]).is_number:
+        names = {str(free) for free in as_basic(sizes[0]).free_symbols}
+        local = bool(names) and names <= per_iteration
+        owned = owned or local
+        if not any(small) and not local and not symbolic.pystr_to_symbolic(sizes[0]).is_number:
             return False
-        named = named or any(small)
+        named = named or local or any(small)
+    # ``specialize`` becomes a node that has such a lowering
+    if not (IN_KERNEL_IMPLEMENTATIONS | ({"specialize"} if owned else set())) & type(node).implementations.keys():
+        return False
     return named
 
 

@@ -20,7 +20,7 @@ from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.memlet_utils import can_memlet_be_turned_into_a_map, memlet_to_map
 from dace.sdfg.narrowing import as_expr
 from dace.sdfg.propagation import propagate_memlet
@@ -42,13 +42,17 @@ from dace.sdfg.utils import require_structured_control_flow
 from dace.symbolic_facts import is_small_extent
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapFission, TrivialMapElimination
-from dace.transformation.helpers import isolate_nested_sdfg, isolate_small_map_axes
+from dace.transformation.helpers import isolate_nested_sdfg, isolate_small_map_axes, nest_sdfg_subgraph
 from dace.transformation.interstate.map_loop_interchange import isolate_map
 from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import sequential_reason
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
+    data_derived,
+    sequential_reason,
+    short_loop,
+)
 from dace.transformation.passes.fold_constant_tables import FoldConstantTables
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
@@ -145,6 +149,16 @@ def in_a_loop(block) -> bool:
     return False
 
 
+def few_trips(loop: LoopRegion, facts: symbolic.Facts) -> bool:
+    """Whether ``loop`` runs few trips: a ``SMALL`` or short literal count (:func:`short_loop`), or a segment both
+    of whose ends are read from data (a CSR row ``indptr[j]:indptr[j + 1]``)."""
+    if short_loop(loop, facts):
+        return True
+    ends = (loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop))
+    names = [{str(s) for s in symbolic.free_symbols_and_functions(end)} for end in ends if end is not None]
+    return len(names) == 2 and all(names) and all(data_derived(loop.sdfg, used) for used in names)
+
+
 #: Storage of a container that lives in the scope that allocates it, a register or a thread block's shared memory.
 SCOPE_LOCAL_STORAGE = (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register)
 
@@ -230,6 +244,8 @@ class OffloadToAccelerator(ppl.Pass):
         if self.fission_kernels_over_maps(sdfg):
             self.cache_scopes(sdfg)
         self.assign_schedules(sdfg)
+        if self.lift_serial_loops_beside_kernels(sdfg):
+            self.cache_scopes(sdfg)
         if self.isolate_host_library_nodes(sdfg):
             self.cache_scopes(sdfg)
         if self.read_launch_ranges_on_host(sdfg):
@@ -1279,6 +1295,73 @@ class OffloadToAccelerator(ppl.Pass):
             walk(state, None, True)
         return kernels
 
+    def lift_serial_loops_beside_kernels(self, sdfg: SDFG) -> bool:
+        """Run a short map-free loop that sits in a loop with kernels as ONE size-1 kernel.
+
+        Left as host code, the loop's arrays are copied at its boundary, and its boundary is inside the outer loop:
+        sparse Cholesky's column loop hands a kernel the ``work`` and ``Lc_data`` arrays, then copies both to the
+        host, runs the scatter loop over a column, and copies both back, once per column. As one kernel the loop
+        reads the arrays where the neighbouring kernels left them and no copy is needed. One GPU thread runs a long
+        loop far slower than the host does, so a long loop stays host code (:meth:`serial_loop_beside_kernels`).
+
+        :returns: whether any loop was wrapped.
+        """
+        lifted = False
+        for loop in list(sdfg.all_control_flow_regions()):
+            if not isinstance(loop, LoopRegion) or loop.sdfg is not sdfg or not self.serial_loop_beside_kernels(loop):
+                continue
+            state = nest_sdfg_subgraph(sdfg, SubgraphView(loop.parent_graph, [loop]))
+            body = OrderedSet(node for node in state.nodes() if isinstance(node, nodes.NestedSDFG))
+            self._wrap_region_in_size1_map(state, body)
+            lifted = True
+        return lifted
+
+    def serial_loop_beside_kernels(self, loop: LoopRegion) -> bool:
+        """Whether ``loop`` holds no map, library node, nested SDFG, view or jump, touches an array, the innermost loop
+        around it holds device work, and it sweeps a slice of an array or every loop of its nest runs few trips
+        (:func:`few_trips`).
+
+        A view stays out: it is bound to its array by a ``views`` edge in the graph around the loop, which the nested
+        SDFG's connector would cut. A loop inside a host loop with no device work is part of that host loop:
+        amg_setup's aggregation scans a row of ``S`` per node, and as a kernel it launched once per node and copied
+        ``agg`` per node.
+        """
+        body = list(loop.all_nodes_recursive())
+        if any(isinstance(node, (nodes.MapEntry, nodes.LibraryNode, nodes.NestedSDFG)) for node, _ in body):
+            return False
+        if any(
+            isinstance(node, nodes.AccessNode) and isinstance(loop.sdfg.arrays[node.data], data.View)
+            for node, _ in body
+        ):
+            return False
+        if any(isinstance(block, (BreakBlock, ContinueBlock, ReturnBlock)) for block in loop.all_control_flow_blocks()):
+            return False
+        if not any(isinstance(node, nodes.AccessNode) and is_array(node.data, loop.sdfg) for node, _ in body):
+            return False
+        outer = loop.parent_graph
+        while not isinstance(outer, (LoopRegion, SDFG)):
+            outer = outer.parent_graph
+        if not isinstance(outer, LoopRegion) or not any(
+            self.is_device_work(node) for node, parent in outer.all_nodes_recursive()
+        ):
+            return False
+        # Cost rule: one thread for a short nest, or for a direct sweep of a slice of an array (more dimensions than
+        # loops), whose copies would move the whole array; any other long nest, and any long gather or scatter
+        # (a subscript read from data), runs on the host
+        levels = [region for region in loop.all_control_flow_regions(recursive=True) if isinstance(region, LoopRegion)]
+        gathers = any(
+            data_derived(loop.sdfg, set(map(str, symbolic.free_symbols_and_functions(value) | symbolic.arrays(value))))
+            for edge in loop.all_interstate_edges()
+            for value in map(symbolic.pystr_to_symbolic, edge.data.assignments.values())
+        )
+        if not gathers and any(
+            isinstance(node, nodes.AccessNode) and len(loop.sdfg.arrays[node.data].shape) > len(levels)
+            for node, parent in body
+        ):
+            return True
+        facts = SymbolResolver().facts_at(loop)
+        return all(few_trips(region, facts) for region in levels)
+
     def fission_kernels_over_maps(self, sdfg: SDFG) -> bool:
         """Split a kernel whose body holds a map beside other work into one kernel per part, each collapsed with the
         map it holds.
@@ -1316,6 +1399,18 @@ class OffloadToAccelerator(ppl.Pass):
                     edge.data.wcr is not None for edge in state.in_edges(state.exit_node(entry))
                 )
                 if linked and self.wide_maps(state, entry, inner) < 2:
+                    continue
+                # A nested part walking a wide map (an expanded Reduce: init state, then the reduction) cannot collapse
+                # and stays a row kernel walking the row on each thread: softmax's max and sum keep one kernel, whose
+                # rows WarpTiling or BlockTileKernels then give to a warp or block
+                nested_maps = [
+                    node
+                    for child in children
+                    if isinstance(child, nodes.NestedSDFG)
+                    for node, parent in child.sdfg.all_nodes_recursive()
+                    if isinstance(node, nodes.MapEntry)
+                ]
+                if linked and self.wide_maps(state, entry, nested_maps) > 0:
                     continue
                 # A transient between parts that a part also names inside its inner map (a scan input filled
                 # element by element through an access node in the fill map): MapFission widens that inner memlet
@@ -3104,9 +3199,13 @@ class OffloadToAccelerator(ppl.Pass):
         pieces: dict[int, OrderedSet[nodes.Node]] = {}
         for node in partition:
             pieces.setdefault(reentries[node], OrderedSet()).add(node)
-        for piece in pieces.values():
+        result: list[OrderedSet[nodes.Node]] = []
+        for key in sorted(pieces):
+            piece = pieces[key]
             self._remove_all_outer_access_nodes_from_group(state, piece)
-        return [pieces[key] for key in sorted(pieces) if pieces[key]]
+            # Dropping an access node a later piece reads can cut a path through it: split what is left again.
+            result += self.convex_pieces(state, piece)
+        return result
 
     def _remove_all_outer_access_nodes_from_group(self, state: SDFGState, group: MutableSet[nodes.Node]):
         def outer(group: MutableSet[nodes.Node]) -> OrderedSet[nodes.Node]:
@@ -3122,8 +3221,22 @@ class OffloadToAccelerator(ppl.Pass):
                     for e in state.in_edges(node)
                 )
             )
+            # Likewise an access node a code node outside reads: the exit would end its path at that node, not at data.
+            read_outside = OrderedSet(
+                node
+                for node in group
+                if isinstance(node, nodes.AccessNode)
+                and any(
+                    e.dst not in group and not isinstance(e.dst, nodes.AccessNode) and not e.data.is_empty()
+                    for e in state.out_edges(node)
+                )
+            )
             outer_nodes = self._get_entry_nodes(state, group) | self._get_exit_nodes(state, group)
-            return OrderedSet(node for node in outer_nodes if isinstance(node, nodes.AccessNode)) | written_outside
+            return (
+                OrderedSet(node for node in outer_nodes if isinstance(node, nodes.AccessNode))
+                | written_outside
+                | read_outside
+            )
 
         nodes_to_remove = outer(group)
         while nodes_to_remove:

@@ -18,6 +18,7 @@ from typing import Any
 
 from dace import SDFG, subsets
 from dace import graphlib as nx
+from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.transformation import explicit_cf_compatible
@@ -61,8 +62,10 @@ class SplitLoopLocalTransients(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         split = 0
-        for sd in sdfg.all_sdfgs_recursive():
-            split += self.split(sd)
+        # Renaming adds same-shaped descriptors, so one facts derivation serves every coverage proof
+        with memoize_facts(sdfg):
+            for sd in sdfg.all_sdfgs_recursive():
+                split += self.split(sd)
         return split or None
 
     def split(self, sdfg: SDFG) -> int:

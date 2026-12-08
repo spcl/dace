@@ -21,7 +21,9 @@ A GPU wants the opposite order. Offloaded as it is, the level map is the kernel,
 walking whole planes sequentially, uncoalesced (velocity_tendencies at preset M: 18 s against 187 ms on the CPU).
 :func:`demote_uncoalesced_level_maps` demotes a level map whose planes' innermost axis is the more contiguous
 one (:func:`plane_is_more_contiguous`), so the offload launches the plane maps, threads along the contiguous axis,
-once per level.
+once per level. A level map whose body is per-level work feeding one plane over every level is no host loop of
+launches but one coalesced kernel over both: the work sinks into the plane and the two maps collapse
+(:class:`~dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads.ContiguousAxisToThreads`).
 """
 
 from collections.abc import Callable
@@ -30,7 +32,7 @@ from typing import NamedTuple
 from dace import SDFG, cpf_lowering, dtypes, symbolic
 from dace.cpf_lowering import LoopClass
 from dace.sdfg import nodes
-from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic_facts import is_small_extent
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_dim_shuffle import MapDimShuffle
@@ -137,19 +139,20 @@ def level_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
     nblks_v]`` and a gather from ``vn[idx, jk, blk]`` over ``[nproma, nlev, nblks_e]`` share no extent to compare.
     An access by the plane axis alone does not move with the level and stays in cache across it; a gather by the
     level alone walks one row of the gathered array when the level runs inside (newdxx_g's ``eigts1[na, :]`` per
-    atom, under planes over every G-vector). Planes whose every axis is a small extent never pay.
+    atom, under planes over every G-vector). Planes whose every axis is a small extent never pay. A plane that
+    reduces into the level's own element (:func:`reduces_into_level_element`) cannot move outside the level loop, so
+    it decides nothing: with no other plane, demoting only runs the levels in order (bellman_ford's
+    ``min`` over ``j`` per ``i``: 33 times slower).
     """
     # Planes over SMALL or short literal axes only are per-level work, not planes to interchange outside: the level
     # map stays the parallel axis (warpx_field_gather's 4x4x4 shape taps under the particle map).
-    if all(
-        symbolic.is_small_extent(symbolic.pystr_to_symbolic(end - begin + 1), owner.facts())
-        for owner, _, entry in planes
-        for begin, end, _ in entry.map.range
-    ):
+    if not any(is_wide(plane) for plane in planes):
         return False
     homed = False
     for owner, state, entry in planes:
         outer = entry.map.params[0]
+        if reduces_into_level_element(state, entry, outer):
+            continue
         for access in access_begins(state.scope_subgraph(entry, include_entry=True, include_exit=True).edges(), owner):
             scores = score_accesses([access], [param, outer])
             level, plane = scores[param][0], scores[outer][0]
@@ -197,16 +200,18 @@ def row_moves_along_level(owner: SDFG, state: SDFGState, entry: nodes.MapEntry, 
 def plane_is_more_contiguous(param: str, planes: list[Plane]) -> bool:
     """Whether the innermost parameter of ``planes`` indexes some access directly, and on every access that indexes an
     array by both it and ``param``, at a provably smaller stride: the thread axis a GPU wants is the plane's, not the
-    level's (:func:`level_is_more_contiguous` with the roles swapped). Every plane's innermost axis must also be wide:
-    a literal or ``SMALL`` extent (a warp-sized tile) leaves the level map the better grid. And every plane must write
-    a plane (:func:`writes_its_plane`): a map reducing into the level's own element is a block reduction, its level map
-    the kernel it belongs to."""
+    level's (:func:`level_is_more_contiguous` with the roles swapped). A plane whose innermost axis is a literal or
+    ``SMALL`` extent (a warp-sized tile) is per-level work and decides nothing; with no wide plane the level map is the
+    better grid. newdxx_g's atom map holds a three-wide plane beside planes over every G-vector: the small plane kept
+    the atom map the kernel, ``nat`` threads each walking every G-vector. And every wide plane must write a plane
+    (:func:`writes_its_plane`): a map reducing into the level's own element is a block reduction, its level map the
+    kernel it belongs to."""
     homed = False
     for owner, state, entry in planes:
         begin, end, _ = entry.map.range[-1]
         extent = symbolic.pystr_to_symbolic(end - begin)
         if not symbolic.issymbolic(extent) or symbolic.is_small(extent, owner.facts()):
-            return False
+            continue
         if not writes_its_plane(state, entry):
             return False
         inner = entry.map.params[-1]
@@ -237,6 +242,18 @@ def writes_its_plane(state: SDFGState, entry: nodes.MapEntry) -> bool:
     )
 
 
+def reduces_into_level_element(state: SDFGState, entry: nodes.MapEntry, param: str) -> bool:
+    """Whether some write leaving the map of ``entry`` provably lands on elements fixed along ``param``: a direct
+    (not dynamic) subset free of it, bellman_ford's ``min`` over ``j`` into ``d[i]``. An indirect scatter
+    (``rhoc[nl[ig]] +=``, a dynamic write over the whole array) moves with its index, so it is not one."""
+    return any(
+        not edge.data.is_empty()
+        and not edge.data.dynamic
+        and param not in {str(s) for s in edge.data.subset.free_symbols}
+        for edge in state.in_edges(state.exit_node(entry))
+    )
+
+
 def spans_every_level(sdfg: SDFG, param: str, plane: Plane) -> bool:
     """Whether ``plane``'s range is the same at every level: free of ``param`` and of any symbol the level's body
     binds itself."""
@@ -256,15 +273,26 @@ def spans_every_level(sdfg: SDFG, param: str, plane: Plane) -> bool:
     return True
 
 
+def is_wide(plane: Plane) -> bool:
+    """Whether some axis of ``plane`` is not a small extent (:func:`~dace.symbolic_facts.is_small_extent`)."""
+    owner, _, entry = plane
+    return not all(
+        symbolic.is_small_extent(symbolic.pystr_to_symbolic(end - begin + 1), owner.facts())
+        for begin, end, _ in entry.map.range
+    )
+
+
 def some_plane_spans_every_level(sdfg: SDFG, param: str, planes: list[Plane]) -> bool:
-    """Whether some plane map's range is the same at every level, so the interchange has an axis to move outside
-    the level loop.
+    """Whether some wide plane map's range is the same at every level, so the interchange has an axis worth moving
+    outside the level loop.
 
     spmm's row map has one plane, over ``indptr[i]:indptr[i + 1]``, bound from data inside the row: there is nothing
     to move out, and demoting it ran the whole product on one thread. newdxx_g's atom map has planes over every
-    G-vector beside one over the atom's own projectors; the G-vector planes move out.
+    G-vector beside one over the atom's own projectors; the G-vector planes move out. cp2k_grid_integrate's task map
+    has planes bound from each task's data beside literal ten-coset tables: none is worth moving out, and demoting
+    it ran the tasks in order, 619 times slower than numba.
     """
-    return any(spans_every_level(sdfg, param, plane) for plane in planes)
+    return any(is_wide(plane) and spans_every_level(sdfg, param, plane) for plane in planes)
 
 
 def inline_into(nested: nodes.NestedSDFG) -> None:
@@ -330,7 +358,22 @@ def demote_uncoalesced_level_maps(sdfg: SDFG) -> int:
     :param sdfg: the SDFG to rewrite.
     :returns: how many maps were demoted.
     """
-    return demote_level_maps(sdfg, plane_is_more_contiguous, GPU_DEMOTED_REASON, relift_planeless=True)
+    return demote_level_maps(
+        sdfg, plane_is_more_contiguous, GPU_DEMOTED_REASON, relift_planeless=True, collapse=collapse_into_plane
+    )
+
+
+def collapse_into_plane(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Sink the per-level work of ``entry``'s map into its one plane and collapse the two into one map, the plane's
+    contiguous axis innermost; whether it did. cross_entropy_loss's ``log_probs[i, :] = shifted[i, :] - log(s[i])``
+    launched one plane kernel per row from the host: the per-row ``log`` kept the level loop out of the plane kernel."""
+    # Avoid import loop
+    from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import ContiguousAxisToThreads
+
+    # A perfect nest stays demoted: the offload moves its level loop into the plane kernel
+    if not any(isinstance(n, nodes.Tasklet) for n in state.scope_children()[entry]):
+        return False
+    return ContiguousAxisToThreads().promote(state, sdfg, entry, MapCollapse(), SymbolResolver())
 
 
 #: Why a map over a small extent runs sequentially on the host, for a CPF reader.
@@ -465,16 +508,21 @@ def rejoin_block_maps(sdfg: SDFG) -> int:
 
 
 def demote_level_maps(
-    sdfg: SDFG, pays: Callable[[str, list[Plane]], bool], reason: str, relift_planeless: bool = False
+    sdfg: SDFG,
+    pays: Callable[[str, list[Plane]], bool],
+    reason: str,
+    relift_planeless: bool = False,
+    collapse: Callable[[SDFG, SDFGState, nodes.MapEntry], bool] | None = None,
 ) -> int:
     """Demote every top-level level map of ``sdfg``'s own states for which ``pays(param, planes)`` holds.
 
     :param relift_planeless: Lift a group the distribution leaves without plane maps back to a map over the levels.
                              On a GPU that group would otherwise run on the host, element by element.
+    :param collapse: Tried on each such map first: a map it collapses with its plane is no longer demoted.
     """
     candidates = []
     for state in sdfg.states():
-        for entry in state.scope_children()[None]:
+        for entry in list(state.scope_children()[None]):
             if not isinstance(entry, nodes.MapEntry):
                 continue
             level = level_planes(sdfg, state, entry)
@@ -484,6 +532,7 @@ def demote_level_maps(
                 and level.planes
                 and pays(param, level.planes)
                 and some_plane_spans_every_level(sdfg, param, level.planes)
+                and not (collapse is not None and collapse(sdfg, state, entry))
             ):
                 nested = [n for n in state.scope_children()[entry] if isinstance(n, nodes.NestedSDFG)]
                 labels = {plane.map.label for _, _, plane in level.planes}

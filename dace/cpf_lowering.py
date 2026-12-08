@@ -965,13 +965,25 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "#else\n"
     "    if (parallel) return 1;\n"
     "#endif\n"
+    "    // Tag + verify a birthday-sized prefix first: a repeating index ends the check there.\n"
+    "    int64_t head = 1024 + static_cast<int64_t>(4.0 * std::sqrt(static_cast<double>(capacity)));\n"
+    "    if (head > n) head = n;\n"
+    "    for (int64_t i = 0; i < head; ++i) {\n"
+    "        const int64_t v = idx[i];\n"
+    "        if (v >= 0 && v < capacity) owner[v] = static_cast<TagT>(i);\n"
+    "    }\n"
+    "    for (int64_t i = 0; i < head; ++i) {\n"
+    "        const int64_t v = idx[i];\n"
+    "        if (v >= 0 && v < capacity && static_cast<int64_t>(owner[v]) != i) return 1;\n"
+    "    }\n"
+    "    if (head == n) return 0;\n"
     "    int64_t c = 0;\n"
-    "    #pragma omp parallel for if (parallel : parallel)\n"
+    "    #pragma omp parallel for if (parallel : parallel && n >= 16384)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
     "        const int64_t v = idx[i];\n"
     "        if (v >= 0 && v < capacity) owner[v] = static_cast<TagT>(i);\n"
     "    }\n"
-    "    #pragma omp parallel for simd if (parallel : parallel) reduction(| : c)\n"
+    "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(| : c)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
     "        const int64_t v = idx[i];\n"
     "        if (v >= 0 && v < capacity) c |= (static_cast<int64_t>(owner[v]) != i) ? 1LL : 0LL;\n"
@@ -989,7 +1001,7 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "    if (parallel) return 1;\n"
     "#endif\n"
     "    int64_t mx = 0;\n"
-    "    #pragma omp parallel for simd if (parallel : parallel) reduction(max : mx)\n"
+    "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(max : mx)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
     "        const int64_t v = idx[i];\n"
     "        mx = v > mx ? v : mx;\n"
@@ -998,6 +1010,40 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "    if (owner == nullptr) return 1;\n"
     "    const int64_t c = detect_collision(idx, n, owner, mx + 1, parallel);\n"
     "    free(owner);\n"
+    "    return c;\n"
+    "}\n"
+    "// The check within each of `rows` consecutive rows: threads take blocks of rows, each with a marker of\n"
+    "// `capacity` slots filled with -1 once and stamped with the row, so no reset between rows. Thread 0\n"
+    "// uses `owner`; a failed allocation reports a collision.\n"
+    "template <typename T, typename TagT>\n"
+    "static inline int64_t detect_collision(const T *idx, int64_t n, int64_t rows, TagT *owner,\n"
+    "                                       int64_t capacity, bool parallel) {\n"
+    "#ifdef _OPENMP\n"
+    "    if (parallel && omp_get_max_threads() == 1) return 1;  // one thread: in order is correct, skip the check\n"
+    "#else\n"
+    "    if (parallel) return 1;\n"
+    "#endif\n"
+    "    const int64_t cols = rows > 0 ? n / rows : 0;\n"
+    "    int64_t c = 0;\n"
+    "    #pragma omp parallel if (parallel : parallel && n >= 16384) reduction(| : c)\n"
+    "    {\n"
+    "        TagT *mark = owner;\n"
+    "#ifdef _OPENMP\n"
+    "        if (omp_get_thread_num() != 0) mark = static_cast<TagT *>(malloc(sizeof(TagT) * capacity));\n"
+    "#endif\n"
+    "        if (mark == nullptr) c = 1;\n"
+    "        else for (int64_t v = 0; v < capacity; ++v) mark[v] = static_cast<TagT>(-1);\n"
+    "        #pragma omp for schedule(static)\n"
+    "        for (int64_t r = 0; r < rows; ++r) {\n"
+    "            for (int64_t i = r * cols; mark != nullptr && i < (r + 1) * cols; ++i) {\n"
+    "                const int64_t v = idx[i];\n"
+    "                if (v < 0 || v >= capacity) continue;\n"
+    "                if (static_cast<int64_t>(mark[v]) == r) c = 1;\n"
+    "                mark[v] = static_cast<TagT>(r);\n"
+    "            }\n"
+    "        }\n"
+    "        if (mark != owner) free(mark);\n"
+    "    }\n"
     "    return c;\n"
     "}",
     "int_ceil": "template <typename T, typename U, typename R = decltype(std::declval<T>() / std::declval<U>())>\n"
@@ -3749,6 +3795,30 @@ COLLISION_SERIAL_EXIT = (
     "    if (parallel) return 1;",
     "#endif",
 )
+
+
+def collision_prefix_probe(tag: str) -> tuple[str, ...]:
+    """Tag + verify a birthday-sized prefix first, as ``dace::detect_collision`` does: a repeating index ends the
+    check there, and a prefix spanning the whole index array is the answer.
+
+    :param tag: the tag array's C spelling.
+    :returns: the probe's lines.
+    """
+    return (
+        "    long long head = 1024 + (long long)(4.0 * sqrt((double)capacity));",
+        "    if (head > n) head = n;",
+        "    for (long long i = 0; i < head; ++i) {",
+        "        const long long v = (long long)idx[i];",
+        "        if (v >= 0 && v < capacity) owner[v] = (%s)i;" % tag,
+        "    }",
+        "    for (long long i = 0; i < head; ++i) {",
+        "        const long long v = (long long)idx[i];",
+        "        if (v >= 0 && v < capacity && (long long)owner[v] != i) return 1;",
+        "    }",
+        "    if (head == n) return 0;",
+    )
+
+
 OPENMP_HEADER = ("#ifdef _OPENMP", "#include <omp.h>", "#endif")
 
 
@@ -3769,16 +3839,61 @@ def c_detect_collision_definition(name: str, index: str, tag: str) -> str:
             "static inline long long %s(const %s *idx, long long n, %s *owner, long long capacity, bool parallel) {"
             % (name, C_SCALAR_SPELLINGS[index], C_SCALAR_SPELLINGS[tag]),
             *COLLISION_SERIAL_EXIT,
+            *collision_prefix_probe(C_SCALAR_SPELLINGS[tag]),
             "    long long c = 0;",
-            "    #pragma omp parallel for if (parallel : parallel)",
+            "    #pragma omp parallel for if (parallel : parallel && n >= 16384)",
             "    for (long long i = 0; i < n; ++i) {",
             "        const long long v = (long long)idx[i];",
             "        if (v >= 0 && v < capacity) owner[v] = (%s)i;" % C_SCALAR_SPELLINGS[tag],
             "    }",
-            "    #pragma omp parallel for simd if (parallel : parallel) reduction(| : c)",
+            "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(| : c)",
             "    for (long long i = 0; i < n; ++i) {",
             "        const long long v = (long long)idx[i];",
             "        if (v >= 0 && v < capacity) c |= ((long long)owner[v] != i) ? 1LL : 0LL;",
+            "    }",
+            "    return c;",
+            "}",
+        )
+    )
+
+
+def c_detect_collision_rows_definition(name: str, index: str, tag: str) -> str:
+    """The duplicate check within each of ``rows`` consecutive rows, as a C function (see the C++ overload).
+
+    :param name: the instantiation's name.
+    :param index: the index array's dace element type.
+    :param tag: the tag array's dace element type.
+    :returns: the definition.
+    """
+    tag_c = C_SCALAR_SPELLINGS[tag]
+    return "\n".join(
+        (
+            "// Per-row duplicate check: each thread stamps its own marker with the row, filled with -1 once.",
+            *OPENMP_HEADER,
+            "static inline long long %s(const %s *idx, long long n, long long rows, %s *owner, long long capacity,"
+            " bool parallel) {" % (name, C_SCALAR_SPELLINGS[index], tag_c),
+            *COLLISION_SERIAL_EXIT,
+            "    const long long cols = rows > 0 ? n / rows : 0;",
+            "    long long c = 0;",
+            "    #pragma omp parallel if (parallel : parallel && n >= 16384) reduction(| : c)",
+            "    {",
+            "        %s *mark = owner;" % tag_c,
+            "#ifdef _OPENMP",
+            "        if (omp_get_thread_num() != 0) mark = (%s *)malloc((size_t)capacity * sizeof(%s));"
+            % (tag_c, tag_c),
+            "#endif",
+            "        if (mark == NULL) c = 1;",
+            "        else for (long long v = 0; v < capacity; ++v) mark[v] = (%s)-1;" % tag_c,
+            "        #pragma omp for schedule(static)",
+            "        for (long long r = 0; r < rows; ++r) {",
+            "            for (long long i = r * cols; mark != NULL && i < (r + 1) * cols; ++i) {",
+            "                const long long v = (long long)idx[i];",
+            "                if (v < 0 || v >= capacity) continue;",
+            "                if ((long long)mark[v] == r) c = 1;",
+            "                mark[v] = (%s)r;" % tag_c,
+            "            }",
+            "        }",
+            "        if (mark != owner) free(mark);",
             "    }",
             "    return c;",
             "}",
@@ -3804,7 +3919,7 @@ def c_detect_collision_sized_definition(name: str, index: str, tagged: str) -> s
             % (name, C_SCALAR_SPELLINGS[index]),
             *COLLISION_SERIAL_EXIT,
             "    long long mx = 0;",
-            "    #pragma omp parallel for simd if (parallel : parallel) reduction(max : mx)",
+            "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(max : mx)",
             "    for (long long i = 0; i < n; ++i) {",
             "        const long long v = (long long)idx[i];",
             "        mx = v > mx ? v : mx;",
@@ -3924,13 +4039,13 @@ C_DTYPE_ALTERNATION: str = "|".join(sorted(C_SCALAR_SPELLINGS, key=len, reverse=
 C_INSTANCE_NAMES: str = (
     r"cpf_(?:scan_(?:incl|excl)_(?:sum|product|min|max)|reduce_(?:seq_)?(?:%s)|arg_pair_of"
     r"|arg_(?:max|min)(?:_last)?_(?:step|combine)|atomic_max|atomic_min|detect_collision_sized"
-    r"|detect_collision|sort)(?:_(?:%s))+" % ("|".join(REDUCE_OPERATIONS), C_DTYPE_ALTERNATION)
+    r"|detect_collision_rows|detect_collision|sort)(?:_(?:%s))+" % ("|".join(REDUCE_OPERATIONS), C_DTYPE_ALTERNATION)
 )
 
 #: :data:`C_INSTANCE_NAMES` with the family, the scan's kind and operation, and the type list captured.
 C_INSTANCE_NAME: "re.Pattern" = re.compile(
     r"cpf_(scan_(incl|excl)_(sum|product|min|max)|detect_collision_sized"
-    r"|detect_collision|sort)((?:_(?:%s))+)" % C_DTYPE_ALTERNATION
+    r"|detect_collision_rows|detect_collision|sort)((?:_(?:%s))+)" % C_DTYPE_ALTERNATION
 )
 
 
@@ -4076,6 +4191,8 @@ def c_instance(name: str) -> tuple[str, tuple[str, ...]] | None:
         return c_scan_definition(name, kind, operation, types[0], types[1], types[2]), ()
     if family == "detect_collision" and len(types) == 2:
         return c_detect_collision_definition(name, types[0], types[1]), ()
+    if family == "detect_collision_rows" and len(types) == 2:
+        return c_detect_collision_rows_definition(name, types[0], types[1]), ()
     if family == "detect_collision_sized" and len(types) == 1:
         tagged = "cpf_detect_collision_%s_int64" % types[0]
         return c_detect_collision_sized_definition(name, types[0], tagged), (tagged,)
@@ -6203,7 +6320,7 @@ def c_numeric_limits(code: str) -> str:
     return _C_NUMERIC_LIMIT_CALL.sub(replace, code)
 
 
-#: ``target = dace::detect_collision(idx, (n)[, owner, (capacity)], parallel);`` -- the one
+#: ``target = dace::detect_collision(idx, (n)[, [(rows),] owner, (capacity)], parallel);`` -- the one
 #: statement the two ``ScatterConflictCheck`` CPU expansions write. The arguments are split by
 #: :func:`c_call_arguments` rather than by the pattern, so an argument carrying a comma inside
 #: parentheses cannot split the call.
@@ -6245,9 +6362,9 @@ def c_detect_collision(code: str, site: NativeSite | None) -> str:
     """Rewrite a ``detect_collision`` call into a call to the C function typed for its arrays.
 
     C cannot spell the C++ overload pair as a call: the index and tag element types are template
-    parameters and the two arities are two functions. The call site knows both -- five arguments
-    means a tag array the caller wired, three means the function sizes one of its own -- and ``site``
-    types the arrays.
+    parameters and the three arities are three functions. The call site knows both -- five arguments
+    means a tag array the caller wired, six a per-row check over one, three means the function sizes
+    one of its own -- and ``site`` types the arrays.
 
     Must run BEFORE the qualified-name rewrite, which would otherwise leave the C++ call shape in
     place with only its namespace stripped. A call of any other arity is LEFT ALONE, so it reaches
@@ -6268,6 +6385,11 @@ def c_detect_collision(code: str, site: NativeSite | None) -> str:
             name = "cpf_detect_collision_%s_%s" % (
                 c_native_array_dtype(arguments[0], site, "detect_collision"),
                 c_native_array_dtype(arguments[2], site, "detect_collision"),
+            )
+        elif len(arguments) == 6:
+            name = "cpf_detect_collision_rows_%s_%s" % (
+                c_native_array_dtype(arguments[0], site, "detect_collision"),
+                c_native_array_dtype(arguments[3], site, "detect_collision"),
             )
         elif len(arguments) == 3:
             name = "cpf_detect_collision_sized_%s" % c_native_array_dtype(arguments[0], site, "detect_collision")

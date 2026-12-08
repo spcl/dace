@@ -73,6 +73,13 @@ def accesses(state: SDFGState, node: nodes.Node, roots: dict[str, str | None]) -
             e.src.data for e in carrying if e.dst is node and e is not binding and isinstance(e.src, nodes.AccessNode)
         ]
         written = [node.data] if any(e.dst is node and e is not binding for e in carrying) else []
+        # A copy out of the node into a scope exit runs there too: it writes the container its path ends in
+        # (azimint_hist's ``_wcr_priv -(+)-> MapExit -> e`` adds to the ``e[i]`` a plain store of the body wrote)
+        stored = [
+            state.memlet_path(e)[-1].dst.data for e in carrying if e.src is node and isinstance(e.dst, nodes.ExitNode)
+        ]
+        names += stored
+        written += stored
     else:
         names = [e.data.data for e in state.all_edges(node) if not e.data.is_empty()]
         writes = [] if isinstance(node, nodes.EntryNode) else state.out_edges(node)

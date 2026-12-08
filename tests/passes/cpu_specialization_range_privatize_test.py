@@ -142,6 +142,12 @@ def clamped_histogram(r: dace.float64[N], out: dace.int64[M]):
 
 
 @dace.program
+def image_histogram(img: dace.int64[K, N], out: dace.int64[M]):
+    for i, j in dace.map[0:K, 0:N]:
+        out[img[i, j]] += 1
+
+
+@dace.program
 def scatter_hashed(idx: dace.int64[N], val: dace.float64[N], out: dace.float64[M]):
     for i in dace.map[0:N]:
         out[(idx[i] * 7 + 3) % M] += val[i]
@@ -347,8 +353,8 @@ def test_a_sparse_random_scatter_over_a_large_array_matches_add_at():
     assert "__rp0_order.arrange(__rp0_t, __rp0_T, __rp0_rb, __rp0_at);" in code
     assert "const bool __rp0_at[1] = {true};" in code
     assert (
-        "if (!__rp0_order.sampled_atomic(__rp0_t, __rp0_T, __rp0_slo, __rp0_shi, __rp0_sn, __rp0_step, __rp0_at)) {"
-        in code
+        "if (!__rp0_order.sampled_atomic(__rp0_t, __rp0_T, __rp0_slo, __rp0_shi, __rp0_sn, __rp0_step, __rp0_at, "
+        "__rp0_rows)) {" in code
     )
     n, m = 1 << 16, 1 << 21
     idx = _indices("random", n, m)
@@ -445,6 +451,23 @@ def test_integer_histogram_is_exact(pattern):
     out = np.arange(MV, dtype=np.int64)
     ref = out + np.bincount(idx, minlength=MV)
     _run(sdfg, idx=idx, out=out, N=NV, M=MV)
+    assert np.array_equal(out, ref)
+
+
+@pytest.mark.parametrize("m", [MV, 1 << 18])
+def test_an_image_histogram_divides_once_per_row_run(m):
+    """Regression (histogram_equalization 1.8x behind Numba): the body loop recomputed its chunk bound and divided
+    both pixel indices every iteration. A few bins keep the index order (one run per row), many bins sort it."""
+    sdfg, code = _specialize(image_histogram, f"image_{m}", threads=8)
+    _assert_range_privatized(sdfg, code)
+    assert "__rp0_k < __rp0_order.first(" not in code, "the chunk bounds are loop invariant locals"
+    assert "for (int64_t __rp0_c1 = __rp0_r; __rp0_c1 < __rp0_r + __rp0_run; ++__rp0_c1)" in code, code
+    assert "% (N)" not in code[code.index("for (int64_t __rp0_c1 = __rp0_r") :], "no division inside a run"
+    k, n = 1023, 2050
+    img = _indices("random", (k, n), m)
+    out = np.arange(m, dtype=np.int64)
+    ref = out + np.bincount(img.ravel(), minlength=m)
+    _run(sdfg, img=img, out=out, K=k, N=n, M=m)
     assert np.array_equal(out, ref)
 
 
@@ -859,6 +882,155 @@ def test_an_index_the_loop_rewrites_is_inspected_every_execution():
     assert np.allclose(out, rout, rtol=1e-10) and np.allclose(val, rval, rtol=1e-10) and np.array_equal(idx, ridx)
 
 
+def test_an_order_too_large_for_the_memory_updates_atomically():
+    """Reproducer (dbcsr: 10^11 block pairs, one pre-pass key each): the order's keys were allocated before the team
+    knew whether it needed them, and ``std::bad_alloc`` aborted the kernel. A team that can update atomically and gets
+    no memory for the keys now skips the pre-pass."""
+    import subprocess
+    import tempfile
+
+    include = os.path.join(os.path.dirname(dace.__file__), "runtime", "include", "dace")
+    source = """
+#include <cstdio>
+#include "range_private.h"
+int main() {
+  dace::range_private::Order order(2, int64_t(1) << 55, 1);
+  int skipped = 0;
+  const bool atomic[1] = {true};
+  const int64_t rows[1] = {int64_t(1) << 40};
+#pragma omp parallel num_threads(2) reduction(+ : skipped)
+  {
+    const int64_t lo[1] = {1}, hi[1] = {0}, updates[1] = {0};
+    skipped += order.sampled_atomic(omp_get_thread_num(), 2, lo, hi, updates, 1, atomic, rows);
+  }
+  std::printf("%d\\n", skipped);
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        cpp, exe = os.path.join(tmp, "order.cpp"), os.path.join(tmp, "order")
+        with open(cpp, "w") as f:
+            f.write("#include <omp.h>\n" + source)
+        subprocess.run(["g++", "-std=c++20", "-fopenmp", "-I", include, cpp, "-o", exe], check=True)
+        run = subprocess.run([exe], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() == "2"
+
+
+def test_an_order_past_the_data_limit_updates_atomically():
+    """Reproducer (dbcsr at L under the bench's 120 GiB RLIMIT_DATA: 10^10 keys fit the free memory, not the cap):
+    ``new`` threw ``std::bad_alloc`` and the kernel aborted. The keys now also fit the soft data limit, or are skipped.
+    The worker thread's stack counts against that limit too: CI's ``OMP_STACKSIZE=64M`` failed the thread creation,
+    so the program runs with a 1 MiB OpenMP stack."""
+    import subprocess
+    import tempfile
+
+    include = os.path.join(os.path.dirname(dace.__file__), "runtime", "include", "dace")
+    source = """
+#include <cstdio>
+#include <sys/resource.h>
+#include "range_private.h"
+int main() {
+  rlimit data;
+  getrlimit(RLIMIT_DATA, &data);
+  data.rlim_cur = rlim_t(48) << 20;
+  setrlimit(RLIMIT_DATA, &data);
+  dace::range_private::Order order(2, int64_t(1) << 23, 1);
+  int skipped = 0;
+  const bool atomic[1] = {true};
+  const int64_t rows[1] = {int64_t(1) << 40};
+#pragma omp parallel num_threads(2) reduction(+ : skipped)
+  {
+    const int64_t lo[1] = {1}, hi[1] = {0}, updates[1] = {0};
+    skipped += order.sampled_atomic(omp_get_thread_num(), 2, lo, hi, updates, 1, atomic, rows);
+  }
+  std::printf("%d\\n", skipped);
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        cpp, exe = os.path.join(tmp, "order.cpp"), os.path.join(tmp, "order")
+        with open(cpp, "w") as f:
+            f.write("#include <omp.h>\n" + source)
+        subprocess.run(["g++", "-std=c++20", "-fopenmp", "-I", include, cpp, "-o", exe], check=True)
+        run = subprocess.run(
+            [exe], capture_output=True, text=True, check=False, env={**os.environ, "OMP_STACKSIZE": "1M"}
+        )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() == "2"
+
+
+def test_an_array_with_fewer_rows_than_a_chunk_updates_skips_the_pre_pass():
+    """Reproducer (histogram_equalization, azimint_naive: 4096 or 1000 rows, 10^7 updates): the pre-pass recomputed
+    every index only to learn that each thread writes nearly all rows. A team whose samples show no more rows than
+    updates per chunk now takes private copies of all rows at once, without the pre-pass or its keys."""
+    import subprocess
+    import tempfile
+
+    include = os.path.join(os.path.dirname(dace.__file__), "runtime", "include", "dace")
+    source = """
+#include <cstdio>
+#include "range_private.h"
+int main() {
+  dace::range_private::Order order(2, 1 << 20, 1);
+  int skipped = 0, spans = 0;
+  const bool atomic[1] = {true};
+  const int64_t rows[1] = {256};
+#pragma omp parallel num_threads(2) reduction(+ : skipped, spans)
+  {
+    const int t = omp_get_thread_num();
+    const int64_t lo[1] = {0}, hi[1] = {255}, updates[1] = {1024};
+    skipped += order.sampled_atomic(t, 2, lo, hi, updates, 8, atomic, rows);
+    spans += order.lo(t, 0) == 0 && order.hi(t, 0) == 255 && order.updates(t, 0) == 8192 && !order.owned(t, 0);
+  }
+  std::printf("%d %d\\n", skipped, spans);
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        cpp, exe = os.path.join(tmp, "order.cpp"), os.path.join(tmp, "order")
+        with open(cpp, "w") as f:
+            f.write("#include <omp.h>\n" + source)
+        subprocess.run(["g++", "-std=c++20", "-fopenmp", "-I", include, cpp, "-o", exe], check=True)
+        run = subprocess.run([exe], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.split() == ["2", "2"]
+
+
+def test_an_index_a_sequential_loop_computes_per_iteration_is_range_privatized():
+    """ls3df_fragment_patch_density's flat index: computed in the sequential map around the write, not in the
+    parallel map's own scope. Refused, every thread held an array-section copy of all of ``out``."""
+    sdfg = dace.SDFG("rp_window")
+    sdfg.add_array("off", [N], dace.int64)
+    sdfg.add_array("out", [M], dace.float64)
+    sdfg.add_scalar("flat", dace.int64, transient=True)
+    state = sdfg.add_state()
+    outer_entry, outer_exit = state.add_map("window", {"i": "0:N"}, schedule=dace.ScheduleType.CPU_Multicore)
+    inner_entry, inner_exit = state.add_map("cell", {"z": "0:K"}, schedule=dace.ScheduleType.Sequential)
+    index = state.add_tasklet("index", {"o"}, {"f"}, "f = o + z")
+    flat = state.add_access("flat")
+    body = dace.SDFG("body")
+    body.add_scalar("fi", dace.int64)
+    body.add_array("acc", [M], dace.float64)
+    head, write = body.add_state("head", is_start_block=True), body.add_state("write")
+    body.add_edge(head, write, dace.InterstateEdge(assignments={"a": "fi"}))
+    one = write.add_tasklet("one", {}, {"v"}, "v = 1.0")
+    write.add_edge(one, "v", write.add_access("acc"), None, dace.Memlet("acc[a]", wcr="lambda x, y: x + y"))
+    nest = state.add_nested_sdfg(body, {"fi"}, {"acc"}, symbol_mapping={"M": "M"})
+    state.add_memlet_path(
+        state.add_access("off"), outer_entry, inner_entry, index, dst_conn="o", memlet=dace.Memlet("off[i]")
+    )
+    state.add_edge(index, "f", flat, None, dace.Memlet("flat[0]"))
+    state.add_edge(flat, None, nest, "fi", dace.Memlet("flat[0]"))
+    state.add_memlet_path(
+        nest,
+        inner_exit,
+        outer_exit,
+        state.add_access("out"),
+        src_conn="acc",
+        memlet=dace.Memlet("out[0:M]", wcr="lambda x, y: x + y", dynamic=True),
+    )
+    sdfg.validate()
+    assert "out" in range_private_accumulators(state, outer_entry)
+
+
 if __name__ == "__main__":
     for p, m in [("sorted", MV), ("random", MV), ("reversed", MV), ("equal", MV), ("extremes", MV), ("random", 100003)]:
         test_float_sum_matches_add_at(p, m)
@@ -870,6 +1042,8 @@ if __name__ == "__main__":
     test_complex_sum_matches_add_at()
     for p in ("sorted", "random", "equal"):
         test_integer_histogram_is_exact(p)
+    test_an_image_histogram_divides_once_per_row_run(MV)
+    test_an_image_histogram_divides_once_per_row_run(1 << 18)
     test_min_max_start_at_the_identity_and_are_exact(scatter_min, np.minimum)
     test_min_max_start_at_the_identity_and_are_exact(scatter_max, np.maximum)
     test_product_starts_at_one()
@@ -898,3 +1072,7 @@ if __name__ == "__main__":
     test_an_invariant_index_is_inspected_once_per_loop_entry()
     test_a_cached_order_restarts_when_nested_execution_serializes_the_team()
     test_an_index_the_loop_rewrites_is_inspected_every_execution()
+    test_an_order_too_large_for_the_memory_updates_atomically()
+    test_an_order_past_the_data_limit_updates_atomically()
+    test_an_array_with_fewer_rows_than_a_chunk_updates_skips_the_pre_pass()
+    test_an_index_a_sequential_loop_computes_per_iteration_is_range_privatized()

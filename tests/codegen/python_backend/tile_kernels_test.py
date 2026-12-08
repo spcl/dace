@@ -4,6 +4,7 @@ tile node. Every program runs in every dialect; the text each test asserts is th
 
 import contextlib
 from collections.abc import Iterator
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -21,6 +22,7 @@ from dace.sdfg.validation import InvalidSDFGNodeError
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.passes.canonicalize.finalize import offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.vectorization import widen_accesses
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import RemainderStrategy
 from dace.transformation.passes.vectorization.utils.tasklets import LANE_ID_MATERIALISER_PREFIX
@@ -338,6 +340,19 @@ def test_a_load_through_an_index_tile_reads_every_indexed_element(dialect: str):
 
     assert np.array_equal(y.get(), 2.0 * permutation)
     assert_spelled(compiled, "gather", dialect)
+
+
+# Reproducer: icon_scatter tile generation ran 40 minutes seeding 8192 per-lane index symbols per gather
+def test_a_tile_program_gather_seeds_no_per_lane_index_symbols():
+    """A tile program loads its gather indices as one index tile, so no block-wide per-lane symbol is seeded."""
+    original = widen_accesses.emit_per_lane_symbol_fanout
+    with mock.patch.object(
+        widen_accesses, "emit_per_lane_symbol_fanout", autospec=True, side_effect=original
+    ) as fanout:
+        sdfg = vectorized_gpu_sdfg(gather_doubled, tile_programs=True)
+
+    assert fanout.call_count == 0
+    assert any(isinstance(node, TileOp) for node, owner in sdfg.all_nodes_recursive())
 
 
 @dace.program
@@ -826,6 +841,43 @@ def test_a_tile_node_writing_a_tile_into_one_global_element_is_refused():
         sdfg.compile()
 
 
+# Reproducer: ADI marked an existing register tile as a Scalar gather and splatted the whole tile again.
+def test_a_scalar_gather_of_an_existing_register_tile_reuses_the_tile():
+    import cupy
+
+    from dace.libraries.tileops import TileGather, TileScatter
+
+    sdfg = dace.SDFG("register_tile_broadcast")
+    sdfg.add_array("y", [16], dace.float32, storage=dace.StorageType.GPU_Global)
+    sdfg.add_transient("src", [4], dace.float32, storage=dace.StorageType.Register)
+    sdfg.add_transient("dst", [4], dace.float32, storage=dace.StorageType.Register)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("blocks", {"i": "0:16:4"}, schedule=dace.ScheduleType.GPU_Device)
+    src, dst = state.add_access("src"), state.add_access("dst")
+    fill = TileGather("fill", widths=(4,), src_kind="Symbol", src_expr="3.0")
+    reuse = TileGather("reuse", widths=(4,), src_kind="Scalar")
+    store = TileScatter("store", widths=(4,))
+    for node in (fill, reuse, store):
+        node.group = TileGroup.BLOCK
+        state.add_node(node)
+    state.add_edge(fill, "_dst", src, None, dace.Memlet("src[0:4]"))
+    state.add_edge(src, None, reuse, "_src", dace.Memlet("src[0:4]"))
+    state.add_edge(reuse, "_dst", dst, None, dace.Memlet("dst[0:4]"))
+    state.add_edge(dst, None, store, "_src", dace.Memlet("dst[0:4]"))
+    state.add_edge(entry, None, fill, None, dace.Memlet())
+    state.add_memlet_path(store, exit_, state.add_access("y"), src_conn="_dst", memlet=dace.Memlet("y[i:i+4]"))
+
+    y = cupy.zeros(16, dtype=cupy.float32)
+    with tile_backend("triton"):
+        compiled = sdfg.compile()
+        compiled(y=y)
+
+    np.testing.assert_array_equal(y.get(), np.full(16, 3, dtype=np.float32))
+    source = kernel_source(compiled)
+    assert "dst = tl.cast(src, tl.float32)" in source
+    assert "tl.full([4], src" not in source
+
+
 def test_a_nested_warp_tile_is_refused_before_python_tile_kernel_selection():
     sdfg = canonical_tile_sdfg(scale_add)
     node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, TileOp))
@@ -1129,7 +1181,7 @@ def test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialec
     import cupy
 
     sdfg = vectorized_gpu_sdfg(triangular_rows, tile_programs=True)
-    assert not any(isinstance(node, TileOp) for node, _ in sdfg.all_nodes_recursive())
+    assert not any(isinstance(node, TileOp) for node, parent in sdfg.all_nodes_recursive())
 
     a = np.random.default_rng(10).random((12, 12))
     device_out = cupy.zeros(12)
@@ -1172,7 +1224,7 @@ def test_a_scatter_combined_by_a_max_leaves_the_map_untiled():
     offload_to_gpu(sdfg)
     VectorizeGPU(VectorizeConfig(widths=(4,), tile_programs=True)).apply_pass(sdfg, {})
 
-    assert not any(isinstance(node, TileOp) for node, _ in sdfg.all_nodes_recursive())
+    assert not any(isinstance(node, TileOp) for node, parent in sdfg.all_nodes_recursive())
 
 
 @dace.program
@@ -1218,7 +1270,7 @@ def test_a_guard_a_read_needs_leaves_the_map_untiled():
     """``a[idx[i]]`` is in range only where ``idx[i] >= 0``: a mask on the store would not keep the read in range."""
     sdfg = vectorized_gpu_sdfg(guarded_gather, tile_programs=True)
 
-    assert not any(isinstance(node, TileOp) for node, _ in sdfg.all_nodes_recursive())
+    assert not any(isinstance(node, TileOp) for node, parent in sdfg.all_nodes_recursive())
 
 
 @dace.program
@@ -1241,25 +1293,90 @@ def test_a_triton_launch_converts_a_numpy_float32_scalar_to_a_python_number():
     assert "triton_scalar(factor[0])" in kernel_source(compiled)
 
 
+@dace.program
+def shifted_by_a_cast_constant(x: dace.int8[N], y: dace.int8[N]):
+    for i in dace.map[0:N]:
+        y[i] = x[i] >> dace.int8(1)
+
+
+# Reproducer: Comet's widened right-shift tasklet stayed scalar and left its GPU map un-tiled.
+def test_a_right_shift_by_a_typed_constant_runs_as_a_triton_tile():
+    import cupy
+
+    sdfg = canonical_tile_sdfg(shifted_by_a_cast_constant)
+    x = np.arange(-500, 500, dtype=np.int16).astype(np.int8)
+    y = cupy.zeros(1000, dtype=cupy.int8)
+    with tile_backend("triton"):
+        compiled = sdfg.compile()
+        compiled(x=cupy.asarray(x), y=y, N=1000)
+
+    np.testing.assert_array_equal(y.get(), np.right_shift(x, np.int8(1)))
+    assert "x_tile >> (1)" in kernel_source(compiled)
+    assert any(isinstance(node, TileBinop) and node.op == ">>" for node, parent in sdfg.all_nodes_recursive())
+
+
 def test_symbol_casts_use_each_dialect_type_spelling():
     from dace.codegen.python.dialects import cuda_tile_cpp, cutile, tilelang, triton
     from dace.codegen.python.kernel import scalar
 
     backends = (
-        (triton.Triton(), "tl.cast(2.0, tl.float32)", "tl.cast(1, tl.float64)"),
-        (cutile.CuTile(), "ct.astype(2.0, ct.float32)", "ct.astype(1, ct.float64)"),
-        (tilelang.TileLang(), "T.cast(2.0, 'float32')", "T.cast(1, 'float64')"),
+        (triton.Triton(), "tl.cast(2.0, tl.float32)", "tl.cast(1, tl.float64)", "tl.cast(0, tl.int64)"),
+        (cutile.CuTile(), "ct.astype(2.0, ct.float32)", "ct.astype(1, ct.float64)", "ct.astype(0, ct.int64)"),
+        (tilelang.TileLang(), "T.cast(2.0, 'float32')", "T.cast(1, 'float64')", "T.cast(0, 'int64')"),
         (
             cuda_tile_cpp.CudaTileCpp(),
             "dace_tile.cast[float](2.0)",
             "dace_tile.cast[double](1)",
+            "dace_tile.cast[std.int64_t](0)",
         ),
     )
-    for dialect, float32_cast, float64_cast in backends:
+    for dialect, float32_cast, float64_cast, int64_cast in backends:
         value = scalar("dace.float32(2.0) * (x + dace.float64(1))", dialect)
+        integer = scalar("int64_t(0)", dialect)
 
         assert "dace.float32" not in value and "dace.float64" not in value
         assert float32_cast in value and float64_cast in value
+        assert integer == int64_cast
+
+
+# Reproducer: BOUT's surviving Python tasklets referenced the dace module inside Triton kernels.
+def test_a_python_tasklet_inside_a_tile_kernel_uses_triton_casts():
+    import cupy
+
+    from dace.libraries.tileops import TileGather, TileScatter
+
+    sdfg = dace.SDFG("tasklet_dtype_casts")
+    sdfg.add_array("y", [16], dace.float32, storage=dace.StorageType.GPU_Global)
+    sdfg.add_transient("scale", [1], dace.float32, storage=dace.StorageType.Register)
+    sdfg.add_transient("tile", [4], dace.float32, storage=dace.StorageType.Register)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("blocks", {"i": "0:16:4"}, schedule=dace.ScheduleType.GPU_Device)
+    tasklet = state.add_tasklet(
+        "casts", {}, {"_out"}, "_out = dace.float32(2.0) * dace.float32(3.0)", language=dace.Language.Python
+    )
+    scale, tile = state.add_access("scale"), state.add_access("tile")
+    state.add_edge(entry, None, tasklet, None, dace.Memlet())
+    state.add_edge(tasklet, "_out", scale, None, dace.Memlet("scale[0]"))
+    gather = TileGather("splat", widths=(4,), src_kind="Scalar")
+    scatter = TileScatter("store", widths=(4,))
+    for node in (gather, scatter):
+        node.group = TileGroup.BLOCK
+        state.add_node(node)
+    state.add_edge(scale, None, gather, "_src", dace.Memlet("scale[0]"))
+    state.add_edge(gather, "_dst", tile, None, dace.Memlet("tile[0:4]"))
+    state.add_edge(tile, None, scatter, "_src", dace.Memlet("tile[0:4]"))
+    state.add_memlet_path(scatter, exit_, state.add_access("y"), src_conn="_dst", memlet=dace.Memlet("y[i:i+4]"))
+
+    y = cupy.zeros(16, dtype=cupy.float32)
+    with tile_backend("triton"):
+        compiled = sdfg.compile()
+        compiled(y=y)
+
+    np.testing.assert_array_equal(y.get(), np.full(16, 6, dtype=np.float32))
+    source = kernel_source(compiled)
+    assert "tl.cast(2.0, tl.float32) * tl.cast(3.0, tl.float32)" in source
+    assert "dace.float32" not in source
+    assert any(isinstance(node, dace.nodes.Tasklet) for node, parent in compiled.sdfg.all_nodes_recursive())
 
 
 def test_a_cpp_cast_of_a_literal_in_a_tile_node_is_no_python_name():
@@ -1525,12 +1642,16 @@ if __name__ == "__main__":
         test_a_masked_write_in_a_scalar_kernel_leaves_the_other_elements(dialect)
         test_a_loop_bounded_by_the_tiled_param_runs_one_program_per_iteration(dialect)
     test_a_triton_launch_converts_a_numpy_float32_scalar_to_a_python_number()
+    test_a_right_shift_by_a_typed_constant_runs_as_a_triton_tile()
     test_symbol_casts_use_each_dialect_type_spelling()
     test_a_cpp_cast_of_a_literal_in_a_tile_node_is_no_python_name()
+    test_a_python_tasklet_inside_a_tile_kernel_uses_triton_casts()
+    test_a_scalar_gather_of_an_existing_register_tile_reuses_the_tile()
     test_a_tile_node_writing_a_tile_into_one_global_element_is_refused()
     test_a_nested_warp_tile_is_refused_before_python_tile_kernel_selection()
     test_a_scatter_combined_by_a_max_leaves_the_map_untiled()
     test_a_guard_a_read_needs_leaves_the_map_untiled()
+    test_a_tile_program_gather_seeds_no_per_lane_index_symbols()
     test_a_two_dim_tile_without_masked_remainder_still_rejects_a_non_divisible_extent(
         True, RemainderStrategy.MASKED_TAIL
     )

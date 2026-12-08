@@ -932,17 +932,30 @@ def outlinable(sdfg: SDFG, loop: LoopRegion) -> bool:
 
 
 def scope_iterations(
-    entry: nodes.MapEntry, children: dict[nodes.Node | None, list[nodes.Node]], outer: OrderedSet[str]
+    entry: nodes.MapEntry,
+    state: SDFGState,
+    children: dict[nodes.Node | None, list[nodes.Node]],
+    outer: OrderedSet[str],
 ) -> symbolic.SymbolicType:
-    """The iterations ``entry``'s map runs, times the most any map in its body runs per iteration (QE addusxx_g
-    shares out its atoms with a whole G-vector loop in each). An inner extent reading an enclosing map parameter
-    counts once: no bound ahead of the region holds it."""
+    """The iterations ``entry``'s map runs, times the most work its body does per iteration: the most any map in it
+    runs (QE addusxx_g shares out its atoms with a whole G-vector loop in each), or the most elements a library node
+    or tasklet of it reads at once (trmm's dot over a column slice is a tasklet of M elements, not one). An inner
+    extent reading an enclosing map parameter counts once: no bound ahead of the region holds it."""
     params = outer | OrderedSet(entry.map.params)
-    inner = [scope_iterations(c, children, params) for c in children.get(entry, []) if isinstance(c, nodes.MapEntry)]
+    body = [
+        scope_iterations(c, state, children, params) for c in children.get(entry, []) if isinstance(c, nodes.MapEntry)
+    ]
+    for node in children.get(entry, []):
+        if isinstance(node, (nodes.LibraryNode, nodes.Tasklet)):
+            for edge in state.in_edges(node):
+                volume = symbolic.pystr_to_symbolic(edge.data.volume)
+                body.append(
+                    sympy.Integer(1) if any(str(s) in params for s in volume.free_symbols) else sympy.Max(1, volume)
+                )
     count = symbolic.pystr_to_symbolic(entry.map.range.num_elements())
     if any(str(s) in outer for s in count.free_symbols):
         count = sympy.Integer(1)
-    return count * sympy.Max(*inner) if inner else count
+    return count * sympy.Max(*body) if body else count
 
 
 def shared_work(loop: LoopRegion) -> symbolic.SymbolicType | None:
@@ -956,7 +969,7 @@ def shared_work(loop: LoopRegion) -> symbolic.SymbolicType | None:
             children = block.scope_children()
             for node in top_level_nodes(block):
                 if isinstance(node, nodes.MapEntry) and node.map.schedule == WORKSHARED:
-                    work = sympy.Max(work, scope_iterations(node, children, OrderedSet()))
+                    work = sympy.Max(work, scope_iterations(node, block, children, OrderedSet()))
     inside = {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
     inside |= {b.loop_variable for b in (loop, *loop.all_control_flow_blocks()) if isinstance(b, LoopRegion)}
     if any(str(s) in inside for s in work.free_symbols):

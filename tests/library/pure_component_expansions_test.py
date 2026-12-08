@@ -182,7 +182,7 @@ def test_the_pure_strided_scan_guards_its_stride_with_a_python_abort():
     assert sum(is_abort_guard(n) for n, _ in sut.all_nodes_recursive()) == 1
 
 
-def conflict_sdfg(implementation: str, owner: bool) -> dace.SDFG:
+def conflict_graph(implementation: str, owner: bool) -> tuple[dace.SDFG, ScatterConflictCheck]:
     sdfg = dace.SDFG(f"conflict_{implementation}_{owner}")
     sdfg.add_array("idx", [N], dace.int32)
     sdfg.add_array("count", [1], dace.int64)
@@ -202,7 +202,11 @@ def conflict_sdfg(implementation: str, owner: bool) -> dace.SDFG:
         state.add_edge(
             node, ScatterConflictCheck.SCRATCH_CONNECTOR_NAME, state.add_write("owner"), None, dace.Memlet("owner[0:M]")
         )
-    return expanded(sdfg)
+    return sdfg, node
+
+
+def conflict_sdfg(implementation: str, owner: bool) -> dace.SDFG:
+    return expanded(conflict_graph(implementation, owner)[0])
 
 
 INDICES = {
@@ -229,6 +233,72 @@ def test_the_pure_conflict_check_is_python_loops_flagging_what_the_cpu_check_fla
 
 def test_a_duplicate_index_is_flagged_by_the_pure_check():
     assert run_conflict(conflict_sdfg("pure", True), INDICES["a duplicate"]) == 1
+
+
+def conflict_in_kernel_sdfg(rows: int) -> dace.SDFG:
+    """One ``pure`` check per thread of a ``GPU_Device`` map, over its own row of ``idx``."""
+    sdfg = dace.SDFG("conflict_in_kernel")
+    sdfg.add_array("idx", [rows, N], dace.int32, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("count", [rows], dace.int64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("rows", {"r": f"0:{rows}"}, schedule=dace.ScheduleType.GPU_Device)
+    node = ScatterConflictCheck("check")
+    node.implementation = "pure"
+    state.add_memlet_path(
+        state.add_read("idx"),
+        entry,
+        node,
+        dst_conn=ScatterConflictCheck.INPUT_CONNECTOR_NAME,
+        memlet=dace.Memlet("idx[r, 0:N]"),
+    )
+    state.add_memlet_path(
+        node,
+        exit_node,
+        state.add_write("count"),
+        src_conn=ScatterConflictCheck.OUTPUT_CONNECTOR_NAME,
+        memlet=dace.Memlet("count[r]"),
+    )
+    return expanded(sdfg)
+
+
+# Reproducer: an in-kernel check sized its tag array by max(idx), a device-heap allocation HIP lacks (cp2k)
+def test_the_pure_conflict_check_in_a_kernel_allocates_no_tag_array():
+    sut = conflict_in_kernel_sdfg(len(INDICES))
+
+    arrays = {name for nested in sut.all_sdfgs_recursive() for name in nested.arrays}
+    assert "tags" not in arrays and loop_count(sut) == 2, sorted(arrays)
+
+
+@pytest.mark.gpu
+def test_the_pure_conflict_check_in_a_kernel_flags_what_the_unwired_cpu_check_flags():
+    cp = pytest.importorskip("cupy")
+    rows = [INDICES[case] for case in sorted(INDICES)]
+    width = min(len(row) for row in rows)
+    idx = np.stack([row[:width] for row in rows]).astype(np.int32)
+    count = cp.full(len(rows), -1, np.int64)
+    sut = conflict_in_kernel_sdfg(len(rows))
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        sut(idx=cp.asarray(idx), count=count, N=width)
+    expected = [run_conflict(conflict_sdfg("CPU", False), row) for row in idx]
+    assert cp.asnumpy(count).tolist() == expected
+
+
+# Reproducer: edge_laplacian CPU nofacts 0.60x of zero, the check made two full passes over indices that
+# repeat in their first entries (scifix2-graph)
+def test_a_duplicate_in_the_first_entries_ends_the_cpu_check_before_it_tags_the_rest():
+    sdfg, node = conflict_graph("CPU", True)
+    sdfg.arrays["owner"].transient = False
+    node.schedule = dace.ScheduleType.Sequential
+    expanded(sdfg)
+    late = 5
+    idx = np.zeros(4 * 1024, np.int32)
+    idx[-1] = late
+    owner = np.full(LENGTH, -1, np.int64)
+    count = np.full(1, -1, np.int64)
+
+    sdfg(idx=idx, count=count, owner=owner, N=len(idx), M=LENGTH)
+
+    assert count[0] == 1 and owner[late] == -1
 
 
 # Reproducer: TTGT element-type check read edges of a node outside the state, KeyError (fbcd26e340)

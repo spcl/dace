@@ -13,8 +13,8 @@ widens, and the range copy becomes one element copy per scalar::
 Only exact cases are split: a transient ``Array`` of constant shape (at most :data:`MAX_ELEMENTS` elements) whose
 accesses are all access nodes connected to tasklets or to other access nodes, every edge naming constant elements
 of it and, for a range, a matching range of the other array (the same extents once unit dimensions are dropped).
-Anything else -- a map, nested SDFG or library node neighbour, a WCR, an ordering edge, an interstate read -- leaves
-the buffer as it is. With ``nested``, a nested SDFG that takes the whole buffer through a connector is split with it:
+Anything else -- a map, nested SDFG or library node neighbour, a WCR, an ordering edge, an interstate read, a
+compile-time constant (its values live in ``constants_prop``) -- leaves the buffer as it is. With ``nested``, a nested SDFG that takes the whole buffer through a connector is split with it:
 the connector becomes one per element, and the buffer it names inside is split the same way.
 """
 
@@ -262,6 +262,9 @@ def split_buffer(
 ) -> dict[tuple[int, ...], str] | None:
     """Split the buffer ``name`` of ``sdfg``, a transient or the connector of a nested SDFG, into one scalar per
     element if it qualifies; return the scalar of each element, or ``None``."""
+    # A compile-time constant's values live in ``constants_prop``, never in its accesses: its scalars would hold none.
+    if name in sdfg.constants_prop:
+        return None
     shape = [as_expr(s) for s in desc.shape]
     if not all(isinstance(s, sympy.Integer) for s in shape) or len(shape) == 0:
         return None
@@ -399,14 +402,22 @@ def split_buffer(
             else:
                 state.add_edge(edge.src, edge.src_conn, piece, edge.dst_conn, memlet)
         state.remove_edge(edge)
-    # An ordering edge orders every element of its node
+
+    # An ordering edge orders every element of its node; one between two nodes of the buffer is planned at both ends
+    # and orders every element of the one before every element of the other
+    def ends(end: nodes.Node) -> list[nodes.Node]:
+        if isinstance(end, nodes.AccessNode) and end.data == name:
+            return [piece for (key, element), piece in per_node.items() if key == id(end)]
+        return [end]
+
+    ordered: dict[int, None] = {}
     for state, edge, node, on_src in ordering:
-        for (key, element), piece in list(per_node.items()):
-            if key == id(node):
-                if on_src:
-                    state.add_edge(piece, None, edge.dst, None, Memlet())
-                else:
-                    state.add_edge(edge.src, None, piece, None, Memlet())
+        if id(edge) in ordered:
+            continue
+        ordered[id(edge)] = None
+        for src in ends(edge.src):
+            for dst in ends(edge.dst):
+                state.add_edge(src, None, dst, None, Memlet())
         state.remove_edge(edge)
     # An element nothing reads (an unrolled copy whose value is dead) is a sink: tied to its map's exit, it stays in
     # the map, or codegen emits it after the map with the map's parameter undefined

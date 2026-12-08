@@ -84,6 +84,10 @@ left_shift, right_shift, bitwise_and, bitwise_or, bitwise_xor, bitwise_invert = 
 double = np.float64
 int8_t, int16_t, int64_t = np.int8, np.int16, np.int64
 uint8_t, uint16_t, uint64_t = np.uint8, np.uint16, np.uint64
+# The DaCe spellings of a cast, which vectorization writes into host tasklets (``float64(1e-12)``)
+float16, float32, float64 = np.float16, np.float32, np.float64
+int8, int16, int32, int64 = np.int8, np.int16, np.int32, np.int64
+uint8, uint16, uint32, uint64 = np.uint8, np.uint16, np.uint32, np.uint64
 inf, nan = math.inf, math.nan
 
 
@@ -185,6 +189,24 @@ def reciprocals(code: str) -> str:
     if "reciprocal(" not in code:
         return code
     return ast.unparse(ast.fix_missing_locations(Reciprocals().visit(ast.parse(code, mode="eval"))))
+
+
+class PowersOfTwo(ast.NodeTransformer):
+    """``2 ** e`` of integer arithmetic (a doubling loop's extent, which SymPy may print with the base ``2.0``) is
+    ``1 << e``: a tile dialect's power is floating-point and takes no literal base."""
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.op, ast.Pow) and isinstance(node.left, ast.Constant) and node.left.value == 2:
+            return ast.BinOp(ast.Constant(1), ast.LShift(), node.right)
+        return node
+
+
+def integer_code(text: str) -> str:
+    """Integer arithmetic ``text`` (a bound, an index) with its powers of two as shifts."""
+    if "**" not in text:
+        return text
+    return ast.unparse(PowersOfTwo().visit(ast.parse(text, mode="eval")))
 
 
 def expr(value) -> str:
@@ -338,13 +360,15 @@ class ScalarReads(ast.NodeTransformer):
 class Emitter:
     """Writes the lines of the function, one block of the SDFG tree at a time."""
 
-    __slots__ = ("sdfg", "lines", "depth", "allocated", "loops", "view_edges", "kernels", "pending")
+    __slots__ = ("sdfg", "lines", "depth", "allocated", "loops", "view_edges", "kernels", "pending", "result")
 
     def __init__(self, sdfg: SDFG):
         self.sdfg = sdfg
         self.lines: list[str] = []
         self.depth = 0
         self.allocated: set[str] = set()
+        #: The value every exit of the function returns: its ``__return`` arrays
+        self.result = ""
         #: Per enclosing ``while``-form loop, the lines a ``continue`` runs first.
         self.loops: list[list[str]] = []
         #: The edges of the current state that bind a view to the container it views, which move no data.
@@ -377,25 +401,39 @@ class Emitter:
     def function(self) -> str:
         sdfg = self.sdfg
         arglist = arguments(sdfg)
-        with self.block(f"def {sdfg.name}({', '.join(arglist)}):"):
+        # A caller that passes no ``__return`` array gets one allocated and returned
+        returns = [name for name in arglist if name.startswith("__return")]
+        parameters = [name for name in arglist if name not in returns] + [f"{name}=None" for name in returns]
+        self.result = f" {', '.join(returns)}" if returns else ""
+        with self.block(f"def {sdfg.name}({', '.join(parameters)}):"):
+            for name in returns:
+                with self.block(f"if {name} is None:"):
+                    self.line(f"{name} = {allocation(arglist[name])}")
             for name, desc in arglist.items():
-                if isinstance(desc, data.Scalar) and name in sdfg.arrays:
+                if isinstance(desc, data.Scalar) and name in sdfg.arrays and name not in returns:
                     self.line(f"{name} = np.asarray({name}, np.{desc.dtype.as_numpy_dtype().name}).reshape(1)")
             self.constants(sdfg)
             self.allocated |= kernel_containers(sdfg)
             self.allocate_ready(sdfg, set(arglist) | set(sdfg.constants))
             self.plan_allocations(sdfg)
             self.region(sdfg, sdfg)
+            if returns:
+                self.line(f"return{self.result}")
         return "\n".join(self.lines)
 
     def constants(self, sdfg: SDFG) -> None:
         """Bind the constants of ``sdfg``, which neither the caller passes nor a state writes."""
         for name, value in sdfg.constants.items():
-            if isinstance(value, np.ndarray):
-                self.line(f"{name} = np.asarray({value.tolist()!r}, np.{value.dtype.name})")
-            else:
-                # A NumPy scalar becomes a plain number, which a tile kernel can also take
-                self.line(f"{name} = {value.item() if isinstance(value, np.generic) else value!r}")
+            self.constant(sdfg, name, value)
+            # A constant holds its value already: no allocation may replace it
+            self.allocated.add(name)
+
+    def constant(self, sdfg: SDFG, name: str, value: object) -> None:
+        if isinstance(value, np.ndarray):
+            self.line(f"{name} = np.asarray({value.tolist()!r}, np.{value.dtype.name})")
+        else:
+            # A NumPy scalar becomes a plain number, which a tile kernel can also take
+            self.line(f"{name} = {value.item() if isinstance(value, np.generic) else value!r}")
 
     def plan_allocations(self, sdfg: SDFG) -> None:
         """Place every transient the function entry cannot allocate: ahead of the first block that uses it, in the
@@ -458,7 +496,7 @@ class Emitter:
                 self.line(text)
             self.line("continue")
         elif isinstance(block, ReturnBlock):
-            self.line("return")
+            self.line(f"return{self.result}")
         elif isinstance(block, ControlFlowRegion):
             self.region(sdfg, block)
         else:
@@ -468,7 +506,8 @@ class Emitter:
         counted = self.counted_range(loop)
         if counted is not None:
             self.loops.append([])
-            with self.block(f"for {loop.loop_variable} in range({counted}):"):
+            # A bound is code as a condition is: a kernel's ``2 ** b`` is the dialect's power, which tensors take
+            with self.block(f"for {loop.loop_variable} in {self.code(sdfg, integer_code(f'range({counted})'))}:"):
                 self.region(sdfg, loop)
             self.loops.pop()
             return
@@ -571,13 +610,14 @@ class Emitter:
             for param, (begin, end, step) in zip(entry.map.params, entry.map.range):
                 stop = expr(end + 1)
                 stride = "" if step == 1 else f", {expr(step)}"
-                stack.enter_context(self.block(f"for {param} in range({expr(begin)}, {stop}{stride}):"))
+                bounds = self.code(sdfg, integer_code(f"range({expr(begin)}, {stop}{stride})"))
+                stack.enter_context(self.block(f"for {param} in {bounds}:"))
             self.scope(sdfg, state, scope, order, entry)
 
     def tile_kernel(self, sdfg: SDFG, state: SDFGState, scope: dict, order: list, entry: nodes.MapEntry) -> None:
         """Write the map at ``entry`` as a kernel of the tile dialect and launch it, one program per iteration."""
         # Avoid import loop
-        from dace.codegen.python.kernel import MAX_GRID_AXES, tiles
+        from dace.codegen.python.kernel import tiles
 
         dialect = tile_dialect()
         # Labels repeat; the region, state and node ids do not. A block id counts within its own region (a loop
@@ -586,15 +626,15 @@ class Emitter:
         kernel = dialect.emitter_type(sdfg, dialect)
         arrays, symbols = kernel.kernel(sdfg, state, scope, order, entry)
         grid = [tiles(begin, end, step) for begin, end, step in reversed(entry.map.range)]
-        if len(grid) > MAX_GRID_AXES:
-            grid[MAX_GRID_AXES - 1 :] = [" * ".join(f"({size})" for size in grid[MAX_GRID_AXES - 1 :])]
+        if len(grid) > dialect.max_grid_axes:
+            grid[dialect.max_grid_axes - 1 :] = [" * ".join(f"({size})" for size in grid[dialect.max_grid_axes - 1 :])]
         self.kernels.append(dialect.define(name, kernel, arrays, symbols, grid))
         # An empty map launches nothing; cuTile refuses a grid of zero programs
         with self.block(f"if {' and '.join(f'{size} > 0' for size in grid)}:"):
             values = [f"{s}[0]" if s in kernel.values else s for s in symbols]
             # A double the dialect narrows as a scalar argument goes to the device as an array of one
             device = [f"cupy.asarray({a})" if a in kernel.doubles else a for a in arrays]
-            self.line(dialect.launch(name, grid, device, values))
+            self.line(dialect.launch(name, grid, device, values, serial=bool(kernel.rewritten)))
 
     def read(self, sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> str:
         """The value or view an edge brings into a connector."""

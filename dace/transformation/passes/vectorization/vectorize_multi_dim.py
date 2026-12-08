@@ -141,6 +141,7 @@ from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsup
 from dace.transformation.passes.vectorization.utils.map_predicates import (
     NO_VECTORIZE_MARKER,
     innermost_enclosing_map_label,
+    is_gpu_resident_map,
     mark_maps_no_vectorize,
 )
 from dace.transformation.passes.vectorization.utils.mask_scaffold import thread_symbols_into_nsdfg
@@ -695,6 +696,19 @@ def validate_knobs(
             raise NotImplementedError(f"VectorizeMultiDim: {msg}")
 
 
+def mark_host_maps_no_vectorize(sdfg: dace.SDFG) -> None:
+    """Mark every map that runs on the host, outside every GPU kernel, as no tile candidate: a device tile op cannot
+    run there (sgs_pcg's row sum in its sequential sweep). Every tile pass reads the mark through the shared gate, so
+    none splits or nests a map another pass refuses to tile."""
+    for node, state in sdfg.all_nodes_recursive():
+        if (
+            isinstance(node, dace.nodes.MapEntry)
+            and not node.map.label.endswith(NO_VECTORIZE_MARKER)
+            and not is_gpu_resident_map(state, node)
+        ):
+            node.map.label += NO_VECTORIZE_MARKER
+
+
 def normalize_loop_nests(sdfg: dace.SDFG) -> None:
     """Normalise loop-nest map bodies so a K-dim tile spans K genuine map dims.
 
@@ -1023,7 +1037,7 @@ class VectorizeMultiDim(ppl.Pipeline):
         passes += [
             # WidenAccesses widens boundary subsets and lane-dependent transients and materializes per-lane
             # index tiles for gathers and scatters; InsertTileLoadStore wires them into ``_idx_<k>``.
-            WidenAccesses(widths=widths_t),
+            WidenAccesses(widths=widths_t, seed_lane_symbols=not config.tile_programs),
             GenerateTileIterationMask(widths=widths_t),
             InsertTileLoadStore(widths=widths_t, as_tile_iota=config.tile_programs),
             # Converter sees the walker's lib nodes + the mask in scope; sets has_mask=True +
@@ -1161,6 +1175,8 @@ class VectorizeMultiDim(ppl.Pipeline):
         # Give every map a concrete schedule before tiling so sequential and parallel reductions are told
         # apart. Idempotent; rerun after reduction lifts add library nodes.
         self._assign_default_schedules(sdfg)
+        if self._device == DeviceType.GPU:
+            mark_host_maps_no_vectorize(sdfg)
         # Rewrite an in-NSDFG reduction to the boundary shape the walker folds via ``TileReduce``; with
         # the ``WCRToAugAssign`` below this is what a non-canonical ``dace.map`` reduction still needs
         # (reduction_via_map_test::test_masked_reduce_via_map).

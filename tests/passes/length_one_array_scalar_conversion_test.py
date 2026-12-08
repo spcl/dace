@@ -831,6 +831,30 @@ def test_a_conditionally_written_output_keeps_its_value_when_the_branch_is_skipp
         assert y[0] == expected
 
 
+def test_a_kernel_local_buffer_tied_to_its_map_by_empty_memlets_becomes_a_scalar():
+    """A length-1 transient inside a GPU map that MapFusion ties to the map's entry and exit by empty memlets is one
+    value per thread, no kernel input or output: it becomes a Scalar (left an array, it was a host stack array passed
+    to the kernel; SC40 HIP icon_velocity_tendencies: an illegal memory access)."""
+    sdfg = dace.SDFG("kernel_local")
+    sdfg.add_array("inp", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("out", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("tmp", [1], dace.float64, transient=True)
+    st = sdfg.add_state()
+    entry, exit_ = st.add_map("kernel", {"i": "0:8"}, schedule=dace.ScheduleType.GPU_Device)
+    first = st.add_tasklet("first", {"x"}, {"y"}, "y = 2.0 * x")
+    second = st.add_tasklet("second", {"x"}, {"y"}, "y = x + 1.0")
+    tmp = st.add_access("tmp")
+    st.add_memlet_path(st.add_read("inp"), entry, first, dst_conn="x", memlet=dace.Memlet("inp[i]"))
+    st.add_nedge(entry, tmp, dace.Memlet())
+    st.add_edge(first, "y", tmp, None, dace.Memlet("tmp[0]"))
+    st.add_edge(tmp, None, second, "x", dace.Memlet("tmp[0]"))
+    st.add_nedge(tmp, exit_, dace.Memlet())
+    st.add_memlet_path(second, exit_, st.add_write("out"), src_conn="y", memlet=dace.Memlet("out[i]"))
+
+    assert "tmp" in ConvertLengthOneArraysToScalars().apply_pass(sdfg, {})
+    assert isinstance(sdfg.arrays["tmp"], dd.Scalar), sdfg.arrays["tmp"]
+
+
 if __name__ == "__main__":
     test_default_scalarizes_transient_length_one_array()
     test_default_skips_signature_arrays()
@@ -876,3 +900,4 @@ if __name__ == "__main__":
     test_a_nested_sdfg_fed_by_a_scalar_takes_a_scalar()
     test_a_heap_length_one_array_becomes_a_stack_scalar()
     test_a_conditionally_written_output_keeps_its_value_when_the_branch_is_skipped()
+    test_a_kernel_local_buffer_tied_to_its_map_by_empty_memlets_becomes_a_scalar()

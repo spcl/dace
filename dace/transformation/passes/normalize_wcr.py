@@ -843,6 +843,9 @@ class NormalizeWCR(ppl.Pass):
             # A tasklet writing more than one element subscripts its connector (``o[p] = ...``): no scalar holds that
             if isinstance(src, nodes.Tasklet) and e.data.subset.num_elements() != 1:
                 continue
+            # A conditional write (``if c: o = 1``, a dynamic memlet) leaves the private unset where it writes nothing
+            if isinstance(src, nodes.Tasklet) and e.data.dynamic:
+                continue
             target_desc = sdfg.arrays.get(e.data.data) if e.data.data else None
             inner = self.partial_source_descriptor(src, src_conn, target_desc)
             if inner is None:

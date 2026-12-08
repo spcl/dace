@@ -113,6 +113,61 @@ def test_flat_view_nested_sdfg_iterator_split_removes_view(inner_it: str):
     assert np.allclose(b, 2 * a.ravel() + np.arange(a.size))
 
 
+def row_flat_view_sdfg(kind: str) -> dace.SDFG:
+    """``B[r, c] = 2 * V[r, c]`` for ``c`` in ``0:Q*R``, ``V`` the ``(P, Q*R)`` View of ``A[P, Q, R]``: the rows stay,
+    the blocks are flat (cp2k_density_matrix_trs4's ``x_blocks``)."""
+    sdfg = dace.SDFG(f"split_row_flat_{kind}")
+    P, Q, R = (dace.symbol(d) for d in "PQR")
+    sdfg.add_array("A", [P, Q, R], dace.float64)
+    sdfg.add_array("B", [P, Q * R], dace.float64)
+    sdfg.add_view("V", [P, Q * R], dace.float64)
+    if kind == "map":
+        state = sdfg.add_state(is_start_block=True)
+    else:
+        loop = LoopRegion("flat", "c < Q * R", "c", "c = 0", "c = c + 1")
+        sdfg.add_node(loop, is_start_block=True)
+        state = loop.add_state("body", is_start_block=True)
+    array, view, out = state.add_read("A"), state.add_access("V"), state.add_write("B")
+    state.add_edge(array, None, view, "views", Memlet("A[0:P, 0:Q, 0:R] -> [0:P, 0:Q*R]"))
+    if kind == "map":
+        state.add_mapped_tasklet(
+            "scale",
+            {"r": "0:P", "c": "0:Q*R"},
+            {"x": Memlet("V[r, c]")},
+            "y = 2 * x",
+            {"y": Memlet("B[r, c]")},
+            input_nodes={"V": view},
+            output_nodes={"B": out},
+            external_edges=True,
+        )
+    else:
+        state.add_mapped_tasklet(
+            "scale",
+            {"r": "0:P"},
+            {"x": Memlet("V[r, c]")},
+            "y = 2 * x",
+            {"y": Memlet("B[r, c]")},
+            input_nodes={"V": view},
+            output_nodes={"B": out},
+            external_edges=True,
+        )
+    return sdfg
+
+
+@pytest.mark.parametrize("kind", ["map", "loop"])
+def test_a_view_flat_in_its_trailing_dimension_takes_its_array_shape(kind: str):
+    # Reproducer (cp2k_density_matrix_trs4): a (rows, B*B) View of (rows, B, B) kept its shape, and the Triton
+    # kernel refused the View
+    sdfg = row_flat_view_sdfg(kind)
+    assert SplitFlatIterators().apply_pass(sdfg, {}) == 1
+    RemoveViews().apply_pass(sdfg, {})
+    assert views_left(sdfg) == []
+    a = np.random.default_rng(1).random((3, 4, 5))
+    b = np.zeros((3, 20))
+    sdfg(A=a, B=b, P=3, Q=4, R=5)
+    assert np.allclose(b, 2 * a.reshape(3, 20))
+
+
 def test_flat_view_partial_iterator_keeps_view():
     sdfg = flat_view_sdfg("map", "P*Q - 1")
     assert SplitFlatIterators().apply_pass(sdfg, {}) is None
@@ -130,3 +185,5 @@ if __name__ == "__main__":
     test_flat_view_nested_sdfg_iterator_split_removes_view("it")
     test_flat_view_nested_sdfg_iterator_split_removes_view("i")
     test_flat_view_partial_iterator_keeps_view()
+    test_a_view_flat_in_its_trailing_dimension_takes_its_array_shape("map")
+    test_a_view_flat_in_its_trailing_dimension_takes_its_array_shape("loop")

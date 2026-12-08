@@ -58,7 +58,13 @@ from dace.symbolic_facts import SMALL_CONSTANT_EXTENT, prove
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import libnode_reads_data_segment
 from dace.transformation.dataflow import MapCollapse, MapDimShuffle, MapExpansion, StripMining
-from dace.transformation.helpers import nest_state_subgraph, share_out_past_leading_small_axes, small_map_axes
+from dace.transformation.dataflow.wcr_conversion import enclosing_map_ranges, outer_maps_vary_index
+from dace.transformation.helpers import (
+    get_parent_map_and_loop_scopes,
+    nest_state_subgraph,
+    share_out_past_leading_small_axes,
+    small_map_axes,
+)
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.owner_axes import (
     injective_scatter_params,
@@ -70,7 +76,6 @@ from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
 from dace.transformation.passes.loop_specialization import version_block
-from dace.transformation.passes.mark_simd_maps import map_has_wcr
 from dace.transformation.passes.minimize_stride_permutation import (
     UndecidableStride,
     score_indexed_strides,
@@ -326,14 +331,19 @@ def large_body(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Facts) -
 
 
 def nested_loop_work(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Facts) -> bool:
-    """Whether a nested SDFG in ``entry``'s body runs a loop whose trips are not provably few (cloudsc's level loops
-    over ``klev``): large work per iteration that :func:`pinned_inner_trips`, counting maps, does not see."""
+    """Whether a nested SDFG in ``entry``'s body runs a loop or a map whose trips are not provably few (cloudsc's
+    level loops over ``klev``, velocity's edge maps over ``nproma`` in its level map's body): large work per
+    iteration that :func:`pinned_inner_trips`, counting the maps of ``entry``'s own scope, does not see."""
     body = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
+    nests = [nest for nest in body if isinstance(nest, nodes.NestedSDFG)]
     return any(
         isinstance(region, LoopRegion) and not short_loop(region, facts)
-        for nest in body
-        if isinstance(nest, nodes.NestedSDFG)
+        for nest in nests
         for region in nest.sdfg.all_control_flow_regions(recursive=True)
+    ) or any(
+        isinstance(node, nodes.MapEntry) and not small_count(node.map.range.num_elements(), facts)
+        for nest in nests
+        for node, _ in nest.sdfg.all_nodes_recursive()
     )
 
 
@@ -488,7 +498,8 @@ def collapse_leading_axes(state: SDFGState, entry: nodes.MapEntry, resolver: Sym
     """Share out the leading axes of a parallel map together (an OpenMP ``collapse``) until their iterations provably
     fill ``ITERATIONS_PER_THREAD`` per core: an elementwise map over ``(nblocks, 1024, k)`` shares out ``nblocks``
     alone otherwise. In a map that writes no write-conflict-resolved output, the innermost (contiguous) axis never
-    joins the collapse: it moves into an inner ``Sequential`` map, which ``MarkSIMDMaps`` vectorizes. Of the maps that
+    joins the collapse: it moves into an inner ``Sequential`` map, which ``MarkSIMDMaps`` vectorizes, unless the body
+    runs a long loop of its own (:func:`nested_loop_work`), which does not vectorize. Of the maps that
     reduce, only a data-dependent scatter into an output no axis indexes (:func:`scatters_unindexed`) is collapsed,
     over every axis it needs, the innermost included: it does not vectorize, and ``addusxx_g``'s scatter over
     ``(ntyp, nat, ngms)`` would otherwise share out its one or two species alone. An axis whose range reads an earlier
@@ -497,15 +508,20 @@ def collapse_leading_axes(state: SDFGState, entry: nodes.MapEntry, resolver: Sym
     :returns: whether ``entry`` was collapsed.
     """
     params, ranges = entry.map.params, entry.map.range
-    reduces = map_has_wcr(state, entry)
+    # Its outputs, not its body: a sum into an iteration's own scalar (newdxx_g's sum over G per pair) conflicts with
+    # no other iteration
+    reduces = any(edge.data.wcr is not None for edge in state.in_edges(state.exit_node(entry)))
     if reduces and not scatters_unindexed(state, entry):
         return False
-    if entry.map.collapse > 1 or len(params) < (2 if reduces else 3):
-        return False
     team, facts = ITERATIONS_PER_THREAD * topology().physical_cores, resolver.facts_at(state, entry)
+    # A body that runs a long loop of its own does not vectorize, so its innermost axis joins too (newdxx_g's folded
+    # pair map over 19 x 19 projector pairs, each a sum over the G vectors)
+    whole = reduces or nested_loop_work(state, entry, facts)
+    if entry.map.collapse > 1 or len(params) < (2 if whole else 3):
+        return False
     sizes, depth = ranges.size(), 1
     trips = sizes[0]
-    last = len(params) if reduces else len(params) - 1
+    last = len(params) if whole else len(params) - 1
     while depth < last and not fills_team(trips, team, facts):
         if set(subsets.Range([ranges[depth]]).free_symbols) & set(params[:depth]):
             break
@@ -589,6 +605,48 @@ def mark_owned_folds_nonatomic(state: SDFGState, entry: nodes.MapEntry) -> None:
     mark_nonatomic(state, entry, [s for s in scatters if isinstance(s[0], nodes.NestedSDFG)])
     for edge in owned:
         edge.data.wcr_nonatomic = True
+
+
+def mark_segment_folds_nonatomic(state: SDFGState, entry: nodes.MapEntry) -> None:
+    """Marks non-atomic the folds a nested body of the parallel map ``entry`` makes, at any depth, into a container
+    every iteration of ``entry`` owns its part of (:func:`~dace.transformation.dataflow.wcr_conversion.
+    outer_maps_vary_index`: HSTU attention's ``out[offsets[b] + i, h, :] +=`` inside a map over ``b``, ``offsets``
+    nondecreasing). Every fold of the container must be proven, through maps that each fold alone walks in order
+    (``Sequential``) or that own their elements too; a body may still update it in many places."""
+    params = set(entry.map.params)
+    for body in state.scope_children()[entry]:
+        if not isinstance(body, nodes.NestedSDFG):
+            continue
+        folds: dict[str, list] = {}
+        proven: dict[str, bool] = {}
+        for inner in body.sdfg.all_sdfgs_recursive():
+            for inner_state in inner.states():
+                for edge in inner_state.edges():
+                    name = edge.data.data
+                    if edge.data.wcr is None or name not in body.sdfg.arrays or inner.arrays[name].transient:
+                        continue
+                    folds.setdefault(name, []).append(edge)
+                    if isinstance(edge.src, (nodes.MapExit, nodes.NestedSDFG)):
+                        continue
+                    proven[name] = proven.get(name, True) and fold_owned(inner, inner_state, edge, params)
+        for name, edges in folds.items():
+            if proven.get(name, False):
+                for edge in edges:
+                    edge.data.wcr_nonatomic = True
+
+
+def fold_owned(sdfg: SDFG, state: SDFGState, edge, params: set[str]) -> bool:
+    """Whether the fold ``edge`` writes an element only the iteration of ``params`` it runs in writes, every map
+    between them walking it in order or owning its element too."""
+    owners = set(params)
+    for scope in get_parent_map_and_loop_scopes(sdfg, edge.src, state):
+        if not isinstance(scope, nodes.MapEntry) or params & set(scope.map.params):
+            continue
+        if scope.map.schedule != dtypes.ScheduleType.Sequential:
+            owners |= set(scope.map.params)
+    ranges = enclosing_map_ranges(sdfg, state, edge.src)
+    inner = [p for p, unused, unused2 in ranges if p not in owners]
+    return outer_maps_vary_index(sdfg, edge.data.subset, edge.data.data, owners, inner, ranges)
 
 
 def small_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> bool:
@@ -817,6 +875,10 @@ class DecideCpuParallelAxes(ppl.Pass):
             if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.CPU_Multicore
         ]
         split += sum(collapse_leading_axes(state, entry, resolver) for entry, state in parallel)
+        # Once every schedule is final, so the maps a fold walks in order are known
+        for node, state in sdfg.all_nodes_recursive():
+            if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.CPU_Multicore:
+                mark_segment_folds_nonatomic(state, node)
         return (self.pinned + split) or None
 
     def visit_region(self, region: ControlFlowRegion, in_parallel: bool, enclosing: dtypes.ScheduleType | None) -> None:
@@ -878,15 +940,20 @@ class DecideCpuParallelAxes(ppl.Pass):
                 self.visit_region(node.sdfg, in_parallel, enclosing)
 
     def version_stripes(self, state: SDFGState, entry: nodes.MapEntry, indexing: set[str], axis: str) -> None:
-        """Version the fold at ``entry`` on the stripe count: stripes of ``axis`` give every thread work only when
-        ``axis`` is long (s176's ``a[i]``), and a short one (kmeans' clusters) would run on a few threads. The map
+        """Version the fold at ``entry`` on the stripe count: stripes of ``axis``, times the other indexing axes they
+        collapse with, give every thread work only when they are many (s176's ``a[i]``), and a short ``axis`` alone
+        (kmeans' clusters) would run on a few threads. The map
         goes into a nested SDFG whose one state becomes ``if (stripes >= threads) {stripes} else {reduced axes
         shared out}`` (:func:`stripe_inside_reduced_axes`, :func:`share_out_reduced_axes`): one check, before
         the map."""
         sdfg = state.sdfg
-        extent = entry.map.range.size()[entry.map.params.index(axis)]
+        sizes = dict(zip(entry.map.params, entry.map.range.size(), strict=True))
         tile = stripe_tile(state, entry, axis)
-        condition = f"int_ceil({symbolic.symstr(extent)}, {symbolic.symstr(tile)}) >= {symbolic.NUM_THREADS_SYMBOL}"
+        # The other indexing axes collapse with the stripes and share out with them: qe_regterg's S[k, i] over k and
+        # a few stripes of i fills the team
+        shares = [f"int_ceil({symbolic.symstr(sizes[axis])}, {symbolic.symstr(tile)})"]
+        shares += [f"({symbolic.symstr(sizes[p])})" for p in entry.map.params if p in indexing and p != axis]
+        condition = f"{' * '.join(shares)} >= {symbolic.NUM_THREADS_SYMBOL}"
         nested = nest_state_subgraph(sdfg, state, state.scope_subgraph(entry), name=f"{entry.map.label}_versions")
         inner = nested.sdfg
         if symbolic.NUM_THREADS_SYMBOL not in inner.symbols:

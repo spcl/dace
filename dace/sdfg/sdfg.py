@@ -1446,9 +1446,13 @@ class SDFG(ControlFlowRegion):
         self._symbol_repo.set_data_facts(name, facts)
 
     def check_data_fact(self, name: str, fact: symbolic.DataFact) -> None:
-        """Raises if ``fact`` cannot hold for container ``name``: a kind other than ``NONNEGATIVE`` or ``BOUNDED`` on a
-        container that is not one-dimensional, segments naming no container, or a sentinel-free ``INJECTIVE`` whose
-        value range is provably smaller than the container's extent.
+        """Raises if ``fact`` cannot hold for container ``name``: a kind other than ``NONNEGATIVE``, ``BOUNDED``,
+        ``POSITIVE``, ``ROW_INJECTIVE``, ``COLUMN_INJECTIVE``, ``HERMITIAN`` or ``ZERO_TAIL`` on a container that is not
+        one-dimensional (``SYMMETRIC_ADJACENCY``: not at least two-dimensional, or a block table of another shape), a
+        ``COLUMN_INJECTIVE`` on one that is not two-dimensional, a named container that does not exist, a coloring
+        without a color container of the same shape, a ``HERMITIAN`` without partners and grid, a
+        ``SYMMETRIC_LAST_TWO_AXES`` on one whose last two extents are provably unequal, or a sentinel-free
+        ``INJECTIVE`` whose value range is provably smaller than the container's extent.
 
         :raise KeyError: If the container does not exist.
         :raise InconsistentAssumptionsError: If the fact cannot hold.
@@ -1457,11 +1461,36 @@ class SDFG(ControlFlowRegion):
         if desc is None:
             raise KeyError(f'Container "{name}" does not exist')
         problems = []
-        elementwise = (symbolic.DataFactKind.NONNEGATIVE, symbolic.DataFactKind.BOUNDED)
-        if fact.kind not in elementwise and len(desc.shape) != 1:
+        elementwise = (
+            symbolic.DataFactKind.NONNEGATIVE,
+            symbolic.DataFactKind.BOUNDED,
+            symbolic.DataFactKind.POSITIVE,
+            symbolic.DataFactKind.ROW_INJECTIVE,
+            symbolic.DataFactKind.COLUMN_INJECTIVE,
+            symbolic.DataFactKind.HERMITIAN,
+            symbolic.DataFactKind.ZERO_TAIL,
+        )
+        if fact.kind is symbolic.DataFactKind.SYMMETRIC_ADJACENCY:
+            blocks = self._arrays.get(fact.segments) if fact.segments is not None else desc
+            if len(desc.shape) < 2 or (blocks is not None and list(blocks.shape) != list(desc.shape)):
+                problems.append(
+                    f"a neighbour table needs shape (degree, *entities) shared by its blocks, not {desc.shape}"
+                )
+        elif fact.kind is symbolic.DataFactKind.SYMMETRIC_LAST_TWO_AXES:
+            if len(desc.shape) < 2 or symbolic.holds(
+                symbolic.Relation(symbolic.RelationKind.NE, desc.shape[-2], desc.shape[-1]), self.facts()
+            ):
+                problems.append(f"{fact.kind.name} needs two equal last axes, not shape {desc.shape}")
+        elif fact.kind not in elementwise and len(desc.shape) != 1:
             problems.append(f"{fact.kind.name} needs a one-dimensional container, not shape {desc.shape}")
-        if fact.segments is not None and fact.segments not in self._arrays:
-            problems.append(f'segments "{fact.segments}" is not a container')
+        if fact.kind is symbolic.DataFactKind.COLUMN_INJECTIVE and len(desc.shape) != 2:
+            problems.append(f"COLUMN_INJECTIVE needs a two-dimensional container, not shape {desc.shape}")
+        problems += [f'"{other}" is not a container' for other in fact.containers() if other not in self._arrays]
+        coloring = self._arrays.get(fact.segments) if fact.kind is symbolic.DataFactKind.COLOR_INJECTIVE else desc
+        if coloring is None or (coloring is not desc and list(coloring.shape) != list(desc.shape)):
+            problems.append(f"a coloring needs a color container of shape {desc.shape}")
+        if fact.kind is symbolic.DataFactKind.HERMITIAN and (fact.partners is None or not fact.grid):
+            problems.append("HERMITIAN needs its partner index arrays and the grid shape")
         if (
             fact.kind is symbolic.DataFactKind.INJECTIVE
             and fact.sentinel is None

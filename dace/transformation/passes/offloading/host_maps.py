@@ -282,6 +282,19 @@ def in_fallback_loop(loop: LoopRegion) -> bool:
     return False
 
 
+def holds_inner_map(state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Whether the scope of ``entry`` holds a map, directly or in a nested SDFG: parallel work of its own (sparse
+    Cholesky's column-update map over ``L_indptr`` around the scatter map over ``Lc_indptr``)."""
+    for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes():
+        if isinstance(node, nodes.MapEntry):
+            return True
+        if isinstance(node, nodes.NestedSDFG) and any(
+            isinstance(inner, nodes.MapEntry) for inner, parent in node.sdfg.all_nodes_recursive()
+        ):
+            return True
+    return False
+
+
 def maps_pinned_by_host_loops(sdfg: SDFG) -> OrderedSet:
     """Top-level maps of a serial host loop, kept on the host with their whole subtree.
 
@@ -291,8 +304,8 @@ def maps_pinned_by_host_loops(sdfg: SDFG) -> OrderedSet:
     copies each non-scalar container it shares with the loop's host code once per iteration, and
     when the map moves less than those hold the copies dominate (:func:`stays_with_the_loop`) (amg_setup: 344 s on GPU
     against 0.8 s on CPU). Such a loop is pinned all or nothing: any other device work in it (a map
-    not provably smaller, a library call, a second map in a state) keeps every kernel on the device,
-    since the offload gives a state one location. Loops of nested SDFGs are kernel code.
+    not provably smaller, a library call, a second map in a state, a map around maps) keeps every kernel on the
+    device, since the offload gives a state one location. Loops of nested SDFGs are kernel code.
     """
     pinned: OrderedSet = OrderedSet()
     for loop in sdfg.all_control_flow_regions():
@@ -315,6 +328,10 @@ def maps_pinned_by_host_loops(sdfg: SDFG) -> OrderedSet:
             work = [n for n in state.scope_children()[None] if isinstance(n, (nodes.MapEntry, nodes.LibraryNode))]
             for node in work:
                 if len(work) != 1 or not isinstance(node, nodes.MapEntry):
+                    device_loop = True
+                    continue
+                if holds_inner_map(state, node):
+                    # A nest of maps pinned to the host runs both levels on one thread
                     device_loop = True
                     continue
                 names, traffic = map_containers_and_traffic(state, node)

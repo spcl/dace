@@ -82,7 +82,8 @@ def test_an_outlined_loop_exports_no_unread_exit_value():
     canonicalize(sdfg, target="cpu")
     finalize_for_target(sdfg, "cpu")
     result = render(sdfg, language="c")
-    assert "#pragma omp parallel num_threads" in result.code, result.code
+    # The dot's slice moves with the row loop, so no bound sizes the team: a full-size one, with no num_threads clause
+    assert re.search(r"^\s*#pragma omp parallel$", result.code, re.MULTILINE), result.code
     assert re.search(r"\bsym_out", result.code) is None, result.code
     library = build_standalone(result.code, sdfg.name, language="c")
     rng = np.random.default_rng(3)

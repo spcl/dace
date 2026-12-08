@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import re
 
 from dace import SDFG, SDFGState, dtypes, properties, symbolic
@@ -120,6 +120,10 @@ class PruneConnectors(pm.SingleStateTransformation):
                         symbolic_uses |= {str(s) for s in e.data.free_symbols} | e.data.subset_containers()
                 for n in inner_state.nodes():
                     symbolic_uses |= {str(s) for s in n.free_symbols}
+                    # An access node only ordering others through empty memlets names its container without
+                    # reading or writing it; the container cannot be removed under it
+                    if isinstance(n, nodes.AccessNode) and n.data not in all_data_used:
+                        symbolic_uses.add(n.data)
             for e in nsdfg.sdfg.all_interstate_edges():
                 symbolic_uses |= {str(s) for s in e.data.free_symbols}
             prune_in -= symbolic_uses

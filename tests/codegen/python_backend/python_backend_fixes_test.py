@@ -40,6 +40,22 @@ def test_a_symbolic_shift_of_a_loop_iterator_runs():
     assert out.tolist() == [64, 32, 16, 8]
 
 
+@dace.program
+def doubled(a: dace.float64[N]):
+    return a * 2.0
+
+
+def test_the_host_function_allocates_and_returns_its_result():
+    """dbcsr, minife and vector_stencil_4d_vc return their result: a caller of the generated host function (the
+    benchmark adapter) has no ``__return`` array to pass."""
+    a = np.arange(5, dtype=np.float64)
+    with python_backend():
+        compiled = doubled.to_sdfg().compile()
+
+    assert np.array_equal(compiled.function(a=a, N=5), a * 2.0)
+    assert np.array_equal(compiled(a=a, N=5), a * 2.0)
+
+
 def test_a_sized_c_type_cast_in_a_kernel_scalar_is_the_dialect_cast():
     """A zero of the index type reaches a kernel as ``int64_t(0)``, which is C++, not Triton."""
     assert scalar("int64_t(0)", Triton()) == "tl.cast(0, tl.int64)"
@@ -203,6 +219,7 @@ def test_a_conditional_in_a_kernel_index_is_a_dialect_select():
 
 if __name__ == "__main__":
     test_a_symbolic_shift_of_a_loop_iterator_runs()
+    test_the_host_function_allocates_and_returns_its_result()
     test_a_sized_c_type_cast_in_a_kernel_scalar_is_the_dialect_cast()
     test_a_dace_type_cast_in_a_kernel_tasklet_is_the_dialect_cast()
     test_the_builtin_extremum_of_two_values_in_a_kernel_tasklet_is_the_dialect_one()

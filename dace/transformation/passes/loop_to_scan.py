@@ -2945,7 +2945,7 @@ def admissible_scan_stride(diff, facts: symbolic.Facts):
     # an always-false guard, leaving the pinned sequential fallback to run every time.
     # Refusing the match instead lets the loop reach ``LoopToMap``, whose own dependency
     # proof lifts it to an unconditional Map when the read/write regions are disjoint.
-    if symbolic._integral(diff) and not provably_nonpositive_stride(diff, facts):
+    if symbolic.integral_quotient(diff) and not provably_nonpositive_stride(diff, facts):
         return diff
     return None
 

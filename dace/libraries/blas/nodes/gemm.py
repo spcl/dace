@@ -758,7 +758,7 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
     MIN_TILE = 128
 
     @staticmethod
-    def team_call(opt: dict[str, Any], complex_bytes: int | None = None) -> str:
+    def team_call(opt: dict[str, Any], complex_bytes: int | None = None, out: str = "_c") -> str:
         """The call split over the OpenMP team as a grid of result tiles, one single-threaded call per tile.
 
         A pthreads OpenBLAS is kept on one thread (``DeferOpenBlasThreadsToOpenMP``), so one call outside a parallel
@@ -766,7 +766,7 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
         operand is read once per tile row or column; ``K`` is not split, so every element is one full dot product.
         Inside a parallel region (or without OpenMP) the grid is one tile and the ``if`` clause opens no region.
         No preprocessor line (``_Pragma``; the grid comes from ``dace_blas_team_grid``): the code generator inlines a
-        tasklet's connectors only without one.
+        tasklet's connectors only without one. ``out`` names the result (``_c``, or a scratch the caller folds).
         """
         x_offset = "__i0" if opt["ta"] == "CblasNoTrans" else f"__i0 * ({opt['lda']})"
         y_offset = f"__j0 * ({opt['ldb']})" if opt["tb"] == "CblasNoTrans" else "__j0"
@@ -785,7 +785,7 @@ class ExpandGemmOpenBLAS(ExpandTransformation):
         call = (
             f"CblasColMajor, {opt['ta']}, {opt['tb']}, __i1 - __i0, __j1 - __j0, __k, {opt['alpha']}, "
             f"{at(opt['x'], x_offset)}, {opt['lda']}, {at(opt['y'], y_offset)}, {opt['ldb']}, {opt['beta']}, "
-            f"{at('_c', c_offset, '')}, {opt['ldc']}"
+            f"{at(out, c_offset, '')}, {opt['ldc']}"
         )
         return f"""
 {{
@@ -889,6 +889,11 @@ if (!__gram && __slices < 2) {{
     // malloc, not a vector: the code is C as well as C++ (a CPF C unit keeps this expansion). _Pragma, not a
     // preprocessor line, so the connectors inline (an operand of another element type keeps its own pointer)
     {ctype}* __partial = ({ctype}*)malloc(sizeof({ctype}) * __slices * __m * __n);
+    if (__slices < 2) {{
+    // A Gramian past the split: one syrk would run on one core, so the team computes the whole product and the
+    // mirror below keeps it exactly symmetric (covariance, correlation)
+{ExpandGemmOpenBLAS.team_call(dict(whole, alpha=one, beta=zero, ldc="__m"), dtype.bytes if is_complex else None, "__partial")}
+    }} else {{
     _Pragma("omp parallel for schedule(static)")
     for (int64_t __p = 0; __p < __slices; ++__p) {{
         const int64_t __k0 = __k * __p / __slices, __k1 = __k * (__p + 1) / __slices;
@@ -900,6 +905,7 @@ if (!__gram && __slices < 2) {{
             cblas_{prefix}gemm(CblasColMajor, {ta}, {tb}, __m, __n, __k1 - __k0, {one}, {x_slice}, __lda,
                          {y_slice}, __ldb, {zero}, __part, __m);
         }}
+    }}
     }}
     _Pragma("omp parallel for collapse(2) schedule(static)")
     for (int64_t __j = 0; __j < __n; ++__j) {{

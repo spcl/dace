@@ -22,10 +22,14 @@ import numpy as np
 
 import dace
 from dace import Memlet
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
+from dace.transformation.passes.parallelization.contracts.under_constraint import (
+    ParallelizeUnderConstraint,
+    nondecreasing_check,
+)
 
 N = dace.symbol("N")
 S = dace.symbol("S")
@@ -102,12 +106,26 @@ def test_symbolic_stride_specializes_if_par_else_seq():
     cond, par_region, seq_region = _specialize_conditional(sdfg)
     assert "inc" in cond and "!= 0" in cond, f"true branch must be guarded by inc != 0: {cond!r}"
     assert _has_map(par_region), "the inc != 0 branch must be the loop lifted to a Map"
-    assert _sequential_loops(seq_region), "the else branch must keep the original sequential loop"
-    # The fallback loop is pinned so no later parallelizer lifts it back to a Map.
-    assert all(l.pinned_sequential for l in _sequential_loops(seq_region))
+    reduces = [n for n, parent in seq_region.all_nodes_recursive() if isinstance(n, Reduce)]
+    assert reduces, "the inc == 0 branch of an associative sum must lift to a parallel Reduce"
+    assert not _sequential_loops(seq_region), "lifting inc == 0 leaves no sequential loop in the else branch"
     assert all(e.data.wcr is None for s in par_region.states() for e in s.edges()), (
         "the parallel-branch Map must carry no WCR"
     )
+
+
+def test_value_preserving_under_zero_stride_reduction():
+    """At ``inc == 0``, ``a[i * inc] += b[i]`` reduces ``b`` into ``a[0]`` via the lifted parallel ``Reduce``."""
+    n = 64
+    rng = np.random.default_rng(1)
+    a0, b = rng.standard_normal(n), rng.standard_normal(n)
+    sdfg = affine_stride_rmw.to_sdfg(simplify=True)
+    canonicalize(sdfg, validate=True)
+    got = a0.copy()
+    sdfg(a=got, b=b, inc=0, N=n)
+    exp = a0.copy()
+    exp[0] += float(np.sum(b))
+    assert np.allclose(got, exp), "value mismatch at inc=0 reduction arm"
 
 
 # Reproducer: fix(vectorize): TSVC corpus 567->570 passing, 0 failures (multidim C++ ABI + reroll/guards... (4f8076186d)
@@ -246,18 +264,68 @@ def test_assume_constraint_emits_only_map():
 
 
 def test_guarded_region_counts_as_parallel():
-    """The DEFAULT ``if cond: par else: seq`` guard pins its sequential fallback, so a
-    parallelism counter that excludes ``pinned_sequential`` loops sees no residual
-    sequential loop -- the guarded region counts as fully parallelized (its parallel Map
-    is present, its fallback is the pinned collision/violation path, not a real loop)."""
-    sdfg = affine_stride_rmw.to_sdfg(simplify=True)
-    canonicalize(sdfg, validate=True)  # default: guarded (if cond: par else: seq)
+    """The DEFAULT ``if cond: par else: seq`` guard pins a non-reducible fallback (plain store) and lifts a
+    reducible ``inc == 0`` fallback to ``Reduce``, so neither leaves any residual sequential loop."""
+    store_sdfg = symbolic_stride_store.to_sdfg(simplify=True)
+    canonicalize(store_sdfg, validate=True)
+    store_loops = _sequential_loops(store_sdfg)
+    assert any(loop.pinned_sequential for loop in store_loops), "the plain-store fallback loop must be pinned"
+    assert not [loop for loop in store_loops if not loop.pinned_sequential]
+    assert _has_map(store_sdfg), "the parallel-branch Map must be present"
 
-    all_loops = _sequential_loops(sdfg)
-    assert any(l.pinned_sequential for l in all_loops), "the specialize fallback loop must be pinned"
-    residual = [l for l in all_loops if not l.pinned_sequential]
-    assert not residual, f"guarded region must count as parallel; residual sequential loops: {residual}"
-    assert _has_map(sdfg), "the parallel-branch Map must be present"
+    rmw_sdfg = affine_stride_rmw.to_sdfg(simplify=True)
+    canonicalize(rmw_sdfg, validate=True)
+    assert not _sequential_loops(rmw_sdfg), "s171 lifts both arms (Map and Reduce), leaving no sequential loop"
+    assert _has_map(rmw_sdfg), "the parallel-branch Map must be present"
+
+
+def test_guards_off_keeps_symbolic_stride_store_sequential():
+    """Config ``optimizer.canonicalization.guards`` off (the assumption ablation): no entry guard is emitted, so
+    the ``S != 0`` store stays one sequential loop and still computes the strided store."""
+    sdfg = symbolic_stride_store.to_sdfg(simplify=True)
+    with dace.config.set_temporary("optimizer", "canonicalization", "guards", value=False):
+        canonicalize(sdfg, validate=True)
+    conditionals = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
+    assert not conditionals, f"guards off must emit no guard conditional: {conditionals}"
+    assert not _has_map(sdfg), "without the S != 0 guard the store must not become a Map"
+    assert _sequential_loops(sdfg), "the store loop must stay sequential"
+    n, s = 16, 2
+    src = np.arange(n, dtype=np.float64)
+    dst = np.zeros(s * n)
+    sdfg(src=src, dst=dst, scale=2.0, N=n, S=s)
+    exp = np.zeros(s * n)
+    exp[::s] = src * 2.0
+    assert np.allclose(dst, exp), "value mismatch on the unguarded symbolic-stride store"
+
+
+def test_nondecreasing_check_tolerates_kernel_arrays_named_like_connectors():
+    """Reproducer: grouped_gemm and ragged_hstu_attention own an array ``out``; the monotone-offsets
+    guard named its tasklet connectors ``out``/``lo``/``hi`` and failed validation."""
+    sdfg = dace.SDFG("descents_name_clash")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("offsets", [N + 1], dace.int64)
+    for name in ("out", "lo", "hi"):
+        sdfg.add_array(name, [N], dace.float64)
+    loop = LoopRegion("seg", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    copy = body.add_tasklet("copy", {"__a": None, "__b": None}, {"__o": None}, "__o = __a + __b")
+    body.add_edge(body.add_read("lo"), None, copy, "__a", Memlet("lo[i]"))
+    body.add_edge(body.add_read("hi"), None, copy, "__b", Memlet("hi[i]"))
+    body.add_edge(copy, "__o", body.add_write("out"), None, Memlet("out[i]"))
+    count = nondecreasing_check(sdfg, loop, "offsets", "0", "N")
+    done = sdfg.add_state_after(loop, "done")
+    sdfg.add_array("descents", [1], dace.int64)
+    write = done.add_tasklet("store", {}, {"__c": None}, f"__c = {count}")
+    done.add_edge(write, "__c", done.add_write("descents"), None, Memlet("descents[0]"))
+    sdfg.validate()
+    n = 8
+    offsets = np.array([0, 2, 4, 3, 5, 6, 6, 1, 9], dtype=np.int64)
+    out, lo, hi = np.zeros(n), np.arange(n, dtype=np.float64), np.ones(n)
+    descents = np.zeros(1, dtype=np.int64)
+    sdfg(offsets=offsets, out=out, lo=lo, hi=hi, descents=descents, N=n)
+    assert descents[0] == 2, "two positions where offsets decreases"
+    assert np.allclose(out, lo + hi)
 
 
 if __name__ == "__main__":
@@ -269,3 +337,5 @@ if __name__ == "__main__":
     test_value_preserving_symbolic_stride_store()
     test_assume_constraint_emits_only_map()
     test_guarded_region_counts_as_parallel()
+    test_guards_off_keeps_symbolic_stride_store_sequential()
+    test_nondecreasing_check_tolerates_kernel_arrays_named_like_connectors()

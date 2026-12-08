@@ -184,9 +184,10 @@ def _range_bound_type(bound, symbols) -> dtypes.typeclass:
             if isinstance(expr, sympy.Integer):
                 return literal_types[expr]
             if literal_types:
-                return infer_expr_type(
-                    expr.xreplace({a: symbolic.TypedConstant(a, t) for a, t in literal_types.items()}), symbols
-                )
+                # Unevaluated: rebuilding ``int_floor(x, 512)`` over a typed ``512`` hangs sympy's ``cancel``
+                with sympy.evaluate(False):
+                    typed = expr.xreplace({a: symbolic.TypedConstant(a, t) for a, t in literal_types.items()})
+                return infer_expr_type(typed, symbols)
     return infer_expr_type(bound, symbols)
 
 

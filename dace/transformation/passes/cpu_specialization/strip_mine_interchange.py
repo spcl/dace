@@ -1322,7 +1322,8 @@ def tile_size(cut: Cut) -> Any:
     vector boundary (unaligned, CLOUDSC at M ran 7-11% slower on 8 and 24 threads). One contiguous share per thread (``r = 1`` on a long axis) loses to the
     cache tile at every team size on CLOUDSC at M (4187 ms against 3247 ms on one thread, 345 ms against
     237 ms on 24); the cache tile alone leaves threads idle -- 768 columns are three tiles of 256 for twelve
-    threads on ``s231``, twice as slow -- or a round half full: 4096 columns are sixteen for twelve.
+    threads on ``s231``, twice as slow -- or a round half full: 4096 columns are sixteen for twelve. An axis with
+    fewer than ``MIN_TILE`` positions per thread takes ``ceil(size / P)`` instead, so every thread gets a tile.
     """
     if not cut.innermost:
         return 1
@@ -1331,8 +1332,12 @@ def tile_size(cut: Cut) -> Any:
     while tile * 2 <= min(positions, MAX_TILE):
         tile *= 2
     rounds = symbolic.int_ceil(cut.size, THREADS_SYMBOL * tile)
-    # ceil(ceil(size / (P * r)) / MIN_TILE) is ceil(size / (P * r * MIN_TILE)) for positive divisors: one ceiling
-    return MIN_TILE * symbolic.int_ceil(cut.size, THREADS_SYMBOL * rounds * MIN_TILE)
+    # A tile of ``MIN_TILE * ceil(size / (P * r * MIN_TILE))`` positions: one ceiling, as
+    # ceil(ceil(size / (P * r)) / MIN_TILE) is ceil(size / (P * r * MIN_TILE)) for positive divisors. Where a thread's
+    # share is below ``MIN_TILE`` positions the vector is that share instead (rounding it up left 4 tiles of 16 for
+    # 53 levels, four threads of 24 busy), and the tile is the share itself.
+    vector = symbolic.sympy.Min(MIN_TILE, symbolic.int_ceil(cut.size, THREADS_SYMBOL * rounds))
+    return vector * symbolic.int_ceil(cut.size, THREADS_SYMBOL * rounds * vector)
 
 
 def cut_into_tiles(statement: Statement, tile: Any, size: Any) -> None:

@@ -104,9 +104,10 @@ NEVER_EXAMINED = "not analyzed for dependences"
 #: ... because the loop has no single iteration counter to test (a while loop).
 NO_COUNTER = f"{NEVER_EXAMINED}: a while loop has no single counter to test"
 
-#: A while loop: its condition reads what the previous trip computed, so the trips run in order.
+#: A while loop: outside the analyzable domain, so ``unknown``; its condition reads what the previous trip computed,
+#: so the trips run in order.
 WHILE_LOOP = (
-    LoopClass.SEQUENTIAL.prefix + "while loop: each test of the condition reads what the previous iteration computed"
+    LoopClass.UNKNOWN.prefix + "while loop: each test of the condition reads what the previous iteration computed"
 )
 #: A loop the dependence test finds independent that something pinned sequential anyway; ``{who}`` is the loop's
 #: ``pinned_by``, else :data:`PINNED_BY_USER`. Rendered without a pragma, so it must not read as parallel.
@@ -242,7 +243,8 @@ def carried_symbol_text(refusal: LoopRefusal) -> str:
 #: A loop whose order the program itself requires, by the body's structure rather than an access pair: a call with
 #: an ordered side effect, or an exit after which no iteration may run.
 ORDERED_CALL = LoopClass.SEQUENTIAL.prefix + "ordered call: {name} must run in iteration order"
-EARLY_EXIT = LoopClass.SEQUENTIAL.prefix + "early exit ({statement}): iterations after the exit must not run"
+#: An unlifted early exit lies outside the analyzable domain, so the loop is ``unknown`` and runs in order.
+EARLY_EXIT = LoopClass.UNKNOWN.prefix + "early exit ({statement}): iterations after the exit must not run"
 
 #: ``LoopToMap``'s ordered-side-effect message starts with the node's name.
 ORDERED_EFFECT = re.compile(r"^(.+?) has an ordered side effect")

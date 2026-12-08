@@ -141,6 +141,26 @@ required:
                             Bounds the wrapping-modulo peel to 1..peel_limit iterations
                             (0 disables). Seeds ``BestEffortLoopPeeling.peel_limit``.
 
+                    guards:
+                        type: bool
+                        default: true
+                        title: Emit guarded parallel loops
+                        description: >
+                            Let canonicalization version a loop behind a runtime entry guard
+                            (ParallelizeUnderConstraint, ScatterToGuardedMaps, SegmentConfinedLoops), and
+                            check the declared sorted or colored keys KeyedScatterSchedule relies on (False trusts them).
+                            False keeps such loops sequential, for an ablation.
+
+                    private_large_fills:
+                        type: bool
+                        default: false
+                        title: Privatize a problem-sized buffer a loop refills
+                        description: >
+                            Let LoopToMap give each iteration its own copy of a problem-sized buffer that is only
+                            zero-filled outside the loop and written before it is read inside, on the heap rather than
+                            the thread stack. ``canonicalize`` and ``auto_optimize`` set it for the CPU target; the GPU keeps such a loop
+                            sequential, as a host map around kernels cannot be offloaded.
+
                     smt:
                         type: bool
                         default: true
@@ -170,6 +190,16 @@ required:
                             Make a one-dimensional kernel's inner map whose range is read from memory (a CSR row)
                             a GPU_ThreadBlock_Dynamic map (``DynamicRowKernels``), its block sized by
                             compiler.cuda.dynamic_map_block_size, instead of a thread block per outer iteration.
+
+                    gpu_loaded_bound_lanes:
+                        type: int
+                        default: 128
+                        title: Lanes of a GPU kernel's collapsed data-bounded inner map
+                        description: >
+                            Threads of the block that runs one iteration of a kernel whose collapsed inner map has a
+                            range read from memory (ragged attention's rows over heads), in place of the 256 of other
+                            block-tiled kernels (``BlockTileKernels``); a one-dimensional row folded into one element
+                            (a CSR row) takes one warp. Raised to the warp size at least.
     compiler:
         type: dict
         title: Compiler

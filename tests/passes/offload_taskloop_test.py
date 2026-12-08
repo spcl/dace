@@ -19,13 +19,14 @@ import pytest
 
 import dace
 from dace import dtypes
+from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.properties import CodeBlock
 from dace.sdfg import dealias, infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
-from dace.transformation.passes.offloading.taskloop import is_taskloop_map, taskloop_maps
+from dace.transformation.passes.offloading.taskloop import is_taskloop_map, small_operands, taskloop_maps
 
 #: The ICON blocking triple the taskloop shape is named after.
 NBLKS, NPROMA, NLEV = 4, 8, 6
@@ -499,6 +500,29 @@ def test_few_iterations_of_a_large_library_node_left_to_selection_launch_from_th
     assert is_taskloop_map(state, entry, state.scope_children()) is (rows == "8")
 
 
+@pytest.mark.parametrize("rows", ["1", "M"])
+def test_regression_grouped_gemm_a_product_wider_than_its_map_launches_from_the_host(rows):
+    """grouped_gemm: a map over ``G`` groups, each an ``M x N`` product, ran one block per group (13 s on GH200 against
+    23 ms for a host loop of vendor GEMMs). One row per group is narrower than the map and stays its kernel."""
+    sdfg = dace.SDFG("map_over_group_products")
+    for name in ("G", "M", "N", "K"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("A", ["G", rows, "K"], dace.float64)
+    sdfg.add_array("B", ["G", "K", "N"], dace.float64)
+    sdfg.add_array("C", ["G", rows, "N"], dace.float64)
+    state = sdfg.add_state("body")
+    entry, exit_node = state.add_map("groups", dict(g="0:G"))
+    gemm = Gemm("gemm")
+    state.add_node(gemm)
+    state.add_memlet_path(state.add_read("A"), entry, gemm, dst_conn="_a", memlet=dace.Memlet(f"A[g, 0:{rows}, 0:K]"))
+    state.add_memlet_path(state.add_read("B"), entry, gemm, dst_conn="_b", memlet=dace.Memlet("B[g, 0:K, 0:N]"))
+    state.add_memlet_path(
+        gemm, exit_node, state.add_write("C"), src_conn="_c", memlet=dace.Memlet(f"C[g, 0:{rows}, 0:N]")
+    )
+
+    assert is_taskloop_map(state, entry, state.scope_children()) is (rows == "M")
+
+
 def test_a_map_around_an_in_kernel_library_node_is_still_the_kernel():
     """A cub block reduce emits device code and refuses to expand outside a kernel, so the map
     around it is that kernel -- unlike the device-wide reduce, which host code issues."""
@@ -533,6 +557,44 @@ def test_a_map_around_a_library_node_over_small_operands_is_the_kernel(small):
     state.add_memlet_path(reduce_node, exit_node, state.add_write("B"), memlet=dace.Memlet("B[i]"), src_conn="_out")
 
     assert is_taskloop_map(state, entry, state.scope_children()) is not small
+
+
+def per_task_extent_body(assigned_in_body: bool) -> tuple[nodes.LibraryNode, "dace.SDFGState"]:
+    """A map over ``N`` tasks around a nest that sums ``A[0:K]``, ``K`` read from ``ks`` inside the nest, or a symbol
+    the nest is given when not ``assigned_in_body``."""
+    inner = dace.SDFG("task_body")
+    inner.add_symbol("K", dace.int64)
+    inner.add_array("ks", [1], dace.int64)
+    inner.add_array("A", [64], dace.float64)
+    inner.add_array("out", [1], dace.float64)
+    first = inner.add_state("first", is_start_block=True)
+    state = inner.add_state_after(first, "sum", assignments={"K": "ks[0]"} if assigned_in_body else {})
+    reduce_node = state.add_reduce("lambda a, b: a + b", None, 0.0)
+    reduce_node.implementation = "GPUAuto"  # a device-wide call the host issues
+    state.add_edge(state.add_read("A"), None, reduce_node, "_in", dace.Memlet("A[0:K]"))
+    state.add_edge(reduce_node, "_out", state.add_write("out"), None, dace.Memlet("out[0]"))
+
+    sdfg = dace.SDFG("per_task_extent")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("K", dace.int64)
+    sdfg.add_array("ks", [1], dace.int64)
+    sdfg.add_array("A", [64], dace.float64)
+    sdfg.add_array("out", ["N"], dace.float64)
+    outer = sdfg.add_state("body")
+    entry, exit_node = outer.add_map("tasks", dict(t="0:N"))
+    nest = outer.add_nested_sdfg(inner, {"ks", "A"}, {"out"}, symbol_mapping={} if assigned_in_body else {"K": "K"})
+    outer.add_memlet_path(outer.add_read("ks"), entry, nest, dst_conn="ks", memlet=dace.Memlet("ks[0]"))
+    outer.add_memlet_path(outer.add_read("A"), entry, nest, dst_conn="A", memlet=dace.Memlet("A[0:64]"))
+    outer.add_memlet_path(nest, exit_node, outer.add_write("out"), src_conn="out", memlet=dace.Memlet("out[t]"))
+    return reduce_node, state
+
+
+@pytest.mark.parametrize("assigned_in_body", [True, False])
+def test_a_library_node_over_an_extent_the_task_body_assigns_is_one_threads_work(assigned_in_body):
+    """CP2K's per-task spans: an extent read from data inside the body is bounded by one task's data, so the call runs
+    on the thread; the same extent given to the body from outside is a launch constant of unknown size."""
+    node, state = per_task_extent_body(assigned_in_body)
+    assert small_operands(node, state) is assigned_in_body
 
 
 def test_the_staged_row_of_a_launched_library_node_is_device_memory():
@@ -815,36 +877,52 @@ def test_the_wrapper_leaves_an_ordering_edge_without_a_connector():
     sdfg.validate()
 
 
-def rows_over_a_libnode_body() -> tuple:
-    """The npbench spmv shape: a row map whose body reads an array on an INTERSTATE EDGE.
+def rows_over_a_libnode_body(span: str) -> tuple:
+    """The npbench spmv shape: a row map whose body reads ``k = bounds[1]`` on an INTERSTATE EDGE and sums ``a[span]``.
 
-    The ``Reduce`` inside the body makes the row map a taskloop whatever the config says (a
-    device-wide call is issued by host code), so the body is host code -- and its edge assignment
-    ``stop = bounds[1]`` is host code reading an array the outer level put on the device.
+    A kernel in the body reads ``bounds`` too, so the body is bound to the device copy. Over ``k:N`` the sum grows
+    with the problem, so the ``Reduce`` is a device-wide call the host issues and the row map is a taskloop whatever
+    the config says: its body is host code, edge assignment included. Over ``0:k`` the span is one row's data, which
+    a thread sums whole, so the ``Reduce`` is left to selection.
     """
     inner = dace.SDFG("row_body_rows_over_a_libnode_body")
-    inner.add_array("a", [16], dace.float64)
+    inner.add_symbol("N", dace.int64)
+    inner.add_array("a", ["N"], dace.float64)
     inner.add_array("res", [1], dace.float64)
     inner.add_array("bounds", [2], dace.int64)
-    inner.add_symbol("stop", dace.int64)
+    inner.add_array("seen", [2], dace.int64)
+    inner.add_symbol("k", dace.int64)
     pick = inner.add_state("pick", is_start_block=True)
     compute = inner.add_state("compute")
-    inner.add_edge(pick, compute, dace.InterstateEdge(assignments=dict(stop="bounds[1]")))
+    inner.add_edge(pick, compute, dace.InterstateEdge(assignments=dict(k="bounds[1]")))
     reduce_node = compute.add_reduce("lambda a, b: a + b", None, 0.0)
-    reduce_node.implementation = "GPUAuto"  # a device-wide call the host issues
-    compute.add_edge(compute.add_read("a"), None, reduce_node, "_in", dace.Memlet("a[0:stop]"))
+    if span == "k:N":
+        reduce_node.implementation = "GPUAuto"  # a device-wide call the host issues
+    compute.add_edge(compute.add_read("a"), None, reduce_node, "_in", dace.Memlet(f"a[{span}]"))
     compute.add_edge(reduce_node, "_out", compute.add_write("res"), None, dace.Memlet("res[0]"))
+    compute.add_mapped_tasklet(
+        "see",
+        {"j": "0:2"},
+        {"b": dace.Memlet("bounds[j]")},
+        "o = b",
+        {"o": dace.Memlet("seen[j]")},
+        external_edges=True,
+    )
 
     sdfg = dace.SDFG("rows_over_a_libnode_body")
-    sdfg.add_array("A", [8, 16], dace.float64)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [8, "N"], dace.float64)
     sdfg.add_array("B", [8], dace.float64)
+    sdfg.add_array("S", [8, 2], dace.int64)
     sdfg.add_array("bounds", [2], dace.int64)
     state = sdfg.add_state("rows")
     entry, exit_node = state.add_map("rows", dict(i="0:8"))
-    nested = state.add_nested_sdfg(inner, dict(a=None, bounds=None), dict(res=None))
-    state.add_memlet_path(state.add_read("A"), entry, nested, dst_conn="a", memlet=dace.Memlet("A[i, 0:16]"))
+    outputs = dict(res=None, seen=None)
+    nested = state.add_nested_sdfg(inner, dict(a=None, bounds=None), outputs, symbol_mapping=dict(N="N"))
+    state.add_memlet_path(state.add_read("A"), entry, nested, dst_conn="a", memlet=dace.Memlet("A[i, 0:N]"))
     state.add_memlet_path(state.add_read("bounds"), entry, nested, dst_conn="bounds", memlet=dace.Memlet("bounds[0:2]"))
     state.add_memlet_path(nested, exit_node, state.add_write("B"), src_conn="res", memlet=dace.Memlet("B[i]"))
+    state.add_memlet_path(nested, exit_node, state.add_write("S"), src_conn="seen", memlet=dace.Memlet("S[i, 0:2]"))
     # Assembled with slice connectors; restate them under the nested SDFG contract.
     dealias.convert_legacy_nested_sdfgs(sdfg)
     sdfg.validate()
@@ -1061,7 +1139,7 @@ def test_a_taskloop_body_reads_its_interstate_arrays_on_the_host(heuristics):
     Left unplaced, the body keeps reading the outer level's device array from host code, which is
     an invalid SDFG (npbench spmv's ``start = A_indptr[i]``).
     """
-    sdfg, nested = rows_over_a_libnode_body()
+    sdfg, nested = rows_over_a_libnode_body("k:N")
     offloaded(sdfg, heuristics=heuristics)
     # The step of the real pipeline that makes the omission visible: it propagates the outer
     # binding's storage into the body's own descriptors, so a body nobody placed ends up reading
@@ -1076,6 +1154,15 @@ def test_a_taskloop_body_reads_its_interstate_arrays_on_the_host(heuristics):
         if storage in GPU_RESIDENT_STORAGES
     }
     assert not on_device, f"the body's interstate edge reads device memory from host code: {on_device}"
+    sdfg.validate()
+
+
+@pytest.mark.parametrize("heuristics", [False, True])
+def test_a_row_body_summing_a_span_it_reads_from_data_is_the_kernel(heuristics):
+    """The sum over one row's span is a thread's work, so the row map launches no calls: it is the kernel."""
+    sdfg = rows_over_a_libnode_body("0:k")[0]
+    offloaded(sdfg, heuristics=heuristics)
+    assert map_schedule(sdfg, "rows") is dtypes.ScheduleType.GPU_Device
     sdfg.validate()
 
 
@@ -1186,9 +1273,13 @@ if __name__ == "__main__":
     test_a_map_around_a_library_node_left_to_selection_with_a_block_lowering_is_the_kernel()
     test_few_iterations_of_a_large_library_node_left_to_selection_launch_from_the_host("8")
     test_few_iterations_of_a_large_library_node_left_to_selection_launch_from_the_host("M")
+    test_regression_grouped_gemm_a_product_wider_than_its_map_launches_from_the_host("1")
+    test_regression_grouped_gemm_a_product_wider_than_its_map_launches_from_the_host("M")
     test_a_map_around_an_in_kernel_library_node_is_still_the_kernel()
     test_a_map_around_a_library_node_over_small_operands_is_the_kernel(True)
     test_a_map_around_a_library_node_over_small_operands_is_the_kernel(False)
+    test_a_library_node_over_an_extent_the_task_body_assigns_is_one_threads_work(True)
+    test_a_library_node_over_an_extent_the_task_body_assigns_is_one_threads_work(False)
     test_the_staged_row_of_a_launched_library_node_is_device_memory()
     test_a_tasklet_beside_a_launched_library_node_becomes_a_kernel(True)
     test_a_tasklet_beside_a_launched_library_node_becomes_a_kernel(False)
@@ -1231,6 +1322,8 @@ if __name__ == "__main__":
     test_the_kernel_after_a_host_fallback_arm_reads_its_writes(True)
     test_a_taskloop_body_reads_its_interstate_arrays_on_the_host(False)
     test_a_taskloop_body_reads_its_interstate_arrays_on_the_host(True)
+    test_a_row_body_summing_a_span_it_reads_from_data_is_the_kernel(False)
+    test_a_row_body_summing_a_span_it_reads_from_data_is_the_kernel(True)
     test_a_map_wider_than_its_body_keeps_the_kernel_to_itself()
     test_a_map_narrower_than_its_body_hands_the_kernel_down()
     test_unpinned_extents_are_compared_by_shape_alone()

@@ -1497,6 +1497,33 @@ def test_nested_write_offset_by_an_inner_iterator_keeps_the_loop():
     assert np.allclose(b, expected)
 
 
+def test_a_read_is_judged_against_the_facts_of_the_loop_not_of_the_read():
+    """``B[0] = A[1]`` runs under ``i == 0`` only, while ``A[i] = i`` runs in every iteration: iteration 1 writes the
+    ``A[1]`` iteration 0 reads. Under the guard's ``i == 0`` the write would look like ``A[0]`` alone and the loop
+    independent."""
+    sdfg = dace.SDFG("guarded_read_against_loop_writes")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", ["N"], dace.float64)
+    sdfg.add_array("B", ["N"], dace.float64)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    write = loop.add_state("write", is_start_block=True)
+    tasklet = write.add_tasklet("store", {}, {"out"}, "out = i")
+    write.add_edge(tasklet, "out", write.add_write("A"), None, dace.Memlet("A[i]"))
+    guard = ConditionalBlock("guard")
+    loop.add_node(guard)
+    loop.add_edge(write, guard, dace.InterstateEdge())
+    branch = ControlFlowRegion("first", sdfg=sdfg)
+    guard.add_branch(dace.properties.CodeBlock("i == 0"), branch)
+    read = branch.add_state("read", is_start_block=True)
+    copy_back = read.add_tasklet("copy", {"inp"}, {"out"}, "out = inp")
+    read.add_edge(read.add_read("A"), None, copy_back, "inp", dace.Memlet("A[1]"))
+    read.add_edge(copy_back, "out", read.add_write("B"), None, dace.Memlet("B[0]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(LoopToMap) == 0
+
+
 if __name__ == "__main__":
     test_nested_write_offset_by_an_inner_iterator_keeps_the_loop()
     test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type()
@@ -1584,3 +1611,4 @@ def test_conditional_body_does_not_crash_the_match():
     expected = np.array([(i + 1) if i % 2 == 0 else (i + 2) for i in range(20)], dtype=np.float64)
     assert np.allclose(A, expected)
     test_refusal_reason_follows_block_order_not_memory_addresses()
+    test_a_read_is_judged_against_the_facts_of_the_loop_not_of_the_read()

@@ -131,6 +131,34 @@ def spmv(
         y[i] = vals @ x[cols]
 
 
+@dace.program
+def csr_rows(
+    row_ptr: dace.int64[M + 1], col: dace.int64[NNZ], val: dace.float64[NNZ], x: dace.float64[N], y: dace.float64[M]
+):
+    for i in range(M):
+        s = 0.0
+        for k in range(row_ptr[i], row_ptr[i + 1]):
+            s = s + val[k] * x[col[k]]
+        y[i] = s
+
+
+@dace.program
+def csr_times_csr(
+    a_ptr: dace.int64[M + 1],
+    a_col: dace.int64[NNZ],
+    a_val: dace.float64[NNZ],
+    b_ptr: dace.int64[K + 1],
+    b_col: dace.int64[NB],
+    b_val: dace.float64[NB],
+    C: dace.float64[M, N],
+):
+    for i in range(M):
+        for p in range(a_ptr[i], a_ptr[i + 1]):
+            j = a_col[p]
+            for q in range(b_ptr[j], b_ptr[j + 1]):
+                C[i, b_col[q]] += a_val[p] * b_val[q]
+
+
 def row_through_kernel_scratch() -> dace.SDFG:
     """``B[k, :] = 2 * A[k, :]`` per kernel thread, through a scratch row the kernel allocates per thread."""
     sdfg = dace.SDFG("row_through_kernel_scratch")
@@ -281,15 +309,16 @@ def test_a_top_level_batched_gemm_is_one_vendor_batched_call():
     assert library_nodes(sdfg)["BatchedMatMul"].implementation in ("cuBLAS", "hipBLAS")
 
 
-def test_a_dot_over_a_gathered_row_fuses_into_one_block_reduction():
+def test_a_dot_over_a_gathered_row_fuses_into_one_warp_reduction():
     """spmv's ``vals @ x[cols]``: the gather has a per-row extent no kernel may allocate, so the dot expands and
-    fuses with it, and the row loop is the kernel."""
+    fuses with it, and the row loop is the kernel; the row's range is read from memory, so a warp runs it."""
     sdfg = canonical_gpu(spmv)
     assert len(maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_Device)) == 1
-    assert len(maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)) == 1
+    lanes = maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
+    assert len(lanes) == 1 and lanes[0].map.range.size() == [32]
     assert not library_nodes(sdfg)
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
-    assert "gpucub::BlockReduce" in code
+    assert "gpucub::BlockReduce<double, 32>" in code and "dace::warpReduce" not in code
     # Lanes start at ``__tid``; a ``stop - start - __tid`` bound underflows with unsigned row pointers.
     assert "- __tid" not in code
 
@@ -555,6 +584,51 @@ def test_the_block_lowerings_compute_what_numpy_does(m, n, k, nb):
     np.testing.assert_allclose(y.get(), mat @ x, rtol=1e-12)
 
 
+# Reproducer: a CSR row (range read from row_ptr) took a 256-lane block, most lanes idle (GH200 spmv 4x slower than CPU)
+def test_a_row_whose_range_is_read_from_memory_takes_one_warp():
+    sdfg = canonical_gpu(csr_rows)
+    assert len(maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_Device)) == 1
+    tiles = maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
+    assert len(tiles) == 1 and tiles[0].map.range.size() == [32]
+    code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
+    assert "gpucub::BlockReduce<double, 32>" in code and "dace::warpReduce" not in code
+
+
+# Reproducer: Gustavson spmm (a row of B per lane, scattered into C) lost 1.59x on GH200 at 128 lanes
+def test_a_row_that_scatters_into_global_memory_keeps_the_full_block():
+    sdfg = canonical_gpu(csr_times_csr)
+    tiles = maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
+    assert tiles and all(tile.map.range.size() == [256] for tile in tiles)
+
+
+@pytest.mark.gpu
+def test_a_row_whose_range_is_read_from_memory_matches_numpy():
+    """Empty rows, rows shorter than a warp and rows several warps long."""
+    import cupy as cp
+    import scipy.sparse
+
+    rng = np.random.default_rng(7)
+    m, n = 67, 300
+    lengths = rng.choice([0, 1, 5, 31, 32, 33, 100, 300], size=m)
+    rows = [rng.choice(n, size=length, replace=False) for length in lengths]
+    indptr = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64)
+    col = np.concatenate(rows).astype(np.int64)
+    val, x = rng.random(col.size), rng.random(n)
+    mat = scipy.sparse.csr_matrix((val, col, indptr), shape=(m, n))
+    y = cp.zeros(m)
+    canonical_gpu(csr_rows)(
+        row_ptr=cp.asarray(indptr),
+        col=cp.asarray(col),
+        val=cp.asarray(val),
+        x=cp.asarray(x),
+        y=y,
+        M=m,
+        N=n,
+        NNZ=col.size,
+    )
+    np.testing.assert_allclose(y.get(), mat @ x, rtol=1e-12)
+
+
 @dace.program
 def bitonic_merge_rows(key: dace.int64[M, 1024]):
     for r in dace.map[0:M]:
@@ -582,6 +656,65 @@ def test_a_lane_strided_map_in_a_loop_waits_for_every_lane_before_its_next_trip(
     device = cupy.asarray(key)
     sdfg(key=device, M=7)
     np.testing.assert_array_equal(cupy.asnumpy(device), np.sort(key, axis=1))
+
+
+R = dace.symbol("R")
+
+
+@dace.program
+def stencil_taps(inp: dace.float64[M, M], w: dace.float64[2 * R + 1, 2 * R + 1], out: dace.float64[M, M]):
+    for i in range(R, M - R):
+        for j in range(R, M - R):
+            acc = 0.0
+            for di in range(2 * R + 1):
+                for dj in range(2 * R + 1):
+                    acc = acc + w[di, dj] * inp[i + di - R, j + dj - R]
+            out[i, j] = acc
+
+
+# Reproducer: conv_2d ran a 256-lane block reduction per tap row for each of its output points
+def test_a_reduction_inside_a_loop_of_the_kernel_is_each_threads_own():
+    """The taps' sum sits in a loop over the tap rows: lanes would pay one block reduction (and its barriers) per
+    row for ``2 * R + 1`` taps, so each thread folds its point's taps itself."""
+    sdfg = canonical_gpu(stencil_taps)
+    assert not [m for m in maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock) if "__tid" in m.map.params]
+
+
+A, G, K2 = (dace.symbol(s) for s in ("A", "G", "K2"))
+
+
+@dace.program
+def staged_then_reduced(x: dace.float64[A, G], w: dace.float64[G], nk: dace.int64[A], out: dace.float64[A, K2]):
+    for a in range(A):
+        if nk[a] > 0:
+            tmp = np.empty([G], dtype=np.float64)
+            for g in range(G):
+                tmp[g] = x[a, g] * w[g]
+            for k in range(nk[a]):
+                acc = 0.0
+                for g in range(G):
+                    acc = acc + tmp[g] * (k + 1)
+                out[a, k] += acc
+
+
+# Reproducer: newdxx_g's atom kernel stayed one thread per atom, the whole G-long staging and reduction serial
+def test_a_staged_row_the_next_map_reads_whole_is_the_blocks_not_a_lanes():
+    """``tmp`` is written by one lane-strided map and read whole by the next, a barrier apart: the lanes share one copy
+    per block and the kernel tiles, in place of staying one thread per iteration."""
+    sdfg = canonical_gpu(staged_then_reduced)
+    assert [m for m in maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock) if "__tid" in m.map.params]
+
+
+@pytest.mark.gpu
+def test_a_staged_row_the_next_map_reads_whole_matches_numpy():
+    cupy = pytest.importorskip("cupy")
+    rng = np.random.default_rng(5)
+    x, w = rng.random((3, 700)), rng.random(700)
+    out = cupy.ones((3, 5))
+    nk = cupy.asarray(np.array([5, 0, 3]))
+    canonical_gpu(staged_then_reduced)(x=cupy.asarray(x), w=cupy.asarray(w), nk=nk, out=out, A=3, G=700, K2=5)
+    expected = 1.0 + (x * w).sum(axis=1)[:, None] * np.arange(1, 6) * (np.arange(5) < np.array([5, 0, 3])[:, None])
+    np.testing.assert_allclose(cupy.asnumpy(out), expected, rtol=1e-12)
 
 
 def kernel_summing_columns(transposed: bool) -> tuple[dace.SDFGState, dace.nodes.MapEntry, dace.nodes.MapEntry]:
@@ -623,7 +756,7 @@ if __name__ == "__main__":
     test_a_library_node_inside_a_kernel_takes_its_block_collective(gathered_gemm, "Gemm", "CUDA (block strided)")
     test_a_top_level_batched_gemm_is_one_vendor_batched_call()
     test_a_tasklet_writing_a_plane_a_kernel_before_it_wrote_reads_nothing_it_updates()
-    test_a_dot_over_a_gathered_row_fuses_into_one_block_reduction()
+    test_a_dot_over_a_gathered_row_fuses_into_one_warp_reduction()
     test_an_in_place_update_outside_the_inner_map_runs_on_lane_zero_between_barriers()
     test_a_body_that_accumulates_outside_the_inner_map_keeps_one_thread_per_iteration()
     test_a_maximum_folded_outside_the_inner_maps_still_tiles_the_kernel()
@@ -635,5 +768,10 @@ if __name__ == "__main__":
     test_a_per_thread_buffer_only_the_inner_map_writes_is_strided_across_the_lanes()
     for sizes in SIZES:
         test_the_block_lowerings_compute_what_numpy_does(*sizes)
+    test_a_row_whose_range_is_read_from_memory_takes_one_warp()
+    test_a_row_that_scatters_into_global_memory_keeps_the_full_block()
+    test_a_row_whose_range_is_read_from_memory_matches_numpy()
     test_a_lane_strided_map_in_a_loop_waits_for_every_lane_before_its_next_trip()
+    test_a_reduction_inside_a_loop_of_the_kernel_is_each_threads_own()
+    test_a_staged_row_the_next_map_reads_whole_is_the_blocks_not_a_lanes()
     test_an_inner_map_the_kernel_threads_already_coalesce_is_not_strided_across_the_lanes()

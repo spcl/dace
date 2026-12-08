@@ -978,6 +978,31 @@ def test_a_nested_body_with_a_symbolic_loop_needs_no_work_guard():
     assert entry.map.omp_parallel_if is None, entry.map.omp_parallel_if
 
 
+# Reproducer: velocity_tendencies' level map (``nlev`` = 90) carried ``if(nlev >= 256)``: its nested body runs the edge
+# maps over ``nproma``, which neither the guard's count nor the nested-loop check saw, so the whole edge phase ran on
+# one thread (vt C at 0.8x numba).
+def test_a_nested_body_with_a_symbolic_map_needs_no_work_guard():
+    """A map over ``N`` whose nested body maps over ``M``: each iteration is large work, so no runtime threshold."""
+    inner = dace.SDFG("level_body")
+    inner.add_symbol("M", dace.int64)
+    inner.add_array("row", [M], dace.float64)
+    body = inner.add_state("edges", is_start_block=True)
+    body.add_mapped_tasklet("set", {"k": "0:M"}, {}, "out = 1.0", {"out": dace.Memlet("row[k]")}, external_edges=True)
+
+    sdfg = dace.SDFG("guard_nested_map")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("a", [N, M], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("levels", {"i": "0:N"})
+    nest = state.add_nested_sdfg(inner, {}, {"row": None}, {"M": "M"})
+    state.add_nedge(entry, nest, dace.Memlet())
+    state.add_memlet_path(nest, exit_node, state.add_write("a"), src_conn="row", memlet=dace.Memlet("a[i, 0:M]"))
+    DecideCpuParallelAxes().apply_pass(sdfg, {})
+    assert entry.map.schedule == dtypes.ScheduleType.CPU_Multicore
+    assert entry.map.omp_parallel_if is None, entry.map.omp_parallel_if
+
+
 if __name__ == "__main__":
     test_map_of_at_most_one_trip_by_the_sdfg_facts_is_released()
     test_map_below_break_even_goes_sequential()
@@ -1027,3 +1052,4 @@ if __name__ == "__main__":
     test_a_runtime_guard_does_not_read_the_maps_own_iterator()
     test_a_short_map_over_a_short_pinned_inner_map_goes_sequential()
     test_a_nested_body_with_a_symbolic_loop_needs_no_work_guard()
+    test_a_nested_body_with_a_symbolic_map_needs_no_work_guard()

@@ -12,7 +12,9 @@ import dace
 from dace import dtypes
 from dace.sdfg import nodes
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow import MapFusionVertical, ReduceExpansion
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
+from dace.transformation.subgraph import MultiExpansion, SubgraphFusion
 
 N, L, F = (dace.symbol(name) for name in ("N", "L", "F"))
 
@@ -173,9 +175,35 @@ def test_an_ordering_tasklet_bypassed_for_a_declined_fission_is_put_back():
     sdfg.validate()
 
 
+@dace.program
+def row_softmax(x: dace.float64[N, L], y: dace.float64[N, L]):
+    shifted = np.exp(x - np.reshape(np.max(x, axis=-1), (N, 1)))
+    y[:] = shifted / np.reshape(np.sum(shifted, axis=-1), (N, 1))
+
+
+def test_row_reductions_between_wide_maps_keep_one_kernel():
+    """Softmax's max and sum are expanded Reduce parts that fission cannot collapse; split, each stays a row kernel."""
+    sdfg = row_softmax.to_sdfg(simplify=True)
+    sdfg.apply_transformations_repeated(ReduceExpansion)
+    MultiExpansion.apply_to(sdfg, sdfg.node(0).nodes())
+    SubgraphFusion.apply_to(sdfg, sdfg.node(0).nodes())
+    sdfg.expand_library_nodes()
+    sdfg.simplify()
+    sdfg.apply_transformations_repeated(MapFusionVertical)
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    kernels = [
+        node.map
+        for node, parent in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Device
+    ]
+    assert [m.params for m in kernels] == [["__i0"]], [m.params for m in kernels]
+
+
 if __name__ == "__main__":
     test_sibling_maps_in_a_kernel_become_kernels_over_both_axes()
     test_sibling_maps_split_into_kernels_compute_what_the_fused_map_did()
     test_a_count_between_maps_in_a_kernel_splits_it_into_kernels_over_both_axes()
     test_a_count_between_maps_split_into_kernels_computes_what_the_kernel_did()
     test_an_ordering_tasklet_bypassed_for_a_declined_fission_is_put_back()
+    test_row_reductions_between_wide_maps_keep_one_kernel()

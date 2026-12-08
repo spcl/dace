@@ -21,8 +21,20 @@ from collections.abc import Iterator
 
 from dace import SDFG, data, dtypes, subsets
 from dace.frontend.operations import detect_reduction_type
+from dace.libraries import python_expansions
+from dace.libraries.blas.nodes.einsum import Einsum
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.matmul import MatMul
+from dace.libraries.fft.nodes.fft import FFT, IFFT
+from dace.libraries.linalg.nodes.cholesky import Cholesky
+from dace.libraries.linalg.nodes.eigh import Eigh
+from dace.libraries.linalg.nodes.inv import Inv
+from dace.libraries.linalg.nodes.lu import LU, LUSolve
+from dace.libraries.linalg.nodes.solve import Solve
+from dace.libraries.linalg.nodes.transpose import Transpose
+from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
+from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.memlet import Memlet
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
@@ -34,6 +46,24 @@ from dace.transformation.passes.vectorization.split_constant_indexed_buffers imp
 
 #: The float type of each component of a complex type.
 COMPONENT_TYPES = {dtypes.complex64: dtypes.float32, dtypes.complex128: dtypes.float64}
+
+#: Library nodes the Python backend runs as array calls over the caller's complex buffers. They expand to host tasklets
+#: that view the pair containers as complex arrays, before the containers change.
+HOSTED_NODES = (
+    FFT,
+    IFFT,
+    Eigh,
+    Reduce,
+    Transpose,
+    TensorTranspose,
+    Einsum,
+    Cholesky,
+    Inv,
+    Solve,
+    TriangularSolve,
+    LU,
+    LUSolve,
+)
 
 CONJUGATES = frozenset({"conj", "conjugate", "np.conj", "np.conjugate", "numpy.conj", "numpy.conjugate"})
 REALS = frozenset({"real", "np.real", "numpy.real"})
@@ -130,6 +160,18 @@ class TaskletRewrite:
     def statement(self, node: ast.stmt) -> None:
         if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
             node = ast.Assign([node.target], ast.BinOp(ast.Name(node.target.id), node.op, node.value))
+        target = node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1 else None
+        if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id in self.windows:
+            # A store into a complex window (a scatter ``w[i] = v``) writes each component
+            index = target.slice.elts if isinstance(target.slice, ast.Tuple) else [target.slice]
+            index = [self.real(i) for i in index]
+            value = self.value(node.value)
+            pair = value if isinstance(value, tuple) else (value, constant(0.0))
+            for part in (0, 1):
+                store = component(ast.Name(target.value.id), index, part)
+                store.ctx = ast.Store()
+                self.statements.append(ast.Assign([store], pair[part]))
+            return
         if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
             if names_in(node) & (OrderedSet(self.pairs) | self.windows | OrderedSet(self.outputs)):
                 raise Refused(f"statement {ast.unparse(node)!r}")
@@ -315,6 +357,38 @@ def control_flow_code(sdfg: SDFG) -> Iterator[str]:
             yield from (condition.as_string for condition, branch in region.branches if condition is not None)
 
 
+def real_interstate_code(code: str, names: OrderedSet) -> str:
+    """``code``, interstate code of a real value, reading each complex element of ``names`` by its components:
+    ``abs(ys[i, j])`` as ``sqrt(ys[i, j, 0] * ys[i, j, 0] + ys[i, j, 1] * ys[i, j, 1])``."""
+    try:
+        tree = ast.parse(code, mode="eval")
+    except SyntaxError:
+        tree = None
+    used = names_in(ast.parse(code)) & names
+    if not used:
+        return code
+    if tree is None:
+        raise Refused(f"interstate statement {code!r} reads {list(used)}")
+    return ast.unparse(ast.fix_missing_locations(TaskletRewrite({}, used, {}, OrderedSet()).real(tree.body)))
+
+
+def lower_interstate_code(sdfg: SDFG, names: OrderedSet) -> None:
+    """Rewrite the interstate code of ``sdfg`` that reads complex elements as :func:`real_interstate_code` does."""
+    for edge in sdfg.all_interstate_edges():
+        edge.data.condition.as_string = real_interstate_code(edge.data.condition.as_string, names)
+        edge.data.assignments = {k: real_interstate_code(v, names) for k, v in edge.data.assignments.items()}
+    for region in sdfg.all_control_flow_regions():
+        if isinstance(region, LoopRegion):
+            blocks = [region.loop_condition, region.init_statement, region.update_statement]
+        elif isinstance(region, ConditionalBlock):
+            blocks = [condition for condition, branch in region.branches]
+        else:
+            continue
+        for block in blocks:
+            if block is not None:
+                block.as_string = real_interstate_code(block.as_string, names)
+
+
 class Plan:
     """What the pass changes, collected before it changes anything so a refusal leaves the SDFG as it was."""
 
@@ -325,6 +399,8 @@ class Plan:
         self.tasklets: list[tuple[nodes.Tasklet, SDFGState, str, OrderedSet, dict, dict]] = []
         #: The complex matrix products and their states.
         self.products: list[tuple[nodes.LibraryNode, SDFGState]] = []
+        #: The library nodes that stay complex calls, and their states.
+        self.hosted: list[tuple[nodes.LibraryNode, SDFGState]] = []
 
 
 def plan(sdfg: SDFG) -> Plan:
@@ -335,7 +411,7 @@ def plan(sdfg: SDFG) -> Plan:
         result.containers[nested] = names
         for name in names:
             desc = nested.arrays[name]
-            if type(desc) not in (data.Array, data.Scalar):
+            if type(desc) not in (data.Array, data.ArrayView, data.Scalar):
                 raise Refused(f"{type(desc).__name__} {name!r}")
             if nested is sdfg and not desc.transient and isinstance(desc, data.Scalar):
                 raise Refused(f"the complex scalar argument {name!r}")
@@ -344,9 +420,7 @@ def plan(sdfg: SDFG) -> Plan:
         if any(isinstance(desc, data.Data) and is_complex(desc) for desc, value in nested.constants_prop.values()):
             raise Refused("a complex constant")
         for code in control_flow_code(nested):
-            used = names_in(ast.parse(code)) & names
-            if used:
-                raise Refused(f"interstate code {code!r} reads {list(used)}")
+            real_interstate_code(code, names)
         for state in nested.states():
             plan_state(nested, state, names, result)
     return result
@@ -363,12 +437,17 @@ def plan_state(sdfg: SDFG, state: SDFGState, names: OrderedSet, result: Plan) ->
         touched = [e for e in state.all_edges(node) if e.data.data in names]
         if isinstance(node, nodes.Tasklet) and touched:
             result.tasklets.append((node, state, *plan_tasklet(node, state, names)))
+        elif isinstance(node, MatMul) and touched and not is_matrix_product(state, node):
+            # A batched product (qe_vexx_k's einsum) runs as one array call over the pairs
+            result.hosted.append((node, state))
         elif isinstance(node, (MatMul, Gemm)) and touched:
             plan_product(sdfg, node, state, names)
             result.products.append((node, state))
+        elif isinstance(node, HOSTED_NODES) and touched:
+            result.hosted.append((node, state))
         elif isinstance(node, nodes.LibraryNode) and touched:
             raise Refused(f"the library node {type(node).__name__} {node.label!r} on complex data")
-        elif isinstance(node, nodes.AccessNode) and isinstance(node.desc(sdfg), data.View):
+        elif isinstance(node, nodes.AccessNode) and isinstance(node.desc(sdfg), data.View) and node.data not in names:
             raise Refused(f"the view {node.data!r}")
 
 
@@ -394,8 +473,6 @@ def plan_tasklet(
         if edge.data.data not in names:
             reals.add(conn)
         elif edge.data.subset.num_elements() != 1:
-            if parts is outputs:
-                raise Refused(f"the complex output window {conn!r} of {node.label!r}")
             windows.add(conn)
         else:
             parts[conn] = (fresh_connector(f"{conn}_re", taken), fresh_connector(f"{conn}_im", taken))
@@ -403,11 +480,19 @@ def plan_tasklet(
     return code, windows, inputs, outputs
 
 
+def is_matrix_product(state: SDFGState, node: nodes.LibraryNode) -> bool:
+    """Whether every operand of the product ``node`` is a matrix."""
+    edges = [e for e in state.all_edges(node) if not e.data.is_empty()]
+    return all(len([s for s in e.data.subset.size() if s != 1]) == 2 for e in edges)
+
+
 def plan_product(sdfg: SDFG, node: nodes.LibraryNode, state: SDFGState, names: OrderedSet) -> None:
     edges = {e.dst_conn: e for e in state.in_edges(node)} | {e.src_conn: e for e in state.out_edges(node)}
     operands = [edges.get(conn) for conn in ("_a", "_b", "_c")]
-    if any(e is None or e.data.data not in names for e in operands):
-        raise Refused(f"{node.label!r} mixes complex and real operands")
+    if any(e is None for e in operands) or operands[2].data.data not in names:
+        raise Refused(f"{node.label!r} has a real result of complex operands")
+    if operands[0].data.data not in names and operands[1].data.data not in names:
+        raise Refused(f"{node.label!r} is a real product into a complex result")
     if any(len([s for s in e.data.subset.size() if s != 1]) != 2 for e in operands):
         raise Refused(f"{node.label!r} is no product of two matrices")
     if any(complex(v).imag != 0 for v in (node.alpha, node.beta)):
@@ -496,12 +581,15 @@ def lower_tasklet(
 ) -> None:
     """Give ``node`` its float body. A complex element input reaches it through a tasklet per part (``r = c[0]``), a
     complex output leaves it through a join tasklet (``o[0] = p``, ``o[1] = q``); both move the whole pair ``0:2``.
-    A complex scalar of ``scalars`` is read, also through scopes, and written by its access node per part instead, so
-    the pair splits into two scalars."""
+    A one-element complex transient of ``scalars`` is read, also through scopes, and written by its access node per
+    part instead, so the pair splits into two scalars."""
     node.code = nodes.CodeBlock(code, dtypes.Language.Python)
     for edge in state.in_edges(node):
         if edge.dst_conn in windows:
             node.in_connectors[edge.dst_conn] = dtypes.pointer(edge_component_type(state, edge))
+    for edge in state.out_edges(node):
+        if edge.src_conn in windows:
+            node.out_connectors[edge.src_conn] = dtypes.pointer(edge_component_type(state, edge))
     used = names_in(ast.parse(code))
     for edge in [e for e in state.in_edges(node) if e.dst_conn in inputs]:
         node.remove_in_connector(edge.dst_conn)
@@ -568,22 +656,28 @@ def edge_component_type(state: SDFGState, edge) -> dtypes.typeclass:
     return state.sdfg.arrays[edge.data.data].dtype
 
 
-def lower_product(state: SDFGState, node: nodes.LibraryNode) -> None:
+def lower_product(state: SDFGState, node: nodes.LibraryNode, names: OrderedSet) -> None:
     """``C = alpha * A @ B + beta * C`` over pairs as four real products: ``Cr = alpha*Ar@Br - alpha*Ai@Bi
-    (+ beta*Cr)`` and ``Ci = alpha*Ar@Bi + alpha*Ai@Br (+ beta*Ci)``, the first product of each into a transient."""
+    (+ beta*Cr)`` and ``Ci = alpha*Ar@Bi + alpha*Ai@Br (+ beta*Ci)``, the first product of each into a transient. A real
+    ``A`` or ``B`` has no imaginary part, so each part is one product: ``Cr = alpha*Ar@B``, ``Ci = alpha*Ai@B``."""
     sdfg = state.sdfg
     edges = {e.dst_conn: e for e in state.in_edges(node)}
+    real = tuple(conn for conn in ("_a", "_b") if edges[conn].data.data not in names)
     cin = next((e for e in state.in_edges(node) if e.dst_conn in ("_cin", "_c")), None)
     out = next(e for e in state.out_edges(node) if e.src_conn == "_c")
     desc = sdfg.arrays[out.data.data]
     shape = [size for size in out.data.subset.size()[:-1] if size != 1]
     alpha, beta = complex(node.alpha).real, complex(node.beta).real
     ordering = [e for e in state.in_edges(node) if e.data.is_empty()]
-    for part, terms in ((0, ((0, 0, alpha), (1, 1, -alpha))), (1, ((0, 1, alpha), (1, 0, alpha)))):
-        name, partial = sdfg.add_transient(
-            f"{node.label}_{('re', 'im')[part]}", shape, desc.dtype, storage=desc.storage, find_new_name=True
-        )
-        staged = state.add_access(name)
+    for part, all_terms in ((0, ((0, 0, alpha), (1, 1, -alpha))), (1, ((0, 1, alpha), (1, 0, alpha)))):
+        terms = [(a, b, scale) for a, b, scale in all_terms if not ("_a" in real and a or "_b" in real and b)]
+        # Two terms stage the first product; one writes the part itself
+        staged = None
+        if len(terms) == 2:
+            name, partial = sdfg.add_transient(
+                f"{node.label}_{('re', 'im')[part]}", shape, desc.dtype, storage=desc.storage, find_new_name=True
+            )
+            staged = state.add_access(name)
         for index, (a_part, b_part, scale) in enumerate(terms):
             source = cin if index == 0 else None
             gemm = Gemm(
@@ -597,18 +691,33 @@ def lower_product(state: SDFGState, node: nodes.LibraryNode) -> None:
             gemm.schedule = node.schedule
             state.add_node(gemm)
             for conn, edge, which in (("_a", edges["_a"], a_part), ("_b", edges["_b"], b_part)):
-                state.add_edge(edge.src, edge.src_conn, gemm, conn, component_memlet(edge.data, which))
+                memlet = copy.deepcopy(edge.data) if conn in real else component_memlet(edge.data, which)
+                state.add_edge(edge.src, edge.src_conn, gemm, conn, memlet)
+            if source is not None:
+                state.add_edge(source.src, source.src_conn, gemm, "_c", component_memlet(source.data, part))
             if index == 1:
                 state.add_edge(staged, None, gemm, "_c", Memlet.from_array(name, partial))
+            if staged is None or index == 1:
                 state.add_edge(gemm, "_c", out.dst, out.dst_conn, component_memlet(out.data, part))
             else:
-                if source is not None:
-                    state.add_edge(source.src, source.src_conn, gemm, "_c", component_memlet(source.data, part))
                 state.add_edge(gemm, "_c", staged, None, Memlet.from_array(name, partial))
             for edge in ordering:
                 state.add_edge(edge.src, edge.src_conn, gemm, None, Memlet())
     # The products take over every edge
     state.detach_node(node)
+
+
+def expand_hosted(node: nodes.LibraryNode, state: SDFGState, names: OrderedSet) -> None:
+    """Expand ``node`` to its Python tasklet, which views its connectors on complex containers as complex arrays; run
+    before the descriptors and memlets change."""
+    if isinstance(node, MatMul):
+        # A matrix product has no array call of its own: it specializes to the batched product, which has one
+        before = OrderedSet(state.nodes())
+        node.implementation = "specialize"
+        node.expand(state)
+        (node,) = [n for n in state.nodes() if n not in before]
+    node.implementation = python_expansions.IMPLEMENTATION
+    node.expand(state, pairs=names)
 
 
 def component_memlet(memlet: Memlet, part: int) -> Memlet:
@@ -646,27 +755,33 @@ class ComplexToRealPairs(ppl.Pass):
             return None
         for nested, names in changes.containers.items():
             match_outer_kinds(nested, names)
-        scalars = {
-            nested: OrderedSet(name for name in names if isinstance(nested.arrays[name], data.Scalar))
+        # A one-element transient, scalar or array, is read and written per part: two scalars where it can be
+        singles = {
+            nested: OrderedSet(
+                name for name in names if nested.arrays[name].transient and nested.arrays[name].total_size == 1
+            )
             for nested, names in changes.containers.items()
         }
+        for node, state in changes.hosted:
+            expand_hosted(node, state, changes.containers[state.sdfg])
         for nested, names in changes.containers.items():
+            lower_interstate_code(nested, names)
             for state in nested.states():
                 widen_memlets(nested, state, names)
             for name in names:
                 nested.arrays[name] = pair_descriptor(nested.arrays[name])
         for node, state, code, windows, inputs, outputs in changes.tasklets:
-            lower_tasklet(state, node, code, windows, inputs, outputs, scalars[state.sdfg])
+            lower_tasklet(state, node, code, windows, inputs, outputs, singles[state.sdfg])
         for node, state in changes.products:
-            lower_product(state, node)
+            lower_product(state, node, changes.containers[state.sdfg])
         # One tasklet per output, so each computes one part; the vectorizer splits them into operations
         SplitTasklets(split_operations=False).apply_pass(sdfg, {})
-        # A complex scalar read and written per part becomes two scalars where it can; a split can enable another
+        # A split can enable another
         changed = True
         while changed:
             changed = False
-            for nested, names in scalars.items():
+            for nested, names in singles.items():
                 for name in names:
-                    if name in nested.arrays and nested.arrays[name].transient:
+                    if name in nested.arrays:
                         changed |= split_constant_indexed_buffer(nested, name, scopes=True, nested=True)
         return OrderedSet(changes.containers[sdfg]) or None

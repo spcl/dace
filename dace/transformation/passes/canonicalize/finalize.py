@@ -53,6 +53,7 @@ from dace.transformation.passes.canonicalize.skew_loop_into_diagonal_map import 
 from dace.transformation.passes.canonicalize.split_map_local_transients import SplitMapLocalTransients
 from dace.transformation.passes.canonicalize.transpose_into_blas_flag import transposes_as_blas_flags
 from dace.transformation.passes.choose_state_scan_chunks import ChooseStateScanChunks
+from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
 from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import GPU_BLOCK, ChunkStreamCompaction
 from dace.transformation.passes.cpu_specialization.demote_level_maps import (
     demote_strided_level_maps,
@@ -727,12 +728,17 @@ def offload_to_gpu(sdfg: SDFG, validate: bool = False, tile_programs: bool = Fal
         specialize_after_offload(sdfg, tile_programs)
     # The structural cleanup above folded the canonical form's shared element reads back into each reader
     MergeDuplicateReads().apply_pass(sdfg, {})
+    if tile_programs:
+        # A tile DSL has no complex type: the kernels, tiled or not, take complex data as float pairs
+        ComplexToRealPairs().apply_pass(sdfg, {})
     if validate:
         sdfg.validate()
 
 
 def specialize_before_offload(sdfg: SDFG) -> None:
     """The GPU rewrites of :func:`offload_to_gpu` that run while the schedules are still ``Default``."""
+    # Before the rewrites below split and fuse the maps that define the symbols an extent is read from
+    BoundDataDependentExtents().apply_pass(sdfg, {})
     # Before the offload makes each copy of a chain its own transfer: independent copies are one kernel.
     FuseCopyChains().apply_pass(sdfg, {})
     # Before the offload reads a map around a device-wide scan as a host loop of launches.
@@ -743,6 +749,11 @@ def specialize_before_offload(sdfg: SDFG) -> None:
     recompute_fuse_for_gpu(sdfg)
     # Before the offload reads a map around a small GEMM as a host loop of vendor calls.
     SpecializeSmallGemms(dtypes.DeviceType.GPU).apply_pass(sdfg, {})
+    from dace.transformation.passes.gpu_specialization.gate_inner_loop_scatter_guards import (
+        GateInnerLoopScatterGuards,
+    )
+
+    GateInnerLoopScatterGuards().apply_pass(sdfg, {})
     # While schedules are Default, and before the species maps unroll into nests the lane analysis does not enter:
     # a loop (or the whole body) over maps sharing their lane axes becomes one kernel with the loop inside.
     InterchangeLoopsIntoLaneMaps(target="gpu").apply_pass(sdfg, {})
@@ -902,6 +913,13 @@ def finalize_stages(sdfg: SDFG, device: dtypes.DeviceType, specialize: bool = Tr
 def specialize_schedules(sdfg: SDFG, device: dtypes.DeviceType) -> None:
     """The target's specialization passes of :func:`finalize_stages`, which decide the schedules the library
     selection then reads."""
+    from dace.transformation.passes.gpu_specialization.gate_inner_loop_scatter_guards import (
+        GateInnerLoopScatterGuards,
+    )
+
+    # Version tiny inner-loop scatter guards whose fallback already has parallel maps before lane-map interchange / GPU
+    # specialization, so small inner scatters take the unguarded lane-parallel loop with zero per-iteration syncs.
+    GateInnerLoopScatterGuards().apply_pass(sdfg, {})
     if device == dtypes.DeviceType.CPU:
         # While canonicalization's maps are still Default: a demoted level map's plane maps are decided top-level.
         demote_strided_level_maps(sdfg)

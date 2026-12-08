@@ -614,26 +614,35 @@ def _overlap_pair(
     order: str,
     domain_assumptions: sp.Basic | None = None,
     facts: Any = None,
+    write_guard: sp.Basic | None = None,
+    private: tuple[str, ...] = (),
 ) -> bool | None:
     """Prove/disprove an overlap of the requested order.
 
     ``order`` is ``'raw'`` (a write iteration precedes a read iteration),
     ``'raw_le'`` (a write iteration precedes *or equals* it) or ``'war'`` (a write
     iteration follows a read iteration).  The read access is optionally guarded by
-    ``read_guard``.
+    ``read_guard``, the write by ``write_guard``. ``write_expr`` and ``read_expr`` may be tuples, one index per
+    dimension. ``private`` are symbols each iteration sets on its own (inner loop counters): each side gets its own
+    unconstrained copy, so a conflict at any two of their values counts.
     """
     sym_cache: dict[str, Any] = {}
     arr_cache: dict[str, Any] = {}
 
-    i_w = required(z3).Int(f"{itervar}_w")
-    i_r = required(z3).Int(f"{itervar}_r")
-    sym_cache[itervar] = i_w
-    wz = _sympy_to_z3(write_expr, sym_cache, arr_cache)
-    sym_cache[itervar] = i_r
-    rz = _sympy_to_z3(read_expr, sym_cache, arr_cache)
-    gz = _bool_to_z3(read_guard, sym_cache, arr_cache) if read_guard is not None else True
-    if wz is None or rz is None or gz is None:
+    def side(suffix: str, exprs: tuple[sp.Basic, ...], guard: sp.Basic | None) -> tuple[list[Any], Any] | None:
+        for name in (itervar, *private):
+            sym_cache[name] = required(z3).Int(f"{name}_{suffix}")
+        zs = [_sympy_to_z3(e, sym_cache, arr_cache) for e in exprs]
+        gz = _bool_to_z3(guard, sym_cache, arr_cache) if guard is not None else True
+        return None if gz is None or any(z is None for z in zs) else (zs, gz)
+
+    write_side = side("w", write_expr if isinstance(write_expr, tuple) else (write_expr,), write_guard)
+    i_w = sym_cache[itervar]
+    read_side = side("r", read_expr if isinstance(read_expr, tuple) else (read_expr,), read_guard)
+    i_r = sym_cache[itervar]
+    if write_side is None or read_side is None or len(write_side[0]) != len(read_side[0]):
         return None
+    (wzs, wg), (rzs, gz) = write_side, read_side
 
     bounds = _iter_bounds(i_w, start, end, step) + _iter_bounds(i_r, start, end, step)
     if not bounds:
@@ -647,9 +656,11 @@ def _overlap_pair(
         order_cons = w <= r
     else:
         order_cons = w > r
-    terms = [wz, rz, *bounds] + ([] if gz is True else [gz])
-    antecedent = required(z3).And(order_cons, *bounds, gz)
-    return prove_assuming(antecedent, wz != rz, domain_assumptions, facts, terms)
+    guards = [g for g in (wg, gz) if g is not True]
+    terms = [*wzs, *rzs, *bounds, *guards]
+    antecedent = required(z3).And(order_cons, *bounds, *guards)
+    differ = required(z3).Or(*[wd != rd for wd, rd in zip(wzs, rzs)])
+    return prove_assuming(antecedent, differ, domain_assumptions, facts, terms)
 
 
 def prove_read_ahead(
@@ -715,6 +726,8 @@ def classify_read_write_pair(
     read_guard: sp.Basic | None = None,
     domain_assumptions: sp.Basic | None = None,
     facts: Any = None,
+    write_guard: sp.Basic | None = None,
+    private: tuple[str, ...] = (),
 ) -> str | None:
     """Classify a single read/write pair as ``'WAR'``, ``'RAW'``, ``'none'``,
     or ``None`` (inconclusive).
@@ -731,10 +744,32 @@ def classify_read_write_pair(
         return None
 
     no_overlap_raw = _overlap_pair(
-        write_expr, read_expr, read_guard, itervar, start, end, step, "raw", domain_assumptions, facts
+        write_expr,
+        read_expr,
+        read_guard,
+        itervar,
+        start,
+        end,
+        step,
+        "raw",
+        domain_assumptions,
+        facts,
+        write_guard,
+        private,
     )
     no_overlap_war = _overlap_pair(
-        write_expr, read_expr, read_guard, itervar, start, end, step, "war", domain_assumptions, facts
+        write_expr,
+        read_expr,
+        read_guard,
+        itervar,
+        start,
+        end,
+        step,
+        "war",
+        domain_assumptions,
+        facts,
+        write_guard,
+        private,
     )
 
     if no_overlap_raw is True and no_overlap_war is True:
@@ -842,6 +877,8 @@ def element_range(fact: Any, sym_cache: dict[str, Any]) -> tuple[Any, Any] | Non
     for a fact that is not a range."""
     if fact.kind is symbolic.DataFactKind.NONNEGATIVE:
         return required(z3).IntVal(0), None
+    if fact.kind is symbolic.DataFactKind.POSITIVE:
+        return required(z3).IntVal(1), None
     if fact.kind is not symbolic.DataFactKind.BOUNDED:
         return None
     bounds = [

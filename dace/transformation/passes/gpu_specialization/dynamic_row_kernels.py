@@ -31,7 +31,11 @@ from dace.config import Config
 from dace.sdfg import nodes
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.gpu_specialization.block_tile_kernels import is_kernel, lane_strided_hint
+from dace.transformation.passes.gpu_specialization.block_tile_kernels import (
+    is_kernel,
+    lane_strided_hint,
+    loaded_symbols,
+)
 
 #: How the CPF comment says the iterations are shared out.
 DYNAMIC_SPREAD = (
@@ -53,17 +57,6 @@ def kernel_sdfgs(state: SDFGState, kernel: nodes.MapEntry) -> list[SDFG]:
         found.append(inner)
         pending.extend(n.sdfg for block in inner.states() for n in block.nodes() if isinstance(n, nodes.NestedSDFG))
     return found
-
-
-def loaded_symbols(sdfg: SDFG) -> set[str]:
-    """The symbols an interstate edge of ``sdfg`` assigns from a container (``lo = row_ptr[j]``)."""
-    names = set(sdfg.arrays)
-    loaded: set[str] = set()
-    for edge in sdfg.all_interstate_edges():
-        for symbol, value in edge.data.assignments.items():
-            if names & set(symbolic.symbols_in_code(value)):
-                loaded.add(symbol)
-    return loaded
 
 
 def private_accumulator(state: SDFGState, entry: nodes.MapEntry) -> tuple[nodes.AccessNode, Memlet] | None:

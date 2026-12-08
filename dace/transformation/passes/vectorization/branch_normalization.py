@@ -12,7 +12,7 @@ No ``ConditionalBlock`` remains afterwards.
 import ast
 import copy
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import numpy
@@ -33,6 +33,7 @@ from dace.sdfg.construction_utils import (
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.fuse_identical_connectors import fuse_identical_connectors_around_branches
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
     SameWriteSetIfElseToITECFG,
     arm_accesses_are_in_range_unguarded,
@@ -56,6 +57,33 @@ def rewrite_blocks_to_fixpoint(sdfg: dace.SDFG, rewrite: Callable[[ConditionalBl
     return rewritten
 
 
+def first_value_of(sdfg: dace.SDFG, state: dace.SDFGState, arr_name: str, write_an: dace.nodes.AccessNode) -> bool:
+    """Whether ``write_an`` is the only write of transient ``arr_name`` in ``sdfg`` and no loop around ``state`` can
+    carry an earlier iteration's value into it: before it the array holds no value."""
+    if not sdfg.arrays[arr_name].transient:
+        return False
+    region = state.parent_graph
+    while region is not sdfg:
+        if isinstance(region, LoopRegion):
+            return False
+        region = region.parent_graph
+    writes = [
+        node
+        for block in sdfg.all_control_flow_blocks()
+        if isinstance(block, dace.SDFGState)
+        for node in block.data_nodes()
+        if node.data == arr_name and any(not e.data.is_empty() for e in block.in_edges(node))
+    ]
+    if writes != [write_an]:
+        return False
+    # A tasklet that reads the element it writes chains on its old value
+    return not any(
+        isinstance(e.src, dace.nodes.Tasklet)
+        and any(isinstance(r.src, dace.nodes.AccessNode) and r.src.data == arr_name for r in state.in_edges(e.src))
+        for e in state.in_edges(write_an)
+    )
+
+
 def upward_exposed_reads(state: dace.SDFGState) -> OrderedSet[str]:
     """Containers ``state`` reads at a value it did not produce itself.
 
@@ -77,6 +105,14 @@ def upward_exposed_reads(state: dace.SDFGState) -> OrderedSet[str]:
             continue
         exposed.add(node.data)
     return exposed
+
+
+def enclosing_regions(block: ControlFlowBlock) -> Iterator[ControlFlowRegion]:
+    """The control flow regions around ``block`` inside its own SDFG, innermost first."""
+    region = block.parent_graph
+    while region is not None and not isinstance(region, dace.SDFG):
+        yield region
+        region = region.parent_graph
 
 
 def compute_arm_escape_writes(sdfg: dace.SDFG, cb: ConditionalBlock) -> dict[int, set[str]]:
@@ -134,8 +170,15 @@ def compute_arm_escape_writes(sdfg: dace.SDFG, cb: ConditionalBlock) -> dict[int
     # Branch conditions live on the ConditionalBlock, not interstate edges;
     # collect sibling cond-block conditions (rule 2 excludes cb's own).
 
+    # ``cb``'s own condition counts inside a loop: the next iteration tests it after this arm wrote (an argmin's
+    # ``d < best``). A loop's own condition and update read like interstate text.
+    in_loop = any(isinstance(region, LoopRegion) for region in enclosing_regions(cb))
     for region in local_sdfg.all_control_flow_blocks():
-        if not isinstance(region, ConditionalBlock) or region is cb:
+        if isinstance(region, LoopRegion):
+            for code in (region.loop_condition, region.update_statement):
+                if code is not None:
+                    outside_reads |= symbolic.symbols_in_code(code.as_string, potential_symbols=array_names)
+        if not isinstance(region, ConditionalBlock) or (region is cb and not in_loop):
             continue
         for c, _ in region.branches:
             if c is None:
@@ -202,13 +245,15 @@ class BranchNormalization(ppl.Pass):
         :param sdfg: SDFG to transform in place.
         :returns: number of rewrites, or ``None`` if none.
         """
+        # Two connectors of one container are one memory: gating each write with its own old value would race
+        fused = fuse_identical_connectors_around_branches(sdfg)
         rewritten = rewrite_blocks_to_fixpoint(sdfg, lambda block: self._try_rewrite(sdfg, block))
 
         # Audit touched states.
         for state in sdfg.states():
             assert_connector_role_matches_edges(state)
 
-        return rewritten or None
+        return (rewritten + fused) or None
 
     def _try_rewrite(self, sdfg: dace.SDFG, cb: ConditionalBlock) -> bool:
         # Dispatch ``cb`` to the single-arm or disjoint two-arm rewrite.
@@ -577,9 +622,22 @@ class BranchNormalization(ppl.Pass):
         """Flatten every multi-arm ``ConditionalBlock`` into single-arm blocks; returns the count."""
         return rewrite_blocks_to_fixpoint(sdfg, lambda cb: self.is_multi_arm(cb) and self.flatten_multi_arm_block(cb))
 
+    def arm_binds_symbol_read_outside(self, cb: ConditionalBlock) -> bool:
+        """Whether an arm of ``cb`` binds a symbol a block outside the arm reads: split into one guarded block per
+        arm, the reader would see the symbol as possibly undefined."""
+        return any(
+            self._symbol_read_outside_arm(sym, body)
+            for condition, body in cb.branches
+            for edge in body.all_interstate_edges()
+            for sym in edge.data.assignments
+        )
+
     def flatten_multi_arm_block(self, cb: ConditionalBlock) -> bool:
         """Replace ``cb`` with single-arm blocks guarded by ``not c0 and ... and ck``, snapshotting guards an arm
         writes; ``False`` with nothing changed when a guard cannot be snapshotted."""
+        # Each arm under its own guard would leave such a symbol possibly undefined (cp2k_grid_integrate's ``span``)
+        if self.arm_binds_symbol_read_outside(cb):
+            return False
         lifter = SameWriteSetIfElseToITECFG()
         guards = self.freeze_guards(cb, lifter)
         if guards is None:
@@ -637,12 +695,9 @@ class BranchNormalization(ppl.Pass):
         :returns: ``True`` if serialized, ``False`` if the guard is not snapshottable.
         """
         parent = cb.parent_graph
-        # A symbol an arm binds and a block outside it reads: after the split each binding sits under its own
-        # conditional, so the reader sees the symbol as possibly undefined (triangle_count).
-        for _cond, body in cb.branches:
-            for edge in body.all_interstate_edges():
-                if any(self._symbol_read_outside_arm(sym, body) for sym in edge.data.assignments):
-                    return False
+        # After the split each binding sits under its own conditional (triangle_count)
+        if self.arm_binds_symbol_read_outside(cb):
+            return False
         cond_text = cond0.as_string if isinstance(cond0, CodeBlock) else str(cond0)
         frozen = self.freeze_guard_for_serialization(cb, cond_text)
         if frozen is None:
@@ -932,6 +987,10 @@ class BranchNormalization(ppl.Pass):
             identity = numpy.asarray(identity).item()
             masked = False
         elif self.guard_conditional_write(state, in_edge, cond_text, cond_array_name, cond_producer, write_subset):
+            return
+        elif not masked and first_value_of(sdfg, state, arr_name, write_an):
+            # Where the guard fails the element keeps no earlier value, so any value is its value: the write stays
+            # unconditional, and no read of an element nothing wrote reaches a register (fv3_dycore ``3 * |b0|``)
             return
 
         # 1-element scratch ``__bn_<arr>_new`` holds this element's value.

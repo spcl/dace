@@ -16,10 +16,12 @@ from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
 from typing import NamedTuple
 
-from dace import SDFG, data, dtypes, symbolic
+import numpy as np
+
+from dace import SDFG, data, dtypes, subsets, symbolic
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.python import CUPY_STORAGES
-from dace.codegen.python.emit import Emitter, c_modulo, expr
+from dace.codegen.python.emit import Emitter, ScalarReads, c_modulo, expr, integer_code, used_names
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.tileops import ops
@@ -70,11 +72,15 @@ HELPERS = (
     "sin",
     "cos",
     "tan",
+    "floor",
+    "ceil",
 )
 #: The other spellings of a helper: the C++ runtime's name of the floored division, which vectorizer bounds carry,
-#: SymPy's and the frontends' names of the floored modulo, and Fortran's truncating MOD.
+#: the name DaCe prints for a ``//`` it parsed (a data-dependent index, xsbench's bisection midpoint), SymPy's and
+#: the frontends' names of the floored modulo, and Fortran's truncating MOD.
 HELPER_ALIASES = {
     "py_floor": "int_floor",
+    "__int_floor": "int_floor",
     "Mod": "py_mod",
     "PyMod": "py_mod",
     "FtnModulo": "py_mod",
@@ -82,6 +88,8 @@ HELPER_ALIASES = {
     "FtnMod": "c_mod",
 }
 HELPER_CALL = re.compile(rf"(?<![\w.])({'|'.join((*HELPERS, *HELPER_ALIASES))})\(")
+#: The prelude's ``inf`` and ``nan``, globals a DSL kernel cannot read: it spells them as float literals.
+FLOAT_CONSTANT = re.compile(r"(?<![\w.'\"])(inf|nan)(?![\w('\"])")
 #: The lane index ``__l<k>`` of a per-lane expression of a tile node.
 LANE = re.compile(r"__l(\d+)")
 #: A C++ function-style cast, ``double(x)``: the statement casts its result to the output type anyway.
@@ -132,6 +140,8 @@ class Dialect:
     module = ""
     #: The functions spelled other than ``<module>.<name>``.
     functions: dict[str, str] = {}
+    #: The axes of a kernel launch; a map with more dims fuses the rest into the last axis.
+    max_grid_axes = MAX_GRID_AXES
     #: The indentation of the kernel body: one under the ``def``, more under a launch context.
     body_depth = 1
     #: Whether a double scalar argument arrives as a single-precision one (Triton types every Python float so).
@@ -169,6 +179,14 @@ class Dialect:
 
     def store(self, base: str, at: "Element", value: str, mask: str | None) -> str:
         raise NotImplementedError
+
+    def stored_array(self, line: str) -> str | None:
+        """The global array a plain store ``line`` writes, when this dialect's threads must then meet at a barrier
+        before one of them reads what another stored; ``None`` for any other line or dialect."""
+        return None
+
+    #: The statement after which every thread of a program sees what the others stored.
+    barrier = ""
 
     def cast(self, value: str, dtype: dtypes.typeclass) -> str:
         raise NotImplementedError
@@ -220,7 +238,7 @@ class Dialect:
             return self.atomic_add
         raise CodegenError(f"Python backend: a tile kernel combines into global memory by sums only, not {reduction}")
 
-    def launch(self, kernel: str, grid: list[str], arrays: list[str], symbols: list[str]) -> str:
+    def launch(self, kernel: str, grid: list[str], arrays: list[str], symbols: list[str], serial: bool = False) -> str:
         raise NotImplementedError
 
 
@@ -269,10 +287,19 @@ def is_register(desc: data.Data) -> bool:
     return desc.storage in KERNEL_STORAGES and (desc.transient or desc.storage is dtypes.StorageType.Register)
 
 
+def element_subsets(subset: subsets.Range) -> Iterator[subsets.Range]:
+    """The one-element subsets of ``subset``, in row-major order."""
+    sizes = subset.size()
+    if any(symbolic.issymbolic(size) for size in sizes):
+        raise CodegenError("Python backend: a tile kernel copies a symbolic-size slice between a global and a register")
+    for index in itertools.product(*(range(int(size)) for size in sizes)):
+        yield subsets.Range([(b + i * step, b + i * step, 1) for (b, _, step), i in zip(subset.ndrange(), index)])
+
+
 class KernelEmitter(Emitter):
     """Writes the kernel of one tile map in a :class:`Dialect`."""
 
-    __slots__ = ("dialect", "arrays", "values", "doubles", "unrolled", "bound")
+    __slots__ = ("dialect", "arrays", "values", "doubles", "unrolled", "bound", "rewritten", "iterators")
 
     def __init__(self, sdfg: SDFG, dialect: Dialect):
         super().__init__(sdfg)
@@ -287,14 +314,32 @@ class KernelEmitter(Emitter):
         self.unrolled: dict[str, int] = {}
         #: The connectors and locals the tasklets of the kernel bind so far.
         self.bound: set[str] = set()
+        #: The global arrays the kernel both reads and writes.
+        self.rewritten: set[str] = set()
+        #: The map parameters and loop iterators of the SDFG, integers that are no SDFG symbols; found once.
+        self.iterators: frozenset[str] | None = None
 
     def line(self, text: str) -> None:
         for part in text.split("\n"):
+            part = FLOAT_CONSTANT.sub(lambda m: f'float("{m[1]}")', part)
             super().line(HELPER_CALL.sub(lambda m: f"{self.dialect[HELPER_ALIASES.get(m[1], m[1])]}(", part))
+            # The threads of a program run its scalar code alike, but one stores an element and another may load it:
+            # a store into an array the kernel reads back is followed by a barrier (spgemm_hash's hash table)
+            if self.dialect.stored_array(part) in self.rewritten:
+                super().line(part[: len(part) - len(part.lstrip())] + self.dialect.barrier)
 
     def code(self, sdfg: SDFG, text: str) -> str:
         # A scalar is a value in a kernel; an interstate read of a global element is a load as in a tasklet body
-        return self.accesses(sdfg, c_modulo(text))
+        text = c_modulo(text)
+        # A nested connector bound to a global one-element array (cp2k's ``span1``) is read bare: a load of it
+        aliases = {
+            name
+            for name, desc in sdfg.arrays.items()
+            if desc.total_size == 1 and not is_register(desc) and name not in self.values | self.doubles
+        }
+        if aliases & used_names(text):
+            text = ast.unparse(ScalarReads(aliases).visit(ast.parse(text)))
+        return self.accesses(sdfg, text)
 
     def assign(self, sdfg: SDFG, name: str, value: str) -> None:
         if name not in sdfg.symbols:
@@ -303,10 +348,43 @@ class KernelEmitter(Emitter):
         # At the symbol's own type: a DSL fixes a loop-carried value's type at its first assignment
         self.line(f"{name} = {self.dialect.cast(self.code(sdfg, value), sdfg.symbols[name])}")
 
-    def accesses(self, sdfg: SDFG, code: str, windows: dict | None = None) -> str:
-        """``code`` with its global elements read and written by the loads and stores of the dialect."""
-        tree = KernelAccesses(sdfg, self.dialect, self.values, windows or {}, self.unrolled).visit(ast.parse(code))
+    def accesses(
+        self, sdfg: SDFG, code: str, windows: dict | None = None, written: dict[str, dtypes.typeclass] | None = None
+    ) -> str:
+        """``code`` with its global elements read and written by the loads and stores of the dialect; ``written`` types
+        the output connectors of a tasklet body."""
+        if self.iterators is None:
+            self.iterators = frozenset(
+                [
+                    p
+                    for n, parent in self.sdfg.all_nodes_recursive()
+                    if isinstance(n, nodes.MapEntry)
+                    for p in n.map.params
+                ]
+                + [
+                    r.loop_variable
+                    for r in self.sdfg.all_control_flow_regions(recursive=True)
+                    if isinstance(r, LoopRegion) and r.loop_variable
+                ]
+            )
+        accesses = KernelAccesses(
+            sdfg, self.dialect, self.values, windows or {}, self.unrolled, self.iterators, written or {}
+        )
+        tree = accesses.visit(ast.parse(code))
         return ast.unparse(ast.fix_missing_locations(tree))
+
+    def constant(self, sdfg: SDFG, name: str, value: object) -> None:
+        if not isinstance(value, np.ndarray):
+            super().constant(sdfg, name, value)
+            return
+        # A kernel builds no array; the SDFG's constants include its parents', which the kernel need not read
+        texts = [n.code.as_string for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.Tasklet)]
+        texts += [e.data.condition.as_string for e in sdfg.all_interstate_edges(recursive=True)]
+        texts += [str(v) for e in sdfg.all_interstate_edges(recursive=True) for v in e.data.assignments.values()]
+        if any(name in used_names(text) for text in texts) or any(
+            n.data == name for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.AccessNode)
+        ):
+            raise CodegenError(f"Python backend: a tile kernel reads the constant array {name!r}")
 
     def allocate(self, name: str, desc: data.Data) -> None:
         if not is_register(desc):
@@ -318,6 +396,17 @@ class KernelEmitter(Emitter):
     ) -> tuple[list[str], list[str]]:
         """Write the body of the kernel of the map at ``entry``; return its global arrays and its symbols."""
         written = {e.data.data for e in state.out_edges(state.exit_node(entry))}
+        self.rewritten = written & {e.data.data for e in state.in_edges(entry)} - {None}
+        # A nested body may read back what it writes through an output connector alone (a hash table it probes)
+        for node in state.scope_subgraph(entry).nodes():
+            if not isinstance(node, nodes.NestedSDFG):
+                continue
+            for edge in state.out_edges(node):
+                if any(
+                    isinstance(n, nodes.AccessNode) and n.data == edge.src_conn and parent.out_degree(n) > 0
+                    for n, parent in node.sdfg.all_nodes_recursive()
+                ):
+                    self.rewritten.add(edge.data.data)
         for name in ({e.data.data for e in state.in_edges(entry)} | written) - {None}:
             if not is_host_value(sdfg.arrays[name]):
                 self.arrays.add(name)
@@ -337,11 +426,12 @@ class KernelEmitter(Emitter):
         scope_nodes = state.scope_subgraph(entry)
         for name in sorted({n.data for n in scope_nodes.data_nodes()} - self.allocated):
             desc = sdfg.arrays[name]
-            if not desc.transient:
-                continue
             if desc.storage is dtypes.StorageType.GPU_Global:
-                # A global array the host allocates, which the kernel reaches through an access node of its body
+                # A global array, an argument or one the host allocates, the kernel reaches through an access node of
+                # its body (a fused map writes and reads back an argument inside)
                 self.arrays.add(name)
+                continue
+            if not desc.transient:
                 continue
             produced = any(
                 not e.data.is_empty()
@@ -355,10 +445,10 @@ class KernelEmitter(Emitter):
             else:
                 self.allocate(name, desc)
         params = list(entry.map.params)
-        # A launch has three axes: the outer map dims share the last one, the first of them fastest
-        fused = self.dialect.program_id(MAX_GRID_AXES - 1)
+        # A launch has a few axes: the outer map dims share the last one, the first of them fastest
+        fused = self.dialect.program_id(self.dialect.max_grid_axes - 1)
         for axis, (param, (begin, end, step)) in enumerate(zip(reversed(params), reversed(entry.map.range))):
-            if axis < MAX_GRID_AXES - 1 or len(params) <= MAX_GRID_AXES:
+            if axis < self.dialect.max_grid_axes - 1 or len(params) <= self.dialect.max_grid_axes:
                 self.line(f"{param} = {expr(begin)} + {self.dialect.program_id(axis)} * {expr(step)}")
             elif axis < len(params) - 1:
                 self.line(f"{param} = {expr(begin)} + ({fused} % {tiles(begin, end, step)}) * {expr(step)}")
@@ -409,10 +499,14 @@ class KernelEmitter(Emitter):
     def map(self, sdfg, state, scope, order, entry) -> None:
         if entry.map.schedule in dtypes.GPU_SCHEDULES:
             raise CodegenError(f"Python backend: map {entry.map.label!r} nests a GPU schedule in a tile kernel")
-        if not indexes_register_tile(sdfg, state, entry):
+        indexing = register_index_params(sdfg, state, entry)
+        if not indexing:
             super().map(sdfg, state, scope, order, entry)
             return
-        # A DSL tensor has no dynamic element index: the map runs once per iteration, each register element a scalar
+        # A DSL tensor has no dynamic element index: the map runs once per iteration of the parameters that index a
+        # register, each register element a scalar; the other parameters stay loops
+        unrolled = [(p, r) for p, r in zip(entry.map.params, entry.map.range) if p in indexing]
+        looped = [(p, r) for p, r in zip(entry.map.params, entry.map.range) if p not in indexing]
         try:
             ranges = [
                 range(
@@ -420,7 +514,7 @@ class KernelEmitter(Emitter):
                     symbolic.evaluate(end, sdfg.constants) + 1,
                     symbolic.evaluate(step, sdfg.constants),
                 )
-                for begin, end, step in entry.map.range
+                for param, (begin, end, step) in unrolled
             ]
         except TypeError as error:
             raise CodegenError(
@@ -430,11 +524,16 @@ class KernelEmitter(Emitter):
             if edge.dst_conn and not edge.dst_conn.startswith("IN_"):
                 self.line(f"{edge.dst_conn} = {self.read(sdfg, state, edge)}")
         for values in itertools.product(*ranges):
-            for param, value in zip(entry.map.params, values):
+            for param, value in zip([p for p, r in unrolled], values):
                 self.unrolled[param] = int(value)
                 self.line(f"{param} = {int(value)}")
-            self.scope(sdfg, state, scope, order, entry)
-        for param in entry.map.params:
+            with contextlib.ExitStack() as stack:
+                for param, (begin, end, step) in looped:
+                    stride = "" if step == 1 else f", {expr(step)}"
+                    bounds = self.code(sdfg, integer_code(f"range({expr(begin)}, {expr(end + 1)}{stride})"))
+                    stack.enter_context(self.block(f"for {param} in {bounds}:"))
+                self.scope(sdfg, state, scope, order, entry)
+        for param in indexing:
             del self.unrolled[param]
 
     def element(self, name: str, desc: data.Data, subset) -> str:
@@ -458,7 +557,12 @@ class KernelEmitter(Emitter):
             return  # the body stored the window element by element
         if is_register(desc):
             target = self.element(name, desc, edge.data.subset)
-            value = edge.src_conn if edge.data.wcr is None else combined(edge.data.wcr, target, edge.src_conn)
+            # A fold into a fresh private (``_wcr_priv``) no earlier line of the kernel assigned starts it: outside a
+            # loop it runs once, so the identity it would fold into is the value itself
+            assigned = re.compile(rf"\s*{re.escape(target)} = ")
+            fresh = not self.loops and not any(assigned.match(text) for text in self.lines)
+            folds = edge.data.wcr is not None and not fresh
+            value = combined(edge.data.wcr, target, edge.src_conn) if folds else edge.src_conn
             # At the register's own type: a DSL fixes a loop-carried value's type at its first assignment
             self.line(f"{target} = {self.dialect.cast(value, desc.dtype)}")
             return
@@ -515,8 +619,14 @@ class KernelEmitter(Emitter):
             for e in state.out_edges(node)
             if self.is_window(sdfg, e)
         }
+        # An output connector holds an element of its array: a literal it takes is of the element's type
+        written = {
+            e.src_conn: sdfg.arrays[e.data.data].dtype
+            for e in state.out_edges(node)
+            if e.src_conn is not None and not e.data.is_empty()
+        }
         # An inlined connector reads its array in the body, which the kernel spells as the dialect does
-        return self.accesses(sdfg, super().body(sdfg, state, node), windows)
+        return self.accesses(sdfg, super().body(sdfg, state, node), windows, written)
 
     def is_window(self, sdfg, edge) -> bool:
         if (edge.dst_conn is None and edge.src_conn is None) or edge.data.is_empty():
@@ -530,13 +640,23 @@ class KernelEmitter(Emitter):
         path = state.memlet_path(edge)
         src, dst = path[0].src.data, path[-1].dst.data
         memlet = edge.data
-        self.move(sdfg, src, memlet.get_src_subset(edge, state), dst, memlet.get_dst_subset(edge, state), memlet)
+        if src == dst and memlet.other_subset is None:
+            return  # an array to itself over one subset names what the kernel already holds
+        # A memlet without the other side's subset copies the whole of that array, as the host copy reads it
+        src_subset = memlet.get_src_subset(edge, state) or subsets.Range.from_array(sdfg.arrays[src])
+        dst_subset = memlet.get_dst_subset(edge, state) or subsets.Range.from_array(sdfg.arrays[dst])
+        self.move(sdfg, src, src_subset, dst, dst_subset, memlet)
 
     def move(self, sdfg, src: str, src_subset, dst: str, dst_subset, memlet) -> None:
         """Copy ``src`` to ``dst``: a register rebinds, a global element or slice moves by dialect loads and stores."""
         src_desc, dst_desc = sdfg.arrays[src], sdfg.arrays[dst]
         if src == dst and src_subset == dst_subset:
             return  # an access node of the body names an array the kernel already holds
+        if is_register(src_desc) != is_register(dst_desc) and src_subset.num_elements() != 1:
+            # A few elements between a global array and a register (a complex element's two parts) move one by one
+            for src_at, dst_at in zip(element_subsets(src_subset), element_subsets(dst_subset)):
+                self.move(sdfg, src, src_at, dst, dst_at, memlet)
+            return
         if is_register(dst_desc):
             dst = self.element(dst, dst_desc, dst_subset)
         if is_register(src_desc):
@@ -629,15 +749,35 @@ def accumulates(memlet) -> bool:
     return True
 
 
-def indexes_register_tile(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> bool:
-    """Whether the body of the map at ``entry`` reaches one element of a register of several by a map parameter."""
+def register_index_params(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> set[str]:
+    """The parameters of the map at ``entry`` by which its body reaches one element of a register of several."""
     params = set(entry.map.params)
+    found: set[str] = set()
     for edge in state.scope_subgraph(entry).edges():
         if edge.data.is_empty() or edge.data.data not in sdfg.arrays:
             continue
         desc = sdfg.arrays[edge.data.data]
-        if is_register(desc) and desc.total_size != 1 and {str(s) for s in edge.data.subset.free_symbols} & params:
-            return True
+        if is_register(desc) and desc.total_size != 1:
+            found |= {str(s) for s in edge.data.subset.free_symbols} & params
+    return found
+
+
+def indexed_at_run_time(sdfg: SDFG, name: str) -> bool:
+    """Whether a memlet of ``sdfg`` or of a nested SDFG reaches ``name`` by a symbol no map binds, such as a hash slot
+    a loop computes: a register takes constant or map parameter indices only."""
+    params = {
+        p for state in sdfg.states() for n in state.nodes() if isinstance(n, nodes.MapEntry) for p in n.map.params
+    }
+    for state in sdfg.states():
+        for edge in state.edges():
+            if edge.data.is_empty() or edge.data.data != name:
+                continue
+            if any(str(s) not in params for s in edge.data.subset.free_symbols):
+                return True
+            inner = edge.dst if isinstance(edge.dst, nodes.NestedSDFG) else edge.src
+            conn = edge.dst_conn if inner is edge.dst else edge.src_conn
+            if isinstance(inner, nodes.NestedSDFG) and conn is not None and indexed_at_run_time(inner.sdfg, conn):
+                return True
     return False
 
 
@@ -673,10 +813,16 @@ class KernelAccesses(ast.NodeTransformer):
         values: AbstractSet[str] = frozenset(),
         windows: dict | None = None,
         unrolled: dict[str, int] | None = None,
+        iterators: AbstractSet[str] = frozenset(),
+        written: dict[str, dtypes.typeclass] | None = None,
     ):
         self.sdfg, self.dialect, self.values, self.windows = sdfg, dialect, values, windows or {}
         #: The value of each parameter of the sequential maps being unrolled.
         self.unrolled = unrolled or {}
+        #: The map parameters and loop iterators, integers that are no SDFG symbols.
+        self.iterators = iterators
+        #: The element type of each output connector of the tasklet body.
+        self.written = written or {}
 
     def container(self, node: ast.AST) -> tuple[str, data.Data] | None:
         if not (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)):
@@ -726,8 +872,36 @@ class KernelAccesses(ast.NodeTransformer):
             return node
         return ast.parse(self.dialect.cast(ast.unparse(node.args[0]), dtype), mode="eval").body
 
+    def integral(self, node: ast.AST) -> bool:
+        """Whether ``node`` is integer arithmetic: integer literals and integer symbols or containers only."""
+        functions = {id(n.func) for n in ast.walk(node) if isinstance(n, ast.Call)}
+        for n in ast.walk(node):
+            if isinstance(n, ast.Constant) and (not isinstance(n.value, int) or isinstance(n.value, bool)):
+                return False
+            if isinstance(n, ast.Name) and id(n) not in functions and n.id not in self.iterators:
+                desc = self.sdfg.arrays.get(n.id)
+                dtype = desc.dtype if desc is not None else self.sdfg.symbols.get(n.id)
+                if dtype is None or dtype not in dtypes.INTEGER_TYPES:
+                    return False
+        return True
+
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        # A power of two in integer arithmetic (a doubling loop's ``2 ** b`` bound) is a shift: the dialect's power is
+        # floating-point and takes no literal base
+        shift = isinstance(node.op, ast.Pow) and isinstance(node.left, ast.Constant) and node.left.value == 2
+        shift = shift and self.integral(node)
+        # A float literal is a double, which a DSL makes its default float against an integer (raman_fitting's
+        # ``200.0 * i + 1200.0`` an fp32): it takes the double's type
+        arithmetic = isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div))
+        promote_left = arithmetic and is_float_literal(node.left) and self.integral(node.right)
+        promote_right = arithmetic and is_float_literal(node.right) and self.integral(node.left)
         self.generic_visit(node)
+        if shift:
+            return ast.BinOp(ast.Constant(1), ast.LShift(), node.right)
+        if promote_left:
+            node.left = ast.parse(self.dialect.cast(ast.unparse(node.left), dtypes.float64), mode="eval").body
+        if promote_right:
+            node.right = ast.parse(self.dialect.cast(ast.unparse(node.right), dtypes.float64), mode="eval").body
         # A tensor has no ``**``: a small integer power is a product, which keeps an integer base integral; any other
         # power is the dialect's (floating-point) function
         if not isinstance(node.op, ast.Pow) or (
@@ -744,25 +918,55 @@ class KernelAccesses(ast.NodeTransformer):
         return ast.Call(ast.parse(self.dialect["pow"], mode="eval").body, [node.left, node.right], [])
 
     def element_type(self, node: ast.AST) -> dtypes.typeclass | None:
-        """The type of the array element ``node`` reads, through nested ternaries; ``None`` for anything else."""
+        """The type of the value ``node`` computes from array elements and registers, through nested ternaries and
+        arithmetic; ``None`` where the DSL's own literal rules decide it."""
         found = self.container(node)
         if found is not None:
             return found[1].dtype
+        if isinstance(node, ast.Name) and node.id in self.sdfg.arrays:
+            return self.sdfg.arrays[node.id].dtype
         if isinstance(node, ast.IfExp):
             return self.element_type(node.body) or self.element_type(node.orelse)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            return self.element_type(node.operand)
+        if isinstance(node, ast.BinOp):
+            left, right = self.element_type(node.left), self.element_type(node.right)
+            if left is not None and right is not None:
+                return dtypes.result_type_of(left, right)
+            typed, other = (left, node.right) if left is not None else (right, node.left)
+            # A float literal against an integer is the DSL's default float, which this cannot name
+            if typed is None or (typed not in dtypes.FLOAT_TYPES and is_float_literal(other)):
+                return None
+            return typed
         return None
 
     def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
         # A DSL ternary takes one type on both sides: a literal side takes the type of an element on the other
         dtype = self.element_type(node)
+        loads = any(isinstance(n, ast.Subscript) for n in ast.walk(node))
         self.generic_visit(node)
         if dtype is None:
+            # A literal against a computed value (``0 if s + 1 == n else s + 1``): a select, which evaluates both pure
+            # arms, promotes the literal as a ternary does not
+            if not loads and isinstance(node.body, ast.Constant) != isinstance(node.orelse, ast.Constant):
+                return ast.Call(
+                    ast.parse(self.dialect["where"], mode="eval").body, [node.test, node.body, node.orelse], []
+                )
             return node
-        if isinstance(node.body, ast.Constant):
-            node.body = ast.parse(self.dialect.cast(ast.unparse(node.body), dtype), mode="eval").body
-        if isinstance(node.orelse, ast.Constant):
-            node.orelse = ast.parse(self.dialect.cast(ast.unparse(node.orelse), dtype), mode="eval").body
+        node.body, node.orelse = self.typed_arm(node.body, dtype), self.typed_arm(node.orelse, dtype)
         return node
+
+    def typed_arm(self, arm: ast.expr, dtype: dtypes.typeclass) -> ast.expr:
+        """``arm`` with its literals cast to ``dtype``, through the arms of a nested ternary (``(1e-12 if a >= 0 else
+        -1e-12) if |a| < 1e-12 else a``), whose literals would otherwise take the DSL's default float type."""
+        if isinstance(arm, ast.IfExp):
+            arm.body, arm.orelse = self.typed_arm(arm.body, dtype), self.typed_arm(arm.orelse, dtype)
+            return arm
+        if isinstance(arm, ast.Constant) or (
+            isinstance(arm, ast.UnaryOp) and isinstance(arm.op, ast.USub) and isinstance(arm.operand, ast.Constant)
+        ):
+            return ast.parse(self.dialect.cast(ast.unparse(arm), dtype), mode="eval").body
+        return arm
 
     def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
         found = self.container(node)
@@ -785,6 +989,12 @@ class KernelAccesses(ast.NodeTransformer):
         if found is not None and is_register(found[1]) and isinstance(node.value, ast.Constant):
             # A literal takes the register's type: a DSL fixes a loop-carried value's type at its first assignment
             node.value = ast.parse(self.dialect.cast(ast.unparse(node.value), found[1].dtype), mode="eval").body
+        target = node.targets[0] if len(node.targets) == 1 else None
+        if isinstance(target, ast.Name) and target.id in self.written and is_literal(node.value):
+            # So does one an output connector takes: a conditional write rebinds the element it preloaded
+            node.value = ast.parse(
+                self.dialect.cast(ast.unparse(node.value), self.written[target.id]), mode="eval"
+            ).body
         if found is None or is_register(found[1]):
             node.targets = [self.visit(target) for target in node.targets]
             return node
@@ -793,6 +1003,20 @@ class KernelAccesses(ast.NodeTransformer):
         store = self.dialect.atomic_add if target in self.windows and self.windows[target][2] else self.dialect.store
         text = store(name, self.offset(node.targets[0], desc), ast.unparse(node.value), None)
         return ast.parse(text, mode="exec").body[0]
+
+
+def is_literal(node: ast.AST) -> bool:
+    """Whether ``node`` is a number literal, signed or not."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        node = node.operand
+    return isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool)
+
+
+def is_float_literal(node: ast.AST) -> bool:
+    """Whether ``node`` is a float number literal, signed or not."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        node = node.operand
+    return isinstance(node, ast.Constant) and isinstance(node.value, float)
 
 
 def per_lane(text: str, dialect: Dialect, widths: list[int]) -> str:
@@ -826,7 +1050,8 @@ def scalar(text: str, dialect: Dialect) -> str:
         name = name.removeprefix("dace::")
         return f"{name}(" if name in dtypes.TYPECLASS_BY_NAME else "("
 
-    tree = ast.parse(expr(symbolic.pystr_to_symbolic(CPP_CAST.sub(drop_unknown, text))), mode="eval")
+    # Symbols are integers: a power of two is a shift
+    tree = ast.parse(integer_code(expr(symbolic.pystr_to_symbolic(CPP_CAST.sub(drop_unknown, text)))), mode="eval")
     return ast.unparse(Casts().visit(tree))
 
 
@@ -900,6 +1125,12 @@ class TileStatement:
         # A node writing a global array stores its lanes; every lane of a lane-invariant output, which validation
         # requires of a one-element one, stores its one value. A broadcast gather is one (a one-lane tile's copy)
         broadcast = isinstance(self.node, TileGather) and self.node.src_kind in (SCALAR, SYMBOL)
+        # A full reduction is one value: it stores (or combines into) its one element, as a scalar kernel's write does
+        if isinstance(self.node, TileReduce) and self.node.axis is None and edge.data.subset.num_elements() == 1:
+            store = global_store(self.dialect, edge.data)
+            at = self.emitter.element_offset(desc, edge.data.subset)
+            self.emitter.line(store(name, at, self.dialect.cast(value, desc.dtype), None))
+            return
         if not (broadcast or isinstance(self.node, (TileBinop, TileUnop, TileFMA, TileITE))):
             raise CodegenError(f"Python backend: {self.node.label!r} writes the global array {name!r} directly")
         if edge.data.subset.num_elements() != 1:

@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 
 import numpy as np
@@ -65,6 +65,12 @@ class WarpTiling(xf.SingleStateTransformation):
     """
 
     warp_size = properties.Property(dtype=int, default=32, category="Scheduling", desc="Hardware warp size")
+    block_collective = properties.Property(
+        dtype=bool,
+        default=False,
+        category="Parameters",
+        desc="Fold the lanes' partials with the gpucub block collective even at 32 lanes, not dace::warpReduce",
+    )
     replicate_maps = properties.Property(
         dtype=bool,
         default=True,
@@ -187,7 +193,7 @@ class WarpTiling(xf.SingleStateTransformation):
                             e.data.subset = subsets.Range([(0, 0, 1)])
 
                         functor = block_redop(redtype, ctype)
-                        if self.warp_size == 32:
+                        if self.warp_size == 32 and not self.block_collective:
                             code = f"__out = {functor}(__acc, dace::warpReduce<{credtype}, {ctype}>::reduce(__a));"
                         else:
                             total = f"__lanes_{name}"
@@ -205,7 +211,10 @@ class WarpTiling(xf.SingleStateTransformation):
                         nstate.add_edge(
                             accumulator_source(nstate, nmap, out_edge.data.data), None, wrt, "__acc", acc_memlet
                         )
+                        # Every lane writes its fold once: a plain element write, a value connector even into a
+                        # length-1 array (a dynamic one would infer a pointer)
                         out_edge.data.wcr = None
+                        out_edge.data.dynamic = False
                         nstate.add_edge(wrt, "__out", out_edge.dst, None, out_edge.data)
                     else:  # More than one element: mapped tasklet
                         # Could be a parallel summation

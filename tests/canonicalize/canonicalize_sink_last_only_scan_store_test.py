@@ -335,6 +335,63 @@ def test_scans_read_at_last_keep_one_store_and_the_sequential_order():
     assert out[0] == np.cumsum(a * a)[-1] and out[1] == np.cumsum(a * b)[-1]
 
 
+@dace.program
+def nest_scan_read_at_last(a: dace.float64[N, M], out: dace.float64[1]):
+    scan = np.full(N * M + 1, 5.0, dtype=np.float64)
+    acc = 0.0
+    for i in range(N):
+        for j in range(M):
+            acc = acc + a[i, j]
+            scan[i * M + j + 1] = acc
+    out[0] = scan[N * M]
+
+
+# Reproducer: a reshaped fold the views' removal delinearized into a nest kept storing its whole scan
+def test_a_nest_scan_read_at_last_keeps_one_store_and_pins_the_nest():
+    sdfg = nest_scan_read_at_last.to_sdfg(simplify=True)
+    assert _apply(sdfg) == 1
+    loops = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, LoopRegion)]
+    assert len(loops) == 2 and all(loop.pinned_sequential for loop in loops)
+    a = np.random.default_rng(5).random((7, 9))
+    out = np.zeros(1)
+    sdfg(a=a, out=out, N=7, M=9)
+    assert out[0] == np.cumsum(a.ravel())[-1]
+    # An empty level runs no iteration: the scan keeps what it held
+    for n, m in ((0, 9), (7, 0)):
+        out = np.zeros(1)
+        sdfg(a=np.zeros((n, m)), out=out, N=n, M=m)
+        assert out[0] == 5.0
+
+
+@dace.program
+def nest_scan_read_on_exit(a: dace.float64[N, M], out: dace.float64[2]):
+    scan = np.full(N * M + 1, 5.0, dtype=np.float64)
+    acc = 0.0
+    for i in range(N):
+        for j in range(M):
+            acc = acc + a[i, j]
+            scan[i * M + j + 1] = acc
+    out[0] = scan[N * M]
+
+
+# Reproducer: cp2k trs4 reads its trace scans on the nest's exit edge, which kept the whole nest's stores
+def test_a_nest_scan_read_on_the_exit_edge_keeps_one_store():
+    sdfg = nest_scan_read_on_exit.to_sdfg(simplify=True)
+    nest = next(node for node in sdfg.nodes() if isinstance(node, LoopRegion))
+    exit_edge = sdfg.out_edges(nest)[0]
+    sdfg.add_symbol("last", dace.float64)
+    exit_edge.data.assignments["last"] = "scan[M * N]"
+    put = exit_edge.dst.add_tasklet("put", {}, {"o"}, "o = last")
+    exit_edge.dst.add_edge(put, "o", exit_edge.dst.add_write("out"), None, dace.Memlet("out[1]"))
+    assert _apply(sdfg) == 1
+    for n, m in ((7, 9), (0, 9), (7, 0)):
+        a = np.random.default_rng(5).random((n, m))
+        out = np.zeros(2)
+        sdfg(a=a, out=out, N=n, M=m)
+        expected = np.cumsum(a.ravel())[-1] if a.size else 5.0
+        assert out[0] == expected and out[1] == expected
+
+
 def test_scan_read_at_another_index_is_refused():
     assert _apply(_scan_read_at_middle.to_sdfg(simplify=True)) == 0
 
@@ -395,6 +452,8 @@ def test_store_memlet_naming_its_source_is_refused():
 
 if __name__ == "__main__":
     test_scans_read_at_last_keep_one_store_and_the_sequential_order()
+    test_a_nest_scan_read_at_last_keeps_one_store_and_pins_the_nest()
+    test_a_nest_scan_read_on_the_exit_edge_keeps_one_store()
     test_scan_read_at_another_index_is_refused()
     test_scan_read_in_the_loop_is_refused()
     test_accumulator_written_after_the_store_is_refused()

@@ -342,6 +342,36 @@ def test_a_map_reducing_into_an_unindexed_output_collapses_every_axis():
     assert map_nest(sdfg) == [(["t", "a", "g"], PAR)] and collapse_of(sdfg) == 3
 
 
+PAIRS, TERMS = dace.symbol("PAIRS"), dace.symbol("TERMS")
+
+
+@dace.program
+def pair_sums(X: dace.float64[PAIRS, PAIRS, TERMS], M: dace.float64[PAIRS, PAIRS]):
+    for i, j in dace.map[0:PAIRS, 0:PAIRS]:
+        acc = 0.0
+        for g in range(TERMS):
+            acc = acc + X[i, j, g]
+        M[i, j] = acc
+
+
+def test_a_map_whose_body_runs_a_long_loop_collapses_its_innermost_axis_too():
+    """newdxx_g: a pair map over 19 x 19 projector pairs, each a sum over the G vectors, shared out its 19 rows alone. A
+    body that loops does not vectorize, so both axes are shared out."""
+    sdfg = pair_sums.to_sdfg(simplify=True)
+    entry, state = next(
+        (n, s) for n, s in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and n.map.params == ["i", "j"]
+    )
+    assert any(isinstance(n, nodes.NestedSDFG) for n in state.scope_children()[entry])
+    entry.map.schedule = PAR
+    assert DecideCpuParallelAxes().apply_pass(sdfg, {}) is not None
+    assert entry.map.collapse == 2
+    assert "collapse(2)" in "".join(obj.clean_code for obj in sdfg.generate_code())
+    X = np.random.default_rng(13).random((5, 5, 7))
+    M = np.zeros((5, 5))
+    sdfg(X=X, M=M, PAIRS=5, TERMS=7)
+    np.testing.assert_allclose(M, X.sum(axis=2))
+
+
 if __name__ == "__main__":
     test_a_leading_block_axis_is_collapsed_with_the_next()
     test_a_block_map_around_a_row_map_shares_out_the_rows()
@@ -358,3 +388,4 @@ if __name__ == "__main__":
     test_a_map_around_a_loop_keeps_its_innermost_axis_out_of_the_collapse()
     test_a_reducing_or_triangular_map_is_not_collapsed()
     test_a_map_reducing_into_an_unindexed_output_collapses_every_axis()
+    test_a_map_whose_body_runs_a_long_loop_collapses_its_innermost_axis_too()

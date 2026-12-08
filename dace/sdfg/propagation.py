@@ -1272,10 +1272,11 @@ def _merge_border_memlet(existing: Memlet, incoming: Memlet, array: data.Data, f
 
     result = copy.deepcopy(existing)
 
-    if incoming.wcr is not None:
-        if result.wcr is not None and result.wcr != incoming.wcr:
+    # The border carries a WCR only if every write does: a plain write among them makes it a plain write
+    if result.wcr != incoming.wcr:
+        if result.wcr is not None and incoming.wcr is not None:
             warnings.warn("Memlet appears with more than one type of write-conflict resolution.")
-        result.wcr = incoming.wcr
+        result.wcr = None
 
     if result.dynamic and result.volume == 0:
         pass
@@ -1325,10 +1326,11 @@ def _merge_border_memlet_upper_bound(
 
     result = copy.deepcopy(existing)
 
-    if incoming.wcr is not None:
-        if result.wcr is not None and result.wcr != incoming.wcr:
+    # The border carries a WCR only if every write does: a plain write among them makes it a plain write
+    if result.wcr != incoming.wcr:
+        if result.wcr is not None and incoming.wcr is not None:
             warnings.warn("Memlet appears with more than one type of write-conflict resolution.")
-        result.wcr = incoming.wcr
+        result.wcr = None
 
     if result.dynamic and result.volume == 0:
         pass
@@ -1435,6 +1437,9 @@ def _propagate_border_memlet_candidates(
     array_name = next((memlet.data for memlet in memlets if memlet.data is not None), connector)
     array = arrays[array_name]
     propagated = propagate_subset(memlets, array, params, rng, facts, use_dst=(direction == "out"))
+    # ``propagate_subset`` keeps the first memlet's WCR: the border has one only if every candidate shares it
+    if any(memlet.wcr != memlets[0].wcr for memlet in memlets):
+        propagated.wcr = None
 
     if any(memlet.dynamic and memlet.volume == 0 for memlet in memlets):
         propagated.dynamic = True
@@ -1595,6 +1600,8 @@ def propagate_memlets_nested_sdfg(
     }
     visible |= parent_sdfg.constants.keys()
     visible.difference_update(sdfg.constants_prop)
+    # A symbol the nest assigns is its own, though the parent declares one of that name (a sequential copy of the loop)
+    owned = {name for edge in sdfg.all_interstate_edges() for name in edge.data.assignments} - visible
 
     # The nest's own interstate edges read too; a connector read only there would otherwise keep its outer memlet,
     # and one read in a state as well would lose these reads from it.
@@ -1655,7 +1662,7 @@ def propagate_memlets_nested_sdfg(
                                 border_memlet.dynamic = True
 
                 # A volume counted in a symbol assigned inside the nested SDFG means nothing out here
-                if any(str(s) not in outer_symbols for s in symbolic.symlist(border_memlet.volume)):
+                if any(str(s) not in outer_symbols or str(s) in owned for s in symbolic.symlist(border_memlet.volume)):
                     border_memlet.volume = (
                         border_memlet.subset.num_elements() if border_memlet.subset is not None else 0
                     )

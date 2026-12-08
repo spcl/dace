@@ -1355,6 +1355,18 @@ class MapFission(transformation.SingleStateTransformation):
                 for inner_edge in graph.in_edges_by_connector(map_exit, f"IN_{edge.src_conn[4:]}"):
                     graph.add_edge(nsdfg_node, inner_edge.src_conn, edge.dst, edge.dst_conn, dcpy(edge.data))
 
+        if self.expr_index == 0:
+            # An ordering edge into the removed map (a writer the map must follow) or out of it orders every map that
+            # replaces it: dropped, the parts race the writer (qe_regterg's zero fill against the copy into it)
+            for edge in graph.in_edges(map_entry):
+                if edge.data.is_empty():
+                    for entry in new_map_entries:
+                        graph.add_nedge(edge.src, entry, dcpy(edge.data))
+            for edge in graph.out_edges(map_exit):
+                if edge.data.is_empty():
+                    for entry in new_map_entries:
+                        graph.add_nedge(graph.exit_node(entry), edge.dst, dcpy(edge.data))
+
         # Remove outer map
         graph.remove_nodes_from([map_entry, map_exit])
 

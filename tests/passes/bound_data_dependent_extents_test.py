@@ -2,12 +2,17 @@
 """A transient sized by a symbol read from data takes the extent that bounds it."""
 
 import numpy as np
+import sympy
 
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.sdfg.utils import has_literal_capacity
-from dace.transformation.passes.bound_data_dependent_extents import BoundDataDependentExtents, set_capacities
+from dace.transformation.passes.bound_data_dependent_extents import (
+    BoundDataDependentExtents,
+    element_range,
+    set_capacities,
+)
 
 
 def table_copy(table_extent: int | None) -> dace.SDFG:
@@ -48,6 +53,53 @@ def test_a_truth_value_assigned_beside_the_extent_bounds_nothing_and_does_not_cr
     edge.data.assignments["flag"] = "m != 0"
     assert set_capacities(sdfg, {"n", "flag"}) == 1
     assert sdfg.arrays["vals"].total_size == 5
+
+
+def test_an_array_with_no_capacity_keeps_its_extent_beside_one_that_has_it():
+    """``vals[n]`` is bounded by the five-element ``table``; ``free[k]`` has no access to bound it by and stays as
+    it is, for ``MoveArrayOutOfKernel`` to fold: one without a capacity does not take the others' away."""
+    sdfg = table_copy(5)
+    sdfg.add_symbol("k", dace.int64)
+    sdfg.add_transient("free", ["k"], dace.float64)
+    sdfg.out_edges(sdfg.start_block)[0].data.assignments["k"] = "sizes[0]"
+    assert set_capacities(sdfg, {"n", "k"}) == 1
+    assert sdfg.arrays["vals"].total_size == 5
+    assert not has_literal_capacity(sdfg.arrays["free"])
+
+
+def test_the_values_of_an_argument_a_parent_passes_whole_are_those_the_parent_stored():
+    """CP2K's ``rel = arange(-span, span + 1)``, stored in the parent and read in a nest that indexes ``pol[rel + 2]``:
+    the nest bounds ``span`` by what it reads, so it needs the values the parent stored."""
+    inner = dace.SDFG("inner")
+    inner.add_symbol("span", dace.int64)
+    inner.add_array("rel", ["2 * span + 1"], dace.int64)
+    inner.add_array("out", [1], dace.int64)
+    body = inner.add_state("body")
+    tasklet = body.add_tasklet("first", {"v"}, {"o"}, "o = v")
+    body.add_edge(body.add_read("rel"), None, tasklet, "v", dace.Memlet("rel[0]"))
+    body.add_edge(tasklet, "o", body.add_write("out"), None, dace.Memlet("out[0]"))
+
+    sdfg = dace.SDFG("parent")
+    sdfg.add_symbol("span", dace.int64)
+    sdfg.add_transient("rel", ["2 * span + 1"], dace.int64)
+    sdfg.add_array("out", [1], dace.int64)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    fill.add_mapped_tasklet(
+        "arange",
+        {"i": "0:2 * span + 1"},
+        {},
+        "o = i - span",
+        {"o": dace.Memlet("rel[i]")},
+        external_edges=True,
+    )
+    use = sdfg.add_state_after(fill, "use")
+    nest = use.add_nested_sdfg(inner, {"rel"}, {"out"}, symbol_mapping={"span": "span"})
+    use.add_edge(use.add_read("rel"), None, nest, "rel", dace.Memlet("rel[0:2 * span + 1]"))
+    use.add_edge(nest, "out", use.add_write("out"), None, dace.Memlet("out[0]"))
+
+    low, high = element_range(inner, "rel")
+    span = dace.symbolic.symbol("span")
+    assert sympy.simplify(low + span) == 0 and sympy.simplify(high - span) == 0
 
 
 def test_an_access_of_a_symbolic_array_gives_no_capacity():
@@ -306,6 +358,8 @@ def test_bounds_set_then_overwritten_before_any_read_bound_a_trip_count_extent()
 
 if __name__ == "__main__":
     test_an_in_bounds_access_of_a_literal_array_gives_a_capacity_and_keeps_the_shape()
+    test_an_array_with_no_capacity_keeps_its_extent_beside_one_that_has_it()
+    test_the_values_of_an_argument_a_parent_passes_whole_are_those_the_parent_stored()
     test_an_access_of_a_symbolic_array_gives_no_capacity()
     test_a_nonnegative_data_symbol_subtracted_from_an_extent_bounds_it_by_zero()
     test_a_nest_the_bound_names_a_new_symbol_for_is_given_it()
@@ -318,3 +372,24 @@ if __name__ == "__main__":
     test_a_loop_of_no_trips_bounds_nothing()
     test_a_symbol_assigned_twice_in_one_arm_bounds_nothing()
     test_bounds_set_then_overwritten_before_any_read_bound_a_trip_count_extent()
+
+
+def test_a_truncated_store_has_no_affine_range_and_does_not_crash():
+    """Reproducer (warpx_esirkepov_deposition on the GPU): the cell index ``o = trunc(x + 0.5)`` reached the parser,
+    where SymPy's polynomial ``trunc(f, p)`` took the call and raised ``TypeError`` out of the offload. ``trunc`` is
+    C's one-argument truncation: the store is no affine function of ``i``, so it has no range."""
+    sdfg = dace.SDFG("truncated_cells")
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_array("x", ["n"], dace.float64)
+    sdfg.add_transient("cells", ["n"], dace.int64)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    fill.add_mapped_tasklet(
+        "cell",
+        {"i": "0:n"},
+        {"v": dace.Memlet("x[i]")},
+        "o = trunc(v + 0.5)",
+        {"o": dace.Memlet("cells[i]")},
+        external_edges=True,
+    )
+    assert element_range(sdfg, "cells") is None
+    assert str(dace.symbolic.pystr_to_symbolic("trunc(v + 0.5)")) == "trunc(v + 0.5)"

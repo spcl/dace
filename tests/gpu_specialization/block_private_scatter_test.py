@@ -273,6 +273,41 @@ def test_a_fold_into_one_element_of_an_array_is_no_scatter():
     assert cpu.block_private_target(sdfg, state, entry, "h", sdfg.arrays["h"])
 
 
+def looping_scatter(inner) -> dace.SDFG:
+    """A kernel over ``i`` whose thread loops ``j`` over ``inner`` columns, folding each into ``h[i]``."""
+    sdfg = dace.SDFG(f"bps_looping_scatter_{inner}")
+    sdfg.add_array("w", [N, inner], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("h", [BINS], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    rows, rows_exit = state.add_map("rows", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
+    cols, cols_exit = state.add_map("cols", {"j": f"0:{inner}"}, schedule=dace.ScheduleType.Sequential)
+    fold = state.add_tasklet("fold", {"a"}, {"b"}, "b = a")
+    state.add_memlet_path(state.add_read("w"), rows, cols, fold, dst_conn="a", memlet=dace.Memlet("w[i, j]"))
+    state.add_memlet_path(
+        fold,
+        cols_exit,
+        rows_exit,
+        state.add_write("h"),
+        src_conn="b",
+        memlet=dace.Memlet("h[i]", wcr="lambda x, y: x + y"),
+    )
+    return sdfg
+
+
+def test_a_thread_looping_over_its_scatter_is_coarsened_by_what_its_loop_covers():
+    """Reproducer (ls3df's fragment scatter fused into its density map): a thread looping over a symbolic count of
+    writes was coarsened by 64 along an outer axis of a few hundred iterations. A known count divides the factor."""
+    from dace.transformation.passes.gpu_specialization.coarsen_scatter_kernels import CoarsenScatterKernels
+
+    assert CoarsenScatterKernels().apply_pass(looping_scatter(M), {}) is None
+    assert CoarsenScatterKernels().apply_pass(looping_scatter(1), {}) == 1
+    with copies_in("shared"):
+        sdfg = looping_scatter(3)
+        CoarsenScatterKernels().apply_pass(sdfg, {})
+    factors = [n.map.range[0][2] for n in sdfg.start_block.nodes() if isinstance(n, dace.nodes.MapEntry)]
+    assert 3 in factors, factors  # ceil(16 * 100 / (256 * 3))
+
+
 if __name__ == "__main__":
     test_a_scatter_into_a_small_array_folds_into_shared_memory_and_commits_once_per_element()
     for backend in ["hip", "cuda"]:
@@ -287,3 +322,4 @@ if __name__ == "__main__":
             test_a_min_or_max_scatter_matches_numpy(program, ufunc, path)
     test_a_symbolic_extent_uses_the_copy_it_fits_at_run_time()
     test_a_fold_into_one_element_of_an_array_is_no_scatter()
+    test_a_thread_looping_over_its_scatter_is_coarsened_by_what_its_loop_covers()

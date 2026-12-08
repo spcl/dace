@@ -218,19 +218,27 @@ def scope_from_json(obj: dict[str, Any], context: dict[str, Any] | None) -> Scop
 
 def data_fact_to_json(fact: DataFact) -> dict[str, Any]:
     result: dict[str, Any] = {"kind": fact.kind.name}
-    for key, bound in (("lo", fact.lo), ("hi", fact.hi)):
+    for key, bound in (("lo", fact.lo), ("hi", fact.hi), ("width", fact.width)):
         if bound is not None:
             result[key] = symbolic.serialize_symbolic(bound)
     if fact.sentinel is not None:
         result["sentinel"] = fact.sentinel
     if fact.segments is not None:
         result["segments"] = fact.segments
+    if fact.partners is not None:
+        result["partners"] = list(fact.partners)
+    if fact.grid is not None:
+        result["grid"] = [symbolic.serialize_symbolic(extent) for extent in fact.grid]
     return result
 
 
 def data_fact_from_json(obj: dict[str, Any]) -> DataFact:
-    lo, hi = (as_expr(symbolic.deserialize_symbolic(obj[key])) if key in obj else None for key in ("lo", "hi"))
-    return DataFact(DataFactKind[obj["kind"]], lo, hi, obj.get("sentinel"), obj.get("segments"))
+    lo, hi, width = (
+        as_expr(symbolic.deserialize_symbolic(obj[key])) if key in obj else None for key in ("lo", "hi", "width")
+    )
+    partners = tuple(obj["partners"]) if "partners" in obj else None
+    grid = tuple(as_expr(symbolic.deserialize_symbolic(e)) for e in obj["grid"]) if "grid" in obj else None
+    return DataFact(DataFactKind[obj["kind"]], lo, hi, obj.get("sentinel"), obj.get("segments"), width, partners, grid)
 
 
 def inconsistent(name: str, declared: SymbolInfo, added: SymbolInfo) -> InconsistentAssumptionsError:
@@ -478,7 +486,20 @@ class SymbolRepo:
             if desc is None or desc.transient:
                 raise InvalidSDFGError(f'Data facts name "{name}", which is not a container the SDFG takes', sdfg, None)
             for fact in facts:
-                if fact.kind not in (DataFactKind.NONNEGATIVE, DataFactKind.BOUNDED) and len(desc.shape) != 1:
+                elementwise = (
+                    DataFactKind.NONNEGATIVE,
+                    DataFactKind.BOUNDED,
+                    DataFactKind.POSITIVE,
+                    DataFactKind.ROW_INJECTIVE,
+                    DataFactKind.COLUMN_INJECTIVE,
+                    DataFactKind.SYMMETRIC_ADJACENCY,
+                    DataFactKind.HERMITIAN,
+                    DataFactKind.ZERO_TAIL,
+                )
+                if fact.kind is DataFactKind.SYMMETRIC_LAST_TWO_AXES:
+                    if len(desc.shape) < 2:
+                        raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs rank two or more', sdfg, None)
+                elif fact.kind not in elementwise and len(desc.shape) != 1:
                     raise InvalidSDFGError(
                         f'{fact.kind.name} of "{name}" needs a one-dimensional container', sdfg, None
                     )
@@ -488,8 +509,9 @@ class SymbolRepo:
                         sdfg,
                         None,
                     )
-                if fact.segments is not None and fact.segments not in sdfg.arrays:
-                    raise InvalidSDFGError(f'Data facts of "{name}" name no container "{fact.segments}"', sdfg, None)
+                for other in fact.containers():
+                    if other not in sdfg.arrays:
+                        raise InvalidSDFGError(f'Data facts of "{name}" name no container "{other}"', sdfg, None)
         if not set(self.small) <= self.params.types.keys():
             raise InvalidSDFGError(
                 f"SMALL symbols {sorted(set(self.small) - self.params.types.keys())} are not declared", sdfg, None

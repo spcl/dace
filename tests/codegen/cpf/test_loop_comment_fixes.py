@@ -220,6 +220,7 @@ def test_the_closing_line_does_not_steer_away_from_fork_placement():
 
 
 def guarded_stride_code() -> str:
+    """s171 with lifting off: the ``inc == 0`` arm stays the sequential loop (lifted, it is a parallel reduction)."""
     inc = dace.symbol("inc")
 
     @dace.program
@@ -229,7 +230,7 @@ def guarded_stride_code() -> str:
 
     sdfg = strided.to_sdfg(simplify=True)
     sdfg.name = "cpf_comment_guard"
-    canonicalize(sdfg, validate=True, validate_all=False, target="cpu")
+    canonicalize(sdfg, validate=True, validate_all=False, target="cpu", lift=False)
     return named(sdfg)
 
 

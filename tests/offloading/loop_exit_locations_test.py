@@ -3,9 +3,10 @@
 it a second time.
 
 The shape is seidel's before the wavefront: per row a device map over the whole array (one moving no less than the
-row loop's copies of ``A``, so it stays a kernel), then a host recurrence over the row. The row loop
-copies ``A`` back to the device at its tail; the time loop around it used to read the row loop's last use (``A`` on the
-host) and copy the whole of ``A`` to the device once more per step."""
+row loop's copies of ``A``, so it stays a kernel), then a recurrence over the row. The recurrence holds no map and sits
+in a loop with kernels, so it runs as one size-1 kernel and ``A`` never leaves the device: the row loop has no tail copy
+to the device. The time loop around it used to read the row loop's last use (``A`` on the host) and copy the whole of
+``A`` to the device once more per step; it must still copy nothing."""
 
 import numpy as np
 import pytest
@@ -41,7 +42,7 @@ def test_an_enclosing_loop_does_not_copy_back_what_the_inner_loop_already_did():
     sdfg = offloaded()
     time_loop = next(b for b in sdfg.nodes() if isinstance(b, LoopRegion))
     row_loop = next(b for b in time_loop.nodes() if isinstance(b, LoopRegion))
-    assert copies_to_device(row_loop), "the row loop's tail copies A back to the device"
+    assert not copies_to_device(row_loop), "the recurrence runs on the device, so the row loop copies nothing back"
     assert not copies_to_device(time_loop), "the time loop must not copy A to the device again"
 
 

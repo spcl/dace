@@ -527,6 +527,9 @@ class ConvertLengthOneArraysToScalars(ppl.Pass):
                     if self.neighbor_keeps_array(state, edge, nb, node.data):
                         blocked.add(node.data)
                         break
+                    # An empty memlet only orders a map-local buffer inside its scope: no kernel input or output.
+                    if edge.data.is_empty():
+                        continue
                     if isinstance(nb, nodes.MapEntry) and nb.map.schedule in dtypes.GPU_SCHEDULES:
                         # Blocks arrays feeding the entry (node -> MapEntry) and arrays living inside
                         # the body that receive an input from it (MapEntry -> node).

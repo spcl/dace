@@ -261,6 +261,47 @@ def test_a_declared_permutation_maps_a_store_through_a_caller_array():
     assert np.array_equal(out, np.ones(30))
 
 
+def tasklet_indexed_scatter(injective: bool) -> dace.SDFG:
+    """``for r: out[idx[r]] = val[r]`` with the subscript inside the tasklet (``__out[__ind] = __inp``), as the
+    frontend lowers ``facb[nl] = fac`` (qe_vexx_k); ``idx`` declared injective when ``injective``."""
+    sdfg = dace.SDFG("tasklet_indexed_scatter")
+    sdfg.add_array("idx", [M], dace.int32)
+    sdfg.add_array("val", [M], dace.float64)
+    sdfg.add_array("out", [N], dace.float64)
+    loop = LoopRegion("scatter", "r < M", "r", "r = 0", "r = r + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("body", is_start_block=True)
+    tasklet = state.add_tasklet("store", {"__ind": None, "__inp": None}, {"__out": None}, "__out[__ind] = __inp")
+    state.add_edge(state.add_read("idx"), None, tasklet, "__ind", dace.Memlet("idx[r]"))
+    state.add_edge(state.add_read("val"), None, tasklet, "__inp", dace.Memlet("val[r]"))
+    state.add_edge(tasklet, "__out", state.add_write("out"), None, dace.Memlet("out[0:N]", dynamic=True))
+    if injective:
+        sdfg.add_data_assumption("idx", dace.symbolic.DataFact(dace.symbolic.DataFactKind.INJECTIVE))
+    return sdfg
+
+
+def test_a_declared_injective_index_maps_a_scatter_indexed_inside_the_tasklet():
+    """Reproducer (scifix-yamlfacts): the store's element is the tasklet's ``__ind``, read from ``idx[r]``; the
+    declared ``idx`` injective proves the stores disjoint."""
+    sdfg = tasklet_indexed_scatter(injective=True)
+    ParallelizeLoops().apply_pass(sdfg, {})
+    assert "r" not in loop_variables(sdfg)
+    assert any("idx injective (declared)" in n for n in fact_notes(sdfg))
+    idx = np.random.default_rng(3).permutation(40)[:30].astype(np.int32)
+    val, out = np.arange(30, dtype=np.float64) + 1, np.zeros(40)
+    sdfg(idx=idx, val=val, out=out, M=30, N=40)
+    expected = np.zeros(40)
+    expected[idx] = val
+    assert np.array_equal(out, expected)
+
+
+def test_a_scatter_indexed_inside_the_tasklet_without_a_fact_stays_sequential():
+    sdfg = tasklet_indexed_scatter(injective=False)
+    ParallelizeLoops().apply_pass(sdfg, {})
+    assert "r" in loop_variables(sdfg)
+    assert not fact_notes(sdfg)
+
+
 @dace.program
 def update_through_caller_permutation(perm: dace.int64[M], out: dace.float64[M]):
     for r in range(M):

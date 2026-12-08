@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import copy
 
@@ -112,6 +112,13 @@ class ConditionFusion(xf.MultiStateTransformation):
     cblck1 = xf.PatternNode(ConditionalBlock)
     cblck2 = xf.PatternNode(ConditionalBlock)
 
+    matching_only = properties.Property(
+        dtype=bool,
+        default=False,
+        desc="Fuse only consecutive blocks whose second guard equals or negates a guard of the first, never a "
+        "cartesian product of branches",
+    )
+
     @classmethod
     def expressions(cls):
         return [
@@ -145,7 +152,7 @@ class ConditionFusion(xf.MultiStateTransformation):
             ):
                 return False
 
-            return True
+            return not self.matching_only or self.matching_branch(self.cblck1, self.cblck2) is not None
 
         # Case 2: Nested conditional blocks
         if expr_index == 1:
@@ -314,24 +321,37 @@ class ConditionFusion(xf.MultiStateTransformation):
         # subtree changed, so re-home that one instead of walking the whole SDFG.
         rehome_claimed_block(cblck1, cblck1.parent_graph.sdfg)
 
-    def merge_matching_guards(self, cblck1: ConditionalBlock, cblck2: ConditionalBlock) -> bool:
-        """Merge two single-guard blocks whose guards are equal or opposite. ``False`` if they are not."""
-        if len(cblck1.branches) != 1 or len(cblck2.branches) != 1:
-            return False
+    def matching_branch(self, cblck1: ConditionalBlock, cblck2: ConditionalBlock) -> int | None:
+        """For a single-guard ``cblck2``, the branch of ``cblck1`` (``if c: A`` or ``if c: A else: B``) taken
+        exactly when ``cblck2``'s guard holds: 0 for an equal guard, 1 for the opposite guard (``len`` of a
+        one-branch ``cblck1``: a new ``else``). ``None`` if there is none."""
+        if len(cblck2.branches) != 1 or len(cblck1.branches) not in (1, 2):
+            return None
         condition, body = cblck1.branches[0]
-        other_condition, other_body = cblck2.branches[0]
+        other_condition = cblck2.branches[0][0]
         if condition is None or other_condition is None or not body.sink_nodes():
-            return False
-
+            return None
+        if len(cblck1.branches) == 2 and (cblck1.branches[1][0] is not None or not cblck1.branches[1][1].sink_nodes()):
+            return None
         if self.conditions_are_equal(condition, other_condition):
-            outer_cfg = cblck1.parent_graph
-            self.splice_after(body, other_body, outer_cfg.edges_between(cblck1, cblck2)[0].data)
-        elif self.conditions_are_complementary(condition, other_condition):
-            cblck1.add_branch(None, other_body)  # ``cblck2`` is dropped below: move its body, do not copy it
-        else:
-            return False
+            return 0
+        if self.conditions_are_complementary(condition, other_condition):
+            return 1
+        return None
 
+    def merge_matching_guards(self, cblck1: ConditionalBlock, cblck2: ConditionalBlock) -> bool:
+        """Append a single-guard ``cblck2`` to the branch of ``cblck1`` its guard selects (:meth:`matching_branch`).
+        ``False`` if there is none."""
+        index = self.matching_branch(cblck1, cblck2)
+        if index is None:
+            return False
+        other_body = cblck2.branches[0][1]
         outer_cfg = cblck1.parent_graph
+        if index < len(cblck1.branches):
+            self.splice_after(cblck1.branches[index][1], other_body, outer_cfg.edges_between(cblck1, cblck2)[0].data)
+        else:
+            cblck1.add_branch(None, other_body)  # ``cblck2`` is dropped below: move its body, do not copy it
+
         for edge in outer_cfg.out_edges(cblck2):
             outer_cfg.add_edge(cblck1, edge.dst, copy.deepcopy(edge.data))
         outer_cfg.remove_node(cblck2)

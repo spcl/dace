@@ -359,6 +359,29 @@ def test_a_moved_ordering_edge_skips_a_library_node_already_ordered():
     sdfg.validate()
 
 
+def test_an_ordering_edge_before_an_access_node_that_accumulates_out_of_the_map_is_kept():
+    # Reproducer (E1 GPU canon, azimint_hist): ``e[i] = i * st`` and ``e[i] += lo`` fused into one body, the add
+    # through a private that the exit accumulates; dropped, the add ran first and the store overwrote it
+    sdfg = dace.SDFG("roee_private_wcr")
+    sdfg.add_array("E", [8], dace.float64)
+    sdfg.add_array("S", [1], dace.float64)
+    sdfg.add_array("L", [1], dace.float64)
+    sdfg.add_transient("priv", [1], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:8"})
+    store = state.add_tasklet("store", {"s"}, {"o"}, "o = i * s")
+    priv = state.add_access("priv")
+    e = state.add_access("E")
+    state.add_memlet_path(state.add_access("S"), entry, store, dst_conn="s", memlet=dace.Memlet("S[0]"))
+    state.add_memlet_path(state.add_access("L"), entry, priv, memlet=dace.Memlet("L[0]"))
+    state.add_memlet_path(store, exit_node, e, src_conn="o", memlet=dace.Memlet("E[i]"))
+    state.add_memlet_path(priv, exit_node, e, memlet=dace.Memlet("E[i]", wcr="lambda a, b: a + b"))
+    state.add_nedge(store, priv, dace.Memlet())
+    sdfg.validate()
+    drop_unguarding_edges(state)
+    assert nx.has_path(state.nx, store, priv), "the accumulation is no longer ordered after the store"
+
+
 if __name__ == "__main__":
     test_redundant_ordering_edge_is_removed()
     test_only_path_ordering_edge_is_kept()
@@ -376,3 +399,4 @@ if __name__ == "__main__":
     test_removed_node_leaves_one_order_hub_that_dissolves_once_implied()
     test_nested_sdfg_ordering_edges_that_guard_nothing_are_removed()
     test_a_moved_ordering_edge_skips_a_library_node_already_ordered()
+    test_an_ordering_edge_before_an_access_node_that_accumulates_out_of_the_map_is_kept()

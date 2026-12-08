@@ -23,7 +23,7 @@ from ordered_set import OrderedSet
 from dace import SDFG, SDFGState, dtypes, properties, subsets, symbolic, utils
 from dace import data as dt
 from dace.codegen.python.dialects.cuda_tile_cpp import is_tile_kernel
-from dace.codegen.python.kernel import KERNEL_STORAGES, holds_tile_ops
+from dace.codegen.python.kernel import KERNEL_STORAGES, holds_tile_ops, indexed_at_run_time
 from dace.config import Config
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, host_storages
 from dace.libraries.standard.nodes.reduce import Reduce
@@ -420,7 +420,7 @@ def assigns_symbol(sdfg: SDFG, name: str) -> bool:
 @dataclass(slots=True)
 class ExtentBound:
     """A host symbol bounding an extent symbol assigned inside the kernel: ``max(0, container[index])`` over the
-    kernel's iterations, ``container`` and ``index`` in the kernel SDFG's names. ``index`` reads the containers in
+    kernel's iterations (the minimum, when ``lower``), ``container`` and ``index`` in the kernel SDFG's names. ``index`` reads the containers in
     ``reads`` (``row_bin[rows[b]]``) through their connectors, :func:`read_connector`."""
 
     symbol: str
@@ -431,6 +431,8 @@ class ExtentBound:
     on_device: bool
     reads: list[str]
     folded: bool = False
+    #: The bound is the minimum, for an extent that shrinks as the symbol grows.
+    lower: bool = False
 
 
 def read_connector(container: str) -> str:
@@ -526,26 +528,42 @@ def inline_kernel_reads(
     return text, reads
 
 
-def extent_bounds(desc: dt.Array, hierarchy: list[SDFG], kernel: Scope) -> list[ExtentBound] | None:
+def slope_sign(extent: symbolic.SymbolicType, symbol: sympy.Symbol, facts: symbolic.Facts) -> int | None:
+    """``1`` if ``extent`` never shrinks as ``symbol`` grows, ``-1`` if it never grows, ``0`` if it does not name it,
+    ``None`` if neither is provable. A ``Max``, ``Min`` or sum takes the sign its terms share."""
+    if symbol not in extent.free_symbols:
+        return 0
+    if isinstance(extent, (sympy.Max, sympy.Min, sympy.Add)):
+        signs = {slope_sign(term, symbol, facts) for term in extent.args} - {0}
+        return signs.pop() if len(signs) == 1 else None
+    slope = sympy.diff(extent, symbol)
+    if symbolic.provably_nonnegative(slope, facts):
+        return 1
+    return -1 if symbolic.provably_nonnegative(-slope, facts) else None
+
+
+def extent_bounds(
+    desc: dt.Array, hierarchy: list[SDFG], kernel: Scope, planned: list[ExtentBound] | None = None
+) -> list[ExtentBound] | None:
     """A host bound for every shape symbol of ``desc`` the kernel assigns, or ``None`` if one has none: each must be
     assigned one integer element read of data the kernel's SDFG holds in device memory or in memory the host code
-    before the kernel reads (``count = counts[b]``)."""
+    before the kernel reads (``count = counts[b]``). New bounds take names none of the ``planned`` ones has."""
 
     entry, state = kernel
     kernel_sdfg = state.sdfg
     result = []
-    taken = OrderedSet((*kernel_sdfg.arrays, *kernel_sdfg.symbols))
+    taken = OrderedSet((*kernel_sdfg.arrays, *kernel_sdfg.symbols, *(b.bound for b in planned or [])))
     facts = hierarchy[0].facts()
     for sym in sorted({str(s) for d in desc.shape for s in symbolic.pystr_to_symbolic(d).free_symbols}):
         if not any(assigns_symbol(sdfg, sym) for sdfg in hierarchy[:-1]):
             continue
-        # The maximum of ``sym`` bounds only an extent that grows with it
-        for extent in map(symbolic.pystr_to_symbolic, desc.shape):
-            if any(
-                str(s) == sym and not symbolic.provably_nonnegative(sympy.diff(extent, s), facts)
-                for s in extent.free_symbols
-            ):
-                return None
+        # The maximum of ``sym`` bounds an extent that grows with it, the minimum one that shrinks
+        signs = {
+            slope_sign(extent, symbolic.symbol(sym), facts) for extent in map(symbolic.pystr_to_symbolic, desc.shape)
+        } - {0}
+        if len(signs) != 1 or None in signs:
+            return None
+        lower = signs.pop() < 0
         read = kernel_assigned_read(hierarchy, sym)
         located = read and read_in_kernel_sdfg(hierarchy, *read)
         inlined = located and inline_kernel_reads(hierarchy, located[1])
@@ -564,21 +582,24 @@ def extent_bounds(desc: dt.Array, hierarchy: list[SDFG], kernel: Scope) -> list[
         in_kernel = state.scope_subgraph(entry).data_nodes()
         if any(state.in_degree(n) > 0 and n.data in (container, *reads) for n in in_kernel):
             return None
-        bound = f"{sym}_max"
+        bound = f"{sym}_{'min' if lower else 'max'}"
         into_kernel = state.parent_graph.in_edges(state)
         if any(bound in e.data.assignments for e in into_kernel) and not any(b.bound == bound for b in result):
             # Already folded for an array this kernel lifted before
-            result.append(ExtentBound(sym, bound, container, index, ctype, on_device, list(reads), folded=True))
+            result.append(
+                ExtentBound(sym, bound, container, index, ctype, on_device, list(reads), folded=True, lower=lower)
+            )
             continue
         bound = utils.find_new_name(bound, taken)
         taken.add(bound)
-        result.append(ExtentBound(sym, bound, container, index, ctype, on_device, list(reads)))
+        result.append(ExtentBound(sym, bound, container, index, ctype, on_device, list(reads), lower=lower))
     return result
 
 
 def compute_bound(extent: ExtentBound, kernel: Scope) -> None:
     """Assign ``extent.bound`` before the kernel's state: the maximum, and at least 0, of the element read over the
-    kernel's iterations, folded where the data lives (a device map for device data)."""
+    kernel's iterations (the minimum, and at most the type's largest value, when ``extent.lower``), folded where the
+    data lives (a device map for device data)."""
     entry, kernel_state = kernel
     sdfg = kernel_state.sdfg
     storage = dtypes.StorageType.GPU_Global if extent.on_device else dtypes.StorageType.CPU_Heap
@@ -594,7 +615,7 @@ def compute_bound(extent: ExtentBound, kernel: Scope) -> None:
         f"seed_{extent.bound}",
         {"__s": "0:1"},
         {},
-        "o = 0",
+        f"o = {np.iinfo(extent.dtype.type).max if extent.lower else 0}",
         {"o": Memlet(f"{fold}[0]")},
         schedule=schedule,
         external_edges=True,
@@ -615,7 +636,7 @@ def compute_bound(extent: ExtentBound, kernel: Scope) -> None:
         params,
         inputs,
         code,
-        {"o": Memlet(f"{fold}[0]", wcr="lambda a, b: max(a, b)")},
+        {"o": Memlet(f"{fold}[0]", wcr=f"lambda a, b: {'min' if extent.lower else 'max'}(a, b)")},
         schedule=schedule,
         external_edges=True,
     )
@@ -671,6 +692,14 @@ def plan_hops(plan: LiftPlan, inner: dt.Array, kernel_sdfg: SDFG) -> bool:
     kernel = plan.kernel[0]
     sdfg = plan.owner
     while sdfg is not kernel_sdfg:
+        # Bounding by a sequential map below may name a symbol this nest assigns (``i`` of ``map[0:n]``, ``n`` read)
+        found = extent_bounds(inner, sdfg_chain(sdfg, kernel_sdfg), plan.kernel, plan.bounds)
+        if found is None:
+            logger.debug("Not lifting '%s': %s assigns an extent symbol no fold bounds", plan.name, sdfg.name)
+            return False
+        if found:
+            plan.bounds.extend(found)
+            bind_extent_symbols(inner, found)
         node, state = sdfg.parent_nsdfg_node, sdfg.parent
         folded = {extent.bound for extent in plan.bounds}
         names = [str(s) for s in inner.free_symbols if str(s) not in folded]
@@ -683,7 +712,9 @@ def plan_hops(plan: LiftPlan, inner: dt.Array, kernel_sdfg: SDFG) -> bool:
         sdict = state.scope_dict()
         entries = enclosing_entries(sdict, sdict[node], kernel if state.sdfg is kernel_sdfg else None)
         levels = make_levels(state.sdfg, state, slicing(entries))
-        bound_by_levels(outer, levels)
+        # A sequential map reuses one slice in each of its iterations, so it is sized by them all, as a level is
+        maps = [entry for entry in reversed(entries) if isinstance(entry, nodes.MapEntry)]
+        bound_by_levels(outer, make_levels(state.sdfg, state, maps))
         shape, offset = prepend_levels(outer, [level.entry for level in reversed(levels)])
         outer.set_shape(shape, offset=offset)
         outer.transient = False
@@ -731,6 +762,21 @@ def walked_by_pointer(sdfg: SDFG, name: str) -> bool:
     return False
 
 
+def bind_extent_symbols(desc: dt.Array, bounds: list[ExtentBound]) -> None:
+    """Size ``desc`` by ``bounds`` in place of the extent symbols they bound."""
+    mapping = {symbolic.symbol(b.symbol): symbolic.symbol(b.bound) for b in bounds}
+    desc.set_shape([symbolic.pystr_to_symbolic(d).subs(mapping) for d in desc.shape])
+
+
+def expand_exact_operand_nodes(owner: SDFG, name: str) -> None:
+    """Expand each library node with ``name`` an operand it reads as every dimension of the subset: the lift prefixes
+    that subset with the kernel's dimensions, which a nest of the expansion takes as one slice instead."""
+    for state in owner.states():
+        for node in [n for n in state.nodes() if isinstance(n, nodes.LibraryNode) and n.operand_subsets == "exact"]:
+            if any(edge.data.data == name for edge in state.all_edges(node)):
+                node.expand(owner, state)
+
+
 def plan_lift(name: str, owner: SDFG, kernel: Scope, coalesced: bool) -> LiftPlan | None:
     """Everything the lift of ``owner``'s ``name`` rewrites, or ``None`` if its size is only known inside the kernel.
 
@@ -738,6 +784,7 @@ def plan_lift(name: str, owner: SDFG, kernel: Scope, coalesced: bool) -> LiftPla
     """
     kernel_sdfg = kernel[1].sdfg
     stop = kernel[0] if owner is kernel_sdfg else None
+    expand_exact_operand_nodes(owner, name)
     sdicts = {state: state.scope_dict() for state in owner.states()}
     accesses = [(node, state) for state, sdict in sdicts.items() for node in state.data_nodes() if node.data == name]
     chains = [slicing(enclosing_entries(sdicts[state], sdicts[state][node], stop)) for node, state in accesses]
@@ -747,12 +794,7 @@ def plan_lift(name: str, owner: SDFG, kernel: Scope, coalesced: bool) -> LiftPla
     # An extent the kernel reads per thread is sized by its maximum over the kernel, folded before the launch
     bounds = extent_bounds(desc, sdfg_chain(owner, kernel_sdfg), kernel) or []
     sized = copy.deepcopy(desc)
-    sized.set_shape(
-        [
-            symbolic.pystr_to_symbolic(d).subs({symbolic.symbol(b.symbol): symbolic.symbol(b.bound) for b in bounds})
-            for d in desc.shape
-        ]
-    )
+    bind_extent_symbols(sized, bounds)
     bound_by_levels(sized, levels)
     plan = LiftPlan(
         name,
@@ -812,16 +854,21 @@ def pass_out_through_nests(plan: LiftPlan) -> None:
 
 
 def restride_views(
-    sdfg: SDFG, name: str, old: list[symbolic.SymbolicType], new: list[symbolic.SymbolicType]
+    sdfg: SDFG,
+    name: str,
+    old: list[symbolic.SymbolicType],
+    new: list[symbolic.SymbolicType],
+    bound: dict[sympy.Symbol, sympy.Symbol],
 ) -> list[tuple[str, list[symbolic.SymbolicType], list[symbolic.SymbolicType]]]:
     """Views of ``name`` in ``sdfg`` scale their strides as the lift scaled ``old`` to ``new``: one factor for every
-    axis, the packed extent of the map dimensions placed inside them (1 when they are outside).
+    axis, the packed extent of the map dimensions placed inside them (1 when they are outside), after the extent
+    symbols the lift bounded (``bound``) take their bounds, as the strides of ``new`` do.
 
     :returns: Each view that changed, with its strides before and after.
     """
-    factor = symbolic.simplify(symbolic.pystr_to_symbolic(new[-1]) / old[-1])
+    factor = symbolic.simplify(symbolic.pystr_to_symbolic(new[-1]) / symbolic.pystr_to_symbolic(old[-1]).subs(bound))
     restrided = []
-    if factor == 1:
+    if factor == 1 and not bound:
         return restrided
     scaled, pending = {name}, [name]
     while pending:
@@ -841,8 +888,8 @@ def restride_views(
                         before = list(view.strides)
                         view.set_shape(
                             view.shape,
-                            strides=[st * factor for st in before],
-                            total_size=view.total_size * factor,
+                            strides=[symbolic.pystr_to_symbolic(st).subs(bound) * factor for st in before],
+                            total_size=symbolic.pystr_to_symbolic(view.total_size).subs(bound) * factor,
                         )
                         restrided.append((other.data, before, list(view.strides)))
                         scaled.add(other.data)
@@ -851,7 +898,11 @@ def restride_views(
 
 
 def restride_connected_nests(
-    sdfg: SDFG, name: str, old: list[symbolic.SymbolicType], new: list[symbolic.SymbolicType]
+    sdfg: SDFG,
+    name: str,
+    old: list[symbolic.SymbolicType],
+    new: list[symbolic.SymbolicType],
+    bound: dict[sympy.Symbol, sympy.Symbol],
 ) -> None:
     """Nests connected to ``name`` that describe it with its own strides ``old`` take ``new``, so their window stays a
     plain slice of the lifted array that ``dealias`` widens; so do the views of it in each of them.
@@ -873,20 +924,27 @@ def restride_connected_nests(
                                 edge.data.subset = subsets.Range.from_array(outer)
                                 edge.data.volume = edge.data.subset.num_elements()
                     inner.set_shape(inner.shape, strides=new, total_size=inner.total_size)
-                    restride_nests(node.sdfg, conn, old, new)
+                    restride_nests(node.sdfg, conn, old, new, bound)
 
 
-def restride_nests(sdfg: SDFG, name: str, old: list[symbolic.SymbolicType], new: list[symbolic.SymbolicType]) -> None:
+def restride_nests(
+    sdfg: SDFG,
+    name: str,
+    old: list[symbolic.SymbolicType],
+    new: list[symbolic.SymbolicType],
+    bound: dict[sympy.Symbol, sympy.Symbol],
+) -> None:
     """Restride the views of ``name`` in ``sdfg`` and the nests connected to ``name`` or to one of those views."""
-    for data, before, after in [(name, old, new), *restride_views(sdfg, name, old, new)]:
-        restride_connected_nests(sdfg, data, before, after)
+    for data, before, after in [(name, old, new), *restride_views(sdfg, name, old, new, bound)]:
+        restride_connected_nests(sdfg, data, before, after, bound)
 
 
 def move_array(plan: LiftPlan) -> None:
     """Give the planned transient one slice per kernel iteration and allocate it outside the kernel."""
     bind_bounds(plan)
     own_strides = list(plan.desc.strides)
-    restride_nests(plan.owner, plan.name, own_strides, list(plan.layout.strides[-len(own_strides) :]))
+    bound = {symbolic.symbol(b.symbol): symbolic.symbol(b.bound) for b in plan.bounds}
+    restride_nests(plan.owner, plan.name, own_strides, list(plan.layout.strides[-len(own_strides) :]), bound)
     scopes: dict[SDFGState, dict[nodes.EntryNode, None]] = {}
     for state, edge, prefix, scope in plan.edits:
         prefix_memlet(state, edge, plan.name, prefix)
@@ -1009,7 +1067,7 @@ class MoveArrayOutOfKernel(ppl.Pass):
         return False
 
     def plan_or_refuse(self, name: str, owner: SDFG, kernels: list[Scope]) -> LiftPlan | None:
-        # Planning changes nothing, so a refusal leaves the SDFG as it was.
+        # Planning changes nothing but expansions, so a refusal leaves the SDFG computing what it did.
         try:
             if len(kernels) > 1:
                 raise NotImplementedError(
@@ -1036,7 +1094,7 @@ class MoveArrayOutOfKernel(ppl.Pass):
             python_backend = Config.get("compiler", "backend") == "python"
             # A CUDA Tile block owns one whole tile, not one slice per ordinary GPU thread. A tile kernel of the Python
             # backend owns its tiles and buffers the same way, but takes any other array from outside: one of a size
-            # known only at run time too.
+            # known only at run time, or one indexed by a run-time value, which a register cannot be, too.
             candidates = [
                 (name, desc, owner, kernels)
                 for name, desc, owner, kernels in candidates
@@ -1045,6 +1103,7 @@ class MoveArrayOutOfKernel(ppl.Pass):
                     python_backend
                     and desc.storage in KERNEL_STORAGES
                     and not symbolic.issymbolic(desc.total_size, owner.constants)
+                    and not indexed_at_run_time(owner, name)
                     and any(holds_tile_ops(state.sdfg, state, entry) for entry, state in kernels)
                 )
             ]
@@ -1059,7 +1118,10 @@ class MoveArrayOutOfKernel(ppl.Pass):
         handled = 0
         moved: OrderedSet = OrderedSet()
         for name, desc, owner, kernels in candidates:
-            if name not in accumulated and fits_registers(desc, array_limit(owner, self.register_limit)):
+            registers = fits_registers(desc, array_limit(owner, self.register_limit))
+            if registers and python_backend and indexed_at_run_time(owner, name):
+                registers = False
+            if name not in accumulated and registers:
                 desc.storage = dtypes.StorageType.Register
                 handled += 1
                 continue

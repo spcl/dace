@@ -585,16 +585,18 @@ def test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact():
     assert symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, zero, n), SymbolResolver().facts_at(second))
 
 
-def test_a_nested_mapping_to_a_comparison_adds_no_fact():
-    """A comparison mapped into a nested SDFG adds no fact."""
+@pytest.mark.parametrize("mapped", ["N < 5", "N > 2 ? N : 2"])
+def test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact(mapped):
+    """A symbol mapped to a comparison or a ternary is no number to relate: proofs inside the nested SDFG still use
+    the outer facts instead of raising."""
     outer = dace.SDFG("comparison_mapping_outer")
     outer.add_symbol("N", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE}))
     state = outer.add_state(is_start_block=True)
     inner = dace.SDFG("comparison_mapping_inner")
-    inner.add_symbol("c", dace.bool_)
+    inner.add_symbol("c", dace.int64)
     inner.add_symbol("N", dace.int64)
     inner_state = inner.add_state(is_start_block=True)
-    state.add_nested_sdfg(inner, {}, {}, symbol_mapping={"c": "N < 5", "N": "N"})
+    state.add_nested_sdfg(inner, {}, {}, symbol_mapping={"c": mapped, "N": "N"})
     assert symbolic.ask(le("1", "N"), SymbolResolver().facts_at(inner_state)) is symbolic.Truth.TRUE
 
 
@@ -655,4 +657,5 @@ if __name__ == "__main__":
     test_floor_of_a_quotient_is_exact_as_its_code_is()
     test_two_undefined_mappings_are_not_one_value()
     test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact()
-    test_a_nested_mapping_to_a_comparison_adds_no_fact()
+    test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact("N < 5")
+    test_a_nested_mapping_to_a_comparison_or_a_ternary_adds_no_fact("N > 2 ? N : 2")

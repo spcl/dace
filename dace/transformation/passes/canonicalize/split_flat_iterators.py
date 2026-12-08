@@ -84,12 +84,13 @@ def enclosing_scope(state: SDFGState, node: nodes.Node, name: str, size: Any) ->
 
 def view_accesses(sdfg: SDFG, name: str) -> tuple[tuple, list[Access]] | None:
     """``(shape, accesses)`` when every access of View ``name`` reads or writes a whole C-contiguous N-D array of
-    ``shape`` as ``(prod(shape),)``, and is either whole on a map boundary or a single element at a ``0:prod(shape)``
-    iterator, else None."""
+    ``shape`` as ``(*lead, prod(rest))``, its leading dimensions kept and the rest flat, and is either whole on a map
+    boundary or a single element whose flat index is a ``0:prod(rest)`` iterator, else None."""
     vdesc = sdfg.arrays[name]
-    if len(vdesc.shape) != 1 or vdesc.strides[0] != 1:
+    if any(symbolic.equal(x, y) is not True for x, y in zip(vdesc.strides, c_strides(tuple(vdesc.shape)))):
         return None
-    size = vdesc.shape[0]
+    lead = tuple(vdesc.shape[:-1])
+    size = vdesc.shape[-1]
     shape: tuple | None = None
     accesses: list[Access] = []
     for state in sdfg.states():
@@ -106,9 +107,14 @@ def view_accesses(sdfg: SDFG, name: str) -> tuple[tuple, list[Access]] | None:
             adesc = viewed.desc(sdfg)
             ashape = tuple(adesc.shape)
             strides = c_strides(ashape)
-            if len(ashape) < 2 or any(symbolic.equal(x, y) is not True for x, y in zip(adesc.strides, strides)):
+            if len(ashape) < len(lead) + 2 or any(
+                symbolic.equal(x, y) is not True for x, y in zip(adesc.strides, strides)
+            ):
                 return None
-            if symbolic.equal(math.prod(ashape), size) is not True:
+            if (
+                not same_shape(lead, ashape[: len(lead)])
+                or symbolic.equal(math.prod(ashape[len(lead) :]), size) is not True
+            ):
                 return None
             if shape is not None and not same_shape(shape, ashape):
                 return None
@@ -123,7 +129,7 @@ def view_accesses(sdfg: SDFG, name: str) -> tuple[tuple, list[Access]] | None:
                 if edge is view_edge or edge.data.is_empty():
                     continue
                 for tree_edge in state.memlet_tree(edge):
-                    access = element_access(state, tree_edge, name, size, reads)
+                    access = element_access(state, tree_edge, name, tuple(vdesc.shape), reads)
                     if access is None:
                         return None
                     accesses.append(access)
@@ -138,22 +144,24 @@ def same_shape(first: tuple, second: tuple) -> bool:
     return len(first) == len(second) and all(symbolic.equal(x, y) is True for x, y in zip(first, second))
 
 
-def element_access(state: SDFGState, edge: Any, name: str, size: Any, reads: bool) -> Access | None:
-    """The View side of ``edge``: whole on a map boundary, or one element at a splittable iterator."""
+def element_access(state: SDFGState, edge: Any, name: str, vshape: tuple, reads: bool) -> Access | None:
+    """The View side of ``edge``: whole on a map boundary, or one element whose flat index is a splittable
+    iterator."""
     memlet = edge.data
     on_subset = memlet.data == name
     subset = side(memlet, on_subset)
     inner = edge.dst if reads else edge.src
     if subset is None:
         return None
-    if isinstance(inner, (nodes.MapEntry, nodes.MapExit)) and is_whole(subset, (size,)):
+    if isinstance(inner, (nodes.MapEntry, nodes.MapExit)) and is_whole(subset, vshape):
         return (memlet, on_subset, None, ())
     if not isinstance(inner, (nodes.MapEntry, nodes.MapExit, nodes.Tasklet, nodes.AccessNode)):
         return None
-    ((b, e, step),) = subset.ranges
+    # The leading indices carry over as they are; the flat one must be one element at an iterator
+    b, e, step = subset.ranges[-1]
     if b != e or not isinstance(b, sympy.Symbol):
         return None
-    found = enclosing_scope(state, inner, b.name, size)
+    found = enclosing_scope(state, inner, b.name, vshape[-1])
     return (memlet, on_subset, *found) if found is not None else None
 
 
@@ -191,16 +199,18 @@ class SplitFlatIterators(ppl.Pass):
         factors: dict[Scope, tuple] = {}
         clash: dict[str, None] = {}
         for name, (shape, accesses) in plans.items():
+            flat = shape[len(sdfg.arrays[name].shape) - 1 :]
             for memlet, on_subset, scope, chain in accesses:
                 if scope is None:
                     continue
-                outer = tuple(to_outer(n, chain) for n in shape)
+                outer = tuple(to_outer(n, chain) for n in flat)
                 if not same_shape(factors.setdefault(scope, outer), outer):
                     clash.update(dict.fromkeys(n for n, plan in plans.items() if any(a[2] == scope for a in plan[1])))
         for name in clash:
             del plans[name]
         splits: dict[Scope, tuple[tuple, list[str], list[Chain]]] = {}
         for name, (shape, accesses) in plans.items():
+            nlead = len(sdfg.arrays[name].shape) - 1
             for memlet, on_subset, scope, chain in accesses:
                 if scope is None:
                     index = [(0, n - 1, 1) for n in shape]
@@ -208,10 +218,13 @@ class SplitFlatIterators(ppl.Pass):
                     if scope not in splits:
                         sdfgs = [sdfg] + [nsdfg.sdfg.parent_sdfg for nsdfg, inner in chain]
                         taken = [n for split in splits.values() for n in split[1]]
-                        names = [fresh_symbol(f"{scope[1]}_{d}", sdfgs, taken) for d in range(len(shape))]
+                        count = len(shape) - nlead
+                        names = [fresh_symbol(f"{scope[1]}_{d}", sdfgs, taken) for d in range(count)]
                         splits[scope] = (factors[scope], names, [])
                     splits[scope][2].append(chain)
-                    index = [(symbolic.symbol(n), symbolic.symbol(n), 1) for n in splits[scope][1]]
+                    # The leading indices stay; the flat one becomes one index per split dimension
+                    kept = list(side(memlet, on_subset).ranges[:nlead])
+                    index = kept + [(symbolic.symbol(n), symbolic.symbol(n), 1) for n in splits[scope][1]]
                 if on_subset:
                     memlet.subset = subsets.Range(index)
                 else:

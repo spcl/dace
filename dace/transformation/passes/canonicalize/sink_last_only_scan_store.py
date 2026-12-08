@@ -15,6 +15,11 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.lift_loop_carried_reduction import copy_input_connector
 
+#: Why the pass pins a loop: the recomputation of elementwise reads looks for it
+PINNED_BY = (
+    "the SinkLastOnlyScanStore pass, which moved its store into a scan read only at the last element to after the loop"
+)
+
 
 def _control_flow_reads(sdfg: SDFG) -> tuple[set[str], dict[str, list[tuple[Any, Range]]]]:
     """Names in loop/branch code of ``sdfg`` (not nested SDFGs), and the array reads on its interstate edges with
@@ -101,6 +106,32 @@ def _last_subset(subset: Range | None, loop_var: str, end, allow_independent: bo
     last = symbolic.simplify(symbolic.pystr_to_symbolic(end) + offset)
     ranges[axis] = (last, last, 1)
     return Range(ranges)
+
+
+def perfect_nest(loop: LoopRegion) -> list[LoopRegion]:
+    """``loop`` and every loop it holds alone, outermost first: a body of one block that is a loop nests deeper."""
+    nest = [loop]
+    while len(nest[-1].nodes()) == 1 and isinstance(nest[-1].nodes()[0], LoopRegion):
+        nest.append(nest[-1].nodes()[0])
+    return nest
+
+
+def nest_last_subset(subset: Range | None, ends: dict[str, Any], assigned: set[str]) -> Range | None:
+    """``subset`` at the nest's final iteration (every iterator at its end) if it is a point the iterators index and
+    no symbol the program assigns moves."""
+    if subset is None or subset.num_elements() != 1:
+        return None
+    free = {str(s) for bounds in subset.ranges for s in symbolic.symlist(bounds[0])}
+    if not free & ends.keys() or (free - ends.keys()) & assigned:
+        return None
+    points = []
+    for bounds in subset.ranges:
+        index = symbolic.pystr_to_symbolic(bounds[0])
+        # The iterators as the index holds them: a symbol's identity carries its dtype
+        last = {s: symbolic.pystr_to_symbolic(ends[str(s)]) for s in index.free_symbols if str(s) in ends}
+        point = symbolic.simplify(index.subs(last))
+        points.append((point, point, 1))
+    return Range(points)
 
 
 @properties.make_properties
@@ -236,28 +267,33 @@ class SinkLastOnlyScanStore(ppl.Pass):
         return count
 
     def _apply_loop(self, sdfg, loop, accesses, named, edge_reads, assigned, nested_parents) -> int:
-        loop_var = loop.loop_variable
-        if not loop_var or loop_analysis.loop_jumps(loop):
-            return 0
-        init, stride, end = (
-            loop_analysis.get_init_assignment(loop),
-            loop_analysis.get_loop_stride(loop),
-            loop_analysis.get_loop_end(loop),
-        )
-        if init is None or stride is None or end is None:
-            return 0
-        if (
-            symbolic.equal(init, 0, is_length=False) is not True
-            or symbolic.equal(stride, 1, is_length=False) is not True
-        ):
-            return 0
-        if set(symbolic.symlist(end)) & assigned:
-            return 0
+        # A perfect nest is one scan: its final iteration (every iterator at its end) writes the last element
+        nest = perfect_nest(loop)
+        ends: dict[str, Any] = {}
+        for level in nest:
+            if not level.loop_variable or loop_analysis.loop_jumps(level):
+                return 0
+            init, stride, end = (
+                loop_analysis.get_init_assignment(level),
+                loop_analysis.get_loop_stride(level),
+                loop_analysis.get_loop_end(level),
+            )
+            if init is None or stride is None or end is None:
+                return 0
+            if (
+                symbolic.equal(init, 0, is_length=False) is not True
+                or symbolic.equal(stride, 1, is_length=False) is not True
+            ):
+                return 0
+            if set(symbolic.symlist(end)) & (assigned | ends.keys()):
+                return 0
+            ends[level.loop_variable] = end
+        loop_var, end = loop.loop_variable, ends[loop.loop_variable]
         loop_states = set(loop.states())
         loop_regions = set(loop.all_control_flow_regions())
         parents = {}
         stores = []  # (state, store edge, acc node, last subset)
-        for state in loop.nodes():
+        for state in nest[-1].nodes():
             if not isinstance(state, SDFGState):
                 continue
             for node in state.data_nodes():
@@ -267,8 +303,13 @@ class SinkLastOnlyScanStore(ppl.Pass):
                 if edge.data.wcr is not None or edge.data.data is None:
                     continue
                 parent = nested_parents.get(node.data)
+                if parent is not None and len(nest) > 1:
+                    continue
                 subset = edge.data.get_dst_subset(edge, state)
-                last = _last_subset(subset, loop_var, end, allow_independent=parent is not None)
+                if len(nest) > 1:
+                    last = nest_last_subset(subset, ends, assigned)
+                else:
+                    last = _last_subset(subset, loop_var, end, allow_independent=parent is not None)
                 acc = _store_source(state, edge) if last is not None else None
                 if acc is None or not self._scan_ok(sdfg, node, last, loop_states, accesses[node.data]):
                     continue
@@ -312,24 +353,26 @@ class SinkLastOnlyScanStore(ppl.Pass):
                 stores.append((state, edge, acc, last))
         if not stores:
             return 0
-        needs_guard = symbolic.simplify(end).is_nonnegative is not True
+        # Every level runs at least once, or no iteration stored and the scan keeps what it held
+        empty = [symbolic.symstr(e) for e in ends.values() if symbolic.simplify(e).is_nonnegative is not True]
         exit_edge = None
-        if needs_guard:
+        if empty:
             exits = list(loop.parent_graph.out_edges(loop))
             if exits:
-                if len(exits) != 1 or not exits[0].data.is_unconditional() or exits[0].data.assignments:
+                if len(exits) != 1 or not exits[0].data.is_unconditional():
                     return 0
                 exit_edge = exits[0]
-        loop.pinned_sequential = True
-        loop.pinned_by = (
-            "the SinkLastOnlyScanStore pass, which moved its store into a scan read only at the last element to "
-            "after the loop"
-        )
-        condition = properties.CodeBlock(f"({symbolic.symstr(end)}) >= 0") if needs_guard else None
+        for level in nest:
+            level.pinned_sequential = True
+            level.pinned_by = PINNED_BY
+        runs = " and ".join(f"(({e}) >= 0)" for e in empty)
+        condition = properties.CodeBlock(runs) if empty else None
         after = loop.parent_graph.add_state_after(loop, label=f"{loop.label}_last", condition=condition)
         if exit_edge is not None:
-            bypass = properties.CodeBlock(f"({symbolic.symstr(end)}) < 0")
-            loop.parent_graph.add_edge(loop, exit_edge.dst, InterstateEdge(condition=bypass))
+            bypass = properties.CodeBlock(f"not ({runs})")
+            # Both paths meet before the exit edge, so its assignments (cp2k trs4 reads its traces there) run once
+            join = loop.parent_graph.add_state_after(after, label=f"{loop.label}_join")
+            loop.parent_graph.add_edge(loop, join, InterstateEdge(condition=bypass))
         after.executions = 1
         after.dynamic_executions = False
         for state, edge, acc, last in stores:

@@ -72,29 +72,81 @@ class DataFactKind(enum.Enum):
     SEGMENT_INJECTIVE = enum.auto()
     #: Every entry lies in ``[lo, hi]``; a side that is None is open.
     BOUNDED = enum.auto()
+    #: The entries are pairwise distinct among the positions where the container ``segments`` names (the coloring, of
+    #: the same extent, nonnegative) holds one value: a write index injective within each color class (FEM assembly).
+    COLOR_INJECTIVE = enum.auto()
+    #: One half of a valid level schedule, declared on two containers: on the row order ``Q`` with ``segments`` the
+    #: level pointers ``P`` (level ``l`` holds the rows ``Q[P[l] .. P[l + 1]]``, none twice), and on the column
+    #: indices ``J`` with ``segments`` the row pointers ``R`` of the CSR pattern it orders: every nonzero ``(i, j)``,
+    #: ``j != i``, has ``level(j) < level(i)``.
+    LEVEL_SCHEDULE = enum.auto()
+    #: Of a container of any rank: the entries are pairwise distinct within each row along the last axis
+    #: (``A[r, x] != A[r, y]`` for ``x != y``); two rows may share values (per-k-point G-to-grid maps).
+    ROW_INJECTIVE = enum.auto()
+    #: The segments ``[A[x], A[x] + width)`` for ``lo <= x <= hi`` ascend without overlap: ``A[x] + width <= A[y]``
+    #: for ``lo <= x < y <= hi`` (box offsets of an owner-computes block scatter, a prefix sum of sizes >= ``width``).
+    DISJOINT_SEGMENTS = enum.auto()
+    #: Of a neighbour table ``A`` of shape ``(degree, *entities)``: slot ``k`` of entity ``e`` names an entity of the
+    #: same set, ``A[k, e]`` (or ``(B[k, e], A[k, e])`` with ``segments`` naming the block table ``B`` of a blocked
+    #: ``(blocks, nproma)`` set), and ``e`` lists ``f`` as often as ``f`` lists ``e`` (ICON's cell neighbours).
+    SYMMETRIC_ADJACENCY = enum.auto()
+    #: Of a two-dimensional container: the entries are pairwise distinct within each column along the first axis
+    #: (``A[x, c] != A[y, c]`` for ``x != y``); two columns may share values (LULESH's per-corner node lists).
+    COLUMN_INJECTIVE = enum.auto()
+    #: ``partners = (plus, minus)`` name two index arrays into a C-order grid of shape ``grid``: ``plus`` is
+    #: injective, ``minus[i]`` is the grid point of ``-plus[i]`` (every axis negated modulo its extent), the images
+    #: meet only where ``plus[i] == minus[i]``, and there every row of ``A`` (its last axis indexed by ``i``) is real.
+    #: So scattering a row through ``plus`` and its conjugate through ``minus`` into a zeroed grid gives a
+    #: conjugate-symmetric grid, whose inverse Fourier transform is real (QE's gamma-only ``psi``, ``nl``, ``nlm``).
+    HERMITIAN = enum.auto()
+    #: Every entry is ``> 0``.
+    POSITIVE = enum.auto()
+    #: The pairs ``(A[x], B[x])``, ``B`` the container ``segments`` names, are pairwise distinct (a COO list after
+    #: ``sum_duplicates``, a mesh edge list): a store into ``C[A[x], B[x]]`` meets no other iteration's.
+    UNIQUE_PAIRS = enum.auto()
+    #: Of a container of rank two or more: ``A[..., p, q] == A[..., q, p]`` (QE's pair index ``ijtoh``).
+    SYMMETRIC_LAST_TWO_AXES = enum.auto()
+    #: Along the last axis, within ``[lo, hi]``, the zero entries form a suffix: ``A[.., x] == 0`` implies
+    #: ``A[.., y] == 0`` for ``x <= y`` (band occupations that fall to exactly zero past the last occupied band). On a
+    #: container of more than one dimension it holds for every row.
+    ZERO_TAIL = enum.auto()
 
 
 class DataFact(NamedTuple):
-    """A fact about the contents of one container; ``lo``, ``hi`` are symbolic, ``segments`` names a container."""
+    """A fact about the contents of one container; ``lo``, ``hi``, ``width`` and ``grid`` are symbolic, ``segments``
+    and ``partners`` name containers."""
 
     kind: DataFactKind
     lo: sympy.Expr | None = None
     hi: sympy.Expr | None = None
     sentinel: int | None = None
     segments: str | None = None
+    width: sympy.Expr | None = None
+    partners: tuple[str, str] | None = None
+    grid: tuple[sympy.Expr, ...] | None = None
 
     def replaced(self, mapping, renames: dict[str, str] | None = None) -> "DataFact":
-        """This fact with its bounds' symbols replaced, as ``symbolic.replace_symbols`` does, and ``segments``
-        renamed by ``renames``."""
-        bound = [None if b is None else symbolic.replace_symbols(b, mapping) for b in (self.lo, self.hi)]
-        segments = (
-            self.segments if renames is None or self.segments is None else renames.get(self.segments, self.segments)
+        """This fact with its bounds', width's and grid's symbols replaced, as ``symbolic.replace_symbols`` does, and
+        the containers it names renamed by ``renames``."""
+        bound = [None if b is None else symbolic.replace_symbols(b, mapping) for b in (self.lo, self.hi, self.width)]
+        names = renames or {}
+        segments = None if self.segments is None else names.get(self.segments, self.segments)
+        partners = (
+            None
+            if self.partners is None
+            else (names.get(self.partners[0], self.partners[0]), names.get(self.partners[1], self.partners[1]))
         )
-        return DataFact(self.kind, bound[0], bound[1], self.sentinel, segments)
+        grid = None if self.grid is None else tuple(symbolic.replace_symbols(e, mapping) for e in self.grid)
+        return DataFact(self.kind, bound[0], bound[1], self.sentinel, segments, bound[2], partners, grid)
 
     def names(self) -> set[str]:
-        """The symbols the bounds name."""
-        return {str(s) for b in (self.lo, self.hi) if b is not None for s in b.free_symbols}
+        """The symbols the bounds, the width and the grid name."""
+        exprs = [b for b in (self.lo, self.hi, self.width) if b is not None] + list(self.grid or ())
+        return {str(s) for b in exprs for s in b.free_symbols}
+
+    def containers(self) -> list[str]:
+        """The other containers this fact names."""
+        return ([self.segments] if self.segments is not None else []) + list(self.partners or ())
 
     def text(self, array: str) -> str:
         if self.kind is DataFactKind.INJECTIVE:
@@ -105,14 +157,43 @@ class DataFact(NamedTuple):
             return f"{array} nondecreasing on [{self.lo}, {self.hi}]"
         if self.kind is DataFactKind.SEGMENT_INJECTIVE:
             return f"{array} injective within each segment of {self.segments}"
+        if self.kind is DataFactKind.COLOR_INJECTIVE:
+            return f"{array} injective within each color of {self.segments}"
+        if self.kind is DataFactKind.LEVEL_SCHEDULE:
+            return f"{array} level-scheduled with {self.segments}"
+        if self.kind is DataFactKind.ROW_INJECTIVE:
+            return f"{array} injective within each row"
+        if self.kind is DataFactKind.DISJOINT_SEGMENTS:
+            return f"{array} starts ascending disjoint segments of width {self.width} on [{self.lo}, {self.hi}]"
+        if self.kind is DataFactKind.SYMMETRIC_ADJACENCY:
+            blocks = f" with blocks {self.segments}" if self.segments is not None else ""
+            return f"{array} a symmetric adjacency{blocks}"
+        if self.kind is DataFactKind.COLUMN_INJECTIVE:
+            return f"{array} injective within each column"
+        if self.kind is DataFactKind.HERMITIAN and self.partners is not None:
+            plus, minus = self.partners
+            return f"{array} conjugate-symmetric through {plus} (G) and {minus} (-G) on the grid {self.grid}"
+        if self.kind is DataFactKind.UNIQUE_PAIRS:
+            return f"pairs ({array}, {self.segments}) distinct"
+        if self.kind is DataFactKind.SYMMETRIC_LAST_TWO_AXES:
+            return f"{array} symmetric in its last two axes"
         if self.kind is DataFactKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
+        if self.kind is DataFactKind.POSITIVE:
+            return f"{array} positive"
+        if self.kind is DataFactKind.ZERO_TAIL:
+            return f"{array} zero from its first zero on, on [{self.lo}, {self.hi}] of its last axis"
         return f"{array} nonnegative"
 
 
 def permutation(lo: sympy.Expr, hi: sympy.Expr) -> DataFact:
     """``permutation(lo..hi)``: every value in ``[lo, hi]`` once (over an array of extent ``hi - lo + 1``)."""
     return DataFact(DataFactKind.INJECTIVE, sympy.sympify(lo), sympy.sympify(hi))
+
+
+def disjoint_segments(lo: sympy.Expr, hi: sympy.Expr, width: sympy.Expr) -> DataFact:
+    """``A[x] + width <= A[y]`` for ``lo <= x < y <= hi``: the segments ``[A[x], A[x] + width)`` ascend disjoint."""
+    return DataFact(DataFactKind.DISJOINT_SEGMENTS, sympy.sympify(lo), sympy.sympify(hi), width=sympy.sympify(width))
 
 
 class Truth(enum.Enum):
@@ -916,12 +997,13 @@ def ordered_equality(lhs: sympy.Expr, rhs: sympy.Expr, facts: Facts) -> bool | N
 
 
 def residual_bounds(difference: sympy.Expr, facts: Facts) -> list[sympy.Expr]:
-    """Zero, and each residual (``>= 0``) scaled by 1 and by every positive factor that cancels one of its slacks in
-    ``difference``: the slack ``N - 1 - i`` of ``i <= N - 1`` bounds ``2 * N - 2`` only twice over."""
+    """Zero, and each residual (``>= 0``) scaled by 1 and by every positive factor that cancels one of its terms in
+    ``difference``: the slack ``N - 1 - i`` of ``i <= N - 1`` bounds ``2 * N - 2`` only twice over, and ``2 * a[k] - 1``
+    bounds ``a[k]`` half over (``0 <= a[k]`` once ``x = a[k]`` and ``0 <= 2 * x - 1``)."""
     bounds: list[sympy.Expr] = [sympy.Integer(0)]
     for residual in facts.residuals:
-        slacks = [s for s in residual.free_symbols if isinstance(s, sympy.Dummy)]
-        factors = {difference.coeff(s) / residual.coeff(s) for s in slacks if residual.coeff(s) != 0}
+        terms = [term.as_coeff_Mul() for term in sympy.Add.make_args(residual)]
+        factors = {difference.coeff(rest) / scale for scale, rest in terms if not rest.is_number and scale != 0}
         bounds += [factor * residual for factor in [sympy.Integer(1), *factors] if factor.is_positive]
     return list(dict.fromkeys(bounds))
 

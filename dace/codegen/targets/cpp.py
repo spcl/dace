@@ -303,11 +303,13 @@ def ptr(name: str, desc: data.Data, sdfg: SDFG = None, framecode: "DaCeCodeGener
             return f"__state->{name}"
         return name
 
+    # A reduction accumulator a map names through a local pointer (``CPUCodeGen._bind_reduction_aliases``)
+    if framecode is not None and sdfg is not None and (sdfg.cfg_id, name) in framecode.reduction_aliases:
+        return framecode.reduction_aliases[(sdfg.cfg_id, name)]
+
     # Special case: If memory is persistent and defined in this SDFG, add state
     # struct to name
     if desc.transient and desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
-        if framecode is not None and sdfg is not None and (sdfg.cfg_id, name) in framecode.reduction_aliases:
-            return framecode.reduction_aliases[(sdfg.cfg_id, name)]
         if desc.storage == dtypes.StorageType.CPU_ThreadLocal:  # Use unambiguous name for thread-local arrays
             return f"__{sdfg.cfg_id}_{name}"
         elif not is_cuda_codegen_in_device(framecode):  # GPU kernels cannot access state
@@ -1908,8 +1910,9 @@ def synchronize_streams(sdfg, cfg, dfg, state_id, node, scope_exit, callsite_str
     # Stream synchronization
 
     # Synchronize end of kernel with output data (multiple kernels
-    # lead to same data node)
-    if max_streams >= 0 and hasattr(node, "_cuda_stream"):
+    # lead to same data node). A scope inside a kernel (a sequential loop writing a register array) is device code,
+    # where no host stream call compiles.
+    if max_streams >= 0 and hasattr(node, "_cuda_stream") and not is_devicelevel_gpu(sdfg, dfg, scope_exit):
         backend = common.get_gpu_backend()
 
         synced_host = False

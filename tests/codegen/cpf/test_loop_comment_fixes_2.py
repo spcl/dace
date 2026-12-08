@@ -11,7 +11,7 @@ import pytest
 
 import dace
 from dace import cpf_lowering
-from dace.codegen import cpf, cpf_summary
+from dace.codegen import common, cpf, cpf_summary
 from dace.codegen.cpf import render
 from dace.cpf_lowering import LoopClass, Reason
 from dace.transformation.passes.analysis import smt_dependence
@@ -24,12 +24,13 @@ M = dace.symbol("M")
 T = dace.symbol("T")
 
 
-def bench_c(program: dace.program, name: str, range_privatize: bool = True) -> str:
+def bench_c(program: dace.program, name: str, range_privatize: bool = True, lift: bool = True) -> str:
     """``program`` as the bench renders it for the CPU: canonicalized, finalized, LLM-friendly C; without
-    ``range_privatize``, a scatter keeps the array-section clause it has where range privatization refuses."""
+    ``range_privatize``, a scatter keeps the array-section clause it has where range privatization refuses; without
+    ``lift``, a guard's zero-stride arm stays the sequential loop and does not lift to a reduction."""
     sdfg = program.to_sdfg(simplify=True)
     sdfg.name = name
-    canonicalize(sdfg, validate=True, validate_all=False, target="cpu")
+    canonicalize(sdfg, validate=True, validate_all=False, target="cpu", lift=lift)
     finalize_for_target(sdfg, "cpu", validate=True)
     if not range_privatize:
         for node, parent in sdfg.all_nodes_recursive():
@@ -115,7 +116,8 @@ def test_a_block_per_row_kernel_has_one_line_per_kernel_and_per_thread_block():
 def test_a_lane_strided_reduction_says_reduction_and_carries_no_host_pragma():
     """Finding 3: the lane-strided row loop said ``independent`` and ``not parallelized`` over a host ``omp simd``."""
     device = render_gpu(spmv, "cpf_review2_spmv_lanes", "cuda").device_code
-    (lane,) = comment_above(device, "k += 256")
+    # A CSR row folded into one element takes one warp (BlockTileKernels), not the loaded-bound width
+    (lane,) = comment_above(device, f"k += {common.gpu_warp_size()}")
     assert lane.startswith("// parallel -- reduction: + into s"), lane
     assert "lane-strided" in lane and "block reduction" in lane and "not parallelized" not in lane, lane
     assert "#pragma omp" not in device, "a device compiler ignores a host OpenMP pragma"
@@ -155,7 +157,8 @@ def test_a_time_loop_names_the_flow_dependence_alike_on_cpu_and_gpu():
 
 
 def test_a_fallback_arm_that_sums_into_one_element_says_it_is_a_reduction():
-    """Finding 7: the ``inc == 0`` arm said only that it keeps the order, hiding the reduction."""
+    """Finding 7: under default lifting the ``inc == 0`` arm lifts to a parallel reduction; when lifting is disabled,
+    the sequential fallback names the reduction explicitly."""
     inc = dace.symbol("inc")
 
     @dace.program
@@ -163,9 +166,16 @@ def test_a_fallback_arm_that_sums_into_one_element_says_it_is_a_reduction():
         for i in range(N):
             a[i * inc] = a[i * inc] + b[i]
 
-    (line,) = [
-        line.strip() for line in bench_c(strided, "cpf_review2_guard").splitlines() if "// sequential --" in line
-    ]
+    lifted = bench_c(strided, "cpf_review2_guard")
+    assert "// reduction: + of b[0:N] over axis 0 into a[0]" in lifted, lifted
+    assert "// sequential --" not in lifted, lifted
+
+    sdfg = strided.to_sdfg(simplify=True)
+    sdfg.name = "cpf_review2_guard_nolift"
+    canonicalize(sdfg, validate=True, validate_all=False, target="cpu", lift=False)
+    finalize_for_target(sdfg, "cpu", validate=True)
+    unlifted = render(sdfg, language="c", llm_friendly=True).code
+    (line,) = [line.strip() for line in unlifted.splitlines() if "// sequential --" in line]
     assert "(the loop then makes a sum into a[0]): a reduction, kept in order here because" in line, line
     assert line.endswith("parallel with reduction(+:a[0]) if a different rounding is acceptable"), line
 
@@ -342,7 +352,7 @@ def early_exit(a: dace.float64[N], b: dace.float64[N]):
 def test_a_chunked_early_exit_says_its_blocks_are_searched_in_parallel():
     """Finding 15: the chunked early-exit loop said only that iterations after the exit must not run."""
     code = bench_c(early_exit, "cpf_review2_early")
-    (line,) = [line.strip() for line in code.splitlines() if "// sequential -- early exit (break)" in line]
+    (line,) = [line.strip() for line in code.splitlines() if "// unknown -- early exit (break)" in line]
     assert "; blocks of " in line and "searched in parallel for the first exit (find-first)" in line, line
 
 
@@ -367,7 +377,7 @@ def test_the_closing_line_names_fallback_arms_and_units_without_loops():
         for i in range(N):
             a[i * inc] = a[i * inc] + b[i]
 
-    assert cpf_summary.CLOSING_WITH_FALLBACKS in bench_c(strided_closing, "cpf_review2_closing_guard")
+    assert cpf_summary.CLOSING_WITH_FALLBACKS in bench_c(strided_closing, "cpf_review2_closing_guard", lift=False)
     loop_free = bench_c(max_reduce, "cpf_review2_closing_library")
     assert cpf_summary.CLOSING_NO_LOOPS in loop_free and cpf_summary.CLOSING not in loop_free, loop_free
 

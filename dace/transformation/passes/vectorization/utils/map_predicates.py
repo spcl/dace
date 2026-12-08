@@ -124,9 +124,25 @@ def _loop_bound_uses_symbols(region: LoopRegion, param_syms: set[str]) -> bool:
     return False
 
 
+def lane_varying_names(sdfg: dace.SDFG, names: set[str]) -> set[str]:
+    """``names`` and every symbol an interstate edge of ``sdfg`` assigns from one of them, transitively: a row
+    pointer ``start = ptr[i]`` varies with the lane as ``i`` does (sgs_pcg)."""
+    varying = set(names)
+    changed = True
+    while changed:
+        changed = False
+        for edge in sdfg.all_interstate_edges():
+            for name, value in edge.data.assignments.items():
+                if name not in varying and dace.symbolic.symbols_in_code(str(value)) & varying:
+                    varying.add(name)
+                    changed = True
+    return varying
+
+
 def _sdfg_loops_depend_on_symbols(sdfg: dace.SDFG, param_syms: set[str]) -> bool:
     """True if some ``LoopRegion`` in ``sdfg`` (descending nested SDFGs, remapping ``param_syms``
-    through each ``symbol_mapping``) has a bound referencing a symbol in ``param_syms``."""
+    through each ``symbol_mapping``) has a bound referencing a symbol in ``param_syms`` or one assigned from them."""
+    param_syms = lane_varying_names(sdfg, param_syms)
     for region in sdfg.all_control_flow_regions(recursive=False):
         if isinstance(region, LoopRegion) and _loop_bound_uses_symbols(region, param_syms):
             return True
@@ -202,7 +218,8 @@ def map_body_has_lane_varying_loop(state: SDFGState, map_entry: dace.nodes.MapEn
 
 def _loops_assign_lane_varying_symbols(sdfg: dace.SDFG, param_syms: set[str]) -> bool:
     """True if the head of a ``LoopRegion`` of ``sdfg`` or an assignment inside it (descending nested SDFGs, remapping
-    ``param_syms``) reads a container or a name in ``param_syms``."""
+    ``param_syms``) reads a container, a name in ``param_syms`` or a symbol assigned from them."""
+    param_syms = lane_varying_names(sdfg, param_syms)
     for region in sdfg.all_control_flow_regions():
         if not isinstance(region, LoopRegion):
             continue
@@ -588,6 +605,61 @@ def map_body_has_foreign_language_tasklet(state: SDFGState, map_entry: dace.node
     return False
 
 
+def copies_a_slice_per_lane(subset: subsets.Subset | None, lane_vars: tuple[str, ...]) -> bool:
+    """True if ``subset`` spans more than one element and no lane variable drives the start of any of its dims.
+
+    Such a slice is the same for every lane, so widening cannot give each lane its own part (conv_2d's
+    ``in_grid[:, 0]``). A slice with a lane-driven dim (``x[0:5, i + 1]``) widens into a box of its own.
+    """
+    if not isinstance(subset, subsets.Range):
+        return False
+    spans = any(symbolic.simplify(size) != 1 for size in subset.size())
+    driven = any(any(var in symbolic.free_symbols_and_functions(dim[0]) for var in lane_vars) for dim in subset.ranges)
+    return spans and not driven
+
+
+def map_body_copies_a_slice(state: SDFGState, map_entry: dace.nodes.MapEntry) -> bool:
+    """True if the map's body copies a slice from one access node to another per iteration (recursively).
+
+    The tile passes widen a copy as one element a lane: a slice copy (``padded[R:R+N, k] = in_grid[:, 0]``
+    in a map over ``k``) widens into a box its source does not match, and the kernel then moves a whole
+    global array into one register tile (conv_2d).
+    """
+    params = tuple(map_entry.map.params)
+    body = dict.fromkeys(map_body_nodes(state, map_entry))
+    graphs: list[tuple[SDFGState, tuple[str, ...]]] = [(state, params)]
+    for node in body:
+        if isinstance(node, dace.nodes.NestedSDFG):
+            lanes = _inner_lane_vars(params, node)
+            graphs += [
+                (s, lanes) for s in node.sdfg.all_control_flow_blocks(recursive=True) if isinstance(s, SDFGState)
+            ]
+    # Before the body is nested, a copy runs from an access node outside the map through its entry or exit
+    scope = body | {map_entry: None, state.exit_node(map_entry): None}
+    for graph, lanes in graphs:
+        for edge in graph.edges():
+            if edge.data.is_empty():
+                continue
+            if graph is state:
+                if edge.src not in scope or edge.dst not in scope:
+                    continue
+                path = graph.memlet_path(edge)
+                ends = (path[0].src, path[-1].dst)
+            else:
+                ends = (edge.src, edge.dst)
+            if not all(isinstance(end, dace.nodes.AccessNode) for end in ends):
+                continue
+            # A register tile's load or store is the tile passes' own staging, not the program's copy
+            if any(end.desc(graph.sdfg).storage is dace.dtypes.StorageType.Register for end in ends):
+                continue
+            # A widened copy moves a lane-driven window on one side (``A[i:i+8] -> stage[0:8]``); a program's slice
+            # copy has no lane-driven side
+            sides = [s for s in (edge.data.subset, edge.data.other_subset) if s is not None]
+            if all(copies_a_slice_per_lane(side, lanes) for side in sides):
+                return True
+    return False
+
+
 def map_body_has_library_node(state: SDFGState, map_entry: dace.nodes.MapEntry) -> bool:
     """True if the map's body contains an OPAQUE library node (recursively, incl. nested SDFGs).
 
@@ -888,6 +960,8 @@ def is_vectorizable_map(
     if map_body_has_library_node(state, map_entry):
         return False
     if map_body_has_foreign_language_tasklet(state, map_entry):
+        return False
+    if map_body_copies_a_slice(state, map_entry):
         return False
     if map_body_has_lane_varying_loop(state, map_entry):
         return False

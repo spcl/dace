@@ -1404,6 +1404,30 @@ def test_an_ordering_edge_out_of_the_map_is_kept_on_the_fissioned_maps():
     assert np.allclose(B, expected) and D[0] == 7.0
 
 
+def test_an_ordering_edge_into_the_map_orders_every_fissioned_map():
+    """An earlier writer ordered before the map by an empty memlet into its entry stays ordered before every map
+    fission makes (qe_regterg on GPU: the dropped edge let a zero fill race the copy into the same buffer)."""
+    A, expected = config()
+    B = np.random.rand(2)
+    sdfg = mapfission_sdfg()
+    sdfg.add_array("D", [1], dace.float64)
+    state = sdfg.nodes()[0]
+    topmap = next(node for node in state.nodes() if isinstance(node, nodes.MapEntry) and node.label == "outer")
+    earlier = state.add_tasklet("earlier", {}, {"out"}, "out = 7.0")
+    written = state.add_write("D")
+    state.add_edge(earlier, "out", written, None, dace.Memlet("D[0]"))
+    state.add_nedge(written, topmap, dace.Memlet())
+
+    assert sdfg.apply_transformations(MapFission) > 0
+
+    parts = [n for n in state.nodes() if isinstance(n, nodes.MapEntry) and state.entry_node(n) is None]
+    assert len(parts) > 1
+    assert all(written in state.predecessors(entry) for entry in parts), "every part must follow the earlier writer"
+    D = np.zeros(1)
+    sdfg(A=A, B=B, D=D)
+    assert np.allclose(B, expected) and D[0] == 7.0
+
+
 _NA = dace.symbol("NA")
 
 
@@ -1776,6 +1800,7 @@ if __name__ == "__main__":
         column_copy_through_inner_maps, (3, 5)
     )
     test_an_ordering_edge_out_of_the_map_is_kept_on_the_fissioned_maps()
+    test_an_ordering_edge_into_the_map_orders_every_fissioned_map()
     test_an_ordering_edge_out_of_a_nested_sdfg_map_is_kept()
     test_fission_of_a_nested_body_keeps_the_reduction_it_leaves_through_an_access_node()
     test_fission_folds_a_reduction_whose_memlet_names_the_folded_transient()

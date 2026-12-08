@@ -241,6 +241,8 @@ class SiteSlicer:
     def __init__(self, state: SDFGState, map_entry: nodes.MapEntry, written: set[str]):
         self.state = state
         self.map_entry = map_entry
+        # The scopes of the map's state a value may sit in: the map's own and the sequential maps the slice entered
+        self.scopes: set[nodes.MapEntry] = {map_entry}
         self.written = written
         self.frames: list[Frame] = []
         self.memo: dict = {}
@@ -350,16 +352,17 @@ class SiteSlicer:
 
     def node_value(self, nest: Nest, state: SDFGState, node: nodes.AccessNode, at: tuple[int, float]) -> str:
         """The value of the scalar ``node`` in ``state``, written there or before."""
-        if state.in_degree(node) == 0 or nest.node is None and state.entry_node(node) is not self.map_entry:
+        if state.in_degree(node) == 0 or nest.node is None and state.entry_node(node) not in self.scopes:
             if any(w[1] is not node and w[0] is state for w in nest.writers.get(node.data, [])):
                 raise Refuse(node.data)
             return self.scalar(nest, node.data, at)
         key = ("node", id(node))
         if key in self.memo:
             return self.memo[key]
-        # At the top, a value the map body computes before the call runs once per iteration, as the call does.
-        scope = self.map_entry if nest.node is None else None
-        if state.in_degree(node) != 1 or state.entry_node(node) is not scope:
+        # At the top, a value the map body computes before the call runs once per iteration, as the call does; one
+        # a sequential map around the call computes (ls3df's flat index, per inner ``z``) once per its iteration.
+        scopes = self.scopes if nest.node is None else {None}
+        if state.in_degree(node) != 1 or state.entry_node(node) not in scopes:
             raise Refuse(node.data)
         edge = state.in_edges(node)[0]
         dtype = nest.sdfg.arrays[node.data].dtype
@@ -728,6 +731,8 @@ class ScatterAnalysis:
                 types = entry.new_symbols(nest.sdfg, state, dict(nest.sdfg.symbols))
                 ranges = tuple(tuple(slicer.sym_expr(nest, x, at, {}) for x in rng) for rng in entry.map.range)
                 names = tuple(slicer.fresh(p, types[p]) for p in entry.map.params)
+                if nest is slicer.top:
+                    slicer.scopes.add(entry)
                 slicer.push(
                     "map",
                     nest,

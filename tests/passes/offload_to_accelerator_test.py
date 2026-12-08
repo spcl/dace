@@ -42,16 +42,17 @@ from tests.corpus.tsvc import tsvc
 GUARDED_KERNEL = "s171_d_single"
 
 
-def canonicalized_with_gpu_inputs(name: str) -> dace.SDFG:
+def canonicalized_with_gpu_inputs(name: str, lift: bool = True) -> dace.SDFG:
     """The kernel after ``canonicalize``, with every signature array pinned to the device.
 
     Pinning is what makes the assertions below about copy PLACEMENT rather than copy count: with
     the inputs already on the GPU, the only copies left in the graph are the ones some branch
-    genuinely asked for.
+    genuinely asked for. ``lift=False`` keeps a guard's ``inc == 0`` arm the sequential loop that the guard tests place
+    copies around; lifting turns it into a parallel Reduce.
     """
     kernel = next(k for k in tsvc.collect() if k.name == name)
     sdfg = tsvc.to_sdfg(kernel, name, simplify=True)
-    canonicalize(sdfg, validate=False, validate_all=False, peel_limit=4)
+    canonicalize(sdfg, validate=False, validate_all=False, peel_limit=4, lift=lift)
     for desc in sdfg.arrays.values():
         if not desc.transient:
             desc.storage = dtypes.StorageType.GPU_Global
@@ -94,7 +95,7 @@ def guard_block(sdfg: dace.SDFG) -> ConditionalBlock:
 def test_the_guarded_kernel_still_canonicalizes_to_a_parallel_and_a_sequential_arm():
     """Guard on the fixture itself: everything below is vacuous if the shape stops appearing, and a
     silently-vacuous placement test is worse than no test."""
-    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL)
+    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL, lift=False)
     branches = guard_block(sdfg).branches
     assert len(branches) == 2, f"expected a parallel arm and a fallback; got {len(branches)} branches"
 
@@ -102,7 +103,7 @@ def test_the_guarded_kernel_still_canonicalizes_to_a_parallel_and_a_sequential_a
 def test_the_fallback_arm_owns_its_copies():
     """The sequential arm round-trips through the host; the parallel arm and the enclosing region
     stay clear of it."""
-    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL)
+    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL, lift=False)
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
     sdfg.validate()
 
@@ -135,7 +136,7 @@ def test_the_fallback_copies_in_before_it_runs_and_out_after():
     """Placement is not enough -- the copy has to be ORDERED against the loop. A copy-in scheduled
     after the loop feeds it whatever the device buffer held, and a copy-out scheduled before it
     publishes a stale result."""
-    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL)
+    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL, lift=False)
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
 
     sequential = next(
@@ -166,7 +167,7 @@ def test_apply_gpu_transformations_offloads_with_the_pass():
     one; the transformation it replaced started on the host and never needed such a copy, so the
     ``_host`` name is the signature of which offloader ran.
     """
-    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL)
+    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL, lift=False)
     sdfg.apply_gpu_transformations(validate=False, simplify=False)
     sdfg.validate()
 
@@ -189,10 +190,10 @@ def test_simplify_is_honoured_by_the_offloading(monkeypatch):
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(dace.SDFG, "simplify", counting_simplify)
-    plain = canonicalized_with_gpu_inputs(GUARDED_KERNEL)
+    plain = canonicalized_with_gpu_inputs(GUARDED_KERNEL, lift=False)
     plain.apply_gpu_transformations(validate=False, simplify=False)
     assert plain not in calls
-    simplified = canonicalized_with_gpu_inputs(GUARDED_KERNEL)
+    simplified = canonicalized_with_gpu_inputs(GUARDED_KERNEL, lift=False)
     simplified.apply_gpu_transformations(validate=False, simplify=True)
     assert simplified in calls
     simplified.validate()
@@ -1436,7 +1437,7 @@ def test_the_sequential_arm_of_a_guarded_loop_keeps_its_host_copies():
     """
     from dace.transformation.passes.offloading.offload_to_accelerator import in_sequential_specialization_arm
 
-    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL)
+    sdfg = canonicalized_with_gpu_inputs(GUARDED_KERNEL, lift=False)
     conditionals = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
     assert conditionals, "the kernel lost its guard, so this test would pass without checking one"
 
