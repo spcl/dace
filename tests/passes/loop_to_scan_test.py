@@ -2912,7 +2912,7 @@ def test_a_read_ahead_is_refused_rather_than_guarded():
     anti-dependence pass can no longer reach, and leaves the sequential fallback pinned.
     """
     from dace import symbolic
-    from dace.transformation.passes.loop_to_scan import carry_distance_kind
+    from dace.transformation.passes.analysis.recurrence import carry_distance_kind
 
     N, M, K = (symbolic.symbol(s) for s in ("N", "M", "K"))
     # Canonicalization's contract, as the facts at the loop carry it
