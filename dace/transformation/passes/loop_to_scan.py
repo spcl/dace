@@ -1345,17 +1345,11 @@ def _other_indices_match_inner(other_indices: list[Any], inner_var: str) -> bool
     return inner_count == 1
 
 
-def _match_one_carrier(
+def scan_candidates(
     loop_variable: str, sdfg: SDFG, state: SDFGState, out_name: str, iter_start: Any, iter_end: Any
-) -> _Scan | None:
-    """Match the scan recurrence for a single carrier ``out_name``.
-
-    When the body has multiple write AccessNodes for ``out_name`` (the v5 fused-body
-    case, where each pre-fuse state contributed a write to a different subset), tries
-    each write edge in turn and picks the one whose subset + scan-update tasklet form
-    a valid recurrence. Returns the matched ``_Scan`` info or ``None`` if no write
-    edge yields a successful match.
-    """
+) -> list[_Scan]:
+    """Every write of the carrier ``out_name`` in ``state`` whose subset and scan-update tasklet form a valid scan
+    recurrence: one per write when the fused body writes the carrier at several subsets."""
     candidates = []
     for write_edge in _iter_write_edges(state, out_name):
         if write_edge.data is None or write_edge.data.subset is None:
@@ -1405,6 +1399,21 @@ def _match_one_carrier(
                 coef=write_coef,
             )
         )
+    return candidates
+
+
+def _match_one_carrier(
+    loop_variable: str, sdfg: SDFG, state: SDFGState, out_name: str, iter_start: Any, iter_end: Any
+) -> _Scan | None:
+    """Match the scan recurrence for a single carrier ``out_name``.
+
+    When the body has multiple write AccessNodes for ``out_name`` (the v5 fused-body
+    case, where each pre-fuse state contributed a write to a different subset), tries
+    each write edge in turn and picks the one whose subset + scan-update tasklet form
+    a valid recurrence. Returns the matched ``_Scan`` info or ``None`` if no write
+    edge yields a successful match.
+    """
+    candidates = scan_candidates(loop_variable, sdfg, state, out_name, iter_start, iter_end)
     # Single match: the v1-v5 case -- one scan-update tasklet writing the carrier.
     if len(candidates) == 1:
         return candidates[0]
@@ -1459,55 +1468,7 @@ def _match_multi_slot(
     empty list when the multi-slot shape doesn't apply (caller falls back to the
     single-match path).
     """
-    candidates = []
-    for write_edge in _iter_write_edges(state, out_name):
-        if write_edge.data is None or write_edge.data.subset is None:
-            continue
-        write_axis, k_w, write_others, write_coef = _classify_subset(write_edge.data.subset, loop_variable)
-        if write_axis is None or k_w is None or write_others is None:
-            continue
-        cand = _find_scan_update_tasklet(
-            state, sdfg, out_name, loop_variable, write_axis, write_others, k_w, write_coef
-        )
-        if cand is None:
-            continue
-        tasklet, carry_edge, delta_edge, op, carry_anchor, scan_stride, literal_delta = cand
-        out_edges_t = [e for e in state.out_edges(tasklet) if e.data is not None and not e.data.is_empty()]
-        if len(out_edges_t) != 1:
-            continue
-        # The value STORED to the carrier must be the scan update's OWN result, reaching the write
-        # through copies only. A body may extend the per-iteration delta computation downstream of
-        # the scan update, but nothing may sit BETWEEN it and the carrier write: ``out[i] =
-        # out[i-1]*x[i] + x[i]`` offers ``_Mult_`` as a perfectly-shaped PRODUCT update whose result
-        # is then post-processed, and lifting that as a product scan silently computes something
-        # else. It is a first-order LINEAR recurrence -- a different monoid, not a plain scan -- so
-        # it has to be refused rather than mis-lifted.
-        if not _stores_scan_result(state, write_edge, tasklet, op):
-            continue
-        k_r = symbolic.simplify(k_w - scan_stride if write_coef == 1 else k_w + scan_stride)
-        if not carrier_reads_admissible(state, out_name, loop_variable, write_axis, write_others, k_w, k_r, write_coef):
-            continue
-        candidates.append(
-            _Scan(
-                op=op,
-                out_name=out_name,
-                scan_axis=write_axis,
-                k_w=k_w,
-                k_r=k_r,
-                scan_stride=scan_stride,
-                other_indices=write_others,
-                iter_start=iter_start,
-                iter_end=iter_end,
-                body_state=state,
-                scan_update_tasklet=tasklet,
-                carry_in_conn=carry_edge.dst_conn,
-                delta_in_conn=delta_edge.dst_conn if delta_edge is not None else None,
-                out_conn=out_edges_t[0].src_conn,
-                carry_anchor=carry_anchor,
-                literal_delta=literal_delta,
-                coef=write_coef,
-            )
-        )
+    candidates = scan_candidates(loop_variable, sdfg, state, out_name, iter_start, iter_end)
     if _multi_slot_compatible(candidates):
         return candidates
     return []
