@@ -171,7 +171,8 @@ class InsertExplicitCopies(ppl.Pass):
             dst_node: nodes.AccessNode = edge.dst
             memlet: Memlet = edge.data
 
-            if memlet.is_empty():
+            # An ordering edge, or one to or from a token, moves no data
+            if sdutils.moves_no_data(sdfg, state, edge):
                 continue
 
             # WCR edges aren't copies.
@@ -281,7 +282,7 @@ class InsertExplicitCopies(ppl.Pass):
         """
         sdfg = state.sdfg
         inner_node = edge.dst if stage_in else edge.src
-        if not isinstance(inner_node, nodes.AccessNode) or edge.data.is_empty():
+        if not isinstance(inner_node, nodes.AccessNode) or sdutils.moves_no_data(sdfg, state, edge):
             return False
         # A WCR edge isn't a copy -- it's a reduction (e.g. AccumulateTransient's tile merge back
         # into the real output). CopyLibraryNode's expansions (ExpandMemcpyCPU et al.) always emit
@@ -302,8 +303,6 @@ class InsertExplicitCopies(ppl.Pass):
         except RuntimeError:
             return False
         outer_desc = sdfg.arrays[outer.data]
-        if isinstance(inner_desc, data.NonMaterial) or isinstance(outer_desc, data.NonMaterial):
-            return False
         if (
             outer_desc.storage not in self._STANDARD_STORAGES
             or inner_desc.storage not in self._STANDARD_STORAGES

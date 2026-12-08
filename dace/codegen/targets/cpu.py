@@ -76,16 +76,6 @@ def _use_aligned_operator_new(desc: data.Data) -> bool:
         return False
 
 
-def is_nonmaterial_memlet(sdfg: SDFG, memlet: mmlt.Memlet | None) -> bool:
-    """Checks whether a memlet accesses a descriptor that requires no generated code.
-
-    :param sdfg: SDFG containing the memlet's data descriptor.
-    :param memlet: Memlet to inspect, or ``None``.
-    :return: ``True`` if the memlet accesses a non-materialized descriptor.
-    """
-    return memlet is not None and isinstance(sdfg.arrays.get(memlet.data), data.NonMaterial)
-
-
 @registry.autoregister_params(name="cpu")
 class CPUCodeGen(TargetCodeGenerator):
     """SDFG CPU code generator."""
@@ -850,7 +840,7 @@ class CPUCodeGen(TargetCodeGenerator):
         stream: CodeIOStream,
     ) -> None:
         u, uconn, v, vconn, memlet = edge
-        if is_nonmaterial_memlet(sdfg, memlet):
+        if sdutils.is_nonmaterial_memlet(sdfg, memlet):
             return
         orig_vconn = vconn
 
@@ -1192,7 +1182,7 @@ class CPUCodeGen(TargetCodeGenerator):
 
         for edge in dfg.out_edges(node):
             _, uconn, v, _, memlet = edge
-            if is_nonmaterial_memlet(sdfg, memlet):
+            if sdutils.is_nonmaterial_memlet(sdfg, memlet):
                 continue
             if skip_wcr and memlet.wcr is not None:
                 continue
@@ -1686,7 +1676,7 @@ class CPUCodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
-        if is_nonmaterial_memlet(sdfg, edge.data):
+        if sdutils.is_nonmaterial_memlet(sdfg, edge.data):
             return
         cdtype = src_node.out_connectors[edge.src_conn]
         if isinstance(sdfg.arrays[edge.data.data], data.Stream):
@@ -1795,7 +1785,7 @@ class CPUCodeGen(TargetCodeGenerator):
 
         memlet_references = []
         for _, _, _, vconn, in_memlet in sorted(state.in_edges(node), key=lambda e: e.dst_conn or ""):
-            if vconn in inout or in_memlet.data is None or is_nonmaterial_memlet(sdfg, in_memlet):
+            if vconn in inout or in_memlet.data is None or sdutils.is_nonmaterial_memlet(sdfg, in_memlet):
                 continue
             memlet_references.append(
                 cpp.emit_memlet_reference(
@@ -1811,7 +1801,7 @@ class CPUCodeGen(TargetCodeGenerator):
             )
 
         for _, uconn, _, _, out_memlet in sorted(state.out_edges(node), key=lambda e: e.src_conn or ""):
-            if out_memlet.data is not None and not is_nonmaterial_memlet(sdfg, out_memlet):
+            if out_memlet.data is not None and not sdutils.is_nonmaterial_memlet(sdfg, out_memlet):
                 memlet_references.append(
                     cpp.emit_memlet_reference(
                         self._dispatcher, sdfg, out_memlet, uconn, codegen=self, conntype=node.out_connectors[uconn]
