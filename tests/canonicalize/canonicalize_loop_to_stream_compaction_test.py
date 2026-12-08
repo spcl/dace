@@ -1350,7 +1350,7 @@ def test_refuse_cursor_read_in_the_tail():
     assert np.array_equal(out, want_out) and np.array_equal(last, want_last)
 
 
-@dace.program(facts={"csr": ("row_ptr", "col_idx")})
+@dace.program(premises={"row_ptr": ["nondecreasing"], "col_idx": [{"segment_injective": {"segments": "row_ptr"}}]})
 def csr_children_append(
     rows: dace.int64[NF],
     row_ptr: dace.int64[NV + 1],

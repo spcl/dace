@@ -18,8 +18,11 @@ def Positive (a : List Int) : Prop := ∀ x ∈ a, 0 < x
 /-- `nonnegative`: every entry is `>= 0`. -/
 def Nonnegative (a : List Int) : Prop := ∀ x ∈ a, 0 ≤ x
 
-/-- `nondecreasing` (one row; a higher-rank array satisfies it row by row along its last axis). -/
+/-- `nondecreasing`: a one-dimensional array in order. -/
 def Nondecreasing (a : List Int) : Prop := a.Pairwise (· ≤ ·)
+
+/-- `nondecreasing_last_axis`: every row (the last axis) of an array in order. -/
+def NondecreasingRows (rows : List (List Int)) : Prop := ∀ r ∈ rows, Nondecreasing r
 
 /-- `injective`: the entries are pairwise distinct. -/
 def Injective (a : List Int) : Prop := a.Nodup
@@ -45,6 +48,8 @@ instance (bound s n : Nat) : Decidable (MuchLess bound s n) := by unfold MuchLes
 instance (a : List Int) : Decidable (Positive a) := by unfold Positive; infer_instance
 instance (a : List Int) : Decidable (Nonnegative a) := by unfold Nonnegative; infer_instance
 instance (a : List Int) : Decidable (Nondecreasing a) := by unfold Nondecreasing; infer_instance
+instance (rows : List (List Int)) : Decidable (NondecreasingRows rows) := by
+  unfold NondecreasingRows; infer_instance
 instance (a : List Int) : Decidable (Injective a) := by unfold Injective; infer_instance
 instance (a : List Int) : Decidable (Permutation a) := by unfold Permutation; infer_instance
 instance (lo hi : Int) (a : List Int) : Decidable (Bounded lo hi a) := by unfold Bounded; infer_instance

@@ -51,6 +51,18 @@ def cases() -> list[dict]:
                 "lean": f"Premise.Bounded 0 3 {term}",
             }
         )
+    for draw in range(20):
+        width = rng.randint(1, 4)
+        grid = [[rng.randint(-1, 3) for col in range(width)] for row in range(rng.randint(1, 3))]
+        term = "[" + ", ".join("[" + ", ".join(f"({x} : Int)" for x in row) + "]" for row in grid) + "]"
+        out.append(
+            {
+                "kind": "nondecreasing_last_axis",
+                "inputs": {"a": grid},
+                "args": {},
+                "lean": f"Premise.NondecreasingRows {term}",
+            }
+        )
     for draw in range(40):
         rows = rng.randint(1, 4)
         sizes = [rng.randint(0, 3) for row in range(rows)]

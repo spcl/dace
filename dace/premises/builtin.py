@@ -29,6 +29,7 @@ class Builtin(str, enum.Enum):
     POSITIVE = "positive"
     NONNEGATIVE = "nonnegative"
     NONDECREASING = "nondecreasing"
+    NONDECREASING_LAST_AXIS = "nondecreasing_last_axis"
     INJECTIVE = "injective"
     PERMUTATION = "permutation"
     BOUNDED = "bounded"
@@ -122,7 +123,7 @@ register(
     )
 )
 
-# nondecreasing: along the last axis
+# nondecreasing: of a one-dimensional array, or of every row along the last axis
 
 
 def nondecreasing_assume(premise: PremiseUse, sdfg: SDFG) -> None:
@@ -133,16 +134,33 @@ def nondecreasing_assume(premise: PremiseUse, sdfg: SDFG) -> None:
         sdfg.add_data_assumption(name, fact)
 
 
+def rows_nondecreasing(premise: PremiseUse, inputs: Mapping[str, object]) -> bool:
+    return bool((np.diff(array(premise, inputs), axis=-1) >= 0).all())
+
+
+def sort_rows(premise: PremiseUse, inputs: dict[str, object], rng: np.random.Generator, violate: bool) -> None:
+    inputs[premise.subjects[0]] = np.sort(array(premise, inputs), axis=-1)[..., :: -1 if violate else 1]
+
+
 register(
     PremiseSpec(
         Builtin.NONDECREASING.value,
         Subject.ARRAY,
         lean("Nondecreasing"),
-        "`{0}` is nondecreasing along its last axis",
-        lambda premise, inputs: bool((np.diff(array(premise, inputs), axis=-1) >= 0).all()),
-        shape=lambda premise, inputs, rng, violate: inputs.__setitem__(
-            premise.subjects[0], np.sort(array(premise, inputs), axis=-1)[..., :: -1 if violate else 1]
-        ),
+        "`{0}` is nondecreasing",
+        lambda premise, inputs: array(premise, inputs).ndim <= 1 and rows_nondecreasing(premise, inputs),
+        shape=sort_rows,
+        assume=nondecreasing_assume,
+    )
+)
+register(
+    PremiseSpec(
+        Builtin.NONDECREASING_LAST_AXIS.value,
+        Subject.ARRAY,
+        lean("NondecreasingRows"),
+        "every row of `{0}` is nondecreasing along its last axis",
+        rows_nondecreasing,
+        shape=sort_rows,
         assume=nondecreasing_assume,
     )
 )
