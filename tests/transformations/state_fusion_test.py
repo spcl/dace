@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import networkx as nx
 import numpy as np
 import pytest
@@ -834,6 +834,34 @@ def test_an_ordering_edge_into_a_read_does_not_block_moving_assignments():
     assert a_val[0] == 1.0 and b_val[0] == 2.0 and c_val[2] == 5.0
 
 
+def test_a_read_through_an_output_node_orders_a_later_overwrite():
+    """The first state writes A[0] and reads A[1] through the same (output) access node; the second state
+    overwrites A[1]. Fusing must keep the read before the overwrite."""
+    sdfg = dace.SDFG("output_node_read_then_overwritten")
+    sdfg.add_array("A", [2], dace.int64)
+    sdfg.add_array("B", [1], dace.int64)
+    first = sdfg.add_state("first", is_start_block=True)
+    write = first.add_tasklet("write", {}, {"o"}, "o = 1")
+    a = first.add_access("A")
+    read = first.add_tasklet("read", {"i"}, {"o"}, "o = i")
+    first.add_edge(write, "o", a, None, dace.Memlet("A[0]"))
+    first.add_edge(a, None, read, "i", dace.Memlet("A[1]"))
+    first.add_edge(read, "o", first.add_write("B"), None, dace.Memlet("B[0]"))
+    second = sdfg.add_state_after(first, "second")
+    overwrite = second.add_tasklet("overwrite", {}, {"o"}, "o = 5")
+    second.add_edge(overwrite, "o", second.add_write("A"), None, dace.Memlet("A[1]"))
+
+    sdfg.apply_transformations_repeated(StateFusion)
+    sdfg.validate()
+    state = next(s for s in sdfg.states() if read in s.nodes())
+    if overwrite in state.nodes():
+        assert nx.has_path(state.nx, read, overwrite)
+    A = np.array([0, 7], np.int64)
+    B = np.zeros(1, np.int64)
+    sdfg(A=A, B=B)
+    assert B[0] == 7 and list(A) == [1, 5]
+
+
 if __name__ == "__main__":
     test_state_fusion_leaves_a_derivable_region_entry_implicit()
     test_state_fusion_pins_the_region_entry_the_region_cannot_derive()
@@ -867,3 +895,4 @@ if __name__ == "__main__":
     test_a_read_kept_apart_by_an_ordering_edge_stays_behind_the_writer_it_would_have_merged_with()
     test_a_read_of_a_written_node_is_not_overwritten_out_of_order()
     test_an_ordering_edge_into_a_read_does_not_block_moving_assignments()
+    test_a_read_through_an_output_node_orders_a_later_overwrite()
