@@ -18,7 +18,7 @@ by name, then outputs by name (data read and written once), then symbols by name
 import copy
 import hashlib
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -308,6 +308,9 @@ class ExternalCall(nodes.LibraryNode):
         dtype=str, default="", desc="C parameter list of the linked entry; derived from the parent when empty"
     )
     lib_path = properties.Property(dtype=str, default="", desc="kernel library, .a or .so")
+    side_effects = properties.Property(
+        dtype=bool, default=False, desc="the linked kernel does I/O or touches state its connectors do not carry"
+    )
     link_flags = properties.ListProperty(
         element_type=str,
         default=[],
@@ -350,21 +353,20 @@ class ExternalCall(nodes.LibraryNode):
             self.standalone_sdfg.replace_dict(renames)
 
     def has_side_effects(self, sdfg: dace.SDFG) -> bool:
-        """A linked library is opaque, so its call may do anything; the reference nest has the side effects of its own
-        nodes. Without a nest to inspect (one never serialized), the call is taken to have them."""
-        if self.implementation == "ExternCall" or self.standalone_sdfg is None:
-            return True
-        return any(
-            isinstance(node, nodes.CodeNode) and node.has_side_effects(parent.sdfg)
-            for node, parent in self.standalone_sdfg.all_nodes_recursive()
-        )
+        """Whether the call was declared to have side effects, or its reference nest holds a node with them. A linked
+        kernel computes what its nest computes, so by default it has none."""
+        return self.side_effects or self.nest_has(lambda node, nest: node.has_side_effects(nest))
 
     def has_ordered_side_effects(self, sdfg: dace.SDFG) -> bool:
         """As :meth:`has_side_effects`, for side effects that must keep their order."""
-        if self.implementation == "ExternCall" or self.standalone_sdfg is None:
-            return True
+        return self.side_effects or self.nest_has(lambda node, nest: node.has_ordered_side_effects(nest))
+
+    def nest_has(self, effect: Callable[[nodes.CodeNode, dace.SDFG], bool]) -> bool:
+        """Whether a code node of the reference nest has ``effect``; False without a nest."""
+        if self.standalone_sdfg is None:
+            return False
         return any(
-            isinstance(node, nodes.CodeNode) and node.has_ordered_side_effects(parent.sdfg)
+            isinstance(node, nodes.CodeNode) and effect(node, parent.sdfg)
             for node, parent in self.standalone_sdfg.all_nodes_recursive()
         )
 

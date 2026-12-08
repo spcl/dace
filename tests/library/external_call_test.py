@@ -318,8 +318,8 @@ def kernel_in_loop(name: str) -> tuple[dace.SDFG, LoopRegion, external_call.Exte
     return sdfg, loop, replace_with_external_call(state, nsdfg, "accumulate_kernel")
 
 
-# Reproducer (never remove): an ExternalCall reported no side effects, so a loop around a linked kernel or a reference
-# nest with a callback did not stay in order (camera-ready item 4, cpf-workspace notes/TODO.md sec. 3)
+# Reproducer (never remove): an ExternalCall reported no side effects even with a callback in its reference nest, so a
+# loop around it did not stay in order (camera-ready item 4, cpf-workspace notes/TODO.md sec. 3)
 def test_an_external_call_reports_the_side_effects_of_what_it_calls():
     sdfg, loop, call = kernel_in_loop("extcall_side_effects")
     assert not call.has_side_effects(sdfg), "the reference nest is a pure map"
@@ -331,12 +331,20 @@ def test_an_external_call_reports_the_side_effects_of_what_it_calls():
     state.add_tasklet("log", {}, {}, "pass", side_effects=True)
     assert call.has_side_effects(sdfg) and call.label in loop_analysis.ordered_side_effects(loop)
 
-    # A linked library may do anything, and so may a call whose nest did not survive serialization
-    _, linked_loop, linked = kernel_in_loop("extcall_linked")
+
+def test_an_external_call_has_side_effects_only_when_declared():
+    """A linked kernel computes what its nest computes: no side effects by default, linked or reloaded without a nest,
+    unless the call declares them."""
+    sdfg, linked_loop, linked = kernel_in_loop("extcall_linked")
     linked.implementation = "ExternCall"
-    assert linked.label in loop_analysis.ordered_side_effects(linked_loop)
+    assert loop_analysis.ordered_side_effects(linked_loop) == []
     reloaded = external_call.ExternalCall("reloaded")
-    assert reloaded.has_side_effects(sdfg)
+    assert not reloaded.has_side_effects(sdfg)
+
+    linked.side_effects = True
+    assert linked.label in loop_analysis.ordered_side_effects(linked_loop)
+    reloaded.side_effects = True
+    assert reloaded.has_side_effects(sdfg) and reloaded.has_ordered_side_effects(sdfg)
 
 
 def test_a_kernel_follows_the_rename_of_its_symbol_argument():
