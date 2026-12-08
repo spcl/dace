@@ -9,7 +9,6 @@ import numpy as np
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -133,17 +132,54 @@ def segment_maps(sdfg: dace.SDFG) -> list:
     ]
 
 
+def check_labels(sdfg: dace.SDFG) -> set[str]:
+    """The labels of the entry checks' tasklets."""
+    return {
+        n.label
+        for n, parent in sdfg.all_nodes_recursive()
+        if isinstance(n, nodes.Tasklet) and n.label.startswith("check_")
+    }
+
+
 # Reproducer: Canon fixes and performance work (canon-wip WIP 1-32) (eabfcf9196)
 def test_a_component_loop_lifts_behind_its_entry_guard_and_computes_the_reference():
     sdfg = canonical(frontier_walk)
     assert len(segment_maps(sdfg)) == 1
-    guards = [n for n, parent in sdfg.all_nodes_recursive() if tutil.is_abort_guard(n) and n.label.startswith("check_")]
-    assert {g.label for g in guards} >= {"check_monotone", "check_member"}
+    assert {"check_monotone", "check_member"} <= check_labels(sdfg)
     finalize_for_target(sdfg, "cpu")
     # The proof is the entry guard, not the memlets: schedule inference must not take the region back (nfa_frontier
     # ran its 2190 components on one thread, 155 s against numba's 8 s).
     assert [entry.map.schedule for entry in segment_maps(sdfg)] == [dace.ScheduleType.CPU_Multicore]
     comp_ptr, row_ptr, col_idx, start_ptr, start_idx = graph()
+    visits, sizes = np.zeros(row_ptr.size - 1, np.int64), np.zeros(comp_ptr.size - 1, np.int64)
+    sdfg(
+        comp_ptr=comp_ptr,
+        row_ptr=row_ptr,
+        col_idx=col_idx,
+        start_ptr=start_ptr,
+        start_idx=start_idx,
+        visits=visits,
+        sizes=sizes,
+        C=comp_ptr.size - 1,
+        NS=row_ptr.size - 1,
+        NE=col_idx.size,
+        NSTART=start_idx.size,
+        T=5,
+    )
+    want_visits, want_sizes = reference(comp_ptr, row_ptr, col_idx, start_ptr, start_idx, 5)
+    assert np.array_equal(visits, want_visits)
+    assert np.array_equal(sizes, want_sizes)
+
+
+# Reproducer (never remove): a failed entry check aborted the program instead of running the original loop, though
+# the paper's Guarded class selects the parallel or the original loop (camera-ready item 6, notes/TODO.md sec. 3)
+def test_inputs_that_break_the_confinement_run_the_original_loop():
+    sdfg = canonical(frontier_walk)
+    assert len(segment_maps(sdfg)) == 1
+    finalize_for_target(sdfg, "cpu")
+    comp_ptr, row_ptr, col_idx, start_ptr, start_idx = graph()
+    # A chord into the next component: the member check fails, so the components are no longer independent
+    col_idx[0] = comp_ptr[1]
     visits, sizes = np.zeros(row_ptr.size - 1, np.int64), np.zeros(comp_ptr.size - 1, np.int64)
     sdfg(
         comp_ptr=comp_ptr,
@@ -183,7 +219,7 @@ def test_the_hint_states_the_checks_its_proof_rests_on():
     hint = entry.specialization_hint.splitlines()[0]
     assert re.match(
         r"parallel -- segment-confined: iteration (\w+) accesses the arrays the loop writes only at \[\1\] or inside "
-        r"\[comp_ptr\[\1\], comp_ptr\[\1 \+ 1\]\), and the checks before the loop abort unless "
+        r"\[comp_ptr\[\1\], comp_ptr\[\1 \+ 1\]\), and the checks before the loop found "
         r"comp_ptr is nondecreasing",
         hint,
     ), hint
@@ -200,7 +236,7 @@ def test_a_declared_nondecreasing_pointer_drops_its_entry_check():
         )
     canonicalize(sdfg, target="cpu")
     (entry,) = segment_maps(sdfg)
-    guards = {n.label for n, parent in sdfg.all_nodes_recursive() if tutil.is_abort_guard(n)}
+    guards = check_labels(sdfg)
     assert "check_monotone" not in guards and "check_member" in guards, guards
     hint = entry.specialization_hint.splitlines()[0]
     assert "comp_ptr is nondecreasing (declared)" in hint and "start_ptr is nondecreasing (declared)" in hint, hint
@@ -343,6 +379,7 @@ def test_a_worklist_count_never_reset_per_component_keeps_the_loop():
 
 if __name__ == "__main__":
     test_a_component_loop_lifts_behind_its_entry_guard_and_computes_the_reference()
+    test_inputs_that_break_the_confinement_run_the_original_loop()
     test_a_write_one_past_a_member_keeps_the_loop()
     test_the_hint_names_the_pointer_array()
     test_the_hint_states_the_checks_its_proof_rests_on()

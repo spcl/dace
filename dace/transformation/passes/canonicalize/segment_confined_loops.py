@@ -7,28 +7,33 @@ from typing import Any, NamedTuple
 
 import sympy
 
-from dace import SDFG, InterstateEdge, Memlet, symbolic
+from dace import SDFG, InterstateEdge, Memlet, dtypes, symbolic
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
-from dace.sdfg import tasklet_utils as tutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import innermost_loop
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
+from dace.transformation.passes.loop_specialization import label_arm, specialize_loop_under_condition
 from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
 
 #: What a lifted segment loop is, for a CPF reader: what the proof covers (accesses to the arrays the loop writes; reads
-#: of the others are free) and the data facts the trapping checks before the loop rest on.
+#: of the others are free) and the data facts the checks before the loop find before this arm runs.
 SEGMENT_HINT = (
     "parallel -- segment-confined: iteration {var} accesses the arrays the loop writes only at [{var}] or inside "
-    "[{pointer}[{var}], {pointer}[{var} + 1]), and the checks before the loop abort unless {checked}"
+    "[{pointer}[{var}], {pointer}[{var} + 1]), and the checks before the loop found {checked}"
+)
+
+#: The in-order arm: what failed, and why the order then matters.
+SEGMENT_FALLBACK = (
+    "sequential -- a check before the loop found one of {checked} violated: iterations may touch each other's "
+    "segments, so this arm keeps the order"
 )
 
 
-def segment_hint(var: str, proof: "Proof", declared: frozenset[str] = frozenset()) -> str:
-    """:data:`SEGMENT_HINT` for ``proof``, naming every data fact its entry guard checks; the ``declared`` pointers'
-    order is assumed, not checked."""
+def checked_facts(var: str, proof: "Proof", declared: frozenset[str] = frozenset()) -> str:
+    """Every data fact the entry checks of ``proof`` test; the ``declared`` pointers' order is assumed, not checked."""
     checked = [
         f"{pointer} is nondecreasing" + (" (declared)" if pointer in declared else "")
         for pointer in sorted(OrderedSet([proof.pointer, *proof.secondary]))
@@ -41,7 +46,12 @@ def segment_hint(var: str, proof: "Proof", declared: frozenset[str] = frozenset(
         f"the {array} entries of each member's {rows} row lie inside the segment"
         for array, rows in sorted(proof.csr_facts)
     ]
-    return SEGMENT_HINT.format(var=var, pointer=proof.pointer, checked=", ".join(checked))
+    return ", ".join(checked)
+
+
+def segment_hint(var: str, proof: "Proof", declared: frozenset[str] = frozenset()) -> str:
+    """:data:`SEGMENT_HINT` for ``proof``."""
+    return SEGMENT_HINT.format(var=var, pointer=proof.pointer, checked=checked_facts(var, proof, declared))
 
 
 def load(text: str) -> tuple[str, str] | None:
@@ -562,11 +572,13 @@ def declared_monotone(loop: LoopRegion, proof: Proof) -> frozenset[str]:
     return frozenset(found)
 
 
-def add_entry_guard(sdfg: SDFG, loop: LoopRegion, proof: Proof, declared: frozenset[str] = frozenset()) -> None:
-    """Prepend, before ``loop``, loops of trapping guards that check the data facts ``proof`` relies on, but the
-    order of the ``declared`` pointers."""
+def add_entry_guard(sdfg: SDFG, loop: LoopRegion, proof: Proof, declared: frozenset[str] = frozenset()) -> str | None:
+    """Prepend, before ``loop``, loops of checks of the data facts ``proof`` relies on, but the order of the
+    ``declared`` pointers. Each check ORs a violation into one flag, bound on the edge into ``loop`` to the returned
+    symbol: zero when every fact holds. ``None`` when nothing is left to check."""
     parent = loop.parent_graph
     count = str(symbolic.simplify(loop_analysis.get_loop_end(loop) + 1))
+    flag, _ = sdfg.add_scalar("__seg_violation", dtypes.int64, transient=True, find_new_name=True)
 
     taken: set[str] = set()
 
@@ -580,10 +592,17 @@ def add_entry_guard(sdfg: SDFG, loop: LoopRegion, proof: Proof, declared: frozen
 
     def guard_state(region: ControlFlowRegion, label: str, condition: str, reads: dict[str, str]) -> SDFGState:
         state = region.add_state(label, is_start_block=region.number_of_nodes() == 0)
-        guard = tutil.add_abort_guard(state, f"check_{label}", condition, set(reads))
+        check = state.add_tasklet(
+            f"check_{label}",
+            {**dict.fromkeys(reads), "__seen": None},
+            {"__flag": None},
+            f"__flag = 1 if (__seen != 0 or ({condition})) else 0",
+        )
         for connector, element in reads.items():
             array = element.split("[", 1)[0]
-            state.add_edge(state.add_read(array), None, guard, connector, Memlet(element))
+            state.add_edge(state.add_read(array), None, check, connector, Memlet(element))
+        state.add_edge(state.add_read(flag), None, check, "__seen", Memlet(f"{flag}[0]"))
+        state.add_edge(check, "__flag", state.add_write(flag), None, Memlet(f"{flag}[0]"))
         return state
 
     def component_loop(label: str) -> tuple[LoopRegion, str]:
@@ -591,7 +610,7 @@ def add_entry_guard(sdfg: SDFG, loop: LoopRegion, proof: Proof, declared: frozen
         region = LoopRegion(f"seg_check_{label}", f"{var} < {count}", var, f"{var} = 0", f"{var} = {var} + 1")
         return region, var
 
-    checks: list[LoopRegion] = []
+    checks: list[ControlFlowRegion | SDFGState] = []
     for pointer in sorted(({proof.pointer} | proof.secondary) - declared):
         region, c = component_loop(f"monotone_{pointer}")
         guard_state(region, "monotone", "__lo > __hi", {"__lo": f"{pointer}[{c}]", "__hi": f"{pointer}[{c} + 1]"})
@@ -639,7 +658,14 @@ def add_entry_guard(sdfg: SDFG, loop: LoopRegion, proof: Proof, declared: frozen
         guard_state(edges, "member", f"__x < {low} or __x >= {high}", {"__x": f"{array}[{e}]"})
         checks.append(region)
 
-    # Chain the checks in front of the loop.
+    if not checks:
+        sdfg.remove_data(flag)
+        return None
+    # The flag starts clear; the checks follow, then the loop.
+    clear = SDFGState(f"seg_check_clear_{loop.label}", sdfg=sdfg)
+    reset = clear.add_tasklet("clear_violation", {}, {"__flag": None}, "__flag = 0")
+    clear.add_edge(reset, "__flag", clear.add_write(flag), None, Memlet(f"{flag}[0]"))
+    checks.insert(0, clear)
     predecessors = list(parent.in_edges(loop))
     # Before the first check joins ``parent``: with two source blocks the start block is ambiguous.
     was_start = parent.start_block is loop
@@ -655,8 +681,10 @@ def add_entry_guard(sdfg: SDFG, loop: LoopRegion, proof: Proof, declared: frozen
         else:
             parent.add_edge(previous, region, InterstateEdge())
         previous = region
-    if previous is not None:
-        parent.add_edge(previous, loop, InterstateEdge())
+    violation = sdfg.find_new_symbol("__seg_violations")
+    sdfg.add_symbol(violation, dtypes.int64)
+    parent.add_edge(previous, loop, InterstateEdge(assignments={violation: flag}))
+    return violation
 
 
 class SegmentConfinedLoops(ppl.Pass):
@@ -681,15 +709,27 @@ class SegmentConfinedLoops(ppl.Pass):
                 continue
             var = region.loop_variable
             declared = declared_monotone(region, proof)
-            add_entry_guard(sdfg, region, proof, declared)
-            before = OrderedSet(
-                id(node) for node, parent in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)
-            )
-            if parallelize_loop(sdfg, region, proven=True, propagate=False):
-                # The map this lift made, and only it; a note an earlier pass left on it stays below the class.
-                for node, parent in sdfg.all_nodes_recursive():
-                    if isinstance(node, nodes.MapEntry) and id(node) not in before and var in node.map.params:
-                        hint = segment_hint(var, proof, declared)
-                        node.specialization_hint = "\n".join(h for h in (hint, node.specialization_hint) if h)
-                lifted += 1
+            violation = add_entry_guard(sdfg, region, proof, declared)
+            hint = segment_hint(var, proof, declared)
+            if violation is None:
+                # Every fact declared: nothing to check, the loop lifts in place
+                before = OrderedSet(
+                    id(node) for node, parent in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)
+                )
+                if parallelize_loop(sdfg, region, proven=True, propagate=False):
+                    # The map this lift made, and only it; a note an earlier pass left on it stays below the class.
+                    for node, parent in sdfg.all_nodes_recursive():
+                        if isinstance(node, nodes.MapEntry) and id(node) not in before and var in node.map.params:
+                            label_arm(node, hint)
+                    lifted += 1
+                continue
+            # A failed check runs the original loop: the parallel arm only where the checks found every fact
+            done: list[bool] = []
+
+            def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, own: SDFG) -> None:
+                done.append(parallelize_loop(own, par_loop, proven=True, propagate=False))
+
+            fallback = SEGMENT_FALLBACK.format(checked=checked_facts(var, proof, declared))
+            specialize_loop_under_condition(region, f"{violation} == 0", parallelize, sdfg, labels=(hint, fallback))
+            lifted += int(any(done))
         return lifted or None

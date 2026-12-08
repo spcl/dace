@@ -845,6 +845,26 @@ def test_an_index_rebuilt_every_round_is_guarded_before_each_scatter(dispatch: b
     assert np.allclose(a, ref)
 
 
+# Reproducer (never remove): ScatterToGuardedMaps aborted on a colliding index by default instead of running the
+# original loop, though the paper's Guarded class selects the parallel or the original loop (camera-ready item 6)
+def test_by_default_a_colliding_index_runs_the_original_loop():
+    sdfg = tsvc_vas.to_sdfg(simplify=True)
+    sdfg.name = "scatter_collision_runs_the_original_loop"
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert any(isinstance(n, ConditionalBlock) for n in sdfg.all_control_flow_blocks()), "no versioned scatter"
+
+    n = 64
+    ip = _make_permutation(n, seed=4)
+    ip[50] = ip[3]
+    a, b = np.zeros(n), np.random.default_rng(4).random(n)
+    sdfg(a=a, b=b, ip=ip, N=n)
+    ref = np.zeros(n)
+    for i in range(n):
+        ref[ip[i]] = b[i]
+    assert np.array_equal(a, ref)
+
+
 @dace.program
 def scatter_columns_through_local_map(src: dace.float64[K, N], base: dace.int64[N], out: dace.float64[K, N]):
     local = base + 1
@@ -939,6 +959,7 @@ def test_a_span_between_loaded_bounds_is_not_a_scatter():
 
 
 if __name__ == "__main__":
+    test_by_default_a_colliding_index_runs_the_original_loop()
     test_detect_finds_single_scatter()
     test_detect_finds_each_distinct_idx_array()
     test_detect_returns_empty_for_elementwise()

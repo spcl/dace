@@ -94,16 +94,16 @@ class ScatterToGuardedMaps(ppl.Pass):
 
     Two collision policies are supported via :attr:`emit_unparallelized_else_branch`:
 
-    - ``False`` (default): the guard's check tasklet calls ``std::abort()``
-      whenever a duplicate is detected; the parallelised Map runs unconditionally
-      afterwards. The contract is "permutation or abort" -- callers committed to
-      that contract get the simpler CFG.
-    - ``True``: the guard emits only the sort + duplicate-count steps (no trap)
+    - ``True`` (default): the guard emits only the sort + duplicate-count steps (no trap)
       and the scatter loop is wrapped in a ``ConditionalBlock`` keyed on the
       duplicate-count symbol. The ``True`` branch keeps a deep copy of the
       original sequential ``LoopRegion``; the ``False`` branch holds the
       ``LoopToMap``-lifted parallel Map. The check tasklet routes at runtime,
       so collisions degrade to sequential execution rather than aborting.
+    - ``False``: the guard's check tasklet calls ``std::abort()``
+      whenever a duplicate is detected; the parallelised Map runs unconditionally
+      afterwards. The contract is "permutation or abort" -- callers committed to
+      that contract get the simpler CFG.
 
     Idempotence: the underlying guard utility refuses to emit a second guard for the
     same ``idx`` array (the ``_scatter_guard_sorted_<name>`` transient acts as the
@@ -116,7 +116,7 @@ class ScatterToGuardedMaps(ppl.Pass):
 
     emit_unparallelized_else_branch = properties.Property(
         dtype=bool,
-        default=False,
+        default=True,
         desc="When True, emit a ``ConditionalBlock`` dispatching at runtime on "
         "the duplicate-count symbol: the True branch runs a sequential clone "
         "of the original scatter loop; the False branch runs the parallel "
@@ -152,7 +152,7 @@ class ScatterToGuardedMaps(ppl.Pass):
 
     def __init__(
         self,
-        emit_unparallelized_else_branch: bool = False,
+        emit_unparallelized_else_branch: bool = True,
         assume_no_conflicts: bool = False,
         check_key_rows: bool = True,
         version_updates: bool = True,
