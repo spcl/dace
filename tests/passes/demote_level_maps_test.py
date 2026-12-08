@@ -227,6 +227,29 @@ def test_a_row_map_reducing_into_its_own_element_stays_the_gpu_kernel():
 
 
 @dace.program
+def row_log_planes(shifted: dace.float64[B, P], total: dace.float64[B], out: dace.float64[B, P]):
+    """cross_entropy_loss's ``log_probs``: per row a ``log`` that only feeds the row's plane."""
+    for i in dace.map[0:B]:
+        t = np.log(total[i])
+        for j in dace.map[0:P]:
+            out[i, j] = shifted[i, j] - t
+
+
+# Reproducer: per-row log demoted the row map to a host loop of plane launches (scifix-patho2)
+def test_a_level_map_with_per_level_work_feeding_its_plane_collapses_for_the_gpu():
+    """Demoted, the per-row ``log`` stays host work beside the plane and the offload launches the plane per row;
+    sunk into the plane, one kernel runs over rows and columns, the columns innermost."""
+    sdfg = canonical(row_log_planes)
+    assert demote_uncoalesced_level_maps(sdfg) == 0
+    tops = [n for s in sdfg.states() for n in s.scope_children()[None] if isinstance(n, dace.nodes.MapEntry)]
+    assert [len(n.map.params) for n in tops] == [2], [n.map for n in tops]
+    rng = np.random.default_rng(4)
+    shifted, total, out = rng.random((5, 7)), rng.random(5) + 1.0, np.zeros((5, 7))
+    sdfg(shifted=shifted, total=total, out=out, B=5, P=7)
+    assert np.allclose(out, shifted - np.log(total)[:, None])
+
+
+@dace.program
 def scale_eight_columns(A: dace.float64[N, 8], C: dace.float64[N, 8]):
     for j in dace.map[0:8]:
         for i in dace.map[0:N]:
@@ -261,3 +284,4 @@ if __name__ == "__main__":
     test_the_offload_runs_a_demoted_level_loop_inside_its_plane_kernel()
     test_a_map_over_the_contiguous_axis_stays_the_gpu_kernel()
     test_a_row_map_reducing_into_its_own_element_stays_the_gpu_kernel()
+    test_a_level_map_with_per_level_work_feeding_its_plane_collapses_for_the_gpu()

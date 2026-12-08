@@ -21,7 +21,9 @@ A GPU wants the opposite order. Offloaded as it is, the level map is the kernel,
 walking whole planes sequentially, uncoalesced (velocity_tendencies at preset M: 18 s against 187 ms on the CPU).
 :func:`demote_uncoalesced_level_maps` demotes a level map whose planes' innermost axis is the more contiguous
 one (:func:`plane_is_more_contiguous`), so the offload launches the plane maps, threads along the contiguous axis,
-once per level.
+once per level. A level map whose body is per-level work feeding one plane over every level is no host loop of
+launches but one coalesced kernel over both: the work sinks into the plane and the two maps collapse
+(:class:`~dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads.ContiguousAxisToThreads`).
 """
 
 from collections.abc import Callable
@@ -30,7 +32,7 @@ from typing import NamedTuple
 from dace import SDFG, cpf_lowering, dtypes, symbolic
 from dace.cpf_lowering import LoopClass
 from dace.sdfg import nodes
-from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic_facts import is_small_extent
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_dim_shuffle import MapDimShuffle
@@ -355,7 +357,22 @@ def demote_uncoalesced_level_maps(sdfg: SDFG) -> int:
     :param sdfg: the SDFG to rewrite.
     :returns: how many maps were demoted.
     """
-    return demote_level_maps(sdfg, plane_is_more_contiguous, GPU_DEMOTED_REASON, relift_planeless=True)
+    return demote_level_maps(
+        sdfg, plane_is_more_contiguous, GPU_DEMOTED_REASON, relift_planeless=True, collapse=collapse_into_plane
+    )
+
+
+def collapse_into_plane(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Sink the per-level work of ``entry``'s map into its one plane and collapse the two into one map, the plane's
+    contiguous axis innermost; whether it did. cross_entropy_loss's ``log_probs[i, :] = shifted[i, :] - log(s[i])``
+    launched one plane kernel per row from the host: the per-row ``log`` kept the level loop out of the plane kernel."""
+    # Avoid import loop
+    from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import ContiguousAxisToThreads
+
+    # A perfect nest stays demoted: the offload moves its level loop into the plane kernel
+    if not any(isinstance(n, nodes.Tasklet) for n in state.scope_children()[entry]):
+        return False
+    return ContiguousAxisToThreads().promote(state, sdfg, entry, MapCollapse(), SymbolResolver())
 
 
 #: Why a map over a small extent runs sequentially on the host, for a CPF reader.
@@ -490,16 +507,21 @@ def rejoin_block_maps(sdfg: SDFG) -> int:
 
 
 def demote_level_maps(
-    sdfg: SDFG, pays: Callable[[str, list[Plane]], bool], reason: str, relift_planeless: bool = False
+    sdfg: SDFG,
+    pays: Callable[[str, list[Plane]], bool],
+    reason: str,
+    relift_planeless: bool = False,
+    collapse: Callable[[SDFG, SDFGState, nodes.MapEntry], bool] | None = None,
 ) -> int:
     """Demote every top-level level map of ``sdfg``'s own states for which ``pays(param, planes)`` holds.
 
     :param relift_planeless: Lift a group the distribution leaves without plane maps back to a map over the levels.
                              On a GPU that group would otherwise run on the host, element by element.
+    :param collapse: Tried on each such map first: a map it collapses with its plane is no longer demoted.
     """
     candidates = []
     for state in sdfg.states():
-        for entry in state.scope_children()[None]:
+        for entry in list(state.scope_children()[None]):
             if not isinstance(entry, nodes.MapEntry):
                 continue
             level = level_planes(sdfg, state, entry)
@@ -509,6 +531,7 @@ def demote_level_maps(
                 and level.planes
                 and pays(param, level.planes)
                 and some_plane_spans_every_level(sdfg, param, level.planes)
+                and not (collapse is not None and collapse(sdfg, state, entry))
             ):
                 nested = [n for n in state.scope_children()[entry] if isinstance(n, nodes.NestedSDFG)]
                 labels = {plane.map.label for _, _, plane in level.planes}
