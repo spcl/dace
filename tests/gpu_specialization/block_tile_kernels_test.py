@@ -142,6 +142,23 @@ def csr_rows(
         y[i] = s
 
 
+@dace.program
+def csr_times_csr(
+    a_ptr: dace.int64[M + 1],
+    a_col: dace.int64[NNZ],
+    a_val: dace.float64[NNZ],
+    b_ptr: dace.int64[K + 1],
+    b_col: dace.int64[NB],
+    b_val: dace.float64[NB],
+    C: dace.float64[M, N],
+):
+    for i in range(M):
+        for p in range(a_ptr[i], a_ptr[i + 1]):
+            j = a_col[p]
+            for q in range(b_ptr[j], b_ptr[j + 1]):
+                C[i, b_col[q]] += a_val[p] * b_val[q]
+
+
 def row_through_kernel_scratch() -> dace.SDFG:
     """``B[k, :] = 2 * A[k, :]`` per kernel thread, through a scratch row the kernel allocates per thread."""
     sdfg = dace.SDFG("row_through_kernel_scratch")
@@ -292,17 +309,16 @@ def test_a_top_level_batched_gemm_is_one_vendor_batched_call():
     assert library_nodes(sdfg)["BatchedMatMul"].implementation in ("cuBLAS", "hipBLAS")
 
 
-def test_a_dot_over_a_gathered_row_fuses_into_one_warp_reduction_at_warp_width():
+def test_a_dot_over_a_gathered_row_fuses_into_one_warp_reduction():
     """spmv's ``vals @ x[cols]``: the gather has a per-row extent no kernel may allocate, so the dot expands and
     fuses with it, and the row loop is the kernel; the row's range is read from memory, so a warp runs it."""
-    with dace.config.set_temporary("optimizer", "canonicalization", "gpu_loaded_bound_lanes", value=32):
-        sdfg = canonical_gpu(spmv)
+    sdfg = canonical_gpu(spmv)
     assert len(maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_Device)) == 1
     lanes = maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
     assert len(lanes) == 1 and lanes[0].map.range.size() == [32]
     assert not library_nodes(sdfg)
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
-    assert "dace::warpReduce" in code and "gpucub::BlockReduce" not in code
+    assert "gpucub::BlockReduce<double, 32>" in code and "dace::warpReduce" not in code
     # Lanes start at ``__tid``; a ``stop - start - __tid`` bound underflows with unsigned row pointers.
     assert "- __tid" not in code
 
@@ -569,20 +585,24 @@ def test_the_block_lowerings_compute_what_numpy_does(m, n, k, nb):
 
 
 # Reproducer: a CSR row (range read from row_ptr) took a 256-lane block, most lanes idle (GH200 spmv 4x slower than CPU)
-@pytest.mark.parametrize("lanes, fold", [(32, "dace::warpReduce"), (128, "gpucub::BlockReduce<double, 128>")])
-def test_a_row_whose_range_is_read_from_memory_takes_the_configured_lanes(lanes, fold):
-    with dace.config.set_temporary("optimizer", "canonicalization", "gpu_loaded_bound_lanes", value=lanes):
-        sdfg = canonical_gpu(csr_rows)
+def test_a_row_whose_range_is_read_from_memory_takes_one_warp():
+    sdfg = canonical_gpu(csr_rows)
     assert len(maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_Device)) == 1
     tiles = maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
-    assert len(tiles) == 1 and tiles[0].map.range.size() == [lanes]
+    assert len(tiles) == 1 and tiles[0].map.range.size() == [32]
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
-    assert fold in code and "BlockReduce<double, 256>" not in code
+    assert "gpucub::BlockReduce<double, 32>" in code and "dace::warpReduce" not in code
+
+
+# Reproducer: Gustavson spmm (a row of B per lane, scattered into C) lost 1.59x on GH200 at 128 lanes
+def test_a_row_that_scatters_into_global_memory_keeps_the_full_block():
+    sdfg = canonical_gpu(csr_times_csr)
+    tiles = maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
+    assert tiles and all(tile.map.range.size() == [256] for tile in tiles)
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("lanes", [32, 128])
-def test_a_row_whose_range_is_read_from_memory_matches_numpy(lanes):
+def test_a_row_whose_range_is_read_from_memory_matches_numpy():
     """Empty rows, rows shorter than a warp and rows several warps long."""
     import cupy as cp
     import scipy.sparse
@@ -596,9 +616,7 @@ def test_a_row_whose_range_is_read_from_memory_matches_numpy(lanes):
     val, x = rng.random(col.size), rng.random(n)
     mat = scipy.sparse.csr_matrix((val, col, indptr), shape=(m, n))
     y = cp.zeros(m)
-    with dace.config.set_temporary("optimizer", "canonicalization", "gpu_loaded_bound_lanes", value=lanes):
-        sdfg = canonical_gpu(csr_rows)
-    sdfg(
+    canonical_gpu(csr_rows)(
         row_ptr=cp.asarray(indptr),
         col=cp.asarray(col),
         val=cp.asarray(val),
@@ -738,7 +756,7 @@ if __name__ == "__main__":
     test_a_library_node_inside_a_kernel_takes_its_block_collective(gathered_gemm, "Gemm", "CUDA (block strided)")
     test_a_top_level_batched_gemm_is_one_vendor_batched_call()
     test_a_tasklet_writing_a_plane_a_kernel_before_it_wrote_reads_nothing_it_updates()
-    test_a_dot_over_a_gathered_row_fuses_into_one_warp_reduction_at_warp_width()
+    test_a_dot_over_a_gathered_row_fuses_into_one_warp_reduction()
     test_an_in_place_update_outside_the_inner_map_runs_on_lane_zero_between_barriers()
     test_a_body_that_accumulates_outside_the_inner_map_keeps_one_thread_per_iteration()
     test_a_maximum_folded_outside_the_inner_maps_still_tiles_the_kernel()
@@ -750,10 +768,9 @@ if __name__ == "__main__":
     test_a_per_thread_buffer_only_the_inner_map_writes_is_strided_across_the_lanes()
     for sizes in SIZES:
         test_the_block_lowerings_compute_what_numpy_does(*sizes)
-    test_a_row_whose_range_is_read_from_memory_takes_the_configured_lanes(32, "dace::warpReduce")
-    test_a_row_whose_range_is_read_from_memory_takes_the_configured_lanes(128, "gpucub::BlockReduce<double, 128>")
-    test_a_row_whose_range_is_read_from_memory_matches_numpy(32)
-    test_a_row_whose_range_is_read_from_memory_matches_numpy(128)
+    test_a_row_whose_range_is_read_from_memory_takes_one_warp()
+    test_a_row_that_scatters_into_global_memory_keeps_the_full_block()
+    test_a_row_whose_range_is_read_from_memory_matches_numpy()
     test_a_lane_strided_map_in_a_loop_waits_for_every_lane_before_its_next_trip()
     test_a_reduction_inside_a_loop_of_the_kernel_is_each_threads_own()
     test_a_staged_row_the_next_map_reads_whole_is_the_blocks_not_a_lanes()

@@ -11,13 +11,12 @@ import pytest
 
 import dace
 from dace import cpf_lowering
-from dace.codegen import cpf, cpf_summary
+from dace.codegen import common, cpf, cpf_summary
 from dace.codegen.cpf import render
 from dace.cpf_lowering import LoopClass, Reason
 from dace.transformation.passes.analysis import smt_dependence
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.gpu_specialization import block_tile_kernels
 from tests.codegen.cpf.conftest import render_gpu
 
 N = dace.symbol("N")
@@ -117,8 +116,8 @@ def test_a_block_per_row_kernel_has_one_line_per_kernel_and_per_thread_block():
 def test_a_lane_strided_reduction_says_reduction_and_carries_no_host_pragma():
     """Finding 3: the lane-strided row loop said ``independent`` and ``not parallelized`` over a host ``omp simd``."""
     device = render_gpu(spmv, "cpf_review2_spmv_lanes", "cuda").device_code
-    # A row bounded by rowptr takes the loaded-bound block width (gpu_loaded_bound_lanes), not 256
-    (lane,) = comment_above(device, f"k += {block_tile_kernels.loaded_bound_lanes()}")
+    # A CSR row folded into one element takes one warp (BlockTileKernels), not the loaded-bound width
+    (lane,) = comment_above(device, f"k += {common.gpu_warp_size()}")
     assert lane.startswith("// parallel -- reduction: + into s"), lane
     assert "lane-strided" in lane and "block reduction" in lane and "not parallelized" not in lane, lane
     assert "#pragma omp" not in device, "a device compiler ignores a host OpenMP pragma"

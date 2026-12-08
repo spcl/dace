@@ -179,7 +179,8 @@ def loaded_symbols(sdfg: SDFG) -> set[str]:
 
 
 def loaded_bound_lanes() -> int:
-    """The lanes of a block whose inner map's range is read from memory (``gpu_loaded_bound_lanes``), a warp at least."""
+    """The lanes of a block whose collapsed inner map's range is read from memory (``gpu_loaded_bound_lanes``), a warp
+    at least."""
     return max(Config.get("optimizer", "canonicalization", "gpu_loaded_bound_lanes"), gpu_warp_size())
 
 
@@ -192,6 +193,31 @@ def bounded_by_memory(state: SDFGState, inner: nodes.MapEntry) -> bool:
     sdfg = state.sdfg
     loaded = loaded_symbols(sdfg) | (loaded_symbols(sdfg.parent_sdfg) if sdfg.parent_sdfg is not None else set())
     return bool({str(s) for s in inner.map.range.free_symbols} & (loaded | set(inner.in_connectors)))
+
+
+def row_outputs(state: SDFGState, inner: nodes.MapEntry) -> list[tuple[Memlet, data.Data]]:
+    """Each output memlet of ``inner`` and the container it lands in."""
+    sdfg = state.sdfg
+    return [
+        (edge.data, sdfg.arrays[edge.data.data])
+        for edge in state.out_edges(state.exit_node(inner))
+        if not edge.data.is_empty() and isinstance(state.memlet_path(edge)[-1].dst, nodes.AccessNode)
+    ]
+
+
+def folds_rows(state: SDFGState, strided: list[tuple[SDFGState, nodes.MapEntry]]) -> bool:
+    """Whether the strided maps are rows read from memory (:func:`bounded_by_memory`), one of them folding the row
+    into one element (a CSR row's dot product), none accumulating into global memory: a row that scatters (Gustavson
+    spmm walks a row of B per lane, adding into C) has enough work per lane to keep the full block."""
+    outputs = [(memlet, desc) for owner, inner in strided for memlet, desc in row_outputs(owner, inner)]
+    return (
+        bool(strided)
+        and all(bounded_by_memory(owner, inner) for owner, inner in strided)
+        and not any(
+            memlet.wcr is not None and desc.storage == dtypes.StorageType.GPU_Global for memlet, desc in outputs
+        )
+        and any(memlet.wcr is not None and memlet.subset.num_elements() == 1 for memlet, desc in outputs)
+    )
 
 
 def coalesced_by_the_kernel(state: SDFGState, kernel: nodes.MapEntry, inner: nodes.MapEntry) -> bool:
@@ -644,7 +670,9 @@ class BlockTileKernels(ppl.Pass):
                 continue
             single, waiting, blocks = lanes
             # The lane counterpart of OpenMP collapse(n): lanes stride the flattened space of a collapsed map.
-            strided = [(owner, flatten_collapsed_map(owner, inner)) for owner, inner in strided]
+            collapsed = [(owner, flatten_collapsed_map(owner, inner)) for owner, inner in strided]
+            flattened = any(after[1] is not before[1] for after, before in zip(collapsed, strided))
+            strided = collapsed
             private = lane_private_containers(state, kernel)
             shared = {
                 entry: {
@@ -655,16 +683,21 @@ class BlockTileKernels(ppl.Pass):
                 for owner, entry in strided
             }
             # A range read from memory is a sparse row, tens of iterations long: a full block would idle most of its
-            # lanes (Bell and Garland's CSR-vector kernel), so such rows get a narrower one.
-            ragged = bool(strided) and all(bounded_by_memory(owner, inner) for owner, inner in strided)
-            lanes = loaded_bound_lanes() if ragged else BLOCK_COLLECTIVE_THREADS
+            # lanes, so a row folded into one element takes a warp (Bell and Garland's CSR-vector kernel) and a
+            # collapsed ragged map, several axes long, gpu_loaded_bound_lanes.
+            width = BLOCK_COLLECTIVE_THREADS
+            if flattened and all(bounded_by_memory(owner, inner) for owner, inner in strided):
+                width = loaded_bound_lanes()
+            elif folds_rows(state, strided):
+                width = gpu_warp_size()
             # WarpTiling strides the non-serial maps; the serial pinning re-applies to each lane's loop.
             for owner, inner in strided:
                 inner.map.schedule = dtypes.ScheduleType.Default
-                inner.specialization_hint = lane_strided_hint(owner, inner, lane_strided(lanes))
+                inner.specialization_hint = lane_strided_hint(owner, inner, lane_strided(width))
             WarpTiling.apply_to(
                 state.sdfg,
-                options={"warp_size": lanes, "replicate_maps": False},
+                # The block collective at any width: a CPF unit has no dace:: runtime to call warpReduce from.
+                options={"warp_size": width, "replicate_maps": False, "block_collective": True},
                 verify=False,
                 mapentry=kernel,
             )
