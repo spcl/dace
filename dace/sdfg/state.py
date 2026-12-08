@@ -1586,6 +1586,10 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         """
         if node not in self.nodes():
             return
+        if self.sdfg is None:  # A detached state (a deepcopy) has no descriptors to tell a token by
+            super().remove_node(node)
+            self._clear_scopedict_cache()
+            return
         adjacent_tokens = {}
         if isinstance(node, nd.CodeNode):
             for edge in list(self.in_edges(node)) + list(self.out_edges(node)):
@@ -1595,7 +1599,14 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         for token in adjacent_tokens:
             self.remove_node(token)
         super().remove_node(node)
-        if isinstance(node, nd.AccessNode) and isinstance(self.sdfg.arrays.get(node.data), dt.NonMaterial):
+        # Copies of a state share token names: the descriptor goes with the token's last access
+        if (
+            isinstance(node, nd.AccessNode)
+            and isinstance(self.sdfg.arrays.get(node.data), dt.NonMaterial)
+            and not any(
+                isinstance(n, nd.AccessNode) and n.data == node.data for st in self.sdfg.states() for n in st.nodes()
+            )
+        ):
             self.sdfg.remove_data(node.data)
         self._clear_scopedict_cache()
 

@@ -244,6 +244,29 @@ def test_token_pair_splice_and_malformed_token_refusal():
     assert_snapshot(malformed_state, malformed_snapshot)
 
 
+# Reproducer (never remove): removing a token in one copy of a state dropped the descriptor the other copy still reads
+def test_a_token_shared_by_two_states_keeps_its_descriptor_until_its_last_access_goes():
+    state, _, node, _ = chain_state("shared_token_removal")
+    token = next(iter(state.data_nodes()))
+    copy = state.sdfg.add_state_after(state, "copy")
+    copy.add_access(token.data)
+    state.remove_node(node)
+    assert token.data in state.sdfg.arrays
+    copy.remove_node(next(iter(copy.data_nodes())))
+    assert token.data not in state.sdfg.arrays
+
+
+# Reproducer (never remove): a deepcopied state has no SDFG, and removing a node from it raised on ``None.arrays``
+def test_a_node_leaves_a_detached_state_copy():
+    import copy
+
+    state, _, node, _ = chain_state("detached_removal")
+    detached = copy.deepcopy(state)
+    assert detached.sdfg is None
+    detached.remove_node(next(n for n in detached.nodes() if n.label == node.label))
+    assert len(detached.nodes()) == len(state.nodes()) - 1
+
+
 if __name__ == "__main__":
     test_splice_preserves_chain()
     test_destructive_removal_discards_dependencies_and_cleans_tokens()
@@ -255,3 +278,5 @@ if __name__ == "__main__":
     test_splice_rejects_real_data_atomically()
     test_splice_rejects_missing_self_loop_and_scope_nodes()
     test_token_pair_splice_and_malformed_token_refusal()
+    test_a_token_shared_by_two_states_keeps_its_descriptor_until_its_last_access_goes()
+    test_a_node_leaves_a_detached_state_copy()
