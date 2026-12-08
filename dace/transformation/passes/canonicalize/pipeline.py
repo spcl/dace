@@ -54,7 +54,6 @@ from dace.transformation.passes.canonicalize.eliminate_copy_back import Eliminat
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.canonicalize.equality_guarded_axis import EqualityGuardedAxisToIndex
-from dace.transformation.passes.canonicalize.expand_constant_tables import ExpandConstantTables
 from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
 from dace.transformation.passes.canonicalize.fill_through_copies import FillThroughCopies
@@ -132,6 +131,7 @@ from dace.transformation.passes.canonicalize.zero_tail_loop_bound import ZeroTai
 from dace.transformation.passes.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
 from dace.transformation.passes.constant_propagation import ConstantPropagation
+from dace.transformation.passes.constant_tables import ConstantTables, read_constant_tables
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 from dace.transformation.passes.dead_fill_elimination import DeadFillElimination
 from dace.transformation.passes.dead_row_elimination import DeadRowElimination
@@ -140,14 +140,12 @@ from dace.transformation.passes.demote_non_structural_symbols import DemoteNonSt
 from dace.transformation.passes.detach_disjoint_reads import DetachDisjointReads
 from dace.transformation.passes.empty_loop_elimination import EmptyLoopElimination
 from dace.transformation.passes.equalize_symbol_dtypes import EqualizeSymbolDtypes, equalize
-from dace.transformation.passes.fold_constant_tables import FoldConstantTables, read_constant_tables
 from dace.transformation.passes.fuse_maps import FuseMaps
 from dace.transformation.passes.fusion_inline import FuseStates, InlineControlFlowRegions
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from dace.transformation.passes.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from dace.transformation.passes.loop_invariant_code_motion import LoopInvariantCodeMotion
-from dace.transformation.passes.loop_stride_permutation import LoopStridePermutation
 from dace.transformation.passes.loop_to_reduce import (
     AccumulatorCopyChainToWCR,
     LoopToReduce,
@@ -674,7 +672,7 @@ def ingest(target: str) -> Stages:
         (INGEST, SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS)),
         # A table filled once with literals (CloudSC's ``iphase``) is a constant host code and every kernel read alike,
         # before a fusion moves its fill into a loop
-        (INGEST, FoldConstantTables()),
+        (INGEST, ConstantTables(expand=False)),
         # A scalar constant (a Fortran ``parameter``) reads as its literal, so folding and the index tests see the value
         (INGEST, InlineScalarConstants()),
         # A while loop that counts gets its counter here, so every later pass sees a counted loop.
@@ -727,7 +725,7 @@ def normalize_statements(
         s += [(label, ShortLoopUnroll(unroll_limit))]
     # A constant lookup table reads as its values: an affine one as its line, any other one by unrolling the few-trip
     # loop reading it at its iterator (lulesh's face corners), so no index is read from data that is not data
-    s += [(label, ExpandConstantTables())]
+    s += [(label, ConstantTables())]
     # Whether or not short loops unrolled: the statement round's induction-variable substitution closes a counter
     # bumped several times per iteration (``k = k + 1`` before each unrolled copy) only once it is in SSA form.
     s += [(label, UniqueLoopIterators()), (label, SymbolSSA())]
@@ -759,7 +757,7 @@ def normalize_statements(
     if perfect_loop_nesting:
         s += [(label, PerfectLoopNesting(target=target))]
     s += [(label, UniqueLoopIterators()), (label, PatternApplyOnceEverywhere([TrivialLoopElimination()]))]
-    s += [(label, LoopStridePermutation())]
+    s += [(label, MinimizeStridePermutation())]
     if normalize_loop_and_map_origin:
         s += [(label, NormalizeLoopAndMapOrigin())]
     # The special cleanup after normalization.

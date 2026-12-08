@@ -1955,7 +1955,7 @@ def test_fuse_body_states_refuses_carry_through_state_boundary():
 @dace.program
 def nested_scan_parallel_inner(aa: dace.float64[N, N], bb: dace.float64[N, N]):
     # j carries the recurrence (outer), i is the data-parallel inner axis -- the
-    # shape LoopStridePermutation produces by moving the unit-stride axis inner.
+    # shape MinimizeStridePermutation produces by moving the unit-stride axis inner.
     for j in range(1, N):
         for i in range(N):
             aa[j, i] = aa[j - 1, i] + bb[j, i]

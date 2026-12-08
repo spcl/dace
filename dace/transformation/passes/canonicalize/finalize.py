@@ -55,6 +55,7 @@ from dace.transformation.passes.canonicalize.split_map_local_transients import S
 from dace.transformation.passes.canonicalize.transpose_into_blas_flag import transposes_as_blas_flags
 from dace.transformation.passes.choose_state_scan_chunks import ChooseStateScanChunks
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
+from dace.transformation.passes.constant_tables import read_constant_table_guards
 from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import GPU_BLOCK, ChunkStreamCompaction
 from dace.transformation.passes.cpu_specialization.demote_level_maps import (
     demote_strided_level_maps,
@@ -73,7 +74,6 @@ from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reduc
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
-from dace.transformation.passes.fold_constant_tables import read_constant_table_guards
 from dace.transformation.passes.fuse_maps import FuseMaps
 from dace.transformation.passes.fusion_inline import FuseStates
 from dace.transformation.passes.gpu_block_size_selection import select_gpu_device_block_size

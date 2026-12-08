@@ -4,7 +4,7 @@
 CloudSC's melting step loops over the species ``jm`` and, for those whose phase table ``iphase`` says ice, moves mass
 from ``zqxfg[jm]`` to ``zqxfg[imelt[jm]]``. The second index is a symbol the iteration binds from the table, so it
 varies per iteration and the loop was refused. ``iphase`` and ``imelt`` are literal-filled tables, SDFG constants after
-``FoldConstantTables``: every value is known, so the two writes can be compared exactly, and no iteration's melt target
+``ConstantTables``: every value is known, so the two writes can be compared exactly, and no iteration's melt target
 is an ice species.
 """
 
@@ -12,7 +12,7 @@ import numpy as np
 
 import dace
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.fold_constant_tables import FoldConstantTables
+from dace.transformation.passes.constant_tables import ConstantTables
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 L = dace.symbol("L")
@@ -112,7 +112,7 @@ def melt_two_ice_species_into_one_liquid_inside_the_column_map(q: dace.float64[5
 
 def folded_and_parallelized(program: dace.program = melt_ice_into_liquid) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
-    assert FoldConstantTables().apply_pass(sdfg, {}) == {"iphase", "imelt"}
+    assert ConstantTables(expand=False).apply_pass(sdfg, {}) == {"iphase", "imelt"}
     ParallelizeLoops().apply_pass(sdfg, {})
     return sdfg
 

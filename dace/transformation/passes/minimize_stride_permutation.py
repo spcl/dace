@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Permute perfectly-nested map dimensions to minimize array access strides.
+"""Permute perfectly-nested map dimensions and loops to minimize array access strides.
 
 This pass rewrites perfect map nests (a level may carry several parameters) so that the innermost map parameter
 indexes the contiguous (smallest-stride) array axis with a unit coefficient.
@@ -27,24 +27,47 @@ adjacent :class:`~dace.transformation.dataflow.map_interchange.MapInterchange`
 applications (an adjacent-transposition bubble sort). An interchange that is
 not legal at its turn is skipped rather than raising, so the pass degrades
 gracefully on nests it cannot fully reorder.
+
+Perfect loop nests (``LoopRegion`` chains, slotted before every ``LoopTo*`` lifting pass: once a recurrence is lifted to
+a ``Scan`` libnode no loop is left to interchange) move a unit-stride DOALL loop innermost. TSVC ``s231``::
+
+    for i in 0:N:            # i indexes the UNIT-STRIDE column of aa[j, i]
+        for j in 1:N:        # j carries the recurrence aa[j, i] = aa[j-1, i] + ...
+            aa[j, i] = aa[j - 1, i] + bb[j, i]
+
+With ``i`` outermost the parallel axis is the strided one. The interchange to ``for j: for i:`` makes the unit-stride
+``i`` a contiguous map and leaves ``j`` a plain loop. Soundness takes no dependence analysis of its own: a loop that
+carries no dependence at its own level may be swapped with the loop directly inside it, because every dependence is
+then carried outside the pair or ``=`` at that level, and neither turns a lexicographically positive direction vector
+negative. The judgement is taken on the loop at its ORIGINAL position (the ``LoopToMap`` oracle,
+``loop_parallelizes``): "DOALL once innermost" does not imply the swap was legal (``a[j, i] = a[j + 1, i - 1]`` with
+``i`` outermost is parallel innermost, and the swap reverses its dependence). The bubble also reverts when the moved
+loop is not DOALL once innermost, or when it costs a parallel level. The interchange swaps the loop control of the two
+regions (``loop_variable``, ``init_statement``, ``loop_condition``, ``update_statement``, ``inverted``): the body
+names the variables, so no node moves. A trapezoid pair (an inner start affine in the outer variable, TSVC ``s1232``)
+is rebuilt with a ``min`` bound. A nest is a chain of loops whose body is exactly the next loop.
 """
 
 import functools
+import re
 from collections.abc import Iterator
 
 import sympy
 
 from dace import SDFG, dtypes, properties, symbolic
 from dace import data as dt
+from dace.optionals import required
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.propagation import propagate_memlets_sdfg
-from dace.sdfg.state import SDFGState
-from dace.symbolic import pystr_to_symbolic
+from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
+from dace.symbolic import pystr_to_symbolic, symstr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_interchange import MapInterchange
+from dace.transformation.passes.analysis import loop_analysis
 
 #: Sentinel score for a parameter that never indexes any axis with a unit
 #: coefficient (it has no contiguous "home" and is sorted outermost).
@@ -244,14 +267,202 @@ def interchangeable_levels(outer: nodes.MapEntry, inner: nodes.MapEntry) -> bool
     return len(schedules) == 1 or not schedules & set(dtypes.GPU_SCHEDULES)
 
 
+def loop_meta(loop: LoopRegion) -> tuple:
+    """The loop control of ``loop``: variable, init, condition, update, inverted."""
+    return (loop.loop_variable, loop.init_statement, loop.loop_condition, loop.update_statement, loop.inverted)
+
+
+def set_loop_meta(loop: LoopRegion, meta: tuple) -> None:
+    """Restore what :func:`loop_meta` read."""
+    loop.loop_variable, loop.init_statement, loop.loop_condition, loop.update_statement, loop.inverted = meta
+
+
+def loop_tokens(text: str) -> set[str]:
+    """Identifiers appearing in ``text``."""
+    return set(re.findall(r"\b[A-Za-z_]\w*\b", text))
+
+
+def loop_control_tokens(loop: LoopRegion) -> set[str]:
+    """Identifiers appearing anywhere in ``loop``'s control."""
+    tokens: set[str] = set()
+    for block in (loop.init_statement, loop.loop_condition, loop.update_statement):
+        if block is not None:
+            tokens |= loop_tokens(block.as_string)
+    return tokens
+
+
+def bounds_independent(outer: LoopRegion, inner: LoopRegion) -> bool:
+    """Whether neither loop's bounds name the other's variable (a rectangular iteration space)."""
+    return inner.loop_variable not in loop_control_tokens(outer) and outer.loop_variable not in loop_control_tokens(
+        inner
+    )
+
+
+def perfect_loop_nests(sdfg: SDFG) -> list[list[LoopRegion]]:
+    """The maximal chains ``[L0, .., Ln-1]`` (outer to inner, ``n >= 2``) of plain forward loops whose body is exactly
+    the next loop. Only chain tops seed a chain, so each nest is returned once."""
+    inners: set[int] = set()
+    for region in sdfg.all_control_flow_regions():
+        if isinstance(region, LoopRegion):
+            blocks = list(region.nodes())
+            if len(blocks) == 1 and isinstance(blocks[0], LoopRegion):
+                inners.add(id(blocks[0]))
+
+    chains: list[list[LoopRegion]] = []
+    for region in sdfg.all_control_flow_regions():
+        if not isinstance(region, LoopRegion) or id(region) in inners:
+            continue
+        chain = [region]
+        blocks = list(region.nodes())
+        while len(blocks) == 1 and isinstance(blocks[0], LoopRegion):
+            chain.append(blocks[0])
+            blocks = list(blocks[0].nodes())
+        if len(chain) >= 2 and all(loop.loop_variable and not loop.inverted for loop in chain):
+            chains.append(chain)
+    return chains
+
+
+def swap_loop_trapezoid(outer: LoopRegion, inner: LoopRegion) -> bool:
+    """Interchange a trapezoidal pair by rebuilding both loops' bounds.
+
+    For an inner loop STARTING at an affine function of the outer variable (TSVC ``s1232``),
+    ``{j0 <= j <= j1, c*j + d <= i <= i1}`` with ``c > 0`` is exactly
+    ``{c*j0 + d <= i <= i1, j0 <= j <= min(j1, (i - d) // c)}``. Anything else is refused.
+
+    :return: Whether the pair was interchanged.
+    """
+    ovar, ivar = outer.loop_variable, inner.loop_variable
+    if ivar in loop_control_tokens(outer):
+        return False
+    for block in (inner.loop_condition, inner.update_statement):
+        if block is not None and ovar in loop_tokens(block.as_string):
+            return False
+    if loop_analysis.get_loop_stride(outer) != 1 or loop_analysis.get_loop_stride(inner) != 1:
+        return False
+
+    j0 = loop_analysis.get_init_assignment(outer)
+    j1 = loop_analysis.get_loop_end(outer)
+    i0 = loop_analysis.get_init_assignment(inner)
+    i1 = loop_analysis.get_loop_end(inner)
+    if any(b is None for b in (j0, j1, i0, i1)):
+        return False
+
+    osym = pystr_to_symbolic(ovar)
+    c = as_expr(i0).coeff(as_expr(osym), 1)
+    d = symbolic.simplify(i0 - required(c) * osym)
+    if osym in as_basic(d).free_symbols:
+        return False
+    # Integrality and signs of the bounds' symbols are facts of the SDFG, not of the expressions
+    facts = SymbolResolver().facts_at(outer.parent_graph)
+    positive = symbolic.ask(symbolic.predicate_relation(symbolic.Predicate.POSITIVE, required(c)), facts)
+    if not symbolic.provably_integer(required(c), facts) or positive is not symbolic.Truth.TRUE:
+        return False
+    # ``int_floor`` is a floor division: a negative numerator would round the wrong way, so the
+    # rewrite is only taken where the new outer loop starts at or above ``d``.
+    if not symbolic.provably_nonnegative(required(c) * j0, facts):
+        return False
+
+    floor_expr = symstr(symbolic.int_floor(pystr_to_symbolic(ivar) - d, c))
+    outer.loop_variable, inner.loop_variable = ivar, ovar
+    outer.init_statement = CodeBlock(ivar + " = " + symstr(required(c) * j0 + d))
+    outer.loop_condition = CodeBlock(ivar + " <= " + symstr(i1))
+    outer.update_statement = CodeBlock(ivar + " = " + ivar + " + 1")
+    inner.init_statement = CodeBlock(ovar + " = " + symstr(j0))
+    inner.loop_condition = CodeBlock(ovar + " <= min(" + symstr(j1) + ", " + floor_expr + ")")
+    inner.update_statement = CodeBlock(ovar + " = " + ovar + " + 1")
+    return True
+
+
+def swap_loop_control(a: LoopRegion, b: LoopRegion) -> None:
+    """Swap the loop control of two regions: the interchange, as the body names the variables."""
+    meta_a, meta_b = loop_meta(a), loop_meta(b)
+    set_loop_meta(a, meta_b)
+    set_loop_meta(b, meta_a)
+
+
+def loop_is_doall(loop: LoopRegion) -> bool:
+    """Whether ``loop`` is one ``LoopToMap`` would parallelize: the same oracle as the parallelize stage."""
+    # Avoid import loop
+    from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
+
+    try:
+        return loop_parallelizes(loop)
+    except Exception:  # noqa: BLE001 -- the oracle refuses exotic shapes: not provably DOALL
+        return False
+
+
+def unit_stride_loop_vars(sdfg: SDFG, innermost: LoopRegion, loop_vars: set[str]) -> set[str]:
+    """The ``loop_vars`` that index a stride-1 array axis with a unit coefficient in the innermost loop's body."""
+    edges = [edge for state in innermost.states() for edge in state.edges()]
+    scores = score_indexed_strides(edges, sdfg, loop_vars)
+    unit = set()
+    for name, score in scores.items():
+        min_home_stride = score[0]
+        if min_home_stride is NO_HOME_SCORE:
+            continue
+        try:
+            if stride_difference_sign(min_home_stride, 1) == 0:
+                unit.add(name)
+        except UndecidableStride:
+            continue
+    return unit
+
+
+def bubble_loop_to_inner(chain: list[LoopRegion], pos: int) -> bool:
+    """Bubble ``chain[pos]``'s loop variable to the innermost slot by adjacent control swaps, and revert the whole
+    bubble on failure. Each swap keeps a rectangular iteration space or rebuilds a trapezoid. Legality comes from the
+    moved loop being DOALL at its ORIGINAL level; the DOALL re-check after the move is the benefit guard."""
+    if not loop_is_doall(chain[pos]):
+        return False
+    doall_before = sum(1 for loop in chain if loop_is_doall(loop))
+    snapshot = [loop_meta(loop) for loop in chain]
+
+    def revert() -> None:
+        # Restore rather than re-swap: a trapezoid rewrite is not its own inverse.
+        for loop, meta in zip(chain, snapshot):
+            set_loop_meta(loop, meta)
+
+    for k in range(pos, len(chain) - 1):
+        if bounds_independent(chain[k], chain[k + 1]):
+            swap_loop_control(chain[k], chain[k + 1])
+        elif not swap_loop_trapezoid(chain[k], chain[k + 1]):
+            revert()
+            return False
+    # The unit-stride loop carries a dependence once innermost (or the body is multi-statement before fission)
+    if not loop_is_doall(chain[-1]):
+        revert()
+        return False
+    # A LEGAL interchange can still cost a parallel level: the trapezoid rewrite leaves the new outer loop a
+    # ``min``/``int_floor`` bound that ``LoopToMap`` will not take, trading two maps for one map and a loop.
+    if sum(1 for loop in chain if loop_is_doall(loop)) < doall_before:
+        revert()
+        return False
+    return True
+
+
+def interchange_loop_nest(sdfg: SDFG, chain: list[LoopRegion]) -> int:
+    """Bubble the unit-stride DOALL loop of ``chain`` nearest the inner slot to the innermost one.
+    :return: 1 if an interchange was committed, else 0."""
+    loop_vars = [loop.loop_variable for loop in chain]
+    unit_vars = unit_stride_loop_vars(sdfg, chain[-1], set(loop_vars))
+    # Interchange only helps by moving an OUTER unit-stride axis inward
+    if not unit_vars or loop_vars[-1] in unit_vars:
+        return 0
+    for pos in range(len(chain) - 2, -1, -1):
+        if loop_vars[pos] in unit_vars and bubble_loop_to_inner(chain, pos):
+            return 1
+    return 0
+
+
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class MinimizeStridePermutation(ppl.Pass):
-    """Reorder perfect map nests so the innermost parameter has minimal stride.
+    """Reorder perfect map nests so the innermost parameter has minimal stride, and perfect loop nests so a unit-stride
+    DOALL loop is innermost.
 
-    See the module docstring for the full design and the deterministic
-    ordering key. The pass only emits adjacent ``MapInterchange`` applications
-    and therefore preserves the SDFG's numerical result.
+    See the module docstring for the full design and the deterministic ordering key. The pass only emits adjacent
+    ``MapInterchange`` applications and loop interchanges that are legal, and therefore preserves the SDFG's
+    numerical result.
     """
 
     CATEGORY: str = "Optimization Preparation"
@@ -259,28 +470,28 @@ class MinimizeStridePermutation(ppl.Pass):
     _expanded: bool = False
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Scopes | ppl.Modifies.Memlets
+        return ppl.Modifies.Scopes | ppl.Modifies.Memlets | ppl.Modifies.CFG
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return bool(modified & (ppl.Modifies.Scopes | ppl.Modifies.Memlets | ppl.Modifies.Nodes))
 
-    def apply_pass(self, sdfg: SDFG, _: dict[str, object]) -> dict[int, int] | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, object]) -> int | None:
         """Apply the pass to ``sdfg``.
 
         :param sdfg: The SDFG to canonicalize.
-        :returns: A mapping ``{state id: number of interchanges applied}`` for
-                 states that changed, or ``None`` if nothing was modified.
+        :returns: The number of map splits and interchanges applied, or ``None`` if nothing was modified.
         """
-        result: dict[int, int] = {}
+        applied = 0
         self._expanded = False
         # Nested SDFGs too: a nest inside one (a loop body nested in a map) is as free to reorder as a top-level one
-        for state in (state for nested in sdfg.all_sdfgs_recursive() for state in nested.states()):
-            applied = self._process_state(state, state.sdfg)
-            if applied:
-                result[state.block_id] = result.get(state.block_id, 0) + applied
+        for nested in sdfg.all_sdfgs_recursive():
+            for state in nested.states():
+                applied += self._process_state(state, nested)
+            for chain in perfect_loop_nests(nested):
+                applied += interchange_loop_nest(nested, chain)
         if self._expanded:
             propagate_memlets_sdfg(sdfg)
-        return result or None
+        return applied or None
 
     def _process_state(self, state: SDFGState, sdfg: SDFG) -> int:
         """Find and reorder every top-level perfect map nest in one state.

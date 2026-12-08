@@ -1492,7 +1492,7 @@ def conflict_free_under_facts(
     arrays = {str(a.args[0]) for e in exprs for a in e.atoms(symbolic.Subscript)}
     if arrays & set(written):
         return None
-    # A table of compile-time constants (``FoldConstantTables``) is read as it is, not as an array with facts
+    # A table of compile-time constants (``ConstantTables``) is read as it is, not as an array with facts
     tables = {n: table for n in sorted(arrays) if (table := constant_table(sdfg, n)) is not None}
     facts = facts_at(sdfg, loop, sorted(arrays - tables.keys())) + [f for f in assumed if f.array in arrays]
     start, end, step = bounds

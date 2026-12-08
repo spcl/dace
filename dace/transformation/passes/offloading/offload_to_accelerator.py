@@ -48,12 +48,12 @@ from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.constant_tables import ConstantTables
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
     data_derived,
     sequential_reason,
     short_loop,
 )
-from dace.transformation.passes.fold_constant_tables import FoldConstantTables
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
     ConvertScalarsToLengthOneArrays,
@@ -3536,7 +3536,7 @@ def reenters(state: SDFGState, region: AbstractSet[nodes.Node]) -> bool:
 
 
 def fold_constant_tables(sdfg: SDFG, host_maps_spec: HostMapSpec = None) -> None:
-    """Runs ``FoldConstantTables`` on ``sdfg`` and every SDFG nested at one of its host levels (top level or under a
+    """Runs ``ConstantTables(expand=False)`` on ``sdfg`` and every SDFG nested at one of its host levels (top level or under a
     host map), after ``ControlFlowRaising``. Does not descend into taskloops or pinned maps."""
     ControlFlowRaising().apply_pass(sdfg, {})
     host_map_entries = host_maps(sdfg, host_maps_spec)
@@ -3551,7 +3551,7 @@ def fold_constant_tables(sdfg: SDFG, host_maps_spec: HostMapSpec = None) -> None
         return found
 
     def fold(level: SDFG) -> None:
-        FoldConstantTables().apply_pass(level, {})
+        ConstantTables(expand=False).apply_pass(level, {})
         for state in level.states():
             for node in nested_at(state.scope_children(), None):
                 fold(node.sdfg)

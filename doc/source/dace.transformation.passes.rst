@@ -82,10 +82,10 @@ Memlet Consolidation
    :show-inheritance:
 
 
-Constant Table Folding
-----------------------
+Constant Tables
+---------------
 
-.. automodule:: dace.transformation.passes.fold_constant_tables
+.. automodule:: dace.transformation.passes.constant_tables
    :members:
    :undoc-members:
    :show-inheritance:

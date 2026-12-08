@@ -13,7 +13,7 @@ import pytest
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import PROVEN_PREFIX, AnnotateLoopKinds
-from dace.transformation.passes.fold_constant_tables import FoldConstantTables
+from dace.transformation.passes.constant_tables import ConstantTables
 
 N = dace.symbol("N")
 lvl = dace.symbol("lvl")
@@ -122,7 +122,7 @@ def affine_level_above_the_parameter(x: dace.float64[N], y: dace.float64[N]):
 def class_line(program: dace.program, loop_variable: str = "k", fold: bool = False, simplify: bool = True) -> str:
     sdfg = program.to_sdfg(simplify=simplify)
     if fold:
-        assert FoldConstantTables().apply_pass(sdfg, {}) == {"phase"}
+        assert ConstantTables(expand=False).apply_pass(sdfg, {}) == {"phase"}
     AnnotateLoopKinds().apply_pass(sdfg, {})
     (loop,) = [
         r
