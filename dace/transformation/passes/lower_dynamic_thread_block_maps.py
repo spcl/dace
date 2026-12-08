@@ -24,6 +24,7 @@ from dace.sdfg.state import (
     SDFGState,
     StateSubgraphView,
 )
+from dace.sdfg.utils import data_out_edges
 from dace.transformation import gpu_helpers, helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
@@ -461,7 +462,7 @@ class KernelLowering:
         defined = state.symbols_defined_at(entry)
         dynamic_inputs = sdutil.dynamic_map_inputs(state, entry)
         inputs = [e for e in state.in_edges(entry) if e not in dynamic_inputs and not e.data.is_empty()]
-        outputs = [e for e in state.out_edges(exit_) if not e.data.is_empty()]
+        outputs = data_out_edges(state, exit_)
         if not all(isinstance(e.src, nodes.AccessNode) for e in dynamic_inputs + inputs) or not all(
             isinstance(e.dst, nodes.AccessNode) for e in outputs
         ):

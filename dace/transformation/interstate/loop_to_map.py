@@ -42,7 +42,7 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.symbol_repo import bound_names
 from dace.sdfg.type_inference import infer_expr_type
-from dace.sdfg.utils import innermost_loop
+from dace.sdfg.utils import data_in_edges, innermost_loop
 from dace.transformation import helpers
 from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import wcr_operator
@@ -1698,7 +1698,7 @@ def constant_false_write(state: SDFGState, dn: nodes.AccessNode) -> bool | None:
     false. ``None`` when the write is anything else (several writers, a dynamic memlet, a computed value from a
     nested SDFG, a partial write), so the flag's meaning is lost."""
     desc = state.sdfg.arrays[dn.data]
-    edges = [e for e in state.in_edges(dn) if not e.data.is_empty()]
+    edges = data_in_edges(state, dn)
     if len(edges) != 1 or desc.total_size != 1 or edges[0].data.dynamic or edges[0].data.wcr is not None:
         return None
     src = edges[0].src

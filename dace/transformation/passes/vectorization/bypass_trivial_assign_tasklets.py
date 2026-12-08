@@ -43,6 +43,7 @@ from dace.sdfg import SDFG
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_range
 from dace.sdfg.state import SDFGState
+from dace.sdfg.utils import data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
@@ -269,7 +270,7 @@ class BypassTrivialAssignTasklets(ppl.Pass):
             elif dst_desc.transient and not dst_xstate and not dst_at_scope:
                 # AN(src) -> [_out=_in] -> AN(dst) -> C becomes AN(src) -> C. Ordering-only out-edges are not
                 # consumers; counting them would skip the direct-copy fallback and isolate ``src_an``.
-                consumers = [e for e in istate.out_edges(dst_an) if not e.data.is_empty()]
+                consumers = data_out_edges(istate, dst_an)
                 # An ordering edge out of ``dst_an`` sequences WHEN the copy's value is taken -- CloudSC's
                 # ``ztold = ztp1`` before ``ztp1`` is overwritten. Rerouting the consumers onto ``src_an``
                 # strands that ordering on a transient nothing writes, and the consumers then read ``src``

@@ -85,6 +85,7 @@ from dace.sdfg.state import (
 # Re-export the supported associative ops via :class:`ScanOp`; the matcher recognises
 # the same four ops the libnode expansions cover.
 from dace.sdfg.tasklet_utils import tasklet_assignment
+from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
@@ -2493,7 +2494,7 @@ def _feeds(state: SDFGState, node, target) -> bool:
             return True
         if not (isinstance(node, nodes.AccessNode) or _identity_input(state, node) is not None):
             return False
-        outs = [e for e in state.out_edges(node) if not e.data.is_empty()]
+        outs = data_out_edges(state, node)
         if len(outs) != 1:
             return False
         node = outs[0].dst
@@ -2610,7 +2611,7 @@ def _resolve_per_iter_gather(state: SDFGState, edge, sdfg: SDFG, loop_var: str):
             if scan_axis is None or coef != 1:
                 return None
             return cur.data, scan_axis, offset, others
-        ins = [e for e in state.in_edges(cur) if not e.data.is_empty()]
+        ins = data_in_edges(state, cur)
         if len(ins) != 1:
             return None
         last_edge = ins[0]
@@ -5212,7 +5213,7 @@ def affine_value_walk(
             return value_of(wire[1])
         if not isinstance(src, nodes.Tasklet):
             raise _AffineRefused(f"{type(src).__name__} in the value chain")
-        if len([e for e in state.out_edges(src) if not e.data.is_empty()]) != 1:
+        if len(data_out_edges(state, src)) != 1:
             raise _AffineRefused("tasklet feeds more than one consumer")
         expr = tasklet_symbolic_output(src, edge.src_conn)
         if expr is None:
@@ -5259,14 +5260,14 @@ def wire_through(state: SDFGState, src: nodes.AccessNode, out_name: str) -> tupl
     split pair :func:`split_access_writer` finds.
     """
     desc = state.sdfg.arrays.get(src.data)
-    in_edges = [e for e in state.in_edges(src) if not e.data.is_empty()]
+    in_edges = data_in_edges(state, src)
     # Ordering edges out of it are checked by :func:`affine_wire_is_private` once the chain is known
     if (
         desc is not None
         and desc.transient
         and src.data != out_name
         and len(in_edges) == 1
-        and len([e for e in state.out_edges(src) if not e.data.is_empty()]) == 1
+        and len(data_out_edges(state, src)) == 1
     ):
         return [src], in_edges[0]
     writer = split_access_writer(state, src)
@@ -5310,7 +5311,7 @@ def split_access_writer(state: SDFGState, node: nodes.AccessNode) -> nodes.Acces
     if len(twins) != 1:
         return None
     writer = twins[0]
-    written = [e for e in state.in_edges(writer) if not e.data.is_empty()]
+    written = data_in_edges(state, writer)
     if len(written) != 1 or any(not e.data.is_empty() for e in state.out_edges(writer)):
         return None
     return writer
@@ -5336,7 +5337,7 @@ def affine_wire_is_private(state: SDFGState, node: nodes.AccessNode, chain: list
         pure_read = isinstance(target, nodes.AccessNode) and all(e.data.is_empty() for e in state.in_edges(target))
         if target not in chain and not pure_read:
             return False
-    return len([e for e in state.out_edges(node) if not e.data.is_empty()]) <= 1
+    return len(data_out_edges(state, node)) <= 1
 
 
 def reads_the_pre_loop_value(edge, loop_var: str, k_w: Any, direction: int = 1) -> bool:

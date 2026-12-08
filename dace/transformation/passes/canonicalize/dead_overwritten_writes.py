@@ -35,6 +35,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
+from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import reachable
@@ -188,8 +189,8 @@ def drop_writer(state: SDFGState, writer: nodes.Node) -> None:
     found = computes_only(state, writer)
     head = writer if isinstance(writer, nodes.Tasklet) else state.entry_node(writer)
     state.keep_order_through(found)
-    edges: list[MultiConnectorEdge[Memlet]] = [e for e in state.in_edges(head) if not e.data.is_empty()]
-    edges += [e for e in state.out_edges(writer) if not e.data.is_empty()]
+    edges: list[MultiConnectorEdge[Memlet]] = data_in_edges(state, head)
+    edges += data_out_edges(state, writer)
     for edge in edges:
         sdutil.remove_edge_and_dangling_path(state, edge)
     state.remove_nodes_from([node for node in found if node in state.nodes()])

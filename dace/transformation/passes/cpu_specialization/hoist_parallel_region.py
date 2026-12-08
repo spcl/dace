@@ -135,7 +135,7 @@ from dace.sdfg.state import (
     SDFGState,
     SymbolResolver,
 )
-from dace.sdfg.utils import enclosing_loops
+from dace.sdfg.utils import data_in_edges, enclosing_loops
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import InlineSDFG
@@ -247,7 +247,7 @@ def small_reduction(node: nodes.Node, state: SDFGState, resolver: SymbolResolver
     """
     if not isinstance(node, Reduce):
         return False
-    edges = [e for e in state.in_edges(node) if not e.data.is_empty()]
+    edges = data_in_edges(state, node)
     if len(edges) != 1:
         return False
     subset = edges[0].data.get_dst_subset(edges[0], state) or edges[0].data.subset

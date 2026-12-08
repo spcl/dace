@@ -11,6 +11,7 @@ from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.nodes import NestedSDFG
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.utils import data_in_edges
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
 
@@ -18,7 +19,7 @@ from dace.transformation.passes.analysis import loop_analysis
 def written_before_read(state: SDFGState, node: nodes.AccessNode) -> bool:
     """Whether ``node`` holds a value its own iteration wrote: every data edge out of it is covered by a plain
     (non-WCR) write into it, so no value of an earlier iteration can reach it."""
-    writes = [e for e in state.in_edges(node) if not e.data.is_empty()]
+    writes = data_in_edges(state, node)
     if not writes or any(e.data.wcr is not None for e in writes):
         return False
     desc = state.sdfg.arrays[node.data]

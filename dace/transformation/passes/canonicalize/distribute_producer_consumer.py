@@ -13,6 +13,7 @@ import networkx as nx
 from dace import SDFG
 from dace.sdfg import nodes
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState
+from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.analysis import exact_dependence, loop_analysis
@@ -60,8 +61,8 @@ def rw_subsets(
             if not isinstance(n, nodes.AccessNode):
                 continue
             # Ordering edges (empty memlets) move no data: neither a write nor a read
-            stores = [e for e in st.in_edges(n) if not e.data.is_empty()]
-            loads = [e for e in st.out_edges(n) if not e.data.is_empty()]
+            stores = data_in_edges(st, n)
+            loads = data_out_edges(st, n)
             for e in stores:
                 narrow(writes, n.data, e.data.get_dst_subset(e, st))
             for e in loads:

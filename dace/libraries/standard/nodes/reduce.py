@@ -32,7 +32,7 @@ from dace.properties import LambdaProperty, ListProperty, Property
 from dace.sdfg import SDFG, SDFGState, dealias, devicelevel_block_size, graph, propagation, scope
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import SymbolResolver
-from dace.sdfg.utils import get_last_view_node
+from dace.sdfg.utils import data_in_edges, data_out_edges, get_last_view_node
 from dace.symbolic import issymbolic, simplify, symstr
 from dace.transformation import transformation as pm
 
@@ -2263,12 +2263,12 @@ class Reduce(dace.sdfg.nodes.LibraryNode):
 
     def input_edge(self, state) -> graph.MultiConnectorEdge:
         """The one edge carrying the reduced data in; an ordering edge (empty memlet) beside it carries none."""
-        (edge,) = [e for e in state.in_edges(self) if not e.data.is_empty()]
+        (edge,) = data_in_edges(state, self)
         return edge
 
     def output_edge(self, state) -> graph.MultiConnectorEdge:
         """The one edge carrying the result out; an ordering edge (empty memlet) beside it carries none."""
-        (edge,) = [e for e in state.out_edges(self) if not e.data.is_empty()]
+        (edge,) = data_out_edges(state, self)
         return edge
 
     def scalar_code(self, state) -> str | None:

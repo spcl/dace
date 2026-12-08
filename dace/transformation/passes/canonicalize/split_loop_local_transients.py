@@ -20,6 +20,7 @@ from dace import SDFG, subsets
 from dace import graphlib as nx
 from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import LoopRegion, SDFGState
+from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -29,7 +30,7 @@ def overwrites_first(state: SDFGState, sdfg: SDFG, name: str) -> bool:
     accesses = [n for n in state.data_nodes() if n.data == name]
     full = subsets.Range.from_array(sdfg.arrays[name])
     for node in accesses:
-        writes = [e for e in state.in_edges(node) if not e.data.is_empty()]
+        writes = data_in_edges(state, node)
         if any(e.data.wcr is not None or e.data.dynamic for e in writes):
             continue
         facts = sdfg.facts()

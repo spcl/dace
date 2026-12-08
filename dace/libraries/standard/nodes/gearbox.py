@@ -3,6 +3,7 @@ import copy
 
 import dace
 from dace.sdfg import dealias
+from dace.sdfg.utils import data_in_edges, data_out_edges
 
 
 @dace.library.expansion
@@ -267,10 +268,10 @@ class Gearbox(dace.sdfg.nodes.LibraryNode):
                 raise ValueError(f"Invalid size parameter for {self}: {size}")
         except TypeError:
             pass  # Not a constant
-        in_edge = [e for e in state.in_edges(self) if not e.data.is_empty()]
+        in_edge = data_in_edges(state, self)
         if len(in_edge) != 1:
             raise ValueError(f"Expected only one input edge, found {len(in_edge)} edges.")
-        out_edge = [e for e in state.out_edges(self) if not e.data.is_empty()]
+        out_edge = data_out_edges(state, self)
         if len(out_edge) != 1:
             raise ValueError(f"Expected only one output edge, found {len(out_edge)} edges.")
         in_edge = in_edge[0]

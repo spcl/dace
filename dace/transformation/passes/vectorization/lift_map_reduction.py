@@ -39,6 +39,7 @@ from dace.optionals import required
 from dace.ordered import OrderedSet
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.tasklet_utils import single_assignment
+from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 from dace.transformation.passes.vectorization.utils.map_predicates import map_body_nodes
@@ -453,7 +454,7 @@ class LiftMapReductionToReduce(ppl.Pass):
         # Ordering edges seed nothing; overwriting one with a real memlet would leave the
         # accumulator with no writer and read uninitialized memory as the identity.
         slot = copy.deepcopy(info.write_edge.data.subset)  # the fixed accumulator element, not always [0]
-        init_edges = [e for e in state.in_edges(acc_in_node) if not e.data.is_empty()]
+        init_edges = data_in_edges(state, acc_in_node)
         if not init_edges:
             return False
         for ie in init_edges:

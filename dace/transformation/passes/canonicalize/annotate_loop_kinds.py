@@ -28,6 +28,7 @@ from dace.sdfg.state import (
     SDFGState,
     SymbolResolver,
 )
+from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.subsets import Range, Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
@@ -1490,7 +1491,7 @@ def loop_private(loop: LoopRegion, states: list[SDFGState]) -> list[str]:
                 continue
             if state.entry_node(node) is not None:
                 continue
-            writes = [e for e in state.in_edges(node) if not e.data.is_empty()]
+            writes = data_in_edges(state, node)
             subsets = [e.data.get_dst_subset(e, state) for e in writes]
             if writes and not all(s is not None and loop.loop_variable in free_names(s) for s in subsets):
                 found.add(node.data)
@@ -1785,7 +1786,7 @@ def partially_read_hint(state: SDFGState, node: nodes.LibraryNode) -> str | None
     ``state`` and by fewer elements than it holds (not provably all of them), else ``None``."""
     if not isinstance(node, contraction_types()):
         return None
-    written = [e for e in state.out_edges(node) if not e.data.is_empty()]
+    written = data_out_edges(state, node)
     if len(written) != 1 or not isinstance(written[0].dst, nodes.AccessNode):
         return None
     name, sdfg = written[0].dst.data, state.sdfg

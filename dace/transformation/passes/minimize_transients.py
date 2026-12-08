@@ -10,6 +10,7 @@ from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import is_written
+from dace.sdfg.utils import data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.transient_reuse import BufferSharing, StateOrder, sharing_storages
 from dace.transformation.transformation import explicit_cf_compatible
@@ -225,7 +226,7 @@ class Coalescing:
     def keeps_binding(self, state: SDFGState, transient: nodes.AccessNode) -> bool:
         """Whether a view node with one binding in-edge still binds through it once it takes ``transient``'s readers
         (:func:`~dace.sdfg.utils.get_view_edge`)."""
-        readers = [e for e in state.out_edges(transient) if not e.data.is_empty()]
+        readers = data_out_edges(state, transient)
         return len(readers) != 1 or not isinstance(state.memlet_path(readers[0])[-1].dst, nodes.AccessNode)
 
     def isolated(

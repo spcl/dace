@@ -20,6 +20,7 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
 )
+from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -516,7 +517,7 @@ class BufferSharing:
         full = subsets.Range.from_array(desc)
         written, killers, read = [], [], []
         for node in accessed:
-            into = [e for e in state.in_edges(node) if not e.data.is_empty()]
+            into = data_in_edges(state, node)
             if into:
                 written.append(node)
                 if order.scope[node] is None and any(self.full_write(state, e, full) for e in into):

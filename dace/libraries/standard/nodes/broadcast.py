@@ -7,6 +7,7 @@ from dace.frontend.common import op_repository as oprepo
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import in_kernel_block_or, spread_over_lanes
 from dace.libraries.standard.helper import broadcast_indices, broadcast_map_expansion
+from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -70,8 +71,8 @@ class Broadcast(nodes.LibraryNode):
 
         :raises ValueError: if the shapes cannot broadcast under the selected rule.
         """
-        in_edges = [e for e in state.in_edges(self) if not e.data.is_empty()]
-        out_edges = [e for e in state.out_edges(self) if not e.data.is_empty()]
+        in_edges = data_in_edges(state, self)
+        out_edges = data_out_edges(state, self)
         if len(in_edges) != 1 or in_edges[0].dst_conn != "_src":
             raise ValueError("Broadcast requires a `_src` input")
         if len(out_edges) != 1 or out_edges[0].src_conn != "_dst":

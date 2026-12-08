@@ -30,6 +30,7 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
 )
+from dace.sdfg.utils import data_in_edges
 from dace.subsets import Range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -1661,7 +1662,7 @@ def writes_whole_array(state: SDFGState, edge: Edge[Memlet], desc: dt.Data) -> b
     # A write through a view carries the view's full range, whatever reached the view itself.
     if isinstance(edge.src, nd.AccessNode) and isinstance(edge.src.desc(state), dt.View):
         view = edge.src.desc(state)
-        into_view = [e for e in state.in_edges(edge.src) if not e.data.is_empty()]
+        into_view = data_in_edges(state, edge.src)
         if not into_view or not all(writes_whole_array(state, e, view) for e in into_view):
             return False
     # A map exit's subset is the hull of every write joining it (a ring of boundary writes spans the whole grid):

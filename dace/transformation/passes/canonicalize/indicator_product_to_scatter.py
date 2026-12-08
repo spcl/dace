@@ -20,6 +20,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.sdfg.tasklet_utils import tasklet_assignment
+from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.utils import find_new_name
 
@@ -99,7 +100,7 @@ class IndicatorProductToScatter(ppl.Pass):
             return False
         state, entry, tasklet, (param,) = site
         rhs = tasklet_expr(tasklet)
-        reads = [e for e in state.in_edges(tasklet) if not e.data.is_empty()]
+        reads = data_in_edges(state, tasklet)
         if reads or rhs is None or symbolic.simplify(entry.map.range[0][1] + 1 - extent) != 0:
             return False
         try:

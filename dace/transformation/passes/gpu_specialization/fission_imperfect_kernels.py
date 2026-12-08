@@ -18,6 +18,7 @@ from typing import Any
 from dace import SDFG, Memlet, dtypes
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
+from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow import MapCollapse, MapFission
@@ -66,7 +67,7 @@ def outer_load(state: SDFGState, node: nodes.Node, outer: nodes.MapEntry) -> nod
     load = state.in_edges(node)[0].src
     if not isinstance(load, nodes.Tasklet) or load.code.as_string.strip() != "__out = __in":
         return None
-    feeds = [e for e in state.in_edges(load) if not e.data.is_empty()]
+    feeds = data_in_edges(state, load)
     return load if len(feeds) == 1 and feeds[0].src is outer else None
 
 

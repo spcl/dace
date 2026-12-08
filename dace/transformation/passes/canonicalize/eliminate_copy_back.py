@@ -10,6 +10,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import reachable
@@ -99,8 +100,8 @@ def write_and_copy(
     state: SDFGState, transient: nodes.AccessNode
 ) -> tuple[MultiConnectorEdge, MultiConnectorEdge] | None:
     """The one write into ``transient`` and the one copy out of it; ordering edges (empty memlets) carry no data."""
-    writes = [e for e in state.in_edges(transient) if not e.data.is_empty()]
-    copies = [e for e in state.out_edges(transient) if not e.data.is_empty()]
+    writes = data_in_edges(state, transient)
+    copies = data_out_edges(state, transient)
     return (writes[0], copies[0]) if len(writes) == 1 and len(copies) == 1 else None
 
 
@@ -150,7 +151,7 @@ def in_place(state: SDFGState, found: CopyBack) -> bool:
     subset = found.copy.data.get_dst_subset(found.copy, state)
     entry = state.entry_node(found.map_exit)
     # The transient's one value edge names the map-exit connector; an ordering edge beside it names none.
-    (value,) = [e for e in state.in_edges(found.transient) if not e.data.is_empty()]
+    (value,) = data_in_edges(state, found.transient)
     writes = [e for e in state.in_edges(found.map_exit) if e.dst_conn == "IN_" + value.src_conn[4:]]
     if len(writes) != 1 or writes[0].data.is_empty() or writes[0].data.wcr is not None:
         return False
@@ -183,7 +184,7 @@ def in_place(state: SDFGState, found: CopyBack) -> bool:
 def restatable(state: SDFGState, found: CopyBack) -> bool:
     """Whether a nested writer's connector can be restated as the target: a deeper nested SDFG fed by the connector
     keeps the transient's descriptor, which then no longer matches, so that fold is refused."""
-    (value,) = [e for e in state.in_edges(found.transient) if not e.data.is_empty()]
+    (value,) = data_in_edges(state, found.transient)
     for edge in state.in_edges(found.map_exit):
         if edge.dst_conn != "IN_" + value.src_conn[4:] or not isinstance(edge.src, nodes.NestedSDFG):
             continue

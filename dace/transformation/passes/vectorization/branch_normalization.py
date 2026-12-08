@@ -32,6 +32,7 @@ from dace.sdfg.construction_utils import (
 )
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.fuse_identical_connectors import fuse_identical_connectors_around_branches
 from dace.transformation.passes.vectorization.same_write_set_if_else_to_ite_cfg import (
@@ -910,7 +911,7 @@ class BranchNormalization(ppl.Pass):
             writes = [n for n in state.nodes() if isinstance(n, dace.nodes.AccessNode) and n.data == arr_name]
             for write_an in writes:
                 # An empty in-edge only sequences a second read; it is not a write.
-                in_edges = [e for e in state.in_edges(write_an) if not e.data.is_empty()]
+                in_edges = data_in_edges(state, write_an)
                 if not in_edges:
                     continue
                 # One AN can carry several element writes (cloudsc ``zsolqa``); each in-edge gets its own gate.

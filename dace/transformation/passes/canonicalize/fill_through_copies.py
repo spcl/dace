@@ -11,13 +11,14 @@ from typing import Any
 from dace import SDFG, Memlet, nodes
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.sdfg.state import SDFGState
+from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 
 
 def constant_fill_of(state: SDFGState, access: nodes.AccessNode) -> tuple[FillLibraryNode, Memlet] | None:
     """The constant fill that is the only writer of ``access`` in ``state``, with the memlet it writes."""
-    writes = [e for e in state.in_edges(access) if not e.data.is_empty()]
+    writes = data_in_edges(state, access)
     if len(writes) != 1 or not isinstance(writes[0].src, FillLibraryNode) or writes[0].data.wcr is not None:
         return None
     fill = writes[0].src

@@ -70,6 +70,7 @@ from dace.sdfg.state import (
     SymbolResolver,
 )
 from dace.sdfg.tasklet_utils import tasklet_assignment
+from dace.sdfg.utils import data_in_edges
 from dace.symbolic_facts import DataFactKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
@@ -152,7 +153,7 @@ def state_value(state: SDFGState, counter: list[int]) -> StateValue | None:
         return by_read[key]
 
     for node in sdutil.dfs_topological_sort(state):
-        incoming = [e for e in state.in_edges(node) if not e.data.is_empty()]
+        incoming = data_in_edges(state, node)
         if isinstance(node, nodes.Tasklet):
             if node.language is not dtypes.Language.Python or len(node.out_connectors) != 1:
                 return None

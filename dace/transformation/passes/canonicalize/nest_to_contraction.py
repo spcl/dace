@@ -14,6 +14,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import LoopRegion, SDFGState
+from dace.sdfg.utils import data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, replace_loop_with_state
@@ -274,7 +275,7 @@ class BodyMatcher:
             for b, e, _ in write.subset
         ):
             return None
-        exit_edges = [e for e in self.state.out_edges(exit_node) if not e.data.is_empty()]
+        exit_edges = data_out_edges(self.state, exit_node)
         if len(exit_edges) != 1:
             return None
         root = self.outside_node(exit_edges[0], incoming=False)

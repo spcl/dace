@@ -1326,8 +1326,8 @@ def get_view_edge(state: DataflowGraphView, view: nd.AccessNode) -> gr.MultiConn
     """
 
     # Ordering edges carry no binding, on either side
-    in_edges = [e for e in state.in_edges(view) if not e.data.is_empty()]
-    out_edges = [e for e in state.out_edges(view) if not e.data.is_empty()]
+    in_edges = data_in_edges(state, view)
+    out_edges = data_out_edges(state, view)
 
     # Invalid case: No data to view
     if len(in_edges) == 0 and len(out_edges) == 0:
@@ -3379,6 +3379,16 @@ def subscript_index_symbols(code: ast.AST | list[ast.AST], containers: Container
             if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in containers:
                 names.update(n.id for n in ast.walk(node.slice) if isinstance(n, ast.Name))
     return names
+
+
+def data_in_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge]:
+    """The in-edges of ``node`` that carry data (no empty ordering memlets)."""
+    return [e for e in state.in_edges(node) if not e.data.is_empty()]
+
+
+def data_out_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge]:
+    """The out-edges of ``node`` that carry data (no empty ordering memlets)."""
+    return [e for e in state.out_edges(node) if not e.data.is_empty()]
 
 
 def enclosing_loops(

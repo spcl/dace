@@ -7,6 +7,7 @@ from typing import Any
 from dace import data, properties, subsets, symbolic
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import SDFGState, is_read, is_written
+from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 
@@ -55,10 +56,6 @@ def detach_in_state(state: SDFGState, facts: symbolic.Facts) -> int:
         while any(detach(state, node, reader, facts) for reader in state.successors(node)):
             detached += 1
     return detached
-
-
-def data_in_edges(state: SDFGState, node: nodes.AccessNode) -> list[Any]:
-    return [e for e in state.in_edges(node) if not e.data.is_empty()]
 
 
 def stored(state: SDFGState, writes: Iterable[Any]) -> list[subsets.Subset]:

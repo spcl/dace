@@ -17,6 +17,7 @@ from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes, propagation
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.state import BreakBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock, SymbolResolver
 from dace.sdfg.type_inference import infer_expr_type
+from dace.sdfg.utils import data_in_edges
 from dace.transformation import helpers
 from dace.transformation.dataflow import map_fusion_helper as mfhelper
 
@@ -3360,5 +3361,5 @@ def writes_conditionally(state: SDFGState, edge: graph.MultiConnectorEdge) -> bo
         return False
     if not isinstance(src, nodes.AccessNode):
         return True
-    writes = [e for e in state.in_edges(src) if not e.data.is_empty()]
+    writes = data_in_edges(state, src)
     return not writes or any(e.data.dynamic for e in writes)

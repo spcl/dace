@@ -36,6 +36,7 @@ from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
+from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.dead_fill_elimination import Reads, control_reads
 
@@ -215,7 +216,7 @@ def single_row_store_state(state: SDFGState, name: str, axis: int) -> Any | None
     ``None``."""
     row = None
     for node in state.data_nodes():
-        written = [e for e in state.in_edges(node) if not e.data.is_empty()]
+        written = data_in_edges(state, node)
         if not written:
             continue
         if node.data != name or state.out_degree(node) > 0:

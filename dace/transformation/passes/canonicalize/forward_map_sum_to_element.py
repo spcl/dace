@@ -23,6 +23,7 @@ from dace.memlet import Memlet
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
 from dace.sdfg.tasklet_utils import tasklet_assignment
+from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.loop_to_transpose import is_copy_tasklet
 from dace.transformation.transformation import explicit_cf_compatible
@@ -38,7 +39,7 @@ def assigned_value(tasklet: nodes.Tasklet) -> ast.expr | None:
 
 def zero_seed(state: SDFGState, node: nodes.AccessNode) -> nodes.Tasklet | None:
     """The input-free tasklet writing 0 into ``node``, its only data producer, else None."""
-    edges = [e for e in state.in_edges(node) if not e.data.is_empty()]
+    edges = data_in_edges(state, node)
     if len(edges) != 1 or len(state.in_edges(node)) != 1 or not isinstance(edges[0].src, nodes.Tasklet):
         return None
     seed = edges[0].src

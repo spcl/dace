@@ -28,6 +28,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
 )
+from dace.sdfg.utils import data_out_edges
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
@@ -90,7 +91,7 @@ def top_items(state: SDFGState) -> list[Item] | None:
 
 def whole_fill(state: SDFGState, node: FillLibraryNode) -> subsets.Range | None:
     """The subset a fill writes, when it is its whole output array."""
-    outs = [e for e in state.out_edges(node) if not e.data.is_empty()]
+    outs = data_out_edges(state, node)
     if len(outs) != 1 or outs[0].data.wcr is not None:
         return None
     subset = outs[0].data.subset
@@ -123,7 +124,7 @@ def item_accesses(state: SDFGState, item: Item, rng: Dim) -> list[Access] | None
         return None
     axis = dims.index(rng)
     if isinstance(item, FillLibraryNode):
-        (edge,) = [e for e in state.out_edges(item) if not e.data.is_empty()]
+        (edge,) = data_out_edges(state, item)
         return [(edge.data.data, (axis, "0"), True)]
     if isinstance(item, nodes.MapEntry):
         param = item.map.params[axis]

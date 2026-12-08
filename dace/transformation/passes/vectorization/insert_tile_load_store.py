@@ -34,6 +34,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_expr, as_range
 from dace.sdfg.nodes import AccessNode, Node, Tasklet
 from dace.sdfg.state import SDFGState
+from dace.sdfg.utils import data_out_edges
 from dace.subsets import Subset
 from dace.symbolic import ONE, equal, has_one_marker
 from dace.transformation import pass_pipeline as ppl
@@ -777,7 +778,7 @@ class InsertTileLoadStore(ppl.Pass):
             # Stage a pure sink, or an in-place RMW intermediate written and re-read in one state (cloudsc
             # ``zqx_v = zqx_v + zqx_l``) whose reads are already bridged; otherwise leave the AN alone. An ordering
             # (empty) out-edge reads nothing.
-            pre_stage_out_edges = [e for e in inner_state.out_edges(an) if not e.data.is_empty()]
+            pre_stage_out_edges = data_out_edges(inner_state, an)
             if pre_stage_out_edges and not all(isinstance(e.dst, TILE_TRANSFER_NODES) for e in pre_stage_out_edges):
                 continue
             # Several writes can land on ONE AN at distinct elements (``zsolqa[1, 4, i]`` and

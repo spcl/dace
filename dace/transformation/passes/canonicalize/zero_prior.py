@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from dace import Memlet, dtypes, nodes, subsets
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.sdfg.state import ControlFlowBlock, SDFGState
+from dace.sdfg.utils import data_in_edges
 
 
 @dataclass(slots=True)
@@ -24,7 +25,7 @@ class ZeroStore:
     def remove(self) -> None:
         """Delete the store, keeping the ordering it gave the access node's successors."""
         state, node = self.state, self.node
-        (edge,) = [e for e in state.in_edges(node) if not e.data.is_empty()]
+        (edge,) = data_in_edges(state, node)
         succs = [e.dst for e in state.out_edges(node)]
         if isinstance(self.writer, nodes.LibraryNode):
             before = [e.src for e in state.in_edges(self.writer)]
@@ -53,7 +54,7 @@ class ZeroStore:
 
 def zero_store(state: SDFGState, node: nodes.AccessNode) -> ZeroStore | None:
     """The store of ``0`` that is ``node``'s only write, if it is one (module docstring)."""
-    writes = [e for e in state.in_edges(node) if not e.data.is_empty()]
+    writes = data_in_edges(state, node)
     if len(writes) != 1 or state.entry_node(node) is not None or writes[0].data.data != node.data:
         return None
     edge = writes[0]

@@ -19,6 +19,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
+from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.loop_to_einsum import tasklet_expr
 from dace.transformation.transformation import explicit_cf_compatible
@@ -80,7 +81,7 @@ def scope_value(state: SDFGState, outer: nodes.MapEntry) -> ScopeValue | None:
     body = [n for n in state.scope_children()[entry] if n is not exit_node]
     if not body or any(not isinstance(n, (nodes.Tasklet, nodes.AccessNode)) for n in body):
         return None
-    writes = [e for e in state.in_edges(exit_node) if not e.data.is_empty()]
+    writes = data_in_edges(state, exit_node)
     if len(writes) != 1 or len(state.in_edges(exit_node)) != 1 or writes[0].data.wcr is not None:
         return None
     values: dict[nodes.Node, Any] = {}
@@ -237,7 +238,7 @@ def whole_temp_output(
 ) -> tuple[Any, Any, nodes.AccessNode] | None:
     """The edge into ``T``, the view hop (or ``None``) and ``T``, when ``node``'s one output writes the whole of a
     transient ``T`` used in this state alone, directly or through one view."""
-    outs = [e for e in state.out_edges(node) if not e.data.is_empty()]
+    outs = data_out_edges(state, node)
     if len(outs) != 1 or len(state.out_edges(node)) != 1 or not isinstance(outs[0].dst, nodes.AccessNode):
         return None
     view_edge, temp = None, outs[0].dst

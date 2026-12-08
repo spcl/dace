@@ -11,6 +11,7 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowRegion, SDFGState, SymbolResolver, is_read, is_written
+from dace.sdfg.utils import data_in_edges
 from dace.sdfg.validation import InvalidSDFGEdgeError
 from dace.symbolic import Truth
 from dace.transformation import transformation
@@ -90,7 +91,7 @@ def is_read_view_binding(state: SDFGState, owner_sdfg: sdfg.SDFG, node: nodes.No
     """
     if not isinstance(node, nodes.AccessNode) or not isinstance(owner_sdfg.arrays.get(node.data), dt.View):
         return False
-    data_in = [e for e in state.in_edges(node) if not e.data.is_empty()]
+    data_in = data_in_edges(state, node)
     return len(data_in) == 1 and sdutil.get_view_edge(state, node) is data_in[0]
 
 

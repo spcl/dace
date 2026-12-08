@@ -13,6 +13,7 @@ from dace.graphlib import NetworkXError, NodeNotFound
 from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes, type_inference
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SymbolResolver, is_written
+from dace.sdfg.utils import data_out_edges
 from dace.transformation import helpers
 from dace.transformation import transformation as pm
 
@@ -453,7 +454,7 @@ class RedundantArray(pm.SingleStateTransformation):
         out_desc = out_array.desc(sdfg)
 
         # Ensure out degree is one (only one target, which is out_array); ordering edges move to out_array
-        copies = [e for e in graph.out_edges(in_array) if not e.data.is_empty()]
+        copies = data_out_edges(graph, in_array)
         if len(copies) != 1 or copies[0].dst is not out_array:
             return False
         if graph.out_degree(in_array) != 1 and not sdutil.ordering_can_move(graph, in_array, None, out_array):
