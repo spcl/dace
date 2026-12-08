@@ -10,7 +10,7 @@ from copy import deepcopy
 
 import sympy as sp
 
-from dace import SDFG, dtypes
+from dace import SDFG
 from dace.data import Array
 from dace.sdfg import nodes as nd
 from dace.sdfg.performance_evaluation.helpers import (
@@ -22,7 +22,7 @@ from dace.sdfg.performance_evaluation.helpers import (
 from dace.sdfg.performance_evaluation.op_in_helpers import AccessStack, CacheLineTracker, compute_mape, fit_curve, plot
 from dace.sdfg.performance_evaluation.work_depth import analyze_sdfg, get_tasklet_work
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, FunctionCallRegion, LoopRegion, SDFGState
-from dace.symbolic import Predicate, SymExpr, pystr_to_symbolic, simplify, symbol
+from dace.symbolic import SymExpr, pystr_to_symbolic, simplify
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.symbol_ssa import StrictSymbolSSA
@@ -73,8 +73,10 @@ def calculate_op_in(op_in_map, work_map, stringify=False, assumptions={}):
             # everything was read from cache --> infinite op_in
             op_in_map[uuid] = sp.oo
         else:
-            # op_in > 0 --> divide normally
-            op_in_map[uuid] = sp.N(work / op_in_map[uuid])
+            # op_in > 0 --> divide normally; keep a symbolic ratio intact instead of
+            # forcing a float, which would raise TypeError on free symbols (issue #2752)
+            ratio = work / op_in_map[uuid]
+            op_in_map[uuid] = ratio if ratio.free_symbols else sp.N(ratio)
         if stringify:
             op_in_map[uuid] = str(op_in_map[uuid])
 
@@ -330,11 +332,21 @@ def scope_misses(
             scope_misses += nsdfg_misses
             update_map(op_in_map, get_uuid(node, state), nsdfg_misses)
         elif isinstance(node, nd.LibraryNode):
-            # add a symbol to the top level sdfg, such that the user can define it in the extension
-            top_level_sdfg = state.parent
-            top_level_sdfg.add_symbol(f"{node.name}_misses", dtypes.int64, predicates=frozenset({Predicate.POSITIVE}))
-            lib_node_misses = symbol(f"{node.name}_misses")
-            lib_node_misses = lib_node_misses.subs(mapping)
+            # The analysis cannot know a library node's exact traffic, so estimate
+            # compulsory misses: every connected array is touched at least once, which
+            # is ceiling(bytes / L) misses per distinct array. This keeps the result
+            # numeric instead of an undefined "{name}_misses" symbol that
+            # calculate_op_in could not evaluate (issue #2752).
+            lib_node_misses = 0
+            seen = set()
+            for edge in (*state.in_edges(node), *state.out_edges(node)):
+                name = edge.data.data
+                if name is None or name in seen:
+                    continue
+                seen.add(name)
+                desc = state.parent.arrays[name]
+                nbytes = pystr_to_symbolic(desc.total_size_in_bytes).subs(mapping)
+                lib_node_misses += sp.ceiling(nbytes / clt.L)
             scope_misses += lib_node_misses
             update_map(op_in_map, get_uuid(node, state), lib_node_misses)
     if entry is None:
