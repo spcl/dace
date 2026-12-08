@@ -7,6 +7,7 @@ two cannot disagree. It names each loop by its counter in the rendered code.
 
 import functools
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import sympy
@@ -729,9 +730,10 @@ def unwrapped(text: str) -> str:
     return text
 
 
-def with_summary(code: str, anchors: tuple[str, ...]) -> str:
+def with_summary(code: str, anchors: tuple[str, ...], float_flows: Sequence[str] = ()) -> str:
     """``code`` with the summary of its loops inserted after the first line of ``anchors`` it holds; unchanged when
-    ``code`` has none of those lines."""
+    ``code`` has none of those lines. ``float_flows`` names each reassociated float result that reaches a discrete
+    value (``FloatToDiscreteFlow``), which the caller asserts is stable."""
     after = next((line for line in anchors if line in code), None)
     if after is None:
         return code
@@ -742,4 +744,9 @@ def with_summary(code: str, anchors: tuple[str, ...]) -> str:
         if preconditions
         else []
     )
+    if float_flows:
+        header.append(
+            "// Reassociated float results reaching an integer, a boolean or a branch (the caller asserts the outcome "
+            f"does not depend on the summation order): {'; '.join(float_flows)}"
+        )
     return head + after + "\n" + "\n".join([*header, *summary_lines(loops_of(code))]) + tail
