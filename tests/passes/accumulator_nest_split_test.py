@@ -86,6 +86,17 @@ def test_sums_over_a_nest_in_a_loop_that_may_be_a_map_stay_whole():
     assert reduces(sdfg) == 0
 
 
+def test_sums_over_a_pinned_nest_keep_their_order():
+    sdfg = traces(breaks=True)
+    for region in sdfg.all_control_flow_regions():
+        if isinstance(region, LoopRegion) and region.loop_variable in "ij":
+            region.pinned_sequential = True
+    LoopToReduce().apply_pass(sdfg, {})
+    assert reduces(sdfg) == 0
+    assert any(isinstance(r, LoopRegion) and r.loop_variable == "j" for r in sdfg.all_control_flow_regions())
+
+
 if __name__ == "__main__":
     test_sums_over_a_nest_in_a_breaking_loop_become_reduces()
     test_sums_over_a_nest_in_a_loop_that_may_be_a_map_stay_whole()
+    test_sums_over_a_pinned_nest_keep_their_order()
