@@ -63,6 +63,16 @@ def row_scatter_in_host_loop(
                 B[indices[i]] = B[indices[i]] + vals[i] * A[j]
 
 
+@dace.program
+def gather_scatter_over_a_column_matrix_after_kernel(
+    psic: dace.float64[M], psi1: dace.float64[N, 1], nl: dace.int32[N], igk: dace.int32[N]
+):
+    for t in range(4):
+        psic[:] = psic * 2.0
+        for i in range(N):
+            psic[nl[igk[i]]] = psi1[i, 0]
+
+
 def offload(program: dace.program) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=True)
     ppl.Pipeline([ControlFlowRaising(), OffloadToAccelerator()]).apply_pass(sdfg, {})
@@ -116,9 +126,15 @@ def test_a_row_loop_inside_a_host_loop_stays_host_code():
     assert inside == 0 and outside == 1
 
 
+def test_a_long_gather_scatter_over_a_matrix_beside_a_kernel_stays_host_code():
+    inside, outside = loops_in_kernels(offload(gather_scatter_over_a_column_matrix_after_kernel))
+    assert inside == 0 and outside == 1
+
+
 if __name__ == "__main__":
     test_a_row_loop_beside_a_kernel_becomes_a_kernel()
     test_a_long_recurrence_beside_a_kernel_stays_host_code()
     test_a_recurrence_over_a_row_of_a_matrix_beside_a_kernel_becomes_a_kernel()
     test_a_recurrence_loop_with_no_kernel_beside_it_stays_host_code()
     test_a_row_loop_inside_a_host_loop_stays_host_code()
+    test_a_long_gather_scatter_over_a_matrix_beside_a_kernel_stays_host_code()

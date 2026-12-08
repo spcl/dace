@@ -1344,10 +1344,16 @@ class OffloadToAccelerator(ppl.Pass):
             self.is_device_work(node) for node, parent in outer.all_nodes_recursive()
         ):
             return False
-        # Cost rule: one thread for a short nest, or for one sweeping a slice of an array (more dimensions than
-        # loops), whose copies would move the whole array; any other long nest runs on the host
+        # Cost rule: one thread for a short nest, or for a direct sweep of a slice of an array (more dimensions than
+        # loops), whose copies would move the whole array; any other long nest, and any long gather or scatter
+        # (a subscript read from data), runs on the host
         levels = [region for region in loop.all_control_flow_regions(recursive=True) if isinstance(region, LoopRegion)]
-        if any(
+        gathers = any(
+            data_derived(loop.sdfg, set(map(str, symbolic.free_symbols_and_functions(value) | symbolic.arrays(value))))
+            for edge in loop.all_interstate_edges()
+            for value in map(symbolic.pystr_to_symbolic, edge.data.assignments.values())
+        )
+        if not gathers and any(
             isinstance(node, nodes.AccessNode) and len(loop.sdfg.arrays[node.data].shape) > len(levels)
             for node, parent in body
         ):
