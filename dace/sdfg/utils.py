@@ -1313,6 +1313,28 @@ def get_all_view_edges(state: SDFGState, view: nd.AccessNode) -> list[gr.MultiCo
     return result
 
 
+def is_nonmaterial_memlet(sdfg: SDFG, memlet: mm.Memlet | None) -> bool:
+    """Whether ``memlet`` accesses a descriptor that occupies no memory (a dependency token)."""
+    return memlet is not None and isinstance(sdfg.arrays.get(memlet.data), dt.NonMaterial)
+
+
+def is_ordering_memlet(sdfg: SDFG, memlet: mm.Memlet) -> bool:
+    """Whether ``memlet`` only orders its endpoints: an empty memlet, or one on a token."""
+    return memlet.is_empty() or is_nonmaterial_memlet(sdfg, memlet)
+
+
+def moves_no_data(sdfg: SDFG, state: DataflowGraphView, edge: gr.MultiConnectorEdge[mm.Memlet]) -> bool:
+    """Whether ``edge`` moves no data: an ordering memlet, or a memlet path with a non-material access node at either
+    end. Copy insertion and code generation skip such an edge."""
+    if is_ordering_memlet(sdfg, edge.data):
+        return True
+    path = state.memlet_path(edge)
+    return any(
+        isinstance(end, nd.AccessNode) and isinstance(sdfg.arrays.get(end.data), dt.NonMaterial)
+        for end in (path[0].src, path[-1].dst)
+    )
+
+
 def get_view_edge(state: DataflowGraphView, view: nd.AccessNode) -> gr.MultiConnectorEdge[mm.Memlet]:
     """
     Given a view access node, returns the
