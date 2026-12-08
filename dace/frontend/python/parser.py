@@ -18,6 +18,7 @@ from dace.config import Config
 from dace.data import Data, create_datadescriptor
 from dace.frontend.python import cached_program, newast, preprocessing
 from dace.frontend.python import common as pycommon
+from dace.premises import spec as premise_spec
 from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutils
 
@@ -265,10 +266,12 @@ class DaceProgram(pycommon.SDFGConvertible):
         use_explicit_cf: bool = True,
         ignore_type_hints: bool = False,
         facts: FactsSpec | None = None,
+        premises: premise_spec.PremisesSpec | None = None,
     ):
 
         self.f = f
         self.facts: FactsSpec = facts or {}
+        self.premises: list[premise_spec.PremiseUse] = premise_spec.parse(premises or {})
         self.dec_args = args
         self.dec_kwargs = kwargs
         self.resolve_functions = constant_functions
@@ -1153,6 +1156,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             # Set SDFG argument names, filtering out constants
             sdfg.arg_names = [a for a in self.argnames if a in argtypes]
             register_data_facts(sdfg, self.facts)
+            premise_spec.assume(self.premises, sdfg)
 
             # TODO: Add to parsed SDFG cache
 
