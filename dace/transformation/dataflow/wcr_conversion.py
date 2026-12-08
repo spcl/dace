@@ -655,6 +655,26 @@ def reads_container(sdfg: SDFG, name: str) -> bool:
     return any(name in edge.data.free_symbols for edge in sdfg.all_interstate_edges())
 
 
+def one_edge_each(graph: SDFGState, *pairs: tuple[nodes.Node, nodes.Node]) -> list[MultiConnectorEdge] | None:
+    """The one edge between each ``(src, dst)`` pair, or ``None`` when a pair has none or several."""
+    found = [graph.edges_between(src, dst) for src, dst in pairs]
+    return [edges[0] for edges in found] if all(len(edges) == 1 for edges in found) else None
+
+
+def data_degree(graph: SDFGState, node: nodes.Node) -> tuple[int, int]:
+    """The data edges into and out of ``node``, ordering (empty) edges left out."""
+    return tuple(
+        sum(1 for e in edges if e.data is not None and not e.data.is_empty())
+        for edges in (graph.in_edges(node), graph.out_edges(node))
+    )
+
+
+def private_relay(graph: SDFGState, sdfg: SDFG, node: nodes.AccessNode) -> bool:
+    """Whether ``node`` is a transient relaying one edge in to one edge out."""
+    desc = sdfg.arrays.get(node.data)
+    return desc is not None and desc.transient and graph.in_degree(node) == 1 and graph.out_degree(node) == 1
+
+
 class AugAssignToWCR(transformation.SingleStateTransformation):
     """
     Convert augmented assignment (``a += b``, ``a = a + b``) into a tasklet + WCR.
@@ -947,116 +967,111 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
             # At this point we are leading to an access node again and can
             # traverse further up
 
-    def _rmw_copy_edges(self, graph):
-        """Return the four spine edges ``(load, ine, oute, store)`` of the
-        copy-wrapped RMW, or ``None`` if the spine is not a clean single path."""
-        load = graph.edges_between(self.input, self.copy_in)
-        ine = graph.edges_between(self.copy_in, self.tasklet)
-        oute = graph.edges_between(self.tasklet, self.copy_out)
-        store = graph.edges_between(self.copy_out, self.output)
-        if len(load) != 1 or len(ine) != 1 or len(oute) != 1 or len(store) != 1:
+    def rmw_operator(
+        self,
+        graph: SDFGState,
+        sdfg: SDFG,
+        load: MultiConnectorEdge,
+        acc_conn: str,
+        store: MultiConnectorEdge,
+        acc_subset: subsets.Subset | None,
+        out_conn: str,
+        relays: Sequence[nodes.AccessNode],
+    ) -> str | None:
+        """The operator of a read-modify-write of the accumulator through ``self.tasklet``, the shape every
+        copy-relayed pattern shares: ``load`` reads and ``store`` writes back the one slot ``acc_subset`` of the
+        accumulator, neither with a WCR; every ``relays`` node is a private single-use transient; and the tasklet is
+        ``out_conn = acc_conn <op> inc``, two data inputs and one data output. ``None`` when any part fails."""
+        if self.input.data != self.output.data or load.data.wcr is not None or store.data.wcr is not None:
             return None
-        return load[0], ine[0], oute[0], store[0]
+        load_subset = load.data.get_src_subset(load, graph)
+        if acc_subset is None or load_subset is None or acc_subset != load_subset:
+            return None
+        if not all(private_relay(graph, sdfg, node) and sole_access(sdfg, node) for node in relays):
+            return None
+        if data_degree(graph, self.tasklet) != (2, 1):
+            return None
+        found = self.name_increment(self.tasklet, out_conn, acc_conn)
+        return None if found is None else found[0]
+
+    def write_through(
+        self,
+        state: SDFGState,
+        acc_conn: str,
+        out_conn: str,
+        dst: nodes.Node,
+        dst_conn: str | None,
+        acc_subset: subsets.Subset,
+        dropped_edges: Sequence[MultiConnectorEdge],
+        dropped_nodes: Sequence[nodes.Node],
+    ) -> None:
+        """Make ``self.tasklet`` emit only the increment and write it to ``dst`` with the update's WCR, which reads
+        the accumulator at write time: the ``dropped_edges`` (the accumulator load and the relayed store) go, and so
+        does every ``dropped_nodes`` node they leave unconnected."""
+        tasklet = self.tasklet
+        op, inc = required(self.name_increment(tasklet, out_conn, acc_conn))
+        wcr = self.write_increment(tasklet, out_conn, op, inc)
+        for edge in dropped_edges:
+            state.remove_edge(edge)
+        state.add_edge(tasklet, out_conn, dst, dst_conn, Memlet(data=self.output.data, subset=acc_subset, wcr=wcr))
+        if acc_conn in tasklet.in_connectors:
+            tasklet.remove_in_connector(acc_conn)
+        for node in dropped_nodes:
+            if state.degree(node) == 0:
+                state.remove_node(node)
+
+    def _rmw_copy_edges(self, graph):
+        """The spine ``(load, ine, oute, store)`` of ``input -> copy_in -> tasklet -> copy_out -> output``."""
+        return one_edge_each(
+            graph,
+            (self.input, self.copy_in),
+            (self.copy_in, self.tasklet),
+            (self.tasklet, self.copy_out),
+            (self.copy_out, self.output),
+        )
 
     def _can_be_applied_rmw_copy(self, graph, sdfg):
         """Match ``arr[S] -> copy_in -> tasklet -> copy_out -> arr[S]`` where the
         tasklet combines the loaded accumulator with one other input via an
         order-independent reduction. The copy nodes must be private single-use
         transients and the load / store must hit the same accumulator slice."""
-        inp, cin, tlet, cout, out = (self.input, self.copy_in, self.tasklet, self.copy_out, self.output)
-        if inp.data != out.data:
-            return False
         # Only free RMWs: an enclosing map index would mean disjoint writes
         # (no conflict, hence no reduction to resolve).
-        if graph.entry_node(tlet) is not None:
-            return False
-        # copy_in / copy_out must be private single-use transients.
-        for node in (cin, cout):
-            desc = sdfg.arrays.get(node.data)
-            if desc is None or not desc.transient:
-                return False
-        if graph.in_degree(cin) != 1 or graph.out_degree(cin) != 1:
-            return False
-        if graph.in_degree(cout) != 1 or graph.out_degree(cout) != 1:
-            return False
-
         edges = self._rmw_copy_edges(graph)
-        if edges is None:
+        if graph.entry_node(self.tasklet) is not None or edges is None:
             return False
         load, ine, oute, store = edges
-        if load.data.wcr is not None or store.data.wcr is not None:
-            return False
-        # Same accumulator slice loaded and stored.
         acc_subset = store.data.get_dst_subset(store, graph)
-        load_subset = load.data.get_src_subset(load, graph)
-        if acc_subset is None or load_subset is None or acc_subset != load_subset:
-            return False
-
-        # The tasklet updates the accumulator with one other input: two data inputs, one data output.
-        data_in = [e for e in graph.in_edges(tlet) if e.data is not None and not e.data.is_empty()]
-        data_out = [e for e in graph.out_edges(tlet) if e.data is not None and not e.data.is_empty()]
-        if len(data_in) != 2 or len(data_out) != 1:
-            return False
-
-        if self.name_increment(tlet, oute.src_conn, ine.dst_conn) is None:
-            return False
-
-        return not self.another_writer(graph, out) and sole_access(sdfg, cin) and sole_access(sdfg, cout)
+        relays = (self.copy_in, self.copy_out)
+        found = self.rmw_operator(graph, sdfg, load, ine.dst_conn, store, acc_subset, oute.src_conn, relays)
+        return found is not None and not self.another_writer(graph, self.output)
 
     def _apply_rmw_copy(self, state: SDFGState, sdfg: SDFG):
-        """Rewrite the copy-wrapped RMW into a WCR write: drop the accumulator
-        load, emit only the increment from the tasklet, and write it straight
-        into the accumulator slice with the reduction WCR (the scalar copy-out
-        transient is removed)."""
-        inp, cin, tlet, cout, out = (self.input, self.copy_in, self.tasklet, self.copy_out, self.output)
+        """Rewrite the copy-wrapped RMW into a WCR write straight into the accumulator slice; the load path and the
+        scalar copy-out transient go."""
         load, ine, oute, store = self._rmw_copy_edges(state)
-
-        # The tasklet now emits only the increment (accumulator operand dropped).
-        op, inc = required(self.name_increment(tlet, oute.src_conn, ine.dst_conn))
-        wcr = self.write_increment(tlet, oute.src_conn, op, inc)
-
-        # Write the increment straight into the accumulator with the WCR,
-        # bypassing the scalar copy-out transient.
-        acc_subset = store.data.get_dst_subset(store, state)
-        state.remove_edge(oute)
-        state.remove_edge(store)
-        state.add_edge(tlet, oute.src_conn, out, store.dst_conn, Memlet(data=out.data, subset=acc_subset, wcr=wcr))
-        if state.degree(cout) == 0:
-            state.remove_node(cout)
-
-        # Drop the accumulator load path (input -> copy_in -> tasklet); the
-        # WCR now supplies the previous accumulator value at write time.
-        acc_conn = ine.dst_conn
-        state.remove_edge(ine)
-        state.remove_edge(load)
-        if acc_conn in tlet.in_connectors:
-            tlet.remove_in_connector(acc_conn)
-        if state.degree(cin) == 0:
-            state.remove_node(cin)
-        if state.degree(inp) == 0:
-            state.remove_node(inp)
-
+        self.write_through(
+            state,
+            ine.dst_conn,
+            oute.src_conn,
+            self.output,
+            store.dst_conn,
+            store.data.get_dst_subset(store, state),
+            (oute, store, ine, load),
+            (self.copy_out, self.copy_in, self.input),
+        )
         propagate_memlets_state(sdfg, state)
 
     def _combine_copyback_edges(self, graph):
-        """Return the four spine edges ``(acc_read, combine_store, copy_load,
-        store)`` of the combine-then-copyback RMW, or ``None`` if the spine is
-        not a clean single path.
-
-        - ``acc_read``   : ``input -> tasklet`` (accumulator loaded straight
-          into the combining tasklet).
-        - ``combine_store``: ``tasklet -> combine_out`` (combine writes the
-          private transient).
-        - ``copy_load``  : ``combine_out -> copyback`` (copy tasklet reads it).
-        - ``store``      : ``copyback -> output`` (writes the accumulator back).
-        """
-        acc_read = graph.edges_between(self.input, self.tasklet)
-        combine_store = graph.edges_between(self.tasklet, self.combine_out)
-        copy_load = graph.edges_between(self.combine_out, self.copyback)
-        store = graph.edges_between(self.copyback, self.output)
-        if len(acc_read) != 1 or len(combine_store) != 1 or len(copy_load) != 1 or len(store) != 1:
-            return None
-        return acc_read[0], combine_store[0], copy_load[0], store[0]
+        """The spine ``(acc_read, combine_store, copy_load, store)`` of
+        ``input -> tasklet -> combine_out -> copyback -> output``."""
+        return one_edge_each(
+            graph,
+            (self.input, self.tasklet),
+            (self.tasklet, self.combine_out),
+            (self.combine_out, self.copyback),
+            (self.copyback, self.output),
+        )
 
     def _can_be_applied_combine_copyback(self, graph, sdfg):
         """Match ``arr[S] -> combine -> slice -> copyback -> arr[S]`` where the
@@ -1064,115 +1079,55 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
         via an order-independent reduction, writes a private single-use
         transient, and a trivial copy tasklet stores it back to the same
         accumulator slice."""
-        inp, combine, mid, cpy, out = (self.input, self.tasklet, self.combine_out, self.copyback, self.output)
-        if inp.data != out.data:
-            return False
-        # Only free RMWs: an enclosing map index would mean disjoint writes
-        # (no conflict, hence no reduction to resolve).
-        if graph.entry_node(combine) is not None:
-            return False
-        # The intermediate must be a private single-use transient.
-        desc = sdfg.arrays.get(mid.data)
-        if desc is None or not desc.transient:
-            return False
-        if graph.in_degree(mid) != 1 or graph.out_degree(mid) != 1:
-            return False
-
+        # Only free RMWs, as for the copy-wrapped one.
         edges = self._combine_copyback_edges(graph)
-        if edges is None:
+        if graph.entry_node(self.tasklet) is not None or edges is None:
             return False
         acc_read, combine_store, copy_load, store = edges
-        if acc_read.data.wcr is not None or store.data.wcr is not None:
+        # copyback must be a trivial single-in / single-out copy tasklet ``<store_conn> = <copy_load_conn>``.
+        cpy = self.copyback
+        if not self.is_copy(cpy, store.src_conn, copy_load.dst_conn) or data_degree(graph, cpy) != (1, 1):
             return False
-        # Same accumulator slice loaded and stored.
         acc_subset = store.data.get_dst_subset(store, graph)
-        load_subset = acc_read.data.get_src_subset(acc_read, graph)
-        if acc_subset is None or load_subset is None or acc_subset != load_subset:
-            return False
-
-        # copyback must be a trivial single-in / single-out copy tasklet
-        # ``<store_conn> = <copy_load_conn>``.
-        if not self.is_copy(cpy, store.src_conn, copy_load.dst_conn):
-            return False
-        cb_in = [e for e in graph.in_edges(cpy) if e.data is not None and not e.data.is_empty()]
-        cb_out = [e for e in graph.out_edges(cpy) if e.data is not None and not e.data.is_empty()]
-        if len(cb_in) != 1 or len(cb_out) != 1:
-            return False
-
-        # The combining tasklet must be a single Python assignment with exactly
-        # two data inputs (accumulator + increment) and one data output.
-        data_in = [e for e in graph.in_edges(combine) if e.data is not None and not e.data.is_empty()]
-        data_out = [e for e in graph.out_edges(combine) if e.data is not None and not e.data.is_empty()]
-        if len(data_in) != 2 or len(data_out) != 1:
-            return False
-
-        if self.name_increment(combine, combine_store.src_conn, acc_read.dst_conn) is None:
-            return False
-        return not self.another_writer(graph, out) and sole_access(sdfg, mid)
+        found = self.rmw_operator(
+            graph, sdfg, acc_read, acc_read.dst_conn, store, acc_subset, combine_store.src_conn, (self.combine_out,)
+        )
+        return found is not None and not self.another_writer(graph, self.output)
 
     def _apply_combine_copyback(self, state: SDFGState, sdfg: SDFG):
-        """Rewrite the combine-then-copyback RMW into a WCR write: drop the
-        accumulator load, emit only the increment from the combining tasklet,
-        and write it straight into the accumulator slice with the reduction
-        WCR (the intermediate transient and the copyback tasklet are removed)."""
-        inp, combine, mid, cpy, out = (self.input, self.tasklet, self.combine_out, self.copyback, self.output)
+        """Rewrite the combine-then-copyback RMW into a WCR write straight into the accumulator slice; the load, the
+        intermediate transient and the copyback tasklet go."""
         acc_read, combine_store, copy_load, store = self._combine_copyback_edges(state)
-
-        # The tasklet now emits only the increment (accumulator operand dropped).
-        op, inc = required(self.name_increment(combine, combine_store.src_conn, acc_read.dst_conn))
-        wcr = self.write_increment(combine, combine_store.src_conn, op, inc)
-
-        # Write the increment straight into the accumulator with the WCR,
-        # bypassing the intermediate transient and the copyback tasklet.
-        acc_subset = store.data.get_dst_subset(store, state)
-        state.remove_edge(combine_store)
-        state.remove_edge(copy_load)
-        state.remove_edge(store)
-        state.add_edge(
-            combine, combine_store.src_conn, out, store.dst_conn, Memlet(data=out.data, subset=acc_subset, wcr=wcr)
+        self.write_through(
+            state,
+            acc_read.dst_conn,
+            combine_store.src_conn,
+            self.output,
+            store.dst_conn,
+            store.data.get_dst_subset(store, state),
+            (combine_store, copy_load, store, acc_read),
+            (self.combine_out, self.copyback, self.input),
         )
-        if state.degree(mid) == 0:
-            state.remove_node(mid)
-        if state.degree(cpy) == 0:
-            state.remove_node(cpy)
-
-        # Drop the accumulator load path; the WCR now supplies the previous
-        # accumulator value at write time.
-        acc_conn = acc_read.dst_conn
-        state.remove_edge(acc_read)
-        if acc_conn in combine.in_connectors:
-            combine.remove_in_connector(acc_conn)
-        if state.degree(inp) == 0:
-            state.remove_node(inp)
-
         propagate_memlets_state(sdfg, state)
 
     def _combine_copyback_map_edges(self, graph):
-        """Return the spine edges ``(acc_read, combine_store, copy_load, store, map_out)`` of the
-        in-map combine-then-copyback, or ``None`` if the spine is not a clean single path.
-
-        - ``acc_read``    : ``map_entry -> combine`` carrying the accumulator (``input.data``).
-        - ``combine_store``: ``combine -> combine_out`` (combine writes the private transient).
-        - ``copy_load``   : ``combine_out -> copyback`` (copy tasklet reads it).
-        - ``store``       : ``copyback -> map_exit`` (writes the accumulator back out of the map).
-        - ``map_out``     : ``map_exit -> output`` (the accumulator leaves the map).
-        """
-        me, mx = self.map_entry, self.map_exit
-        inp, combine, mid, cpy, out = (self.input, self.tasklet, self.combine_out, self.copyback, self.output)
-        acc_reads = [e for e in graph.edges_between(me, combine) if e.data is not None and e.data.data == inp.data]
-        combine_store = graph.edges_between(combine, mid)
-        copy_load = graph.edges_between(mid, cpy)
-        store = graph.edges_between(cpy, mx)
-        map_out = graph.edges_between(mx, out)
-        if (
-            len(acc_reads) != 1
-            or len(combine_store) != 1
-            or len(copy_load) != 1
-            or len(store) != 1
-            or len(map_out) != 1
-        ):
+        """The spine ``(acc_read, combine_store, copy_load, store, map_out)`` of
+        ``map_entry -> combine -> combine_out -> copyback -> map_exit -> output``, ``acc_read`` the one
+        ``map_entry -> combine`` edge carrying the accumulator."""
+        me = self.map_entry
+        acc_reads = [
+            e for e in graph.edges_between(me, self.tasklet) if e.data is not None and e.data.data == self.input.data
+        ]
+        rest = one_edge_each(
+            graph,
+            (self.tasklet, self.combine_out),
+            (self.combine_out, self.copyback),
+            (self.copyback, self.map_exit),
+            (self.map_exit, self.output),
+        )
+        if len(acc_reads) != 1 or rest is None:
             return None
-        return acc_reads[0], combine_store[0], copy_load[0], store[0], map_out[0]
+        return acc_reads[0], *rest
 
     def _can_be_applied_combine_copyback_map(self, graph, sdfg, permissive=False):
         """Match the in-map combine-then-copyback reduction
@@ -1185,94 +1140,56 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
 
         ``permissive``: the caller knows an enclosing loop repeats the update, so a lane may own its element
         and any operator is a reduction."""
-        me, mx = self.map_entry, self.map_exit
-        inp, combine, mid, cpy, out = (self.input, self.tasklet, self.combine_out, self.copyback, self.output)
-        if inp.data != out.data:
-            return False
+        me = self.map_entry
         # Free map only; the combine + copyback must live in THIS map.
         if graph.entry_node(me) is not None:
             return False
-        if graph.entry_node(combine) is not me or graph.entry_node(cpy) is not me:
+        if graph.entry_node(self.tasklet) is not me or graph.entry_node(self.copyback) is not me:
             return False
-        # The intermediate must be a private single-use transient.
-        desc = sdfg.arrays.get(mid.data)
-        if desc is None or not desc.transient:
-            return False
-        if graph.in_degree(mid) != 1 or graph.out_degree(mid) != 1:
-            return False
-
         edges = self._combine_copyback_map_edges(graph)
         if edges is None:
             return False
         acc_read, combine_store, copy_load, store, map_out = edges
-        if map_out.data.wcr is not None or store.data.wcr is not None:
+        if map_out.data.wcr is not None:
             return False
         # Reduction, not scatter: the element written OUT of the map must be loop-invariant
         # (independent of every map param) so all lanes conflict on the same slot.
         acc_subset = store.data.subset
-        load_subset = acc_read.data.get_src_subset(acc_read, graph)
-        if acc_subset is None or load_subset is None or acc_subset != load_subset:
+        if not permissive and acc_subset is not None and len(acc_subset.free_symbols & set(me.map.params)) != 0:
             return False
-        if not permissive and len(acc_subset.free_symbols & set(me.map.params)) != 0:
-            return False
-
         # copyback must be a trivial single-in / single-out copy ``<store_conn> = <copy_load_conn>``.
-        if not self.is_copy(cpy, store.src_conn, copy_load.dst_conn):
+        if not self.is_copy(self.copyback, store.src_conn, copy_load.dst_conn):
             return False
-
-        # The combining tasklet: single assignment, two data inputs (accumulator + increment),
-        # one data output, an order-independent reduction of the accumulator with one other input.
-        data_in = [e for e in graph.in_edges(combine) if e.data is not None and not e.data.is_empty()]
-        data_out = [e for e in graph.out_edges(combine) if e.data is not None and not e.data.is_empty()]
-        if len(data_in) != 2 or len(data_out) != 1:
-            return False
-        found = self.name_increment(combine, combine_store.src_conn, acc_read.dst_conn)
-        if found is None:
-            return False
-        op = found[0]
+        op = self.rmw_operator(
+            graph, sdfg, acc_read, acc_read.dst_conn, store, acc_subset, combine_store.src_conn, (self.combine_out,)
+        )
         # Restrict to the min/max CALL reductions: the combine-through-a-private-slice + trivial
         # copyback is exactly how the frontend lowers ``acc = max(acc, x)`` / ``min`` inside a
         # ``dace.map`` (a 2-arg Call), the one reduction shape no other pattern catches. A ``+`` / ``*``
         # combine-copyback in a map is a vectorizer intermediate (a NormalizeWCR seeded accumulator
         # whose copyback WidenAccesses folds); converting it here would strip that copyback. Sum/prod
         # reductions reach WCR via the direct augmented-assign (expr_index 1) instead.
-        return (permissive or op in self._FUNCTIONS) and sole_access(sdfg, mid)
+        return op is not None and (permissive or op in self._FUNCTIONS)
 
     def _apply_combine_copyback_map(self, state: SDFGState, sdfg: SDFG):
-        """Rewrite the in-map combine-then-copyback into a map-exit WCR write: the combine emits
-        only the increment (accumulator operand dropped), written straight to the map exit with the
-        reduction WCR (the intermediate transient and the copyback tasklet are removed); the
-        accumulator load path through the map entry is dropped. Mirror of
-        :meth:`_apply_combine_copyback` with the map scope."""
-        me, mx = self.map_entry, self.map_exit
-        inp, combine, mid, cpy, out = (self.input, self.tasklet, self.combine_out, self.copyback, self.output)
+        """Rewrite the in-map combine-then-copyback into a map-exit WCR write (propagation carries the WCR out to
+        the accumulator); the intermediate transient, the copyback tasklet and the accumulator load through the map
+        entry go. Mirror of :meth:`_apply_combine_copyback` with the map scope."""
+        me, inp = self.map_entry, self.input
         acc_read, combine_store, copy_load, store, map_out = self._combine_copyback_map_edges(state)
-
-        op, inc = required(self.name_increment(combine, combine_store.src_conn, acc_read.dst_conn))
-        wcr = self.write_increment(combine, combine_store.src_conn, op, inc)
-
-        # Collapse ``combine -> combine_out -> copyback -> map_exit`` into ``combine -> map_exit``,
-        # carrying the reduction WCR into the map exit (propagation carries it out to the accumulator).
-        acc_subset = store.data.subset
-        mx_in_conn = store.dst_conn
-        state.remove_edge(combine_store)
-        state.remove_edge(copy_load)
-        state.remove_edge(store)
-        state.add_edge(
-            combine, combine_store.src_conn, mx, mx_in_conn, Memlet(data=out.data, subset=acc_subset, wcr=wcr)
-        )
-        if state.degree(mid) == 0:
-            state.remove_node(mid)
-        if state.degree(cpy) == 0:
-            state.remove_node(cpy)
-
-        # Drop the accumulator load path: ``map_entry -> combine`` and, if the accumulator is no
-        # longer read inside the map, the map-entry connector pair + the ``input -> map_entry`` edge.
-        acc_conn = acc_read.dst_conn
         me_out_conn = acc_read.src_conn
-        state.remove_edge(acc_read)
-        if acc_conn in combine.in_connectors:
-            combine.remove_in_connector(acc_conn)
+        self.write_through(
+            state,
+            acc_read.dst_conn,
+            combine_store.src_conn,
+            self.map_exit,
+            store.dst_conn,
+            store.data.subset,
+            (combine_store, copy_load, store, acc_read),
+            (self.combine_out, self.copyback),
+        )
+        # If the accumulator is no longer read inside the map, drop the map-entry connector pair and the
+        # ``input -> map_entry`` edge.
         if me_out_conn is not None and not any(e.src_conn == me_out_conn for e in state.out_edges(me)):
             in_conn = "IN_" + me_out_conn[len("OUT_") :] if me_out_conn.startswith("OUT_") else None
             if me_out_conn in me.out_connectors:
