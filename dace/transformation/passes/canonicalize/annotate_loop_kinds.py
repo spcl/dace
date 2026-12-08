@@ -1006,6 +1006,11 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
     read = OrderedSet(name for site in sites if site.guard for name in guard_arrays(site.guard))
     tables = {name: tuple(int(v) for v in loop.sdfg.constants[name]) for name in read if name in loop.sdfg.constants}
     computed = frozenset(name for name in read if name not in tables and not is_free_input(loop.sdfg, name))
+    # The guard inputs the witness chooses, with what the program declares of them
+    resolver = SymbolResolver()
+    declared_arrays = {
+        name: tuple(resolver.data_facts_at(loop, name)) for name in read if name not in tables and name not in computed
+    }
     facts = (
         SolverFacts(loop, SymbolResolver().facts_at(loop), loop_varying_symbols(loop)) if computed or fixed else None
     )
@@ -1055,6 +1060,7 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
                     tables=tables,
                     computed=computed,
                     facts=facts,
+                    declared_arrays=declared_arrays,
                 )
             if isinstance(found, smt_dependence.NeedsComputed):
                 blocker = blocker or found.values
