@@ -269,6 +269,9 @@ def distribute_accumulator_loops(sdfg: SDFG) -> int:
             if not isinstance(loop, LoopRegion):
                 continue
             nest = perfect_nest(loop)
+            # A pinned nest keeps its summation order (a sunk scan, a sequential fallback)
+            if any(level.pinned_sequential for level in nest):
+                continue
             # Split inside an outer loop, the sums leave two loops in its body, which then stays sequential; a loop
             # that breaks out runs in order anyway (cp2k trs4's purification loop around its three traces)
             outer = enclosing_loop(nest[-1])
