@@ -433,11 +433,22 @@ def needs_contract(
         return lanes_apart(first, second, bindings, loop)
 
     # An update's unchecked form is already parallel (a reduction): its check pays only where it runs once, outside
-    # every enclosing loop and map
-    if updates_only(loop, targets) and (not version_updates or get_parent_map_and_loop_scopes(root, loop, None)):
+    # every enclosing loop and map, and where no declared sorted or colored key gives it to KeyedScatterSchedule
+    if updates_only(loop, targets) and (
+        not version_updates or get_parent_map_and_loop_scopes(root, loop, None) or keyed(loop, owner)
+    ):
         return False
     reads = own_slot_reads(loop, owner, targets, bindings)
     return not stores_may_meet(loop, targets, apart) and lifts(loop, owner, frozenset(targets), probes, reads)
+
+
+def keyed(loop: LoopRegion, owner: SDFG) -> bool:
+    """Whether ``loop`` is a keyed sum through a key declared sorted or colored: KeyedScatterSchedule versions it on
+    that fact, and its fallback runs exactly where the fact fails."""
+    from dace.transformation.passes.parallelization.contracts.keyed_scatter import declared_premise, keyed_sum
+
+    match = keyed_sum(loop)
+    return match is not None and declared_premise(owner, match.key) is not None
 
 
 def updates_only(loop: LoopRegion, targets: Iterable[str]) -> bool:
