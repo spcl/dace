@@ -696,7 +696,8 @@ class BlockTileKernels(ppl.Pass):
                 inner.specialization_hint = lane_strided_hint(owner, inner, lane_strided(width))
             WarpTiling.apply_to(
                 state.sdfg,
-                options={"warp_size": width, "replicate_maps": False},
+                # The block collective at any width: a CPF unit has no dace:: runtime to call warpReduce from.
+                options={"warp_size": width, "replicate_maps": False, "block_collective": True},
                 verify=False,
                 mapentry=kernel,
             )

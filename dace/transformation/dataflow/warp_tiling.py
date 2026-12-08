@@ -65,6 +65,12 @@ class WarpTiling(xf.SingleStateTransformation):
     """
 
     warp_size = properties.Property(dtype=int, default=32, category="Scheduling", desc="Hardware warp size")
+    block_collective = properties.Property(
+        dtype=bool,
+        default=False,
+        category="Parameters",
+        desc="Fold the lanes' partials with the gpucub block collective even at 32 lanes, not dace::warpReduce",
+    )
     replicate_maps = properties.Property(
         dtype=bool,
         default=True,
@@ -187,7 +193,7 @@ class WarpTiling(xf.SingleStateTransformation):
                             e.data.subset = subsets.Range([(0, 0, 1)])
 
                         functor = block_redop(redtype, ctype)
-                        if self.warp_size == 32:
+                        if self.warp_size == 32 and not self.block_collective:
                             code = f"__out = {functor}(__acc, dace::warpReduce<{credtype}, {ctype}>::reduce(__a));"
                         else:
                             total = f"__lanes_{name}"

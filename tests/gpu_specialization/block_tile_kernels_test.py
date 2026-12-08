@@ -318,7 +318,7 @@ def test_a_dot_over_a_gathered_row_fuses_into_one_warp_reduction():
     assert len(lanes) == 1 and lanes[0].map.range.size() == [32]
     assert not library_nodes(sdfg)
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
-    assert "dace::warpReduce" in code and "gpucub::BlockReduce" not in code
+    assert "gpucub::BlockReduce<double, 32>" in code and "dace::warpReduce" not in code
     # Lanes start at ``__tid``; a ``stop - start - __tid`` bound underflows with unsigned row pointers.
     assert "- __tid" not in code
 
@@ -591,7 +591,7 @@ def test_a_row_whose_range_is_read_from_memory_takes_one_warp():
     tiles = maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
     assert len(tiles) == 1 and tiles[0].map.range.size() == [32]
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
-    assert "dace::warpReduce" in code and "gpucub::BlockReduce" not in code
+    assert "gpucub::BlockReduce<double, 32>" in code and "dace::warpReduce" not in code
 
 
 # Reproducer: Gustavson spmm (a row of B per lane, scattered into C) lost 1.59x on GH200 at 128 lanes
