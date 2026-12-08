@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <memory>
+#include <vector>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -115,7 +116,7 @@ inline long long detect_collision(const T* idx, long long n, bool parallel = tru
  * Duplicate detection within each of ``rows`` consecutive rows of ``idx`` (``n / rows`` values each), O(n):
  * a value may repeat across rows, not inside one. Threads take blocks of rows, each with its own marker of
  * ``capacity`` slots filled with -1 once per call and stamped with the row, so no reset between rows.
- * Thread 0 uses ``owner``. Returns 1 if a row holds a duplicate, 0 otherwise; values outside
+ * Thread 0 uses ``owner``; every other thread keeps its marker across calls. Returns 1 if a row holds a duplicate, 0 otherwise; values outside
  * ``[0, capacity)`` are skipped.
  */
 template <typename T, typename TagT>
@@ -131,12 +132,13 @@ inline long long detect_collision(const T* idx, long long n, long long rows, Tag
   long long c = 0;
 #pragma omp parallel if (parallel : parallel && n >= DETECT_OMP_MIN_ELEMENTS) reduction(| : c)
   {
-    std::unique_ptr<TagT[]> own;
     TagT* mark = owner;
 #ifdef _OPENMP
+    // Threads other than 0 keep their marker across calls, grown only with capacity.
+    static thread_local std::vector<TagT> spare;
     if (omp_get_thread_num() != 0) {
-      own.reset(new TagT[static_cast<size_t>(capacity)]);
-      mark = own.get();
+      if (static_cast<long long>(spare.size()) < capacity) spare.resize(static_cast<size_t>(capacity));
+      mark = spare.data();
     }
 #endif
     for (long long v = 0; v < capacity; ++v) mark[v] = static_cast<TagT>(-1);

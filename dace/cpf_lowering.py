@@ -1019,7 +1019,8 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "}\n"
     "// The check within each of `rows` consecutive rows: threads take blocks of rows, each with a marker of\n"
     "// `capacity` slots filled with -1 once and stamped with the row, so no reset between rows. Thread 0\n"
-    "// uses `owner`; a failed allocation reports a collision.\n"
+    "// uses `owner`; every other thread keeps its marker across calls, grown only with `capacity`. A failed\n"
+    "// allocation reports a collision.\n"
     "template <typename T, typename TagT>\n"
     "static inline int64_t detect_collision(const T *idx, int64_t n, int64_t rows, TagT *owner,\n"
     "                                       int64_t capacity, bool parallel) {\n"
@@ -1034,7 +1035,18 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "    {\n"
     "        TagT *mark = owner;\n"
     "#ifdef _OPENMP\n"
-    "        if (omp_get_thread_num() != 0) mark = static_cast<TagT *>(malloc(sizeof(TagT) * capacity));\n"
+    "        static thread_local TagT *spare = nullptr;\n"
+    "        static thread_local int64_t spare_size = 0;\n"
+    "        if (omp_get_thread_num() != 0) {\n"
+    "            if (spare_size < capacity) {\n"
+    "                TagT *grown = static_cast<TagT *>(realloc(spare, sizeof(TagT) * capacity));\n"
+    "                if (grown != nullptr) {\n"
+    "                    spare = grown;\n"
+    "                    spare_size = capacity;\n"
+    "                }\n"
+    "            }\n"
+    "            mark = spare_size >= capacity ? spare : nullptr;\n"
+    "        }\n"
     "#endif\n"
     "        if (mark == nullptr) c = 1;\n"
     "        else for (int64_t v = 0; v < capacity; ++v) mark[v] = static_cast<TagT>(-1);\n"
@@ -1047,7 +1059,6 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "                mark[v] = static_cast<TagT>(r);\n"
     "            }\n"
     "        }\n"
-    "        if (mark != owner) free(mark);\n"
     "    }\n"
     "    return c;\n"
     "}",
@@ -3879,6 +3890,7 @@ def c_detect_collision_rows_definition(name: str, index: str, tag: str) -> str:
     return "\n".join(
         (
             "// Per-row duplicate check: each thread stamps its own marker with the row, filled with -1 once.",
+            "// Threads other than 0 keep their marker across calls, grown only with capacity.",
             *OPENMP_HEADER,
             "static inline long long %s(const %s *idx, long long n, long long rows, %s *owner, long long capacity,"
             " bool parallel) {" % (name, C_SCALAR_SPELLINGS[index], tag_c),
@@ -3889,8 +3901,18 @@ def c_detect_collision_rows_definition(name: str, index: str, tag: str) -> str:
             "    {",
             "        %s *mark = owner;" % tag_c,
             "#ifdef _OPENMP",
-            "        if (omp_get_thread_num() != 0) mark = (%s *)malloc((size_t)capacity * sizeof(%s));"
-            % (tag_c, tag_c),
+            "        static _Thread_local %s *spare = NULL;" % tag_c,
+            "        static _Thread_local long long spare_size = 0;",
+            "        if (omp_get_thread_num() != 0) {",
+            "            if (spare_size < capacity) {",
+            "                %s *grown = (%s *)realloc(spare, (size_t)capacity * sizeof(%s));" % (tag_c, tag_c, tag_c),
+            "                if (grown != NULL) {",
+            "                    spare = grown;",
+            "                    spare_size = capacity;",
+            "                }",
+            "            }",
+            "            mark = spare_size >= capacity ? spare : NULL;",
+            "        }",
             "#endif",
             "        if (mark == NULL) c = 1;",
             "        else for (long long v = 0; v < capacity; ++v) mark[v] = (%s)-1;" % tag_c,
@@ -3903,7 +3925,6 @@ def c_detect_collision_rows_definition(name: str, index: str, tag: str) -> str:
             "                mark[v] = (%s)r;" % tag_c,
             "            }",
             "        }",
-            "        if (mark != owner) free(mark);",
             "    }",
             "    return c;",
             "}",
