@@ -67,16 +67,6 @@ def _free(expr: str) -> set:
         return set()
 
 
-def loop_range(loop: LoopRegion) -> tuple | None:
-    """``loop``'s start, end and stride, or ``None`` when one of them is unknown."""
-    bounds = (
-        loop_analysis.get_init_assignment(loop),
-        loop_analysis.get_loop_end(loop),
-        loop_analysis.get_loop_stride(loop),
-    )
-    return None if any(b is None for b in bounds) else bounds
-
-
 def scatters_injectively(loop: LoopRegion) -> bool:
     """Whether ``loop`` stores through an index it loads from an array whose entries the array facts hold pairwise
     distinct, at an argument naming its loop variable: QE ``addusxx_g``'s ``nl_index = nl[ig]`` then
@@ -140,11 +130,11 @@ def pays(cb: ConditionalBlock, loops: list[LoopRegion]) -> bool:
     parent = cb.parent_graph
     if enclosed_in_loop(cb):
         return True
-    ranges = [r for r in (loop_range(lp) for lp in loops) if r is not None]
+    ranges = [r for r in (loop_analysis.loop_range(lp) for lp in loops) if r is not None]
     for block in parent.nodes():
         if block is cb or not isinstance(block, LoopRegion):
             continue
-        other = loop_range(block)
+        other = loop_analysis.loop_range(block)
         # Bounds are values, not lengths: a start of 0 assumed positive makes the solver raise
         if other is not None and any(
             all(dace.symbolic.equal(a, b, is_length=False) is True for a, b in zip(other, r)) for r in ranges

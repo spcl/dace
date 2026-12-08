@@ -33,12 +33,8 @@ def copy_input_connector(tasklet: nodes.Tasklet) -> str | None:
 def bounds_are_concrete(loop: LoopRegion) -> bool:
     """Whether the trip count of ``loop`` is a compile-time integer: see the module docstring for why a symbolic extent
     is refused."""
-    bounds = (
-        loop_analysis.get_init_assignment(loop),
-        loop_analysis.get_loop_end(loop),
-        loop_analysis.get_loop_stride(loop),
-    )
-    return all(bound is not None and not symbolic.pystr_to_symbolic(bound).free_symbols for bound in bounds)
+    bounds = loop_analysis.loop_range(loop)
+    return bounds is not None and all(not symbolic.pystr_to_symbolic(bound).free_symbols for bound in bounds)
 
 
 def carried_update(loop: LoopRegion) -> tuple[SDFGState, AugAssignToWCR] | None:

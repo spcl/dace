@@ -202,14 +202,6 @@ def producer(state: SDFGState, edge: Any) -> tuple[Any, Any]:
     return edge.src, edge
 
 
-def loop_range(loop: LoopRegion) -> tuple[Any, Any, Any] | None:
-    start, end = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
-    step = loop_analysis.get_loop_stride(loop)
-    if start is None or end is None or step is None:
-        return None
-    return start, end, step
-
-
 def assigned_in(region: ControlFlowRegion) -> Counter:
     """How many interstate edges inside ``region`` assign each name."""
     counts: Counter = Counter()
@@ -287,7 +279,7 @@ def iteration_store(block: ControlFlowBlock, name: str) -> Store | None:
     if edge.data.wcr is not None:
         return None
     if isinstance(block, LoopRegion):
-        bounds = loop_range(block)
+        bounds = loop_analysis.loop_range(block)
         if bounds is None or enclosing_loops(state, block) or state.entry_node(edge.src) is not None:
             return None
         if edge.data.subset.num_elements() != 1:
@@ -1124,7 +1116,7 @@ def scope_ranges(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> list[tuple[s
         entry = state.entry_node(entry)
     region = state.parent_graph
     while isinstance(region, ControlFlowRegion) and not isinstance(region, SDFG):
-        bounds = loop_range(region) if isinstance(region, LoopRegion) and not region.inverted else None
+        bounds = loop_analysis.loop_range(region) if isinstance(region, LoopRegion) and not region.inverted else None
         if bounds is not None and loop_analysis.range_holds(region, bounds, sdfg):
             start, end, step = bounds
             if step.is_positive is None:
@@ -1374,7 +1366,7 @@ def write_bounds(
 def resolved_range(loop: LoopRegion) -> tuple[Any, Any, Any] | None:
     """``loop``'s range with each name its bounds read replaced by the value the nearest assignment on every path to
     the loop gives it, while nothing between that assignment and the loop changes what the value reads."""
-    bounds = loop_range(loop)
+    bounds = loop_analysis.loop_range(loop)
     if bounds is None:
         return None
     chain, _ = preceding_chain(loop)

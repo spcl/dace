@@ -442,6 +442,12 @@ def get_update_assignment(loop: LoopRegion) -> symbolic.SymbolicType | None:
     return None if text is None else symbolic.pystr_to_symbolic(text)
 
 
+def loop_range(loop: LoopRegion) -> tuple[symbolic.SymbolicType, symbolic.SymbolicType, symbolic.SymbolicType] | None:
+    """``loop``'s start, inclusive end and stride, or ``None`` when one of them is unknown."""
+    bounds = (get_init_assignment(loop), get_loop_end(loop), get_loop_stride(loop))
+    return None if any(b is None for b in bounds) else bounds
+
+
 def get_loop_stride(loop: LoopRegion) -> symbolic.SymbolicType | None:
     update_assignment = get_update_assignment(loop)
     if update_assignment:
