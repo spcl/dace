@@ -1232,8 +1232,9 @@ class int_floor(sympy.Function):
 
 
 class py_floor(sympy.Function):
-    """Python's floor division ``x // y``, the meaning of ``//`` in an SDFG. It becomes :class:`int_floor` (C's
-    ``/``) where the two agree, a nonnegative dividend and a positive divisor."""
+    """Python's floor division ``x // y``: ``//`` in the Python frontend, on a ``SymExpr`` and on sympy symbols
+    (``floor(a / b)``). ``//`` in an SDFG string is :class:`int_floor`. It becomes :class:`int_floor` (C's ``/``)
+    where the two agree, a nonnegative dividend and a positive divisor."""
 
     @classmethod
     def eval(cls, x, y):
@@ -1251,8 +1252,12 @@ class py_floor(sympy.Function):
         return True
 
 
-# Serialized expressions name Python's ``//`` ``__int_floor``
-__int_floor = py_floor
+class __int_floor(int_floor):
+    """Operator-derived variant of ``int_floor``: ``//`` in an SDFG string parses to this so
+    it round-trips to ``//`` (Python) / ``/`` (C++), while an explicit
+    ``int_floor(a, b)`` keeps its function spelling."""
+
+    pass
 
 
 class CMod(sympy.Function):
@@ -1830,7 +1835,7 @@ class PythonOpToSympyConverter(ast.NodeTransformer):
         ast.Invert: "__bitwise_invert",
         ast.LShift: "__left_shift",
         ast.RShift: "__right_shift",
-        ast.FloorDiv: "py_floor",
+        ast.FloorDiv: "__int_floor",
         ast.Mod: "CMod",
     }
 
@@ -2146,7 +2151,7 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         ast.Div: _binop_div,
         ast.Pow: _binop_pow,
         ast.Mod: _binop_mod,
-        ast.FloorDiv: lambda a, b: _construct_function_uncached(py_floor, a, b),
+        ast.FloorDiv: lambda a, b: _construct_function_uncached(int_floor, a, b),
     }
     _unaryops = {
         ast.UAdd: lambda a: +a,
@@ -2780,12 +2785,12 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         binop = {"bitwise_and": "&", "bitwise_or": "|", "bitwise_xor": "^", "left_shift": "<<", "right_shift": ">>"}
         if base in binop and as_operator:
             return f"(({self._print(expr.args[0])}) {binop[base]} ({self._print(expr.args[1])}))"
-        # ``py_floor`` is Python's ``//``; ``int_floor`` is C's truncating ``/`` and keeps its function spelling in Python
-        if base == "py_floor":
-            dividend, divisor = (self._print(a) for a in expr.args)
-            return f"py_floor({dividend}, {divisor})" if self.cpp_mode else f"(({dividend}) // ({divisor}))"
-        if base == "int_floor" and self.cpp_mode:
-            return f"(({self._print(expr.args[0])}) / ({self._print(expr.args[1])}))"
+        # ``int_floor`` divides with ``//`` in Python and ``/`` in C++ (the bare name
+        # keeps its ``int_floor(a, b)`` spelling in Python so it round-trips). ``py_floor``
+        # keeps its function spelling in both, since ``//`` in an SDFG string is ``int_floor``.
+        if base == "int_floor" and as_operator:
+            op = "/" if self.cpp_mode else "//"
+            return f"(({self._print(expr.args[0])}) {op} ({self._print(expr.args[1])}))"
         if str(expr.func) == "ipow" and self.cpp_mode:
             return f"dace::math::ipow({self._print(expr.args[0])}, {self._print(expr.args[1])})"
         if str(expr.func) == "IfExpr":
