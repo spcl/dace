@@ -1,3 +1,4 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 from .analysis import StateReachability, AccessSets, FindAccessStates
 from .array_elimination import ArrayElimination
 from .consolidate_edges import ConsolidateEdges
