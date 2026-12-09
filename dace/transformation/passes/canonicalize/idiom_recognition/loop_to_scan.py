@@ -2779,7 +2779,7 @@ def _divisor_symbols(expr) -> set:
     ``>= 0``.
 
     The canonicalize contract builds every free symbol ``nonnegative`` (see
-    :mod:`~dace.transformation.passes.canonicalize.assume_symbols_nonnegative`), and for a divisor
+    :mod:`~dace.transformation.passes.canonicalize.premises.assume_symbol_constraints`), and for a divisor
     that is one bound too weak: ``nonnegative`` admits ``0``, so SymPy cannot decide the sign of
     ``-floor(LEN_1D/M)`` and answers UNKNOWN, which :func:`admissible_scan_stride` reads as an
     admissible symbolic stride. That is how ``a[i] = a[i + LEN_1D//M] + b[i]`` -- a read-ahead over
@@ -2800,7 +2800,7 @@ def _divisor_symbols(expr) -> set:
 
 def provably_nonpositive_stride(expr, facts: symbolic.Facts) -> bool:
     """``True`` iff ``expr`` is provably ``<= 0`` under ``facts``, the facts at the loop, which carry the canonicalize
-    nonnegative-symbol contract (see :mod:`~dace.transformation.passes.canonicalize.assume_symbols_nonnegative`).
+    nonnegative-symbol contract (see :mod:`~dace.transformation.passes.canonicalize.premises.assume_symbol_constraints`).
 
     Plain ``expr.is_nonpositive`` is too weak on the expressions scan strides actually take:
     ``int_floor`` / ``int_ceil`` are DaCe ``sympy.Function`` subclasses with no sign rule, so

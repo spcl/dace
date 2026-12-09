@@ -28,13 +28,13 @@ import sympy
 import dace
 from dace import subsets
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import (
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import (
     GUARD_STATE_LABEL,
     AssumeSymbolConstraints,
     declare_nonnegative_symbols,
     insert_assumption_guards,
 )
-from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.tracked_assumptions import record_assumption, tracked_assumptions
 from dace.transformation.passes.scalar_to_symbol import ScalarToSymbolPromotion
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent

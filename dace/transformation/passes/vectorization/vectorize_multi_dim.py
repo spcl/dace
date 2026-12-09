@@ -66,12 +66,12 @@ from dace.transformation.interstate import InlineMultistateSDFG, InlineSDFG, Sta
 from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNestedSDFGInputs
 from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.canonicalize import prune_and_inline_nested_sdfgs as prune_and_inline
-from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import (
-    insert_assumption_guards,
-)
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeStridedMaps
 from dace.transformation.passes.canonicalize.pipeline import disable_openmp_sections
+from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import (
+    insert_assumption_guards,
+)
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
 from dace.transformation.passes.eliminate_branches import EliminateBranches
 from dace.transformation.passes.equalize_symbol_dtypes import equalized

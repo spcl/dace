@@ -9,8 +9,8 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.symbol_repo import data_fact_from_json, data_fact_to_json
 from dace.symbolic import DataFact, DataFactKind
-from dace.transformation.passes.canonicalize.narrow_index_arrays import NarrowIndexArrays
-from dace.transformation.passes.canonicalize.sign_premises import SignPremises
+from dace.transformation.passes.canonicalize.premises.narrow_index_arrays import NarrowIndexArrays
+from dace.transformation.passes.canonicalize.premises.sign_premises import SignPremises
 
 N = dace.symbol("N")
 NNZ = dace.symbol("NNZ")

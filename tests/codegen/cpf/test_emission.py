@@ -28,7 +28,7 @@ from dace import cpf
 from dace.codegen.cpf import render as render_sdfg
 from dace.libraries.standard.nodes import FindFirst, Scan
 from dace.libraries.standard.nodes.scan import ScanOp, in_connector, out_connector
-from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import (
+from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import (
     declare_nonnegative_symbols,
     insert_assumption_guards,
 )

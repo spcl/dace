@@ -124,7 +124,7 @@ def test_exponent_classifier_reuses_relax_proof():
 def test_declare_nonnegative_symbols_records_the_fact():
     """``declare_nonnegative_symbols`` registers a size symbol the caller declared nonnegative in the SDFG's
     facts, so a size-power proof can conclude ``>= 0``."""
-    from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import declare_nonnegative_symbols
+    from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import declare_nonnegative_symbols
 
     sdfg = symbolic_power.to_sdfg(simplify=True)
     assert dace.symbolic.Predicate.NONNEGATIVE not in sdfg.symbol_repo.params.predicates.get("S", frozenset())

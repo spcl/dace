@@ -32,10 +32,6 @@ from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy 
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
-from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import (
-    AssumeSymbolConstraints,
-    declare_nonnegative_symbols,
-)
 from dace.transformation.passes.canonicalize.carried_accumulation import CarriedAccumulationToWCR
 from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import (
     CascadeInterstateEdgeAssignmentsUp,
@@ -85,13 +81,17 @@ from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeD
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
-from dace.transformation.passes.canonicalize.narrow_index_arrays import NarrowIndexArrays
 from dace.transformation.passes.canonicalize.normalize_integer_division import NormalizeIntegerDivision
 from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeLoopAndMapOrigin
 from dace.transformation.passes.canonicalize.normalize_map_body import NormalizeMapBody
 from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
 from dace.transformation.passes.canonicalize.normalize_returns import NormalizeReturnedArguments
 from dace.transformation.passes.canonicalize.one_element_copies_to_tasklets import OneElementCopiesToTasklets
+from dace.transformation.passes.canonicalize.premises import PremiseRewrites
+from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import (
+    AssumeSymbolConstraints,
+    declare_nonnegative_symbols,
+)
 from dace.transformation.passes.canonicalize.prune_and_inline_nested_sdfgs import PruneAndInlineNestedSDFGs
 from dace.transformation.passes.canonicalize.prune_unreferenced_transients import PruneUnreferencedTransients
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import RedundantOrderingEdgeElimination
@@ -104,7 +104,6 @@ from dace.transformation.passes.canonicalize.segment_confined_loops import Segme
 from dace.transformation.passes.canonicalize.select_branch_maps import SelectBranchMaps
 from dace.transformation.passes.canonicalize.select_same_element_stores import SelectSameElementStores
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
-from dace.transformation.passes.canonicalize.sign_premises import SignPremises
 from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFlatIterators
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
@@ -1572,8 +1571,7 @@ def canonicalize_under_authority(
         ).apply_pass(sdfg, {})
     # Premise rewrites of the final form: sign tests and clips a sign premise decides, and int32 copies of index
     # arrays a range premise bounds; last, as a copy hides the original's facts from the passes before.
-    SignPremises().apply_pass(sdfg, {})
-    NarrowIndexArrays().apply_pass(sdfg, {})
+    PremiseRewrites().apply_pass(sdfg, {})
     # The guard stage runs last, so nothing cleans up after it: on kernels whose old entry was
     # empty it leaves a redundant empty state between guard and body, which a second canonicalize
     # then removes -- a difference that is only in run 1.

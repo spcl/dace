@@ -22,7 +22,7 @@ from dace.sdfg.state import LoopRegion, SDFGState
 from dace.symbolic_facts import DataFactKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize import sign_premises
+from dace.transformation.passes.canonicalize.premises import sign_premises
 
 INT32_RANGE = (-(2**31), 2**31 - 1)
 

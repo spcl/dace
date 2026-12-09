@@ -54,7 +54,6 @@ from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.auto.auto_optimize import auto_optimize
 from dace.transformation.interstate import LoopToMap
-from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import is_assumption_guard_block
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 
 # Import canonicalize FIRST -- it is the clean entry that fully loads the
@@ -62,6 +61,7 @@ from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 # ``dace.transformation.interstate`` before canonicalize can trip a circular
 # import through the vectorization pipeline's top-level interstate import.
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import is_assumption_guard_block
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 from dace.transformation.passes.parallelization_prep import DEFAULT_PEEL_LIMIT
 from dace.transformation.passes.vectorization.config import VectorizeConfig
