@@ -1804,3 +1804,4 @@ if __name__ == "__main__":
     test_a_cpu_heap_array_survives_the_round_trip()
     test_an_input_only_copy_routed_out_of_a_wrapped_region_reads_only_its_source()
     test_isolating_a_host_pinned_map_after_a_loop_requeues_only_states()
+    test_a_host_pinned_result_is_copied_back_into_its_device_argument()

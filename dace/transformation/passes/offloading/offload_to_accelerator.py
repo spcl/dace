@@ -132,7 +132,7 @@ def is_own_fallback_arm(conditional: ControlFlowBlock | None, block: ControlFlow
         return False
     return any(
         block.parent_graph is branch and any(isinstance(b, LoopRegion) and b.pinned_sequential for b in branch.nodes())
-        for _, branch in conditional.branches
+        for condition, branch in conditional.branches
     )
 
 

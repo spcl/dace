@@ -145,7 +145,7 @@ def maps_below(kernel: nodes.MapEntry, state: SDFGState) -> list[nodes.MapEntry]
         if isinstance(node, nodes.MapEntry) and node is not kernel:
             below.append(node)
         elif isinstance(node, nodes.NestedSDFG):
-            below.extend(n for n, _ in node.sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+            below.extend(n for n, parent in node.sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
     return below
 
 

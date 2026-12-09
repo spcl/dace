@@ -188,4 +188,5 @@ if __name__ == "__main__":
     test_relax_int_floor_hands_the_solver_a_head_it_can_invert()
     test_a_floor_of_a_floor_by_an_integer_is_one_floor()
     test_a_strided_thread_block_extent_overapproximates_to_its_full_tile()
+    test_a_tile_clipped_by_a_ceiling_bound_overapproximates_to_its_full_tile()
     test_a_symbol_named_e1_is_a_symbol()

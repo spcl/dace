@@ -1276,7 +1276,7 @@ def overapproximate(expr):
     return _overapproximate(expr)
 
 
-def _integer_valued(expr) -> bool:
+def is_integer_valued(expr: sympy.Basic) -> bool:
     """Whether ``expr`` is an integer for every value of its symbols: sympy says so, or it is a polynomial with integer
     coefficients in DaCe symbols of an integer type (a map index plus a tile offset, ``g + 15``)."""
     if expr.is_integer:
@@ -1323,7 +1323,7 @@ def _overapproximate(expr):
         # reaches the ``Min(a, b) + c`` rule below.
         expr = expr.replace(
             lambda e: isinstance(e, sympy.ceiling) and isinstance(e.args[0], sympy.Min),
-            lambda e: sympy.Min(*(arg if _integer_valued(arg) else sympy.ceiling(arg) for arg in e.args[0].args)),
+            lambda e: sympy.Min(*(arg if is_integer_valued(arg) else sympy.ceiling(arg) for arg in e.args[0].args)),
         )
         a = sympy.Wild("a")
         b = sympy.Wild("b")

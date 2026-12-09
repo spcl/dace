@@ -846,7 +846,7 @@ def test_a_library_node_in_a_megakernel_takes_no_block_collective():
     one node, so the in-kernel lowering is not the block collective."""
     sdfg = megakernel_with_a_library_node()
     kernel = next(
-        n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry) and n.map.explicit_sync
+        n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry) and n.map.explicit_sync
     )
     assert runs_per_thread(kernel)
     libs = [(n, st) for n, st in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.LibraryNode)]

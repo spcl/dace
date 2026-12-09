@@ -20,7 +20,7 @@ from dace import InterstateEdge, Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
 N = dace.symbol("N")
 
@@ -110,8 +110,8 @@ def test_the_fallback_arm_copies_only_inside_itself(nested_conditional: bool) ->
     """``C`` crosses to the host and back inside the arm, once: none at the top level, none per iteration."""
     copies = copies_of(offloaded(nested_conditional), "C")
     assert copies, "the host loop reads C, so the arm must copy it"
-    assert all(inside_arm for _, inside_arm, _ in copies), copies
-    assert not any(in_loop for _, _, in_loop in copies), copies
+    assert all(inside_arm for name, inside_arm, in_loop in copies), copies
+    assert not any(in_loop for name, inside_arm, in_loop in copies), copies
 
 
 @pytest.mark.gpu
@@ -132,3 +132,12 @@ def test_the_one_armed_fallback_computes_what_numpy_computes(flag: int, nested_c
     if flag:
         np.add.at(C, idx, A)
     np.testing.assert_array_equal(out, C + 1)
+
+
+if __name__ == "__main__":
+    test_the_fallback_arm_copies_only_inside_itself(False)
+    test_the_fallback_arm_copies_only_inside_itself(True)
+    test_the_one_armed_fallback_computes_what_numpy_computes(0, False)
+    test_the_one_armed_fallback_computes_what_numpy_computes(0, True)
+    test_the_one_armed_fallback_computes_what_numpy_computes(1, False)
+    test_the_one_armed_fallback_computes_what_numpy_computes(1, True)

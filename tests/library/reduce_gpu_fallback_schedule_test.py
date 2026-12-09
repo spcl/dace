@@ -80,7 +80,9 @@ def test_a_whole_array_reduction_launches_a_bounded_grid():
     however long the array is, with each thread striding over its share (s312: 2.5M blocks, 8.5 s)."""
     sdfg = gpu_product_without_identity(N)
     sdfg.expand_library_nodes()
-    maps = {node.map.schedule: node.map for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)}
+    maps = {
+        node.map.schedule: node.map for node, parent in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)
+    }
     assert set(maps) == {
         dtypes.ScheduleType.GPU_Device,
         dtypes.ScheduleType.GPU_ThreadBlock,
@@ -114,7 +116,9 @@ def gpu_sum_over_every_axis(shape: tuple[int | dace.symbol, ...], subset: str | 
 
 
 def device_maps(sdfg: dace.SDFG) -> dict[dtypes.ScheduleType, nodes.Map]:
-    return {node.map.schedule: node.map for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)}
+    return {
+        node.map.schedule: node.map for node, parent in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)
+    }
 
 
 def test_a_whole_reduction_over_several_axes_launches_a_bounded_grid():
@@ -177,7 +181,7 @@ def gpu_reduce_one_axis(
 
 
 def map_labels(sdfg: dace.SDFG) -> dict[str, nodes.Map]:
-    return {node.map.label: node.map for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)}
+    return {node.map.label: node.map for node, parent in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)}
 
 
 @pytest.mark.parametrize("axis", [0, 1], ids=["contiguous-outputs", "contiguous-values"])
@@ -204,7 +208,7 @@ def test_a_split_output_is_not_privatized_as_a_scatter():
     sdfg.expand_library_nodes()
     with dace.config.set_temporary("compiler", "cuda", "device_multiprocessors", value=132):
         assert PrivatizeScatterPerBlock().apply_pass(sdfg, {}) is None
-    assert not any(name.endswith("_block_private") for _, name, _ in sdfg.arrays_recursive())
+    assert not any(name.endswith("_block_private") for owner, name, desc in sdfg.arrays_recursive())
 
 
 def kernel_bodies(code: str, label: str) -> list[str]:
@@ -244,7 +248,7 @@ def test_symbolic_sizes_choose_the_split_at_run_time():
     assert {"reduce_split_grid", "reduce_output"} <= set(maps), maps
     conditions = [
         edge.data.condition.as_string
-        for nested, _ in sdfg.all_nodes_recursive()
+        for nested, parent in sdfg.all_nodes_recursive()
         if isinstance(nested, nodes.NestedSDFG)
         for edge in nested.sdfg.all_interstate_edges()
         if not edge.data.is_unconditional()
@@ -300,7 +304,14 @@ if __name__ == "__main__":
     test_a_whole_reduction_over_several_axes_sums_every_element()
     test_few_outputs_split_the_reduced_axis_over_blocks(0)
     test_few_outputs_split_the_reduced_axis_over_blocks(1)
+    test_a_split_output_is_not_privatized_as_a_scatter()
     test_one_thread_per_output_folds_without_atomics(N, N)
     test_many_short_outputs_keep_one_thread_per_output()
     test_symbolic_sizes_choose_the_split_at_run_time()
+    test_a_one_axis_reduction_matches_numpy("lambda x, y: max(x, y)", np.max, 3000, 77, 0)
+    test_a_one_axis_reduction_matches_numpy("lambda x, y: x + y", np.sum, 3000, 77, 0)
+    test_a_one_axis_reduction_matches_numpy("lambda x, y: max(x, y)", np.max, 77, 3000, 1)
+    test_a_one_axis_reduction_matches_numpy("lambda x, y: x + y", np.sum, 77, 3000, 1)
+    test_a_one_axis_reduction_matches_numpy("lambda x, y: max(x, y)", np.max, 4, 70000, 0)
+    test_a_one_axis_reduction_matches_numpy("lambda x, y: x + y", np.sum, 4, 70000, 0)
     test_a_whole_array_product_accumulates_onto_the_output()
