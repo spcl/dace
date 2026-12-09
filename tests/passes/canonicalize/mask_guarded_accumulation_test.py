@@ -9,7 +9,7 @@ from dace import subsets, symbolic
 from dace.libraries.standard.nodes.arg_reduce import ArgReduce
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.mask_guarded_accumulation import MaskGuardedAccumulation
+from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import MaskGuardedAccumulation
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")

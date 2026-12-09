@@ -171,7 +171,7 @@ class LoopToReduce(ppl.Pass):
         on it: the pipeline skips its per-stage ``validate()`` and leaves ``self._modified``
         alone, so cached analyses are reused and a ``FixedPointPipeline`` stops iterating.
         The normalization the matcher needs therefore does NOT live here -- it is
-        :class:`~dace.transformation.passes.lift_preprocess.LiftPreprocess` (uniform augassign
+        :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess.LiftPreprocess` (uniform augassign
         bodies), which the canonicalization pipeline runs before this pass and which a direct
         caller must run itself. The multi-tasklet shapes this matcher refuses belong to
         :class:`RetargetWCRAccumulator`, run after. Mirrored in ``LoopToScan``.

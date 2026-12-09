@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Normalize an SDFG into the body shape the loop-lifting passes match on.
 
-:class:`~dace.transformation.passes.loop_to_scan.LoopToScan` and
+:class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan.LoopToScan` and
 :class:`~dace.transformation.passes.loop_to_reduce.LoopToReduce` are pure matchers: they
 rewrite only what they recognise and report ``None`` -- "did not modify the SDFG" -- when
 they recognise nothing. Their matchers nevertheless need a canonical body: WCR edges
@@ -18,9 +18,9 @@ from dace import SDFG
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import collect_loops, fuse_body_states
 from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
 from dace.transformation.passes.canonicalize.revert_nonreduction_wcr import RevertNonReductionWCR
-from dace.transformation.passes.loop_to_scan import collect_loops, fuse_body_states
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
 
 

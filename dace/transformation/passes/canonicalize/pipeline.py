@@ -42,7 +42,6 @@ from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import
     HoistAssignmentsToLoopBodyHead,
 )
 from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseNoOpCast
-from dace.transformation.passes.canonicalize.constant_store_to_logical_reduction import ConstantStoreToLogicalReduction
 from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
 from dace.transformation.passes.canonicalize.dead_overwritten_writes import DeadOverwrittenWrites
 from dace.transformation.passes.canonicalize.distribute_if_into_maps import DistributeIfIntoMaps
@@ -54,8 +53,6 @@ from dace.transformation.passes.canonicalize.equality_guarded_axis import Equali
 from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
 from dace.transformation.passes.canonicalize.fill_through_copies import FillThroughCopies
-from dace.transformation.passes.canonicalize.fold_combine_into_reduce import FoldCombineIntoReduce
-from dace.transformation.passes.canonicalize.fold_identity_seed import FoldIdentitySeedIntoReduce
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.forward_copy_maps import ForwardCopyMaps
 from dace.transformation.passes.canonicalize.forward_map_sum_to_element import ForwardMapSumToElement
@@ -68,30 +65,25 @@ from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
 from dace.transformation.passes.canonicalize.hoist_iv_updates import HoistInductionVariableUpdates
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
-from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
+from dace.transformation.passes.canonicalize.idiom_recognition.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.canonicalize.idiom_recognition.conjugate_symmetric_fft import ConjugateSymmetricFFT
+from dace.transformation.passes.canonicalize.idiom_recognition.constant_store_to_logical_reduction import (
+    ConstantStoreToLogicalReduction,
+)
+from dace.transformation.passes.canonicalize.idiom_recognition.fold_combine_into_reduce import FoldCombineIntoReduce
+from dace.transformation.passes.canonicalize.idiom_recognition.fold_identity_seed import FoldIdentitySeedIntoReduce
 from dace.transformation.passes.canonicalize.idiom_recognition.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import LiftCounterScan
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce import LoopToConditionalReduce
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import LoopToEinsum
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_getrf_nopivot import LoopToGetrfNoPivot
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_rank_k_update import LoopToRankKUpdate
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import LoopToStreamCompaction
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symm import LoopToSymm
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_inv import LiftInv
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symmetrize import LoopToSymmetrize
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import LoopToTranspose
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_triangular_solve import LoopToTriangularSolve
-from dace.transformation.passes.canonicalize.idiom_recognition.nest_to_contraction import NestToContraction
+from dace.transformation.passes.canonicalize.idiom_recognition.recognize import IdiomRecognition
 from dace.transformation.passes.canonicalize.induction_variable_substitution import (
     InductionVariableSubstitution,
     LoopCarriedRotationSubstitution,
 )
 from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
 from dace.transformation.passes.canonicalize.level_scheduled_loops import LevelScheduledLoops
-from dace.transformation.passes.canonicalize.lift_inv import LiftInv
-from dace.transformation.passes.canonicalize.lift_loop_carried_reduction import LiftLoopCarriedReduction
-from dace.transformation.passes.canonicalize.mask_guarded_accumulation import MaskGuardedAccumulation
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
@@ -126,7 +118,6 @@ from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops, UntileMaps
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.canonicalize.zero_tail_loop_bound import ZeroTailLoopBound
-from dace.transformation.passes.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
 from dace.transformation.passes.constant_propagation import ConstantPropagation
 from dace.transformation.passes.constant_tables import ConstantTables, read_constant_tables
@@ -141,15 +132,11 @@ from dace.transformation.passes.equalize_symbol_dtypes import EqualizeSymbolDtyp
 from dace.transformation.passes.fuse_maps import FuseMaps
 from dace.transformation.passes.fusion_inline import FuseStates, InlineControlFlowRegions
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
-from dace.transformation.passes.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from dace.transformation.passes.loop_invariant_code_motion import LoopInvariantCodeMotion
 from dace.transformation.passes.loop_to_reduce import (
     AccumulatorCopyChainToWCR,
-    LoopToReduce,
 )
-from dace.transformation.passes.loop_to_scan import LoopToScan
-from dace.transformation.passes.loop_to_state_scan import LoopToStateScan
 from dace.transformation.passes.minimize_stride_permutation import MinimizeStridePermutation
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.normalize_wcr import NormalizeWCR
@@ -760,45 +747,10 @@ def normalize_statements(
 
 
 def lift_semantics(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, target: str) -> Stages:
-    """Recognize library operators on the normalized loop nests."""
-    label = LIFT_SEMANTICS
-    s: Stages = []
-    # Before LoopToEinsum, which would take the inner product out of the nest.
-    if lift:
-        s += [(label, LoopToGetrfNoPivot(target=target)), (label, LoopToTriangularSolve())]
-        s += [(label, LoopToSymm()), (label, LoopToRankKUpdate())]
-    s += [(label, LoopToSymmetrize())]
-    if lift_copy:
-        s += [(label, AssignmentAndCopyKernelToMemsetAndMemcpy())]
-    if lift:
-        s += [(label, MaskGuardedAccumulation())]
-        s += [(label, LoopToTranspose()), (label, LoopToEinsum()), (label, NestToContraction())]
-    s += [
-        (label, DeadCarriedStoreElimination(peel=False)),
-        (label, LoopToReduce()),
-        (label, LiftPreprocess()),
-        (label, LoopToScan(interchange_carry_with_map=interchange_carry_with_map, target=target)),
-        (label, LoopToStateScan()),
-        (label, ArgMaxLift()),
-        (label, LoopToConditionalReduce()),
-    ]
-    if target == "gpu":
-        # One guard per nest, then its gathered products become one batched call the compaction below feeds
-        s += [(label, MergeGuards()), (label, LoopToEinsum(gathered=True))]
-    s += [(label, LoopToStreamCompaction()), (label, LiftLoopCarriedReduction())]
-    return s
-
-
-def recurrence_lifts(interchange_carry_with_map: bool, target: str, only: list | None = None) -> list[ppl.Pass]:
-    """The lifts of a loop-carried recurrence, in :func:`lift_semantics` order; ``only`` restricts them to those loops."""
-    return [
-        LoopToReduce(only=only),
-        LoopToScan(interchange_carry_with_map=interchange_carry_with_map, target=target, only=only),
-        LoopToStateScan(only=only),
-        ArgMaxLift(only=only),
-        LoopToConditionalReduce(only=only),
-        LiftLoopCarriedReduction(only=only),
-    ]
+    """Recognize library operators on the normalized loop nests: the members of :class:`IdiomRecognition`, one unit
+    each, so the stage statistics and dumps name the recognizer that lifted a loop."""
+    idioms = IdiomRecognition(target, lift, lift_copy, interchange_carry_with_map)
+    return [(LIFT_SEMANTICS, unit) for unit in idioms.units]
 
 
 def derive_parallelism(
@@ -872,7 +824,10 @@ def derive_parallelism(
     # A split or peel can leave a plain recurrence the lifting segment never saw (``y[i] = s[i] + y[i - 1]`` on the
     # ``[K:N)`` half of an ``if i < K`` body); lift it, on the split's segments only, before the levels below
     # settle it as sequential.
-    s += [(LIFT_SEMANTICS, unit) for unit in recurrence_lifts(interchange_carry_with_map, target, only=segments)]
+    s += [
+        (LIFT_SEMANTICS, unit)
+        for unit in IdiomRecognition(target, interchange_carry_with_map=interchange_carry_with_map, only=segments).units
+    ]
     # Out of phase: the fill map LoopToScan's stride specialization emits is lifted only before a cleanup fuses a
     # second writer into its state (tsvc_2_5 scan_strided_sym).
     if lift_copy:

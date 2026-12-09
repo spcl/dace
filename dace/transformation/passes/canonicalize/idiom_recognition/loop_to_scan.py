@@ -512,7 +512,7 @@ class LoopToScan(ppl.Pass):
         alone, so cached analyses are reused and a ``FixedPointPipeline`` stops iterating.
         The body normalization the matcher needs (WCR-to-augassign, copy-tasklet folding,
         negative-stride flipping, body-state fusion) therefore does NOT live here -- it is
-        :class:`~dace.transformation.passes.lift_preprocess.LiftPreprocess`, which the
+        :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess.LiftPreprocess`, which the
         canonicalization pipeline runs immediately before this pass and which a direct
         caller must run itself.
         """

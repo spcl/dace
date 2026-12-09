@@ -16,8 +16,8 @@ from dace.libraries.standard.nodes.scan import Scan
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.lift_preprocess import LiftPreprocess
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 
@@ -81,7 +81,7 @@ def test_tsvc_s314_max_value_only():
 
 
 def test_the_lift_on_a_split_takes_the_loops_it_is_given():
-    """``recurrence_lifts`` re-lifts the segments of a split, and no other loop."""
+    """``IdiomRecognition(only=...)`` re-lifts the segments of a split, and no other loop."""
 
     @dace.program
     def max_fold(a: dace.float64[20], x: dace.float64[1]):
@@ -486,7 +486,7 @@ def test_loop_to_reduce_doesnt_lift_an_argmax_loop():
 
 def test_loop_to_scan_doesnt_lift_an_argmax_loop():
     """And LoopToScan must also leave argmax loops alone."""
-    from dace.transformation.passes.loop_to_scan import LoopToScan
+    from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
 
     @dace.program
     def s314_loop_to_scan_doesnt_lift_an_argmax_loop(a: dace.float64[N], result: dace.float64[1]):
@@ -518,7 +518,7 @@ def test_loop_to_reduce_doesnt_lift_a_scan_loop():
 
 def test_loop_to_scan_doesnt_lift_a_reduction_loop():
     """And LoopToScan must not pick up plain reductions."""
-    from dace.transformation.passes.loop_to_scan import LoopToScan
+    from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
 
     @dace.program
     def reduce_loop(a: dace.float64[N], result: dace.float64[1]):

@@ -10,8 +10,8 @@ import numpy as np
 
 import dace
 from dace.libraries.standard.nodes.scan import Scan
-from dace.transformation.passes.lift_preprocess import LiftPreprocess
-from dace.transformation.passes.loop_to_scan import LoopToScan
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
 from tests.helpers.isolation import MISMATCH, exit_code
 
 N, M = dace.symbol("N"), dace.symbol("M")

@@ -33,7 +33,7 @@ from dace.libraries.linalg.nodes.inv import Inv
 from dace.libraries.linalg.nodes.solve import Solve
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.lift_inv import LiftInv
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_inv import LiftInv
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")

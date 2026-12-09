@@ -1432,7 +1432,7 @@ def _nest_without_inlining(prog) -> dace.SDFG:
     shape the matchers want while the reduction stays one level down -- the shape any caller
     that lifts on an SDFG it did not fully inline hands the pass.
     """
-    from dace.transformation.passes.lift_preprocess import LiftPreprocess
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
     from dace.transformation.passes.simplify import SimplifyPass
 
     sdfg = prog.to_sdfg(simplify=False)

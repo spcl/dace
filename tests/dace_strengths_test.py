@@ -18,9 +18,9 @@ from dace import dtypes, subsets, symbolic
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
 from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
-from dace.transformation.passes.lift_preprocess import LiftPreprocess
-from dace.transformation.passes.loop_to_scan import LoopToScan
 
 N = dace.symbol("N")
 

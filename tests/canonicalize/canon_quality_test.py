@@ -53,7 +53,7 @@ def canonical_stats(name: str) -> tuple[dace.SDFG, dict, float]:
 def ordering_constraints(sdfg: dace.SDFG) -> int:
     """Empty memlets and token accesses in every state, nested SDFGs included."""
     count = 0
-    for state in sdfg.all_states():
+    for state in (state for sub in sdfg.all_sdfgs_recursive() for state in sub.states()):
         arrays = state.sdfg.arrays
         count += sum(1 for edge in state.edges() if edge.data.is_empty())
         count += sum(1 for node in state.data_nodes() if isinstance(arrays.get(node.data), dt.NonMaterial))

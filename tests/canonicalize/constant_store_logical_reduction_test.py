@@ -10,10 +10,10 @@ import numpy as np
 
 import dace
 from dace.codegen.cpf import render
-from dace.transformation.passes.canonicalize.constant_store_to_logical_reduction import (
+from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.idiom_recognition.constant_store_to_logical_reduction import (
     ConstantStoreToLogicalReduction,
 )
-from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.codegen.cpf.conftest import assert_matches, build_standalone, call_standalone
 
