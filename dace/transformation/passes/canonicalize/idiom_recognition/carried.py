@@ -7,6 +7,7 @@ the program combines with it. Argmax/argmin is a Reduce over (value, index) pair
 
 import ast
 import copy
+import enum
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,12 +17,149 @@ from dace import subsets, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock, SDFGState
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.analysis.recurrence import tasklet_symbolic_output
+from dace.transformation.passes.analysis.recurrence import reduction_fold, split_fold, tasklet_symbolic_output
 from dace.transformation.passes.loop_to_reduce import chase_forward_to_accum, only_read_modify_written
 
 ACC_PREV = "acc_prev"
+
+
+class Row(enum.Enum):
+    """One case of the reduction family: the rewrite a carried value's shape selects.
+
+    The argmax tie rule (a strict guard keeps the first extreme, a non-strict one the last) rides the guard
+    for the 12-C rewrite to read off; it needs no row of its own.
+    """
+
+    REDUCE = "reduce"
+    MASKED_REDUCE = "masked_reduce"
+    ARRAY_REDUCE = "array_reduce"
+    ARG_REDUCE = "arg_reduce"
+    LOGICAL = "logical"
+    FIND_FIRST = "find_first"
+
+
+def classify(c: Carried) -> Row | None:
+    """The reduction row of ``c``'s update shape, or ``None`` when it is no reduction.
+
+    A value the body reads beyond its update is a scan (task 13). An update the loop variable indexes is
+    elementwise parallel, and an unguarded store of a fresh value last-wins: neither folds an accumulator.
+    An opaque guard (``symbol("guard")``) still guards, so a fold under it is masked, never plain.
+    """
+    if c.read_in_body:
+        return None
+    if subset_uses_loopvar(c.loop, c.subset):
+        return None
+    if is_truth_store(c.update):
+        return Row.LOGICAL
+    if folds_acc(c.update):
+        if c.guard is not None:
+            return Row.MASKED_REDUCE
+        if is_singleton(c.subset):
+            return Row.REDUCE
+        return Row.ARRAY_REDUCE
+    if c.guard is None:
+        return None
+    if compares_carried(c):
+        return Row.ARG_REDUCE
+    if is_index_record(c) or has_exit_jump(c.loop):
+        return Row.FIND_FIRST
+    return None
+
+
+def is_truth_store(update: sympy.Basic) -> bool:
+    """Whether ``update`` stores a truth constant (``True``/``False``, ``1``/``0``), the logical row's shape."""
+    if update is True or update is False:
+        return True
+    if isinstance(update, sympy.Integer) and int(update) in (0, 1):
+        return True
+    return update in (sympy.true, sympy.false)
+
+
+def folds_acc(update: sympy.Basic) -> bool:
+    """Whether ``update`` folds the previous value with an associative, commutative operator."""
+    if reduction_fold(update, ACC_PREV) is not None:
+        return True
+    # ``^`` reduces (LoopToReduce lifts it) but is no fold head of ``REDUCE_WCR``.
+    return split_fold(update, ACC_PREV, {symbolic.bitwise_xor: "xor"}) is not None
+
+
+def is_singleton(subset: subsets.Range) -> bool:
+    """Whether ``subset`` names one element: a scalar accumulator, not an array slice."""
+    try:
+        sizes = subset.size()
+    except Exception:
+        return False
+    return bool(sizes) and all(size == 1 for size in sizes)
+
+
+def compares_carried(carried: Carried) -> bool:
+    """Whether ``carried``'s guard orders a value against a container the loop carries (the argmax shape).
+
+    Either half of the ``(best, index)`` pair qualifies: the value half compares against its own container,
+    the index half against its sibling. An opaque guard never orders, so it is never an argmax.
+    """
+    guard = guard_condition(carried)
+    if guard is None or not isinstance(guard, sympy.Basic):
+        return False
+    names = {carried.container} | sibling_containers(carried)
+    conjuncts = guard.args if isinstance(guard, sympy.And) else (guard,)
+    for part in conjuncts:
+        if isinstance(part, (sympy.StrictGreaterThan, sympy.StrictLessThan, sympy.GreaterThan, sympy.LessThan)):
+            try:
+                mentioned = {str(symbol) for symbol in part.free_symbols}
+            except Exception:
+                continue
+            if mentioned & names:
+                return True
+    return False
+
+
+def guard_condition(carried: Carried) -> sympy.Basic | None:
+    """``carried``'s guard with a symbol condition replaced by its definition on the loop's interstate edges."""
+    guard = carried.guard
+    if not isinstance(guard, sympy.Symbol):
+        return guard
+    for edge in carried.loop.all_interstate_edges():
+        for name, value in (edge.data.assignments or {}).items():
+            if name == str(guard):
+                try:
+                    return symbolic.pystr_to_symbolic(str(value))
+                except Exception:
+                    return guard
+    return guard
+
+
+def sibling_containers(carried: Carried) -> set[str]:
+    """The containers ``carried``'s loop carries besides ``carried`` itself (the argmax index rides one)."""
+    # Reads only; the 12-C rewrite batches this per loop instead of once per value.
+    return {found.container for found in carried_values(carried.loop)} - {carried.container}
+
+
+def is_index_record(carried: Carried) -> bool:
+    """Whether ``carried`` records the loop variable (the first or last index where a test holds)."""
+    var = carried.loop.loop_variable
+    if not var or not isinstance(carried.update, sympy.Basic):
+        return False
+    return var in {str(symbol) for symbol in carried.update.free_symbols}
+
+
+def has_exit_jump(loop: LoopRegion) -> bool:
+    """Whether ``loop``'s body holds a break or return it owns (an early exit records the hit)."""
+    regions: list[ControlFlowRegion] = [loop]
+    while regions:
+        region = regions.pop()
+        for block in region.nodes():
+            if isinstance(block, (BreakBlock, ReturnBlock)):
+                return True
+            if isinstance(block, ConditionalBlock):
+                regions.extend(branch for cond, branch in block.branches)
+            elif isinstance(block, LoopRegion):
+                continue  # An inner loop owns its own exits.
+            elif isinstance(block, ControlFlowRegion):
+                regions.append(block)
+    return False
 
 
 @dataclass(frozen=True)

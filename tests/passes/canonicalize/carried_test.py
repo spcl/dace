@@ -1,13 +1,21 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :func:`carried_values`: one test program per reduction member it must find, plus read-in-body cases."""
+"""Tests for :func:`carried_values` and :func:`classify`: one test program per reduction member, one per row."""
+
+import dataclasses
 
 import numpy as np
 import sympy
 
 import dace
+from dace import symbolic
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
-from dace.transformation.passes.canonicalize.idiom_recognition.carried import ACC_PREV, carried_values
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
+    ACC_PREV,
+    Row,
+    carried_values,
+    classify,
+)
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -266,6 +274,102 @@ def test_plain_indexed_store_is_not_carried():
     assert by_container(loop) == {}
 
 
+def test_classify_plain_reduce():
+    """LoopToReduce: ``s = s + a[i]`` is a plain reduction."""
+    sdfg = scalar_sum.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify(by_container(loop)["s"]) is Row.REDUCE
+
+
+def test_classify_masked_reduce():
+    """LoopToConditionalReduce and MaskGuardedAccumulation: a guarded fold is masked."""
+    sdfg = guarded_sum.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify(by_container(loop)["s"]) is Row.MASKED_REDUCE
+    sdfg = masked_accumulation.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify(by_container(loop)["y"]) is Row.MASKED_REDUCE
+
+
+def test_classify_opaque_guard_is_masked():
+    """An opaque guard still guards: a fold under ``symbol("guard")`` is masked, never plain."""
+    sdfg = scalar_sum.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify(by_container(loop)["s"]) is Row.REDUCE
+    opaque = dataclasses.replace(by_container(loop)["s"], guard=symbolic.pystr_to_symbolic("guard"))
+    assert classify(opaque) is Row.MASKED_REDUCE
+
+
+def test_classify_array_reduce():
+    """CarriedAccumulationToWCR and LiftLoopCarriedReduction: an in-place slice update is an array reduction."""
+    sdfg = boxes.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify(by_container(loop)["out"]) is Row.ARRAY_REDUCE
+    sdfg = rowsum.to_sdfg(simplify=True)
+    FoldScalarReadCopies().apply_pass(sdfg, {})
+    (loop,) = loops_of(sdfg)
+    assert classify(by_container(loop)["out"]) is Row.ARRAY_REDUCE
+
+
+def test_classify_arg_reduce():
+    """ArgMaxLift: the ``best`` value a guard compares against is an arg reduction (the index rides a symbol)."""
+    sdfg = argmax.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    table = by_container(loop)
+    assert classify(table["best"]) is Row.ARG_REDUCE
+    assert "index" not in table
+
+
+@dace.program
+def argmax_array_index(a: dace.float64[N], out_best: dace.float64[1], out_index: dace.int64[1]):
+    best = a[0]
+    for i in range(N):
+        if a[i] > best:
+            best = a[i]
+            out_index[0] = i
+    out_best[0] = best
+
+
+def test_classify_arg_reduce_pair():
+    """ArgMaxLift with an array index: both halves of the ``(best, index)`` pair are an arg reduction."""
+    sdfg = argmax_array_index.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    table = by_container(loop)
+    assert classify(table["best"]) is Row.ARG_REDUCE
+    assert classify(table["out_index"]) is Row.ARG_REDUCE
+
+
+def test_classify_logical():
+    """ConstantStoreToLogicalReduction: a guarded ``True`` store is a logical reduction."""
+    sdfg = any_per_row.to_sdfg(simplify=True)
+    inner = next(loop for loop in loops_of(sdfg) if loop.loop_variable == "c")
+    assert classify(by_container(inner)["flag"]) is Row.LOGICAL
+
+
+def test_classify_find_first():
+    """LiftBreakToFindFirst: the index and the value an early-exit loop records are find-first."""
+    sdfg = capture.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    table = by_container(loop)
+    assert classify(table["out_index"]) is Row.FIND_FIRST
+    assert classify(table["out_value"]) is Row.FIND_FIRST
+
+
+def test_classify_scan_is_none():
+    """A value the body reads beyond its update is a scan, not a reduction."""
+    sdfg = running_prefix.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify(by_container(loop)["s"]) is None
+
+
+def test_classify_unguarded_store_is_none():
+    """An unguarded store of a fresh value last-wins instead of folding: no row."""
+    sdfg = capture.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    plain = dataclasses.replace(by_container(loop)["out_value"], guard=None)
+    assert classify(plain) is None
+
+
 if __name__ == "__main__":
     test_scalar_sum_is_carried_without_guard()
     test_copy_chain_resolves_to_the_accumulator()
@@ -281,3 +385,13 @@ if __name__ == "__main__":
     test_early_exit_record_is_carried()
     test_extra_read_marks_scan()
     test_plain_indexed_store_is_not_carried()
+    test_classify_plain_reduce()
+    test_classify_masked_reduce()
+    test_classify_opaque_guard_is_masked()
+    test_classify_array_reduce()
+    test_classify_arg_reduce()
+    test_classify_arg_reduce_pair()
+    test_classify_logical()
+    test_classify_find_first()
+    test_classify_scan_is_none()
+    test_classify_unguarded_store_is_none()
