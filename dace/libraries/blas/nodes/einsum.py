@@ -56,6 +56,116 @@ def _flatten_dot_operands(sdfg: SDFG, inputs: list[str]) -> bool:
     return True
 
 
+def _transpose_specialization(sdfg: SDFG, state: SDFGState, term: str, out_term: str, inp: str, out: str) -> bool:
+    """Emit a ``Transpose`` (2-D) or ``TensorTranspose`` (N-D) for ``term -> out_term``."""
+    from dace.libraries.linalg.nodes.transpose import Transpose
+    from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
+
+    dtype = sdfg.arrays[inp].dtype
+    if dtype != sdfg.arrays[out].dtype:
+        return False
+    if len(term) == 2:
+        node = Transpose("einsum_transpose", dtype=dtype)
+        state.add_node(node)
+        state.add_edge(state.add_read(inp), None, node, "_inp", Memlet.from_array(inp, sdfg.arrays[inp]))
+        state.add_edge(node, "_out", state.add_write(out), None, Memlet.from_array(out, sdfg.arrays[out]))
+        return True
+    node = TensorTranspose("einsum_transpose", axes=[term.index(c) for c in out_term])
+    state.add_node(node)
+    state.add_edge(state.add_read(inp), None, node, "_inp_tensor", Memlet.from_array(inp, sdfg.arrays[inp]))
+    state.add_edge(node, "_out_tensor", state.add_write(out), None, Memlet.from_array(out, sdfg.arrays[out]))
+    return True
+
+
+def _symm_specialization(
+    sdfg: SDFG, state: SDFGState, ordered: list[str], output: str, coeffs: dict, left_is_symm: bool
+) -> bool:
+    """Emit a ``Symm`` node: the square operand is symmetric (lower triangle stored)."""
+    from dace.libraries.blas.nodes.symm import Symm
+
+    conns = ordered if left_is_symm else [ordered[1], ordered[0]]
+    dtype = sdfg.arrays[output].dtype
+    if any(sdfg.arrays[c].dtype != dtype for c in ordered):
+        return False
+    node = Symm("einsum_symm", side=not left_is_symm, uplo=False, alpha=coeffs["alpha"], beta=coeffs["beta"])
+    state.add_node(node)
+    state.add_edge(state.add_read(conns[0]), None, node, "_A", Memlet.from_array(conns[0], sdfg.arrays[conns[0]]))
+    state.add_edge(state.add_read(conns[1]), None, node, "_B", Memlet.from_array(conns[1], sdfg.arrays[conns[1]]))
+    state.add_edge(state.add_read(output), None, node, "_Cin", Memlet.from_array(output, sdfg.arrays[output]))
+    state.add_edge(node, "_Cout", state.add_write(output), None, Memlet.from_array(output, sdfg.arrays[output]))
+    return True
+
+
+def _rank_k_specialization(
+    sdfg: SDFG, state: SDFGState, kind: str, ordered: list[str], output: str, coeffs: dict, trans: bool
+) -> bool:
+    """Emit a ``Syrk`` (``kind == "syrk"``) or ``Syr2k`` node updating the lower triangle."""
+    if kind == "syrk":
+        from dace.libraries.blas.nodes.syrk import Syrk
+
+        node = Syrk("einsum_syrk", uplo=False, transA=trans, alpha=coeffs["alpha"], beta=coeffs["beta"])
+        state.add_node(node)
+        state.add_edge(
+            state.add_read(ordered[0]), None, node, "_A", Memlet.from_array(ordered[0], sdfg.arrays[ordered[0]])
+        )
+        state.add_edge(state.add_read(output), None, node, "_Cin", Memlet.from_array(output, sdfg.arrays[output]))
+        state.add_edge(node, "_Cout", state.add_write(output), None, Memlet.from_array(output, sdfg.arrays[output]))
+        return True
+    from dace.libraries.blas.nodes.syr2k import Syr2k
+
+    node = Syr2k("einsum_syr2k", uplo=False, transA=trans, alpha=coeffs["alpha"], beta=coeffs["beta"])
+    state.add_node(node)
+    for conn, target in zip(ordered, ("_A", "_B")):
+        state.add_edge(state.add_read(conn), None, node, target, Memlet.from_array(conn, sdfg.arrays[conn]))
+    state.add_edge(state.add_read(output), None, node, "_Cin", Memlet.from_array(output, sdfg.arrays[output]))
+    state.add_edge(node, "_Cout", state.add_write(output), None, Memlet.from_array(output, sdfg.arrays[output]))
+    return True
+
+
+def _batched_specialization(
+    sdfg: SDFG,
+    state: SDFGState,
+    terms: list[str],
+    out_term: str,
+    ordered: list[str],
+    output: str,
+    coeffs: dict,
+    batch: str,
+) -> bool:
+    """Emit a ``BatchedMatMul`` for one leading batch axis followed by one free and one summed index per operand."""
+    from dace.libraries.blas.nodes.batched_matmul import BatchedMatMul
+
+    if len(terms) != 2 or len(sdfg.arrays[ordered[0]].shape) != 3 or len(sdfg.arrays[ordered[1]].shape) != 3:
+        return False
+    if len(sdfg.arrays[output].shape) != 3 or len(out_term) != 3 or out_term[0] != batch:
+        return False
+    trans = []
+    for role, term in enumerate(terms):
+        if len(term) != 3 or term[0] != batch:
+            return False
+        free = [c for c in term[1:] if c in out_term]
+        summed = [c for c in term[1:] if c not in out_term]
+        if len(free) != 1 or len(summed) != 1:
+            return False
+        # First operand is ``batch, free, summed``; the second ``batch, summed, free``.
+        trans.append(
+            (term.index(summed[0]) < term.index(free[0]))
+            if role == 0
+            else (term.index(free[0]) < term.index(summed[0]))
+        )
+    dtype = sdfg.arrays[output].dtype
+    if any(sdfg.arrays[c].dtype != dtype for c in ordered):
+        return False
+    node = BatchedMatMul("einsum_batched")
+    node.transA, node.transB = trans
+    node.alpha, node.beta = coeffs["alpha"], coeffs["beta"]
+    state.add_node(node)
+    for conn, target in zip(ordered, ("_a", "_b")):
+        state.add_edge(state.add_read(conn), None, node, target, Memlet.from_array(conn, sdfg.arrays[conn]))
+    state.add_edge(node, "_c", state.add_write(output), None, Memlet.from_array(output, sdfg.arrays[output]))
+    return True
+
+
 # Define the library node itself
 @library.node
 class Einsum(nodes.LibraryNode):
@@ -159,6 +269,39 @@ class SpecializeEinsum(xf.ExpandTransformation):
         # Bind each promoted coefficient symbol from its scalar array before the einsum.
         if coeff_assignments:
             sdfg.add_state_before(state, "einsum_coeffs", assignments=coeff_assignments)
+
+        # Contraction properties (transpose, symmetric, rank-k, batch) specialize to their BLAS nodes before
+        # the generic contraction path below. The analysis import is local: that module reaches this one through
+        # LoopToEinsum, so a top-level import would cycle.
+        from dace.transformation.passes.canonicalize.idiom_recognition import contraction as analysis
+
+        contraction = analysis.contraction_from_einsum(node, parent_state, parent_sdfg)
+        if contraction is not None and output is not None:
+            split = analysis.split_terms(contraction.einsum_str)
+            ordered = sorted(inputs)
+            if split is not None and len(ordered) == len(split[0]):
+                terms, out_term = split
+                if analysis.is_permutation(contraction):
+                    if _transpose_specialization(sdfg, state, terms[0], out_term, ordered[0], output):
+                        return sdfg
+                kind = analysis.rank_k_update(contraction, parent_sdfg)
+                if kind is not None:
+                    left_term = terms[0]
+                    summed = next(c for c in left_term if c not in out_term)
+                    free = next(c for c in left_term if c != summed)
+                    if _rank_k_specialization(
+                        sdfg, state, kind, ordered, output, coeffs, left_term.index(summed) < left_term.index(free)
+                    ):
+                        return sdfg
+                symm = analysis.symmetric_operand(contraction, parent_sdfg)
+                if symm is not None:
+                    left_is_symm = symm.array == contraction.operands[0].array
+                    if _symm_specialization(sdfg, state, ordered, output, coeffs, left_is_symm):
+                        return sdfg
+                batch = analysis.shared_batch_axis(contraction)
+                if batch is not None and any(c not in out_term for term in terms for c in term):
+                    if _batched_specialization(sdfg, state, terms, out_term, ordered, output, coeffs, batch):
+                        return sdfg
 
         # A scalar-output dot ``i,i->`` lowers to a stride-aware DDOT (``Dot`` node), NOT the
         # degenerate 1x1 GEMM the contraction path emits (whose leading dimension ``lda=1`` is

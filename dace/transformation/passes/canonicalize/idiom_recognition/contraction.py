@@ -7,7 +7,7 @@ reads to pick the implementation.
 """
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from dace import SDFG, data, dtypes, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
@@ -22,6 +22,9 @@ from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum im
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import is_copy_tasklet
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest
 from dace.transformation.passes.canonicalize.zero_prior import ZeroStore
+
+if TYPE_CHECKING:
+    from dace.libraries.blas.nodes.einsum import Einsum
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,3 +536,268 @@ def contraction_of(sdfg: SDFG, nest: LoopRegion | nodes.MapEntry, state: SDFGSta
     if found is not None:
         return found
     return library_contraction(sdfg, nest, state)
+
+
+def split_terms(einsum_str: str) -> tuple[list[str], str] | None:
+    """``([input terms], output)`` of ``einsum_str``, or ``None`` when it has no ``->``."""
+    if "->" not in einsum_str:
+        return None
+    lhs, _, rhs = einsum_str.replace(" ", "").partition("->")
+    return lhs.split(","), rhs
+
+
+def is_permutation(contraction: Contraction) -> bool:
+    """Whether ``contraction`` copies one operand under a permuted index (the transpose row).
+
+    A single operand with every index surviving into the output in a new order, no sum, no scaling
+    (``alpha == 1``, ``beta == 0``): ``ij->ji``. The identity is a plain copy, not a transpose.
+    """
+    split = split_terms(contraction.einsum_str)
+    if split is None or len(contraction.operands) != 1:
+        return False
+    terms, output = split
+    if len(terms) != 1:
+        return False
+    term = terms[0]
+    if not term or len(term) != len(output) or set(term) != set(output):
+        return False
+    if len(set(term)) != len(term) or len(set(output)) != len(output):
+        return False
+    if term == output:
+        return False
+    if len(contraction.operands[0].dims) != len(term) or len(contraction.output.dims) != len(output):
+        return False
+    return symbolic.equal_valued(1, contraction.alpha) and symbolic.equal_valued(0, contraction.beta)
+
+
+def letter_extents(contraction: Contraction, sdfg: SDFG) -> dict[str, Any] | None:
+    """Each index letter to its extent, or ``None`` when one letter spans two extents.
+
+    Extents come from the operand shapes at the term positions; the output must agree.
+    """
+    split = split_terms(contraction.einsum_str)
+    if split is None:
+        return None
+    terms, output = split
+    operands = [*contraction.operands, contraction.output]
+    labels = [*terms, output]
+    if len(operands) != len(labels):
+        return None
+    extents: dict[str, Any] = {}
+    for operand, term in zip(operands, labels):
+        shape = sdfg.arrays[operand.array].shape
+        if len(term) != len(shape):
+            return None
+        for letter, extent in zip(term, shape):
+            if letter in extents and not same(extents[letter], extent):
+                return None
+            extents[letter] = extent
+    return extents
+
+
+def gemm_parts(contraction: Contraction, sdfg: SDFG) -> tuple[Operand, Operand, str, str, str, dict[str, Any]] | None:
+    """``(left, right, free_left, free_right, summed, extents)`` of a two-operand matrix product, else ``None``.
+
+    Both operands and the output are 2-D, exactly one index is summed (shared by the operands, absent from
+    the output), and each operand carries one free index the output keeps.
+    """
+    split = split_terms(contraction.einsum_str)
+    if split is None or len(contraction.operands) != 2:
+        return None
+    terms, output = split
+    if len(terms) != 2:
+        return None
+    left_term, right_term = terms
+    if len(left_term) != 2 or len(right_term) != 2 or len(output) != 2:
+        return None
+    if len(set(left_term)) != 2 or len(set(right_term)) != 2 or len(set(output)) != 2:
+        return None
+    shared = set(left_term) & set(right_term) - set(output)
+    if len(shared) != 1:
+        return None
+    (summed,) = shared
+    left_free = [c for c in left_term if c != summed]
+    right_free = [c for c in right_term if c != summed]
+    if len(left_free) != 1 or len(right_free) != 1 or set(left_free + right_free) != set(output):
+        return None
+    extents = letter_extents(contraction, sdfg)
+    if extents is None:
+        return None
+    left, right = contraction.operands
+    for operand in (left, right, contraction.output):
+        if len(sdfg.arrays[operand.array].shape) != 2:
+            return None
+    return left, right, left_free[0], right_free[0], summed, extents
+
+
+def symmetric_operand(contraction: Contraction, sdfg: SDFG) -> Operand | None:
+    """The symmetric operand of a matrix product with one square operand, else ``None``.
+
+    Side L when the first operand is the square one, side R when the second is. Squareness is shape only;
+    the values' symmetry is a premise a later ticket adds (the caller must ensure it). Both square stays a
+    plain product: nothing distinguishes which side the symmetric one is on.
+    """
+    parts = gemm_parts(contraction, sdfg)
+    if parts is None:
+        return None
+    left, right, _, _, _, _ = parts
+    left_square = same(sdfg.arrays[left.array].shape[0], sdfg.arrays[left.array].shape[1])
+    right_square = same(sdfg.arrays[right.array].shape[0], sdfg.arrays[right.array].shape[1])
+    if left_square == right_square:
+        return None
+    return left if left_square else right
+
+
+def rank_k_update(contraction: Contraction, sdfg: SDFG) -> str | None:
+    """``"syrk"`` for ``C += A A^T`` (one operand read twice), ``"syr2k"`` for ``C += A B^T + B A^T``, else ``None``.
+
+    Both operands share one summed index with the free indices in the square 2-D output, and both read it in
+    the same orientation (``ik,jk`` or ``ki,kj``): a plain ``ik,kj`` product is a gemm, not a rank-k update.
+    Only the stored triangle is updated; the other triangle keeps the prior output (a premise a later ticket adds).
+    """
+    split = split_terms(contraction.einsum_str)
+    if split is None or len(contraction.operands) != 2:
+        return None
+    terms, output = split
+    if len(terms) != 2:
+        return None
+    left_term, right_term = terms
+    if len(left_term) != 2 or len(right_term) != 2 or len(output) != 2:
+        return None
+    if len(set(left_term)) != 2 or len(set(right_term)) != 2 or len(set(output)) != 2:
+        return None
+    shared = set(left_term) & set(right_term) - set(output)
+    if len(shared) != 1:
+        return None
+    (summed,) = shared
+    left_free = [c for c in left_term if c != summed]
+    right_free = [c for c in right_term if c != summed]
+    if len(left_free) != 1 or len(right_free) != 1 or set(left_free + right_free) != set(output):
+        return None
+    if left_free[0] == right_free[0]:
+        return None
+    # Same orientation: the summed index sits on the same side of the free one in both operands.
+    if (left_term.index(summed) > left_term.index(left_free[0])) != (
+        right_term.index(summed) > right_term.index(right_free[0])
+    ):
+        return None
+    # A plain gemm reads the second operand untransposed (``kj``); rank-k reads it transposed (``jk``).
+    left, right = contraction.operands
+    if len(sdfg.arrays[left.array].shape) != 2 or len(sdfg.arrays[right.array].shape) != 2:
+        return None
+    if len(sdfg.arrays[contraction.output.array].shape) != 2:
+        return None
+    if not same(sdfg.arrays[contraction.output.array].shape[0], sdfg.arrays[contraction.output.array].shape[1]):
+        return None
+    if letter_extents(contraction, sdfg) is None:
+        return None
+    return "syrk" if left.array == right.array else "syr2k"
+
+
+def shared_batch_axis(contraction: Contraction) -> str | None:
+    """The index every operand and the output share (a batch axis), or ``None``.
+
+    The letter must survive into the output, so it is not summed: ``b`` in ``bik,bkj->bij``. With several
+    shared letters the first in output order wins, keeping the result deterministic.
+    """
+    split = split_terms(contraction.einsum_str)
+    if split is None or len(contraction.operands) < 2:
+        return None
+    terms, output = split
+    if len(terms) != len(contraction.operands):
+        return None
+    shared = set(output)
+    for term in terms:
+        shared &= set(term)
+    for letter in output:
+        if letter in shared:
+            return letter
+    return None
+
+
+def covers_whole_array(subset: subsets.Subset | None, shape: list[Any]) -> bool:
+    """Whether ``subset`` spans all of ``shape``: the specializations below write whole arrays, while the generic
+    contraction path handles strided windows (a sub-rectangle keeps its row pitch) through subset-derived strides."""
+    if subset is None or not isinstance(subset, subsets.Range):
+        return False
+    try:
+        size = subset.size()
+    except Exception:
+        return False
+    return len(size) == len(shape) and all(same(extent, dim) for extent, dim in zip(size, shape))
+
+
+def contraction_from_einsum(node: "Einsum", state: SDFGState, sdfg: SDFG) -> Contraction | None:
+    """The ``Contraction`` behind an ``Einsum`` node, or ``None`` when its connectors do not line up.
+
+    Terms pair with the sorted input connectors (the order the expansion feeds the contraction); axes run
+    ``0 .. extent - 1`` from the parent shapes, all dims are index letters (no ``Point``/``None``: the node
+    carries no triangular or partial-range information). Roots are the in-nest accesses where found, else the
+    first access on the array (the ``access_of`` limitation task 14-A notes for rewrites). Only whole-array,
+    externally produced operands qualify: partial windows and prepared (conjugated, masked) copies stay on the
+    generic path, which handles their subsets and staging.
+    """
+    raw = str(node.einsum_str)
+    split = split_terms(raw)
+    if split is None:
+        return None
+    terms, output = split
+    conns: dict[str, str] = {}
+    for edge in state.in_edges(node):
+        if edge.data.is_empty() or edge.dst_conn in ("_alpha", "_beta"):
+            continue
+        conns[edge.dst_conn] = edge.data.data
+        if not covers_whole_array(edge.data.src_subset, sdfg.arrays[edge.data.data].shape):
+            return None
+        if not isinstance(edge.src, nodes.AccessNode) or state.in_degree(edge.src) != 0:
+            return None
+    if len(conns) != len(terms):
+        return None
+    ordered = [conns[key] for key in sorted(conns)]
+    out_name: str | None = None
+    for edge in state.out_edges(node):
+        if edge.data.is_empty():
+            continue
+        if not covers_whole_array(edge.data.dst_subset, sdfg.arrays[edge.data.data].shape):
+            return None
+        out_name = edge.data.data
+    if out_name is None:
+        return None
+    axes: dict[str, Axis] = {}
+    for array, term in zip(ordered, terms):
+        shape = sdfg.arrays[array].shape
+        if len(term) != len(shape):
+            return None
+        for letter, extent in zip(term, shape):
+            if letter in axes and not same(axes[letter].end, extent - 1):
+                return None
+            axes[letter] = Axis(letter, 0, extent - 1, False)
+    operands: list[Operand] = []
+    for array, term in zip(ordered, terms):
+        root: nodes.AccessNode | None = None
+        for edge in state.in_edges(node):
+            if edge.dst_conn in conns and conns[edge.dst_conn] == array and isinstance(edge.src, nodes.AccessNode):
+                root = edge.src
+                break
+        if root is None:
+            root = access_of(sdfg, array)
+        if root is None:
+            return None
+        operands.append(Operand(array, list(term), root))
+    out_root: nodes.AccessNode | None = None
+    for edge in state.out_edges(node):
+        if not edge.data.is_empty() and isinstance(edge.dst, nodes.AccessNode):
+            out_root = edge.dst
+            break
+    if out_root is None:
+        out_root = access_of(sdfg, out_name)
+    if out_root is None:
+        return None
+    return Contraction(
+        raw,
+        node.alpha,
+        node.beta,
+        operands,
+        Operand(out_name, list(output), out_root),
+        axes,
+    )
