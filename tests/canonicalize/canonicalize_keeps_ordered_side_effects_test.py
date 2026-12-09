@@ -17,7 +17,7 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.loop_fusion import LoopFusion
 from dace.transformation.interstate.loop_to_map import LoopToMap, Refusal
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.perfect_loop_nesting import separates_ordered_side_effects
+from dace.transformation.passes.canonicalize.loop_distribution import separates_ordered_side_effects
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_fission import LoopFission
 from dace.transformation.passes.parallelization.wavefront.skew import WavefrontSkew

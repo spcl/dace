@@ -7,7 +7,7 @@ later rerouted the outer half, leaving ``IN_out_1`` unpaired; ``TrivialMapElimin
 """
 
 import dace
-import dace.transformation.dataflow.perf_loop_nesting as pln
+import dace.transformation.dataflow.nested_map_fission as pln
 from dace.sdfg import nodes
 from dace.transformation.dataflow import TrivialMapElimination
 

@@ -1,4 +1,4 @@
-"""Tests for ``PerfLoopNesting``.
+"""Tests for ``NestedMapFission``.
 
 Each case builds a candidate SDFG (via the Python frontend where
 possible) and checks whether the transformation fissions the parent map
@@ -14,7 +14,7 @@ from dace import dtypes, nodes
 from dace import memlet as mm
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
-from dace.transformation.dataflow.perf_loop_nesting import PerfLoopNesting
+from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 from dace.transformation.interstate import LoopToMap, StateFusion
 
 
@@ -41,7 +41,7 @@ def _top_level_map_entries(state: SDFGState):
 
 
 def _prepare_nested_single_state(sdfg: dace.SDFG):
-    """Lower to the shape PerfLoopNesting matches: each inner LoopRegion
+    """Lower to the shape NestedMapFission matches: each inner LoopRegion
     becomes a Map, and all sibling inner states are fused into one."""
     sdfg.apply_transformations_repeated(LoopToMap)
     sdfg.apply_transformations_repeated(StateFusion)
@@ -73,7 +73,7 @@ def test_three_parallel_inner_maps_fission_into_three_parents():
     state = _outer_state(sdfg)
     assert len(_top_level_map_entries(state)) == 1
 
-    applied = sdfg.apply_transformations_repeated(PerfLoopNesting)
+    applied = sdfg.apply_transformations_repeated(NestedMapFission)
     sdfg.validate()
 
     assert applied == 1
@@ -116,7 +116,7 @@ def test_mixed_map_and_tasklet_wraps_tasklet_with_trivial_map():
     state = _outer_state(sdfg)
     assert len(_top_level_map_entries(state)) == 1
 
-    applied = sdfg.apply_transformations_repeated(PerfLoopNesting)
+    applied = sdfg.apply_transformations_repeated(NestedMapFission)
     sdfg.validate()
 
     assert applied == 1
@@ -204,7 +204,7 @@ def test_two_state_nested_sdfg_is_rejected():
     convert_legacy_nested_sdfgs(outer)
     outer.validate()
 
-    applied = outer.apply_transformations_repeated(PerfLoopNesting)
+    applied = outer.apply_transformations_repeated(NestedMapFission)
     assert applied == 0
     # The outer MapEntry must still be there, singular.
     assert len(_top_level_map_entries(ostate)) == 1
@@ -415,9 +415,9 @@ def test_velocity_for_it_35_pattern_fissions_into_two_parents():
 
     assert len(_top_level_map_entries(ostate)) == 1
     parent = _top_level_map_entries(ostate)[0]
-    assert PerfLoopNesting().can_be_applied_to(outer, parent_entry=parent)
+    assert NestedMapFission().can_be_applied_to(outer, parent_entry=parent)
 
-    applied = outer.apply_transformations_repeated(PerfLoopNesting)
+    applied = outer.apply_transformations_repeated(NestedMapFission)
     outer.validate()
 
     assert applied == 1, f"expected 1 PLN application, got {applied}"
@@ -473,11 +473,11 @@ def test_pln_on_parent_inside_nested_sdfg_must_use_owning_sdfg():
 
     # 1. Wrong SDFG -> StopIteration.
     with pytest.raises(StopIteration):
-        PerfLoopNesting().can_be_applied_to(wrapper, parent_entry=parent)
+        NestedMapFission().can_be_applied_to(wrapper, parent_entry=parent)
 
     # 2. Owning SDFG -> match + apply.
-    assert PerfLoopNesting().can_be_applied_to(owning_sdfg, parent_entry=parent)
-    PerfLoopNesting().apply_to(owning_sdfg, parent_entry=parent)
+    assert NestedMapFission().can_be_applied_to(owning_sdfg, parent_entry=parent)
+    NestedMapFission().apply_to(owning_sdfg, parent_entry=parent)
     wrapper.validate()
 
     top_entries = [
@@ -486,7 +486,7 @@ def test_pln_on_parent_inside_nested_sdfg_must_use_owning_sdfg():
     assert len(top_entries) == 2
 
 
-# Reproducer: PerfLoopNesting: refuse a library node or nested SDFG at the top level of the inner state:... (3677c80d99)
+# Reproducer: NestedMapFission: refuse a library node or nested SDFG at the top level of the inner state:... (3677c80d99)
 def test_library_node_beside_the_children_refuses():
     inner = SDFG("inner")
     inner.add_array("x", [3], dace.float64)
@@ -518,7 +518,7 @@ def test_library_node_beside_the_children_refuses():
     outer.add_memlet_path(outer.add_read("x"), entry, nested, dst_conn="x", memlet=mm.Memlet("x[i, 0:2]"))
     for out, subset in (("y", "i, 0:2"), ("z", "i, 0:2"), ("w", "i")):
         outer.add_memlet_path(nested, exit_, outer.add_write(out), src_conn=out, memlet=mm.Memlet(f"{out}[{subset}]"))
-    assert not PerfLoopNesting.can_be_applied_to(sdfg, parent_entry=entry)
+    assert not NestedMapFission.can_be_applied_to(sdfg, parent_entry=entry)
 
 
 def _copied_out_children(chained: bool):
@@ -565,7 +565,7 @@ def test_a_result_written_through_a_copy_survives_the_fission():
     """Each duplicate kept its tasklet and the transient it writes, and dropped the copy on to the
     container: cegterg never Hermitianized ``hc`` and ``sc`` and got every eigenvalue wrong."""
     sdfg, state = _copied_out_children(chained=False)
-    assert sdfg.apply_transformations_repeated(PerfLoopNesting) == 1
+    assert sdfg.apply_transformations_repeated(NestedMapFission) == 1
     sdfg.validate()
     assert len(_top_level_map_entries(state)) == 2
 
@@ -582,7 +582,7 @@ def test_a_container_written_through_a_copy_orders_its_reader_after_it():
     is on the container at the end of the copy, not on the transient before it, so the reading
     duplicate must still be ordered after the writing one."""
     sdfg, state = _copied_out_children(chained=True)
-    assert sdfg.apply_transformations_repeated(PerfLoopNesting) == 1
+    assert sdfg.apply_transformations_repeated(NestedMapFission) == 1
     sdfg.validate()
     entries = _top_level_map_entries(state)
     assert len(entries) == 2
@@ -623,7 +623,7 @@ def test_a_copy_beside_the_children_survives():
         state.add_memlet_path(nsdfg, exit_, state.add_write(name), src_conn=name, memlet=mm.Memlet(f"{name}[0:N]"))
     sdfg.validate()
 
-    sdfg.apply_transformations_repeated(PerfLoopNesting)
+    sdfg.apply_transformations_repeated(NestedMapFission)
     sdfg.validate()
     _force_sequential_maps(sdfg)
     x = np.arange(1.0, 6.0)

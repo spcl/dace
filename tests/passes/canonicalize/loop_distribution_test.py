@@ -31,13 +31,13 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
-from dace.transformation.passes.canonicalize.distribute_producer_consumer import forward_flow_groups
 from dace.transformation.passes.canonicalize.hoist_iv_updates import HoistInductionVariableUpdates
 from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
-from dace.transformation.passes.canonicalize.perfect_loop_nesting import (
+from dace.transformation.passes.canonicalize.loop_distribution import (
     PerfectLoopNesting,
     distribute_loops,
     eliminate_trivial_loops,
+    forward_flow_groups,
     level_parallel,
     parallel_level_diagnostic,
 )

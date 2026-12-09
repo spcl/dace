@@ -1,7 +1,7 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for the generalized ``PerfLoopNesting`` transformation.
+"""Tests for the generalized ``NestedMapFission`` transformation.
 
-``PerfLoopNesting`` duplicates a parent map once per independent inner map.
+``NestedMapFission`` duplicates a parent map once per independent inner map.
 Besides the original NestedSDFG-wrapped form it also handles the common
 inlined same-state shape (a parent map directly enclosing >= 2 inner maps,
 no NestedSDFG indirection), delegating the dependency-respecting split to
@@ -17,7 +17,7 @@ import pytest
 
 import dace
 from dace.sdfg import nodes
-from dace.transformation.dataflow.perf_loop_nesting import PerfLoopNesting
+from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 
 N, M, P = (dace.symbol(s) for s in ("N", "M", "P"))
 
@@ -106,7 +106,7 @@ def test_inlined_two_independent_maps_are_split():
     x0, y0 = np.zeros((n, m)), np.zeros((n, m))
     copy.deepcopy(sdfg)(x=x0, y=y0, N=n, M=m)
 
-    applied = sdfg.apply_transformations_repeated(PerfLoopNesting)
+    applied = sdfg.apply_transformations_repeated(NestedMapFission)
     assert applied >= 1
     sdfg.validate()
     # The single parent map became two independent parent maps.
@@ -127,7 +127,7 @@ def test_intervening_producer_is_replicated():
     x0, y0 = np.zeros((n, m)), np.zeros((n, m))
     copy.deepcopy(sdfg)(a=a.copy(), x=x0, y=y0, N=n, M=m)
 
-    sdfg.apply_transformations_repeated(PerfLoopNesting)
+    sdfg.apply_transformations_repeated(NestedMapFission)
     sdfg.validate()
 
     x1, y1 = np.zeros((n, m)), np.zeros((n, m))
@@ -145,7 +145,7 @@ def test_dependent_inner_maps_stay_correct():
     t0, y0 = np.zeros((n, m)), np.zeros((n, m))
     copy.deepcopy(sdfg)(t=t0, y=y0, N=n, M=m)
 
-    sdfg.apply_transformations_repeated(PerfLoopNesting)
+    sdfg.apply_transformations_repeated(NestedMapFission)
     sdfg.validate()
 
     t1, y1 = np.zeros((n, m)), np.zeros((n, m))
@@ -163,7 +163,7 @@ def test_three_level_nest_cascades():
     x0, y0 = np.zeros((n, m)), np.zeros((n, m))
     copy.deepcopy(sdfg)(x=x0, y=y0, N=n, M=m, P=p)
 
-    sdfg.apply_transformations_repeated(PerfLoopNesting)
+    sdfg.apply_transformations_repeated(NestedMapFission)
     sdfg.validate()
     assert len(_toplevel_map_entries(sdfg)) >= before
 
@@ -186,7 +186,7 @@ def test_nested_parent_with_intervening_producer():
     x0, y0 = np.zeros((n, m)), np.zeros((n, m))
     copy.deepcopy(sdfg)(a=a.copy(), x=x0, y=y0, N=n, M=m, P=p)
 
-    sdfg.apply_transformations_repeated(PerfLoopNesting)
+    sdfg.apply_transformations_repeated(NestedMapFission)
     sdfg.validate()
 
     x1, y1 = np.zeros((n, m)), np.zeros((n, m))
@@ -203,7 +203,7 @@ def test_three_independent_maps_split_into_three():
     x0, y0, z0 = (np.zeros((n, m)) for _ in range(3))
     copy.deepcopy(sdfg)(x=x0, y=y0, z=z0, N=n, M=m)
 
-    sdfg.apply_transformations_repeated(PerfLoopNesting)
+    sdfg.apply_transformations_repeated(NestedMapFission)
     sdfg.validate()
     assert len(_toplevel_map_entries(sdfg)) == 3
 
@@ -215,7 +215,7 @@ def test_three_independent_maps_split_into_three():
 def test_single_inner_map_is_noop():
     sdfg = single_inner_map.to_sdfg(simplify=True)
     # Only one inner map: nothing to duplicate, the pass must not apply.
-    assert sdfg.apply_transformations_repeated(PerfLoopNesting) == 0
+    assert sdfg.apply_transformations_repeated(NestedMapFission) == 0
 
 
 if __name__ == "__main__":

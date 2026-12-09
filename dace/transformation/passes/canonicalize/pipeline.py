@@ -18,7 +18,7 @@ from dace.transformation.dataflow.lift_einsum import LiftEinsum
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.dataflow.mapreduce import MapReduceFusion, MapWCRFusion
-from dace.transformation.dataflow.perf_loop_nesting import PerfLoopNesting
+from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 from dace.transformation.dataflow.redundant_array import RedundantArray, RedundantMapReadCopy
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
 from dace.transformation.interstate.condition_fusion import ConditionFusion
@@ -45,7 +45,6 @@ from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseN
 from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
 from dace.transformation.passes.canonicalize.dead_writes import DeadWriteElimination
 from dace.transformation.passes.canonicalize.distribute_if_into_maps import DistributeIfIntoMaps
-from dace.transformation.passes.canonicalize.distribute_producer_consumer import DistributeProducerConsumerLoop
 from dace.transformation.passes.canonicalize.eliminate_copy_back import EliminateCopyBack
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
@@ -81,6 +80,7 @@ from dace.transformation.passes.canonicalize.induction_variable_substitution imp
 )
 from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
 from dace.transformation.passes.canonicalize.level_scheduled_loops import LevelScheduledLoops
+from dace.transformation.passes.canonicalize.loop_distribution import DistributeProducerConsumerLoop, PerfectLoopNesting
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
@@ -92,7 +92,6 @@ from dace.transformation.passes.canonicalize.normalize_map_body import Normalize
 from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
 from dace.transformation.passes.canonicalize.normalize_returns import NormalizeReturnedArguments
 from dace.transformation.passes.canonicalize.one_element_copies_to_tasklets import OneElementCopiesToTasklets
-from dace.transformation.passes.canonicalize.perfect_loop_nesting import PerfectLoopNesting
 from dace.transformation.passes.canonicalize.prune_and_inline_nested_sdfgs import PruneAndInlineNestedSDFGs
 from dace.transformation.passes.canonicalize.prune_unreferenced_transients import PruneUnreferencedTransients
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import RedundantOrderingEdgeElimination
@@ -725,12 +724,10 @@ def normalize_statements(
     # Again after the round: an unrolled body indexed through a strength-reduced counter shows its ``a[4*i + c]``
     # copies only once induction-variable substitution has closed the counter.
     s += [(label, RerollUnrolledLoops())]
-    s += [
-        (label, DistributeProducerConsumerLoop()),
-        (label, MoveIfIntoLoop(payoff=True)),
-    ]
     if perfect_loop_nesting:
         s += [(label, PerfectLoopNesting(target=target))]
+    else:
+        s += [(label, DistributeProducerConsumerLoop()), (label, MoveIfIntoLoop(payoff=True))]
     s += [(label, UniqueLoopIterators()), (label, PatternApplyOnceEverywhere([TrivialLoopElimination()]))]
     s += [(label, MinimizeAccessStrides())]
     if normalize_loop_and_map_origin:
@@ -824,7 +821,7 @@ def derive_parallelism(
     if lift_copy:
         s += [(LIFT_SEMANTICS, AssignmentAndCopyKernelToMemsetAndMemcpy())]
     if target == "gpu":
-        s += [(label, PatternApplyOnceEverywhere([PerfLoopNesting()]))]
+        s += [(label, PatternApplyOnceEverywhere([NestedMapFission()]))]
     # The first lift nested loop bodies, whose scratch scalars (``iphase_index = iphase[jm]`` read by a branch) the
     # statement rounds never saw inside a nest: as symbols, the dependence tests below read them as the table lookups
     # they are

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``PerfLoopNesting`` — duplicate a parent map around each inner child.
+"""``NestedMapFission`` — duplicate a parent map around each inner child.
 
 Single-state transformation applied at a top-level ``MapEntry``. The
 base match requires:
@@ -98,7 +98,7 @@ REPLICABLE_INTERVENING_TYPES = (nodes.Tasklet, nodes.AccessNode)
 
 
 @properties.make_properties
-class PerfLoopNesting(xf.SingleStateTransformation):
+class NestedMapFission(xf.SingleStateTransformation):
     """Duplicate a parent map so each inner map gets its own wrapper."""
 
     parent_entry = xf.PatternNode(nodes.MapEntry)

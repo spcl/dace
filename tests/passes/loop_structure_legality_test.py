@@ -12,7 +12,7 @@ from dace.properties import CodeBlock
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate.loop_fusion import LoopFusion
 from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
-from dace.transformation.passes.canonicalize.perfect_loop_nesting import distribute_loops
+from dace.transformation.passes.canonicalize.loop_distribution import distribute_loops
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators

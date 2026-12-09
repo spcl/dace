@@ -715,7 +715,7 @@ class LoopFission(ppl.Pass):
     branch states (each loop keeps its own copy of the guard), and a
     multi-block linear body split by independent blocks
     (perfect-loop-nesting for loops -- the LoopRegion analogue of how
-    map-side ``PerfLoopNesting`` delegates to ``MapFission``).
+    map-side ``NestedMapFission`` delegates to ``MapFission``).
     """
 
     CATEGORY: str = "Canonicalization"

@@ -19,7 +19,7 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.perfect_loop_nesting import eliminate_trivial_loops
+from dace.transformation.passes.canonicalize.loop_distribution import eliminate_trivial_loops
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -87,7 +87,7 @@ def test_refusal_leaves_sdfg_byte_identical():
     because the iterator uniquification ran once more on the final (no-change) round. On a loop with
     a carried recurrence -- which it cannot perfect-nest -- ``apply_pass`` must return None and leave
     the SDFG byte-identical."""
-    from dace.transformation.passes.canonicalize.perfect_loop_nesting import PerfectLoopNesting
+    from dace.transformation.passes.canonicalize.loop_distribution import PerfectLoopNesting
 
     @dace.program
     def carried(a: dace.float64[N]):
