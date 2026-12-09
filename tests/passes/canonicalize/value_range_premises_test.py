@@ -42,7 +42,14 @@ def clipped_twice(c: dace.float64[N], b: dace.float64[N]):
         b[i] = abs(t[i]) + np.where(t[i] >= 0.0, np.sqrt(t[i]), -1.0)
 
 
-@dace.program(facts={"idx": INT32, "csr": ("ptr", "idx")})
+#: A CSR pattern: nondecreasing row pointers, and columns distinct within each row
+CSR = {
+    "ptr": DataFact(DataFactKind.NONDECREASING, sympy.Integer(0), N),
+    "idx": [INT32, DataFact(DataFactKind.SEGMENT_INJECTIVE, segments="ptr")],
+}
+
+
+@dace.program(facts=CSR)
 def csr_sweeps(
     ptr: dace.int64[N + 1],
     idx: dace.int64[NNZ],
