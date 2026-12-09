@@ -83,8 +83,10 @@ class PrivatizeScatterPerBlock(ppl.Pass):
         limits[:] = limits or [device_limits()]
         blocks = limits[0].resident_blocks(threads)
         targets = []
-        # The writes as the lanes' map sees them, where the code generator decides what a block privatizes
-        params = set(entry.map.params) | set(lanes.map.params)
+        # The writes as the lanes' map sees them, where the code generator decides what a block privatizes. In a
+        # grid-strided kernel the device map's parameters are the block's own and fixed for it: an element they alone
+        # pick is block-invariant (a tree reduction); otherwise the tiling below turns them into the block's walk
+        params = set(lanes.map.params) | (set() if strided else set(entry.map.params))
         for e in state.in_edges(state.exit_node(lanes)):
             if e.data.wcr is None or not e.data.data:
                 continue

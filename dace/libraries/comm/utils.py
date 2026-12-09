@@ -43,7 +43,12 @@ def is_access_contiguous(memlet, data):
     (``other_subset``) is unsupported."""
     if memlet.other_subset is not None:
         raise ValueError("Other subset must be None, reshape in send not supported")
-    return memlet.subset.is_contiguous_subset(data)
+    return is_empty(memlet.subset) or memlet.subset.is_contiguous_subset(data)
+
+
+def is_empty(subset) -> bool:
+    """Whether ``subset`` provably has no element (a zero extent): an empty message is contiguous, count 0."""
+    return (subset.num_elements_exact() == 0) == True  # noqa: E712 (symbolic comparison)
 
 
 def is_column_major(desc) -> bool:

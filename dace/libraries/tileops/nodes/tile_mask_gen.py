@@ -1,6 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """``TileMaskGen``: the iteration mask of a tile."""
 
+import re
+
+import sympy
+
 import dace
 from dace import library, properties, symbolic, tile_functions
 from dace.codegen.common import sym2cpp
@@ -65,8 +69,32 @@ class ExpandTileMaskGenCUDA(ExpandTileIsa):
 
 def cpp_expression(expression: str) -> str:
     """A symbolic expression of :attr:`TileMaskGen.iter_vars` or :attr:`TileMaskGen.global_ubs` as C++ (``//`` is
-    ``__int_floor`` there, which C++ does not name)."""
-    return sym2cpp(symbolic.pystr_to_symbolic(expression))
+    ``__int_floor`` there, which C++ does not name).
+
+    The text is fixed when the node expands, which may be long before any code generator runs (``VectorizeMap``
+    with ``expand_tile_nodes``), so it must compile in every dialect. ``Min``/``Max`` are runtime functions that a
+    standalone (CPF) unit does not declare: a tiled bound such as ``Min(N - 1, tile_i + 31) + 1`` is written as
+    nested conditionals instead (spcl/dace#2832)."""
+    return dialect_neutral_cpp(symbolic.pystr_to_symbolic(expression))
+
+
+def dialect_neutral_cpp(expression: sympy.Basic) -> str:
+    """``expression`` as C/C++ text with every ``Min``/``Max`` spelled as a conditional expression."""
+    if isinstance(expression, (sympy.Min, sympy.Max)):
+        compare = "<" if isinstance(expression, sympy.Min) else ">"
+        operands = [dialect_neutral_cpp(argument) for argument in expression.args]
+        result = operands[0]
+        for operand in operands[1:]:
+            result = f"((({operand}) {compare} ({result})) ? ({operand}) : ({result}))"
+        return result
+    extremes = sorted(expression.atoms(sympy.Min, sympy.Max), key=sympy.default_sort_key)
+    if not extremes:
+        return sym2cpp(expression)
+    placeholders = {extreme: sympy.Symbol(f"tile_mask_extreme_{index}") for index, extreme in enumerate(extremes)}
+    text = sym2cpp(expression.xreplace(placeholders))
+    for extreme, placeholder in placeholders.items():
+        text = re.sub(rf"\b{placeholder.name}\b", lambda _: f"({dialect_neutral_cpp(extreme)})", text)
+    return text
 
 
 @library.node
