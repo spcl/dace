@@ -2103,6 +2103,46 @@ def device_spell_out(code: str, dialect: Dialect) -> str:
     return DEVICE_SPELLING_PATTERNS[dialect].sub(lambda match: spellings[match.group(1)], code)
 
 
+#: The loop hints the vectorizer writes as DaCe macros (``dace/runtime/include/dace/types.h``), each as the pragmas it
+#: stands for. A standalone unit may not define a macro (:data:`~dace.codegen.cpf.BANNED`), so a host unit carries the
+#: same compiler choice as a conditional block: GCC unrolls a constexpr-bounded lane loop before its loop vectorizer
+#: runs, so its innermost lane loop asks for ``omp simd``; Clang (and icx) unroll. A device unit is compiled by nvcc
+#: or hipcc, which both take ``#pragma unroll``.
+HOST_LOOP_PRAGMAS: dict[str, tuple[str, ...]] = {
+    "DACE_UNROLL": (
+        "#if defined(__clang__) || defined(__INTEL_LLVM_COMPILER)",
+        "#pragma unroll",
+        "#elif defined(__GNUC__)",
+        "#pragma GCC unroll 64",
+        "#endif",
+    ),
+    "DACE_LANE_SIMD": (
+        "#if defined(__GNUC__) && !defined(__clang__)",
+        "#pragma omp simd",
+        "#elif defined(__clang__) || defined(__INTEL_LLVM_COMPILER)",
+        "#pragma unroll",
+        "#endif",
+    ),
+}
+
+#: A loop-hint macro alone on its line, the way every emitter writes one (before the ``for`` it annotates). A hint
+#: written anywhere else survives and the banned-text check names it.
+LOOP_PRAGMA_LINE: "re.Pattern" = re.compile(r"^[ \t]*(DACE_UNROLL|DACE_LANE_SIMD)[ \t]*$", re.MULTILINE)
+
+
+def loop_pragmas_spell_out(code: str, dialect: Dialect) -> str:
+    """Write each loop-hint macro line of ``code`` as the pragmas it stands for in ``dialect`` (spcl/dace: vectorized
+    code could not be scored because CPF refused the macros).
+
+    :param code: a rendered unit.
+    :param dialect: the dialect rendering it.
+    :returns: the text with every own-line ``DACE_UNROLL`` / ``DACE_LANE_SIMD`` replaced.
+    """
+    if dialect in DEVICE_DIALECTS:
+        return LOOP_PRAGMA_LINE.sub("#pragma unroll", code)
+    return LOOP_PRAGMA_LINE.sub(lambda match: "\n".join(HOST_LOOP_PRAGMAS[match.group(1)]), code)
+
+
 #: The standard-library names a CUDA kernel cannot call as ``std::``: ``std::complex`` and the functions that
 #: take one are ``constexpr`` host functions (libstdc++, C++20), which nvcc refuses in device code without
 #: ``--expt-relaxed-constexpr`` -- and a judge does not pass that flag (SC40: quatrex_rgf, qe_vexx_k,
