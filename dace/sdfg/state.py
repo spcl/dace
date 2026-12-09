@@ -1934,7 +1934,11 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         for token in self.adjacent_tokens(node):
             self.detach_node(token)
         self.release_node(node)
-        if isinstance(node, nd.AccessNode) and isinstance(self.sdfg.arrays.get(node.data), dt.NonMaterial):
+        if (
+            self.sdfg is not None
+            and isinstance(node, nd.AccessNode)
+            and isinstance(self.sdfg.arrays.get(node.data), dt.NonMaterial)
+        ):
             name = node.data
             if not any(
                 isinstance(n, nd.AccessNode) and n.data == name for st in self.sdfg.states() for n in st.nodes()
