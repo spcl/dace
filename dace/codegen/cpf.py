@@ -2782,7 +2782,9 @@ def render_unit(
                     # ``restrict`` keyword. C does, and it is the one a C23 unit should carry.
                     body = re.sub(r"\b__restrict__\b", "restrict", body)
                 # Last, because the passes above match the DaCe spellings the generator wrote.
+                body = cpf_lowering.loop_pragmas_spell_out(body, dialect)
                 if dialect in cpf_lowering.DEVICE_DIALECTS:
+                    device_body = cpf_lowering.loop_pragmas_spell_out(device_body, dialect)
                     body = cpf_lowering.device_spell_out(body, dialect)
                     device_body = cpf_lowering.respell_vendor_namespaces(
                         cpf_lowering.device_spell_out(device_body, dialect)
