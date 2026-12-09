@@ -1853,10 +1853,10 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         neighbors (:meth:`carry_order`)."""
         edges, before, after = order
         for src, dst, memlet in edges:
-            if dst is node:
-                self.add_edge(src, None, firsts[0], None, memlet)
-            else:
-                self.add_edge(lasts[0], None, dst, None, memlet)
+            src, dst = (src, firsts[0]) if dst is node else (lasts[0], dst)
+            # An empty edge the replacement already took with its data edges stays single
+            if not (memlet.is_empty() and self.edges_between(src, dst)):
+                self.add_edge(src, None, dst, None, memlet)
         self.carry_order(before, after, firsts[1:], lasts[1:])
 
     def keep_order_through(self, removed: Sequence[nd.Node]) -> None:
