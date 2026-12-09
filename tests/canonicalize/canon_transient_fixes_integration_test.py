@@ -370,6 +370,28 @@ def test_a_view_one_row_short_reads_one_row_less():
     np.testing.assert_allclose(out[0], P[:7].sum())
 
 
+def test_the_pipeline_leaves_no_unreferenced_transient():
+    """The recipe's own output must already be pruned -- that is what the stage is for."""
+    from dace.sdfg import nodes
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
+    @dace.program
+    def chained(a: dace.float64[N], b: dace.float64[N], out: dace.float64[N]):
+        for i in dace.map[0:N]:
+            out[i] = a[i] * b[i] + a[i]
+
+    sdfg = chained.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu")
+    for sd in sdfg.all_sdfgs_recursive():
+        named = {n.data for st in sd.states() for n in st.nodes() if isinstance(n, nodes.AccessNode)}
+        named |= {e.data.data for st in sd.states() for e in st.edges() if e.data is not None and e.data.data}
+        text = " ".join(str(t.code) for st in sd.states() for t in st.nodes() if isinstance(t, nodes.Tasklet))
+        stale = [
+            n for n, d in sd.arrays.items() if d.transient and n not in named and n not in sd.symbols and n not in text
+        ]
+        assert not stale, f"{sd.label} still carries unreferenced transients: {stale}"
+
+
 if __name__ == "__main__":
     test_an_access_of_an_argument_bounds_a_data_read_extent()
     test_an_access_under_another_buffers_trip_count_bounds_nothing()
@@ -383,3 +405,4 @@ if __name__ == "__main__":
     test_a_row_scratch_read_after_the_map_keeps_every_row()
     test_a_whole_view_spelled_int_floor_is_removed()
     test_a_view_one_row_short_reads_one_row_less()
+    test_the_pipeline_leaves_no_unreferenced_transient()

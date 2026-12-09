@@ -94,7 +94,6 @@ from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints 
     declare_nonnegative_symbols,
 )
 from dace.transformation.passes.canonicalize.prune_and_inline_nested_sdfgs import PruneAndInlineNestedSDFGs
-from dace.transformation.passes.canonicalize.prune_unreferenced_transients import PruneUnreferencedTransients
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import RedundantOrderingEdgeElimination
 from dace.transformation.passes.canonicalize.reorder_state_for_loop_fusion import ReorderStateForLoopFusion
 from dace.transformation.passes.canonicalize.require_structured_control_flow import RequireStructuredControlFlow
@@ -307,7 +306,6 @@ class StructuralCleanup(ppl.Pass):
             # A shifted copy array elimination keeps (read in several states) is read at the shifted source index, a
             # transient a map copies element by element (nbody's x.T) from the array it copies
             ForwardCopies(),
-            PruneUnreferencedTransients(),
         ]
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
@@ -1033,7 +1031,6 @@ def finish() -> Stages:
         (FINISH, ConvertLengthOneArraysToScalars(single_element=True)),
         # Fusion put writes in one map body that the body's later writes overwrite
         (FINISH, DeadWriteElimination()),
-        (FINISH, PruneUnreferencedTransients()),
         (FINISH, InlineControlFlowRegions()),
         (FINISH, AssumeSymbolConstraints()),
         # Again: passes since ingest apply ``//`` to compound sympy expressions, which leaves a floor

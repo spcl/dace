@@ -21,7 +21,6 @@ from dace.sdfg.utils import enclosing_loops
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
-from dace.transformation.passes.canonicalize.prune_unreferenced_transients import code_text
 
 #: Storages whose buffer is a plain allocation this pass may resize.
 RESIZABLE_STORAGE: tuple[dtypes.StorageType, ...] = (
@@ -29,6 +28,21 @@ RESIZABLE_STORAGE: tuple[dtypes.StorageType, ...] = (
     dtypes.StorageType.CPU_Heap,
     dtypes.StorageType.Register,
 )
+
+
+def code_text(block: Any) -> str:
+    """Every code string a CodeBlock-like property can carry, concatenated."""
+    if block is None:
+        return ""
+    if isinstance(block, properties.CodeBlock):
+        # A Python block holds an AST, whose ``str`` abbreviates every nested name to ``Name(...)``
+        return block.as_string
+    code = block
+    if isinstance(code, str):
+        return code
+    if isinstance(code, (list, tuple)):
+        return "\n".join(str(c) for c in code)
+    return str(code)
 
 
 def named_in_text(sdfg: SDFG, name: str, code: dict[int, str]) -> bool:
