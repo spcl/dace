@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""FillThroughCopies: a copy of a constant-filled array in the fill's state becomes a fill of its destination.
+"""ForwardValues (Fill case): a copy of a constant-filled array in the fill's state becomes a fill of its destination.
 
 warpx_esirkepov_deposition writes ``i_new = np.zeros(n)`` and then ``i_old = np.copy(i_new)`` four more times; the
 CPF form kept five copies of the zeros (SciComp review of 11-23).
@@ -10,7 +10,7 @@ import numpy as np
 import dace
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.fill_through_copies import FillThroughCopies
+from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
 
 def fill_then_copies_sdfg(dst_dtype: dace.typeclass = dace.float64) -> dace.SDFG:
@@ -45,7 +45,7 @@ def copies_between_access_nodes(sdfg: dace.SDFG) -> int:
 
 def test_copies_of_a_fill_become_fills():
     sdfg = fill_then_copies_sdfg()
-    assert FillThroughCopies().apply_pass(sdfg, {}) == 2
+    assert ForwardValues().apply_pass(sdfg, {}) == 2
     assert copies_between_access_nodes(sdfg) == 0
     assert sum(isinstance(n, FillLibraryNode) for n in sdfg.start_state.nodes()) == 3
     sdfg.validate()
@@ -56,7 +56,7 @@ def test_copies_of_a_fill_become_fills():
 
 def test_a_converting_copy_stays():
     sdfg = fill_then_copies_sdfg(dst_dtype=dace.int64)
-    assert FillThroughCopies().apply_pass(sdfg, {}) == 1
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
     assert copies_between_access_nodes(sdfg) == 1
     sdfg.validate()
 

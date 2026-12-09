@@ -47,7 +47,6 @@ from dace.transformation.passes.canonicalize.empty_state_elimination import Empt
 from dace.transformation.passes.canonicalize.equality_guarded_axis import EqualityGuardedAxisToIndex
 from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
-from dace.transformation.passes.canonicalize.fill_through_copies import FillThroughCopies
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.forward_copies import ForwardCopies
 from dace.transformation.passes.canonicalize.forward_store_to_load import ForwardStoreToLoad
@@ -108,6 +107,7 @@ from dace.transformation.passes.canonicalize.split_statements import SplitStatem
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops, UntileMaps
+from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.canonicalize.zero_tail_loop_bound import ZeroTailLoopBound
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
@@ -1001,7 +1001,7 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     # A memset the control flow after it overwrites unread (velocity's zeta_value, swept level by level) goes before
     # fusion, so its state does not stand between the maps; the finish runs it again for the fills lifted after.
     # A copy of a fill is a fill of its own (warpx's i_old = np.copy(i_new) after i_new = np.zeros(n)), dead or not.
-    s += [(label, FillThroughCopies())]
+    s += [(label, ForwardValues())]
     # Rows nothing reads (``sink[where(ok, x, n)] += v``, ``sink[0:n]`` read back) lose their fills and stores
     s += [(label, DeadRowElimination())]
     # Any write the next writes overwrite whole, unread (``tmp[:] = f(a); tmp[1:] = g(a); tmp[0] = c``), and dead fills
