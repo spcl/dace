@@ -55,7 +55,6 @@ from dace.transformation.passes.canonicalize.forward_to_element import ForwardTo
 from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import FuseChainedScalarReductions
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
-from dace.transformation.passes.canonicalize.hoist_iv_updates import HoistInductionVariableUpdates
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
 from dace.transformation.passes.canonicalize.idiom_recognition.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.canonicalize.idiom_recognition.conjugate_symmetric_fft import ConjugateSymmetricFFT
@@ -366,7 +365,6 @@ class IvSubstitutionFissionFixpoint(ppl.Pass):
         return (
             promote,
             SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS),
-            HoistInductionVariableUpdates(),
             InductionVariableSubstitution(),
             SplitStatements(),
         )
@@ -611,7 +609,7 @@ def statement_round() -> list[ppl.Pass]:
     units: list[ppl.Pass] = [promote, PropagateAndPrune()]
     # A slice update ``A[S] += e`` writes ``A[S]`` in place, a read-modify-write ``AccumulatorCopyChainToWCR`` reduces
     units += [EliminateCopyBack()]
-    units += [HoistInductionVariableUpdates(), InductionVariableSubstitution()]
+    units += [InductionVariableSubstitution()]
     units += [PropagateIndexSubsets(), RemoveUnusedSymbols(), PropagateAndPrune()]
     units += [ForwardStoreToLoad(), SplitStatements()]
     units += clean_anti_dependency_units()

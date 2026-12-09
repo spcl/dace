@@ -31,7 +31,6 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
-from dace.transformation.passes.canonicalize.hoist_iv_updates import HoistInductionVariableUpdates
 from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
 from dace.transformation.passes.canonicalize.loop_distribution import (
     PerfectLoopNesting,
@@ -160,7 +159,6 @@ def close_induction_variables(sdfg):
     """Run the pipeline's IV-closing passes ahead of the distribution, exactly as the 'reduce' stage
     does before 'fission'."""
     SimplifyPass().apply_pass(sdfg, {})
-    HoistInductionVariableUpdates().apply_pass(sdfg, {})
     InductionVariableSubstitution().apply_pass(sdfg, {})
     return sdfg
 
