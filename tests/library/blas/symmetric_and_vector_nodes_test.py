@@ -497,8 +497,11 @@ def test_pure_ger_updates_only_its_subset(order):
 if __name__ == "__main__":
     for implementation in ("pure", "OpenBLAS"):
         test_scal(implementation)
+        test_beta_zero_does_not_read_the_accumulator(implementation)
+        test_in_place_ger_and_scal(implementation)
         for order in ("C", "F"):
             test_ger(implementation, order)
+            test_complex_ger_does_not_conjugate(implementation, order)
             for upper in (False, True):
                 test_symv(implementation, order, upper)
             for flag, upper in ((False, False), (True, True)):
@@ -519,5 +522,17 @@ if __name__ == "__main__":
         for name in VENDOR_NODES:
             test_vendor_expansion_calls_the_library(implementation, name)
         test_vendor_call_prints_a_symbolic_extent_as_cpp(implementation)
+        test_in_place_update_does_not_copy_the_operand(implementation)
+        for name in ("symv", "symm"):
+            test_beta_zero_does_not_copy_the_accumulator(implementation, name)
+    test_hipblas_call_of_a_row_major_operand(
+        "symm", {"side": False, "uplo": False}, "HIPBLAS_SIDE_RIGHT, HIPBLAS_FILL_MODE_UPPER, 3, 4"
+    )
+    test_hipblas_call_of_a_row_major_operand(
+        "syrk", {"uplo": False, "transA": False}, "HIPBLAS_FILL_MODE_UPPER, HIPBLAS_OP_T, 4, 2"
+    )
+    test_hipblas_call_of_a_row_major_operand("symv", {"uplo": True}, "HIPBLAS_FILL_MODE_LOWER, 4")
+    test_hipblas_call_of_a_row_major_operand("ger", {}, "3, 4")
+    test_complex_symv("pure")
     for implementation in GPU_IMPLEMENTATIONS:
         test_gpu_library_rejects_a_matrix_without_a_contiguous_dimension(implementation)
