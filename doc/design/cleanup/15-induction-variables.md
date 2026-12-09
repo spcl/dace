@@ -11,17 +11,20 @@ counter is a for loop over that counter.
 
 ## Members today
 
-| Pass | File (lines) | Call sites | Role |
-|---|---|---|---|
-| InductionVariableSubstitution | `canonicalize/induction_variable_substitution.py` (1,782, with the next) | `pipeline.py:373`, `:617` | `acc = acc OP const` in a single-tasklet body to closed form |
-| LoopCarriedRotationSubstitution | same file | `:793` | delay-line scalars (`prev = cur; cur = ...`) to the value one iteration back |
-| HoistInductionVariableUpdates | `canonicalize/hoist_iv_updates.py` (184) | `:372`, `:617` | fission IV updates out of compound bodies (0 fires: task 01 item 5) |
-| WhileToFor | `canonicalize/while_to_for.py` (257) | `:653` | counter-driven while to for (owner: keep, it is normalization) |
-| DemoteNonStructuralSymbols | `passes/demote_non_structural_symbols.py` (274) | `:773` | a symbol that only feeds data becomes a scalar |
-| UniqueLoopIterators | `passes/unique_loop_iterators.py` (254) | `:640`, `:705`, `:731`, `:809`, `:905` | unique iterator names |
-| SymbolSSA | `passes/symbol_ssa.py` (333) | `:705`, `:765`, `:809` | one definition per symbol web |
-| CascadeInterstateEdgeAssignmentsUp | `canonicalize/cascade_iedge_assignments_up.py` (488, with the next) | `:720`, `:809`, `:999` | symbol LICM (task 01 item 4) |
-| HoistAssignmentsToLoopBodyHead | same file | `:917`, `:1001` | state-fusion enabler; moves to the cleanup round (task 01 item 4) |
+Fire census on unchanged extended (`LABEL=census-15`, 708 cases, 3 timeouts of >1200 s each on
+`cloudsc`, `warpx_field_gather`, `lulesh`): calls, fires, kernels firing.
+
+| Pass | File (lines) | Call sites | Calls | Fires (kernels) | Role |
+|---|---|---|---|---|---|
+| InductionVariableSubstitution | `canonicalize/induction_variable_substitution.py` (1,782, with the next) | `pipeline.py:373`, `:617` | 746 | 16 (16) | `acc = acc OP const` in a single-tasklet body to closed form |
+| LoopCarriedRotationSubstitution | same file | `:793` | 707 | 8 (8) | delay-line scalars (`prev = cur; cur = ...`) to the value one iteration back |
+| HoistInductionVariableUpdates | `canonicalize/hoist_iv_updates.py` (184) | `:372`, `:617` | 746 | 0 (0) | fission IV updates out of compound bodies (0 fires: task 01 item 5) |
+| WhileToFor | `canonicalize/while_to_for.py` (257) | `:653` | 708 | 8 (8) | counter-driven while to for (owner: keep, it is normalization) |
+| DemoteNonStructuralSymbols | `passes/demote_non_structural_symbols.py` (274) | `:773` | 707 | 110 (110) | a symbol that only feeds data becomes a scalar |
+| UniqueLoopIterators | `passes/unique_loop_iterators.py` (254) | `:640`, `:705`, `:731`, `:809`, `:905` | 2,873 | 934 (677) | unique iterator names |
+| SymbolSSA | `passes/symbol_ssa.py` (333) | `:705`, `:765`, `:809` | 1,434 | 57 (50) | one definition per symbol web |
+| CascadeInterstateEdgeAssignmentsUp | `canonicalize/cascade_iedge_assignments_up.py` (488, with the next) | `:720`, `:809`, `:999` | 1,433 | 0 (0) | symbol LICM (task 01 item 4) |
+| HoistAssignmentsToLoopBodyHead | same file | `:917`, `:1001` | 2,041 | 3 (3) | state-fusion enabler; moves to the cleanup round (task 01 item 4) |
 
 ## Design
 
