@@ -116,6 +116,7 @@ from dace.transformation.passes.canonicalize.zero_tail_loop_bound import ZeroTai
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
 from dace.transformation.passes.constant_propagation import ConstantPropagation
 from dace.transformation.passes.constant_tables import ConstantTables, read_constant_tables
+from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 from dace.transformation.passes.dead_row_elimination import DeadRowElimination
 from dace.transformation.passes.dead_state_elimination import DeadStateElimination
@@ -991,7 +992,7 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     s: Stages = [(label, InferPremises())]
     if target == "cpu":
         # Normalization has exposed the last-only scans; fusion has not yet hidden their isolated producers.
-        s += [(label, DeadCarriedStoreElimination(peel=False))]
+        s += [(label, DeadCarriedStoreElimination(peel=False)), (label, RecomputeElementwiseReads())]
     # Before fusion: the WCR map it leaves fuses with the matrix's producer
     s += [(label, FuseElementwiseIntoGemv())]
     s += [
