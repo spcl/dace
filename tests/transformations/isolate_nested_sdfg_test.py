@@ -1101,7 +1101,7 @@ def test_an_ordering_edge_from_a_written_access_node_runs_its_writer_first():
     sdfg.validate()
 
 
-# Reproducer (never remove): a token ordering a pre-state tasklet before both a pre and a post reader is replicated
+# Reproducer (never remove): tokens ordering a pre-state tasklet before both a pre and a post reader are replicated
 # into the post state, and the tasklet moving out took the token with it before the replicated edges were trimmed
 # (KeyError on the token's access node, cloudsc and graupel in the 12-08 canonicalize sweep)
 def test_a_token_read_on_both_sides_of_the_isolated_node_leaves_with_its_writer():
@@ -1114,8 +1114,8 @@ def test_a_token_read_on_both_sides_of_the_isolated_node_leaves_with_its_writer(
     state.add_edge(fill, "o", state.add_write("A"), None, dace.Memlet("A[0]"))
     later = state.add_tasklet("later", {}, {"o"}, "o = 2.0")
     state.add_edge(later, "o", state.add_write("C"), None, dace.Memlet("C[0]"))
-    token = state.add_dependency(first, fill)
-    state.add_edge(token, None, later, None, dace.Memlet(data=token.data, subset="0"))
+    state.add_dependency(first, fill)
+    state.add_dependency(first, later)
     isolated = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
     a = next(n for n in state.data_nodes() if n.data == "A")
     state.add_edge(a, None, isolated, "A", dace.Memlet("A[0:10]"))

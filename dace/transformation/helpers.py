@@ -1554,6 +1554,14 @@ def isolate_nested_sdfg(
         for node in (n for n in replicated if n in state):
             for edge in list(state.in_edges(node)):
                 state.remove_edge(edge)
+    # A token whose writer and reader now sit in different states is ordered by the states themselves
+    for part in (pre_state, middle_state, post_state):
+        for token in [
+            n
+            for n in part.data_nodes()
+            if isinstance(n.desc(part), data.NonMaterial) and (part.in_degree(n) == 0 or part.out_degree(n) == 0)
+        ]:
+            part.detach_node(token)
 
     return (pre_state, middle_state, post_state)
 

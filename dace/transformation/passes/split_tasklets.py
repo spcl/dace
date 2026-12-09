@@ -744,7 +744,9 @@ def connect_inputs(
 ) -> None:
     in_edges = {edge.dst_conn: edge for edge in original_in_edges if edge.dst_conn is not None}
     for edge in original_in_edges:
-        if edge.dst_conn is None:
+        # A token's order moves through restore_order: a token has one reader
+        token = isinstance(edge.src, dace.nodes.AccessNode) and isinstance(edge.src.desc(state), dace.data.NonMaterial)
+        if edge.dst_conn is None and not token:
             state.add_edge(edge.src, edge.src_conn, split, None, dace.Memlet())
     for conn in plan.input_reads:
         edge = in_edges[conn]
