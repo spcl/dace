@@ -1450,14 +1450,6 @@ def _match_multi_slot(
     return []
 
 
-def _match(loop: LoopRegion, sdfg: SDFG) -> _Scan | None:
-    """Single-carrier match (kept for callers that handled one carry at a time)."""
-    infos = _match_all(loop, sdfg)
-    if len(infos) != 1:
-        return None
-    return infos[0]
-
-
 # Loop-interchange path for the Map-wrapped carry shape (cloudsc for_1133).
 # Gated by the ``LoopToScan.interchange_carry_with_map`` Property.
 
