@@ -37,6 +37,7 @@ from dace.transformation.passes.buffer_expansion import (
     expand_iteration_private,
     iteration_private_buffers,
 )
+from dace.transformation.passes.canonicalize.dependences import components, dependences
 from dace.transformation.passes.canonicalize.sift_statements_into_perfect_nest import sift_imperfect_nests
 from dace.transformation.passes.loop_fission import LoopFission, linear_blocks, per_iter_axes
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
@@ -378,6 +379,35 @@ def groups_with_expansion(
     return split_after_expansion(loop)
 
 
+def dependence_component_groups(loop: LoopRegion) -> list[list[ControlFlowBlock]] | None:
+    """Partition ``loop``'s body blocks into its dependence components (shared analysis).
+
+    The grouping counterpart of :func:`forward_flow_groups` for :class:`DistributeLoops`: one
+    group per :func:`~dace.transformation.passes.canonicalize.dependences.components` partition
+    of :func:`~dace.transformation.passes.canonicalize.dependences.dependences`, in dependence
+    order. Refuses (``None``) what the emission cannot carry: a loop without a fixed iteration
+    space, or a body that is not a plain chain of at least two blocks.
+    """
+    if not loop.loop_variable or not loop_analysis.fixed_iteration_space(loop):
+        return None
+    if linear_blocks(loop) is None:
+        return None
+    statements, deps = dependences(loop, (loop.loop_variable,))
+    groups = components(statements, deps)
+    if len(groups) < 2:
+        return None
+    blocks: list[list[ControlFlowBlock]] = []
+    for group in groups:
+        group_blocks: list[ControlFlowBlock] = []
+        for index in group:
+            node = statements[index].node
+            if not isinstance(node, ControlFlowBlock):
+                return None
+            group_blocks.append(node)
+        blocks.append(group_blocks)
+    return blocks
+
+
 def accessed_names(block: ControlFlowBlock) -> tuple[set[str], set[str]]:
     """The containers ``block`` writes and reads, control flow included: the names of :func:`rw_subsets` without
     judging a subset, for the question asked of every loop."""
@@ -521,9 +551,37 @@ class DistributeProducerConsumerLoop(ppl.Pass):
         )
 
 
+@transformation.explicit_cf_compatible
+class DistributeLoops(ppl.Pass):
+    """Distribute a loop into one loop per dependence component of its body.
+
+    The distribution driven by the shared dependence analysis: every
+    :func:`~dace.transformation.passes.canonicalize.dependences.components` partition of
+    :func:`~dace.transformation.passes.canonicalize.dependences.dependences` gets its own loop, in
+    dependence order. Statements a sequential split would violate stay fused in one component, so
+    the emission needs no legality check of its own.
+    """
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.CFG | ppl.Modifies.States | ppl.Modifies.Nodes | ppl.Modifies.Edges
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
+        return []
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        return distribute_loops(sdfg, grouping=dependence_component_groups) or None
+
+
 __all__ = [
+    "DistributeLoops",
     "DistributeProducerConsumerLoop",
     "PerfectLoopNesting",
+    "dependence_component_groups",
     "distribute_loops",
     "forward_flow_groups",
     "level_parallel",
