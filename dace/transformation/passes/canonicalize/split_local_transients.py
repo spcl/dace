@@ -194,7 +194,7 @@ def split_map_scopes(sdfg: SDFG) -> int:
     named = control_flow_names(sdfg)
     count = 0
     for name, scopes in candidates.items():
-        if name in named or not all(written_before_read(st, grp) for (st, _), grp in scopes.items()):
+        if name in named or not all(written_before_read(st, grp) for (st, top), grp in scopes.items()):
             continue
         desc = sdfg.arrays[name]
         for (state, top), grp in list(scopes.items())[1:]:
