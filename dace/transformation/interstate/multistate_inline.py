@@ -7,7 +7,7 @@ from typing import Any
 
 import sympy
 
-from dace import Memlet, data, dtypes, symbolic, utils
+from dace import data, dtypes, symbolic, utils
 from dace.properties import CodeBlock, make_properties
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias, nodes
 from dace.sdfg import utils as sdutil
@@ -177,48 +177,6 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
     @classmethod
     def expressions(cls):
         return [sdutil.node_path_graph(cls.nested_sdfg)]
-
-    @staticmethod
-    def _check_strides(
-        inner_strides: list[symbolic.SymbolicType],
-        outer_strides: list[symbolic.SymbolicType],
-        memlet: Memlet,
-        nested_sdfg: nodes.NestedSDFG,
-    ) -> bool:
-        """
-        Returns True if the strides of the inner array can be matched
-        to the strides of the outer array upon inlining. Takes into
-        consideration memlet (un)squeeze and nested SDFG symbol mapping.
-
-        :param inner_strides: The strides of the array inside the nested SDFG.
-        :param outer_strides: The strides of the array in the external SDFG.
-        :param nested_sdfg: Nested SDFG node with symbol mapping.
-        :return: True if all strides match, False otherwise.
-        """
-        # Replace all inner symbols based on symbol mapping
-        istrides = list(inner_strides)
-
-        def replfunc(mapping):
-            for i, s in enumerate(istrides):
-                if symbolic.issymbolic(s):
-                    istrides[i] = s.subs(mapping)
-
-        symbolic.safe_replace(nested_sdfg.symbol_mapping, replfunc)
-
-        if istrides == list(outer_strides):
-            return True
-
-        # Take unsqueezing into account
-        dims_to_ignore = [i for i, s in enumerate(memlet.subset.size()) if s == 1]
-        ostrides = [os for i, os in enumerate(outer_strides) if i not in dims_to_ignore]
-
-        if len(ostrides) == 0:
-            ostrides = [1]
-
-        if len(ostrides) != len(istrides):
-            return False
-
-        return all(istr == ostr for istr, ostr in zip(istrides, ostrides))
 
     def can_be_applied(self, state: SDFGState, expr_index, sdfg: SDFG, permissive=False):
         nested_sdfg = self.nested_sdfg

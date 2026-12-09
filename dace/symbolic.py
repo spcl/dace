@@ -4522,10 +4522,6 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
             return "%s(%s)" % (name, ", ".join(arguments))
         return None
 
-        # Print floats at the shortest precision that round-trips (``3.14`` instead of
-        # ``3.14000000000000``); higher-precision values (e.g. HUGE) still print in full.
-        self._settings["full_prec"] = False
-
     def _print_Float(self, expr):
         # Shortest round-tripping form, always keeping one fractional digit so an
         # integer-valued float stays floating-point (``5.0``, not ``5``).

@@ -255,8 +255,6 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
     # interpretation may rely on
     return required(z3).Function(f"fn_{name}", *[required(z3).IntSort()] * (len(args) + 1))(*args)
 
-    return None
-
 
 def _bool_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str, Any]) -> Any:
     """Translate a sympy boolean into a z3 boolean."""

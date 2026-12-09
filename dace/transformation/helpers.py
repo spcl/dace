@@ -2458,6 +2458,15 @@ def contained_in(state: SDFGState, node: nodes.Node, scope: nodes.EntryNode) -> 
     return False
 
 
+def inside_map(sdfg: SDFG) -> bool:
+    """Whether ``sdfg`` is the body of a map at some level of nesting."""
+    while sdfg.parent_nsdfg_node is not None:
+        if sdfg.parent.entry_node(sdfg.parent_nsdfg_node) is not None:
+            return True
+        sdfg = sdfg.parent_sdfg
+    return False
+
+
 def get_parent_map(state: SDFGState, node: nodes.Node | None = None) -> tuple[nodes.EntryNode, SDFGState] | None:
     """
     Returns the map in which the state (and node) are contained in, or None if

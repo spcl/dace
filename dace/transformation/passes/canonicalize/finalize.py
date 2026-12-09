@@ -592,7 +592,9 @@ def force_loop_scoped_registers(sdfg: SDFG, sdfgs: list[SDFG] | None = None) -> 
                 continue
             states = sorted(homes[name], key=lambda st: st.label)
             # The deepest loop enclosing every access: the one whose iterations allocate the array.
-            common = [loop for loop in enclosing_loops(states[0]) if all(loop in enclosing_loops(st) for st in states)]
+            common = [
+                loop for loop in enclosing_loops(states[0]) if all(loop in enclosing_loops(st) for st in states)
+            ]
             if not common:
                 continue
             if any(outermost_map(st, n) is not None for st in states for n in st.data_nodes() if n.data == name):
