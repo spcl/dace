@@ -172,7 +172,7 @@ def up_to_stream_compaction(program) -> dace.SDFG:
     """``program`` through the canonicalize recipe, stopped just before ``LoopToStreamCompaction``."""
     sdfg = program.to_sdfg(simplify=True)
     # The recognizers run inside IdiomRecognition: expand it so the walk stops at LoopToStreamCompaction itself
-    for _, unit in build_stages():
+    for label, unit in build_stages():
         for member in unit.units if isinstance(unit, IdiomRecognition) else [unit]:
             if isinstance(member, LoopToStreamCompaction):
                 return sdfg

@@ -294,7 +294,7 @@ def normalized(sdfg):
     # The recognizers run inside IdiomRecognition: expand it so the walk stops at LoopToRankKUpdate itself
     units = [
         member
-        for _, unit in build_stages(target="cpu")
+        for label, unit in build_stages(target="cpu")
         for member in (unit.units if isinstance(unit, IdiomRecognition) else [unit])
     ]
     first = next(i for i, unit in enumerate(units) if isinstance(unit, LoopToRankKUpdate))
