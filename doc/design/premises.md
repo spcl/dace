@@ -1,50 +1,65 @@
-<!-- Copyright 2026 ETH Zurich and the DaCe authors. -->
+<!-- Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved. -->
 
-# Premises: facts about input data and symbols
+# Premises: claims about input data and symbols
 
 Snapshot: worktree `dace-v110-cleanup`, HEAD `1481c63755`. The working tree has `keyed_scatter.py` staged for deletion. Its lines are cited as `HEAD:` paths and are marked "deleted in working tree". Paths are relative to the repository root.
 
 ## 1. What a premise is
 
-A premise is a fact about the input data or the symbols of a program. The compiler may assume it or check it at run time. There are two families.
+A premise is a claim about input data or symbols that a rewrite may rely on. It has exactly one of three sources:
 
-* Symbol facts. A sign predicate, a scale, or a relation between symbols. Kinds: `Predicate` (5), `Scale` (2), `RelationKind` (6) in `dace/symbolic_facts.py:17-57`.
-* Data facts. A property of the contents of one container. Kinds: `DataFactKind` (16 members) in `dace/symbolic_facts.py:60-112`. A fact is a `DataFact` tuple (`dace/symbolic_facts.py:115-126`) with fields `kind`, `lo`, `hi`, `sentinel`, `segments`, `width`, `partners`, `grid`.
+| Source | Who establishes it | Where it holds | Example |
+|---|---|---|---|
+| `INFERRED` | a static analysis proves it from the program | from the block that establishes it on | `t = x * x` is nonnegative; an unsigned array is nonnegative |
+| `DECLARED` | the user states it (`facts=`, `premises=`, `add_data_assumption`, `set_symbol_assumptions`) | on SDFG entry, until a block writes the container | `perm` is a permutation of `0..N-1` |
+| `CHECKED` | a run-time test the compiler inserted (`specialize_loop_under_condition`) | inside the fast arm of that test only | `col` injective per row, tested once before the loop |
 
-Where facts are stored:
+A rewrite asks one question, "does premise P hold here?", and never cares which source answers it. The source only
+decides the cost: INFERRED and DECLARED are free, CHECKED costs a hoisted test, and a CHECKED premise can be the
+answer only inside its arm.
 
-* Symbol facts live in the `SymbolRepo` of the SDFG: `params.predicates`, `params.relations`, `small`, `runtime_assumptions` (`dace/sdfg/symbol_repo.py:255-272`).
-* Data facts live in `SymbolRepo.data`, a map from container name to an ordered set of `DataFact` (`dace/sdfg/symbol_repo.py:272-290`). They hold on entry to the SDFG only. `SymbolResolver.data_facts_at` returns them at a block while no earlier block writes the container, and it translates them into nested SDFGs (`dace/sdfg/state.py:3961-4000`).
-* Facts the analysis derives for containers the program writes are not stored. `array_facts.facts_at` computes them on demand as `ArrayFact` (`dace/transformation/passes/analysis/array_facts.py:1187-1221`) and appends the declared ones with `declared_facts` (`:1224`).
+There are two families.
 
-How to declare a fact:
+* Symbol premises. A sign predicate, a scale, or a relation between symbols. Kinds: `Predicate` (5), `Scale` (2), `RelationKind` (6) in `dace/symbolic_facts.py:17-57`.
+* Data premises. A property of the contents of one container. Kinds: `DataFactKind` (16 members) in `dace/symbolic_facts.py:60-112`. A data premise is stored as a `DataFact` tuple (`dace/symbolic_facts.py:115-126`) with fields `kind`, `lo`, `hi`, `sentinel`, `segments`, `width`, `partners`, `grid`.
+
+In this ticket code identifiers stay as they are (`DataFact`, `DataFactKind`, `ArrayFact`, `facts=`, `data_facts_at`); only the prose name for the concept is "premise".
+
+Where premises are stored:
+
+* Symbol premises live in the `SymbolRepo` of the SDFG: `params.predicates`, `params.relations`, `small`, `runtime_assumptions` (`dace/sdfg/symbol_repo.py:255-272`).
+* DECLARED data premises live in `SymbolRepo.data`, a map from container name to an ordered set of `DataFact` (`dace/sdfg/symbol_repo.py:272-290`). They hold on entry to the SDFG only. `SymbolResolver.data_facts_at` returns them at a block while no earlier block writes the container, and it translates them into nested SDFGs (`dace/sdfg/state.py:3961-4000`).
+* INFERRED data premises for containers the program writes are not stored. `array_facts.facts_at` computes them on demand as `ArrayFact` (`dace/transformation/passes/analysis/array_facts.py:1187-1221`) and appends the declared ones with `declared_facts` (`:1224`).
+* CHECKED premises are recorded nowhere today: `specialize_loop_under_condition` builds `if check: fast else: original`, but the fast arm does not know what the check established, so a nested pass cannot use it and may test it again.
+
+How to declare a premise:
 
 ```python
-# Data fact, on an SDFG (dace/sdfg/sdfg.py:1427). Raises if the fact cannot hold for the container.
+# Data premise, on an SDFG (dace/sdfg/sdfg.py:1427). Raises if the premise cannot hold for the container.
 sdfg.add_data_assumption("idx", symbolic.DataFact(symbolic.DataFactKind.NONNEGATIVE))
 sdfg.add_data_assumption("perm", symbolic.permutation(0, N - 1))
 
-# Data fact, on a program (dace/frontend/python/interface.py:41, parser.py:218)
+# Data premise, on a program (dace/frontend/python/interface.py:41, parser.py:218)
 @dace.program(facts={"perm": [permutation(0, M - 1), DataFact(DataFactKind.NONNEGATIVE)]})
 
 # Premise by name, on a program (dace/premises/spec.py:226, interface.py:42)
 @dace.program(premises={"col": [{"segment_injective": {"segments": "row_ptr"}}], "relations": ["N % 64 == 0"]})
 
-# Symbol facts (dace/sdfg/sdfg.py:1403-1425)
+# Symbol premises (dace/sdfg/sdfg.py:1403-1425)
 sdfg.set_symbol_scale("K", symbolic.Scale.SMALL)
 sdfg.set_symbol_assumptions("N", frozenset({symbolic.Predicate.POSITIVE}))
 sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, K, N))
 ```
 
-`@dace.program(facts=...)` calls `register_data_facts` (`dace/frontend/python/parser.py:218-234`), which calls `add_data_assumption` per fact. The special key `"level_schedule"` expands to two `LEVEL_SCHEDULE` facts (`parser.py:227-231`). `add_array(..., assumptions=...)` also declares facts (`dace/sdfg/sdfg.py:2690-2691`).
+`@dace.program(facts=...)` calls `register_data_facts` (`dace/frontend/python/parser.py:218-234`), which calls `add_data_assumption` per premise. The special key `"level_schedule"` expands to two `LEVEL_SCHEDULE` premises (`parser.py:227-231`). `add_array(..., assumptions=...)` also declares premises (`dace/sdfg/sdfg.py:2690-2691`).
 
-A second front door is the premise registry (`dace/premises/`). A premise kind has a name, a prompt sentence, a host-side check `holds`, an optional `shape` for generating inputs, and an optional `assume` that records facts on the SDFG (`dace/premises/spec.py:98-114`). The parser runs `premise_spec.assume` after `register_data_facts` (`parser.py:1146-1147`). The built-in kinds are in `dace/premises/builtin.py:25-37`. Section 4 lists their mapping to fact kinds.
+A second front door is the premise registry (`dace/premises/`). A premise kind has a name, a prompt sentence, a host-side check `holds`, an optional `shape` for generating inputs, and an optional `assume` that records `DataFact`s on the SDFG (`dace/premises/spec.py:98-114`). The parser runs `premise_spec.assume` after `register_data_facts` (`parser.py:1146-1147`). The built-in kinds are in `dace/premises/builtin.py:25-37`. Section 4 lists their mapping to `DataFactKind` members.
 
-Validation. `check_data_fact` rejects a fact that cannot hold for the container, for example a rank-2 container for a kind that needs rank 1 (`dace/sdfg/sdfg.py:1448-1505`). `SymbolRepo.validate` repeats the shape rules (`dace/sdfg/symbol_repo.py:467-510`).
+Validation. `check_data_fact` rejects a premise that cannot hold for the container, for example a rank-2 container for a kind that needs rank 1 (`dace/sdfg/sdfg.py:1448-1505`). `SymbolRepo.validate` repeats the shape rules (`dace/sdfg/symbol_repo.py:467-510`).
 
-How proofs read the facts. Symbol facts become a `Facts` object, which `symbolic.ask`, `holds`, `provably_*` read (`dace/symbolic_facts.py:253-409`, `:902-1036`). Data facts become z3 axioms over the array reads of a dependence query (`array_facts.fact_axioms`, `array_facts.py:1556-1627`, and `smt_dependence.declared_element_terms`, `smt_dependence.py:900-940`).
+How proofs read the premises. Symbol premises become a `Facts` object, which `symbolic.ask`, `holds`, `provably_*` read (`dace/symbolic_facts.py:253-409`, `:902-1036`). Data premises become z3 axioms over the array reads of a dependence query (`array_facts.fact_axioms`, `array_facts.py:1556-1627`, and `smt_dependence.declared_element_terms`, `smt_dependence.py:900-940`).
 
-Run-time checks. Symbol facts are checked on every call by the generated `__dace_check_assumptions_<name>` (`dace/sdfg/symbol_repo.py:563-610`, `dace/codegen/targets/framecode.py:516-529`). Data facts are never checked by generated entry code. A pass that needs a data fact either trusts the declaration or versions the loop on a check it builds itself with `specialize_loop_under_condition` (`dace/transformation/passes/loop_specialization.py:268-330`): `if check: parallel else: original loop`. The config key `optimizer.canonicalization.guards` (default true, `dace/config_schema.yml:144`) turns the versioning off. The host-side `premises.check` (`dace/premises/spec.py:178`) has no caller in `dace/`. Only `tests/premises/premises_test.py:48` calls it.
+Run-time checks. Symbol premises are checked on every call by the generated `__dace_check_assumptions_<name>` (`dace/sdfg/symbol_repo.py:563-610`, `dace/codegen/targets/framecode.py:516-529`). Data premises are never checked by generated entry code. A pass that needs a data premise either trusts the declaration or versions the loop on a check it builds itself with `specialize_loop_under_condition` (`dace/transformation/passes/loop_specialization.py:268-330`): `if check: parallel else: original loop`. The config key `optimizer.canonicalization.guards` (default true, `dace/config_schema.yml:144`) turns the versioning off. The host-side `premises.check` (`dace/premises/spec.py:178`) has no caller in `dace/`. Only `tests/premises/premises_test.py:48` calls it.
 
 ## 2. Data fact kinds
 
