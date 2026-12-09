@@ -82,6 +82,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symm impo
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symmetrize import LoopToSymmetrize
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import LoopToTranspose
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_triangular_solve import LoopToTriangularSolve
+from dace.transformation.passes.canonicalize.idiom_recognition.nest_to_contraction import NestToContraction
 from dace.transformation.passes.canonicalize.induction_variable_substitution import (
     InductionVariableSubstitution,
     LoopCarriedRotationSubstitution,
@@ -89,6 +90,7 @@ from dace.transformation.passes.canonicalize.induction_variable_substitution imp
 from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
 from dace.transformation.passes.canonicalize.level_scheduled_loops import LevelScheduledLoops
 from dace.transformation.passes.canonicalize.lift_inv import LiftInv
+from dace.transformation.passes.canonicalize.lift_loop_carried_reduction import LiftLoopCarriedReduction
 from dace.transformation.passes.canonicalize.mask_guarded_accumulation import MaskGuardedAccumulation
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
@@ -770,7 +772,7 @@ def lift_semantics(lift: bool, lift_copy: bool, interchange_carry_with_map: bool
         s += [(label, AssignmentAndCopyKernelToMemsetAndMemcpy())]
     if lift:
         s += [(label, MaskGuardedAccumulation())]
-        s += [(label, LoopToTranspose()), (label, LoopToEinsum())]
+        s += [(label, LoopToTranspose()), (label, LoopToEinsum()), (label, NestToContraction())]
     s += [
         (label, DeadCarriedStoreElimination(peel=False)),
         (label, LoopToReduce()),
@@ -783,7 +785,7 @@ def lift_semantics(lift: bool, lift_copy: bool, interchange_carry_with_map: bool
     if target == "gpu":
         # One guard per nest, then its gathered products become one batched call the compaction below feeds
         s += [(label, MergeGuards()), (label, LoopToEinsum(gathered=True))]
-    s += [(label, LoopToStreamCompaction())]
+    s += [(label, LoopToStreamCompaction()), (label, LiftLoopCarriedReduction())]
     return s
 
 
@@ -795,6 +797,7 @@ def recurrence_lifts(interchange_carry_with_map: bool, target: str, only: list |
         LoopToStateScan(only=only),
         ArgMaxLift(only=only),
         LoopToConditionalReduce(only=only),
+        LiftLoopCarriedReduction(only=only),
     ]
 
 

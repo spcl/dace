@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for the loop-carried in-place reductions of canonicalization (``CarriedAccumulationToWCR``).
+"""Tests for :class:`LiftLoopCarriedReduction`.
 
 The pass turns a loop-carried in-place array accumulation ``for k: A[i] = A[i] +
 delta_k[i]`` into a WCR write ``A[i] (wcr: +)= delta_k[i]`` so ``LoopToMap`` can
@@ -11,32 +11,43 @@ recurrences (accumulator read for the increment, or a loop-indexed write).
 import os
 
 import numpy as np
+import pytest
 
 import dace
 from dace.isolation import set_openmp_thread_count
 from dace.sdfg.state import LoopRegion
+from dace.transformation.interstate import LoopToMap
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.canonicalize.carried_accumulation import CarriedAccumulationToWCR
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
-from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.canonicalize.lift_loop_carried_reduction import LiftLoopCarriedReduction
 
 K = dace.symbol("K")
 N = dace.symbol("N")
 
 
-def _apply(sdfg) -> int:
+def apply(sdfg) -> int:
     # Canonicalize folds the frontend's scalar copies before the lift; so does this direct call.
     FoldScalarReadCopies().apply_pass(sdfg, {})
-    res = Pipeline([CarriedAccumulationToWCR()]).apply_pass(sdfg, {})
-    return (res or {}).get("CarriedAccumulationToWCR", 0) or 0
+    res = Pipeline([LiftLoopCarriedReduction()]).apply_pass(sdfg, {})
+    return (res or {}).get("LiftLoopCarriedReduction", 0) or 0
 
 
-def _num_wcr(sdfg) -> int:
-    return sum(1 for e, _ in sdfg.all_edges_recursive() if getattr(getattr(e, "data", None), "wcr", None) is not None)
+def num_wcr(sdfg) -> int:
+    return sum(
+        1 for e, parent in sdfg.all_edges_recursive() if getattr(getattr(e, "data", None), "wcr", None) is not None
+    )
+
+
+def num_loops(sdfg) -> int:
+    return sum(
+        1
+        for n, parent in sdfg.all_nodes_recursive()
+        if isinstance(n, LoopRegion) and not getattr(n, "pinned_sequential", False)
+    )
 
 
 @dace.program
-def _rowsum(B: dace.float64[K, N], out: dace.float64[N]):
+def rowsum(B: dace.float64[K, N], out: dace.float64[N]):
     out[:] = 0.0
     for k in range(K):
         for i in dace.map[0:N]:
@@ -44,7 +55,7 @@ def _rowsum(B: dace.float64[K, N], out: dace.float64[N]):
 
 
 @dace.program
-def _impure_accumulator(B: dace.float64[K, N], out: dace.float64[N]):
+def impure_accumulator(B: dace.float64[K, N], out: dace.float64[N]):
     out[:] = 1.0
     for k in range(K):
         for i in dace.map[0:N]:
@@ -54,7 +65,7 @@ def _impure_accumulator(B: dace.float64[K, N], out: dace.float64[N]):
 
 
 @dace.program
-def _loop_indexed_scan(a: dace.float64[N]):
+def loop_indexed_scan(a: dace.float64[N]):
     for k in range(1, N):
         # write subset depends on the loop variable -> a scan, not an
         # invariant-subset reduction. Must be refused.
@@ -62,38 +73,46 @@ def _loop_indexed_scan(a: dace.float64[N]):
 
 
 def test_lifts_rowsum_reduction_and_parallelizes():
-    """``for k: out[i] = out[i] + B[k, i]`` is a reduction of ``out`` over ``k``: canonicalization parallelizes the ``k``
-    loop (a WCR or a Reduce) and sums the columns. Concrete sizes."""
+    """``for k: out[i] = out[i] + B[k, i]`` is a reduction of ``out`` over ``k``;
+    lifting the in-place accumulation to a WCR lets ``LoopToMap`` parallelize the
+    ``k`` loop. Value-preserving (column sums). Concrete sizes -- the pass refuses
+    symbolic extents."""
     k, n = 5, 7
-    sdfg = _rowsum.to_sdfg(simplify=True)
-    _specialize(sdfg, K=k, N=n)
-    canonicalize(sdfg, validate=True, target="cpu")
-    assert _residual_loops(sdfg) == 0
+    sdfg = rowsum.to_sdfg(simplify=True)
+    specialize(sdfg, K=k, N=n)
+    assert apply(sdfg) >= 1
+    assert num_wcr(sdfg) >= 1, "the accumulation should become a WCR write"
+    sdfg.validate()
+    # the k loop is now parallelizable
+    assert sdfg.apply_transformations_repeated(LoopToMap) >= 1
+    assert num_loops(sdfg) == 0
+
     rng = np.random.default_rng(0)
     B = rng.standard_normal((k, n))
     out = np.full(n, -123.0)
+    ref = B.sum(axis=0)
     sdfg(B=B.copy(), out=out)
-    assert np.allclose(out, B.sum(axis=0))
+    assert np.allclose(out, ref)
 
 
 def test_refuses_impure_accumulator():
     """The accumulator is also read to form the increment -- a recurrence, not a
     pure reduction -- so the WCR lift (which drops the read-back) would change the
     value. Must refuse."""
-    sdfg = _impure_accumulator.to_sdfg(simplify=True)
-    _specialize(sdfg, K=5, N=7)  # concrete: prove the refusal is the recurrence gate, not the size guard
-    assert _apply(sdfg) == 0
-    assert _num_wcr(sdfg) == 0
+    sdfg = impure_accumulator.to_sdfg(simplify=True)
+    specialize(sdfg, K=5, N=7)  # concrete: prove the refusal is the recurrence gate, not the size guard
+    assert apply(sdfg) == 0
+    assert num_wcr(sdfg) == 0
 
 
 def test_refuses_loop_indexed_write():
     """A loop-indexed write ``a[k] = a[k-1] + a[k]`` is a prefix scan; its write
     subset depends on the loop variable, so it is not an invariant-subset
     reduction. Must refuse."""
-    sdfg = _loop_indexed_scan.to_sdfg(simplify=True)
-    _specialize(sdfg, N=7)  # concrete: prove the refusal is the invariant-subset gate, not the size guard
-    assert _apply(sdfg) == 0
-    assert _num_wcr(sdfg) == 0
+    sdfg = loop_indexed_scan.to_sdfg(simplify=True)
+    specialize(sdfg, N=7)  # concrete: prove the refusal is the invariant-subset gate, not the size guard
+    assert apply(sdfg) == 0
+    assert num_wcr(sdfg) == 0
 
 
 # #
@@ -112,32 +131,34 @@ NR = dace.symbol("NR")
 NM = dace.symbol("NM")
 
 
-def _specialize(sdfg, **subs):
+def specialize(sdfg, **subs):
     """Substitute concrete integer sizes for the kernel's size symbols.
-    The reduction lift refuses SYMBOLIC extents (the lift's cost is undecidable
+    ``LiftLoopCarriedReduction`` refuses SYMBOLIC extents (the lift's cost is undecidable
     without knowing the inner-map size -- see the module docstring), so the lift-expected tests specialize."""
     for name, val in subs.items():
         sdfg.replace(name, str(val))
     return sdfg
 
 
-def _canon_full(prog, **subs):
+def canon_full(prog, **subs):
+    from dace.transformation.passes.canonicalize.pipeline import canonicalize
+
     sdfg = prog.to_sdfg(simplify=True)
-    _specialize(sdfg, **subs)
+    specialize(sdfg, **subs)
     canonicalize(sdfg, validate=True, target="cpu")
     return sdfg
 
 
-def _residual_loops(sdfg) -> int:
+def residual_loops(sdfg) -> int:
     return sum(
         1
-        for n, _ in sdfg.all_nodes_recursive()
+        for n, parent in sdfg.all_nodes_recursive()
         if isinstance(n, LoopRegion) and not getattr(n, "pinned_sequential", False)
     )
 
 
 @dace.program
-def _contour_sum(B: dace.float64[KK, NR, NM], P: dace.float64[NR, NM]):
+def contour_sum(B: dace.float64[KK, NR, NM], P: dace.float64[NR, NM]):
     P[:] = 0.0
     for idx in range(KK):
         X = np.zeros((NR, NM), dtype=np.float64)
@@ -148,7 +169,7 @@ def _contour_sum(B: dace.float64[KK, NR, NM], P: dace.float64[NR, NM]):
 
 
 @dace.program
-def _contour_two(B: dace.float64[KK, NR, NM], P0: dace.float64[NR, NM], P1: dace.float64[NR, NM]):
+def contour_two(B: dace.float64[KK, NR, NM], P0: dace.float64[NR, NM], P1: dace.float64[NR, NM]):
     P0[:] = 0.0
     P1[:] = 0.0
     for idx in range(KK):
@@ -161,7 +182,7 @@ def _contour_two(B: dace.float64[KK, NR, NM], P0: dace.float64[NR, NM], P1: dace
 
 
 @dace.program
-def _contour_max(B: dace.float64[KK, NR, NM], M: dace.float64[NR, NM]):
+def contour_max(B: dace.float64[KK, NR, NM], M: dace.float64[NR, NM]):
     M[:] = -1.0e30
     for idx in range(KK):
         for i, j in dace.map[0:NR, 0:NM]:
@@ -169,7 +190,7 @@ def _contour_max(B: dace.float64[KK, NR, NM], M: dace.float64[NR, NM]):
 
 
 @dace.program
-def _contour_prod(B: dace.float64[KK, NR, NM], P: dace.float64[NR, NM]):
+def contour_prod(B: dace.float64[KK, NR, NM], P: dace.float64[NR, NM]):
     P[:] = 1.0
     for idx in range(KK):
         for i, j in dace.map[0:NR, 0:NM]:
@@ -177,7 +198,7 @@ def _contour_prod(B: dace.float64[KK, NR, NM], P: dace.float64[NR, NM]):
 
 
 @dace.program
-def _contour_indexed_injective(B: dace.float64[KK, NM], Q: dace.float64[KK, NM]):
+def contour_indexed_injective(B: dace.float64[KK, NM], Q: dace.float64[KK, NM]):
     for idx in range(KK):
         for j in dace.map[0:NM]:
             Q[idx, j] = Q[idx, j] + B[idx, j]  # write index USES idx -> injective, NOT a reduction
@@ -187,8 +208,8 @@ def test_contour_pattern_sum_reduction():
     """Single-accumulator whole-array reduction over the outer loop, with a
     per-iteration computed increment: fully parallelizes and sums correctly."""
     kk, nr, nm = 6, 5, 7
-    sdfg = _canon_full(_contour_sum, KK=kk, NR=nr, NM=nm)
-    assert _residual_loops(sdfg) == 0
+    sdfg = canon_full(contour_sum, KK=kk, NR=nr, NM=nm)
+    assert residual_loops(sdfg) == 0
     rng = np.random.default_rng(0)
     B = rng.standard_normal((kk, nr, nm))
     P = np.full((nr, nm), 123.0)
@@ -201,8 +222,8 @@ def test_contour_pattern_two_accumulators():
     """Fused multi-output reduction (contour P0/P1): both accumulators lift and
     parallelize; each reduces correctly."""
     kk, nr, nm = 6, 4, 5
-    sdfg = _canon_full(_contour_two, KK=kk, NR=nr, NM=nm)
-    assert _residual_loops(sdfg) == 0
+    sdfg = canon_full(contour_two, KK=kk, NR=nr, NM=nm)
+    assert residual_loops(sdfg) == 0
     rng = np.random.default_rng(1)
     B = rng.standard_normal((kk, nr, nm))
     P0 = np.full((nr, nm), -7.0)
@@ -217,8 +238,8 @@ def test_contour_pattern_two_accumulators():
 def test_contour_pattern_max_reduction():
     """A max-reduction (WCR ``max``) over the outer loop parallelizes + is exact."""
     kk, nr, nm = 5, 4, 6
-    sdfg = _canon_full(_contour_max, KK=kk, NR=nr, NM=nm)
-    assert _residual_loops(sdfg) == 0
+    sdfg = canon_full(contour_max, KK=kk, NR=nr, NM=nm)
+    assert residual_loops(sdfg) == 0
     rng = np.random.default_rng(2)
     B = rng.standard_normal((kk, nr, nm))
     M = np.zeros((nr, nm))
@@ -230,8 +251,8 @@ def test_contour_pattern_max_reduction():
 def test_contour_pattern_product_reduction():
     """A product-reduction (WCR ``*``) over the outer loop parallelizes + is exact."""
     kk, nr, nm = 5, 3, 4
-    sdfg = _canon_full(_contour_prod, KK=kk, NR=nr, NM=nm)
-    assert _residual_loops(sdfg) == 0
+    sdfg = canon_full(contour_prod, KK=kk, NR=nr, NM=nm)
+    assert residual_loops(sdfg) == 0
     rng = np.random.default_rng(3)
     B = 0.5 + rng.random((kk, nr, nm))  # away from 0 to keep the product well-conditioned
     P = np.zeros((nr, nm))
@@ -248,8 +269,8 @@ def test_refuses_symbolic_sizes():
     counterpart ``test_contour_pattern_sum_reduction`` -- same kernel, sizes substituted --
     confirms it fully parallelizes once the sizes are known, so the residual loop here is the
     size guard, not a matching failure."""
-    sym = _canon_full(_contour_sum)  # KK, NR, NM left symbolic -- no substitution
-    assert _residual_loops(sym) >= 1, "symbolic-size reduction axis must stay sequential (lift refused)"
+    sym = canon_full(contour_sum)  # KK, NR, NM left symbolic -- no substitution
+    assert residual_loops(sym) >= 1, "symbolic-size reduction axis must stay sequential (lift refused)"
 
 
 def restore_omp_threads(previous: str | None) -> None:
@@ -265,8 +286,8 @@ def restore_omp_threads(previous: str | None) -> None:
 def test_contour_pattern_thread_safe_reduction():
     """The nested WCR under the parallel outer map reduces correctly on a real 4-thread team."""
     kk, nr, nm = 8, 6, 5
-    sdfg = _canon_full(_contour_two, KK=kk, NR=nr, NM=nm)
-    assert _residual_loops(sdfg) == 0
+    sdfg = canon_full(contour_two, KK=kk, NR=nr, NM=nm)
+    assert residual_loops(sdfg) == 0
     rng = np.random.default_rng(4)
     B = rng.standard_normal((kk, nr, nm))
     X = B + 1.0
@@ -292,12 +313,12 @@ def test_contour_pattern_thread_safe_reduction():
 def test_contour_pattern_indexed_write_is_injective_not_reduction():
     """When the write index USES the loop variable (``Q[idx, j]``), each iteration
     writes a DISTINCT element -- an injective parallel aug-assign, NOT a reduction.
-    CarriedAccumulationToWCR must NOT add a WCR (the invariant-subset gate fails);
+    LiftLoopCarriedReduction must NOT add a WCR (the invariant-subset gate fails);
     LoopToMap parallelizes it directly. Value-preserving."""
-    sdfg = _contour_indexed_injective.to_sdfg(simplify=True)
-    assert _apply(sdfg) == 0  # not lifted
-    assert _num_wcr(sdfg) == 0
-    csdfg = _canon_full(_contour_indexed_injective)
+    sdfg = contour_indexed_injective.to_sdfg(simplify=True)
+    assert apply(sdfg) == 0  # not lifted
+    assert num_wcr(sdfg) == 0
+    csdfg = canon_full(contour_indexed_injective)
     kk, nm = 5, 6
     rng = np.random.default_rng(5)
     B = rng.standard_normal((kk, nm))
@@ -331,7 +352,7 @@ def test_a_second_reader_of_the_updated_value_is_not_lifted():
             copy, exit_node, state.add_write(name), src_conn="o", memlet=dace.Memlet(f"{name}[{subset}]")
         )
     sdfg.validate()
-    assert CarriedAccumulationToWCR().apply_pass(sdfg, {}) is None
+    assert LiftLoopCarriedReduction().apply_pass(sdfg, {}) is None
 
 
 def test_a_loop_whose_control_flow_reads_the_running_sum_is_not_lifted():
@@ -355,19 +376,8 @@ def test_a_loop_whose_control_flow_reads_the_running_sum_is_not_lifted():
     keep = record.add_tasklet("keep", {}, {"o"}, "o = s")
     record.add_edge(keep, "o", record.add_write("seen"), None, dace.Memlet("seen[k]"))
 
-    assert _apply(sdfg) == 0
+    assert apply(sdfg) == 0
 
 
 if __name__ == "__main__":
-    test_lifts_rowsum_reduction_and_parallelizes()
-    test_refuses_impure_accumulator()
-    test_refuses_loop_indexed_write()
-    test_contour_pattern_sum_reduction()
-    test_contour_pattern_two_accumulators()
-    test_contour_pattern_max_reduction()
-    test_contour_pattern_product_reduction()
-    test_refuses_symbolic_sizes()
-    test_contour_pattern_thread_safe_reduction()
-    test_contour_pattern_indexed_write_is_injective_not_reduction()
-    test_a_second_reader_of_the_updated_value_is_not_lifted()
-    test_a_loop_whose_control_flow_reads_the_running_sum_is_not_lifted()
+    pytest.main([__file__, "-v"])
