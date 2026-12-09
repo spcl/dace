@@ -10,7 +10,7 @@ import dace
 from dace.libraries.standard.nodes import scan
 from dace.libraries.standard.nodes.scan import Scan, ScanOp
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes import loop_to_scan
+from dace.transformation.passes.canonicalize.idiom_recognition import loop_to_scan
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.gpu_offload_corpus_test import canon_gpu
 from tests.corpus.tsvc_2_5 import tsvc_2_5
