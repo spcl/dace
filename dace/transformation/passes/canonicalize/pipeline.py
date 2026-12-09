@@ -67,7 +67,6 @@ from dace.transformation.passes.canonicalize.idiom_recognition.fold_identity_see
 from dace.transformation.passes.canonicalize.idiom_recognition.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import LiftCounterScan
-from dace.transformation.passes.canonicalize.idiom_recognition.lift_inv import LiftInv
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symmetrize import LoopToSymmetrize
 from dace.transformation.passes.canonicalize.idiom_recognition.recognize import IdiomRecognition
 from dace.transformation.passes.canonicalize.induction_variable_substitution import (
@@ -675,9 +674,6 @@ def normalize_statements(
     stride permutation, then ``SimplifyPass``."""
     label = NORMALIZE_STATEMENTS
     s: Stages = []
-    # Out of phase: this matcher reads the frontend identity-construction map that lowering consumes.
-    if lift:
-        s += [(LIFT_SEMANTICS, LiftInv())]
     s += [
         (label, PatternApplyOnceEverywhere([MoveIfIntoMap()])),
         (label, ConvertLengthOneArraysToScalars()),
