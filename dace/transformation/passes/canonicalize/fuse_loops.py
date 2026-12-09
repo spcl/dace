@@ -48,14 +48,14 @@ class FuseLoops(ppl.Pass):
             while changed:
                 changed = False
                 for cfg in list(sd.all_control_flow_regions()):
-                    if isinstance(cfg, ControlFlowRegion) and self._fuse_one(sd, cfg, self.adjacent_only):
+                    if isinstance(cfg, ControlFlowRegion) and self.fuse_one(sd, cfg, self.adjacent_only):
                         fused += 1
                         changed = True
                         break
         return fused or None
 
     @staticmethod
-    def _fuse_one(sdfg: SDFG, cfg: ControlFlowRegion, adjacent_only: bool = False) -> bool:
+    def fuse_one(sdfg: SDFG, cfg: ControlFlowRegion, adjacent_only: bool = False) -> bool:
         """Find and fuse one legal consecutive loop pair (or loop, init state, loop, fold state) inside ``cfg`` via
         ``LoopFusion``."""
         for first in cfg.nodes():
