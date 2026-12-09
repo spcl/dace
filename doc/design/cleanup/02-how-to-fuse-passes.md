@@ -45,7 +45,7 @@ analysis  ->  normal form  ->  cases (data, not code paths)
    tests run unchanged through `canonicalize`. A member test that calls the old pass class directly is re-pointed at
    the new pass with the same assertions.
 5. **Delete the member** once its tests pass through the new pass. Delete helpers that only it used (check with
-   `~/Work/Plans/debloat/unused.py`).
+   `doc/design/cleanup/tools/unused.py`).
 6. **Equivalence sweep on ault** (full set): per kernel, same library nodes and same fire count of the family before
    and after, and equal outputs. Report gains and losses per kernel in the commit body.
 
@@ -59,3 +59,74 @@ analysis  ->  normal form  ->  cases (data, not code paths)
 - No kernel names in code. A case row names the pattern, the comment may name the kernel that first showed it.
 - Size target: a family module plus its analysis should be about a third of the members' summed lines. If it is not,
   the cases are still code paths; turn them into rows.
+
+## Ticket templates (families 10-19 refer to these)
+
+Every family file lists its tickets as `NN-A` (analysis), `NN-S<k>` (switch one member over) and `NN-D` (delete the
+leftovers). Each ticket is one commit. [00-agent-guide.md](00-agent-guide.md) gives the commands.
+
+### Template A: write the shared analysis (no rewriting)
+
+Files: the family module named in the ticket (new), and a new test file `tests/passes/canonicalize/<module>_test.py`.
+
+1. Create the module with the copyright header, a module docstring that states the family's normal form (copy it from
+   the family file's "Normal form" section), the dataclasses the ticket names (`@dataclass(frozen=True)`, typed
+   fields), and the analysis function with the ticket's signature. Skeleton:
+
+   ```python
+   # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+   """<normal form, one paragraph>."""
+   from dataclasses import dataclass
+
+   from dace import SDFG
+   from dace.sdfg.state import LoopRegion
+
+
+   @dataclass(frozen=True)
+   class Candidate:
+       """One <thing> the family rewrites."""
+       loop: LoopRegion
+       container: str
+       # ... the fields the ticket lists
+
+
+   def analysis_name(sdfg: SDFG) -> list[Candidate]:
+       """Return every candidate in ``sdfg``, in a deterministic order. Reads only."""
+       found: list[Candidate] = []
+       for region in sdfg.all_control_flow_regions(recursive=True):
+           ...
+       return found
+   ```
+2. Fill the function by MOVING the matching code out of the member passes the ticket names (copy now, the switch-over
+   tickets delete the original). Do not invent new matching logic: if two members disagree, keep both conditions and
+   write the disagreement in a comment `# member X refuses this, member Y accepts it`.
+3. Tests: for every test program the ticket lists (import the `@dace.program` from the member's test file, or copy
+   it), build the SDFG, run the same canonicalize prefix the member's test runs, call the analysis and assert the
+   candidate the member rewrites is found with the expected fields. Add one negative test per refusal the ticket
+   names. `__main__` block calls all.
+4. Run the new test file and each member test file listed (they must still pass: nothing was switched yet). Commit.
+
+Stop if: a member's test program yields no candidate (the analysis misses a case): report which program and member.
+
+### Template S: switch member X over to the family pass
+
+Files: the family module, `canonicalize/pipeline.py` (and `idiom_recognition/recognize.py` when X runs there), X's
+test files.
+
+1. Add X's case to the family pass as a ROW (a new enum value or table entry, plus the rewrite branch for that row if
+   no existing row covers it). Move X's rewrite code; keep its refusal checks as named predicates.
+2. The family pass now runs where the ticket says. Delete X's call sites in `pipeline.py` / `recognize.py` (the ticket
+   gives the lines). Do not delete X's file yet.
+3. X's tests: run every file from `grep -rln "\bX\b" tests`. A test that calls `X()` directly: re-point it to the
+   family pass with the SAME assertions. A test that runs `canonicalize`: unchanged.
+4. All those files pass: delete X's file and its import. `grep -rn "\bX\b" dace tests` shows nothing but docs.
+5. Commit locally, run tests.sbatch and sweep.sbatch on ault with `--passes X,<FamilyPass>` (guide section 4). Push
+   only when tests show no new failure and `fire_compare.py` exits 0.
+
+Stop if: a test of X fails after re-pointing (X had a case the row misses: report the test), or fire_compare lists a
+kernel that lost a lift.
+
+### Template D: delete leftovers
+
+After the last switch-over: run `python doc/design/cleanup/tools/unused.py` (or grep each helper name) and delete helpers
+that only the deleted members used. Check the family's "Done when". Commit, ault tests, push.

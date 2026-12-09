@@ -43,17 +43,51 @@ source written between writer and reader, a reader in a nested SDFG with a diffe
 OneElementCopiesToTasklets is a lowering of copies inside maps for codegen, not forwarding; leave it, but move it to
 the finish stage next to the other target-facing steps.
 
-## Steps
+## Tickets
 
-1. Implement `reaching_writes` with unit tests built from the members' test programs:
-   `tests/passes/canonicalize/forward_copies_map_test.py`, `forward_copies_offset_test.py`,
-   `tests/canonicalize/canonicalize_forward_store_to_load_test.py`,
-   `tests/passes/canonicalize/eliminate_copy_back_test.py`, `fill_through_copies_test.py`, and the 7 test files that
-   name FoldScalarReadCopies.
-2. `ForwardValues` pass = analysis + rewrite. Switch members over one per commit, in this order: FillThroughCopies,
-   ForwardStoreToLoad, EliminateCopyBack, FoldScalarReadCopies, ForwardCopies.
-3. One call site per round where the members ran (the cleanup round and the statement round); the copy-back call
-   before `AccumulatorCopyChainToWCR` (`:616`) stays first, because the reduction lift needs the in-place form.
+Tickets follow the templates in [02-how-to-fuse-passes.md](02-how-to-fuse-passes.md#ticket-templates-families-10-19-refer-to-these); commands are in [00-agent-guide.md](00-agent-guide.md). One ticket = one commit. Line numbers are at extended 93f218374c: search for the quoted call if they moved.
+
+**10-A** (template A). Module `canonicalize/value_forwarding.py`.
+```python
+@dataclass(frozen=True)
+class Copy:        # the read sees src[subset_map(index)]
+    src: str
+    subset: subsets.Range
+@dataclass(frozen=True)
+class Fill:        # the read sees a constant
+    value: str
+@dataclass(frozen=True)
+class Store:       # the read sees a tasklet output in the same iteration
+    tasklet: nodes.Tasklet
+    connector: str
+Source = Copy | Fill | Store
+def reaching_writes(sdfg: SDFG) -> dict[MultiConnectorEdge, Source]: ...   # reads without a unique source are absent
+```
+Move the matching code from `forward_copies.py` (offset copy, copy map, single-writer check across states),
+`forward_store_to_load.py`, `eliminate_copy_back.py`, `fill_through_copies.py`, `fold_scalar_read_copies.py`.
+Refusals (one predicate each): `wcr_writer`, `view_source`, `source_written_between`, `nested_symbol_mapping_differs`.
+Test programs: `tests/passes/canonicalize/forward_copies_map_test.py`, `forward_copies_offset_test.py`,
+`tests/canonicalize/canonicalize_forward_store_to_load_test.py`, `tests/passes/canonicalize/eliminate_copy_back_test.py`,
+`fill_through_copies_test.py`.
+
+**10-B**: add `class ForwardValues(ppl.Pass)` to the module: `apply_pass` calls `reaching_writes`, then one
+`forward(read, source)` per entry, then `ArrayElimination` for transients without readers. No call site yet; one test
+per Source kind in the 10-A test file. Commit.
+
+**10-S1 .. 10-S5** (template S), in this order; ForwardValues takes each member's call sites:
+
+| Ticket | Member | Call sites to replace (`pipeline.py`) |
+|---|---|---|
+| 10-S1 | FillThroughCopies | `:1013` |
+| 10-S2 | ForwardStoreToLoad | `:619` |
+| 10-S3 | EliminateCopyBack | `:616`, `:691`, `:973`; `:616` must stay BEFORE `AccumulatorCopyChainToWCR` (the reduction lift needs the in-place form) |
+| 10-S4 | FoldScalarReadCopies | `:295`, `:637`, `:1050` |
+| 10-S5 | ForwardCopies | `:310` |
+
+After 10-S5, merge neighbouring ForwardValues calls so at most two remain (cleanup round, statement round).
+
+**10-M**: move `OneElementCopiesToTasklets()` from `:1054` next to the other finish-stage lowering steps; run
+`tests/passes/canonicalize/one_element_copies_to_tasklets_test.py` (or the files `grep -rln OneElementCopiesToTasklets tests` lists). Commit.
 
 ## Done when
 

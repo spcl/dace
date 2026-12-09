@@ -52,17 +52,42 @@ or there is none (horizontal). FuseLoops and FuseMaps differ only in scope kind;
 case; ReorderStateForLoopFusion and DistributeTaskletIntoMap are enablers (move the blocking statement, then fuse).
 MapFusionVertical stays as the graph surgery (main-owned); the decision moves to the analysis.
 
-## Steps
+## Tickets
 
-1. `dependences` in `canonicalize/dependences.py`, tested on the programs of `loop_distribution_*_test.py`,
-   `canonicalize_statement_split_test.py` (19 files name SplitStatements), `fuse_loops_test.py`,
-   `fuse_maps_at_shared_axes_test.py`, `mapreduce_test.py`.
-2. Distribution first: `DistributeLoops` replacing PerfectLoopNesting, DistributeProducerConsumerLoop, LoopFission;
-   then SplitStatements as its no-edge case; ConditionalLastValue last.
-3. Fusion: one `FuseScopes` driver deciding with the analysis and calling MapFusionVertical / loop fusion surgery;
-   switch over FuseLoops, FuseMapsAtSharedAxes, then FuseMaps' decision logic. Keep MapReduceFusion calls (main).
-4. Measure: FuseMaps 215 s and DistributeProducerConsumerLoop 98 s on the 12-08 subset; the cached analysis must
-   not be slower.
+Tickets follow the templates in [02-how-to-fuse-passes.md](02-how-to-fuse-passes.md#ticket-templates-families-10-19-refer-to-these); commands are in [00-agent-guide.md](00-agent-guide.md). One ticket = one commit. Line numbers are at extended 93f218374c: search for the quoted call if they moved.
+
+**19-A** (template A). Module `canonicalize/dependences.py`.
+```python
+@dataclass(frozen=True)
+class Statement:
+    node: nodes.Node | ControlFlowBlock
+    reads: tuple[tuple[str, subsets.Range], ...]
+    writes: tuple[tuple[str, subsets.Range], ...]
+class DepKind(enum.Enum):
+    FLOW = 1; ANTI = 2; OUTPUT = 3
+@dataclass(frozen=True)
+class Dependence:
+    src: int; dst: int; kind: DepKind
+    distance: tuple[sympy.Basic, ...] | None   # None = unknown
+def dependences(body: SDFGState | ControlFlowRegion, axes: tuple[str, ...]) -> tuple[list[Statement], list[Dependence]]: ...
+```
+Start from `passes/break_anti_dependence.py` and `loop_fission.independent_block_groups`; overlap questions go to
+LoopToMap's access-range check (import it). Test programs: `tests/passes/canonicalize/loop_distribution*_test.py`,
+`grep -rln SplitStatements tests` (19 files), `fuse_loops_test.py`, `fuse_maps_at_shared_axes_test.py`,
+`mapreduce_test.py`.
+
+**19-B**: `def components(stmts, deps) -> list[list[int]]` (Tarjan SCCs in topological order, deterministic ties by
+statement index) and `class DistributeLoops(ppl.Pass)` emitting one loop per component.
+
+**19-S** distribution (template S): PerfectLoopNesting (`:728`), DistributeProducerConsumerLoop (`:730`, with
+MoveIfIntoLoop as a parameter), LoopFission (keep `independent_block_groups` until `move_loop_invariant_if_up` calls
+`dependences`), SplitStatements (`:374`, `:619`), ConditionalLastValue (`:783`) last.
+
+**19-F**: `class FuseScopes(ppl.Pass)`: for adjacent scopes, fuse when every dependence between them has distance 0 on
+the shared axes, or none; surgery stays in MapFusionVertical (main-owned) and the loop-fusion code. Template S for
+FuseLoops (`:697`, `:902`, `:920`), FuseMapsAtSharedAxes (`:932`), then FuseMaps' decision (`:926`).
+ReorderStateForLoopFusion (`:901`) and DistributeTaskletIntoMap (`:922`) become enabler steps of FuseScopes.
+MapReduceFusion (`:935`) stays. Extra check: fire_compare `seconds` for FuseScopes not above FuseMaps (215 s base).
 
 ## Done when
 

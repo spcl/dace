@@ -1,103 +1,171 @@
 <!-- Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved. -->
 
-# 01: small items
+# 01: small items (six tickets)
 
-Six independent changes. Each is one commit. Paths are relative to `dace/transformation/passes/canonicalize/` unless
-they start with `dace/` or `tests/`.
+Read [00-agent-guide.md](00-agent-guide.md) first. Each ticket is one commit, independent of the others. `P` below is
+`dace/transformation/passes/canonicalize/pipeline.py`; line numbers are at extended 93f218374c, so search for the
+quoted text if they moved.
 
-## 1. Delete PruneUnreferencedTransients (owner: yes)
+---
 
-- File: `prune_unreferenced_transients.py` (91 lines). Called at `pipeline.py:311` (end of the structural cleanup
-  round) and `pipeline.py:1040` (finish). Test: `tests/passes/canonicalize/prune_unreferenced_transients_test.py`.
-- Why: 0 fires in 2,483 calls (12-08). `ArrayElimination` (`dace/transformation/passes/array_elimination.py`) and
-  `DeadDataflowElimination` remove the accesses, and an unreferenced descriptor is already dropped by them or by
-  `SDFG.remove_data`.
-- Steps: (1) before deleting, run its test file and the full canonicalize test directories with the pass replaced by a
-  no-op that asserts nothing is left to prune; if an assertion fires, the case goes into ArrayElimination's
-  descriptor cleanup instead. (2) Delete the file, both call sites, the import. (3) The test file: keep each case that
-  checks program VALUES, run through `canonicalize`; drop the ones that only assert the descriptor is gone and say so.
+## Ticket 01-A: delete PruneUnreferencedTransients (owner approved)
 
-## 2. Delete LiftInv (owner: delete unless a bench kernel needs it)
+Why: 0 fires in 2,483 calls (12-08 sweep). ArrayElimination and DeadDataflowElimination already remove unused
+transients.
 
-- File: `idiom_recognition/lift_inv.py` (265 lines), called at `pipeline.py:680` (`LIFT_SEMANTICS`). It lifts
-  `solve(A, eye(N))` to `Inv`.
-- Checked 12-09: no HPCAgent-Bench benchmark and no `tests/corpus` program writes `solve(A, eye)` or
-  `solve(A, identity)`. Every inverse in the bench (`ls3df_rayleigh_ritz_rotation`, `rayleigh_ritz_rotation`,
-  `quatrex_rgf`) calls `np.linalg.inv`, which the frontend turns into `Inv` directly.
-- Steps: delete the file, the call site, the import, the mention in `idiom_recognition/__init__.py:6`. Tests:
-  `tests/canonicalize/lift_inv_test.py` goes. `tests/symbolic_assumption_provenance_test.py:116` tests symbol
-  assumptions through LiftInv: re-point it at another pass that reads a declared size (LoopToSymm takes the same
-  square-shape test) or keep only its assumption check. `tests/passes/canonicalize/map_body_sink_visibility_test.py`
-  (lines 15, 39, 159, 268) uses LiftInv as the example of a fail-safe site: replace it with another single-tasklet
-  map matcher. `tests/passes/vectorization/vectorize_stage_order_test.py:83,97` lists LiftInv in a stage-order check:
-  remove it from the list.
+Files: `P`, `dace/transformation/passes/canonicalize/prune_unreferenced_transients.py`,
+`tests/passes/canonicalize/prune_unreferenced_transients_test.py`.
 
-## 3. Unlink DeadStateEliminationEverywhere (owner: try unlinking)
+Steps:
+1. Prove it is unneeded. In `prune_unreferenced_transients.py`, make `apply_pass` raise when it would remove anything:
+   at the point where it deletes descriptors, insert `raise AssertionError(f"would prune {names}")` (use the actual
+   variable holding the names). Do NOT commit this.
+2. Run these files one at a time (00-agent-guide section 2):
+   `tests/passes/canonicalize/prune_unreferenced_transients_test.py`,
+   `tests/canonicalize/canon_transient_fixes_integration_test.py`,
+   `tests/passes/canonicalize/redundant_array_cleanup_test.py`,
+   `tests/canonicalize/canonicalize_pipeline_stages_test.py`.
+   Note which tests raise the AssertionError. The tests of the pass file itself that call the pass directly will
+   raise; that is expected. Any OTHER test that raises means canonicalize still needs pruning: STOP and report.
+3. Revert step 1. Delete `prune_unreferenced_transients.py`. In `P` delete the import (line 98), the call at line 311
+   (`PruneUnreferencedTransients(),`) and the stage at line 1040 (`(FINISH, PruneUnreferencedTransients()),`).
+4. The test file: `test_the_pipeline_leaves_no_unreferenced_transient` (line 123) runs canonicalize: keep it, change
+   nothing else in it, and move it to `tests/canonicalize/canon_transient_fixes_integration_test.py` (add it to that
+   file's `__main__` block). Delete the rest of the file (they test the deleted class directly).
+5. Run `grep -rn "PruneUnreferencedTransients\|prune_unreferenced_transients" dace tests doc`: only doc mentions may
+   remain.
+6. Run the moved test and the four files of step 2. All pass.
+7. Commit. Evidence: the step-2 result ("no canonicalize test needed pruning").
 
-- Class in `pipeline.py:251`, run at `pipeline.py:300` in the structural cleanup. 0 fires in 2,152 calls.
-- Its docstring names the case it was added for: a nested SDFG whose guard the symbol phase folds (an unrolled
-  species copy, `imelt[4] = -99`, cloudsc). cloudsc failed in the 12-08 sweep, so the zero is not proof.
-- Steps: remove the call (keep the class for one commit), run the full sweep plus `tests/canonicalize` on ault, and
-  look at cloudsc specifically. If nothing changes, delete the class. If cloudsc needs it, the right home is
-  `SimplifyPass`'s own `DeadStateElimination` applied to nested SDFGs (one flag), not a canonicalize-only wrapper.
+Stop if: step 2 shows another test needing it; the moved test fails.
 
-## 4. CascadeInterstateEdgeAssignmentsUp: one home (owner: should happen elsewhere?)
+---
 
-- File: `cascade_iedge_assignments_up.py` (488 lines) holds two passes. `CascadeInterstateEdgeAssignmentsUp` hoists
-  loop-invariant interstate assignments out of every enclosing loop (loop-invariant code motion for symbols).
-  `HoistAssignmentsToLoopBodyHead` moves a per-iteration assignment to the top of the body so the states it
-  separated can fuse.
-- Today Cascade runs three times (`pipeline.py:720` after SelectSameElementStores, `:809` after peeling with
-  UniqueLoopIterators and SymbolSSA, `:999` before fusion). 0 fires on the 12-08 subset.
-- Design: Cascade is symbol LICM. It belongs in the induction-variable and symbol stage of
-  [15-induction-variables.md](15-induction-variables.md), next to SymbolSSA, run once per round of that stage, not at
-  three ad hoc points. HoistAssignmentsToLoopBodyHead is a state-fusion enabler and belongs in the structural cleanup
-  round right before `FuseStates`.
-- Steps: (1) count fires per call site on the full sweep (instrument with the fire profiler in
-  `~/Work/Plans/debloat/fire_profile.py`). (2) Move the call to the symbol stage; delete call sites that never fire.
-  (3) Move HoistAssignmentsToLoopBodyHead into the cleanup round. (4) Sweep: same fires downstream (state fusion,
-  LoopToMap), same outputs.
+## Ticket 01-B: delete LiftInv (owner approved: no bench kernel needs it)
 
-## 5. HoistInductionVariableUpdates: why 0 fires (owner: should fire, investigate)
+Why: it lifts `solve(A, eye(N))` to `Inv`. No HPCAgent-Bench benchmark and no `tests/corpus` program writes that;
+every inverse in the bench calls `np.linalg.inv`, which the frontend already makes an `Inv`.
 
-- File: `hoist_iv_updates.py` (184 lines). It fissions an induction-variable update (`acc = acc OP const`) out of a
-  compound loop body into a sibling loop, so `InductionVariableSubstitution` (which matches a single-tasklet body) can
-  replace it by its closed form.
-- It runs right before InductionVariableSubstitution at `pipeline.py:372` (the statement round:
-  promote, SimplifyPass, Hoist, IVS, SplitStatements) and at `pipeline.py:617` (after EliminateCopyBack).
-- Hypotheses to check, in order:
-  1. The frontend writes `k = k + inc` as `t = k + inc; k = t`. The comment at `pipeline.py:612` says the IV
-     matchers need the folded form. In the round at :372 nothing folds the copy before Hoist runs (PropagateAndPrune
-     runs only at :617), so Hoist sees a two-tasklet update and refuses. Test: run
-     `tests/canonicalize/canonicalize_hoist_iv_updates_test.py` with a print of each refusal reason.
-  2. SplitStatements runs after Hoist in the same round and already splits the body, so the second round's IVS fires
-     without Hoist. Then Hoist is redundant: check whether IVS fires the same with Hoist removed.
-  3. `_is_iv_eligible_tasklet` requires a constant increment; TSVC-style updates often use a loop-invariant symbol.
-- Done when: either Hoist fires on the kernels its tests model (tsvc s318-like) on the full sweep, or it is shown
-  redundant with SplitStatements and deleted.
+Files: `P`, `dace/transformation/passes/canonicalize/idiom_recognition/lift_inv.py`,
+`dace/transformation/passes/canonicalize/idiom_recognition/__init__.py`, `tests/canonicalize/lift_inv_test.py`,
+`tests/symbolic_assumption_provenance_test.py`, `tests/passes/canonicalize/map_body_sink_visibility_test.py`,
+`tests/passes/vectorization/vectorize_stage_order_test.py`.
 
-## 6. SignPremises into the facts mechanism (owner: fold it in)
+Steps:
+1. Re-check: `grep -rnE "solve\([^)]*(eye|identity)" ~/Work/hpcagent-bench/hpcagent_bench/benchmarks tests/corpus`
+   must print nothing (`.cache` folders excluded). If it prints a benchmark file: STOP and report.
+2. Delete `lift_inv.py`. In `P` delete the import (line 70) and `s += [(LIFT_SEMANTICS, LiftInv())]` (line 680) with
+   the comment line above it if it only describes LiftInv. In `idiom_recognition/__init__.py` line 6 remove
+   "``LiftInv`` before maps lower to loops," from the docstring.
+3. Delete `tests/canonicalize/lift_inv_test.py` (it only tests the deleted pass).
+4. `tests/symbolic_assumption_provenance_test.py`: delete `declared_solve_eye`, `test_lift_inv_recognises_a_declared_size_identity`,
+   the `LiftInv` import, and its call in `__main__`. The commit body says: "the test exercised symbol identity through
+   LiftInv; the pass is deleted, the other tests of the file cover assumption provenance."
+5. `tests/passes/canonicalize/map_body_sink_visibility_test.py`: read the file's docstring (lines 1-40). LiftInv is
+   one of its example "fail-safe sites". Remove the LiftInv example: the docstring bullet (line 15), the import
+   (line 39), the program at line 159 and the test at line 268, and its `__main__` call. Keep every other test.
+6. `tests/passes/vectorization/vectorize_stage_order_test.py`: remove `"LiftInv",` from the tuples at lines 83 and 97
+   (they check the name is NOT in the vectorizer; the name no longer exists).
+7. `grep -rn "LiftInv\b\|lift_inv" dace tests` prints nothing except unrelated `LiftInvariants` hits in
+   `interstate/loop_to_map.py`.
+8. Run the three edited test files. All pass. Commit.
 
-- File: `premises/sign_premises.py` (289 lines), run by `PremiseRewrites` in `premises/__init__.py:45`. It does two
-  things: it PROVES that some containers are nonnegative or positive (`array_facts.nonnegative_containers`: a clip at
-  zero, a sum of squares, a declared NONNEGATIVE/POSITIVE/BOUNDED fact) and it FOLDS tasklet code those signs decide
-  (`abs(x)`, `max(c, x)`, `x >= 0`).
-- Design: (1) proof half becomes a subpass of `InferPremises` (`dace/transformation/passes/analysis/infer_premises.py`)
-  named `InferSignFacts`, which records a NONNEGATIVE/POSITIVE fact for a transient or symbol whose every store is
-  provably so. Note the current rule that input-value properties are never inferred: this only infers facts about
-  values the program itself computes, which `infer_premises.py`'s docstring allows. (2) fold half reads ONLY recorded
-  facts, no own analysis, and runs inside the tasklet simplification of `PremiseRewrites`. The same fold then works for
-  any other pass that records a sign fact.
-- Update `doc/design/premises.md` section 2 (NONNEGATIVE, POSITIVE): producer now includes InferSignFacts.
-- Test: `tests/passes/canonicalize/value_range_premises_test.py` must pass unchanged, plus one new test where a sign
-  proven by InferSignFacts is folded by a different consumer.
+Stop if: step 1 finds a benchmark; an edited test file fails.
 
-## Findings from 12-09 (no action)
+---
 
-- `NestToContraction` is not a duplicate of `LoopToEinsum`: it lifts nests AROUND library nodes (a map of gemms, a loop
-  of dots); with it removed, 9 of `tests/canonicalize/nest_to_contraction_test.py` fail. It merges in task 14.
-- `LiftLoopCarriedReduction` is not a duplicate of `CarriedAccumulationToWCR`: with it removed, 7 contour-integral
-  tests of `tests/canonicalize/canonicalize_lift_loop_carried_reduction_test.py` fail. It merges in task 12.
-- `FoldCombineIntoReduce` (ICON velocity `max_vcfl_dyn = MAX(max_vcfl_dyn, MAXVAL(vcflmax))`) and
-  `FillThroughCopies` (warpx esirkepov `j_new = np.copy(np.zeros(n))`) showed 0 fires only because their kernels
-  failed in the 12-08 sweep. They stay and merge in tasks 12 and 10.
+## Ticket 01-C: unlink DeadStateEliminationEverywhere (owner: try it)
+
+Why: 0 fires in 2,152 calls. Its docstring names one case (a nested SDFG guard folded dead, cloudsc's unrolled species
+copy); cloudsc crashed in the 12-08 sweep, so the zero is not proof.
+
+Files: `P`.
+
+Steps:
+1. In `P` delete the line `DeadStateEliminationEverywhere(),` (line 300). Keep the class.
+2. Run locally: `tests/corpus/cloudsc_regression_test.py`, `tests/canonicalize/canonicalize_pipeline_stages_test.py`.
+3. Commit locally; run tests.sbatch and sweep.sbatch on ault (guide section 4) with
+   `--passes DeadStateEliminationEverywhere,DeadStateElimination`.
+4. If no new failures and fire_compare exits 0: second commit deletes the class (`P` line 251 to its end) and push.
+5. If cloudsc or any test fails: revert, and instead write in the report which test needs it. Do not try other fixes.
+
+---
+
+## Ticket 01-D: CascadeInterstateEdgeAssignmentsUp and HoistAssignmentsToLoopBodyHead, one home each
+
+What they do: `CascadeInterstateEdgeAssignmentsUp` moves loop-invariant symbol assignments out of loops (loop-invariant
+code motion for symbols). `HoistAssignmentsToLoopBodyHead` moves a per-iteration assignment to the top of a loop body
+so the states around it can fuse. Both live in `canonicalize/cascade_iedge_assignments_up.py`.
+
+Call sites today: Cascade at `P:720`, `P:809` (inside the peeling fixpoint, together with PropagateSymbols,
+UniqueLoopIterators, SymbolSSA) and `P:999`; Hoist at `P:917` and `P:1001`.
+
+Steps:
+1. Measure first. On ault, run sweep.sbatch on unchanged extended (LABEL `cascade-base`). From
+   `fire-cascade-base/all.json` read `calls` and `fires` of both passes. Write them in the commit body later.
+2. Keep Cascade only at `P:809` (it sits with SymbolSSA there, which is its stage: see task 15). Delete the calls at
+   `P:720` and `P:999`.
+3. Keep Hoist only at `P:1001` (right before `EmptyStateElimination` and the fusion that needs it). Delete `P:917`.
+4. Run locally: `tests/passes/cascade_iedge_assignments_up_test.py`,
+   `tests/canonicalize/canonicalize_branchy_polybench_test.py`, `tests/canonicalize/canonicalize_compound_nest_test.py`,
+   `tests/canonicalize/canonicalize_symbol_lifting_test.py`.
+5. Commit locally; ault tests.sbatch and sweep.sbatch with
+   `--passes CascadeInterstateEdgeAssignmentsUp,HoistAssignmentsToLoopBodyHead,FuseStates,LoopToMap`. Push if clean.
+
+Stop if: a step-4 test fails (then restore the call site that test needs, rerun, and report which one).
+
+---
+
+## Ticket 01-E: why HoistInductionVariableUpdates never fires (investigation, owner: it should fire)
+
+What it does (`canonicalize/hoist_iv_updates.py`, 184 lines): splits an induction-variable update
+(`acc = acc OP const`) out of a loop body that holds other statements, into its own loop, so
+`InductionVariableSubstitution` (which only matches a one-tasklet body) can replace it by a closed form. It runs right
+before InductionVariableSubstitution at `P:372` and `P:617`.
+
+This ticket writes a REPORT; it changes code only in step 4.
+
+Steps:
+1. Run `tests/canonicalize/canonicalize_hoist_iv_updates_test.py` with a print added at every `return False` /
+   `return None` in `hoist_iv_updates.py` saying which check refused (do not commit the prints). Does the pass fire in
+   these tests? Record per test.
+2. Hypothesis A: the frontend writes `k = k + inc` as `t = k + inc; k = t` (comment at `P:612`), and nothing folds the
+   copy before `P:372`. Check: in the test programs, print the loop body before Hoist runs
+   (`for n, s in sdfg.all_nodes_recursive(): print(n)`). Two tasklets for one update means A holds.
+3. Hypothesis B: `SplitStatements` (next in the same round at `P:374`) already splits the body, so the next round's
+   IVS fires without Hoist. Check: delete Hoist from both call sites temporarily and run the test file of step 1 plus
+   `tests/passes/canonicalize/loop_distribution_test.py`. All pass means B holds.
+4. If B holds: commit the deletion of HoistInductionVariableUpdates (file, both call sites, its test file's tests that
+   call it directly; keep tests that run canonicalize). If A holds: add `PropagateAndPrune()` before
+   `HoistInductionVariableUpdates()` at `P:372` (as at `P:616`), show the pass now fires in step 1's tests, commit.
+5. Report: which hypothesis, the evidence, the commit.
+
+---
+
+## Ticket 01-F: SignPremises records INFERRED premises (owner: fold it in; see task 22)
+
+Today `canonicalize/premises/sign_premises.py` (289 lines) does two jobs inside `PremiseRewrites`
+(`premises/__init__.py:44`): it PROVES containers nonnegative/positive (with `array_facts.nonnegative_containers`,
+`dace/transformation/passes/analysis/array_facts.py:928`) and it FOLDS code those signs decide (`abs(x)`, `max(0, x)`,
+`x >= 0`).
+
+Target: the proof records INFERRED premises (task 22) in the repository at `InferPremises` time; the fold reads recorded premises only, whatever their source.
+
+Steps:
+1. Read `dace/transformation/passes/analysis/infer_premises.py`: `InferPremises` is a `ppl.Pipeline` of
+   `InferInBoundsExtents()` and `InferDtypeBounds()` (line 195). Read how `InferDtypeBounds` records a NONNEGATIVE fact
+   for unsigned arrays: copy that recording call.
+2. Add `class InferSignFacts(ppl.Pass)` in `infer_premises.py`: for every container that
+   `nonnegative_containers(...)` proves nonnegative (or positive), record the fact exactly like `InferDtypeBounds`.
+   Append `InferSignFacts()` to the `InferPremises` pipeline list.
+3. In `sign_premises.py`, replace the call that proves signs with a lookup of the recorded facts (the same lookup it
+   already uses for declared NONNEGATIVE/POSITIVE/BOUNDED facts). Keep the folding code unchanged.
+4. Test: `tests/passes/canonicalize/value_range_premises_test.py` passes unchanged. Add one test to
+   `tests/passes/analysis/infer_premises_test.py`: a program with `t = x * x` (a transient of a sum of squares) gets a
+   NONNEGATIVE fact on `t` after `InferPremises`. Add it to `__main__`.
+5. `doc/design/premises.md`, sections NONNEGATIVE and POSITIVE: add "Producer: InferSignFacts (values the program
+   computes: clips at zero, squares)".
+6. Commit; ault tests.sbatch; push if clean.
+
+Stop if: `value_range_premises_test.py` fails after step 3 (the fold needed a proof the facts do not carry: report
+which container).

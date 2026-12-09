@@ -20,6 +20,7 @@ scope. A task's file states the goal, the passes it touches, the design, the ste
 | [18-loop-shape.md](18-loop-shape.md) | One iteration-domain normal form; end the map-loop round trip | medium |
 | [19-fusion-and-distribution.md](19-fusion-and-distribution.md) | One dependence test for fusion and distribution | medium |
 | [20-sympy-printers.md](20-sympy-printers.md) | One SymPy printer family for C++, Python and tile DSLs | medium |
+| [22-premises.md](22-premises.md) | One premise concept with three sources: inferred, declared, checked at run time | medium |
 | [21-tile-backends.md](21-tile-backends.md) | Tile backend leftovers (CUDA Tile C++ placement, Triton BLAS, cuTile agreement) | medium |
 
 Suggested order: 01, then 10 and 11 (smallest, clearest normal forms), 15, 17, 18, 19, then the three recognizers
@@ -42,17 +43,17 @@ Suggested order: 01, then 10 and 11 (smallest, clearest normal forms), 15, 17, 1
 
 ## Shared workflow
 
-1. Read the task file, then [02-how-to-fuse-passes.md](02-how-to-fuse-passes.md).
-2. Work in a worktree of extended: `git worktree add ~/.cache/wt-<task> origin/extended`, then copy
-   `dace/external/moodycamel` (and `cub` for GPU tests) from `~/Work/dace` and remove their `.git`.
-3. Local runs: one small test file at a time, `-x`, under `nice`, with `PYTHONHASHSEED=0` and the MPI env of the dace
-   skill. Suites and sweeps go to ault (read `~/Work/ault-nodes.md` first; GPU on ault25 `amda100`).
-4. Before every commit: `SKIP=pyright,mypy ~/Work/dace/.venv/bin/pre-commit run --files <changed files>`. Every file
-   carries `# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.` (dace stays BSD-3).
-5. Never weaken, skip or xfail a test. A test that asserts the SHAPE a deleted pass produced is cut to its value check
-   and the commit says why. Every bug found gets a reproducer test.
-6. Equivalence check for a merge: the full sweep before and after, per kernel: (a) same fires of the family, (b) same
-   library nodes after canonicalize, (c) numerically equal outputs. A kernel that gains a lift is fine; one that loses a
-   lift is a regression to fix before merging.
-7. Commits go straight to `extended` (no PR), body with Improves / Affects / Evidence, no Claude attribution, batch
-   pushes after a green ault run.
+Agents read [00-agent-guide.md](00-agent-guide.md) (setup in `~/Work/dace`, test commands, ault commands, commit
+template, code and test rules, stop rules) and then ONE ticket of one task file. Tools in [tools/](tools/):
+
+| Tool | Use |
+|---|---|
+| `fire_profile.py` | counts calls, fires and seconds per pass while canonicalizing a kernel set |
+| `sweep.sbatch` | the full fire sweep on ault25 (env `TREE`, `LABEL`), writes `fire-$LABEL/all.json` |
+| `fire_compare.py` | base vs change sweep: exit 1 when a kernel lost a lift or newly fails |
+| `tests.sbatch` | the CI test legs on base and change (env `BASE`, `NEW`, `LABEL`), prints new failures |
+| `unused.py` | definitions no other code names (deletion candidates after a switch-over) |
+
+Equivalence for a merge: full sweep before and after, per kernel (a) same family fires, (b) same library nodes after
+canonicalize, (c) equal outputs. Gaining a lift is fine, losing one is a regression. Commits go straight to
+`extended` (no PR), body Improves / Affects / Evidence, pushed after a green ault run.

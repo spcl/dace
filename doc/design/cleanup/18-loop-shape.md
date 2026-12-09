@@ -43,14 +43,31 @@ a rewrite of the domain plus a substitution in the body, so they share one helpe
 `f(i')` in the scope" (today each file has its own). The division spellings were already merged on 12-08
 (`NormalizeFloorDivision` and `TruncateInterstateIntegerDivisions` are gone).
 
-## Steps
+## Tickets
 
-1. The round trip first (largest gain): instrument which passes consume loops made by MapToForLoop on the full sweep.
-2. Extract the shared iterator-substitution helper; switch the members to it one per commit.
-3. Merge the call sites into one stage, `:696`/`:697`/`:734` first (they run next to each other).
-4. Tests: 11 files name NormalizeLoopAndMapOrigin, 23 MapToForLoop, `canonicalize_untile_loops_test.py`,
-   `untile_maps_test.py`, `canonicalize_reroll_unrolled_test.py`, `split_flat_iterators_test.py`,
-   `parallelization_prep_test.py`.
+Tickets follow the templates in [02-how-to-fuse-passes.md](02-how-to-fuse-passes.md#ticket-templates-families-10-19-refer-to-these); commands are in [00-agent-guide.md](00-agent-guide.md). One ticket = one commit. Line numbers are at extended 93f218374c: search for the quoted call if they moved.
+
+**18-A**: round-trip census (doc only). Wrap `MapToForLoop` at `pipeline.py:687` in a recording run: tag each loop it
+creates (`loop.label` prefix check is enough), then at the end of canonicalize print which tagged loops became maps
+again, were unrolled/fused, or stayed loops. Run on the files `grep -rln MapToForLoop tests` lists (one at a time) and
+on the sweep. Record the counts in this file. If most loops become maps again unchanged: report; the owner decides.
+
+**18-B**: shared helper `canonicalize/normalization/substitute_iterator.py`:
+```python
+def replace_iterator(scope: LoopRegion | nodes.MapEntry, state: SDFGState | None, old: str,
+                     new_value: sympy.Basic) -> None:
+    """Replace iterator ``old`` by ``new_value`` in memlets, tasklet code, interstate edges and nested symbol maps."""
+```
+Collect the per-file copies first (grep `replace_dict\|replace(` in the members' files) and write one test per
+location kind.
+
+**18-S1 .. 18-S6**: switch each member to the helper, one commit each: NormalizeLoopAndMapOrigin, NormalizeNegativeStride,
+SplitFlatIterators, RerollUnrolledLoops, UntileLoops/UntileMaps (keep both classes: dace-tactics), ModuloBandSplit.
+
+**18-M**: one `NormalizeIterationDomains` stage: merge the call sites `:696`, `:697`, `:734` first (adjacent), then
+`:639`, `:726`, `:303`, `:791`, `:963` one per commit with ault check. Tests in every ticket:
+`grep -rln NormalizeLoopAndMapOrigin tests` (11 files), `canonicalize_untile_loops_test.py`, `untile_maps_test.py`,
+`canonicalize_reroll_unrolled_test.py`, `split_flat_iterators_test.py`, `parallelization_prep_test.py`.
 
 ## Done when
 

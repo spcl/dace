@@ -49,22 +49,34 @@ The integer helpers already go through one table for the Python tile DSLs (`Dial
 Keep that: the cache key becomes `(expression, printer class, dialect, fp_ctype, arrays)`. Printer instances hold no
 per-expression state.
 
-## Steps
+## Tickets
 
-1. **Byte-identical C++ first.** Build a corpus of printed expressions: run `canonicalize` + C++ codegen over the CPF
-   test programs (`tests/codegen/cpf`) and the corpus, and record every `symstr(..., cpp_mode=True)` input and output
-   (patch `symstr` in a recording run). Same for `cpp_mode=False`.
-2. Split `DaceSympyPrinter` into `DacePrinter` + `CppPrinter` + `PythonPrinter` with the same outputs; `symstr`
-   picks the class from `cpp_mode` (keep the signature: main-owned callers pass `cpp_mode`). Check: both recorded
-   corpora reprint identically. Only then delete the `cpp_mode` branches.
-3. `PythonPrinter` absorbs the emit.py repairs (print `c_mod`, two-operand extrema, `1.0 / x`, shifts directly).
-   Check: the Python backend tests (`tests/codegen/python_backend/`) generate the same module text as before for
-   every test; delete `reciprocals`, `binary_extrema`, `c_modulo` (for SymPy text; tasklet CODE still needs the AST
-   rewrite since tasklets are not SymPy), `integer_code`.
-4. Replace `SDFGPythonPrinter` and the `sympy.pycode` call sites with `PythonPrinter`. For each call site write down
-   whether it wants SDFG text (C-truncating `%`, then `PyMod`) or plain Python; `astutils.unparse` wants SDFG text.
-5. `TilePrinter` and `TileCppPrinter`; delete `cpp()`'s expression regexes (keep the template-bracket mapping for
-   type names if still needed).
+Commands are in [00-agent-guide.md](00-agent-guide.md). One ticket = one commit. Main-owned callers keep calling
+`symstr(..., cpp_mode=...)`: the signature does not change.
+
+**20-A**: recording corpus (no behaviour change). Add an opt-in recorder: when env `DACE_RECORD_SYMSTR=<file>` is
+set, `symstr` appends `(srepr(expr), cpp_mode, dialect, output)` as one JSON line. Run with it set:
+`tests/codegen/cpf/*_test.py` (one file at a time) and `tests/corpus/cloudsc_regression_test.py`. Write
+`tests/codegen/symstr_corpus_test.py` that replays the file (store it as `tests/codegen/data/symstr_corpus.jsonl`,
+at most 5,000 unique lines) and checks every output is byte-identical. Commit recorder, corpus, test.
+
+**20-B**: split `DaceSympyPrinter` (`dace/symbolic.py:4475`) into `DacePrinter` (shared `_print_*`), `CppPrinter`,
+`PythonPrinter`. `symstr` picks the class from `cpp_mode`. Move each `if self.cpp_mode:` branch (41 today:
+`grep -n "cpp_mode" dace/symbolic.py`) into the subclass method; shared code stays in `DacePrinter`. Check: 20-A's test
+passes. Commit.
+
+**20-C**: `PythonPrinter` prints `c_mod` for `%`, two-operand `Min`/`Max`, `1.0 / x`, shifts for `2**e`. Then delete
+the emit.py repairs `reciprocals`, `binary_extrema`, `integer_code` and the SymPy-text use of `c_modulo` (tasklet code
+keeps the AST rewrite). Check: every `tests/codegen/python_backend/*_test.py` file passes and the generated module
+text is unchanged (print it before and after for 3 kernels and diff). Commit.
+
+**20-D**: replace `SDFGPythonPrinter` and the `sympy.pycode` call sites (`grep -rn "pycode\|SDFGPythonPrinter" dace`)
+with `PythonPrinter`, one module per commit. For each call site, write in the commit body whether it wants SDFG text
+(C-truncating `%`) or plain Python. Stop if a site wants neither.
+
+**20-E**: `TilePrinter(PythonPrinter)` reads names from `Dialect[name]`; `TileCppPrinter(CppPrinter)` for CUDA Tile
+C++. Delete the expression regexes in `cpp()` (keep the template-bracket mapping for type names). Tests:
+`tests/codegen/python_backend/tile_kernels_test.py`, `tests/codegen/cuda_tile_cpp_test.py`.
 
 ## Risks
 

@@ -13,7 +13,7 @@ walker and one `Dialect` interface (`codegen/python/kernel.py`, `emit.py`); each
   its native `T.floordiv` family, CUDA Tile C++ keeps its C++ prelude). Reproducer:
   `tests/codegen/python_backend/tile_kernels_test.py::test_floored_index_helpers_round_negative_operands_down`.
 
-## Task A: move CUDA Tile C++ out of the Python backend
+## Ticket 21-A: move CUDA Tile C++ out of the Python backend
 
 - `dialects/cuda_tile_cpp.py` (392 lines) serves the C++ generator, yet sits in `codegen/python/dialects/`. Eight
   modules import from it: `codegen/codegen.py`, `codegen/targets/experimental_cuda.py`,
@@ -27,7 +27,7 @@ walker and one `Dialect` interface (`codegen/python/kernel.py`, `emit.py`); each
 - Update every import; no re-export shim. Tests: `tests/codegen/cuda_tile_cpp_test.py`,
   `tests/codegen/python_backend/cuda_tile_dialect_test.py`, `tests/gpu_specialization/block_tile_kernels_test.py`.
 
-## Task B: one source for the tile BLAS and reduce kernels
+## Ticket 21-B: one source for the tile BLAS and reduce kernels
 
 - `libraries/triton_expansions.py` (368 lines) holds hand-written Triton kernels for Gemm, BatchedMatMul, Gemv, Dot,
   Ger, Axpy and Reduce. Only Triton has them; cuTile and TileLang run those nodes as CuPy calls, so their modules hold
@@ -42,7 +42,7 @@ walker and one `Dialect` interface (`codegen/python/kernel.py`, `emit.py`); each
   ault25 (Triton) within 15% of the hand-written kernels; if not, keep Triton's hand-written kernel as the Triton
   implementation and use tile ops for the others.
 
-## Task C: the two cuTile lowerings accept and refuse the same operations
+## Ticket 21-C: the two cuTile lowerings accept and refuse the same operations
 
 - Build one case list (tile op kind x dtype x shape class) from `libraries/tileops/ops.py` and the dialects' `functions`
   tables. For each case, generate the kernel in both `cutile` and `cuda_tile_cpp` and record accept or refuse.

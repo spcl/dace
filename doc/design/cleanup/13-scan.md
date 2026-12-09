@@ -42,16 +42,29 @@ normalization families (10 forwarding, 15 induction variables, 18 loop shape) ru
 the recognizer sees `x' = f(x, in)` in one tasklet. Make that a precondition and delete the spelling handlers whose
 test programs pass through `canonicalize` without them.
 
-## Steps
+## Tickets
 
-1. Run the 26 LoopToScan test files with a counter per internal match branch of `loop_to_scan.py` to find the
-   branches that fire. Branches that never fire on tests or the full sweep go first.
-2. Move the remaining spelling handlers out of the recognizer: each is either already covered by a normalization
-   family or becomes a normalization step in front of the recognizer (and gets its own small test).
-3. `LiftScans` = classification + one rewrite per row over `carried_values`. Switch over: LiftCounterScan,
-   LoopToStreamCompaction (counter row + scatter), LoopToStateScan, then LoopToScan.
-4. Keep `interchange_carry_with_map` and `target` parameters (`recognize.recurrence_recognizers()`); GPU chunking stays in the
-   `StateScan` / `Scan` expansions (`doc/design/state_scan_chunks_handoff.md`).
+Tickets follow the templates in [02-how-to-fuse-passes.md](02-how-to-fuse-passes.md#ticket-templates-families-10-19-refer-to-these); commands are in [00-agent-guide.md](00-agent-guide.md). One ticket = one commit. Line numbers are at extended 93f218374c: search for the quoted call if they moved.
+
+Needs 12-A (`carried.py`).
+
+**13-A**: branch census (no code change committed). Add a counter print at each `return` of the match functions in
+`idiom_recognition/loop_to_scan.py`, run the files `grep -rln "LoopToScan" tests` lists (26 files, one at a time) and
+record per branch: fired in which test. Write the table into this file under "Branch census" and commit only the doc.
+
+**13-B**: delete branches that fire in no test AND not on the full sweep (run sweep.sbatch with a temporary
+`fire_profile` counter, or ask the owner for a sweep). One commit per branch group, each with the census line as
+evidence. Run the 26 files after each.
+
+**13-C**: `classify_scan(c: Carried) -> ScanRow | None`, rows `AFFINE`, `LINEAR_RECURRENCE`, `COUNTER`, `COMPACTION`,
+`FINITE_STATE` (table in Design). `class LiftScans(ppl.Pass)` with the parameters `interchange_carry_with_map` and
+`target` of `recognize.recurrence_recognizers()`.
+
+**13-S1 .. 13-S4** (template S): LiftCounterScan (`pipeline.py:658`), LoopToStreamCompaction (`recognize.py:75`),
+LoopToStateScan (`recognize.py:50`), LoopToScan (`recognize.py:49`). Same positional-index warning as task 12.
+GPU chunking stays in the `StateScan`/`Scan` expansions.
+
+**13-D** (template D).
 
 ## Done when
 

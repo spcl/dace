@@ -42,14 +42,28 @@ One `NormalizeSymbols` stage with a fixed order, run where UniqueLoopIterators a
 Rows of the closed-form table: additive constant, additive loop-invariant symbol, multiplicative (geometric, only
 when the trip count is bounded and the type cannot overflow: refuse otherwise), rotation by one, rotation by k.
 
-## Steps
+## Tickets
 
-1. Count fires per call site on the full sweep for every member (fire profiler `~/Work/Plans/debloat/fire_profile.py`).
-2. Build the stage with today's passes in the order above (no merge yet) and remove the other call sites; sweep.
-3. Merge IVS and rotation into one closed-form rewrite over the recurrence analysis; delete HoistInductionVariableUpdates
-   if task 01's investigation shows it redundant.
-4. Tests: the 14 files naming IVS, the 4 rotation files, `tests/canonicalize/while_to_for_test.py`,
-   `canonicalize_symbol_ssa_test.py`, `passes/symbol_ssa_test.py`, `cascade_iedge_assignments_up_test.py`.
+Tickets follow the templates in [02-how-to-fuse-passes.md](02-how-to-fuse-passes.md#ticket-templates-families-10-19-refer-to-these); commands are in [00-agent-guide.md](00-agent-guide.md). One ticket = one commit. Line numbers are at extended 93f218374c: search for the quoted call if they moved.
+
+Needs 01-D and 01-E done.
+
+**15-A**: fire census. Run sweep.sbatch on unchanged extended; from `all.json` record `calls`/`fires` per member and
+write them into the members table. Commit only the doc.
+
+**15-B**: one `NormalizeSymbols` stage in `pipeline.py` (a `ppl.Pipeline` or a function returning the pass list, as
+the neighbouring stages do) with today's passes in this order: WhileToFor, UniqueLoopIterators, SymbolSSA,
+InductionVariableSubstitution, LoopCarriedRotationSubstitution, CascadeInterstateEdgeAssignmentsUp,
+DemoteNonStructuralSymbols. It runs where `:705` and `:809` run today. Delete the other call sites of these passes
+one per commit (UniqueLoopIterators `:640`, `:731`, `:905`; SymbolSSA `:765`; IVS `:373`, `:617`; rotation `:793`;
+WhileToFor `:653`; Demote `:773`), each with ault tests + sweep (template S step 5). Stop at the first call site whose
+removal loses a lift: restore it and report.
+
+**15-C**: closed-form rewrite over `carried.carried_values` (needs 12-A): rows ADD_CONST, ADD_INVARIANT, GEOMETRIC
+(refuse unbounded trip count or overflow), ROTATE_1, ROTATE_K, plus the exit value. Replaces IVS and rotation in the
+stage (template S twice). Tests: `grep -rln "InductionVariableSubstitution\|LoopCarriedRotationSubstitution" tests`,
+`tests/canonicalize/while_to_for_test.py`, `canonicalize_symbol_ssa_test.py`, `tests/passes/symbol_ssa_test.py`,
+`tests/passes/cascade_iedge_assignments_up_test.py`.
 
 ## Done when
 

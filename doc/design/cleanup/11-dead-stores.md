@@ -42,18 +42,43 @@ Fills (DeadFillElimination) are writes like any other; overwritten-write is the 
 READ their destination: a WCR write is never dead while its destination is live, and it makes the destination live
 before it.
 
-## Steps
+## Tickets
 
-1. `element_liveness` with unit tests from: `tests/passes/dead_fill_elimination_test.py`,
-   `tests/passes/canonicalize/dead_writes_test.py`, `tests/passes/dead_row_elimination_test.py`,
-   `tests/passes/dead_carried_store_test.py`, `dead_carried_store_last_only_scan_test.py`,
-   `tests/passes/canonicalize/dead_loop_initialization_test.py`.
-2. `EliminateDeadStores` = analysis + the three rewrites. Switch over: DeadOverwrittenWrites, DeadFillElimination,
-   DeadRowElimination, DeadCarriedStoreElimination (keep its `peel=False` mode as a parameter: the recognizer stage
-   needs the dead last-only store gone before LoopToScan, `recognize.py:71`).
-3. DeadDataflowElimination stays the node-level cleaner (main owns it); the new pass calls it after deleting writes.
-4. Measure time: the 12-08 sweep spent 297 s in DeadDataflowElimination over 5,895 calls; one liveness pass per round
-   must not add to that. Cache the analysis per round, invalidate on mutation.
+Tickets follow the templates in [02-how-to-fuse-passes.md](02-how-to-fuse-passes.md#ticket-templates-families-10-19-refer-to-these); commands are in [00-agent-guide.md](00-agent-guide.md). One ticket = one commit. Line numbers are at extended 93f218374c: search for the quoted call if they moved.
+
+**11-A** (template A). Module `canonicalize/dead_stores.py`.
+```python
+@dataclass(frozen=True)
+class Liveness:
+    container: str
+    write: MultiConnectorEdge      # the write (access-node in-edge)
+    live: list[subsets.Range]      # the part some later read observes; [] = dead; [whole] = keep
+    guard: str | None              # live only under this condition (DeadRowElimination's guard case)
+def element_liveness(sdfg: SDFG) -> list[Liveness]: ...   # transients only; non-representable difference = live
+```
+Rules: WCR writes are live while their destination is live and make it live before them; empty memlets are ignored.
+Start from `DeadWriteElimination` in `canonicalize/dead_writes.py:274` (it already chains DeadOverwrittenWrites,
+DeadDataflowElimination and DeadFillElimination). Test programs: `tests/passes/dead_fill_elimination_test.py`,
+`tests/passes/canonicalize/dead_writes_test.py`, `tests/passes/dead_row_elimination_test.py`,
+`tests/passes/dead_carried_store_test.py`, `tests/passes/dead_carried_store_last_only_scan_test.py`,
+`tests/passes/canonicalize/dead_loop_initialization_test.py`.
+
+**11-B**: `class EliminateDeadStores(ppl.Pass)`: three rewrites (delete, shrink subset, guard), then
+`DeadDataflowElimination` once. Cache `element_liveness` per apply; recompute only after a rewrite. Parameter
+`peel: bool = True` (DeadCarriedStoreElimination's `peel=False` mode, needed at `recognize.py:71` before LoopToScan).
+
+**11-S1 .. 11-S4** (template S):
+
+| Ticket | Member | Call sites |
+|---|---|---|
+| 11-S1 | DeadOverwrittenWrites | inside `DeadWriteElimination` (`dead_writes.py:274`) |
+| 11-S2 | DeadFillElimination | inside `DeadWriteElimination` |
+| 11-S3 | DeadRowElimination | `pipeline.py:1015`, `:1059` |
+| 11-S4 | DeadCarriedStoreElimination | `:595`, `:774`, `:995`, `:1028`, `recognize.py:71` (`peel=False`) |
+
+Extra check for every 11-S ticket: the sweep's `seconds` for DeadDataflowElimination + EliminateDeadStores is not
+above the base's DeadDataflowElimination + member (fire_compare prints both). DeadDataflowElimination itself stays
+(main-owned).
 
 ## Done when
 

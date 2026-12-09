@@ -55,15 +55,28 @@ move it out of this family.
 **Linear algebra** (TriangularSolve, GetrfNoPivot): one `idiom_recognition/linear_algebra.py` with two rows. They run
 BEFORE the einsum lift (the comment in `recognize.recognizers()`: the einsum would take the inner product out of the nest).
 
-## Steps
+## Tickets
 
-1. Move the dataclasses of `nest_to_contraction.py` into `idiom_recognition/contraction.py`; `contraction_of` handles
-   scalar bodies (LoopToEinsum's matcher) and library-node bodies (NestToContraction's).
-2. Add the property predicates; make `SpecializeEinsum` read them. Each switch-over removes one lift pass and adds a
-   test that the einsum expands to the same node the pass produced.
-3. Order: LoopToTranspose, LoopToRankKUpdate, LoopToSymm, FuseElementwiseIntoGemv, NestToContraction, LoopToEinsum.
-4. LiftEinsum is main-owned (`dace/transformation/dataflow/`): leave the transformation, but call the shared analysis
-   from canonicalization instead of it if the sweep shows equal lifts.
+Tickets follow the templates in [02-how-to-fuse-passes.md](02-how-to-fuse-passes.md#ticket-templates-families-10-19-refer-to-these); commands are in [00-agent-guide.md](00-agent-guide.md). One ticket = one commit. Line numbers are at extended 93f218374c: search for the quoted call if they moved.
+
+**14-A** (template A): move the dataclasses `Axis`, `Point`, `Operand`, `Contraction`, `BodyMatcher` from
+`idiom_recognition/nest_to_contraction.py` into new `idiom_recognition/contraction.py`; `nest_to_contraction.py`
+imports them. Add `def contraction_of(nest: LoopRegion | nodes.MapEntry) -> Contraction | None` covering scalar bodies
+(LoopToEinsum's matcher) and library-node bodies (NestToContraction's). Tests: the programs of
+`tests/canonicalize/*einsum*_test.py` and the NestToContraction tests (`grep -rln NestToContraction tests`).
+
+**14-B**: predicates on `Contraction`: `is_permutation`, `symmetric_operand`, `rank_k_update`, `shared_batch_axis`.
+`SpecializeEinsum` reads them to pick Transpose / Symm / Syrk / Syr2k / BatchedMatMul. One test per predicate: the
+einsum built from the member's test program expands to the node the member produced.
+
+**14-S1 .. 14-S6** (template S), each removes one lift pass from `recognize.py`:
+LoopToTranspose (`:67`), LoopToRankKUpdate (`:62`), LoopToSymm (`:62`), FuseElementwiseIntoGemv (`pipeline.py:997`,
+becomes a fusion case: coordinate with task 19), NestToContraction (`:67`), LoopToEinsum last (`:67`, `:74`).
+Same positional-index warning as task 12.
+
+**14-L**: `idiom_recognition/linear_algebra.py` with LoopToTriangularSolve and LoopToGetrfNoPivot as two rows,
+still BEFORE the einsum lift. **14-Y**: LoopToSymmetrize as the transpose row restricted to a triangle, or move it out
+of this family (report which). LiftEinsum (main-owned) stays.
 
 ## Done when
 

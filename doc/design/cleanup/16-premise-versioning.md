@@ -53,19 +53,41 @@ Non-versioning members leave this family: EqualityGuardedAxisToIndex is a guard 
 is a target optimization (move to `cpu_specialization/`, apply the 15% rule); ConjugateSymmetricFFT's marking
 becomes the FFT lowering reading HERMITIAN, then the pass is deleted.
 
-## Steps
+## Tickets
 
-1. Write `Contract` and `VersionUnderPremises` with ONE row (GuardDisjointSegments, small and self-contained) and
-   the shared check hoisting; switch it over.
-2. Add rows: InjectiveColumnScatters, LevelScheduledLoops, SegmentConfinedLoops, ZeroTailLoopBound,
-   SymmetricScatterToGather, ParallelizeUnderConstraint, ScatterToGuardedMaps last (largest).
-3. Time: InjectiveColumnScatters spent 95 s for one fire and ParallelizeUnderConstraint 80 s for 6 on the 12-08
-   subset. One walk with cheap fact lookups first must cut this; record per-row time on the sweep.
-4. Tests: `tests/canonicalize/smt_required_parallel_test.py`, `tsvc_loop_map_ratio_test.py`,
-   `tests/corpus/measure_parallelization.py`, `tests/passes/disjoint_footprints_test.py`,
-   `column_injective_facts_test.py`, `tests/passes/canonicalize/segment_confined_loops_test.py`,
-   `zero_tail_loop_bound_test.py`. LevelScheduledLoops and EqualityGuardedAxisToIndex have NO test: write one each
-   first (level schedule: a triangular solve over a declared LEVEL_SCHEDULE).
+Tickets follow the templates in [02-how-to-fuse-passes.md](02-how-to-fuse-passes.md#ticket-templates-families-10-19-refer-to-these); commands are in [00-agent-guide.md](00-agent-guide.md). One ticket = one commit. Line numbers are at extended 93f218374c: search for the quoted call if they moved.
+
+**16-T**: write the two missing tests first (one commit): LevelScheduledLoops (a triangular solve over a declared
+LEVEL_SCHEDULE fact becomes a doall per level, values equal to the loop) and EqualityGuardedAxisToIndex (`if ityp[na]
+== nt` over the axis binds it). Files `tests/passes/canonicalize/level_scheduled_loops_test.py`,
+`equality_guarded_axis_test.py`.
+
+**16-A**: module `parallelization/contracts/versioning.py`:
+```python
+@dataclass(frozen=True)
+class Contract:
+    name: str
+    fact: FactKind                                        # premises.md kind
+    hypothesis: Callable[[LoopRegion, SDFG], list[sympy.Basic]]    # extra facts the dependence check may assume
+    check: Callable[[LoopRegion, SDFG], str | None] | None # run-time condition, None = declared only
+    rewrite: Callable[[LoopRegion, SDFG], bool]           # the fast arm
+class VersionUnderPremises(ppl.Pass):
+    contracts: tuple[Contract, ...]
+```
+One walk over candidate loops, contracts in order, checks hoisted per container (O(1) checks first) and shared, then
+`specialize_loop_under_condition`. First row: GuardDisjointSegments (`pipeline.py:837`, `:891`), template S.
+
+**16-S2 .. 16-S8** (template S): InjectiveColumnScatters (`:833`), LevelScheduledLoops (`:895`),
+SegmentConfinedLoops (`:892`), ZeroTailLoopBound (`:660`, kept as a row), SymmetricScatterToGather (`:764`, kept as a
+row), ParallelizeUnderConstraint (`:835`), ScatterToGuardedMaps (`:848`, largest, last). Extra check per ticket:
+fire_compare `seconds` of the row is not above the member's (InjectiveColumnScatters was 95 s for 1 fire).
+Tests to run in every ticket: `tests/canonicalize/smt_required_parallel_test.py`, `tsvc_loop_map_ratio_test.py`,
+`tests/passes/disjoint_footprints_test.py`, `column_injective_facts_test.py`,
+`tests/passes/canonicalize/segment_confined_loops_test.py`, `zero_tail_loop_bound_test.py`.
+
+**16-O**: EqualityGuardedAxisToIndex moves to task 17 (row 6); NarrowIndexArrays moves to `cpu_specialization/`
+(apply the 15% rule: measure, delete if below); ConjugateSymmetricFFT: the FFT expansion reads HERMITIAN, then
+delete the pass. One commit each.
 
 ## Done when
 

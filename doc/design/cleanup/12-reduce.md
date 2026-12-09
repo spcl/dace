@@ -54,18 +54,56 @@ accumulator (FuseChainedScalarReductions), collapse the frontend's copy chain (A
 A carried in-place update a refused loop keeps (CarriedAccumulationToWCR, LiftLoopCarriedReduction) is the
 "array reduce" row; LiftLoopCarriedReduction's cost refusal on symbolic trip counts stays as that row's predicate.
 
-## Steps
+## Tickets
 
-1. Build `carried_values` in a new `idiom_recognition/carried.py`, reusing `loop_to_reduce.chase_forward_to_accum`
-   and `only_read_modify_written`. Test it on the test programs of every member: it must classify each the way that
-   member lifts it today.
-2. `LiftReductions` = classification + one rewrite per row. Order of switch-over (smallest first): FoldIdentitySeed,
-   FoldCombine, ConstantStoreToLogical, FuseChainedScalarReductions, CarriedAccumulation, LiftLoopCarriedReduction,
-   LoopToConditionalReduce, MaskGuardedAccumulation, LoopToReduce, ArgMaxLift, LiftBreakToFindFirst last.
-3. ArgMaxLift (2,408 lines) is the size outlier: most of it handles index offsets and tie-breaking. Keep its
-   semantics tests (`tests/canonicalize/arg_max_lift_index_offset_test.py`, `canonicalize_arg_max_lift_test.py`) and
-   express the tie rule as a field of the arg-reduce row.
-4. `recognize.py` then lists one recognizer where it lists six recurrence recognizers today; scan stays a sibling.
+Tickets follow the templates in [02-how-to-fuse-passes.md](02-how-to-fuse-passes.md#ticket-templates-families-10-19-refer-to-these); commands are in [00-agent-guide.md](00-agent-guide.md). One ticket = one commit. Line numbers are at extended 93f218374c: search for the quoted call if they moved.
+
+**12-A** (template A). Module `idiom_recognition/carried.py` (shared with task 13 and 15).
+```python
+@dataclass(frozen=True)
+class Carried:
+    loop: LoopRegion
+    container: str
+    subset: subsets.Range          # the carried element(s)
+    update: sympy.Basic            # acc' = update, with the symbol `acc_prev` for the previous value
+    guard: sympy.Basic | None      # condition under which the update runs
+    read_in_body: bool             # True = scan (task 13), False = reduction (this task)
+    seed: MultiConnectorEdge | None    # store before the loop
+    combine: MultiConnectorEdge | None # store after the loop that reads the result
+def carried_values(loop: LoopRegion) -> list[Carried]: ...
+```
+Reuse `loop_to_reduce.chase_forward_to_accum` and `only_read_modify_written` (import, do not copy). Test: for the
+test programs of each member in the table below, `carried_values` returns the accumulator the member lifts.
+
+**12-B**: `classify(c: Carried) -> Row | None` with `class Row(enum.Enum)`: `REDUCE`, `MASKED_REDUCE`, `ARRAY_REDUCE`,
+`ARG_REDUCE`, `LOGICAL`, `FIND_FIRST` (table in Design). Tests: one per row, plus `read_in_body=True` gives `None`.
+
+**12-C**: `class LiftReductions(ppl.Pass)`: for every loop, `carried_values`, `classify`, the pre-steps (identity
+seed, combine fold, chained re-association), the row's rewrite. No call site yet.
+
+**12-S1 .. 12-S11** (template S), smallest first. LiftReductions runs at the `recognize.py` slot of the first
+recognizer it replaces; pipeline call sites become pre-steps inside it:
+
+| Ticket | Member | Row | Call site |
+|---|---|---|---|
+| S1 | FoldIdentitySeedIntoReduce | pre-step | `pipeline.py:298` |
+| S2 | FoldCombineIntoReduce | pre-step | `pipeline.py:1073` (serves ICON velocity: that kernel must keep its lift) |
+| S3 | ConstantStoreToLogicalReduction | LOGICAL | `pipeline.py:785` |
+| S4 | FuseChainedScalarReductions | pre-step | `pipeline.py:860` |
+| S5 | CarriedAccumulationToWCR | ARRAY_REDUCE | `pipeline.py:876` |
+| S6 | LiftLoopCarriedReduction | ARRAY_REDUCE (keep its symbolic-trip-count refusal) | `recognize.py:53` |
+| S7 | LoopToConditionalReduce | MASKED_REDUCE | `recognize.py:52` |
+| S8 | MaskGuardedAccumulation | MASKED_REDUCE | `recognize.py:67` |
+| S9 | LoopToReduce + AccumulatorCopyChainToWCR | REDUCE | `recognize.py:48`, `pipeline.py:861` |
+| S10 | ArgMaxLift | ARG_REDUCE (tie rule = a field of the row) | `recognize.py:51` |
+| S11 | LiftBreakToFindFirst | FIND_FIRST | `pipeline.py:656` |
+
+S10 keeps `tests/canonicalize/arg_max_lift_index_offset_test.py` and `canonicalize_arg_max_lift_test.py` unchanged.
+Warning for S6-S9: `recognize.recurrence_recognizers()` indexes its list by position (commenting one out raised
+`IndexError` on `recurrences[5]` on 12-09). Replace entries, never only remove them, and fix the indices in the same
+commit.
+
+**12-D** (template D).
 
 ## Done when
 

@@ -46,15 +46,42 @@ arms' effects (stores only, one element, maps only, mixed). One pass computes it
 MoveIfIntoLoop pushes a loop-invariant guard INTO a loop (to make a perfect nest for distribution). That conflicts
 with (2) unless the stage knows why: keep it as a parameter of the loop-distribution stage (task 19), not here.
 
-## Steps
+## Tickets
 
-1. `guard_facts` with tests from the 19 MoveIfIntoLoop test files, `tests/passes/lift_trivial_if_test.py`,
-   `tests/passes/canonicalize/select_branch_maps_test.py`, `tests/canonicalize/select_same_element_stores_test.py`,
-   `canonicalize_coexisting_guards_test.py`, `guarded_statement_split_merge_test.py`.
-2. Switch-over order: LiftTrivialIf (row 1), SelectSameElementStores + SelectBranchMaps (row 5), MergeGuards +
-   ConditionFusion (row 4; ConditionFusion is in `interstate/`, keep the transformation for main, stop calling it),
-   MoveIfIntoMap + DistributeIfIntoMaps (row 3), MoveMapInvariantIfUp (row 2), EqualityGuardedAxisToIndex (row 6, write
-   its missing test first).
+Tickets follow the templates in [02-how-to-fuse-passes.md](02-how-to-fuse-passes.md#ticket-templates-families-10-19-refer-to-these); commands are in [00-agent-guide.md](00-agent-guide.md). One ticket = one commit. Line numbers are at extended 93f218374c: search for the quoted call if they moved.
+
+**17-A** (template A). Module `canonicalize/guards.py`.
+```python
+class ArmKind(enum.Enum):
+    STORES_ONLY = 1; ONE_ELEMENT = 2; MAPS_ONLY = 3; MIXED = 4
+@dataclass(frozen=True)
+class GuardFact:
+    block: ConditionalBlock
+    condition: sympy.Basic
+    reads: tuple[str, ...]                 # symbols and containers the condition reads
+    invariant_up_to: ControlFlowRegion | nodes.MapEntry   # outermost scope where all reads are unchanged
+    arms: tuple[ArmKind, ...]
+def guard_facts(sdfg: SDFG) -> list[GuardFact]: ...
+```
+Test programs: `grep -rln MoveIfIntoLoop tests` (19 files), `tests/passes/lift_trivial_if_test.py`,
+`tests/passes/canonicalize/select_branch_maps_test.py`, `tests/canonicalize/select_same_element_stores_test.py`,
+`canonicalize_coexisting_guards_test.py`, `guarded_statement_split_merge_test.py`.
+
+**17-B**: `class NormalizeGuards(ppl.Pass)`: the six rows of Design applied to a fixpoint, rows as methods.
+
+**17-S1 .. 17-S6** (template S):
+
+| Ticket | Members | Row | Call sites (`pipeline.py`) |
+|---|---|---|---|
+| S1 | LiftTrivialIf | 1 | `:951` |
+| S2 | SelectSameElementStores, SelectBranchMaps | 5 | `:709`, `:719`, `:948` |
+| S3 | MergeGuards, ConditionFusion (keep the `interstate/` class for main, stop calling it) | 4 | `:946`, `recognize.py:74`, `:570` |
+| S4 | MoveIfIntoMap, DistributeIfIntoMaps | 3 | `:682`, `:1005`, `:950`, `:1007` |
+| S5 | MoveMapInvariantIfUp | 2 | `:1031` |
+| S6 | EqualityGuardedAxisToIndex (needs 16-T's test) | 6 | `:1067` |
+
+MoveIfIntoLoop (`:730`) stays out: it becomes a parameter of task 19's distribution stage. BranchElimination belongs to
+the vectorizer: untouched.
 
 ## Done when
 
