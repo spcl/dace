@@ -11,6 +11,7 @@ second-order and linear-fractional forms. :func:`classify_subset` reads the ``ou
 import ast
 from typing import Any, NamedTuple
 
+import numpy
 import sympy
 
 from dace import SDFG, dtypes, subsets, symbolic
@@ -550,6 +551,37 @@ def split_fold(expr: Any, carry: str, heads: dict[type, Any]) -> tuple[Any, Any]
     if sym in rest.free_symbols:
         return None
     return op, rest
+
+
+#: The fold operator of each scalar :class:`ScanOp`, as :func:`fold_identity` spells it.
+SCAN_FOLD_OPERATOR: dict[ScanOp, str] = {ScanOp.SUM: "+", ScanOp.PRODUCT: "*", ScanOp.MIN: "min", ScanOp.MAX: "max"}
+
+
+def fold_identity(op: str | ScanOp, dtype: dtypes.typeclass) -> Any:
+    """The seed of a fold over ``op`` at ``dtype``: the value one more ``acc = acc op seed`` leaves unchanged, or
+    ``None`` when ``dtype`` has none the code generators can spell.
+
+    ``op`` is ``+ - * min max and or`` or a scalar :class:`ScanOp` (``-`` seeds as ``+``: ``acc - x`` folds a sum).
+    Integers seed ``min``/``max`` with their exact ``iinfo`` bounds (a float ``inf`` would be cut when stored), floats
+    with ``inf``/``-inf`` as ``::dace::scan::detail::min_identity``/``max_identity`` do, and a logical fold starts
+    from the truth value it cannot change, a bool when the accumulator is one."""
+    if isinstance(op, ScanOp):
+        op = SCAN_FOLD_OPERATOR.get(op, "")
+    nptype = dtype.as_numpy_dtype()
+    integral = bool(numpy.issubdtype(nptype, numpy.integer))
+    if op in ("+", "-"):
+        return 0 if integral else 0.0
+    if op == "*":
+        return 1 if integral else 1.0
+    if op in ("and", "or"):
+        return (op == "and") if dtype == dtypes.bool_ else int(op == "and")
+    if op in ("min", "max"):
+        if integral:
+            info = numpy.iinfo(nptype)
+            return int(info.max if op == "min" else info.min)
+        if numpy.issubdtype(nptype, numpy.floating):
+            return float("inf") if op == "min" else float("-inf")
+    return None
 
 
 def carried_fold(expr: Any, carry: str) -> tuple[ScanOp, Any] | None:

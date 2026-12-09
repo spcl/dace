@@ -12,7 +12,6 @@ import numpy as np
 
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace import memlet as mm
-from dace.frontend import operations
 from dace.libraries.standard.nodes.scan import ScanOp
 from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_range
@@ -23,29 +22,13 @@ from dace.subsets import Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.analysis.recurrence import carried_fold, tasklet_symbolic_output
+from dace.transformation.passes.analysis.recurrence import carried_fold, fold_identity, tasklet_symbolic_output
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.split_statements import value_edges
 
-#: Reduction operator string -> WCR lambda, to take the identity from :func:`~dace.dtypes.reduction_identity`.
-OP_TO_WCR: dict[str, str] = {
-    "+": "lambda a, b: a + b",
-    "-": "lambda a, b: a + b",
-    "*": "lambda a, b: a * b",
-}
-
-
-def _identity_value(op_str: str, dtype: dtypes.typeclass) -> Any:
-    """The neutral element of ``op_str`` in ``dtype`` as a plain Python scalar, or ``None``."""
-    redtype = operations.detect_reduction_type(OP_TO_WCR[op_str])
-    ident = dtypes.reduction_identity(dtype, redtype)
-    if ident is None:
-        return None
-    return ident.item() if isinstance(ident, np.generic) else ident
-
 
 def fold_operator(tasklet: nodes.Tasklet, acc_conn: str, addend_conn: str) -> tuple[str, str] | None:
-    """``(out, op)`` of a tasklet ``out = acc OP addend``, ``op`` in :data:`OP_TO_WCR`: ``acc + x``, ``acc - x``
+    """``(out, op)`` of a tasklet ``out = acc OP addend``, ``op`` one of ``+ - *``: ``acc + x``, ``acc - x``
     or ``acc * x`` (:func:`~recurrence.carried_fold`), either way round where the operator commutes."""
     if len(tasklet.out_connectors) != 1:
         return None
@@ -175,7 +158,7 @@ class LoopToConditionalReduce(ppl.Pass):
         if update is None:
             return None
         out_conn, op_str = update
-        identity_value = _identity_value(op_str, sdfg.arrays[acc_name].dtype)
+        identity_value = fold_identity(op_str, sdfg.arrays[acc_name].dtype)
         if identity_value is None:
             return None
         # The mask scalar has the accumulator's type: a narrowing addend would be cut before the update, not after it.

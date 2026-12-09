@@ -72,6 +72,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import wcr_operator
 from dace.transformation.passes.analysis import scopes
+from dace.transformation.passes.analysis.recurrence import fold_identity
 from dace.transformation.passes.privatize_scatter_reduction import is_data_dependent_scatter_sink
 
 #: Reduction op -> the augassign op it normalizes to (``-`` accumulates like ``+``).
@@ -100,27 +101,6 @@ def _rmw_tasklet_code(op: str) -> str:
     if op == "max":
         return "__out = max(__old, __addend)"
     raise ValueError(f"unsupported read-modify-write op {op!r}")
-
-
-def _identity_value(op: str, dtype: dtypes.typeclass):
-    """Return the SDFG-level seed value for ``op``'s identity at ``dtype``.
-
-    Integer dtypes use exact ``iinfo`` bounds for ``min`` / ``max`` (a float ``inf``
-    seed would be silently wrong once truncated to an integer accumulator).
-    """
-    is_int = numpy.issubdtype(dtype.type, numpy.integer)
-    if op == "+":
-        return 0 if is_int else 0.0
-    if op == "*":
-        return 1 if is_int else 1.0
-    if op == "min":
-        return int(numpy.iinfo(dtype.type).max) if is_int else float("inf")
-    if op == "max":
-        return int(numpy.iinfo(dtype.type).min) if is_int else float("-inf")
-    # A logical fold (ConstantStoreToLogicalReduction's flags) starts from the truth value it cannot change
-    if op in ("or", "and"):
-        return (op == "and") if dtype == dtypes.bool_ else int(op == "and")
-    raise ValueError(f"unknown op {op!r}")
 
 
 def accumulates_into(sd: SDFG, targets: set[str]) -> bool:
@@ -162,6 +142,14 @@ def accumulates_into(sd: SDFG, targets: set[str]) -> bool:
 
 
 @transformation.explicit_cf_compatible
+def seed_of(op: str, dtype: dtypes.typeclass) -> Any:
+    """:func:`~dace.transformation.passes.analysis.recurrence.fold_identity`, refusing a fold it has no seed for."""
+    val = fold_identity(op, dtype)
+    if val is None:
+        raise ValueError(f"no identity for {op!r} at {dtype}")
+    return val
+
+
 class NormalizeWCR(ppl.Pass):
     """Normalize WCR into the codegen-supported shapes.
 
@@ -221,7 +209,7 @@ class NormalizeWCR(ppl.Pass):
 
     def _seed_state(self, nsdfg: SDFG, priv: str, desc: data.Data, op: str) -> None:
         """Seed ``priv`` to ``op``'s identity in a fresh start state of ``nsdfg``."""
-        val = _identity_value(op, desc.dtype)
+        val = seed_of(op, desc.dtype)
         st = nsdfg.add_state_before(nsdfg.start_block, label="_nnr_seed", is_start_block=True)
         w = st.add_write(priv)
         if isinstance(desc, data.Scalar) or tuple(desc.shape) == (1,):
@@ -436,7 +424,7 @@ class NormalizeWCR(ppl.Pass):
                     and e.dst.data == acc
                 ):
                     return
-        val = _identity_value(op, desc.dtype)
+        val = seed_of(op, desc.dtype)
         seed = sdfg.add_state_before(sdfg.start_block, label="_nnr_outer_seed", is_start_block=True)
         w = seed.add_write(acc)
         if isinstance(desc, data.Scalar) or tuple(desc.shape) == (1,):

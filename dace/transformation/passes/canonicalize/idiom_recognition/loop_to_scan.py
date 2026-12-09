@@ -44,7 +44,6 @@ import copy
 from collections.abc import Sequence
 from typing import Any, NamedTuple
 
-import numpy
 import sympy
 
 import dace
@@ -93,6 +92,7 @@ from dace.transformation.passes.analysis.recurrence import (
     Leaf,
     carry_distance_kind,
     classify_subset,
+    fold_identity,
     scan_update,
     split_recurrence,
     value_walk,
@@ -3276,31 +3276,6 @@ def _masked_update_within(state: SDFGState, loop: LoopRegion) -> bool:
     return False
 
 
-def _identity_for_op(op: ScanOp, dtype: dtypes.typeclass) -> int | float | None:
-    """The identity element for an associative scan op in ``dtype`` -- a
-    per-iter ``delta_buf[i]`` write of this value contributes nothing to the
-    fold. SUM/PRODUCT are dtype-independent (0/1). MIN/MAX match
-    ``::dace::scan::detail::min_identity``/``max_identity`` in the runtime
-    header: +-inf for floating types (their ordered extreme is not a finite
-    value), ``numeric_limits::max``/``lowest`` for integer types. Returns
-    ``None`` when ``dtype`` has no known identity for ``op`` -- callers must
-    refuse the lift rather than guess.
-    """
-    if op == ScanOp.SUM:
-        return 0.0
-    if op == ScanOp.PRODUCT:
-        return 1.0
-    if op not in (ScanOp.MIN, ScanOp.MAX):
-        return None
-    nptype = dtype.as_numpy_dtype()
-    if numpy.issubdtype(nptype, numpy.floating):
-        return float("inf") if op == ScanOp.MIN else float("-inf")
-    if numpy.issubdtype(nptype, numpy.integer):
-        info = numpy.iinfo(nptype.name)
-        return int(info.max) if op == ScanOp.MIN else int(info.min)
-    return None
-
-
 def _masked_scan_has_known_identity(info: "_Scan", sdfg: SDFG) -> bool:
     """``True`` unless ``info`` sits in a masked conditional branch whose op has
     no known identity for its output dtype. A masked branch pre-zeroes
@@ -3311,7 +3286,7 @@ def _masked_scan_has_known_identity(info: "_Scan", sdfg: SDFG) -> bool:
     """
     if not _in_conditional_branch(info.body_state):
         return True
-    return _identity_for_op(info.op, sdfg.arrays[info.out_name].dtype) is not None
+    return fold_identity(info.op, sdfg.arrays[info.out_name].dtype) is not None
 
 
 def _emit_delta_buf_zero_init(
@@ -3319,7 +3294,7 @@ def _emit_delta_buf_zero_init(
 ):
     """Insert a state BEFORE ``loop`` that fills ``delta_buf`` with the op's
     identity element (0 for SUM, 1 for PRODUCT, dtype's ordered extreme for
-    MIN/MAX -- see :func:`_identity_for_op`). The state's single ``Map`` over
+    MIN/MAX -- see :func:`~dace.transformation.passes.analysis.recurrence.fold_identity`). The state's single ``Map`` over
     the trip range writes one element per iteration.
 
     Callers must have already refused the lift when
@@ -3327,7 +3302,7 @@ def _emit_delta_buf_zero_init(
     trusts that and does not re-check.
     """
 
-    init_val = _identity_for_op(op, dtype)
+    init_val = fold_identity(op, dtype)
     assert init_val is not None, "caller must refuse the lift when the identity is unknown"
     s_init = parent.add_state(loop.label + "_delta_init")
     pre_edges = list(parent.in_edges(loop))
