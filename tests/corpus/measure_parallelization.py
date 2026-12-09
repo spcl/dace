@@ -281,31 +281,24 @@ def _hpcagent_framework():
 
 
 def _hpcagent_names() -> list[str]:
-    """Path-keys of the hpcagent_bench kernels this sweep measures: every ``foundation`` /
-    ``hpc`` / ``ml`` track kernel EXCEPT the ones the ``poly`` corpus above already runs
-    (``subtrack == 'polybench'`` -- the identical kernel, ported into hpcagent_bench) and any kernel with no DaCe implementation at all. Skips are counted
-    and named below, never silent.
+    """Path-keys of the hpcagent_bench kernels this sweep measures: every kernel with a DaCe implementation (the bench
+    no longer carries a polybench port, so nothing duplicates the ``poly`` corpus). Skips are counted and named below,
+    never silent.
     """
     from hpcagent_bench import paths as hpcagent_paths
     from hpcagent_bench.spec import KERNELS, BenchSpec
 
-    covered: list[str] = []
     no_dace: list[str] = []
     names: list[str] = []
     for key in KERNELS.select_keys("all"):
         spec = BenchSpec.load(key)
-        if spec.subtrack == "polybench":
-            covered.append(key)
-            continue
         kdir = hpcagent_paths.BENCHMARKS / spec.relative_path
         if not (kdir / f"{spec.module_name}_dace.py").exists():
             no_dace.append(key)
             continue
         names.append(key)
     print(
-        f"[hpcagent] {len(names)} kernels selected; skipped {len(covered)} "
-        f"(poly duplicates already covered above), {len(no_dace)} (no DaCe impl): "
-        f"{sorted(no_dace)}",
+        f"[hpcagent] {len(names)} kernels selected; skipped {len(no_dace)} (no DaCe impl): {sorted(no_dace)}",
         flush=True,
     )
     return sorted(names)
