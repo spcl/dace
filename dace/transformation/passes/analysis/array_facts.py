@@ -21,7 +21,6 @@ consumer's conflict query as axioms instantiated over the array reads the query 
 import ast
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -64,22 +63,13 @@ SUBSTITUTION_DEPTH = 8
 FactKind = symbolic.DataFactKind
 
 
-@dataclass(frozen=True, slots=True)
-class ArrayFact:
-    """A property of ``array``'s contents; ``origin`` names the blocks (or declaration) that establish it."""
+#: An inferred fact with the container it holds of: the former ``ArrayFact.array`` is the tuple's first element.
+Fact = tuple[str, symbolic.DataFact]
 
-    kind: FactKind
-    array: str
-    lo: Any = None
-    hi: Any = None
-    sentinel: int | None = None
-    origin: str = ""
-    segments: str | None = None
-    width: Any = None
 
-    def describe(self) -> str:
-        text = symbolic.DataFact(self.kind, self.lo, self.hi, self.sentinel, self.segments, self.width).text(self.array)
-        return f"{text} ({self.origin})" if self.origin else text
+def describe(array: str, fact: symbolic.DataFact) -> str:
+    """The fact as a sentence about ``array``: its text, and the blocks that establish it, or which source does."""
+    return f"{fact.text(array)} ({fact.origin or fact.source.name.lower()})"
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -343,7 +333,7 @@ def scatter_store(block: ControlFlowBlock, name: str) -> Store | None:
     return store
 
 
-def injective_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> ArrayFact | None:
+def injective_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> symbolic.DataFact | None:
     """``INJECTIVE`` from the nearest writers of ``name``: a scatter after a constant fill.
 
     Each surviving non-sentinel entry was stored by a distinct iteration, since every iteration stores at most one
@@ -363,7 +353,9 @@ def injective_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> A
         return None
     lo, hi = value_range(store.value, store.itervar, start, end)
     origin = f"scatter {writers[0].label} after fill {writers[1].label}"
-    return ArrayFact(FactKind.INJECTIVE, name, lo, hi, sentinel, origin)
+    return symbolic.DataFact(
+        FactKind.INJECTIVE, lo, hi, sentinel, source=symbolic.PremiseSource.INFERRED, origin=origin
+    )
 
 
 def writer_chain(block: ControlFlowBlock, name: str) -> list[ControlFlowBlock]:
@@ -423,7 +415,7 @@ def row_copy_source(block: ControlFlowBlock, name: str, desc: dt.Data) -> str | 
     return source
 
 
-def row_copy_fact(block: ControlFlowBlock, name: str, desc: dt.Data) -> ArrayFact | None:
+def row_copy_fact(block: ControlFlowBlock, name: str, desc: dt.Data) -> symbolic.DataFact | None:
     """``INJECTIVE`` of ``name`` on entry to ``block`` when it is a whole copy of one row (:func:`row_copy_source`) of
     a container declared ``ROW_INJECTIVE``."""
     source = row_copy_source(block, name, desc)
@@ -432,7 +424,9 @@ def row_copy_fact(block: ControlFlowBlock, name: str, desc: dt.Data) -> ArrayFac
         return None
     if not any(f.kind is FactKind.ROW_INJECTIVE for f in declared_facts(writer, source)):
         return None
-    return ArrayFact(FactKind.INJECTIVE, name, origin=f"copy {writer.label} of one row of {source}")
+    return symbolic.DataFact(
+        FactKind.INJECTIVE, source=symbolic.PremiseSource.INFERRED, origin=f"copy {writer.label} of one row of {source}"
+    )
 
 
 def prove_never_equal(value: Any, constant: int, itervar: str, start: Any, end: Any, step: Any) -> bool | None:
@@ -506,7 +500,7 @@ def only_grows(loop: LoopRegion, acc: str, nonneg: set[str]) -> bool:
     return True
 
 
-def scan_fact(state: SDFGState, name: str, nonneg: set[str]) -> ArrayFact | None:
+def scan_fact(state: SDFGState, name: str, nonneg: set[str]) -> symbolic.DataFact | None:
     """``NONDECREASING`` over the elements a prefix ``Scan``, ``state``'s one store into ``name``, writes: a running
     maximum, or a running sum of nonnegative values (a seed or an exclusive scan's identity only shifts it)."""
     edges = write_edges(state, name)
@@ -527,8 +521,12 @@ def scan_fact(state: SDFGState, name: str, nonneg: set[str]) -> ArrayFact | None
     subset = edge.data.dst_subset or edge.data.subset
     if subset.dims() != 1 or subset[0][2] != 1:
         return None
-    return ArrayFact(
-        FactKind.NONDECREASING, name, subset[0][0], subset[0][1], None, f"prefix {node.op.value} {node.label}"
+    return symbolic.DataFact(
+        FactKind.NONDECREASING,
+        subset[0][0],
+        subset[0][1],
+        source=symbolic.PremiseSource.INFERRED,
+        origin=f"prefix {node.op.value} {node.label}",
     )
 
 
@@ -649,7 +647,7 @@ def scan_total(state: SDFGState, name: str, nonneg: set[str]) -> str | None:
 
 def copied_nondecreasing(
     chain: list[ControlFlowBlock], copy: SDFGState, tail: SDFGState | None, name: str, nonneg: set[str]
-) -> ArrayFact | None:
+) -> symbolic.DataFact | None:
     """``NONDECREASING`` of ``name`` from ``copy``, a state copying a nondecreasing range of another container into
     it (:func:`copy_store`), optionally followed by ``tail``, one store of that container's prefix-sum total right
     after the copied range (:func:`scan_total`): CSR row pointers built from an exclusive scan and its total."""
@@ -663,7 +661,7 @@ def copied_nondecreasing(
         return None
     origin = f"copy {copy.label} of {fact.origin}"
     if tail is None:
-        return ArrayFact(FactKind.NONDECREASING, name, lo, hi, None, origin)
+        return symbolic.DataFact(FactKind.NONDECREASING, lo, hi, source=symbolic.PremiseSource.INFERRED, origin=origin)
     scans = [b for b in rest if writes(b, source)]
     total = scan_total(scans[0], source, nonneg) if isinstance(scans[0], SDFGState) else None
     edges = write_edges(tail, name)
@@ -685,10 +683,18 @@ def copied_nondecreasing(
     between = chain[chain.index(tail) + 1 : chain.index(scans[0])]
     if any(writes(b, total) for b in between):
         return None
-    return ArrayFact(FactKind.NONDECREASING, name, lo, hi + 1, None, f"{origin} and its total in {tail.label}")
+    return symbolic.DataFact(
+        FactKind.NONDECREASING,
+        lo,
+        hi + 1,
+        source=symbolic.PremiseSource.INFERRED,
+        origin=f"{origin} and its total in {tail.label}",
+    )
 
 
-def nondecreasing_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data, nonneg: set[str]) -> ArrayFact | None:
+def nondecreasing_fact(
+    chain: list[ControlFlowBlock], name: str, desc: dt.Data, nonneg: set[str]
+) -> symbolic.DataFact | None:
     """``NONDECREASING`` from the nearest writers of ``name``: a prefix ``Scan`` (:func:`scan_fact`), a copy of a
     nondecreasing range (:func:`copied_nondecreasing`), or a running-sum loop storing the sum at ``i + b`` on every
     iteration, optionally followed by one store of the final sum at ``end + b + 1``."""
@@ -742,10 +748,10 @@ def nondecreasing_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data, 
             return None
         hi = hi + 1
         origin += f" and its total in {tail.label}"
-    return ArrayFact(FactKind.NONDECREASING, name, lo, hi, None, origin)
+    return symbolic.DataFact(FactKind.NONDECREASING, lo, hi, source=symbolic.PremiseSource.INFERRED, origin=origin)
 
 
-def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> ArrayFact | None:
+def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> symbolic.DataFact | None:
     """``DISJOINT_SEGMENTS`` of width ``w`` from the nearest writer of ``name`` in ``chain``, a loop or map that stores
     at ``i + b`` once per iteration the cumulative sum of a width ``w >= 0`` it does not change: its closed form
     ``w * i + c``, or a running sum the iteration adds ``w`` to once (``offs[i] = pos; pos = pos + w``)."""
@@ -796,18 +802,17 @@ def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> Ar
     if not symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, zero, width), block.sdfg.facts()):
         return None
     start, end = store.bounds[:2]
-    return ArrayFact(
+    return symbolic.DataFact(
         FactKind.DISJOINT_SEGMENTS,
-        name,
         start + offset,
         end + offset,
-        None,
-        f"cumulative sum {block.label}",
         width=width,
+        source=symbolic.PremiseSource.INFERRED,
+        origin=f"cumulative sum {block.label}",
     )
 
 
-def checked_fact(block: ControlFlowBlock, name: str) -> ArrayFact | None:
+def checked_fact(block: ControlFlowBlock, name: str) -> symbolic.DataFact | None:
     """The ``DISJOINT_SEGMENTS`` fact of ``name`` a segment check establishes where ``block`` runs (the check
     ``GuardDisjointSegments`` emits): ``block`` lies in the branch a conditional takes on the check's flag, and
     neither the conditional nor anything between the check and it writes ``name``."""
@@ -824,7 +829,7 @@ def checked_fact(block: ControlFlowBlock, name: str) -> ArrayFact | None:
     return None
 
 
-def flag_fact(conditional: ConditionalBlock, condition: str, name: str) -> ArrayFact | None:
+def flag_fact(conditional: ConditionalBlock, condition: str, name: str) -> symbolic.DataFact | None:
     """The fact a segment check before ``conditional`` establishes under ``condition``, ``count == 0 and (w) >= 0``:
     ``count`` takes the sum a map over ``c`` in ``[lo, hi)`` reduces from ``1 if name[c + 1] < name[c] + (w)``,
     into a total zeroed right before it."""
@@ -854,7 +859,14 @@ def flag_fact(conditional: ConditionalBlock, condition: str, name: str) -> Array
             return None
         lo, hi = bounds
         width_expr = symbolic.pystr_to_symbolic(width)
-        return ArrayFact(FactKind.DISJOINT_SEGMENTS, name, lo, hi, None, f"checked by {block.label}", width=width_expr)
+        return symbolic.DataFact(
+            FactKind.DISJOINT_SEGMENTS,
+            lo,
+            hi,
+            width=width_expr,
+            source=symbolic.PremiseSource.INFERRED,
+            origin=f"checked by {block.label}",
+        )
     return None
 
 
@@ -1151,7 +1163,7 @@ def widest(bounds: list[Any], upper: bool, facts: symbolic.Facts) -> Any | None:
     return None
 
 
-def bounded_facts(sdfg: SDFG) -> dict[str, ArrayFact]:
+def bounded_facts(sdfg: SDFG) -> dict[str, symbolic.DataFact]:
     """``BOUNDED`` of each one-dimensional integer transient of ``sdfg`` every store into which is bounded
     (:func:`store_bounds`): over the smallest of their lower bounds and the largest of their upper bounds, if the
     SDFG's facts order them. Holds for every value the program stores, so at every point. Derived in one walk over
@@ -1172,7 +1184,7 @@ def bounded_facts(sdfg: SDFG) -> dict[str, ArrayFact]:
                 stores.setdefault(dn.data, []).extend(
                     store_bounds(sdfg, state, e, invariant) for e in state.in_edges(dn) if not e.data.is_empty()
                 )
-    found: dict[str, ArrayFact] = {}
+    found: dict[str, symbolic.DataFact] = {}
     facts = None
     for name, bounds in stores.items():
         if not bounds or None in bounds:
@@ -1180,7 +1192,9 @@ def bounded_facts(sdfg: SDFG) -> dict[str, ArrayFact]:
         facts = sdfg.facts() if facts is None else facts
         lo, hi = widest([b[0] for b in bounds], False, facts), widest([b[1] for b in bounds], True, facts)
         if lo is not None and hi is not None:
-            found[name] = ArrayFact(FactKind.BOUNDED, name, lo, hi, origin="every store is bounded")
+            found[name] = symbolic.DataFact(
+                FactKind.BOUNDED, lo, hi, source=symbolic.PremiseSource.INFERRED, origin="every store is bounded"
+            )
     return found
 
 
@@ -1189,14 +1203,14 @@ def facts_at(
     block: ControlFlowBlock,
     names: Iterable[str],
     nonneg: set[str] | None = None,
-    bounded: dict[str, ArrayFact] | None = None,
-) -> list[ArrayFact]:
+    bounded: dict[str, symbolic.DataFact] | None = None,
+) -> list[symbolic.DataFact]:
     """The facts known of each of ``names`` on entry to ``block``: derived from the nearest writers before it, or,
     when nothing before it writes the container, the ones assumed on entry to the SDFG (:func:`declared_facts`).
     ``nonneg`` and ``bounded`` are :func:`nonnegative_containers` and :func:`bounded_facts` of ``sdfg``, when the
     caller holds them while ``sdfg`` is unchanged; derived here on first need otherwise."""
     chain, _ = preceding_chain(block)
-    found: list[ArrayFact] = []
+    found: list[symbolic.DataFact] = []
     for name in names:
         desc = sdfg.arrays.get(name)
         if desc is None:
@@ -1209,7 +1223,13 @@ def facts_at(
         if fact is not None:
             found.append(fact)
         elif nonneg is not None and name in nonneg:
-            found.append(ArrayFact(FactKind.NONNEGATIVE, name, origin="every store is nonnegative"))
+            found.append(
+                symbolic.DataFact(
+                    FactKind.NONNEGATIVE,
+                    source=symbolic.PremiseSource.INFERRED,
+                    origin="every store is nonnegative",
+                )
+            )
         segments = segments_fact(chain, name, desc) or checked_fact(block, name)
         if segments is not None:
             found.append(segments)
@@ -1221,12 +1241,9 @@ def facts_at(
     return found
 
 
-def declared_facts(block: ControlFlowBlock, name: str) -> list[ArrayFact]:
+def declared_facts(block: ControlFlowBlock, name: str) -> list[symbolic.DataFact]:
     """The facts assumed of ``name`` on entry to ``block`` (:meth:`SymbolResolver.data_facts_at`)."""
-    return [
-        ArrayFact(f.kind, name, f.lo, f.hi, f.sentinel, "declared", f.segments, f.width)
-        for f in SymbolResolver().data_facts_at(block, name)
-    ]
+    return list(SymbolResolver().data_facts_at(block, name))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1449,8 +1466,8 @@ def runs_at_most_once(loop: LoopRegion, bounds: tuple[Any, Any, Any]) -> bool:
 
 
 def conflict_free_under_facts(
-    sdfg: SDFG, loop: LoopRegion, name: str, accumulating: bool = False, assumed: Iterable[ArrayFact] = ()
-) -> list[ArrayFact] | None:
+    sdfg: SDFG, loop: LoopRegion, name: str, accumulating: bool = False, assumed: Iterable[Fact] = ()
+) -> list[Fact] | None:
     """The facts under which the solver proves that no two iterations of ``loop`` store into one element of
     ``name``, whose reads of other iterations' stores the solver also excludes (:func:`read_bounds`); ``None`` if there are
     none.
@@ -1458,10 +1475,11 @@ def conflict_free_under_facts(
     A store's subset may name symbols the loop binds once per iteration from arrays it does not write
     (``row = perm[r]``); they are replaced by their values, as are the names the loop's bounds read
     (:func:`resolved_range`). The branch conditions guarding a store are kept for both iterations, and every array
-    read gets the facts known of it on entry to ``loop`` (:func:`facts_at`). Every read of ``name``
-    is shown clear of the stores of the other iterations in the same way. With ``accumulating``, the read-modify-writes
-    of ``name`` are reductions (a WCR the caller will make): they may meet one another, and the reads they make of
-    their own element are no reads. ``assumed`` are facts a runtime check establishes before ``loop``.
+    read gets the facts known of it on entry to ``loop`` (:func:`facts_at`), each with the container it holds of.
+    Every read of ``name`` is shown clear of the stores of the other iterations in the same way. With ``accumulating``,
+    the read-modify-writes of ``name`` are reductions (a WCR the caller will make): they may meet one another, and the
+    reads they make of their own element are no reads. ``assumed`` are ``(array, fact)`` pairs a runtime check
+    establishes before ``loop``.
     """
     if not smt_dependence.has_z3():
         return None
@@ -1494,7 +1512,13 @@ def conflict_free_under_facts(
         return None
     # A table of compile-time constants (``ConstantTables``) is read as it is, not as an array with facts
     tables = {n: table for n in sorted(arrays) if (table := constant_table(sdfg, n)) is not None}
-    facts = facts_at(sdfg, loop, sorted(arrays - tables.keys())) + [f for f in assumed if f.array in arrays]
+    # The facts of every array read, each with the container it holds of; shared caches, as one call would hold them
+    read = sorted(arrays - tables.keys())
+    nonneg = nonnegative_containers(sdfg) if read else None
+    bounded = bounded_facts(sdfg) if read else None
+    facts = [
+        (array, fact) for array in read for fact in facts_at(sdfg, loop, [array], nonneg=nonneg, bounded=bounded)
+    ] + [(array, fact) for array, fact in assumed if array in arrays]
     start, end, step = bounds
     # Reductions of one operator combine in any order: only a plain store, or another operator, must stay clear of one
     if len({w for w in reductions if w is not None}) > 1:
@@ -1516,15 +1540,15 @@ def conflict_free_under_facts(
     return facts
 
 
-def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str) -> list[ArrayFact]:
-    """The ``DISJOINT_SEGMENTS`` facts that would make the stores of ``loop`` into ``name`` own a segment each: for a
-    store box ``[T[e] + a, T[e] + b]`` of an iteration, with ``T`` a one-dimensional container the loop does not write,
-    segments of width ``b + 1`` over all of ``T`` (``fv[box_offsets[l] : box_offsets[l] + ppb] += ...``). A width
-    that varies with the iteration, or a point store, gives none. Nothing here is proven: the caller proves under the fact and checks
-    it at run time."""
+def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str) -> list[Fact]:
+    """The ``DISJOINT_SEGMENTS`` facts that would make the stores of ``loop`` into ``name`` own a segment each, each
+    with the table it holds of: for a store box ``[T[e] + a, T[e] + b]`` of an iteration, with ``T`` a one-dimensional
+    container the loop does not write, segments of width ``b + 1`` over all of ``T``
+    (``fv[box_offsets[l] : box_offsets[l] + ppb] += ...``). A width that varies with the iteration, or a point store,
+    gives none. Nothing here is proven: the caller proves under the fact and checks it at run time."""
     bindings, assigned = loop_bindings(loop)
     written = set(loop.read_and_write_sets()[1])
-    found: list[ArrayFact] = []
+    found: list[Fact] = []
     for state, edge in write_edges(loop, name):
         for subset, inner, *unused in stored_accesses(state, edge):
             store = write_bounds(loop, state, edge, bindings, assigned, subset, inner)
@@ -1547,24 +1571,34 @@ def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str) -> list[ArrayFac
                         continue
                     last = symbolic.pystr_to_symbolic(f"({desc.shape[0]}) - 1")
                     zero = symbolic.pystr_to_symbolic("0")
-                    fact = ArrayFact(FactKind.DISJOINT_SEGMENTS, table, zero, last, origin="guarded", width=width)
+                    fact = (
+                        table,
+                        symbolic.DataFact(
+                            FactKind.DISJOINT_SEGMENTS,
+                            zero,
+                            last,
+                            width=width,
+                            source=symbolic.PremiseSource.INFERRED,
+                            origin="guarded",
+                        ),
+                    )
                     if fact not in found:
                         found.append(fact)
     return found
 
 
-def fact_axioms(facts: list[ArrayFact], arrays: dict[str, Any], terms: list[Any], sym_cache: dict[str, Any]) -> list:
+def fact_axioms(facts: Iterable[Fact], arrays: dict[str, Any], terms: list[Any], sym_cache: dict[str, Any]) -> list:
     """The instances of each fact over the array reads appearing in ``terms``."""
     z = required(z3)
     reads: dict[str, list[Any]] = {}
     for term in terms:
         smt_dependence.selects(term, reads)
     axioms = []
-    for fact in facts:
-        if fact.array not in reads:
+    for array, fact in facts:
+        if array not in reads:
             continue
-        arr = z.Array(fact.array, z.IntSort(), z.IntSort())
-        idx = list({x.sexpr(): x for x in reads[fact.array]}.values())
+        arr = z.Array(array, z.IntSort(), z.IntSort())
+        idx = list({x.sexpr(): x for x in reads[array]}.values())
         bound = [
             None if b is None else smt_dependence._sympy_to_z3(symbolic.pystr_to_symbolic(str(b)), sym_cache, arrays)
             for b in (fact.lo, fact.hi, fact.width)
@@ -1573,10 +1607,10 @@ def fact_axioms(facts: list[ArrayFact], arrays: dict[str, Any], terms: list[Any]
             continue
         lo, hi, width = bound
         if fact.kind is FactKind.ROW_INJECTIVE:
-            axioms += row_injective_axioms(fact.array, terms)
+            axioms += row_injective_axioms(array, terms)
             continue
         if fact.kind is FactKind.COLUMN_INJECTIVE:
-            axioms += column_injective_axioms(fact.array, terms)
+            axioms += column_injective_axioms(array, terms)
             continue
         if fact.kind is FactKind.SEGMENT_INJECTIVE:
             if fact.segments not in reads:
@@ -1670,7 +1704,7 @@ def prove_disjoint_under_facts(
     start: Any,
     end: Any,
     step: Any,
-    facts: list[ArrayFact],
+    facts: Iterable[Fact],
     tables: dict[str, tuple[int, ...]] | None = None,
 ) -> bool | None:
     """Whether a store ``first`` of one iteration and a store ``second`` of another, each ``(box, guard)`` and each

@@ -11,7 +11,7 @@ from dace import symbolic
 from dace.sdfg.state import LoopRegion
 from dace.symbolic_facts import DataFact, DataFactKind
 from dace.transformation.interstate.loop_to_map import LoopToMap
-from dace.transformation.passes.analysis import smt_dependence
+from dace.transformation.passes.analysis import array_facts, smt_dependence
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.parallelization.facts import SolverFacts
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, loop_parallelizes
@@ -106,7 +106,9 @@ def test_a_declared_permutation_makes_loop_to_map_prove_a_store_through_a_bound_
     sdfg.add_data_assumption("perm", symbolic.permutation(0, M - 1))
     probe = loop_to_map_probe(sdfg)
     assert probe.accepted, probe.last_refusal
-    assert [f.describe() for f in probe.solver_facts.used] == ["perm injective with values in [0, M - 1] (declared)"]
+    assert [array_facts.describe(array, fact) for array, fact in probe.solver_facts.used] == [
+        "perm injective with values in [0, M - 1] (declared)"
+    ]
 
     ParallelizeLoops().apply_pass(sdfg, {})
     perm = np.random.default_rng(3).permutation(20).astype(np.int64)

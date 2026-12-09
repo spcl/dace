@@ -79,13 +79,13 @@ class SolverFacts:
         self.symbols = symbols
         self.excluded = set(varying) | {loop.loop_variable}
         self.written: set[str] | None = None
-        self.known: dict[str, list[array_facts.ArrayFact]] = {}
+        self.known: dict[str, list[symbolic.DataFact]] = {}
         #: :func:`array_facts.bounded_facts` of the loop's SDFG, derived on first use and held as ``known`` is.
-        self.bounded: dict[str, array_facts.ArrayFact] | None = None
+        self.bounded: dict[str, symbolic.DataFact] | None = None
         self.bindings: dict[str, Any] | None = None
-        #: The array facts the current query was offered, and those a proof relied on.
-        self.offered: list[array_facts.ArrayFact] = []
-        self.used: list[array_facts.ArrayFact] = []
+        #: The array facts the current query was offered, and those a proof relied on, each with its container.
+        self.offered: list[array_facts.Fact] = []
+        self.used: list[array_facts.Fact] = []
 
     @property
     def key(self) -> tuple[Any, ...]:
@@ -110,16 +110,16 @@ class SolverFacts:
         reads = {str(a.args[0]) for a in expanded.atoms(symbolic.Subscript)}
         return expr if reads & self.written_data() else expanded
 
-    def array_facts(self, names: set[str]) -> list[array_facts.ArrayFact]:
+    def array_facts(self, names: set[str]) -> list[array_facts.Fact]:
         self.written_data()
-        found: list[array_facts.ArrayFact] = []
+        found: list[array_facts.Fact] = []
         for name in sorted(names - self.written):
             if name not in self.known:
                 with canon_stats.timed("z3", self.loop):
                     if self.bounded is None:
                         self.bounded = array_facts.bounded_facts(self.loop.sdfg)
                     self.known[name] = array_facts.facts_at(self.loop.sdfg, self.loop, [name], bounded=self.bounded)
-            found.extend(self.known[name])
+            found.extend((name, fact) for fact in self.known[name])
         return found
 
     def symbol_axioms(self, names: set[str]) -> list[Any]:

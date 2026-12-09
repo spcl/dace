@@ -31,14 +31,14 @@ from dace.transformation.transformation import explicit_cf_compatible
 WRITE_REFUSALS = (Refusal.NON_UNIQUE_WRITE, Refusal.DYNAMIC_WRITE, Refusal.OVERLAPPING_WRITES)
 
 
-def check_host(loop: LoopRegion, fact: array_facts.ArrayFact) -> ControlFlowBlock:
-    """The outermost block around ``loop`` (``loop`` itself at the least) before which ``fact`` can be checked once:
-    no enclosing loop on the way writes the table or binds a name the fact reads."""
+def check_host(loop: LoopRegion, table: str, fact: symbolic.DataFact) -> ControlFlowBlock:
+    """The outermost block around ``loop`` (``loop`` itself at the least) before which ``fact`` about ``table`` can be
+    checked once: no enclosing loop on the way writes the table or binds a name the fact reads."""
     names = {str(x) for b in (fact.lo, fact.hi, fact.width) for x in b.free_symbols}
     host: ControlFlowBlock = loop
     region = loop.parent_graph
     while isinstance(region, LoopRegion):
-        if array_facts.writes(region, fact.array) or names & (
+        if array_facts.writes(region, table) or names & (
             {region.loop_variable} | array_facts.assigned_in(region).keys()
         ):
             break
@@ -51,10 +51,9 @@ def overlap_step(width: Any) -> str:
     return f"__out = 1 if __hi < __lo + ({width}) else 0"
 
 
-def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, fact: array_facts.ArrayFact) -> str:
-    """Count, in one parallel pass right before ``host``, the adjacent pairs of the table whose segments overlap (as
+def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, table: str, fact: symbolic.DataFact) -> str:
+    """Count, in one parallel pass right before ``host``, the adjacent pairs of ``table`` whose segments overlap (as
     ``nondecreasing_check`` counts descents). Returns the condition under which ``fact`` holds."""
-    table = fact.array
     count = sdfg.find_new_symbol(f"{table}_overlaps")
     sdfg.add_symbol(count, dtypes.int64)
     total = sdfg.add_array(f"{count}_total", [1], dtypes.int64, transient=True, find_new_name=True)[0]
@@ -81,20 +80,20 @@ def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, fact: array_facts.Arra
     return f"({count} == 0) and (({fact.width}) >= 0)"
 
 
-def assume_in_arm(region: ControlFlowRegion, fact: array_facts.ArrayFact) -> None:
-    """Declare ``fact`` on every nested SDFG of ``region`` (the guarded arm) that takes the whole table under the same
-    symbol names: those SDFGs run only where the check passed, so the dependence tests and the WCR revert in them read
-    the fact as declared."""
+def assume_in_arm(region: ControlFlowRegion, table: str, fact: symbolic.DataFact) -> None:
+    """Declare ``fact`` about ``table`` on every nested SDFG of ``region`` (the guarded arm) that takes the whole table
+    under the same symbol names: those SDFGs run only where the check passed, so the dependence tests and the WCR
+    revert in them read the fact as declared."""
     declared = symbolic.DataFact(fact.kind, fact.lo, fact.hi, width=fact.width)
     for state in array_facts.states_of(region):
         for node in state.nodes():
             if not isinstance(node, nodes.NestedSDFG):
                 continue
             inner = node.sdfg
-            edges = [e for e in state.in_edges(node) if e.dst_conn and e.data.data == fact.array]
+            edges = [e for e in state.in_edges(node) if e.dst_conn and e.data.data == table]
             if len(edges) != 1 or edges[0].dst_conn not in inner.arrays or inner.arrays[edges[0].dst_conn].transient:
                 continue
-            outer = state.sdfg.arrays[fact.array]
+            outer = state.sdfg.arrays[table]
             if edges[0].data.subset.num_elements() != outer.total_size:
                 continue
             if any(str(node.symbol_mapping.get(n, "")) != n for n in declared.names()):
@@ -157,21 +156,26 @@ class GuardDisjointSegments(ppl.Pass):
             if not loop_parallelizes(loop, lift):
                 continue
             hypotheses = array_facts.segment_hypotheses(loop.sdfg, loop, name)
-            fact = next(
-                (f for f in hypotheses if array_facts.conflict_free_under_facts(loop.sdfg, loop, name, assumed=[f])),
+            tabled = next(
+                (
+                    (table, fact)
+                    for table, fact in hypotheses
+                    if array_facts.conflict_free_under_facts(loop.sdfg, loop, name, assumed=[(table, fact)])
+                ),
                 None,
             )
-            if fact is None:
+            if tabled is None:
                 continue
+            table, fact = tabled
 
             def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, owner: SDFG) -> None:
                 del owner
                 if parallelize_loop(
                     par_loop.sdfg, par_loop, contract_arrays=contract, contract_reads=contract, propagate=False
                 ):
-                    assume_in_arm(par_region, fact)
+                    assume_in_arm(par_region, table, fact)
 
-            condition = add_segment_check(loop.sdfg, check_host(loop, fact), fact)
+            condition = add_segment_check(loop.sdfg, check_host(loop, table, fact), table, fact)
             # Unpinned: overlapping segments still map, with atomic updates
             specialize_loop_under_condition(loop, condition, parallelize, loop.sdfg, pin=False)
             versioned += 1
