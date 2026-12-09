@@ -24,6 +24,7 @@ from dace.sdfg.tasklet_utils import integer_division
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.canonicalize.select_branch_maps import sole_work_state
+from dace.transformation.passes.loop_invariant_code_motion import subset_in_bounds
 
 #: One arm of the chain: its condition (``None`` for the final ``else``) and its one state.
 Arm = tuple[CodeBlock | None, SDFGState]
@@ -108,12 +109,8 @@ def safe_unguarded(sdfg: SDFG, block: ConditionalBlock, arms: list[Arm]) -> bool
                 continue
             if facts is None:
                 facts = SymbolResolver().facts_at(block)
-            shape = sdfg.arrays[e.src.data].shape
-            for bounds, extent in zip(subset.ndrange(), shape):
-                if not dace_symbolic.provably_nonnegative(bounds[0], facts):
-                    return False
-                if not dace_symbolic.provably_nonnegative(extent - 1 - bounds[1], facts):
-                    return False
+            if not subset_in_bounds(subset, sdfg.arrays[e.src.data], facts):
+                return False
     return True
 
 
