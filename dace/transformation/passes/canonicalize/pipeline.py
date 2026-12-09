@@ -709,7 +709,6 @@ def normalize_statements(
     ]
     # The round splits an if/else storing two elements per arm into one chain per element: each is a select now
     s += [(label, SelectSameElementStores())]
-    s += [(label, CascadeInterstateEdgeAssignmentsUp())]
     # Out of the loops, then to the start: an if/else that only assigns symbols is one assignment, and every
     # straight-line assignment runs first (VT's block bounds, ``cfl_w_limit``), so no state stands between the maps
     s += [(label, HoistSymbolAssignments())]
@@ -906,7 +905,6 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
         return [
             # States first: map fusion only sees maps that share a state, and consolidated edges let more states fuse
             ConsolidateEdges(),
-            HoistAssignmentsToLoopBodyHead(),
             FuseStates(aggressive_merges=True, order_array_seeds=True),
             # Loops next: two fused loops put their maps in one body
             FuseLoops(),
@@ -988,7 +986,6 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     # Before fusion: the WCR map it leaves fuses with the matrix's producer
     s += [(label, FuseElementwiseIntoGemv())]
     s += [
-        (label, CascadeInterstateEdgeAssignmentsUp()),
         # A per-iteration assignment between two body states keeps them, and the maps in them, apart
         (label, HoistAssignmentsToLoopBodyHead()),
         (label, EmptyStateElimination()),
