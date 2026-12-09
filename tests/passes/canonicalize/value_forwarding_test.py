@@ -1,17 +1,24 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Shared reaching-write analysis for the value-forwarding family (ticket 10-A, template A)."""
 
-from eliminate_copy_back_test import deposit
+import numpy as np
+from eliminate_copy_back_test import deposit, row_update
 from fill_through_copies_test import fill_then_copies_sdfg
-from fold_scalar_read_copies_test import broadcast_by_a_map, copy_beside_a_writer, doubled
+from fold_scalar_read_copies_test import (
+    broadcast_by_a_map,
+    copy_beside_a_writer,
+    doubled,
+    result_copy_beside_a_reader,
+)
 from forward_copies_map_test import column_copy_sdfg, halo_sdfg
 from forward_copies_offset_test import shifted_copy_sdfg
 
 import dace
 from dace import subsets
+from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize import value_forwarding as vf
-from dace.transformation.passes.canonicalize.value_forwarding import Copy, Fill, Store
+from dace.transformation.passes.canonicalize.value_forwarding import Copy, Fill, ForwardValues, Store
 
 N = dace.symbol("N")
 
@@ -159,6 +166,85 @@ def test_scalar_beside_unordered_writer_stays():
     assert vf.reaching_writes(sdfg) == {}
 
 
+def test_forward_values_offset_copy():
+    """ForwardValues reads a shifted copy at its source's shifted index; the transient goes."""
+    sdfg = shifted_copy_sdfg(write_between=False)
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert "t" not in sdfg.arrays
+    reads = [str(edge.data) for state in sdfg.states() for edge in state.edges() if isinstance(edge.dst, nodes.Tasklet)]
+    assert reads == ["q[i + 1]"], reads
+    q, out = np.random.default_rng(0).random(9), np.zeros(8)
+    sdfg(q=q, out=out, N=8)
+    assert np.allclose(out, 2.0 * q[1:])
+
+
+def test_forward_values_copy_map():
+    """ForwardValues reads a column copy from the column; the transient and its copy map go."""
+    sdfg = column_copy_sdfg("column_copy")
+    assert ForwardValues().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    assert "t" not in sdfg.arrays
+    pos = np.random.default_rng(3).random((5, 3))
+    out = np.zeros((5, 5))
+    sdfg(pos=pos.copy(), out=out, N=5)
+    assert np.allclose(out, pos[:, 2][None, :] - pos[:, 2][:, None])
+
+
+def test_forward_values_fill():
+    """ForwardValues turns copies of a constant fill into fills of their destinations."""
+    sdfg = fill_then_copies_sdfg()
+    assert ForwardValues().apply_pass(sdfg, {}) == 2
+    sdfg.validate()
+    assert (
+        sum(
+            isinstance(edge.src, nodes.AccessNode) and isinstance(edge.dst, nodes.AccessNode)
+            for edge in sdfg.start_state.edges()
+        )
+        == 0
+    )
+    assert sum(isinstance(node, FillLibraryNode) for node in sdfg.start_state.nodes()) == 3
+    first, second, out = np.zeros(16), np.zeros(16), np.zeros(16)
+    sdfg(a=first, b=second, out=out)
+    assert np.all(first == 3.0) and np.all(second == 3.0) and np.all(out == 4.0)
+
+
+def test_forward_values_scalar_write():
+    """ForwardValues lets the producing tasklet write the array element itself; the scalar goes."""
+    sdfg = result_copy_beside_a_reader(ordered=True)
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert "r" not in sdfg.arrays
+    assert "r" not in {node.data for node in sdfg.start_state.data_nodes()}
+
+
+def test_forward_values_copy_back():
+    """ForwardValues writes a slice update through a transient in place; the transient goes."""
+    sdfg = row_update("0, 0:4", "1, i", [4], "copy_back_other_row")
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert "t" not in sdfg.arrays
+    target = np.arange(18.0).reshape(3, 6)
+    expected = target.copy()
+    expected[0, 0:4] = 2.0 * target[1, 0:4]
+    sdfg(A=target)
+    assert np.allclose(target, expected)
+
+
+def test_forward_values_scopes_threading():
+    """ForwardValues folds a broadcast only with scopes=True (the FINISH stage), never early."""
+    early = broadcast_by_a_map("broadcast_fold")
+    assert ForwardValues().apply_pass(early, {}) is None
+    assert "s" in early.arrays
+    late = broadcast_by_a_map("broadcast_fold")
+    assert ForwardValues(scopes=True).apply_pass(late, {}) == 1
+    late.validate()
+    assert "s" not in late.arrays
+    first, second = np.random.rand(2), np.zeros(5)
+    late(A=first, B=second, N=5)
+    assert np.allclose(second, first[1])
+
+
 if __name__ == "__main__":
     test_offset_copy_finds_shifted_source()
     test_copy_map_finds_column_source()
@@ -173,3 +259,9 @@ if __name__ == "__main__":
     test_nested_symbol_mapping_differs_refuses()
     test_scalar_broadcast_folds_with_scopes()
     test_scalar_beside_unordered_writer_stays()
+    test_forward_values_offset_copy()
+    test_forward_values_copy_map()
+    test_forward_values_fill()
+    test_forward_values_scalar_write()
+    test_forward_values_copy_back()
+    test_forward_values_scopes_threading()

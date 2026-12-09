@@ -12,7 +12,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
-from dace import SDFG, Memlet, data, dtypes, subsets, symbolic
+from dace import SDFG, Memlet, data, dtypes, properties, subsets, symbolic
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.libraries.blas.nodes.matmul import MatMul
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
@@ -32,6 +32,8 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges, data_out_edges
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation import transformation
 
 
 @dataclass(frozen=True)
@@ -1291,3 +1293,524 @@ def reaching_writes(sdfg: SDFG, scopes: bool = True) -> dict[MultiConnectorEdge[
                     call_target = call[1]
                     found[call_target] = Store(tasklet=copy_edge.src, connector=copy_edge.src_conn)
     return found
+
+
+def point() -> subsets.Range:
+    """A fresh one-element subset for the forwarding transient: subsets are never shared."""
+    return subsets.Range([(0, 0, 1)])
+
+
+def bridge_ordering(state: SDFGState, before: list[nodes.Node], after: list[nodes.Node]) -> None:
+    """Order every node of ``before`` ahead of every node of ``after``; drop those left without edges."""
+    for src in before:
+        for dst in after:
+            state.add_nedge(src, dst, Memlet())
+    for node in before + after:
+        if node in state.nodes() and state.degree(node) == 0:
+            state.remove_node(node)
+
+
+def drop_empty_map(state: SDFGState, entry: nodes.MapEntry) -> None:
+    """Remove ``entry``'s map when nothing is left inside it, keeping the order its edges imposed."""
+    if entry not in state.nodes():
+        return
+    exit_node: nodes.MapExit | None = None
+    for node in state.nodes():
+        if isinstance(node, nodes.MapExit) and node.map is entry.map:
+            exit_node = node
+            break
+    if exit_node is not None and state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes():
+        return
+    before = [edge.src for edge in state.in_edges(entry)]
+    after: list[nodes.Node] = [] if exit_node is None else [edge.dst for edge in state.out_edges(exit_node)]
+    if entry is not None:
+        state.remove_node(entry)
+    if exit_node is not None:
+        state.remove_node(exit_node)
+    bridge_ordering(state, before, after)
+
+
+def lifted_subset(write: subsets.Range, subset: subsets.Range, found: CopyBack) -> subsets.Range:
+    """``write`` of the transient, restated in the target's index space."""
+    ranges = list(subset.ranges)
+    for dim, origin, (begin, end, step) in zip(found.kept, found.origin, write.ranges):
+        base = ranges[dim][0]
+        ranges[dim] = (base + begin - origin, base + end - origin, step)
+    return subsets.Range(ranges)
+
+
+def declare_nested(node: nodes.NestedSDFG, parent: SDFG, names: Any) -> None:
+    """Give the nested SDFG every symbol the restated connector uses, mapped to the parent's symbol."""
+    for name in names:
+        if name in node.sdfg.arrays:
+            continue
+        if name not in node.sdfg.symbols:
+            node.sdfg.add_symbol(name, parent.symbols.get(name, dtypes.int64))
+        if name not in node.symbol_mapping:
+            node.symbol_mapping[name] = symbolic.pystr_to_symbolic(name)
+
+
+def restate_connector(
+    node: nodes.NestedSDFG,
+    connector: str,
+    target: data.Data,
+    found: CopyBack,
+    subset: subsets.Range,
+    parent: SDFG,
+) -> None:
+    """The connector described the transient this fold replaced: restate it as the target."""
+    described = copy_module.deepcopy(target)
+    described.transient = False
+    declare_nested(node, parent, [str(sym) for sym in described.free_symbols])
+    node.sdfg.arrays[connector] = described
+    for state in node.sdfg.states():
+        for edge in state.edges():
+            named = edge.data.data == connector
+            touches = any(isinstance(end, nodes.AccessNode) and end.data == connector for end in (edge.src, edge.dst))
+            if named and isinstance(edge.data.subset, subsets.Range):
+                edge.data.subset = lifted_subset(edge.data.subset, subset, found)
+                declare_nested(node, parent, edge.data.subset.free_symbols)
+            if touches and not named and isinstance(edge.data.other_subset, subsets.Range):
+                edge.data.other_subset = lifted_subset(edge.data.other_subset, subset, found)
+                declare_nested(node, parent, edge.data.other_subset.free_symbols)
+
+
+def rewrite_copy_back(state: SDFGState, owner: SDFG, found: CopyBack) -> None:
+    """Write the map's transient output in place into the copy-back target."""
+    target = found.copy_edge.dst
+    subset = found.copy_edge.data.get_dst_subset(found.copy_edge, state)
+    if not isinstance(subset, subsets.Range):
+        return
+    sdutil.move_ordering(state, found.transient, state.entry_node(found.map_exit), target)
+    outer_edges = data_in_edges(state, found.transient)
+    if not outer_edges:
+        return
+    outer = outer_edges[0]
+    inner_list = [edge for edge in state.in_edges(found.map_exit) if edge.dst_conn == "IN_" + outer.src_conn[4:]]
+    if not inner_list:
+        return
+    inner = inner_list[0]
+    write = inner.data.get_dst_subset(inner, state)
+    if not isinstance(write, subsets.Range):
+        return
+    inner.data = Memlet(data=target.data, subset=placed(write, subset, found))
+    if isinstance(inner.src, nodes.NestedSDFG) and inner.src_conn in inner.src.sdfg.arrays:
+        restate_connector(inner.src, inner.src_conn, owner.arrays[target.data], found, subset, owner)
+    state.add_edge(
+        found.map_exit, outer.src_conn, target, found.copy_edge.dst_conn, Memlet(data=target.data, subset=subset)
+    )
+    if found.transient in state.nodes():
+        state.remove_node(found.transient)
+
+
+def uses_of(owner: SDFG) -> Counter[str]:
+    """Access-node uses per container, plus one for every name control flow reads (it hides a use)."""
+    counts: Counter[str] = Counter(node.data for inner in owner.states() for node in inner.data_nodes())
+    for region in owner.all_control_flow_regions():
+        counts.update(region.used_symbols(all_symbols=True, with_contents=False))
+    for edge in owner.all_interstate_edges():
+        counts.update(edge.data.free_symbols)
+    return counts
+
+
+def forward_fill(state: SDFGState, read: MultiConnectorEdge[Memlet], source: Fill) -> bool:
+    """Replace the copy ``read`` out of a filled array by a fill of its destination."""
+    if read not in list(state.edges()):
+        return False
+    if not isinstance(read.src, nodes.AccessNode) or not isinstance(read.dst, nodes.AccessNode):
+        return False
+    owner = state.sdfg
+    found = constant_fill_of(state, read.src)
+    if found is None:
+        return False
+    fill, filled = found
+    if owner.arrays[read.dst.data].dtype != owner.arrays[read.src.data].dtype:
+        return False
+    dst_subset = read.data.get_dst_subset(read, state)
+    src_subset = read.data.get_src_subset(read, state)
+    if dst_subset is None:
+        dst_subset = src_subset
+    if src_subset is None:
+        src_subset = dst_subset
+    if not isinstance(dst_subset, subsets.Range) or not isinstance(src_subset, subsets.Range):
+        return False
+    if src_subset.num_elements() != dst_subset.num_elements():
+        return False
+    if not filled.subset.covers_precise(src_subset, owner.facts()):
+        return False
+    fresh = FillLibraryNode(f"{fill.label}_{read.dst.data}", value=fill.value)
+    state.add_node(fresh)
+    for before in list(state.in_edges(fill)):
+        if before.data.is_empty():
+            state.add_nedge(before.src, fresh, Memlet())
+    state.add_edge(
+        fresh,
+        FillLibraryNode.OUTPUT_CONNECTOR_NAME,
+        read.dst,
+        read.dst_conn,
+        Memlet(data=read.dst.data, subset=copy_module.deepcopy(dst_subset)),
+    )
+    state.remove_edge(read)
+    return True
+
+
+def forward_scalar_write(state: SDFGState, read: MultiConnectorEdge[Memlet], source: Store) -> bool:
+    """Let the producing tasklet write the array element itself; drop the result scalar."""
+    if read not in list(state.edges()):
+        return False
+    if not isinstance(read.src, nodes.AccessNode) or not isinstance(read.dst, nodes.AccessNode):
+        return False
+    scalar = read.src
+    owner = state.sdfg
+    desc = owner.arrays.get(scalar.data)
+    if not isinstance(desc, data.Scalar):
+        return False
+    incoming = [edge for edge in state.in_edges(scalar) if not edge.data.is_empty()]
+    if len(incoming) != 1:
+        return False
+    produce = incoming[0]
+    if produce.src is not source.tasklet or produce.src_conn != source.connector:
+        return False
+    if not isinstance(produce.src, nodes.Tasklet):
+        return False
+    written = scalar_write_subset(read)
+    if written is None:
+        return False
+    state.add_edge(
+        produce.src,
+        produce.src_conn,
+        read.dst,
+        read.dst_conn,
+        Memlet(data=read.dst.data, subset=copy_module.deepcopy(written)),
+    )
+    if scalar in state.nodes():
+        state.remove_node(scalar)
+    return True
+
+
+def forward_call_result(owner: SDFG, state: SDFGState, read: MultiConnectorEdge[Memlet], source: Store) -> bool:
+    """Let the library node write the array element itself; drop the result scalar and its copy."""
+    if read not in list(state.edges()):
+        return False
+    if not isinstance(read.src, nodes.AccessNode) or not isinstance(read.dst, nodes.AccessNode):
+        return False
+    if not isinstance(source.tasklet, nodes.LibraryNode):
+        return False
+    scalar_name = read.src.data
+    produce_state: SDFGState | None = None
+    produce: MultiConnectorEdge[Memlet] | None = None
+    for cand in owner.states():
+        for edge in cand.edges():
+            if (
+                isinstance(edge.dst, nodes.AccessNode)
+                and edge.dst.data == scalar_name
+                and edge.src is source.tasklet
+                and edge.src_conn == source.connector
+            ):
+                produce_state = cand
+                produce = edge
+                break
+        if produce is not None:
+            break
+    if produce_state is None or produce is None:
+        return False
+    written = scalar_write_subset(read)
+    if written is None:
+        return False
+    element = produce_state.add_access(read.dst.data)
+    produce_state.add_edge(
+        produce.src,
+        produce.src_conn,
+        element,
+        None,
+        Memlet(data=read.dst.data, subset=copy_module.deepcopy(written)),
+    )
+    if produce.dst in produce_state.nodes():
+        produce_state.remove_node(produce.dst)
+    if read.src in state.nodes() and state.in_degree(read.src) == 0 and state.out_degree(read.src) == 1:
+        state.remove_node(read.src)
+    else:
+        state.remove_edge(read)
+        if read.src in state.nodes() and state.degree(read.src) == 0:
+            state.remove_node(read.src)
+    if read.dst in state.nodes() and state.degree(read.dst) == 0:
+        state.remove_node(read.dst)
+    return True
+
+
+def forward_tasklet_store(
+    state: SDFGState,
+    read: MultiConnectorEdge[Memlet],
+    source: Store,
+    store_scalars: dict[tuple[int, int, str], str],
+) -> bool:
+    """Route the stored value through a transient scalar that the same-iteration reads share."""
+    if read not in list(state.edges()):
+        return False
+    if not isinstance(read.src, nodes.AccessNode):
+        return False
+    if not isinstance(source.tasklet, nodes.Tasklet):
+        return False
+    array_node = read.src
+    owner = state.sdfg
+    key = (id(state), id(array_node), str(source.connector))
+    existing = store_scalars.get(key)
+    if existing is None:
+        incoming = [edge for edge in state.in_edges(array_node) if not edge.data.is_empty()]
+        if len(incoming) != 1:
+            return False
+        write = incoming[0]
+        if write.src is not source.tasklet or write.src_conn != source.connector:
+            return False
+        write_subset = write.data.get_dst_subset(write, state)
+        if not isinstance(write_subset, subsets.Range):
+            return False
+        desc = owner.arrays.get(array_node.data)
+        if desc is None:
+            return False
+        fresh_name = owner.add_scalar(f"{array_node.data}_fwd", desc.dtype, transient=True, find_new_name=True)[0]
+        forwarded = state.add_access(fresh_name)
+        origin = None
+        if isinstance(write.src, nodes.AccessNode):
+            origin = copy_module.deepcopy(write.data.get_src_subset(write, state))
+        state.remove_edge(write)
+        state.add_edge(
+            write.src, write.src_conn, forwarded, None, Memlet(data=fresh_name, subset=point(), other_subset=origin)
+        )
+        state.add_edge(
+            forwarded,
+            None,
+            array_node,
+            None,
+            Memlet(data=array_node.data, subset=copy_module.deepcopy(write_subset), other_subset=point()),
+        )
+        store_scalars[key] = fresh_name
+        existing = fresh_name
+    forwarded_nodes = [node for node in state.data_nodes() if node.data == existing]
+    if not forwarded_nodes:
+        return False
+    forwarded_node = forwarded_nodes[0]
+    landing = None
+    if isinstance(read.dst, nodes.AccessNode):
+        landing = copy_module.deepcopy(read.data.get_dst_subset(read, state))
+    state.remove_edge(read)
+    state.add_edge(
+        forwarded_node, None, read.dst, read.dst_conn, Memlet(data=existing, subset=point(), other_subset=landing)
+    )
+    return True
+
+
+def forward_copy(
+    state: SDFGState,
+    read: MultiConnectorEdge[Memlet],
+    source: Copy,
+    all_found: dict[MultiConnectorEdge[Memlet], Source],
+) -> bool:
+    """Reconnect the read to the source at the composed subset; copy-back writes its target in place."""
+    if read not in list(state.edges()):
+        return False
+    owner = state.sdfg
+    if isinstance(read.dst, nodes.AccessNode) and source.src == read.dst.data:
+        transient = read.src
+        if not isinstance(transient, nodes.AccessNode):
+            return False
+        back = copy_back_match(state, owner, transient, uses_of(owner))
+        if back is None:
+            return False
+        if wcr_writer(back.copy_edge) or nested_symbol_mapping_differs(state, back.copy_edge):
+            return False
+        if view_source(owner, back.copy_edge.dst.data):
+            return False
+        if not copy_in_place(state, back) or not restatable(state, back) or not ordering_moves(state, back):
+            return False
+        subset = back.copy_edge.data.get_dst_subset(back.copy_edge, state)
+        if not isinstance(subset, subsets.Range):
+            return False
+        rewrite_copy_back(state, owner, back)
+        if back.transient.data in owner.arrays:
+            still = any(node.data == back.transient.data for inner in owner.states() for node in inner.data_nodes())
+            if not still:
+                owner.remove_data(back.transient.data, validate=False)
+        return True
+    copy_name = read.data.data
+    if isinstance(read.src, nodes.AccessNode) and read.src.data != source.src:
+        copy_name = read.src.data
+    new_subset = copy_module.deepcopy(source.subset)
+    if isinstance(read.src, nodes.AccessNode):
+        copy_node = read.src
+        if copy_node not in state.nodes():
+            return False
+        old_subset = copy_module.deepcopy(read.data.subset)
+        read.data.data = source.src
+        read.data.subset = new_subset
+        downstream = [edge for edge in state.memlet_tree(read) if edge is not read]
+        downstream_covered = any(edge in all_found for edge in downstream)
+        if not downstream_covered:
+            shifts: list[Any] | None = None
+            if (
+                isinstance(old_subset, subsets.Range)
+                and isinstance(new_subset, subsets.Range)
+                and len(old_subset.ranges) == len(new_subset.ranges)
+            ):
+                shifts = [
+                    symbolic.pystr_to_symbolic(str(nbegin)) - symbolic.pystr_to_symbolic(str(obegin))
+                    for (nbegin, nend, nstep), (obegin, oend, ostep) in zip(new_subset.ranges, old_subset.ranges)
+                ]
+            for tree_edge in downstream:
+                if tree_edge.data.data == copy_name:
+                    tree_edge.data.data = source.src
+                    if (
+                        shifts is not None
+                        and isinstance(tree_edge.data.subset, subsets.Range)
+                        and len(tree_edge.data.subset.ranges) == len(shifts)
+                    ):
+                        tree_edge.data.subset.offset(shifts, False)
+        src_nodes = [node for node in state.data_nodes() if node.data == source.src]
+        if src_nodes:
+            src_node = src_nodes[0]
+            for cand in src_nodes:
+                if read in list(state.out_edges(cand)):
+                    src_node = cand
+                    break
+            if copy_node is not src_node:
+                state.add_edge(src_node, None, read.dst, read.dst_conn, read.data)
+                state.remove_edge(read)
+                if copy_node in state.nodes() and state.degree(copy_node) == 0:
+                    state.remove_node(copy_node)
+            return True
+        copy_node.data = source.src
+        return True
+    read.data.data = source.src
+    read.data.subset = new_subset
+    return True
+
+
+def forward(
+    state: SDFGState,
+    read: MultiConnectorEdge[Memlet],
+    source: Source,
+    all_found: dict[MultiConnectorEdge[Memlet], Source],
+    store_scalars: dict[tuple[int, int, str], str],
+) -> bool:
+    """Forward one read to its reaching-write source; one entry of :func:`reaching_writes`."""
+    owner = state.sdfg
+    if isinstance(source, Fill):
+        return forward_fill(state, read, source)
+    if isinstance(source, Store):
+        if isinstance(source.tasklet, nodes.LibraryNode):
+            return forward_call_result(owner, state, read, source)
+        if isinstance(read.src, nodes.AccessNode) and isinstance(owner.arrays.get(read.src.data), data.Scalar):
+            if isinstance(read.dst, nodes.AccessNode):
+                return forward_scalar_write(state, read, source)
+        return forward_tasklet_store(state, read, source, store_scalars)
+    if isinstance(source, Copy):
+        return forward_copy(state, read, source, all_found)
+    return False
+
+
+def cleanup_copy_transient(owner: SDFG, transient_name: str) -> None:
+    """Drop the dead copy that filled ``transient_name``: the copy-map body or the plain copy edge."""
+    desc = owner.arrays.get(transient_name)
+    if desc is None or not desc.transient:
+        return
+    for state in list(owner.states()):
+        nodes_here = [node for node in list(state.data_nodes()) if node.data == transient_name]
+        if not nodes_here:
+            continue
+        transient = nodes_here[0]
+        if transient not in state.nodes():
+            continue
+        cmap = copy_map(owner, state, transient)
+        if cmap is not None:
+            sdutil.remove_edge_and_dangling_path(state, cmap.write)
+            sdutil.remove_edge_and_dangling_path(state, cmap.read)
+            body = cmap.read.dst
+            for node in (body, transient):
+                if node in state.nodes() and state.degree(node) == 0:
+                    state.remove_node(node)
+            drop_empty_map(state, cmap.entry)
+        else:
+            outgoing = [edge for edge in list(state.out_edges(transient)) if not edge.data.is_empty()]
+            if outgoing:
+                continue
+            for edge in list(state.in_edges(transient)):
+                if edge.src in state.nodes() and edge.dst in state.nodes():
+                    state.remove_edge(edge)
+            if transient in state.nodes() and state.degree(transient) == 0:
+                state.remove_node(transient)
+        for node in list(state.nodes()):
+            if state.degree(node) == 0:
+                state.remove_node(node)
+    still = any(node.data == transient_name for inner in owner.states() for node in inner.data_nodes())
+    if not still and transient_name in owner.arrays:
+        owner.remove_data(transient_name, validate=False)
+
+
+@properties.make_properties
+@transformation.explicit_cf_compatible
+class ForwardValues(ppl.Pass):
+    """Forward every read with one reaching write to that write's source; drop dead copies and transients."""
+
+    CATEGORY: str = "Canonicalization"
+
+    scopes = properties.Property(dtype=bool, default=False, desc="Also fold a read copy into the scopes it feeds")
+
+    def __init__(self, scopes: bool = False):
+        """Create the forwarder; ``scopes`` mirrors ``FoldScalarReadCopies(scopes)`` (FINISH only)."""
+        super().__init__()
+        self.scopes = scopes
+
+    def modifies(self) -> ppl.Modifies:
+        """Nodes, edges, memlets and descriptors change when copies forward and dead transients go."""
+        return ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Memlets | ppl.Modifies.Descriptors
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        """Reapply when nodes or edges changed: a fold can expose the next copy."""
+        return bool(modified & (ppl.Modifies.Nodes | ppl.Modifies.Edges))
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """:returns: How many reads forwarded, or ``None`` when nothing forwarded."""
+        matches = reaching_writes(sdfg, scopes=self.scopes)
+        if not matches:
+            return None
+        entries = list(matches.items())
+        state_of: dict[int, tuple[SDFG, SDFGState]] = {}
+        for owner in sdfg.all_sdfgs_recursive():
+            for state in owner.states():
+                for edge in state.edges():
+                    state_of[id(edge)] = (owner, state)
+        forwarded = 0
+        touched: OrderedSet[str] = OrderedSet()
+        store_scalars: dict[tuple[int, int, str], str] = {}
+        for read, source in entries:
+            found_state = state_of.get(id(read))
+            if found_state is None:
+                continue
+            owner, state = found_state
+            if read not in list(state.edges()):
+                continue
+            if isinstance(source, Copy) and isinstance(read.src, nodes.AccessNode):
+                touched.add(read.src.data)
+            if isinstance(source, Fill) and isinstance(read.src, nodes.AccessNode):
+                touched.add(read.src.data)
+            if forward(state, read, source, matches, store_scalars):
+                forwarded += 1
+        for name in list(touched):
+            for owner in sdfg.all_sdfgs_recursive():
+                if name in owner.arrays:
+                    cleanup_copy_transient(owner, name)
+        for owner in sdfg.all_sdfgs_recursive():
+            for state in owner.states():
+                for node in list(state.data_nodes()):
+                    if node.data in touched and node in state.nodes() and state.degree(node) == 0:
+                        state.remove_node(node)
+        for owner in sdfg.all_sdfgs_recursive():
+            for name in list(touched):
+                if name in owner.arrays:
+                    still = any(node.data == name for inner in owner.states() for node in inner.data_nodes())
+                    if not still:
+                        owner.remove_data(name, validate=False)
+        from dace.transformation.passes.array_elimination import ArrayElimination
+
+        ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)]).apply_pass(sdfg, {})
+        return forwarded or None
