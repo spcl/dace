@@ -554,7 +554,7 @@ class GenericSMemlet(SeparableMemletPattern):
         b = sympy.Wild("b", exclude=self.params)
         match = expr.match(a * self.params[idx] + b)
 
-        return match is not None and match[a] < 0 == True
+        return match is not None and (match[a] < 0) == True
 
 
 def _maybe_affine_transform(expr: sympy.Basic) -> bool:
