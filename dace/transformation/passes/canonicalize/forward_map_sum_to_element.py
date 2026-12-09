@@ -25,7 +25,7 @@ from dace.sdfg.state import SDFGState
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.canonicalize.loop_to_transpose import is_copy_tasklet
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import is_copy_tasklet
 from dace.transformation.transformation import explicit_cf_compatible
 
 

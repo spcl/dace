@@ -8,7 +8,7 @@ import dace
 from dace.libraries.blas.nodes.matmul import MatMul
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
-from dace.transformation.passes.canonicalize.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
+from dace.transformation.passes.canonicalize.idiom_recognition.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")

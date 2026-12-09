@@ -10,7 +10,7 @@ from dace.libraries.blas import nodes as blas
 from dace.libraries.linalg.nodes.tensordot import TensorDot
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
-from dace.transformation.passes.canonicalize.loop_to_einsum import LoopToEinsum
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import LoopToEinsum
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 NB, N, K, M = (dace.symbol(s, dace.int64) for s in ("NB", "N", "K", "M"))

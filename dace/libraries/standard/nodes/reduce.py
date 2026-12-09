@@ -1240,7 +1240,7 @@ class ExpandReduceCUDABlock(pm.ExpandTransformation):
 def nan_propagating_type(wcr: str) -> dtypes.ReductionType | None:
     """``Max`` / ``Min`` when ``wcr`` is ArgMaxLift's NaN-propagating fold of that reduction, else ``None``."""
     # Avoid import loop
-    from dace.transformation.passes.canonicalize.arg_max_lift import NAN_PROPAGATING_WCR
+    from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import NAN_PROPAGATING_WCR
 
     spelled = ast.unparse(ast.parse(wcr))
     return next((rt for rt, fold in NAN_PROPAGATING_WCR.items() if ast.unparse(ast.parse(fold)) == spelled), None)

@@ -20,7 +20,7 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.canonicalize.forward_scalar_accumulator import ForwardScalarAccumulator
-from dace.transformation.passes.canonicalize.loop_to_einsum import LoopToEinsum
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import LoopToEinsum
 from dace.transformation.passes.canonicalize.mask_guarded_accumulation import MaskGuardedAccumulation
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 

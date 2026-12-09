@@ -24,7 +24,7 @@ from dace.libraries.blas.nodes.syr2k import Syr2k
 from dace.libraries.blas.nodes.syrk import Syrk
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize import loop_iteration_value as liv
-from dace.transformation.passes.canonicalize.loop_to_rank_k_update import LoopToRankKUpdate
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_rank_k_update import LoopToRankKUpdate
 from dace.transformation.passes.canonicalize.pipeline import build_stages, canonicalize
 from tests.corpus.polybench import polybench
 

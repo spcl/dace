@@ -7,7 +7,7 @@ import pytest
 from host_library_calls_test import gpu_final, outer_maps
 
 import dace
-from dace.transformation.passes.canonicalize.loop_to_stream_compaction import IDX_PREFIX, MASK_PREFIX
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import IDX_PREFIX, MASK_PREFIX
 from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import GPU_BLOCK
 
 N = dace.symbol("N", dtype=dace.int64)

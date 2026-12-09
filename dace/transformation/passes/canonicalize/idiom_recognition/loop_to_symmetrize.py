@@ -80,8 +80,8 @@ from dace.subsets import Subset
 from dace.symbolic_facts import DataFactKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import match_copy_chain
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, unit_stride
-from dace.transformation.passes.canonicalize.loop_to_transpose import match_copy_chain
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.transformation import explicit_cf_compatible
 

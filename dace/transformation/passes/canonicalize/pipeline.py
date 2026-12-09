@@ -32,7 +32,6 @@ from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy 
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
-from dace.transformation.passes.canonicalize.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import (
     AssumeSymbolConstraints,
     declare_nonnegative_symbols,
@@ -43,7 +42,6 @@ from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import
     HoistAssignmentsToLoopBodyHead,
 )
 from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseNoOpCast
-from dace.transformation.passes.canonicalize.conjugate_symmetric_fft import ConjugateSymmetricFFT
 from dace.transformation.passes.canonicalize.constant_store_to_logical_reduction import ConstantStoreToLogicalReduction
 from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
 from dace.transformation.passes.canonicalize.dead_overwritten_writes import DeadOverwrittenWrites
@@ -66,29 +64,31 @@ from dace.transformation.passes.canonicalize.forward_scalar_accumulator import F
 from dace.transformation.passes.canonicalize.forward_scalar_to_element import ForwardScalarToElement
 from dace.transformation.passes.canonicalize.forward_store_to_load import ForwardStoreToLoad
 from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import FuseChainedScalarReductions
-from dace.transformation.passes.canonicalize.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
 from dace.transformation.passes.canonicalize.hoist_iv_updates import HoistInductionVariableUpdates
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
+from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
+from dace.transformation.passes.canonicalize.idiom_recognition.conjugate_symmetric_fft import ConjugateSymmetricFFT
+from dace.transformation.passes.canonicalize.idiom_recognition.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import LiftCounterScan
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce import LoopToConditionalReduce
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import LoopToEinsum
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_getrf_nopivot import LoopToGetrfNoPivot
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_rank_k_update import LoopToRankKUpdate
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import LoopToStreamCompaction
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symm import LoopToSymm
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symmetrize import LoopToSymmetrize
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import LoopToTranspose
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_triangular_solve import LoopToTriangularSolve
 from dace.transformation.passes.canonicalize.induction_variable_substitution import (
     InductionVariableSubstitution,
     LoopCarriedRotationSubstitution,
 )
 from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
 from dace.transformation.passes.canonicalize.level_scheduled_loops import LevelScheduledLoops
-from dace.transformation.passes.canonicalize.lift_break_to_find_first import LiftBreakToFindFirst
-from dace.transformation.passes.canonicalize.lift_counter_scan import LiftCounterScan
 from dace.transformation.passes.canonicalize.lift_inv import LiftInv
-from dace.transformation.passes.canonicalize.loop_to_conditional_reduce import LoopToConditionalReduce
-from dace.transformation.passes.canonicalize.loop_to_einsum import LoopToEinsum
-from dace.transformation.passes.canonicalize.loop_to_getrf_nopivot import LoopToGetrfNoPivot
-from dace.transformation.passes.canonicalize.loop_to_rank_k_update import LoopToRankKUpdate
-from dace.transformation.passes.canonicalize.loop_to_stream_compaction import LoopToStreamCompaction
-from dace.transformation.passes.canonicalize.loop_to_symm import LoopToSymm
-from dace.transformation.passes.canonicalize.loop_to_symmetrize import LoopToSymmetrize
-from dace.transformation.passes.canonicalize.loop_to_transpose import LoopToTranspose
-from dace.transformation.passes.canonicalize.loop_to_triangular_solve import LoopToTriangularSolve
 from dace.transformation.passes.canonicalize.mask_guarded_accumulation import MaskGuardedAccumulation
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars

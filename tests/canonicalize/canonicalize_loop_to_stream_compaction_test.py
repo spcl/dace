@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`~dace.transformation.passes.canonicalize.loop_to_stream_compaction.LoopToStreamCompaction`.
+"""Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction.LoopToStreamCompaction`.
 
 Covers the TSVC conditional-append kernels ``s341`` / ``s342`` / ``s343``, two synthetic
 compactions (cursor bumped AFTER the writes, and a stride-2 cursor), the whole-nest claim
@@ -24,8 +24,8 @@ from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.symbolic import permutation
 from dace.transformation.passes.analysis import scopes
-from dace.transformation.passes.canonicalize.lift_counter_scan import INCREMENT_PREFIX
-from dace.transformation.passes.canonicalize.loop_to_stream_compaction import (
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import INCREMENT_PREFIX
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import (
     IDX_PREFIX,
     MASK_PREFIX,
     TOTAL_PREFIX,

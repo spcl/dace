@@ -21,7 +21,7 @@ import dace
 from dace.libraries.lapack.nodes.getrf_nopivot import GetrfNoPivot
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.loop_to_getrf_nopivot import LoopToGetrfNoPivot
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_getrf_nopivot import LoopToGetrfNoPivot
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")

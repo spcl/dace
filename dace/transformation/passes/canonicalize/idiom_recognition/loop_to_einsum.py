@@ -1040,7 +1040,9 @@ def guarded_work_state(nest: LoopRegion) -> tuple[ControlFlowRegion, SDFGState] 
     """The one-branch guard of a compaction-shaped ``nest`` and the first state of that branch doing work, when
     everything else around it only binds symbols."""
     # Avoid import loop: loop_to_stream_compaction reaches this module through the codegen targets
-    from dace.transformation.passes.canonicalize.loop_to_stream_compaction import LoopToStreamCompaction
+    from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import (
+        LoopToStreamCompaction,
+    )
 
     found = LoopToStreamCompaction().match_nest(nest)
     if found is None:
@@ -1137,7 +1139,7 @@ def clone(product: Product, parent: ControlFlowRegion) -> tuple[LoopRegion, Cont
 
 def rewrite(product: Product) -> None:
     # Avoid import loop: loop_to_stream_compaction reaches this module through the codegen targets
-    from dace.transformation.passes.canonicalize.loop_to_stream_compaction import COUNT_DTYPE
+    from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import COUNT_DTYPE
 
     sdfg = product.state.sdfg
     parent = product.nest.parent_graph

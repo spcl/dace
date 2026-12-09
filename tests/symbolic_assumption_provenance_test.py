@@ -25,8 +25,8 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.wcr_conversion import WCRToAugAssign
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.analysis.analysis import covers_full_extent
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import LoopToTranspose
 from dace.transformation.passes.canonicalize.lift_inv import LiftInv
-from dace.transformation.passes.canonicalize.loop_to_transpose import LoopToTranspose
 from dace.transformation.passes.canonicalize.untile_loops import diff_is_zero
 from dace.transformation.passes.scatter_conflict_guard import scatter_index_is_provably_injective
 

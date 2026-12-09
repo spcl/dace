@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Chunk a lifted stream compaction: count per block, offsets, write per block.
 
-:class:`~dace.transformation.passes.canonicalize.loop_to_stream_compaction.LoopToStreamCompaction` leaves the
+:class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction.LoopToStreamCompaction` leaves the
 device-neutral three-phase form: a map writing ``mask[i]`` (the guard, 0 or 1), an exclusive ``Scan`` of the mask
 into ``rank`` and a ``Reduce`` of it into ``total``, and a map scattering every taken iteration to slot
 ``base + K * rank[i]``. On a GPU that shape is right while its buffers fit on the device. On a CPU the ``int8`` mask and the ``int64`` rank are a

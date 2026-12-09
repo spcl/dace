@@ -28,7 +28,7 @@ part that survives being measured somewhere else.
 What each kernel pays, and what one of them stopped paying:
 
 * ``ext_break_post_body`` (TSVC ``s482``) and ``ext_break_find_first`` (``s481``) -- lifted to a
-  CHUNKED find-first (:class:`~dace.transformation.passes.canonicalize.lift_break_to_find_first.LiftBreakToFindFirst`).
+  CHUNKED find-first (:class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first.LiftBreakToFindFirst`).
   An earlier lowering put one whole-array ``FindFirst`` in front of the body map, and on ``s482``,
   whose predicate ``c[i] > b[i]`` names the same arrays as the body ``a[i] += b[i] * c[i]``, that
   was three extra streams for a form measuring 0.70x; it was withdrawn. The chunked form searches

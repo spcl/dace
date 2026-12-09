@@ -119,7 +119,7 @@ def test_canonicalize_node_side_subset_separates_the_two_ends(build_sdfg):
     by construction, and it derives ``source_upper`` -- which triangle survives -- from which of the
     two regions is the read. Swapping them mirrors the wrong triangle.
     """
-    from dace.transformation.passes.canonicalize.loop_to_transpose import node_side_subset
+    from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import node_side_subset
 
     sdfg = build_sdfg(f"node_side_{build_sdfg.__name__}")
     state = next(iter(sdfg.states()))

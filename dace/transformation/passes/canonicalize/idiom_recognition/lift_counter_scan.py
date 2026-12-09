@@ -16,7 +16,7 @@ The lift proves that segment bound for every access through the counter, so the 
 disjoint whenever every ``s >= 0``; when the sign of ``s`` is not provable, phase 2 also takes ``min(inc)`` and phase 3
 runs in parallel under ``min(inc) >= 0``, in order otherwise. A constant step is not the lift's: the induction-variable
 substitution closes an unconditional one, and the compaction lift
-(:class:`~dace.transformation.passes.canonicalize.loop_to_stream_compaction.LoopToStreamCompaction`) takes a guarded one.
+(:class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction.LoopToStreamCompaction`) takes a guarded one.
 A counter read only after the loop is left to the reduction lifts.
 
 A counter bumped at several sites (TSVC s123: ``j = j + 1`` always, again under a guard) sums the steps of the bumps
@@ -52,8 +52,12 @@ from dace.transformation.interstate.loop_to_map import LoopLift
 from dace.transformation.passes.analysis.loop_analysis import get_init_assignment, get_loop_end, get_loop_stride
 from dace.transformation.passes.analysis.recurrence import carried_fold
 from dace.transformation.passes.buffer_expansion import BufferExpansion
-from dace.transformation.passes.canonicalize.lift_break_to_find_first import linear_chain, names_in, written_data
-from dace.transformation.passes.canonicalize.loop_to_stream_compaction import LoopToStreamCompaction
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import (
+    linear_chain,
+    names_in,
+    written_data,
+)
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import LoopToStreamCompaction
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.parallelization.parallelize_loops import (
     loop_parallelizes,

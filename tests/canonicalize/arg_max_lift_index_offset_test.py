@@ -8,7 +8,7 @@ import pytest
 import dace
 from dace.libraries.standard.nodes import ArgReduce
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.arg_max_lift import ArgMaxLift
+from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")

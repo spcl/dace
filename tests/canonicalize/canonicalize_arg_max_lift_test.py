@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`~dace.transformation.passes.canonicalize.arg_max_lift.ArgMaxLift`.
+"""Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift.ArgMaxLift`.
 
 Covers TSVC s314 (max), s316 (min), and refusals on the v1 out-of-scope shapes
 (s3113 -- unary transform on the gather; s315 -- index-tracking variant).
@@ -15,7 +15,7 @@ from dace.libraries.standard.nodes import Reduce
 from dace.libraries.standard.nodes.scan import Scan
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.arg_max_lift import ArgMaxLift
+from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.lift_preprocess import LiftPreprocess
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent

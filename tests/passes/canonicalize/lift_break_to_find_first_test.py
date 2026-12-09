@@ -7,7 +7,7 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.find_first import FindFirst
 from dace.sdfg.state import BreakBlock, LoopRegion
-from dace.transformation.passes.canonicalize.lift_break_to_find_first import LiftBreakToFindFirst
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
 
 N = dace.symbol("N", dace.int64)
 
@@ -368,7 +368,7 @@ def test_predicate_builder_rejects_zero_divisors_and_unsafe_calls():
     import ast
     from types import SimpleNamespace
 
-    from dace.transformation.passes.canonicalize.lift_break_to_find_first import PredicateBuilder
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import PredicateBuilder
 
     sdfg = dace.SDFG("pred_safety")
     sdfg.add_array("a", [N], dace.int64)

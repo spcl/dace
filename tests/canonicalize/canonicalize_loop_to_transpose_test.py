@@ -21,8 +21,8 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.canonicalize.loop_to_symmetrize import LoopToSymmetrize
-from dace.transformation.passes.canonicalize.loop_to_transpose import LoopToTranspose
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symmetrize import LoopToSymmetrize
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import LoopToTranspose
 
 N = dace.symbol("N")
 M = dace.symbol("M")
