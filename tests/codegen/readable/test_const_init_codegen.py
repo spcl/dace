@@ -236,6 +236,7 @@ def test_constexpr_table_passed_through_two_nested_sdfg_levels():
 
 if __name__ == "__main__":
     test_array_constexpr_partial_zerofill()
+    test_map_filled_table_is_constexpr()
     test_scalar_constant_subscript_lowered_to_bare_name()
     test_chain_scalars_are_const_and_in_scope_of_their_readers()
     test_constexpr_table_passed_through_two_nested_sdfg_levels()

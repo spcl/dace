@@ -121,3 +121,28 @@ def test_distinct_size_helpers_across_nested_sdfgs():
     assert "(M * N)" in size_helper_definition(code, "T")
     assert "inner_T_size(N)" in allocation_line(code, "inner_T")
     assert "T_size(M, N)" in allocation_line(code, "T")
+
+
+if __name__ == "__main__":
+    for case, shape, rng, symbols, helper, count in [
+        (
+            "symbolic",
+            N * M,
+            "0:N*M",
+            dict(N=6, M=8),
+            "constexpr int64_t T_size(int64_t M, int64_t N) { return (M * N); }",
+            "T_size(M, N)",
+        ),
+        (
+            "ipow",
+            N * N,
+            "0:N*N",
+            dict(N=7),
+            "constexpr int64_t T_size(int64_t N) { return (dace::math::ipow(N, 2)); }",
+            "T_size(N)",
+        ),
+        ("constant", 200, "0:200", dict(), "int64_t T_size() { return 200; }", "T_size()"),
+        ("bare_symbol", N, "0:N", dict(N=64), None, "N"),
+    ]:
+        test_heap_size_helper(case, shape, rng, symbols, helper, count)
+    test_distinct_size_helpers_across_nested_sdfgs()

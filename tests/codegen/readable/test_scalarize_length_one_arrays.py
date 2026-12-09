@@ -54,3 +54,14 @@ def test_length_one_transient(implementation, declaration, absent):
 def test_scalarized_codegen_matches_legacy():
     experimental = assert_bit_exact(length_one_sdfg, "scalarize_run", dict(inp=np.array([3.5]), out=np.zeros(1)))[1]
     assert np.array_equal(experimental["out"], [7.0])
+
+
+if __name__ == "__main__":
+    test_default_implementation_is_legacy()
+    test_readable_codegen_keeps_cuda_arguments()
+    for implementation, declaration, absent in [
+        (EXPERIMENTAL, "double tmp;", "double *tmp;"),
+        (LEGACY, "double *tmp;", "double tmp;"),
+    ]:
+        test_length_one_transient(implementation, declaration, absent)
+    test_scalarized_codegen_matches_legacy()
