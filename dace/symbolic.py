@@ -2490,7 +2490,7 @@ def _make_typecast_class(name: str) -> type:
     return type(name, (DaceFunction,), methods)
 
 
-# Symbolic-function-name -> C++ cast emitted by ``DaceSympyPrinter``. ALL DaCe scalar typecasts
+# Symbolic-function-name -> C++ cast emitted by ``CppPrinter``. ALL DaCe scalar typecasts
 # (every int/uint/float/complex width), built from the canonical typeclass->string map -- the SAME source
 # ``cppunparse._typecast_func_to_cpp`` uses, so a ``dace.<type>(x)`` cast parses and prints identically in a
 # tasklet body and in any symbolic context. A hardcoded subset (previously int32/int64/float32/float64) let
@@ -4475,14 +4475,23 @@ def nonnegative_integers(dividend, divisor) -> bool:
     )
 
 
-class DaceSympyPrinter(sympy.printing.str.StrPrinter):
-    """Several notational corrections for integer math and C++ translation
-    that sympy.printing.cxxcode does not provide."""
+class DacePrinter(sympy.printing.str.StrPrinter):
+    """Shared SymPy-to-text rules for every DaCe target.
+
+    Holds each ``_print_*`` that spells both targets identically, plus the
+    helpers they share. Target-specific spellings live in :class:`CppPrinter`
+    and :class:`PythonPrinter`; this class never branches on a target flag.
+    ``cpp_mode`` stays as a class attribute so code reading
+    ``printer.cpp_mode`` keeps working. Do not instantiate directly; use
+    :class:`CppPrinter`, :class:`PythonPrinter`, or the
+    :class:`DaceSympyPrinter` dispatcher.
+    """
+
+    cpp_mode: bool = False
 
     def __init__(
         self,
         arrays,
-        cpp_mode=False,
         dialect=cpf_lowering.Dialect.RUNTIME,
         fp_ctype=None,
         reparsed=False,
@@ -4491,7 +4500,6 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
     ):
         super().__init__(*args, **kwargs)
         self.arrays = arrays or set()
-        self.cpp_mode = cpp_mode
         # Whether this text is parsed again by the PYTHON parser before it is emitted.
         # ``static_cast<T>(x)`` does not survive that: it re-parses as ``(static_cast < T) > (x)``.
         self.reparsed = reparsed
@@ -4533,178 +4541,6 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
             # Beyond a double (Fortran ``HUGE``): sympy's own decimal, not ``inf``
             return super()._print_Float(expr)
         return _format_float(float(nf))
-
-    def _print_TypedConstant(self, expr):
-        value = self._print(expr.value)
-        if self.cpp_mode:
-            literal = dtypes.cpp_typed_literal(expr.value, expr.dtype)
-            if literal is not None:
-                return literal
-            return f"{expr.dtype.ctype}({value})"
-        return f"dace.{expr.dtype.to_string()}({value})"
-
-    def _print_Function(self, expr):
-        if str(expr.func) in self.arrays:
-            indices = ", ".join(self._print(arg) for arg in expr.args)
-            return f"{expr.func}[{indices}]"
-        # Explicit numeric typecasts (``int32(x)`` / ``float64(x)`` ...)
-        # -> the matching ``dace::<type>(x)`` C++ cast (the same form the
-        # tasklet-body ``dace.<type>(x)`` lowers to via cppunparse), so a
-        # kind coercion that landed in an interstate-edge / memlet
-        # expression keeps its exact (truncating for int) semantics.
-        if self.cpp_mode and str(expr.func) in _TYPECAST_CPP:
-            target = _TYPECAST_CPP[str(expr.func)]
-            if self.reparsed:
-                return "%s(%s)" % (str(expr.func), self._print(expr.args[0]))
-            if self.dialect is cpf_lowering.Dialect.STANDALONE_C:
-                # C has neither ``static_cast`` nor a functional cast.
-                return "((%s)(%s))" % (cpf_lowering.ctype_for(target, self.dialect), self._print(expr.args[0]))
-            if self.dialect is cpf_lowering.Dialect.STANDALONE:
-                return "static_cast<%s>(%s)" % (cpf_lowering.ctype_for(target, self.dialect), self._print(expr.args[0]))
-            return "%s(%s)" % (target, self._print(expr.args[0]))
-        # Complex conjugate: ``conj(x)`` -> ``dace::math::conj(x)`` in C++
-        if self.cpp_mode and str(expr.func) in ("conj", "conjugate"):
-            # Typed in every standalone dialect: a real argument makes the conjugate the identity.
-            types = (
-                tuple(self.c_type(argument) for argument in expr.args)
-                if self.dialect in cpf_lowering.STANDALONE_DIALECTS
-                else None
-            )
-            lowered = self._mpr_call("conj", [self._print(expr.args[0])], types)
-            if lowered is not None:
-                return lowered
-            return "dace::math::conj(%s)" % self._print(expr.args[0])
-        # ``and`` / ``or`` are C++ alternative tokens; in C they are macros from ``<iso646.h>``,
-        # which CPF does not include, so the C dialect spells the operators. Python text keeps them.
-        if str(expr.func) == "AND":
-            keyword = "&&" if self.c_operators() else "and"
-            return f"(({self._print(expr.args[0])}) {keyword} ({self._print(expr.args[1])}))"
-        if str(expr.func) == "OR":
-            keyword = "||" if self.c_operators() else "or"
-            return f"(({self._print(expr.args[0])}) {keyword} ({self._print(expr.args[1])}))"
-        if str(expr.func) == "Attr":
-            # TODO: We want to check that args[0] is a Structure.
-            #       However, this is information is not currently passed from the code generator.
-            if self.cpp_mode:
-                sep = "->"
-            else:
-                sep = "."
-            if isinstance(expr.args[1], sympy.Function):
-                attribute = f"{self._print(expr.args[1].func)}[{','.join(map(self._print, expr.args[1].args))}]"
-            else:
-                attribute = self._print(expr.args[1])
-            return f"{self._print(expr.args[0])}{sep}{attribute}"
-            # return f'{self._print(expr.args[0])}.{self._print(expr.args[1])}'
-        if str(expr.func) == "Subscript":
-            # rank>=2 reparses as ast.Tuple downstream -> invalid std::make_tuple on a raw
-            # pointer; caller must lower the nested subscript to a flat index first.
-            if self.cpp_mode and len(expr.args) > 2:
-                raise NotImplementedError(
-                    "cpp_mode Subscript printing does not support rank>=2 indices "
-                    f"({expr}); lower the nested subscript to a flat index before printing."
-                )
-            indices = ", ".join(self._print(a) for a in expr.args[1:])
-            return f"{self._print(expr.args[0])}[{indices}]"
-        # Operator-backed functions: the ``__``-prefixed variants (from the operators)
-        # always print as the operator; the bare names do so only in C++ (Python keeps
-        # the ``func(a, b)`` spelling so it round-trips).
-        name = str(expr.func)
-        base = name.removeprefix("__")
-        as_operator = name.startswith("__") or self.cpp_mode
-        if base == "bitwise_invert" and as_operator:
-            return f"(~({self._print(expr.args[0])}))"
-        binop = {"bitwise_and": "&", "bitwise_or": "|", "bitwise_xor": "^", "left_shift": "<<", "right_shift": ">>"}
-        if base in binop and as_operator:
-            return "((%s) %s (%s))" % (self._print(expr.args[0]), binop[base], self._print(expr.args[1]))
-        # ``int_floor`` floors: it divides with ``//`` in Python, and with C's ``/`` in C++ if that agrees (the bare
-        # name keeps its ``int_floor(a, b)`` spelling in Python so it round-trips).
-        if base == "int_floor" and as_operator:
-            if self.cpp_mode and not nonnegative_integers(*expr.args):
-                return self._print_binary_call("py_floor", expr)
-            op = "/" if self.cpp_mode else "//"
-            return f"(({self._print(expr.args[0])}) {op} ({self._print(expr.args[1])}))"
-        if str(expr.func) == "ipow" and self.cpp_mode:
-            arguments = [self._print(a) for a in expr.args]
-            lowered = self._mpr_call("ipow", arguments, self.c_argument_types(expr.args))
-            if lowered is not None:
-                return lowered
-            return "dace::math::ipow(%s, %s)" % (arguments[0], arguments[1])
-        if str(expr.func) == "IfExpr":
-            cond, tval, fval = (self._print(a) for a in expr.args)
-            if self.cpp_mode:
-                return "((%s) ? (%s) : (%s))" % (cond, tval, fval)
-            return "((%s) if (%s) else (%s))" % (tval, cond, fval)
-        lowered = self._mpr_call(name, [self._print(a) for a in expr.args], self.c_argument_types(expr.args))
-        if lowered is not None:
-            return lowered
-        # ``exp``/``log``/``sqrt`` reaching C++ from a memlet subset or an interstate assignment
-        # must be qualified for the same reason a tasklet body's are (cpf_lowering states it): bare,
-        # they bind to ``std::``, whose overloads are ambiguous for a 16-bit float. The Pow path
-        # above already emits ``dace::math::sqrt`` for ``x**Rational(1, 2)``; this covers the same
-        # function arriving as a CALL -- ``math.sqrt(x)``, or a sympy ``exp`` from a substitution --
-        # which the base printer would otherwise write out under its bare sympy name.
-        qualified = cpf_lowering.RUNTIME_QUALIFIED_MATH.get(name) if self.cpp_mode else None
-        if qualified is not None:
-            return "%s(%s)" % (qualified, ", ".join(self._print(a) for a in expr.args))
-        return super()._print_Function(expr)
-
-    def _print_ceiling(self, expr):
-        """sympy ``ceiling(...)`` printer, the counterpart of :meth:`_print_floor`.
-
-        Only a ceiling with nothing to divide by reaches here -- ``sympy_intdiv_fix`` turns every
-        real integer division into ``int_ceil(a, b)`` first. The runtime's one-argument
-        ``ceiling`` overload returns ``FLT_MAX``/``DBL_MAX`` for floating arguments (it exists for
-        the integer case, where it is the identity), so printing the sympy name unchanged would
-        emit a poison value rather than a rounding. Emit the math-library call instead.
-
-        ``ceil`` returns a DOUBLE, and an all-integer argument means this ceiling is index
-        arithmetic -- an extent, a range end, a shape. Left floating it is not merely slow: as a
-        map's range end it makes ``for (auto i = 0; i < ceil(...); ...)`` compare an integer
-        induction variable against a double, which is not OpenMP's canonical loop form, and the
-        compiler rejects the ``omp for`` with "invalid controlling predicate". Give the integer
-        case an integer type. Sympy has already folded away the cases it can prove integral
-        (``ceiling(N)`` -> ``N``), so what arrives here is the argument it could not, such as
-        ``R**(K - 1)`` with a symbolic exponent whose sign is unknown.
-        """
-        if not self.cpp_mode:
-            return super()._print_Function(expr)
-        # A known-integer argument has nothing to round up, so it stands on its own and
-        # keeps its integer type. Neither C++ spelling works here: libm ``ceil`` widens
-        # to ``double``, and the runtime's ``ceiling`` (math.h) has only ``int``, ``float``
-        # and ``double`` overloads, so any wider integer type makes the call ambiguous.
-        if exact_integer(expr.args[0]):
-            return self._print(expr.args[0])
-        lowered = self._mpr_call("ceiling", [self._print(expr.args[0])], self.c_argument_types(expr.args))
-        if lowered is not None:
-            return lowered
-        rounded = "ceil(%s)" % self._print(expr.args[0])
-        if not integral_index_expression(expr.args[0]):
-            return rounded  # a genuinely floating quantity keeps its floating type
-        return "((int64_t)%s)" % rounded
-
-    def _print_Rational(self, expr):
-        """A sympy ``Rational``, which is a real number: an integer division is ``int_floor``.
-
-        Text divides by its operands' types, so a bare ``1/2`` reads back as integer division, 0 --
-        ``sqrt(x)`` round-tripped through an interstate edge as ``x ** (1/2)``, i.e. ``pow(x, 0)``.
-        Printed as a floating quotient instead: of ``fp_ctype`` when the caller named it, since a
-        double literal would widen an fp32 kernel, and of double otherwise. The cast is written on
-        BOTH operands rather than on the result: casting the result would divide first and truncate
-        before the conversion ever happened.
-        """
-        if self.cpp_mode and self.fp_ctype is not None:
-            if expr.q == 1:
-                return self._fp_literal(expr.p)
-            return "(%s / %s)" % (self._fp_literal(expr.p), self._fp_literal(expr.q))
-        if expr.q == 1:
-            return super()._print_Rational(expr)
-        return "(%d.0 / %d)" % (expr.p, expr.q)
-
-    def _fp_literal(self, value) -> str:
-        """``value`` converted to ``fp_ctype``: a functional cast in C++, a cast expression in C."""
-        if self.dialect is cpf_lowering.Dialect.STANDALONE_C:
-            return "((%s)(%s))" % (self.fp_ctype, value)
-        return "%s(%s)" % (self.fp_ctype, value)
 
     def _print_Max(self, expr):
         return self._print_minmax("Max", expr)
@@ -4752,7 +4588,7 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
 
     def c_power_types(self, expr) -> tuple[str | None, ...] | None:
         """The C types of a printed ``pow``'s operands. A non-integer quotient exponent prints as a
-        floating quotient (see :meth:`_print_Pow`), not as the integer fraction its sympy atom is."""
+        floating quotient (see :meth:`CppPrinter._print_Pow`), not as the integer fraction its sympy atom is."""
         types = self.c_argument_types(expr.args)
         if types is not None and not expr.args[1].is_integer:
             den = sympy.denom(sympy.together(expr.args[1]))
@@ -4841,21 +4677,251 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         # Through the function printer, so that the dialect picks the helper's spelling
         return self._print(sympy.Function(name)(*expr.args))
 
+    def _print_Equality(self, expr):
+        return f"(({self._print(expr.args[0])}) == ({self._print(expr.args[1])}))"
+
+    def _print_Unequality(self, expr):
+        return f"(({self._print(expr.args[0])}) != ({self._print(expr.args[1])}))"
+
+    def _print_Not(self, expr):
+        return "(%s (%s))" % ("!" if self.c_operators() else "not", self._print(expr.args[0]))
+
+    def c_operators(self) -> bool:
+        """Whether logical operators must be spelled with C's symbols rather than C++/Python keywords."""
+        return False
+
+    def _fp_literal(self, value) -> str:
+        """``value`` converted to ``fp_ctype``: a functional cast in C++, a cast expression in C."""
+        if self.dialect is cpf_lowering.Dialect.STANDALONE_C:
+            return "((%s)(%s))" % (self.fp_ctype, value)
+        return "%s(%s)" % (self.fp_ctype, value)
+
+
+class DaceSympyPrinter(DacePrinter):
+    """Backward-compatible dispatcher spelling both targets.
+
+    Keeps the old name working: ``DaceSympyPrinter(arrays, cpp_mode, ...)``
+    builds a :class:`CppPrinter` when ``cpp_mode`` is true and a
+    :class:`PythonPrinter` otherwise. New code should instantiate the target
+    class directly or go through :func:`symstr`.
+    """
+
+    def __new__(
+        cls,
+        arrays=None,
+        cpp_mode=False,
+        dialect=cpf_lowering.Dialect.RUNTIME,
+        fp_ctype=None,
+        reparsed=False,
+        *args,
+        **kwargs,
+    ):
+        if cls is DaceSympyPrinter:
+            target = CppPrinter if cpp_mode else PythonPrinter
+            return object.__new__(target)
+        return super().__new__(cls)
+
+    def __init__(
+        self,
+        arrays=None,
+        cpp_mode=False,
+        dialect=cpf_lowering.Dialect.RUNTIME,
+        fp_ctype=None,
+        reparsed=False,
+        *args,
+        **kwargs,
+    ):
+        # Only runs for direct ``DaceSympyPrinter`` instances (the dispatch
+        # above normally builds a subclass, whose ``__init__`` runs instead).
+        DacePrinter.__init__(self, arrays, dialect, fp_ctype, reparsed, *args, **kwargs)
+        self.cpp_mode = bool(cpp_mode)
+
+
+class CppPrinter(DaceSympyPrinter):
+    """C++ spelling of DaCe expressions (``cpp_mode=True``)."""
+
+    cpp_mode: bool = True
+
+    def __init__(
+        self,
+        arrays=None,
+        cpp_mode=True,
+        dialect=cpf_lowering.Dialect.RUNTIME,
+        fp_ctype=None,
+        reparsed=False,
+        *args,
+        **kwargs,
+    ):
+        # ``cpp_mode`` is accepted so the dispatcher can forward the old
+        # positional signature; it is always true here. Direct construction
+        # should pass the target settings as keywords.
+        DacePrinter.__init__(self, arrays, dialect, fp_ctype, reparsed, *args, **kwargs)
+
+    def _print_TypedConstant(self, expr):
+        value = self._print(expr.value)
+        literal = dtypes.cpp_typed_literal(expr.value, expr.dtype)
+        if literal is not None:
+            return literal
+        return f"{expr.dtype.ctype}({value})"
+
+    def _print_Function(self, expr):
+        if str(expr.func) in self.arrays:
+            indices = ", ".join(self._print(arg) for arg in expr.args)
+            return f"{expr.func}[{indices}]"
+        # Explicit numeric typecasts (``int32(x)`` / ``float64(x)`` ...)
+        # -> the matching ``dace::<type>(x)`` C++ cast (the same form the
+        # tasklet-body ``dace.<type>(x)`` lowers to via cppunparse), so a
+        # kind coercion that landed in an interstate-edge / memlet
+        # expression keeps its exact (truncating for int) semantics.
+        if str(expr.func) in _TYPECAST_CPP:
+            target = _TYPECAST_CPP[str(expr.func)]
+            if self.reparsed:
+                return "%s(%s)" % (str(expr.func), self._print(expr.args[0]))
+            if self.dialect is cpf_lowering.Dialect.STANDALONE_C:
+                # C has neither ``static_cast`` nor a functional cast.
+                return "((%s)(%s))" % (cpf_lowering.ctype_for(target, self.dialect), self._print(expr.args[0]))
+            if self.dialect is cpf_lowering.Dialect.STANDALONE:
+                return "static_cast<%s>(%s)" % (cpf_lowering.ctype_for(target, self.dialect), self._print(expr.args[0]))
+            return "%s(%s)" % (target, self._print(expr.args[0]))
+        # Complex conjugate: ``conj(x)`` -> ``dace::math::conj(x)`` in C++
+        if str(expr.func) in ("conj", "conjugate"):
+            # Typed in every standalone dialect: a real argument makes the conjugate the identity.
+            types = (
+                tuple(self.c_type(argument) for argument in expr.args)
+                if self.dialect in cpf_lowering.STANDALONE_DIALECTS
+                else None
+            )
+            lowered = self._mpr_call("conj", [self._print(expr.args[0])], types)
+            if lowered is not None:
+                return lowered
+            return "dace::math::conj(%s)" % self._print(expr.args[0])
+        # ``and`` / ``or`` are C++ alternative tokens; in C they are macros from ``<iso646.h>``,
+        # which CPF does not include, so the C dialect spells the operators. Python text keeps them.
+        if str(expr.func) == "AND":
+            keyword = "&&" if self.c_operators() else "and"
+            return f"(({self._print(expr.args[0])}) {keyword} ({self._print(expr.args[1])}))"
+        if str(expr.func) == "OR":
+            keyword = "||" if self.c_operators() else "or"
+            return f"(({self._print(expr.args[0])}) {keyword} ({self._print(expr.args[1])}))"
+        if str(expr.func) == "Attr":
+            # TODO: We want to check that args[0] is a Structure.
+            #       However, this is information is not currently passed from the code generator.
+            sep = "->"
+            if isinstance(expr.args[1], sympy.Function):
+                attribute = f"{self._print(expr.args[1].func)}[{','.join(map(self._print, expr.args[1].args))}]"
+            else:
+                attribute = self._print(expr.args[1])
+            return f"{self._print(expr.args[0])}{sep}{attribute}"
+            # return f'{self._print(expr.args[0])}.{self._print(expr.args[1])}'
+        if str(expr.func) == "Subscript":
+            # rank>=2 reparses as ast.Tuple downstream -> invalid std::make_tuple on a raw
+            # pointer; caller must lower the nested subscript to a flat index first.
+            if len(expr.args) > 2:
+                raise NotImplementedError(
+                    "cpp_mode Subscript printing does not support rank>=2 indices "
+                    f"({expr}); lower the nested subscript to a flat index before printing."
+                )
+            indices = ", ".join(self._print(a) for a in expr.args[1:])
+            return f"{self._print(expr.args[0])}[{indices}]"
+        # Operator-backed functions: the ``__``-prefixed variants (from the operators)
+        # always print as the operator; the bare names do so only in C++ (Python keeps
+        # the ``func(a, b)`` spelling so it round-trips).
+        name = str(expr.func)
+        base = name.removeprefix("__")
+        as_operator = True
+        if base == "bitwise_invert" and as_operator:
+            return f"(~({self._print(expr.args[0])}))"
+        binop = {"bitwise_and": "&", "bitwise_or": "|", "bitwise_xor": "^", "left_shift": "<<", "right_shift": ">>"}
+        if base in binop and as_operator:
+            return "((%s) %s (%s))" % (self._print(expr.args[0]), binop[base], self._print(expr.args[1]))
+        # ``int_floor`` floors: it divides with ``//`` in Python, and with C's ``/`` in C++ if that agrees (the bare
+        # name keeps its ``int_floor(a, b)`` spelling in Python so it round-trips).
+        if base == "int_floor" and as_operator:
+            if not nonnegative_integers(*expr.args):
+                return self._print_binary_call("py_floor", expr)
+            op = "/"
+            return f"(({self._print(expr.args[0])}) {op} ({self._print(expr.args[1])}))"
+        if str(expr.func) == "ipow":
+            arguments = [self._print(a) for a in expr.args]
+            lowered = self._mpr_call("ipow", arguments, self.c_argument_types(expr.args))
+            if lowered is not None:
+                return lowered
+            return "dace::math::ipow(%s, %s)" % (arguments[0], arguments[1])
+        if str(expr.func) == "IfExpr":
+            cond, tval, fval = (self._print(a) for a in expr.args)
+            return "((%s) ? (%s) : (%s))" % (cond, tval, fval)
+        lowered = self._mpr_call(name, [self._print(a) for a in expr.args], self.c_argument_types(expr.args))
+        if lowered is not None:
+            return lowered
+        # ``exp``/``log``/``sqrt`` reaching C++ from a memlet subset or an interstate assignment
+        # must be qualified for the same reason a tasklet body's are (cpf_lowering states it): bare,
+        # they bind to ``std::``, whose overloads are ambiguous for a 16-bit float. The Pow path
+        # above already emits ``dace::math::sqrt`` for ``x**Rational(1, 2)``; this covers the same
+        # function arriving as a CALL -- ``math.sqrt(x)``, or a sympy ``exp`` from a substitution --
+        # which the base printer would otherwise write out under its bare sympy name.
+        qualified = cpf_lowering.RUNTIME_QUALIFIED_MATH.get(name)
+        if qualified is not None:
+            return "%s(%s)" % (qualified, ", ".join(self._print(a) for a in expr.args))
+        return super()._print_Function(expr)
+
+    def _print_ceiling(self, expr):
+        """sympy ``ceiling(...)`` printer, the counterpart of :meth:`_print_floor`.
+
+        Only a ceiling with nothing to divide by reaches here -- ``sympy_intdiv_fix`` turns every
+        real integer division into ``int_ceil(a, b)`` first. The runtime's one-argument
+        ``ceiling`` overload returns ``FLT_MAX``/``DBL_MAX`` for floating arguments (it exists for
+        the integer case, where it is the identity), so printing the sympy name unchanged would
+        emit a poison value rather than a rounding. Emit the math-library call instead.
+
+        ``ceil`` returns a DOUBLE, and an all-integer argument means this ceiling is index
+        arithmetic -- an extent, a range end, a shape. Left floating it is not merely slow: as a
+        map's range end it makes ``for (auto i = 0; i < ceil(...); ...)`` compare an integer
+        induction variable against a double, which is not OpenMP's canonical loop form, and the
+        compiler rejects the ``omp for`` with "invalid controlling predicate". Give the integer
+        case an integer type. Sympy has already folded away the cases it can prove integral
+        (``ceiling(N)`` -> ``N``), so what arrives here is the argument it could not, such as
+        ``R**(K - 1)`` with a symbolic exponent whose sign is unknown.
+        """
+        # A known-integer argument has nothing to round up, so it stands on its own and
+        # keeps its integer type. Neither C++ spelling works here: libm ``ceil`` widens
+        # to ``double``, and the runtime's ``ceiling`` (math.h) has only ``int``, ``float``
+        # and ``double`` overloads, so any wider integer type makes the call ambiguous.
+        if exact_integer(expr.args[0]):
+            return self._print(expr.args[0])
+        lowered = self._mpr_call("ceiling", [self._print(expr.args[0])], self.c_argument_types(expr.args))
+        if lowered is not None:
+            return lowered
+        rounded = "ceil(%s)" % self._print(expr.args[0])
+        if not integral_index_expression(expr.args[0]):
+            return rounded  # a genuinely floating quantity keeps its floating type
+        return "((int64_t)%s)" % rounded
+
+    def _print_Rational(self, expr):
+        """A sympy ``Rational``, which is a real number: an integer division is ``int_floor``.
+
+        Text divides by its operands' types, so a bare ``1/2`` reads back as integer division, 0 --
+        ``sqrt(x)`` round-tripped through an interstate edge as ``x ** (1/2)``, i.e. ``pow(x, 0)``.
+        Printed as a floating quotient instead: of ``fp_ctype`` when the caller named it, since a
+        double literal would widen an fp32 kernel, and of double otherwise. The cast is written on
+        BOTH operands rather than on the result: casting the result would divide first and truncate
+        before the conversion ever happened.
+        """
+        if self.fp_ctype is not None:
+            if expr.q == 1:
+                return self._fp_literal(expr.p)
+            return "(%s / %s)" % (self._fp_literal(expr.p), self._fp_literal(expr.q))
+        if expr.q == 1:
+            return super()._print_Rational(expr)
+        return "(%d.0 / %d)" % (expr.p, expr.q)
+
     def _print_Mod(self, expr):
-        # Floored. ``%`` is C's, which agrees only on a nonnegative dividend and a positive divisor. Read back, the text
-        # must parse to the same expression, so outside C++ only SymPy's assumptions decide, not the printing facts.
+        # Floored. ``%`` is C's, which agrees only on a nonnegative dividend and a positive divisor.
         dividend, divisor = expr.args
-        if (
-            nonnegative_integers(dividend, divisor)
-            if self.cpp_mode
-            else (dividend.is_integer and divisor.is_integer and dividend.is_nonnegative and divisor.is_positive)
-        ):
+        if nonnegative_integers(dividend, divisor):
             return "((%s) %% (%s))" % (self._print(dividend), self._print(divisor))
-        return self._print_binary_call("py_mod" if self.cpp_mode else "Mod", expr)
+        return self._print_binary_call("py_mod", expr)
 
     def _print_CMod(self, expr):
-        if not self.cpp_mode:
-            return "((%s) %% (%s))" % (self._print(expr.args[0]), self._print(expr.args[1]))
         # C has no ``%`` on floating point.
         if self.dialect is cpf_lowering.Dialect.STANDALONE_C and self.c_type(expr) in cpf_lowering.C_FLOATING_RANKS:
             return cpf_lowering.c_helper_call(
@@ -4881,8 +4947,6 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         ``((numerator) / (denominator))`` integer division. Otherwise fall
         through to the math-library ``floor(...)`` call.
         """
-        if not self.cpp_mode:
-            return super()._print_Function(expr) if hasattr(super(), "_print_Function") else super()._print_floor(expr)
         # The counterpart of the ceiling short-circuit: libm ``floor`` returns a double just as
         # ``ceil`` does, so a known-integer argument must stand on its own here too. #2550 gave this
         # to ceilings only, which left ``floor(int_floor(N, 2) + 1)`` emitting a floating call.
@@ -4912,38 +4976,29 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
             return lowered
         return "floor(%s)" % self._print(arg)
 
-    def _print_Equality(self, expr):
-        return f"(({self._print(expr.args[0])}) == ({self._print(expr.args[1])}))"
-
-    def _print_Unequality(self, expr):
-        return f"(({self._print(expr.args[0])}) != ({self._print(expr.args[1])}))"
-
-    def _print_Not(self, expr):
-        return "(%s (%s))" % ("!" if self.c_operators() else "not", self._print(expr.args[0]))
-
     def c_operators(self) -> bool:
         """Whether logical operators must be spelled with C's symbols rather than C++/Python keywords."""
-        return self.cpp_mode and self.dialect is cpf_lowering.Dialect.STANDALONE_C
+        return self.dialect is cpf_lowering.Dialect.STANDALONE_C
 
     def _print_Infinity(self, expr):
         # Print as ``inf`` so it round-trips back to ``oo`` via ``pystr_to_symbolic``.
-        return "INFINITY" if self.cpp_mode else "inf"
+        return "INFINITY"
 
     def _print_NegativeInfinity(self, expr):
-        return "-INFINITY" if self.cpp_mode else "-inf"
+        return "-INFINITY"
 
     def _print_NaN(self, expr):
-        return "NAN" if self.cpp_mode else "nan"
+        return "NAN"
 
     def _print_BooleanTrue(self, expr):
-        return "true" if self.cpp_mode else "True"
+        return "true"
 
     def _print_BooleanFalse(self, expr):
-        return "false" if self.cpp_mode else "False"
+        return "false"
 
     def _print_Symbol(self, expr):
         if expr.name == "NoneSymbol":
-            return "nullptr" if self.cpp_mode else "None"
+            return "nullptr"
         return super()._print_Symbol(expr)
 
     def _print_Pow(self, expr):
@@ -4954,28 +5009,27 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         # ``Rational(1, 2)`` prints as ``1/2``, whose float() raises, so testing the text missed
         # every symbolic sqrt and emitted ``pow(x, 1/2)`` -- and ``1/2`` is integer division in
         # C++, i.e. ``pow(x, 0)``.
-        if self.cpp_mode:
-            if expr.args[1] == sympy.Rational(1, 2):
+        if expr.args[1] == sympy.Rational(1, 2):
+            lowered = self._mpr_call("sqrt", [base], self.c_argument_types(expr.args[:1]))
+            return lowered if lowered is not None else f"dace::math::sqrt({base})"
+        try:
+            if float(exponent) == 0.5:
                 lowered = self._mpr_call("sqrt", [base], self.c_argument_types(expr.args[:1]))
                 return lowered if lowered is not None else f"dace::math::sqrt({base})"
-            try:
-                if float(exponent) == 0.5:
-                    lowered = self._mpr_call("sqrt", [base], self.c_argument_types(expr.args[:1]))
-                    return lowered if lowered is not None else f"dace::math::sqrt({base})"
-            except ValueError:
-                pass
-            if not expr.args[1].is_integer:
-                num, den = sympy.fraction(sympy.together(expr.args[1]))
-                if den != 1:
-                    if self.dialect is cpf_lowering.Dialect.RUNTIME:
-                        return f"dace::math::rational_pow({base}, {self._print(num)}, {self._print(den)})"
-                    exponent_type = self.c_power_exponent_type(self.c_type(expr.args[0]))
-                    saved, self.fp_ctype = self.fp_ctype, ("float" if exponent_type == "float32" else "double")
-                    exponent = "(%s / %s)" % (
-                        self._fp_literal(self._print(num)),
-                        self._fp_literal(self._print(den)),
-                    )
-                    self.fp_ctype = saved
+        except ValueError:
+            pass
+        if not expr.args[1].is_integer:
+            num, den = sympy.fraction(sympy.together(expr.args[1]))
+            if den != 1:
+                if self.dialect is cpf_lowering.Dialect.RUNTIME:
+                    return f"dace::math::rational_pow({base}, {self._print(num)}, {self._print(den)})"
+                exponent_type = self.c_power_exponent_type(self.c_type(expr.args[0]))
+                saved, self.fp_ctype = self.fp_ctype, ("float" if exponent_type == "float32" else "double")
+                exponent = "(%s / %s)" % (
+                    self._fp_literal(self._print(num)),
+                    self._fp_literal(self._print(den)),
+                )
+                self.fp_ctype = saved
 
         # Special case for integer powers
         try:
@@ -4985,7 +5039,7 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
             negative = int_exp < 0
             if negative:
                 int_exp = -int_exp
-                if self.cpp_mode and self.cintegral_quotient(expr.args[0]):
+                if self.cintegral_quotient(expr.args[0]):
                     # Python's ``int ** -k`` is a float: an integer reciprocal truncates to zero.
                     base = self.double_cast(base)
             res = f"({base})"
@@ -5000,11 +5054,180 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
                 res = lowered if lowered is not None else f"reciprocal({res})"
             return res
         except ValueError:
-            if self.cpp_mode:
-                lowered = self._mpr_call("pow", [base, exponent], self.c_power_types(expr))
-                if lowered is not None:
-                    return lowered
-                return f"dace::math::pow({base}, {exponent})"
+            lowered = self._mpr_call("pow", [base, exponent], self.c_power_types(expr))
+            if lowered is not None:
+                return lowered
+            return f"dace::math::pow({base}, {exponent})"
+
+
+class PythonPrinter(DaceSympyPrinter):
+    """Python spelling of DaCe expressions (``cpp_mode=False``)."""
+
+    cpp_mode: bool = False
+
+    def __init__(
+        self,
+        arrays=None,
+        cpp_mode=False,
+        dialect=cpf_lowering.Dialect.RUNTIME,
+        fp_ctype=None,
+        reparsed=False,
+        *args,
+        **kwargs,
+    ):
+        # ``cpp_mode`` is accepted so the dispatcher can forward the old
+        # positional signature; it is always false here. Direct construction
+        # should pass the target settings as keywords.
+        DacePrinter.__init__(self, arrays, dialect, fp_ctype, reparsed, *args, **kwargs)
+
+    def _print_TypedConstant(self, expr):
+        value = self._print(expr.value)
+        return f"dace.{expr.dtype.to_string()}({value})"
+
+    def _print_Function(self, expr):
+        if str(expr.func) in self.arrays:
+            indices = ", ".join(self._print(arg) for arg in expr.args)
+            return f"{expr.func}[{indices}]"
+        # ``and`` / ``or`` are C++ alternative tokens; in C they are macros from ``<iso646.h>``,
+        # which CPF does not include, so the C dialect spells the operators. Python text keeps them.
+        if str(expr.func) == "AND":
+            keyword = "&&" if self.c_operators() else "and"
+            return f"(({self._print(expr.args[0])}) {keyword} ({self._print(expr.args[1])}))"
+        if str(expr.func) == "OR":
+            keyword = "||" if self.c_operators() else "or"
+            return f"(({self._print(expr.args[0])}) {keyword} ({self._print(expr.args[1])}))"
+        if str(expr.func) == "Attr":
+            # TODO: We want to check that args[0] is a Structure.
+            #       However, this is information is not currently passed from the code generator.
+            sep = "."
+            if isinstance(expr.args[1], sympy.Function):
+                attribute = f"{self._print(expr.args[1].func)}[{','.join(map(self._print, expr.args[1].args))}]"
+            else:
+                attribute = self._print(expr.args[1])
+            return f"{self._print(expr.args[0])}{sep}{attribute}"
+            # return f'{self._print(expr.args[0])}.{self._print(expr.args[1])}'
+        if str(expr.func) == "Subscript":
+            indices = ", ".join(self._print(a) for a in expr.args[1:])
+            return f"{self._print(expr.args[0])}[{indices}]"
+        # Operator-backed functions: the ``__``-prefixed variants (from the operators)
+        # always print as the operator; the bare names do so only in C++ (Python keeps
+        # the ``func(a, b)`` spelling so it round-trips).
+        name = str(expr.func)
+        base = name.removeprefix("__")
+        as_operator = name.startswith("__")
+        if base == "bitwise_invert" and as_operator:
+            return f"(~({self._print(expr.args[0])}))"
+        binop = {"bitwise_and": "&", "bitwise_or": "|", "bitwise_xor": "^", "left_shift": "<<", "right_shift": ">>"}
+        if base in binop and as_operator:
+            return "((%s) %s (%s))" % (self._print(expr.args[0]), binop[base], self._print(expr.args[1]))
+        # ``int_floor`` floors: it divides with ``//`` in Python, and with C's ``/`` in C++ if that agrees (the bare
+        # name keeps its ``int_floor(a, b)`` spelling in Python so it round-trips).
+        if base == "int_floor" and as_operator:
+            op = "//"
+            return f"(({self._print(expr.args[0])}) {op} ({self._print(expr.args[1])}))"
+        if str(expr.func) == "IfExpr":
+            cond, tval, fval = (self._print(a) for a in expr.args)
+            return "((%s) if (%s) else (%s))" % (tval, cond, fval)
+        lowered = self._mpr_call(name, [self._print(a) for a in expr.args], self.c_argument_types(expr.args))
+        if lowered is not None:
+            return lowered
+        return super()._print_Function(expr)
+
+    def _print_ceiling(self, expr):
+        """sympy ``ceiling(...)`` printer, the counterpart of :meth:`_print_floor`.
+
+        Only a ceiling with nothing to divide by reaches here -- ``sympy_intdiv_fix`` turns every
+        real integer division into ``int_ceil(a, b)`` first. The Python spelling keeps the sympy
+        name so the text round-trips; the C++ spelling (see :class:`CppPrinter`) emits the
+        math-library call with an integer type for index arithmetic.
+        """
+        return super()._print_Function(expr)
+
+    def _print_Rational(self, expr):
+        """A sympy ``Rational``, which is a real number: an integer division is ``int_floor``.
+
+        Text divides by its operands' types, so a bare ``1/2`` reads back as integer division, 0 --
+        ``sqrt(x)`` round-tripped through an interstate edge as ``x ** (1/2)``, i.e. ``pow(x, 0)``.
+        Printed as a floating quotient instead: of ``fp_ctype`` when the caller named it, since a
+        double literal would widen an fp32 kernel, and of double otherwise. The cast is written on
+        BOTH operands rather than on the result: casting the result would divide first and truncate
+        before the conversion ever happened.
+        """
+        if expr.q == 1:
+            return super()._print_Rational(expr)
+        return "(%d.0 / %d)" % (expr.p, expr.q)
+
+    def _print_Mod(self, expr):
+        # Floored. Read back, the text must parse to the same expression, so
+        # outside C++ only SymPy's assumptions decide, not the printing facts.
+        dividend, divisor = expr.args
+        if dividend.is_integer and divisor.is_integer and dividend.is_nonnegative and divisor.is_positive:
+            return "((%s) %% (%s))" % (self._print(dividend), self._print(divisor))
+        return self._print_binary_call("Mod", expr)
+
+    def _print_CMod(self, expr):
+        return "((%s) %% (%s))" % (self._print(expr.args[0]), self._print(expr.args[1]))
+
+    def _print_floor(self, expr):
+        """sympy ``floor(...)`` printer.
+
+        sympy's ``//`` operator on symbolic integers (e.g. ``(LEN - 1) // 8``)
+        simplifies to ``floor(LEN/8 - 1/8)`` where ``1/8`` becomes a
+        ``Rational(1, 8)``. The Python spelling keeps the sympy name so the
+        text round-trips; the C++ spelling (see :class:`CppPrinter`)
+        recombines the fractions into one integer division.
+        """
+        return super()._print_Function(expr) if hasattr(super(), "_print_Function") else super()._print_floor(expr)
+
+    def c_operators(self) -> bool:
+        """Whether logical operators must be spelled with C's symbols rather than C++/Python keywords."""
+        return False
+
+    def _print_Infinity(self, expr):
+        # Print as ``inf`` so it round-trips back to ``oo`` via ``pystr_to_symbolic``.
+        return "inf"
+
+    def _print_NegativeInfinity(self, expr):
+        return "-inf"
+
+    def _print_NaN(self, expr):
+        return "nan"
+
+    def _print_BooleanTrue(self, expr):
+        return "True"
+
+    def _print_BooleanFalse(self, expr):
+        return "False"
+
+    def _print_Symbol(self, expr):
+        if expr.name == "NoneSymbol":
+            return "None"
+        return super()._print_Symbol(expr)
+
+    def _print_Pow(self, expr):
+        base = self._print(expr.args[0])
+        exponent = self._print(expr.args[1])
+
+        # Special case for integer powers
+        try:
+            int_exp = int(exponent)
+            if int_exp == 0:
+                return "1"
+            negative = int_exp < 0
+            if negative:
+                int_exp = -int_exp
+            res = f"({base})"
+            for _ in range(1, int_exp):
+                res += f" * ({base})"
+            if int_exp > 1:
+                # The product is ONE operand: bare, ``x / N**2`` prints as ``x/(N) * (N)``, which is ``x``.
+                res = f"({res})"
+
+            if negative:
+                lowered = self._mpr_call("reciprocal", [res])
+                res = lowered if lowered is not None else f"reciprocal({res})"
+            return res
+        except ValueError:
             # A non-integer Rational exponent prints as its integer quotient, which parses back to the same Rational
             # (a floating one parses to a Float); the C++ unparser lowers ``a ** (p / q)`` itself
             if isinstance(expr.args[1], sympy.Rational):
@@ -5275,14 +5498,16 @@ def _symstr(
             sympy.logic.boolalg.BooleanAtom,
         ),
     ):
-        return DaceSympyPrinter(arrayexprs, cpp_mode, dialect, fp_ctype, reparsed).doprint(sym)
+        printer = CppPrinter if cpp_mode else PythonPrinter
+        return printer(arrayexprs, cpp_mode, dialect, fp_ctype, reparsed).doprint(sym)
 
     try:
         sym = sympy_numeric_fix(sym)
         sym = sympy_intdiv_fix(sym)
         sym = sympy_divide_fix(sym)
 
-        sstr = DaceSympyPrinter(arrayexprs, cpp_mode, dialect, fp_ctype, reparsed).doprint(sym)
+        printer = CppPrinter if cpp_mode else PythonPrinter
+        sstr = printer(arrayexprs, cpp_mode, dialect, fp_ctype, reparsed).doprint(sym)
 
         if (
             isinstance(sym, symbol)
@@ -5294,7 +5519,8 @@ def _symstr(
         else:
             return "(" + sstr + ")"
     except (AttributeError, TypeError, ValueError):
-        sstr = DaceSympyPrinter(arrayexprs, cpp_mode).doprint(sym)
+        printer = CppPrinter if cpp_mode else PythonPrinter
+        sstr = printer(arrayexprs, cpp_mode).doprint(sym)
         return "(" + sstr + ")"
 
 
@@ -5328,7 +5554,7 @@ def symstr(
                      same reason ``dialect`` is.
     :param reparsed: whether the caller hands this text to the PYTHON parser again before
                      emitting it (``dace.codegen.common._sym2cpp`` does). Only a cast is spelled
-                     differently under it -- see :class:`DaceSympyPrinter`. In the cache key for
+                     differently under it -- see :class:`CppPrinter`. In the cache key for
                      the same reason ``dialect`` is.
     :return: Expression in string format depending on the value of ``cpp_mode``.
     """
@@ -5364,7 +5590,7 @@ def replace_array_accesses_with_connectors(
     The expression is parsed via :class:`SymExpr`, which models array accesses as
     ``sympy.Function('A')(i, j)``. Each such function whose name is in
     ``arr_to_connector`` is structurally replaced with ``sympy.Symbol(<connector>)``.
-    Printing uses :class:`DaceSympyPrinter` with ``arrays=arrays`` so that any
+    Printing uses :class:`PythonPrinter` with ``arrays=arrays`` so that any
     *remaining* function whose name is in ``arrays`` (e.g. an indirect read inside
     a captured subset) is emitted as ``name[args]`` rather than ``name(args)``.
 
