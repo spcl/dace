@@ -51,6 +51,7 @@ from dace.symbolic_facts import (  # noqa: F401
     Facts,
     InconsistentAssumptionsError,
     Predicate,
+    PremiseSource,
     Relation,
     RelationKind,
     Scale,

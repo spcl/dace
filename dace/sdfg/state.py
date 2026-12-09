@@ -6,6 +6,7 @@ import ast
 import collections
 import collections.abc
 import copy
+import dataclasses
 import functools
 import itertools
 import re
@@ -4006,7 +4007,7 @@ class SymbolResolver:
                 )
                 if segments is None:
                     continue
-            translated = fact.replaced(inverse)._replace(segments=segments)
+            translated = dataclasses.replace(fact.replaced(inverse), segments=segments)
             if translated not in found:
                 found.append(translated)
         return tuple(found)

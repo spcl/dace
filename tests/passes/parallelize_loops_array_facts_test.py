@@ -3,6 +3,8 @@
 disjoint: a counting-sort permutation (``INJECTIVE``) and prefix-sum row pointers (``NONDECREASING`` over
 nonnegative counts). Each negative breaks one premise of a proof and keeps the loop sequential."""
 
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -328,7 +330,7 @@ def test_a_guarded_update_of_the_stored_element_maps_under_a_sentinel_fact():
     """``perm`` holds distinct entries apart from the sentinel -1, and the update runs only where ``perm[r] >= 0``: its
     read sees the element its own iteration stores, so the loop maps without the sort-and-count scatter guard."""
     sdfg = guarded_update_through_caller_index.to_sdfg(simplify=True)
-    sdfg.add_data_assumption("perm", dace.symbolic.permutation(0, M - 1)._replace(sentinel=-1))
+    sdfg.add_data_assumption("perm", dataclasses.replace(dace.symbolic.permutation(0, M - 1), sentinel=-1))
     ParallelizeLoops().apply_pass(sdfg, {})
     assert "r" not in loop_variables(sdfg)
     rng = np.random.default_rng(5)

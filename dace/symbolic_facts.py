@@ -3,6 +3,7 @@
 that answers questions under the symbol facts."""
 
 import copy
+import dataclasses
 import enum
 import functools
 from collections.abc import Callable, Iterable
@@ -112,7 +113,16 @@ class DataFactKind(enum.Enum):
     ZERO_TAIL = enum.auto()
 
 
-class DataFact(NamedTuple):
+class PremiseSource(enum.Enum):
+    """Who establishes a premise; ordered from strongest to weakest."""
+
+    DECLARED = 1
+    INFERRED = 2
+    CHECKED = 3
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class DataFact:
     """A fact about the contents of one container; ``lo``, ``hi``, ``width`` and ``grid`` are symbolic, ``segments``
     and ``partners`` name containers."""
 
@@ -124,6 +134,8 @@ class DataFact(NamedTuple):
     width: sympy.Expr | None = None
     partners: tuple[str, str] | None = None
     grid: tuple[sympy.Expr, ...] | None = None
+    source: PremiseSource = dataclasses.field(default=PremiseSource.DECLARED, compare=False)
+    origin: str = dataclasses.field(default="", compare=False)
 
     def replaced(self, mapping, renames: dict[str, str] | None = None) -> "DataFact":
         """This fact with its bounds', width's and grid's symbols replaced, as ``symbolic.replace_symbols`` does, and
@@ -137,7 +149,9 @@ class DataFact(NamedTuple):
             else (names.get(self.partners[0], self.partners[0]), names.get(self.partners[1], self.partners[1]))
         )
         grid = None if self.grid is None else tuple(symbolic.replace_symbols(e, mapping) for e in self.grid)
-        return DataFact(self.kind, bound[0], bound[1], self.sentinel, segments, bound[2], partners, grid)
+        return DataFact(
+            self.kind, bound[0], bound[1], self.sentinel, segments, bound[2], partners, grid, self.source, self.origin
+        )
 
     def names(self) -> set[str]:
         """The symbols the bounds, the width and the grid name."""
