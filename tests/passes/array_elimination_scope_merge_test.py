@@ -16,8 +16,7 @@ N = dace.symbol("N")
 
 
 def kernel_with_an_in_scope_sink(gpu: bool) -> dace.SDFG:
-    """``tmp[i] = a[i]``, written by a nested map, ends inside the outer map and ``b[i] = a[i] + 1`` leaves it; on
-    the host ``tmp[0] = 0`` is also written outside the map, a second sink of ``tmp`` in another scope."""
+    """Nested-map ``tmp`` write and a top-level ``tmp`` write: sinks in two scopes."""
     sdfg = dace.SDFG("in_scope_sink_gpu" if gpu else "in_scope_sink")
     storage = dace.StorageType.GPU_Global if gpu else dace.StorageType.Default
     sdfg.add_array("a", [N], dace.float64, storage=storage)
