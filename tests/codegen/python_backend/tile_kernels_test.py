@@ -1316,15 +1316,16 @@ def test_a_right_shift_by_a_typed_constant_runs_as_a_triton_tile():
 
 
 def test_symbol_casts_use_each_dialect_type_spelling():
-    from dace.codegen.python.dialects import cuda_tile_cpp, cutile, tilelang, triton
+    from dace.codegen.python.dialects import cutile, tilelang, triton
     from dace.codegen.python.kernel import scalar
+    from dace.codegen.targets.cuda_tile import CudaTileCpp
 
     backends = (
         (triton.Triton(), "tl.cast(2.0, tl.float32)", "tl.cast(1, tl.float64)", "tl.cast(0, tl.int64)"),
         (cutile.CuTile(), "ct.astype(2.0, ct.float32)", "ct.astype(1, ct.float64)", "ct.astype(0, ct.int64)"),
         (tilelang.TileLang(), "T.cast(2.0, 'float32')", "T.cast(1, 'float64')", "T.cast(0, 'int64')"),
         (
-            cuda_tile_cpp.CudaTileCpp(),
+            CudaTileCpp(),
             "dace_tile.cast[float](2.0)",
             "dace_tile.cast[double](1)",
             "dace_tile.cast[std.int64_t](0)",

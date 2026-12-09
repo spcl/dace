@@ -5,7 +5,7 @@ import warnings
 from typing import Any
 
 from dace import SDFG, Memlet, dtypes, nodes, properties, symbolic
-from dace.codegen.python.dialects.cuda_tile_cpp import expand_outside_tile_kernels
+from dace.codegen.tile_kernels import expand_outside_tile_kernels
 from dace.config import Config
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import SDFGState, infer_types

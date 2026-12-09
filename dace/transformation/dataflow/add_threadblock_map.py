@@ -11,7 +11,7 @@ import warnings
 import sympy
 
 from dace import Config, dtypes, symbolic
-from dace.codegen.python.dialects.cuda_tile_cpp import is_tile_kernel
+from dace.codegen.tile_kernels import is_tile_kernel
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil

@@ -10,9 +10,9 @@ from dace.codegen import exceptions as exc
 from dace.codegen.codeobject import CodeObject
 from dace.codegen.common import warn_if_cxx_miscompiles_inline_selects
 from dace.codegen.instrumentation import InstrumentationProvider
-from dace.codegen.python.dialects.cuda_tile_cpp import check_tile_toolchain, expand_outside_tile_kernels, tile_kernels
 from dace.codegen.targets import experimental_cpu, framecode
 from dace.codegen.targets.cpu import same_constant
+from dace.codegen.tile_kernels import check_tile_toolchain, expand_outside_tile_kernels, tile_kernels
 from dace.config import Config
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.sdfg import SDFG, infer_types, nodes

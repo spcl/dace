@@ -42,7 +42,7 @@ the tiling matches, and which supplies the block extent this pass keeps rather t
 from typing import Any
 
 from dace import SDFG, cpf_lowering, dtypes, properties, symbolic
-from dace.codegen.python.dialects.cuda_tile_cpp import is_tile_kernel
+from dace.codegen.tile_kernels import is_tile_kernel
 from dace.cpf_lowering import LoopClass
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SDFGState

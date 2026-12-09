@@ -11,17 +11,14 @@ immutable values, as in Triton, and a pointer plus an offset tile is the tile of
 import ast
 import contextlib
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 
 import dace.library
 from dace import SDFG, dtypes
 from dace.codegen import cppunparse
 from dace.codegen.exceptions import CodegenError
-from dace.codegen.python.kernel import Dialect, Element, KernelEmitter, holds_tile_ops
+from dace.codegen.python.kernel import Dialect, Element, KernelEmitter
 from dace.config import Config
-from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
-from dace.libraries.tileops.nodes.tile_op import TileOp
-from dace.sdfg import SDFGState, nodes
 
 #: A name the dialect spells with template arguments in brackets, ``ct.sum[0]``.
 TEMPLATED = re.compile(r"\b(?:(?:ct|dace_tile)(?:\.\w+)+|static_cast)\[")
@@ -118,6 +115,7 @@ def cpp(text: str) -> str:
 
 
 def cpp_type(dtype: dtypes.typeclass) -> str:
+    """The C++ element type of ``dtype``, spelled so a Python parser takes it."""
     if dtype not in CPP_TYPES:
         raise CodegenError(f"Python backend: CUDA Tile C++ takes no {dtype} elements")
     return CPP_TYPES[dtype]
@@ -128,7 +126,7 @@ class CppKernelEmitter(KernelEmitter):
 
     __slots__ = ("declared", "python")
 
-    def __init__(self, sdfg, dialect):
+    def __init__(self, sdfg: SDFG, dialect: Dialect) -> None:
         super().__init__(sdfg, dialect)
         #: Per open C++ block, the names it declares; a name is declared ``auto`` where it is first assigned.
         self.declared: list[set[str]] = [set()]
@@ -313,58 +311,6 @@ class CudaTileCpp(Dialect):
         if not at.tile:
             value = f"ct.broadcast[ct.shape[1]]({value})"
         return f"ct.{function}[ct.memory_order.relaxed]({self.pointers(base, at)}, {value}{masked})"
-
-
-def is_tile_kernel(state, entry: nodes.MapEntry) -> bool:
-    """Whether the CUDA generator writes the map at ``entry`` as a CUDA Tile C++ kernel, which the GPU preprocessing
-    passes leave alone: a ``GPU_Device`` map over BLOCK tile nodes under ``compiler.cuda.tile_backend: cuda_tile``."""
-    return (
-        Config.get("compiler", "cuda", "tile_backend") == "cuda_tile"
-        and entry.map.schedule is dtypes.ScheduleType.GPU_Device
-        and holds_tile_ops(state.sdfg, state, entry)
-    )
-
-
-def tile_kernels(sdfg: SDFG) -> list[tuple[nodes.MapEntry, SDFGState]]:
-    """The maps of ``sdfg`` the CUDA generator writes as CUDA Tile C++ kernels (:func:`is_tile_kernel`)."""
-    if Config.get("compiler", "cuda", "tile_backend") != "cuda_tile":
-        return []
-    return [
-        (node, state)
-        for node, state in sdfg.all_nodes_recursive()
-        if isinstance(node, nodes.MapEntry) and is_tile_kernel(state, node)
-    ]
-
-
-def tile_kernel_nodes(sdfg: SDFG) -> set[nodes.LibraryNode]:
-    """The library nodes a CUDA Tile C++ kernel writes itself, which stay unexpanded: the tile nodes and the copies of
-    a ``GPU_Device`` map over BLOCK tiles."""
-    found: set[nodes.LibraryNode] = set()
-    for entry, state in tile_kernels(sdfg):
-        for inner in state.scope_subgraph(entry).nodes():
-            nested = inner.sdfg.all_nodes_recursive() if isinstance(inner, nodes.NestedSDFG) else [(inner, state)]
-            found |= {n for n, _ in nested if isinstance(n, (TileOp, CopyLibraryNode))}
-    return found
-
-
-def expand_outside_tile_kernels(sdfg: SDFG, predicate: Callable[[nodes.LibraryNode], bool] | None = None) -> None:
-    """Expand the library nodes ``predicate`` selects, all by default, except the nodes of :func:`tile_kernel_nodes`."""
-    kept = tile_kernel_nodes(sdfg)
-    if kept:
-        selected = predicate or (lambda node: True)
-        predicate = lambda node: node not in kept and selected(node)  # noqa: E731
-    sdfg.expand_library_nodes(predicate=predicate)
-
-
-def check_tile_toolchain(needed: bool) -> None:
-    """Refuse a configuration tile code cannot build in: it takes C++20 and sm_80 or newer."""
-    if not needed:
-        return
-    architectures = [a for a in Config.get("compiler", "cuda", "cuda_arch").replace(";", ",").split(",") if a.strip()]
-    if any(int(re.sub(r"\D", "", a)) < 80 for a in architectures):
-        raise CodegenError(f"CUDA Tile C++ needs sm_80 or newer, not compiler.cuda.cuda_arch={architectures}")
-    if int(Config.get("compiler", "cpp_standard")) < 20:
-        raise CodegenError("CUDA Tile C++ needs compiler.cpp_standard 20 or newer")
 
 
 @dace.library.environment

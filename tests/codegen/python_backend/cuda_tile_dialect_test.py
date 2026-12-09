@@ -6,7 +6,8 @@ import pytest
 import dace
 from dace.codegen import cppunparse
 from dace.codegen.exceptions import CodegenError
-from dace.codegen.python.dialects.cuda_tile_cpp import CudaTileCpp, check_tile_toolchain, cpp
+from dace.codegen.targets.cuda_tile import CudaTileCpp, cpp
+from dace.codegen.tile_kernels import check_tile_toolchain
 
 
 @pytest.mark.parametrize("architecture", ["80", "89", "100", "120"])

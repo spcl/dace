@@ -211,7 +211,7 @@ def two_dim_tile_sdfg(program, name: str) -> dace.SDFG:
 
 
 def test_a_thread_only_gpu_map_is_not_selected_as_a_cuda_tile_kernel():
-    from dace.codegen.python.dialects.cuda_tile_cpp import is_tile_kernel
+    from dace.codegen.tile_kernels import is_tile_kernel
 
     sdfg = vectorized_gpu_sdfg(scale_add, "cuda_tile_thread_only", tile_programs=True)
     for node, state in sdfg.all_nodes_recursive():

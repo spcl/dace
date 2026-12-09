@@ -9,7 +9,6 @@ from dace.codegen import common
 from dace.codegen.cpf_summary import PRIVATE_NOTE
 from dace.codegen.dispatcher import DefinedType, TargetDispatcher
 from dace.codegen.prettycode import CodeIOStream
-from dace.codegen.python.dialects.cuda_tile_cpp import PRELUDE, CppKernelEmitter, CudaTileCpp, CudaTileCppFlags
 from dace.codegen.python.kernel import holds_tile_ops
 from dace.codegen.targets.cpp import sym2cpp
 from dace.codegen.targets.cpu import (
@@ -25,6 +24,7 @@ from dace.codegen.targets.cuda import (
     kernel_index_definitions,
     kernel_launch_qualifiers,
 )
+from dace.codegen.targets.cuda_tile import PRELUDE, CppKernelEmitter, CudaTileCpp, CudaTileCppFlags
 from dace.config import Config
 from dace.cpf_lowering import LoopClass, Reason
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
