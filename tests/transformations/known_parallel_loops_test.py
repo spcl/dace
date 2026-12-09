@@ -11,7 +11,7 @@ from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.interstate.loop_fusion import LoopFusion
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.normalize_loop_and_map_origin import NormalizeLoopAndMapOrigin
+from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeLoopAndMapOrigin
 
 N = dace.symbol("N")
 K = dace.symbol("K")

@@ -113,8 +113,8 @@ def align_maps_to_unit_step(state: SDFGState, first: nodes.MapEntry, second: nod
 
     trips = [exact_trip_count(*rng) for rng in first.map.range.ranges]
     normalizer = NormalizeLoopsAndMaps()
-    normalizer._normalize_map(state, first)
-    normalizer._normalize_map(state, second)
+    normalizer.normalize_map(state, first)
+    normalizer.normalize_map(state, second)
     unit = subsets.Range([(0, symbolic.simplify(trip - 1), 1) for trip in trips])
     first.map.range = unit
     second.map.range = copy.deepcopy(unit)

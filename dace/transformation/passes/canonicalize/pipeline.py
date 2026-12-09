@@ -87,7 +87,7 @@ from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
 from dace.transformation.passes.canonicalize.narrow_index_arrays import NarrowIndexArrays
 from dace.transformation.passes.canonicalize.normalize_integer_division import NormalizeIntegerDivision
-from dace.transformation.passes.canonicalize.normalize_loop_and_map_origin import NormalizeLoopAndMapOrigin
+from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeLoopAndMapOrigin
 from dace.transformation.passes.canonicalize.normalize_map_body import NormalizeMapBody
 from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
 from dace.transformation.passes.canonicalize.normalize_returns import NormalizeReturnedArguments
@@ -842,7 +842,7 @@ def derive_parallelism(
     guarded_scatters: Stages = []
     if scatter_to_guarded_maps and guards:
         guarded_scatters = [
-            (label, SymbolPropagation()),
+            (label, PropagateSymbols()),
             (
                 label,
                 ScatterToGuardedMaps(

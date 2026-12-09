@@ -14,8 +14,10 @@ from dace.libraries.blas.nodes import dot as dot_nodes
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.normalize_loop_and_map_origin import NormalizeLoopAndMapOrigin
-from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeLoopsAndMaps
+from dace.transformation.passes.canonicalize.normalize_loops_and_maps import (
+    NormalizeLoopAndMapOrigin,
+    NormalizeLoopsAndMaps,
+)
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")

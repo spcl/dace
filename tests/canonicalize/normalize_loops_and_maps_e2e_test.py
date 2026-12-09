@@ -105,7 +105,7 @@ def loop_gather_negative_start(w: dace.float64[N, M], cidx: dace.int32[N, 2], b:
 @dace.program
 def loop_gather_symbolic_step(w: dace.float64[N, M], cidx: dace.int32[N, 2], b: dace.float64[N, M]):
     # Sequential ``range`` form with a ``dace.symbol`` stride over the
-    # neighbour-gather body (exercises ``_normalize_loop``).
+    # neighbour-gather body (exercises ``normalize_loop``).
     for i in range(0, N, S):
         for j in range(M):
             b[i, j] = 2.0 * w[cidx[i, 0], j] - 0.5 * w[cidx[i, 1], j]
