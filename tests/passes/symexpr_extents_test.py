@@ -3,7 +3,7 @@
 
 import dace
 from dace import symbolic
-from dace.transformation.passes.minimize_stride_permutation import score_indexed_strides
+from dace.transformation.passes.minimize_access_strides import score_indexed_strides
 
 
 def symexpr_map() -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.MapEntry]:

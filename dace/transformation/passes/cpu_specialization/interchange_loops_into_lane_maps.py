@@ -38,7 +38,7 @@ from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.interstate import move_loop_into_map as mlim
 from dace.transformation.passes.cpu_specialization.demote_level_maps import inline_into
-from dace.transformation.passes.minimize_stride_permutation import score_indexed_strides, score_to_float
+from dace.transformation.passes.minimize_access_strides import score_indexed_strides, score_to_float
 
 
 def lane_axis_of(loop: LoopRegion) -> tuple | None:

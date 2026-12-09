@@ -1,5 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Permute perfectly-nested map dimensions and loops to minimize array access strides.
+"""Minimize array access strides: give every map axis the direction and the nest the order that walk memory forwards
+at unit stride innermost.
+
+**Direction.** A map axis whose accesses all descend (``b[N-1-i] = a[N-1-i]``) is relabelled ``i -> lo + hi - i``
+(:func:`reverse_descending_maps`), so they ascend: a map has no iteration order, and the substitution maps the range
+onto itself one to one. Only unit-stride axes whose every access is affine in the parameter with a coefficient whose
+sign is decided (a number, or a symbol the facts at the map prove negative) are flipped; one ascending access keeps
+the axis as it is.
+
+**Order.** Permute perfectly-nested map dimensions and loops to minimize array access strides.
 
 This pass rewrites perfect map nests (a level may carry several parameters) so that the innermost map parameter
 indexes the contiguous (smallest-stride) array axis with a unit coefficient.
@@ -62,6 +71,7 @@ from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
+from dace.subsets import Range
 from dace.symbolic import pystr_to_symbolic, symstr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -133,7 +143,7 @@ def score_indexed_strides(edges, sdfg, var_names) -> dict[str, tuple[object, obj
     score. Strides of other listed variables are zeroed out so the per-variable
     constant offset reflects only that variable's contribution.
 
-    Shared by :class:`MinimizeStridePermutation` (map-nest reordering) and the
+    Shared by :class:`MinimizeAccessStrides` (map-nest reordering) and the
     loop<->map interchange gate, which both rank variables by indexed stride.
 
     :param edges: Iterable of graph edges to scan (each carrying a ``Memlet``).
@@ -454,10 +464,79 @@ def interchange_loop_nest(sdfg: SDFG, chain: list[LoopRegion]) -> int:
     return 0
 
 
+def access_coefficients(
+    state: SDFGState, entry: nodes.MapEntry, param: str, symbols: SymbolResolver | None = None
+) -> list[int | None] | None:
+    """Sign of ``param``'s coefficient in every data access inside ``entry``'s scope."""
+    sym = symbolic.pystr_to_symbolic(param)
+    # Only a symbolic coefficient needs the facts at ``entry``; a number's sign is its own
+    facts = None
+    signs: list[int | None] = []
+    for edge in state.scope_subgraph(entry).edges():
+        if edge.data is None or edge.data.is_empty():
+            continue
+        for subset in (edge.data.subset, edge.data.other_subset):
+            if not isinstance(subset, Range):
+                continue
+            for rng in subset.ranges:
+                for expr in rng:
+                    if not isinstance(expr, sympy.Basic) or sym not in expr.free_symbols:
+                        continue
+                    coeff = as_expr(expr).coeff(as_expr(sym), 1)
+                    # Affine iff removing the linear term leaves the parameter behind entirely.
+                    if (
+                        sym in required(coeff).free_symbols
+                        or sym in as_basic(symbolic.simplify(expr - coeff * sym)).free_symbols
+                    ):
+                        return None
+                    if coeff.is_Number:
+                        if coeff == 0:
+                            return None
+                        if coeff > 0:
+                            return [1]  # one ascending access keeps the map as it is, whatever the rest reads
+                        signs.append(-1)
+                        continue
+                    if facts is None:
+                        facts = (SymbolResolver() if symbols is None else symbols).facts_at(state, entry)
+                    if (
+                        symbolic.ask(symbolic.predicate_relation(symbolic.Predicate.NEGATIVE, required(coeff)), facts)
+                        is symbolic.Truth.TRUE
+                    ):
+                        signs.append(-1)
+                    elif (
+                        symbolic.ask(symbolic.predicate_relation(symbolic.Predicate.POSITIVE, required(coeff)), facts)
+                        is symbolic.Truth.TRUE
+                    ):
+                        return [1]
+                    else:
+                        return None  # a sign we cannot decide is not a direction we may flip
+    return signs
+
+
+def reverse_descending_maps(sdfg: SDFG) -> int | None:
+    """Flip every map parameter whose accesses all descend, in place."""
+    flipped = 0
+    for g in sdfg.all_sdfgs_recursive():
+        for state in g.states():
+            for entry in [n for n in state.nodes() if isinstance(n, nodes.MapEntry)]:
+                # The facts at ``entry`` hold around it
+                symbols = SymbolResolver()
+                for dim, param in enumerate(entry.map.params):
+                    begin, end, step = entry.map.range[dim]
+                    if symbolic.simplify(step - 1) != 0:
+                        continue  # lo + hi - p only re-covers the range at unit stride
+                    signs = access_coefficients(state, entry, param, symbols)
+                    if not signs or any(required(s) > 0 for s in signs):
+                        continue
+                    state.scope_subgraph(entry).replace(param, f"({begin} + {end} - {param})")
+                    flipped += 1
+    return flipped or None
+
+
 @properties.make_properties
 @transformation.explicit_cf_compatible
-class MinimizeStridePermutation(ppl.Pass):
-    """Reorder perfect map nests so the innermost parameter has minimal stride, and perfect loop nests so a unit-stride
+class MinimizeAccessStrides(ppl.Pass):
+    """Flip map axes whose accesses all descend, then reorder perfect map nests so the innermost parameter has minimal stride, and perfect loop nests so a unit-stride
     DOALL loop is innermost.
 
     See the module docstring for the full design and the deterministic ordering key. The pass only emits adjacent
@@ -470,7 +549,7 @@ class MinimizeStridePermutation(ppl.Pass):
     _expanded: bool = False
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Scopes | ppl.Modifies.Memlets | ppl.Modifies.CFG
+        return ppl.Modifies.Scopes | ppl.Modifies.Memlets | ppl.Modifies.Tasklets | ppl.Modifies.CFG
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return bool(modified & (ppl.Modifies.Scopes | ppl.Modifies.Memlets | ppl.Modifies.Nodes))
@@ -481,7 +560,7 @@ class MinimizeStridePermutation(ppl.Pass):
         :param sdfg: The SDFG to canonicalize.
         :returns: The number of map splits and interchanges applied, or ``None`` if nothing was modified.
         """
-        applied = 0
+        applied = reverse_descending_maps(sdfg) or 0
         self._expanded = False
         # Nested SDFGs too: a nest inside one (a loop body nested in a map) is as free to reorder as a top-level one
         for nested in sdfg.all_sdfgs_recursive():

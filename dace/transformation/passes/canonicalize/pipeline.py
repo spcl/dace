@@ -99,7 +99,6 @@ from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination
 from dace.transformation.passes.canonicalize.reorder_state_for_loop_fusion import ReorderStateForLoopFusion
 from dace.transformation.passes.canonicalize.require_structured_control_flow import RequireStructuredControlFlow
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
-from dace.transformation.passes.canonicalize.reverse_map_traversal import ReverseMapTraversal
 from dace.transformation.passes.canonicalize.revert_nonreduction_wcr import RevertNonReductionWCR
 from dace.transformation.passes.canonicalize.route_ordering_through_data import RouteOrderingThroughData
 from dace.transformation.passes.canonicalize.segment_confined_loops import SegmentConfinedLoops
@@ -133,7 +132,7 @@ from dace.transformation.passes.loop_invariant_code_motion import LoopInvariantC
 from dace.transformation.passes.loop_to_reduce import (
     AccumulatorCopyChainToWCR,
 )
-from dace.transformation.passes.minimize_stride_permutation import MinimizeStridePermutation
+from dace.transformation.passes.minimize_access_strides import MinimizeAccessStrides
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
@@ -733,7 +732,7 @@ def normalize_statements(
     if perfect_loop_nesting:
         s += [(label, PerfectLoopNesting(target=target))]
     s += [(label, UniqueLoopIterators()), (label, PatternApplyOnceEverywhere([TrivialLoopElimination()]))]
-    s += [(label, MinimizeStridePermutation())]
+    s += [(label, MinimizeAccessStrides())]
     if normalize_loop_and_map_origin:
         s += [(label, NormalizeLoopAndMapOrigin())]
     # The special cleanup after normalization.
@@ -943,8 +942,7 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
 
     def outer_round() -> list[ppl.Pass]:
         return [
-            ReverseMapTraversal(),
-            MinimizeStridePermutation(),
+            MinimizeAccessStrides(),
             MoveLoopIntoMapGated(target=target),
             *(unit for stage_label, unit in _inline_single_state(RECOMPOSE)),
             PhaseFixpoint("fusion", inner_round, FUSION_INNER_ROUNDS),

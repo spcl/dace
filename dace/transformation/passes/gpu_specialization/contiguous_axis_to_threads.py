@@ -44,7 +44,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.helpers import isolate_small_map_axes, redirect_edge, small_map_axes
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import statically_narrower_than_warp
-from dace.transformation.passes.minimize_stride_permutation import access_begins
+from dace.transformation.passes.minimize_access_strides import access_begins
 
 SERIAL_OR_DEVICE = (dtypes.ScheduleType.Sequential, dtypes.ScheduleType.Default, dtypes.ScheduleType.GPU_Device)
 SINKABLE_STORAGE = (dtypes.StorageType.Register, dtypes.StorageType.Default)

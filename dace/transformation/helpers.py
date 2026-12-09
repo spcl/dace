@@ -2257,7 +2257,7 @@ def share_out_past_leading_small_axes(
     state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResolver | None = None
 ) -> nodes.MapEntry | None:
     """Share out the ``SMALL`` axes ``map_entry`` has before its first larger one together with that axis (an
-    OpenMP ``collapse``), keeping every axis in its order (the stride order :class:`MinimizeStridePermutation`
+    OpenMP ``collapse``), keeping every axis in its order (the stride order :class:`MinimizeAccessStrides`
     set) and one parallel region.
 
     A map over ``SMALL`` axes only whose body is a single map with a larger axis is first collapsed with it; when

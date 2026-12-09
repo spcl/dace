@@ -338,7 +338,7 @@ class LoopToScan(ppl.Pass):
             "the inner loop is parallelizable: the carry loop is left as a plain "
             "sequential ``LoopRegion`` and the inner loop is mapped by ``LoopToMap`` "
             "(``for j(seq): map[i]``) -- a contiguous unit-stride map with no ``Scan`` "
-            "libnode, the preferred shape after ``MinimizeStridePermutation`` interchanges "
+            "libnode, the preferred shape after ``MinimizeAccessStrides`` interchanges "
             "the unit-stride axis innermost. Set ``True`` to still lift the vector "
             "scan (a ``Scan`` with a Map over the inner axis). Non-parallelizable "
             "inner loops are lifted regardless (there is no map to keep)."
@@ -580,7 +580,7 @@ class LoopToScan(ppl.Pass):
             # data-parallel inner loop, prefer to KEEP THE MAP INSIDE -- leave
             # this carry loop sequential and let ``LoopToMap`` map the inner
             # loop (``for j(seq): map[i]``). That avoids a ``Scan`` over a
-            # strided apply and is the shape ``MinimizeStridePermutation`` sets up
+            # strided apply and is the shape ``MinimizeAccessStrides`` sets up
             # by moving the unit-stride parallel axis innermost. Lifting the
             # vector scan is opt-in via ``lift_nested_scan``. A non-parallel
             # inner loop has no map to keep, so it is lifted regardless.

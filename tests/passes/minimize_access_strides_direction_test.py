@@ -11,7 +11,7 @@ import numpy as np
 import dace
 from dace.codegen import codegen
 from dace.transformation.passes.canonicalize import pipeline as canon
-from dace.transformation.passes.canonicalize.reverse_map_traversal import reverse_descending_maps
+from dace.transformation.passes.minimize_access_strides import reverse_descending_maps
 
 N = dace.symbol("N", dtype=dace.int64)
 

@@ -43,7 +43,7 @@ from dace.transformation.interstate.expand_nested_sdfg_inputs import ExpandNeste
 from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
 from dace.transformation.passes.loop_fission import LoopFission, independent_block_groups
-from dace.transformation.passes.minimize_stride_permutation import (
+from dace.transformation.passes.minimize_access_strides import (
     NO_HOME_SCORE,
     UndecidableStride,
     access_begins,

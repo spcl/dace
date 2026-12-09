@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for the ``MinimizeStridePermutation`` canonicalization pass: map nests and loop nests.
+"""Tests for the ``MinimizeAccessStrides`` canonicalization pass: map nests and loop nests.
 
 The pass permutes perfectly-nested, single-parameter map dimensions so the
 innermost parameter indexes the smallest-stride (contiguous) array axis. It
@@ -38,7 +38,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow import MapExpansion
-from dace.transformation.passes.minimize_stride_permutation import MinimizeStridePermutation
+from dace.transformation.passes.minimize_access_strides import MinimizeAccessStrides
 
 K, N, M = (dace.symbol(s) for s in ("K", "N", "M"))
 NN = dace.symbol("N", nonnegative=True)
@@ -145,7 +145,7 @@ def test_integer_dims_two_level_reordered():
     ref = np.zeros((7, 11))
     copy.deepcopy(sdfg)(A=a.copy(), B=ref)
 
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) is not None
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) is not None
     # Strides (11, 1): ``i`` (unit) must become innermost.
     assert _nest_param_order(sdfg) == ["j", "i"]
 
@@ -157,7 +157,7 @@ def test_integer_dims_two_level_reordered():
 def test_integer_dims_already_canonical_is_noop():
     sdfg = _expanded(canonical_2d_int)
     assert _nest_param_order(sdfg) == ["i", "j"]
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) is None
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) is None
     assert _nest_param_order(sdfg) == ["i", "j"]
 
 
@@ -170,7 +170,7 @@ def test_integer_dims_three_level_reordered():
     ref = np.zeros((5, 7, 11))
     copy.deepcopy(sdfg)(A=a.copy(), B=ref)
 
-    MinimizeStridePermutation().apply_pass(sdfg, {})
+    MinimizeAccessStrides().apply_pass(sdfg, {})
     # Strides (77, 11, 1): ``i`` innermost, ``k`` outermost.
     assert _nest_param_order(sdfg) == ["k", "j", "i"]
 
@@ -194,11 +194,11 @@ def test_symbolic_dims_two_level_reordered():
     copy.deepcopy(sdfg)(A=a.copy(), B=ref, N=n, M=m)
 
     # One adjacent interchange realizes the two-level reversal.
-    applied = MinimizeStridePermutation().apply_pass(sdfg, {})
+    applied = MinimizeAccessStrides().apply_pass(sdfg, {})
     assert applied == 1
     assert _nest_param_order(sdfg) == ["j", "i"]
     # The permuted nest is canonical: a second run finds nothing to swap.
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) is None
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) is None
     assert _nest_param_order(sdfg) == ["j", "i"]
 
     out = np.zeros((n, m))
@@ -235,11 +235,11 @@ def _assert_mixed_reordered(program, shape, symbols, order_before, order_after, 
     ref = np.zeros(shape)
     copy.deepcopy(sdfg)(A=a.copy(), B=ref, **symbols)
 
-    applied = MinimizeStridePermutation().apply_pass(sdfg, {})
+    applied = MinimizeAccessStrides().apply_pass(sdfg, {})
     assert applied == interchanges
     assert _nest_param_order(sdfg) == order_after
     # The permuted nest is canonical, so a second run is a no-op (idempotent).
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) is None
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) is None
     assert _nest_param_order(sdfg) == order_after
 
     out = np.zeros(shape)
@@ -280,7 +280,7 @@ def test_all_concrete_mixed_magnitudes_still_reorders():
     a = rng.random((5, 7, 11))
     ref = np.zeros((5, 7, 11))
     copy.deepcopy(sdfg)(A=a.copy(), B=ref)
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) is not None
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) is not None
     assert _nest_param_order(sdfg) == ["k", "j", "i"]
     out = np.zeros((5, 7, 11))
     sdfg(A=a.copy(), B=out)
@@ -319,9 +319,9 @@ def test_multi_parameter_map_is_split_and_reordered():
     ref = np.zeros((12, 17))
     copy.deepcopy(sdfg)(A=a.copy(), B=ref, N=12, M=17)
 
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) is not None
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) is not None
     assert _flat_param_order(sdfg) == ["j", "i"]
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) is None
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) is None
 
     out = np.zeros((12, 17))
     sdfg(A=a.copy(), B=out, N=12, M=17)
@@ -339,7 +339,7 @@ def test_level_map_moves_between_the_plane_axes():
     ref = np.zeros((6, 5, 7))
     copy.deepcopy(sdfg)(A=a.copy(), B=ref, N=6, K=5, M=7)
 
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) is not None
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) is not None
     assert _flat_param_order(sdfg) == ["i", "k", "j"]
 
     out = np.zeros((6, 5, 7))
@@ -354,7 +354,7 @@ def plane_map_over_level_map(A: dace.float64[N, K, M], B: dace.float64[N, K, M])
             B[i, k, j] = A[i, k, j] + 1.0
 
 
-# Reproducer: MinimizeStridePermutation: a nest does not cross a GPU schedule boundary (9ddd337c94)
+# Reproducer: MinimizeAccessStrides: a nest does not cross a GPU schedule boundary (9ddd337c94)
 def test_a_kernel_around_each_threads_loop_is_not_a_nest():
     """A GPU kernel over ``(i, j)`` of ``B[i, k, j]`` around a ``Sequential`` map over ``k`` (qe_vexx_k's offloaded
     fill: each thread walks a SMALL axis) stays as it is: the order across the device boundary is the offload's, and
@@ -366,7 +366,7 @@ def test_a_kernel_around_each_threads_loop_is_not_a_nest():
     plane.map.schedule, level.map.schedule = dace.ScheduleType.GPU_Device, dace.ScheduleType.Sequential
     assert _flat_param_order(sdfg) == ["i", "j", "k"]
 
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) is None
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) is None
     assert plane.map.params == ["i", "j"] and _flat_param_order(sdfg) == ["i", "j", "k"]
 
 
@@ -387,9 +387,9 @@ def test_three_level_cycle_reordered():
     ref = np.zeros((5, 7, 11))
     copy.deepcopy(sdfg)(A=a.copy(), B=ref)
 
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) is not None
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) is not None
     assert _nest_param_order(sdfg) == ["i", "j", "k"]
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) is None
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) is None
 
     out = np.zeros((5, 7, 11))
     sdfg(A=a.copy(), B=out)
@@ -415,7 +415,7 @@ def test_nest_inside_a_nested_sdfg_is_reordered():
     state.add_edge(node, "B", state.add_write("B"), None, dace.Memlet("B[0:7, 0:11]"))
     assert _nest_param_order(inner) == ["i", "j"]
 
-    assert MinimizeStridePermutation().apply_pass(outer, {}) is not None
+    assert MinimizeAccessStrides().apply_pass(outer, {}) is not None
     assert _nest_param_order(inner) == ["j", "i"]
 
     a = rng.random((7, 11))
@@ -429,7 +429,7 @@ def test_equal_strides_keep_the_order_whatever_the_offsets():
     the constant offset ``3`` is no reason to move ``i`` inward and make ``B``'s writes strided."""
     sdfg = _expanded(offset_tie_2d)
     assert _nest_param_order(sdfg) == ["i", "j"]
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) is None
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) is None
     assert _nest_param_order(sdfg) == ["i", "j"]
 
 
@@ -447,9 +447,9 @@ def test_equal_minimal_strides_go_by_their_total():
     assert _nest_param_order(sdfg) == ["k", "i"]
     a, b = rng.random((3, 5)), rng.random((5, 3))
 
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) is not None
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) is not None
     assert _nest_param_order(sdfg) == ["i", "k"]
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) is None
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) is None
 
     out = np.zeros((3, 5))
     sdfg(A=a.copy(), B=b.copy(), C=out)
@@ -499,7 +499,7 @@ def test_a_nested_body_decides_the_order_on_column_major_arrays():
     state.add_memlet_path(nested, exit_node, state.add_write("b"), src_conn="b", memlet=dace.Memlet("b[0:N, 0:M]"))
     sdfg.validate()
 
-    MinimizeStridePermutation().apply_pass(sdfg, {})
+    MinimizeAccessStrides().apply_pass(sdfg, {})
     sdfg.validate()
     scopes = state.scope_dict()
     entries = [n for n in state.nodes() if isinstance(n, nodes.MapEntry)]
@@ -565,7 +565,7 @@ def test_interchange_moves_unit_stride_loop_innermost():
     ref_aa = aa0.copy()
     sdfg(aa=ref_aa, bb=bb.copy(), N=16)
 
-    applied = MinimizeStridePermutation().apply_pass(sdfg, {})
+    applied = MinimizeAccessStrides().apply_pass(sdfg, {})
     assert applied == 1, "the unit-stride DOALL loop i should be interchanged innermost"
     assert loop_nest_order(sdfg) == ["j", "i"], "j (recurrence) outer, i (unit-stride) inner"
 
@@ -591,7 +591,7 @@ def test_trapezoidal_nest_is_interchanged_by_bound_rewrite():
     assert loop_nest_order(sdfg) == ["j", "i"]
     assert "j" in loop_control_tokens(sdfg, "i"), "the i bound must start out referencing j"
 
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) == 1
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) == 1
     assert loop_nest_order(sdfg) == ["i", "j"]
     # The trapezoid REWRITE, asserted on the bounds rather than on a stopwatch: the dependence
     # between the two bounds has to change direction with the loops. A metadata swap that left
@@ -628,7 +628,7 @@ def trapezoid_from_unknown_sign_symbol(aa: dace.float64[N, N], bb: dace.float64[
 def test_trapezoid_start_proven_nonnegative_by_the_sdfg_facts_is_interchanged():
     """The rewrite needs ``8 * K >= 0``; the sign of ``K`` is a registry fact, not a SymPy assumption."""
     sdfg = trapezoid_from_nonnegative_symbol.to_sdfg(simplify=True)
-    assert MinimizeStridePermutation().apply_pass(sdfg, {}) == 1
+    assert MinimizeAccessStrides().apply_pass(sdfg, {}) == 1
     assert loop_nest_order(sdfg) == ["i", "j"]
     sdfg.validate()
 
@@ -645,7 +645,7 @@ def test_trapezoid_start_proven_nonnegative_by_the_sdfg_facts_is_interchanged():
 
 def test_trapezoid_start_of_unknown_sign_is_refused():
     sdfg = trapezoid_from_unknown_sign_symbol.to_sdfg(simplify=True)
-    assert not MinimizeStridePermutation().apply_pass(sdfg, {})
+    assert not MinimizeAccessStrides().apply_pass(sdfg, {})
     assert loop_nest_order(sdfg) == ["j", "i"]
 
 
@@ -661,7 +661,7 @@ def test_reject_triangular_upper_bound():
     bound is not an affine function of the new outer iterate."""
     sdfg = triangular_upper_bound.to_sdfg(simplify=True)
     before = loop_nest_order(sdfg)
-    assert not MinimizeStridePermutation().apply_pass(sdfg, {})
+    assert not MinimizeAccessStrides().apply_pass(sdfg, {})
     assert loop_nest_order(sdfg) == before
 
 
@@ -675,7 +675,7 @@ def unit_stride_already_inner(aa: dace.float64[N, N], bb: dace.float64[N, N]):
 
 def test_noop_when_unit_stride_already_innermost():
     sdfg = unit_stride_already_inner.to_sdfg(simplify=True)
-    applied = MinimizeStridePermutation().apply_pass(sdfg, {})
+    applied = MinimizeAccessStrides().apply_pass(sdfg, {})
     assert not applied, "no interchange needed when the unit-stride loop is already innermost"
     assert loop_nest_order(sdfg) == ["j", "i"]
 
@@ -692,7 +692,7 @@ def unit_stride_outer_carries_recurrence(aa: dace.float64[N, N], bb: dace.float6
 def test_reject_when_unit_stride_loop_not_doall():
     sdfg = unit_stride_outer_carries_recurrence.to_sdfg(simplify=True)
     before = loop_nest_order(sdfg)
-    applied = MinimizeStridePermutation().apply_pass(sdfg, {})
+    applied = MinimizeAccessStrides().apply_pass(sdfg, {})
     assert not applied, "a non-DOALL unit-stride loop must not be moved (not provably legal)"
     assert loop_nest_order(sdfg) == before
 
@@ -717,7 +717,7 @@ def test_interchange_bubbles_unit_stride_through_three_levels():
     ref_aa = aa0.copy()
     sdfg(aa=ref_aa, bb=bb.copy(), N=10)
 
-    applied = MinimizeStridePermutation().apply_pass(sdfg, {})
+    applied = MinimizeAccessStrides().apply_pass(sdfg, {})
     assert applied == 1, "the unit-stride DOALL axis i must bubble to innermost"
     order = loop_nest_order(sdfg)
     assert order[-1] == "i", f"i (unit-stride) must be innermost, got {order}"
@@ -748,7 +748,7 @@ def test_interchange_bubbles_middle_axis_to_innermost():
     ref = bb0.copy()
     sdfg(bb=ref, cc=cc.copy(), N=10)
 
-    applied = MinimizeStridePermutation().apply_pass(sdfg, {})
+    applied = MinimizeAccessStrides().apply_pass(sdfg, {})
     assert applied == 1, "the unit-stride DOALL middle axis j must bubble to innermost"
     assert loop_nest_order(sdfg) == ["i", "k", "j"], "j (unit-stride) innermost, k stays a sequential loop"
 
@@ -771,13 +771,13 @@ def three_level_unit_stride_outer_carries(aa: dace.float64[N, N, N], bb: dace.fl
 def test_reject_three_level_when_moved_axis_not_doall():
     sdfg = three_level_unit_stride_outer_carries.to_sdfg(simplify=True)
     before = loop_nest_order(sdfg)
-    applied = MinimizeStridePermutation().apply_pass(sdfg, {})
+    applied = MinimizeAccessStrides().apply_pass(sdfg, {})
     assert not applied, "a unit-stride axis that carries a dependence must not be moved"
     assert loop_nest_order(sdfg) == before
 
 
 #  Imperfect nest (TSVC s2233 shape): the outer body holds TWO sibling inner
-#  loops, so it is not a perfect nest -> MinimizeStridePermutation is a no-op here
+#  loops, so it is not a perfect nest -> MinimizeAccessStrides is a no-op here
 #  (this shape needs LoopFission first, handled later in the pipeline).
 @dace.program
 def imperfect_two_sibling_inner(aa: dace.float64[N, N], bb: dace.float64[N, N], cc: dace.float64[N, N]):
@@ -791,7 +791,7 @@ def imperfect_two_sibling_inner(aa: dace.float64[N, N], bb: dace.float64[N, N], 
 def test_noop_on_imperfect_nest_two_sibling_inner_loops():
     sdfg = imperfect_two_sibling_inner.to_sdfg(simplify=True)
     before = loop_nest_order(sdfg)
-    applied = MinimizeStridePermutation().apply_pass(sdfg, {})
+    applied = MinimizeAccessStrides().apply_pass(sdfg, {})
     assert not applied, "an imperfect nest (sibling inner loops) is not a perfect-nest chain"
     assert loop_nest_order(sdfg) == before
 
@@ -808,7 +808,7 @@ def wavefront_unit_stride_inner(aa: dace.float64[N, N]):
 
 def test_noop_on_wavefront_unit_stride_already_inner():
     sdfg = wavefront_unit_stride_inner.to_sdfg(simplify=True)
-    applied = MinimizeStridePermutation().apply_pass(sdfg, {})
+    applied = MinimizeAccessStrides().apply_pass(sdfg, {})
     assert not applied, "unit-stride already innermost -> nothing to interchange"
     assert loop_nest_order(sdfg) == ["j", "i"]
 
@@ -841,7 +841,7 @@ def test_reject_mixed_direction_interchange_2d():
 
     sdfg = mixed_dir_2d.to_sdfg(simplify=True)
     before = loop_nest_order(sdfg)
-    applied = MinimizeStridePermutation().apply_pass(sdfg, {})
+    applied = MinimizeAccessStrides().apply_pass(sdfg, {})
     assert not applied, "an interchange-illegal (<, >) dependence must not be committed"
     assert loop_nest_order(sdfg) == before
 
@@ -878,7 +878,7 @@ def test_reject_mixed_direction_interchange_3d():
 
     sdfg = mixed_dir_3d.to_sdfg(simplify=True)
     before = loop_nest_order(sdfg)
-    applied = MinimizeStridePermutation().apply_pass(sdfg, {})
+    applied = MinimizeAccessStrides().apply_pass(sdfg, {})
     assert not applied, "a 3-level illegal i-past-j swap must not be certified by the innermost oracle"
     assert loop_nest_order(sdfg) == before
 
@@ -920,7 +920,7 @@ def test_trapezoid_bound_on_bubbled_axis_is_interchanged():
     assert loop_nest_order(sdfg) == ["i", "j", "k"]
     assert "i" in loop_control_tokens(sdfg, "k"), "the k bound must start out referencing i"
 
-    applied = MinimizeStridePermutation().apply_pass(sdfg, {})
+    applied = MinimizeAccessStrides().apply_pass(sdfg, {})
     assert applied, "a trapezoidal pair is interchangeable and must not be refused"
     # Unit-stride i innermost, and the j-carried recurrence pushed outermost, where it is safe.
     assert loop_nest_order(sdfg) == ["j", "k", "i"]
@@ -944,7 +944,7 @@ def test_trapezoid_interchange_preserves_the_iteration_set(n):
     ref_triangular_i_k(a_ref, bb, n)
 
     sdfg = triangular_i_k.to_sdfg(simplify=True)
-    assert MinimizeStridePermutation().apply_pass(sdfg, {})
+    assert MinimizeAccessStrides().apply_pass(sdfg, {})
     a_got = a0.copy()
     sdfg(a=a_got, b=bb.copy(), N=n)
     assert np.array_equal(a_ref, a_got)
@@ -976,7 +976,7 @@ def test_legal_doall_interchange_is_bit_exact():
     ref_legal_doall_3d(a_ref, bb, n)
 
     sdfg = legal_doall_3d.to_sdfg(simplify=True)
-    applied = MinimizeStridePermutation().apply_pass(sdfg, {})
+    applied = MinimizeAccessStrides().apply_pass(sdfg, {})
     assert applied == 1
     assert loop_nest_order(sdfg)[-1] == "i", "unit-stride i must be innermost"
 
@@ -1007,7 +1007,7 @@ def test_trapezoid_interchange_is_faster():
     def build(permute: bool):
         sdfg = s1232.to_sdfg(simplify=True)
         if permute:
-            assert MinimizeStridePermutation().apply_pass(sdfg, {}) == 1
+            assert MinimizeAccessStrides().apply_pass(sdfg, {}) == 1
         return sdfg.compile()
 
     def best(csdfg) -> tuple:
