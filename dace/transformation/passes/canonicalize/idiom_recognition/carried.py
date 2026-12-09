@@ -13,14 +13,35 @@ from typing import Any
 
 import sympy
 
-from dace import subsets, symbolic
+from dace import SDFG, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock, SDFGState
+from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.recurrence import reduction_fold, split_fold, tasklet_symbolic_output
-from dace.transformation.passes.loop_to_reduce import chase_forward_to_accum, only_read_modify_written
+from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
+from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import FuseChainedScalarReductions
+from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
+from dace.transformation.passes.canonicalize.idiom_recognition.constant_store_to_logical_reduction import (
+    ConstantStoreToLogicalReduction,
+)
+from dace.transformation.passes.canonicalize.idiom_recognition.fold_combine_into_reduce import FoldCombineIntoReduce
+from dace.transformation.passes.canonicalize.idiom_recognition.fold_identity_seed import FoldIdentitySeedIntoReduce
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_loop_carried_reduction import (
+    LiftLoopCarriedReduction,
+)
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce import (
+    LoopToConditionalReduce,
+)
+from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import (
+    MaskGuardedAccumulation,
+)
+from dace.transformation.passes.loop_to_reduce import LoopToReduce, chase_forward_to_accum, only_read_modify_written
 
 ACC_PREV = "acc_prev"
 
@@ -40,12 +61,15 @@ class Row(enum.Enum):
     FIND_FIRST = "find_first"
 
 
-def classify(c: Carried) -> Row | None:
+def classify(c: Carried, siblings: set[str] | None = None) -> Row | None:
     """The reduction row of ``c``'s update shape, or ``None`` when it is no reduction.
 
-    A value the body reads beyond its update is a scan (task 13). An update the loop variable indexes is
-    elementwise parallel, and an unguarded store of a fresh value last-wins: neither folds an accumulator.
-    An opaque guard (``symbol("guard")``) still guards, so a fold under it is masked, never plain.
+    ``siblings`` are the other containers ``c``'s loop carries; passing them batches the sibling lookup once per
+    loop instead of re-running the carried analysis per value. A value the body reads beyond its update is a scan
+    (task 13). An update the loop variable indexes is elementwise parallel, and an unguarded store of a fresh
+    value last-wins: neither folds an accumulator. An opaque guard (``symbol("guard")``) still guards, so a fold
+    under it is masked, never plain. A guarded fold into a slice stays an array reduction: the mask row is for
+    scalar accumulations, the slice keeps its guard as a conditional WCR write.
     """
     if c.read_in_body:
         return None
@@ -54,16 +78,17 @@ def classify(c: Carried) -> Row | None:
     if is_truth_store(c.update):
         return Row.LOGICAL
     if folds_acc(c.update):
+        if not is_singleton(c.subset):
+            return Row.ARRAY_REDUCE
         if c.guard is not None:
             return Row.MASKED_REDUCE
-        if is_singleton(c.subset):
-            return Row.REDUCE
-        return Row.ARRAY_REDUCE
+        return Row.REDUCE
     if c.guard is None:
         return None
-    if compares_carried(c):
+    names = {c.container} | (siblings if siblings is not None else sibling_containers(c))
+    if compares_carried(c, names):
         return Row.ARG_REDUCE
-    if is_index_record(c) or has_exit_jump(c.loop):
+    if is_index_record(c) or has_exit_jump(c.loop, c.guard):
         return Row.FIND_FIRST
     return None
 
@@ -94,16 +119,17 @@ def is_singleton(subset: subsets.Range) -> bool:
     return bool(sizes) and all(size == 1 for size in sizes)
 
 
-def compares_carried(carried: Carried) -> bool:
+def compares_carried(carried: Carried, names: set[str] | None = None) -> bool:
     """Whether ``carried``'s guard orders a value against a container the loop carries (the argmax shape).
 
     Either half of the ``(best, index)`` pair qualifies: the value half compares against its own container,
-    the index half against its sibling. An opaque guard never orders, so it is never an argmax.
+    the index half against its sibling. An opaque guard never orders, so it is never an argmax. ``names`` are
+    the containers the loop carries; passing them batches the sibling lookup once per loop.
     """
     guard = guard_condition(carried)
     if guard is None or not isinstance(guard, sympy.Basic):
         return False
-    names = {carried.container} | sibling_containers(carried)
+    known = names if names is not None else {carried.container} | sibling_containers(carried)
     conjuncts = guard.args if isinstance(guard, sympy.And) else (guard,)
     for part in conjuncts:
         if isinstance(part, (sympy.StrictGreaterThan, sympy.StrictLessThan, sympy.GreaterThan, sympy.LessThan)):
@@ -111,7 +137,7 @@ def compares_carried(carried: Carried) -> bool:
                 mentioned = {str(symbol) for symbol in part.free_symbols}
             except Exception:
                 continue
-            if mentioned & names:
+            if mentioned & known:
                 return True
     return False
 
@@ -145,20 +171,37 @@ def is_index_record(carried: Carried) -> bool:
     return var in {str(symbol) for symbol in carried.update.free_symbols}
 
 
-def has_exit_jump(loop: LoopRegion) -> bool:
-    """Whether ``loop``'s body holds a break or return it owns (an early exit records the hit)."""
-    regions: list[ControlFlowRegion] = [loop]
-    while regions:
-        region = regions.pop()
-        for block in region.nodes():
-            if isinstance(block, (BreakBlock, ReturnBlock)):
+def has_exit_jump(loop: LoopRegion, guard: sympy.Basic | None = None) -> bool:
+    """Whether ``loop``'s body holds a break or return it owns (an early exit records the hit).
+
+    With ``guard``, only an exit under it counts: the record's own guard scopes the search, so a break in an
+    unrelated branch does not mark the carried value find-first.
+    """
+    return exits_under(loop, None, guard)
+
+
+def exits_under(region: ControlFlowRegion, active: sympy.Basic | None, guard: sympy.Basic | None) -> bool:
+    """Whether ``region`` holds a break or return under ``guard`` (any exit when ``guard`` is ``None``).
+
+    ``active`` is the conjunction of the conditional guards around the blocks visited so far; an inner loop
+    owns its own exits and is never entered.
+    """
+    for block in region.nodes():
+        if isinstance(block, (BreakBlock, ReturnBlock)):
+            if guard is None:
                 return True
-            if isinstance(block, ConditionalBlock):
-                regions.extend(branch for cond, branch in block.branches)
-            elif isinstance(block, LoopRegion):
-                continue  # An inner loop owns its own exits.
-            elif isinstance(block, ControlFlowRegion):
-                regions.append(block)
+            if active is not None and (active == guard or (isinstance(active, sympy.And) and guard in active.args)):
+                return True
+        elif isinstance(block, ConditionalBlock):
+            for cond, branch in block.branches:
+                inner = guard_from_block(cond) if cond is not None else None
+                if exits_under(branch, join_guard(active, inner), guard):
+                    return True
+        elif isinstance(block, LoopRegion):
+            continue  # An inner loop owns its own exits.
+        elif isinstance(block, ControlFlowRegion):
+            if exits_under(block, active, guard):
+                return True
     return False
 
 
@@ -690,3 +733,96 @@ def find_combine(loop: LoopRegion, container: str) -> MultiConnectorEdge | None:
                 ):
                     return data_edge
     return None
+
+
+class LiftReductions(ppl.Pass):
+    """Lift every loop-carried reduction the analysis finds, one row at a time.
+
+    For every loop, :func:`carried_values` plus :func:`classify` decide the row; the pre-steps (chained
+    re-association, and the standalone normalization the row rewrites need) run once; then each planned row's
+    member rewrite runs whole-SDFG. Whole-SDFG dispatch re-matches on the current graph, so planning on the
+    pre-normalization IR stays safe and no loop handle goes stale across rewrites. When the raw plan is empty
+    the pass folds scalar copies once and plans again: the array row reads through them. A pass that plans
+    nothing leaves the SDFG unchanged. No call site yet: the S-tickets wire each row in and replace each
+    delegation with the row's native rewrite.
+    """
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything | ppl.Modifies.States
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(modified & ppl.Modifies.CFG)
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """:returns: how many rewrites and normalizations ran, or ``None`` when nothing was planned."""
+        planned = self.reduction_plan(sdfg, pipeline_results)
+        folded = 0
+        if not planned:
+            # The array row reads through scalar copies (the prefix the array member's tests apply), which
+            # hide the carried update from the plan: fold once and look again before giving up.
+            folded = FoldScalarReadCopies().apply_pass(sdfg, pipeline_results) or 0
+            if folded:
+                planned = self.reduction_plan(sdfg, pipeline_results)
+        if not planned:
+            return folded or None
+        rows = {row for _, _, row in planned}
+        lifted = folded
+        # A guard on a coefficient becomes a masked read before the reductions lift, as in recognize.
+        if Row.MASKED_REDUCE in rows:
+            lifted += MaskGuardedAccumulation().apply_pass(sdfg, pipeline_results) or 0
+        if Row.REDUCE in rows:
+            lifted += FuseChainedScalarReductions().apply_pass(sdfg, pipeline_results) or 0
+            lifted += self.lift_plain(sdfg, pipeline_results)
+        if Row.ARG_REDUCE in rows:
+            lifted += ArgMaxLift().apply_pass(sdfg, pipeline_results) or 0
+        if Row.MASKED_REDUCE in rows:
+            lifted += LoopToConditionalReduce().apply_pass(sdfg, pipeline_results) or 0
+        if Row.ARRAY_REDUCE in rows:
+            lifted += self.lift_array(sdfg, pipeline_results)
+        if Row.LOGICAL in rows:
+            lifted += ConstantStoreToLogicalReduction().apply_pass(sdfg, pipeline_results) or 0
+        if Row.FIND_FIRST in rows:
+            lifted += LiftBreakToFindFirst().apply_pass(sdfg, pipeline_results) or 0
+        # The seed and combine folds normalize the Reduce a row rewrite creates, in the same pass.
+        if rows & {Row.REDUCE, Row.ARG_REDUCE}:
+            lifted += FoldIdentitySeedIntoReduce().apply_pass(sdfg, pipeline_results) or 0
+            lifted += FoldCombineIntoReduce().apply_pass(sdfg, pipeline_results) or 0
+        return lifted or None
+
+    def reduction_plan(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> list[tuple[LoopRegion, Carried, Row]]:
+        """Every ``(loop, carried value, row)`` with a reduction row, outer loops first. Reads only."""
+        planned: list[tuple[LoopRegion, Carried, Row]] = []
+        for entry in candidate_loops(sdfg, pipeline_results):
+            loop = entry.loop
+            if not loop.loop_variable:
+                continue
+            values = carried_values(loop)
+            siblings = {value.container for value in values}
+            for value in values:
+                row = classify(value, siblings=siblings - {value.container})
+                if row is not None:
+                    planned.append((loop, value, row))
+        return planned
+
+    def lift_plain(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:
+        """Lift scalar accumulations, normalizing first when the matcher refuses the raw shape.
+
+        Standalone SDFGs lack the pipeline stages ahead of recognize that shape the augassign bodies
+        ``LoopToReduce`` matches, so a refused first attempt retries after ``LiftPreprocess``.
+        """
+        lifted = LoopToReduce().apply_pass(sdfg, pipeline_results) or 0
+        if lifted:
+            return lifted
+        preprocessed = LiftPreprocess().apply_pass(sdfg, pipeline_results) or 0
+        lifted += preprocessed
+        if preprocessed:
+            lifted += LoopToReduce().apply_pass(sdfg, pipeline_results) or 0
+        return lifted
+
+    def lift_array(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:
+        """Lift in-place array reductions to WCR, folding the scalar copies the member's matcher reads through."""
+        lifted = FoldScalarReadCopies().apply_pass(sdfg, pipeline_results) or 0
+        lifted += LiftLoopCarriedReduction().apply_pass(sdfg, pipeline_results) or 0
+        return lifted
