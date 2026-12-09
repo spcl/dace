@@ -694,7 +694,7 @@ def normalize_statements(
         (label, PruneAndInlineNestedSDFGs(multistate=True)),
     ]
     s += [(label, NormalizeNegativeStride()), (label, EliminateTrivialTasklets()), (label, StructuralCleanup())]
-    s += [(label, RerollUnrolledLoops()), (label, UntileLoops()), (label, FuseLoops())]
+    s += [(label, RerollUnrolledLoops()), (label, UntileLoops()), (label, FuseLoops(adjacent_only=True))]
     if unroll_limit > 0:
         s += [(label, ShortLoopUnroll(unroll_limit))]
     # A constant lookup table reads as its values: an affine one as its line, any other one by unrolling the few-trip

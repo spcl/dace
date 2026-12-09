@@ -116,6 +116,7 @@ def test_the_guard_checks_the_columns_once_and_falls_back_on_a_repeat():
     run(sdfg, repeated, n)
 
 
+# Reproducer: early same-range FuseLoops merged the scatters before the guard planner (4f5bd16b86)
 def test_one_check_versions_consecutive_scatters_together():
     """The ``fx`` and ``fy`` nests of a time step share one conditional, so their corner loops fuse (LULESH: one
     conditional per scatter split ``fx``, ``fy``, ``fz`` into 48 corner maps in place of 16)."""

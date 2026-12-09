@@ -3,18 +3,32 @@
 
 from typing import Any
 
-from dace import SDFG
+from dace import SDFG, properties
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.loop_fusion import LoopFusion
+from dace.transformation.passes.canonicalize.guarded_fusion import adjacent_identical
 
 
+@properties.make_properties
 @transformation.explicit_cf_compatible
 class FuseLoops(ppl.Pass):
     """Fuse consecutive same-range sequential sibling loops into one loop."""
 
     CATEGORY: str = "Canonicalization"
+
+    adjacent_only = properties.Property(
+        dtype=bool,
+        default=False,
+        desc="Fuse only one loop split over adjacent ranges (and split accumulators), never two same-range loops.",
+    )
+
+    def __init__(self, adjacent_only: bool = False) -> None:
+        """Before parallelism derivation the pipeline joins split loops only: a same-range fusion there merges two
+        scatters the guard planner versions one nest at a time."""
+        super().__init__()
+        self.adjacent_only = adjacent_only
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.CFG | ppl.Modifies.States | ppl.Modifies.Nodes | ppl.Modifies.Edges
@@ -34,14 +48,14 @@ class FuseLoops(ppl.Pass):
             while changed:
                 changed = False
                 for cfg in list(sd.all_control_flow_regions()):
-                    if isinstance(cfg, ControlFlowRegion) and self._fuse_one(sd, cfg):
+                    if isinstance(cfg, ControlFlowRegion) and self._fuse_one(sd, cfg, self.adjacent_only):
                         fused += 1
                         changed = True
                         break
         return fused or None
 
     @staticmethod
-    def _fuse_one(sdfg: SDFG, cfg: ControlFlowRegion) -> bool:
+    def _fuse_one(sdfg: SDFG, cfg: ControlFlowRegion, adjacent_only: bool = False) -> bool:
         """Find and fuse one legal consecutive loop pair (or loop, init state, loop, fold state) inside ``cfg`` via
         ``LoopFusion``."""
         for first in cfg.nodes():
@@ -58,6 +72,8 @@ class FuseLoops(ppl.Pass):
                     return True
                 continue
             if not isinstance(second, LoopRegion) or second is first:
+                continue
+            if adjacent_only and not adjacent_identical(first, second):
                 continue
             if LoopFusion.can_be_applied_to(sdfg, first=first, second=second):
                 LoopFusion.apply_to(sdfg, first=first, second=second, verify=False, annotate=False, save=False)
