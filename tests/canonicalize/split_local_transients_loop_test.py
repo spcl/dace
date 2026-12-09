@@ -9,7 +9,7 @@ from dace.codegen.cpf import render
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.canonicalize.split_loop_local_transients import SplitLoopLocalTransients
+from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 
 NB, NP, NL, NE = (dace.symbol(s, dace.int64, positive=True) for s in ("NB", "NP", "NL", "NE"))
 
@@ -118,7 +118,7 @@ def test_a_row_carried_from_one_loop_into_the_next_stays_one_row():
     assert np.allclose(z2, a[-1] + np.cumsum(a, axis=0))
 
 
-# SplitLoopLocalTransients derives the SDFG facts once, not once per access of every loop and array: each coverage
+# SplitLocalTransients derives the SDFG facts once, not once per access of every loop and array: each coverage
 # proof used to call ``sdfg.facts()``, which walks the SDFG, so an SDFG with thousands of states stalled for minutes.
 LOOPS = 3
 
@@ -151,7 +151,7 @@ def test_facts_derived_once() -> None:
 
     dace.SDFG.derive_facts = counting
     try:
-        SplitLoopLocalTransients().apply_pass(sdfg, {})
+        SplitLocalTransients().apply_pass(sdfg, {})
     finally:
         dace.SDFG.derive_facts = original
     assert derived[0] == 1, derived[0]

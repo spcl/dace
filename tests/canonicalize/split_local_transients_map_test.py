@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`SplitMapLocalTransients`: a map-local scratch shared by name across states is split per scope."""
+"""Tests for :class:`SplitLocalTransients`: a map-local scratch shared by name across states is split per scope."""
 
 import re
 
@@ -8,7 +8,7 @@ import numpy as np
 import dace
 from dace import dtypes
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.split_map_local_transients import SplitMapLocalTransients
+from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 
 N = 1000
 
@@ -50,7 +50,7 @@ def _scratch_names(sdfg: dace.SDFG) -> set[str]:
 def test_shared_scratch_is_split_per_map_and_allocated_inside_it():
     sdfg = _two_branch_sdfg()
     sdfg.validate()
-    assert SplitMapLocalTransients().apply_pass(sdfg, {}) == 1
+    assert SplitLocalTransients().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert len(_scratch_names(sdfg)) == 2
     code = sdfg.generate_code()[0].clean_code
@@ -68,7 +68,7 @@ def test_shared_scratch_is_split_per_map_and_allocated_inside_it():
 
 def test_a_scratch_read_before_its_write_in_a_scope_is_kept():
     sdfg = _two_branch_sdfg(read_before_write=True)
-    assert SplitMapLocalTransients().apply_pass(sdfg, {}) is None
+    assert SplitLocalTransients().apply_pass(sdfg, {}) is None
     assert _scratch_names(sdfg) == {"t"}
 
 
@@ -94,7 +94,7 @@ def test_a_scratch_read_beyond_what_its_scope_writes_is_kept():
     use = second.add_tasklet("use", {"x": None}, {"z": None}, "z = x")
     second.add_edge(t, None, use, "x", dace.Memlet("t[i]"))
     second.add_memlet_path(use, exit_node, second.add_write("B"), src_conn="z", memlet=dace.Memlet("B[i]"))
-    assert SplitMapLocalTransients().apply_pass(sdfg, {}) is None
+    assert SplitLocalTransients().apply_pass(sdfg, {}) is None
 
 
 if __name__ == "__main__":

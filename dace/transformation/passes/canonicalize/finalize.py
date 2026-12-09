@@ -51,7 +51,7 @@ from dace.transformation.passes.canonicalize.pipeline import DeadStateEliminatio
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import drop_unguarding_edges
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
 from dace.transformation.passes.canonicalize.skew_loop_into_diagonal_map import SkewLoopIntoDiagonalMap
-from dace.transformation.passes.canonicalize.split_map_local_transients import SplitMapLocalTransients
+from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.canonicalize.transpose_into_blas_flag import transposes_as_blas_flags
 from dace.transformation.passes.choose_state_scan_chunks import ChooseStateScanChunks
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
@@ -881,7 +881,7 @@ def finalize_stages(sdfg: SDFG, device: dtypes.DeviceType, specialize: bool = Tr
     infer_types.infer_connector_types(sdfg)
     # Before storage is decided: one map-local name shared across states is otherwise one SDFG-wide buffer
     # the threads of a parallel map share.
-    SplitMapLocalTransients().apply_pass(sdfg, {})
+    SplitLocalTransients().apply_pass(sdfg, {})
     finalize_transient_storage(sdfg, device)
     if specialize and device == dtypes.DeviceType.CPU:
         # Once storage and lifetimes are final, and before the parallel-region hoist reads dependences by name.

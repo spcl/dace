@@ -1,5 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Give each loop that rewrites a transient at the start of every iteration its own copy of it.
+"""Give each scope that owns a transient shared by name its own copy of it: each loop that rewrites the transient
+at the start of every iteration (below), and each top-level map scope that writes what it reads before reading it
+(:func:`split_map_scopes`).
+
+**Loops.** Give each loop that rewrites a transient at the start of every iteration its own copy of it.
 
 ICON's velocity tendencies sums each level into a scratch row in two level loops::
 
@@ -14,12 +18,14 @@ such loops, none leaves one either. Each such loop then gets its own copy, which
 iteration.
 """
 
+import copy
 from typing import Any
 
-from dace import SDFG, subsets
+from dace import SDFG, data, dtypes, subsets
 from dace import graphlib as nx
+from dace.sdfg import nodes
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import LoopRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.transformation import explicit_cf_compatible
@@ -50,8 +56,9 @@ def owning_loop(loop: LoopRegion, sdfg: SDFG, name: str) -> bool:
 
 
 @explicit_cf_compatible
-class SplitLoopLocalTransients(ppl.Pass):
-    """Rename a transient in every loop that overwrites it at the start of each iteration (module docstring)."""
+class SplitLocalTransients(ppl.Pass):
+    """Rename a transient per loop that overwrites it at the start of each iteration, and per map scope that writes it
+    before reading it (module docstring)."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -66,7 +73,7 @@ class SplitLoopLocalTransients(ppl.Pass):
         # Renaming adds same-shaped descriptors, so one facts derivation serves every coverage proof
         with memoize_facts(sdfg):
             for sd in sdfg.all_sdfgs_recursive():
-                split += self.split(sd)
+                split += self.split(sd) + split_map_scopes(sd)
         return split or None
 
     def split(self, sdfg: SDFG) -> int:
@@ -116,3 +123,86 @@ class SplitLoopLocalTransients(ppl.Pass):
         for edge in state.edges():
             if edge.data.data == old:
                 edge.data.data = new
+
+
+#: Lifetimes whose buffer outlives one scope by design.
+KEEP_LIFETIMES = (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.Global)
+
+
+def control_flow_names(sdfg: SDFG) -> set[str]:
+    """Free symbols of the interstate edges and loop/branch code of ``sdfg`` (not nested SDFGs)."""
+    names: set[str] = set()
+    for edge in sdfg.all_interstate_edges():
+        names |= edge.data.free_symbols
+    for region in sdfg.all_control_flow_regions():
+        if isinstance(region, LoopRegion):
+            for code in (region.loop_condition, region.init_statement, region.update_statement):
+                if code is not None:
+                    names |= code.get_free_symbols()
+        elif isinstance(region, ConditionalBlock):
+            for condition, branch in region.branches:
+                if condition is not None:
+                    names |= condition.get_free_symbols()
+    return names
+
+
+def written_before_read(state: SDFGState, group: list[nodes.AccessNode]) -> bool:
+    """Every read access node of ``group`` is the written node itself or reachable from a written one."""
+    writes = [n for n in group if any(not e.data.is_empty() for e in state.in_edges(n))]
+    if not writes:
+        return False
+    reached: set[nodes.Node] = set()
+    for w in writes:
+        if w not in reached:
+            reached.update(state.bfs_nodes(w))
+    if not all(n in reached for n in group if any(not e.data.is_empty() for e in state.out_edges(n))):
+        return False
+    # A read of what no write of the scope covers takes its value from another scope.
+    written = [e.data.get_dst_subset(e, state) for w in writes for e in state.in_edges(w) if not e.data.is_empty()]
+    facts = state.sdfg.facts()
+    reads = [e.data.get_src_subset(e, state) for n in group for e in state.out_edges(n) if not e.data.is_empty()]
+    return all(r is not None and any(w is not None and w.covers_precise(r, facts) for w in written) for r in reads)
+
+
+def split_map_scopes(sdfg: SDFG) -> int:
+    """Map scopes: give each top-level map scope its own instance of a transient several scopes share by name, when
+    every scope writes what it reads before reading it."""
+    groups: dict[str, dict[tuple[SDFGState, nodes.MapEntry], list[nodes.AccessNode]]] = {}
+    unscoped: set[str] = set()
+    for state in sdfg.states():
+        sdict = None
+        for node in state.data_nodes():
+            desc = sdfg.arrays[node.data]
+            if not desc.transient or isinstance(desc, data.View) or desc.lifetime in KEEP_LIFETIMES:
+                continue
+            if node.data in unscoped:
+                continue
+            sdict = sdict or state.scope_dict()
+            top = sdict[node]
+            if top is None:
+                unscoped.add(node.data)
+                continue
+            while sdict[top] is not None:
+                top = sdict[top]
+            if not isinstance(top, nodes.MapEntry):
+                unscoped.add(node.data)
+                continue
+            groups.setdefault(node.data, {}).setdefault((state, top), []).append(node)
+    candidates = {n: s for n, s in groups.items() if n not in unscoped and len(s) > 1}
+    if not candidates:
+        return 0
+    named = control_flow_names(sdfg)
+    count = 0
+    for name, scopes in candidates.items():
+        if name in named or not all(written_before_read(st, grp) for (st, _), grp in scopes.items()):
+            continue
+        desc = sdfg.arrays[name]
+        for (state, top), grp in list(scopes.items())[1:]:
+            fresh = sdfg.add_datadesc(name, copy.deepcopy(desc), find_new_name=True)
+            for node in grp:
+                node.data = fresh
+            for edge in state.scope_subgraph(top, include_entry=True, include_exit=True).edges():
+                if edge.data.data == name:
+                    edge.data.data = fresh
+            count += 1
+    return count

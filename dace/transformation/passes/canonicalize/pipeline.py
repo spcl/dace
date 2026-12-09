@@ -108,7 +108,7 @@ from dace.transformation.passes.canonicalize.select_same_element_stores import S
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
 from dace.transformation.passes.canonicalize.sign_premises import SignPremises
 from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFlatIterators
-from dace.transformation.passes.canonicalize.split_loop_local_transients import SplitLoopLocalTransients
+from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
@@ -706,7 +706,7 @@ def normalize_statements(
     # bumped several times per iteration (``k = k + 1`` before each unrolled copy) only once it is in SSA form.
     s += [(label, UniqueLoopIterators()), (label, SymbolSSA())]
     # A scratch array two loops overwrite at each iteration's start is two arrays: each loop owns, so privatizes, its own
-    s += [(label, SplitLoopLocalTransients())]
+    s += [(label, SplitLocalTransients())]
     # An if/else-if chain storing one element is one statement for the split below
     s += [(label, SelectSameElementStores())]
     # ``acc = 0; for l: acc += t; C[i] = acc`` accumulates into C[i]: the lifts see one spelling of a reduction
