@@ -32,6 +32,7 @@ from typing import Any
 from dace import SDFG, nodes, properties, symbolic
 from dace.sdfg import propagation
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_expansion import MapExpansion
@@ -174,15 +175,6 @@ def iterator_indexes(loop: LoopRegion) -> bool:
     return False
 
 
-def inside_a_map(loop: LoopRegion) -> bool:
-    sdfg = loop.sdfg
-    while sdfg.parent_nsdfg_node is not None:
-        if sdfg.parent.entry_node(sdfg.parent_nsdfg_node) is not None:
-            return True
-        sdfg = sdfg.parent_sdfg
-    return False
-
-
 @properties.make_properties
 @transformation.explicit_cf_compatible
 class InterchangeLoopsIntoLaneMaps(ppl.Pass):
@@ -208,7 +200,7 @@ class InterchangeLoopsIntoLaneMaps(ppl.Pass):
         return []
 
     def try_loop(self, loop: LoopRegion) -> bool:
-        if loop.loop_variable is None or inside_a_map(loop):
+        if loop.loop_variable is None or xfh.inside_map(loop.sdfg):
             return False
         if not iterator_indexes(loop):
             return False

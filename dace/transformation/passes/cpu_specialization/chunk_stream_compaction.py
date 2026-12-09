@@ -31,6 +31,7 @@ from dace.libraries.standard.nodes.scan import INPUT_CONNECTOR_NAME, OUTPUT_CONN
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
+from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 
 #: Iterations one block covers. A block's guard reads are re-read by phase 3 from cache when the block's inputs fit
@@ -73,15 +74,6 @@ def single_body_map(state: SDFGState, entry: nodes.MapEntry) -> Phase | None:
     if len(inner) != 1 or not isinstance(inner[0], nodes.NestedSDFG):
         return None
     return Phase(entry, state.exit_node(entry), inner[0])
-
-
-def inside_map(sdfg: SDFG) -> bool:
-    """Whether ``sdfg`` is the body of a map at some level of nesting."""
-    while sdfg.parent_nsdfg_node is not None:
-        if sdfg.parent.entry_node(sdfg.parent_nsdfg_node) is not None:
-            return True
-        sdfg = sdfg.parent_sdfg
-    return False
 
 
 def only_access(sdfg: SDFG, node: nodes.AccessNode) -> bool:
@@ -249,7 +241,7 @@ class ChunkStreamCompaction(ppl.Pass):
         done = 0
         for node, state in list(sdfg.all_nodes_recursive()):
             if isinstance(node, Scan) and isinstance(state, SDFGState) and node in state.nodes():
-                if inside_map(state.sdfg):
+                if xfh.inside_map(state.sdfg):
                     continue  # each iteration of an enclosing parallel map compacts sequentially
                 found = match(state, node, state.sdfg)
                 if found is not None:
