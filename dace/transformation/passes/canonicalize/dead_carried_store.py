@@ -5,7 +5,7 @@ from typing import Any, NamedTuple
 
 import sympy
 
-from dace import SDFG, data, properties, symbolic
+from dace import SDFG, data, graphlib, properties, symbolic
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
@@ -155,7 +155,7 @@ def reads_are_clear(
             continue
         order = body.index(state) - body.index(dead_state)
         # Strictly BEFORE the store, it reads what was there on entry.
-        if order > 0 or order == 0 and not reaches(state, edge.dst, dead_edge.src):
+        if order > 0 or order == 0 and not graphlib.has_path(state.nx, edge.dst, dead_edge.src):
             return False
     # Any later state reading the array at all is a read-after-write within the iteration.
     for state in body[body.index(dead_state) + 1 :]:
@@ -185,20 +185,6 @@ def read_offsets(
                     return None
                 reads.append((state, edge, spot))
     return reads
-
-
-def reaches(state: SDFGState, start: nodes.Node, target: nodes.Node) -> bool:
-    """``True`` iff ``target`` is ``start`` or lies downstream of it inside ``state``."""
-    seen, frontier = {id(start)}, [start]
-    while frontier:
-        node = frontier.pop()
-        if node is target:
-            return True
-        for edge in state.out_edges(node):
-            if id(edge.dst) not in seen:
-                seen.add(id(edge.dst))
-                frontier.append(edge.dst)
-    return False
 
 
 def drop_store(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> None:

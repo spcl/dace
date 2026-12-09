@@ -30,7 +30,7 @@ from collections.abc import Iterator
 from typing import Any, NamedTuple
 
 import dace
-from dace import SDFG, Memlet, data, dtypes, symbolic
+from dace import SDFG, Memlet, data, dtypes, graphlib, symbolic
 from dace.config import Config
 from dace.libraries.fft.nodes import FFT, IFFT
 from dace.sdfg import nodes
@@ -210,7 +210,7 @@ class Lattice:
     def ready(self, state: SDFGState, name: str, scatters: tuple[Scatter, Scatter]) -> bool:
         """Whether every write of ``name`` in ``state`` runs before both scatters read it."""
         own = [e for s, e in self.writes.get(name, []) if s is state]
-        return all(reaches(state, e.dst, state.entry_node(s.exit)) for e in own for s in scatters)
+        return all(graphlib.has_path(state.nx, e.dst, state.entry_node(s.exit)) for e in own for s in scatters)
 
     def symmetric_input(self, state: SDFGState, fft: nodes.LibraryNode, source: nodes.AccessNode) -> bool:
         shape = tuple(self.sdfg.arrays[source.data].shape)
@@ -354,7 +354,7 @@ def value_of(state: SDFGState, memlet: Memlet, param: str, depth: int = 2) -> tu
 
 def before(state: SDFGState, fill: nodes.Node, first: Scatter, second: Scatter, name: str) -> bool:
     """Whether the fill runs before both scatters and every read of ``name`` in ``state`` after both."""
-    if not all(reaches(state, fill, state.entry_node(s.exit)) for s in (first, second)):
+    if not all(graphlib.has_path(state.nx, fill, state.entry_node(s.exit)) for s in (first, second)):
         return False
     entries = {state.entry_node(s.exit) for s in (first, second)}
     reads = [
@@ -364,20 +364,7 @@ def before(state: SDFGState, fill: nodes.Node, first: Scatter, second: Scatter, 
         for e in state.out_edges(n)
         if not e.data.is_empty() and e.dst not in entries
     ]
-    return all(reaches(state, s.exit, r) for s in (first, second) for r in reads)
-
-
-def reaches(state: SDFGState, src: nodes.Node, dst: nodes.Node) -> bool:
-    seen, stack = {src}, [src]
-    while stack:
-        node = stack.pop()
-        if node is dst:
-            return True
-        for e in state.out_edges(node):
-            if e.dst not in seen:
-                seen.add(e.dst)
-                stack.append(e.dst)
-    return False
+    return all(graphlib.has_path(state.nx, s.exit, r) for s in (first, second) for r in reads)
 
 
 def declared_premises(sdfg: SDFG) -> list[Premise]:
