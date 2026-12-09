@@ -1,0 +1,57 @@
+<!-- Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved. -->
+
+# 15: induction variables and symbols, one stage
+
+## Normal form
+
+Every loop has one unique iterator (`_loop_it_<N>`); every interstate symbol has one definition (SSA); every value a
+loop updates by an affine recurrence is replaced by its closed form in the iterator, including its value after the
+loop (the exit value); loop-invariant symbol assignments sit outside the loops; a while loop with a constant-step
+counter is a for loop over that counter.
+
+## Members today
+
+| Pass | File (lines) | Call sites | Role |
+|---|---|---|---|
+| InductionVariableSubstitution | `canonicalize/induction_variable_substitution.py` (1,782, with the next) | `pipeline.py:373`, `:617` | `acc = acc OP const` in a single-tasklet body to closed form |
+| LoopCarriedRotationSubstitution | same file | `:793` | delay-line scalars (`prev = cur; cur = ...`) to the value one iteration back |
+| HoistInductionVariableUpdates | `canonicalize/hoist_iv_updates.py` (184) | `:372`, `:617` | fission IV updates out of compound bodies (0 fires: task 01 item 5) |
+| WhileToFor | `canonicalize/while_to_for.py` (257) | `:653` | counter-driven while to for (owner: keep, it is normalization) |
+| DemoteNonStructuralSymbols | `passes/demote_non_structural_symbols.py` (274) | `:773` | a symbol that only feeds data becomes a scalar |
+| UniqueLoopIterators | `passes/unique_loop_iterators.py` (254) | `:640`, `:705`, `:731`, `:809`, `:905` | unique iterator names |
+| SymbolSSA | `passes/symbol_ssa.py` (333) | `:705`, `:765`, `:809` | one definition per symbol web |
+| CascadeInterstateEdgeAssignmentsUp | `canonicalize/cascade_iedge_assignments_up.py` (488, with the next) | `:720`, `:809`, `:999` | symbol LICM (task 01 item 4) |
+| HoistAssignmentsToLoopBodyHead | same file | `:917`, `:1001` | state-fusion enabler; moves to the cleanup round (task 01 item 4) |
+
+## Design
+
+One `NormalizeSymbols` stage with a fixed order, run where UniqueLoopIterators and SymbolSSA run together today
+(`:705`, `:809`) and nowhere else:
+
+1. `WhileToFor` (structure first: a for loop has an iterator to substitute in).
+2. `UniqueLoopIterators`, then `SymbolSSA` (names before analysis).
+3. **Recurrence analysis** over every loop: for each symbol or scalar the body updates, its update as a function of
+   its previous value. Shared with tasks 12 and 13 (`carried_values`): a recurrence whose closed form is affine in
+   the iterator is THIS family's; one that is not is a reduction or scan.
+4. **Closed-form rewrite**: one function covers IV substitution (`acc_k = acc_0 + k*c`), rotation (`prev_k = cur_{k-1}`)
+   and the exit value (`acc_after = acc_0 + trip*c`, which MaterializeLoopExitSymbols did before it was deleted).
+   A compound body needs no fission first: substitute in place, the other statements stay (this is what
+   HoistInductionVariableUpdates' fission was for; check it is then redundant).
+5. `CascadeInterstateEdgeAssignmentsUp` (symbol LICM), then `DemoteNonStructuralSymbols`.
+
+Rows of the closed-form table: additive constant, additive loop-invariant symbol, multiplicative (geometric, only
+when the trip count is bounded and the type cannot overflow: refuse otherwise), rotation by one, rotation by k.
+
+## Steps
+
+1. Count fires per call site on the full sweep for every member (fire profiler `~/Work/Plans/debloat/fire_profile.py`).
+2. Build the stage with today's passes in the order above (no merge yet) and remove the other call sites; sweep.
+3. Merge IVS and rotation into one closed-form rewrite over the recurrence analysis; delete HoistInductionVariableUpdates
+   if task 01's investigation shows it redundant.
+4. Tests: the 14 files naming IVS, the 4 rotation files, `tests/canonicalize/while_to_for_test.py`,
+   `canonicalize_symbol_ssa_test.py`, `passes/symbol_ssa_test.py`, `cascade_iedge_assignments_up_test.py`.
+
+## Done when
+
+One stage, called at most twice per canonicalization, IVS + rotation + exit value in one rewrite, sweep: same loops
+lifted to maps per kernel (count maps), equal outputs.
