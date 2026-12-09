@@ -42,6 +42,116 @@ normalization families (10 forwarding, 15 induction variables, 18 loop shape) ru
 the recognizer sees `x' = f(x, in)` in one tasklet. Make that a precondition and delete the spelling handlers whose
 test programs pass through `canonicalize` without them.
 
+## Branch census (13-A, 12-09)
+
+Method: throwaway `print("SCAN_BRANCH func:line", flush=True)` before each of the 75 `return`s in the
+10 match functions of `idiom_recognition/loop_to_scan.py` (lines at census base `82510e4e5b`):
+`_match_all`, `scan_candidates`, `_match_one_carrier`, `_match_multi_slot`, `_match`,
+`_detect_carry_loop_with_inner_map`, `_match_composite_body`, `_match_scalar_carry`,
+`_match_one_scalar_carry`, `match_affine_scan`. Ran the 26 files `grep -rln "LoopToScan" tests`
+lists, one at a time on the laptop with the section-2 command plus `-s` (pytest captures stdout
+otherwise), collected `SCAN_BRANCH` hits per file from the raw logs, then reverted the prints:
+this commit is doc-only.
+
+Scope: 26 files. 18 fire at least one branch (2,456 hits total, 47/75 return sites hit).
+8 fire zero branches: `induction_variable_corpus` (19 passed, 1 failed:
+`test_true_induction_variable_closes[s126_d_single]`, pre-existing on clean `82510e4e5b`,
+`enclosing_map_params` unpack), `scan_device_batched` (4 passed, 9 failed: no CUDA/HIP device on
+the laptop), `node_removal` (11 passed), `fold_identity` (15 passed), `cpu_specialization_fuse_scan_chains`
+(9 passed), `loop_fission` (38 passed) — each names LoopToScan only in a comment/docstring and never
+calls it — plus `codegen/cpf/conftest.py` and `corpus/tsvc_2_5/tsvc_2_5.py` (no tests collected,
+exit 5). All other files pass.
+
+Fire (success-return) branches — the only ones 13-B may keep without sweep evidence:
+
+| Branch | Hits | Files | Fired in |
+|---|---|---|---|
+| `_match_all:1218` (matched list) | 112 | 14 | `canon_stats`, `canonicalize_map_structure`, `dace_strengths`, `loop_to_affine_scan`, `loop_to_reduce`, `loop_to_scan`, `loop_to_scan_direct_read`, `loop_to_scan_empty_trip`, `nonnegative_symbols`, `relift_after_split`, `s174_stride_guard_closure`, `strengthen2_loop_to_scan`, `terminal_cleanup_band`, `tsvc_carry_closure_gaps` |
+| `_match_one_carrier:1395` (single candidate) | 135 | 14 | `canon_stats`, `canonicalize_map_structure`, `dace_strengths`, `loop_to_affine_scan`, `loop_to_reduce`, `loop_to_scan`, `loop_to_scan_direct_read`, `loop_to_scan_empty_trip`, `nonnegative_symbols`, `relift_after_split`, `s174_stride_guard_closure`, `strengthen2_loop_to_scan`, `terminal_cleanup_band`, `tsvc_carry_closure_gaps` |
+| `_match_multi_slot:1449` (multi-slot list) | 3 | 1 | `loop_to_scan` |
+| `_detect_carry_loop_with_inner_map:1569` (interchange shape) | 3 | 1 | `loop_to_scan` |
+| `_match_composite_body:1909` (composite scan) | 1 | 1 | `loop_to_scan` |
+| `_match_scalar_carry:2213` (scalar scan) | 12 | 2 | `canonicalize_iv_refusal`, `loop_to_scan` |
+| `_match_one_scalar_carry:2333` (scalar RMW chain) | 13 | 2 | `canonicalize_iv_refusal`, `loop_to_scan` |
+| `match_affine_scan:4870` (affine/linear recurrence) | 47 | 2 | `loop_to_affine_scan`, `loop_to_scan` |
+| `scan_candidates:1378` (probe: per-write candidate list, empty or not) | 412 | 15 | `canon_stats`, `canonicalize_map_structure`, `close_guard_s1421_read_ahead_scan`, `dace_strengths`, `loop_to_affine_scan`, `loop_to_reduce`, `loop_to_scan`, `loop_to_scan_direct_read`, `loop_to_scan_empty_trip`, `nonnegative_symbols`, `relift_after_split`, `s174_stride_guard_closure`, `strengthen2_loop_to_scan`, `terminal_cleanup_band`, `tsvc_carry_closure_gaps` |
+
+All fired branches (refuse/probe + fire): `Branch: hits in n files`.
+
+| Branch | Hits | Files | Fired in |
+|---|---|---|---|
+| `_detect_carry_loop_with_inner_map:1505` (stride != 1) | 1 | 1 | `canonicalize_untile_loops` |
+| `_detect_carry_loop_with_inner_map:1516` (body not one state) | 62 | 8 | `canon_stats`, `canonicalize_arg_max_lift`, `canonicalize_iv_refusal`, `canonicalize_map_structure`, `canonicalize_untile_loops`, `loop_to_reduce`, `loop_to_scan`, `relift_after_split` |
+| `_detect_carry_loop_with_inner_map:1523` (not 1 map entry/exit/nsdfg) | 120 | 14 | `canon_stats`, `canonicalize_arg_max_lift`, `canonicalize_iv_refusal`, `canonicalize_map_structure`, `canonicalize_untile_loops`, `close_guard_s1421_read_ahead_scan`, `loop_to_affine_scan`, `loop_to_reduce`, `loop_to_scan`, `nonnegative_symbols`, `relift_after_split`, `s174_stride_guard_closure`, `terminal_cleanup_band`, `tsvc_carry_closure_gaps` |
+| `_detect_carry_loop_with_inner_map:1569` (fire) | 3 | 1 | `loop_to_scan` |
+| `_match_all:1004` (no content-state candidates) | 27 | 5 | `canonicalize_arg_max_lift`, `canonicalize_iv_refusal`, `canonicalize_untile_loops`, `loop_to_reduce`, `loop_to_scan` |
+| `_match_all:1055` (no carrier matched) | 195 | 14 | `canon_stats`, `canonicalize_arg_max_lift`, `canonicalize_iv_refusal`, `canonicalize_map_structure`, `canonicalize_untile_loops`, `close_guard_s1421_read_ahead_scan`, `loop_to_affine_scan`, `loop_to_reduce`, `loop_to_scan`, `nonnegative_symbols`, `relift_after_split`, `s174_stride_guard_closure`, `terminal_cleanup_band`, `tsvc_carry_closure_gaps` |
+| `_match_all:1058` (nested/vector stride guard) | 1 | 1 | `loop_to_scan` |
+| `_match_all:1064` (loop-bound symbol in indices) | 1 | 1 | `loop_to_scan` |
+| `_match_all:1077` (extra non-carrier write) | 2 | 1 | `loop_to_scan` |
+| `_match_all:1167` (carrier read at >1 subset) | 1 | 1 | `loop_to_scan` |
+| `_match_all:1190` (masked sibling holds refused) | 8 | 3 | `canon_stats`, `loop_to_scan`, `relift_after_split` |
+| `_match_all:1209` (read survives rewrite) | 1 | 1 | `loop_to_scan` |
+| `_match_all:1217` (carry read of own write) | 1 | 1 | `loop_to_scan` |
+| `_match_all:1218` (fire) | 112 | 14 | see fire table |
+| `_match_all:992` (stride != 1 / no bounds) | 1 | 1 | `canonicalize_untile_loops` |
+| `_match_composite_body:1776` (stride != 1 / no bounds) | 1 | 1 | `canonicalize_untile_loops` |
+| `_match_composite_body:1909` (fire) | 1 | 1 | `loop_to_scan` |
+| `_match_composite_body:1922` (no carry-copy + accumulate pair) | 238 | 14 | `canon_stats`, `canonicalize_arg_max_lift`, `canonicalize_iv_refusal`, `canonicalize_map_structure`, `canonicalize_untile_loops`, `close_guard_s1421_read_ahead_scan`, `loop_to_affine_scan`, `loop_to_reduce`, `loop_to_scan`, `nonnegative_symbols`, `relift_after_split`, `s174_stride_guard_closure`, `terminal_cleanup_band`, `tsvc_carry_closure_gaps` |
+| `_match_multi_slot:1449` (fire) | 3 | 1 | `loop_to_scan` |
+| `_match_multi_slot:1450` (not multi-slot probe) | 203 | 15 | `canon_stats`, `canonicalize_map_structure`, `close_guard_s1421_read_ahead_scan`, `dace_strengths`, `loop_to_affine_scan`, `loop_to_reduce`, `loop_to_scan`, `loop_to_scan_direct_read`, `loop_to_scan_empty_trip`, `nonnegative_symbols`, `relift_after_split`, `s174_stride_guard_closure`, `strengthen2_loop_to_scan`, `terminal_cleanup_band`, `tsvc_carry_closure_gaps` |
+| `_match_one_carrier:1395` (fire) | 135 | 14 | see fire table |
+| `_match_one_carrier:1397` (zero candidates) | 71 | 6 | `canon_stats`, `close_guard_s1421_read_ahead_scan`, `loop_to_affine_scan`, `loop_to_scan`, `nonnegative_symbols`, `s174_stride_guard_closure` |
+| `_match_one_scalar_carry:2261` (second write AN) | 4 | 2 | `loop_to_scan`, `tsvc_carry_closure_gaps` |
+| `_match_one_scalar_carry:2276` (walk to RMW tasklet failed) | 349 | 12 | `canon_stats`, `canonicalize_arg_max_lift`, `canonicalize_iv_refusal`, `canonicalize_map_structure`, `canonicalize_untile_loops`, `loop_to_affine_scan`, `loop_to_reduce`, `loop_to_scan`, `nonnegative_symbols`, `relift_after_split`, `s174_stride_guard_closure`, `tsvc_carry_closure_gaps` |
+| `_match_one_scalar_carry:2281` (acc input not single edge) | 6 | 2 | `loop_to_reduce`, `tsvc_carry_closure_gaps` |
+| `_match_one_scalar_carry:2297` (no per-iter delta gather) | 7 | 5 | `canonicalize_iv_refusal`, `canonicalize_map_structure`, `loop_to_reduce`, `loop_to_scan`, `tsvc_carry_closure_gaps` |
+| `_match_one_scalar_carry:2311` (per-iter write not single edge) | 2 | 2 | `canonicalize_arg_max_lift`, `loop_to_scan` |
+| `_match_one_scalar_carry:2326` (in-place overlap refused) | 1 | 1 | `loop_to_scan` |
+| `_match_one_scalar_carry:2333` (fire) | 13 | 2 | `canonicalize_iv_refusal`, `loop_to_scan` |
+| `_match_scalar_carry:2184` (stride != 1 / no bounds) | 1 | 1 | `canonicalize_untile_loops` |
+| `_match_scalar_carry:2188` (not flat single-state body) | 66 | 8 | `canon_stats`, `canonicalize_arg_max_lift`, `canonicalize_iv_refusal`, `canonicalize_map_structure`, `canonicalize_untile_loops`, `loop_to_reduce`, `loop_to_scan`, `relift_after_split` |
+| `_match_scalar_carry:2191` (non-tasklet/access node in body) | 2 | 2 | `canonicalize_map_structure`, `loop_to_scan` |
+| `_match_scalar_carry:2202` (accumulator count != 1) | 157 | 14 | `canon_stats`, `canonicalize_arg_max_lift`, `canonicalize_iv_refusal`, `canonicalize_map_structure`, `canonicalize_untile_loops`, `close_guard_s1421_read_ahead_scan`, `loop_to_affine_scan`, `loop_to_reduce`, `loop_to_scan`, `nonnegative_symbols`, `relift_after_split`, `s174_stride_guard_closure`, `terminal_cleanup_band`, `tsvc_carry_closure_gaps` |
+| `_match_scalar_carry:2212` (extra non-transient write) | 1 | 1 | `loop_to_scan` |
+| `_match_scalar_carry:2213` (fire) | 12 | 2 | `canonicalize_iv_refusal`, `loop_to_scan` |
+| `match_affine_scan:4826` (stride != 1) | 1 | 1 | `canonicalize_untile_loops` |
+| `match_affine_scan:4835` (inner loop or masked update) | 66 | 8 | `canon_stats`, `canonicalize_arg_max_lift`, `canonicalize_iv_refusal`, `canonicalize_map_structure`, `canonicalize_untile_loops`, `loop_to_reduce`, `loop_to_scan`, `relift_after_split` |
+| `match_affine_scan:4839` (no carried array) | 94 | 11 | `canon_stats`, `canonicalize_arg_max_lift`, `canonicalize_iv_refusal`, `canonicalize_map_structure`, `canonicalize_untile_loops`, `loop_to_affine_scan`, `loop_to_reduce`, `loop_to_scan`, `relift_after_split`, `terminal_cleanup_band`, `tsvc_carry_closure_gaps` |
+| `match_affine_scan:4842` (not 1-D array) | 11 | 2 | `canon_stats`, `loop_to_scan` |
+| `match_affine_scan:4846` (no unique write edge) | 1 | 1 | `loop_to_scan` |
+| `match_affine_scan:4849` (write not loop-axis offset) | 2 | 2 | `canon_stats`, `s174_stride_guard_closure` |
+| `match_affine_scan:4853` (value walk failed) | 6 | 3 | `close_guard_s1421_read_ahead_scan`, `loop_to_scan`, `nonnegative_symbols` |
+| `match_affine_scan:4857` (split recurrence failed) | 4 | 2 | `loop_to_affine_scan`, `loop_to_scan` |
+| `match_affine_scan:4867` (read survives rewrite) | 2 | 1 | `loop_to_scan` |
+| `match_affine_scan:4869` (wire not private) | 1 | 1 | `loop_to_scan` |
+| `match_affine_scan:4870` (fire) | 47 | 2 | `loop_to_affine_scan`, `loop_to_scan` |
+| `scan_candidates:1378` (probe) | 412 | 15 | see fire table |
+
+Never fired in any of the 26 files (28 return sites; needs sweep evidence before 13-B deletes):
+
+`_match_all:1112` (sibling writes carrier), `_match_all:1181` (multi-slot without allow;
+dead: `apply_pass` passes `allow_multi_slot=True`), `_match_one_carrier:1407`
+(multi-slot first-candidate), `_match_one_carrier:1410` (ambiguous multi recurrences),
+`_match:1457` + `_match:1458` (legacy single-carrier wrapper, no in-repo caller),
+`_detect_carry_loop_with_inner_map:1502` (no loop var), `:1509` (no bounds), `:1512`
+(no parent), `:1526` (map entry/exit mismatch), `:1531`/`:1533` (nsdfg outside map scope),
+`:1538` (inner sdfg not single-state), `:1554` (no inner carry binding), `:1561`
+(inner carriers != 1), `:1568` (inner match None), `_match_composite_body:1779`
+(no loop var), `_match_one_scalar_carry:2257` (second read AN), `:2267` (second sink AN),
+`:2274` (read+write plus sink), `:2286` (acc input traces to read failed),
+`:2288` (delta edge not single), `:2294` (delta gather None),
+`:2300` (delta others None), `:2314` (per-iter write None),
+`match_affine_scan:4830` (no bounds), `:4862` (reverse + second order),
+`:4865` (carrier reads inadmissible).
+
+Read for the owner: the multi-slot first-candidate success (`_match_one_carrier:1407`) and the
+ambiguous-multi refusal (`:1410`) never fire because `_match_all` tries `_match_multi_slot`
+first and skips `_match_one_carrier` on success; the legacy `_match` wrapper is dead;
+`_match_all:1181` is dead under the current `allow_multi_slot=True` call. The interchange
+refusals past `:1523` never fire in these tests — only the exact post-`LoopToMap` shape in
+`loop_to_scan` reaches `:1569`.
+
 ## Tickets
 
 Tickets follow the templates in [02-how-to-fuse-passes.md](02-how-to-fuse-passes.md#ticket-templates-families-10-19-refer-to-these); commands are in [00-agent-guide.md](00-agent-guide.md). One ticket = one commit. Line numbers are at extended 93f218374c: search for the quoted call if they moved.
