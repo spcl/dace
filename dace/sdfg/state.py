@@ -1771,7 +1771,8 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
     def adjacent_tokens(self, node: nd.Node) -> list[nd.AccessNode]:
         """Returns the token access nodes ``node`` writes or reads. Empty for a non-code node."""
-        if not isinstance(node, nd.CodeNode):
+        # A detached state (a deepcopy) has no descriptors to tell a token by
+        if not isinstance(node, nd.CodeNode) or self.sdfg is None:
             return []
         neighbors = [e.dst for e in self.out_edges(node)] + [e.src for e in self.in_edges(node)]
         return list(

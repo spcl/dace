@@ -225,7 +225,9 @@ def predicate_relation(predicate: Predicate, expr: sympy.Expr) -> Relation:
 
 def comparison_relation(condition: sympy.Basic) -> Relation | None:
     """The relation a comparison (``<``, ``<=``, ``>``, ``>=``, ``==``, ``!=``) states, or None for any other
-    expression."""
+    expression, or a comparison of truth values (``(a == b) == c``), which no order relation states."""
+    if not isinstance(condition, sympy.Rel) or not all(isinstance(side, sympy.Expr) for side in condition.args):
+        return None
     if isinstance(condition, (sympy.StrictLessThan, sympy.LessThan)):
         kind = RelationKind.LT if isinstance(condition, sympy.StrictLessThan) else RelationKind.LE
         return Relation(kind, condition.lhs, condition.rhs)

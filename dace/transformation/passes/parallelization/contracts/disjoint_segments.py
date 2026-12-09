@@ -102,6 +102,7 @@ def assume_in_arm(region: ControlFlowRegion, fact: array_facts.ArrayFact) -> Non
             inner.add_data_assumption(edges[0].dst_conn, declared)
 
 
+@properties.make_properties
 @explicit_cf_compatible
 class GuardDisjointSegments(ppl.Pass):
     """Version every loop the solver proves conflict-free under a ``DISJOINT_SEGMENTS`` hypothesis on its run-time
