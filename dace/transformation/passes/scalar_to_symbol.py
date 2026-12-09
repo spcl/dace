@@ -1061,7 +1061,7 @@ class ScalarToSymbolPromotion(passes.Pass):
             desc = sdfg.arrays[scalar]
             # A scalar argument its caller declared nonnegative carries that fact on as a symbol
             declared = sdfg.parent_sdfg is None and any(
-                fact.kind is symbolic.DataFactKind.NONNEGATIVE for fact in sdfg.data_assumptions(scalar)
+                fact.kind is symbolic.PremiseKind.NONNEGATIVE for fact in sdfg.data_assumptions(scalar)
             )
             sdfg.remove_data(scalar, validate=False)
             # If the scalar is already a symbol (e.g., as part of an array size),

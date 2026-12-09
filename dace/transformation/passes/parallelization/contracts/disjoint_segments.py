@@ -31,7 +31,7 @@ from dace.transformation.transformation import explicit_cf_compatible
 WRITE_REFUSALS = (Refusal.NON_UNIQUE_WRITE, Refusal.DYNAMIC_WRITE, Refusal.OVERLAPPING_WRITES)
 
 
-def check_host(loop: LoopRegion, table: str, fact: symbolic.DataFact) -> ControlFlowBlock:
+def check_host(loop: LoopRegion, table: str, fact: symbolic.Premise) -> ControlFlowBlock:
     """The outermost block around ``loop`` (``loop`` itself at the least) before which ``fact`` about ``table`` can be
     checked once: no enclosing loop on the way writes the table or binds a name the fact reads."""
     names = {str(x) for b in (fact.lo, fact.hi, fact.width) for x in b.free_symbols}
@@ -51,7 +51,7 @@ def overlap_step(width: Any) -> str:
     return f"__out = 1 if __hi < __lo + ({width}) else 0"
 
 
-def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, table: str, fact: symbolic.DataFact) -> str:
+def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, table: str, fact: symbolic.Premise) -> str:
     """Count, in one parallel pass right before ``host``, the adjacent pairs of ``table`` whose segments overlap (as
     ``nondecreasing_check`` counts descents). Returns the condition under which ``fact`` holds."""
     count = sdfg.find_new_symbol(f"{table}_overlaps")
@@ -80,11 +80,11 @@ def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, table: str, fact: symb
     return f"({count} == 0) and (({fact.width}) >= 0)"
 
 
-def assume_in_arm(region: ControlFlowRegion, table: str, fact: symbolic.DataFact) -> None:
+def assume_in_arm(region: ControlFlowRegion, table: str, fact: symbolic.Premise) -> None:
     """Declare ``fact`` about ``table`` on every nested SDFG of ``region`` (the guarded arm) that takes the whole table
     under the same symbol names: those SDFGs run only where the check passed, so the dependence tests and the WCR
     revert in them read the fact as declared."""
-    declared = symbolic.DataFact(fact.kind, fact.lo, fact.hi, width=fact.width)
+    declared = symbolic.Premise(fact.kind, fact.lo, fact.hi, width=fact.width)
     for state in array_facts.states_of(region):
         for node in state.nodes():
             if not isinstance(node, nodes.NestedSDFG):

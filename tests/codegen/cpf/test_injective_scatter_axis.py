@@ -18,7 +18,7 @@ NAT = dace.symbol("NAT", dtype=dace.int64, positive=True)
 NTYP = dace.symbol("NTYP", dtype=dace.int64, positive=True)
 NH = dace.symbol("NH", dtype=dace.int64, positive=True)
 
-FACTS = {"nl": [symbolic.DataFact(symbolic.DataFactKind.INJECTIVE)]}
+FACTS = {"nl": [symbolic.Premise(symbolic.PremiseKind.INJECTIVE)]}
 
 
 def g_outer(rhoc: dace.float64[NNR], aux: dace.float64[NAT, NGMS], nl: dace.int64[NGMS]):

@@ -3518,7 +3518,7 @@ class SymbolResolver:
         self._interned: dict[tuple, symbolic.Facts] = {}
         #: Per loop, what ``derive_facts`` reads of it: the loop, the names it binds and its range, if that holds.
         self._loop_scopes: dict[LoopRegion, tuple[Any, dict[str, Any], list[tuple[str, Any, Any, Any]]]] = {}
-        self._data_facts: dict[tuple[ControlFlowBlock, str], tuple[symbolic.DataFact, ...]] = {}
+        self._data_facts: dict[tuple[ControlFlowBlock, str], tuple[symbolic.Premise, ...]] = {}
         #: Per SDFG, the scope resolved last and the symbols every node directly inside it sees.
         self._per_scope: dict[SDFG, tuple[SDFGState, nd.EntryNode, dict[str, dtypes.typeclass]]] = {}
         self._sdfg_facts: dict[
@@ -3964,7 +3964,7 @@ class SymbolResolver:
         ]
         return relations, {f"outer:{name}" for name in outer.integers}, small, unreadable
 
-    def data_facts_at(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.DataFact, ...]:
+    def data_facts_at(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.Premise, ...]:
         """The facts assumed of container ``name`` on entry to ``block``: those declared on entry to its SDFG, while
         no block that runs before ``block`` writes ``name``, and, for a connector a nested SDFG reads whole from a
         caller's container, that container's facts at the nesting state, in the nested SDFG's names."""
@@ -3974,7 +3974,7 @@ class SymbolResolver:
             found = self._data_facts[key] = self.derive_data_facts(block, name)
         return found
 
-    def derive_data_facts(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.DataFact, ...]:
+    def derive_data_facts(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.Premise, ...]:
         """:meth:`data_facts_at`, uncached."""
         sdfg = block.sdfg
         if not reaches_entry_unwritten(block, name):

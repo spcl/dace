@@ -232,7 +232,7 @@ def test_a_declared_nondecreasing_pointer_drops_its_entry_check():
     for pointer in ("comp_ptr", "start_ptr"):
         sdfg.add_data_assumption(
             pointer,
-            dace.symbolic.DataFact(dace.symbolic.DataFactKind.NONDECREASING, dace.symbolic.pystr_to_symbolic(0), C),
+            dace.symbolic.Premise(dace.symbolic.PremiseKind.NONDECREASING, dace.symbolic.pystr_to_symbolic(0), C),
         )
     canonicalize(sdfg, target="cpu")
     (entry,) = segment_maps(sdfg)

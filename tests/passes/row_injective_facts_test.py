@@ -7,14 +7,14 @@ import numpy as np
 
 import dace
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.symbolic import DataFact, DataFactKind
+from dace.symbolic import Premise, PremiseKind
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 R = dace.symbol("R")
 C = dace.symbol("C")
 N = dace.symbol("N")
-ROW = DataFact(DataFactKind.ROW_INJECTIVE)
+ROW = Premise(PremiseKind.ROW_INJECTIVE)
 
 
 def loop_variables(sdfg: dace.SDFG) -> set[str]:

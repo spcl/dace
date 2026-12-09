@@ -63,8 +63,8 @@ def edge_laplacian(src: dace.int64[E], dst: dace.int64[E], w: dace.float64[E], x
         lx[dst[e]] = lx[dst[e]] + back[e]
 
 
-def unique_pairs(partner: str) -> symbolic.DataFact:
-    return symbolic.DataFact(symbolic.DataFactKind.UNIQUE_PAIRS, segments=partner)
+def unique_pairs(partner: str) -> symbolic.Premise:
+    return symbolic.Premise(symbolic.PremiseKind.UNIQUE_PAIRS, segments=partner)
 
 
 def test_unique_pairs_map_a_coo_scatter():

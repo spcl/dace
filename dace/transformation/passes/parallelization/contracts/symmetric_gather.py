@@ -269,7 +269,7 @@ def declared(sdfg: SDFG, tables: list[str]) -> bool:
     """Whether ``tables`` (block table first) are declared a symmetric adjacency."""
     blocks = tables[0] if len(tables) == 2 else None
     return any(
-        f.kind is symbolic.DataFactKind.SYMMETRIC_ADJACENCY and f.segments == blocks
+        f.kind is symbolic.PremiseKind.SYMMETRIC_ADJACENCY and f.segments == blocks
         for f in sdfg.data_assumptions(tables[-1])
     )
 

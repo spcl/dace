@@ -59,15 +59,15 @@ UNGUARDED = symbolic.pystr_to_symbolic("True")
 SUBSTITUTION_DEPTH = 8
 
 
-#: The kinds are the IR's (:class:`~dace.symbolic_facts.DataFactKind`), so declared and derived facts are one thing.
-FactKind = symbolic.DataFactKind
+#: The kinds are the IR's (:class:`~dace.symbolic_facts.PremiseKind`), so declared and derived facts are one thing.
+FactKind = symbolic.PremiseKind
 
 
 #: An inferred fact with the container it holds of: the former ``ArrayFact.array`` is the tuple's first element.
-Fact = tuple[str, symbolic.DataFact]
+Fact = tuple[str, symbolic.Premise]
 
 
-def describe(array: str, fact: symbolic.DataFact) -> str:
+def describe(array: str, fact: symbolic.Premise) -> str:
     """The fact as a sentence about ``array``: its text, and the blocks that establish it, or which source does."""
     return f"{fact.text(array)} ({fact.origin or fact.source.name.lower()})"
 
@@ -333,7 +333,7 @@ def scatter_store(block: ControlFlowBlock, name: str) -> Store | None:
     return store
 
 
-def injective_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> symbolic.DataFact | None:
+def injective_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> symbolic.Premise | None:
     """``INJECTIVE`` from the nearest writers of ``name``: a scatter after a constant fill.
 
     Each surviving non-sentinel entry was stored by a distinct iteration, since every iteration stores at most one
@@ -353,9 +353,7 @@ def injective_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> s
         return None
     lo, hi = value_range(store.value, store.itervar, start, end)
     origin = f"scatter {writers[0].label} after fill {writers[1].label}"
-    return symbolic.DataFact(
-        FactKind.INJECTIVE, lo, hi, sentinel, source=symbolic.PremiseSource.INFERRED, origin=origin
-    )
+    return symbolic.Premise(FactKind.INJECTIVE, lo, hi, sentinel, source=symbolic.PremiseSource.INFERRED, origin=origin)
 
 
 def writer_chain(block: ControlFlowBlock, name: str) -> list[ControlFlowBlock]:
@@ -415,7 +413,7 @@ def row_copy_source(block: ControlFlowBlock, name: str, desc: dt.Data) -> str | 
     return source
 
 
-def row_copy_fact(block: ControlFlowBlock, name: str, desc: dt.Data) -> symbolic.DataFact | None:
+def row_copy_fact(block: ControlFlowBlock, name: str, desc: dt.Data) -> symbolic.Premise | None:
     """``INJECTIVE`` of ``name`` on entry to ``block`` when it is a whole copy of one row (:func:`row_copy_source`) of
     a container declared ``ROW_INJECTIVE``."""
     source = row_copy_source(block, name, desc)
@@ -424,7 +422,7 @@ def row_copy_fact(block: ControlFlowBlock, name: str, desc: dt.Data) -> symbolic
         return None
     if not any(f.kind is FactKind.ROW_INJECTIVE for f in declared_facts(writer, source)):
         return None
-    return symbolic.DataFact(
+    return symbolic.Premise(
         FactKind.INJECTIVE, source=symbolic.PremiseSource.INFERRED, origin=f"copy {writer.label} of one row of {source}"
     )
 
@@ -500,7 +498,7 @@ def only_grows(loop: LoopRegion, acc: str, nonneg: set[str]) -> bool:
     return True
 
 
-def scan_fact(state: SDFGState, name: str, nonneg: set[str]) -> symbolic.DataFact | None:
+def scan_fact(state: SDFGState, name: str, nonneg: set[str]) -> symbolic.Premise | None:
     """``NONDECREASING`` over the elements a prefix ``Scan``, ``state``'s one store into ``name``, writes: a running
     maximum, or a running sum of nonnegative values (a seed or an exclusive scan's identity only shifts it)."""
     edges = write_edges(state, name)
@@ -521,7 +519,7 @@ def scan_fact(state: SDFGState, name: str, nonneg: set[str]) -> symbolic.DataFac
     subset = edge.data.dst_subset or edge.data.subset
     if subset.dims() != 1 or subset[0][2] != 1:
         return None
-    return symbolic.DataFact(
+    return symbolic.Premise(
         FactKind.NONDECREASING,
         subset[0][0],
         subset[0][1],
@@ -647,7 +645,7 @@ def scan_total(state: SDFGState, name: str, nonneg: set[str]) -> str | None:
 
 def copied_nondecreasing(
     chain: list[ControlFlowBlock], copy: SDFGState, tail: SDFGState | None, name: str, nonneg: set[str]
-) -> symbolic.DataFact | None:
+) -> symbolic.Premise | None:
     """``NONDECREASING`` of ``name`` from ``copy``, a state copying a nondecreasing range of another container into
     it (:func:`copy_store`), optionally followed by ``tail``, one store of that container's prefix-sum total right
     after the copied range (:func:`scan_total`): CSR row pointers built from an exclusive scan and its total."""
@@ -661,7 +659,7 @@ def copied_nondecreasing(
         return None
     origin = f"copy {copy.label} of {fact.origin}"
     if tail is None:
-        return symbolic.DataFact(FactKind.NONDECREASING, lo, hi, source=symbolic.PremiseSource.INFERRED, origin=origin)
+        return symbolic.Premise(FactKind.NONDECREASING, lo, hi, source=symbolic.PremiseSource.INFERRED, origin=origin)
     scans = [b for b in rest if writes(b, source)]
     total = scan_total(scans[0], source, nonneg) if isinstance(scans[0], SDFGState) else None
     edges = write_edges(tail, name)
@@ -683,7 +681,7 @@ def copied_nondecreasing(
     between = chain[chain.index(tail) + 1 : chain.index(scans[0])]
     if any(writes(b, total) for b in between):
         return None
-    return symbolic.DataFact(
+    return symbolic.Premise(
         FactKind.NONDECREASING,
         lo,
         hi + 1,
@@ -694,7 +692,7 @@ def copied_nondecreasing(
 
 def nondecreasing_fact(
     chain: list[ControlFlowBlock], name: str, desc: dt.Data, nonneg: set[str]
-) -> symbolic.DataFact | None:
+) -> symbolic.Premise | None:
     """``NONDECREASING`` from the nearest writers of ``name``: a prefix ``Scan`` (:func:`scan_fact`), a copy of a
     nondecreasing range (:func:`copied_nondecreasing`), or a running-sum loop storing the sum at ``i + b`` on every
     iteration, optionally followed by one store of the final sum at ``end + b + 1``."""
@@ -748,10 +746,10 @@ def nondecreasing_fact(
             return None
         hi = hi + 1
         origin += f" and its total in {tail.label}"
-    return symbolic.DataFact(FactKind.NONDECREASING, lo, hi, source=symbolic.PremiseSource.INFERRED, origin=origin)
+    return symbolic.Premise(FactKind.NONDECREASING, lo, hi, source=symbolic.PremiseSource.INFERRED, origin=origin)
 
 
-def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> symbolic.DataFact | None:
+def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> symbolic.Premise | None:
     """``DISJOINT_SEGMENTS`` of width ``w`` from the nearest writer of ``name`` in ``chain``, a loop or map that stores
     at ``i + b`` once per iteration the cumulative sum of a width ``w >= 0`` it does not change: its closed form
     ``w * i + c``, or a running sum the iteration adds ``w`` to once (``offs[i] = pos; pos = pos + w``)."""
@@ -802,7 +800,7 @@ def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> sy
     if not symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, zero, width), block.sdfg.facts()):
         return None
     start, end = store.bounds[:2]
-    return symbolic.DataFact(
+    return symbolic.Premise(
         FactKind.DISJOINT_SEGMENTS,
         start + offset,
         end + offset,
@@ -812,7 +810,7 @@ def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> sy
     )
 
 
-def checked_fact(block: ControlFlowBlock, name: str) -> symbolic.DataFact | None:
+def checked_fact(block: ControlFlowBlock, name: str) -> symbolic.Premise | None:
     """The ``DISJOINT_SEGMENTS`` fact of ``name`` a segment check establishes where ``block`` runs (the check
     ``GuardDisjointSegments`` emits): ``block`` lies in the branch a conditional takes on the check's flag, and
     neither the conditional nor anything between the check and it writes ``name``."""
@@ -829,7 +827,7 @@ def checked_fact(block: ControlFlowBlock, name: str) -> symbolic.DataFact | None
     return None
 
 
-def flag_fact(conditional: ConditionalBlock, condition: str, name: str) -> symbolic.DataFact | None:
+def flag_fact(conditional: ConditionalBlock, condition: str, name: str) -> symbolic.Premise | None:
     """The fact a segment check before ``conditional`` establishes under ``condition``, ``count == 0 and (w) >= 0``:
     ``count`` takes the sum a map over ``c`` in ``[lo, hi)`` reduces from ``1 if name[c + 1] < name[c] + (w)``,
     into a total zeroed right before it."""
@@ -859,7 +857,7 @@ def flag_fact(conditional: ConditionalBlock, condition: str, name: str) -> symbo
             return None
         lo, hi = bounds
         width_expr = symbolic.pystr_to_symbolic(width)
-        return symbolic.DataFact(
+        return symbolic.Premise(
             FactKind.DISJOINT_SEGMENTS,
             lo,
             hi,
@@ -1163,7 +1161,7 @@ def widest(bounds: list[Any], upper: bool, facts: symbolic.Facts) -> Any | None:
     return None
 
 
-def bounded_facts(sdfg: SDFG) -> dict[str, symbolic.DataFact]:
+def bounded_facts(sdfg: SDFG) -> dict[str, symbolic.Premise]:
     """``BOUNDED`` of each one-dimensional integer transient of ``sdfg`` every store into which is bounded
     (:func:`store_bounds`): over the smallest of their lower bounds and the largest of their upper bounds, if the
     SDFG's facts order them. Holds for every value the program stores, so at every point. Derived in one walk over
@@ -1184,7 +1182,7 @@ def bounded_facts(sdfg: SDFG) -> dict[str, symbolic.DataFact]:
                 stores.setdefault(dn.data, []).extend(
                     store_bounds(sdfg, state, e, invariant) for e in state.in_edges(dn) if not e.data.is_empty()
                 )
-    found: dict[str, symbolic.DataFact] = {}
+    found: dict[str, symbolic.Premise] = {}
     facts = None
     for name, bounds in stores.items():
         if not bounds or None in bounds:
@@ -1192,7 +1190,7 @@ def bounded_facts(sdfg: SDFG) -> dict[str, symbolic.DataFact]:
         facts = sdfg.facts() if facts is None else facts
         lo, hi = widest([b[0] for b in bounds], False, facts), widest([b[1] for b in bounds], True, facts)
         if lo is not None and hi is not None:
-            found[name] = symbolic.DataFact(
+            found[name] = symbolic.Premise(
                 FactKind.BOUNDED, lo, hi, source=symbolic.PremiseSource.INFERRED, origin="every store is bounded"
             )
     return found
@@ -1203,14 +1201,14 @@ def facts_at(
     block: ControlFlowBlock,
     names: Iterable[str],
     nonneg: set[str] | None = None,
-    bounded: dict[str, symbolic.DataFact] | None = None,
-) -> list[symbolic.DataFact]:
+    bounded: dict[str, symbolic.Premise] | None = None,
+) -> list[symbolic.Premise]:
     """The facts known of each of ``names`` on entry to ``block``: derived from the nearest writers before it, or,
     when nothing before it writes the container, the ones assumed on entry to the SDFG (:func:`declared_facts`).
     ``nonneg`` and ``bounded`` are :func:`nonnegative_containers` and :func:`bounded_facts` of ``sdfg``, when the
     caller holds them while ``sdfg`` is unchanged; derived here on first need otherwise."""
     chain, _ = preceding_chain(block)
-    found: list[symbolic.DataFact] = []
+    found: list[symbolic.Premise] = []
     for name in names:
         desc = sdfg.arrays.get(name)
         if desc is None:
@@ -1224,7 +1222,7 @@ def facts_at(
             found.append(fact)
         elif nonneg is not None and name in nonneg:
             found.append(
-                symbolic.DataFact(
+                symbolic.Premise(
                     FactKind.NONNEGATIVE,
                     source=symbolic.PremiseSource.INFERRED,
                     origin="every store is nonnegative",
@@ -1241,7 +1239,7 @@ def facts_at(
     return found
 
 
-def declared_facts(block: ControlFlowBlock, name: str) -> list[symbolic.DataFact]:
+def declared_facts(block: ControlFlowBlock, name: str) -> list[symbolic.Premise]:
     """The facts assumed of ``name`` on entry to ``block`` (:meth:`SymbolResolver.data_facts_at`)."""
     return list(SymbolResolver().data_facts_at(block, name))
 
@@ -1573,7 +1571,7 @@ def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str) -> list[Fact]:
                     zero = symbolic.pystr_to_symbolic("0")
                     fact = (
                         table,
-                        symbolic.DataFact(
+                        symbolic.Premise(
                             FactKind.DISJOINT_SEGMENTS,
                             zero,
                             last,

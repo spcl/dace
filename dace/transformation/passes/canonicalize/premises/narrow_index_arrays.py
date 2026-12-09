@@ -19,7 +19,7 @@ import sympy
 from dace import SDFG, Memlet, data, dtypes, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SDFGState
-from dace.symbolic_facts import DataFactKind
+from dace.symbolic_facts import PremiseKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.premises import sign_premises
@@ -39,7 +39,7 @@ NARROW_HINT = (
 def bounded_by_premise(sdfg: SDFG, name: str) -> tuple[int, int] | None:
     """The literal ``[lo, hi]`` a declared fact puts every entry of ``name`` in, when it fits ``int32``."""
     for fact in sdfg.data_assumptions(name):
-        if fact.kind not in (DataFactKind.BOUNDED, DataFactKind.INJECTIVE) or fact.sentinel is not None:
+        if fact.kind not in (PremiseKind.BOUNDED, PremiseKind.INJECTIVE) or fact.sentinel is not None:
             continue
         if fact.lo is None or fact.hi is None or not (fact.lo.is_Integer and fact.hi.is_Integer):
             continue

@@ -19,17 +19,17 @@ answer only inside its arm.
 
 All paths below are relative to the `~/Work/dace` repository root.
 
-- `DataFactKind` (16 kinds) and `DataFact` (a `NamedTuple`: `kind`, `lo`, `hi`, `sentinel`, `segments`, `width`,
+- `PremiseKind` (16 kinds) and `Premise` (a `NamedTuple`: `kind`, `lo`, `hi`, `sentinel`, `segments`, `width`,
   `partners`, `grid`) in `dace/symbolic_facts.py:60-126`: the claim. Stored per container in `SymbolRepo.data`
   (`dace/sdfg/symbol_repo.py:272-290`); read at a block by `SymbolResolver.data_facts_at` (`dace/sdfg/state.py`).
-  30 files name `DataFact`, 41 name `DataFactKind`.
+  30 files name `Premise`, 41 name `PremiseKind`.
 - Symbol claims: `Predicate`, `Scale`, `RelationKind` (`dace/symbolic_facts.py:17-57`), stored in the same repo
   (`params.predicates`, `params.relations`, `small`, `runtime_assumptions`).
 - `ArrayFact` in `dace/transformation/passes/analysis/array_facts.py:68`: the INFERRED claim, a second dataclass with
   its own field set plus `origin` (which blocks establish it). Computed on demand by `array_facts.facts_at`, never
-  stored. `FactKind` there is an alias of `DataFactKind` (`:64`). 5 files name `ArrayFact`.
+  stored. `FactKind` there is an alias of `PremiseKind` (`:64`). 5 files name `ArrayFact`.
 - The premise registry `dace/premises/` (`spec.py`, `builtin.py`): named, user-facing kinds with a prompt sentence, a
-  host-side `holds` check and an `assume` that records `DataFact`s. This is the DECLARED front door.
+  host-side `holds` check and an `assume` that records `Premise`s. This is the DECLARED front door.
 - CHECKED claims are recorded nowhere: `specialize_loop_under_condition`
   (`dace/transformation/passes/loop_specialization.py:268`) builds `if check: fast else: original`, but the fast arm
   does not know what the check established, so a nested pass cannot use it and may test it again.
@@ -38,8 +38,8 @@ All paths below are relative to the `~/Work/dace` repository root.
 
 ## Design
 
-1. One claim type, `Premise` (today's `DataFact` plus `source` and `origin`), and one kind enum, `PremiseKind` (today's
-   `DataFactKind`). `source` and `origin` do not take part in equality or hashing: the same claim from two sources is
+1. One claim type, `Premise` (today's `Premise` plus `source` and `origin`), and one kind enum, `PremiseKind` (today's
+   `PremiseKind`). `source` and `origin` do not take part in equality or hashing: the same claim from two sources is
    one premise (keep the stronger source: DECLARED over INFERRED over CHECKED).
 2. `ArrayFact` goes: `array_facts.facts_at` returns `Premise`s with `source=INFERRED` and `origin` filled.
 3. Every inferred premise that is valid from SDFG entry is recorded in `SymbolRepo.data` at `InferPremises` time
@@ -65,28 +65,28 @@ class PremiseSource(enum.Enum):
     INFERRED = 2
     CHECKED = 3
 ```
-`DataFact` is a `NamedTuple`, so a new field changes equality. Convert it to
+`Premise` is a `NamedTuple`, so a new field changes equality. Convert it to
 `@dataclass(frozen=True, slots=True)` with the same fields in the same order, then add
 `source: PremiseSource = dataclasses.field(default=PremiseSource.DECLARED, compare=False)` and
 `origin: str = dataclasses.field(default="", compare=False)`. Positional construction keeps working (same field
-order). Search for tuple use first: `grep -rn "DataFact(" dace tests` and any `._replace(`, `._asdict(`, unpacking or
-indexing of a `DataFact`; change those call sites in the same commit. Tests:
+order). Search for tuple use first: `grep -rn "Premise(" dace tests` and any `._replace(`, `._asdict(`, unpacking or
+indexing of a `Premise`; change those call sites in the same commit. Tests:
 `tests/premises/premises_test.py`, `tests/passes/parallelize_loops_array_facts_test.py`,
 `tests/passes/disjoint_segments_test.py`, `tests/symbolic_assumption_provenance_test.py`. Then ault tests.sbatch.
 Stop if: serialization (`SymbolRepo` to/from JSON) changes output for an existing saved SDFG: report.
 
-**22-C**: replace `ArrayFact` by `DataFact` with `source=PremiseSource.INFERRED`. `ArrayFact.array` becomes the
+**22-C**: replace `ArrayFact` by `Premise` with `source=PremiseSource.INFERRED`. `ArrayFact.array` becomes the
 dict key or a separate return value at its call sites (5 files: `grep -rlw ArrayFact dace tests`); `describe()` moves to
 a function. Same tests as 22-B plus `tests/passes/canonicalize/value_range_premises_test.py`. ault tests, push.
 
 **22-D**: in `specialize_loop_under_condition`, when the caller passes the claim it tests (new optional parameter
-`premise: tuple[str, DataFact] | None = None`, container name and claim), record it on the fast arm with
+`premise: tuple[str, Premise] | None = None`, container name and claim), record it on the fast arm with
 `source=CHECKED` so `data_facts_at` returns it for blocks inside that arm only. Pass the claim from
 `parallelization/contracts/disjoint_segments.py` first. Test: a loop nest versioned twice on the same claim tests it
 once (count the `ConditionalBlock`s). ault tests, push. Task 16's `Contract` rows then pass their claim the same way.
 
-**22-E (rename)**: `DataFact` to `Premise`, `DataFactKind` to `PremiseKind`, in one commit, every file
-(`grep -rlw "DataFact\|DataFactKind" dace tests doc`), no alias left behind. `dace/symbolic_facts.py` keeps its file
+**22-E (rename)**: `Premise` to `Premise`, `PremiseKind` to `PremiseKind`, in one commit, every file
+(`grep -rlw "Premise\|PremiseKind" dace tests doc`), no alias left behind. `dace/symbolic_facts.py` keeps its file
 name (main has none of it, but the move is cosmetic: skip it). Run the files of 22-B and 22-C, then ault tests, push.
 Stop if: any name is reachable from serialized SDFG JSON (grep the to/from-JSON code for the class names): report.
 

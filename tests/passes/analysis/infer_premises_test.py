@@ -114,7 +114,7 @@ def test_an_unsigned_argument_array_is_nonnegative_and_a_signed_one_is_not():
     sdfg.add_array("T", [4], dace.uint32, transient=True)
     sdfg.add_state()
     assert InferPremises().apply_pass(sdfg, {}) == {"InferDtypeBounds": 1}
-    assert [f.kind for f in sdfg.data_assumptions("U")] == [dace.symbolic.DataFactKind.NONNEGATIVE]
+    assert [f.kind for f in sdfg.data_assumptions("U")] == [dace.symbolic.PremiseKind.NONNEGATIVE]
     assert sdfg.data_assumptions("S") == () and sdfg.data_assumptions("T") == ()
     assert InferPremises().apply_pass(sdfg, {}) is None
 

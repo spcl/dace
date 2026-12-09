@@ -13,7 +13,7 @@ container holds if every write to it establishes the property from the propertie
   elementwise map over the whole container of ``H`` operands and real scalars keeps it; so does a whole copy; an FFT
   or inverse FFT of a real input gives it. A zero fill followed by the mirror scatter ``A[plus] = v``,
   ``A[minus] = conj(v)`` gives it under the premise that ``minus`` is ``-plus`` on G and ``v`` is real where the two
-  meet (:attr:`~dace.symbolic_facts.DataFactKind.HERMITIAN`, QE's gamma-only ``psi``, ``nl``, ``nlm``).
+  meet (:attr:`~dace.symbolic_facts.PremiseKind.HERMITIAN`, QE's gamma-only ``psi``, ``nl``, ``nlm``).
 
 The premise is Declared (``@dace.program(facts=...)``) or, with guards on, Guarded: an O(n) check at entry sets a
 symbol, and each rewritten FFT runs the real transform while it is 0, the complex one otherwise
@@ -373,7 +373,7 @@ def declared_premises(sdfg: SDFG) -> list[Premise]:
         for name, desc in sdfg.arrays.items()
         if not desc.transient
         for fact in sdfg.data_assumptions(name)
-        if fact.kind is symbolic.DataFactKind.HERMITIAN and fact.partners is not None and fact.grid
+        if fact.kind is symbolic.PremiseKind.HERMITIAN and fact.partners is not None and fact.grid
     ]
 
 

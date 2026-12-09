@@ -506,7 +506,7 @@ def premise(loop: LoopRegion, weight: Weight) -> bool:
     """Whether a ``ZERO_TAIL`` fact on entry to ``loop`` covers the last axis of the weight array."""
     shape = loop.sdfg.arrays[weight.array].shape
     return any(
-        fact.kind is symbolic.DataFactKind.ZERO_TAIL
+        fact.kind is symbolic.PremiseKind.ZERO_TAIL
         and fact.lo is not None
         and fact.hi is not None
         and symbolic.equal_valued(fact.lo, 0)
@@ -598,7 +598,7 @@ class ZeroTailLoopBound(ppl.Pass):
         """
         # Only a declared ZERO_TAIL fact is a premise: without one no loop is cut, so skip the per-loop proof
         if not any(
-            fact.kind is symbolic.DataFactKind.ZERO_TAIL
+            fact.kind is symbolic.PremiseKind.ZERO_TAIL
             for sd in sdfg.all_sdfgs_recursive()
             for name in sd.arrays
             for fact in sd.symbol_repo.data_facts(name)

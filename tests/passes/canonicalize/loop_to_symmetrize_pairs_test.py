@@ -8,13 +8,13 @@ import pytest
 
 import dace
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.symbolic import DataFact, DataFactKind, InconsistentAssumptionsError
+from dace.symbolic import InconsistentAssumptionsError, Premise, PremiseKind
 from dace.transformation.passes.canonicalize import pipeline
 
 N = dace.symbol("N")
 G = dace.symbol("G")
 P = dace.symbol("P")
-SYMMETRIC = DataFact(DataFactKind.SYMMETRIC_LAST_TWO_AXES)
+SYMMETRIC = Premise(PremiseKind.SYMMETRIC_LAST_TWO_AXES)
 
 
 def bilinear(

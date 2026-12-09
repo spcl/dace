@@ -20,7 +20,7 @@ from dace import SDFG, dtypes
 from dace.frontend.python import astutils
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.symbolic_facts import DataFactKind
+from dace.symbolic_facts import PremiseKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts
 
@@ -172,10 +172,10 @@ def declared(sdfg: SDFG, written: set[str]) -> Signs:
         if desc.transient or name in written:
             continue
         for fact in sdfg.data_assumptions(name):
-            low = fact.lo if fact.kind is DataFactKind.BOUNDED and fact.lo is not None and fact.lo.is_number else None
-            if fact.kind is DataFactKind.POSITIVE or (low is not None and low > 0):
+            low = fact.lo if fact.kind is PremiseKind.BOUNDED and fact.lo is not None and fact.lo.is_number else None
+            if fact.kind is PremiseKind.POSITIVE or (low is not None and low > 0):
                 pos.add(name)
-            if fact.kind in (DataFactKind.NONNEGATIVE, DataFactKind.POSITIVE) or (low is not None and low >= 0):
+            if fact.kind in (PremiseKind.NONNEGATIVE, PremiseKind.POSITIVE) or (low is not None and low >= 0):
                 nonneg.add(name)
     return Signs(frozenset(nonneg), frozenset(pos))
 

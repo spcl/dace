@@ -146,7 +146,7 @@ def infer_dtype_bounds(sdfg: SDFG) -> int:
     """Declare ``NONNEGATIVE`` on every unsigned argument array of ``sdfg`` (the root); returns how many were new."""
     added = 0
     for name, desc in sdfg.arrays.items():
-        fact = symbolic.DataFact(symbolic.DataFactKind.NONNEGATIVE)
+        fact = symbolic.Premise(symbolic.PremiseKind.NONNEGATIVE)
         if desc.transient or desc.dtype not in UNSIGNED_TYPES or fact in sdfg.data_assumptions(name):
             continue
         sdfg.add_data_assumption(name, fact)

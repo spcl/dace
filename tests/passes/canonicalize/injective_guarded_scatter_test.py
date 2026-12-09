@@ -42,7 +42,7 @@ def guarded_scatter(
 
 
 def program(injective: bool):
-    facts = {"perm": [symbolic.DataFact(symbolic.DataFactKind.INJECTIVE)]} if injective else {}
+    facts = {"perm": [symbolic.Premise(symbolic.PremiseKind.INJECTIVE)]} if injective else {}
     return dace.program(facts=facts)(guarded_scatter)
 
 
