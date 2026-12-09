@@ -2,10 +2,10 @@
 """No write to a transient survives that no read observes: no whole-array fill overwritten before a read, no element
 or row nobody reads, no loop store only the last iteration's value of which is read, no state that does nothing.
 
-This module holds the shared analysis of the dead-store family: :func:`element_liveness` computes, for every write
+This module holds the dead-store family: :func:`element_liveness` computes, for every write
 to a transient, the part of its subset some later read can observe. The switch tickets (11-S1 .. 11-S4) turn its
-rows into the three rewrites (delete a dead write, shrink a partly live one, guard a conditionally live one) and
-then run DeadDataflowElimination once; until then the members still rewrite and this analysis only reads.
+then run DeadDataflowElimination once for the dataflow only the dead writes fed. The members still rewrite until the
+switch tickets (11-S1 .. 11-S4) remove their call sites; until then the new pass runs only where its tests call it.
 
 Each entry reuses the member's own matching code (imported, not copied, so the analysis and the members cannot
 diverge before the switch): DeadOverwrittenWrites (``overwriter``, ``overwritten_in_scope``), DeadFillElimination
@@ -25,19 +25,22 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, data, subsets, symbolic
+from dace import SDFG, data, properties, subsets, symbolic
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.sdfg.utils import data_in_edges
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.interstate.loop_peeling import LoopPeeling
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.dead_carried_store import (
     DeadCarriedStoreElimination,
     assigned_symbols,
     body_is_analyzable,
     control_flow_reads,
+    drop_store,
     find_killed_store,
     last_subset,
     nest_last_subset,
@@ -45,19 +48,27 @@ from dace.transformation.passes.canonicalize.dead_carried_store import (
     same_subset,
     store_source,
 )
-from dace.transformation.passes.canonicalize.dead_writes import overwriter, overwritten_in_scope
+from dace.transformation.passes.canonicalize.dead_writes import drop_writer, overwriter, overwritten_in_scope
+from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 from dace.transformation.passes.dead_fill_elimination import (
     Reads,
     dead_fill,
     dead_loop_fills,
     dead_part_of_fill_map,
+    drop_fill,
     fill_map_entry,
+    narrow_fill_map,
 )
 from dace.transformation.passes.dead_row_elimination import (
     Rows,
     at_least,
+    guard,
+    guarded,
     live_rows,
     outside,
+    remove_write,
+    shrink_fill,
+    shrink_map,
     single_row_store_state,
 )
 
@@ -375,7 +386,7 @@ def scan_sink_stores(sdfg: SDFG) -> dict[int, subsets.Range]:
                         )
                         or any(
                             not same_subset(read, outer_last)
-                            for _, read in parent["edge_reads"].get(parent["name"], ())
+                            for region, read in parent["edge_reads"].get(parent["name"], ())
                         )
                     ):
                         continue
@@ -385,12 +396,13 @@ def scan_sink_stores(sdfg: SDFG) -> dict[int, subsets.Range]:
     return found
 
 
-def element_liveness(sdfg: SDFG) -> list[Liveness]:
+def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
     """Return every write to a transient in ``sdfg`` with the part some later read can observe.
 
     Reads only: decides from the members' matching code, never rewrites. Entries come in SDFG order (each nested
     SDFG after its parent, states and nodes in graph order). Empty memlets get no entry; WCR, dynamic and
-    non-range writes are reported whole; anything no rule narrows is reported whole (sound).
+    non-range writes are reported whole; anything no rule narrows is reported whole (sound). With ``peel``
+    off, the loop-carried stores the peel case would drop stay live: the sink case before LoopToScan runs so.
     """
     found: list[Liveness] = []
     handled: dict[int, bool] = {}
@@ -427,20 +439,21 @@ def element_liveness(sdfg: SDFG) -> list[Liveness]:
                         scope_edges[id(edge)] = edge
 
         peeled: dict[int, bool] = {}
-        for loop in loops:
-            stride = loop_analysis.get_loop_stride(loop)
-            if stride is None or not symbolic.pystr_to_symbolic(stride).is_Integer:
-                continue
-            if int(as_expr(symbolic.pystr_to_symbolic(stride))) != 1 or loop.inverted:
-                continue
-            body = body_is_analyzable(loop)
-            if body is None:
-                continue
-            match = find_killed_store(loop, body, 1)
-            # Transients only: the peel case kills stores into program arguments, which never appear here.
-            if match is None or not 1 <= match[1].distance <= 4:
-                continue
-            peeled[id(match[1].dead_edge)] = True
+        if peel:
+            for loop in loops:
+                stride = loop_analysis.get_loop_stride(loop)
+                if stride is None or not symbolic.pystr_to_symbolic(stride).is_Integer:
+                    continue
+                if int(as_expr(symbolic.pystr_to_symbolic(stride))) != 1 or loop.inverted:
+                    continue
+                body = body_is_analyzable(loop)
+                if body is None:
+                    continue
+                match = find_killed_store(loop, body, 1)
+                # Transients only: the peel case kills stores into program arguments, which never appear here.
+                if match is None or not 1 <= match[1].distance <= 4:
+                    continue
+                peeled[id(match[1].dead_edge)] = True
 
         sunk = scan_sink_stores(sd)
 
@@ -552,3 +565,246 @@ def element_liveness(sdfg: SDFG) -> list[Liveness]:
             if not edge.data.is_empty() and is_transient_array(sd, edge.data.data)
         )
     return found
+
+
+def locate_edge(sdfg: SDFG, edge: MultiConnectorEdge) -> tuple[SDFG, SDFGState] | None:
+    """The SDFG and state owning ``edge``, by identity, or ``None`` when a rewrite already removed it."""
+    for sd in sdfg.all_sdfgs_recursive():
+        for state in sd.states():
+            for candidate in state.edges():
+                if candidate is edge:
+                    return sd, state
+    return None
+
+
+def peeled_edges(sd: SDFG) -> dict[int, bool]:
+    """The write edges the peel case drops, by id: a loop-carried store a later iteration overwrites unread.
+
+    Empty while the analysis is transients-only: ``find_killed_store`` marks every transient ambiguous, so only
+    stores into program arguments match, and those never become rows. The branch awaits 11-S4 moving them over.
+    """
+    found: dict[int, bool] = {}
+    for loop in [region for region in sd.all_control_flow_regions() if isinstance(region, LoopRegion)]:
+        stride = loop_analysis.get_loop_stride(loop)
+        if stride is None or not symbolic.pystr_to_symbolic(stride).is_Integer:
+            continue
+        if int(as_expr(symbolic.pystr_to_symbolic(stride))) != 1 or loop.inverted:
+            continue
+        body = body_is_analyzable(loop)
+        if body is None:
+            continue
+        match = find_killed_store(loop, body, 1)
+        if match is not None and 1 <= match[1].distance <= 4:
+            found[id(match[1].dead_edge)] = True
+    return found
+
+
+def fill_kept(sd: SDFG, state: SDFGState, node: nodes.AccessNode) -> tuple[int, tuple] | None:
+    """What of ``node``'s fill survives: the ``(axis, kept)`` a copy leaves, ``(-1, ())`` when nothing does, or
+    ``None`` when no fill rule fires (the same two checks the analysis runs, for this node alone)."""
+    reads = Reads(sd)
+    reads.boxes = reads.gather()
+    for fill in [item for item in state.nodes() if isinstance(item, FillLibraryNode)]:
+        dead = dead_fill(state, fill, reads)
+        if dead is not None and dead[0] is node:
+            return dead[1]
+    for entry in [
+        item for item, scope in state.scope_dict().items() if isinstance(item, nodes.MapEntry) and scope is None
+    ]:
+        dead = dead_part_of_fill_map(state, entry, reads)
+        if dead is not None and dead[0] is node:
+            return dead[1]
+    return None
+
+
+def narrow_to_kept(state: SDFGState, edge: Any, kept: tuple[int, tuple]) -> bool:
+    """Narrow the fill or fill map writing ``edge`` to the ``kept`` part a copy leaves; whether it changed."""
+    axis, bounds = kept
+    if isinstance(edge.src, FillLibraryNode):
+        current = edge.data.get_dst_subset(edge, state)
+        if not isinstance(current, subsets.Range):
+            return False
+        dims = list(current.ranges)
+        dims[axis] = bounds
+        narrowed = subsets.Range(dims)
+        if same_subset(current, narrowed):
+            return False
+        if edge.data.dst_subset is not None:
+            edge.data.dst_subset = narrowed
+        else:
+            edge.data.subset = narrowed
+        return True
+    if isinstance(edge.src, nodes.MapExit):
+        entry = state.entry_node(edge.src)
+        if entry is None:
+            return False
+        narrow_fill_map(state, entry, edge.dst, kept)
+        return True
+    return False
+
+
+def delete_write(state: SDFGState, edge: Any) -> bool:
+    """Remove the dead write ``edge`` ends, keeping every order it gave; whether the graph changed."""
+    if isinstance(edge.dst, nodes.MapExit):
+        drop_writer(state, edge.src)
+        return True
+    if not isinstance(edge.dst, nodes.AccessNode):
+        return False
+    if isinstance(edge.src, FillLibraryNode) and all(
+        incoming.data.is_empty() for incoming in state.out_edges(edge.dst)
+    ):
+        drop_fill(state, edge.src, edge.dst)
+        return True
+    if isinstance(edge.src, nodes.MapExit) and fill_map_entry(state, edge.dst) is not None:
+        narrow_fill_map(state, state.entry_node(edge.src), edge.dst, (-1, ()))
+        return True
+    remove_write(state, edge)
+    return True
+
+
+def shrink_write(sd: SDFG, state: SDFGState, edge: Any, live: subsets.Range) -> bool:
+    """Narrow the partly live write ``edge`` to ``live``; whether the graph changed.
+
+    A fill or fill map narrows to what a copy leaves (never to the live rows: the copy overwrites those, so the
+    fill only shows where the copy does not reach); any other map narrows to the live rows of its affine index.
+    """
+    if not isinstance(edge.dst, nodes.AccessNode):
+        return False
+    kept = fill_kept(sd, state, edge.dst)
+    if kept is not None and kept[0] != -1:
+        return narrow_to_kept(state, edge, kept)
+    reads = Reads(sd)
+    reads.boxes = reads.gather()
+    found = live_rows(sd, edge.dst.data, reads.bound)
+    if found is None:
+        # No row analysis fires: narrow the write to the live box itself.
+        current = edge.data.get_dst_subset(edge, state)
+        if isinstance(current, subsets.Range) and same_subset(current, live):
+            return False
+        if edge.data.dst_subset is not None:
+            edge.data.dst_subset = live
+        else:
+            edge.data.subset = live
+        return True
+    axis, rows = found
+    if isinstance(edge.src, FillLibraryNode):
+        return bool(shrink_fill(state, edge, axis, rows, sd.facts()))
+    return bool(shrink_map(sd, state, edge, axis, rows, reads.bound))
+
+
+def peel_and_drop(sd: SDFG, state: SDFGState, edge: Any) -> bool:
+    """Peel the tail iterations keeping the loop-carried store ``edge``, then drop it from the rest."""
+    for loop in [region for region in sd.all_control_flow_regions() if isinstance(region, LoopRegion)]:
+        if state not in loop.states():
+            continue
+        body = body_is_analyzable(loop)
+        if body is None or state not in body:
+            continue
+        match = find_killed_store(loop, body, 1)
+        if match is None or match[1].dead_edge is not edge or not 1 <= match[1].distance <= 4:
+            continue
+        try:
+            LoopPeeling().apply_to(
+                sdfg=loop.sdfg,
+                loop=loop,
+                verify=False,
+                options={"count": match[1].distance, "begin": False, "guarded": True},
+            )
+        except Exception:  # noqa: BLE001 -- an unpeelable loop keeps its store
+            return False
+        again_body = body_is_analyzable(loop)
+        if again_body is None:
+            return False
+        again = find_killed_store(loop, again_body, 1)
+        if again is None:
+            return False
+        drop_store(again[0], again[1].dead_edge)
+        return True
+    return False
+
+
+@properties.make_properties
+class EliminateDeadStores(ppl.Pass):
+    """Delete, shrink or guard the transient writes no read observes, then drop the dataflow only they fed.
+
+    One function per analysis outcome: a write nothing observes goes with its producer (a loop-carried store
+    first peels the tail iterations keeping it), a partly live one shrinks to the live rows (a scan store read
+    only at its last element moves after its loop), a conditionally live one is guarded by its condition.
+    ``peel`` off keeps the loop-carried stores peeling would drop, the mode before LoopToScan runs.
+    """
+
+    CATEGORY: str = "Canonicalization"
+
+    peel = properties.Property(dtype=bool, default=True, desc="Run the peel case.")
+
+    def __init__(self, peel: bool = True) -> None:
+        """``peel`` off keeps the loop-carried stores, like DeadCarriedStoreElimination with ``peel`` off."""
+        super().__init__()
+        self.peel = peel
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(
+            modified
+            & (ppl.Modifies.Nodes | ppl.Modifies.Memlets | ppl.Modifies.States | ppl.Modifies.CFG | ppl.Modifies.Edges)
+        )
+
+    def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
+        return []
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """Rewrite every dead, shrinkable or guardable transient write, then drop the dataflow only they fed.
+
+        :returns: how many writes changed plus what DeadDataflowElimination drops, or ``None`` if none did
+        (then ``sdfg`` is left as it was).
+        """
+        count = 0
+        while True:
+            rows = element_liveness(sdfg, peel=self.peel)
+            made = self.apply_one(sdfg, rows)
+            if not made:
+                break
+            count += made
+        # A Pipeline: DeadDataflowElimination's reachability dependency resolves only there.
+        result = ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
+        count += (result or {}).get("DeadDataflowElimination") or 0
+        return count or None
+
+    def apply_one(self, sdfg: SDFG, rows: list[Liveness]) -> int:
+        """Rewrite the first actionable row of one cached liveness; how many writes changed (0 or more)."""
+        for row in rows:
+            located = locate_edge(sdfg, row.write)
+            if located is None:
+                continue
+            sd, state = located
+            if row.guard is not None:
+                if guarded(state, row.guard):
+                    continue
+                guard(state, row.guard)
+                return 1
+            if not row.live:
+                if self.peel and id(row.write) in peeled_edges(sd):
+                    if peel_and_drop(sd, state, row.write):
+                        return 1
+                    continue
+                if delete_write(state, row.write):
+                    return 1
+                continue
+            if len(row.live) != 1:
+                continue
+            desc = sd.arrays.get(row.container)
+            if not isinstance(desc, data.Array):
+                continue
+            if same_subset(row.live[0], whole_of(desc)):
+                continue
+            if id(row.write) in scan_sink_stores(sd):
+                loops = [region for region in sd.all_control_flow_regions() if isinstance(region, LoopRegion)]
+                moved = DeadCarriedStoreElimination().apply_sdfg(sd, loops)
+                if moved:
+                    return moved
+                continue
+            if shrink_write(sd, state, row.write, row.live[0]):
+                return 1
+        return 0
