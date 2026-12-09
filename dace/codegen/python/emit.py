@@ -792,5 +792,8 @@ def generate(sdfg: SDFG) -> str:
         if f"{module}." in function:
             prelude = prelude.replace("import numpy as np\n", f"import numpy as np\nimport {module}\n")
     if emitter.kernels:
-        prelude += f"\n\n{tile_dialect().imports}"
+        dialect = tile_dialect()
+        prelude += f"\n\n{dialect.imports}"
+        if dialect.integer_ops:
+            prelude += f"\n\n\n{dialect.integer_helpers()}"
     return "\n\n\n".join([prelude, *emitter.kernels, function]) + "\n"

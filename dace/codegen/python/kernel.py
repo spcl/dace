@@ -75,6 +75,8 @@ HELPERS = (
     "floor",
     "ceil",
 )
+#: The integer helpers: floored and ceiled division, floored and truncating modulo.
+INTEGER_HELPERS = ("int_floor", "int_ceil", "py_mod", "c_mod")
 #: The other spellings of a helper: the C++ runtime's name of the floored division, which vectorizer bounds carry,
 #: the name DaCe prints for a ``//`` it parsed (a data-dependent index, xsbench's bisection midpoint), SymPy's and
 #: the frontends' names of the floored modulo, and Fortran's truncating MOD.
@@ -140,6 +142,12 @@ class Dialect:
     module = ""
     #: The functions spelled other than ``<module>.<name>``.
     functions: dict[str, str] = {}
+    #: The decorator of a device function the kernels call (the integer helpers).
+    function_decorator = ""
+    #: For a DSL without the integer helpers built in: its expressions over integers ``a`` and ``b`` of the floored
+    #: division (``int_floor``), the floored modulo (``py_mod``) and the truncating one (``c_mod``). They become the
+    #: functions of :meth:`integer_helpers`; ``int_ceil`` derives from ``int_floor``.
+    integer_ops: dict[str, str] = {}
     #: The axes of a kernel launch; a map with more dims fuses the rest into the last axis.
     max_grid_axes = MAX_GRID_AXES
     #: The indentation of the kernel body: one under the ``def``, more under a launch context.
@@ -164,7 +172,16 @@ class Dialect:
         return "\n".join([self.decorator, f"def {name}({', '.join(arrays + symbols)}):", *kernel.lines])
 
     def __getitem__(self, name: str) -> str:
+        if name in INTEGER_HELPERS and self.integer_ops:
+            return f"tile_{name}"
         return self.functions.get(name, f"{self.module}.{name}")
+
+    def integer_helpers(self) -> str:
+        """The ``tile_*`` device functions of the integer helpers, written from :attr:`integer_ops`."""
+        bodies = {**self.integer_ops, "int_ceil": "-tile_int_floor(-a, b)"}
+        return "\n\n\n".join(
+            f"{self.function_decorator}\ndef tile_{name}(a, b):\n    return {bodies[name]}" for name in INTEGER_HELPERS
+        )
 
     def program_id(self, axis: int) -> str:
         raise NotImplementedError

@@ -20,26 +20,6 @@ from triton.language.extra import libdevice
 
 
 @triton.jit
-def tile_int_floor(a, b):
-    return (a - ((a % b) + b) % b) // b
-
-
-@triton.jit
-def tile_int_ceil(a, b):
-    return -tile_int_floor(-a, b)
-
-
-@triton.jit
-def tile_py_mod(a, b):
-    return ((a % b) + b) % b
-
-
-@triton.jit
-def tile_c_mod(a, b):
-    return a % b
-
-
-@triton.jit
 def tile_abort():
     tl.device_assert(False, "an assumption of the program does not hold")
 
@@ -97,6 +77,13 @@ BINDER_LOCALS = frozenset({"params", "specialization", "options", "backend", "sp
 class Triton(Dialect):
     imports = IMPORTS
     decorator = "@triton.jit"
+    function_decorator = "@triton.jit"
+    # Triton's integer % truncates; the floored division subtracts the floored remainder first, so it is exact
+    integer_ops = {
+        "int_floor": "(a - tile_py_mod(a, b)) // b",
+        "py_mod": "((a % b) + b) % b",
+        "c_mod": "a % b",
+    }
     narrows_doubles = True
     pairs = True
     # Only the first launch axis takes more than 65535 programs; the map dims share it
@@ -115,10 +102,6 @@ class Triton(Dialect):
         return "\n".join([self.decorator, f"def {name}({', '.join(parameters)}):", *rebinds, *kernel.lines])
 
     functions = {
-        "int_floor": "tile_int_floor",
-        "int_ceil": "tile_int_ceil",
-        "py_mod": "tile_py_mod",
-        "c_mod": "tile_c_mod",
         "abort": "tile_abort",
         "Min": "tl.minimum",
         "Max": "tl.maximum",
