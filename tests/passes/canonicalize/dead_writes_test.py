@@ -6,7 +6,7 @@ import numpy as np
 import dace
 from dace.memlet import Memlet
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.canonicalize.dead_overwritten_writes import DeadOverwrittenWrites
+from dace.transformation.passes.canonicalize.dead_writes import DeadOverwrittenWrites
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 

@@ -1,5 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Drop a write that later writes in its state overwrite whole before anything reads it.
+"""Drop the writes nothing reads before a later write replaces them.
+
+:class:`DeadWriteElimination` is the one pass: the covered writes of this module (:class:`DeadOverwrittenWrites`), the
+dataflow that only fed them, then the dead fills of
+:class:`~dace.transformation.passes.dead_fill_elimination.DeadFillElimination` (a partial fill, a fill map, a fill
+the control flow after it or every loop iteration overwrites).
+
+**Covered writes.** Drop a write that later writes in its state overwrite whole before anything reads it.
 
 ``tmp[:] = a * 3; tmp[1:] = a[1:] + 1; tmp[0] = 7.0; b[:] = tmp`` keeps the first map once state fusion has put the
 three statements in one state: its access node of ``tmp`` passes nothing on (only ordering edges leave it), and the
@@ -39,6 +46,8 @@ from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import reachable
+from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
+from dace.transformation.passes.dead_fill_elimination import DeadFillElimination
 from dace.transformation.passes.scalar_fission import subsets_cover
 
 
@@ -259,3 +268,23 @@ class DeadOverwrittenWrites(ppl.Pass):
             for state in nested.states():
                 moved += dead_overwritten_writes(nested, state) + dead_scope_writes(state)
         return moved or None
+
+
+@transformation.explicit_cf_compatible
+class DeadWriteElimination(ppl.Pass):
+    """Drop every dead write (module docstring): covered writes and the dataflow that fed them, then dead fills."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(modified & (ppl.Modifies.Nodes | ppl.Modifies.Memlets | ppl.Modifies.States))
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        # A Pipeline: DeadDataflowElimination's reachability dependency resolves only there
+        covered = ppl.Pipeline([DeadOverwrittenWrites(), DeadDataflowElimination()]).apply_pass(sdfg, {})
+        fills = DeadFillElimination().apply_pass(sdfg, {})
+        dropped = len(covered or {}) + (fills or 0)
+        return dropped or None

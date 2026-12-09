@@ -43,7 +43,7 @@ from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import
 )
 from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseNoOpCast
 from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
-from dace.transformation.passes.canonicalize.dead_overwritten_writes import DeadOverwrittenWrites
+from dace.transformation.passes.canonicalize.dead_writes import DeadWriteElimination
 from dace.transformation.passes.canonicalize.distribute_if_into_maps import DistributeIfIntoMaps
 from dace.transformation.passes.canonicalize.distribute_producer_consumer import DistributeProducerConsumerLoop
 from dace.transformation.passes.canonicalize.eliminate_copy_back import EliminateCopyBack
@@ -119,7 +119,6 @@ from dace.transformation.passes.consolidate_edges import ConsolidateEdges
 from dace.transformation.passes.constant_propagation import ConstantPropagation
 from dace.transformation.passes.constant_tables import ConstantTables, read_constant_tables
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
-from dace.transformation.passes.dead_fill_elimination import DeadFillElimination
 from dace.transformation.passes.dead_row_elimination import DeadRowElimination
 from dace.transformation.passes.dead_state_elimination import DeadStateElimination
 from dace.transformation.passes.demote_non_structural_symbols import DemoteNonStructuralSymbols
@@ -779,7 +778,7 @@ def derive_parallelism(
     s += [(label, DeadCarriedStoreElimination())]
     # Before the lift: a workspace whose pre-loop fill no iteration observes is then the loop's own, privatized per
     # iteration
-    s += [(label, DeadFillElimination())]
+    s += [(label, DeadWriteElimination())]
     # Before the lift, after the lifts of last-value recurrences: a constant slot every iteration writes is private
     # per iteration, copied out after the loop from the last iteration that wrote it
     s += [(label, PromoteConstantIndexAccess(last_write=True))]
@@ -1019,9 +1018,8 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     s += [(label, FillThroughCopies())]
     # Rows nothing reads (``sink[where(ok, x, n)] += v``, ``sink[0:n]`` read back) lose their fills and stores
     s += [(label, DeadRowElimination())]
-    s += [(label, DeadFillElimination())]
-    # Any write the next writes of its state overwrite whole, unread (``tmp[:] = f(a); tmp[1:] = g(a); tmp[0] = c``)
-    s += [(label, ppl.Pipeline([DeadOverwrittenWrites(), DeadDataflowElimination()]))]
+    # Any write the next writes overwrite whole, unread (``tmp[:] = f(a); tmp[1:] = g(a); tmp[0] = c``), and dead fills
+    s += [(label, DeadWriteElimination())]
     # The fills and copies left are maps from here on, inside parallel maps too, so fusion joins them with their
     # producers and consumers (velocity's per-level accumulators); the cleanup merges the states they leave
     s += [(label, ExpandFillCopy()), (label, StructuralCleanup())]
@@ -1042,9 +1040,8 @@ def finish() -> Stages:
     s += [
         (FINISH, OptionalArrayInference()),
         (FINISH, ConvertLengthOneArraysToScalars(single_element=True)),
-        (FINISH, DeadFillElimination()),
         # Fusion put writes in one map body that the body's later writes overwrite
-        (FINISH, ppl.Pipeline([DeadOverwrittenWrites(), DeadDataflowElimination()])),
+        (FINISH, DeadWriteElimination()),
         (FINISH, PruneUnreferencedTransients()),
         (FINISH, InlineControlFlowRegions()),
         (FINISH, AssumeSymbolConstraints()),
