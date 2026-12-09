@@ -45,6 +45,7 @@ from dace.transformation.passes.analysis.finite_state import (
     straight_chain,
 )
 from dace.transformation.passes.analysis.recurrence import carried_fold
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 
 
 def is_reduction(loop: LoopRegion, symbol: str) -> bool:
@@ -190,7 +191,7 @@ class LoopToStateScan(ppl.Pass):
         lifted = 0
         if self._only is not None and not self._only:
             return None
-        loops = [cfg for cfg in sdfg.all_control_flow_regions(recursive=True) if isinstance(cfg, LoopRegion)]
+        loops = [entry.loop for entry in candidate_loops(sdfg, pipeline_results)]
         if self._only is not None:
             only = {id(loop) for loop in self._only}
             loops = [loop for loop in loops if id(loop) in only]

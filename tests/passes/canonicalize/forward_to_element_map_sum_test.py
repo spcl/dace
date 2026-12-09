@@ -1,11 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``ForwardMapSumToElement``: a map sum staged in a zero-seeded scalar and added to one element sums into it, so the
+"""``ForwardToElement``: a map sum staged in a zero-seeded scalar and added to one element sums into it, so the
 outer map collapses into one map with a reduction axis."""
 
 import numpy as np
 
 import dace
-from dace.transformation.passes.canonicalize.forward_map_sum_to_element import ForwardMapSumToElement
+from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement, MapSum
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N, M = (dace.symbol(s, dace.int64, positive=True) for s in "NM")
@@ -122,7 +122,7 @@ def test_a_privatized_element_read_through_two_map_entries_leaves_no_dangling_co
     connectors, so the outer entry kept a dangling ``OUT_out`` and validation failed after fusion."""
     sdfg = privatized_sum_in_two_maps()
     sdfg.validate()
-    assert ForwardMapSumToElement().apply_pass(sdfg, {}) == 1
+    assert ForwardToElement().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert "acc" not in sdfg.arrays
     rng = np.random.default_rng(0)
@@ -150,7 +150,7 @@ def test_dropping_the_seed_read_drops_its_source_node_kept_in_scope_by_an_empty_
         tasklet, inner_exit, outer_exit, state.add_write("Y"), src_conn="y", memlet=dace.Memlet("Y[i]")
     )
     read = next(e for e in state.in_edges(tasklet))
-    ForwardMapSumToElement.drop_read(state, read)
+    MapSum.drop_read(state, read)
     assert source not in state.nodes()
 
 

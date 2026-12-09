@@ -54,12 +54,9 @@ from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillC
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
 from dace.transformation.passes.canonicalize.fill_through_copies import FillThroughCopies
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
-from dace.transformation.passes.canonicalize.forward_copy_maps import ForwardCopyMaps
-from dace.transformation.passes.canonicalize.forward_map_sum_to_element import ForwardMapSumToElement
-from dace.transformation.passes.canonicalize.forward_offset_copies import ForwardOffsetCopies
-from dace.transformation.passes.canonicalize.forward_scalar_accumulator import ForwardScalarAccumulator
-from dace.transformation.passes.canonicalize.forward_scalar_to_element import ForwardScalarToElement
+from dace.transformation.passes.canonicalize.forward_copies import ForwardCopies
 from dace.transformation.passes.canonicalize.forward_store_to_load import ForwardStoreToLoad
+from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
 from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import FuseChainedScalarReductions
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
@@ -311,10 +308,9 @@ class StructuralCleanup(ppl.Pass):
             RemoveViews(),
             # After the state fusion above, so a copy and its readers share a state: redundant copies fold away
             ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)]),
-            # A shifted copy array elimination keeps (read in several states) is read at the shifted source index
-            ForwardOffsetCopies(),
-            # A transient a map copies element by element (nbody's x.T) is read from the array it copies
-            ForwardCopyMaps(),
+            # A shifted copy array elimination keeps (read in several states) is read at the shifted source index, a
+            # transient a map copies element by element (nbody's x.T) from the array it copies
+            ForwardCopies(),
             PruneUnreferencedTransients(),
         ]
 
@@ -715,7 +711,7 @@ def normalize_statements(
     # An if/else-if chain storing one element is one statement for the split below
     s += [(label, SelectSameElementStores())]
     # ``acc = 0; for l: acc += t; C[i] = acc`` accumulates into C[i]: the lifts see one spelling of a reduction
-    s += [(label, ForwardScalarAccumulator())]
+    s += [(label, ForwardToElement())]
     s += [
         (
             label,
@@ -747,10 +743,8 @@ def normalize_statements(
 
 
 def lift_semantics(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, target: str) -> Stages:
-    """Recognize library operators on the normalized loop nests: the members of :class:`IdiomRecognition`, one unit
-    each, so the stage statistics and dumps name the recognizer that lifted a loop."""
-    idioms = IdiomRecognition(target, lift, lift_copy, interchange_carry_with_map)
-    return [(LIFT_SEMANTICS, unit) for unit in idioms.units]
+    """Recognize library operators on the normalized loop nests."""
+    return [(LIFT_SEMANTICS, IdiomRecognition(target, lift, lift_copy, interchange_carry_with_map))]
 
 
 def derive_parallelism(
@@ -825,8 +819,7 @@ def derive_parallelism(
     # ``[K:N)`` half of an ``if i < K`` body); lift it, on the split's segments only, before the levels below
     # settle it as sequential.
     s += [
-        (LIFT_SEMANTICS, unit)
-        for unit in IdiomRecognition(target, interchange_carry_with_map=interchange_carry_with_map, only=segments).units
+        (LIFT_SEMANTICS, IdiomRecognition(target, interchange_carry_with_map=interchange_carry_with_map, only=segments))
     ]
     # Out of phase: the fill map LoopToScan's stride specialization emits is lifted only before a cleanup fuses a
     # second writer into its state (tsvc_2_5 scan_strided_sym).
@@ -991,7 +984,7 @@ def after_fusion_units(lift: bool, lift_copy: bool, target: str) -> list[ppl.Pas
         PatternApplyOnceEverywhere([RedundantArray()]),
         RematerializeDerivedTemporaries(),
         # A map sum staged in a zero-seeded scalar and added to one element sums into it: the outer map collapses
-        ForwardMapSumToElement(),
+        ForwardToElement(),
         PatternApplyOnceEverywhere([MapCollapse()]),
     ]
     return units
@@ -1083,7 +1076,7 @@ def finish() -> Stages:
         # Before the last array clean-up: the folds above give every reader of an element its own read
         (FINISH, MergeDuplicateReads()),
         # A reduction staged in a scalar and copied to one element writes that element (velocity's vcflmax[jb])
-        (FINISH, ForwardScalarToElement()),
+        (FINISH, ForwardToElement()),
         # ``x = max(x, Reduce(max, A))`` is the Reduce folding onto x (velocity's max_vcfl_dyn)
         (FINISH, FoldCombineIntoReduce()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
@@ -1141,6 +1134,9 @@ def disable_unit_validation(unit: ppl.Pass) -> None:
             disable_unit_validation(member)
     if isinstance(unit, _ThenIfChanged):
         for member in (*(pair[0] for pair in unit.first), *unit.then):
+            disable_unit_validation(member)
+    if isinstance(unit, IdiomRecognition):
+        for member in unit.units:
             disable_unit_validation(member)
 
 

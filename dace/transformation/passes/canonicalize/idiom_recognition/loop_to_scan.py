@@ -97,6 +97,7 @@ from dace.transformation.passes.analysis.recurrence import (
     split_recurrence,
     value_walk,
 )
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops, index_loops
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
 
@@ -394,7 +395,7 @@ class LoopToScan(ppl.Pass):
         """Replace a symbolic-stride scan ``loop`` with ``if (guard) { scan } else
         { original sequential loop }`` via :func:`specialize_loop_under_condition`.
 
-        ``sdfg`` is the SDFG OWNING ``loop`` (see :func:`collect_loops`), which is what
+        ``sdfg`` is the SDFG OWNING ``loop`` (see :func:`candidate_loops`), which is what
         gets handed to the ``_lift`` callback -- the specialization keeps both clones in
         ``parent``, so the owner is unchanged by the splice.
 
@@ -501,7 +502,7 @@ class LoopToScan(ppl.Pass):
                     split_zero_from_negative(block, region, sdfg)
                     return
 
-    def apply_pass(self, sdfg: SDFG, _pipeline_results) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Lift carried-dependence loops to ``Scan`` library nodes.
 
         :returns: The number of scans lifted, or ``None`` when none was -- in which case the
@@ -529,11 +530,11 @@ class LoopToScan(ppl.Pass):
             if not self._only:
                 return None
             candidates = {id(loop) for loop in self._only}
-            collect = lambda: [entry for entry in collect_loops(sdfg) if id(entry[0]) in candidates]
+            keep = lambda entry: id(entry.loop) in candidates and bool(entry.loop.loop_variable)
         else:
-            collect = lambda: collect_loops(sdfg)
+            keep = lambda entry: bool(entry.loop.loop_variable)
         if self.interchange_carry_with_map:
-            for loop, parent, owner in list(collect()):
+            for loop, parent, owner in [e for e in candidate_loops(sdfg, pipeline_results) if keep(e)]:
                 shape = _detect_carry_loop_with_inner_map(loop, owner)
                 if shape is None:
                     continue
@@ -545,8 +546,8 @@ class LoopToScan(ppl.Pass):
                 count += 1
 
         # ``owner`` -- NOT ``sdfg`` -- is what every matcher and rewrite below gets: a loop
-        # inside a NestedSDFG names ITS OWN SDFG's arrays. See :func:`collect_loops`.
-        for loop, parent, owner in collect():
+        # inside a NestedSDFG names ITS OWN SDFG's arrays. See :func:`candidate_loops`.
+        for loop, parent, owner in [e for e in index_loops(sdfg) if keep(e)]:
             if id(loop) in interchanged_loop_ids:
                 continue
             if loop.pinned_sequential:
@@ -735,26 +736,6 @@ def _clamped(subset: subsets.Range, shape: Sequence[Any], facts: symbolic.Facts)
         return index if inside else sympy.Max(0, sympy.Min(index, extent - 1))
 
     return subsets.Range([(clamp(b, n), clamp(b, n), s) for (b, _e, s), n in zip(subset.ndrange(), shape)])
-
-
-def collect_loops(sdfg: SDFG):
-    """``(loop, parent_graph, owner_sdfg)`` for every named loop, nested SDFGs included.
-
-    ``owner_sdfg`` is the SDFG whose ``arrays`` the loop's memlets name -- for a loop
-    inside a NestedSDFG that is the INNER SDFG, not ``sdfg``. Every matcher and rewrite
-    below resolves descriptors and allocates its scan buffers there; handing them the
-    top-level ``sdfg`` instead allocates ``_scan_out_<out>`` in the wrong descriptor
-    repository and the states emitted next to the loop then reference a name their own
-    SDFG has never heard of.
-    """
-    out: list = []
-    for sd in sdfg.all_sdfgs_recursive():
-        out.extend(
-            (region, region.parent_graph, sd)
-            for region in sd.all_control_flow_regions()
-            if isinstance(region, LoopRegion) and region.loop_variable
-        )
-    return out
 
 
 def _descend_to_content_state(loop: ControlFlowRegion):

@@ -84,7 +84,7 @@ def owned_sum(pos: dace.float64[N], apos: dace.float64[M], phi: dace.float64[N])
 
 def test_a_kernel_whose_accumulation_each_block_owns_claims_no_atomic():
     """A/A gem: the kernel said ``grid-stride reduction ... BlockReduce ... one atomic`` over ``phi[i] += acc``,
-    which the emitted code updated with neither. Since the ``j`` sum collapses into the ``i`` map (ForwardMapSumToElement),
+    which the emitted code updated with neither. Since the ``j`` sum collapses into the ``i`` map (ForwardToElement),
     one block owns each ``phi[i]``: its lanes stride ``j`` into partials that one block reduction folds, and lane 0
     adds the total. The comments claim exactly that, and no atomic."""
     device = render_gpu(owned_sum, "cpf_review2_owned", "hip").device_code

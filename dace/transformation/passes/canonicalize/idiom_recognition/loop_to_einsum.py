@@ -27,6 +27,7 @@ from dace.sdfg.utils import enclosing_loops
 from dace.symbolic import pystr_to_symbolic
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, replace_loop_with_state
 from dace.transformation.passes.canonicalize.split_statements import value_edges
 from dace.transformation.passes.canonicalize.zero_prior import zero_before_block
@@ -841,24 +842,20 @@ class LoopToEinsum(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return bool(modified & ppl.Modifies.CFG)
 
-    def apply_pass(self, sdfg: SDFG, results: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         if self.gathered:
-            return batch_gathered_products(sdfg)
-        count = self.lift_loops(sdfg)
+            return batch_gathered_products(sdfg, pipeline_results)
+        count = self.lift_loops(sdfg, pipeline_results)
         count += self._lift_maps(sdfg)
         return count or None
 
-    def lift_loops(self, sdfg: SDFG) -> int:
+    def lift_loops(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:
         """Lift nests rooted at a ``LoopRegion``: the whole loop is spliced out."""
         # Outermost first: a match lifts the whole nest, a refused loop leaves its inner loops
         # candidates (a time loop around a matvec). Snapshot upfront -- a lift removes the nest.
-        candidates: list[tuple[LoopRegion, SDFG]] = []
-        for sd in sdfg.all_sdfgs_recursive():
-            candidates.extend(
-                (region, sd)
-                for region in sd.all_control_flow_regions()
-                if isinstance(region, LoopRegion) and region.loop_variable
-            )
+        candidates: list[tuple[LoopRegion, SDFG]] = [
+            (entry.loop, entry.owner) for entry in candidate_loops(sdfg, pipeline_results) if entry.loop.loop_variable
+        ]
 
         lifted: set[LoopRegion] = set()
         for loop, root in candidates:
@@ -1223,20 +1220,20 @@ def rewrite(product: Product) -> None:
     parent.add_edge(batched_state, product.nest, dace.InterstateEdge(assignments={names["use"]: "-1"}))
 
 
-def batch_gathered_products(sdfg: SDFG) -> int | None:
+def batch_gathered_products(sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
     """Turn each guarded gathered matrix product of a loop nest into one ``BatchedMatMul`` over the guarded pairs."""
     rewritten = 0
-    for sd in list(sdfg.all_sdfgs_recursive()):
-        # Outermost first: a rewritten nest is not revisited, its copies are new blocks
-        for region in list(sd.all_control_flow_regions()):
-            if not isinstance(region, LoopRegion) or not region.loop_variable:
-                continue
-            if isinstance(region.parent_graph, LoopRegion):
-                continue
-            product = match(region)
-            if product is not None:
-                rewrite(product)
-                rewritten += 1
+    # Outermost first: a rewritten nest is not revisited, its copies are new blocks
+    for entry in candidate_loops(sdfg, pipeline_results):
+        region = entry.loop
+        if not isinstance(region, LoopRegion) or not region.loop_variable:
+            continue
+        if isinstance(entry.parent, LoopRegion):
+            continue
+        product = match(region)
+        if product is not None:
+            rewrite(product)
+            rewritten += 1
     return rewritten or None
 
 

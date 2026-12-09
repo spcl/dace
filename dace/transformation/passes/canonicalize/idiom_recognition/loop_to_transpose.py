@@ -18,6 +18,7 @@ from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolReso
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import sole_access
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest
 from dace.transformation.passes.canonicalize.split_statements import value_edges
 from dace.transformation.transformation import explicit_cf_compatible
@@ -190,13 +191,12 @@ class LoopToTranspose(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    def apply_pass(self, sdfg: dace.SDFG, _: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
         count = 0
-        for sd in sdfg.all_sdfgs_recursive():
-            for cfg in list(sd.all_control_flow_regions()):
-                for outer in list(cfg.nodes()):
-                    if isinstance(outer, LoopRegion) and self._try_lift(cfg, outer, sd):
-                        count += 1
+        for entry in candidate_loops(sdfg, pipeline_results):
+            # A lift of an enclosing nest removed this loop with it
+            if entry.loop in entry.parent.nodes() and self._try_lift(entry.parent, entry.loop, entry.owner):
+                count += 1
         return count or None
 
     def _try_lift(self, cfg: ControlFlowRegion, outer: LoopRegion, sdfg: dace.SDFG) -> bool:

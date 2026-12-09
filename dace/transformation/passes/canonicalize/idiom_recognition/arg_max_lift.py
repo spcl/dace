@@ -42,6 +42,7 @@ from dace.transformation.passes.analysis.recurrence import (
     extreme_wcr,
     guarded_update,
 )
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.induction_variable_substitution import staged_iedge_rhs
 
 #: ``(start, end, conditional block, guard, true branch)`` of an ascending, break-free guarded loop.
@@ -353,55 +354,55 @@ class ArgMaxLift(ppl.Pass):
     def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
         return []
 
-    def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         rewritten = 0
         only = None if self._only is None else {id(loop) for loop in self._only}
         if only is not None and not only:
             return None
-        for sd in sdfg.all_sdfgs_recursive():
-            replaced: set[int] = set()  # every region under a loop a rewrite removed
-            for region in list(sd.all_control_flow_regions()):
-                if not (isinstance(region, LoopRegion) and region.loop_variable):
-                    continue
-                if only is not None and id(region) not in only:
-                    continue
-                # Stale-snapshot guard: a previous rewrite may have removed this
-                # LoopRegion from its parent, or the loop around it.
-                if region.parent_graph is None or region not in region.parent_graph.nodes() or id(region) in replaced:
-                    continue
-                # Both matchers gate on this skeleton, whose break check walks the whole body.
-                skeleton = self.guarded_loop_skeleton(region)
-                m = self._match(region, sd, skeleton) if skeleton is not None else None
-                if m is not None:
-                    self._rewrite(m, sd)
-                    rewritten += 1
-                    continue
-                # Contiguous nested argmax of any depth (TSVC s3110 / s13110 in 2-D).
-                m2 = self._match_2d(region, sd)
-                if m2 is not None:
-                    self._rewrite_2d(m2, sd)
-                    replaced.update(id(r) for r in region.all_control_flow_regions())
-                    rewritten += 1
-                    continue
-                # Predicate-index, no value carrier (TSVC s331).
-                mp = self.match_predicate_index(region, sd, skeleton) if skeleton is not None else None
-                if mp is not None:
-                    self.rewrite_predicate_index(mp, sd)
-                    rewritten += 1
-                    continue
-                # A max / min / any / all fold into one element, nested to any depth.
-                mr = self.match_partial_reduction(region, sd)
-                if mr is not None:
-                    self.rewrite_partial_reduction(mr, sd)
-                    replaced.update(id(r) for r in region.all_control_flow_regions())
-                    rewritten += 1
-                    continue
-                # A masked argmin / argmax into array elements, under an independent column loop or not (CloudSC).
-                ma = self.match_masked_arg(region, sd)
-                if ma is not None:
-                    replaced.update(id(r) for r in region.all_control_flow_regions())
-                    self.rewrite_masked_arg(ma, sd)
-                    rewritten += 1
+        replaced: set[int] = set()  # every region under a loop a rewrite removed
+        for entry in candidate_loops(sdfg, pipeline_results):
+            sd, region = entry.owner, entry.loop
+            if not region.loop_variable:
+                continue
+            if only is not None and id(region) not in only:
+                continue
+            # Stale-snapshot guard: a previous rewrite may have removed this
+            # LoopRegion from its parent, or the loop around it.
+            if region.parent_graph is None or region not in region.parent_graph.nodes() or id(region) in replaced:
+                continue
+            # Both matchers gate on this skeleton, whose break check walks the whole body.
+            skeleton = self.guarded_loop_skeleton(region)
+            m = self._match(region, sd, skeleton) if skeleton is not None else None
+            if m is not None:
+                self._rewrite(m, sd)
+                rewritten += 1
+                continue
+            # Contiguous nested argmax of any depth (TSVC s3110 / s13110 in 2-D).
+            m2 = self._match_2d(region, sd)
+            if m2 is not None:
+                self._rewrite_2d(m2, sd)
+                replaced.update(id(r) for r in region.all_control_flow_regions())
+                rewritten += 1
+                continue
+            # Predicate-index, no value carrier (TSVC s331).
+            mp = self.match_predicate_index(region, sd, skeleton) if skeleton is not None else None
+            if mp is not None:
+                self.rewrite_predicate_index(mp, sd)
+                rewritten += 1
+                continue
+            # A max / min / any / all fold into one element, nested to any depth.
+            mr = self.match_partial_reduction(region, sd)
+            if mr is not None:
+                self.rewrite_partial_reduction(mr, sd)
+                replaced.update(id(r) for r in region.all_control_flow_regions())
+                rewritten += 1
+                continue
+            # A masked argmin / argmax into array elements, under an independent column loop or not (CloudSC).
+            ma = self.match_masked_arg(region, sd)
+            if ma is not None:
+                replaced.update(id(r) for r in region.all_control_flow_regions())
+                self.rewrite_masked_arg(ma, sd)
+                rewritten += 1
         return rewritten or None
 
     def guarded_loop_skeleton(self, loop: LoopRegion) -> LoopSkeleton | None:

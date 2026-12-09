@@ -1,12 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``ForwardScalarAccumulator``: a loop staging its sum in a scalar accumulates into the output element instead."""
+"""``ForwardToElement``: a loop staging its sum in a scalar accumulates into the output element instead."""
 
 import numpy as np
 
 import dace
 from dace.libraries.blas.nodes.einsum import Einsum
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.forward_scalar_accumulator import ForwardScalarAccumulator
+from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 M, N, K = (dace.symbol(s, dace.int64, positive=True) for s in "MNK")
@@ -122,7 +122,7 @@ def test_a_staged_overlap_at_an_offset_lifts_to_one_einsum():
 def test_the_staged_scalar_becomes_the_output_element():
     """The pass alone: the scalar is gone, the loop accumulates into ``C[i, j]``, and the values stay."""
     sdfg = staged_product.to_sdfg(simplify=True)
-    assert ForwardScalarAccumulator().apply_pass(sdfg, {}) == 1
+    assert ForwardToElement().apply_pass(sdfg, {}) == 1
     assert "acc" not in sdfg.arrays
     a, b = operands(3, 4, 7, np.float64)
     c = np.full((3, 4), 5.0)
@@ -133,7 +133,7 @@ def test_the_staged_scalar_becomes_the_output_element():
 def test_an_output_the_loop_reads_keeps_its_staged_sum():
     """The loop reads ``C[i]``: accumulating into it would feed partial sums back, so nothing is forwarded."""
     sdfg = staged_sum_read_by_the_loop.to_sdfg(simplify=True)
-    assert ForwardScalarAccumulator().apply_pass(sdfg, {}) is None
+    assert ForwardToElement().apply_pass(sdfg, {}) is None
     a, other = operands(3, 1, 5, np.float64)
     c = np.arange(1.0, 4.0)
     want = (a * c[:, None]).sum(axis=1)
@@ -144,7 +144,7 @@ def test_an_output_the_loop_reads_keeps_its_staged_sum():
 def test_a_staged_sum_read_after_the_copy_stays_staged():
     """``acc`` is read again after ``C[i] = acc``: the scalar keeps its own value, so nothing is forwarded."""
     sdfg = staged_sum_kept_after.to_sdfg(simplify=True)
-    assert ForwardScalarAccumulator().apply_pass(sdfg, {}) is None
+    assert ForwardToElement().apply_pass(sdfg, {}) is None
     assert any(isinstance(n, nodes.AccessNode) and n.data == "acc" for n, owner in sdfg.all_nodes_recursive())
 
 
@@ -152,7 +152,7 @@ def test_a_plain_row_sum_keeps_its_register_scalar():
     """A sum of one array's values is no contraction: forwarding it would make the row's output element the
     accumulator, a memory update per term and a zero-fill the reduction does not absorb (two parallel regions)."""
     sdfg = staged_row_sum.to_sdfg(simplify=True)
-    assert ForwardScalarAccumulator().apply_pass(sdfg, {}) is None
+    assert ForwardToElement().apply_pass(sdfg, {}) is None
     assert "acc" in sdfg.arrays
 
 
@@ -162,7 +162,7 @@ def test_a_staged_product_inside_a_nested_sdfg_forwards():
     outer = calls_staged_product.to_sdfg(simplify=False)
     inner = next(n.sdfg for n, parent in outer.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
     inner.simplify()
-    assert ForwardScalarAccumulator().apply_pass(outer, {}) == 1
+    assert ForwardToElement().apply_pass(outer, {}) == 1
     assert not any(name.startswith("acc") for name in inner.arrays)
     a, b = operands(5, 4, 3, np.float64)
     c = np.zeros((5, 4))

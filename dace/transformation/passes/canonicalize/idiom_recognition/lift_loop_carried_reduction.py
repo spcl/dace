@@ -16,6 +16,7 @@ from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.loop_to_reduce import map_tasklet_augassign_candidates, only_read_modify_written
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -87,17 +88,16 @@ class LiftLoopCarriedReduction(ppl.Pass):
         only = None if self._only is None else {id(loop) for loop in self._only}
         if only is not None and not only:
             return None
-        for sd in sdfg.all_sdfgs_recursive():
-            for loop in [n for n in sd.all_control_flow_regions() if isinstance(n, LoopRegion)]:
-                if loop.pinned_sequential or not loop.loop_variable or (only is not None and id(loop) not in only):
-                    continue
-                if not bounds_are_concrete(loop):
-                    continue
-                # A rewrite may fission its state, so the updates are found afresh after each
-                while (update := carried_update(loop)) is not None:
-                    state, xform = update
-                    xform.apply(state, state.sdfg)
-                    lifted += 1
+        for loop in [entry.loop for entry in candidate_loops(sdfg, pipeline_results)]:
+            if loop.pinned_sequential or not loop.loop_variable or (only is not None and id(loop) not in only):
+                continue
+            if not bounds_are_concrete(loop):
+                continue
+            # A rewrite may fission its state, so the updates are found afresh after each
+            while (update := carried_update(loop)) is not None:
+                state, xform = update
+                xform.apply(state, state.sdfg)
+                lifted += 1
         return lifted or None
 
 

@@ -14,11 +14,14 @@ The canonicalization pipeline wires it in ahead of every lift stage. A direct ca
 builds an SDFG straight from the Python frontend and wants the lifts must run it first.
 """
 
+from typing import Any
+
 from dace import SDFG
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import collect_loops, fuse_body_states
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import index_loops
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import fuse_body_states
 from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
 from dace.transformation.passes.canonicalize.revert_nonreduction_wcr import RevertNonReductionWCR
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
@@ -39,7 +42,7 @@ class LiftPreprocess(ppl.Pass):
     def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
         return []
 
-    def apply_pass(self, sdfg: SDFG, _) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Normalize every loop body in ``sdfg`` (and nested SDFGs).
 
         :returns: The number of normalization rewrites, or ``None`` if the SDFG was
@@ -69,6 +72,6 @@ class LiftPreprocess(ppl.Pass):
 
         # Fold adjacent content states inside a loop body: whole-SDFG ``StateFusion`` does not
         # reach into LoopRegion bodies via ``MatchPatterns``, and the matchers want one.
-        for loop, parent, owner in collect_loops(sdfg):
+        for loop, parent, owner in [e for e in index_loops(sdfg) if e.loop.loop_variable]:
             count += fuse_body_states(loop)
         return count or None

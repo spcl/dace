@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``ForwardScalarToElement``: a reduction staged in a scalar and copied to one element reduces into that element."""
+"""``ForwardToElement``: a reduction staged in a scalar and copied to one element reduces into that element."""
 
 import numpy as np
 

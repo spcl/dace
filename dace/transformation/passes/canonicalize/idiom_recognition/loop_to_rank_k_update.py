@@ -11,6 +11,7 @@ from dace.libraries.blas.nodes.syr2k import Syr2k
 from dace.libraries.blas.nodes.syrk import Syrk
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import outer_loop_candidates
 from dace.transformation.passes.canonicalize.loop_iteration_value import (
     AxisKind,
     Refused,
@@ -21,7 +22,6 @@ from dace.transformation.passes.canonicalize.loop_iteration_value import (
     leaf,
     leaves,
     loop_range,
-    outer_loop_candidates,
     own_indices,
     plain,
     read_array,
@@ -194,7 +194,7 @@ class LoopToRankKUpdate(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         count = 0
-        for parent, loop in outer_loop_candidates(sdfg):
+        for parent, loop in outer_loop_candidates(sdfg, pipeline_results):
             if loop not in parent.nodes():
                 continue  # inside a nest an earlier lift spliced out
             match = match_rank_k(parent.sdfg, loop)

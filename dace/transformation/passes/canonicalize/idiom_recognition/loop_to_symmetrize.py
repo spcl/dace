@@ -80,6 +80,7 @@ from dace.subsets import Subset
 from dace.symbolic_facts import DataFactKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import match_copy_chain
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, unit_stride
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
@@ -133,16 +134,14 @@ class LoopToSymmetrize(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    def apply_pass(self, sdfg: dace.SDFG, _: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Lift every matching symmetrization nest in ``sdfg`` and its nested SDFGs (``pairs``: fold pair sums)."""
         if self.pairs:
-            return fold_pair_sums(sdfg)
+            return fold_pair_sums(sdfg, pipeline_results)
         count = 0
-        for sd in sdfg.all_sdfgs_recursive():
-            for cfg in list(sd.all_control_flow_regions()):
-                for outer in list(cfg.nodes()):
-                    if isinstance(outer, LoopRegion) and self._try_lift(cfg, outer, sd):
-                        count += 1
+        for entry in candidate_loops(sdfg, pipeline_results):
+            if isinstance(entry.loop, LoopRegion) and self._try_lift(entry.parent, entry.loop, entry.owner):
+                count += 1
         return count or None
 
     def _try_lift(self, cfg: ControlFlowRegion, outer: LoopRegion, sdfg: dace.SDFG) -> bool:
@@ -1089,7 +1088,7 @@ def outermost_loop(block: ControlFlowBlock) -> LoopRegion:
     return found
 
 
-def fold_pair_sums(sdfg: SDFG) -> int | None:
+def fold_pair_sums(sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
     """Fold pair sums read through symmetric tables onto ``j >= i`` (module docstring).
 
     :returns: How many pair nests were folded, or ``None``.
@@ -1097,9 +1096,9 @@ def fold_pair_sums(sdfg: SDFG) -> int | None:
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
     found = [
         fold
-        for region in list(sdfg.all_control_flow_regions(recursive=True))
-        if isinstance(region, LoopRegion)
-        for fold in [match(region)]
+        for entry in candidate_loops(sdfg, pipeline_results)
+        if isinstance(entry.loop, LoopRegion)
+        for fold in [match(entry.loop)]
         if fold is not None
     ]
     folded = 0

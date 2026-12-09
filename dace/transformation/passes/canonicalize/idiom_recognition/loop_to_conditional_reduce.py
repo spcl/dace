@@ -24,6 +24,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.recurrence import carried_fold, tasklet_symbolic_output
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.split_statements import value_edges
 
 #: Reduction operator string -> WCR lambda, to take the identity from :func:`~dace.dtypes.reduction_identity`.
@@ -113,32 +114,32 @@ class LoopToConditionalReduce(ppl.Pass):
     def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
         return []
 
-    def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         rewritten = 0
         only = None if self._only is None else {id(loop) for loop in self._only}
         if only is not None and not only:
             return None
-        for sd in sdfg.all_sdfgs_recursive():
-            for region in list(sd.all_control_flow_regions()):
-                if not (isinstance(region, LoopRegion) and region.loop_variable):
-                    continue
-                if only is not None and id(region) not in only:
-                    continue
-                # Stale-snapshot guard.
-                if region.parent_graph is None or region not in region.parent_graph.nodes():
-                    continue
-                m = self._match(region, sd)
-                if m is None or not self.hoist_is_trap_free(region, m.true_state, sd):
-                    continue
-                # The rewrite strips the body's interstate assignments, so the hoisted state must not read one
-                assigned = {name for edge in region.all_interstate_edges() for name in edge.data.assignments}
-                if assigned & m.true_state.free_symbols or self.read_elsewhere(sd, assigned, m.cond_block):
-                    continue
-                # An assignment past the block reaches the next iteration's guard, which the rewrite cannot carry
-                if any(edge.data.assignments for edge in region.dfs_edges(m.cond_block)):
-                    continue
-                if self._rewrite(m, sd):
-                    rewritten += 1
+        for entry in candidate_loops(sdfg, pipeline_results):
+            sd, region = entry.owner, entry.loop
+            if not region.loop_variable:
+                continue
+            if only is not None and id(region) not in only:
+                continue
+            # Stale-snapshot guard.
+            if region.parent_graph is None or region not in region.parent_graph.nodes():
+                continue
+            m = self._match(region, sd)
+            if m is None or not self.hoist_is_trap_free(region, m.true_state, sd):
+                continue
+            # The rewrite strips the body's interstate assignments, so the hoisted state must not read one
+            assigned = {name for edge in region.all_interstate_edges() for name in edge.data.assignments}
+            if assigned & m.true_state.free_symbols or self.read_elsewhere(sd, assigned, m.cond_block):
+                continue
+            # An assignment past the block reaches the next iteration's guard, which the rewrite cannot carry
+            if any(edge.data.assignments for edge in region.dfs_edges(m.cond_block)):
+                continue
+            if self._rewrite(m, sd):
+                rewritten += 1
         return rewritten or None
 
     # match

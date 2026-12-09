@@ -886,14 +886,3 @@ def inner_level(block: ControlFlowBlock) -> bool:
     if isinstance(block, SDFGState):
         return any(isinstance(n, nodes.MapEntry) for n in block.nodes())
     return isinstance(block, LoopRegion)
-
-
-def outer_loop_candidates(sdfg: SDFG) -> list[tuple[ControlFlowRegion, LoopRegion]]:
-    """Every ``(parent, loop)`` whose ``loop`` directly contains another loop or a map: the outer loop of a nest,
-    nested SDFGs included. A map counts once a copy loop it read through is forwarded away (``ForwardCopyMaps``)."""
-    return [
-        (region, block)
-        for region in sdfg.all_control_flow_regions(recursive=True)
-        for block in region.nodes()
-        if isinstance(block, LoopRegion) and any(inner_level(b) for b in block.nodes())
-    ]

@@ -20,7 +20,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.canonicalize.forward_map_sum_to_element import assigned_value
+from dace.transformation.passes.canonicalize.forward_to_element import assigned_value
 from dace.transformation.transformation import explicit_cf_compatible
 
 #: The tasklet spelling of each operator a combine may use.

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``ForwardCopyMaps``: a transposed column copy (nbody's ``x.T``) read element by element is read from the column; a
+"""``ForwardCopies``: a transposed column copy (nbody's ``x.T``) read element by element is read from the column; a
 reader that also writes the column keeps the copy. A clamped halo gather (hotspot's ``padded``) is read from its source
 at the clamped index, in its own state and in later ones."""
 
@@ -10,7 +10,7 @@ import pytest
 
 import dace
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.forward_copy_maps import ForwardCopyMaps
+from dace.transformation.passes.canonicalize.forward_copies import ForwardCopies
 
 N = dace.symbol("N")
 
@@ -69,7 +69,7 @@ def run(sdfg: dace.SDFG, pos: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_a_transposed_column_copy_is_read_from_the_column():
     sdfg = column_copy_sdfg("column_copy")
-    assert ForwardCopyMaps().apply_pass(sdfg, {}) == 1
+    assert ForwardCopies().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert "t" not in sdfg.arrays
     state = sdfg.start_block
@@ -85,7 +85,7 @@ def test_a_reader_that_writes_the_column_keeps_the_copy():
     sdfg = column_copy_sdfg("column_copy_rewritten", reader_writes_source=True)
     reference = copy.deepcopy(sdfg)
     reference.name = "column_copy_rewritten_reference"
-    assert ForwardCopyMaps().apply_pass(sdfg, {}) is None
+    assert ForwardCopies().apply_pass(sdfg, {}) is None
     assert "t" in sdfg.arrays
     pos = np.random.default_rng(4).random((5, 3))
     new_pos, out = run(sdfg, pos)
@@ -162,7 +162,7 @@ def run_halo(sdfg: dace.SDFG, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 # Reproducer: hotspot's clamped halo gather kept a padded (N+2)^2 copy and a second map per stencil
 def test_a_clamped_halo_gather_is_read_from_its_source_in_every_state():
     sdfg = halo_sdfg("halo_gather")
-    assert ForwardCopyMaps().apply_pass(sdfg, {}) == 1
+    assert ForwardCopies().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert "padded" not in sdfg.arrays
     assert not any(isinstance(n, nodes.MapEntry) and n.map.label in ("rows", "cols") for n in sdfg.start_block.nodes())
@@ -177,7 +177,7 @@ def test_a_clamped_halo_gather_is_read_from_its_source_in_every_state():
 
 def test_a_halo_gather_through_an_identity_tasklet_is_forwarded():
     sdfg = halo_sdfg("halo_gather_tasklet", body="o = v")
-    assert ForwardCopyMaps().apply_pass(sdfg, {}) == 1
+    assert ForwardCopies().apply_pass(sdfg, {}) == 1
     assert "padded" not in sdfg.arrays
     t = np.random.default_rng(6).random((5, 5))
     assert all(np.allclose(a, b) for a, b in zip(run_halo(sdfg, t), halo_reference(t)))
@@ -195,7 +195,7 @@ def test_a_halo_gather_the_readers_cannot_recompute_is_kept(body: str, in_place:
     sdfg = halo_sdfg(f"halo_kept_{len(body)}_{in_place}", body=body, in_place=in_place)
     reference = copy.deepcopy(sdfg)
     reference.name += "_reference"
-    assert ForwardCopyMaps().apply_pass(sdfg, {}) is None
+    assert ForwardCopies().apply_pass(sdfg, {}) is None
     assert "padded" in sdfg.arrays
     t = np.random.default_rng(7).random((5, 5))
     assert all(np.allclose(a, b) for a, b in zip(run_halo(sdfg, t), run_halo(reference, t)))
@@ -206,7 +206,7 @@ def test_a_halo_gather_written_with_wcr_is_kept():
     for edge in sdfg.start_block.edges():
         if edge.data.data == "padded" and isinstance(edge.src, nodes.Tasklet):
             edge.data.wcr = "lambda a, b: a + b"
-    assert ForwardCopyMaps().apply_pass(sdfg, {}) is None
+    assert ForwardCopies().apply_pass(sdfg, {}) is None
     assert "padded" in sdfg.arrays
 
 
@@ -242,7 +242,7 @@ def test_a_seed_copy_folded_into_by_a_wcr_state_is_kept():
         input_nodes={"peak": peak},
     )
     sdfg.validate()
-    ForwardCopyMaps().apply_pass(sdfg, {})
+    ForwardCopies().apply_pass(sdfg, {})
     src, rows = np.arange(6.0), np.full(6, 2.5)
     out = np.zeros(6)
     sdfg(src=src, rows=rows, out=out, N=6)

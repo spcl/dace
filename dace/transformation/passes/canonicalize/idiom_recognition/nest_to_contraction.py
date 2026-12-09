@@ -18,6 +18,7 @@ from dace.sdfg.utils import data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import CONTRACTION_TYPES
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops, index_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import is_sum_tasklet
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import is_copy_tasklet
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, replace_loop_with_state
@@ -642,14 +643,17 @@ class NestToContraction(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         kinds = CONTRACTION_TYPES
         count = 0
+        indexed = candidate_loops(sdfg, pipeline_results)
         for sd in sdfg.all_sdfgs_recursive():
             if not any(isinstance(n, kinds) for state in sd.states() for n in state.nodes()):
                 continue
-            count += self.lift_loops(sd) + self.lift_maps(sd)
+            lifted = self.lift_loops(sd, [entry.loop for entry in indexed if entry.owner is sd]) + self.lift_maps(sd)
+            if lifted:
+                count += lifted
+                indexed = index_loops(sdfg)
         return count or None
 
-    def lift_loops(self, sdfg: SDFG) -> int:
-        candidates = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
+    def lift_loops(self, sdfg: SDFG, candidates: list[LoopRegion]) -> int:
         gone: dict[LoopRegion, None] = {}
         counts = state_counts_of(sdfg)
         count = 0

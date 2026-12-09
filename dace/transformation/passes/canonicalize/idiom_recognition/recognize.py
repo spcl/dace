@@ -12,11 +12,13 @@ from typing import Any
 
 from dace import SDFG
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.analysis import canon_stats
 from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
 from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import IdiomCandidates
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_loop_carried_reduction import (
     LiftLoopCarriedReduction,
 )
@@ -103,5 +105,22 @@ class IdiomRecognition(ppl.Pass):
         return []
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        lifted = sum(unit.apply_pass(sdfg, {}) is not None for unit in self.units)
+        # The stage statistics name the recognizer that lifted a loop, as if each ran as its own stage
+        recorder = canon_stats.of(sdfg)
+        label = recorder.stage[0] if recorder is not None else ""
+        analysis = IdiomCandidates()
+        results = {IdiomCandidates.__name__: analysis.apply_pass(sdfg, {})}
+        lifted = 0
+        for unit in self.units:
+            if recorder is not None:
+                recorder.stage_start(label, unit)
+            changed = unit.apply_pass(sdfg, results) is not None
+            if recorder is not None:
+                recorder.stage_done(sdfg)
+            if changed:
+                lifted += 1
+                results = {IdiomCandidates.__name__: analysis.apply_pass(sdfg, {})}
+        if recorder is not None:
+            # The caller's own stage_done then finds nothing left to attribute
+            recorder.stage_start(label, self)
         return lifted or None

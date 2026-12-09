@@ -24,6 +24,7 @@ from dace import data as dt
 from dace.libraries.linalg.nodes.triangular_solve import TriangularSolve
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.loop_iteration_value import (
     AxisKind,
     Refused,
@@ -146,15 +147,10 @@ class LoopToTriangularSolve(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return bool(modified & ppl.Modifies.CFG)
 
-    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         count = 0
-        loops = [
-            (region, block)
-            for region in sdfg.all_control_flow_regions(recursive=True)
-            for block in region.nodes()
-            if isinstance(block, LoopRegion)
-        ]
-        for parent, loop in loops:
+        for entry in candidate_loops(sdfg, pipeline_results):
+            parent, loop = entry.parent, entry.loop
             if loop not in parent.nodes():
                 continue  # inside a loop an earlier lift spliced out
             found = match_triangular_solve(parent.sdfg, loop)

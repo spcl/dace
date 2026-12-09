@@ -32,6 +32,7 @@ from dace.transformation import transformation as xf
 from dace.transformation.interstate.loop_to_map import LoopLift, Refusal
 from dace.transformation.passes.analysis import loop_analysis, scopes
 from dace.transformation.passes.canonicalize.carried_accumulation import all_convertible, convert_updates
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
 from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
 
@@ -95,21 +96,21 @@ class LoopToStreamCompaction(ppl.Pass):
     def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
         return []
 
-    def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         lifted = 0
         # ONE resolver for the whole run; each lift invalidates the SDFG it rewrote.
         resolver = scopes.ScopedSymbolResolver()
-        for sd in list(sdfg.all_sdfgs_recursive()):
-            for region in list(sd.all_control_flow_regions()):
-                if not (isinstance(region, LoopRegion) and region.loop_variable):
-                    continue
-                if not self.is_attached(region, sd):
-                    continue
-                m = self.match_loop(region, sd)
-                if m is None:
-                    continue
-                self.rewrite(m, resolver, self.count_width(m))
-                lifted += 1
+        for entry in candidate_loops(sdfg, pipeline_results):
+            sd, region = entry.owner, entry.loop
+            if not region.loop_variable:
+                continue
+            if not self.is_attached(region, sd):
+                continue
+            m = self.match_loop(region, sd)
+            if m is None:
+                continue
+            self.rewrite(m, resolver, self.count_width(m))
+            lifted += 1
         return lifted or None
 
     # match

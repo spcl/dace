@@ -1,5 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Accumulate into the output element instead of a scalar copied to it after the loop.
+"""Forward a scalar staged on its way into one array element into that element: the element holds the value from the
+first write on, so the lifts and fusion see one spelling of an update. Three cases, one pass:
+
+1. **Loop accumulator.** Accumulate into the output element instead of a scalar copied to it after the loop.
 
 ``acc = c; for l: acc = acc + A(l) * B(l); C[idx] = acc`` becomes ``C[idx] = c; for l: C[idx] = C[idx] + A(l) * B(l)``.
 Both spellings of a dot or matrix product then reach the lifts in one form: ``LoopToEinsum`` matches an update of the
@@ -17,6 +20,30 @@ staged update stays behind.
 The rewrite keeps every value: ``acc`` is a transient scalar that only the three blocks touch, the loop never
 accesses ``C``, ``idx`` reads nothing the loop assigns, and ``acc`` and ``C`` share a dtype, so the loop leaves the
 same value in ``C[idx]`` (``c`` when it runs no trip).
+
+2. **Staged copy.** A transient scalar that one state computes and then copies whole into one array element is that element.
+
+``m = 0; map: m max= f(j); X[s] = m`` becomes ``X[s] = 0; map: X[s] max= f(j)``, and ``m = Reduce(A); X[s] = m``
+becomes ``X[s] = Reduce(A)``: the reduction writes its destination, with no scalar between (ICON velocity's
+per-block CFL maximum ``vcflmax(jb) = maxvcfl``).
+
+``RedundantArray`` cannot fold the copy: the scalar has a second access node (its seed), and a ``Scalar`` is not an
+``Array``. The rewrite keeps every value: only this state touches the scalar, every write of it reaches the copy,
+and the state touches the target container only through the copy's destination, so nothing observes ``X[s]``
+between the first write of the scalar and the copy.
+
+3. **Map sum.** Sum a map's reduction into the element its staged scalar is added to.
+
+``acc = 0; for j in map: acc += f(j); X[s] = X[s] + acc`` becomes ``for j in map: X[s] += f(j)`` (a ``+`` WCR on
+``X[s]``). Inside an outer map over ``i`` (``s`` naming ``X[i]``) the outer body is then the inner map alone and
+``MapCollapse`` makes one map over ``(i, j)`` with a reduction axis ``j``: QE's newdxx sums ``ig`` per ``ih``. CPU
+specialization still runs the reduction in a register (the owner axis on the threads), GPU gives each block one
+``i`` and splits ``j`` over its threads.
+
+Only the in-place update is forwarded: the zero seed and ``X[s] + acc`` add the sum to the value ``X[s]`` holds, so
+``X[s]`` needs no fill. The rewrite keeps every value: ``acc`` is a transient scalar only these nodes touch, the seed
+is the identity of ``+``, and no node in the outer scope but the update touches ``X``, so nothing observes
+``X[s]`` between the terms.
 """
 
 import ast
@@ -24,11 +51,17 @@ import copy
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
-from dace import SDFG, InterstateEdge, Memlet, data, dtypes, subsets, symbolic
+from dace import SDFG, InterstateEdge, data, dtypes, subsets, symbolic
+from dace.frontend.operations import detect_reduction_type
+from dace.libraries.standard.nodes.reduce import Reduce
+from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.tasklet_utils import tasklet_assignment
+from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import tasklet_expr
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import is_copy_tasklet
@@ -293,24 +326,15 @@ def accumulates_a_product(sdfg: SDFG, states: list[SDFGState], scalar: str) -> b
     return False
 
 
-@explicit_cf_compatible
-class ForwardScalarAccumulator(ppl.Pass):
-    """Forward every loop's staged scalar accumulator into the element it is copied to (module docstring)."""
+class LoopAccumulator:
+    """Case 1: forward every loop's staged scalar accumulator into the element it is copied to."""
 
-    CATEGORY: str = "Canonicalization"
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Descriptors | ppl.Modifies.Memlets
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+    def run(self, sdfg: SDFG) -> int:
         forwarded = 0
         # The recursive walk enters nested SDFGs: each loop reads the descriptors of its own SDFG.
         for loop in [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]:
             forwarded += self.forward(loop.sdfg, loop)
-        return forwarded or None
+        return forwarded
 
     def forward(self, sdfg: SDFG, loop: LoopRegion) -> int:
         region = loop.parent_graph
@@ -407,4 +431,305 @@ class ForwardScalarAccumulator(ppl.Pass):
         return 1
 
 
-__all__ = ["ForwardScalarAccumulator"]
+def element_copy(
+    sdfg: SDFG, state: SDFGState, scalar: list[nodes.AccessNode]
+) -> tuple[MultiConnectorEdge[Memlet], nodes.AccessNode, subsets.Range] | None:
+    """The one copy of the scalar into an element of another container, directly or out of its scope, the copy's
+    destination, and that element; else None."""
+    reads = [e for n in scalar for e in state.out_edges(n) if not e.data.is_empty()]
+    if len(reads) != 1 or reads[0].data.wcr is not None:
+        return None
+    edge = reads[0]
+    target = state.memlet_path(edge)[-1].dst
+    if not isinstance(edge.dst, (nodes.AccessNode, nodes.ExitNode)) or not isinstance(target, nodes.AccessNode):
+        return None
+    desc = sdfg.arrays[target.data]
+    if isinstance(desc, data.View) or target.data == edge.src.data:
+        return None
+    element = edge.data.get_dst_subset(edge, state)
+    if element is None or element.num_elements() != 1 or desc.dtype != sdfg.arrays[edge.src.data].dtype:
+        return None
+    return edge, target, element
+
+
+def forward_staged_copy(sdfg: SDFG, state: SDFGState, name: str) -> bool:
+    """Make the element the scalar ``name`` is copied to hold its value from the first write on; whether it did."""
+    scalar = [n for n in state.data_nodes() if n.data == name]
+    found = element_copy(sdfg, state, scalar)
+    if found is None:
+        return False
+    edge, target, element = found
+    last = edge.src
+    scope = state.scope_dict()
+    if any(scope[n] is not scope[last] for n in scalar):
+        return False
+    # The scalar is a register. Only a body that kernel fission splits (a second map beside the reduction, VT's clip
+    # beside its CFL maximum) would leave the copy a one-thread kernel; a lone reduction stays one kernel that reduces
+    # in a register (SpMV's row sum ``s``, one thread block per row)
+    if sum(isinstance(n, nodes.MapEntry) and scope[n] is None for n in state.nodes()) < 2:
+        return False
+    # A reduction staged in the scalar: a constant seed, WCR edges out of maps, or a Reduce. Another writer (a nested
+    # SDFG's connector, CloudSC's zcorqsice) keeps its scalar descriptor inside, which an element would not match
+    for node in scalar:
+        for write in state.in_edges(node):
+            seed = isinstance(write.src, nodes.Tasklet) and all(e.data.is_empty() for e in state.in_edges(write.src))
+            folded = isinstance(write.src, nodes.MapExit) and write.data.wcr is not None
+            if not (write.data.is_empty() or seed or folded or isinstance(write.src, Reduce)):
+                return False
+    # The target's only access is the copy's destination, which nothing but the copy writes
+    if state.in_degree(target) != 1 or any(n.data == target.data and n is not target for n in state.data_nodes()):
+        return False
+    # Every write of the scalar happens before the copy reads it
+    if any(n is not last and state.in_degree(n) > 0 and last not in state.bfs_nodes(n) for n in scalar):
+        return False
+
+    for node in scalar:
+        for adjacent in state.all_edges(node):
+            if adjacent.data.is_empty() or adjacent is edge:
+                continue
+            if adjacent.data.data != name:  # a copy from or to another container: its side of the scalar
+                adjacent.data.other_subset = copy.deepcopy(element)
+                continue
+            for tree in state.memlet_tree(adjacent).root().traverse_children(include_self=True):
+                if tree.edge.data.data == name:
+                    tree.edge.data.data = target.data
+                    tree.edge.data.subset = copy.deepcopy(element)
+        node.data = target.data
+    if edge.dst is target:
+        state.remove_edge(edge)
+        for out in state.out_edges(target):
+            state.add_edge(last, out.src_conn, out.dst, out.dst_conn, out.data)
+        state.remove_node(target)
+    else:  # the element leaves the scope as itself
+        edge.data = Memlet(data=target.data, subset=copy.deepcopy(element))
+    sdfg.remove_data(name, validate=False)
+    return True
+
+
+def forward_staged_copies(sdfg: SDFG) -> int:
+    """Case 2: forward every transient scalar a state copies into one element into that element."""
+    forwarded = 0
+    for sd in sdfg.all_sdfgs_recursive():
+        accessed: dict[str, list[SDFGState]] = {}
+        for state in sd.states():
+            for node in state.data_nodes():
+                states = accessed.setdefault(node.data, [])
+                if not states or states[-1] is not state:
+                    states.append(state)
+        symbols: OrderedSet[str] = OrderedSet()
+        for edge in sd.all_interstate_edges(recursive=True):
+            symbols |= edge.data.free_symbols
+        for block in sd.all_control_flow_blocks(recursive=True):
+            if isinstance(block, (ConditionalBlock, LoopRegion)):
+                symbols |= {m.data for m in block.get_meta_read_memlets()}
+        for name, states in accessed.items():
+            desc = sd.arrays[name]
+            if not desc.transient or desc.total_size != 1 or isinstance(desc, data.View) or name in symbols:
+                continue
+            if len(states) == 1 and forward_staged_copy(sd, states[0], name):
+                forwarded += 1
+    return forwarded
+
+
+def assigned_value(tasklet: nodes.Tasklet) -> ast.expr | None:
+    """The value of a one-statement Python tasklet ``out = value``, else None."""
+    stmt = tasklet_assignment(tasklet)
+    if stmt is None or not isinstance(stmt.targets[0], ast.Name):
+        return None
+    return stmt.value
+
+
+def zero_seed(state: SDFGState, node: nodes.AccessNode) -> nodes.Tasklet | None:
+    """The input-free tasklet writing 0 into ``node``, its only data producer, else None."""
+    edges = data_in_edges(state, node)
+    if len(edges) != 1 or len(state.in_edges(node)) != 1 or not isinstance(edges[0].src, nodes.Tasklet):
+        return None
+    seed = edges[0].src
+    if any(not e.data.is_empty() for e in state.in_edges(seed)) or state.out_degree(seed) != 1:
+        return None
+    value = assigned_value(seed)
+    try:
+        return seed if value is not None and ast.literal_eval(value) == 0 else None
+    except ValueError:
+        return None
+
+
+def adds_operands(tasklet: nodes.Tasklet) -> bool:
+    """Whether ``tasklet`` is ``out = a + b`` over its two input connectors."""
+    value = assigned_value(tasklet)
+    if not isinstance(value, ast.BinOp) or not isinstance(value.op, ast.Add):
+        return False
+    names = {o.id for o in (value.left, value.right) if isinstance(o, ast.Name)}
+    return len(names) == 2 and names == set(tasklet.in_connectors) and len(tasklet.out_connectors) == 1
+
+
+class MapSum:
+    """Case 3: forward a zero-seeded scalar a map sums into the element it is added to."""
+
+    def run(self, sdfg: SDFG) -> int:
+        forwarded = 0
+        for sd in sdfg.all_sdfgs_recursive():
+            for state in sd.states():
+                for node in [n for n in state.data_nodes() if n in state.nodes()]:
+                    if node in state.nodes() and self.forward(sd, state, node):
+                        forwarded += 1
+        return forwarded
+
+    def forward(self, sdfg: SDFG, state: SDFGState, summed: nodes.AccessNode) -> bool:
+        """Forward the sum ``summed`` receives from a map into the element it is added to; whether it did."""
+        name = summed.data
+        desc = sdfg.arrays[name]
+        if not desc.transient or desc.total_size != 1 or state.in_degree(summed) != 1 or state.out_degree(summed) != 1:
+            return False
+        reduction = state.in_edges(summed)[0]
+        if (
+            not isinstance(reduction.src, nodes.MapExit)
+            or reduction.data.wcr is None
+            or detect_reduction_type(reduction.data.wcr) != dtypes.ReductionType.Sum
+        ):
+            return False
+        inner_exit: nodes.MapExit = reduction.src
+        inner_entry = state.entry_node(inner_exit)
+        scope = state.scope_dict()
+        outer_entry = scope[summed]
+        if outer_entry is None or scope[inner_entry] is not outer_entry:
+            return False  # only an outer map gains: its body becomes the inner map, and the two collapse
+        # The seed: one other access node of the scalar, ordering the map and feeding nothing else.
+        seeded = [n for n in state.data_nodes() if n.data == name and n is not summed and scope[n] is outer_entry]
+        if len(seeded) != 1 or any(not e.data.is_empty() for e in state.out_edges(seeded[0])):
+            return False
+        merge = self.zero_seed_update(state, summed, seeded[0]) or self.element_seed_writeback(state, summed, seeded[0])
+        if merge is None:
+            return False
+        read, write, doomed = merge
+        target = write.data.data
+        if read.data.is_empty() or write.data.is_empty() or read.data.data != target or target == name:
+            return False
+        if read.data.subset != write.data.subset or write.data.subset.num_elements() != 1:
+            return False
+        if write.data.wcr is not None or read.data.wcr is not None:
+            return False
+        # The outer scope reads ``target`` only for the merge and writes it only by it.
+        if read.src is not outer_entry:
+            return False
+        if not isinstance(write.dst, nodes.MapExit) or state.entry_node(write.dst) is not outer_entry:
+            return False
+        inside = state.scope_subgraph(outer_entry, include_entry=False, include_exit=False)
+        others = [
+            e
+            for e in inside.edges()
+            if e is not read and e is not write and not e.data.is_empty() and e.data.data == target
+        ]
+        if others or any(isinstance(n, nodes.AccessNode) and n.data == target for n in inside.nodes()):
+            return False
+        if any(n.data == name for s in sdfg.states() for n in s.data_nodes() if n not in (summed, seeded[0])):
+            return False
+        element = write.data.subset
+        for tree in state.memlet_tree(reduction).root().traverse_children(include_self=True):
+            edge = tree.edge
+            if edge.data.data != name:
+                continue
+            # A copy from a scalar node keeps that node's element as its source subset
+            source = (
+                copy.deepcopy(edge.data.get_src_subset(edge, state)) if isinstance(edge.src, nodes.AccessNode) else None
+            )
+            edge.data = Memlet(data=target, subset=copy.deepcopy(element), wcr=edge.data.wcr, other_subset=source)
+        new = state.add_edge(
+            inner_exit,
+            reduction.src_conn,
+            write.dst,
+            write.dst_conn,
+            Memlet(data=target, subset=copy.deepcopy(element), wcr=reduction.data.wcr),
+        )
+        for tree in state.memlet_tree(new).root().traverse_children(include_self=True):
+            tree.edge.data.wcr = reduction.data.wcr
+        self.drop_read(state, read)
+        for node in doomed:
+            state.remove_node(node)
+        if not any(n.data == name for s in sdfg.states() for n in s.data_nodes()):
+            sdfg.remove_data(name, validate=False)
+        return True
+
+    @staticmethod
+    def zero_seed_update(
+        state: SDFGState, summed: nodes.AccessNode, seeded: nodes.AccessNode
+    ) -> tuple[MultiConnectorEdge, MultiConnectorEdge, list[nodes.Node]] | None:
+        """``acc = 0; map: acc += t; X[s] = X[s] + acc``: the update's read and write of ``X[s]`` and the nodes that
+        go, else None."""
+        update = state.out_edges(summed)[0].dst
+        if not isinstance(update, nodes.Tasklet) or not adds_operands(update) or state.out_degree(update) != 1:
+            return None
+        seed = zero_seed(state, seeded)
+        read = next((e for e in state.in_edges(update) if e.src is not summed), None)
+        if seed is None or read is None:
+            return None
+        return read, state.out_edges(update)[0], [update, summed, seed, seeded]
+
+    @staticmethod
+    def element_seed_writeback(
+        state: SDFGState, summed: nodes.AccessNode, seeded: nodes.AccessNode
+    ) -> tuple[MultiConnectorEdge, MultiConnectorEdge, list[nodes.Node]] | None:
+        """``acc = X[s]; map: acc += t; X[s] = acc`` (a privatized accumulator): the seed's read and the write-back
+        of ``X[s]`` and the nodes that go, else None."""
+        doomed: list[nodes.Node] = [summed, seeded]
+        write = state.out_edges(summed)[0]
+        if is_copy_tasklet(write.dst) and state.out_degree(write.dst) == 1:
+            doomed.append(write.dst)
+            write = state.out_edges(write.dst)[0]
+        elif write.data.data == summed.data:
+            return None
+        if len(state.in_edges(seeded)) != 1:
+            return None
+        read = state.in_edges(seeded)[0]
+        if is_copy_tasklet(read.src) and state.in_degree(read.src) == 1 and state.out_degree(read.src) == 1:
+            doomed.append(read.src)
+            read = state.in_edges(read.src)[0]
+        elif read.data.data == seeded.data:
+            return None
+        return read, write, doomed
+
+    @staticmethod
+    def drop_read(state: SDFGState, read: MultiConnectorEdge) -> None:
+        """Remove ``read`` and, when nothing else uses it, the path that brought the element to it, through every
+        enclosing map entry."""
+        state.remove_edge(read)
+        src = read.src
+        # An empty memlet that only kept the node in its scope orders nothing once the node feeds nothing: kept, it
+        # became isolated when a later pass nested the scope (qe_regterg's GPU block tiling)
+        if (
+            isinstance(src, nodes.AccessNode)
+            and state.out_degree(src) == 0
+            and all(edge.data.is_empty() for edge in state.in_edges(src))
+        ):
+            state.remove_node(src)
+        if isinstance(src, nodes.MapEntry) and read.src_conn is not None:
+            if any(e.src_conn == read.src_conn for e in state.out_edges(src)):
+                return
+            in_conn = "IN_" + read.src_conn[len("OUT_") :]
+            for e in list(state.in_edges_by_connector(src, in_conn)):
+                MapSum.drop_read(state, e)
+            src.remove_out_connector(read.src_conn)
+            src.remove_in_connector(in_conn)
+
+
+@explicit_cf_compatible
+class ForwardToElement(ppl.Pass):
+    """Forward every staged scalar into the element it reaches, in the three cases of the module docstring."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return (
+            ppl.Modifies.Nodes
+            | ppl.Modifies.AccessNodes
+            | ppl.Modifies.Edges
+            | ppl.Modifies.Descriptors
+            | ppl.Modifies.Memlets
+        )
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(modified & (ppl.Modifies.Nodes | ppl.Modifies.AccessNodes))
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        forwarded = LoopAccumulator().run(sdfg) + forward_staged_copies(sdfg) + MapSum().run(sdfg)
+        return forwarded or None
