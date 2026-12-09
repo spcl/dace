@@ -25,6 +25,7 @@ from dace.libraries.blas.nodes.syrk import Syrk
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize import loop_iteration_value as liv
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_rank_k_update import LoopToRankKUpdate
+from dace.transformation.passes.canonicalize.idiom_recognition.recognize import IdiomRecognition
 from dace.transformation.passes.canonicalize.pipeline import build_stages, canonicalize
 from tests.corpus.polybench import polybench
 
@@ -290,11 +291,15 @@ def syr2k_loops(C: datatype[N, N], A: datatype[N, M], B: datatype[N, M], alpha: 
 
 def normalized(sdfg):
     """``sdfg`` as the phased recipe hands it to ``lift_semantics``: every phase before it, no lift run."""
-    stages = build_stages(target="cpu")
-    first = next(i for i, (_, unit) in enumerate(stages) if isinstance(unit, LoopToRankKUpdate))
-    for _, unit in stages[:first]:
-        if not isinstance(unit, LoopToRankKUpdate):
-            unit.apply_pass(sdfg, {})
+    # The recognizers run inside IdiomRecognition: expand it so the walk stops at LoopToRankKUpdate itself
+    units = [
+        member
+        for _, unit in build_stages(target="cpu")
+        for member in (unit.units if isinstance(unit, IdiomRecognition) else [unit])
+    ]
+    first = next(i for i, unit in enumerate(units) if isinstance(unit, LoopToRankKUpdate))
+    for unit in units[:first]:
+        unit.apply_pass(sdfg, {})
     return sdfg
 
 

@@ -32,6 +32,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_co
     LoopToStreamCompaction,
     NestLevel,
 )
+from dace.transformation.passes.canonicalize.idiom_recognition.recognize import IdiomRecognition
 from dace.transformation.passes.canonicalize.pipeline import build_stages, canonicalize
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
@@ -170,10 +171,12 @@ def s343_kernel(aa: dace.float64[M, M], bb: dace.float64[M, M], flat: dace.float
 def up_to_stream_compaction(program) -> dace.SDFG:
     """``program`` through the canonicalize recipe, stopped just before ``LoopToStreamCompaction``."""
     sdfg = program.to_sdfg(simplify=True)
-    for label, unit in build_stages():
-        if isinstance(unit, LoopToStreamCompaction):
-            break
-        unit.apply_pass(sdfg, {})
+    # The recognizers run inside IdiomRecognition: expand it so the walk stops at LoopToStreamCompaction itself
+    for _, unit in build_stages():
+        for member in unit.units if isinstance(unit, IdiomRecognition) else [unit]:
+            if isinstance(member, LoopToStreamCompaction):
+                return sdfg
+            member.apply_pass(sdfg, {})
     return sdfg
 
 

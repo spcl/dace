@@ -26,10 +26,10 @@ def the_loop(sdfg: dace.SDFG) -> LoopRegion:
 # Reproducer (never remove): the counterexample search ignored Declared facts on free inputs and could name a witness
 # whose guard inputs violate them (camera-ready item 2, cpf-workspace notes/TODO.md sec. 3)
 def test_a_witness_chooses_only_declared_guard_inputs():
-    undeclared = carried_under_a_sign_test.to_sdfg(simplify=False)
+    undeclared = carried_under_a_sign_test.to_sdfg(simplify=True)
     assert witnessed_carrying_access(the_loop(undeclared)) is not None, "the undeclared guard input can fire"
 
-    declared = carried_under_a_sign_test.to_sdfg(simplify=False)
+    declared = carried_under_a_sign_test.to_sdfg(simplify=True)
     declared.add_data_assumption("p", dace.symbolic.DataFact(dace.symbolic.DataFactKind.NONNEGATIVE))
     assert witnessed_carrying_access(the_loop(declared)) is None, "p >= 0 is declared: p[i] < 0 never holds"
 
