@@ -3,18 +3,19 @@
 or row nobody reads, no loop store only the last iteration's value of which is read, no state that does nothing.
 
 This module holds the dead-store family: :func:`element_liveness` computes, for every write
-to a transient, the part of its subset some later read can observe. The switch tickets (11-S1 .. 11-S4) turn its
-then run DeadDataflowElimination once for the dataflow only the dead writes fed. The members still rewrite until the
-switch tickets (11-S1 .. 11-S4) remove their call sites; until then the new pass runs only where its tests call it.
+to a transient, the part of its subset some later read can observe, plus every write a later write in its state
+overwrites whole (transient or program argument, whose later writes the caller sees: the 11-S1 row).
+:class:`EliminateDeadStores` rewrites each outcome, then runs DeadDataflowElimination once for the dataflow only
+the dead writes fed; since 11-S1 it runs inside DeadWriteElimination in place of the covered-write member. The other
+members still rewrite until their switch tickets (11-S2 .. 11-S4) remove their call sites.
 
 Each entry reuses the member's own matching code (imported, not copied, so the analysis and the members cannot
-diverge before the switch): DeadOverwrittenWrites (``overwriter``, ``overwritten_in_scope``), DeadFillElimination
+diverge before the switch): the covered-write matchers (``overwriter``, ``overwritten_in_scope``), DeadFillElimination
 (``dead_fill``, ``dead_part_of_fill_map``, ``dead_loop_fills``), DeadRowElimination (``live_rows`` and its row
 predicates) and DeadCarriedStoreElimination (``find_killed_store`` and the last-only scan store search).
 
-Rules the ticket fixes: only transients are reported (DeadOverwrittenWrites and DeadFillElimination also handle
-program arguments, whose later writes the caller sees; those stay with the members until a switch ticket moves
-them); WCR writes are reported live (a WCR write reads its destination, so it is never dead -- DeadRowElimination
+Rules the ticket fixes: only transients are reported, except the overwritten-write row (11-S1), which also
+covers program arguments like the deleted covered-write member did; WCR writes are reported live (a WCR write reads its destination, so it is never dead -- DeadRowElimination
 would drop a WCR write provably outside the live rows, this analysis keeps it, sound); empty memlets are ordering
 edges and get no entry; a difference the analysis cannot represent (a dynamic or non-range subset, an undecidable
 bound) is reported live.
@@ -92,6 +93,12 @@ def is_transient_array(sdfg: SDFG, name: str) -> bool:
     """Whether ``name`` is a plain transient array of ``sdfg`` (never a view, a scalar or an argument)."""
     desc = sdfg.arrays.get(name)
     return type(desc) is data.Array and desc.transient
+
+
+def is_coverable_array(sdfg: SDFG, name: str) -> bool:
+    """Whether ``name`` is a plain array the covered-write row covers: transient or program argument, never a view."""
+    desc = sdfg.arrays.get(name)
+    return type(desc) is data.Array and not isinstance(desc, data.View)
 
 
 def whole_of(desc: data.Array) -> subsets.Range:
@@ -399,7 +406,8 @@ def scan_sink_stores(sdfg: SDFG) -> dict[int, subsets.Range]:
 def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
     """Return every write to a transient in ``sdfg`` with the part some later read can observe.
 
-    Reads only: decides from the members' matching code, never rewrites. Entries come in SDFG order (each nested
+    Reads only: decides from the members' matching code, never rewrites. Program arguments get an entry only when
+    a later write overwrites them whole (the 11-S1 row); every other non-transient write gets none. Entries come in SDFG order (each nested
     SDFG after its parent, states and nodes in graph order). Empty memlets get no entry; WCR, dynamic and
     non-range writes are reported whole; anything no rule narrows is reported whole (sound). With ``peel``
     off, the loop-carried stores the peel case would drop stay live: the sink case before LoopToScan runs so.
@@ -422,7 +430,7 @@ def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
         victim: dict[int, bool] = {}
         for state in sd.states():
             for node in state.data_nodes():
-                if is_transient_array(sd, node.data) and overwriter(state, node) is not None:
+                if is_coverable_array(sd, node.data) and overwriter(state, node) is not None:
                     victim[id(node)] = True
 
         scoped: dict[int, bool] = {}
@@ -496,10 +504,17 @@ def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
 
         for state in sd.states():
             for node in state.data_nodes():
-                if not is_transient_array(sd, node.data):
+                transient = is_transient_array(sd, node.data)
+                if not transient and not is_coverable_array(sd, node.data):
                     continue
                 for edge in state.in_edges(node):
                     if edge.data.is_empty() or id(edge) in handled:
+                        continue
+                    if not transient:
+                        # Program argument: only the overwritten-write row (11-S1) applies; every narrower
+                        # row stays with its member until its switch ticket moves it.
+                        if id(node) in victim:
+                            found.append(Liveness(node.data, edge, [], None))
                         continue
                     desc = sd.arrays[node.data]
                     whole = whole_of(desc)
@@ -562,7 +577,7 @@ def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
         found.extend(
             Liveness(edge.data.data, edge, [], None)
             for edge in scope_edges.values()
-            if not edge.data.is_empty() and is_transient_array(sd, edge.data.data)
+            if not edge.data.is_empty() and is_coverable_array(sd, edge.data.data)
         )
     return found
 
@@ -769,7 +784,12 @@ class EliminateDeadStores(ppl.Pass):
             count += made
         # A Pipeline: DeadDataflowElimination's reachability dependency resolves only there.
         result = ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
-        count += (result or {}).get("DeadDataflowElimination") or 0
+        dropped = (result or {}).get("DeadDataflowElimination")
+        if isinstance(dropped, dict):
+            # DeadDataflowElimination reports per element, not a total: count the elements it rewrote.
+            count += len(dropped)
+        else:
+            count += dropped or 0
         return count or None
 
     def apply_one(self, sdfg: SDFG, rows: list[Liveness]) -> int:

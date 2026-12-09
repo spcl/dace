@@ -1,8 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Drop the writes nothing reads before a later write replaces them.
 
-:class:`DeadWriteElimination` is the one pass: the covered writes of this module (:class:`DeadOverwrittenWrites`), the
-dataflow that only fed them, then the dead fills of
+:class:`DeadWriteElimination` is the one pass: the covered writes :mod:`dead_stores` reports
+(:func:`~dace.transformation.passes.canonicalize.dead_stores.element_liveness` victim and scope rows, decided
+with :func:`overwriter` and :func:`overwritten_in_scope` below), rewritten by
+:class:`~dace.transformation.passes.canonicalize.dead_stores.EliminateDeadStores` with the dataflow that only
+fed them, then the dead fills of
 :class:`~dace.transformation.passes.dead_fill_elimination.DeadFillElimination` (a partial fill, a fill map, a fill
 the control flow after it or every loop iteration overwrites).
 
@@ -36,7 +39,7 @@ that only fed it. The ordering edges out of ``w`` stay, so every order they gave
 
 from typing import Any
 
-from dace import SDFG, data, subsets, symbolic
+from dace import SDFG, subsets, symbolic
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
@@ -46,7 +49,6 @@ from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import reachable
-from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 from dace.transformation.passes.dead_fill_elimination import DeadFillElimination
 from dace.transformation.passes.scalar_fission import subsets_cover
 
@@ -205,71 +207,6 @@ def drop_writer(state: SDFGState, writer: nodes.Node) -> None:
     state.remove_nodes_from([node for node in found if node in state.nodes()])
 
 
-def dead_scope_writes(state: SDFGState) -> int:
-    """Drop every map-body write a later write of the same body covers (module docstring); returns how many."""
-    dropped = 0
-    changed = True
-    while changed:
-        changed = False
-        for entry in [n for n in state.nodes() if isinstance(n, nodes.MapEntry)]:
-            exit_node = state.exit_node(entry)
-            for edge in list(state.in_edges(exit_node)):
-                writer = edge.src
-                if not isinstance(writer, (nodes.Tasklet, nodes.MapExit)) or writer is exit_node:
-                    continue
-                if overwritten_in_scope(state, entry, writer):
-                    drop_writer(state, writer)
-                    dropped += 1
-                    changed = True
-                    break
-            if changed:
-                break
-    return dropped
-
-
-def dead_overwritten_writes(sdfg: SDFG, state: SDFGState) -> int:
-    """Move every dead write of ``state`` (module docstring) to a fresh transient; returns how many moved."""
-    moved = 0
-    for written in list(state.data_nodes()):
-        desc = sdfg.arrays[written.data]
-        # A program argument too: the later writes are the ones the caller sees, and DaCe arguments do not alias
-        if isinstance(desc, data.View) or type(desc) is not data.Array:
-            continue
-        if overwriter(state, written) is None:
-            continue
-        name = written.data
-        clone = desc.clone()
-        clone.transient = True
-        dead = sdfg.add_datadesc(f"{name}_overwritten", clone, find_new_name=True)
-        for edge in state.in_edges(written):
-            for tree_edge in state.memlet_tree(edge):
-                if tree_edge.data.data == name:
-                    tree_edge.data.data = dead
-        written.data = dead
-        moved += 1
-    return moved
-
-
-@transformation.explicit_cf_compatible
-class DeadOverwrittenWrites(ppl.Pass):
-    """Move each write a later write of its state overwrites whole, unread, to a transient nothing reads."""
-
-    CATEGORY: str = "Canonicalization"
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Nodes | ppl.Modifies.Memlets | ppl.Modifies.Descriptors
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return bool(modified & (ppl.Modifies.AccessNodes | ppl.Modifies.Memlets | ppl.Modifies.States))
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        moved = 0
-        for nested in sdfg.all_sdfgs_recursive():
-            for state in nested.states():
-                moved += dead_overwritten_writes(nested, state) + dead_scope_writes(state)
-        return moved or None
-
-
 @transformation.explicit_cf_compatible
 class DeadWriteElimination(ppl.Pass):
     """Drop every dead write (module docstring): covered writes and the dataflow that fed them, then dead fills."""
@@ -283,8 +220,10 @@ class DeadWriteElimination(ppl.Pass):
         return bool(modified & (ppl.Modifies.Nodes | ppl.Modifies.Memlets | ppl.Modifies.States))
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        # A Pipeline: DeadDataflowElimination's reachability dependency resolves only there
-        covered = ppl.Pipeline([DeadOverwrittenWrites(), DeadDataflowElimination()]).apply_pass(sdfg, {})
+        # Local import: dead_stores imports this module's matching helpers, so a top-level import would cycle.
+        from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
+
+        covered = EliminateDeadStores().apply_pass(sdfg, {})
         fills = DeadFillElimination().apply_pass(sdfg, {})
-        dropped = len(covered or {}) + (fills or 0)
+        dropped = (covered or 0) + (fills or 0)
         return dropped or None
