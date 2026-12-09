@@ -192,15 +192,9 @@ def insert_assumption_guards(sdfg: SDFG) -> int | None:
     return 1
 
 
-#: Backwards-compatible aliases.
-AssumeSymbolsNonnegative = AssumeSymbolConstraints
-insert_symbol_nonnegative_guard = insert_assumption_guards
-
 __all__ = [
     "AssumeSymbolConstraints",
-    "AssumeSymbolsNonnegative",
     "insert_assumption_guards",
-    "insert_symbol_nonnegative_guard",
     "is_assumption_guard_block",
     "lead_with_assumption_guard",
 ]

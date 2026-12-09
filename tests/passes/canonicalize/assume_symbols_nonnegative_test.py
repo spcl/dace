@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit tests for :class:`AssumeSymbolsNonnegative`.
+"""Unit tests for :class:`AssumeSymbolConstraints`.
 
 Canonicalization treats every free symbol as nonnegative (offset-sign reasoning);
 this pass makes that contract runtime-checked by prepending a side-effecting
@@ -31,10 +31,8 @@ from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import (
     GUARD_STATE_LABEL,
     AssumeSymbolConstraints,
-    AssumeSymbolsNonnegative,
     declare_nonnegative_symbols,
     insert_assumption_guards,
-    insert_symbol_nonnegative_guard,
 )
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.tracked_assumptions import record_assumption, tracked_assumptions
@@ -76,7 +74,7 @@ def _trap_tasklets(sdfg):
 
 def test_emits_guard_as_first_state():
     sdfg = _axpy_sdfg()
-    assert insert_symbol_nonnegative_guard(sdfg) == 1
+    assert insert_assumption_guards(sdfg) == 1
     assert sdfg.start_block.label == GUARD_STATE_LABEL
     traps = _trap_tasklets(sdfg)
     assert len(traps) == 1
@@ -110,8 +108,8 @@ def test_a_symbol_read_only_by_a_branch_is_not_trapped():
 
 def test_idempotent():
     sdfg = _axpy_sdfg()
-    assert insert_symbol_nonnegative_guard(sdfg) == 1
-    assert insert_symbol_nonnegative_guard(sdfg) is None
+    assert insert_assumption_guards(sdfg) == 1
+    assert insert_assumption_guards(sdfg) is None
     assert len(_trap_tasklets(sdfg)) == 1
 
 
@@ -123,15 +121,15 @@ def test_noop_without_signed_int_symbols():
 
     sdfg = noop.to_sdfg(simplify=True)
     assert sdfg.free_symbols == set()
-    assert insert_symbol_nonnegative_guard(sdfg) is None
+    assert insert_assumption_guards(sdfg) is None
     assert _trap_tasklets(sdfg) == []
 
 
 def test_pass_wrapper_matches_helper():
     """The wrapper reports the guard state it emitted: a first application counts 1, a second changes nothing."""
     sdfg = _axpy_sdfg()
-    assert AssumeSymbolsNonnegative().apply_pass(sdfg, {}) == 1
-    assert AssumeSymbolsNonnegative().apply_pass(sdfg, {}) is None
+    assert AssumeSymbolConstraints().apply_pass(sdfg, {}) == 1
+    assert AssumeSymbolConstraints().apply_pass(sdfg, {}) is None
 
 
 def test_survives_full_canonicalize_and_runs():
@@ -240,7 +238,7 @@ def test_a_symbol_declared_positive_is_trapped_at_zero():
             x[i] = 2.0 * x[i]
 
     sdfg = scale.to_sdfg(simplify=True)
-    assert insert_symbol_nonnegative_guard(sdfg) == 1
+    assert insert_assumption_guards(sdfg) == 1
     (trap,) = _trap_tasklets(sdfg)
     assert "P <= 0" in trap.code.as_string, trap.code.as_string
 
@@ -371,12 +369,6 @@ def test_tracked_assumption_out_of_scope_skipped():
     assert conds == ["if (N < 0):\n    abort()"], conds
 
 
-# Reproducer: Canonicalization + vectorization: Symm BLAS lift, WCR nested-reduction fix, pow/ipow cleanup (9b80c9ac52)
-def test_back_compat_aliases():
-    assert AssumeSymbolsNonnegative is AssumeSymbolConstraints
-    assert insert_symbol_nonnegative_guard is insert_assumption_guards
-
-
 def test_a_declared_scalar_argument_promoted_to_a_symbol_is_assumed_nonnegative():
     """A scalar argument the caller declared nonnegative carries the assumption once promoted to a symbol."""
 
@@ -410,6 +402,5 @@ if __name__ == "__main__":
     test_tracked_assumption_emitted_as_own_tasklet()
     test_tracked_assumption_deduped_and_true_dropped()
     test_tracked_assumption_out_of_scope_skipped()
-    test_back_compat_aliases()
     test_a_declared_scalar_argument_promoted_to_a_symbol_is_assumed_nonnegative()
     print("OK")
