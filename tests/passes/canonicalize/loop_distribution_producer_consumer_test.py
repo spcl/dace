@@ -24,7 +24,7 @@ import dace
 from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.loop_distribution import DistributeProducerConsumerLoop
+from dace.transformation.passes.canonicalize.loop_distribution import DistributeProducerConsumerLoop, PerfectLoopNesting
 from dace.transformation.passes.canonicalize.pipeline import build_stages
 from tests.cfg_tree import assert_tree_matches_a_reset, spy_on_resets
 
@@ -33,14 +33,15 @@ N = dace.symbol("N")
 
 
 def _to_loops(prog):
-    """Run the canonicalize recipe up to (not including) this pass's own stage.
+    """Run the canonicalize recipe up to (not including) this pass's own stage: ``PerfectLoopNesting``, which opens
+    with this pass, or this pass itself when perfect loop nesting is off.
 
     Running through it hands the tests an already-distributed SDFG on which a second application
     correctly reports ``None``.
     """
     sdfg = prog.to_sdfg(simplify=True)
     for label, unit in build_stages():
-        if isinstance(unit, DistributeProducerConsumerLoop):
+        if isinstance(unit, (DistributeProducerConsumerLoop, PerfectLoopNesting)):
             break
         unit.apply_pass(sdfg, {})
     return sdfg
