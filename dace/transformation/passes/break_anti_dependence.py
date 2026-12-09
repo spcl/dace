@@ -297,7 +297,7 @@ class BreakAntiDependence(ppl.Pass):
         only by the sign of the carried offset, so reverse-iteration loops
         would misclassify (a forward-read pattern under stride < 0 is RAW, not
         WAR). Reverse loops are normalised away by
-        :class:`~dace.transformation.passes.canonicalize.normalize_negative_stride.NormalizeNegativeStride`
+        :class:`~dace.transformation.passes.canonicalize.normalization.normalize_negative_stride.NormalizeNegativeStride`
         before this pass runs; here we only require the stride to be forward.
 
         For symbolic strides the actual positivity is deferred to the

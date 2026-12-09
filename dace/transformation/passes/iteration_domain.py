@@ -12,7 +12,7 @@ from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeLoopsAndMaps
+from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopsAndMaps
 
 RangeTriple = tuple[Any, Any, Any]
 

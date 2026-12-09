@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for the access-node sourcing of :class:`~dace.transformation.passes.normalize_wcr.NormalizeWCR`.
+"""Tests for the access-node sourcing of :class:`~dace.transformation.passes.canonicalize.normalization.normalize_wcr.NormalizeWCR`.
 
 Every WCR edge a Tasklet writes into a map exit, or a NestedSDFG writes anywhere, is sourced
 from an :class:`~dace.nodes.AccessNode` (the canonical reduction shape DaCe codegen
@@ -16,7 +16,7 @@ import dace
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.normalize_wcr import NormalizeWCR
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 
 
 def _wcr_source_classes(sdfg: dace.SDFG):
@@ -307,7 +307,7 @@ def test_skips_rewrite_when_nsdfg_output_is_also_inout_connector():
     With the skip predicate the WCR stays on the direct
     ``NestedSDFG -> AccessNode`` edge; codegen falls back to its atomic-add
     path. The SDFG validates, compiles, and computes the right value."""
-    from dace.transformation.passes.normalize_wcr import NormalizeWCR
+    from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 
     sdfg = _build_nsdfg_inout_wcr_sdfg()
 
@@ -670,7 +670,7 @@ def test_skips_rewrite_when_nsdfg_wcr_accumulates_into_its_output_connector():
     connector keeps its direct ``NestedSDFG -> MapExit`` WCR edge, so the inner
     per-element WCR accumulates straight onto the target -- which is already correct.
     """
-    from dace.transformation.passes.normalize_wcr import NormalizeWCR
+    from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 
     n = 4
     sdfg = _build_nsdfg_accumulating_connector_sdfg(n)

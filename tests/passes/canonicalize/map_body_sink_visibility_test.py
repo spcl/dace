@@ -37,8 +37,8 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.transformation.passes.analysis import map_scope
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_inv import LiftInv
-from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeLoopAndMapOrigin
-from dace.transformation.passes.canonicalize.normalize_map_body import NormalizeMapBody
+from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopAndMapOrigin
+from dace.transformation.passes.canonicalize.normalization.normalize_map_body import NormalizeMapBody
 
 SCRATCH = "zanew_0"
 

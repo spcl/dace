@@ -81,11 +81,13 @@ from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeD
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
-from dace.transformation.passes.canonicalize.normalize_integer_division import NormalizeIntegerDivision
-from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeLoopAndMapOrigin
-from dace.transformation.passes.canonicalize.normalize_map_body import NormalizeMapBody
-from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
-from dace.transformation.passes.canonicalize.normalize_returns import NormalizeReturnedArguments
+from dace.transformation.passes.canonicalize.normalization.normalize_integer_division import NormalizeIntegerDivision
+from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopAndMapOrigin
+from dace.transformation.passes.canonicalize.normalization.normalize_map_body import NormalizeMapBody
+from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import NormalizeNegativeStride
+from dace.transformation.passes.canonicalize.normalization.normalize_returns import NormalizeReturnedArguments
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
+from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import RevertNonReductionWCR
 from dace.transformation.passes.canonicalize.one_element_copies_to_tasklets import OneElementCopiesToTasklets
 from dace.transformation.passes.canonicalize.premises import PremiseRewrites
 from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import (
@@ -98,7 +100,6 @@ from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination
 from dace.transformation.passes.canonicalize.reorder_state_for_loop_fusion import ReorderStateForLoopFusion
 from dace.transformation.passes.canonicalize.require_structured_control_flow import RequireStructuredControlFlow
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
-from dace.transformation.passes.canonicalize.revert_nonreduction_wcr import RevertNonReductionWCR
 from dace.transformation.passes.canonicalize.route_ordering_through_data import RouteOrderingThroughData
 from dace.transformation.passes.canonicalize.segment_confined_loops import SegmentConfinedLoops
 from dace.transformation.passes.canonicalize.select_branch_maps import SelectBranchMaps
@@ -132,7 +133,6 @@ from dace.transformation.passes.loop_to_reduce import (
 )
 from dace.transformation.passes.minimize_access_strides import MinimizeAccessStrides
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
-from dace.transformation.passes.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
 from dace.transformation.passes.parallelization.contracts.disjoint_segments import (
     GuardDisjointSegments,

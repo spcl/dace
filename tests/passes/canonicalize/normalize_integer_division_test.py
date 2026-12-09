@@ -12,7 +12,10 @@ from dace.codegen.targets.cpp import sym2cpp
 from dace.sdfg.state import LoopRegion
 from dace.subsets import Range
 from dace.symbolic import head_name, pystr_to_symbolic, symbol
-from dace.transformation.passes.canonicalize.normalize_integer_division import NormalizeIntegerDivision, normalize
+from dace.transformation.passes.canonicalize.normalization.normalize_integer_division import (
+    NormalizeIntegerDivision,
+    normalize,
+)
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")

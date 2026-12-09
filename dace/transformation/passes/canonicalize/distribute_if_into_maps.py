@@ -24,8 +24,8 @@ from dace.transformation.interstate.move_if_into_map import (
     wrap_in_condition,
 )
 from dace.transformation.interstate.state_fusion import keep_start_block
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.select_branch_maps import beside, merge_match
-from dace.transformation.passes.normalize_wcr import NormalizeWCR
 
 
 def map_chain(region: ControlFlowRegion) -> list[SDFGState] | None:

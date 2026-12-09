@@ -22,8 +22,8 @@ from dace.transformation import transformation as xf
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import index_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import fuse_body_states
-from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
-from dace.transformation.passes.canonicalize.revert_nonreduction_wcr import RevertNonReductionWCR
+from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import NormalizeNegativeStride
+from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import RevertNonReductionWCR
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
 
 

@@ -31,7 +31,7 @@ from dace.transformation.dataflow.map_fusion_horizontal import MapFusionHorizont
 from dace.transformation.helpers import nest_state_subgraph
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
-from dace.transformation.passes.canonicalize.normalize_map_body import NormalizeMapBody
+from dace.transformation.passes.canonicalize.normalization.normalize_map_body import NormalizeMapBody
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 from tests.cfg_tree import assert_tree_matches_a_reset, spy_on_resets

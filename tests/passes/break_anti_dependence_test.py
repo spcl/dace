@@ -349,7 +349,7 @@ def test_break_anti_dependence_post_normalize_negative_stride_reverse_scan():
     direction-agnostic; only the matcher needed the extension. Numerics
     match the sequential reverse-scan oracle.
     """
-    from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
+    from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import NormalizeNegativeStride
 
     @dace.program
     def rev_scan(a: dace.float64[N], b: dace.float64[N]):
@@ -384,7 +384,7 @@ def test_break_anti_dependence_refuses_a_backward_read_behind():
     """``for i in range(N - 2, -1, -1): a[i] = a[i + 1] + b[i]`` reads what the previous iteration wrote: a
     true RAW, whether the loop still counts down or ``NormalizeNegativeStride`` has rewritten it. Snapshotting
     ``a[i + 1]`` as a read-ahead would read the stale original."""
-    from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
+    from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import NormalizeNegativeStride
 
     @dace.program
     def back_rec(a: dace.float64[N], b: dace.float64[N]):
@@ -414,7 +414,7 @@ def test_break_anti_dependence_alpha_minus_one_with_larger_offset():
     Post-NNS, BAD must classify this as WAR with offset = +3 (after the
     alpha=-1 sign flip), not RAW. Snapshot + redirect + parallelize.
     """
-    from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
+    from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import NormalizeNegativeStride
 
     @dace.program
     def kernel(a: dace.float64[N + 3], b: dace.float64[N]):

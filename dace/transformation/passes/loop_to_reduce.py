@@ -918,7 +918,7 @@ def augassign_to_wcr_candidates(
 
     All five of ``AugAssignToWCR.expressions()`` are anchored on the same combining tasklet,
     so the candidates can be enumerated by walking the tasklets of a state directly, the same
-    traversal-half shape :class:`~dace.transformation.passes.canonicalize.revert_nonreduction_wcr.RevertNonReductionWCR`
+    traversal-half shape :class:`~dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr.RevertNonReductionWCR`
     uses for ``WCRToAugAssign``. Endpoint types pick the shape; legality stays on the
     transformation.
 

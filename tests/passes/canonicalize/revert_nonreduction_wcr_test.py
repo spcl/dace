@@ -15,7 +15,10 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.transformation.dataflow import WCRToAugAssign
-from dace.transformation.passes.canonicalize.revert_nonreduction_wcr import RevertNonReductionWCR, wcr_candidates
+from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import (
+    RevertNonReductionWCR,
+    wcr_candidates,
+)
 from dace.transformation.passes.pattern_matching import PatternApplyOnceEverywhere
 
 N = 8

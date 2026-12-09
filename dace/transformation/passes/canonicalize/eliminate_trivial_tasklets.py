@@ -10,7 +10,7 @@ from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.trivial_tasklet_elimination import TrivialTaskletElimination
-from dace.transformation.passes.canonicalize.revert_nonreduction_wcr import Binding, apply_at_candidates
+from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import Binding, apply_at_candidates
 
 
 def trivial_tasklet_candidates(state: SDFGState) -> Iterator[tuple[int, Binding]]:

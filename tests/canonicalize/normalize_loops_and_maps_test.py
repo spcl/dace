@@ -14,7 +14,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeLoopsAndMaps
+from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopsAndMaps
 
 N, S = dace.symbol("N"), dace.symbol("S")
 
@@ -237,7 +237,7 @@ def test_normalize_strided_maps_only_touches_strided_maps():
     """``NormalizeStridedMaps`` folds a non-unit map step into the index and
     leaves unit-step maps -- even with a non-zero base -- untouched (unlike the
     parent ``NormalizeLoopsAndMaps``, which also zero-bases them)."""
-    from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeStridedMaps
+    from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeStridedMaps
 
     a = np.random.rand(64)
     sdfg = _strided_and_offset_maps.to_sdfg(simplify=False)
@@ -263,7 +263,7 @@ def test_normalize_strided_maps_only_touches_strided_maps():
 def test_normalize_strided_maps_leaves_loops_untouched():
     """``NormalizeStridedMaps`` is map-only: a strided ``LoopRegion`` counter is
     left as-is (only maps are normalized)."""
-    from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeStridedMaps
+    from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeStridedMaps
 
     sdfg = loop_offset_stride.to_sdfg(simplify=False)  # a strided for-loop, no maps
     changed = NormalizeStridedMaps().apply_pass(sdfg, {})
