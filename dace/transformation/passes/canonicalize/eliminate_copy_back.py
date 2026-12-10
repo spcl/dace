@@ -13,7 +13,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import reachable
+from dace.transformation.passes.canonicalize.value_forwarding import reachable_nodes
 
 
 @dataclass
@@ -160,7 +160,7 @@ def in_place(state: SDFGState, found: CopyBack) -> bool:
         return False
     element = placed(write, subset, found)
     facts = state.sdfg.facts()
-    ahead = reachable(state, writes[0].src, forward=False) | {writes[0].src}
+    ahead = reachable_nodes(state, writes[0].src, forward=False) | {writes[0].src}
     for edge in state.in_edges(entry):
         # A view may read any of the target.
         if not edge.data.is_empty() and isinstance(state.sdfg.arrays[edge.data.data], data.View):

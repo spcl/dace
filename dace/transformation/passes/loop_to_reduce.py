@@ -54,7 +54,7 @@ from dace.transformation.interstate.loop_to_map import (
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.recurrence import extreme_wcr, guarded_update, reduction_fold
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
+from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.loop_fission import LoopFission, single_compute_state
 from dace.transformation.passes.parallelization.parallelize_loops import rescuing_wcr
 
@@ -324,7 +324,7 @@ def collapse_accumulator_chains(sdfg: SDFG) -> int:
     count = EliminateTrivialTasklets().apply_pass(sdfg, {}) or 0
     # An integer accumulator's load was a symbol assignment; demoted, ``o[b] -> o_index -> (o_index + 1) -> o[b]``
     # matches no ``AugAssignToWCR`` shape until the copy folds.
-    count += FoldScalarReadCopies(reads_only=True).apply_pass(sdfg, {}) or 0
+    count += ForwardValues(scopes=False).apply_pass(sdfg, {}) or 0
     count += reassociate_accumulator_chains(sdfg)
     count += _augassign_to_wcr_per_state(sdfg)
     return count
@@ -371,7 +371,7 @@ def retarget_wcr_accumulators(sdfg: SDFG) -> int | None:
 
 def forward_element_stores(sdfg: SDFG) -> int:
     """Write the element a transient scalar is only copied into from the tasklet computing it: the store half of
-    the ``FoldScalarReadCopies`` load fold. A symbol accumulator demoted to a scalar reaches its store through such a scalar,
+    the scalar load fold. A symbol accumulator demoted to a scalar reaches its store through such a scalar,
     ``s -> (s + x) -> t -> s`` (bicgstab's ``__cb9``, a sum a break reads), which no ``AugAssignToWCR`` shape matches.
 
     :returns: how many scalars were forwarded.

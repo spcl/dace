@@ -8,7 +8,7 @@ from dace import data
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
+from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
 N = dace.symbol("N")
 
@@ -28,7 +28,7 @@ def scalar_copies(sdfg: dace.SDFG) -> int:
 def folded(program, **arrays):
     sdfg = program.to_sdfg(simplify=True)
     before = scalar_copies(sdfg)
-    FoldScalarReadCopies().apply_pass(sdfg, {})
+    ForwardValues(scopes=False).apply_pass(sdfg, {})
     sdfg.validate()
     sdfg(**arrays)
     return before, scalar_copies(sdfg)
@@ -113,7 +113,7 @@ def copy_beside_a_writer(ordered: bool) -> dace.SDFG:
 
 def test_a_copy_beside_an_unordered_writer_stays():
     sdfg = copy_beside_a_writer(ordered=False)
-    assert FoldScalarReadCopies().apply_pass(sdfg, {}) is None
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) is None
 
 
 def test_a_copy_ordering_the_overwrite_through_the_snapshot_stays():
@@ -124,7 +124,7 @@ def test_a_copy_ordering_the_overwrite_through_the_snapshot_stays():
     snapshot = next(node for node in state.data_nodes() if node.data == "s")
     clobber = next(node for node in state.nodes() if isinstance(node, nodes.Tasklet) and node.label == "clobber")
     state.add_nedge(snapshot, clobber, dace.Memlet())
-    assert FoldScalarReadCopies().apply_pass(sdfg, {}) is None
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) is None
 
 
 def test_a_copy_ordering_the_overwrite_through_an_order_tasklet_in_a_map_stays():
@@ -147,7 +147,7 @@ def test_a_copy_ordering_the_overwrite_through_an_order_tasklet_in_a_map_stays()
     state.add_nedge(order, clobber, dace.Memlet())
     state.add_memlet_path(clobber, exit_, state.add_write("A"), src_conn="z", memlet=dace.Memlet("A[i]"))
     sdfg.validate()
-    assert FoldScalarReadCopies().apply_pass(sdfg, {}) is None
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) is None
 
 
 def test_a_writer_only_the_dropped_ordering_edge_kept_in_its_map_stays_in_it():
@@ -165,14 +165,14 @@ def test_a_writer_only_the_dropped_ordering_edge_kept_in_its_map_stays_in_it():
     other = state.add_tasklet("other", {}, {"z"}, "z = 7.0")
     state.add_nedge(s, other, dace.Memlet())
     state.add_memlet_path(other, exit_, state.add_write("A"), src_conn="z", memlet=dace.Memlet("A[2 * i + 1]"))
-    assert FoldScalarReadCopies().apply_pass(sdfg, {}) == 1
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) == 1
     assert state.entry_node(other) is entry
     sdfg.validate()
 
 
 def test_a_copy_whose_writer_follows_the_read_folds():
     sdfg = copy_beside_a_writer(ordered=True)
-    assert FoldScalarReadCopies().apply_pass(sdfg, {}) == 1
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) == 1
     sdfg.validate()
 
 
@@ -182,7 +182,7 @@ def test_a_scalar_read_again_in_another_state_stays():
     t = later.add_tasklet("again", {"x"}, {"y"}, "y = x")
     later.add_edge(later.add_read("s"), None, t, "x", dace.Memlet("s[0]"))
     later.add_edge(t, "y", later.add_write("B"), None, dace.Memlet("B[0]"))
-    assert FoldScalarReadCopies().apply_pass(sdfg, {}) is None
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) is None
 
 
 def test_a_scalar_a_branch_condition_reads_stays():
@@ -195,13 +195,13 @@ def test_a_scalar_a_branch_condition_reads_stays():
     body = ControlFlowRegion("body", sdfg=sdfg)
     body.add_state("taken", is_start_block=True)
     branch.add_branch(CodeBlock("s > 0.5"), body)
-    assert FoldScalarReadCopies().apply_pass(sdfg, {}) is None
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) is None
 
 
 def test_a_scalar_an_interstate_edge_reads_stays():
     sdfg = copy_beside_a_writer(ordered=True)
     sdfg.add_state_after(sdfg.start_state, assignments={"k": "s"})
-    assert FoldScalarReadCopies().apply_pass(sdfg, {}) is None
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) is None
 
 
 def result_copy_beside_a_reader(ordered: bool) -> dace.SDFG:
@@ -226,12 +226,12 @@ def result_copy_beside_a_reader(ordered: bool) -> dace.SDFG:
 
 def test_a_result_copy_beside_an_unordered_reader_stays():
     sdfg = result_copy_beside_a_reader(ordered=False)
-    assert FoldScalarReadCopies().apply_pass(sdfg, {}) is None
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) is None
 
 
 def test_a_result_copy_whose_reader_runs_first_folds():
     sdfg = result_copy_beside_a_reader(ordered=True)
-    assert FoldScalarReadCopies().apply_pass(sdfg, {}) == 1
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert "r" not in {node.data for node in sdfg.start_state.data_nodes()}
 
@@ -253,7 +253,7 @@ def test_a_copy_out_of_a_view_bound_to_the_scalar_alone_stays():
     state.add_edge(s, None, use, "x", dace.Memlet("s[0]"))
     state.add_edge(use, "y", state.add_write("B"), None, dace.Memlet("B[0]"))
     sdfg.validate()
-    assert FoldScalarReadCopies().apply_pass(sdfg, {}) is None
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) is None
     sdfg.validate()
 
 
@@ -306,8 +306,8 @@ def broadcast_by_a_map(
 
 def test_a_copy_broadcast_by_a_map_folds_into_its_memlet_tree():
     sdfg = broadcast_by_a_map("broadcast_fold")
-    assert FoldScalarReadCopies().apply_pass(sdfg, {}) is None
-    assert FoldScalarReadCopies(scopes=True).apply_pass(sdfg, {}) == 1
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) is None
+    assert ForwardValues(scopes=True).apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert scalar_copies(sdfg) == 0 and "s" not in {n.data for n in sdfg.start_state.data_nodes()}
     A, B = np.random.rand(2), np.zeros(5)
@@ -317,13 +317,13 @@ def test_a_copy_broadcast_by_a_map_folds_into_its_memlet_tree():
 
 def test_a_copy_broadcast_by_a_map_writing_its_source_stays():
     sdfg = broadcast_by_a_map("broadcast_clobbered", writes_source=True)
-    assert FoldScalarReadCopies(scopes=True).apply_pass(sdfg, {}) is None
+    assert ForwardValues(scopes=True).apply_pass(sdfg, {}) is None
 
 
 def test_a_copy_broadcast_into_a_nested_sdfg_stays():
     """A nested SDFG's connector descriptor must match the container it reads: the scalar stays its input."""
     sdfg = broadcast_by_a_map("broadcast_nested", nested=True)
-    assert FoldScalarReadCopies(scopes=True).apply_pass(sdfg, {}) is None
+    assert ForwardValues(scopes=True).apply_pass(sdfg, {}) is None
     sdfg.validate()
 
 
@@ -332,20 +332,20 @@ def test_a_host_element_broadcast_into_a_kernel_stays():
     sdfg = broadcast_by_a_map(
         "broadcast_host_into_kernel", storage=dace.StorageType.CPU_Heap, schedule=dace.ScheduleType.GPU_Device
     )
-    assert FoldScalarReadCopies(scopes=True).apply_pass(sdfg, {}) is None
+    assert ForwardValues(scopes=True).apply_pass(sdfg, {}) is None
 
 
 def test_a_device_element_broadcast_into_a_kernel_folds():
     sdfg = broadcast_by_a_map(
         "broadcast_device_into_kernel", storage=dace.StorageType.GPU_Global, schedule=dace.ScheduleType.GPU_Device
     )
-    assert FoldScalarReadCopies(scopes=True).apply_pass(sdfg, {}) == 1
+    assert ForwardValues(scopes=True).apply_pass(sdfg, {}) == 1
     assert scalar_copies(sdfg) == 0
 
 
 def test_a_device_element_broadcast_by_a_host_map_stays():
     sdfg = broadcast_by_a_map("broadcast_device_on_host", storage=dace.StorageType.GPU_Global)
-    assert FoldScalarReadCopies(scopes=True).apply_pass(sdfg, {}) is None
+    assert ForwardValues(scopes=True).apply_pass(sdfg, {}) is None
 
 
 if __name__ == "__main__":

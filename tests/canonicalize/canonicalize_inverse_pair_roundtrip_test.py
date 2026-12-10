@@ -32,7 +32,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
+from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 
 N = dace.symbol("N")
@@ -219,7 +219,7 @@ def test_mapfission_then_mapfusion_roundtrip():
 
     sdfg = two_stmt_map.to_sdfg(simplify=True)
     # Canonicalize folds the frontend's scalar copies before fission and fusion; so does this direct call.
-    FoldScalarReadCopies().apply_pass(sdfg, {})
+    ForwardValues(scopes=False).apply_pass(sdfg, {})
     assert _nmaps(sdfg) == 1, "the fixture must start as a single two-statement map"
     nfis = sdfg.apply_transformations_repeated(MapFission)
     sdfg.validate()

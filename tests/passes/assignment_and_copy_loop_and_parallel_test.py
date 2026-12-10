@@ -28,7 +28,7 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
+from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
 N = dace.symbol("N")
 
@@ -94,7 +94,7 @@ def test_copy_loop_lifts_to_copy_libnode():
     sdfg = _copy_loop.to_sdfg(simplify=True)
     # The pipeline's structural cleanup folds the frontend ``AccessNode -> scalar-slice ->
     # Tasklet`` bridge before the lift runs; mirror that here so the ``_out = _in`` detector matches.
-    FoldScalarReadCopies().apply_pass(sdfg, {})
+    ForwardValues(scopes=False).apply_pass(sdfg, {})
 
     lifted = AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
     assert lifted == 1
@@ -188,7 +188,7 @@ def test_self_referential_copy_loop_is_not_lifted():
             a[i] = a[i - 1]
 
     sdfg = _shift.to_sdfg(simplify=True)
-    FoldScalarReadCopies().apply_pass(sdfg, {})
+    ForwardValues(scopes=False).apply_pass(sdfg, {})
     AssignmentAndCopyKernelToMemsetAndMemcpy().apply_pass(sdfg, {})
     assert _count(sdfg, CopyLibraryNode) == 0
 

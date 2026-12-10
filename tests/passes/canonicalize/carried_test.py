@@ -13,7 +13,6 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     ACC_PREV,
     LiftReductions,
@@ -21,6 +20,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     carried_values,
     classify,
 )
+from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -184,7 +184,7 @@ def rowsum(b: dace.float64[K, N], out: dace.float64[N]):
 def test_mapped_update_is_carried_before_specialization():
     """LiftLoopCarriedReduction: the in-place map update is carried even at symbolic extents."""
     sdfg = rowsum.to_sdfg(simplify=True)
-    FoldScalarReadCopies().apply_pass(sdfg, {})
+    ForwardValues(scopes=False).apply_pass(sdfg, {})
     (loop,) = loops_of(sdfg)
     carried = by_container(loop)["out"]
     assert mentions_prev(carried.update)
@@ -342,7 +342,7 @@ def test_classify_array_reduce():
     (loop,) = loops_of(sdfg)
     assert classify(by_container(loop)["out"]) is Row.ARRAY_REDUCE
     sdfg = rowsum.to_sdfg(simplify=True)
-    FoldScalarReadCopies().apply_pass(sdfg, {})
+    ForwardValues(scopes=False).apply_pass(sdfg, {})
     (loop,) = loops_of(sdfg)
     assert classify(by_container(loop)["out"]) is Row.ARRAY_REDUCE
 

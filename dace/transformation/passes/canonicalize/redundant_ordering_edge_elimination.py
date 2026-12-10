@@ -13,13 +13,13 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import reachable
 from dace.transformation.passes.canonicalize.route_ordering_through_data import (
     StateFacts,
     blocking_ordering_edges,
     guards_nothing,
     lost_conflicts,
 )
+from dace.transformation.passes.canonicalize.value_forwarding import reachable_nodes
 
 #: One state edge, as the tuple needed to re-add it unchanged.
 EdgeTuple = tuple[nodes.Node, str | None, nodes.Node, str | None, Memlet]
@@ -152,13 +152,13 @@ def drop_unguarding_edges(state: SDFGState) -> int:
         if pairs and (scope[edge.src] is not None or edge.dst in targets or edge.src in targets):
             continue
         # A writer already ordered before the source would close a cycle: the edge stays
-        if pairs and any(target in reachable(state, edge.src, forward=False) for target in targets):
+        if pairs and any(target in reachable_nodes(state, edge.src, forward=False) for target in targets):
             continue
         state.remove_edge(edge)
         # A target the source or another target already reaches needs no edge (a library node takes no extra input)
-        still_ordered = reachable(state, edge.src) if targets else set()
+        still_ordered = reachable_nodes(state, edge.src) if targets else set()
         for target in targets:
-            still_ordered |= reachable(state, target)
+            still_ordered |= reachable_nodes(state, target)
         for target in targets:
             if target not in still_ordered:
                 state.add_nedge(edge.src, target, Memlet())

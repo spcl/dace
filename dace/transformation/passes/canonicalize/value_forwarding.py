@@ -127,6 +127,11 @@ def reachable_nodes(state: SDFGState, start: nodes.Node, forward: bool = True) -
     return seen
 
 
+def writers(state: SDFGState, name: str) -> list[nodes.Node]:
+    """The nodes through which ``state`` writes container ``name``: the access nodes it flows into."""
+    return [node for node in state.data_nodes() if node.data == name and state.in_degree(node) > 0]
+
+
 def block_writes(block: ControlFlowBlock, name: str) -> bool:
     """Whether ``block`` (any state inside it) writes ``name``."""
     states = (
@@ -1680,6 +1685,15 @@ def forward_copy(
                     ):
                         tree_edge.data.subset.offset(shifts, False)
         src_nodes = [node for node in state.data_nodes() if node.data == source.src]
+        fills = [edge for edge in state.in_edges(copy_node) if not edge.data.is_empty()]
+        if isinstance(owner.arrays.get(copy_node.data), data.Scalar) and len(fills) == 1:
+            # Moved from FoldScalarReadCopies' ``fold``: a scalar's readers stay where the scalar
+            # sat, fed by whatever fed it (a map entry keeps its scope); a source access node
+            # outside that scope cannot feed them directly.
+            fill = fills[0]
+            state.add_edge(fill.src, fill.src_conn, read.dst, read.dst_conn, read.data)
+            state.remove_edge(read)
+            return True
         if src_nodes:
             src_node = src_nodes[0]
             for cand in src_nodes:
@@ -1747,6 +1761,14 @@ def cleanup_copy_transient(owner: SDFG, transient_name: str) -> None:
             outgoing = [edge for edge in list(state.out_edges(transient)) if not edge.data.is_empty()]
             if outgoing:
                 continue
+            # Moved from FoldScalarReadCopies' ``fold``: an empty edge out of the scalar orders a later
+            # node after the read; a node it alone kept inside a scope stays inside it.
+            entry = state.entry_node(transient)
+            for edge in list(state.out_edges(transient)):
+                if edge.data.is_empty():
+                    state.remove_edge(edge)
+                    if entry is not None and state.in_degree(edge.dst) == 0:
+                        state.add_nedge(entry, edge.dst, Memlet())
             for edge in list(state.in_edges(transient)):
                 if edge.src in state.nodes() and edge.dst in state.nodes():
                     state.remove_edge(edge)

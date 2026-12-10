@@ -48,7 +48,6 @@ from dace.transformation.passes.canonicalize.empty_state_elimination import Empt
 from dace.transformation.passes.canonicalize.equality_guarded_axis import EqualityGuardedAxisToIndex
 from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.forward_copies import ForwardCopies
 from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
@@ -286,7 +285,7 @@ class StructuralCleanup(ppl.Pass):
             EqualizeSymbolDtypes(),
             *symbol_phase(),
             SymbolDedup(),
-            FoldScalarReadCopies(),
+            ForwardValues(scopes=False),
             walk_fuse,
             # Fused into one state, a reduction seeded with its identity holds the identity itself
             FoldIdentitySeedIntoReduce(),
@@ -626,7 +625,7 @@ def ingest(target: str) -> Stages:
         (INGEST, RequireStructuredControlFlow()),
         (INGEST, RemoveViews()),
         (INGEST, EliminateTrivialTasklets()),
-        (INGEST, FoldScalarReadCopies()),
+        (INGEST, ForwardValues(scopes=False)),
         (INGEST, CollapseNoOpCast()),
         (INGEST, NormalizeNegativeStride()),
         (INGEST, UniqueLoopIterators()),
@@ -1038,7 +1037,7 @@ def finish() -> Stages:
         (FINISH, EliminateTrivialTasklets()),
         # A one-element copy inside a map lowers to a tasklet again, before the folds below
         (FINISH, OneElementCopiesToTasklets()),
-        (FINISH, FoldScalarReadCopies(scopes=True)),
+        (FINISH, ForwardValues(scopes=True)),
         # A staging copy sits in its readers' map scope, fed from the map entry, only once the terminal inlining has run
         (FINISH, PatternApplyOnceEverywhere([RedundantMapReadCopy()])),
         # The terminal inlining and the folds above leave nests perfect that fusion saw imperfect (a selecting map

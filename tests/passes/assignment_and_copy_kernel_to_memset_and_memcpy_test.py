@@ -21,7 +21,7 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
+from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
 # Global dimension size for all test arrays
 DIM_SIZE = 10
@@ -257,7 +257,7 @@ def _sdfg_from_program(program) -> dace.SDFG:
     # copy tasklet, as canonicalize does before it runs the lift.
     sdfg = program.to_sdfg()
     sdfg.simplify()
-    FoldScalarReadCopies().apply_pass(sdfg, {})
+    ForwardValues(scopes=False).apply_pass(sdfg, {})
     return sdfg
 
 

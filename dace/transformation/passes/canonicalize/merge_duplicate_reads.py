@@ -16,7 +16,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import reachable
+from dace.transformation.passes.canonicalize.value_forwarding import reachable_nodes
 
 
 def mergeable(sdfg: SDFG, edge: MultiConnectorEdge[Memlet]) -> bool:
@@ -45,8 +45,8 @@ def reads_precede_writes(
     (a reader that also writes it counts as after): then one read before all readers sees what each of them saw."""
     name = reads[0].data.data
     scope = source if isinstance(source, nodes.EntryNode) else scopes[source]
-    before = reachable(state, source, forward=False) | {source}
-    after = [reachable(state, edge.dst) | {edge.dst} for edge in reads]
+    before = reachable_nodes(state, source, forward=False) | {source}
+    after = [reachable_nodes(state, edge.dst) | {edge.dst} for edge in reads]
     for node in state.nodes():
         if node is source or node in before or not in_scope(scopes, node, scope):
             continue
@@ -95,7 +95,7 @@ def merge(sdfg: SDFG, state: SDFGState, reads: list[MultiConnectorEdge[Memlet]])
     A tasklet, not an access-node copy: a single-element copy stays a tasklet in the canonical form."""
     for edge in reads:
         scalar = copied_scalar(sdfg, state, edge)
-        if scalar is None or any(edge.dst in reachable(state, other.dst) for other in reads if other is not edge):
+        if scalar is None or any(edge.dst in reachable_nodes(state, other.dst) for other in reads if other is not edge):
             continue
         for other in reads:
             if other is not edge:

@@ -37,7 +37,7 @@ from dace.sdfg.propagation import propagate_memlets_map_scope
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import control_flow_reads
+from dace.transformation.passes.canonicalize.value_forwarding import control_flow_reads
 
 # A producer-side value the clone needs: container, point to read it at, and the access node that
 # stores it there (None when the producer simply reads the container through its map entry).

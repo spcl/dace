@@ -8,7 +8,7 @@ from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import AbstractControlFlowRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import reachable, writers
+from dace.transformation.passes.canonicalize.value_forwarding import reachable_nodes, writers
 from dace.transformation.passes.unique_names import rename_connector
 
 
@@ -31,7 +31,7 @@ def written_after(sdfg: SDFG, state: SDFGState, source: nodes.AccessNode) -> boo
     """Whether ``source.data`` may be written after ``source`` is read, in ``state`` or in a block after it."""
     if state.parent_graph is not sdfg:
         return True
-    before = reachable(state, source, forward=False)
+    before = reachable_nodes(state, source, forward=False)
     if any(node is not source and node not in before for node in writers(state, source.data)):
         return True
     for block in sdfg.bfs_nodes(state):

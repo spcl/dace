@@ -31,7 +31,6 @@ from dace.transformation.passes.analysis.recurrence import (
     split_linear_in_carry,
     tasklet_symbolic_output,
 )
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.constant_store_to_logical_reduction import (
@@ -51,6 +50,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accu
     MaskGuardedAccumulation,
 )
 from dace.transformation.passes.canonicalize.split_statements import value_edges
+from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.loop_to_reduce import LoopToReduce, chase_forward_to_accum, only_read_modify_written
 
 __all__ = [
@@ -1291,7 +1291,7 @@ class LiftReductions(ppl.Pass):
         if not planned:
             # The array row reads through scalar copies (the prefix the array member's tests apply), which
             # hide the carried update from the plan: fold once and look again before giving up.
-            folded = FoldScalarReadCopies().apply_pass(sdfg, pipeline_results) or 0
+            folded = ForwardValues(scopes=False).apply_pass(sdfg, pipeline_results) or 0
             if folded:
                 planned = self.reduction_plan(sdfg, pipeline_results)
         if not planned:
@@ -1355,6 +1355,6 @@ class LiftReductions(ppl.Pass):
 
     def lift_array(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:
         """Lift in-place array reductions to WCR, folding the scalar copies the member's matcher reads through."""
-        lifted = FoldScalarReadCopies().apply_pass(sdfg, pipeline_results) or 0
+        lifted = ForwardValues(scopes=False).apply_pass(sdfg, pipeline_results) or 0
         lifted += LiftLoopCarriedReduction().apply_pass(sdfg, pipeline_results) or 0
         return lifted

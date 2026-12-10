@@ -45,7 +45,7 @@ from dace.sdfg.state import SDFGState
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import reachable
+from dace.transformation.passes.canonicalize.value_forwarding import reachable_nodes
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 from dace.transformation.passes.scalar_fission import subsets_cover
 
@@ -75,8 +75,8 @@ def overwriter(state: SDFGState, written: nodes.AccessNode) -> nodes.AccessNode 
     writes = [edge.data.get_dst_subset(edge, state) for edge in incoming]
     if not writes or any(subset is None for subset in writes):
         return None
-    after = reachable(state, written)
-    before = reachable(state, written, forward=False)
+    after = reachable_nodes(state, written)
+    before = reachable_nodes(state, written, forward=False)
     others = [n for n in state.data_nodes() if n.data == name and n is not written]
     for node in others:
         if node not in after:
@@ -102,7 +102,7 @@ def overwriter(state: SDFGState, written: nodes.AccessNode) -> nodes.AccessNode 
                     cover.append(subset)
         if not cover or not all(subsets_cover(cover, subset, symbolic.Facts.none()) for subset in writes):
             continue
-        later = reachable(state, node)
+        later = reachable_nodes(state, node)
         if all(other is node or other in before or other in later for other in others):
             return node
     return None
@@ -188,7 +188,7 @@ def overwritten_in_scope(state: SDFGState, entry: nodes.MapEntry, writer: nodes.
         return False
     written = [edge.data.subset for edge in outs]
     scope = state.scope_dict()
-    after = reachable(state, writer)
+    after = reachable_nodes(state, writer)
     for other in state.in_edges(exit_node):
         later = other.src
         if (

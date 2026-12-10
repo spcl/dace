@@ -18,10 +18,10 @@ from dace.isolation import set_openmp_thread_count
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_loop_carried_reduction import (
     LiftLoopCarriedReduction,
 )
+from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
 K = dace.symbol("K")
 N = dace.symbol("N")
@@ -29,7 +29,7 @@ N = dace.symbol("N")
 
 def apply(sdfg) -> int:
     # Canonicalize folds the frontend's scalar copies before the lift; so does this direct call.
-    FoldScalarReadCopies().apply_pass(sdfg, {})
+    ForwardValues(scopes=False).apply_pass(sdfg, {})
     res = Pipeline([LiftLoopCarriedReduction()]).apply_pass(sdfg, {})
     return (res or {}).get("LiftLoopCarriedReduction", 0) or 0
 

@@ -38,7 +38,7 @@ from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
-from dace.transformation.passes.canonicalize.fold_scalar_read_copies import control_flow_reads
+from dace.transformation.passes.canonicalize.value_forwarding import control_flow_reads
 
 
 def block_writes(block: ControlFlowBlock, name: str) -> bool:
@@ -82,7 +82,7 @@ class OffsetCopies:
         return forwarded
 
     @staticmethod
-    def forwardable(sdfg: SDFG, state: SDFGState, edge, accesses, named: set[str]) -> list | None:
+    def forwardable(sdfg: SDFG, state: SDFGState, edge, accesses, named: OrderedSet[str] | set[str]) -> list | None:
         """The per-dimension offset ``source - copy`` when ``edge`` is a copy the contract admits, else ``None``."""
         src, dst = edge.src, edge.dst
         copied = offset_copy_subsets(sdfg, state, edge, named)
@@ -151,7 +151,7 @@ class OffsetCopies:
 
 
 def offset_copy_subsets(
-    sdfg: SDFG, state: SDFGState, edge, named: set[str]
+    sdfg: SDFG, state: SDFGState, edge, named: OrderedSet[str] | set[str]
 ) -> tuple[subsets.Range, subsets.Range] | None:
     """The source and destination ranges of ``edge`` when it copies an equally shaped range of an array into the
     whole of a transient array of the same storage that no control flow names."""

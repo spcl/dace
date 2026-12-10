@@ -2710,9 +2710,9 @@ def dace_s1161(
 # Reproducer: Fixes and tests and things (30b3aa638b)
 def test_s1161():
     sdfg = parsed_simplified(dace_s1161)
-    from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
+    from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
-    FoldScalarReadCopies().apply_pass(sdfg, {})
+    ForwardValues(scopes=False).apply_pass(sdfg, {})
     be = branch_elimination.BranchElimination()
     cblocks = {n for n, g in sdfg.all_nodes_recursive() if isinstance(n, ConditionalBlock)}
     for cblock in cblocks:
