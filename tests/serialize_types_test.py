@@ -109,9 +109,45 @@ def test_tasklets_missing_a_code_property_do_not_share_its_default():
     assert first.code_global.language == dace.dtypes.Language.CPP
 
 
+def test_legacy_dependency_serialization_is_fixed_point():
+    sdfg = dace.SDFG("legacy_dependency_roundtrip")
+    state = sdfg.add_state()
+    producer = state.add_tasklet("producer", {}, {}, "pass")
+    consumer = state.add_tasklet("consumer", {}, {}, "pass")
+    state.add_nedge(producer, consumer, dace.Memlet())
+
+    first_save = sdfg.to_json()
+    second_save = dace.SDFG.from_json(first_save).to_json()
+
+    assert json.dumps(first_save, sort_keys=True) == json.dumps(second_save, sort_keys=True)
+
+
+def test_dependency_roundtrip_keeps_an_ordering_only_tasklet_inside_its_map():
+    sdfg = dace.SDFG("map_dependency_roundtrip")
+    sdfg.add_array("A", [4], dace.float64)
+    state = sdfg.add_state()
+    second, entry, exit_node = state.add_mapped_tasklet(
+        "second", {"i": "0:4"}, {}, "out = 2.0", {"out": dace.Memlet("A[i]")}, external_edges=True
+    )
+    first = state.add_tasklet("first", {}, {}, "pass")
+    order = state.add_tasklet("order", {}, {}, "pass")
+    state.add_nedge(entry, first, dace.Memlet())
+    state.add_nedge(first, order, dace.Memlet())
+    state.add_nedge(order, second, dace.Memlet())
+
+    first_save = sdfg.to_json()
+    loaded = dace.SDFG.from_json(first_save)
+    second_save = loaded.to_json()
+
+    assert json.dumps(first_save, sort_keys=True) == json.dumps(second_save, sort_keys=True)
+    loaded.validate()
+
+
 if __name__ == "__main__":
     test_serialize_int_float()
     test_serialize_list_int64()
     test_serialize_infinity()
     test_keys_no_property_consumes_are_reported_unless_ignored_or_metadata()
     test_tasklets_missing_a_code_property_do_not_share_its_default()
+    test_legacy_dependency_serialization_is_fixed_point()
+    test_dependency_roundtrip_keeps_an_ordering_only_tasklet_inside_its_map()

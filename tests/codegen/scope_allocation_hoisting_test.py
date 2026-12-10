@@ -61,6 +61,46 @@ def test_loop_dependent_shape_is_refused():
     assert sdfg.arrays["buf"].lifetime == dace.AllocationLifetime.Scope
 
 
+def growing_size_sdfg() -> dace.SDFG:
+    """A heap buffer sized by the free symbol ``n``, used in one state of a loop that grows ``n`` on an
+    interstate edge (QE cegterg's Davidson subspace ``nbase_iter``, whose ``np.linalg.inv`` pivots
+    were allocated once at entry and then overrun by LAPACK)."""
+    from dace.sdfg.state import LoopRegion
+
+    n = dace.symbol("n", dace.int64)
+    sdfg = dace.SDFG("growing_size")
+    sdfg.add_symbol("n", dace.int64)
+    sdfg.add_array("A", [64], dace.float64)
+    sdfg.add_array("out", [64], dace.float64)
+    sdfg.add_transient("buf", [n], dace.float64, storage=dace.StorageType.CPU_Heap)
+    loop = LoopRegion("grow", "t < 4", "t", "t = 0", "t = t + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    use = loop.add_state("use", is_start_block=True)
+    buf = use.add_access("buf")
+    use.add_nedge(use.add_read("A"), buf, dace.Memlet("A[0:n]"))
+    use.add_nedge(buf, use.add_write("out"), dace.Memlet("out[0:n]"))
+    grown = loop.add_state("grown")
+    loop.add_edge(use, grown, dace.InterstateEdge(assignments={"n": "n + 8"}))
+    sdfg.validate()
+    return sdfg
+
+
+def test_size_reassigned_in_the_loop_is_not_hoisted():
+    """``n`` is free (read before written), but the loop assigns it: an allocation at entry would keep
+    the first size, and later iterations would write past it."""
+    sdfg = growing_size_sdfg()
+    depths = allocation_lines(sdfg, "buf")
+    assert depths, "buf is not heap-allocated -- the test would be vacuous"
+    assert all(d >= 1 for d in depths), f"buf is allocated outside the loop that resizes it: depths {depths}"
+
+
+def test_size_reassigned_in_the_loop_numerics():
+    A = np.random.RandomState(1).rand(64)
+    out = np.zeros(64)
+    growing_size_sdfg()(A=A, out=out, n=8)
+    assert np.allclose(out[:32], A[:32]) and np.all(out[32:] == 0)
+
+
 def test_numerics_unchanged():
     A = np.random.RandomState(0).rand(64)
     out = np.zeros(64)
@@ -71,4 +111,6 @@ def test_numerics_unchanged():
 if __name__ == "__main__":
     test_loop_nested_heap_allocation_is_not_reallocated_per_iteration()
     test_loop_dependent_shape_is_refused()
+    test_size_reassigned_in_the_loop_is_not_hoisted()
+    test_size_reassigned_in_the_loop_numerics()
     test_numerics_unchanged()

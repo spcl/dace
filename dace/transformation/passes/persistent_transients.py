@@ -37,15 +37,27 @@ def persistent_size_symbols(sdfg: SDFG) -> set[str]:
     :return: Names that hold one value for the whole run.
     """
     allowed = {str(s) for s in sdfg.free_symbols} | set(sdfg.constants_prop.keys())
+    return allowed - reassigned_symbols(sdfg)
+
+
+def reassigned_symbols(sdfg: SDFG) -> set[str]:
+    """The symbol names an interstate edge assigns or a loop iterates over, anywhere in ``sdfg``'s tree.
+
+    Such a name may still be free in ``sdfg`` (read before written, ``n = n + 1``), so being free does not
+    make it one value for the whole run. Tree-wide, since a nested assignment to an outer name is
+    indistinguishable from a rebinding.
+
+    :param sdfg: The SDFG whose tree to scan.
+    :return: The names assigned somewhere in the tree.
+    """
     reassigned: set[str] = set()
-    # Tree-wide: a nested assignment to a root-owned name is indistinguishable from a rebinding.
     for nested in sdfg.all_sdfgs_recursive():
         for edge in nested.all_interstate_edges():
             reassigned |= set(edge.data.assignments.keys())
         for cfg in nested.all_control_flow_regions(recursive=True):
             if isinstance(cfg, LoopRegion) and cfg.loop_variable:
                 reassigned.add(str(cfg.loop_variable))
-    return allowed - reassigned
+    return reassigned
 
 
 def size_symbols_at_root(nsdfg: SDFG, names: set[str]) -> set[str] | None:

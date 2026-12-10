@@ -121,6 +121,21 @@ def in_sequential_specialization_arm(block) -> bool:
     return False
 
 
+def is_own_fallback_arm(conditional: ControlFlowBlock | None, block: ControlFlowBlock | None) -> bool:
+    """Whether ``block`` sits at the top level of a branch of ``conditional`` that holds a pinned fallback loop.
+
+    Narrower than :func:`in_sequential_specialization_arm`, which is also true for every block nested deeper in
+    the arm (the fallback loop's own body and the conditionals inside it): only ``conditional`` itself owns this
+    arm, so only its entry location must not be taken from the arm.
+    """
+    if not isinstance(conditional, ConditionalBlock) or block is None:
+        return False
+    return any(
+        block.parent_graph is branch and any(isinstance(b, LoopRegion) and b.pinned_sequential for b in branch.nodes())
+        for condition, branch in conditional.branches
+    )
+
+
 def runs_on_every_path(block) -> bool:
     """Whether ``block`` runs on every path through its SDFG: no conditional around it, only loops that provably
     iterate, and no conditional edge, break, continue or return on the way."""
@@ -1671,6 +1686,9 @@ class OffloadToAccelerator(ppl.Pass):
         if edge.data and not edge.data.is_empty():
             data_name = edge.data.data
 
+            if isinstance(sdfg.arrays[data_name], data.NonMaterial):
+                return OrderedSet()
+
             if is_array(data_name, sdfg):  # array access on edge
                 return {data_name}
 
@@ -2323,6 +2341,12 @@ class OffloadToAccelerator(ppl.Pass):
         children = [child for child in IR.next if child.block not in self._fallthrough_entries]
         if len(children) != 1:
             return
+        # Unless that one real arm is the conditional's own sequential fallback: the arm copies in and out inside
+        # itself (:func:`in_sequential_specialization_arm`), so its host use is no entry location. Taken as one, the
+        # copies sat around the conditional and ran on every execution, the arm taken or not (qe_vexx_k's
+        # ``if okvan and tqr`` scatter: ``rhoc`` to the host and back once per band pair, about 0.9 GB per call).
+        if is_own_fallback_arm(IR.block, children[0].block):
+            return
 
         # Behavior 2:
         # if there is a single direct child, then analyse the section & find first known location of each used array
@@ -2693,8 +2717,16 @@ class OffloadToAccelerator(ppl.Pass):
             # never written already matches on the device, and when it is a nested SDFG's input
             # connector the copy is not merely wasted -- it writes a container the body may only read
             # (npbench scattering_self_energies' ``neigh_idx``).
+            # An argument whose entry value nothing reads needs no copy IN, the host-to-device fill of a host
+            # array's device twin. For an argument whose home is the device, the same direction is the copy BACK
+            # of what its host twin computed, which is the result: a host library node writing a host connector
+            # (ScatterConflictCheck's flag and scratch) left the device argument unwritten without it.
             cpu_set, gpu_set = self.exit_sets(node)
-            gpu_copies = {name for name in cpu_set & next.gpu_set if name not in self._no_copy_in_needed}
+            gpu_copies = {
+                name
+                for name in cpu_set & next.gpu_set
+                if name not in self._no_copy_in_needed or is_array_stored_on_GPU(sdfg, name)
+            }
             if gpu_copies:
                 place_copy(node_block, next_block, gpu_copies, to_gpu=True)
 
@@ -3028,6 +3060,14 @@ class OffloadToAccelerator(ppl.Pass):
             int_memlet = deepcopy(edge.data)
             state.remove_edge(edge)
 
+            # A token cannot cross the wrapper; replace its pair with ordering edges around the whole map.
+            if isinstance(state.sdfg.arrays.get(ext_memlet.data), data.NonMaterial):
+                producer = state.in_edges(src)[0].src
+                state.remove_node(src)
+                state.add_nedge(producer, map_entry, Memlet())
+                state.add_nedge(map_entry, dst, Memlet())
+                continue
+
             # An empty memlet ORDERS; it carries no data and so may not carry a connector.
             if ext_memlet.is_empty():
                 state.add_nedge(src, map_entry, ext_memlet)
@@ -3063,6 +3103,13 @@ class OffloadToAccelerator(ppl.Pass):
             int_memlet = deepcopy(edge.data)
             ext_memlet = deepcopy(edge.data)
             state.remove_edge(edge)
+
+            if isinstance(state.sdfg.arrays.get(int_memlet.data), data.NonMaterial):
+                consumer = state.out_edges(dst)[0].dst
+                state.remove_node(dst)
+                state.add_nedge(src, map_exit, Memlet())
+                state.add_nedge(map_exit, consumer, Memlet())
+                continue
 
             if int_memlet.is_empty():  # ordering edge, see above
                 state.add_nedge(src, map_exit, int_memlet)

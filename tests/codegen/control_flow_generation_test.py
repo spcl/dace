@@ -132,6 +132,24 @@ def test_extraneous_goto_nested():
     assert "goto" not in sdfg.generate_code()[0].code
 
 
+def test_unconditional_backedge_after_an_intermediate_state_is_not_fallthrough():
+    sdfg = dace.SDFG("intermediate_state_backedge")
+    sdfg.add_array("A", [2], dace.int32)
+    init = sdfg.add_state("init", is_start_block=True)
+    body = sdfg.add_state("body")
+    tasklet = body.add_tasklet("write", {}, {"out"}, "out = i")
+    body.add_edge(tasklet, "out", body.add_write("A"), None, dace.Memlet("A[i]"))
+    wait = sdfg.add_state("wait")
+    sdfg.add_edge(init, body, dace.InterstateEdge(assignments={"i": "0"}))
+    sdfg.add_edge(body, wait, dace.InterstateEdge("i < 1"))
+    sdfg.add_edge(wait, body, dace.InterstateEdge(assignments={"i": "i + 1"}))
+
+    values = np.full(2, -1, dtype=np.int32)
+    with dace.config.set_temporary("optimizer", "detect_control_flow", value=False):
+        sdfg(A=values)
+    assert np.array_equal(values, [0, 1])
+
+
 @pytest.mark.parametrize("detect_control_flow", (False, True))
 def test_do_while_if_while(detect_control_flow):
     """
@@ -195,5 +213,6 @@ if __name__ == "__main__":
     test_single_outedge_branch()
     test_extraneous_goto()
     test_extraneous_goto_nested()
+    test_unconditional_backedge_after_an_intermediate_state_is_not_fallthrough()
     test_do_while_if_while(False)
     test_do_while_if_while(True)

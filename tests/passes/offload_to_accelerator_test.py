@@ -22,6 +22,10 @@ import pytest
 
 import dace
 from dace import dtypes
+from dace.libraries.sort.nodes.scatter_conflict_check import INPUT_CONNECTOR_NAME as SCATTER_INPUT
+from dace.libraries.sort.nodes.scatter_conflict_check import OUTPUT_CONNECTOR_NAME as SCATTER_FLAG
+from dace.libraries.sort.nodes.scatter_conflict_check import SCRATCH_CONNECTOR_NAME as SCATTER_SCRATCH
+from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.libraries.standard.nodes.find_first import INDEX_NAME, OUTPUT_CONNECTOR_NAME, FindFirst
 from dace.libraries.standard.nodes.merge_node import MergeLibraryNode
@@ -30,6 +34,7 @@ from dace.libraries.standard.nodes.scan import Scan, ScanOp
 from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import set_fast_implementations
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
@@ -255,6 +260,45 @@ def test_a_host_pinned_library_node_keeps_its_operands_on_the_host():
                 assert state.sdfg.arrays[edge.data.data].storage not in GPU_RESIDENT_STORAGES, (
                     f"{connector} ({edge.data.data}) was moved off the host"
                 )
+
+
+def host_pinned_outputs_into_device_arguments() -> dace.SDFG:
+    """A ``ScatterConflictCheck`` whose flag and scratch are DEVICE arguments, written in full and never read:
+    the body a caller that keeps every argument in device memory offloads (one kernel of a program, with its
+    arguments placed where the program holds them)."""
+    extent, values = dace.symbol("N"), dace.symbol("M")
+    sdfg = dace.SDFG("host_pinned_outputs_into_device_arguments")
+    for name, shape in (("idx", [extent]), ("flag", [1]), ("owner", [values])):
+        sdfg.add_array(name, shape, dace.int64, storage=dtypes.StorageType.GPU_Global)
+    state = sdfg.add_state("check")
+    node = ScatterConflictCheck("check")
+    node.add_out_connector(SCATTER_SCRATCH)
+    state.add_node(node)
+    state.add_edge(state.add_read("idx"), None, node, SCATTER_INPUT, dace.Memlet("idx[0:N]"))
+    state.add_edge(node, SCATTER_FLAG, state.add_write("flag"), None, dace.Memlet("flag[0]"))
+    state.add_edge(node, SCATTER_SCRATCH, state.add_write("owner"), None, dace.Memlet("owner[0:M]"))
+    return sdfg
+
+
+def test_a_host_pinned_result_is_copied_back_into_its_device_argument():
+    """A device argument a host connector writes is computed in its host twin, so it needs the copy back.
+
+    It is also overwritten before any read, which is what spares a host argument the fill of its device twin; the
+    same direction is this argument's copy BACK. Elided as a copy-in, it left the argument unwritten, and with no
+    other effect the whole body was dead code, so the unit rendered an empty entry (T48-37, Tactics on ilu0's GPU
+    target: the kernel ``extcall_lib_sort0``)."""
+    sdfg = host_pinned_outputs_into_device_arguments()
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+    order = list(dfs_topological_sort(sdfg, [sdfg.start_block]))
+    check = next(i for i, state in enumerate(order) if any(isinstance(n, ScatterConflictCheck) for n in state.nodes()))
+    written_after = {
+        edge.dst.data
+        for state in order[check + 1 :]
+        for edge in state.edges()
+        if isinstance(edge.dst, nodes.AccessNode) and edge.dst.data in ("flag", "owner")
+    }
+    assert written_after == {"flag", "owner"}, f"only {sorted(written_after)} are copied back after the check"
 
 
 def test_a_scatter_dispatcher_copies_only_inside_its_sequential_arm():
@@ -1707,6 +1751,70 @@ def test_isolating_a_host_pinned_map_after_a_loop_requeues_only_states():
     assert all(not isinstance(n, nodes.MapEntry) or n is host_entry for n in home.nodes())
 
 
+def test_dependency_tokens_do_not_have_a_device_location():
+    sdfg = dace.SDFG("offload_dependency_tokens")
+    state = sdfg.add_state()
+    producer = state.add_tasklet("producer", {}, {}, "")
+    consumer = state.add_tasklet("consumer", {}, {}, "")
+    token = state.add_dependency(producer, consumer)
+    offload = OffloadToAccelerator()
+    assert offload.get_arrays_used_by_node(sdfg, state, producer) == OrderedSet()
+    assert offload.get_arrays_used_by_node(sdfg, state, consumer) == OrderedSet()
+    assert isinstance(token.desc(sdfg), dace.data.Token)
+    assert state.in_edges(consumer)[0].data.data == token.data
+    sdfg.validate()
+
+
+def dependency_ordered_host_tasklet_and_library(host_first: bool) -> tuple:
+    sdfg = dace.SDFG(f"offload_dependency_host_first_{host_first}")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [1], dace.float64)
+    state = sdfg.add_state()
+    host = state.add_tasklet("host", {"inp": None}, {}, "pass")
+    state.add_edge(state.add_read("A"), None, host, "inp", dace.Memlet("A[0]"))
+    device = nodes.LibraryNode("device", schedule=dtypes.ScheduleType.GPU_Device)
+    device.add_in_connector("_in")
+    device.add_out_connector("_out")
+    state.add_node(device)
+    state.add_edge(state.add_read("A"), None, device, "_in", dace.Memlet("A[0:4]"))
+    state.add_edge(device, "_out", state.add_write("B"), None, dace.Memlet("B[0]"))
+    producer, consumer = (host, device) if host_first else (device, host)
+    state.add_dependency(producer, consumer)
+    sdfg.validate()
+    return sdfg, state, host, device
+
+
+def test_host_to_device_dependency_survives_size1_wrapping():
+    sdfg, state, host, device = dependency_ordered_host_tasklet_and_library(host_first=True)
+    OffloadToAccelerator().apply_pass(sdfg, {})
+
+    host_entry = state.scope_dict()[host]
+    assert isinstance(host_entry, nodes.MapEntry)
+    assert host_entry.map.schedule == dtypes.ScheduleType.GPU_Device
+    host_exit = state.exit_node(host_entry)
+    assert any(edge.src is host and edge.dst is host_exit and edge.data.is_empty() for edge in state.out_edges(host))
+    assert any(
+        edge.src is host_exit and edge.dst is device and edge.data.is_empty() for edge in state.out_edges(host_exit)
+    )
+    sdfg.validate()
+
+
+def test_device_to_host_dependency_survives_size1_wrapping():
+    sdfg, state, host, device = dependency_ordered_host_tasklet_and_library(host_first=False)
+    OffloadToAccelerator().apply_pass(sdfg, {})
+
+    host_entry = state.scope_dict()[host]
+    assert isinstance(host_entry, nodes.MapEntry)
+    assert host_entry.map.schedule == dtypes.ScheduleType.GPU_Device
+    assert any(
+        edge.src is device and edge.dst is host_entry and edge.data.is_empty() for edge in state.out_edges(device)
+    )
+    assert any(
+        edge.src is host_entry and edge.dst is host and edge.data.is_empty() for edge in state.out_edges(host_entry)
+    )
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_the_guarded_kernel_still_canonicalizes_to_a_parallel_and_a_sequential_arm()
     test_the_fallback_arm_owns_its_copies()
@@ -1714,23 +1822,24 @@ if __name__ == "__main__":
     test_apply_gpu_transformations_offloads_with_the_pass()
     test_an_offloaded_scan_gets_its_device_lowering()
     test_a_host_pinned_library_node_keeps_its_operands_on_the_host()
+    test_a_host_pinned_result_is_copied_back_into_its_device_argument()
     test_a_scatter_dispatcher_copies_only_inside_its_sequential_arm()
     test_a_find_first_answer_stays_on_the_host()
     test_a_kernel_never_reads_a_host_pinned_result()
     test_a_kernel_never_reads_a_host_pinned_result_through_arithmetic()
-    test_a_kernel_never_reads_a_host_pinned_result_through_arithmetic_and_computes()
+    # GPU: test_a_kernel_never_reads_a_host_pinned_result_through_arithmetic_and_computes().
     test_a_scalar_a_kernel_writes_and_the_host_reads_lives_on_the_device()
     test_a_scalar_operand_never_enters_the_placement_sets()
     for build in (where_with_a_host_computed_fallback, where_with_a_device_reduced_fallback):
         test_a_select_kernel_reads_its_single_element_fallback_from_the_device(build)
     test_a_vendor_coefficient_may_stay_on_the_host()
-    test_a_select_with_a_host_computed_fallback_runs_on_the_device()
-    test_a_select_with_a_device_reduced_fallback_runs_on_the_device()
+    # GPU: test_a_select_with_a_host_computed_fallback_runs_on_the_device().
+    # GPU: test_a_select_with_a_device_reduced_fallback_runs_on_the_device().
     test_an_interstate_read_does_not_hand_the_next_state_the_device_name()
     test_fusing_the_wrappers_does_not_validate_before_the_copies_exist()
-    test_the_fused_wrappers_compute_what_the_host_tasklets_computed()
+    # GPU: test_the_fused_wrappers_compute_what_the_host_tasklets_computed().
     test_a_join_hands_on_the_locations_its_later_arm_carries()
-    test_a_join_hands_on_the_locations_its_later_arm_carries_and_computes()
+    # GPU: test_a_join_hands_on_the_locations_its_later_arm_carries_and_computes().
     test_a_wrapped_region_puts_every_root_under_its_entry()
     test_a_one_iteration_map_inside_a_kernel_leaves_a_scalar_behind()
     test_a_one_iteration_map_outside_a_kernel_keeps_its_array()
@@ -1738,16 +1847,16 @@ if __name__ == "__main__":
     test_a_small_map_in_a_host_loop_stays_on_the_host()
     test_a_map_over_the_whole_shared_array_stays_a_kernel()
     test_a_copy_hands_its_destination_the_side_of_its_source()
-    test_a_copy_before_a_host_recurrence_computes_what_numpy_computes()
+    # GPU: test_a_copy_before_a_host_recurrence_computes_what_numpy_computes().
     test_a_map_whose_size_cannot_be_ranked_stays_a_kernel()
     test_a_scatter_through_an_operator_chain_is_one_reduction()
-    test_a_scatter_fallback_on_the_host_computes_what_numpy_computes()
-    test_a_small_map_kept_on_the_host_computes_what_numpy_computes()
+    # GPU: test_a_scatter_fallback_on_the_host_computes_what_numpy_computes().
+    # GPU: test_a_small_map_kept_on_the_host_computes_what_numpy_computes().
     test_a_host_copy_out_of_a_kernel_output_is_not_a_kernel_write()
     test_an_access_node_a_code_node_outside_writes_stays_out_of_the_wrapped_group()
-    test_a_scalar_a_kernel_writes_and_a_later_state_reads_is_device_resident()
+    # GPU: test_a_scalar_a_kernel_writes_and_a_later_state_reads_is_device_resident().
     test_a_kernel_inside_a_host_map_writes_its_scalar_on_the_device()
-    test_a_kernel_inside_a_host_map_sums_into_its_scalar()
+    # GPU: test_a_kernel_inside_a_host_map_sums_into_its_scalar().
     test_apply_gpu_storage_leaves_every_scalar_on_the_host()
     test_a_read_only_array_both_sides_read_is_copied_exactly_once()
     test_a_host_only_array_is_staged_once_each_way_and_not_wrapped()
@@ -1757,6 +1866,9 @@ if __name__ == "__main__":
     test_the_ir_walk_does_not_recurse_once_per_block()
     test_traverse_ir_does_not_recurse_once_per_block()
     test_a_tail_contributes_none_of_its_remaining_siblings()
-    test_a_cpu_heap_array_survives_the_round_trip()
+    # GPU: test_a_cpu_heap_array_survives_the_round_trip().
     test_an_input_only_copy_routed_out_of_a_wrapped_region_reads_only_its_source()
     test_isolating_a_host_pinned_map_after_a_loop_requeues_only_states()
+    test_dependency_tokens_do_not_have_a_device_location()
+    test_host_to_device_dependency_survives_size1_wrapping()
+    test_device_to_host_dependency_survives_size1_wrapping()

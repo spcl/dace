@@ -97,7 +97,7 @@ def counts_from_the_end(index: Any, facts: Callable[[], Facts]) -> bool:
     return (index < 0) == True or (issymbolic(index) and holds(Relation(RelationKind.LT, index, 0), facts()))
 
 
-def _fill_missing_slices(das, ast_ndslice, array, indices, facts):
+def _fill_missing_slices(das, ast_ndslice, array, indices, facts=Facts.none):
     # Filling ndslice with default values from array dimensions
     # if ranges not specified (e.g., of the form "A[:]")
     ndslice = [None] * len(array.shape)

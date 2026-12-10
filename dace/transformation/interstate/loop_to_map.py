@@ -3238,20 +3238,6 @@ class LoopLift:
             for loop_state in loop_states:
                 if any(isinstance(n.desc(sdfg), dt.StructureView) for n in loop_state.data_nodes()):
                     return refuse(Refusal.UNSUPPORTED_BODY, f"loop body contains a StructureView in state {loop_state}")
-        # Does not privatize symbolic-size transients of library nodes
-        for loop_state in loop_states:
-            for edge in loop_state.edges():
-                library = edge.src if isinstance(edge.src, nodes.LibraryNode) else edge.dst
-                access = edge.dst if library is edge.src else edge.src
-                if (
-                    isinstance(library, nodes.LibraryNode)
-                    and isinstance(access, nodes.AccessNode)
-                    and access.desc(sdfg).transient
-                    and any(not isinstance(size, (int, sp.Integer)) for size in access.desc(sdfg).shape)
-                ):
-                    return refuse(
-                        Refusal.UNSUPPORTED_BODY, f"library node {library} uses symbolic-size transient {access.data}"
-                    )
 
         # A loop that provably runs at most once carries no cross-iteration dependence, so it is
         # trivially DOALL -- accept here, skipping the dependence analysis below (which a clamped

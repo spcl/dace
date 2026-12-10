@@ -228,14 +228,19 @@ def comparison_relation(condition: sympy.Basic) -> Relation | None:
     expression."""
     if isinstance(condition, (sympy.StrictLessThan, sympy.LessThan)):
         kind = RelationKind.LT if isinstance(condition, sympy.StrictLessThan) else RelationKind.LE
-        return Relation(kind, condition.lhs, condition.rhs)
-    if isinstance(condition, (sympy.StrictGreaterThan, sympy.GreaterThan)):
+        relation = Relation(kind, condition.lhs, condition.rhs)
+    elif isinstance(condition, (sympy.StrictGreaterThan, sympy.GreaterThan)):
         kind = RelationKind.LT if isinstance(condition, sympy.StrictGreaterThan) else RelationKind.LE
-        return Relation(kind, condition.rhs, condition.lhs)
-    if isinstance(condition, (sympy.Equality, sympy.Unequality)):
+        relation = Relation(kind, condition.rhs, condition.lhs)
+    elif isinstance(condition, (sympy.Equality, sympy.Unequality)):
         kind = RelationKind.EQ if isinstance(condition, sympy.Equality) else RelationKind.NE
-        return Relation(kind, condition.lhs, condition.rhs)
-    return None
+        relation = Relation(kind, condition.lhs, condition.rhs)
+    else:
+        return None
+    # DaCe's boolean connectors are Expr subclasses; neither those nor SymPy Booleans are arithmetic relation sides.
+    if any(not isinstance(side, sympy.Expr) or isinstance(side, (symbolic.AND, symbolic.OR)) for side in relation[1:]):
+        return None
+    return relation
 
 
 @functools.lru_cache(maxsize=1 << 16, typed=True)

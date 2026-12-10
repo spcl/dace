@@ -1,0 +1,147 @@
+4308909735f2a13179a2e730ed48fe225d8da304 2026-12-03 20:17:24 +0100 privatize_reduction_accumulator: device slot gets a device private scalar
+Improves: a GPU_Device map that reduces into a GPU_Global array slot now gets
+its private scalar in GPU_Global storage. Before, the scalar was a host
+scalar, which a Triton tile kernel cannot write.
+Affects: PrepareReductionForWidening and the wavefront skew, the two callers.
+CPU slots keep a Default scalar, so the OpenMP reduction clause is unchanged.
+Evidence: lanczos_reorth Triton codegen failed with "a tile kernel writes the
+host scalar '_priv_a'". New reproducer
+test_gpu_slot_wcr_gets_a_device_scalar fails before the fix and passes after.
+reduction_scalar_local_prep_test.py and privatize_reduction_accumulator_test.py
+pass: 29 tests.
+
+5377d041a7b360bc74d53f8b4658691b019fc53c 2026-12-03 22:04:59 +0100 LoopToMap: guarded n-D solver check proves red-black sweeps parallel; MoveLoopIntoMap sees reads behind a point write
+Improves: (A) rb_sor's red-black half-sweeps (`if (i + j) % 2 == c: u[i, j] = f(u[i +- 1, j], u[i, j +- 1])`) become 2-D parallel maps instead of sequential loops. The guarded solver check in LoopToMap took only one-dimensional point subsets and only the read's guard. It now takes point subsets of any rank, the write's own branch guard, and gives each side its own copy of the symbols that vary inside an iteration (inner loop counters), which used to be shared between the two sides. (B) MoveLoopIntoMap no longer hoists a map out of a loop whose nested body reads neighbouring lanes. A point write connector marked the container as bound, so the lane check skipped every nested access to it, reads included. The binding is now per direction. Before (B), fixing (A) alone hoisted rb_sor's sweeps out of the time loop, so each point ran every time step alone.
+Affects: LoopToMap on loops with branch-guarded multi-dimensional accesses (stencils under a parity or mask guard); MoveLoopIntoMap on lane maps whose bodies are nested SDFGs that read a container they write at one point.
+Evidence: tests/canonicalize/red_black_sweep_parallel_test.py fails at HEAD (no maps) and with (A) alone (the time loop is gone), passes with both, and matches a NumPy reference over 3 time steps. tests/transformations/loop_to_map_*, move_loop_into_map*, the lane-map, SMT and guard tests pass (219).
+
+be742ce08ca9735b8d6a3b5ff1ef07e0ca8894ab 2026-12-03 22:16:54 +0100 Merge remote-tracking branch 'origin/extended' into triton-109
+
+b6a7384df4d99802ef4eaf5fa1be31343bab1ba8 2026-12-04 10:44:14 +0100 ComplexToRealPairs: FFT, Eigh, Transpose and Reduce on complex data run as array calls over the pairs
+A library node on complex data made the pass refuse the whole SDFG, so Triton met a complex
+pointer and failed with KeyError: 'complex128'. These nodes now expand to their Python
+tasklets before the containers change, and the tasklets view each pair container as the
+complex array the call takes. offload_to_gpu applies the pass for tile programs, so the
+untiled kernels get pairs too.
+
+Improves: fft_3d and eigh_generalized on the Triton path, untiled and tiled.
+Affects: python_expansions pair views, Operands.single on pair outputs, offload_to_gpu with
+tile_programs.
+Evidence: stages.py fft_3d cpu/untiled/tiled ok (chk maxdiff 2.05e-13), eigh_generalized
+wout/vout ok (maxdiff 1e-15); complex_pairs_test and library_expansions_test pass; the new
+reproducer fails without the fix.
+
+93677913af22c21c07a5b9151522cc6ef4494e03 2026-12-04 12:54:53 +0100 SplitFlatIterators: a View flat only in its trailing dimension takes its array's shape
+cp2k_density_matrix_trs4 reads its blocks through a ``(rows, B*B)`` View of
+``(rows, B, B)``. The pass split only fully flat 1-D Views, and RemoveViews
+keeps a View whose flat index divides by a run-time size, so the View
+reached the Triton kernel ("a tile kernel cannot take the view"). A View
+whose leading dimensions match the array's and whose trailing dimension is the
+product of the rest now splits the trailing iterator; the leading indices
+carry over.
+
+Improves: cp2k_density_matrix_trs4 loses all 7 Views (next: a register tile
+over a non-constant range).
+Affects: canonicalization of Views with kept leading dimensions.
+Evidence: test_a_view_flat_in_its_trailing_dimension_takes_its_array_shape
+(map and loop) fails without the change and passes with it;
+split_flat_iterators_test (9) and version_invariant_branch_test (4) pass;
+cp2k_density_matrix_trs4 CPU stage matches NumPy.
+
+8773ca37911baf8758ffd2eda6d9cfaf4c64ad03 2026-12-04 15:02:11 +0100 Ordering-edge drop: a copy out of an access node into a scope exit writes its destination
+drop_unguarding_edges (GPU offload) judged an access node by its own container only. A private that
+accumulates into the map exit (`_wcr_priv -(+)-> MapExit -> e`) writes `e`, so the ordering edge from the
+plain store `e[i] = i * st` of the same body to it guarded a conflict and was dropped: the add ran first and
+the store overwrote it (azimint_hist's histogram edges, wrong bins on the GPU).
+
+2090046a144fb407833b55dc7e9d00c96fccb012 2026-12-04 20:18:02 +0100 Symbol facts: port the PR #2673 fixes
+Contradicting != facts raise InconsistentAssumptionsError. A nested-SDFG symbol mapped to a comparison or a
+ternary adds no fact (numeric_expression; a plain Symbol is also a sympy Boolean, so the test names the boolean
+forms). LoopToMap judges a read against the loop's facts, not those at the read: a guard or a sibling loop there
+could prove a write independent it is not. LoopToMap keeps a loop sequential when a library node in it uses a
+transient of symbolic size.
+
+9a904ae52496bdc36450efff57399ef18f141fdd 2026-12-04 20:48:10 +0100 Recompute elementwise products read by a pinned last-only scan nest
+A fold that reshapes whole-array products and scans them (prod = a * b;
+flat = prod.reshape(-1); acc += flat[i]; scan[i] = acc) stored every
+product array and every scan in full. RemoveViews now delinearizes the
+flat reads, so the fold reaches the scan sink as a perfect loop nest,
+which SinkLastOnlyScanStore did not handle.
+
+SinkLastOnlyScanStore takes a perfect nest as one scan: the final
+iteration (every iterator at its end) writes the last element, the
+store moves after the nest under a guard that every level runs, and
+every level is pinned sequential. RecomputeElementwiseReads gains a
+direct path, run in recompose for CPU before fusion: an isolated
+whole-array producer read only inside such a pinned nest is recomputed
+at each read and its array removed.
+
+Improves: memory traffic of ordered folds over elementwise products
+(no full product or scan arrays).
+Affects: sink_last_only_scan_store.py, recompute_elementwise_reads.py,
+the CPU recompose stage of the canonicalize pipeline.
+Evidence: recompute_elementwise_reads_test.py 7 passed (bit-exact
+ordered sums with -fno-fast-math, zero-trip, read outside the fold,
+overwritten input); canonicalize_sink_last_only_scan_store_test.py 17
+passed with a new nest reproducer (including empty levels). Ported from
+the 11-30 local edit in ~/Work/dace; its flat-view path is dropped
+because views are removed upstream now.
+
+274abb29b9d9a2f3cd279216085f2e924f62519c 2026-12-04 22:43:23 +0100 LoopToMap: a library node's symbolic-size transient no longer keeps its loop sequential
+The refusal ported from PR #2673 kept every loop around a library node with a symbolic-size transient sequential.
+On extended the GPU privatization already gives each iteration its own slice, so the refusal only lost parallel
+loops: doitgen's products left their kernel and row scans no longer batched (19 tests in the General Tests suite).
+
+e939e3313fa048ebf44453ef1cadbf14b1250ec9 2026-12-05 20:19:23 +0100 Canonicalization: config switch for runtime-guarded parallel loops
+Improves: the CPF assumption ablation can now measure parallelism with no runtime guard. The new config key
+optimizer.canonicalization.guards (default true) gates the three passes that version a loop behind an entry
+guard: ParallelizeUnderConstraint, ScatterToGuardedMaps and SegmentConfinedLoops. Off, such loops stay
+sequential, alongside the existing smt switch.
+Affects: canonicalize() only when the key is set false; the default pipeline is unchanged.
+Evidence: tests/passes/parallelize_under_constraint_test.py (9 passed), including the new
+test_guards_off_keeps_symbolic_stride_store_sequential, which checks that the S != 0 store emits no guard
+conditional and no Map and still computes the strided store.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+10bfb46d91e18eeff6d594459f1338098efcfb74 2026-12-06 01:14:57 +0100 CPF: label while loops and early exits Unknown, not Sequential
+Improves: loops outside the analyzable control domain (uncounted while loops,
+unlifted early exits) now carry the Unknown classification in the emitted
+loop comments. Sequential is reserved for loops with a concrete
+counterexample, matching the paper's four-way classification and the
+canon_stats mapping.
+Affects: annotate_loop_kinds.py WHILE_LOOP and EARLY_EXIT labels; tests in
+tests/codegen/cpf/test_loop_comment_fixes_2.py and test_specialization_hints.py.
+Evidence: both test files pass (141 tests); pre-commit clean on changed files.
+
+15e2958465ae0d7b0691e74aa2950a78c7bf58a0 2026-12-06 16:25:02 +0100 Lift zero-stride guard fallback loops to parallel reductions when legal
+
+5db968c20af7c63334e0b45170990fde1523236a 2026-12-06 22:45:59 +0100 Project independent affine axes out of joint scatter guards and gate inner-loop guards
+
+614559b1f14962eacb9650b61557b79f9c93f7b9 2026-12-07 11:56:36 +0100 LoopToMap: a transient only written outside the loop and rewritten in each iteration is private to it
+A transient with an access outside the loop counted as shared even when every access there only writes it (the
+np.zeros(3) ahead of a loop that refills the scratch each iteration), so the loop kept its false output dependence.
+split_loop_containers and the privatization in apply now treat such a container as loop-local when no iteration
+reads it before writing it (carried_local_transients); the nest gets its own copy and the outside writes stay on
+the original.
+
+Improves: distribution_search dace_cpu_canon 39.0 ms -> 3.70 ms on ault41 (16 threads), result validated.
+Affects: loops whose scratch arrays are initialized before the loop.
+Evidence: ault job 932444, tests/transformations/loop_to_map_*_test.py (all passed), reproducers in
+loop_to_map_carried_local_transient_test.py.
+
+5d93a2327c95376f249854ad8042368a0ae1d7f2 2026-12-07 12:59:25 +0100 Fix connector name clash in the monotone-offsets guard
+nondecreasing_check named its tasklet connectors out/lo/hi, so a kernel
+owning an array called out (grouped_gemm, ragged_hstu_attention) failed
+validation whenever guards were on and declared facts off.
+
+Improves: the guarded CSR-offsets check validates for any array names.
+Affects: ParallelizeUnderConstraint runtime checks only (dunder connectors).
+Evidence: tests/passes/parallelize_under_constraint_test.py reproducer
+fails before, passes after.
+
+191c33787fde25a1346eb5c41c71f99674cf04c4 2026-12-07 17:27:44 +0100 QE vexx canon test: pin the measured map, loop, Reduce and parallel-loop counts
+The canonical form now has 139 maps, 14 loops, 4 Reduce nodes and 214 parallel loops (maps 138, loops 17, Reduce 3 and
+186 parallel on 2026-12-03). Unknown loops stay at the bound of 5; the recurrences, FFT buffers and reductions are
+unchanged.
+

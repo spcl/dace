@@ -28,7 +28,7 @@ from tests.codegen.cpf.test_token_cuts import team_one_trip
 N = dace.symbol("N")
 M = dace.symbol("M")
 LDA = dace.symbol("lda")
-T = dace.symbol("T")
+T = dace.symbol("T", dtype=dace.int64)
 
 
 def annotated(program, name: str) -> dace.SDFG:

@@ -31,7 +31,9 @@ from dace.libraries.standard.nodes.scan import INPUT_CONNECTOR_NAME, OUTPUT_CONN
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.utils import enclosing_loops
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
 
 #: Iterations one block covers. A block's guard reads are re-read by phase 3 from cache when the block's inputs fit
 #: in L2 at a few arrays of eight bytes.
@@ -75,13 +77,14 @@ def single_body_map(state: SDFGState, entry: nodes.MapEntry) -> Phase | None:
     return Phase(entry, state.exit_node(entry), inner[0])
 
 
-def inside_map(sdfg: SDFG) -> bool:
-    """Whether ``sdfg`` is the body of a map at some level of nesting."""
+def inside_parallel_scope(state: SDFGState, private: frozenset[str]) -> bool:
+    """Whether a map encloses ``state``, or an outer loop parallelizes once the compaction's scratch is private."""
+    sdfg = state.sdfg
     while sdfg.parent_nsdfg_node is not None:
         if sdfg.parent.entry_node(sdfg.parent_nsdfg_node) is not None:
             return True
         sdfg = sdfg.parent_sdfg
-    return False
+    return any(loop_parallelizes(loop, assume_private=private) for loop in enclosing_loops(state, across_nested=True))
 
 
 def only_access(sdfg: SDFG, node: nodes.AccessNode) -> bool:
@@ -249,10 +252,11 @@ class ChunkStreamCompaction(ppl.Pass):
         done = 0
         for node, state in list(sdfg.all_nodes_recursive()):
             if isinstance(node, Scan) and isinstance(state, SDFGState) and node in state.nodes():
-                if inside_map(state.sdfg):
-                    continue  # each iteration of an enclosing parallel map compacts sequentially
                 found = match(state, node, state.sdfg)
                 if found is not None:
+                    private = frozenset((found.mask_node.data, found.rank_node.data, found.total_node.data))
+                    if inside_parallel_scope(state, private):
+                        continue  # each iteration of an enclosing parallel scope compacts sequentially
                     self.rewrite(state, state.sdfg, found)
                     done += 1
         return done or None
@@ -309,13 +313,13 @@ class ChunkStreamCompaction(ppl.Pass):
         """An empty block-body SDFG declaring ``containers`` as non-transient copies of ``sdfg``'s and every outer
         symbol, plus the block index ``block``."""
         inner = SDFG(name)
+        for symbol, stype in symbols.items():
+            inner.add_symbol(symbol, stype)
+        inner.add_symbol("block", dace.int64)
         for container in containers:
             desc = copy.deepcopy(sdfg.arrays[container])
             desc.transient = False
             inner.add_datadesc(container, desc)
-        for symbol, stype in symbols.items():
-            inner.add_symbol(symbol, stype)
-        inner.add_symbol("block", dace.int64)
         return inner
 
     def block_loop(self, inner: SDFG, before: dace.SDFGState, length: Any, loop_var: str) -> LoopRegion:

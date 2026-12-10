@@ -183,13 +183,13 @@ def asserted_relations(test: ast.expr) -> list[symbolic.Relation] | None:
         return None
     found = []
     for part in condition.args if isinstance(condition, sympy.And) else (condition,):
-        relation = symbolic.comparison_relation(part)
+        if isinstance(part, sympy.Eq) and isinstance(part.lhs, sympy.Mod) and part.rhs == 0:
+            relation = symbolic.Relation(symbolic.RelationKind.DIVIDES, part.lhs.args[1], part.lhs.args[0])
+        else:
+            relation = symbolic.comparison_relation(part)
         if relation is None and isinstance(part, (sympy.Eq, sympy.Ne)):
             kind = symbolic.RelationKind.EQ if isinstance(part, sympy.Eq) else symbolic.RelationKind.NE
-            if kind is symbolic.RelationKind.EQ and isinstance(part.lhs, sympy.Mod) and part.rhs == 0:
-                relation = symbolic.Relation(symbolic.RelationKind.DIVIDES, part.lhs.args[1], part.lhs.args[0])
-            else:
-                relation = symbolic.Relation(kind, part.lhs, part.rhs)
+            relation = symbolic.Relation(kind, part.lhs, part.rhs)
         if relation is None:
             return None
         found.append(relation)

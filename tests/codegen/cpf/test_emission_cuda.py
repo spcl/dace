@@ -12,6 +12,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable
 
 import numpy as np
@@ -20,6 +21,7 @@ import pytest
 import dace
 from dace import data as dt
 from dace.codegen.cpf import CUDA_BUILD_FLAGS, Rendering, render
+from dace.cpf_lowering import HIP_DEVICE_BLOCKS, device_entry_prologue
 from dace.frontend.python.parser import DaceProgram
 from dace.libraries.standard.nodes.scan import ScanOp
 from tests.codegen.cpf.conftest import (
@@ -123,8 +125,6 @@ def test_the_conflict_atomic_compiles_for_one_and_two_byte_accumulators(tmp_path
     nvcc = shutil.which("nvcc")
     if nvcc is None:
         pytest.skip("nvcc is not on PATH")
-    from dace.cpf_lowering import HIP_DEVICE_BLOCKS
-
     source = tmp_path / "atomic.cu"
     source.write_text(
         "#include <cstdint>\n#include <cstring>\n#include <type_traits>\n#include <cuda_fp16.h>\n"
@@ -718,3 +718,102 @@ def test_a_kernel_with_a_check_builds_with_nvcc_and_computes_what_numpy_computes
     entry(*[ctypes.c_void_p(device[arg].data.ptr) if arg in device else 1000 for arg in rendering.sdfg.arglist()])
 
     np.testing.assert_allclose(cupy.asnumpy(device["b"]), 2.0 * host, rtol=0, atol=0)
+
+
+def test_a_device_entry_binds_its_context_by_name():
+    """The entry value-initializes its state and binds the context to the ``gpu_context`` field by name: brace
+    initialization assumed the field came first, and nvcc rejected it as ``too many initializer values`` on a unit
+    whose state had no field at all (Tactics' GPU ``ScatterConflictCheck`` kernels, T48-37)."""
+    rendering = render_gpu(vector_add, "cpf_cuda_context_by_name", language="cuda")
+    assert "cpf_cuda_context_by_name_state_t __cpf_state{};" in rendering.code
+    assert "__cpf_state.gpu_context = &__cpf_context;" in rendering.code
+    assert "__cpf_state{&__cpf_context}" not in rendering.code
+
+
+def test_a_device_entry_with_no_context_field_binds_none():
+    """A state with no ``gpu_context`` field gets no binding, which would name a member that does not exist."""
+    prologue = device_entry_prologue("k_state_t", has_state=False, has_context=False)
+    assert "k_state_t __cpf_state{};" in prologue
+    assert ".gpu_context = " not in prologue
+
+
+@pytest.mark.parametrize("functor", ["cpf_cub_plus", "cpf_cub_multiplies", "cpf_cub_minimum", "cpf_cub_maximum"])
+def test_a_cub_functor_deduces_an_accumulator_over_two_types(functor: str):
+    """CUB deduces a scan's accumulator from ``op(init, input)``: dbcsr's ``int8_t`` scan into ``int64_t`` called it on
+    ``(int64_t, int8_t)``, which a one-type template cannot deduce (``AccumT=<error-type>``). Checked with the host
+    compiler, the device qualifiers spelled away; a same-type call keeps its type."""
+    from dace.cpf_lowering import HIP_DEVICE_BLOCKS
+
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("no host C++ compiler")
+    with tempfile.TemporaryDirectory() as tmp:
+        source = pathlib.Path(tmp) / "functor.cpp"
+        source.write_text(
+            "#include <cstdint>\n#include <type_traits>\n#define __host__\n#define __device__\n"
+            + HIP_DEVICE_BLOCKS[functor]
+            + f"static_assert(std::is_same_v<std::invoke_result_t<{functor}, const int64_t&, const int8_t&>, int64_t>);\n"
+            + f"static_assert(std::is_same_v<std::invoke_result_t<{functor}, const int8_t&, const int8_t&>, int8_t>);\n"
+            + f"static_assert(std::is_same_v<std::invoke_result_t<{functor}, const float&, const double&>, double>);\n"
+        )
+        result = subprocess.run([compiler, "-std=c++17", "-fsyntax-only", str(source)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+if __name__ == "__main__":
+    dace.config.Config.set("compiler", "cuda", "device_multiprocessors", value=304)
+    dace.config.Config.set("compiler", "cuda", "backend", value="cuda")
+    if shutil.which("nvcc") is not None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp)
+            test_the_conflict_atomic_compiles_for_one_and_two_byte_accumulators(path)
+            test_a_kernel_calls_the_cpf_helpers_without_relaxed_constexpr(path)
+            test_a_kernel_accumulating_with_the_spelled_min_builds_without_relaxed_constexpr(path)
+            test_a_complex_kernel_builds_with_nvcc_without_relaxed_constexpr(path)
+    # CUDA compiler: the four tests above.
+    for dialect in ("STANDALONE_CUDA", "STANDALONE_HIP"):
+        test_a_device_unit_spells_std_min_and_max_as_the_host_device_helpers(dialect)
+    for label, program in PROGRAMS:
+        test_an_offloaded_kernel_renders_as_cuda_units_with_the_host_entry_prototype(label, program)
+    test_a_nested_body_function_is_not_declared_inline_twice_in_a_cuda_unit()
+    for language in ("cuda", "hip"):
+        for pool in (False, True):
+            test_a_persistent_device_buffer_is_one_static_allocation(language, pool)
+    for lifetime in ("Scope", "SDFG"):
+        test_a_device_buffer_the_gpu_pipeline_makes_persistent_is_one_static_allocation(lifetime)
+    test_a_device_buffer_sized_by_an_assigned_symbol_stays_one_allocation_per_call()
+    test_a_zeroed_persistent_device_buffer_is_zeroed_on_every_call()
+    test_a_blas_unit_holds_one_shared_handle_instead_of_one_per_call("cuda", "cublas_handle")
+    test_a_blas_unit_holds_one_shared_handle_instead_of_one_per_call("hip", "hipblas_handle")
+    test_a_unit_without_a_library_handle_has_no_static_member()
+    test_only_library_handle_fields_are_shared(
+        "    dace::blas::CublasHandle cublas_handle;",
+        "    inline static cpf_vendor::blas::CublasHandle cublas_handle;",
+    )
+    test_only_library_handle_fields_are_shared(
+        "  cpf_vendor::lapack::CusolverDnHandle cusolverDn_handle;",
+        "  inline static cpf_vendor::lapack::CusolverDnHandle cusolverDn_handle;",
+    )
+    test_only_library_handle_fields_are_shared(
+        "    dace::linalg::CuTensorHandle cutensor_handle;",
+        "    inline static cpf_vendor::linalg::CuTensorHandle cutensor_handle;",
+    )
+    test_only_library_handle_fields_are_shared(
+        "    dace::sparse::CusparseHandle cusparse_handle;",
+        "    inline static cpf_vendor::sparse::CusparseHandle cusparse_handle;",
+    )
+    test_only_library_handle_fields_are_shared("    cpf_gpu_context *gpu_context;", "    cpf_gpu_context *gpu_context;")
+    test_only_library_handle_fields_are_shared("    dace::fft::Plans plans;", "    dace::fft::Plans plans;")
+    test_a_check_inside_a_kernel_ends_the_program_through_the_host_device_abort()
+    test_a_device_entry_binds_its_context_by_name()
+    test_a_device_entry_with_no_context_field_binds_none()
+    for functor in ("cpf_cub_plus", "cpf_cub_multiplies", "cpf_cub_minimum", "cpf_cub_maximum"):
+        test_a_cub_functor_deduces_an_accumulator_over_two_types(functor)
+    # GPU: test_a_complex_cuda_unit_computes_what_numpy_computes().
+    # GPU: test_a_cuda_unit_built_by_nvcc_computes_what_numpy_computes for all PROGRAMS.
+    # GPU: test_a_device_scan_cuda_unit_builds_with_nvcc_through_cpf_functors for sum and product.
+    # GPU: test_a_device_argmax_runs_on_the_device_and_keeps_the_first_extreme for both programs.
+    # GPU: test_a_device_scatter_guard_checks_the_index_on_the_device for both collision choices.
+    # GPU: test_a_persistent_device_buffer_grows_and_is_reused().
+    # GPU: test_a_blas_unit_called_three_times_computes_each_product().
+    # GPU: test_a_kernel_with_a_check_builds_with_nvcc_and_computes_what_numpy_computes().

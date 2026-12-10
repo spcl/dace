@@ -1,10 +1,12 @@
 """Unit tests for :class:`ExpandNestedSDFGInputs`."""
 
 import copy
+import inspect
 
 import numpy as np
 
 import dace
+from dace import symbolic
 from dace.sdfg import nodes
 from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
@@ -774,3 +776,55 @@ def test_an_absolute_index_is_recognized_across_iterator_dtypes():
     reparsed = dace.symbol("i", dtype=dace.int32)
     offset = dace.symbol("i", dtype=dace.int64)
     assert keeps_absolute_index(reparsed, offset, (1,), 0)
+
+
+def test_uncollapse_other_subset_does_not_stringify_native_expressions(monkeypatch):
+    """Native subset expressions must not take a symbolic-to-string-to-symbolic round trip.
+
+    CloudSC vectorization timed out while SymPy printed such an expression. This small graph pins the conversion
+    boundary; it is not a reproduction of that workload's total running time.
+    """
+    n = dace.symbol("N")
+    lo = dace.symbol("lo")
+    sdfg = dace.SDFG("native_other_subset")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("lo", dace.int64)
+    sdfg.add_array("A", (n,), dace.float64)
+    sdfg.add_array("B", (n,), dace.float64)
+    state = sdfg.add_state()
+
+    inner = dace.SDFG("inner_native_other_subset")
+    inner.add_array("A_conn", (2,), dace.float64)
+    inner.add_array("B_conn", (2,), dace.float64)
+    body = inner.add_state()
+    copy_edge = body.add_nedge(
+        body.add_read("A_conn"),
+        body.add_write("B_conn"),
+        dace.Memlet(data="B_conn", subset="0:2", other_subset="lo:lo + 2"),
+    )
+    nsdfg = state.add_nested_sdfg(inner, {"A_conn"}, {"B_conn"}, symbol_mapping={"N": n, "lo": lo})
+    state.add_edge(state.add_read("A"), None, nsdfg, "A_conn", dace.Memlet(data="A", subset="lo:lo + 2"))
+    state.add_edge(nsdfg, "B_conn", state.add_write("B"), None, dace.Memlet(data="B", subset="lo:lo + 2"))
+
+    original_pystr_to_symbolic = symbolic.pystr_to_symbolic
+
+    def checked_pystr_to_symbolic(expr):
+        caller = inspect.currentframe().f_back
+        if isinstance(expr, str) and expr == "lo" and caller.f_code.co_name == "_rw_index_expr":
+            raise AssertionError("the native other_subset expression was stringified")
+        return original_pystr_to_symbolic(expr)
+
+    monkeypatch.setattr(symbolic, "pystr_to_symbolic", checked_pystr_to_symbolic)
+    transformation = ExpandNestedSDFGInputs()
+    transformation.setup_match(
+        sdfg,
+        sdfg.cfg_id,
+        sdfg.node_id(state),
+        {ExpandNestedSDFGInputs.nested_sdfg: state.node_id(nsdfg)},
+        0,
+    )
+    transformation.apply(state, sdfg)
+    monkeypatch.setattr(symbolic, "pystr_to_symbolic", original_pystr_to_symbolic)
+
+    assert copy_edge.data.other_subset == dace.subsets.Range.from_string("lo:lo + 2")
+    sdfg.validate()

@@ -5,6 +5,7 @@ map (``MoveMapInvariantIfUp``): ``if c: A; B; if c: C`` becomes ``if c: {A; B; C
 import numpy as np
 
 import dace
+from dace import data as dt
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate.move_loop_invariant_if_up import MoveLoopInvariantIfUp
@@ -216,8 +217,7 @@ def test_work_reading_a_guards_in_place_value_keeps_the_guard_in_the_map():
     assert state in sdfg.nodes()
 
 
-def test_the_arm_without_the_guard_drops_the_access_node_it_wrote():
-    """The guard writes ``b`` through an access node in the map body; the arm without it drops that node too."""
+def written_guard_sdfg() -> tuple[dace.SDFG, dace.SDFGState, nodes.Tasklet, nodes.NestedSDFG]:
     inner = dace.SDFG("written_guard_inner")
     inner.add_array("y", [4], dace.float64)
     inner.add_symbol("i", dace.int64)
@@ -246,14 +246,134 @@ def test_the_arm_without_the_guard_drops_the_access_node_it_wrote():
     state.add_edge(nest, "y", written, None, dace.Memlet("b[0:4]"))
     state.add_memlet_path(written, exit_node, state.add_write("b"), memlet=dace.Memlet("b[0:4]"))
     sdfg.validate()
+    return sdfg, state, work, nest
 
-    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
 
-    sdfg.validate()
+def assert_written_guard_outputs(sdfg: dace.SDFG) -> None:
     for c, want in ((1, 6.0), (0, 5.0)):
         a, b, d = np.arange(4.0), np.full(4, 5.0), np.zeros(4)
         sdfg(a=a, b=b, d=d, c=c)
         assert np.array_equal(b, np.full(4, want)) and np.array_equal(d, 2 * a)
+
+
+def test_the_arm_without_the_guard_drops_the_access_node_it_wrote():
+    """The guard writes ``b`` through an access node in the map body; the arm without it drops that node too."""
+    sdfg, _, _, _ = written_guard_sdfg()
+
+    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
+
+    sdfg.validate()
+    assert_written_guard_outputs(sdfg)
+
+
+def test_a_token_ordered_guard_unswitches_without_losing_its_live_token():
+    """Pruning a token-ordered guard keeps its descriptor alive and bypasses it without losing the order it carried."""
+    sdfg, state, work, nest = written_guard_sdfg()
+    after = state.add_tasklet("after", {}, {}, "")
+    token = state.add_dependency(work, nest)
+    produced = next(edge for edge in state.out_edges(work) if edge.dst is token)
+    state.remove_edge(produced)
+    work.add_out_connector("OUT_dep")
+    state.add_edge(work, "OUT_dep", token, None, produced.data)
+    state.add_nedge(nest, after, dace.Memlet())
+    sdfg.validate()
+
+    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
+
+    sdfg.validate()
+    outer = next(block for block in sdfg.nodes() if isinstance(block, ConditionalBlock))
+    taken = next(iter(outer.branches[0][1].states()))
+    ordered = next(node for node in taken.nodes() if isinstance(node, nodes.AccessNode) and node.data == token.data)
+    assert [edge.src.label for edge in taken.in_edges(ordered)] == [work.label]
+    assert [edge.dst.label for edge in taken.out_edges(ordered)] == [nest.label]
+    skipped = next(iter(outer.branches[1][1].states()))
+    skipped_work = next(node for node in skipped.nodes() if node.label == work.label)
+    assert "OUT_dep" not in skipped_work.out_connectors
+    assert any(
+        edge.src.label == work.label and edge.dst.label == after.label and edge.data.is_empty()
+        for edge in skipped.edges()
+    )
+    tokens = [
+        node.data
+        for _, arm in outer.branches
+        for branch_state in arm.states()
+        for node in branch_state.data_nodes()
+        if isinstance(node.desc(sdfg), dt.NonMaterial)
+    ]
+    assert tokens == [token.data]
+    assert_written_guard_outputs(sdfg)
+
+
+def test_an_unrelated_dependency_survives_in_both_arms_with_distinct_tokens():
+    """A surviving dependency lives in both cloned arms, but each arm owns its token and descriptor."""
+    sdfg, state, work, _ = written_guard_sdfg()
+    later = state.add_tasklet("later", {"q": None}, {}, "pass")
+    entry = next(node for node in state.nodes() if isinstance(node, nodes.MapEntry))
+    state.add_memlet_path(state.add_read("a"), entry, later, dst_conn="q", memlet=dace.Memlet("a[i]"))
+    state.add_dependency(work, later)
+    sdfg.validate()
+
+    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
+
+    sdfg.validate()
+    outer = next(block for block in sdfg.nodes() if isinstance(block, ConditionalBlock))
+    names = []
+    for _, arm in outer.branches:
+        branch_state = next(iter(arm.states()))
+        token = next(node for node in branch_state.data_nodes() if isinstance(node.desc(sdfg), dt.NonMaterial))
+        assert [edge.src.label for edge in branch_state.in_edges(token)] == [work.label]
+        assert [edge.dst.label for edge in branch_state.out_edges(token)] == [later.label]
+        names.append(token.data)
+    assert names[0] != names[1]
+    assert_written_guard_outputs(sdfg)
+
+
+def test_a_material_ordering_input_is_bypassed_before_its_path_is_pruned():
+    """A guard with no token input still carries order from a material producer to an empty-edge successor."""
+    sdfg, state, _, nest = written_guard_sdfg()
+    nest.sdfg.add_array("x", [4], dace.float64)
+    nest.add_in_connector("x")
+    sdfg.add_array("x", [4], dace.float64, transient=True)
+    value = state.add_access("x")
+    producer = state.add_tasklet("producer", {"q": None}, {"o": None}, "o = q")
+    entry = next(node for node in state.nodes() if isinstance(node, nodes.MapEntry))
+    state.add_memlet_path(state.add_read("a"), entry, producer, dst_conn="q", memlet=dace.Memlet("a[i]"))
+    state.add_edge(producer, "o", value, None, dace.Memlet("x[i]"))
+    state.add_edge(value, None, nest, "x", dace.Memlet("x[0:4]"))
+    after = state.add_tasklet("after", {}, {}, "")
+    state.add_nedge(nest, after, dace.Memlet())
+    sdfg.validate()
+
+    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
+
+    sdfg.validate()
+    outer = next(block for block in sdfg.nodes() if isinstance(block, ConditionalBlock))
+    skipped = next(iter(outer.branches[1][1].states()))
+    assert any(
+        edge.src.label == value.label and edge.dst.label == after.label and edge.data.is_empty()
+        for edge in skipped.edges()
+    )
+    assert_written_guard_outputs(sdfg)
+
+
+def test_pruning_a_guard_removes_its_named_map_order_connector():
+    """Connector pruning still applies to ordering edges left in place while order is reconnected."""
+    sdfg, state, _, nest = written_guard_sdfg()
+    entry = next(node for node in state.nodes() if isinstance(node, nodes.MapEntry))
+    entry.add_in_connector("IN_order")
+    entry.add_out_connector("OUT_order")
+    state.add_edge(state.add_read("a"), None, entry, "IN_order", dace.Memlet("a[0]"))
+    state.add_edge(entry, "OUT_order", nest, None, dace.Memlet())
+    sdfg.validate()
+
+    assert MoveMapInvariantIfUp().apply_pass(sdfg, {}) == 1
+
+    sdfg.validate()
+    outer = next(block for block in sdfg.nodes() if isinstance(block, ConditionalBlock))
+    skipped = next(iter(outer.branches[1][1].states()))
+    pruned_entry = next(node for node in skipped.nodes() if isinstance(node, nodes.MapEntry))
+    assert "OUT_order" not in pruned_entry.out_connectors
+    assert_written_guard_outputs(sdfg)
 
 
 def test_the_arm_without_an_in_place_guard_keeps_the_value_it_read():
@@ -306,4 +426,8 @@ if __name__ == "__main__":
     test_guards_not_provably_equal_unswitch_apart()
     test_work_reading_a_guards_in_place_value_keeps_the_guard_in_the_map()
     test_the_arm_without_the_guard_drops_the_access_node_it_wrote()
+    test_a_token_ordered_guard_unswitches_without_losing_its_live_token()
+    test_an_unrelated_dependency_survives_in_both_arms_with_distinct_tokens()
+    test_a_material_ordering_input_is_bypassed_before_its_path_is_pruned()
+    test_pruning_a_guard_removes_its_named_map_order_connector()
     test_the_arm_without_an_in_place_guard_keeps_the_value_it_read()

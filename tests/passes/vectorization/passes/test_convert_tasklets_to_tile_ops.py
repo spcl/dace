@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Unit tests for :class:`ConvertTaskletsToTileOps` (first slice: binary Tile+Tile)."""
 
+import networkx as nx
 import pytest
 
 import dace
@@ -70,6 +71,60 @@ def test_converter_preserves_memlets_on_rewired_edges():
     assert str(a_edge.data) == "A[ii]"
     assert str(b_edge.data) == "B[ii]"
     assert str(c_edge.data) == "C[ii]"
+
+
+def test_converter_preserves_ordering_tokens_around_tile_binops():
+    """Dependency tokens order the replacement tile ops without being mistaken for their data outputs."""
+    sdfg, inner = _build_inner_body_with_binop(op="min")
+    inner.add_array("ordered_result", (8,), dace.float64, transient=True)
+    body_state = next(s for s in inner.states())
+    first = next(n for n in body_state.nodes() if isinstance(n, dace.nodes.Tasklet))
+    sources = {e.dst_conn: e.src for e in body_state.in_edges(first)}
+    second = body_state.add_tasklet("ordered_tasklet", dict.fromkeys(("_a", "_b")), {"_o": None}, "_o = min(_a, _b)")
+    body_state.add_edge(sources["_a"], None, second, "_a", Memlet("A[ii]"))
+    body_state.add_edge(sources["_b"], None, second, "_b", Memlet("B[ii]"))
+    body_state.add_edge(second, "_o", body_state.add_write("ordered_result"), None, Memlet("ordered_result[ii]"))
+    token = body_state.add_dependency(first, second)
+
+    result = ConvertTaskletsToTileOps(widths=(8,)).apply_pass(sdfg, {})
+
+    assert result == 2
+    assert token in body_state.nodes()
+    assert token.data in inner.arrays
+    producer = body_state.in_edges(token)[0].src
+    consumer = body_state.out_edges(token)[0].dst
+    assert isinstance(producer, TileBinop)
+    assert isinstance(consumer, TileBinop)
+    outputs = {e.dst.data for node in (producer, consumer) for e in body_state.out_edges(node) if e.src_conn == "_c"}
+    assert outputs == {"C", "ordered_result"}
+    sdfg.validate()
+
+
+@pytest.mark.parametrize("copy_first", [True, False])
+def test_converter_preserves_one_sided_ordering_around_plain_copies(copy_first):
+    """A one-sided token must still order the other code node around an AN->AN copy."""
+    sdfg, inner = _build_inner_body_with_binop()
+    body_state = next(s for s in inner.states())
+    copy_tasklet = next(n for n in body_state.nodes() if isinstance(n, dace.nodes.Tasklet))
+    b_edge = next(e for e in body_state.in_edges(copy_tasklet) if e.dst_conn == "_b")
+    body_state.remove_edge(b_edge)
+    body_state.remove_node(b_edge.src)
+    copy_tasklet.remove_in_connector("_b")
+    copy_tasklet.code = dace.properties.CodeBlock("_o = _a")
+    other = body_state.add_tasklet("other", {}, {}, "pass")
+    token = (
+        body_state.add_dependency(other, copy_tasklet) if copy_first else body_state.add_dependency(copy_tasklet, other)
+    )
+
+    result = ConvertTaskletsToTileOps(widths=(8,)).apply_pass(sdfg, {})
+
+    assert result == 1
+    destination = next(n for n in body_state.nodes() if isinstance(n, dace.nodes.AccessNode) and n.data == "C")
+    source, target = (other, destination) if copy_first else (destination, other)
+    assert nx.has_path(body_state.nx, source, target)
+    assert token not in body_state.nodes()
+    assert token.data not in inner.arrays
+    sdfg.validate()
 
 
 def test_converter_skips_non_recognised_tasklet():
@@ -771,6 +826,9 @@ if __name__ == "__main__":
     test_converter_replaces_binary_tasklet_with_tilebinop("min")
     test_converter_replaces_binary_tasklet_with_tilebinop("max")
     test_converter_preserves_memlets_on_rewired_edges()
+    test_converter_preserves_ordering_tokens_around_tile_binops()
+    test_converter_preserves_one_sided_ordering_around_plain_copies(True)
+    test_converter_preserves_one_sided_ordering_around_plain_copies(False)
     test_converter_skips_non_recognised_tasklet()
     test_converter_empty_sdfg_returns_none()
     test_converter_refuses_invalid_widths()

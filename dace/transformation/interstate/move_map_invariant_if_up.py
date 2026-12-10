@@ -58,6 +58,7 @@ import re
 from typing import Any
 
 from dace import SDFG, dtypes, properties, symbolic
+from dace import data as dt
 from dace.data import Scalar
 from dace.properties import CodeBlock
 from dace.sdfg import utils as sdutil
@@ -910,7 +911,29 @@ class MoveMapInvariantIfUp(ppl.Pass):
         outer_cb.add_branch(cond, wrap)
 
         skipped = copy.deepcopy(st)
-        for ns in [skipped.node(node_id) for node_id in conditionals]:
+        skipped.sdfg = st.sdfg
+        # Cloned tokens need fresh descriptors: pruning this arm must not delete one retained by the other.
+        for token in [
+            n for n in skipped.nodes() if isinstance(n, AccessNode) and isinstance(n.desc(st.sdfg), dt.NonMaterial)
+        ]:
+            old_name = token.data
+            new_name = st.sdfg.add_datadesc(f"{old_name}_skipped", st.sdfg.arrays[old_name].clone(), find_new_name=True)
+            for edge in skipped.all_edges(token):
+                edge.data.data = new_name
+            token.data = new_name
+        guard_nodes = [skipped.node(node_id) for node_id in conditionals]
+        guard_token_nodes = set(guard_nodes)
+        for guard in guard_nodes:
+            guard_token_nodes.update(skipped.adjacent_tokens(guard))
+        guard_results = {
+            e.dst for guard in guard_nodes for e in skipped.out_edges(guard) if isinstance(e.dst, AccessNode)
+        }
+        # Results no live node writes will be pruned with the guards, so order preservation must bypass them too.
+        dead_results = {
+            node for node in guard_results if all(e.src in guard_token_nodes for e in skipped.in_edges(node))
+        }
+        for ns in guard_nodes:
+            tokens = skipped.adjacent_tokens(ns)
             # What a guard writes through an access node in the body reaches only the exit (``_equal_guards_at``)
             results = {e.dst for e in skipped.out_edges(ns) if isinstance(e.dst, AccessNode)}
             # A guard that updates a body value in place (``t = init; if c: t = max(t, a[i])``) leaves it unchanged
@@ -929,11 +952,21 @@ class MoveMapInvariantIfUp(ppl.Pass):
                 if kept is not None:
                     skipped.add_edge(kept, None, out.dst, out.dst_conn, copy.deepcopy(out.data))
                     skipped.remove_edge(out)
+            removed = list(dict.fromkeys([ns, *tokens, *(results & dead_results)]))
+            # Preserve every ordering path before removing material paths, token edges, or their connectors.
+            skipped.keep_order_through(removed)
             for e in list(skipped.in_edges(ns)) + list(skipped.out_edges(ns)):
                 if e in skipped.edges():
                     skipped.remove_memlet_path(e)
             if ns in skipped.nodes():
                 skipped.remove_node(ns)
+            for token in tokens:
+                if token in skipped.nodes():
+                    for e in list(skipped.in_edges(token)) + list(skipped.out_edges(token)):
+                        if e in skipped.edges():
+                            skipped.remove_memlet_path(e)
+                if token in skipped.nodes():
+                    skipped.detach_node(token)
             for node in results:
                 if node in skipped.nodes() and skipped.in_degree(node) == 0:
                     for e in list(skipped.out_edges(node)):

@@ -363,7 +363,11 @@ def control_flow_region_to_code(
             if out_edges[0].data.is_unconditional():
                 # If unconditional, just continue to the next state, adding an unconditional goto.
                 expr += _generate_interstate_edge_code(
-                    out_edges[0], region.sdfg, region, codegen, assignments_only=(not contains_irreducible)
+                    out_edges[0],
+                    region.sdfg,
+                    region,
+                    codegen,
+                    assignments_only=(not contains_irreducible and out_edges[0].dst not in visited),
                 )
             else:
                 # If conditional, generate a conditional goto and exit otherwise.

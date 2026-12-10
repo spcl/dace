@@ -8,6 +8,7 @@ from dace import dtypes, properties, symbolic
 from dace.data import Scalar, View
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion, is_written
 from dace.transformation import transformation
@@ -376,10 +377,13 @@ class MapToForLoop(transformation.SingleStateTransformation):
                     # Move ``graph``'s INTRA-state dataflow to ``target_state``.
                     nodes_to_move = list(graph.nodes())
                     edges_to_move = [(e.src, e.src_conn, e.dst, e.dst_conn, e.data) for e in graph.edges()]
+                    # Add first so moved tokens keep their descriptors when the old state releases their endpoints.
+                    target_state.add_nodes_from(nodes_to_move)
                     for n in nodes_to_move:
-                        graph.remove_node(n)
+                        if isinstance(n, nodes.AccessNode) and isinstance(n.desc(sdfg), dace.data.NonMaterial):
+                            gr.OrderedMultiDiConnectorGraph.remove_node(graph, n)
                     for n in nodes_to_move:
-                        target_state.add_node(n)
+                        graph.detach_node(n)
                     for src, sc, dst, dc, data in edges_to_move:
                         target_state.add_edge(src, sc, dst, dc, data)
                     # Reparent every existing ``graph -> *`` INTERSTATE edge to

@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Sync placement of ``AutoGPUStreamScheduler`` after a host state that follows queued GPU work."""
 
+import pytest
+
 import dace
 from tests.utils import GPUStreamPipeline, stream_syncs
 
@@ -179,6 +181,47 @@ def test_a_host_state_without_a_hazard_leaves_the_sync_to_the_exit():
     sdfg.validate()
 
 
+def test_a_pure_gpu_successor_behind_an_independent_host_state_does_not_wait():
+    sdfg = host_after_copy_in("other")
+    sdfg.add_array("result", [16], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    host = next(state for state in sdfg.states() if state.label == "host")
+    consumer = sdfg.add_state_after(host, "consumer")
+    entry, exit_node = consumer.add_map("consumer_map", {"i": "0:16"}, schedule=dace.dtypes.ScheduleType.GPU_Device)
+    tasklet = consumer.add_tasklet("consume", {"value"}, {"o"}, "o = value + 1")
+    consumer.add_memlet_path(consumer.add_read("out"), entry, tasklet, dst_conn="value", memlet=dace.Memlet("out[i]"))
+    consumer.add_memlet_path(
+        tasklet, exit_node, consumer.add_write("result"), src_conn="o", memlet=dace.Memlet("result[i]")
+    )
+
+    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
+        GPUStreamPipeline().apply_pass(sdfg, {})
+    assert not [state for state in sdfg.states() if stream_syncs(state)]
+    sdfg.validate()
+
+
+def test_consecutive_host_readers_share_one_stream_wait():
+    sdfg = dace.SDFG("consecutive_host_readers")
+    sdfg.add_array("device", [1], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    sdfg.add_array("value", [1], dace.float32, transient=True)
+    sdfg.add_array("first_result", [1], dace.float32)
+    sdfg.add_array("second_result", [1], dace.float32)
+    copy = sdfg.add_state("copy", is_start_block=True)
+    copy.add_nedge(copy.add_read("device"), copy.add_write("value"), dace.Memlet("device[0]"))
+    previous = copy
+    for label, result in (("first_reader", "first_result"), ("second_reader", "second_result")):
+        reader = sdfg.add_state_after(previous, label)
+        tasklet = reader.add_tasklet("read", {"v"}, {"result"}, "result = v")
+        reader.add_edge(reader.add_read("value"), None, tasklet, "v", dace.Memlet("value[0]"))
+        reader.add_edge(tasklet, "result", reader.add_write(result), None, dace.Memlet(f"{result}[0]"))
+        previous = reader
+
+    GPUStreamPipeline().apply_pass(sdfg, {})
+    (wait,) = [state for state in sdfg.states() if stream_syncs(state)]
+    assert sdfg.in_edges(wait)[0].src is copy
+    assert sdfg.out_edges(wait)[0].dst.label == "first_reader"
+    sdfg.validate()
+
+
 def host_branch_on_a_copied_back_scalar() -> dace.SDFG:
     """A loop whose body queues a kernel and copies its scalar result back, then branches on it on the host.
 
@@ -221,8 +264,257 @@ def test_a_host_branch_on_a_scalar_copied_back_inside_a_mixed_loop_waits_for_the
     sdfg.validate()
 
 
+def test_a_mixed_loop_with_a_later_unsynchronized_gpu_sink_keeps_its_exit_wait():
+    sdfg = host_branch_on_a_copied_back_scalar()
+    loop = sdfg.start_block
+    branch = next(block for block in loop.nodes() if block.label == "branch")
+    tail = loop.add_state_after(branch, "tail")
+    entry, exit_node = tail.add_map("tail_map", {"i": "0:1"}, schedule=dace.dtypes.ScheduleType.GPU_Device)
+    tasklet = tail.add_tasklet("tail_body", {"a"}, {"b"}, "b = a")
+    tail.add_memlet_path(tail.add_read("A"), entry, tasklet, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    tail.add_memlet_path(tasklet, exit_node, tail.add_write("norm"), src_conn="b", memlet=dace.Memlet("norm[i]"))
+
+    GPUStreamPipeline().apply_pass(sdfg, {})
+    sync_states = [state for state in sdfg.states() if stream_syncs(state)]
+    assert len(sync_states) == 2
+    internal = next(state for state in sync_states if state.parent_graph is loop)
+    assert loop.in_edges(internal)[0].src.label == "kernel"
+    assert loop.out_edges(internal)[0].dst is branch
+    external = next(state for state in sync_states if state.parent_graph is sdfg)
+    assert sdfg.in_edges(external)[0].src is loop
+    assert sdfg.out_degree(external) == 0
+    sdfg.validate()
+
+
+def test_a_fully_synchronized_nested_region_does_not_need_an_outer_exit_wait():
+    sdfg = host_branch_on_a_copied_back_scalar()
+    inner_loop = sdfg.start_block
+    sdfg.remove_node(inner_loop)
+    outer_loop = dace.sdfg.state.LoopRegion("outer_loop", "j < 1", "j", "j = 0", "j = j + 1")
+    sdfg.add_node(outer_loop, is_start_block=True)
+    outer_loop.add_node(inner_loop, is_start_block=True)
+
+    GPUStreamPipeline().apply_pass(sdfg, {})
+    (wait,) = [state for state in sdfg.states() if stream_syncs(state)]
+    assert wait.parent_graph is inner_loop
+    sdfg.validate()
+
+
+@pytest.mark.parametrize("exit_kind", ["break", "continue", "return"])
+def test_gpu_work_before_a_special_exit_is_synchronized_on_its_edge(exit_kind: str):
+    sdfg = dace.SDFG(f"gpu_before_{exit_kind}")
+    sdfg.add_array("A", [1], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    sdfg.add_array("B", [1], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    loop = dace.sdfg.state.LoopRegion("loop", "i < 2", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    kernel = loop.add_state("kernel", is_start_block=True)
+    entry, exit_node = kernel.add_map("kernel_map", {"k": "0:1"}, schedule=dace.dtypes.ScheduleType.GPU_Device)
+    tasklet = kernel.add_tasklet("copy", {"a"}, {"b"}, "b = a")
+    kernel.add_memlet_path(kernel.add_read("A"), entry, tasklet, dst_conn="a", memlet=dace.Memlet("A[k]"))
+    kernel.add_memlet_path(tasklet, exit_node, kernel.add_write("B"), src_conn="b", memlet=dace.Memlet("B[k]"))
+    exit_type = {
+        "break": dace.sdfg.state.BreakBlock,
+        "continue": dace.sdfg.state.ContinueBlock,
+        "return": dace.sdfg.state.ReturnBlock,
+    }[exit_kind]
+    special_exit = exit_type(exit_kind)
+    loop.add_node(special_exit)
+    loop.add_edge(kernel, special_exit, dace.InterstateEdge())
+
+    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
+        GPUStreamPipeline().apply_pass(sdfg, {})
+    (wait,) = [state for state in sdfg.states() if stream_syncs(state)]
+    assert wait.parent_graph is loop
+    assert loop.in_edges(wait)[0].src is kernel
+    assert loop.out_edges(wait)[0].dst is special_exit
+    sdfg.validate()
+
+
+@pytest.mark.parametrize("fallback", ["unconditional", "conditional"])
+def test_a_conditional_special_exit_preserves_the_normal_branch_priority(fallback: str):
+    sdfg = dace.SDFG(f"conditional_return_{fallback}")
+    sdfg.add_array("take", [1], dace.int32)
+    sdfg.add_array("device", [1], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    sdfg.add_array("value", [1], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    sdfg.add_array("other", [1], dace.float32)
+    copy = sdfg.add_state("copy", is_start_block=True)
+    copy.add_nedge(copy.add_read("device"), copy.add_write("value"), dace.Memlet("device[0]"))
+    special_exit = dace.sdfg.state.ReturnBlock("return")
+    sdfg.add_node(special_exit)
+    normal = sdfg.add_state("normal")
+    tasklet = normal.add_tasklet("host", {}, {"out"}, "out = 1")
+    normal.add_edge(tasklet, "out", normal.add_write("other"), None, dace.Memlet("other[0]"))
+    sdfg.add_edge(copy, special_exit, dace.InterstateEdge("take[0] != 0"))
+    condition = {"unconditional": "1", "conditional": "take[0] == 0"}[fallback]
+    sdfg.add_edge(copy, normal, dace.InterstateEdge(condition))
+
+    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
+        GPUStreamPipeline().apply_pass(sdfg, {})
+    (wait,) = [state for state in sdfg.states() if stream_syncs(state)]
+    assert [edge.dst for edge in sdfg.out_edges(copy)] == [wait, normal]
+    assert not sdfg.out_edges(copy)[0].data.is_unconditional()
+    assert sdfg.out_edges(copy)[1].data.is_unconditional() == (fallback == "unconditional")
+    assert sdfg.out_edges(wait)[0].dst is special_exit
+    assert sdfg.out_edges(wait)[0].data.is_unconditional()
+    sdfg.validate()
+
+
+def test_a_host_read_wait_before_a_conditional_return_is_not_duplicated():
+    sdfg = dace.SDFG("host_read_before_conditional_return")
+    sdfg.add_array("device", [1], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    sdfg.add_array("value", [1], dace.float32, transient=True)
+    sdfg.add_array("other", [1], dace.float32)
+    copy = sdfg.add_state("copy", is_start_block=True)
+    copy.add_nedge(copy.add_read("device"), copy.add_write("value"), dace.Memlet("device[0]"))
+    special_exit = dace.sdfg.state.ReturnBlock("return")
+    sdfg.add_node(special_exit)
+    normal = sdfg.add_state("normal")
+    tasklet = normal.add_tasklet("host", {}, {"out"}, "out = 1")
+    normal.add_edge(tasklet, "out", normal.add_write("other"), None, dace.Memlet("other[0]"))
+    sdfg.add_edge(copy, special_exit, dace.InterstateEdge("value[0] > 0"))
+    sdfg.add_edge(copy, normal, dace.InterstateEdge("value[0] <= 0"))
+
+    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
+        GPUStreamPipeline().apply_pass(sdfg, {})
+    (wait,) = [state for state in sdfg.states() if stream_syncs(state)]
+    assert [edge.dst for edge in sdfg.out_edges(copy)] == [wait]
+    assert sdfg.out_edges(copy)[0].data.is_unconditional()
+    assert [edge.dst for edge in sdfg.out_edges(wait)] == [special_exit, normal]
+    assert all(not edge.data.is_unconditional() for edge in sdfg.out_edges(wait))
+    sdfg.validate()
+
+
+def test_a_conditional_special_exit_does_not_get_consecutive_exit_waits():
+    sdfg = dace.SDFG("conditional_return_and_implicit_exit")
+    sdfg.add_array("take", [1], dace.int32)
+    sdfg.add_array("device", [1], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    sdfg.add_array("value", [1], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    copy = sdfg.add_state("copy", is_start_block=True)
+    copy.add_nedge(copy.add_read("device"), copy.add_write("value"), dace.Memlet("device[0]"))
+    special_exit = dace.sdfg.state.ReturnBlock("return")
+    sdfg.add_node(special_exit)
+    sdfg.add_edge(copy, special_exit, dace.InterstateEdge("take[0] != 0"))
+
+    GPUStreamPipeline().apply_pass(sdfg, {})
+    waits = [state for state in sdfg.states() if stream_syncs(state)]
+    assert len(waits) == 2
+    taken_wait = next(state for state in waits if not sdfg.in_edges(state)[0].data.is_unconditional())
+    implicit_wait = next(state for state in waits if sdfg.in_edges(state)[0].data.is_unconditional())
+    assert sdfg.in_edges(taken_wait)[0].src is copy
+    assert sdfg.in_edges(implicit_wait)[0].src is copy
+    assert sdfg.out_edges(taken_wait)[0].dst is special_exit
+    assert sdfg.out_degree(implicit_wait) == 0
+    sdfg.validate()
+
+
+def test_an_untaken_conditional_exit_has_an_explicit_stream_wait():
+    sdfg = dace.SDFG("untaken_conditional_exit")
+    sdfg.add_array("take", [1], dace.int32)
+    sdfg.add_array("device", [1], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    sdfg.add_array("result", [1], dace.float32)
+    sdfg.add_array("other", [1], dace.float32)
+    copy = sdfg.add_state("copy", is_start_block=True)
+    copy.add_nedge(copy.add_read("device"), copy.add_write("result"), dace.Memlet("device[0]"))
+    host = sdfg.add_state("independent_host")
+    tasklet = host.add_tasklet("host", {}, {"out"}, "out = 1")
+    host.add_edge(tasklet, "out", host.add_write("other"), None, dace.Memlet("other[0]"))
+    sdfg.add_edge(copy, host, dace.InterstateEdge("take[0] != 0"))
+
+    GPUStreamPipeline().apply_pass(sdfg, {})
+    waits = [state for state in sdfg.states() if stream_syncs(state)]
+    assert len(waits) == 2
+    implicit_wait = next(state for state in waits if sdfg.in_edges(state)[0].src is copy)
+    taken_wait = next(state for state in waits if sdfg.in_edges(state)[0].src is host)
+    assert sdfg.out_degree(implicit_wait) == 0
+    assert sdfg.out_degree(taken_wait) == 0
+    taken_edge = next(edge for edge in sdfg.out_edges(copy) if edge.dst is host)
+    implicit_edge = next(edge for edge in sdfg.out_edges(copy) if edge.dst is implicit_wait)
+    assert not taken_edge.data.is_unconditional()
+    assert implicit_edge.data.is_unconditional()
+    sdfg.validate()
+
+
+def test_a_parent_edge_wait_seals_pending_work_in_a_nested_region():
+    sdfg = dace.SDFG("parent_edge_seals_nested_gpu_work")
+    sdfg.add_array("device", [1], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    sdfg.add_array("value", [1], dace.float32, transient=True)
+    sdfg.add_array("result", [1], dace.float32)
+    outer = dace.sdfg.state.LoopRegion("outer", "j < 1", "j", "j = 0", "j = j + 1")
+    sdfg.add_node(outer, is_start_block=True)
+    inner = dace.sdfg.state.LoopRegion("inner", "i < 1", "i", "i = 0", "i = i + 1")
+    outer.add_node(inner, is_start_block=True)
+    copy = inner.add_state("copy", is_start_block=True)
+    copy.add_nedge(copy.add_read("device"), copy.add_write("value"), dace.Memlet("device[0]"))
+    reader = outer.add_state_after(inner, "reader")
+    tasklet = reader.add_tasklet("read", {"v"}, {"out"}, "out = v")
+    reader.add_edge(reader.add_read("value"), None, tasklet, "v", dace.Memlet("value[0]"))
+    reader.add_edge(tasklet, "out", reader.add_write("result"), None, dace.Memlet("result[0]"))
+
+    GPUStreamPipeline().apply_pass(sdfg, {})
+    (wait,) = [state for state in sdfg.states() if stream_syncs(state)]
+    assert wait.parent_graph is outer
+    assert outer.in_edges(wait)[0].src is inner
+    assert outer.out_edges(wait)[0].dst is reader
+    sdfg.validate()
+
+
+def test_a_root_edge_wait_seals_a_pure_gpu_parent_region():
+    sdfg = dace.SDFG("root_edge_seals_pure_gpu_parent")
+    sdfg.add_array("device", [1], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    sdfg.add_array("value", [1], dace.float32, transient=True)
+    sdfg.add_array("result", [1], dace.float32)
+    inner = dace.sdfg.state.LoopRegion("inner", "i < 1", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(inner, is_start_block=True)
+    copy = inner.add_state("copy", is_start_block=True)
+    copy.add_nedge(copy.add_read("device"), copy.add_write("value"), dace.Memlet("device[0]"))
+    reader = sdfg.add_state_after(inner, "reader")
+    tasklet = reader.add_tasklet("read", {"v"}, {"out"}, "out = v")
+    reader.add_edge(reader.add_read("value"), None, tasklet, "v", dace.Memlet("value[0]"))
+    reader.add_edge(tasklet, "out", reader.add_write("result"), None, dace.Memlet("result[0]"))
+
+    GPUStreamPipeline().apply_pass(sdfg, {})
+    (wait,) = [state for state in sdfg.states() if stream_syncs(state)]
+    assert wait.parent_graph is sdfg
+    assert sdfg.in_edges(wait)[0].src is inner
+    assert sdfg.out_edges(wait)[0].dst is reader
+    sdfg.validate()
+
+
+def test_a_downstream_root_exit_wait_seals_a_pure_gpu_parent_region():
+    sdfg = dace.SDFG("downstream_root_exit_seals_pure_gpu_parent")
+    sdfg.add_array("device", [1], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
+    sdfg.add_array("value", [1], dace.float32, transient=True)
+    inner = dace.sdfg.state.LoopRegion("inner", "i < 1", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(inner, is_start_block=True)
+    copy = inner.add_state("copy", is_start_block=True)
+    copy.add_nedge(copy.add_read("device"), copy.add_write("value"), dace.Memlet("device[0]"))
+    host_sink = sdfg.add_state_after(inner, "independent_host_sink")
+
+    GPUStreamPipeline().apply_pass(sdfg, {})
+    (wait,) = [state for state in sdfg.states() if stream_syncs(state)]
+    assert wait.parent_graph is sdfg
+    assert sdfg.in_edges(wait)[0].src is host_sink
+    assert sdfg.out_degree(wait) == 0
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_sync_at_root_with_nsdfg_inside_gpu_device_map()
     test_a_host_write_to_an_array_the_queued_copy_reads_waits_for_the_stream()
     test_a_host_state_without_a_hazard_leaves_the_sync_to_the_exit()
+    test_a_pure_gpu_successor_behind_an_independent_host_state_does_not_wait()
+    test_consecutive_host_readers_share_one_stream_wait()
     test_a_host_branch_on_a_scalar_copied_back_inside_a_mixed_loop_waits_for_the_stream()
+    test_a_mixed_loop_with_a_later_unsynchronized_gpu_sink_keeps_its_exit_wait()
+    test_a_fully_synchronized_nested_region_does_not_need_an_outer_exit_wait()
+    test_gpu_work_before_a_special_exit_is_synchronized_on_its_edge("break")
+    test_gpu_work_before_a_special_exit_is_synchronized_on_its_edge("continue")
+    test_gpu_work_before_a_special_exit_is_synchronized_on_its_edge("return")
+    test_a_conditional_special_exit_preserves_the_normal_branch_priority("unconditional")
+    test_a_conditional_special_exit_preserves_the_normal_branch_priority("conditional")
+    test_a_host_read_wait_before_a_conditional_return_is_not_duplicated()
+    test_a_conditional_special_exit_does_not_get_consecutive_exit_waits()
+    test_an_untaken_conditional_exit_has_an_explicit_stream_wait()
+    test_a_parent_edge_wait_seals_pending_work_in_a_nested_region()
+    test_a_root_edge_wait_seals_a_pure_gpu_parent_region()
+    test_a_downstream_root_exit_wait_seals_a_pure_gpu_parent_region()

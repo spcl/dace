@@ -1,11 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The iteration order of the conflicts between two blocks of one loop body, decided exactly by ISL.
+"""Whether two blocks of one loop body run in statement order, or a later one reads an earlier iteration's write.
 
-Each access is stated with the loops and maps around it inside its block as extra dimensions, and with its subset's
-range per dimension as one shared element dimension: two instances conflict when they touch one element. For the
-loop's instance counts ``k1`` (the first block) and ``k2`` (the second), one emptiness query per sign of ``k2 - k1``
-says whether a conflict of that sign exists. Anything ISL cannot state (a non-affine subscript or bound, a non-unit
-stride inside a block, a symbol the loop assigns) is no answer, never a permission.
+Every access is stated with the loops and maps around it inside its block as extra dimensions, and with its subset's
+range per dimension as one shared element dimension. For the loop's instance counts ``k1`` (first block) and ``k2``
+(second), ``k2 < k1`` selects the backward conflicts. One ISL query per distinct pair of access geometries; anything
+ISL cannot state is no answer, never a permission.
 """
 
 from typing import Any, NamedTuple
@@ -99,11 +98,9 @@ def block_accesses(block: ControlFlowBlock, name: str) -> list[Access] | None:
     return found
 
 
-def conflict_signs(
-    loop: LoopRegion, first: Access, second: Access, assigned: OrderedSet[str]
-) -> OrderedSet[int] | None:
-    """The signs of ``k2 - k1`` over the instance pairs at which ``first`` (loop instance ``k1``) and ``second``
-    (instance ``k2``) touch one element; ``None`` when ISL cannot state them."""
+def conflicts_backward(loop: LoopRegion, first: Access, second: Access, assigned: OrderedSet[str]) -> bool | None:
+    """Whether ``first`` (loop instance ``k1``) and ``second`` (instance ``k2 < k1``) touch one element;
+    ``None`` when ISL cannot state them."""
     domain = loop_domain(loop)
     stride = loop_analysis.get_loop_stride(loop)
     if domain is None or stride is None or first.subset.dims() != second.subset.dims():
@@ -140,16 +137,12 @@ def conflict_signs(
     # A symbol the loop assigns changes between instances: the relation would not hold it fixed
     if any(p in assigned or p == var for p in params):
         return None
-    signs: OrderedSet[int] = OrderedSet()
-    # Over the three signs of ``k2 - k1``: one exact emptiness query each
-    for sign, extra in ((-1, [k[1] - k[2] - 1]), (0, [k[2] - k[1], k[1] - k[2]]), (1, [k[2] - k[1] - 1])):
-        try:
-            empty = polyhedral_isl.is_domain_empty(dims, params, cons + extra)
-        except (ValueError, TypeError, isl.Error):
-            return None
-        if not empty:
-            signs.add(sign)
-    return signs
+    # Only the backward conflicts can disagree with statement order; do not ask about the other two signs
+    try:
+        empty = polyhedral_isl.is_domain_empty(dims, params, cons + [k[1] - k[2] - 1])
+    except (ValueError, TypeError, isl.Error):
+        return None
+    return not empty
 
 
 def runs_whole_before(loop: LoopRegion, earlier: ControlFlowBlock, later: ControlFlowBlock, name: str) -> bool:
@@ -159,12 +152,18 @@ def runs_whole_before(loop: LoopRegion, earlier: ControlFlowBlock, later: Contro
     if first is None or second is None:
         return False
     assigned = OrderedSet(n for e in loop.all_interstate_edges() for n in e.data.assignments)
+    # Same-geometry pairs (e.g. a solver's many accesses of one subscript) describe one relation: ask ISL once per pair
+    asked: OrderedSet[tuple[str, str]] = OrderedSet()
     # Over the pairs of accesses, one of them a write: each must keep ``later`` in the same or a later iteration
     for a in first:
         for b in second:
             if not (a.write or b.write):
                 continue
-            signs = conflict_signs(loop, a, b, assigned)
-            if signs is None or -1 in signs:
+            ka = (str(a.subset), ", ".join(str(d) for d in a.domains))
+            kb = (str(b.subset), ", ".join(str(d) for d in b.domains))
+            if (ka, kb) in asked:
+                continue
+            asked.add((ka, kb))
+            if conflicts_backward(loop, a, b, assigned) is not False:
                 return False
     return True

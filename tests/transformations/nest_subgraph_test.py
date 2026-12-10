@@ -127,6 +127,36 @@ def test_nest_keeps_ordering_memlets_empty():
     assert np.allclose(B, A + 1)
 
 
+def test_nesting_a_body_with_an_ordering_token_moves_its_descriptor():
+    """Detaching the body releases the parent's token descriptor; final transient cleanup must not release it twice."""
+    sdfg = dace.SDFG("ordering_token_nesting")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("B", [1], dace.float64)
+    sdfg.add_scalar("tmp", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:1"})
+    first = state.add_tasklet("first", {"a"}, {"b"}, "b = a")
+    second = state.add_tasklet("second", {"x"}, {"y"}, "y = x + 1")
+    tmp = state.add_access("tmp")
+    state.add_memlet_path(state.add_read("A"), entry, first, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_edge(first, "b", tmp, None, dace.Memlet("tmp[0]"))
+    state.add_edge(tmp, None, second, "x", dace.Memlet("tmp[0]"))
+    state.add_memlet_path(second, exit_node, state.add_write("B"), src_conn="y", memlet=dace.Memlet("B[i]"))
+    token = state.add_dependency(first, second)
+    sdfg.validate()
+
+    nested = nest_state_subgraph(sdfg, state, SubgraphView(state, [first, second, token]))
+
+    inner = nested.sdfg.start_state
+    assert token in inner.nodes()
+    assert inner.in_edges(token)[0].src is first
+    assert inner.out_edges(token)[0].dst is second
+    assert token.data in nested.sdfg.arrays
+    assert token.data not in sdfg.arrays
+    assert "tmp" in nested.sdfg.arrays and "tmp" not in sdfg.arrays
+    sdfg.validate()
+
+
 def test_nested_symbol_dtypes():
     M = dace.symbol("M", dace.int64)
     sdfg = dace.SDFG("nested_symbol_dtypes")
@@ -1111,6 +1141,7 @@ if __name__ == "__main__":
     test_internal_outarray()
     test_nested_symbol_dtypes()
     test_nest_keeps_ordering_memlets_empty()
+    test_nesting_a_body_with_an_ordering_token_moves_its_descriptor()
     test_symbolic_return()
     test_nest_cf_simple_for_loop()
     test_nest_cf_simple_while_loop()

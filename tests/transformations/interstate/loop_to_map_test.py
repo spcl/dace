@@ -1408,8 +1408,8 @@ def test_refusal_reason_follows_block_order_not_memory_addresses():
     assert all(reason.startswith("write to A0 ") for reason in reasons), reasons
 
 
-def test_invariant_dimensions_do_not_make_loop_writes_independent():
-    """LoopToMap does not apply to a loop with a symbolic-size GEMM temporary."""
+def test_a_symbolic_size_library_temporary_is_private_to_its_lifted_loop():
+    """LoopToMap gives each iteration its own symbolic-size GEMM temporary."""
     from dace.libraries.blas import Gemm
 
     sdfg = dace.SDFG("loop_invariant_library_temporary")
@@ -1429,7 +1429,10 @@ def test_invariant_dimensions_do_not_make_loop_writes_independent():
     loop.add_node(body, is_start_block=True)
     sdfg.validate()
 
-    assert sdfg.apply_transformations(LoopToMap) == 0
+    assert sdfg.apply_transformations(LoopToMap) == 1
+    assert "tmp" not in sdfg.arrays
+    nested = next(sd for sd in sdfg.all_sdfgs_recursive() if "tmp" in sd.arrays)
+    assert nested.arrays["tmp"].transient
 
 
 def test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type():
@@ -1572,6 +1575,7 @@ if __name__ == "__main__":
     test_dynamic_write_slab_separated_by_iteration_var()
     test_refuse_when_body_assigns_loop_range_symbol()
     test_symbolic_step_of_unknown_sign_stays_a_loop()
+    test_a_symbolic_size_library_temporary_is_private_to_its_lifted_loop()
     test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type()
 
 

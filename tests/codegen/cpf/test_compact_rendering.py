@@ -153,6 +153,7 @@ def loop_scratch_sdfg(name: str, zeroed: bool) -> dace.SDFG:
         sdfg.add_transient(scratch, [N], dace.float64, lifetime=dace.AllocationLifetime.State)
     loop = LoopRegion("repeat", condition_expr="t < 3", loop_var="t", initialize_expr="t = 0", update_expr="t = t + 1")
     sdfg.add_node(loop, is_start_block=True)
+    sdfg.symbol_repo.add("t", dace.int64, at=loop)
     body = loop.add_state("body", is_start_block=True)
     tmp = body.add_access("tmp")
     tmp.setzero = zeroed

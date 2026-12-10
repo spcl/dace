@@ -654,7 +654,7 @@ def _replace_desc_and_uncollapse_dims(
             # the two halves and keep the pair.
             if isinstance(expr, symbolic.SymExpr):
                 return symbolic.SymExpr(_rw_index_expr(expr.expr), _rw_index_expr(expr.approx))
-            symexpr = symbolic.pystr_to_symbolic(str(expr))
+            symexpr = symbolic.pystr_to_symbolic(expr)
             if inner_name not in symbolic.arrays(symexpr) and inner_name not in {str(s) for s in symexpr.free_symbols}:
                 return expr
             # Already-subscripted uses first, then any surviving bare-scalar use.
