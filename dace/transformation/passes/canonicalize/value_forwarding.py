@@ -1689,7 +1689,10 @@ def forward_copy(
         if isinstance(owner.arrays.get(copy_node.data), data.Scalar) and len(fills) == 1:
             # Moved from FoldScalarReadCopies' ``fold``: a scalar's readers stay where the scalar
             # sat, fed by whatever fed it (a map entry keeps its scope); a source access node
-            # outside that scope cannot feed them directly.
+            # outside that scope cannot feed them directly. Every tree edge reads the same source element.
+            for tree_edge in [read, *downstream]:
+                tree_edge.data.data = source.src
+                tree_edge.data.subset = copy_module.deepcopy(new_subset)
             fill = fills[0]
             state.add_edge(fill.src, fill.src_conn, read.dst, read.dst_conn, read.data)
             state.remove_edge(read)

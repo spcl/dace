@@ -74,6 +74,23 @@ def test_a_same_element_update_folds():
     assert np.allclose(out, B.sum(axis=0))
 
 
+def test_a_matrix_element_broadcast_keeps_every_tree_edge_two_dimensional():
+    sdfg = broadcast_by_a_map("matrix_broadcast", matrix=True)
+    assert ForwardValues(scopes=True).apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    reads = [
+        edge.data
+        for state in sdfg.states()
+        for edge in state.edges()
+        if edge.data.data == "A" and isinstance(edge.dst, nodes.Tasklet)
+    ]
+    assert len(reads) == 1
+    assert reads[0].subset.dims() == 2
+    A, B = np.random.rand(2, 2), np.zeros(5)
+    sdfg(A=A, B=B, N=5)
+    assert np.allclose(B, A[1, 1])
+
+
 def test_a_recurrence_whose_write_follows_the_read_folds():
     a, b = np.random.rand(8), np.random.rand(8)
     expected = a.copy()
@@ -276,17 +293,18 @@ def broadcast_by_a_map(
     nested: bool = False,
     storage: dace.StorageType = dace.StorageType.Default,
     schedule: dace.ScheduleType = dace.ScheduleType.Default,
+    matrix: bool = False,
 ) -> dace.SDFG:
     """``A[1] -> s -> map i: B[i] = s`` (fdtd_2d's ``ey[0, :] = fict[t]``); with ``writes_source`` the map also stores
     ``A[1]``, with ``nested`` a nested SDFG reads ``s`` as its scalar ``x``. ``A`` lives in ``storage`` and the map
     runs on ``schedule``."""
     sdfg = dace.SDFG(name)
-    sdfg.add_array("A", [2], dace.float64, storage=storage)
+    sdfg.add_array("A", [2, 2] if matrix else [2], dace.float64, storage=storage)
     sdfg.add_array("B", [N], dace.float64, storage=storage)
     sdfg.add_scalar("s", dace.float64, transient=True)
     state = sdfg.add_state()
     s = state.add_access("s")
-    state.add_edge(state.add_read("A"), None, s, None, dace.Memlet("A[1]"))
+    state.add_edge(state.add_read("A"), None, s, None, dace.Memlet("A[1, 1]" if matrix else "A[1]"))
     entry, exit_ = state.add_map("broadcast", dict(i="0:N"), schedule=schedule)
     if nested:
         use = state.add_nested_sdfg(nested_store(f"{name}_store"), {"x"}, {"y"}, {"N": N, "i": "i"})
@@ -351,6 +369,7 @@ def test_a_device_element_broadcast_by_a_host_map_stays():
 if __name__ == "__main__":
     test_a_read_only_copy_folds()
     test_a_same_element_update_folds()
+    test_a_matrix_element_broadcast_keeps_every_tree_edge_two_dimensional()
     test_a_recurrence_whose_write_follows_the_read_folds()
     test_a_copy_out_of_the_node_its_writer_fills_folds()
     test_a_copy_beside_an_unordered_writer_stays()
