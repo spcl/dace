@@ -205,8 +205,12 @@ def classify_state_top_level(state: SDFGState) -> NodeKind:
 
 
 def classify_sdfg(sdfg: SDFG) -> NodeKind:
-    # Control-flow code (loop and branch conditions) runs on the host but counts as neutral
-    return fold_kinds(classify_state_top_level(state) for state in sdfg.states())
+    # Control-flow code (loop and branch conditions) runs on the host but counts as neutral.
+    kinds = [classify_state_top_level(state) for state in sdfg.states()]
+    if NodeKind.MIXED not in kinds and NodeKind.GPU in kinds:
+        # Separate host and GPU states are schedulable inside this host level; expose its queued GPU work to the parent.
+        return NodeKind.GPU
+    return fold_kinds(kinds)
 
 
 def stream_unaware_gpu_callbacks(top_sdfg: SDFG) -> list[tuple[SDFGState, nodes.Tasklet, OrderedSet]]:

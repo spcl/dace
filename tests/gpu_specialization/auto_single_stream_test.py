@@ -85,6 +85,105 @@ def test_mixed_program_fallback_to_per_component_emits_warning():
     assert GPU_STREAM_ARRAY in outer.arrays
 
 
+def nested_host_level(parent_read: bool):
+    """Two nested GPU states, then a host read of their copy-back inside the child or in its parent."""
+    outer = dace.SDFG("nested_parent_read" if parent_read else "nested_child_read")
+    inner = dace.SDFG("inner_host_level")
+    for sdfg in (outer, inner):
+        for name in ("A", "B") if sdfg is outer else ("a", "b"):
+            sdfg.add_array(name, [16], dace.float32, storage=dace.StorageType.GPU_Global)
+    inner.add_array("h", [1], dace.float32, storage=dace.StorageType.CPU_Heap, transient=not parent_read)
+    launch = outer.add_state("launch")
+
+    first = inner.add_state("first_gpu")
+    entry, exit_node = first.add_map("first_map", dict(i="0:16"), schedule=dace.ScheduleType.GPU_Device)
+    tasklet = first.add_tasklet("first_kernel", {"_a": dace.float32}, {"_b": dace.float32}, "_b = _a + 1.0")
+    first.add_memlet_path(first.add_read("a"), entry, tasklet, dst_conn="_a", memlet=dace.Memlet("a[i]"))
+    first.add_memlet_path(tasklet, exit_node, first.add_write("b"), src_conn="_b", memlet=dace.Memlet("b[i]"))
+
+    second = inner.add_state_after(first, "second_gpu")
+    entry, exit_node = second.add_map("second_map", dict(i="0:16"), schedule=dace.ScheduleType.GPU_Device)
+    tasklet = second.add_tasklet("second_kernel", {"_b": dace.float32}, {"_a": dace.float32}, "_a = 2.0 * _b")
+    b_read = second.add_read("b")
+    second.add_memlet_path(b_read, entry, tasklet, dst_conn="_b", memlet=dace.Memlet("b[i]"))
+    second.add_memlet_path(tasklet, exit_node, second.add_write("a"), src_conn="_a", memlet=dace.Memlet("a[i]"))
+    second.add_nedge(b_read, second.add_write("h"), dace.Memlet("b[0:1]"))
+
+    outputs = {"a": None, "b": None}
+    if parent_read:
+        outer.add_array("H", [1], dace.float32, storage=dace.StorageType.CPU_Heap)
+        outer.add_array("OUT", [1], dace.float32, storage=dace.StorageType.CPU_Heap)
+        outputs["h"] = None
+        reader = outer.add_state("parent_host")
+    else:
+        inner.add_array("r", [1], dace.float32, storage=dace.StorageType.CPU_Heap, transient=True)
+        reader = inner.add_state_after(second, "child_host")
+
+    host = reader.add_tasklet(
+        "host_reader", {"_h": dace.float32}, {"_out": dace.float32}, "_out = _h + 5.0f;", language=dace.Language.CPP
+    )
+    host_input = "H" if parent_read else "h"
+    host_output = "OUT" if parent_read else "r"
+    reader.add_edge(reader.add_read(host_input), None, host, "_h", dace.Memlet(f"{host_input}[0]"))
+    reader.add_edge(host, "_out", reader.add_write(host_output), None, dace.Memlet(f"{host_output}[0]"))
+
+    if parent_read:
+        outer.add_edge(launch, reader, dace.InterstateEdge())
+    nested = launch.add_nested_sdfg(inner, {"a": None, "b": None}, outputs, symbol_mapping={})
+    launch.add_edge(launch.add_read("A"), None, nested, "a", dace.Memlet("A[0:16]"))
+    launch.add_edge(launch.add_read("B"), None, nested, "b", dace.Memlet("B[0:16]"))
+    launch.add_edge(nested, "a", launch.add_write("A"), None, dace.Memlet("A[0:16]"))
+    launch.add_edge(nested, "b", launch.add_write("B"), None, dace.Memlet("B[0:16]"))
+    if parent_read:
+        launch.add_edge(nested, "h", launch.add_write("H"), None, dace.Memlet("H[0:1]"))
+    return outer, inner, first, second, reader, launch
+
+
+def check_nested_host_level(parent_read: bool):
+    outer, inner, first, second, reader, launch = nested_host_level(parent_read)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        GPUStreamPipeline(scheduling_strategy=AutoGPUStreamScheduler(synchronize_on_exit=False)).apply_pass(outer, {})
+
+    assert not [w for w in caught if "falling back" in str(w.message)]
+    assert inner.out_edges(first)[0].dst is second and not stream_syncs(second)
+    syncs = all_sync_states(outer)
+    assert len(syncs) == 1, f"only the host read needs a wait: {[(s.name, st.label) for s, st in syncs]}"
+    sync_parent, sync_state = syncs[0]
+    assert sync_parent is reader.sdfg and sync_state.parent_graph is reader.parent_graph
+    assert reader.parent_graph.in_edges(reader)[0].src is sync_state
+    assert reader.parent_graph.in_edges(sync_state)[0].src is (launch if parent_read else second)
+    assert GPU_STREAM_ARRAY in inner.arrays
+    outer.validate()
+
+
+def test_a_nested_host_level_waits_only_before_its_internal_host_read():
+    check_nested_host_level(parent_read=False)
+
+
+def test_a_nested_host_level_exposes_gpu_work_to_its_parents_host_read():
+    check_nested_host_level(parent_read=True)
+
+
+@pytest.mark.gpu
+@pytest.mark.new_gpu_codegen_only
+def test_a_nested_host_level_parent_read_numerics():
+    cupy = pytest.importorskip("cupy")
+
+    outer = nested_host_level(parent_read=True)[0]
+    GPUStreamPipeline(scheduling_strategy=AutoGPUStreamScheduler(synchronize_on_exit=False)).apply_pass(outer, {})
+    a = cupy.arange(16, dtype=cupy.float32)
+    b = cupy.zeros(16, dtype=cupy.float32)
+    h = np.zeros(1, dtype=np.float32)
+    out = np.zeros(1, dtype=np.float32)
+
+    outer(A=a, B=b, H=h, OUT=out)
+
+    np.testing.assert_allclose(a.get(), 2 * (np.arange(16) + 1))
+    np.testing.assert_allclose(b.get(), np.arange(16) + 1)
+    np.testing.assert_allclose((h, out), ([1], [6]))
+
+
 # GPU -> GPU with no host iedge work: no sync state spliced between consecutive GPU states.
 
 
@@ -388,6 +487,9 @@ def test_wired_stream_array_validates_without_an_uninitialized_transient_warning
 
 if __name__ == "__main__":
     test_mixed_program_fallback_to_per_component_emits_warning()
+    test_a_nested_host_level_waits_only_before_its_internal_host_read()
+    test_a_nested_host_level_exposes_gpu_work_to_its_parents_host_read()
+    test_a_nested_host_level_parent_read_numerics()
     test_sync_count_independent_of_kernel_count()
     test_gpu_resident_sink_synced_by_default()
     test_gpu_resident_sink_exit_sync_dropped_when_opted_out()

@@ -16,11 +16,12 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.sdfg.utils import data_out_edges, enclosing_loops
+from dace.transformation.dataflow.wcr_conversion import sole_access
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.idiom_recognition import loop_to_einsum
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import is_sum_tasklet
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import is_copy_tasklet
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest
+from dace.transformation.passes.canonicalize.split_statements import value_edges
 from dace.transformation.passes.canonicalize.zero_prior import ZeroStore
 
 if TYPE_CHECKING:
@@ -72,6 +73,70 @@ class Contraction:
 
 def same(a: Any, b: Any) -> bool:
     return not symbolic.inequal_symbols(symbolic.pystr_to_symbolic(a), symbolic.pystr_to_symbolic(b))
+
+
+def is_copy_tasklet(node: nodes.Node) -> bool:
+    """Whether ``node`` is a single-input pure-copy tasklet ``__out = __inp``."""
+    if not isinstance(node, nodes.Tasklet):
+        return False
+    code = node.code.as_string.strip()
+    if code.count("=") != 1:
+        return False
+    lhs, rhs = (s.strip() for s in code.split("=", 1))
+    return (
+        len(node.in_connectors) == 1
+        and len(node.out_connectors) == 1
+        and rhs in node.in_connectors
+        and lhs in node.out_connectors
+    )
+
+
+def node_side_subset(state: SDFGState, edge: MultiConnectorEdge[Memlet], node: nodes.Node) -> subsets.Subset | None:
+    """The subset of ``edge`` on ``node``'s side, where ``node`` is an endpoint of ``edge``."""
+    mem = edge.data
+    return mem.get_src_subset(edge, state) if node is edge.src else mem.get_dst_subset(edge, state)
+
+
+def single_source_and_sink(
+    state: SDFGState, access: list[nodes.AccessNode]
+) -> tuple[nodes.AccessNode, nodes.AccessNode] | None:
+    """The unique ``(source, sink)`` pair among ``access`` (in-degree 0 / out-degree 0), else ``None``."""
+    sources = [n for n in access if state.in_degree(n) == 0 and state.out_degree(n) >= 1]
+    sinks = [n for n in access if state.out_degree(n) == 0 and state.in_degree(n) >= 1]
+    if len(sources) != 1 or len(sinks) != 1:
+        return None
+    return sources[0], sinks[0]
+
+
+def match_copy_chain(
+    state: SDFGState,
+) -> tuple[nodes.AccessNode, nodes.AccessNode, subsets.Subset | None, subsets.Subset | None] | None:
+    """Match ``state`` as one pure copy chain: a single source and a single sink AccessNode joined only by transient
+    scratch AccessNodes and ``__out = __inp`` copy tasklets."""
+    sdfg = state.sdfg
+    access = [n for n in state.nodes() if isinstance(n, nodes.AccessNode)]
+    others = [n for n in state.nodes() if not isinstance(n, nodes.AccessNode)]
+    # Every non-access node must be a pure copy tasklet (rejects arithmetic bodies).
+    if any(not is_copy_tasklet(n) for n in others):
+        return None
+    # A WCR edge accumulates into the sink: ``B[i, j] += A[j, i]`` is no copy.
+    if any(e.data.wcr is not None for e in state.edges()):
+        return None
+    ends = single_source_and_sink(state, access)
+    if ends is None:
+        return None
+    src, sink = ends
+    for n in access:
+        if n is src or n is sink:
+            continue
+        desc = sdfg.arrays.get(n.data)
+        if desc is None or not desc.transient or not sole_access(sdfg, n):
+            return None
+    src_oes = value_edges(state.out_edges(src))
+    sink_ies = value_edges(state.in_edges(sink))
+    if len(src_oes) != 1 or len(sink_ies) != 1:
+        return None
+    return src, sink, node_side_subset(state, src_oes[0], src), node_side_subset(state, sink_ies[0], sink)
 
 
 @dataclass(slots=True)
