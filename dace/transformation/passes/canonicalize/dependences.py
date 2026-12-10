@@ -10,6 +10,7 @@ answers of ONE dependence analysis over a body or a pair of scopes.
 
 import enum
 import heapq
+import math
 from dataclasses import dataclass
 
 import sympy as sp
@@ -527,7 +528,6 @@ def indices_disjoint(first: sp.Basic, second: sp.Basic, axis_names: set[str], pa
             return False
         if not offset_first.is_Integer or not offset_second.is_Integer:
             return False
-        import math
 
         return (int(offset_second - offset_first) % math.gcd(int(slope_first), int(slope_second))) != 0
     except Exception:
