@@ -882,7 +882,7 @@ def segments_fact(chain: list[ControlFlowBlock], name: str, desc: dt.Data) -> sy
 
 def checked_fact(block: ControlFlowBlock, name: str) -> symbolic.Premise | None:
     """The ``DISJOINT_SEGMENTS`` fact of ``name`` a segment check establishes where ``block`` runs (the check
-    ``GuardDisjointSegments`` emits): ``block`` lies in the branch a conditional takes on the check's flag, and
+    ``VersionUnderPremises`` emits): ``block`` lies in the branch a conditional takes on the check's flag, and
     neither the conditional nor anything between the check and it writes ``name``."""
     current = block
     while isinstance(current.parent_graph, ControlFlowRegion) and not isinstance(current.parent_graph, SDFG):

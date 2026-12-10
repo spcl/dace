@@ -29,7 +29,7 @@ GUARDED = frozenset(
         "ScatterToGuardedMaps",
         "ParallelizeUnderConstraint",
         "SegmentConfinedLoops",
-        "GuardDisjointSegments",
+        "VersionUnderPremises",
     }
 )
 
