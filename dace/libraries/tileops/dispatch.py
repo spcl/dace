@@ -15,6 +15,26 @@ from dace import tile_functions
 from dace.sdfg import nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 
+__all__ = [
+    "CPU_SIMD_ISAS",
+    "FUNCTION_ISA_PREFERENCE",
+    "FUNCTION_ISAS",
+    "ISA",
+    "ISA_PREFERENCE",
+    "ISA_TO_IMPL",
+    "TileGroup",
+    "cpu_flags",
+    "detect_host_isa",
+    "has_complex_operand",
+    "host_supported_isas",
+    "isa_implementation",
+    "lane_implementation",
+    "operand_dtypes",
+    "select_tile_implementation",
+    "widest_function_isa",
+    "widest_supported",
+]
+
 
 class ISA(enum.Enum):
     """Target instruction set a K=1 tile lowers to."""
@@ -89,10 +109,14 @@ def host_supported_isas() -> frozenset[ISA]:
     return frozenset({ISA.SCALAR})
 
 
+def widest_supported(preference: tuple[ISA, ...], supported: frozenset[ISA]) -> ISA:
+    """The first ISA of ``preference`` the host supports, else ``SCALAR``."""
+    return next((isa for isa in preference if isa in supported), ISA.SCALAR)
+
+
 def detect_host_isa() -> ISA:
     """The best target ISA the host executes, which is what ``ISA.AUTO`` resolves to."""
-    supported = host_supported_isas()
-    return next((isa for isa in ISA_PREFERENCE if isa in supported), ISA.SCALAR)
+    return widest_supported(ISA_PREFERENCE, host_supported_isas())
 
 
 def operand_dtypes(node: nodes.LibraryNode, parent_state: dace.SDFGState) -> list[dace.typeclass]:
@@ -172,5 +196,4 @@ FUNCTION_ISAS = (*FUNCTION_ISA_PREFERENCE, ISA.SCALAR)
 
 def widest_function_isa() -> ISA:
     """The widest ISA with tile functions the host executes, ``SCALAR`` (the ``omp simd`` lane loop) on any other."""
-    supported = host_supported_isas()
-    return next((isa for isa in FUNCTION_ISA_PREFERENCE if isa in supported), ISA.SCALAR)
+    return widest_supported(FUNCTION_ISA_PREFERENCE, host_supported_isas())
