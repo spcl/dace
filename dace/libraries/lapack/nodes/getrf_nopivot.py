@@ -4,7 +4,7 @@
 The factors overwrite the operand the way LAPACK's ``getrf`` leaves them: ``U`` on and above the diagonal, the
 strict lower triangle of ``L`` below it, ``L``'s unit diagonal implied. Unlike :class:`~.getrf.Getrf` there is no
 pivot vector, so the result is the textbook (Doolittle) elimination, and the node is what a hand-written
-no-pivot elimination nest lifts to (``LoopToGetrfNoPivot``).
+no-pivot elimination nest lifts to (``LiftLinearAlgebra``).
 
 The operand is ONE in/out connector ``_x``: the factorization reads what it has already written, so the input and
 the output are one container by contract, and the pure expansion's nest has to see a single array to keep that

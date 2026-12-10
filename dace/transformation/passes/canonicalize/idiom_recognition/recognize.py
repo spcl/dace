@@ -25,16 +25,15 @@ from dace.transformation.passes.canonicalize.idiom_recognition.lift_loop_carried
     LiftLoopCarriedReduction,
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
+from dace.transformation.passes.canonicalize.idiom_recognition.linear_algebra import LiftLinearAlgebra
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce import LoopToConditionalReduce
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import LoopToEinsum
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_getrf_nopivot import LoopToGetrfNoPivot
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_rank_k_update import LoopToRankKUpdate
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_state_scan import LoopToStateScan
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import LoopToStreamCompaction
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symm import LoopToSymm
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symmetrize import LoopToSymmetrize
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_triangular_solve import LoopToTriangularSolve
 from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import (
     MaskGuardedAccumulation,
 )
@@ -61,7 +60,7 @@ def recognizers(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, t
     units: list[ppl.Pass] = []
     # Before LoopToEinsum, which would take the inner product out of the nest
     if lift:
-        units += [LoopToGetrfNoPivot(target=target), LoopToTriangularSolve(), LoopToSymm(), LoopToRankKUpdate()]
+        units += [LiftLinearAlgebra(target=target), LoopToSymm(), LoopToRankKUpdate()]
     units += [LoopToSymmetrize()]
     if lift_copy:
         units += [AssignmentAndCopyKernelToMemsetAndMemcpy()]

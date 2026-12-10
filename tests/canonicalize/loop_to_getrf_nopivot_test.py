@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``LoopToGetrfNoPivot`` lifts a hand-written LU elimination without pivoting to a ``GetrfNoPivot`` node and is a
+"""``LiftLinearAlgebra`` lifts a hand-written LU elimination without pivoting to a ``GetrfNoPivot`` node and is a
 strict no-op on every other nest.
 
 The matcher reads the normalized nest ``lift_semantics`` receives and compares what one outer iteration stores
@@ -21,7 +21,7 @@ import dace
 from dace.libraries.lapack.nodes.getrf_nopivot import GetrfNoPivot
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_getrf_nopivot import LoopToGetrfNoPivot
+from dace.transformation.passes.canonicalize.idiom_recognition.linear_algebra import LiftLinearAlgebra
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -153,7 +153,7 @@ def getrf_nodes(sdfg: dace.SDFG) -> list[GetrfNoPivot]:
 @pytest.mark.parametrize("program", [lu_slices, lu_augmented, lu_loops, lu_loops_to_n_minus_1])
 def test_an_elimination_nest_lifts_to_one_node_that_factors(program):
     sdfg = normalized(program)
-    assert LoopToGetrfNoPivot(target="gpu").apply_pass(sdfg, {}) == 1
+    assert LiftLinearAlgebra(target="gpu").apply_pass(sdfg, {}) == 1
     (node,) = getrf_nodes(sdfg)
     assert not any(isinstance(n, LoopRegion) for n in sdfg.nodes()), "the nest must be gone"
     a = matrix()
@@ -164,7 +164,8 @@ def test_an_elimination_nest_lifts_to_one_node_that_factors(program):
 
 def test_ludcmp_lifts_the_factorization_and_keeps_the_solves():
     sdfg = normalized(ludcmp_like)
-    assert LoopToGetrfNoPivot(target="gpu").apply_pass(sdfg, {}) == 1
+    # One call lifts both rows: the factorization and the forward substitution (the backward solve stays a loop).
+    assert LiftLinearAlgebra(target="gpu").apply_pass(sdfg, {}) == 2
     assert len(getrf_nodes(sdfg)) == 1
     a, rng = matrix(), np.random.default_rng(5)
     b = rng.random(SIZE)
@@ -179,7 +180,7 @@ def test_ludcmp_lifts_the_factorization_and_keeps_the_solves():
 )
 def test_a_nest_that_is_not_the_elimination_is_left_alone(program):
     sdfg = normalized(program)
-    assert not LoopToGetrfNoPivot(target="gpu").apply_pass(sdfg, {})
+    assert not LiftLinearAlgebra(target="gpu").apply_pass(sdfg, {})
     assert getrf_nodes(sdfg) == []
 
 
@@ -220,7 +221,7 @@ def lu_stopping_early(A: dace.float64[N, N]):
 
 def test_an_early_exit_under_a_guard_keeps_the_nest():
     sdfg = lu_stopping_early.to_sdfg(simplify=True)
-    assert not LoopToGetrfNoPivot().apply_pass(sdfg, {})
+    assert not LiftLinearAlgebra().apply_pass(sdfg, {})
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """``TriangularSolve`` returns what ``scipy.linalg.solve_triangular`` returns for every flag (triangle, ``trans``,
 unit diagonal) and right-hand side (vector, matrix), on every implementation; ``scipy.linalg.solve_triangular`` and
-``scipy.linalg.cho_solve`` reach it from the frontend; ``LoopToTriangularSolve`` lifts the substitution loops and
+``scipy.linalg.cho_solve`` reach it from the frontend; ``LiftLinearAlgebra`` lifts the substitution loops and
 leaves every other loop alone."""
 
 import itertools
@@ -15,7 +15,7 @@ from dace.frontend.python.common import DaceSyntaxError
 from dace.libraries.linalg import TriangularSolve
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_triangular_solve import LoopToTriangularSolve
+from dace.transformation.passes.canonicalize.idiom_recognition.linear_algebra import LiftLinearAlgebra
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -268,7 +268,7 @@ def run_lifted(program, sdfg: dace.SDFG, a: np.ndarray, b: np.ndarray) -> np.nda
 def test_a_substitution_loop_lifts_to_one_node_that_solves(program):
     # Reproducer: trisolv stayed a serial loop of dot products
     sdfg = normalized(program)
-    assert LoopToTriangularSolve().apply_pass(sdfg, {}) == 1
+    assert LiftLinearAlgebra().apply_pass(sdfg, {}) == 1
     (node,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, TriangularSolve)]
     flags, reference = LIFTS[program]
     assert (node.lower, node.trans, node.unit_diagonal) == flags
@@ -326,14 +326,14 @@ def rhs_rewritten(L: dace.float64[N, N], x: dace.float64[N], b: dace.float64[N])
 @pytest.mark.parametrize("program", [plus_update, partial_range, wrong_diagonal, matrix_written, rhs_rewritten])
 def test_a_loop_that_is_not_a_substitution_is_left_alone(program):
     sdfg = normalized(program)
-    assert not LoopToTriangularSolve().apply_pass(sdfg, {})
+    assert not LiftLinearAlgebra().apply_pass(sdfg, {})
     assert not [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, TriangularSolve)]
 
 
 def test_a_second_output_is_split_off_and_still_written():
     # normalization fissions ``d[i] = x[i]`` into its own loop, so only the substitution lifts
     sdfg = normalized(second_output)
-    assert LoopToTriangularSolve().apply_pass(sdfg, {}) == 1
+    assert LiftLinearAlgebra().apply_pass(sdfg, {}) == 1
     a, b = operands(np.float64, True, seed=7)
     x, d = np.full_like(b, np.nan), np.full_like(b, np.nan)
     sdfg(L=a, x=x, b=b.copy(), d=d, N=SIZE)
