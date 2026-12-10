@@ -54,8 +54,8 @@ from dace.transformation.passes.canonicalize.hoist_symbol_assignments import Hoi
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 from dace.transformation.passes.canonicalize.idiom_recognition.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.canonicalize.idiom_recognition.conjugate_symmetric_fft import ConjugateSymmetricFFT
-from dace.transformation.passes.canonicalize.idiom_recognition.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import LiftCounterScan
 from dace.transformation.passes.canonicalize.idiom_recognition.recognize import IdiomRecognition
 from dace.transformation.passes.canonicalize.induction_variable_substitution import (
@@ -972,8 +972,8 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     if target == "cpu":
         # Normalization has exposed the last-only scans; fusion has not yet hidden their isolated producers.
         s += [(label, DeadCarriedStoreElimination(peel=False)), (label, RecomputeElementwiseReads())]
-    # Before fusion: the WCR map it leaves fuses with the matrix's producer
-    s += [(label, FuseElementwiseIntoGemv())]
+    # Before fusion: the WCR map the fused-gemv row leaves fuses with the matrix's producer
+    s += [(label, LiftContractions())]
     s += [
         # A per-iteration assignment between two body states keeps them, and the maps in them, apart
         (label, HoistAssignmentsToLoopBodyHead()),

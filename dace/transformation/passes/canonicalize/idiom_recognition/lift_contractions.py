@@ -11,6 +11,7 @@ The rewrite is one function over the row; a new kernel adds a row, never a pass.
 | PERMUTATION | ``is_permutation``: one operand, a permuted index, no sum | ``LoopToTranspose`` | ``Transpose`` / ``TensorTranspose`` |
 | RANK_K_UPDATE | ``rank_k_update``: ``C += A A^T`` (syrk) or ``C += A B^T + B A^T`` (syr2k) into a triangle | ``LoopToRankKUpdate`` | ``Syrk`` / ``Syr2k`` |
 | SYMMETRIC_OPERAND | ``symmetric_operand``: exactly one square operand (the symmetric one) | ``LoopToSymm`` | ``Symm`` |
+| FUSED_GEMV | elementwise producer feeding one operand: a matrix-vector product over a private elementwise matrix | ``FuseElementwiseIntoGemv`` | an init map and a WCR accumulation map, for fusion with the producer |
 """
 
 import dataclasses
@@ -21,13 +22,16 @@ import sympy
 from sympy.core.function import AppliedUndef
 
 import dace
-from dace import subsets, symbolic
+from dace import data, subsets, symbolic
+from dace.libraries.blas.nodes.matmul import MatMul
 from dace.libraries.blas.nodes.symm import Symm
 from dace.libraries.blas.nodes.syr2k import Syr2k
 from dace.libraries.blas.nodes.syrk import Syrk
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.memlet import Memlet
+from dace.sdfg import nodes
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
@@ -60,6 +64,7 @@ from dace.transformation.passes.canonicalize.loop_iteration_value import (
     unit_stride,
 )
 from dace.transformation.transformation import explicit_cf_compatible
+from dace.utils import find_new_name
 
 
 def const_pos_int(value: symbolic.SymbolicType) -> int | None:
@@ -132,6 +137,55 @@ def classify_side(
     if dict.fromkeys(axis_of_var) != dict.fromkeys(loop_var_syms):
         return None
     return axis_of_var, coeff_of_var, off_of_var
+
+
+def unit_step(subset: subsets.Subset | None) -> bool:
+    """Whether ``subset`` steps by one on every dimension (the row's whole-row and whole-column accesses)."""
+    return isinstance(subset, subsets.Range) and all(bounds[2] == 1 for bounds in subset.ranges)
+
+
+def offset_expr(subset: subsets.Range, params: list[str]) -> str:
+    """``subset`` indexed by ``params`` along its non-unit dimensions, its begin elsewhere."""
+    idx, it = [], iter(params)
+    for bounds, size in zip(subset.ranges, subset.size()):
+        idx.append(f"{bounds[0]} + {next(it)}" if size != 1 else str(bounds[0]))
+    return ", ".join(idx)
+
+
+def map_private_transient(
+    sdfg: dace.SDFG, state: SDFGState, edge: MultiConnectorEdge[Memlet], access_count: dict[str, int]
+) -> bool:
+    """Whether ``edge`` reads the only access node of a transient array, written by one map and read once."""
+    src = edge.src
+    if not isinstance(src, nodes.AccessNode):
+        return False
+    desc = sdfg.arrays.get(edge.data.data)
+    return (
+        isinstance(desc, data.Array)
+        and not isinstance(desc, data.View)
+        and desc.transient
+        and access_count.get(src.data, 0) == 1
+        and state.out_degree(src) == 1
+        and state.in_degree(src) == 1
+        and isinstance(state.in_edges(src)[0].src, nodes.MapExit)
+    )
+
+
+def touched_elsewhere(
+    sdfg: dace.SDFG, state: SDFGState, out_node: nodes.AccessNode, out_subset: subsets.Subset
+) -> bool:
+    """Whether another access node of ``out_node``'s container in ``state`` may touch ``out_subset``."""
+    name = out_node.data
+    return any(
+        n.data == name
+        and n is not out_node
+        and any(
+            e.data.data == name
+            and subsets.intersects(e.data.subset, out_subset, sdfg.facts()) is not symbolic.Truth.FALSE
+            for e in state.all_edges(n)
+        )
+        for n in state.data_nodes()
+    )
 
 
 class Plan:
@@ -535,12 +589,14 @@ class LiftContractions(ppl.Pass):
     becomes a ``Syrk`` / ``Syr2k`` node.
     SYMMETRIC_OPERAND row (moved from ``LoopToSymm``): a hand-written symmetric matrix-multiply nest becomes a
     ``Symm`` node.
+    FUSED_GEMV row (moved from ``FuseElementwiseIntoGemv``): a matrix-vector product over an elementwise map's
+    private matrix becomes an init map and a WCR accumulation map, so fusion removes the matrix.
     """
 
     CATEGORY: str = "Canonicalization"
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.CFG | ppl.Modifies.Nodes | ppl.Modifies.Memlets
+        return ppl.Modifies.CFG | ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Memlets
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         # The rank-k and symmetric-operand rows fold neighboring scale / split loops into empty states, a CFG
@@ -553,6 +609,7 @@ class LiftContractions(ppl.Pass):
             # A lift of an enclosing nest removed this loop with it
             if entry.loop in entry.parent.nodes() and self.try_lift(entry.parent, entry.loop, entry.owner):
                 count += 1
+        count += self.lower_fused_gemvs(sdfg)
         return count or None
 
     def try_lift(self, cfg: ControlFlowRegion, outer: LoopRegion, sdfg: dace.SDFG) -> bool:
@@ -686,6 +743,92 @@ class LiftContractions(ppl.Pass):
             return False
         replace_symm(cfg, outer, match)
         return True
+
+    def lower_fused_gemvs(self, sdfg: dace.SDFG) -> int:
+        """Lower every matrix-vector product over a private elementwise matrix (the FUSED_GEMV row)."""
+        count = 0
+        for owner in sdfg.all_sdfgs_recursive():
+            candidates = [
+                (state, node)
+                for state in owner.states()
+                for node in state.nodes()
+                if isinstance(node, MatMul) and state.entry_node(node) is None
+            ]
+            if not candidates:
+                continue
+            access_count: dict[str, int] = {}
+            for state in owner.states():
+                for access in state.data_nodes():
+                    access_count[access.data] = access_count.get(access.data, 0) + 1
+            for state, node in candidates:
+                count += self.lower_gemv(owner, state, node, access_count)
+        return count
+
+    @staticmethod
+    def lower_gemv(sdfg: dace.SDFG, state: SDFGState, node: MatMul, access_count: dict[str, int]) -> int:
+        """Lower one matrix-vector product over a private elementwise matrix to an init map and a WCR map."""
+        ins = {e.dst_conn: e for e in state.in_edges(node)}
+        outs = state.out_edges(node)
+        if set(ins) != {"_a", "_b"} or len(outs) != 1:
+            return 0
+        a, b, out = ins["_a"], ins["_b"], outs[0]
+        if not all(unit_step(e.data.subset) for e in (a, b, out)) or not isinstance(out.dst, nodes.AccessNode):
+            return 0
+        dims = [len([s for s in e.data.subset.size() if s != 1]) for e in (a, b)]
+        if dims == [2, 1]:
+            mat, vec, mat_params, vec_params, out_params = a, b, ["__gv_i", "__gv_j"], ["__gv_j"], ["__gv_i"]
+        elif dims == [1, 2]:
+            mat, vec, mat_params, vec_params, out_params = b, a, ["__gv_i", "__gv_j"], ["__gv_i"], ["__gv_j"]
+        else:
+            return 0
+        src = mat.src
+        if not map_private_transient(sdfg, state, mat, access_count):
+            return 0
+        sizes = [s for s in mat.data.subset.size() if s != 1]
+        ranges = {p: f"0:{s}" for p, s in zip(mat_params, sizes)}
+        out_sizes = [s for s in out.data.subset.size() if s != 1]
+        if len(out_sizes) != 1:
+            return 0
+        out_name, out_subset = out.data.data, out.data.subset
+        mat_name, mat_subset = mat.data.data, mat.data.subset
+        vec_name, vec_subset = vec.data.data, vec.data.subset
+        mat_node, vec_node, out_node = src, vec.src, out.dst
+        if not isinstance(vec_node, nodes.AccessNode):
+            return 0
+        # ``y = (a * y) @ v``: the init below would zero ``y`` unordered with the read that builds the matrix.
+        if touched_elsewhere(sdfg, state, out_node, out_subset):
+            return 0
+        state.remove_node(node)
+        # A connector may not take the name of a container, symbol or constant of the SDFG
+        taken = set(sdfg.arrays) | set(sdfg.symbols) | set(sdfg.constants)
+        m, v, o = (find_new_name(name, taken) for name in ("__gv_m", "__gv_v", "__gv_o"))
+        # y = 0, then y[i] += M[i, j] * v[j]; the zeroed node orders the init before the accumulation
+        zeroed = state.add_access(out_name)
+        out_param = out_params[0]
+        state.add_mapped_tasklet(
+            f"{node.label}_init",
+            {out_param: ranges[out_param]},
+            {},
+            f"{o} = 0",
+            {o: Memlet(f"{out_name}[{offset_expr(out_subset, out_params)}]")},
+            external_edges=True,
+            output_nodes={out_name: zeroed},
+        )
+        entry = state.add_mapped_tasklet(
+            f"{node.label}_gemv",
+            ranges,
+            {
+                m: Memlet(f"{mat_name}[{offset_expr(mat_subset, mat_params)}]"),
+                v: Memlet(f"{vec_name}[{offset_expr(vec_subset, vec_params)}]"),
+            },
+            f"{o} = {m} * {v}",
+            {o: Memlet(f"{out_name}[{offset_expr(out_subset, out_params)}]", wcr="lambda x, y: x + y")},
+            external_edges=True,
+            input_nodes={mat_name: mat_node, vec_name: vec_node},
+            output_nodes={out_name: out_node},
+        )[1]
+        state.add_nedge(zeroed, entry, Memlet())
+        return 1
 
     def replace_nest(
         self,

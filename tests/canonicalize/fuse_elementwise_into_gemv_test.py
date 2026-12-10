@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`FuseElementwiseIntoGemv`: a matrix-vector product over an elementwise map's private matrix
-becomes a WCR map that fuses with the producer; GEMM and shared matrices keep their library node."""
+"""Tests for the FUSED_GEMV row of :class:`LiftContractions`: a matrix-vector product over an elementwise map's
+private matrix becomes a WCR map that fuses with the producer; GEMM and shared matrices keep their library node."""
 
 import numpy as np
 
@@ -8,15 +8,15 @@ import dace
 from dace.libraries.blas.nodes.matmul import MatMul
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
-from dace.transformation.passes.canonicalize.idiom_recognition.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
 
 
 def _apply(sdfg) -> int:
-    res = Pipeline([FuseElementwiseIntoGemv()]).apply_pass(sdfg, {})
-    return (res or {}).get("FuseElementwiseIntoGemv", 0) or 0
+    res = Pipeline([LiftContractions()]).apply_pass(sdfg, {})
+    return (res or {}).get("LiftContractions", 0) or 0
 
 
 def _square_transients(sdfg) -> list[str]:
@@ -75,7 +75,8 @@ def _pairwise_acc_over_m(x: dace.float64[m], mass: dace.float64[m], ax: dace.flo
     ax[:] = (dx * dx) @ mass
 
 
-# Reproducer: FuseElementwiseIntoGemv: the lowered map's connectors take names the SDFG does not use (ve... (1d449b7e87)
+# Reproducer: LiftContractions FUSED_GEMV row: the lowered map's connectors take names the SDFG does not use
+# (vexx_k's extent symbol ``m`` is not a free connector name).
 def test_the_lowered_gemv_avoids_the_names_of_the_sdfg():
     """vexx_k: its extent symbol ``m`` is not a free connector name."""
     sdfg = _pairwise_acc_over_m.to_sdfg(simplify=True)
