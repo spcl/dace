@@ -39,10 +39,20 @@ def python_backend() -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def cupy_calls() -> Iterator[None]:
-    """The Python backend with a tile dialect other than Triton, whose GPU library nodes run as CuPy calls."""
-    with dace.config.set_temporary("compiler", "python", "tile_dialect", value="cutile"):
+def tile_backend(dialect: str) -> Iterator[None]:
+    """The Python backend with the tile DSL ``dialect``."""
+    with (
+        dace.config.set_temporary("compiler", "backend", value="python"),
+        dace.config.set_temporary("compiler", "python", "tile_dialect", value=dialect),
+    ):
         yield
+
+
+GPU_DIALECTS = [
+    pytest.param("triton", marks=pytest.mark.triton),
+    pytest.param("cutile", marks=pytest.mark.cutile),
+    pytest.param("tilelang", marks=pytest.mark.tilelang),
+]
 
 
 def function_source(sdfg: dace.SDFG) -> str:
@@ -178,18 +188,20 @@ def gpu_gemm_sdfg() -> dace.SDFG:
 
 
 @pytest.mark.gpu
-def test_a_gemm_on_gpu_arrays_runs_in_cupy():
+@pytest.mark.parametrize("dialect", GPU_DIALECTS)
+def test_a_gemm_on_gpu_arrays_runs_as_a_tile_kernel(dialect: str):
     import cupy
 
     a, b, c = rng_matrix(8, 8), rng_matrix(8, 8), rng_matrix(8, 8)
     c_gpu = cupy.asarray(c)
 
-    with cupy_calls(), python_backend():
+    with tile_backend(dialect):
         gpu_gemm_sdfg()(A=cupy.asarray(a), B=cupy.asarray(b), C=c_gpu)
 
     assert np.allclose(c_gpu.get(), 2 * a @ b.T + 0.5 * c)
-    with cupy_calls():
-        assert "cupy.copyto(_c, " in function_source(gpu_gemm_sdfg())
+    with tile_backend(dialect):
+        source = function_source(gpu_gemm_sdfg())
+    assert "\ndef kernel_" in source and "cupy.copyto" not in source
 
 
 def round_trip_sdfg() -> dace.SDFG:
@@ -214,16 +226,18 @@ def round_trip_sdfg() -> dace.SDFG:
 
 
 @pytest.mark.gpu
-def test_host_arrays_cross_to_the_gpu_and_back_around_a_cupy_call():
+@pytest.mark.parametrize("dialect", GPU_DIALECTS)
+def test_host_arrays_cross_to_the_gpu_and_back_around_a_tile_kernel(dialect: str):
     a, b = rng_matrix(4, 4), np.zeros((4, 4))
 
-    with cupy_calls(), python_backend():
+    with tile_backend(dialect):
         round_trip_sdfg()(A=a, I=np.eye(4), B=b)
 
     assert np.allclose(b, 2 * a)
-    with cupy_calls():
+    with tile_backend(dialect):
         source = function_source(round_trip_sdfg())
-    assert "cupy.asarray(A[" in source and "cupy.asnumpy(gB[" in source and "cupy.copyto(" in source
+    assert "\ndef kernel_" in source
+    assert "cupy.asarray(A[" in source and "cupy.asnumpy(gB[" in source
 
 
 @dace.program

@@ -5,8 +5,7 @@ from dace import SDFG, Memlet, data, dtypes
 from dace.codegen.codegen import inline_host_nested_sdfgs
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.python.emit import kernel_only_containers
-from dace.config import Config
-from dace.libraries import triton_expansions
+from dace.libraries import tile_expansions
 from dace.libraries.python_expansions import IMPLEMENTATION
 from dace.libraries.tileops.nodes.tile_op import TileOp
 from dace.sdfg import infer_types, nodes
@@ -54,9 +53,8 @@ def on_gpu_from_host(state: SDFGState, node: nodes.LibraryNode) -> bool:
 
 
 def expand_library_nodes(sdfg: SDFG) -> None:
-    """Expand every library node, one level at a time: by its ``Triton`` expansion under the Triton dialect, where it
-    has one that takes the node, else by its ``CuPy`` expansion where it has one, else its ``pure`` one."""
-    triton = Config.get("compiler", "python", "tile_dialect") == "triton"
+    """Expand every library node, one level at a time: by its ``TileOps`` expansion where it has one that takes the
+    node, else by its ``CuPy`` expansion where it has one, else its ``pure`` one."""
     while True:
         # A tile node is a statement of its tile kernel, never expanded
         pending = [
@@ -67,8 +65,8 @@ def expand_library_nodes(sdfg: SDFG) -> None:
         if not pending:
             return
         for node, state in pending:
-            if triton and triton_expansions.IMPLEMENTATION in node.implementations:
-                node.implementation = triton_expansions.IMPLEMENTATION
+            if tile_expansions.IMPLEMENTATION in node.implementations:
+                node.implementation = tile_expansions.IMPLEMENTATION
                 try:
                     node.expand(state)
                     continue

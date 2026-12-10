@@ -29,6 +29,12 @@ generator. One program (tile block) runs per map iteration. Each tile node is on
 - `libraries/python_expansions.py`: the `CuPy` expansion of Gemm, Gemv, Dot, Axpy, Ger, BatchedMatMul, Einsum,
   Cholesky, Solve, TensorTranspose, Reduce, Scan, ArgReduce, FindFirst, ScatterConflictCheck, Copy and Fill. Each one
   is a single Python tasklet that uses `cupy` or `np`, depending on where the operands are stored.
+- `libraries/tile_expansions.py`: the `TileOps` expansion of Gemm, Gemv, Dot, Axpy, Ger, BatchedMatMul and Reduce.
+  Each one expands into a nested SDFG holding a `GPU_Device` map over BLOCK tile ops (`TileMMA`, `TileReduce`,
+  `TileBinop`, `TileGather`, `TileIota`, `MaskedCopy`), the form `VectorizeGPU` produces, so the shared tile walker
+  writes it in every dialect. A node it cannot cover (integer or complex types, mixed precisions, an unexpected rank,
+  a one-element operand where a tile is needed, a host operand, a runtime `alpha`/`beta` connector, or a TileLang
+  product reduction) is refused and falls back to the `CuPy` expansion.
 - `codegen/python/compiled.py`: `PythonCompiledSDFG` executes the written module from its text and calls it.
 
 ## Rules
