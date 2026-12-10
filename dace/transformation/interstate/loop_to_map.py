@@ -5,6 +5,7 @@ import copy
 import warnings
 from collections import defaultdict
 from collections.abc import Iterator
+from typing import Any
 
 import sympy as sp
 from ordered_set import OrderedSet
@@ -16,6 +17,7 @@ from dace.sdfg import SDFG, SDFGState, dealias
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
+from dace.sdfg.propagation import ascending_range
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -25,6 +27,7 @@ from dace.sdfg.state import (
     ControlFlowRegion,
     LoopRegion,
     ReturnBlock,
+    SymbolResolver,
 )
 from dace.sdfg.type_inference import infer_expr_type
 from dace.transformation import helpers
@@ -146,7 +149,7 @@ def _affine_coeffs(
     """``(a, b)`` with ``expr == a*itersym + b``, or ``None`` if not affine. Derivative and
     value at zero, since ``expand`` + ``coeff`` hung on tiled indices; a derivative still naming
     ``itersym`` is the degree test."""
-    e, itersym = symbolic.equalize_symbols(symbolic.pystr_to_symbolic(expr), itersym)
+    e = symbolic.pystr_to_symbolic(expr)
     if not e.is_polynomial(itersym):
         return None
     a = sp.diff(e, itersym)
@@ -157,7 +160,7 @@ def _affine_coeffs(
 
 def _same_injective_index(idx1: IndexExpr, idx2: IndexExpr, itersym: symbolic.symbol) -> bool:
     """True iff ``idx1`` and ``idx2`` are the same injective affine ``a*i+b`` (``a != 0``) of ``itersym``."""
-    e1, e2 = symbolic.equalize_symbols(symbolic.pystr_to_symbolic(idx1), symbolic.pystr_to_symbolic(idx2))
+    e1, e2 = symbolic.pystr_to_symbolic(idx1), symbolic.pystr_to_symbolic(idx2)
     coeffs = _affine_coeffs(e1, itersym)
     return coeffs is not None and coeffs[0] != 0 and sp.simplify(e1 - e2) == 0
 
@@ -368,6 +371,16 @@ def symbols_assigned_before_use(loop: LoopRegion, itervar: str) -> set[str] | No
     return symbols_that_may_be_used
 
 
+def step_direction(step: Any, facts: symbolic.Facts) -> int | None:
+    """``1`` for a step provably ``>= 0``, ``-1`` for one provably ``<= 0``, else None."""
+    zero = sp.Integer(0)
+    if symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, zero, sp.sympify(step)), facts):
+        return 1
+    if symbolic.holds(symbolic.Relation(symbolic.RelationKind.LE, sp.sympify(step), zero), facts):
+        return -1
+    return None
+
+
 @properties.make_properties
 @xf.explicit_cf_compatible
 class LoopToMap(xf.MultiStateTransformation):
@@ -383,7 +396,6 @@ class LoopToMap(xf.MultiStateTransformation):
         return [sdutil.node_path_graph(cls.loop)]
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
-
         # If loop information cannot be determined, fail.
         start = loop_analysis.get_init_assignment(self.loop)
         end = loop_analysis.get_loop_end(self.loop)
@@ -397,6 +409,12 @@ class LoopToMap(xf.MultiStateTransformation):
         sset.update(sdfg.arrays)
         t = dtypes.result_type_of(infer_expr_type(start, sset), infer_expr_type(step, sset), infer_expr_type(end, sset))
         if not t in dtypes.INTEGER_TYPES:
+            return False
+
+        facts = SymbolResolver().facts_at(self.loop)
+
+        # Requires a step of known sign
+        if step_direction(step, facts) is None:
             return False
 
         # Loops containing break, continue, or returns may not be turned into a map.
@@ -429,7 +447,17 @@ class LoopToMap(xf.MultiStateTransformation):
         for loop_state in loop_states:
             if [n for n in loop_state.data_nodes() if isinstance(n.desc(sdfg), dt.StructureView)]:
                 return False
-
+            # Does not privatize symbolic-size transients of library nodes
+            for edge in loop_state.edges():
+                library = edge.src if isinstance(edge.src, nodes.LibraryNode) else edge.dst
+                access = edge.dst if library is edge.src else edge.src
+                if (
+                    isinstance(library, nodes.LibraryNode)
+                    and isinstance(access, nodes.AccessNode)
+                    and access.desc(sdfg).transient
+                    and any(not isinstance(size, (int, sp.Integer)) for size in access.desc(sdfg).shape)
+                ):
+                    return False
         # At most one iteration cannot carry a dependence; a clamped bound only confuses.
         if loop_analysis.loop_provably_at_most_one_iteration(self.loop):
             return True
@@ -672,6 +700,8 @@ class LoopToMap(xf.MultiStateTransformation):
         a = sp.Wild("a", exclude=[itersym])
         b = sp.Wild("b", exclude=[itersym])
         data = mmlt.data
+        # Facts inside the loop
+        facts = SymbolResolver().facts_at(self.loop)
 
         if mmlt.dynamic and mmlt.src_subset.num_elements() != 1:
             # If pointers are involved, give up
@@ -686,7 +716,7 @@ class LoopToMap(xf.MultiStateTransformation):
             mmlt = align_memlet(state, edge, dst=False)
             data = mmlt.data
 
-        pread = propagate_subset([mmlt], sdfg.arrays[data], [itervar], subsets.Range([(start, end, step)]))
+        pread = propagate_subset([mmlt], sdfg.arrays[data], [itervar], subsets.Range([(start, end, step)]), facts)
         for candidate in write_memlets[data]:
             # Simple case: read and write are in the same subset
             read = src_subset
@@ -711,11 +741,11 @@ class LoopToMap(xf.MultiStateTransformation):
                 continue
             # Propagated read does not overlap with propagated write
             pwrite = propagate_subset(
-                [candidate], sdfg.arrays[data], [itervar], subsets.Range([(start, end, step)]), use_dst=True
+                [candidate], sdfg.arrays[data], [itervar], subsets.Range([(start, end, step)]), facts, use_dst=True
             )
             t_pread = _sanitize_by_index(indices, pread.src_subset if pread.src_subset is not None else pread.subset)
             pwrite = _sanitize_by_index(indices, pwrite.dst_subset if pwrite.dst_subset is not None else pwrite.subset)
-            if subsets.intersects(t_pread, pwrite) is False:
+            if subsets.intersects(t_pread, pwrite, facts) is symbolic.Truth.FALSE:
                 continue
             return False
 
@@ -766,6 +796,7 @@ class LoopToMap(xf.MultiStateTransformation):
         start = loop_analysis.get_init_assignment(self.loop)
         end = loop_analysis.get_loop_end(self.loop)
         step = loop_analysis.get_loop_stride(self.loop)
+        negative_step = step_direction(step, SymbolResolver().facts_at(self.loop)) == -1
 
         nsdfg = None
 
@@ -881,14 +912,16 @@ class LoopToMap(xf.MultiStateTransformation):
         # Add NestedSDFG node
         read_set, write_set = dict.fromkeys(sorted(read_set)), dict.fromkeys(sorted(write_set))
         cnode = body.add_nested_sdfg(nsdfg, read_set, write_set)
+        passed_on: dict[str, dtypes.typeclass] = {}
         if sdfg.parent:
             # Only what the loop body uses: a mapped symbol it never reads is an unused mapping
             used = nsdfg.free_symbols
             for s in sdfg.parent_nsdfg_node.symbol_mapping.keys():
                 if s in used and s not in cnode.symbol_mapping:
                     cnode.symbol_mapping[s] = symbolic.pystr_to_symbolic(s)
-                    # Other passes map symbols without declaring them; type it off the symbol.
-                    nsdfg.symbols[s] = sdfg.symbols.get(s, symbolic.symbol(s).dtype)
+                    # Undeclared mapped symbols get the default type
+                    passed_on[s] = sdfg.symbols.get(s, symbolic.DEFAULT_SYMBOL_TYPE)
+                    nsdfg.add_symbol(s, passed_on[s])
         for name in read_set:
             r = body.add_read(name)
             body.add_edge(r, None, cnode, name, memlet.Memlet.from_array(name, sdfg.arrays[name]))
@@ -901,7 +934,11 @@ class LoopToMap(xf.MultiStateTransformation):
             if sym in sdfg.symbols:
                 sdfg.remove_symbol(sym)
         for sym, dtype in nsymbols.items():
-            nsdfg.symbols[sym] = dtype
+            nsdfg.add_symbol(sym, dtype)
+        # Declares the symbols passed on from the parent
+        for sym, dtype in passed_on.items():
+            if sym not in sdfg.symbols:
+                sdfg.add_symbol(sym, dtype)
 
         # Mapping a symbol the nested SDFG assigns itself desyncs a later pruning pass.
         internally_defined = set()
@@ -916,12 +953,12 @@ class LoopToMap(xf.MultiStateTransformation):
                     continue
                 if sym_name in sdfg.symbols:
                     if sym_name not in nsdfg.symbols:
-                        nsdfg.symbols[sym_name] = sdfg.symbols[sym_name]
+                        nsdfg.add_symbol(sym_name, sdfg.symbols[sym_name])
                     if sym_name not in cnode.symbol_mapping:
                         cnode.symbol_mapping[sym_name] = symbolic.pystr_to_symbolic(sym_name)
 
         # Propagate symbols, where types cannot be inferred
-        alltypes = copy.deepcopy(nsdfg.symbols)
+        alltypes = dict(nsdfg.symbols)
         alltypes.update({k: v.dtype for k, v in nsdfg.arrays.items()})
         for e in self.loop.all_interstate_edges():
             for k, v in e.data.assignments.items():
@@ -943,7 +980,7 @@ class LoopToMap(xf.MultiStateTransformation):
 
                 # Only add explicit type, if it cannot be inferred
                 if vtype is None:
-                    nsdfg.symbols[k] = ktype
+                    nsdfg.add_symbol(k, ktype)
 
         # The registrations above can free a symbol after the mapping was fixed; validation
         # rejects one that is missing, so self-map the leftovers.
@@ -953,11 +990,11 @@ class LoopToMap(xf.MultiStateTransformation):
                 continue
             cnode.symbol_mapping[sym] = symbolic.pystr_to_symbolic(sym)
             if sym not in nsdfg.symbols and sym in sdfg.symbols:
-                nsdfg.symbols[sym] = sdfg.symbols[sym]
+                nsdfg.add_symbol(sym, sdfg.symbols[sym])
 
-        if (step < 0) == True:
+        if negative_step:
             # If step is negative, we have to flip start and end to produce a correct map with a positive increment.
-            start, end, step = end, start, -step
+            start, end, step = ascending_range(start, end, step)
 
         source_nodes = body.source_nodes()
         sink_nodes = body.sink_nodes()

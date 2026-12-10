@@ -602,7 +602,6 @@ def test_thread_local_transient_single_state():
     body = sdfg.add_state("body")
     end = sdfg.add_state("end")
 
-    sdfg.add_symbol("i", dace.int32)
     i = dace.symbol("i", dace.int32)
 
     sdfg.add_edge(begin, guard, dace.InterstateEdge(assignments={"i": 0}))
@@ -681,7 +680,6 @@ def test_thread_local_transient_multi_state():
     body1 = sdfg.add_state("body1")
     end = sdfg.add_state("end")
 
-    sdfg.add_symbol("i", dace.int32)
     i = dace.symbol("i", dace.int32)
 
     sdfg.add_edge(begin, guard, dace.InterstateEdge(assignments={"i": 0}))
@@ -1268,6 +1266,26 @@ def test_transposed_read_and_write_alias_only_in_one_iteration():
     assert np.allclose(aa, ref)
 
 
+def test_symbolic_step_of_unknown_sign_stays_a_loop():
+    """LoopToMap applies only when the facts prove the sign of the step."""
+    N = dace.symbol("N")
+    S = dace.symbol("S")
+    P = dace.symbol("P", positive=True)
+
+    @dace.program
+    def unknown_step(A: dace.float64[N]):
+        for i in range(0, N, S):
+            A[i] = A[i] + 1
+
+    @dace.program
+    def positive_step(A: dace.float64[N]):
+        for i in range(0, N, P):
+            A[i] = A[i] + 1
+
+    assert unknown_step.to_sdfg(simplify=True).apply_transformations(LoopToMap) == 0
+    assert positive_step.to_sdfg(simplify=True).apply_transformations(LoopToMap) == 1
+
+
 def test_a_symbol_assigned_later_stays_out_of_the_mapping():
     """The nested SDFG a lift makes maps only the symbols it reads: a mapping entry is a read, and ``later`` is
     assigned only after the loop, so mapping it would make it a free symbol of the whole SDFG."""
@@ -1361,6 +1379,30 @@ def test_symbol_assigned_in_every_branch_before_its_read():
     assert np.array_equal(B, 2.0 * np.where(A > 0.5, 1.0, A))
 
 
+def test_invariant_dimensions_do_not_make_loop_writes_independent():
+    """LoopToMap does not apply to a loop with a symbolic-size GEMM temporary."""
+    from dace.libraries.blas import Gemm
+
+    sdfg = dace.SDFG("loop_invariant_library_temporary")
+    sdfg.add_symbol("N", dace.int32)
+    sdfg.add_array("A", ["N", "N"], dace.float64)
+    sdfg.add_array("B", ["N", "N"], dace.float64)
+    sdfg.add_transient("tmp", ["N", "N"], dace.float64)
+    body = sdfg.add_state("body")
+    gemm = Gemm("gemm")
+    body.add_node(gemm)
+    for connector, data in (("_a", "A"), ("_b", "B")):
+        body.add_edge(body.add_read(data), None, gemm, connector, dace.Memlet(f"{data}[0:N, 0:N]"))
+    body.add_edge(gemm, "_c", body.add_write("tmp"), None, dace.Memlet("tmp[0:N, 0:N]"))
+    loop = LoopRegion("loop", "r < N", "r", "r = 0", "r = r + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    sdfg.remove_node(body)
+    loop.add_node(body, is_start_block=True)
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(LoopToMap) == 0
+
+
 def test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type():
     """``j = 1 if i == 0 else start; A[i] = j`` with ``j`` an ``int32`` symbol: the nested body declares ``j`` as the
     parent did instead of inferring ``int64_t`` from the literal."""
@@ -1437,6 +1479,7 @@ if __name__ == "__main__":
     test_loop_to_map_with_loop_invariant_if()
     test_dynamic_write_slab_separated_by_iteration_var()
     test_refuse_when_body_assigns_loop_range_symbol()
+    test_symbolic_step_of_unknown_sign_stays_a_loop()
     test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type()
 
 
