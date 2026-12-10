@@ -21,6 +21,9 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
+#: Node family a tile build may be swapped to (bound before first use for Python < 3.14).
+SwappableTile = TileBinop | TileUnop | TileReduce | TileScan
+
 
 @pytest.mark.parametrize("architecture", ["80", "89", "100", "120"])
 # Reproducer: Fix the code review findings in the Python, tile and Tile C++ backends (226a77aeb6)
@@ -142,7 +145,7 @@ def elementwise_build(dtype: str, out_dtype: str, rank: int, code: str, family: 
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
     VectorizeGPUMultiDim(VectorizeConfig(widths=(4,) * rank, tile_programs=True)).apply_pass(sdfg, {})
-    nodes = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, family)]
+    nodes = [node for node, parent in sdfg.all_nodes_recursive() if isinstance(node, family)]
     assert nodes and {node.op for node in nodes} == {nodes[0].op}, "the build vectorized the tasklet uniformly"
     return sdfg
 
@@ -196,7 +199,6 @@ def blocked_gemm(A: dace.float32[M, K], B: dace.float32[K, N], C: dace.float32[M
 
 
 #: Build id to (builder, swapped node family or `None` when the build is already the case).
-SwappableTile = TileBinop | TileUnop | TileReduce | TileScan
 BUILDS: dict[str, tuple[Callable[[], dace.SDFG], type[SwappableTile] | None]] = {
     "binop-f32-1d": (
         lambda: elementwise_build("float32", "float32", 1, "__out = (__a + __b)", TileBinop),
@@ -337,7 +339,7 @@ def test_cutile_and_cuda_tile_cpp_accept_the_same_tile_ops(build: str, op: str) 
     sdfg = copy.deepcopy(built(build))
     family = BUILDS[build][1]
     if op and family is not None:
-        swapped = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, family)]
+        swapped = [node for node, parent in sdfg.all_nodes_recursive() if isinstance(node, family)]
         assert swapped, "the case swaps the op of the built tile nodes"
         for node in swapped:
             node.op = op
