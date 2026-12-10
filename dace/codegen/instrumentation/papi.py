@@ -147,6 +147,16 @@ dace::perf::PAPIValueStore<{}> __perf_store (__state->report);""".format(", ".jo
             if Config.get_bool("instrumentation", "papi", "overhead_compensation"):
                 local_stream.write("__perf_store.getMeasuredOverhead();", sdfg)
 
+    def function_region_interface(self, sdfg, region):
+        if not self._papi_used:
+            return []
+        store_type = "dace::perf::PAPIValueStore<{}>".format(", ".join(self._counters))
+        return [(f"{store_type} &__perf_store", "__perf_store")]
+
+    def on_translation_unit_begin(self, sdfg, unit, global_stream, codegen):
+        if self._papi_used:
+            global_stream.write("#include <dace/perf/papi.h>", sdfg)
+
     def on_sdfg_end(self, sdfg, local_stream, global_stream):
         if not self._papi_used:
             return

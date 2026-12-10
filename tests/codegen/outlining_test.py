@@ -3,6 +3,7 @@
 
 import copy
 import re
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -153,6 +154,39 @@ def test_region_shared_unit():
     assert len(units) == 1
     assert len(re.findall(r"DACE_HIDDEN void (first_loops|last_loop)\w*\(.*\{", units[0])) == 2
     _run_three_loops(sdfg)
+
+
+@pytest.mark.parametrize("placement", [dtypes.FunctionPlacement.CallerUnit, dtypes.FunctionPlacement.SeparateUnit])
+def test_region_papi_store_crosses_outlining_boundary(placement):
+    from dace.codegen.instrumentation.papi import PAPI, PAPIInstrumentation
+    from dace.frontend.python import preprocessing
+
+    if not PAPI.is_installed():
+        pytest.skip("PAPI is not installed")
+
+    def configure_papi(self):
+        self._papi_used = True
+
+    with (
+        mock.patch.object(preprocessing, "mpi4py_is_usable", lambda: False),
+        mock.patch.object(PAPIInstrumentation, "configure_papi", configure_papi),
+        mock.patch.object(PAPIInstrumentation, "_counters", {"PAPI_TOT_CYC", "PAPI_TOT_INS"}),
+    ):
+        sdfg = _three_loop_regions(f"fnregion_papi_{placement.name.lower()}", placement)
+        for block in sdfg.all_control_flow_blocks():
+            if isinstance(block, dace.SDFGState):
+                block.instrument = dtypes.InstrumentationType.PAPI_Counters
+
+        frame, *units = _linkable_sources(sdfg)
+        sources = [frame, *units]
+        for name in ("first_loops", "last_loop"):
+            source = next(source for source in sources if re.search(rf"void {name}\w*\(", source))
+            params = _signature(source, name)
+            assert re.search(r"dace::perf::PAPIValueStore<[^>]+> &__perf_store", params)
+            assert re.search(rf"(?<!void ){name}\w*\(__state,[^;]*__perf_store", frame)
+        for unit in units:
+            assert "#include <dace/perf/papi.h>" in unit
+        _run_three_loops(sdfg)
 
 
 def _transient_loops_sdfg(name: str, lifetime: dtypes.AllocationLifetime) -> dace.SDFG:
@@ -614,6 +648,8 @@ if __name__ == "__main__":
     test_region_name_attributes_restrict()
     test_region_separate_units()
     test_region_shared_unit()
+    test_region_papi_store_crosses_outlining_boundary(dtypes.FunctionPlacement.CallerUnit)
+    test_region_papi_store_crosses_outlining_boundary(dtypes.FunctionPlacement.SeparateUnit)
     test_region_transient_used_after(dtypes.AllocationLifetime.SDFG)
     test_region_transient_used_after(dtypes.AllocationLifetime.Persistent)
     test_region_persistent_data_with_nested_sdfg()

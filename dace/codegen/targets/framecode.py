@@ -320,6 +320,9 @@ class DaCeCodeGenerator:
         stream = CodeIOStream()
         stream.write("/* DaCe AUTO-GENERATED FILE. DO NOT MODIFY */\n#include <dace/dace.h>\n", sdfg)
         self.generate_fileheader(sdfg, stream, "frame")
+        for instr in self._dispatcher.instrumentation.values():
+            if instr is not None:
+                instr.on_translation_unit_begin(sdfg, unit, stream, self)
         for code in self.translation_units[unit]:
             stream.write(code)
         return stream.getvalue()
@@ -1052,6 +1055,14 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             else:
                 params.append(f"{ctype} &{param}")
             args.append(ptrname)
+
+        # Function-local instrumentation state is not visible through an outlining boundary. Let each provider extend
+        # both sides of the interface so the same body works in the caller's unit and in a separate one.
+        for instr in self._dispatcher.instrumentation.values():
+            if instr is not None:
+                for param, arg in instr.function_region_interface(sdfg, region):
+                    params.append(param)
+                    args.append(arg)
 
         ######################################
         # Function body

@@ -63,7 +63,7 @@ using byte_counter_size_t = uint64_t;
 constexpr uint32_t invalid_node_id = std::numeric_limits<uint32_t>::max();
 constexpr size_t CACHE_LINE_SIZE = 64;
 
-void LogError(const char *format, ...)
+inline void LogError(const char *format, ...)
 {
 #ifdef LOG_ERRORS
     FILE* fp = fopen("errors.log", "a");
@@ -222,7 +222,7 @@ public:
 };
 
 
-int64_t getThreadID()
+inline int64_t getThreadID()
 {
 #ifdef __linux__
     const auto thread_id = sched_getcpu();
@@ -261,7 +261,7 @@ public:
 };
 
 // Lock a task to a thread
-void lockThreadID(unsigned long core)
+inline void lockThreadID(unsigned long core)
 {
 #ifdef __linux__
     auto threadid = pthread_self();

@@ -54,6 +54,18 @@ class InstrumentationProvider:
         """
         pass
 
+    def function_region_interface(self, sdfg: SDFG, region) -> list[tuple[str, str]]:
+        """Parameters this provider needs in an outlined function and their call arguments.
+
+        Each result is a ``(parameter declaration, call argument)`` pair. Providers can use this to pass function-local
+        instrumentation state into a ``CodeGeneratorFunctionRegion`` regardless of its translation-unit placement.
+        """
+        return []
+
+    def on_translation_unit_begin(self, sdfg: SDFG, unit: str, global_stream: CodeIOStream, codegen) -> None:
+        """Called before the generated functions of a separate translation unit are emitted."""
+        pass
+
     def on_sdfg_end(self, sdfg: SDFG, local_stream: CodeIOStream, global_stream: CodeIOStream) -> None:
         """Event called at the end of SDFG code generation.
 
