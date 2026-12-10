@@ -81,7 +81,7 @@ Never touch jobs you did not submit. Never submit anywhere but ault (and Daint f
 
 ```bash
 git add -A <changed files>
-SKIP=pyright,mypy ~/Work/dace/.venv/bin/pre-commit run --files <changed files>    # re-run until it changes nothing
+~/Work/dace/.venv/bin/pre-commit run --files <changed files>    # re-run until it changes nothing
 git add -A <changed files>
 git commit -F- <<'EOF'
 <Area>: <what changed, one line>
@@ -97,15 +97,19 @@ EOF
 - No `Co-Authored-By`, no "Generated with" line. No `git stash`, no `--amend`, no force push.
 - Push only when the ticket says "push", after its ault check passed:
   `git fetch origin extended && git rebase origin/extended && git push origin HEAD:extended`.
+- No skips: run every hook, never `SKIP=`. Follow mypy/pyright suggestions; if a hook is unavailable locally,
+  note it in the commit body, never skip silently.
 
 ## 6. Code rules (checked in review)
 
 - Typed Python (annotate every function), no `getattr`/`hasattr`, no names starting with `_`, no bare `_` variable.
 - `OrderedSet` (`from ordered_set import OrderedSet`) or `dict`, never `set`, when the result is iterated.
-- Imports at module top. An in-function import only for a real import cycle or a heavy optional dependency, with a
-  one-line comment saying which.
+- Top-level imports only. A lazy (in-function) import only for a real import cycle, with a WHY comment citing the
+  modules involved; typing-only imports go under `TYPE_CHECKING`.
 - Code must pass mypy and pyright: follow their suggestions, never silence them with `# type: ignore` or
   `# pyright: ignore`. No dynamic attributes on nodes or other objects; declare members.
+- No silent fallbacks: catch-all, unrecognized-op and missing-toolchain paths must raise an explicit runtime error
+  naming op, shapes, dtypes and the action; an intentional fallback is explicit and loud.
 - Names and wording must say what the code does. Fix a misleading name, docstring or comment when you see one.
 - A pass: subclass `ppl.Pass`, `CATEGORY = "Canonicalization"`, `modifies()`, `should_reapply()`,
   `apply_pass(sdfg, pipeline_results) -> int | None` returning the rewrite count or `None`. Copy the shape of
@@ -124,6 +128,9 @@ EOF
 - Every test file ends with `if __name__ == "__main__":` calling every test function (parametrized ones once per
   case).
 - A bug you find gets a new test that fails before your fix and passes after.
+- FUSE = DELETE: a family switch deletes the member file, its import and its direct tests in the same commit.
+  Exceptions need owner sign-off; current ones: BranchElimination, UntileLoops/Maps, WhileToFor, LiftEinsum,
+  MapFusionVertical surgery, FuseMaps driver.
 
 ## 8. When to stop and report
 
