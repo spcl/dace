@@ -45,7 +45,7 @@ runs:
         sudo apt-get update
         sudo apt-get install -y ${{ inputs.apt-packages }}
         # `testing` / `ml-testing` / `linting` / `docs` are dependency GROUPS, not extras
-        # (upstream moved them in spcl/dace#2514); `ml` / `mpi` / `gpu` / `fastgraph` are extras.
+        # (upstream moved them in spcl/dace#2514); `ml` / `mpi` / `gpu` are extras.
         sync_args=()
         IFS=',' read -ra _groups <<< "${{ inputs.groups }}"
         for g in "${_groups[@]}"; do [ -n "$g" ] && sync_args+=(--group "$g"); done
