@@ -20,7 +20,7 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import NodeT
 from dace.sdfg.nodes import AccessNode, MapExit, Node
 from dace.sdfg.scope import is_devicelevel_gpu
-from dace.sdfg.state import AbstractControlFlowRegion
+from dace.sdfg.state import AbstractControlFlowRegion, BreakBlock, ContinueBlock, ReturnBlock
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -232,7 +232,11 @@ def classify_root_block(block) -> NodeKind:
         return classify_state_top_level(block)
     if isinstance(block, AbstractControlFlowRegion):
         return fold_kinds(classify_root_block(child) for child in block.nodes())
-    return NodeKind.NEUTRAL
+    if isinstance(block, (BreakBlock, ContinueBlock, ReturnBlock)):
+        return NodeKind.NEUTRAL
+    raise NotImplementedError(
+        f"Cannot schedule GPU kernels and streams: unknown block type {type(block).__name__} ({block})"
+    )
 
 
 def block_writes_gpu_accessed(block, gpu_accessed: OrderedSet) -> bool:
