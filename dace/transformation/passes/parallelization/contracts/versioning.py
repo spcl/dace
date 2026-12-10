@@ -20,14 +20,17 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, Memlet, dtypes, properties, subsets, symbolic
+from dace import SDFG, InterstateEdge, Memlet, dtypes, properties, subsets, symbolic
 from dace.sdfg import nodes
-from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SymbolResolver
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.wcr_conversion import read_only_outward
 from dace.transformation.interstate import loop_to_map
-from dace.transformation.interstate.loop_to_map import LoopLift, Refusal
+from dace.transformation.interstate.condition_fusion import ConditionFusion
+from dace.transformation.interstate.loop_to_map import LoopLift, LoopToMap, Refusal
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
+from dace.transformation.passes.loop_to_reduce import only_read_modify_written
 from dace.transformation.passes.parallelization.contracts.under_constraint import attached
 from dace.transformation.transformation import explicit_cf_compatible
 
@@ -311,6 +314,239 @@ DISJOINT_SEGMENTS_ROW = Contract(
 )
 
 
+#: Why the corner loop of an interchanged nest stays a loop.
+PINNED_BY = (
+    "InjectiveColumnScatters: each pass of this loop scatters through one column of {idx}, whose entries are "
+    "distinct, so its inner map stores without atomics; two passes may meet, so they run in order"
+)
+
+
+def corner_nest(outer: LoopRegion) -> LoopRegion | None:
+    """Return the independent short inner loop that may run outside after an interchange."""
+    blocks = outer.nodes()
+    if len(blocks) != 1 or not isinstance(blocks[0], LoopRegion) or not blocks[0].loop_variable:
+        return None
+    inner = blocks[0]
+    if inner.loop_condition is None or outer.loop_condition is None:
+        return None
+    header = {*inner.init_statement.get_free_symbols(), *inner.loop_condition.get_free_symbols()}
+    if outer.loop_variable in header | inner.update_statement.get_free_symbols():
+        return None
+    start, end = loop_analysis.get_init_assignment(inner), loop_analysis.get_loop_end(inner)
+    if start is None or end is None or loop_analysis.get_loop_stride(inner) != 1:
+        return None
+    if not symbolic.is_small_extent(end - start + 1, inner.sdfg.facts()):
+        return None
+    return inner
+
+
+def interchange(outer: LoopRegion, inner: LoopRegion) -> None:
+    """Swap the headers of the perfect nest ``outer``/``inner``; the body stays where it is."""
+    outer.loop_variable, inner.loop_variable = inner.loop_variable, outer.loop_variable
+    outer.init_statement, inner.init_statement = inner.init_statement, outer.init_statement
+    outer.loop_condition, inner.loop_condition = inner.loop_condition, outer.loop_condition
+    outer.update_statement, inner.update_statement = inner.update_statement, outer.update_statement
+    outer.inverted, inner.inverted = inner.inverted, outer.inverted
+    outer.update_before_condition, inner.update_before_condition = (
+        inner.update_before_condition,
+        outer.update_before_condition,
+    )
+
+
+def scattered(outer: LoopRegion) -> str | None:
+    """Return the one WCR container whose commuting reduction makes interchange legal."""
+    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+    from dace.transformation.passes.parallelization.parallelize_loops import rescuing_wcr
+
+    names = rescuing_wcr(
+        outer, lambda r: r.kind is Refusal.NON_UNIQUE_WRITE and only_read_modify_written(outer, r.container)
+    )
+    return next(iter(names)) if names is not None and len(names) == 1 else None
+
+
+def column_tables(sdfg: SDFG, loop: LoopRegion) -> list[str]:
+    """The two-dimensional integer inputs ``loop`` reads that nothing writes: the candidate ``idx``."""
+    reads = loop.read_and_write_sets()[0]
+    return [
+        name
+        for name in sorted(reads)
+        if (desc := sdfg.arrays.get(name)) is not None
+        and not desc.transient
+        and len(desc.shape) == 2
+        and desc.dtype in dtypes.INTEGER_TYPES
+        and read_only_outward(sdfg, name)
+    ]
+
+
+def increasing_columns_check(sdfg: SDFG, before: ControlFlowBlock, idx: str) -> str:
+    """Count non-increasing column pairs before ``before``; return the count symbol."""
+    rows, cols = sdfg.arrays[idx].shape
+    count = sdfg.find_new_symbol(f"{idx}_column_repeats")
+    sdfg.add_symbol(count, dtypes.int64)
+    total = sdfg.add_array(f"{count}_total", [1], dtypes.int64, transient=True, find_new_name=True)[0]
+    region = before.parent_graph
+    scan = region.add_state_before(
+        before, f"{count}_check", is_start_block=region.start_block is before, assignments={count: f"{total}[0]"}
+    )
+    zero = region.add_state_before(scan, f"{count}_zero", is_start_block=region.start_block is scan)
+    init = zero.add_tasklet(f"{count}_zero", {}, {"__out": None}, "__out = 0")
+    zero.add_edge(init, "__out", zero.add_write(total), None, Memlet(f"{total}[0]"))
+    # One flat dimension: a GPU grid caps its y extent at 65535, below a row count of size L
+    flat = f"{count}_k"
+    row, col = f"{flat} // {cols}", f"{flat} % {cols}"
+    entry, exit_ = scan.add_map(f"{count}_scan", {flat: f"0:({rows} - 1) * {cols}"})
+    entry.specialization_hint = (
+        f"runtime check: one pass over {idx} (O(n)) counts into {count} the positions where a column of {idx} does "
+        f"not increase; the corner loops after it branch on {count}"
+    )
+    step = scan.add_tasklet(
+        f"{count}_step", {"__lo": None, "__hi": None}, {"__out": None}, "__out = 1 if __hi <= __lo else 0"
+    )
+    source = scan.add_read(idx)
+    scan.add_memlet_path(source, entry, step, dst_conn="__lo", memlet=Memlet(f"{idx}[{row}, {col}]"))
+    scan.add_memlet_path(source, entry, step, dst_conn="__hi", memlet=Memlet(f"{idx}[{row} + 1, {col}]"))
+    scan.add_memlet_path(
+        step, exit_, scan.add_write(total), src_conn="__out", memlet=Memlet(f"{total}[0]", wcr="lambda a, b: a + b")
+    )
+    return count
+
+
+def fold_into_previous(conditional: ConditionalBlock) -> None:
+    """Join equal-check neighboring conditionals arm by arm, keeping their nests fusable."""
+    region = conditional.parent_graph
+    edges = region.in_edges(conditional)
+    if len(edges) != 1 or not isinstance(edges[0].src, ConditionalBlock):
+        return
+    link, previous = edges[0].data, edges[0].src
+    if region.out_degree(previous) != 1 or not link.is_unconditional() or link.assignments:
+        return
+    if len(previous.branches) != 2 or len(conditional.branches) != 2:
+        return
+    (check, parallel), (otherwise, fallback) = previous.branches
+    (next_check, next_parallel), (next_otherwise, next_fallback) = conditional.branches
+    if otherwise is not None or next_otherwise is not None:
+        return
+    if not ConditionFusion.conditions_are_equal(check, next_check):
+        return
+    if len(parallel.sink_nodes()) != 1 or len(fallback.sink_nodes()) != 1:
+        return
+    ConditionFusion.splice_after(parallel, next_parallel, InterstateEdge())
+    ConditionFusion.splice_after(fallback, next_fallback, InterstateEdge())
+    for edge in region.out_edges(conditional):
+        region.add_edge(previous, edge.dst, edge.data)
+    region.remove_node(conditional)
+
+
+def pin_corner_loop(outer: LoopRegion, idx: str) -> None:
+    """Pin the corner loop outside, with the premise that lets its element map store without atomics."""
+    outer.pinned_sequential = True
+    outer.pinned_by = PINNED_BY.format(idx=idx)
+
+
+def column_declared(loop: LoopRegion) -> bool:
+    """Map and pin a declared conflict-free corner nest; return whether it mapped."""
+    inner = corner_nest(loop)
+    if inner is None or scattered(loop) is None:
+        return False
+    interchange(loop, inner)
+    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+    from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
+
+    if not parallelize_loop(loop.sdfg, inner):
+        interchange(loop, inner)
+        return False
+    pin_corner_loop(loop, ", ".join(column_tables(loop.sdfg, loop)))
+    return True
+
+
+def column_guarded(loop: LoopRegion, inner: LoopRegion, name: str) -> str | None:
+    """Return the first table whose injective columns prove ``inner`` conflict-free."""
+    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+    from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes
+
+    for idx in column_tables(loop.sdfg, loop):
+        checked = symbolic.Premise(
+            FactKind.COLUMN_INJECTIVE, source=symbolic.PremiseSource.INFERRED, origin="runtime check"
+        )
+        if array_facts.conflict_free_under_facts(loop.sdfg, inner, name, assumed=[(idx, checked)]) is None:
+            continue
+        probe = LoopToMap()
+        probe.contract_arrays = frozenset({name})
+        if not loop_parallelizes(inner, probe):
+            continue
+        return idx
+    return None
+
+
+def column_hypothesis(loop: LoopRegion, sdfg: SDFG) -> list[Fact] | None:
+    """Return the column-injective premise for a corner scatter, if one is provable."""
+    inner = corner_nest(loop)
+    if inner is None or scattered(loop) is None:
+        return None
+    # The element loop maps only inside the corner loop: probe it interchanged, then swap back.
+    interchange(loop, inner)
+    try:
+        name = scattered(loop)
+        if name is None:
+            return None
+        idx = column_guarded(loop, inner, name)
+        if idx is None:
+            return None
+        checked = symbolic.Premise(
+            FactKind.COLUMN_INJECTIVE, source=symbolic.PremiseSource.INFERRED, origin="runtime check"
+        )
+        return [(idx, checked)]
+    finally:
+        interchange(loop, inner)
+
+
+def column_check(loop: LoopRegion, sdfg: SDFG) -> str | None:
+    """Build the column-increase check for the table selected by :func:`column_hypothesis`."""
+    assumed = column_hypothesis(loop, sdfg)
+    if not assumed:
+        return None
+    idx = assumed[0][0]
+    host = assumption_host(loop, {idx}, set())
+    return f"{increasing_columns_check(sdfg, host, idx)} == 0"
+
+
+def column_rewrite(par_loop: LoopRegion, owner: SDFG) -> bool:
+    """Interchange, parallelize and pin the true-branch corner clone; return whether it lifted."""
+    # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
+    from dace.transformation.passes.parallelization.parallelize_loops import parallelize_loop
+
+    inner = corner_nest(par_loop)
+    if inner is None:
+        return False
+    name = scattered(par_loop)
+    if name is None:
+        return False
+    interchange(par_loop, inner)
+    idx = column_guarded(par_loop, inner, name)
+    if idx is None:
+        interchange(par_loop, inner)
+        return False
+    if not parallelize_loop(owner, inner, contract_arrays=frozenset({name})):
+        return False
+    pin_corner_loop(par_loop, idx)
+    # The element body runs only on this arm, where the check held: there it assumes the columns distinct
+    for state in par_loop.nodes():
+        for node in state.nodes() if isinstance(state, SDFGState) else ():
+            if isinstance(node, nodes.NestedSDFG) and idx in node.in_connectors:
+                node.sdfg.add_data_assumption(idx, symbolic.Premise(FactKind.COLUMN_INJECTIVE))
+    return True
+
+
+#: Corner scatters version on increasing index columns; declared facts map without a check.
+COLUMN_INJECTIVE_ROW = Contract(
+    name="injective_columns",
+    fact=FactKind.COLUMN_INJECTIVE,
+    hypothesis=column_hypothesis,
+    check=column_check,
+    rewrite=column_rewrite,
+)
+
+
 def nest_bounds(loop: LoopRegion) -> list[tuple[str, Any, Any]] | None:
     """``(name, lo, hi)`` of ``loop``'s iterator and of every loop and map inside it (not through nested SDFGs),
     innermost first; ``None`` when a range is unknown or steps down."""
@@ -429,16 +665,25 @@ class VersionUnderPremises(ppl.Pass):
     One walk over candidate loops; per loop the contracts in order; the first whose hypothesis the loop needs and
     whose check builds versions through :func:`specialize_loop_under_condition`. Segment checks are hoisted per
     container (``assumption_host``) and shared by every loop they dominate; O(1) checks need no hoisting and are
-    rebuilt per loop.
+    rebuilt per loop. Corner nests with declared ``COLUMN_INJECTIVE`` facts interchange without a check.
     """
 
     CATEGORY: str = "Parallelization"
 
     #: The contract rows, cheapest check first; each member pass became one row.
-    contracts: tuple[Contract, ...] = (DISJOINT_SEGMENTS_ROW,)
+    contracts: tuple[Contract, ...] = (DISJOINT_SEGMENTS_ROW, COLUMN_INJECTIVE_ROW)
 
-    def __init__(self) -> None:
+    guards = properties.Property(
+        dtype=bool, default=True, desc="Version behind checks; False maps declared nests only."
+    )
+    columns = properties.Property(dtype=bool, default=True, desc="Version corner nests on column checks.")
+    disjoint = properties.Property(dtype=bool, default=True, desc="Version nests on disjointness checks.")
+
+    def __init__(self, guards: bool = True, columns: bool = True, disjoint: bool = True) -> None:
         super().__init__()
+        self.guards = guards
+        self.columns = columns
+        self.disjoint = disjoint
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -453,6 +698,19 @@ class VersionUnderPremises(ppl.Pass):
         """:returns: how many loops were versioned, or ``None`` if none were."""
         del pipeline_results
         versioned = 0
+        # Declared corner nests interchange without a check, even when guards are off.
+        if self.columns:
+            for sd in sdfg.all_sdfgs_recursive():
+                for region in list(sd.all_control_flow_regions()):
+                    if not (isinstance(region, LoopRegion) and region.loop_variable and not region.pinned_sequential):
+                        continue
+                    loop = region
+                    if not attached(loop, sd):
+                        continue
+                    if column_declared(loop):
+                        versioned += 1
+        if not self.guards:
+            return versioned or None
         # (contract, table, fact) -> the emitted checks, with the host each dominates: one check per container,
         # shared by every loop it covers. O(1) checks emit nothing and skip this sharing.
         checks: dict[tuple[str, str], list[tuple[ControlFlowBlock, str]]] = {}
@@ -465,6 +723,11 @@ class VersionUnderPremises(ppl.Pass):
                 if not attached(loop, sd):
                     continue
                 for contract in self.contracts:
+                    # Each pipeline site keeps its rows only: the corner row runs once, early.
+                    if contract is COLUMN_INJECTIVE_ROW and not self.columns:
+                        continue
+                    if contract is DISJOINT_SEGMENTS_ROW and not self.disjoint:
+                        continue
                     assumed = contract.hypothesis(loop, loop.sdfg)
                     if assumed is None:
                         continue
@@ -501,9 +764,12 @@ class VersionUnderPremises(ppl.Pass):
                         condition = contract.check(loop, loop.sdfg)
                         if condition is None:
                             continue
-                    specialize_loop_under_condition(
+                    conditional = specialize_loop_under_condition(
                         loop, condition, rewrite_callback(contract.rewrite), loop.sdfg, pin=False
                     )
+                    # Nests sharing one check stay adjacent, and fusable, on both arms.
+                    if conditional is not None:
+                        fold_into_previous(conditional)
                     versioned += 1
                     break
         return versioned or None
