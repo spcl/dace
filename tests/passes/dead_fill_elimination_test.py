@@ -735,3 +735,40 @@ def test_memset_of_an_argument_kept_inside_a_nested_sdfg():
     test_a_fill_a_row_recurrence_overwrites_shrinks_to_its_first_row()
     test_a_fill_a_recurrence_reads_at_the_written_row_stays_whole()
     test_a_fill_a_recurrence_stops_short_of_stays_whole()
+
+
+def zero_map_then_self_copy() -> dace.SDFG:
+    """A zeros map, an ordering edge, a same-array copy of it, then ``out = tmp`` in one state: the self-copy
+    covers nothing, so the zeros map stays (regression: ``copy_leaves`` answered ``False`` instead of ``None``
+    for the self-copy, which crashed unpacking it)."""
+    sdfg = dace.SDFG("zero_map_then_self_copy")
+    sdfg.add_array("out", [N], dace.float64)
+    sdfg.add_transient("tmp", [N], dace.float64)
+    state = sdfg.add_state()
+    zeroed = state.add_access("tmp")
+    state.add_mapped_tasklet(
+        "zeros",
+        {"i": "0:N"},
+        {},
+        "__o = 0.0",
+        {"__o": dace.Memlet("tmp[i]")},
+        output_nodes={"tmp": zeroed},
+        external_edges=True,
+    )
+    through = state.add_access("tmp")
+    state.add_nedge(zeroed, through, dace.Memlet())
+    written = state.add_access("tmp")
+    state.add_nedge(through, written, dace.Memlet("tmp[0:N] -> [0:N]"))
+    state.add_nedge(written, state.add_write("out"), dace.Memlet("tmp[0:N]"))
+    return sdfg
+
+
+def test_zeros_map_a_same_array_copy_covers_nothing_and_keeps_it():
+    sdfg = zero_map_then_self_copy()
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
+    maps = [str(n.map.range) for n, state in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    assert maps == ["0:N"]
+    sdfg.validate()
+    out = np.full(9, np.nan)
+    sdfg(out=out, N=9)
+    assert np.array_equal(out, np.zeros(9))

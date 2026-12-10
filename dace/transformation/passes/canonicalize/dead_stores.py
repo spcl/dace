@@ -316,7 +316,7 @@ def copy_leaves(state: SDFGState, written: nodes.AccessNode, desc: data.Array) -
         return None
     edge = in_edges[0]
     if edge.data.dynamic or edge.data.wcr is not None or edge.src.data == edge.dst.data:
-        return False
+        return None
     subset = edge.data.get_dst_subset(edge, state)
     if subset is None or len(subset.ranges) != len(desc.shape):
         return None
