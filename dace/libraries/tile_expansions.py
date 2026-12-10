@@ -366,7 +366,7 @@ def build_gemm(node: Gemm, state: SDFGState, sdfg: SDFG) -> SDFG:
 
     if node.transA:
         range_a = tile_window(starts_a, {0: ("tile_k", tile_k), 1: ("tile_i", tile_m)})
-        bounds_a = [f"{expr(dim_k_a)} - tile_k", f"{expr(dim_m)} - tile_i"]
+        bounds_a = [f"{expr(dim_m)} - tile_i", f"{expr(dim_k_a)} - tile_k"]
         gather_a = as_block(
             TileGather(
                 "gather_a",
@@ -387,7 +387,7 @@ def build_gemm(node: Gemm, state: SDFGState, sdfg: SDFG) -> SDFG:
         conn_a_in, conn_a_out = "_cpy_in", "_cpy_out"
     if node.transB:
         range_b = tile_window(starts_b, {0: ("tile_j", tile_n), 1: ("tile_k", tile_k)})
-        bounds_b = [f"{expr(dim_n)} - tile_j", f"{expr(dim_k_b)} - tile_k"]
+        bounds_b = [f"{expr(dim_k_b)} - tile_k", f"{expr(dim_n)} - tile_j"]
         gather_b = as_block(
             TileGather(
                 "gather_b",
@@ -548,7 +548,7 @@ def build_batched(node: BatchedMatMul, state: SDFGState, sdfg: SDFG) -> SDFG:
     mapping_a = {dim: (f"tile_b{dim}", 1) for dim in range(batch)}
     if node.transA:
         mapping_a.update({batch: ("tile_k", tile_k), batch + 1: ("tile_i", tile_m)})
-        bounds_a = [f"{expr(dim_k_a)} - tile_k", f"{expr(dim_m)} - tile_i"]
+        bounds_a = [f"{expr(dim_m)} - tile_i", f"{expr(dim_k_a)} - tile_k"]
         src_a = [batch + 1, batch]
         gather_a = as_block(
             TileGather(
@@ -573,7 +573,7 @@ def build_batched(node: BatchedMatMul, state: SDFGState, sdfg: SDFG) -> SDFG:
     if dims_b == 2:
         if node.transB:
             mapping_b = {0: ("tile_j", tile_n), 1: ("tile_k", tile_k)}
-            bounds_b = [f"{expr(dim_n)} - tile_j", f"{expr(dim_k_b)} - tile_k"]
+            bounds_b = [f"{expr(dim_k_b)} - tile_k", f"{expr(dim_n)} - tile_j"]
         else:
             mapping_b = {0: ("tile_k", tile_k), 1: ("tile_j", tile_n)}
             bounds_b = [f"{expr(dim_k_b)} - tile_k", f"{expr(dim_n)} - tile_j"]
@@ -581,7 +581,7 @@ def build_batched(node: BatchedMatMul, state: SDFGState, sdfg: SDFG) -> SDFG:
         mapping_b = {dim: (f"tile_b{dim}", 1) for dim in range(batch)}
         if node.transB:
             mapping_b.update({batch: ("tile_j", tile_n), batch + 1: ("tile_k", tile_k)})
-            bounds_b = [f"{expr(dim_n)} - tile_j", f"{expr(dim_k_b)} - tile_k"]
+            bounds_b = [f"{expr(dim_k_b)} - tile_k", f"{expr(dim_n)} - tile_j"]
         else:
             mapping_b.update({batch: ("tile_k", tile_k), batch + 1: ("tile_j", tile_n)})
             bounds_b = [f"{expr(dim_k_b)} - tile_k", f"{expr(dim_n)} - tile_j"]
@@ -729,7 +729,7 @@ def build_gemv(node: Gemv, state: SDFGState, sdfg: SDFG) -> SDFG:
     bounds_y = [f"{expr(dim_m)} - tile_i"]
     if node.transA:
         range_a = tile_window(starts_a, {0: ("tile_k", tile_k), 1: ("tile_i", tile_m)})
-        bounds_a = [f"{expr(dim_k)} - tile_k", f"{expr(dim_m)} - tile_i"]
+        bounds_a = [f"{expr(dim_m)} - tile_i", f"{expr(dim_k)} - tile_k"]
         gather_a = as_block(
             TileGather(
                 "gather_a",
@@ -1105,7 +1105,7 @@ def build_reduce(node: Reduce, state: SDFGState, sdfg: SDFG) -> SDFG:
     starts_in = window_starts(edge_in)
     starts_out = window_starts(edge_out)
     sizes_in = list(edge_in.data.subset.size())
-    identity = {"+": "0", "*": "1", "min": "float('inf')", "max": "float('-inf')"}[op]
+    identity = {"+": "0", "*": "1", "min": "inf", "max": "-inf"}[op]
 
     expander = Expander(node, state, sdfg)
     expander.mirror(node.INPUT_CONNECTOR_NAME, edge_in)
