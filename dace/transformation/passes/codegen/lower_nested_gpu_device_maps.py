@@ -115,7 +115,7 @@ def bound_check(map_entry: nodes.MapEntry) -> str:
     for param, (begin, end, step) in zip(map_entry.map.params, map_entry.map.range, strict=True):
         terms.append(f"({param} >= {begin} and {param} <= {end})")
         if step != 1:
-            terms.append(f"(({param} - {begin}) % {step} == 0)")
+            terms.append(f"(({param} - ({begin})) % ({step}) == 0)")
     return " and ".join(terms)
 
 
@@ -141,6 +141,8 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
     def move_map_to_if(self, state: SDFGState, map_entry: nodes.MapEntry) -> None:
         """Replace a map scope with a bound-checked nested SDFG holding its body."""
         map_exit = typing.cast(nodes.MapExit, state.exit_node(map_entry))
+        before = [edge for edge in state.in_edges(map_entry) if edge.data.is_empty()]
+        after = [edge for edge in state.out_edges(map_exit) if edge.data.is_empty()]
         # The map's own params are defined by the map itself.
         defined = state.symbols_defined_at(map_entry)
         defined.update(map_entry.new_symbols(state.sdfg, state, defined))
@@ -160,6 +162,13 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
             nsdfg_node.symbol_mapping.setdefault(sym, sym)
 
         self.dissolve_map_scope(state, map_entry, map_exit)
+        # The old scope's ordering edges also constrain the guarded body that replaces it.
+        for edge in before:
+            if not any(e.data.is_empty() for e in state.edges_between(edge.src, nsdfg_node)):
+                state.add_edge(edge.src, edge.src_conn, nsdfg_node, None, dace.Memlet())
+        for edge in after:
+            if not any(e.data.is_empty() for e in state.edges_between(nsdfg_node, edge.dst)):
+                state.add_edge(nsdfg_node, None, edge.dst, edge.dst_conn, dace.Memlet())
 
     def dissolve_map_scope(self, state: SDFGState, map_entry: nodes.MapEntry, map_exit: nodes.MapExit) -> None:
         """Remove a map scope, reconnecting its contents to the scope's outer neighbors."""

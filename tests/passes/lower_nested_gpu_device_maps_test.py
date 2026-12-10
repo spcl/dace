@@ -183,6 +183,31 @@ def test_gpu_maps_nested_three_deep_become_one_kernel_computing_each_iteration_o
     assert np.array_equal(A, expected)
 
 
+def test_ordering_edges_around_an_absorbed_map_are_preserved():
+    sdfg = dace.SDFG("ordering_around_absorbed_map")
+    for name, size in (("A", 1), ("B", 4), ("C", 1)):
+        sdfg.add_array(name, [size], dace.int32, storage=GPU_GLOBAL)
+    state = sdfg.add_state()
+    outer, outer_exit = state.add_map("outer", {"k": "0:1"}, schedule=GPU_DEVICE)
+    before = state.add_tasklet("before", {}, {"out": dace.int32}, "out = 1")
+    inner, inner_exit = state.add_map("inner", {"i": "0:4"}, schedule=GPU_DEVICE)
+    body = state.add_tasklet("body", {}, {"out": dace.int32}, "out = 2")
+    after = state.add_tasklet("after", {}, {"out": dace.int32}, "out = 3")
+    state.add_memlet_path(outer, before, memlet=dace.Memlet())
+    state.add_memlet_path(before, outer_exit, state.add_write("A"), src_conn="out", memlet=dace.Memlet("A[k]"))
+    state.add_nedge(before, inner, dace.Memlet())
+    state.add_memlet_path(inner, body, memlet=dace.Memlet())
+    state.add_memlet_path(body, inner_exit, state.add_write("B"), src_conn="out", memlet=dace.Memlet("B[i]"))
+    state.add_nedge(inner_exit, after, dace.Memlet())
+    state.add_memlet_path(after, outer_exit, state.add_write("C"), src_conn="out", memlet=dace.Memlet("C[k]"))
+
+    lower(sdfg)
+
+    guarded = next(n for n in state.nodes() if isinstance(n, dace.nodes.NestedSDFG))
+    assert any(e.data.is_empty() for e in state.edges_between(before, guarded))
+    assert any(e.data.is_empty() for e in state.edges_between(guarded, after))
+
+
 def build_inner_kernel_with_range(
     inner_range: str,
     symbol_mapping: dict[str, str] | None = None,
@@ -316,6 +341,18 @@ def test_each_guard_admits_exactly_the_iterations_of_its_own_map(j_ranges):
             if [j for j in launched if eval(condition, {"__j": j, "__i": 0, "I": 1})] == owned
         ]
         assert len(matching) == 1, (label, owned, conditions)
+
+
+def test_strided_guard_offsets_from_the_whole_lower_bound_expression():
+    sdfg = build_inner_kernel_with_range("N - 1:N + 10:4", {"__k": "__k", "N": "N"})
+    lower(sdfg)
+    A = np.zeros((1, 32))
+
+    run_on_cpu(sdfg, A=A, K=1, N=4)
+
+    expected = np.zeros((1, 32))
+    expected[0, [3, 7, 11]] = 1.0
+    assert np.array_equal(A, expected)
 
 
 @pytest.mark.parametrize("inner_range, loop_var, unavailable", [("__k:__k + 4", None, "__k"), ("0:t + 1", "t", "'t'")])
@@ -595,6 +632,7 @@ if __name__ == "__main__":
     test_inner_kernel_with_internal_inout_node_lowers_clean()
     for in_nested_sdfg in [False, True]:
         test_gpu_maps_nested_three_deep_become_one_kernel_computing_each_iteration_once(in_nested_sdfg)
+    test_ordering_edges_around_an_absorbed_map_are_preserved()
     for inner_range, symbol_mapping, expected in [
         ("5:10", None, ("5", "9")),
         ("0:M", {"__k": "__k", "M": "N", "N": "M"}, ("0", "N - 1")),
@@ -604,6 +642,7 @@ if __name__ == "__main__":
         test_a_bound_naming_a_nested_scope_symbol_is_hoisted_in_the_kernel_symbols(nest_twice)
     for j_ranges in [("0:10:2", "1:10:3"), ("3:12:3", "0:6"), ("4:8", "0:10:4")]:
         test_each_guard_admits_exactly_the_iterations_of_its_own_map(j_ranges)
+    test_strided_guard_offsets_from_the_whole_lower_bound_expression()
     for inner_range, loop_var, unavailable in [("__k:__k + 4", None, "__k"), ("0:t + 1", "t", "'t'")]:
         test_a_bound_the_host_cannot_evaluate_is_refused(inner_range, loop_var, unavailable)
     test_an_inner_param_reusing_a_kernel_param_gets_its_own_dimension()
