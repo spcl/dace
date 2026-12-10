@@ -25,7 +25,6 @@ from dace import SDFG, dtypes, symbolic
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SDFGState
-from dace.transformation.passes import dead_row_elimination as dre
 from dace.transformation.passes.analysis.array_facts import (
     SELECTS,
     assignment_value,
@@ -33,6 +32,7 @@ from dace.transformation.passes.analysis.array_facts import (
     scope_ranges,
     store_bounds,
 )
+from dace.transformation.passes.canonicalize import dead_stores as dre
 from dace.transformation.passes.canonicalize.dead_stores import Reads
 
 __all__ = ["scatter_rows", "segment_owned_params", "segment_rows"]
@@ -375,7 +375,7 @@ def scatter_rows(state: SDFGState, edge: Any) -> list[Interval] | None:
     """The rows a nested SDFG's write-conflict-resolved scatter through ``edge`` may update, as intervals in the names
     of ``state``: each store's row is a symbol loaded from an index array ``X[i]`` on an interstate edge, and
     :func:`element_ranges` of ``X`` at ``i`` gives them. Rows a store's guard excludes (the dump row ``3n`` behind
-    :class:`~dace.transformation.passes.dead_row_elimination.DeadRowElimination`'s ``0 <= r <= 3n - 1``) drop out.
+    :class:`~dace.transformation.passes.canonicalize.dead_stores.EliminateDeadStores`'s ``0 <= r <= 3n - 1``) drop out.
     ``None`` for anything else."""
     path = state.memlet_path(edge)
     nsdfg, conn = path[0].src, path[0].src_conn

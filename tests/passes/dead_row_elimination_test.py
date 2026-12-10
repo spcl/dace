@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""DeadRowElimination: rows of a transient nothing reads lose their fills, shrink out of maps and fills, and guard
-the stores a run-time index sends there."""
+"""EliminateDeadStores (row case): rows of a transient nothing reads lose their fills, shrink out of maps and fills,
+and guard the stores a run-time index sends there."""
 
 import numpy as np
 import pytest
@@ -9,7 +9,7 @@ import dace
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
-from dace.transformation.passes.dead_row_elimination import DeadRowElimination
+from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -77,8 +77,8 @@ def scatter(c: np.ndarray, pos: np.ndarray, v: np.ndarray, rows: int) -> np.ndar
 def test_a_dump_row_nobody_reads_loses_its_fill_and_its_stores():
     # Reproducer: cp2k_density_matrix_trs4's sink row 3n, where every invalid block product lands
     sdfg = dump_row_sdfg()
-    assert DeadRowElimination().apply_pass(sdfg, {}) == 2
-    assert DeadRowElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 2
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert not any(isinstance(n, nodes.Tasklet) and n.label == "dump_fill" for n in sdfg.start_block.nodes())
     body = next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
     blocks = [b for b in body.nodes() if isinstance(b, ConditionalBlock)]
@@ -96,7 +96,7 @@ def test_a_dump_row_nobody_reads_loses_its_fill_and_its_stores():
 def test_a_dump_row_that_is_read_keeps_its_writes():
     sdfg = dump_row_sdfg("0:N + 1")
     before = sdfg.to_json()
-    assert DeadRowElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert sdfg.to_json() == before
 
 
@@ -121,9 +121,9 @@ def map_range(sdfg: dace.SDFG) -> str:
 
 def test_a_map_writing_an_affine_row_runs_over_the_live_rows_alone():
     sdfg = fill_then_read("i + 1", "2:N")
-    assert DeadRowElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     assert map_range(sdfg) == "1:N - 1, 0:4"
-    assert DeadRowElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     n = 6
     c = np.zeros((n + 1, 4))
     sdfg(c=c, N=n)
@@ -131,8 +131,8 @@ def test_a_map_writing_an_affine_row_runs_over_the_live_rows_alone():
 
 
 def test_a_map_into_rows_all_read_or_a_non_transient_is_kept():
-    assert DeadRowElimination().apply_pass(fill_then_read("i", "0:N"), {}) is None
-    assert DeadRowElimination().apply_pass(fill_then_read("i + 1", "2:N", transient=False), {}) is None
+    assert EliminateDeadStores().apply_pass(fill_then_read("i", "0:N"), {}) is None
+    assert EliminateDeadStores().apply_pass(fill_then_read("i + 1", "2:N", transient=False), {}) is None
 
 
 def test_a_fill_node_fills_the_live_rows_alone():
@@ -149,10 +149,10 @@ def test_a_fill_node_fills_the_live_rows_alone():
     state.add_nedge(state.add_read("sink"), state.add_write("c"), dace.Memlet("sink[0:4, 1:N] -> [0:4, 1:N]"))
     sdfg.validate()
     # Live rows lie along the second axis here
-    assert DeadRowElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     edge = next(e for s in sdfg.states() for e in s.edges() if e.src is fill)
     assert str(edge.data.subset) == "0:4, 1:N"
-    assert DeadRowElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     n = 5
     c = np.zeros((4, n + 1))
     sdfg(c=c, N=n)
@@ -173,7 +173,7 @@ def test_a_fill_of_the_whole_array_stays_whole():
     state.add_nedge(state.add_read("sink"), state.add_write("c"), dace.Memlet("sink[1:N - 1, 0:N] -> [1:N - 1, 0:N]"))
     sdfg.validate()
     before = sdfg.to_json()
-    assert DeadRowElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert sdfg.to_json() == before
 
 
@@ -189,7 +189,7 @@ def test_a_map_computing_the_whole_array_runs_over_the_read_columns_alone():
             out[i] = tmp[i, 0]
 
     sdfg = dead_columns.to_sdfg(simplify=True)
-    assert DeadRowElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     entry = next(
         n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and len(n.map.params) == 2
     )
@@ -212,7 +212,7 @@ def test_a_map_runs_over_a_symbolic_read_half_alone():
             out[i] = tmp[i]
 
     sdfg = read_half.to_sdfg(simplify=True)
-    assert DeadRowElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     ends = sorted(str(n.map.range[0][1]) for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
     assert ends == ["int_floor(N, 2) - 1"] * 2
     a = np.random.rand(7)
@@ -253,7 +253,7 @@ def test_a_row_an_interstate_edge_reads_is_kept(through: str):
     store.add_edge(write, "o", store.add_write("out"), None, dace.Memlet("out[0]"))
     sdfg.validate()
     before = sdfg.to_json()
-    assert DeadRowElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert sdfg.to_json() == before
     out = np.zeros(1)
     sdfg(c=np.zeros(5), out=out, N=4)
@@ -264,7 +264,7 @@ def test_a_store_state_at_two_rows_is_left_unguarded():
     # Reproducer: comparing the store rows r and 0 as lengths (both positive) made sympy raise "Inconsistent
     # assumptions", the bug class extended ead9510dba fixed in DropUnobservedRowWrites
     sdfg = dump_row_sdfg(second_row="0")
-    assert DeadRowElimination().apply_pass(sdfg, {}) == 1  # the dump row's fill alone
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1  # the dump row's fill alone
     body = next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
     assert not any(isinstance(b, ConditionalBlock) for b in body.nodes())
 
@@ -446,7 +446,7 @@ def clamped_hull_read() -> dace.SDFG:
 
 def test_clamped_reads_that_cover_the_whole_array_leave_the_map_range_as_written():
     sdfg = clamped_hull_read()
-    assert DeadRowElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert map_range(sdfg) == "0:N"
 
 

@@ -5,7 +5,7 @@ cp2k_trs4's block product scatters ``sink[x0[k]] += prod[k]`` over ``k`` in ``[0
 the same program, ``x0[k] = where(ok, 3 * row_of[k // 3] + first_hit[k // 3, k % 3], 3n)`` with ``row_of =
 repeat(arange(n), 3)`` and ``first_hit`` in ``[0, 2]``: the nine products ``k`` of block row ``b = k // 9`` update rows
 ``3b .. 3b + 2`` alone (the dump row ``3n`` is guarded off by
-:class:`~dace.transformation.passes.dead_row_elimination.DeadRowElimination`).
+:class:`~dace.transformation.passes.canonicalize.dead_stores.EliminateDeadStores`).
 :func:`~dace.transformation.passes.analysis.element_ranges.segment_rows` reads that off the stores; this pass
 rewrites the map over ``k`` into one over ``(b, o)`` with ``k = 9 b + o``, so
 :func:`~dace.transformation.passes.analysis.owner_axes.injective_scatter_params` finds ``b`` owning its rows and

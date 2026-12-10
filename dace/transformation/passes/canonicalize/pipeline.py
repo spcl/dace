@@ -39,6 +39,7 @@ from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import
 )
 from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseNoOpCast
 from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
+from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 from dace.transformation.passes.canonicalize.dead_writes import DeadWriteElimination
 from dace.transformation.passes.canonicalize.distribute_if_into_maps import DistributeIfIntoMaps
 from dace.transformation.passes.canonicalize.eliminate_copy_back import EliminateCopyBack
@@ -113,7 +114,6 @@ from dace.transformation.passes.constant_propagation import ConstantPropagation
 from dace.transformation.passes.constant_tables import ConstantTables, read_constant_tables
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
-from dace.transformation.passes.dead_row_elimination import DeadRowElimination
 from dace.transformation.passes.dead_state_elimination import DeadStateElimination
 from dace.transformation.passes.demote_non_structural_symbols import DemoteNonStructuralSymbols
 from dace.transformation.passes.detach_disjoint_reads import DetachDisjointReads
@@ -1003,7 +1003,7 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     # intermediates, prep-carried loop bounds).
     s += [(label, ForwardValues(fill_only=True))]
     # Rows nothing reads (``sink[where(ok, x, n)] += v``, ``sink[0:n]`` read back) lose their fills and stores
-    s += [(label, DeadRowElimination())]
+    s += [(label, EliminateDeadStores())]
     # Any write the next writes overwrite whole, unread (``tmp[:] = f(a); tmp[1:] = g(a); tmp[0] = c``), and dead fills
     s += [(label, DeadWriteElimination())]
     # The fills and copies left are maps from here on, inside parallel maps too, so fusion joins them with their
@@ -1046,7 +1046,7 @@ def finish() -> Stages:
         # merged under its condition's prep)
         (FINISH, PatternApplyOnceEverywhere([MapCollapse()])),
         # Collapsed, a nest writing whole rows nothing reads is one map whose row axis shrinks
-        (FINISH, DeadRowElimination()),
+        (FINISH, EliminateDeadStores()),
         # A row cut to the one element read leaves a one-iteration map whose parameter still indexes the temporary
         (FINISH, PatternApplyOnceEverywhere([TrivialMapElimination()])),
         # A map-local temporary whose other elements died (a fusion temporary, a scratch row read at one element) is
