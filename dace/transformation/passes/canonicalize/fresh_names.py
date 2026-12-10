@@ -5,6 +5,8 @@ from dace import SDFG
 from dace.libraries.standard.nodes.external_call import kernel_bodies
 from dace.sdfg.state import LoopRegion
 
+__all__ = ["lowest_free_suffix"]
+
 
 def lowest_free_suffix(sdfg: SDFG, prefixes: tuple[str, ...], with_free_symbols: bool = False) -> int:
     """Lowest ``N`` such that no ``<prefix><N>`` for any of ``prefixes`` is used in the SDFG tree."""

@@ -19,6 +19,14 @@ from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import passes
 
+__all__ = [
+    "OutlineToExternalCalls",
+    "identity_mapping",
+    "outline_to_external_calls",
+    "reference_sdfg",
+    "replace_with_external_call",
+]
+
 
 def identity_mapping(nsdfg: nodes.NestedSDFG) -> bool:
     return all(str(value) == name for name, value in nsdfg.symbol_mapping.items())
@@ -78,8 +86,9 @@ def replace_with_external_call(state: SDFGState, nsdfg: nodes.NestedSDFG, name: 
     symbols = [s for s in sorted(used) if not s.startswith("__dace")]
     state.remove_node(nsdfg)
     node.symbol = name
-    node.abi_order = external_call.nested_sdfg_order(node, state, symbols)
-    node.signature = external_call.derive_signature(node, state)
+    site = external_call.call_site(node, state)
+    node.abi_order = external_call.nested_sdfg_order(node, state, symbols, site)
+    node.signature = external_call.derive_signature(node, state, site)
     return node
 
 
