@@ -37,9 +37,6 @@ from dace.transformation.passes.analysis.recurrence import (
 from dace.transformation.passes.canonicalize.forward_to_element import assigned_value
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
-from dace.transformation.passes.canonicalize.idiom_recognition.constant_store_to_logical_reduction import (
-    ConstantStoreToLogicalReduction,
-)
 from dace.transformation.passes.canonicalize.idiom_recognition.fold_identity_seed import FoldIdentitySeedIntoReduce
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_loop_carried_reduction import (
@@ -179,6 +176,92 @@ def is_truth_store(update: sympy.Basic) -> bool:
     if isinstance(update, sympy.Integer) and int(update) in (0, 1):
         return True
     return update in (sympy.true, sympy.false)
+
+
+#: The write-conflict resolution of a store of each truth value.
+LOGICAL_WCR = {True: "lambda a, b: a or b", False: "lambda a, b: a and b"}
+
+
+def stored_truth(tasklet: nodes.Tasklet) -> bool | None:
+    """The truth value a tasklet ``out = True`` (``False``, ``1``, ``0``) with no inputs stores, else ``None``."""
+    if tasklet.code.language != dtypes.Language.Python or tasklet.in_connectors:
+        return None
+    body = tasklet.code.code
+    if len(body) != 1 or not isinstance(body[0], ast.Assign) or not isinstance(body[0].value, ast.Constant):
+        return None
+    value = body[0].value.value
+    return bool(value) if value in (True, False) and type(value) in (bool, int) else None
+
+
+def constant_stores(loop: LoopRegion) -> dict[str, list[tuple[Any, bool | None]]]:
+    """Per container, every value store into it in ``loop``: ``(edge, truth)``, ``truth`` ``None`` for a store that is
+    not a lone truth constant."""
+    found: dict[str, list[tuple[Any, bool | None]]] = {}
+    for state in loop.states():
+        for node in state.data_nodes():
+            for edge in state.in_edges(node):
+                if edge.data.is_empty():
+                    continue
+                truth = stored_truth(edge.src) if isinstance(edge.src, nodes.Tasklet) else None
+                found.setdefault(node.data, []).append((edge, None if edge.data.wcr else truth))
+    return found
+
+
+def logical_truth(name: str, stores: list[tuple[Any, bool | None]], read: set[str]) -> bool | None:
+    """The truth value every store of ``name`` writes, or ``None`` when it is read in the loop or a store writes
+    something else (a lone non-truth value or a varying element stays a plain store)."""
+    if name in read:
+        return None
+    truths = {store[1] for store in stores}
+    if len(truths) != 1:
+        return None
+    return next(iter(truths))
+
+
+def logical_scatters(stores: list[tuple[Any, bool | None]], moving: set[str]) -> bool:
+    """Whether a store hits a moving element: a store the counter indexes hits its own element per iteration (no
+    conflict to resolve), and one through a symbol the body assigns, or an indirect one, is a scatter."""
+    for edge, stored_truth_value in stores:
+        if edge.data.dynamic:
+            return True
+        if {str(symbol) for symbol in edge.data.subset.free_symbols} & moving:
+            return True
+    return False
+
+
+def convert_logical(loop: LoopRegion) -> int:
+    """Turn the truth-constant stores ``loop``'s counter does not index into logical reductions; how many converted.
+
+    Each store writes the same value, so iteration order does not matter, and an iteration whose guard fails writes
+    nothing: as the write-conflict resolution the store means the same in a sequential loop, and the loop lift reads
+    it as a reduction instead of a conflict.
+    """
+    read = {
+        node.data
+        for state in loop.states()
+        for node in state.data_nodes()
+        if any(not edge.data.is_empty() for edge in state.out_edges(node))
+    }
+    read |= loop_analysis.control_reads(loop)
+    moving = {loop.loop_variable} | {name for edge in loop.all_interstate_edges() for name in edge.data.assignments}
+    converted = 0
+    for name, stores in constant_stores(loop).items():
+        truth = logical_truth(name, stores, read)
+        if truth is None or logical_scatters(stores, moving):
+            continue
+        for edge, stored_truth_value in stores:
+            edge.data.wcr = LOGICAL_WCR[truth]
+        converted += 1
+    return converted
+
+
+def lift_logical(sdfg: SDFG) -> int:
+    """Turn every loop's truth-constant stores into logical reductions; how many converted."""
+    converted = 0
+    for region in sdfg.all_control_flow_regions(recursive=True):
+        if isinstance(region, LoopRegion) and region.loop_variable:
+            converted += convert_logical(region)
+    return converted
 
 
 def folds_acc(update: sympy.Basic) -> bool:
@@ -1348,10 +1431,11 @@ class LiftReductions(ppl.Pass):
     For every loop, :func:`carried_values` plus :func:`classify` decide the row; the pre-steps (chained
     re-association, and the standalone normalization the row rewrites need) run once; then each planned row's
     member rewrite runs whole-SDFG. Whole-SDFG dispatch re-matches on the current graph, so planning on the
-    pre-normalization IR stays safe and no loop handle goes stale across rewrites. When the raw plan is empty
-    the pass folds scalar copies once and plans again: the array row reads through them. A pass that plans
-    nothing leaves the SDFG unchanged. Runs last in recognize, after the members: it fuses the chained
-    accumulations they refuse, lifts what they leave, and folds the seeds and combines its lifts create.
+    pre-normalization IR stays safe and no loop handle goes stale across rewrites. The logical rewrite always runs
+    whole-SDFG: a nested loop's truth stores belong to its outer counter loop and never enter the carried plan.
+    When the raw plan is empty the pass folds scalar copies once and plans again, then handles existing combines
+    and logical stores. Runs last in recognize: it fuses the chains the members refuse, lifts what they leave,
+    and folds the seeds and combines its lifts create.
     """
 
     CATEGORY: str = "Canonicalization"
@@ -1373,10 +1457,8 @@ class LiftReductions(ppl.Pass):
             if folded:
                 planned = self.reduction_plan(sdfg, pipeline_results)
         if not planned:
-            # No loop to lift, but an already-present Reduce may still hold its combine (the pipeline site
-            # this pre-step takes ran in every finish): fold those before giving up.
+            # An already-present Reduce may still hold its combine even with no loop left to lift.
             folded += fold_combines(sdfg)
-            return folded or None
         rows = {row for _, _, row in planned}
         lifted = folded
         # A guard on a coefficient becomes a masked read before the reductions lift, as in recognize. An opaque
@@ -1399,8 +1481,9 @@ class LiftReductions(ppl.Pass):
             lifted += LoopToConditionalReduce().apply_pass(sdfg, pipeline_results) or 0
         if Row.ARRAY_REDUCE in rows:
             lifted += self.lift_array(sdfg, pipeline_results)
-        if Row.LOGICAL in rows:
-            lifted += ConstantStoreToLogicalReduction().apply_pass(sdfg, pipeline_results) or 0
+        # The logical rewrite runs ungated: the member attributed a nested loop's truth stores to the outer
+        # loop (whose counter they do not index), a shape the carried plan scopes to task 15 and never holds.
+        lifted += lift_logical(sdfg)
         if Row.FIND_FIRST in rows:
             lifted += LiftBreakToFindFirst().apply_pass(sdfg, pipeline_results) or 0
         # The seed and combine folds normalize the Reduce a row rewrite creates, in the same pass, so they

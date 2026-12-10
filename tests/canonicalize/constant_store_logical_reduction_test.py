@@ -11,9 +11,7 @@ import numpy as np
 import dace
 from dace.codegen.cpf import render
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
-from dace.transformation.passes.canonicalize.idiom_recognition.constant_store_to_logical_reduction import (
-    ConstantStoreToLogicalReduction,
-)
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.codegen.cpf.conftest import assert_matches, build_standalone, call_standalone
 
@@ -62,7 +60,7 @@ def test_a_store_of_another_value_or_a_varying_element_stays_a_plain_store():
                 flag[c] = True
 
     sdfg = not_logical.to_sdfg(simplify=True)
-    assert ConstantStoreToLogicalReduction().apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_pass(sdfg, {}) is None
     assert all(
         edge.data.wcr is None for edge, graph in sdfg.all_edges_recursive() if isinstance(edge.data, dace.Memlet)
     )

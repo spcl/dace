@@ -52,11 +52,9 @@ from dace.transformation.passes.canonicalize.forward_to_element import ForwardTo
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 from dace.transformation.passes.canonicalize.idiom_recognition.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.canonicalize.idiom_recognition.conjugate_symmetric_fft import ConjugateSymmetricFFT
-from dace.transformation.passes.canonicalize.idiom_recognition.constant_store_to_logical_reduction import (
-    ConstantStoreToLogicalReduction,
-)
 from dace.transformation.passes.canonicalize.idiom_recognition.fold_identity_seed import FoldIdentitySeedIntoReduce
 from dace.transformation.passes.canonicalize.idiom_recognition.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
@@ -767,7 +765,7 @@ def derive_parallelism(
     # stored it: the loop splits at the store around a max-scan of the storing iterations
     s += [(label, ConditionalLastValue())]
     # Before the lift: a guarded store of one truth value into one element is a logical reduction, not a conflict
-    s += [(label, ConstantStoreToLogicalReduction())]
+    s += [(label, LiftReductions())]
     # Before the lift: a wrapping modulo the dependence proof would map as a modular scatter maps as its affine bands.
     segments: list = []
     split: list[tuple[ppl.Pass, bool]] = []
