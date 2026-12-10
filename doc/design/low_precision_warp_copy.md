@@ -71,18 +71,35 @@ made that true:
 The planner still recommends at least length 2 for fp16; length 8 (16 B) is the target
 when the line is long enough and the target has native half vectors.
 
-## 5. Planner fields
+## 5. Compile-time copy implementations (no runtime dispatch)
 
-`CopyPlan` now carries the lowering contract:
+The choice is made when the SDFG is lowered, not when it runs. `CopyPlan` carries a
+`CopyImplementation` enum (`LINE` or `COLUMNS`); `LowerCopyPlan` branches on it **in the
+compiler pass** and emits exactly one kernel. The generated C++ calls one specialization:
+
+```cpp
+enum class CopyKind { Line, Column, Columns, Columns3D };
+
+template <CopyKind KIND, typename T, int VEC> struct CopyImplementation;
+
+CopyImplementation<CopyKind::Line,    T, VEC>::run(...);   // line lowering
+CopyImplementation<CopyKind::Columns, T, VEC>::run(...);   // warp-per-column gather
+CopyImplementation<CopyKind::Columns3D, T, VEC>::run(...); // 3D outer loop
+```
+
+There is no `switch`, function pointer, or `if (kind == ...)` in the emitted code; the
+kind, the element type and the vector width are template arguments fixed at compile time.
+`CopyPlan.template_name` is the exact specialization a lowering emits.
 
 | field | line plan | gather plan |
 | --- | --- | --- |
-| `template_kind` | `"line"` | `"columns"` |
+| `implementation` | `CopyImplementation.LINE` | `CopyImplementation.COLUMNS` |
 | `warp_axis` | the contiguous axis | `None` |
 | `lanes_per_line` | `min(32, ceil(run/16 B))` | 1 |
 | `columns_per_warp` | `32 / lanes_per_line` | 1 |
 
-Eight new planner cases cover long/short lines and the column gather.
+Planner cases cover long/short lines and the column gather; the C++ test instantiates
+`CopyImplementation` for all three ranks.
 
 ## 6. Verification
 

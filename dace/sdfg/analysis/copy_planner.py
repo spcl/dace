@@ -19,9 +19,10 @@ fit ``shared_bytes`` or when the access is already line-granular.
 """
 
 from dataclasses import dataclass
+from enum import Enum
 from math import ceil, gcd
 
-__all__ = ["CopyPlan", "Pattern", "plan_copy"]
+__all__ = ["CopyImplementation", "CopyPlan", "Pattern", "plan_copy"]
 
 #: Bytes one lane can move in one vectorized instruction (16 B on current NVIDIA/AMD GPUs).
 VECTOR_BYTES = 16
@@ -36,6 +37,13 @@ BANK_BYTES = 4
 SHARED_BYTES = 48 * 1024
 #: Amplification below which staging costs more (its extra write and read) than it saves.
 STAGE_AMPLIFICATION = 1.5
+
+
+class CopyImplementation(str, Enum):
+    """The copy lowering a plan selects at compile time; the generated code has no dispatch."""
+
+    LINE = "line"
+    COLUMNS = "columns"
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,10 +91,18 @@ class CopyPlan:
     lanes_per_line: int
     #: Columns of a gather one warp can take in turn (1: one warp per column).
     columns_per_warp: int
-    #: The template a lowering emits: ``"line"`` or ``"columns"``.
-    template_kind: str
+    #: The compile-time implementation a lowering instantiates (never a runtime branch).
+    implementation: CopyImplementation
     #: Why the plan chose what it chose.
     reason: str
+
+    @property
+    def template_name(self) -> str:
+        """The C++ template this implementation maps to; fixed at plan time."""
+        return {
+            CopyImplementation.LINE: "dace::warp_copy::CopyImplementation<dace::warp_copy::CopyKind::Line, T, VEC>",
+            CopyImplementation.COLUMNS: "dace::warp_copy::CopyImplementation<dace::warp_copy::CopyKind::Columns, T, VEC>",
+        }[self.implementation]
 
 
 def plan_copy(
@@ -128,7 +144,7 @@ def plan_copy(
             warp_axis=None,
             lanes_per_line=1,
             columns_per_warp=1,
-            template_kind="columns",
+            implementation=CopyImplementation.COLUMNS,
             reason="no unit-stride axis: one warp gathers into a local tile, one element per lane",
         )
     axis = min(candidates, key=lambda a: pattern.strides[a])
@@ -171,6 +187,6 @@ def plan_copy(
         warp_axis=axis,
         lanes_per_line=min(warp, ceil(run_bytes / (vector_elements * pattern.dtype_bytes))),
         columns_per_warp=max(1, warp // min(warp, ceil(run_bytes / (vector_elements * pattern.dtype_bytes)))),
-        template_kind="line",
+        implementation=CopyImplementation.LINE,
         reason=reason,
     )

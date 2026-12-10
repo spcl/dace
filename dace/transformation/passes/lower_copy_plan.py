@@ -16,7 +16,7 @@ from typing import Any
 import dace
 from dace import Memlet, dtypes, nodes, subsets
 from dace.libraries.standard.nodes import CopyLibraryNode
-from dace.sdfg.analysis.copy_planner import CopyPlan
+from dace.sdfg.analysis.copy_planner import CopyImplementation, CopyPlan
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -61,7 +61,9 @@ class LowerCopyPlan(ppl.Pass):
 
     def lower(self, sdfg: dace.SDFG, state: SDFGState, node: CopyLibraryNode, plan: CopyPlan) -> str | None:
         """Rewrite one copy; return ``None`` on success or the reason it was skipped."""
-        if plan.kind != "line" or plan.axis is None or plan.vector_elements < 2:
+        if plan.implementation is not CopyImplementation.LINE:
+            return f"implementation {plan.implementation.value} has no emitted lowering yet"
+        if plan.axis is None or plan.vector_elements < 2:
             return f"plan is {plan.kind} with vector {plan.vector_elements}"
         incoming = next((edge for edge in state.in_edges(node) if edge.dst_conn == "_cpy_in"), None)
         outgoing = next((edge for edge in state.out_edges(node) if edge.src_conn == "_cpy_out"), None)

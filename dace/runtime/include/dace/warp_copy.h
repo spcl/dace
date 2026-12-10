@@ -71,6 +71,45 @@ DACE_HDFI void copy_columns_3d(T* dst, const T* src, const int* rows, int column
   }
 }
 
+// Compile-time copy-implementation selection. The lowering instantiates exactly one
+// specialization; there is no runtime switch over the copy kind.
+enum class CopyKind { Line, Column, Columns, Columns3D };
+
+template <CopyKind KIND, typename T, int VEC>
+struct CopyImplementation;
+
+template <typename T, int VEC>
+struct CopyImplementation<CopyKind::Line, T, VEC> {
+  static DACE_HDFI void run(T* dst, const T* src, int length, int lane, int warps = 1) {
+    copy_line<T, VEC>(dst, src, length, lane, warps);
+  }
+};
+
+template <typename T, int VEC>
+struct CopyImplementation<CopyKind::Column, T, VEC> {
+  static DACE_HDFI void run(T* dst, const T* src, int length, int lane) {
+    copy_column<T, VEC>(dst, src, length, lane);
+  }
+};
+
+template <typename T, int VEC>
+struct CopyImplementation<CopyKind::Columns, T, VEC> {
+  static DACE_HDFI void run(T* dst, const T* src, const int* rows, int columns, int length, int dst_stride,
+                            int src_stride, int lane, int warp, int warps) {
+    copy_columns<T, VEC>(dst, src, rows, columns, length, dst_stride, src_stride, lane, warp, warps);
+  }
+};
+
+template <typename T, int VEC>
+struct CopyImplementation<CopyKind::Columns3D, T, VEC> {
+  static DACE_HDFI void run(T* dst, const T* src, const int* rows, int columns, int length, int outer,
+                            int dst_outer_stride, int src_outer_stride, int dst_stride, int src_stride, int lane,
+                            int warp, int warps) {
+    copy_columns_3d<T, VEC>(dst, src, rows, columns, length, outer, dst_outer_stride, src_outer_stride, dst_stride,
+                            src_stride, lane, warp, warps);
+  }
+};
+
 }  // namespace warp_copy
 }  // namespace dace
 

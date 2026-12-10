@@ -12,7 +12,8 @@ template <typename T>
 bool test_line(int length) {
   std::vector<T> src(length), dst(length, T(0));
   for (int i = 0; i < length; ++i) src[i] = T(i);
-  for (int lane = 0; lane < WARP_SIZE; ++lane) copy_line<T, 2>(dst.data(), src.data(), length, lane, 1);
+  for (int lane = 0; lane < WARP_SIZE; ++lane)
+    CopyImplementation<CopyKind::Line, T, 2>::run(dst.data(), src.data(), length, lane, 1);
   for (int i = 0; i < length; ++i)
     if (dst[i] != src[i]) return false;
   return true;
@@ -29,7 +30,8 @@ bool test_columns(int rows, int columns, int length) {
   const int warps = 2;
   for (int warp = 0; warp < warps; ++warp)
     for (int lane = 0; lane < WARP_SIZE; ++lane)
-      copy_columns<T, 2>(dst.data(), src.data(), index.data(), columns, length, length, length, lane, warp, warps);
+      CopyImplementation<CopyKind::Columns, T, 2>::run(dst.data(), src.data(), index.data(), columns, length,
+                                                         length, length, lane, warp, warps);
   for (int c = 0; c < columns; ++c)
     for (int i = 0; i < length; ++i)
       if (dst[static_cast<size_t>(c) * length + i] != src[static_cast<size_t>(index[c]) * length + i]) return false;
@@ -45,8 +47,9 @@ bool test_columns_3d(int outer, int rows, int columns, int length) {
   for (size_t i = 0; i < src.size(); ++i) src[i] = T(i);
   for (int warp = 0; warp < 1; ++warp)
     for (int lane = 0; lane < WARP_SIZE; ++lane)
-      copy_columns_3d<T, 2>(dst.data(), src.data(), index.data(), columns, length, outer, static_cast<int>(columns * length),
-                            static_cast<int>(rows * length), length, length, lane, warp, 1);
+      CopyImplementation<CopyKind::Columns3D, T, 2>::run(
+          dst.data(), src.data(), index.data(), columns, length, outer, static_cast<int>(columns * length),
+          static_cast<int>(rows * length), length, length, lane, warp, 1);
   for (int o = 0; o < outer; ++o)
     for (int c = 0; c < columns; ++c)
       for (int i = 0; i < length; ++i)
