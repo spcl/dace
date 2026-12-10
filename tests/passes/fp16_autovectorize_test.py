@@ -24,3 +24,7 @@ def test_fp16_vectorizes_at_length_two():
     s = np.zeros(16, dtype=np.float16)
     sdfg(A=a, S=s)
     np.testing.assert_array_equal(s, a * a)
+
+
+if __name__ == "__main__":
+    test_fp16_vectorizes_at_length_two()

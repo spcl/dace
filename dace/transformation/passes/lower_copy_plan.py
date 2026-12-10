@@ -61,10 +61,8 @@ class LowerCopyPlan(ppl.Pass):
 
     def lower(self, sdfg: dace.SDFG, state: SDFGState, node: CopyLibraryNode, plan: CopyPlan) -> str | None:
         """Rewrite one copy; return ``None`` on success or the reason it was skipped."""
-        if plan.implementation is not CopyImplementation.LINE:
-            return f"implementation {plan.implementation.value} has no emitted lowering yet"
-        if plan.axis is None or plan.vector_elements < 2:
-            return f"plan is {plan.kind} with vector {plan.vector_elements}"
+        if plan.kind is not CopyImplementation.LINE or plan.axis is None or plan.vector_elements < 2:
+            return f"plan is {plan.kind.value} with vector {plan.vector_elements}"
         incoming = next((edge for edge in state.in_edges(node) if edge.dst_conn == "_cpy_in"), None)
         outgoing = next((edge for edge in state.out_edges(node) if edge.src_conn == "_cpy_out"), None)
         if incoming is None or outgoing is None:
@@ -90,11 +88,20 @@ class LowerCopyPlan(ppl.Pass):
 
         params = [f"d{index}" for index in range(len(shape) - 1)]
         params.insert(plan.axis, "c")
-        map_ranges = {name: f"0:{extent}" for name, extent in zip(params, (extent // plan.vector_elements if dim == plan.axis else extent for dim, extent in enumerate(shape)), strict=True)}
+        map_ranges = {
+            name: f"0:{extent}"
+            for name, extent in zip(
+                params,
+                (extent // plan.vector_elements if dim == plan.axis else extent for dim, extent in enumerate(shape)),
+                strict=True,
+            )
+        }
         memlet_subset = _subset_for(shape, plan.axis, plan.vector_elements)
         vector_dtype = dtypes.vector(source.dtype, plan.vector_elements)
         entry, exit_node = state.add_map(f"{node.label}_vectorized", map_ranges)
-        tasklet = state.add_tasklet(f"{node.label}_tasklet", {"ain": vector_dtype}, {"aout": vector_dtype}, "aout = ain")
+        tasklet = state.add_tasklet(
+            f"{node.label}_tasklet", {"ain": vector_dtype}, {"aout": vector_dtype}, "aout = ain"
+        )
         state.add_edge(entry, None, incoming.src, None, Memlet())
         state.add_edge(incoming.src, None, tasklet, "ain", Memlet(data=incoming.data.data, subset=memlet_subset))
         state.add_edge(tasklet, "aout", outgoing.dst, None, Memlet(data=outgoing.data.data, subset=memlet_subset))

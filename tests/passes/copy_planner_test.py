@@ -93,9 +93,9 @@ def test_vector_width_follows_element_size(dtype_bytes: int, expected: int):
 def test_warp_assignment_for_a_long_line():
     # A 32 KiB line needs 16 lanes of 2-element vectors; two lines fit one warp.
     plan = plan_copy(Pattern(extents=(4096,), strides=(8,), dtype_bytes=8))
-    assert plan.implementation is CopyImplementation.LINE
+    assert plan.kind is CopyImplementation.LINE
     assert "CopyKind::Line" in plan.template_name
-    assert plan.warp_axis == 0
+    assert plan.axis == 0
     assert plan.lanes_per_line == 32
     assert plan.columns_per_warp == 1
 
@@ -109,7 +109,26 @@ def test_warp_assignment_for_a_short_line():
 
 def test_gather_uses_one_warp_per_column():
     plan = plan_copy(Pattern(extents=(4096, 1), strides=(720, 8), dtype_bytes=8))
-    assert plan.implementation is CopyImplementation.COLUMNS
+    assert plan.kind is CopyImplementation.GATHER
     assert "CopyKind::Gather" in plan.template_name
-    assert plan.warp_axis is None
+    assert plan.axis is None
     assert plan.columns_per_warp == 1
+
+
+if __name__ == "__main__":
+    test_row_contiguous_is_direct()
+    test_column_of_90_levels_is_still_line_granular()
+    test_single_element_column_gathers()
+    test_fp16_row_fills_less_than_one_line()
+    test_fp16_single_level_gathers()
+    test_bank_conflict_from_power_of_two_stride()
+    test_large_run_is_direct()
+    test_amplification_counts_partial_lines()
+    test_reuse_removes_the_overfetch_amplification()
+    test_vector_width_follows_element_size(8, 2)
+    test_vector_width_follows_element_size(4, 4)
+    test_vector_width_follows_element_size(2, 8)
+    test_vector_width_follows_element_size(1, 16)
+    test_warp_assignment_for_a_long_line()
+    test_warp_assignment_for_a_short_line()
+    test_gather_uses_one_warp_per_column()

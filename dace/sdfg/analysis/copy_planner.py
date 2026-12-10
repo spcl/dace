@@ -43,7 +43,7 @@ class CopyImplementation(str, Enum):
     """The copy lowering a plan selects at compile time; the generated code has no dispatch."""
 
     LINE = "line"
-    COLUMNS = "columns"
+    GATHER = "gather"
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,8 +75,8 @@ class CopyPlan:
     lines: int
     #: Vector loads the run needs.
     transactions: int
-    #: What to emit: a vectorized line copy, a warp gather into a local tile, or a refusal.
-    kind: str
+    #: What to emit: a vectorized line copy or a warp gather into a local tile.
+    kind: CopyImplementation
     #: Whether the access should be staged in shared/local memory.
     staged: bool
     #: Bytes of the staged tile (0 when not staged).
@@ -85,14 +85,10 @@ class CopyPlan:
     amplification: float
     #: Bank-conflict degree of the access pattern (1 is conflict-free).
     bank_conflict: int
-    #: The axis a warp walks for the line plan, or ``None`` for the column gather.
-    warp_axis: int | None
     #: Lanes of a warp that cooperate on one line (1 means one lane per column).
     lanes_per_line: int
     #: Columns of a gather one warp can take in turn (1: one warp per column).
     columns_per_warp: int
-    #: The compile-time implementation a lowering instantiates (never a runtime branch).
-    implementation: CopyImplementation
     #: Why the plan chose what it chose.
     reason: str
 
@@ -101,8 +97,8 @@ class CopyPlan:
         """The C++ template this implementation maps to; fixed at plan time."""
         return {
             CopyImplementation.LINE: "dace::warp_copy::CopyImplementation<dace::warp_copy::CopyKind::Line, T, VEC>",
-            CopyImplementation.COLUMNS: "dace::warp_copy::CopyImplementation<dace::warp_copy::CopyKind::Gather, T, VEC>",
-        }[self.implementation]
+            CopyImplementation.GATHER: "dace::warp_copy::CopyImplementation<dace::warp_copy::CopyKind::Gather, T, VEC>",
+        }[self.kind]
 
 
 def plan_copy(
@@ -136,15 +132,13 @@ def plan_copy(
             run_bytes=run,
             lines=warp,
             transactions=warp,
-            kind="gather",
+            kind=CopyImplementation.GATHER,
             staged=tile_bytes <= shared_bytes,
             stage_bytes=tile_bytes if tile_bytes <= shared_bytes else 0,
             amplification=float(max(1, ceil(line_bytes / run))),
             bank_conflict=gcd(max(1, abs(pattern.strides[0]) // pattern.dtype_bytes), banks),
-            warp_axis=None,
             lanes_per_line=1,
             columns_per_warp=1,
-            implementation=CopyImplementation.COLUMNS,
             reason="no unit-stride axis: one warp gathers into a local tile, one element per lane",
         )
     axis = min(candidates, key=lambda a: pattern.strides[a])
@@ -179,14 +173,12 @@ def plan_copy(
         run_bytes=run_bytes,
         lines=lines,
         transactions=transactions,
-        kind="line",
+        kind=CopyImplementation.LINE,
         staged=staged,
         stage_bytes=tile_bytes if staged else 0,
         amplification=amplification,
         bank_conflict=bank_conflict,
-        warp_axis=axis,
-        lanes_per_line=min(warp, ceil(run_bytes / (vector_elements * pattern.dtype_bytes))),
-        columns_per_warp=max(1, warp // min(warp, ceil(run_bytes / (vector_elements * pattern.dtype_bytes)))),
-        implementation=CopyImplementation.LINE,
+        lanes_per_line=min(warp, transactions),
+        columns_per_warp=max(1, warp // min(warp, transactions)),
         reason=reason,
     )

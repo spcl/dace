@@ -13,7 +13,7 @@ bool test_line(int length) {
   std::vector<T> src(length), dst(length, T(0));
   for (int i = 0; i < length; ++i) src[i] = T(i);
   for (int lane = 0; lane < WARP_SIZE; ++lane)
-    CopyImplementation<CopyKind::Line, T, 2>::run(dst.data(), src.data(), length, lane, 1);
+    CopyImplementation<CopyKind::Line, T, 2>::run(dst.data(), src.data(), length, lane);
   for (int i = 0; i < length; ++i)
     if (dst[i] != src[i]) return false;
   return true;
