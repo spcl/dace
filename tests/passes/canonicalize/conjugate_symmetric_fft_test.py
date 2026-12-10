@@ -83,7 +83,7 @@ def ingested(declared: bool, guards: bool, stages: tuple[str, ...] | None = ("in
     sdfg = gamma_exchange.to_sdfg(simplify=False)
     if declared:
         grid = tuple(dace.symbolic.pystr_to_symbolic(n) for n in ("N3", "N2", "N1"))
-        fact = dace.symbolic.DataFact(dace.symbolic.DataFactKind.HERMITIAN, partners=("nl", "nlm"), grid=grid)
+        fact = dace.symbolic.Premise(dace.symbolic.PremiseKind.HERMITIAN, partners=("nl", "nlm"), grid=grid)
         sdfg.add_data_assumption("psi", fact)
     with dace.config.set_temporary("optimizer", "canonicalization", "guards", value=guards):
         canonicalize(sdfg, target="cpu", validate=True, stages=stages)
@@ -119,17 +119,17 @@ def run(sdfg: dace.SDFG, data: dict[str, np.ndarray], **outputs: np.ndarray) -> 
 def test_hermitian_fact_validates_and_round_trips():
     sdfg = gamma_exchange.to_sdfg(simplify=False)
     grid = (N3, N2, N1)
-    fact = dace.symbolic.DataFact(dace.symbolic.DataFactKind.HERMITIAN, partners=("nl", "nlm"), grid=grid)
+    fact = dace.symbolic.Premise(dace.symbolic.PremiseKind.HERMITIAN, partners=("nl", "nlm"), grid=grid)
     sdfg.add_data_assumption("psi", fact)
     loaded = dace.SDFG.from_json(sdfg.to_json())
     assert loaded.data_assumptions("psi") == (fact,)
     loaded.replace_dict({"nlm": "minus"})
     assert loaded.data_assumptions("psi")[0].partners == ("nl", "minus")
     with pytest.raises(dace.symbolic.InconsistentAssumptionsError):
-        sdfg.add_data_assumption("phi", dace.symbolic.DataFact(dace.symbolic.DataFactKind.HERMITIAN))
+        sdfg.add_data_assumption("phi", dace.symbolic.Premise(dace.symbolic.PremiseKind.HERMITIAN))
     with pytest.raises(dace.symbolic.InconsistentAssumptionsError):
         sdfg.add_data_assumption(
-            "phi", dace.symbolic.DataFact(dace.symbolic.DataFactKind.HERMITIAN, partners=("nl", "x"), grid=grid)
+            "phi", dace.symbolic.Premise(dace.symbolic.PremiseKind.HERMITIAN, partners=("nl", "x"), grid=grid)
         )
 
 

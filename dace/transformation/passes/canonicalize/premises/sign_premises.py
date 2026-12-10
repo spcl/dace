@@ -6,23 +6,25 @@ equal to ``c``, and decides ``x >= 0`` and ``x < 0``; a positive ``x`` also deci
 and ``x != 0``. The domain test that guards a ``sqrt``, ``log`` or division is such a test, and a select on a decided
 test keeps one side.
 
-A value is known nonnegative or positive when it reads a container the program never writes and a ``NONNEGATIVE``,
-``POSITIVE`` or ``BOUNDED`` fact declares so (``declared``), or a transient or symbol every store or assignment of
-which is provably nonnegative (``proven``, :func:`~dace.transformation.passes.analysis.array_facts.
-nonnegative_containers`: a clip at zero, a sum of squares). Nested SDFGs see the premises of the containers they are
-given.
+A value is known nonnegative or positive when a recorded ``NONNEGATIVE``, ``POSITIVE`` or ``BOUNDED`` premise says
+so at the tasklet's state: declared on entry for inputs the program never writes before it, or inferred by
+:func:`~dace.transformation.passes.analysis.infer_premises.infer_sign_facts` for transients the program computes
+(a clip at zero, a square). The lookup is the CPF transfer: entry facts killed by a write, joined by intersection,
+dropped at loop headers, translated into nested SDFGs.
 """
 
 import ast
 from typing import Any, NamedTuple
 
-from dace import SDFG, dtypes
+from dace import SDFG, dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.symbolic_facts import DataFactKind
+from dace.sdfg.state import SDFGState, SymbolResolver
+from dace.symbolic_facts import PremiseKind, PremiseSource
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts
+from dace.transformation.passes.analysis.infer_premises import SIGN_ORIGIN, infer_sign_facts
 
 ABS = frozenset({"abs", "fabs", "np.abs", "numpy.abs", "np.absolute", "math.fabs"})
 MAX = frozenset({"max", "fmax", "np.maximum", "numpy.maximum"})
@@ -164,20 +166,26 @@ class SignFold(ast.NodeTransformer):
         return values[0] if len(values) == 1 else ast.BoolOp(node.op, values)
 
 
-def declared(sdfg: SDFG, written: set[str]) -> Signs:
-    """The containers ``sdfg`` takes, never writes, and a fact declares nonnegative or positive."""
+def recorded_signs(resolver: SymbolResolver, state: SDFGState) -> Signs:
+    """The containers with a recorded nonnegative or positive premise at ``state``: declared on entry for inputs no
+    earlier block writes, or inferred for transients the program computes, translated into nested SDFGs. Any source
+    answers; the transfer decides."""
     nonneg: set[str] = set()
     pos: set[str] = set()
-    for name, desc in sdfg.arrays.items():
-        if desc.transient or name in written:
-            continue
-        for fact in sdfg.data_assumptions(name):
-            low = fact.lo if fact.kind is DataFactKind.BOUNDED and fact.lo is not None and fact.lo.is_number else None
-            if fact.kind is DataFactKind.POSITIVE or (low is not None and low > 0):
+    for name in state.sdfg.arrays:
+        for fact in resolver.data_facts_at(state, name):
+            low = fact.lo if fact.kind is PremiseKind.BOUNDED and fact.lo is not None and fact.lo.is_number else None
+            if fact.kind is PremiseKind.POSITIVE or (low is not None and low > 0):
                 pos.add(name)
-            if fact.kind in (DataFactKind.NONNEGATIVE, DataFactKind.POSITIVE) or (low is not None and low >= 0):
+            if fact.kind in (PremiseKind.NONNEGATIVE, PremiseKind.POSITIVE) or (low is not None and low >= 0):
                 nonneg.add(name)
     return Signs(frozenset(nonneg), frozenset(pos))
+
+
+def provenance_of(facts: tuple[symbolic.Premise, ...]) -> str:
+    """``"proven"`` when every sign premise in ``facts`` is inferred from the program alone, else ``"declared"``."""
+    alone = facts and all(fact.source is PremiseSource.INFERRED and fact.origin == SIGN_ORIGIN for fact in facts)
+    return "proven" if alone else "declared"
 
 
 def positive_symbols(sdfg: SDFG, signs: Signs) -> frozenset[str]:
@@ -198,43 +206,45 @@ def positive_symbols(sdfg: SDFG, signs: Signs) -> frozenset[str]:
     return frozenset(pos)
 
 
-def written_containers(sdfg: SDFG) -> set[str]:
-    # An empty memlet into an access node only orders it: no write
-    return {
-        n.data
-        for state in sdfg.states()
-        for n in state.data_nodes()
-        if any(not e.data.is_empty() for e in state.in_edges(n))
-    }
+def nonnegative_symbols(sdfg: SDFG, signs: Signs) -> frozenset[str]:
+    """``signs.nonneg`` and the interstate symbols every assignment of which is nonnegative under it (``s = t[i]``):
+    the symbol layer of the recorded premises, like :func:`positive_symbols` for the positive ones."""
+    assignments: dict[str, list[str]] = {}
+    for edge in sdfg.all_interstate_edges():
+        for name, value in edge.data.assignments.items():
+            assignments.setdefault(name, []).append(value)
+    nonneg = set(signs.nonneg)
+    changed = True
+    while changed:
+        changed = False
+        for name, values in assignments.items():
+            known = Signs(frozenset(nonneg), signs.pos)
+            if name not in nonneg and all(nonnegative(ast.parse(v, mode="eval").body, known) for v in values):
+                nonneg.add(name)
+                changed = True
+    return frozenset(nonneg)
 
 
 def fold_sdfg(
-    sdfg: SDFG, given: Signs, origin: dict[str, str], results: dict[str, int], outer: nodes.MapEntry | None = None
+    sdfg: SDFG, resolver: SymbolResolver, results: dict[str, int], outer: nodes.MapEntry | None = None
 ) -> None:
-    """Fold every tasklet of ``sdfg`` under ``given`` (the premises of the containers its parent hands it), then
-    recurse; ``origin`` maps a premised name to its provenance, ``outer`` is the map around ``sdfg`` in its parent."""
-    proven = array_facts.nonnegative_containers(sdfg, given.nonneg)
-    pos = positive_symbols(sdfg, Signs(frozenset(proven | given.nonneg), given.pos))
-    known = Signs(frozenset(proven | given.nonneg | pos), pos)
-    # Proven without the declared premises, or only from them
-    bare = array_facts.nonnegative_containers(sdfg, frozenset(n for n in given.nonneg if origin.get(n) == "proven"))
-    for name in proven - given.nonneg:
-        origin.setdefault(name, "proven" if name in bare else "declared")
+    """Fold every tasklet of ``sdfg`` under the premises recorded at its state, then recurse; ``outer`` is the map
+    around ``sdfg`` in its parent."""
+    per_state = {state: recorded_signs(resolver, state) for state in sdfg.states()}
+    united = Signs(
+        frozenset(name for signs in per_state.values() for name in signs.nonneg),
+        frozenset(name for signs in per_state.values() for name in signs.pos),
+    )
+    symbols_nonneg = nonnegative_symbols(sdfg, united)
+    symbols_pos = positive_symbols(sdfg, Signs(symbols_nonneg, united.pos))
+    symbols_nonneg |= symbols_pos
     for state in sdfg.states():
+        known = Signs(per_state[state].nonneg | symbols_nonneg, per_state[state].pos | symbols_pos)
         scopes = state.scope_dict()
         for node in state.nodes():
             if isinstance(node, nodes.NestedSDFG):
-                inner = {e.dst_conn: e.data.data for e in state.in_edges(node) if e.dst_conn and not e.data.is_empty()}
-                written = written_containers(node.sdfg)
-                passed = Signs(
-                    frozenset(c for c, d in inner.items() if d in known.nonneg and c not in written),
-                    frozenset(c for c, d in inner.items() if d in known.pos and c not in written),
-                )
-                for conn, data in inner.items():
-                    if data in origin:
-                        origin.setdefault(conn, origin[data])
                 around = scopes[node]
-                fold_sdfg(node.sdfg, passed, origin, results, around if isinstance(around, nodes.MapEntry) else outer)
+                fold_sdfg(node.sdfg, resolver, results, around if isinstance(around, nodes.MapEntry) else outer)
                 continue
             if not isinstance(node, nodes.Tasklet) or node.language != dtypes.Language.Python:
                 continue
@@ -255,7 +265,7 @@ def fold_sdfg(
             entry = scopes[node] if isinstance(scopes[node], nodes.MapEntry) else outer
             if entry is not None:
                 used = sorted({d for d in conns.values() if d in known.nonneg})
-                provenance = sorted({origin.get(d, "declared") for d in used}) or ["proven"]
+                provenance = sorted({provenance_of(resolver.data_facts_at(state, d)) for d in used}) or ["proven"]
                 hint = SIGN_HINT.format(
                     names=", ".join(used) or "the loop's symbols",
                     relation=">" if used and all(d in known.pos for d in used) else ">=",
@@ -272,18 +282,18 @@ class SignPremises(ppl.Pass):
     CATEGORY: str = "Canonicalization"
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Tasklets
+        return ppl.Modifies.Tasklets | ppl.Modifies.Symbols
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, int] | None:
-        """Fold the tasklets of ``sdfg`` and its nested SDFGs.
+        """Record the signs the program computes, then fold the tasklets of ``sdfg`` and its nested SDFGs under the
+        recorded premises.
 
         :returns: The number of folds per tasklet label, or ``None`` if nothing folded.
         """
-        given = declared(sdfg, written_containers(sdfg))
-        origin = dict.fromkeys(given.nonneg, "declared")
+        infer_sign_facts(sdfg)
         results: dict[str, int] = {}
-        fold_sdfg(sdfg, given, origin, results)
+        fold_sdfg(sdfg, SymbolResolver(), results)
         return results or None

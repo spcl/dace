@@ -552,6 +552,31 @@ def test_loop_carried_stores_stay_in_both_peel_modes():
             assert sdfg.to_json() == before
 
 
+def unread_copy_chain() -> dace.SDFG:
+    """``t1 = 3; t2 = t1; t3 = t2`` with nothing reading ``t3``: only DeadDataflowElimination observes it."""
+    sdfg = dace.SDFG("unread_copy_chain")
+    for name in ("t1", "t2", "t3"):
+        sdfg.add_transient(name, [4], dace.float64)
+    state = sdfg.add_state()
+    fill = FillLibraryNode("memset_t1", value=3)
+    state.add_node(fill)
+    first = state.add_access("t1")
+    state.add_edge(fill, FillLibraryNode.OUTPUT_CONNECTOR_NAME, first, None, dace.Memlet("t1[0:4]"))
+    second = state.add_access("t2")
+    state.add_nedge(first, second, dace.Memlet("t1[0:4] -> [0:4]"))
+    third = state.add_access("t3")
+    state.add_nedge(second, third, dace.Memlet("t2[0:4] -> [0:4]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_dead_dataflow_result_is_counted_not_added_as_a_dict():
+    # DeadDataflowElimination reports a per-state dict; the final count must sum it, never add the dict.
+    sdfg = unread_copy_chain()
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is not None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
+
+
 if __name__ == "__main__":
     test_covered_write_is_dead_and_covering_writes_stay()
     test_partly_covered_write_stays()

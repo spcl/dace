@@ -9,14 +9,14 @@ import pytest
 
 import dace
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.symbolic import DataFact, DataFactKind
+from dace.symbolic import Premise, PremiseKind
 from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 E = dace.symbol("E")
 N = dace.symbol("N")
-COLUMN = DataFact(DataFactKind.COLUMN_INJECTIVE)
+COLUMN = Premise(PremiseKind.COLUMN_INJECTIVE)
 STAGES = ["ingest", "lift_semantics", "normalize_statements", "cleanup", "derive_parallelism"]
 
 

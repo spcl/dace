@@ -30,7 +30,7 @@ def test_a_witness_chooses_only_declared_guard_inputs():
     assert witnessed_carrying_access(the_loop(undeclared)) is not None, "the undeclared guard input can fire"
 
     declared = carried_under_a_sign_test.to_sdfg(simplify=True)
-    declared.add_data_assumption("p", dace.symbolic.DataFact(dace.symbolic.DataFactKind.NONNEGATIVE))
+    declared.add_data_assumption("p", dace.symbolic.Premise(dace.symbolic.PremiseKind.NONNEGATIVE))
     assert witnessed_carrying_access(the_loop(declared)) is None, "p >= 0 is declared: p[i] < 0 never holds"
 
 

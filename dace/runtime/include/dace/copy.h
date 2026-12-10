@@ -2,6 +2,8 @@
 #ifndef __DACE_COPY_H
 #define __DACE_COPY_H
 
+#include <cstring>
+
 #include "reduction.h"
 #include "types.h"
 #include "vector.h"

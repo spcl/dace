@@ -5,9 +5,11 @@ arrays are nonnegative."""
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
-from dace.sdfg.symbol_repo import program_assumptions
+from dace.sdfg.symbol_repo import data_fact_from_json, data_fact_to_json, program_assumptions
 from dace.transformation.passes.analysis.infer_premises import InferPremises, infer_in_bounds_extents
 from dace.transformation.passes.fusion_inline import InlineControlFlowRegions
+
+NZ = dace.symbol("NZ")
 
 
 def write_at(parent, index: str) -> None:
@@ -114,9 +116,44 @@ def test_an_unsigned_argument_array_is_nonnegative_and_a_signed_one_is_not():
     sdfg.add_array("T", [4], dace.uint32, transient=True)
     sdfg.add_state()
     assert InferPremises().apply_pass(sdfg, {}) == {"InferDtypeBounds": 1}
-    assert [f.kind for f in sdfg.data_assumptions("U")] == [dace.symbolic.DataFactKind.NONNEGATIVE]
+    assert [f.kind for f in sdfg.data_assumptions("U")] == [dace.symbolic.PremiseKind.NONNEGATIVE]
     assert sdfg.data_assumptions("S") == () and sdfg.data_assumptions("T") == ()
     assert InferPremises().apply_pass(sdfg, {}) is None
+
+
+@dace.program
+def squared(X: dace.float64[NZ], Y: dace.float64[NZ]):
+    t = X * X
+    u = X**2
+    for i in dace.map[0:NZ]:
+        Y[i] = t[i] + u[i]
+
+
+@dace.program
+def complex_squared(X: dace.complex64[NZ], Y: dace.complex64[NZ]):
+    t = X * X
+    for i in dace.map[0:NZ]:
+        Y[i] = t[i]
+
+
+# Reproducer (01-F'): a square of a real array is nonnegative, so InferSignFacts records it.
+def test_sign_facts_record_nonnegative_squares():
+    sdfg = squared.to_sdfg(simplify=False)
+    assert InferPremises().apply_pass(sdfg, {}) == {"InferSignFacts": 5}
+    for name in ("t", "u"):
+        (fact,) = sdfg.data_assumptions(name)
+        assert fact.kind is dace.symbolic.PremiseKind.NONNEGATIVE
+        assert fact.source is dace.symbolic.PremiseSource.INFERRED
+        assert data_fact_from_json(data_fact_to_json(fact)) == fact
+        assert data_fact_to_json(fact)["source"] == "INFERRED"
+    assert InferPremises().apply_pass(sdfg, {}) is None
+
+
+# Reproducer (01-F'): a square of a complex array is not nonnegative, so InferSignFacts records nothing.
+def test_sign_facts_ignore_complex_squares():
+    sdfg = complex_squared.to_sdfg(simplify=False)
+    assert InferPremises().apply_pass(sdfg, {}) is None
+    assert sdfg.data_assumptions("t") == ()
 
 
 if __name__ == "__main__":
@@ -126,3 +163,5 @@ if __name__ == "__main__":
     test_an_access_under_a_map_that_may_not_run_bounds_nothing()
     test_a_fact_hidden_by_a_region_is_inferred_only_after_normalization()
     test_an_unsigned_argument_array_is_nonnegative_and_a_signed_one_is_not()
+    test_sign_facts_record_nonnegative_squares()
+    test_sign_facts_ignore_complex_squares()

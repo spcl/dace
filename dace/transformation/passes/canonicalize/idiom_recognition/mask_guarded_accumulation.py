@@ -17,6 +17,7 @@ import copy
 from typing import Any
 
 import sympy
+from sympy.core.function import AppliedUndef
 
 from dace import SDFG, InterstateEdge, Memlet, dtypes, symbolic
 from dace.frontend.operations import detect_reduction_type
@@ -301,27 +302,31 @@ def guard_element(predicate: sympy.Basic) -> tuple[tuple, sympy.Basic] | None:
     return found
 
 
-def operators_spelled(expr: sympy.Basic) -> sympy.Basic:
-    """``expr`` with every DaCe head that is one Python operator (:class:`~dace.symbolic.PythonOperatorHead`, e.g.
-    ``left_shift``) replaced by a symbol named by its Python spelling, innermost first, so SymPy's Python printer,
-    which knows none of these heads, prints them verbatim."""
-    if not expr.args:
-        return expr
-    args = [operators_spelled(arg) for arg in expr.args]
-    if not isinstance(expr, symbolic.PythonOperatorHead):
-        return expr.func(*args) if args != list(expr.args) else expr
-    operands = [f"({sympy.pycode(arg)})" for arg in args]
-    if len(operands) == 1:
-        return sympy.Symbol(f"({expr.python_operator}{operands[0]})")
-    return sympy.Symbol("(" + f" {expr.python_operator} ".join(operands) + ")")
+#: Function heads with no Python-tasklet spelling: the generated prelude binds no unsigned shift,
+#: no ``conj`` and no ``int_sqrt``, and a bare ``floor``/``ceiling`` is not the ``int_floor``/``int_ceil``
+#: its divided forms print as (see :data:`dace.codegen.python.emit.PRELUDE`). An applied undefined function
+#: (C's ``trunc``, a user's ``foo``) has none either.
+_NO_TASKLET_SPELLING: tuple[type, ...] = (
+    symbolic.logical_left_shift,
+    symbolic.logical_right_shift,
+    symbolic.conj,
+    symbolic.int_sqrt,
+    sympy.floor,
+    sympy.ceiling,
+)
 
 
 def python_spelling(predicate: sympy.Basic) -> str | None:
     """``predicate`` as Python a tasklet can evaluate, or ``None`` where it has none: a ``math.`` or ``numpy.`` call,
-    or a function SymPy's Python printer refuses (an unsigned shift such as ``logical_left_shift``)."""
+    a head from :data:`_NO_TASKLET_SPELLING`, or an applied undefined function."""
     try:
-        source = sympy.pycode(operators_spelled(predicate))
-    except NotImplementedError:  # ``PrintMethodNotImplementedError``: no Python spelling of a DaCe function
+        source = symbolic.symstr(predicate, cpp_mode=False)
+    except NotImplementedError:  # a DaCe function with no Python spelling
+        return None
+    if any(
+        isinstance(node, _NO_TASKLET_SPELLING) or isinstance(node, AppliedUndef)
+        for node in predicate.atoms(sympy.Function)
+    ):
         return None
     return None if "math." in source or "numpy." in source else source
 

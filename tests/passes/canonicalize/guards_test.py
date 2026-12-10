@@ -16,7 +16,13 @@ from dace import SDFG, ControlFlowRegion
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.transformation.passes.canonicalize.guards import ArmKind, GuardFact, guard_facts
+from dace.transformation.passes.canonicalize.guards import (
+    UNKNOWN_CONDITION,
+    ArmKind,
+    GuardFact,
+    NormalizeGuards,
+    guard_facts,
+)
 from dace.transformation.passes.canonicalize.select_branch_maps import SelectBranchMaps
 from dace.transformation.passes.canonicalize.select_same_element_stores import SelectSameElementStores
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
@@ -138,6 +144,29 @@ def guarded_index_dependent(a: dace.float64[N], b: dace.float64[N], c: dace.floa
             c[i] = a[i] * 2.0
 
 
+@dace.program
+def map_symbol_guard(a: dace.float64[N], b: dace.float64[N], flag: dace.int32):
+    for i in dace.map[0:N]:
+        if flag > 0:
+            b[i] = a[i] + 1.0
+
+
+@dace.program
+def guarded_with_producer(a: dace.float64[N], b: dace.float64[N], out: dace.float64[N]):
+    tmp = a + b
+    if M == 5:
+        for i in dace.map[0:N]:
+            out[i] = tmp[i] * 2.0
+
+
+@dace.program
+def consecutive_guards(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
+    if M == 5:
+        b[:] = a[:] + 1.0
+    if M == 5:
+        c[:] = b[:] + 2.0
+
+
 def facts_for(program: Any) -> tuple[dace.SDFG, list[GuardFact]]:
     """Build ``program`` with simplify and return the SDFG with its guard facts."""
     sdfg = program.to_sdfg(simplify=True)
@@ -150,6 +179,11 @@ def fact_with_read(facts: list[GuardFact], name: str) -> GuardFact:
         if name in fact.reads:
             return fact
     raise AssertionError(f"no fact reads {name}: {[fact.reads for fact in facts]}")
+
+
+def all_guards(sdfg: SDFG) -> list[ConditionalBlock]:
+    """Every conditional block of ``sdfg``, nested SDFGs included, in deterministic order."""
+    return [block for block in sdfg.all_control_flow_blocks(recursive=True) if isinstance(block, ConditionalBlock)]
 
 
 def const_sdfg(condition: str) -> SDFG:
@@ -290,6 +324,119 @@ def test_hoistable_and_index_guards_separated() -> None:
     assert hoist_sdfg is not None and index_sdfg is not None
 
 
+def test_stores_only_arm_found() -> None:
+    """Stores-only row: a symbol-guarded pair of writes is one stores-only arm at the top."""
+    sdfg, facts = facts_for(guarded_independent)
+    assert len(facts) == 1
+    assert facts[0].arms == (ArmKind.STORES_ONLY,)
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
+
+
+def test_branch_conditions_recorded() -> None:
+    """Per-branch conditions: one entry per branch, ``None`` exactly where the branch is an ``else``."""
+    sdfg, facts = facts_for(limiter)
+    assert len(facts) == 1
+    fact = facts[0]
+    assert len(fact.conditions) == len(fact.block.branches) == 2
+    assert fact.conditions[0] is not None and fact.conditions[1] is None
+    assert fact.condition == fact.conditions[0]
+    _, chain_facts = facts_for(clip_chain)
+    for chain_fact in chain_facts:
+        assert len(chain_fact.conditions) == len(chain_fact.block.branches)
+        for cond, branch in zip(chain_fact.conditions, chain_fact.block.branches):
+            assert (cond is None) == (branch[0] is None)
+
+
+def test_unparseable_condition_is_opaque() -> None:
+    """Unparseable guard: the fact is opaque, never constant, and the guard is kept."""
+    sdfg = const_sdfg("a @ b")
+    facts = guard_facts(sdfg)
+    assert len(facts) == 1
+    assert facts[0].condition is UNKNOWN_CONDITION
+    assert facts[0].conditions == (UNKNOWN_CONDITION,)
+    assert len(facts[0].reads) > 0
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
+    assert len(all_guards(sdfg)) == 1
+
+
+def test_normalize_folds_constant_guard() -> None:
+    """Row 1: a constant guard is gone after the joint fixpoint."""
+    sdfg = const_sdfg("1 == 1")
+    assert NormalizeGuards().apply_pass(sdfg, {}) is not None
+    assert not all_guards(sdfg)
+
+
+def test_normalize_keeps_dynamic_guard() -> None:
+    """Row 1 refusal: a data guard reads its container and is kept."""
+    sdfg = const_sdfg("A[0]")
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
+    assert len(all_guards(sdfg)) == 1
+
+
+def test_normalize_hoists_map_invariant_guard() -> None:
+    """Row 2: a symbol guard nested in a map hoists above it."""
+    sdfg = map_symbol_guard.to_sdfg(simplify=True)
+    assert NormalizeGuards().apply_pass(sdfg, {}) is not None
+    guards = all_guards(sdfg)
+    assert len(guards) == 1
+    assert guards[0].parent_graph is sdfg
+
+
+def test_normalize_sinks_guard_into_maps() -> None:
+    """Rows 3 then 2: a maps-only guard moves into the maps, then hoists back above them to its level."""
+    sdfg = guarded_with_producer.to_sdfg(simplify=True)
+    assert len(all_guards(sdfg)) == 1
+    assert NormalizeGuards().apply_pass(sdfg, {}) is not None
+    guards = all_guards(sdfg)
+    assert len(guards) == 1
+    assert guards[0].parent_graph is sdfg
+
+
+def test_normalize_merges_equal_guards() -> None:
+    """Row 4: two consecutive equal guards become one."""
+    sdfg = consecutive_guards.to_sdfg(simplify=True)
+    assert len(all_guards(sdfg)) == 2
+    assert NormalizeGuards().apply_pass(sdfg, {}) is not None
+    assert len(all_guards(sdfg)) == 1
+
+
+def test_normalize_if_converts_chain() -> None:
+    """Row 5: a chain storing one element becomes selects, one guard fewer."""
+    sdfg = clip_chain.to_sdfg(simplify=True)
+    before = len(all_guards(sdfg))
+    assert before >= 1
+    assert NormalizeGuards().apply_pass(sdfg, {}) is not None
+    assert len(all_guards(sdfg)) < before
+
+
+def test_normalize_merges_branch_maps() -> None:
+    """Rows 5 then 1: an if/else of same-range maps becomes one map and the trivial guard folds."""
+    sdfg = limiter.to_sdfg(simplify=True)
+    assert NormalizeGuards().apply_pass(sdfg, {}) is not None
+    assert not all_guards(sdfg)
+
+
+def test_normalize_keeps_lone_store() -> None:
+    """Row 5 refusal: a lone guarded store stays a branch for the masked lifts."""
+    sdfg = guarded_store.to_sdfg(simplify=True)
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
+    assert len(all_guards(sdfg)) == 1
+
+
+def test_normalize_keeps_unsafe_branch() -> None:
+    """Row 5 refusal: an unsafe branch pair stays a branch."""
+    sdfg = divisor_guarded.to_sdfg(simplify=True)
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
+    assert len(all_guards(sdfg)) == 1
+
+
+def test_equality_row_ignores_non_pattern() -> None:
+    """Row 6 refusal: a guard that binds no axis reports no rewrite and changes nothing."""
+    sdfg = stride_pick.to_sdfg(simplify=True)
+    assert NormalizeGuards().bind_equality_guarded_axes(sdfg) == 0
+    assert len(all_guards(sdfg)) == 1
+
+
 if __name__ == "__main__":
     test_guard_over_loop_found()
     test_loop_variant_guard_stays_inside()
@@ -304,3 +451,16 @@ if __name__ == "__main__":
     test_map_index_guard_stays_in_map()
     test_coexisting_guards_both_found()
     test_hoistable_and_index_guards_separated()
+    test_stores_only_arm_found()
+    test_branch_conditions_recorded()
+    test_unparseable_condition_is_opaque()
+    test_normalize_folds_constant_guard()
+    test_normalize_keeps_dynamic_guard()
+    test_normalize_hoists_map_invariant_guard()
+    test_normalize_sinks_guard_into_maps()
+    test_normalize_merges_equal_guards()
+    test_normalize_if_converts_chain()
+    test_normalize_merges_branch_maps()
+    test_normalize_keeps_lone_store()
+    test_normalize_keeps_unsafe_branch()
+    test_equality_row_ignores_non_pattern()

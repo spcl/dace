@@ -77,7 +77,7 @@ from dace.sdfg.state import (
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges
 from dace.subsets import Subset
-from dace.symbolic_facts import DataFactKind
+from dace.symbolic_facts import PremiseKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
@@ -1107,7 +1107,7 @@ def fold_pair_sums(sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         if not attached(host):
             continue
         facts = SymbolResolver().data_facts_at(host, fold.table)
-        if any(f.kind is DataFactKind.SYMMETRIC_LAST_TWO_AXES for f in facts):
+        if any(f.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES for f in facts):
             rewrite(fold, "declared")
         elif guards:
 

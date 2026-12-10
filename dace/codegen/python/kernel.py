@@ -21,7 +21,7 @@ import numpy as np
 from dace import SDFG, data, dtypes, subsets, symbolic
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.python import CUPY_STORAGES
-from dace.codegen.python.emit import Emitter, ScalarReads, c_modulo, expr, integer_code, used_names
+from dace.codegen.python.emit import Emitter, ScalarReads, c_modulo, expr, used_names
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.tileops import ops
@@ -56,39 +56,13 @@ from dace.transformation.passes.unique_names import (
 )
 
 #: The prelude functions SymPy prints, which a kernel calls under the dialect's own name.
-HELPERS = (
-    "int_floor",
-    "int_ceil",
-    "ipow",
-    "Min",
-    "Max",
-    "Abs",
-    "py_mod",
-    "c_mod",
-    "abort",
-    "sqrt",
-    "exp",
-    "log",
-    "sin",
-    "cos",
-    "tan",
-    "floor",
-    "ceil",
-)
+HELPERS = symbolic.TILE_HELPERS
 #: The integer helpers: floored and ceiled division, floored and truncating modulo.
-INTEGER_HELPERS = ("int_floor", "int_ceil", "py_mod", "c_mod")
+INTEGER_HELPERS = symbolic.TILE_INTEGER_HELPERS
 #: The other spellings of a helper: the C++ runtime's name of the floored division, which vectorizer bounds carry,
 #: the name DaCe prints for a ``//`` it parsed (a data-dependent index, xsbench's bisection midpoint), SymPy's and
 #: the frontends' names of the floored modulo, and Fortran's truncating MOD.
-HELPER_ALIASES = {
-    "py_floor": "int_floor",
-    "__int_floor": "int_floor",
-    "Mod": "py_mod",
-    "PyMod": "py_mod",
-    "FtnModulo": "py_mod",
-    "CMod": "c_mod",
-    "FtnMod": "c_mod",
-}
+HELPER_ALIASES = symbolic.TILE_HELPER_ALIASES
 HELPER_CALL = re.compile(rf"(?<![\w.])({'|'.join((*HELPERS, *HELPER_ALIASES))})\(")
 #: The prelude's ``inf`` and ``nan``, globals a DSL kernel cannot read: it spells them as float literals.
 FLOAT_CONSTANT = re.compile(r"(?<![\w.'\"])(inf|nan)(?![\w('\"])")
@@ -273,6 +247,17 @@ def scope_tile_ops(state: SDFGState, entry: nodes.MapEntry) -> Iterator[TileOp]:
 def tiles(begin, end, step) -> str:
     """The number of programs a map dim of this range launches."""
     return f"int_ceil({expr(end - begin + 1)}, {expr(step)})"
+
+
+def tile_expr(dialect: Dialect, value) -> str:
+    """A symbolic expression as tile-DSL Python, with helper names read from the dialect.
+
+    What :func:`~dace.codegen.python.emit.expr` prints bare (``Max``, ``int_floor``, ``py_mod``)
+    the kernel then maps to the dialect; this prints the dialect spelling directly, so that repair
+    is a no-op for SymPy-derived text. Host-side text (the launch grid from :func:`tiles`) keeps
+    the host prelude's bare names and still uses ``expr``.
+    """
+    return symbolic.symstr(value, dialect=dialect)
 
 
 def holds_tile_ops(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> bool:
@@ -466,12 +451,16 @@ class KernelEmitter(Emitter):
         fused = self.dialect.program_id(self.dialect.max_grid_axes - 1)
         for axis, (param, (begin, end, step)) in enumerate(zip(reversed(params), reversed(entry.map.range))):
             if axis < self.dialect.max_grid_axes - 1 or len(params) <= self.dialect.max_grid_axes:
-                self.line(f"{param} = {expr(begin)} + {self.dialect.program_id(axis)} * {expr(step)}")
+                self.line(
+                    f"{param} = {tile_expr(self.dialect, begin)} + {self.dialect.program_id(axis)} * {tile_expr(self.dialect, step)}"
+                )
             elif axis < len(params) - 1:
-                self.line(f"{param} = {expr(begin)} + ({fused} % {tiles(begin, end, step)}) * {expr(step)}")
+                self.line(
+                    f"{param} = {tile_expr(self.dialect, begin)} + ({fused} % {tiles(begin, end, step)}) * {tile_expr(self.dialect, step)}"
+                )
                 fused = f"({fused} // {tiles(begin, end, step)})"
             else:
-                self.line(f"{param} = {expr(begin)} + {fused} * {expr(step)}")
+                self.line(f"{param} = {tile_expr(self.dialect, begin)} + {fused} * {tile_expr(self.dialect, step)}")
         self.scope(sdfg, state, scope, order, entry)
         names, assigned = self.bindings()
         # The grid is the map range, which a dialect may compute in the kernel
@@ -546,8 +535,10 @@ class KernelEmitter(Emitter):
                 self.line(f"{param} = {int(value)}")
             with contextlib.ExitStack() as stack:
                 for param, (begin, end, step) in looped:
-                    stride = "" if step == 1 else f", {expr(step)}"
-                    bounds = self.code(sdfg, integer_code(f"range({expr(begin)}, {expr(end + 1)}{stride})"))
+                    stride = "" if step == 1 else f", {tile_expr(self.dialect, step)}"
+                    bounds = self.code(
+                        sdfg, f"range({tile_expr(self.dialect, begin)}, {tile_expr(self.dialect, end + 1)}{stride})"
+                    )
                     stack.enter_context(self.block(f"for {param} in {bounds}:"))
                 self.scope(sdfg, state, scope, order, entry)
         for param in indexing:
@@ -591,7 +582,9 @@ class KernelEmitter(Emitter):
         outside tile nodes."""
         if subset.num_elements() != 1:
             raise CodegenError("Python backend: outside tile nodes a tile kernel moves one global element at a time")
-        return element_at(desc, [self.index(expr(begin)) for begin, _, _ in subset.ndrange()])
+        return element_at(
+            desc, [self.index(tile_expr(self.dialect, begin)) for begin, _, _ in subset.ndrange()], self.dialect
+        )
 
     def index(self, text: str) -> str:
         """An index expression with its conditionals as dialect selects: an index is pure arithmetic, and a DSL ternary
@@ -697,16 +690,16 @@ class KernelEmitter(Emitter):
         dst_dims = [dim for dim, size in enumerate(dst_sizes) if size != 1]
         if len(src_dims) != len(dst_dims):
             raise CodegenError(f"Python backend: a tile kernel copies the slice of {src!r} into one of another rank")
-        src_at = [expr(dim[0]) for dim in src_subset.ndrange()]
-        dst_at = [expr(dim[0]) for dim in dst_subset.ndrange()]
+        src_at = [tile_expr(self.dialect, dim[0]) for dim in src_subset.ndrange()]
+        dst_at = [tile_expr(self.dialect, dim[0]) for dim in dst_subset.ndrange()]
         with contextlib.ExitStack() as stack:
             for k, (src_dim, dst_dim) in enumerate(zip(src_dims, dst_dims)):
                 lane = f"{dst}_copy{k}"
-                stack.enter_context(self.block(f"for {lane} in range({expr(src_sizes[src_dim])}):"))
-                src_at[src_dim] += f" + {lane} * {expr(src_subset.ndrange()[src_dim][2])}"
-                dst_at[dst_dim] += f" + {lane} * {expr(dst_subset.ndrange()[dst_dim][2])}"
-            value = self.dialect.load(src, element_at(src_desc, src_at), None, src_desc.dtype)
-            self.line(global_store(self.dialect, memlet)(dst, element_at(dst_desc, dst_at), value, None))
+                stack.enter_context(self.block(f"for {lane} in range({tile_expr(self.dialect, src_sizes[src_dim])}):"))
+                src_at[src_dim] += f" + {lane} * {tile_expr(self.dialect, src_subset.ndrange()[src_dim][2])}"
+                dst_at[dst_dim] += f" + {lane} * {tile_expr(self.dialect, dst_subset.ndrange()[dst_dim][2])}"
+            value = self.dialect.load(src, element_at(src_desc, src_at, self.dialect), None, src_desc.dtype)
+            self.line(global_store(self.dialect, memlet)(dst, element_at(dst_desc, dst_at, self.dialect), value, None))
 
     def view(self, sdfg, state, node) -> None:
         raise CodegenError(f"Python backend: a tile kernel cannot take the view {node.data!r}")
@@ -814,10 +807,13 @@ def register_element(name: str, desc: data.Data, indices: list, unrolled: dict[s
     return f"{name}_e{flat}"
 
 
-def element_at(desc: data.Data, indices: list[str]) -> Element:
+def element_at(desc: data.Data, indices: list[str], dialect: Dialect) -> Element:
     """The element at ``indices`` of ``desc``, with its index offset applied."""
-    shifted = [index if offset == 0 else f"{index} + {expr(offset)}" for index, offset in zip(indices, desc.offset)]
-    return Element(shifted, [expr(stride) for stride in desc.strides])
+    shifted = [
+        index if offset == 0 else f"{index} + {tile_expr(dialect, offset)}"
+        for index, offset in zip(indices, desc.offset)
+    ]
+    return Element(shifted, [tile_expr(dialect, stride) for stride in desc.strides])
 
 
 class KernelAccesses(ast.NodeTransformer):
@@ -855,13 +851,17 @@ class KernelAccesses(ast.NodeTransformer):
         index = node.slice
         indices = [ast.unparse(self.visit(i)) for i in (index.elts if isinstance(index, ast.Tuple) else [index])]
         if node.value.id not in self.windows:
-            return element_at(desc, indices)
+            return element_at(desc, indices, self.dialect)
         # The window's own indices run over its dims of more than one element, each from its begin by its step
         free = iter(indices)
         at = []
         for begin, end, step in self.windows[node.value.id][1].ndrange():
-            at.append(expr(begin) if end == begin else f"{expr(begin)} + ({next(free)}) * {expr(step)}")
-        return element_at(desc, at)
+            at.append(
+                tile_expr(self.dialect, begin)
+                if end == begin
+                else f"{tile_expr(self.dialect, begin)} + ({next(free)}) * {tile_expr(self.dialect, step)}"
+            )
+        return element_at(desc, at, self.dialect)
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
         self.generic_visit(node)
@@ -1067,8 +1067,9 @@ def scalar(text: str, dialect: Dialect) -> str:
         name = name.removeprefix("dace::")
         return f"{name}(" if name in dtypes.TYPECLASS_BY_NAME else "("
 
-    # Symbols are integers: a power of two is a shift
-    tree = ast.parse(integer_code(expr(symbolic.pystr_to_symbolic(CPP_CAST.sub(drop_unknown, text)))), mode="eval")
+    # Symbols are integers, so the printer spells a power of two as a shift; the cast pass then
+    # gives the dialect's spelling to what is left.
+    tree = ast.parse(tile_expr(dialect, symbolic.pystr_to_symbolic(CPP_CAST.sub(drop_unknown, text))), mode="eval")
     return ast.unparse(Casts().visit(tree))
 
 
@@ -1218,16 +1219,18 @@ class TileStatement:
         desc = self.sdfg.arrays[name]
         widths, lane, indices = self.lanes(), 0, []
         for (begin, end, step), offset in zip(subset.ndrange(), desc.offset):
-            index = expr(begin + offset)
+            index = tile_expr(self.dialect, begin + offset)
             if (end - begin + 1) != 1:
                 while widths[lane] == 1 and lane + 1 < len(widths):
                     lane += 1
-                index = f"{index} + {self.dialect.lane(widths, lane)}" + ("" if step == 1 else f" * {expr(step)}")
+                index = f"{index} + {self.dialect.lane(widths, lane)}" + (
+                    "" if step == 1 else f" * {tile_expr(self.dialect, step)}"
+                )
                 lane += 1
             indices.append(index)
         if len(widths) > 1 and indices:
             indices[-1] += "".join(f" + {self.dialect.lane(widths, d)}" for d in range(len(widths)) if widths[d] == 1)
-        return Element(indices, [expr(stride) for stride in desc.strides], tile=True)
+        return Element(indices, [tile_expr(self.dialect, stride) for stride in desc.strides], tile=True)
 
     def masked_copy(self) -> None:
         source, target = (
@@ -1271,7 +1274,7 @@ class TileStatement:
             tile_of.setdefault(dim, []).append(d)
         indices = []
         for dim, ((begin, _, _), offset) in enumerate(zip(subset.ndrange(), desc.offset)):
-            index = expr(begin + offset)
+            index = tile_expr(self.dialect, begin + offset)
             if dim in node.gather_dims:
                 index = f"{index} + {self.index_tile(dim)}"
             for d in [] if dim in node.gather_dims else tile_of.get(dim, []):
@@ -1281,9 +1284,9 @@ class TileStatement:
                     if not (factor.is_Integer and widths[d] % int(factor) == 0):
                         raise CodegenError(f"Python backend: {node.label!r} replicates by {factor}, no divisor")
                     lane = self.dialect.lane_quotient(lane, str(factor))
-                index = f"{index} + ({expr(node.dim_strides[d])}) * {lane}"
+                index = f"{index} + ({tile_expr(self.dialect, node.dim_strides[d])}) * {lane}"
             indices.append(index)
-        return Element(indices, [expr(stride) for stride in desc.strides], tile=True)
+        return Element(indices, [tile_expr(self.dialect, stride) for stride in desc.strides], tile=True)
 
     def broadcast_source(self, name: str, subset, dtype: dtypes.typeclass) -> str:
         """The one element ``subset`` of ``name`` names, in every lane."""

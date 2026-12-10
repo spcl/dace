@@ -563,7 +563,7 @@ def declared_monotone(loop: LoopRegion, proof: Proof) -> frozenset[str]:
     found = []
     for pointer in sorted({proof.pointer} | proof.secondary):
         for fact in array_facts.declared_facts(loop, pointer):
-            if fact.kind is not symbolic.DataFactKind.NONDECREASING or fact.lo is None or fact.hi is None:
+            if fact.kind is not symbolic.PremiseKind.NONDECREASING or fact.lo is None or fact.hi is None:
                 continue
             hi, n = symbolic.equalize_symbols_across(fact.hi, count)
             if symbolic.simplify(fact.lo) == 0 and symbolic.simplify(hi - n).is_nonnegative:

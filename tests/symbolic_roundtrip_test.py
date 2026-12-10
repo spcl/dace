@@ -103,10 +103,12 @@ def test_an_ite_unparses_without_recursing():
     assert pystr_to_symbolic(printed) == expr
 
 
-def test_explicit_function_name_preserved():
-    # An explicit ``bitwise_or(a, b)`` keeps its spelling in Python but still lowers to
-    # the operator in C++.
-    assert symstr(pystr_to_symbolic("bitwise_or(a, b)")) == "(bitwise_or(a, b))"
+def test_explicit_bitwise_function_prints_as_operator():
+    # An explicit ``bitwise_or(a, b)`` prints as the operator in Python too: the backend emits final
+    # text with no rewrite pass, so a call would name a function no scope defines. Re-parsing the
+    # operator gives the ``__`` variant, which subclasses the bare class. C++ keeps lowering to
+    # the operator.
+    assert symstr(pystr_to_symbolic("bitwise_or(a, b)")) == "(((a) | (b)))"
     assert symstr(pystr_to_symbolic("bitwise_or(a, b)"), cpp_mode=True) == "(((a) | (b)))"
 
 
@@ -482,13 +484,56 @@ def test_integer_power_in_a_denominator_stays_one_operand():
     assert eval(symstr(expr), {"x": 36.0, "N": 3.0}) == 4.0
 
 
+def test_power_of_two_shift_precedence():
+    # A bare ``1 << e`` miscompiled inside a larger expression: ``2**B + 1`` printed as
+    # ``1 << B + 1`` == ``1 << (B + 1)`` (17 -> 32 with B=4), ``(2**B) - 1`` as
+    # ``1 << B - 1`` (15 -> 8), ``2**B + 2**C`` as ``1 << B + 1 << C`` (24 -> 256).
+    # With an unproven exponent the printer falls back to ``(2) ** (B)``; where the
+    # exponent is provably nonnegative the shift carries its own parentheses.
+    for src, values, expected in [
+        ("2**B + 1", {"B": 4}, 17),
+        ("(2**B) - 1", {"B": 4}, 15),
+        ("2**B + 2**C", {"B": 4, "C": 3}, 24),
+    ]:
+        expr = pystr_to_symbolic(src)
+        printed = symstr(expr)
+        assert pystr_to_symbolic(printed) == expr
+        assert eval(printed, dict(values)) == expected
+        assert symstr(pystr_to_symbolic(printed)) == printed
+
+    # Provably nonnegative exponents keep the shift, parenthesized as one operand.
+    B = symbolic.symbol("B")
+    C = symbolic.symbol("C")
+    with symbolic.printing_facts(lambda: symbolic.contract_facts(B, C)):
+        for expr, values, expected in [
+            (2**B + 1, {"B": 4}, 17),
+            ((2**B) - 1, {"B": 4}, 15),
+            (2**B + 2**C, {"B": 4, "C": 3}, 24),
+        ]:
+            printed = symstr(expr)
+            assert "((1 << " in printed
+            assert eval(printed, dict(values)) == expected
+            # The reparsed shift evaluates the same (Pow lowers to left_shift).
+            assert eval(symstr(pystr_to_symbolic(printed)), dict(values)) == expected
+
+
+def test_power_of_two_negative_exponent_falls_back_to_pow():
+    # ``2**-B`` is a float (1/16 with B=4): ``1 << -B`` traps with ValueError.
+    expr = pystr_to_symbolic("2**-B")
+    printed = symstr(expr)
+    assert "<<" not in printed
+    assert "**" in printed
+    assert pystr_to_symbolic(printed) == expr
+    assert eval(printed, {"B": 4}) == 2**-4
+
+
 if __name__ == "__main__":
     test_operator_roundtrip_renders_operator()
     test_ternary_roundtrip()
     test_floordiv_roundtrip()
     test_cpp_lowering()
     test_operator_uses_internal_variant()
-    test_explicit_function_name_preserved()
+    test_explicit_bitwise_function_prints_as_operator()
     test_subscript_roundtrip()
     test_subscript_free_symbols_excludes_container()
     test_arrays_helper()
@@ -518,3 +563,5 @@ if __name__ == "__main__":
     test_symbolic_roundtrip_preserves_integerness()
     test_max_roundtrip_is_lossless()
     test_integer_power_in_a_denominator_stays_one_operand()
+    test_power_of_two_shift_precedence()
+    test_power_of_two_negative_exponent_falls_back_to_pow()

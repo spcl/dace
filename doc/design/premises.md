@@ -21,14 +21,14 @@ answer only inside its arm.
 There are two families.
 
 * Symbol premises. A sign predicate, a scale, or a relation between symbols. Kinds: `Predicate` (5), `Scale` (2), `RelationKind` (6) in `dace/symbolic_facts.py:17-57`.
-* Data premises. A property of the contents of one container. Kinds: `DataFactKind` (16 members) in `dace/symbolic_facts.py:60-112`. A data premise is stored as a `DataFact` tuple (`dace/symbolic_facts.py:115-126`) with fields `kind`, `lo`, `hi`, `sentinel`, `segments`, `width`, `partners`, `grid`.
+* Data premises. A property of the contents of one container. Kinds: `PremiseKind` (16 members) in `dace/symbolic_facts.py:60-112`. A data premise is stored as a `Premise` tuple (`dace/symbolic_facts.py:115-126`) with fields `kind`, `lo`, `hi`, `sentinel`, `segments`, `width`, `partners`, `grid`.
 
-In this ticket code identifiers stay as they are (`DataFact`, `DataFactKind`, `ArrayFact`, `facts=`, `data_facts_at`); only the prose name for the concept is "premise".
+In this ticket code identifiers stay as they are (`Premise`, `PremiseKind`, `ArrayFact`, `facts=`, `data_facts_at`); only the prose name for the concept is "premise".
 
 Where premises are stored:
 
 * Symbol premises live in the `SymbolRepo` of the SDFG: `params.predicates`, `params.relations`, `small`, `runtime_assumptions` (`dace/sdfg/symbol_repo.py:255-272`).
-* DECLARED data premises live in `SymbolRepo.data`, a map from container name to an ordered set of `DataFact` (`dace/sdfg/symbol_repo.py:272-290`). They hold on entry to the SDFG only. `SymbolResolver.data_facts_at` returns them at a block while no earlier block writes the container, and it translates them into nested SDFGs (`dace/sdfg/state.py:3961-4000`).
+* DECLARED data premises live in `SymbolRepo.data`, a map from container name to an ordered set of `Premise` (`dace/sdfg/symbol_repo.py:272-290`). They hold on entry to the SDFG only. `SymbolResolver.data_facts_at` returns them at a block while no earlier block writes the container, and it translates them into nested SDFGs (`dace/sdfg/state.py:3961-4000`).
 * INFERRED data premises for containers the program writes are not stored. `array_facts.facts_at` computes them on demand as `ArrayFact` (`dace/transformation/passes/analysis/array_facts.py:1187-1221`) and appends the declared ones with `declared_facts` (`:1224`).
 * CHECKED premises are recorded nowhere today: `specialize_loop_under_condition` builds `if check: fast else: original`, but the fast arm does not know what the check established, so a nested pass cannot use it and may test it again.
 
@@ -36,11 +36,11 @@ How to declare a premise:
 
 ```python
 # Data premise, on an SDFG (dace/sdfg/sdfg.py:1427). Raises if the premise cannot hold for the container.
-sdfg.add_data_assumption("idx", symbolic.DataFact(symbolic.DataFactKind.NONNEGATIVE))
+sdfg.add_data_assumption("idx", symbolic.Premise(symbolic.PremiseKind.NONNEGATIVE))
 sdfg.add_data_assumption("perm", symbolic.permutation(0, N - 1))
 
 # Data premise, on a program (dace/frontend/python/interface.py:41, parser.py:218)
-@dace.program(facts={"perm": [permutation(0, M - 1), DataFact(DataFactKind.NONNEGATIVE)]})
+@dace.program(facts={"perm": [permutation(0, M - 1), Premise(PremiseKind.NONNEGATIVE)]})
 
 # Premise by name, on a program (dace/premises/spec.py:226, interface.py:42)
 @dace.program(premises={"col": [{"segment_injective": {"segments": "row_ptr"}}], "relations": ["N % 64 == 0"]})
@@ -53,7 +53,7 @@ sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, K, N))
 
 `@dace.program(facts=...)` calls `register_data_facts` (`dace/frontend/python/parser.py:218-234`), which calls `add_data_assumption` per premise. The special key `"level_schedule"` expands to two `LEVEL_SCHEDULE` premises (`parser.py:227-231`). `add_array(..., assumptions=...)` also declares premises (`dace/sdfg/sdfg.py:2690-2691`).
 
-A second front door is the premise registry (`dace/premises/`). A premise kind has a name, a prompt sentence, a host-side check `holds`, an optional `shape` for generating inputs, and an optional `assume` that records `DataFact`s on the SDFG (`dace/premises/spec.py:98-114`). The parser runs `premise_spec.assume` after `register_data_facts` (`parser.py:1146-1147`). The built-in kinds are in `dace/premises/builtin.py:25-37`. Section 4 lists their mapping to `DataFactKind` members.
+A second front door is the premise registry (`dace/premises/`). A premise kind has a name, a prompt sentence, a host-side check `holds`, an optional `shape` for generating inputs, and an optional `assume` that records `Premise`s on the SDFG (`dace/premises/spec.py:98-114`). The parser runs `premise_spec.assume` after `register_data_facts` (`parser.py:1146-1147`). The built-in kinds are in `dace/premises/builtin.py:25-37`. Section 4 lists their mapping to `PremiseKind` members.
 
 Validation. `check_data_fact` rejects a premise that cannot hold for the container, for example a rank-2 container for a kind that needs rank 1 (`dace/sdfg/sdfg.py:1448-1505`). `SymbolRepo.validate` repeats the shape rules (`dace/sdfg/symbol_repo.py:467-510`).
 
@@ -100,6 +100,7 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 * Meaning. Every entry is `>= 0` (`symbolic_facts.py:68-69`). Example: `[0, 3, 7]`. Any rank.
 * Declared by. Premise `nonnegative` (`builtin.py:112-124`, symbol or array). Bench: `NONNEGATIVE` (`hpcagent_bench/array_facts.py:101-103`, the `else` branch).
 * Derived by. `nonnegative_containers`, for transients and symbols whose every store is provably nonnegative, added in `facts_at` (`array_facts.py:928-1002`, `:1210-1212`).
+* Producer: `InferSignFacts` (values the program computes: clips at zero, squares).
 * Consumed by.
   * `fact_axioms` (`array_facts.py:1609`), `element_range` (`smt_dependence.py:878`).
   * `SignPremises.declared` folds `abs`, `max(c, x)`, `min(c, x)` and sign tests in tasklets (`sign_premises.py:167-180`).
@@ -112,6 +113,7 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 * Meaning. Every entry is `> 0` (`symbolic_facts.py:102-103`).
 * Declared by. Premise `positive` (`builtin.py:102-111`). Nothing in the bench or in `dace/` declares it for an array.
 * Derived by. Nothing.
+* Producer: none inferred; `InferSignFacts` records `NONNEGATIVE` for values the program computes, never `POSITIVE`.
 * Consumed by. `element_range` (`smt_dependence.py:880`, bound `>= 1`) and `SignPremises.declared` (`sign_premises.py:175-178`, also a `BOUNDED` with `lo > 0`). `fact_axioms` has no `POSITIVE` branch, so the dependence solver ignores it (`array_facts.py:1609-1627`).
 * Run-time check. None.
 * Declared today. Never declared.
@@ -308,7 +310,7 @@ Ten fact kinds have no premise name: `COLOR_INJECTIVE`, `LEVEL_SCHEDULE`, `ROW_I
    * Run-time assumptions live twice. `SymbolRepo.runtime_assumptions` is serialized and checked at call time. `tracked_assumptions` (`record_assumption`, attribute `_tracked_assumptions`) feeds the abort guard state (`tracked_assumptions.py:9-30`, `assume_symbols_nonnegative.py:164-203`).
    * Two ways to state sign facts on arrays and symbols: `facts=` and `premises=`. `nondecreasing_last_axis` declares nothing for rank above 1 (`builtin.py:129-134`).
    * `SignPremises`, `element_range` and `nonnegative_containers` each reimplement "which arrays are nonnegative" (`sign_premises.py:167`, `smt_dependence.py:876-897`, `array_facts.py:928`).
-   * `ArrayFact` (`array_facts.py:68`) repeats `DataFact` without `partners` and `grid`, so `HERMITIAN` cannot pass through it.
+   * `ArrayFact` (`array_facts.py:68`) repeats `Premise` without `partners` and `grid`, so `HERMITIAN` cannot pass through it.
    * Shape rules for a fact repeat in `sdfg.check_data_fact` (`sdfg.py:1448-1505`) and `SymbolRepo.validate` (`symbol_repo.py:487-510`) with different "elementwise" tuples. The first excludes `SYMMETRIC_ADJACENCY` and the second includes it.
    * `array_facts` module docstring lists 8 kinds (`array_facts.py:5-14`), the enum has 16.
 7. Bench interface mismatch. `dace_facts` returns `result["csr"] = [(indptr, indices), ...]` (`hpcagent_bench/array_facts.py:112-113`). `register_data_facts` treats every key but `"level_schedule"` as a container name (`parser.py:227-234`), and its docstring says CSR is stated with premises. Unless the pinned DaCe handles `"csr"`, this raises `KeyError` for container `csr`. The bench never uses `premises=`. The fix is to emit `NONDECREASING` on `indptr` and `SEGMENT_INJECTIVE` on `indices` through `facts=` or `premises=`.

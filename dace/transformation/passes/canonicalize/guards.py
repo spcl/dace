@@ -1,12 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Shared guard analysis for the conditionals family.
+"""Shared guard analysis and the joint guard rewrite for the conditionals family.
 
 Normal form: (1) A guard sits at the outermost scope where its condition is invariant (hoisted out of maps and
 loops, or pushed into them when it is not invariant there). (2) Guards with equal or opposite conditions are merged.
 (3) A guard whose arms only store values becomes a select (masked write) inside one map. (4) A guard with a constant
 condition is gone.
 
-This module only computes facts, it never rewrites. Later tickets add the single rewrite over these facts.
+``guard_facts`` only computes facts, it never rewrites. ``NormalizeGuards`` runs the six design rows over those
+facts to a fixpoint; the member passes keep their call sites until the S-tickets switch them over.
 """
 
 import enum
@@ -20,6 +21,18 @@ from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation import transformation
+from dace.transformation.interstate.condition_fusion import ConditionFusion
+from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
+from dace.transformation.interstate.move_map_invariant_if_up import MoveMapInvariantIfUp
+from dace.transformation.passes.canonicalize.distribute_if_into_maps import DistributeIfIntoMaps
+from dace.transformation.passes.canonicalize.equality_guarded_axis import EqualityGuardedAxisToIndex
+from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
+from dace.transformation.passes.canonicalize.select_branch_maps import SelectBranchMaps
+from dace.transformation.passes.canonicalize.select_same_element_stores import SelectSameElementStores
+from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
+from dace.transformation.passes.pattern_matching import PatternApplyOnceEverywhere, PatternMatchAndApplyRepeated
 
 
 class ArmKind(enum.Enum):
@@ -37,9 +50,14 @@ class GuardFact:
 
     block: ConditionalBlock
     condition: sympy.Basic
+    conditions: tuple[sympy.Basic | None, ...]
     reads: tuple[str, ...]
-    invariant_up_to: ControlFlowRegion | nodes.MapEntry
+    invariant_up_to: ControlFlowRegion | nodes.MapEntry | None
     arms: tuple[ArmKind, ...]
+
+
+#: Opaque placeholder for a guard condition the house parser rejects: never constant, never equal to another guard.
+UNKNOWN_CONDITION: sympy.Basic = sympy.Symbol("__unknown_guard_condition")
 
 
 def first_condition(block: ConditionalBlock) -> CodeBlock | None:
@@ -53,6 +71,21 @@ def first_condition(block: ConditionalBlock) -> CodeBlock | None:
 def symbolic_condition(text: str) -> sympy.Basic:
     """The SymPy form of guard ``text`` with the house parser, never sympify."""
     return symbolic.pystr_to_symbolic(text)
+
+
+def branch_conditions(block: ConditionalBlock) -> tuple[sympy.Basic | None, ...]:
+    """The parsed condition of every branch of ``block`` in order, ``None`` for an ``else`` branch."""
+    parsed: list[sympy.Basic | None] = []
+    for cond, branch in block.branches:
+        if cond is None:
+            parsed.append(None)
+            continue
+        try:
+            parsed.append(symbolic_condition(cond.as_string))
+        except Exception:
+            # Unparseable text stays opaque: never constant, never equal to another guard.
+            parsed.append(UNKNOWN_CONDITION)
+    return tuple(parsed)
 
 
 def condition_reads(owner: SDFG, cond: CodeBlock) -> tuple[str, ...]:
@@ -85,7 +118,7 @@ def enclosing_entries(state: SDFGState, node: nodes.Node) -> list[nodes.MapEntry
     return entries
 
 
-def invariant_scope(block: ConditionalBlock, reads: OrderedSet[str]) -> ControlFlowRegion | nodes.MapEntry:
+def invariant_scope(block: ConditionalBlock, reads: OrderedSet[str]) -> ControlFlowRegion | nodes.MapEntry | None:
     """Outermost scope where all of ``reads`` are unchanged.
 
     A loop that binds a read and a map whose parameter a read names both define that name, so the guard must stay
@@ -281,7 +314,8 @@ def guard_facts(sdfg: SDFG) -> list[GuardFact]:
             try:
                 condition = symbolic_condition(cond.as_string)
             except Exception:
-                condition = sympy.true
+                # A condition the parser rejects is opaque, never trivially true: folding needs reads == ().
+                condition = UNKNOWN_CONDITION
             reads_tuple = condition_reads(owner, cond)
             reads_set: OrderedSet[str] = OrderedSet()
             for name in reads_tuple:
@@ -292,9 +326,118 @@ def guard_facts(sdfg: SDFG) -> list[GuardFact]:
                 GuardFact(
                     block=block,
                     condition=condition,
+                    conditions=branch_conditions(block),
                     reads=reads_tuple,
                     invariant_up_to=scope,
                     arms=tuple(arms_list),
                 )
             )
     return found
+
+
+def count_rewrites(result: int | dict[str, Any] | None) -> int:
+    """How many rewrites a member result reports: a count, a per-kind dict, or a per-pattern match dict."""
+    if result is None:
+        return 0
+    if isinstance(result, int):
+        return result
+    total = 0
+    for value in result.values():
+        total += value if isinstance(value, int) else len(value)
+    return total
+
+
+@transformation.explicit_cf_compatible
+class NormalizeGuards(ppl.Pass):
+    """The six conditionals-family rows applied to a fixpoint, in design order.
+
+    Rows: (1) fold constant conditions, (2) hoist each guard to its invariance level, (3) sink a guard whose arms
+    are only maps into those maps, (4) merge equal or opposite neighbours and fold a guard nested alone, (5)
+    if-convert arms that only store, (6) bind a map axis a guard compares to a loaded value. Each row screens on
+    the facts and delegates to its member passes, which keep their refusals; members keep their call sites until
+    the S-tickets switch them over.
+    """
+
+    CATEGORY: str = "Canonicalization"
+
+    def modifies(self) -> ppl.Modifies:
+        return (
+            ppl.Modifies.CFG
+            | ppl.Modifies.States
+            | ppl.Modifies.Scopes
+            | ppl.Modifies.Nodes
+            | ppl.Modifies.Edges
+            | ppl.Modifies.Memlets
+            | ppl.Modifies.Descriptors
+        )
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return bool(modified & (ppl.Modifies.CFG | ppl.Modifies.States | ppl.Modifies.Scopes))
+
+    def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
+        return []
+
+    def fold_constant_guards(self, sdfg: SDFG) -> int:
+        """Row 1: fold guards that read nothing, proved constant by LiftTrivialIf. Unknown conditions stay opaque."""
+        if not any(len(fact.reads) == 0 for fact in guard_facts(sdfg)):
+            return 0
+        return count_rewrites(LiftTrivialIf().apply_pass(sdfg, {}))
+
+    def hoist_guards(self, sdfg: SDFG) -> int:
+        """Row 2: hoist each guard out of the maps it is invariant over, one level per fixpoint round."""
+        if not any(isinstance(fact.invariant_up_to, SDFG) for fact in guard_facts(sdfg)):
+            return 0
+        return count_rewrites(MoveMapInvariantIfUp().apply_pass(sdfg, {}))
+
+    def sink_guards_to_maps(self, sdfg: SDFG) -> int:
+        """Row 3: sink a guard whose arms hold only maps into those maps, nested-guard case included."""
+        if not any(all(kind is ArmKind.MAPS_ONLY for kind in fact.arms) for fact in guard_facts(sdfg)):
+            return 0
+        moved = count_rewrites(PatternApplyOnceEverywhere([MoveIfIntoMap()]).apply_pass(sdfg, {}))
+        return moved + count_rewrites(DistributeIfIntoMaps().apply_pass(sdfg, {}))
+
+    def merge_guards(self, sdfg: SDFG) -> int:
+        """Row 4: merge equal or opposite neighbours and fold a guard nested alone, over per-branch conditions."""
+        if not guard_facts(sdfg):
+            return 0
+        fusion = ConditionFusion()
+        fusion.matching_only = True
+        merged = count_rewrites(MergeGuards().apply_pass(sdfg, {}))
+        return merged + count_rewrites(PatternMatchAndApplyRepeated([fusion]).apply_pass(sdfg, {}))
+
+    def if_convert(self, sdfg: SDFG) -> int:
+        """Row 5: if-convert arms that only store, element or map granularity, never mixed control flow."""
+        if not any(
+            all(kind in (ArmKind.STORES_ONLY, ArmKind.ONE_ELEMENT, ArmKind.MAPS_ONLY) for kind in fact.arms)
+            for fact in guard_facts(sdfg)
+        ):
+            return 0
+        converted = count_rewrites(SelectSameElementStores().apply_pass(sdfg, {}))
+        return converted + count_rewrites(SelectBranchMaps().apply_pass(sdfg, {}))
+
+    def bind_equality_guarded_axes(self, sdfg: SDFG) -> int:
+        """Row 6: bind a map axis to the value a guard over it compares against, a lookup for a scan."""
+        if not any(isinstance(fact.invariant_up_to, nodes.MapEntry) for fact in guard_facts(sdfg)):
+            return 0
+        return count_rewrites(EqualityGuardedAxisToIndex().apply_pass(sdfg, {}))
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """Run the six rows in order until a whole round changes nothing.
+
+        :param sdfg: The SDFG to normalize in place.
+        :param pipeline_results: Results of prior passes in the pipeline (unused).
+        :returns: How many guards were rewritten, or ``None`` when nothing changed.
+        """
+        total = 0
+        while True:
+            progress = 0
+            progress += self.fold_constant_guards(sdfg)
+            progress += self.hoist_guards(sdfg)
+            progress += self.sink_guards_to_maps(sdfg)
+            progress += self.merge_guards(sdfg)
+            progress += self.if_convert(sdfg)
+            progress += self.bind_equality_guarded_axes(sdfg)
+            total += progress
+            if progress == 0:
+                break
+        return total or None

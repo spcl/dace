@@ -94,6 +94,11 @@ def is_transient_array(sdfg: SDFG, name: str) -> bool:
     return type(desc) is data.Array and desc.transient
 
 
+def max_peel_distance() -> int:
+    """The largest kill distance the carried-store peel acts on (DeadCarriedStoreElimination's property)."""
+    return int(DeadCarriedStoreElimination().max_peel)
+
+
 def whole_of(desc: data.Array) -> subsets.Range:
     """The full range of ``desc``: a write nothing narrows keeps all of it."""
     return subsets.Range.from_array(desc)
@@ -451,7 +456,7 @@ def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
                     continue
                 match = find_killed_store(loop, body, 1)
                 # Transients only: the peel case kills stores into program arguments, which never appear here.
-                if match is None or not 1 <= match[1].distance <= 4:
+                if match is None or not 1 <= match[1].distance <= max_peel_distance():
                     continue
                 peeled[id(match[1].dead_edge)] = True
 
@@ -594,7 +599,7 @@ def peeled_edges(sd: SDFG) -> dict[int, bool]:
         if body is None:
             continue
         match = find_killed_store(loop, body, 1)
-        if match is not None and 1 <= match[1].distance <= 4:
+        if match is not None and 1 <= match[1].distance <= max_peel_distance():
             found[id(match[1].dead_edge)] = True
     return found
 
@@ -701,7 +706,7 @@ def peel_and_drop(sd: SDFG, state: SDFGState, edge: Any) -> bool:
         if body is None or state not in body:
             continue
         match = find_killed_store(loop, body, 1)
-        if match is None or match[1].dead_edge is not edge or not 1 <= match[1].distance <= 4:
+        if match is None or match[1].dead_edge is not edge or not 1 <= match[1].distance <= max_peel_distance():
             continue
         try:
             LoopPeeling().apply_to(
@@ -757,8 +762,8 @@ class EliminateDeadStores(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Rewrite every dead, shrinkable or guardable transient write, then drop the dataflow only they fed.
 
-        :returns: how many writes changed plus what DeadDataflowElimination drops, or ``None`` if none did
-        (then ``sdfg`` is left as it was).
+        :returns: how many writes changed plus how many descriptors DeadDataflowElimination drops, or ``None``
+        if none did (then ``sdfg`` is left as it was).
         """
         count = 0
         while True:
@@ -769,7 +774,9 @@ class EliminateDeadStores(ppl.Pass):
             count += made
         # A Pipeline: DeadDataflowElimination's reachability dependency resolves only there.
         result = ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
-        count += (result or {}).get("DeadDataflowElimination") or 0
+        dropped = (result or {}).get("DeadDataflowElimination") or 0
+        # DeadDataflowElimination reports a per-state dict of dropped descriptors: count them, never add the dict.
+        count += sum(len(names) for names in dropped.values()) if isinstance(dropped, dict) else dropped
         return count or None
 
     def apply_one(self, sdfg: SDFG, rows: list[Liveness]) -> int:

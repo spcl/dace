@@ -79,9 +79,9 @@ class SolverFacts:
         self.symbols = symbols
         self.excluded = set(varying) | {loop.loop_variable}
         self.written: set[str] | None = None
-        self.known: dict[str, list[symbolic.DataFact]] = {}
+        self.known: dict[str, list[symbolic.Premise]] = {}
         #: :func:`array_facts.bounded_facts` of the loop's SDFG, derived on first use and held as ``known`` is.
-        self.bounded: dict[str, symbolic.DataFact] | None = None
+        self.bounded: dict[str, symbolic.Premise] | None = None
         self.bindings: dict[str, Any] | None = None
         #: The array facts the current query was offered, and those a proof relied on, each with its container.
         self.offered: list[array_facts.Fact] = []

@@ -8,10 +8,15 @@ import sympy
 
 import dace
 from dace import symbolic
-from dace.sdfg.state import LoopRegion
+from dace.libraries.standard.nodes.find_first import FindFirst
+from dace.libraries.standard.nodes.reduce import Reduce
+from dace.properties import CodeBlock
+from dace.sdfg import nodes
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     ACC_PREV,
+    LiftReductions,
     Row,
     carried_values,
     classify,
@@ -31,6 +36,26 @@ NC = dace.symbol("NC")
 def loops_of(sdfg: dace.SDFG) -> list[LoopRegion]:
     """Every loop of ``sdfg``, outer before inner."""
     return [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+
+
+def num_reduces(sdfg: dace.SDFG) -> int:
+    """How many ``Reduce`` library nodes ``sdfg`` holds."""
+    return sum(1 for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Reduce))
+
+
+def num_find_firsts(sdfg: dace.SDFG) -> int:
+    """How many ``FindFirst`` library nodes ``sdfg`` holds."""
+    return sum(1 for node, _ in sdfg.all_nodes_recursive() if isinstance(node, FindFirst))
+
+
+def num_conditionals(sdfg: dace.SDFG) -> int:
+    """How many ``ConditionalBlock`` guards ``sdfg`` holds."""
+    return sum(1 for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, ConditionalBlock))
+
+
+def num_wcr(sdfg: dace.SDFG) -> int:
+    """How many WCR memlets ``sdfg`` holds."""
+    return sum(1 for e, _ in sdfg.all_edges_recursive() if getattr(getattr(e, "data", None), "wcr", None) is not None)
 
 
 def by_container(loop: LoopRegion) -> dict[str, object]:
@@ -300,6 +325,17 @@ def test_classify_opaque_guard_is_masked():
     assert classify(opaque) is Row.MASKED_REDUCE
 
 
+def test_lift_opaque_guard_refuses_instead_of_crashing():
+    """An unparseable guard is opaque: the masked row reaches a member that refuses it, never a parser that raises."""
+    sdfg = guarded_sum.to_sdfg(simplify=True)
+    block = next(b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, ConditionalBlock))
+    condition, branch = block.branches[0]
+    assert condition is not None
+    block.branches[0] = (CodeBlock("a @ b"), branch)
+    LiftReductions().apply_pass(sdfg, {})
+    sdfg.validate()
+
+
 def test_classify_array_reduce():
     """CarriedAccumulationToWCR and LiftLoopCarriedReduction: an in-place slice update is an array reduction."""
     sdfg = boxes.to_sdfg(simplify=True)
@@ -370,6 +406,195 @@ def test_classify_unguarded_store_is_none():
     assert classify(plain) is None
 
 
+@dace.program
+def max_from_one(a: dace.float64[N], result: dace.float64[1]):
+    x = a[0]
+    for i in range(1, N):
+        if a[i] > x:
+            x = a[i]
+    result[0] = x
+
+
+@dace.program
+def guarded_slice(offsets: dace.int64[NB], vals: dace.float64[NB, P, Q], out: dace.float64[NT]):
+    for b in range(NB):
+        o = offsets[b]
+        if b > 0:
+            row = np.sum(vals[b, :, :], axis=1)
+            out[o : o + P] = out[o : o + P] + row
+
+
+def test_lift_plain_reduce():
+    """REDUCE: ``s = s + a[i]`` becomes one ``Reduce``, the loop and seed go, values match."""
+    sdfg = scalar_sum.to_sdfg(simplify=True)
+    assert LiftReductions().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    assert num_reduces(sdfg) == 1
+    assert loops_of(sdfg) == []
+
+    n = 16
+    rng = np.random.default_rng(12)
+    a = rng.standard_normal(n)
+    out = np.zeros(1)
+    sdfg(a=a, out=out, N=n)
+    assert np.isclose(out[0], a.sum())
+
+
+def test_lift_masked_reduce():
+    """MASKED_REDUCE: ``if a[i] > 0: s = s + a[i]`` loses its guard for a masked tasklet, values match."""
+    sdfg = guarded_sum.to_sdfg(simplify=True)
+    assert LiftReductions().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    assert num_conditionals(sdfg) == 0
+    bodies = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.Tasklet)]
+    assert any("if " in b and "else" in b for b in bodies), "expected a masked (ternary) tasklet"
+
+    n = 16
+    rng = np.random.default_rng(13)
+    a = rng.standard_normal(n)
+    out = np.zeros(1)
+    sdfg(a=a, out=out, N=n)
+    assert np.isclose(out[0], float(a[a > 0].sum()))
+
+
+def test_lift_masked_coefficient():
+    """MASKED_REDUCE: a guard on the coefficient becomes a masked read, the accumulation stays, values match."""
+    sdfg = masked_accumulation.to_sdfg(simplify=True)
+    assert LiftReductions().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    assert num_conditionals(sdfg) == 0
+    assert len(loops_of(sdfg)) == 1
+
+    k = 8
+    rng = np.random.default_rng(14)
+    c = rng.standard_normal(k)
+    x = rng.standard_normal(k)
+    y = np.zeros(1)
+    sdfg(y=y, c=c, x=x, K=k)
+    assert np.isclose(y[0], -float(np.sum(c[c > 0] * x[c > 0])))
+
+
+def test_lift_chained_fuses():
+    """REDUCE with two updates: the chained re-association fuses them, values match (S4/S9 finish the lift)."""
+    sdfg = chained.to_sdfg(simplify=True)
+    assert LiftReductions().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+
+    n = 12
+    rng = np.random.default_rng(15)
+    c, d = rng.random(n), rng.random(n)
+    s, a, b = np.zeros(1), np.zeros(n), np.zeros(n)
+    sdfg(s=s, a=a, b=b, c=c, d=d, N=n)
+    assert np.isclose(s[0], float(3 * c.sum() + 2 * d.sum()))
+
+
+def test_lift_array_reduce():
+    """ARRAY_REDUCE: the mapped in-place update becomes a WCR write at concrete extents, values match."""
+    sdfg = rowsum.to_sdfg(simplify=True)
+    sdfg.replace("K", "5")
+    sdfg.replace("N", "7")
+    assert LiftReductions().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    assert num_wcr(sdfg) >= 1
+
+    rng = np.random.default_rng(16)
+    b = rng.standard_normal((5, 7))
+    out = np.full(7, -123.0)
+    sdfg(b=b.copy(), out=out)
+    assert np.allclose(out, b.sum(axis=0))
+
+
+def test_lift_array_refuses_symbolic():
+    """ARRAY_REDUCE keeps its cost refusal: at symbolic extents nothing becomes WCR and the loop stays."""
+    sdfg = rowsum.to_sdfg(simplify=True)
+    LiftReductions().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert num_wcr(sdfg) == 0
+    assert len(loops_of(sdfg)) == 1
+
+
+def test_lift_arg_reduce():
+    """ARG_REDUCE: ``if a[i] > x: x = a[i]`` becomes one ``Reduce``, values match."""
+    sdfg = max_from_one.to_sdfg(simplify=True)
+    assert LiftReductions().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    assert num_reduces(sdfg) == 1
+    assert loops_of(sdfg) == []
+
+    n = 16
+    rng = np.random.default_rng(17)
+    a = rng.standard_normal(n)
+    result = np.zeros(1)
+    sdfg(a=a, result=result, N=n)
+    assert np.isclose(result[0], a.max())
+
+
+def test_lift_logical():
+    """LOGICAL: the guarded ``True`` store becomes a logical WCR, values match."""
+    sdfg = any_per_row.to_sdfg(simplify=True)
+    assert LiftReductions().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    assert any(
+        getattr(edge.data, "wcr", None) == "lambda a, b: a or b"
+        for edge, _ in sdfg.all_edges_recursive()
+        if edge.data is not None
+    ), "expected the or-WCR of the True store"
+
+    kl, nc = 4, 6
+    rng = np.random.default_rng(18)
+    g = rng.random((kl, nc)) > 0.5
+    flag = np.zeros(kl, dtype=np.bool_)
+    sdfg(g=g, flag=flag, KL=kl, NC=nc)
+    assert np.array_equal(flag, g.any(axis=1))
+
+
+def test_lift_find_first():
+    """FIND_FIRST: the early-exit record becomes one ``FindFirst``, values match with and without a hit."""
+    sdfg = capture.to_sdfg(simplify=True)
+    assert LiftReductions().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    assert num_find_firsts(sdfg) == 1
+
+    n = 9
+    a = np.full(n, 0.1)
+    a[5] = 0.95
+    out_index = np.zeros(1, dtype=np.int64)
+    out_value = np.zeros(1)
+    sdfg(a=a, out_index=out_index, out_value=out_value, N=n)
+    assert out_index[0] == 5
+    assert np.isclose(out_value[0], 0.95)
+
+    a = np.full(n, 0.1)
+    out_index = np.zeros(1, dtype=np.int64)
+    out_value = np.zeros(1)
+    sdfg(a=a, out_index=out_index, out_value=out_value, N=n)
+    assert out_index[0] == -1
+    assert np.isclose(out_value[0], -1.0)
+
+
+def test_lift_guarded_slice_is_array():
+    """A guarded fold into a slice is an array reduction (the mask row is for scalars); S5/S6 lift it."""
+    sdfg = guarded_slice.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify(by_container(loop)["out"]) is Row.ARRAY_REDUCE
+    LiftReductions().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert num_wcr(sdfg) == 0
+    assert len(loops_of(sdfg)) == 1
+
+
+def test_lift_ignores_scans_and_copies():
+    """A scan and an elementwise copy plan no row and gain no Reduce, WCR or FindFirst."""
+    for prog in (running_prefix, plain_copy):
+        sdfg = prog.to_sdfg(simplify=True)
+        LiftReductions().apply_pass(sdfg, {})
+        sdfg.validate()
+        assert LiftReductions().reduction_plan(sdfg, {}) == []
+        assert num_reduces(sdfg) == 0
+        assert num_find_firsts(sdfg) == 0
+        assert num_wcr(sdfg) == 0
+
+
 if __name__ == "__main__":
     test_scalar_sum_is_carried_without_guard()
     test_copy_chain_resolves_to_the_accumulator()
@@ -395,3 +620,14 @@ if __name__ == "__main__":
     test_classify_find_first()
     test_classify_scan_is_none()
     test_classify_unguarded_store_is_none()
+    test_lift_plain_reduce()
+    test_lift_masked_reduce()
+    test_lift_masked_coefficient()
+    test_lift_chained_fuses()
+    test_lift_array_reduce()
+    test_lift_array_refuses_symbolic()
+    test_lift_arg_reduce()
+    test_lift_logical()
+    test_lift_find_first()
+    test_lift_guarded_slice_is_array()
+    test_lift_ignores_scans_and_copies()

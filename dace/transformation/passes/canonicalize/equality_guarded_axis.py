@@ -34,7 +34,7 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState, SymbolResolver, is_written
-from dace.symbolic_facts import DataFactKind
+from dace.symbolic_facts import PremiseKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import move_blocks
 
@@ -99,7 +99,7 @@ def scalar_load(inner: SDFG, name: str, param: str) -> tuple[str, subsets.Subset
 def bounded_within(inner: SDFG, array: str, low: Any, high: Any) -> bool:
     """Whether a fact on ``array`` puts every entry in ``[low, high]``."""
     for fact in SymbolResolver().data_facts_at(inner.start_block, array):
-        if fact.kind not in (DataFactKind.BOUNDED, DataFactKind.INJECTIVE) or fact.sentinel is not None:
+        if fact.kind not in (PremiseKind.BOUNDED, PremiseKind.INJECTIVE) or fact.sentinel is not None:
             continue
         if fact.lo is None or fact.hi is None:
             continue

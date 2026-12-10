@@ -5,7 +5,7 @@ import re
 
 import numpy
 import sympy
-from sympy import Function, pycode
+from sympy import Function
 
 import dace
 import dace.sdfg.construction_utils as cutil
@@ -1118,7 +1118,7 @@ class BranchElimination(transformation.MultiStateTransformation):
                     code = sympy.nsimplify(rhs_expr)
                     # Use rational until the very end and then call evalf to get rational to flaot to avoid accumulating errors
                     code = sympy.nsimplify(code.subs(sympy.Symbol(ie.dst_conn), sympy.sympify(rhs_str))).evalf()
-                    new_code_str = lhs + " = " + str(pycode(code, allow_unknown_functions=True))
+                    new_code_str = lhs + " = " + dace.symbolic.symstr(code, cpp_mode=False)
                     node.code = CodeBlock(new_code_str)
 
                     state.remove_edge(ie)

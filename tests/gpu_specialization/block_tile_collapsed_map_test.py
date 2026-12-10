@@ -27,7 +27,7 @@ def ragged_heads(offsets: dace.int64[NB + 1], x: dace.float64[T, H], out: dace.f
 
 def canonical_ragged_heads() -> dace.SDFG:
     zero, last = symbolic.pystr_to_symbolic("0"), symbolic.pystr_to_symbolic("NB")
-    ragged_heads.facts = {"offsets": [symbolic.DataFact(symbolic.DataFactKind.NONDECREASING, zero, last)]}
+    ragged_heads.facts = {"offsets": [symbolic.Premise(symbolic.PremiseKind.NONDECREASING, zero, last)]}
     sdfg = ragged_heads.to_sdfg(simplify=True)
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)

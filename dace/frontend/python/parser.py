@@ -212,7 +212,7 @@ def infer_symbols_from_datadescriptor(
 
 #: ``@dace.program(facts=...)``: a container name to the facts assumed of it, or ``"level_schedule"`` to the
 #: ``(row_ptr, col_idx, order, level_ptr)`` names of one valid level schedule or a list of them.
-FactsSpec = Mapping[str, symbolic.DataFact | Sequence[symbolic.DataFact] | Sequence[str] | Sequence[Sequence[str]]]
+FactsSpec = Mapping[str, symbolic.Premise | Sequence[symbolic.Premise] | Sequence[str] | Sequence[Sequence[str]]]
 
 
 def register_data_facts(sdfg: SDFG, facts: FactsSpec) -> None:
@@ -225,12 +225,12 @@ def register_data_facts(sdfg: SDFG, facts: FactsSpec) -> None:
     """
     for name, value in facts.items():
         if name == "level_schedule" and name not in sdfg.arrays:
-            kind = symbolic.DataFactKind.LEVEL_SCHEDULE
+            kind = symbolic.PremiseKind.LEVEL_SCHEDULE
             for row_ptr, col_idx, order, level_ptr in [value] if isinstance(value[0], str) else value:
-                sdfg.add_data_assumption(order, symbolic.DataFact(kind, segments=level_ptr))
-                sdfg.add_data_assumption(col_idx, symbolic.DataFact(kind, segments=row_ptr))
+                sdfg.add_data_assumption(order, symbolic.Premise(kind, segments=level_ptr))
+                sdfg.add_data_assumption(col_idx, symbolic.Premise(kind, segments=row_ptr))
             continue
-        for fact in [value] if isinstance(value, symbolic.DataFact) else value:
+        for fact in [value] if isinstance(value, symbolic.Premise) else value:
             sdfg.add_data_assumption(name, fact)
 
 

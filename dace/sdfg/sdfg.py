@@ -1424,9 +1424,9 @@ class SDFG(ControlFlowRegion):
         """
         self._symbol_repo.add_relation(relation)
 
-    def add_data_assumption(self, name: str, fact: symbolic.DataFact) -> None:
+    def add_data_assumption(self, name: str, fact: symbolic.Premise) -> None:
         """Assumes ``fact`` of the contents of the non-transient container ``name`` when the program is called (see
-        :class:`~dace.symbolic_facts.DataFactKind`); adding a known fact again does nothing.
+        :class:`~dace.symbolic_facts.PremiseKind`); adding a known fact again does nothing.
 
         :raise KeyError: If the container does not exist.
         :raise InconsistentAssumptionsError: If the fact cannot hold for the container (see :meth:`check_data_fact`).
@@ -1434,7 +1434,7 @@ class SDFG(ControlFlowRegion):
         self.check_data_fact(name, fact)
         self._symbol_repo.add_data_fact(name, fact)
 
-    def set_data_assumptions(self, name: str, facts: Iterable[symbolic.DataFact]) -> None:
+    def set_data_assumptions(self, name: str, facts: Iterable[symbolic.Premise]) -> None:
         """Replaces the facts assumed of container ``name`` when the program is called.
 
         :raise KeyError: If the container does not exist.
@@ -1445,7 +1445,7 @@ class SDFG(ControlFlowRegion):
             self.check_data_fact(name, fact)
         self._symbol_repo.set_data_facts(name, facts)
 
-    def check_data_fact(self, name: str, fact: symbolic.DataFact) -> None:
+    def check_data_fact(self, name: str, fact: symbolic.Premise) -> None:
         """Raises if ``fact`` cannot hold for container ``name``: a kind other than ``NONNEGATIVE``, ``BOUNDED``,
         ``POSITIVE``, ``ROW_INJECTIVE``, ``COLUMN_INJECTIVE``, ``HERMITIAN`` or ``ZERO_TAIL`` on a container that is not
         one-dimensional (``SYMMETRIC_ADJACENCY``: not at least two-dimensional, or a block table of another shape), a
@@ -1462,37 +1462,37 @@ class SDFG(ControlFlowRegion):
             raise KeyError(f'Container "{name}" does not exist')
         problems = []
         elementwise = (
-            symbolic.DataFactKind.NONNEGATIVE,
-            symbolic.DataFactKind.BOUNDED,
-            symbolic.DataFactKind.POSITIVE,
-            symbolic.DataFactKind.ROW_INJECTIVE,
-            symbolic.DataFactKind.COLUMN_INJECTIVE,
-            symbolic.DataFactKind.HERMITIAN,
-            symbolic.DataFactKind.ZERO_TAIL,
+            symbolic.PremiseKind.NONNEGATIVE,
+            symbolic.PremiseKind.BOUNDED,
+            symbolic.PremiseKind.POSITIVE,
+            symbolic.PremiseKind.ROW_INJECTIVE,
+            symbolic.PremiseKind.COLUMN_INJECTIVE,
+            symbolic.PremiseKind.HERMITIAN,
+            symbolic.PremiseKind.ZERO_TAIL,
         )
-        if fact.kind is symbolic.DataFactKind.SYMMETRIC_ADJACENCY:
+        if fact.kind is symbolic.PremiseKind.SYMMETRIC_ADJACENCY:
             blocks = self._arrays.get(fact.segments) if fact.segments is not None else desc
             if len(desc.shape) < 2 or (blocks is not None and list(blocks.shape) != list(desc.shape)):
                 problems.append(
                     f"a neighbour table needs shape (degree, *entities) shared by its blocks, not {desc.shape}"
                 )
-        elif fact.kind is symbolic.DataFactKind.SYMMETRIC_LAST_TWO_AXES:
+        elif fact.kind is symbolic.PremiseKind.SYMMETRIC_LAST_TWO_AXES:
             if len(desc.shape) < 2 or symbolic.holds(
                 symbolic.Relation(symbolic.RelationKind.NE, desc.shape[-2], desc.shape[-1]), self.facts()
             ):
                 problems.append(f"{fact.kind.name} needs two equal last axes, not shape {desc.shape}")
         elif fact.kind not in elementwise and len(desc.shape) != 1:
             problems.append(f"{fact.kind.name} needs a one-dimensional container, not shape {desc.shape}")
-        if fact.kind is symbolic.DataFactKind.COLUMN_INJECTIVE and len(desc.shape) != 2:
+        if fact.kind is symbolic.PremiseKind.COLUMN_INJECTIVE and len(desc.shape) != 2:
             problems.append(f"COLUMN_INJECTIVE needs a two-dimensional container, not shape {desc.shape}")
         problems += [f'"{other}" is not a container' for other in fact.containers() if other not in self._arrays]
-        coloring = self._arrays.get(fact.segments) if fact.kind is symbolic.DataFactKind.COLOR_INJECTIVE else desc
+        coloring = self._arrays.get(fact.segments) if fact.kind is symbolic.PremiseKind.COLOR_INJECTIVE else desc
         if coloring is None or (coloring is not desc and list(coloring.shape) != list(desc.shape)):
             problems.append(f"a coloring needs a color container of shape {desc.shape}")
-        if fact.kind is symbolic.DataFactKind.HERMITIAN and (fact.partners is None or not fact.grid):
+        if fact.kind is symbolic.PremiseKind.HERMITIAN and (fact.partners is None or not fact.grid):
             problems.append("HERMITIAN needs its partner index arrays and the grid shape")
         if (
-            fact.kind is symbolic.DataFactKind.INJECTIVE
+            fact.kind is symbolic.PremiseKind.INJECTIVE
             and fact.sentinel is None
             and fact.lo is not None
             and len(desc.shape) == 1
@@ -1504,7 +1504,7 @@ class SDFG(ControlFlowRegion):
         if problems:
             raise symbolic.InconsistentAssumptionsError(name, [fact.text(name), *problems])
 
-    def data_assumptions(self, name: str) -> tuple[symbolic.DataFact, ...]:
+    def data_assumptions(self, name: str) -> tuple[symbolic.Premise, ...]:
         """The facts assumed of the contents of container ``name`` when the program is called."""
         return self._symbol_repo.data_facts(name)
 
@@ -2651,7 +2651,7 @@ class SDFG(ControlFlowRegion):
         find_new_name=False,
         alignment=0,
         may_alias=False,
-        assumptions: Iterable[symbolic.DataFact] = (),
+        assumptions: Iterable[symbolic.Premise] = (),
     ) -> tuple[str, dt.Array]:
         """Adds an array to the SDFG data descriptor store; ``assumptions`` are facts assumed of its contents when the
         program is called (:meth:`add_data_assumption`)."""

@@ -3,13 +3,15 @@
 
 The kernel body is walked as the Python backend walks a tile kernel (:class:`~dace.codegen.python.kernel.
 KernelEmitter`), which writes Python; :class:`CppKernelEmitter` turns each statement into C++ as it is written. The
-dialect spells the Tile C++ API in Python a parser accepts and :func:`cpp` maps back: ``ct.sum[0](x)`` is
-``ct::sum<0>(x)``, ``ct.tile[float, ct.shape[16, 16]]`` is ``ct::tile<float, ct::shape<16, 16>>``. Tiles are
+dialect spells the Tile C++ API in Python a parser accepts and the emitter's transformer
+qualifies structurally: ``ct.sum[0](x)`` is ``ct::sum<0>(x)``, ``ct.tile[float, ct.shape[16, 16]]`` is
+``ct::tile<float, ct::shape<16, 16>>``. Tiles are
 immutable values, as in Triton, and a pointer plus an offset tile is the tile of pointers ``ct::load`` reads.
 """
 
 import ast
 import contextlib
+import copy
 import re
 from collections.abc import Iterator
 
@@ -19,11 +21,10 @@ from dace.codegen import cppunparse
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.python.kernel import Dialect, Element, KernelEmitter
 from dace.config import Config
+from dace.symbolic import TileCppPrinter
 
-#: A name the dialect spells with template arguments in brackets, ``ct.sum[0]``.
-TEMPLATED = re.compile(r"\b(?:(?:ct|dace_tile)(?:\.\w+)+|static_cast)\[")
-#: A dotted name in the ``ct`` namespace, ``ct.memory_order.relaxed``.
-NAMESPACED = re.compile(r"\b(?:ct|std|dace_tile)(?:\.\w+)+")
+#: A name the dialect spells with template arguments in brackets, ``ct::sum[0]``.
+TEMPLATED = re.compile(r"\b(?:(?:ct|dace_tile)::\w+|static_cast)\[")
 #: The lane of a one-element access, which Tile C++ moves as a one-lane tile.
 ONE_LANE = "ct.iota[ct.tile[std.int64_t, ct.shape[1]]]()"
 #: Written ahead of the tile kernels of a translation unit, once: the header, a cast that takes a scalar (a C++
@@ -72,8 +73,18 @@ __tile__ inline auto int_ceil(A a, B b) {
 }  // namespace dace_tile
 #endif
 """
-#: The integer helpers ``cppunparse`` and SymPy name, which tile code calls from the prelude.
-SCALAR_HELPERS = re.compile(r"(?<![\w:.])(py_floor|py_mod|c_mod|int_ceil)\(")
+#: The bare helper calls the retired ``cpp()`` regexes qualified, by the canonical helper they name.
+#: ``cppunparse`` lowers ``int_floor`` calls and ``//`` itself, so those spell the prelude too.
+LEGACY_HELPER_CALLS = {
+    "py_floor": "int_floor",
+    "py_mod": "py_mod",
+    "c_mod": "c_mod",
+    "int_ceil": "int_ceil",
+    "int_floor": "int_floor",
+    "Mod": "py_mod",
+    "PyMod": "py_mod",
+    "CMod": "c_mod",
+}
 #: The C++ element type of each DaCe type, spelled so a Python parser takes it (``std.int64_t``).
 CPP_TYPES = {
     dtypes.float32: "float",
@@ -101,7 +112,12 @@ def matching(text: str, start: int) -> int:
 
 
 def cpp(text: str) -> str:
-    """C++ from the Python spelling of the Tile C++ API: template brackets and namespaces, after ``cppunparse``."""
+    """C++ from the qualified Tile C++ API: template brackets, after ``cppunparse``.
+
+    The names reaching here are already qualified (``ct::load``, ``dace_tile::py_mod``): the
+    emitter's transformer spells them structurally on the parsed tree, so only the
+    template-bracket mapping still fires, for the type names (``ct::tile[...]``).
+    """
     found = TEMPLATED.search(text)
     while found is not None:
         close = matching(text, found.end() - 1)
@@ -110,8 +126,7 @@ def cpp(text: str) -> str:
             inner = inner[len("std::make_tuple(") : -1]
         text = f"{text[: found.end() - 1]}<{inner}>{text[close + 1 :]}"
         found = TEMPLATED.search(text)
-    text = SCALAR_HELPERS.sub(r"dace_tile::\1(", text)
-    return NAMESPACED.sub(lambda m: m.group(0).replace(".", "::"), text)
+    return text
 
 
 def cpp_type(dtype: dtypes.typeclass) -> str:
@@ -119,6 +134,80 @@ def cpp_type(dtype: dtypes.typeclass) -> str:
     if dtype not in CPP_TYPES:
         raise CodegenError(f"Python backend: CUDA Tile C++ takes no {dtype} elements")
     return CPP_TYPES[dtype]
+
+
+class TileScopeQualifier(ast.NodeTransformer):
+    """Qualify tile API and helper names in a kernel-body AST before ``cppunparse`` renders it.
+
+    The walker spells the Tile C++ API dotted (``ct.load``) and the integer helpers bare
+    (``py_mod``), which C++ reads as ``::``. The retired ``cpp()`` regexes mapped those names on
+    the rendered text; this maps them structurally on the parsed tree -- dotted API roots take
+    ``::``, bare legacy helper calls take the ``dace_tile::`` prelude, ``%`` takes ``c_mod`` and
+    ``//`` takes ``py_floor`` -- so the text ``cpp()`` sees is already qualified and only its
+    template-bracket mapping still fires. Everything else (operators, comparisons, calls such as
+    ``sin`` or ``decltype``) is left for ``cppunparse``, exactly as before.
+    """
+
+    def __init__(self, dialect: Dialect) -> None:
+        self.dialect = dialect
+
+    def qualified(self, canonical: str) -> str:
+        """The CUDA Tile C++ spelling of the helper ``canonical``, read from the dialect."""
+        return TileCppPrinter.qualify(self.dialect[LEGACY_HELPER_CALLS.get(canonical, canonical)])
+
+    def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
+        self.generic_visit(node)
+        if not isinstance(node.ctx, ast.Load):
+            return node
+        value = node.value
+        if isinstance(value, ast.Name) and any(
+            value.id == root or value.id.startswith(root + "::") for root in TileCppPrinter.scope_roots
+        ):
+            return ast.copy_location(ast.Name(id="%s::%s" % (value.id, node.attr), ctx=node.ctx), node)
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in LEGACY_HELPER_CALLS:
+            node.func = ast.copy_location(ast.Name(id=self.qualified(LEGACY_HELPER_CALLS[func.id]), ctx=func.ctx), func)
+        return node
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.op, ast.Mod):
+            # C has no ``%`` on floating point; tasklet code calls ``c_mod`` unconditionally here.
+            return ast.copy_location(
+                ast.Call(
+                    func=ast.Name(id=self.qualified("c_mod"), ctx=ast.Load()),
+                    args=[node.left, node.right],
+                    keywords=[],
+                ),
+                node,
+            )
+        if isinstance(node.op, ast.FloorDiv):
+            left, right = node.left, node.right
+            if (
+                isinstance(left, ast.Constant)
+                and isinstance(left.value, int)
+                and not isinstance(left.value, bool)
+                and left.value >= 0
+                and isinstance(right, ast.Constant)
+                and isinstance(right.value, int)
+                and not isinstance(right.value, bool)
+                and right.value > 0
+            ):
+                # A nonnegative literal over a positive one: C's ``/`` agrees, as ``cppunparse`` prints.
+                return ast.copy_location(ast.BinOp(left=left, op=ast.Div(), right=right), node)
+            return ast.copy_location(
+                ast.Call(
+                    func=ast.Name(id=self.qualified("int_floor"), ctx=ast.Load()),
+                    args=[left, right],
+                    keywords=[],
+                ),
+                node,
+            )
+        return node
 
 
 class CppKernelEmitter(KernelEmitter):
@@ -162,8 +251,12 @@ class CppKernelEmitter(KernelEmitter):
         else:
             raise CodegenError(f"Python backend: no CUDA Tile C++ form for {ast.unparse(node)!r}")
 
+    def qualify(self, node: ast.AST) -> ast.AST:
+        """``node`` with the tile API and helper names spelled as CUDA Tile C++ takes them."""
+        return TileScopeQualifier(self.dialect).visit(copy.deepcopy(node))
+
     def expression(self, node: ast.expr) -> str:
-        return cpp(cppunparse.pyexpr2cpp(ast.unparse(node)))
+        return cpp(cppunparse.py2cpp(self.qualify(node), expr_semicolon=False))
 
     @contextlib.contextmanager
     def block(self, header: str) -> Iterator[None]:
@@ -203,15 +296,17 @@ class CppKernelEmitter(KernelEmitter):
         raise CodegenError(f"Python backend: no CUDA Tile C++ form for the block {header!r}")
 
     def statements(self, body: str) -> None:
-        # A tasklet body is compound Python: cppunparse translates it whole, declaring its new locals
-        self.python.append(ast.parse(body))
+        # A tasklet body is compound Python: cppunparse translates it whole, declaring its new locals.
+        # The recorded tree stays Python (it says what the kernel binds); the translated one is qualified.
+        tree = ast.parse(body)
+        self.python.append(tree)
         known = dict.fromkeys(set().union(*self.declared))
-        for text in cppunparse.py2cpp(body, defined_symbols=known).splitlines():
+        for text in cppunparse.py2cpp(self.qualify(tree), defined_symbols=known).splitlines():
             self.raw(cpp(text))
 
 
 class CudaTileCpp(Dialect):
-    """The Tile C++ API, spelled in Python for :func:`cpp`."""
+    """The Tile C++ API, spelled in Python a parser accepts; the emitter qualifies it structurally."""
 
     module = "ct"
     functions = {

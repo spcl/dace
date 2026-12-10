@@ -323,8 +323,8 @@ def np_result_type(nptypes):
 
 
 #: The namespace :func:`sym_type` evaluates a representative value in. ``astutils.unparse`` renders
-#: sympy's singletons through the math module -- ``zoo`` comes out as ``math.nan`` -- and the eval
-#: below used to be given no globals at all, so those names resolved against whatever this module
+#: sympy's infinities as ``inf``/``nan``; the eval below used to be given no globals at all, so names from
+#: sympy's own Python printer (``zoo`` came out as ``math.nan``) resolved against whatever this module
 #: happened to import. ``h = 1.0 / (N - 1)`` refused with "name 'math' is not defined" for exactly
 #: that reason, in a frontend that has no business needing the caller to import math.
 SYM_TYPE_NAMESPACE = {"math": math, "np": np, "numpy": np, "nan": math.nan, "inf": math.inf}
@@ -346,7 +346,10 @@ def representative_value(expr: sp.Basic, symbols: Mapping[str, dtypes.typeclass]
     for offset in points:
         substitutions = [(s, representative_num(symbols[s.name]) + offset) for s in expr.free_symbols]
         try:
-            value = eval(astutils.unparse(expr.subs(substitutions)), dict(SYM_TYPE_NAMESPACE))
+            # A zero denominator folds the point to ``zoo``, which no Python scope defines: treat it as the
+            # NaN the point evaluates to, so a non-finite value moves on to the next point as before.
+            substituted = expr.subs(substitutions).xreplace({sp.zoo: sp.nan})
+            value = eval(astutils.unparse(substituted), dict(SYM_TYPE_NAMESPACE))
         except ZeroDivisionError:
             if offset != points[-1]:
                 continue

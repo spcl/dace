@@ -873,11 +873,11 @@ def table_term(values: tuple[int, ...]) -> Any:
 def element_range(fact: Any, sym_cache: dict[str, Any]) -> tuple[Any, Any] | None:
     """``(low, high)`` z3 bounds (``None`` for an open end) every element of the array of ``fact`` lies in, else None
     for a fact that is not a range."""
-    if fact.kind is symbolic.DataFactKind.NONNEGATIVE:
+    if fact.kind is symbolic.PremiseKind.NONNEGATIVE:
         return required(z3).IntVal(0), None
-    if fact.kind is symbolic.DataFactKind.POSITIVE:
+    if fact.kind is symbolic.PremiseKind.POSITIVE:
         return required(z3).IntVal(1), None
-    if fact.kind is not symbolic.DataFactKind.BOUNDED:
+    if fact.kind is not symbolic.PremiseKind.BOUNDED:
         return None
     bounds = [
         None if b is None else _sympy_to_z3(symbolic.pystr_to_symbolic(str(b)), sym_cache, {})
@@ -913,7 +913,7 @@ def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dic
                     for c in (bounds[0] is None or bounds[0] <= element, bounds[1] is None or element <= bounds[1])
                     if c is not True
                 ]
-        elif fact.kind is symbolic.DataFactKind.INJECTIVE:
+        elif fact.kind is symbolic.PremiseKind.INJECTIVE:
             low, high = declared_bound(fact.lo, sym_cache), declared_bound(fact.hi, sym_cache)
             for x in xs:
                 element = z.Select(array, x)
@@ -925,7 +925,7 @@ def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dic
                 left, right = z.Select(array, a), z.Select(array, b)
                 spared = [] if fact.sentinel is None else [left == fact.sentinel]
                 terms.append(z.Or(a == b, left != right, *spared))
-        elif fact.kind is symbolic.DataFactKind.NONDECREASING:
+        elif fact.kind is symbolic.PremiseKind.NONDECREASING:
             low, high = declared_bound(fact.lo, sym_cache), declared_bound(fact.hi, sym_cache)
             if low is None or high is None:
                 continue

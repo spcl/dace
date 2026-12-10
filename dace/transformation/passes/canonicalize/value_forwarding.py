@@ -20,6 +20,7 @@ from dace.ordered import OrderedSet
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     ConditionalBlock,
@@ -34,6 +35,8 @@ from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.dataflow.redundant_array import same_extent as shared_same_extent
+from dace.transformation.passes.array_elimination import ArrayElimination
 
 
 @dataclass(frozen=True)
@@ -222,8 +225,6 @@ def fills(state: SDFGState, subset: subsets.Range, desc: data.Data) -> bool:
 
 def same_extent(first: Any, second: Any) -> bool:
     """Whether two subsets or shapes cover the same extent (shared with redundant-array elimination)."""
-    from dace.transformation.dataflow.redundant_array import same_extent as shared_same_extent
-
     return shared_same_extent(first, second)
 
 
@@ -835,8 +836,6 @@ def read_by_tasklets(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool
 
 def reads_in_place(sdfg: SDFG, state: SDFGState, consumer: nodes.Node, storage: dtypes.StorageType) -> bool:
     """Whether ``consumer`` runs where a container of ``storage`` is addressable (no host-device transfer)."""
-    from dace.sdfg.scope import is_devicelevel_gpu
-
     on_device = is_devicelevel_gpu(sdfg, state, consumer) or (
         isinstance(consumer, nodes.EntryNode) and consumer.schedule in dtypes.GPU_SCHEDULES
     )
@@ -1810,7 +1809,5 @@ class ForwardValues(ppl.Pass):
                     still = any(node.data == name for inner in owner.states() for node in inner.data_nodes())
                     if not still:
                         owner.remove_data(name, validate=False)
-        from dace.transformation.passes.array_elimination import ArrayElimination
-
         ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)]).apply_pass(sdfg, {})
         return forwarded or None

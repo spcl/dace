@@ -3518,7 +3518,7 @@ class SymbolResolver:
         self._interned: dict[tuple, symbolic.Facts] = {}
         #: Per loop, what ``derive_facts`` reads of it: the loop, the names it binds and its range, if that holds.
         self._loop_scopes: dict[LoopRegion, tuple[Any, dict[str, Any], list[tuple[str, Any, Any, Any]]]] = {}
-        self._data_facts: dict[tuple[ControlFlowBlock, str], tuple[symbolic.DataFact, ...]] = {}
+        self._data_facts: dict[tuple[ControlFlowBlock, str], tuple[symbolic.Premise, ...]] = {}
         #: Per SDFG, the scope resolved last and the symbols every node directly inside it sees.
         self._per_scope: dict[SDFG, tuple[SDFGState, nd.EntryNode, dict[str, dtypes.typeclass]]] = {}
         self._sdfg_facts: dict[
@@ -3964,28 +3964,50 @@ class SymbolResolver:
         ]
         return relations, {f"outer:{name}" for name in outer.integers}, small, unreadable
 
-    def data_facts_at(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.DataFact, ...]:
+    def data_facts_at(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.Premise, ...]:
         """The facts assumed of container ``name`` on entry to ``block``: those declared on entry to its SDFG, while
-        no block that runs before ``block`` writes ``name``, and, for a connector a nested SDFG reads whole from a
-        caller's container, that container's facts at the nesting state, in the nested SDFG's names."""
+        no block that runs before ``block`` writes ``name`` (an ``INFERRED`` sign premise holds at every point, so it
+        survives the write), and, for a connector a nested SDFG reads from a caller's container, that container's
+        facts at the nesting state, in the nested SDFG's names (a per-entry premise through any read, any other
+        premise only through a whole one)."""
         key = (block, name)
         found = self._data_facts.get(key)
         if found is None:
             found = self._data_facts[key] = self.derive_data_facts(block, name)
         return found
 
-    def derive_data_facts(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.DataFact, ...]:
-        """:meth:`data_facts_at`, uncached."""
+    def derive_data_facts(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.Premise, ...]:
+        """:meth:`data_facts_at`, uncached. A premise the program itself establishes (``INFERRED``) holds at every
+        point its proof covers, so a write does not kill it; a declared one holds on entry only. A per-entry premise
+        (a sign or bound) translates through any nested SDFG read of its container; any other premise only through a
+        whole one."""
+        from dace.transformation.passes.analysis.infer_premises import ELEMENTWISE_KINDS, SIGN_KINDS
+
         sdfg = block.sdfg
+        inferred = tuple(
+            fact
+            for fact in sdfg.data_assumptions(name)
+            if fact.source is symbolic.PremiseSource.INFERRED and fact.kind in SIGN_KINDS
+        )
         if not reaches_entry_unwritten(block, name):
-            return ()
-        found = list(sdfg.data_assumptions(name))
+            found = list(inferred)
+        else:
+            found = list(sdfg.data_assumptions(name))
         node, state = sdfg.parent_nsdfg_node, sdfg.parent
         if node is None or not isinstance(state, SDFGState):
             return tuple(found)
         outer = whole_binding(state, node, name)
+        elementwise = False
         if outer is None:
-            return tuple(found)
+            outer = partial_binding(state, node, name)
+            if outer is None:
+                return tuple(found)
+            elementwise = True
+        # A declared premise holds the entry value: another write in the same state may already have replaced it. A
+        # premise the program itself establishes holds for every store, so it translates regardless.
+        written = elementwise and any(
+            dn.data == outer and any(e.src is not node for e in state.in_edges(dn)) for dn in state.data_nodes()
+        )
         inverse = {}
         for inner, value in node.symbol_mapping.items():
             expr = numeric_expression(value)
@@ -3995,6 +4017,11 @@ class SymbolResolver:
             # Partner containers are named in the caller's SDFG; the HERMITIAN premise is read there only
             if not fact.names() <= inverse.keys() or fact.partners is not None:
                 continue
+            if elementwise:
+                if fact.kind not in ELEMENTWISE_KINDS or fact.segments is not None:
+                    continue
+                if written and fact.source is not symbolic.PremiseSource.INFERRED:
+                    continue
             segments = None
             if fact.segments is not None:
                 segments = next(
@@ -4128,6 +4155,19 @@ def whole_binding(state: SDFGState, node: nd.NestedSDFG, conn: str) -> str | Non
     if desc is None or edges[0].data.subset != Range.from_array(desc):
         return None
     if any(dn.data == outer and any(e.src is not node for e in state.in_edges(dn)) for dn in state.data_nodes()):
+        return None
+    return outer
+
+
+def partial_binding(state: SDFGState, node: nd.NestedSDFG, conn: str) -> str | None:
+    """The caller's container ``node`` reads through ``conn`` (not necessarily whole). Only per-entry premises
+    translate through it (:meth:`SymbolResolver.derive_data_facts`), which decide there whether a same-state write
+    allows it."""
+    edges = [e for e in state.in_edges(node) if e.dst_conn == conn]
+    if len(edges) != 1 or edges[0].data.data is None:
+        return None
+    outer = edges[0].data.data
+    if outer not in state.sdfg.arrays:
         return None
     return outer
 

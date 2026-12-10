@@ -413,13 +413,13 @@ def replace_code(
         except Exception as e:
             try:
                 new_rhs_sym_expr = dace.symbolic.SymExpr(code_str).subs(repldict)
-                cleaned_expr = sympy.pycode(new_rhs_sym_expr, allow_unknown_functions=True).strip()
+                cleaned_expr = dace.symbolic.symstr(new_rhs_sym_expr, cpp_mode=False).strip()
                 return f"{cleaned_expr}"
             except Exception as e:
                 return code_str
         try:
             new_rhs_sym_expr = dace.symbolic.SymExpr(rhs).subs(repldict)
-            cleaned_expr = sympy.pycode(new_rhs_sym_expr, allow_unknown_functions=True).strip()
+            cleaned_expr = dace.symbolic.symstr(new_rhs_sym_expr, cpp_mode=False).strip()
             return f"{lhs.strip()} = {cleaned_expr}"
         except Exception as e:
             return _str_replace(lhs, rhs)

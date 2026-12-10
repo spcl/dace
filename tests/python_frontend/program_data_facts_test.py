@@ -8,7 +8,7 @@ import pytest
 
 import dace
 from dace.sdfg.state import LoopRegion
-from dace.symbolic import DataFact, DataFactKind, permutation
+from dace.symbolic import Premise, PremiseKind, permutation
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 M = dace.symbol("M")
@@ -25,7 +25,7 @@ def loop_variables(sdfg: dace.SDFG) -> set[str]:
     }
 
 
-@dace.program(facts={"perm": [permutation(0, M - 1), DataFact(DataFactKind.NONNEGATIVE)]})
+@dace.program(facts={"perm": [permutation(0, M - 1), Premise(PremiseKind.NONNEGATIVE)]})
 def scatter_through_permutation(perm: dace.int64[M], val: dace.float64[M], out: dace.float64[M]):
     for r in range(M):
         out[perm[r]] = val[r] * 2.0
@@ -40,14 +40,14 @@ def scatter_rows(
             dense[i, indices[k]] = vals[k]
 
 
-@dace.program(facts={"missing": DataFact(DataFactKind.NONNEGATIVE)})
+@dace.program(facts={"missing": Premise(PremiseKind.NONNEGATIVE)})
 def names_no_argument(A: dace.float64[M]):
     A[:] = 1.0
 
 
 def test_declared_facts_are_data_assumptions_that_serialize_and_map_the_scatter():
     sdfg = scatter_through_permutation.to_sdfg(simplify=True)
-    assert sdfg.data_assumptions("perm") == (permutation(0, M - 1), DataFact(DataFactKind.NONNEGATIVE))
+    assert sdfg.data_assumptions("perm") == (permutation(0, M - 1), Premise(PremiseKind.NONNEGATIVE))
     assert dace.SDFG.from_json(sdfg.to_json()).data_assumptions("perm") == sdfg.data_assumptions("perm")
     ParallelizeLoops().apply_pass(sdfg, {})
     assert "r" not in loop_variables(sdfg)
@@ -62,8 +62,8 @@ def test_declared_facts_are_data_assumptions_that_serialize_and_map_the_scatter(
 def test_csr_premises_declare_nondecreasing_row_pointers_and_unique_columns_per_row():
     sdfg = scatter_rows.to_sdfg(simplify=True)
     ((ptr_fact,), (col_fact,)) = sdfg.data_assumptions("indptr"), sdfg.data_assumptions("indices")
-    assert ptr_fact.kind is DataFactKind.NONDECREASING and (str(ptr_fact.lo), str(ptr_fact.hi)) == ("0", "M")
-    assert col_fact == DataFact(DataFactKind.SEGMENT_INJECTIVE, segments="indptr")
+    assert ptr_fact.kind is PremiseKind.NONDECREASING and (str(ptr_fact.lo), str(ptr_fact.hi)) == ("0", "M")
+    assert col_fact == Premise(PremiseKind.SEGMENT_INJECTIVE, segments="indptr")
     assert not sdfg.data_assumptions("vals")
     ParallelizeLoops().apply_pass(sdfg, {})
     assert not loop_variables(sdfg)

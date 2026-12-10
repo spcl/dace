@@ -124,7 +124,7 @@ def solve(sdfg: dace.SDFG, args: dict[str, np.ndarray]) -> np.ndarray:
 # Reproducer: level-schedule premise kind (scifix-levels)
 def test_a_declared_level_schedule_is_two_facts_on_the_order_and_the_pattern():
     sdfg = dace.program(facts={"level_schedule": [SCHEDULE]})(sptrsv_level).to_sdfg(simplify=False)
-    kind = symbolic.DataFactKind.LEVEL_SCHEDULE
+    kind = symbolic.PremiseKind.LEVEL_SCHEDULE
     assert [f.segments for f in sdfg.data_assumptions("perm") if f.kind is kind] == ["level_ptr"]
     assert [f.segments for f in sdfg.data_assumptions("L_indices") if f.kind is kind] == ["L_indptr"]
     with pytest.raises(KeyError):
