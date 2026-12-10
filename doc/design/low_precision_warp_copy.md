@@ -21,6 +21,23 @@ lowering needs (a) a vector width matched to the element type, (b) a warp assign
 puts contiguous lanes on the contiguous dimension, and (c) a gather form for the
 unstructured columns that are only contiguous *inside* a column.
 
+## 1b. Not a CopyND replacement
+
+`dace::CopyNDDynamic` (in `dace/copy.h`) already copies a runtime-extent, compile-time-rank,
+vectorized line or strided block, with a `memcpy` fast path. The library here does **not**
+re-implement it:
+
+- `warp_line` and `warp_column` are **warp schedules** around `CopyNDDynamic`: they only
+  choose which lane/warp takes which VEC-element chunk; each full chunk is one
+  `CopyNDDynamic::Dynamic::Copy` call of one vector.
+- `gather_columns` is the genuinely new operation: `CopyNDDynamic` has no index list, so a
+  warp-per-column gather over `rows[c]` cannot be expressed by it.
+- `gather_columns_3d` loops the outer slice around `gather_columns`.
+
+Hence the explicit names: `warp_line`, `warp_column`, `gather_columns`,
+`gather_columns_3d`, and the compile-time policy `CopyKind::Line/Column/Gather/Gather3D`.
+The earlier `copy_line`/`copy_columns` names shadowed `CopyND` and are gone.
+
 ## 2. Warp assignment rules
 
 1. **Contiguous line.** The planner's line plan (`template_kind == "line"`) gives the
@@ -83,17 +100,17 @@ enum class CopyKind { Line, Column, Columns, Columns3D };
 template <CopyKind KIND, typename T, int VEC> struct CopyImplementation;
 
 CopyImplementation<CopyKind::Line,    T, VEC>::run(...);   // line lowering
-CopyImplementation<CopyKind::Columns, T, VEC>::run(...);   // warp-per-column gather
-CopyImplementation<CopyKind::Columns3D, T, VEC>::run(...); // 3D outer loop
+CopyImplementation<CopyKind::Gather,    T, VEC>::run(...);   // warp-per-column gather
+CopyImplementation<CopyKind::Gather3D,  T, VEC>::run(...);   // 3D outer loop
 ```
 
 There is no `switch`, function pointer, or `if (kind == ...)` in the emitted code; the
 kind, the element type and the vector width are template arguments fixed at compile time.
-`CopyPlan.template_name` is the exact specialization a lowering emits.
+`CopyPlan.template_name` is the exact specialization a lowering emits; the line case names the `CopyND`-backed schedule, the gather case names `CopyKind::Gather`.
 
 | field | line plan | gather plan |
 | --- | --- | --- |
-| `implementation` | `CopyImplementation.LINE` | `CopyImplementation.COLUMNS` |
+| `implementation` | `CopyImplementation.LINE` | `CopyImplementation.COLUMNS` (gather) |
 | `warp_axis` | the contiguous axis | `None` |
 | `lanes_per_line` | `min(32, ceil(run/16 B))` | 1 |
 | `columns_per_warp` | `32 / lanes_per_line` | 1 |

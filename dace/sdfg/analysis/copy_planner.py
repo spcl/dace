@@ -101,7 +101,7 @@ class CopyPlan:
         """The C++ template this implementation maps to; fixed at plan time."""
         return {
             CopyImplementation.LINE: "dace::warp_copy::CopyImplementation<dace::warp_copy::CopyKind::Line, T, VEC>",
-            CopyImplementation.COLUMNS: "dace::warp_copy::CopyImplementation<dace::warp_copy::CopyKind::Columns, T, VEC>",
+            CopyImplementation.COLUMNS: "dace::warp_copy::CopyImplementation<dace::warp_copy::CopyKind::Gather, T, VEC>",
         }[self.implementation]
 
 

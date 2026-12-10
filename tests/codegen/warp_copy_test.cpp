@@ -30,7 +30,7 @@ bool test_columns(int rows, int columns, int length) {
   const int warps = 2;
   for (int warp = 0; warp < warps; ++warp)
     for (int lane = 0; lane < WARP_SIZE; ++lane)
-      CopyImplementation<CopyKind::Columns, T, 2>::run(dst.data(), src.data(), index.data(), columns, length,
+      CopyImplementation<CopyKind::Gather, T, 2>::run(dst.data(), src.data(), index.data(), columns, length,
                                                          length, length, lane, warp, warps);
   for (int c = 0; c < columns; ++c)
     for (int i = 0; i < length; ++i)
@@ -47,7 +47,7 @@ bool test_columns_3d(int outer, int rows, int columns, int length) {
   for (size_t i = 0; i < src.size(); ++i) src[i] = T(i);
   for (int warp = 0; warp < 1; ++warp)
     for (int lane = 0; lane < WARP_SIZE; ++lane)
-      CopyImplementation<CopyKind::Columns3D, T, 2>::run(
+      CopyImplementation<CopyKind::Gather3D, T, 2>::run(
           dst.data(), src.data(), index.data(), columns, length, outer, static_cast<int>(columns * length),
           static_cast<int>(rows * length), length, length, lane, warp, 1);
   for (int o = 0; o < outer; ++o)

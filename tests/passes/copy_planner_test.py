@@ -110,6 +110,6 @@ def test_warp_assignment_for_a_short_line():
 def test_gather_uses_one_warp_per_column():
     plan = plan_copy(Pattern(extents=(4096, 1), strides=(720, 8), dtype_bytes=8))
     assert plan.implementation is CopyImplementation.COLUMNS
-    assert "CopyKind::Columns" in plan.template_name
+    assert "CopyKind::Gather" in plan.template_name
     assert plan.warp_axis is None
     assert plan.columns_per_warp == 1
