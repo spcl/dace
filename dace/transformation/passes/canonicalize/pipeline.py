@@ -42,7 +42,6 @@ from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarri
 from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 from dace.transformation.passes.canonicalize.dead_writes import DeadWriteElimination
 from dace.transformation.passes.canonicalize.distribute_if_into_maps import DistributeIfIntoMaps
-from dace.transformation.passes.canonicalize.eliminate_copy_back import EliminateCopyBack
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.canonicalize.equality_guarded_axis import EqualityGuardedAxisToIndex
@@ -604,7 +603,7 @@ def statement_round() -> list[ppl.Pass]:
     # induction-variable substitution matches the folded update only (tsvc s318).
     units: list[ppl.Pass] = [promote, PropagateAndPrune()]
     # A slice update ``A[S] += e`` writes ``A[S]`` in place, a read-modify-write ``AccumulatorCopyChainToWCR`` reduces
-    units += [EliminateCopyBack()]
+    units += [ForwardValues()]
     units += [InductionVariableSubstitution()]
     units += [PropagateIndexSubsets(), RemoveUnusedSymbols(), PropagateAndPrune()]
     units += [ForwardValues(scopes=False), SplitStatements()]
@@ -676,7 +675,7 @@ def normalize_statements(
     lower_maps.keep_reductions_parallel = True
     # While updates are still maps: once lowered and unrolled, an update's add and its copy-back can land in different
     # states (gromacs's ``fshift[ish, :] += fi[i, :]``), out of the fold's reach. Again in every statement round.
-    s += [(label, EliminateCopyBack())]
+    s += [(label, ForwardValues())]
     s += [
         (label, PatternApplyOnceEverywhere([lower_maps], state_local=True)),
         (label, PruneAndInlineNestedSDFGs(multistate=True)),
@@ -957,7 +956,7 @@ def after_fusion_units(lift: bool, lift_copy: bool, target: str) -> list[ppl.Pas
         units += [PatternApplyOnceEverywhere([LiftEinsum(per_slice=target == "cpu")])]
     # Fusion joined a slice update's map with the copy of its result, across the states the frontend gave them.
     units += [
-        EliminateCopyBack(),
+        ForwardValues(),
         ppl.FixedPointPipeline(
             [DeadDataflowElimination(), ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)]
         ),
