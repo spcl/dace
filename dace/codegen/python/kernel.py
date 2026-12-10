@@ -21,7 +21,7 @@ import numpy as np
 from dace import SDFG, data, dtypes, subsets, symbolic
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.python import CUPY_STORAGES
-from dace.codegen.python.emit import Emitter, ScalarReads, c_modulo, expr, integer_code, used_names
+from dace.codegen.python.emit import Emitter, ScalarReads, c_modulo, expr, used_names
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.tileops import ops
@@ -547,7 +547,7 @@ class KernelEmitter(Emitter):
             with contextlib.ExitStack() as stack:
                 for param, (begin, end, step) in looped:
                     stride = "" if step == 1 else f", {expr(step)}"
-                    bounds = self.code(sdfg, integer_code(f"range({expr(begin)}, {expr(end + 1)}{stride})"))
+                    bounds = self.code(sdfg, f"range({expr(begin)}, {expr(end + 1)}{stride})")
                     stack.enter_context(self.block(f"for {param} in {bounds}:"))
                 self.scope(sdfg, state, scope, order, entry)
         for param in indexing:
@@ -1067,8 +1067,9 @@ def scalar(text: str, dialect: Dialect) -> str:
         name = name.removeprefix("dace::")
         return f"{name}(" if name in dtypes.TYPECLASS_BY_NAME else "("
 
-    # Symbols are integers: a power of two is a shift
-    tree = ast.parse(integer_code(expr(symbolic.pystr_to_symbolic(CPP_CAST.sub(drop_unknown, text)))), mode="eval")
+    # Symbols are integers, so the printer spells a power of two as a shift; the cast pass then
+    # gives the dialect's spelling to what is left.
+    tree = ast.parse(expr(symbolic.pystr_to_symbolic(CPP_CAST.sub(drop_unknown, text))), mode="eval")
     return ast.unparse(Casts().visit(tree))
 
 

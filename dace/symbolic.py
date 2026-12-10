@@ -2677,8 +2677,8 @@ class conj(DaceFunction):
 
 
 # Internal variants for the Python operators: ``a | b`` parses to ``__bitwise_or``, etc.
-# ``symstr`` prints these as the operator, while the bare ``bitwise_or`` etc. print as
-# ``func(a, b)`` (both lower to the operator in C++). They subclass the bare classes so
+# Both spellings print as the operator in every mode (the Python backend emits final text with no
+# rewrite pass, so a bare ``bitwise_or(a, b)`` cannot stay a call). They subclass the bare classes so
 # ``isinstance`` checks still match.
 class __bitwise_and(bitwise_and):
     pass
@@ -4823,9 +4823,8 @@ class CppPrinter(DaceSympyPrinter):
                 )
             indices = ", ".join(self._print(a) for a in expr.args[1:])
             return f"{self._print(expr.args[0])}[{indices}]"
-        # Operator-backed functions: the ``__``-prefixed variants (from the operators)
-        # always print as the operator; the bare names do so only in C++ (Python keeps
-        # the ``func(a, b)`` spelling so it round-trips).
+        # Operator-backed functions: the ``__``-prefixed variants (from the operators) and the bare
+        # shift and bitwise names print as the operator (Python spells the bare names that way too).
         name = str(expr.func)
         base = name.removeprefix("__")
         as_operator = True
@@ -5060,6 +5059,17 @@ class CppPrinter(DaceSympyPrinter):
             return f"dace::math::pow({base}, {exponent})"
 
 
+def prints_atomically(node: sympy.Basic) -> bool:
+    """Whether ``node`` prints as a single Python operand: a name, a number, a typed constant, or a call.
+
+    A call needs no parentheses around it (``1.0 / int_floor(N, 8)``), and neither does a name or a
+    number; anything else -- an addition, a product, a power -- does. The printer's spellings that
+    already carry their own parentheses (a comparison, an ``IfExpr``) are calls or names here too,
+    so embedding them bare stays correct.
+    """
+    return isinstance(node, (sympy.Symbol, sympy.Number, TypedConstant, sympy.core.function.Application))
+
+
 class PythonPrinter(DaceSympyPrinter):
     """Python spelling of DaCe expressions (``cpp_mode=False``)."""
 
@@ -5083,6 +5093,16 @@ class PythonPrinter(DaceSympyPrinter):
     def _print_TypedConstant(self, expr):
         value = self._print(expr.value)
         return f"dace.{expr.dtype.to_string()}({value})"
+
+    def _print_minmax(self, name, expr):
+        """``Max``/``Min`` nested into two-operand calls: a tile DSL takes two operands, as C++'s ``max`` does.
+
+        Nests left, the way the backend's rewrite did: ``Max(a, b, c)`` is ``Max(Max(a, b), c)``.
+        """
+        folded = self._print(expr.args[0])
+        for argument in expr.args[1:]:
+            folded = "%s(%s, %s)" % (name, folded, self._print(argument))
+        return folded
 
     def _print_Function(self, expr):
         if str(expr.func) in self.arrays:
@@ -5109,12 +5129,20 @@ class PythonPrinter(DaceSympyPrinter):
         if str(expr.func) == "Subscript":
             indices = ", ".join(self._print(a) for a in expr.args[1:])
             return f"{self._print(expr.args[0])}[{indices}]"
-        # Operator-backed functions: the ``__``-prefixed variants (from the operators)
-        # always print as the operator; the bare names do so only in C++ (Python keeps
-        # the ``func(a, b)`` spelling so it round-trips).
+        # Operator-backed functions: the ``__``-prefixed variants (from the operators) print as the
+        # operator, and so do the bare shift and bitwise names. The backend emits final Python with no
+        # rewrite pass, so a ``right_shift(N, 2)`` call would name a function no scope defines; re-parsing
+        # the printed operator gives the ``__`` variant, which subclasses the bare class.
         name = str(expr.func)
         base = name.removeprefix("__")
-        as_operator = name.startswith("__")
+        as_operator = name.startswith("__") or base in (
+            "bitwise_and",
+            "bitwise_or",
+            "bitwise_xor",
+            "bitwise_invert",
+            "left_shift",
+            "right_shift",
+        )
         if base == "bitwise_invert" and as_operator:
             return f"(~({self._print(expr.args[0])}))"
         binop = {"bitwise_and": "&", "bitwise_or": "|", "bitwise_xor": "^", "left_shift": "<<", "right_shift": ">>"}
@@ -5158,15 +5186,17 @@ class PythonPrinter(DaceSympyPrinter):
         return "(%d.0 / %d)" % (expr.p, expr.q)
 
     def _print_Mod(self, expr):
-        # Floored. Read back, the text must parse to the same expression, so
-        # outside C++ only SymPy's assumptions decide, not the printing facts.
+        # Floored. A dividend proven nonnegative over a positive divisor agrees with C's truncating
+        # modulo there, so print the truncating helper directly: the host prelude binds ``c_mod``,
+        # and Python's floored ``%`` would miscompile every other case.
         dividend, divisor = expr.args
         if dividend.is_integer and divisor.is_integer and dividend.is_nonnegative and divisor.is_positive:
-            return "((%s) %% (%s))" % (self._print(dividend), self._print(divisor))
+            return "c_mod(%s, %s)" % (self._print(dividend), self._print(divisor))
         return self._print_binary_call("Mod", expr)
 
     def _print_CMod(self, expr):
-        return "((%s) %% (%s))" % (self._print(expr.args[0]), self._print(expr.args[1]))
+        # C's truncating modulo, which Python's floored ``%`` miscompiles: the host prelude binds ``c_mod``.
+        return "c_mod(%s, %s)" % (self._print(expr.args[0]), self._print(expr.args[1]))
 
     def _print_floor(self, expr):
         """sympy ``floor(...)`` printer.
@@ -5208,6 +5238,29 @@ class PythonPrinter(DaceSympyPrinter):
         base = self._print(expr.args[0])
         exponent = self._print(expr.args[1])
 
+        # A power of two is a shift: a doubling loop's extent, which SymPy may print with the base
+        # ``2.0``. The host prelude has no power for bounds, and a tile DSL's power is floating-point
+        # and takes no literal base, so the integer power spells ``1 << e`` in every Python text.
+        # The shift is one operand: bare, ``2**B + 1`` prints as ``1 << B + 1``, i.e. ``1 << (B + 1)``.
+        # It is only a shift for a nonnegative exponent: ``2**-B`` is a float, and ``1 << -B`` traps.
+        if (isinstance(expr.args[0], sympy.Integer) and expr.args[0] == 2) or (
+            isinstance(expr.args[0], sympy.Float) and expr.args[0] == 2.0
+        ):
+            nonnegative = bool(expr.args[1].is_nonnegative)
+            if not nonnegative:
+                try:
+                    if provably_nonnegative(sympy.sympify(expr.args[1]), Facts.none()):
+                        nonnegative = True
+                    else:
+                        provider = _printing_facts.get()
+                        if provider is not None and provably_nonnegative(sympy.sympify(expr.args[1]), provider()):
+                            nonnegative = True
+                except Exception:
+                    nonnegative = False
+            if nonnegative:
+                operand = exponent if prints_atomically(expr.args[1]) else "(%s)" % exponent
+                return "((1 << %s))" % operand
+
         # Special case for integer powers
         try:
             int_exp = int(exponent)
@@ -5216,16 +5269,19 @@ class PythonPrinter(DaceSympyPrinter):
             negative = int_exp < 0
             if negative:
                 int_exp = -int_exp
-            res = f"({base})"
-            for _ in range(1, int_exp):
-                res += f" * ({base})"
+            if negative:
+                # ``1.0 / x``: no Python scope defines ``reciprocal`` (the inverse FFT's ``1 / N``).
+                # One pair of parentheses keeps a product a single operand of the division
+                # (``1.0 / (N * N)``); a non-atomic base takes its own (``1.0 / (N + M)``).
+                factor = base if prints_atomically(expr.args[0]) else "(%s)" % base
+                if int_exp == 1:
+                    return "1.0 / %s" % factor
+                return "1.0 / (%s)" % " * ".join([factor] * int_exp)
+            res = " * ".join(["(%s)" % base] * int_exp)
             if int_exp > 1:
                 # The product is ONE operand: bare, ``x / N**2`` prints as ``x/(N) * (N)``, which is ``x``.
                 res = f"({res})"
 
-            if negative:
-                lowered = self._mpr_call("reciprocal", [res])
-                res = lowered if lowered is not None else f"reciprocal({res})"
             return res
         except ValueError:
             # A non-integer Rational exponent prints as its integer quotient, which parses back to the same Rational
