@@ -30,7 +30,7 @@ Fusion:
 | FuseMapsAtSharedAxes | `canonicalize/fuse_maps_at_shared_axes.py` (324) | `:932` | producer map with a consumer over a subset of its axes |
 | FuseLoops | `canonicalize/fuse_loops.py` (97) | `:697`, `:902`, `:920` | same-range sequential sibling loops |
 | ReorderStateForLoopFusion | `canonicalize/reorder_state_for_loop_fusion.py` (190) | `:901` | move a state out from between two loops |
-| MapReduceFusion / MapWCRFusion | `dataflow/mapreduce.py` (407, main-owned) | `:935` | map then reduce |
+| MapReduceFusion / MapWCRFusion | `dataflow/mapreduce.py` (407, main-owned) | `:935` | map then reduce; MapWCRFusion takes the expanded (WCR-nest) form, including nests public MapCollapse refuses (Sequential inner), and stays until 19-F absorbs its gate |
 | DistributeTaskletIntoMap | `dataflow/distribute_tasklet_into_map.py` (109) | `:922` | a free tasklet into the consumer map |
 
 ## Design
@@ -87,7 +87,10 @@ MoveIfIntoLoop as a parameter), LoopFission (keep `independent_block_groups` unt
 the shared axes, or none; surgery stays in MapFusionVertical (main-owned) and the loop-fusion code. Template S for
 FuseLoops (`:697`, `:902`, `:920`), FuseMapsAtSharedAxes (`:932`), then FuseMaps' decision (`:926`).
 ReorderStateForLoopFusion (`:901`) and DistributeTaskletIntoMap (`:922`) become enabler steps of FuseScopes.
-MapReduceFusion (`:935`) stays. Extra check: fire_compare `seconds` for FuseScopes not above FuseMaps (215 s base).
+MapReduceFusion and MapWCRFusion (`:935`) stay: reduce fusion is decided here, not by FuseScopes. MapWCRFusion
+owns the expanded (WCR-nest) form -- nests public MapCollapse refuses (Sequential inner schedule) fuse only through
+its forced collapse, after its own gate (exact range agreement, exclusive transient, WCR present, matching subsets) --
+so 19-F may only delete it with that gate covered. Extra check: fire_compare `seconds` for FuseScopes not above FuseMaps (215 s base).
 
 ## Done when
 

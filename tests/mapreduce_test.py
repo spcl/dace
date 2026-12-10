@@ -777,6 +777,56 @@ def test_a_map_reading_the_reduction_output_is_not_fused():
     assert run(True)[0] == 12.0
 
 
+def sequential_inner_wcr_nest() -> dace.SDFG:
+    """A producer map feeding an expanded reduce whose inner map runs Sequential: public MapCollapse refuses the
+    schedule mismatch, so only MapWCRFusion matches."""
+    sdfg = dace.SDFG("sequential_inner_wcr")
+    sdfg.add_array("A", (8, 8), dace.float64)
+    sdfg.add_array("C", (8,), dace.float64)
+    sdfg.add_transient("tmp", (8, 8), dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("prod", dict(i="0:8", j="0:8"))
+    read = state.add_read("A")
+    tmp = state.add_access("tmp")
+    tasklet = state.add_tasklet("mul", {"a"}, {"o"}, "o = a * 2")
+    state.add_memlet_path(read, entry, tasklet, dst_conn="a", memlet=dace.Memlet("A[i, j]"))
+    state.add_memlet_path(tasklet, exit_node, tmp, src_conn="o", memlet=dace.Memlet("tmp[i, j]"))
+    outer_entry, outer_exit = state.add_map("outer", dict(i="0:8"))
+    inner_entry, inner_exit = state.add_map("inner", dict(j="0:8"))
+    inner_entry.map.schedule = dace.dtypes.ScheduleType.Sequential
+    accumulate = state.add_tasklet("acc", {"tin"}, {"o"}, "o = tin")
+    state.add_memlet_path(tmp, outer_entry, inner_entry, accumulate, dst_conn="tin", memlet=dace.Memlet("tmp[i, j]"))
+    state.add_memlet_path(
+        accumulate,
+        inner_exit,
+        outer_exit,
+        state.add_write("C"),
+        src_conn="o",
+        memlet=dace.Memlet("C[i]", wcr="lambda a, b: a + b"),
+    )
+    sdfg.validate()
+    return sdfg
+
+
+def test_mapwcrfusion_fuses_a_nest_public_collapse_refuses() -> None:
+    """MapWCRFusion stays: it fuses the expanded reduce that public MapCollapse refuses and FuseMaps leaves behind."""
+    sdfg = sequential_inner_wcr_nest()
+    assert sdfg.apply_transformations_repeated(MapCollapse) == 0
+    FuseMaps().apply_pass(sdfg, {})
+    assert "tmp" in sdfg.arrays
+
+    sdfg = sequential_inner_wcr_nest()
+    assert sdfg.apply_transformations_repeated(MapWCRFusion) == 1
+    sdfg.validate()
+    assert "tmp" not in sdfg.arrays
+
+    rng = np.random.default_rng(0)
+    a = rng.random((8, 8))
+    out = np.zeros(8)
+    sdfg(A=a, C=out)
+    np.testing.assert_allclose(out, (2 * a).sum(axis=1))
+
+
 if __name__ == "__main__":
     test_basic()
     test_mmm()
@@ -796,3 +846,4 @@ if __name__ == "__main__":
     test_a_write_beside_the_blocks_past_their_tiles_still_initializes_once()
     test_a_reduction_into_an_offset_slice_keeps_the_offset()
     test_a_map_reading_the_reduction_output_is_not_fused()
+    test_mapwcrfusion_fuses_a_nest_public_collapse_refuses()

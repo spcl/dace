@@ -922,6 +922,8 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
                     FuseMapsAtSharedAxes(),
                 ]
             ),
+            # MapWCRFusion takes the expanded-reduce (WCR nest) form, including nests public
+            # MapCollapse refuses (Sequential inner schedule): the only member matching them.
             PatternApplyOnceEverywhere([MapReduceFusion(), MapWCRFusion()]),
             *(unit for stage_label, unit in _inline_single_state(RECOMPOSE)),
             StructuralCleanup(),
