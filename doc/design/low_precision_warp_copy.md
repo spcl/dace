@@ -39,13 +39,13 @@ The earlier `copy_line`/`copy_columns` names shadowed `CopyND` and are gone.
 
 ## 2. Warp assignment rules
 
-1. **Contiguous line.** The planner's line plan (`kind == CopyImplementation.LINE`) gives the
+1. **Contiguous line.** The planner's line plan (`kind == CopyKind.LINE`) gives the
    contiguous axis. One warp walks it:
    `lanes_per_line = min(WARP, ceil(run_bytes / 16 B))`, and a warp can take
    `columns_per_warp = WARP / lanes_per_line` such lines at once. A 16 B line puts one lane
    on each of 32 lines; a 32 KiB line uses all 32 lanes in a loop.
 2. **Unstructured columns.** When no axis has unit stride and a step (the gather plan,
-   `kind == CopyImplementation.GATHER`), one warp takes one destination column: lane `l` copies
+   `kind == CopyKind.GATHER`), one warp takes one destination column: lane `l` copies
    the `l`-th `VEC`-element chunk of the column. The source row is `rows[c]`, so the
    global read coalesces within the row and the destination write is contiguous.
    `columns_per_warp = 1`; the caller loops `c = warp; c < columns; c += warps`.
@@ -88,7 +88,7 @@ when the line is long enough and the target has native half vectors.
 ## 5. Compile-time copy implementations (no runtime dispatch)
 
 The choice is made when the SDFG is lowered, not when it runs. `CopyPlan` carries a
-`CopyImplementation` enum in `kind` (`LINE` or `GATHER`); `LowerCopyPlan` branches on it **in the
+`CopyKind` enum in `kind` (`LINE` or `GATHER`); `LowerCopyPlan` branches on it **in the
 compiler pass** and emits exactly one kernel. The generated C++ calls one specialization:
 
 ```cpp
@@ -107,7 +107,7 @@ kind, the element type and the vector width are template arguments fixed at comp
 
 | field | line plan | gather plan |
 | --- | --- | --- |
-| `kind` | `CopyImplementation.LINE` | `CopyImplementation.GATHER` |
+| `kind` | `CopyKind.LINE` | `CopyKind.GATHER` |
 | `axis` | the contiguous axis | `None` |
 | `lanes_per_line` | `min(32, ceil(run/16 B))` | 1 |
 | `columns_per_warp` | `32 / lanes_per_line` | 1 |

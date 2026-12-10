@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from enum import Enum
 from math import ceil, gcd
 
-__all__ = ["CopyImplementation", "CopyPlan", "Pattern", "plan_copy"]
+__all__ = ["CopyKind", "CopyPlan", "Pattern", "plan_copy"]
 
 #: Bytes one lane can move in one vectorized instruction (16 B on current NVIDIA/AMD GPUs).
 VECTOR_BYTES = 16
@@ -39,8 +39,8 @@ SHARED_BYTES = 48 * 1024
 STAGE_AMPLIFICATION = 1.5
 
 
-class CopyImplementation(str, Enum):
-    """The copy lowering a plan selects at compile time; the generated code has no dispatch."""
+class CopyKind(str, Enum):
+    """What a lowering emits; mirrors ``dace::warp_copy::CopyKind`` and is fixed at plan time."""
 
     LINE = "line"
     GATHER = "gather"
@@ -76,7 +76,7 @@ class CopyPlan:
     #: Vector loads the run needs.
     transactions: int
     #: What to emit: a vectorized line copy or a warp gather into a local tile.
-    kind: CopyImplementation
+    kind: CopyKind
     #: Whether the access should be staged in shared/local memory.
     staged: bool
     #: Bytes of the staged tile (0 when not staged).
@@ -96,8 +96,8 @@ class CopyPlan:
     def template_name(self) -> str:
         """The C++ template this implementation maps to; fixed at plan time."""
         return {
-            CopyImplementation.LINE: "dace::warp_copy::CopyImplementation<dace::warp_copy::CopyKind::Line, T, VEC>",
-            CopyImplementation.GATHER: "dace::warp_copy::CopyImplementation<dace::warp_copy::CopyKind::Gather, T, VEC>",
+            CopyKind.LINE: "dace::warp_copy::CopyImplementation<dace::warp_copy::CopyKind::Line, T, VEC>",
+            CopyKind.GATHER: "dace::warp_copy::CopyImplementation<dace::warp_copy::CopyKind::Gather, T, VEC>",
         }[self.kind]
 
 
@@ -132,7 +132,7 @@ def plan_copy(
             run_bytes=run,
             lines=warp,
             transactions=warp,
-            kind=CopyImplementation.GATHER,
+            kind=CopyKind.GATHER,
             staged=tile_bytes <= shared_bytes,
             stage_bytes=tile_bytes if tile_bytes <= shared_bytes else 0,
             amplification=float(max(1, ceil(line_bytes / run))),
@@ -148,6 +148,7 @@ def plan_copy(
     vector_elements = min(run_elements, per_vector)
     transactions = ceil(run_bytes / (vector_elements * pattern.dtype_bytes))
     lines = ceil(run_bytes / line_bytes)
+    lanes_per_line = min(warp, transactions)
     reuse = max(1, pattern.reuse)
     amplification = max(1.0, lines * line_bytes / (reuse * run_bytes)) if run_bytes else float("inf")
     stride_elements = abs(pattern.strides[axis]) // pattern.dtype_bytes
@@ -173,12 +174,12 @@ def plan_copy(
         run_bytes=run_bytes,
         lines=lines,
         transactions=transactions,
-        kind=CopyImplementation.LINE,
+        kind=CopyKind.LINE,
         staged=staged,
         stage_bytes=tile_bytes if staged else 0,
         amplification=amplification,
         bank_conflict=bank_conflict,
-        lanes_per_line=min(warp, transactions),
-        columns_per_warp=max(1, warp // min(warp, transactions)),
+        lanes_per_line=lanes_per_line,
+        columns_per_warp=warp // lanes_per_line,
         reason=reason,
     )

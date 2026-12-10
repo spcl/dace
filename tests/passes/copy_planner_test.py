@@ -3,7 +3,7 @@
 
 import pytest
 
-from dace.sdfg.analysis.copy_planner import CopyImplementation, Pattern, plan_copy
+from dace.sdfg.analysis.copy_planner import CopyKind, Pattern, plan_copy
 
 
 def test_row_contiguous_is_direct():
@@ -93,7 +93,7 @@ def test_vector_width_follows_element_size(dtype_bytes: int, expected: int):
 def test_warp_assignment_for_a_long_line():
     # A 32 KiB line needs 16 lanes of 2-element vectors; two lines fit one warp.
     plan = plan_copy(Pattern(extents=(4096,), strides=(8,), dtype_bytes=8))
-    assert plan.kind is CopyImplementation.LINE
+    assert plan.kind is CopyKind.LINE
     assert "CopyKind::Line" in plan.template_name
     assert plan.axis == 0
     assert plan.lanes_per_line == 32
@@ -109,7 +109,7 @@ def test_warp_assignment_for_a_short_line():
 
 def test_gather_uses_one_warp_per_column():
     plan = plan_copy(Pattern(extents=(4096, 1), strides=(720, 8), dtype_bytes=8))
-    assert plan.kind is CopyImplementation.GATHER
+    assert plan.kind is CopyKind.GATHER
     assert "CopyKind::Gather" in plan.template_name
     assert plan.axis is None
     assert plan.columns_per_warp == 1
