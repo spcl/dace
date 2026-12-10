@@ -2857,10 +2857,12 @@ class SymbolResolver:
                 assignments = incoming[0].data.assignments
                 for name, value in assignments.items():
                     expression = numeric_expression(value)
-                    # Skips right-hand sides that read an assigned name
-                    if expression is not None and not assignments.keys() & {
-                        str(free) for free in expression.free_symbols
-                    }:
+                    # Skips right-hand sides that read an assigned name or an array element (it changes later)
+                    if (
+                        expression is not None
+                        and not symbolic.arrays(expression)
+                        and not assignments.keys() & {str(free) for free in expression.free_symbols}
+                    ):
                         relation = symbolic.Relation(symbolic.RelationKind.EQ, symbolic.symbol(name), expression)
                         relations.append(relation)
         scopes: list[tuple[Any, dict[str, dtypes.typeclass], list[tuple[str, Any, Any, Any]]]] = []

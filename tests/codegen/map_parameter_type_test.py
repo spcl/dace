@@ -106,6 +106,17 @@ def test_dynamic_map_range_declares_connector_type():
     assert headers and all(h.startswith("for (int64_t i = 0;") for h in headers), headers
 
 
+def test_explicit_map_parameter_declaration_overrides_inference():
+    sdfg = _map_sdfg("map_param_type_declared", dace.int32, 0, 9, size=10)
+    state = next(sdfg.states())
+    entry = next(node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry))
+    sdfg.symbol_repo.add("i", dace.int16, at=entry)
+
+    assert entry.new_symbols(sdfg, state, dict(sdfg.symbols))["i"] is dace.int16
+    headers = _loop_headers(sdfg)
+    assert headers and all(header.startswith("for (int16_t i = 0;") for header in headers), headers
+
+
 def test_64bit_iteration_does_not_overflow():
     """Stepping a parameter past 2**31 requires the 64-bit declaration: an ``int`` would overflow."""
     step = 2**30

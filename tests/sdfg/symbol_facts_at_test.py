@@ -275,6 +275,25 @@ def test_two_undefined_mappings_are_not_one_value():
     assert symbolic.ask(same, SymbolResolver().facts_at(body)) is symbolic.Truth.UNKNOWN
 
 
+def test_an_edge_assigning_an_array_read_does_not_create_a_stable_fact():
+    """``N == A[0]`` is false at a reader downstream of a tasklet that writes ``A[0]``."""
+    sdfg = dace.SDFG("array_read_assignment")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [1], dace.int64)
+    first = sdfg.add_state(is_start_block=True)
+    state = sdfg.add_state()
+    sdfg.add_edge(first, state, dace.InterstateEdge(assignments={"N": "A[0]"}))
+    writer = state.add_tasklet("write", {}, {"out"}, "out = 7")
+    access = state.add_write("A")
+    state.add_edge(writer, "out", access, None, dace.Memlet("A[0]"))
+    reader = state.add_tasklet("read", {"inp"}, {"out"}, "out = inp")
+    state.add_edge(access, None, reader, "inp", dace.Memlet("A[0]"))
+
+    array_read = symbolic.pystr_to_symbolic("A[0]")
+    query = symbolic.Relation(symbolic.RelationKind.EQ, symbolic.symbol("N"), array_read)
+    assert symbolic.ask(query, SymbolResolver().facts_at(state, reader)) is symbolic.Truth.UNKNOWN
+
+
 def test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact():
     """Assignments of comparisons or calls add no fact."""
     sdfg = dace.SDFG("non_numeric_assignment")
@@ -335,5 +354,6 @@ if __name__ == "__main__":
     test_a_loop_header_ends_a_fact_on_entry()
     test_floor_of_a_quotient_truncates_as_its_code_does()
     test_two_undefined_mappings_are_not_one_value()
+    test_an_edge_assigning_an_array_read_does_not_create_a_stable_fact()
     test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact()
     test_a_nested_mapping_to_a_comparison_adds_no_fact()

@@ -1104,8 +1104,9 @@ class MapEntry(EntryNode):
 
         # Add map params
         known = {**symbols, **_constant_types(sdfg), **result}
+        declared = sdfg.symbol_repo.declared(self).types
         for p, rng in zip(self._map.params, self._map.range):
-            result[p] = infer_iteration_symbol_type(rng[0], rng[1], symbols=known)
+            result[p] = declared[p] if p in declared else infer_iteration_symbol_type(rng[0], rng[1], symbols=known)
 
         return result
 
