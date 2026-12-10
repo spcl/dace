@@ -12,10 +12,11 @@
 // The element copy is dace::CopyNDDynamic from copy.h. These functions only add the warp
 // assignment around it:
 //
-//   warp_line          one contiguous line (or column) split across one warp's lanes
-//   gather_columns     an index list of rows, one warp per destination column; CopyND has
-//                      no index list, so this is the one new operation
-//   gather_columns_3d  the outer-slice loop around gather_columns
+//   warp_line        one contiguous line split across one warp's lanes
+//   gather_lines     scattered source lines picked by an index list, one warp per line,
+//                    packed into consecutive destination lines; CopyND has no index list,
+//                    so this is the one new operation
+//   gather_lines_3d  the outer-slice loop around gather_lines
 //
 // The same functions serve global->shared and shared->global; the caller swaps the pointers.
 // VEC is the 16 B vector width: 8 for half/bfloat16, 16 for float8, 4 for float32, 2 for
@@ -39,26 +40,26 @@ DACE_HDFI void warp_line(T* dst, const T* src, int length, int lane) {
   }
 }
 
-// Unstructured columns: column c of the destination reads row rows[c] of the source.
-// Warp `warp` of `warps` takes columns warp, warp + warps, ...; lane l copies chunk l.
+// Scattered lines: destination line i is source line index[i], each `length` elements long.
+// Warp `warp` of `warps` takes lines warp, warp + warps, ...; lane l copies chunk l.
 template <typename T, int VEC>
-DACE_HDFI void gather_columns(T* dst, const T* src, const int* rows, int columns, int length, int dst_stride,
+DACE_HDFI void gather_lines(T* dst, const T* src, const int* index, int lines, int length, int dst_stride,
                             int src_stride, int lane, int warp, int warps) {
-  for (int c = warp; c < columns; c += warps) {
-    warp_line<T, VEC>(dst + static_cast<size_t>(c) * dst_stride,
-                        src + static_cast<size_t>(rows[c]) * src_stride, length, lane);
+  for (int i = warp; i < lines; i += warps) {
+    warp_line<T, VEC>(dst + static_cast<size_t>(i) * dst_stride,
+                        src + static_cast<size_t>(index[i]) * src_stride, length, lane);
   }
 }
 
-// The same gather over `outer` slices of a 3D array: gather_columns is the 2D template
+// The same gather over `outer` slices of a 3D array: gather_lines is the 2D template
 // the pass calls in the outer loop.
 template <typename T, int VEC>
-DACE_HDFI void gather_columns_3d(T* dst, const T* src, const int* rows, int columns, int length, int outer,
+DACE_HDFI void gather_lines_3d(T* dst, const T* src, const int* index, int lines, int length, int outer,
                                int dst_outer_stride, int src_outer_stride, int dst_stride, int src_stride, int lane,
                                int warp, int warps) {
   for (int o = 0; o < outer; ++o) {
-    gather_columns<T, VEC>(dst + static_cast<size_t>(o) * dst_outer_stride,
-                         src + static_cast<size_t>(o) * src_outer_stride, rows, columns, length, dst_stride,
+    gather_lines<T, VEC>(dst + static_cast<size_t>(o) * dst_outer_stride,
+                         src + static_cast<size_t>(o) * src_outer_stride, index, lines, length, dst_stride,
                          src_stride, lane, warp, warps);
   }
 }
@@ -77,18 +78,18 @@ struct CopyImplementation<CopyKind::Line, T, VEC> {
 
 template <typename T, int VEC>
 struct CopyImplementation<CopyKind::Gather, T, VEC> {
-  static DACE_HDFI void run(T* dst, const T* src, const int* rows, int columns, int length, int dst_stride,
+  static DACE_HDFI void run(T* dst, const T* src, const int* index, int lines, int length, int dst_stride,
                             int src_stride, int lane, int warp, int warps) {
-    gather_columns<T, VEC>(dst, src, rows, columns, length, dst_stride, src_stride, lane, warp, warps);
+    gather_lines<T, VEC>(dst, src, index, lines, length, dst_stride, src_stride, lane, warp, warps);
   }
 };
 
 template <typename T, int VEC>
 struct CopyImplementation<CopyKind::Gather3D, T, VEC> {
-  static DACE_HDFI void run(T* dst, const T* src, const int* rows, int columns, int length, int outer,
+  static DACE_HDFI void run(T* dst, const T* src, const int* index, int lines, int length, int outer,
                             int dst_outer_stride, int src_outer_stride, int dst_stride, int src_stride, int lane,
                             int warp, int warps) {
-    gather_columns_3d<T, VEC>(dst, src, rows, columns, length, outer, dst_outer_stride, src_outer_stride, dst_stride,
+    gather_lines_3d<T, VEC>(dst, src, index, lines, length, outer, dst_outer_stride, src_outer_stride, dst_stride,
                             src_stride, lane, warp, warps);
   }
 };

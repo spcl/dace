@@ -97,22 +97,22 @@ def test_warp_assignment_for_a_long_line():
     assert "CopyKind::Line" in plan.template_name
     assert plan.axis == 0
     assert plan.lanes_per_line == 32
-    assert plan.columns_per_warp == 1
+    assert plan.lines_per_warp == 1
 
 
 def test_warp_assignment_for_a_short_line():
     # A 16 B line needs one lane; the warp takes 32 such lines at once.
     plan = plan_copy(Pattern(extents=(2,), strides=(8,), dtype_bytes=8))
     assert plan.lanes_per_line == 1
-    assert plan.columns_per_warp == 32
+    assert plan.lines_per_warp == 32
 
 
-def test_gather_uses_one_warp_per_column():
+def test_gather_uses_one_warp_per_line():
     plan = plan_copy(Pattern(extents=(4096, 1), strides=(720, 8), dtype_bytes=8))
     assert plan.kind is CopyKind.GATHER
     assert "CopyKind::Gather" in plan.template_name
     assert plan.axis is None
-    assert plan.columns_per_warp == 1
+    assert plan.lines_per_warp == 1
 
 
 if __name__ == "__main__":
@@ -131,4 +131,4 @@ if __name__ == "__main__":
     test_vector_width_follows_element_size(1, 16)
     test_warp_assignment_for_a_long_line()
     test_warp_assignment_for_a_short_line()
-    test_gather_uses_one_warp_per_column()
+    test_gather_uses_one_warp_per_line()

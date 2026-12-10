@@ -85,10 +85,10 @@ class CopyPlan:
     amplification: float
     #: Bank-conflict degree of the access pattern (1 is conflict-free).
     bank_conflict: int
-    #: Lanes of a warp that cooperate on one line (1 means one lane per column).
+    #: Lanes of a warp that cooperate on one line (1 means one lane per line).
     lanes_per_line: int
-    #: Columns of a gather one warp can take in turn (1: one warp per column).
-    columns_per_warp: int
+    #: Lines one warp takes at once (1: one warp per line).
+    lines_per_warp: int
     #: Why the plan chose what it chose.
     reason: str
 
@@ -138,7 +138,7 @@ def plan_copy(
             amplification=float(max(1, ceil(line_bytes / run))),
             bank_conflict=gcd(max(1, abs(pattern.strides[0]) // pattern.dtype_bytes), banks),
             lanes_per_line=1,
-            columns_per_warp=1,
+            lines_per_warp=1,
             reason="no unit-stride axis: one warp gathers into a local tile, one element per lane",
         )
     axis = min(candidates, key=lambda a: pattern.strides[a])
@@ -180,6 +180,6 @@ def plan_copy(
         amplification=amplification,
         bank_conflict=bank_conflict,
         lanes_per_line=lanes_per_line,
-        columns_per_warp=warp // lanes_per_line,
+        lines_per_warp=warp // lanes_per_line,
         reason=reason,
     )

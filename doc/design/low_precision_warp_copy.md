@@ -18,7 +18,7 @@ The Ault ICON-VT smoke shows the low-precision case is a copy-layout problem fir
 A `Copy` lowered as a scalar loop on the bad order is also a vectorization cliff. The
 lowering needs (a) a vector width matched to the element type, (b) a warp assignment that
 puts contiguous lanes on the contiguous dimension, and (c) a gather form for the
-unstructured columns that are only contiguous *inside* a column.
+scattered lines that are contiguous only inside each line.
 
 ## 1b. Not a CopyND replacement
 
@@ -27,30 +27,29 @@ vectorized line or strided block, with a `memcpy` fast path. The library here do
 re-implement it:
 
 - `warp_line` is a **warp schedule** around `CopyNDDynamic`: it only chooses which lane
-  takes which VEC-element chunk of a contiguous line or column; each full chunk is one
+  takes which VEC-element chunk of a contiguous line; each full chunk is one
   `CopyNDDynamic::Dynamic::Copy` call of one vector.
-- `gather_columns` is the genuinely new operation: `CopyNDDynamic` has no index list, so a
-  warp-per-column gather over `rows[c]` cannot be expressed by it.
-- `gather_columns_3d` loops the outer slice around `gather_columns`.
+- `gather_lines` is the genuinely new operation: `CopyNDDynamic` has no index list, so a
+  warp-per-line gather over `index[i]` cannot be expressed by it.
+- `gather_lines_3d` loops the outer slice around `gather_lines`.
 
-Hence the explicit names: `warp_line`, `gather_columns`, `gather_columns_3d`, and the
+Hence the explicit names: `warp_line`, `gather_lines`, `gather_lines_3d`, and the
 compile-time policy `CopyKind::Line/Gather/Gather3D`.
-The earlier `copy_line`/`copy_columns` names shadowed `CopyND` and are gone.
 
 ## 2. Warp assignment rules
 
 1. **Contiguous line.** The planner's line plan (`kind == CopyKind.LINE`) gives the
    contiguous axis. One warp walks it:
    `lanes_per_line = min(WARP, ceil(run_bytes / 16 B))`, and a warp can take
-   `columns_per_warp = WARP / lanes_per_line` such lines at once. A 16 B line puts one lane
+   `lines_per_warp = WARP / lanes_per_line` such lines at once. A 16 B line puts one lane
    on each of 32 lines; a 32 KiB line uses all 32 lanes in a loop.
-2. **Unstructured columns.** When no axis has unit stride and a step (the gather plan,
-   `kind == CopyKind.GATHER`), one warp takes one destination column: lane `l` copies
-   the `l`-th `VEC`-element chunk of the column. The source row is `rows[c]`, so the
+2. **Scattered lines.** When no axis has unit stride and a step (the gather plan,
+   `kind == CopyKind.GATHER`), one warp takes one destination line: lane `l` copies
+   the `l`-th `VEC`-element chunk of the line. The source line is `index[i]`, so the
    global read coalesces within the row and the destination write is contiguous.
-   `columns_per_warp = 1`; the caller loops `c = warp; c < columns; c += warps`.
-3. **Up to 3D.** `gather_columns_3d` loops the outer slice and calls the 2D template; the
-   pass loops higher ranks around it. A 1D copy, and a contiguous row or column of a 2D
+   `lines_per_warp = 1`; the caller loops `i = warp; i < lines; i += warps`.
+3. **Up to 3D.** `gather_lines_3d` loops the outer slice and calls the 2D template; the
+   pass loops higher ranks around it. A 1D copy, and a contiguous line of a 2D
    copy, is `warp_line`.
 4. **Both directions.** Global→shared and shared→global are the same function with the
    pointers swapped. On CUDA the generic pointers resolve to the address space; on CPU
@@ -62,9 +61,9 @@ The earlier `copy_line`/`copy_columns` names shadowed `CopyND` and are gone.
 
 ```cpp
 template <typename T, int VEC> warp_line(dst, src, length, lane);
-template <typename T, int VEC> gather_columns(dst, src, rows, columns, length,
+template <typename T, int VEC> gather_lines(dst, src, index, lines, length,
                                               dst_stride, src_stride, lane, warp, warps);
-template <typename T, int VEC> gather_columns_3d(..., outer, dst_outer_stride, ...);
+template <typename T, int VEC> gather_lines_3d(..., outer, dst_outer_stride, ...);
 ```
 
 `VEC` is the 16 B vector width: **8 for fp16/bf16, 16 for fp8, 4 for fp32, 2 for fp64**.
@@ -97,7 +96,7 @@ enum class CopyKind { Line, Gather, Gather3D };
 template <CopyKind KIND, typename T, int VEC> struct CopyImplementation;
 
 CopyImplementation<CopyKind::Line,      T, VEC>::run(...);   // line lowering
-CopyImplementation<CopyKind::Gather,    T, VEC>::run(...);   // warp-per-column gather
+CopyImplementation<CopyKind::Gather,    T, VEC>::run(...);   // warp-per-line gather
 CopyImplementation<CopyKind::Gather3D,  T, VEC>::run(...);   // 3D outer loop
 ```
 
@@ -110,14 +109,14 @@ kind, the element type and the vector width are template arguments fixed at comp
 | `kind` | `CopyKind.LINE` | `CopyKind.GATHER` |
 | `axis` | the contiguous axis | `None` |
 | `lanes_per_line` | `min(32, ceil(run/16 B))` | 1 |
-| `columns_per_warp` | `32 / lanes_per_line` | 1 |
+| `lines_per_warp` | `32 / lanes_per_line` | 1 |
 
-Planner cases cover long/short lines and the column gather; the C++ test instantiates
+Planner cases cover long/short lines and the line gather; the C++ test instantiates
 `CopyImplementation` for all three ranks.
 
 ## 6. Verification
 
-- `tests/codegen/warp_copy_test.cpp`: fp16/fp32/fp64, 1D line, 2D column gather, 3D
+- `tests/codegen/warp_copy_test.cpp`: fp16/fp32/fp64, 1D line, 2D line gather, 3D
   outer loop; compiled and run by `tests/codegen/warp_copy_test.py` under g++. Prints `WARP-COPY OK`.
 - `tests/passes/fp16_autovectorize_test.py`: half copy vectorized at length 2.
 - `tests/passes/copy_planner_test.py`: 17 cases including the warp fields.
@@ -135,6 +134,6 @@ PYTHONHASHSEED=0 python -m pytest -x tests/passes/copy_planner_test.py tests/pas
 - The templates are host-tested; GPU compilation and a bank-conflict swizzle for the
   shared destination are next.
 - `LowerCopyPlan` still emits the vectorized line map for full contiguous copies; it does
-  not yet emit `gather_columns` for an indirect copy. The planner fields are the contract.
-- The gather tile size is one warp's columns; the pass chooses the outer tile from the
+  not yet emit `gather_lines` for an indirect copy. The planner fields are the contract.
+- The gather tile size is one warp's lines; the pass chooses the outer tile from the
   number of warps per block and the shared-memory budget.
