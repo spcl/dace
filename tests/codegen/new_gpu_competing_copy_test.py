@@ -2,7 +2,7 @@
 """A device-to-device copy sharing its destination with a kernel whose write region may overlap.
 
 ``InsertExplicitCopies`` leaves a copy implicit when another edge may write the same region, and
-the experimental CUDA codegen then handed that copy to the CPU codegen: a host ``CopyND`` that
+the new GPU codegen then handed that copy to the CPU codegen: a host ``CopyND`` that
 dereferences device pointers. Reduced from GT4Py ``concat_where`` over a dynamic domain, where the
 two write regions are disjoint but bounded by ``Min``/``Max`` expressions ``intersects`` cannot
 decide.
@@ -67,7 +67,7 @@ def one_source_copied_into_two_arrays_sdfg() -> dace.SDFG:
 
 
 def generate_code_helper(sdfg: dace.SDFG):
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         return sdfg.generate_code()
 
 

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Experimental CUDA code generator: emits kernels, streams, and host glue for GPU SDFGs."""
+"""New GPU code generator: emits kernels, streams, and host glue for GPU SDFGs."""
 
 from typing import TYPE_CHECKING, Any
 
@@ -35,14 +35,14 @@ from dace.codegen.targets.cuda import (
     split_grid,
     splits_blocks,
 )
-from dace.codegen.targets.experimental_cuda_helpers.gpu_utils import (
+from dace.codegen.targets.new_gpu_helpers.gpu_utils import (
     assigned_stream_expr,
     generate_sync_debug_call,
     host_read_device_copies,
     issues_on_gpu_stream,
     num_gpu_streams,
 )
-from dace.codegen.targets.experimental_cuda_helpers.scope_strategies import (
+from dace.codegen.targets.new_gpu_helpers.scope_strategies import (
     KernelScopeGenerator,
     ScopeManager,
     ThreadBlockScopeGenerator,
@@ -66,7 +66,7 @@ if TYPE_CHECKING:
     from dace.codegen.targets.framecode import DaCeCodeGenerator
 
 #: The schedules this code generator emits
-EXPERIMENTAL_GPU_SCHEDULES = [
+NEW_GPU_SCHEDULES = [
     dtypes.ScheduleType.GPU_Device,
     dtypes.ScheduleType.GPU_ThreadBlock,
     dtypes.ScheduleType.GPU_Warp,
@@ -83,11 +83,11 @@ GLOBAL_LIFETIMES = (
 )
 
 
-@registry.autoregister_params(name="experimental_cuda")
-class ExperimentalCUDACodeGen(TargetCodeGenerator):
-    """Experimental CUDA code generator."""
+@registry.autoregister_params(name="new_gpu")
+class NewGPUCodeGen(TargetCodeGenerator):
+    """New GPU code generator."""
 
-    target_name = "experimental_cuda"
+    target_name = "new_gpu"
     title = "CUDA"
 
     def __init__(self, frame_codegen: "DaCeCodeGenerator", sdfg: SDFG):
@@ -102,7 +102,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self.language = "cu" if self.backend == "cuda" else "cpp"
         target_type = "" if self.backend == "cuda" else self.backend
         self._codeobject = CodeObject(
-            sdfg.name + "_" + "cuda", "", self.language, ExperimentalCUDACodeGen, "CUDA", target_type=target_type
+            sdfg.name + "_" + "cuda", "", self.language, NewGPUCodeGen, "CUDA", target_type=target_type
         )
 
         self._localcode = CodeIOStream()
@@ -122,8 +122,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self._cpu_codegen = self._dispatcher.get_generic_node_dispatcher()
         # Placeholder schedules are dispatched here too, so they are refused by name
         self._dispatcher.register_map_dispatcher(
-            EXPERIMENTAL_GPU_SCHEDULES
-            + [s for s in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN if s not in EXPERIMENTAL_GPU_SCHEDULES],
+            NEW_GPU_SCHEDULES + [s for s in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN if s not in NEW_GPU_SCHEDULES],
             self,
         )
         self._dispatcher.register_node_dispatcher(self, self.node_dispatch_predicate)
@@ -159,7 +158,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             if (
                 isinstance(node, nodes.MapEntry)
                 and node.map.schedule in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN
-                and node.map.schedule not in EXPERIMENTAL_GPU_SCHEDULES
+                and node.map.schedule not in NEW_GPU_SCHEDULES
             ):
                 raise NotImplementedError(f"GPU code generation does not implement {node.map.schedule} maps yet")
         pipeline_results: dict[str, Any] = {}
@@ -567,7 +566,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         node encountered while already emitting device code.
         """
         schedule = node.schedule if isinstance(node, (nodes.EntryNode, nodes.ExitNode, nodes.LibraryNode)) else None
-        if schedule in EXPERIMENTAL_GPU_SCHEDULES:
+        if schedule in NEW_GPU_SCHEDULES:
             return True
         if self._in_device_code:
             return True
@@ -634,7 +633,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             self._generate_NestedSDFG(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
         elif type(node) is nodes.Tasklet and self._in_device_code:
             self._generate_Tasklet(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
-        elif type(node) is nodes.MapExit and node.schedule in EXPERIMENTAL_GPU_SCHEDULES:
+        elif type(node) is nodes.MapExit and node.schedule in NEW_GPU_SCHEDULES:
             # A GPU MapExit is closed by the kernel's scope manager; suppress the CPU fallback.
             return
         else:
@@ -768,7 +767,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             return
 
         if isinstance(nodedesc, dace.data.Stream):
-            raise NotImplementedError("allocate_stream not implemented in ExperimentalCUDACodeGen")
+            raise NotImplementedError("allocate_stream not implemented in NewGPUCodeGen")
 
         elif isinstance(nodedesc, dace.data.View):
             self._cpu_codegen.allocate_view(
@@ -951,7 +950,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             self._dispatcher.declared_arrays.remove(dataname, is_global=is_global)
 
         if isinstance(nodedesc, dace.data.Stream):
-            raise NotImplementedError("stream code is not implemented in ExperimentalCUDACodeGen (yet)")
+            raise NotImplementedError("stream code is not implemented in NewGPUCodeGen (yet)")
 
         if isinstance(nodedesc, dace.data.View):
             return
@@ -985,7 +984,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         self._codeobject.code = gpu_runtime_code(
             self._frame,
             self._global_sdfg,
-            "experimental_cuda",
+            "new_gpu",
             self.backend,
             self.has_pool,
             self._initcode,
@@ -1025,12 +1024,12 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
 
 class KernelSpec:
     """Kernel metadata (name, grid/block dims, argument forms, warp size) used by
-    ``ExperimentalCUDACodeGen`` to emit the ``__global__`` and its host launch wrapper.
+    ``NewGPUCodeGen`` to emit the ``__global__`` and its host launch wrapper.
     """
 
     def __init__(
         self,
-        cudaCodeGen: ExperimentalCUDACodeGen,
+        cudaCodeGen: NewGPUCodeGen,
         sdfg: SDFG,
         cfg: ControlFlowRegion,
         dfg_scope: ScopeSubgraphView,
@@ -1127,6 +1126,5 @@ class KernelSpec:
 
         if cudaCodeGen.backend not in ["cuda", "hip"]:
             raise ValueError(
-                f"Unsupported backend '{cudaCodeGen.backend}' in ExperimentalCUDACodeGen. "
-                "Only 'cuda' and 'hip' are supported."
+                f"Unsupported backend '{cudaCodeGen.backend}' in NewGPUCodeGen. Only 'cuda' and 'hip' are supported."
             )

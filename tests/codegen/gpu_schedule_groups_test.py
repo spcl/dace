@@ -41,7 +41,7 @@ def kernel_with_inner_map(inner: dtypes.ScheduleType) -> dace.SDFG:
 @pytest.mark.parametrize(
     "schedule",
     [
-        # The experimental CUDA codegen emits GPU_Warp maps
+        # The new GPU codegen emits GPU_Warp maps
         pytest.param(s, marks=pytest.mark.old_gpu_codegen_only) if s == dtypes.ScheduleType.GPU_Warp else s
         for s in NEW_SCHEDULES
     ],

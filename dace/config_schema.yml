@@ -570,13 +570,13 @@ required:
 
                     implementation:
                         type: str
-                        title: CUDA codegen implementation
+                        title: GPU code generator
                         description: >
-                            Choose between available CUDA code generation implementations.
-                            "legacy" is the stable implementation; "experimental" is a
-                            work-in-progress rewrite (ExperimentalCUDACodeGen).
-                        enum: [legacy, experimental]
-                        default: experimental
+                            The GPU (CUDA/HIP) code generator: "old" is CUDACodeGen; "new" is
+                            NewGPUCodeGen, which emits the streams, copies and syncs that the
+                            GPU preparation passes make explicit in the SDFG.
+                        enum: [old, new]
+                        default: old
 
                     allow_implicit_memlet_to_map:
                         type: bool

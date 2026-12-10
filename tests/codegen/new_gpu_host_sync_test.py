@@ -13,7 +13,7 @@ from dace import dtypes
 
 def generated_code(sdfg: dace.SDFG) -> str:
     """The host frame file, where copies, synchronizations and launches are emitted, so positions compare."""
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         frame = [code for code in sdfg.generate_code() if code.title == "Frame"]
     assert len(frame) == 1, "expected exactly one frame code object"
     return frame[0].clean_code

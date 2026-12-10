@@ -78,12 +78,12 @@ build_cscs_gh200:
     -   echo "Codecov.io is unreachable"
     - fi
 
-test_cscs_gh200_legacy:
+test_cscs_gh200_old_gpu_codegen:
   extends: .test_cscs_gh200_base
   variables:
-    DACE_compiler_cuda_implementation: legacy
+    DACE_compiler_cuda_implementation: old
 
-test_cscs_gh200_experimental:
+test_cscs_gh200_new_gpu_codegen:
   extends: .test_cscs_gh200_base
   variables:
-    DACE_compiler_cuda_implementation: experimental
+    DACE_compiler_cuda_implementation: new

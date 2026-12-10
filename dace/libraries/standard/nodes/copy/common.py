@@ -153,7 +153,7 @@ def _make_expansion_sdfg(
     sdfg = dace.SDFG(f"{label}_sdfg")
     sdfg.add_array(inp_name, in_shape_collapsed, inp.dtype, inp.storage, strides=in_strides_collapsed)
     sdfg.add_array(out_name, out_shape_collapsed, out.dtype, out.storage, strides=out_strides_collapsed)
-    # Match the ambient stream connector if the experimental GPU codegen wired one in.
+    # Match the ambient stream connector if the new GPU codegen wired one in.
     if CURRENT_STREAM_NAME in node.in_connectors:
         sdfg.add_scalar(CURRENT_STREAM_NAME, dtypes.gpuStream_t, transient=False)
 

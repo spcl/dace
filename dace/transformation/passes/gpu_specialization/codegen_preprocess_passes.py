@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The steps of the experimental CUDA preprocessing as pipeline passes."""
+"""The steps of the new GPU codegen preprocessing as pipeline passes."""
 
 import warnings
 from typing import Any

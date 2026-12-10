@@ -8,7 +8,7 @@ import dace
 
 
 def make_gpu_a_persistent(sdfg: dace.SDFG) -> None:
-    """Make the device copy of ``A`` persistent; the experimental codegen lifts it out of the kernel under a
+    """Make the device copy of ``A`` persistent; the new GPU codegen lifts it out of the kernel under a
     name that merely contains ``gpu_A``."""
     arrays = sdfg.cfg_list[-1].arrays
     arrays[next(name for name in arrays if "gpu_A" in name)].lifetime = dace.AllocationLifetime.Persistent

@@ -7,7 +7,7 @@ from dace import dtypes
 
 def register_wcr_sdfg() -> dace.SDFG:
     """``S += 2 * A[i]`` in a GPU_Device map without a thread-block map, through the register scalar ``t``."""
-    sdfg = dace.SDFG("experimental_cuda_register_wcr")
+    sdfg = dace.SDFG("new_gpu_register_wcr")
     sdfg.add_array("A", [64], dace.float64, storage=dtypes.StorageType.GPU_Global)
     sdfg.add_array("S", [1], dace.float64, storage=dtypes.StorageType.GPU_Global)
     sdfg.add_scalar("t", dace.float64, storage=dtypes.StorageType.Register, transient=True)
@@ -26,7 +26,7 @@ def register_wcr_sdfg() -> dace.SDFG:
 
 def test_a_register_wcr_source_is_a_thread_level_write():
     sdfg = register_wcr_sdfg()
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         device = next(code for code in sdfg.generate_code() if code.title == "CUDA").clean_code
     kernel = device[device.index("__global__") :]
     assert "SharedToGlobal1D" not in kernel

@@ -36,9 +36,9 @@ def pinned_cuda_implementation(request):
     from dace.config import set_temporary  # Imported late: collection must not depend on importing dace.
 
     if request.node.get_closest_marker("old_gpu_codegen_only"):
-        impl = "legacy"
+        impl = "old"
     elif request.node.get_closest_marker("new_gpu_codegen_only"):
-        impl = "experimental"
+        impl = "new"
     else:
         yield
         return

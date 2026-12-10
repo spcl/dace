@@ -19,7 +19,7 @@ import dace
 from dace.sdfg.graph import SubgraphView
 from dace.transformation.subgraph import GPUPersistentKernel
 
-# GPU_Persistent kernels are not supported by the experimental CUDA codegen
+# GPU_Persistent kernels are not supported by the new GPU codegen
 pytestmark = pytest.mark.old_gpu_codegen_only
 
 N = dace.symbol("N")

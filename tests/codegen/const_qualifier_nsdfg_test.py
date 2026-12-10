@@ -15,7 +15,7 @@ GPU_GLOBAL = dtypes.StorageType.GPU_Global
 GPU_DEVICE = dtypes.ScheduleType.GPU_Device
 
 
-def device_function_code(inner: dace.SDFG, in_conns, out_conns, wirings, impl="experimental") -> str:
+def device_function_code(inner: dace.SDFG, in_conns, out_conns, wirings, impl="new") -> str:
     """The code of ``GPU_Device map -> inner``; ``wirings`` are ``(connector, outer_name, outer_shape, subset, is_input)``."""
     sdfg = dace.SDFG("outer_" + inner.name)
     declared = {}
@@ -40,7 +40,7 @@ def device_function_code(inner: dace.SDFG, in_conns, out_conns, wirings, impl="e
         return "\n".join(o.code for o in sdfg.generate_code())
 
 
-def device_function_signature(inner: dace.SDFG, in_conns, out_conns, wirings, impl="experimental") -> str:
+def device_function_signature(inner: dace.SDFG, in_conns, out_conns, wirings, impl="new") -> str:
     """Build ``GPU_Device map -> inner`` and return the emitted ``DACE_DFI`` parameter list."""
     code = device_function_code(inner, in_conns, out_conns, wirings, impl=impl)
     match = re.search(r"DACE_DFI void %s\w*\(([^)]*)\)" % re.escape(inner.name), code)
@@ -74,7 +74,7 @@ def inner_copy(name: str, in_name: str, out_name: str) -> dace.SDFG:
     return g
 
 
-@pytest.mark.parametrize("impl", ["experimental", "legacy"])
+@pytest.mark.parametrize("impl", ["new", "old"])
 def test_readonly_array_input_is_const(impl):
     """A read-only array input becomes ``const T*``; the written output stays non-const."""
     inner = inner_copy("roarr", "a", "b")
@@ -110,7 +110,7 @@ def test_readonly_scalar_input_is_const():
     assert "const" in param(sig, "c"), param(sig, "c")
 
 
-@pytest.mark.parametrize("impl", ["experimental", "legacy"])
+@pytest.mark.parametrize("impl", ["new", "old"])
 def test_inout_array_is_not_const(impl):
     """An in/out (read-modify-write) array connector must NOT be const."""
     g = dace.SDFG("inout")
@@ -168,7 +168,7 @@ def inner_with_view(name: str, write_through_view: bool) -> dace.SDFG:
     return g
 
 
-@pytest.mark.parametrize("impl", ["experimental", "legacy"])
+@pytest.mark.parametrize("impl", ["new", "old"])
 def test_readonly_viewed_input_is_const_and_view_is_const(impl):
     """A read-only input aliased by a read view: the input stays ``const`` AND the view is emitted
     ``const`` (const propagates parent -> view -- the whole chain is const, the spmv regression)."""
@@ -191,7 +191,7 @@ def test_mutated_descriptors_written_view_taints_parent():
 
 
 if __name__ == "__main__":
-    for impl in ["experimental", "legacy"]:
+    for impl in ["new", "old"]:
         test_readonly_array_input_is_const(impl)
         test_inout_array_is_not_const(impl)
         test_readonly_viewed_input_is_const_and_view_is_const(impl)

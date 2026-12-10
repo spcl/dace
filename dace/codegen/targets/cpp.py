@@ -237,13 +237,13 @@ def is_cuda_codegen_in_device(framecode) -> bool:
     Check the state of the (Experimental) CUDA code generator, whether it is inside device code.
     """
     from dace.codegen.targets.cuda import CUDACodeGen
-    from dace.codegen.targets.experimental_cuda import ExperimentalCUDACodeGen
+    from dace.codegen.targets.new_gpu import NewGPUCodeGen
 
     if framecode is None:
         cuda_codegen_in_device = False
     else:
         for codegen in framecode.targets:
-            if isinstance(codegen, (CUDACodeGen, ExperimentalCUDACodeGen)):
+            if isinstance(codegen, (CUDACodeGen, NewGPUCodeGen)):
                 cuda_codegen_in_device = codegen._in_device_code
                 break
         else:
@@ -895,18 +895,18 @@ def connected_to_gpu_memory(node: nodes.Node, state: SDFGState, sdfg: SDFG):
     return False
 
 
-def legacy_cuda_codegen(codegen):
-    """The legacy CUDA code generator in use, or ``None`` when the experimental one is."""
+def old_gpu_codegen(codegen):
+    """The old GPU code generator in use, or ``None`` when the new one is."""
     from dace.codegen.targets.cuda import CUDACodeGen  # Avoid import loop
 
     return next((target for target in codegen._dispatcher.used_targets if isinstance(target, CUDACodeGen)), None)
 
 
-def current_stream_declaration(sdfg: SDFG, state_dfg: SDFGState, node: nodes.Tasklet, legacy_cuda: bool) -> str | None:
+def current_stream_declaration(sdfg: SDFG, state_dfg: SDFGState, node: nodes.Tasklet, old_gpu: bool) -> str | None:
     """The ``__dace_current_stream`` local a host tasklet touching GPU memory declares, if any.
 
-    The experimental codegen carries the stream in a ``gpuStream_t`` in-connector, which the legacy
-    name is bound to; the legacy codegen reads the node's ``_cuda_stream``, or the null stream.
+    The new GPU codegen carries the stream in a ``gpuStream_t`` in-connector, which the legacy
+    name is bound to; the old GPU codegen reads the node's ``_cuda_stream``, or the null stream.
     """
     if is_devicelevel_gpu(sdfg, state_dfg, node) or not connected_to_gpu_memory(node, state_dfg, sdfg):
         return None
@@ -921,7 +921,7 @@ def current_stream_declaration(sdfg: SDFG, state_dfg: SDFGState, node: nodes.Tas
         max_streams = int(Config.get("compiler", "cuda", "max_concurrent_streams"))
         stream = common.gpu_stream_expr(node._cuda_stream) if max_streams >= 0 else "nullptr"
         return f"{backend}Stream_t __dace_current_stream = {stream};"
-    if legacy_cuda:
+    if old_gpu:
         # Library code (e.g. the cuBLAS environment) names the stream even when none is assigned.
         return f"{backend}Stream_t __dace_current_stream = nullptr;"
     return None
@@ -957,7 +957,7 @@ def unparse_tasklet(
     if node.language != dtypes.Language.Python:
         # If this code runs on the host and is associated with a GPU stream,
         # set the stream to a local variable.
-        stream_declaration = current_stream_declaration(sdfg, state_dfg, node, legacy_cuda_codegen(codegen) is not None)
+        stream_declaration = current_stream_declaration(sdfg, state_dfg, node, old_gpu_codegen(codegen) is not None)
         if stream_declaration is not None:
             callsite_stream.write(stream_declaration, cfg, state_id, node)
 
@@ -1002,7 +1002,7 @@ def unparse_tasklet(
             callsite_stream.write(type(node).__properties__["code"].to_string(node.code), cfg, state_id, node)
 
         if not is_devicelevel_gpu(sdfg, state_dfg, node) and hasattr(node, "_cuda_stream"):
-            gpu_codegen = legacy_cuda_codegen(codegen)
+            gpu_codegen = old_gpu_codegen(codegen)
             if gpu_codegen is None:
                 return
             # The tasklet's own code names the stream through the local defined above, so the

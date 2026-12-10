@@ -12,7 +12,7 @@ TABLE = np.array([1.0, 2.0, 0.5, -3.0])
 
 def table_kernel_sdfg() -> dace.SDFG:
     """``B[i] = A[i] * table[i % 4]`` in a GPU_Device map, ``table`` an SDFG constant."""
-    sdfg = dace.SDFG("experimental_cuda_constant_array")
+    sdfg = dace.SDFG("new_gpu_constant_array")
     sdfg.add_constant("table", TABLE, dace.data.Array(dace.float64, [4]))
     for name in "AB":
         sdfg.add_array(name, [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
@@ -34,7 +34,7 @@ def test_a_kernel_reads_a_constant_array():
     import cupy
 
     sdfg = table_kernel_sdfg()
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         device = next(code for code in sdfg.generate_code() if code.language == "cu").clean_code
         a = cupy.arange(16, dtype=cupy.float64)
         b = cupy.zeros(16, dtype=cupy.float64)

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The pipeline that prepares a root SDFG for the experimental CUDA codegen."""
+"""The pipeline that prepares a root SDFG for the new GPU codegen."""
 
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import (
@@ -18,7 +18,7 @@ from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToAr
 
 
 class GPUCodegenPreprocessPipeline(Pipeline):
-    """Brings a root SDFG to the form the experimental CUDA codegen emits. Expects the dynamic thread-block and
+    """Brings a root SDFG to the form the new GPU codegen emits. Expects the dynamic thread-block and
     nested ``GPU_Device`` maps lowered."""
 
     def __init__(self):

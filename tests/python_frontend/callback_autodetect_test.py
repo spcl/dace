@@ -421,7 +421,7 @@ def device_sync_follows_callback(code: list) -> bool:
 @pytest.mark.new_gpu_codegen_only
 @pytest.mark.parametrize("simplify", [None, False, True])
 def test_gpu_callback_without_stream_is_fenced(simplify):
-    # The experimental codegen keeps its streams, so the callback is ordered by a device-wide sync after it.
+    # The new GPU codegen keeps its streams, so the callback is ordered by a device-wide sync after it.
     assert device_sync_follows_callback(stream_unaware_callback_code(nested=False, simplify=simplify))
 
 

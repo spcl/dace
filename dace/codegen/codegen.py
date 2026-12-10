@@ -175,11 +175,9 @@ def unselected_cuda_target() -> str:
     """The CUDA target not chosen in ``compiler.cuda.implementation``. Both share the GPU schedule types,
     so instantiating both would register duplicate dispatchers."""
     cuda_impl = config.Config.get("compiler", "cuda", "implementation")
-    if cuda_impl not in ("legacy", "experimental"):
-        raise ValueError(
-            f"Invalid compiler.cuda.implementation: {cuda_impl!r}. Please select one of 'legacy' or 'experimental'."
-        )
-    return "experimental_cuda" if cuda_impl == "legacy" else "cuda"
+    if cuda_impl not in ("old", "new"):
+        raise ValueError(f"Invalid compiler.cuda.implementation: {cuda_impl!r}. Please select one of 'old' or 'new'.")
+    return "new_gpu" if cuda_impl == "old" else "cuda"
 
 
 def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:

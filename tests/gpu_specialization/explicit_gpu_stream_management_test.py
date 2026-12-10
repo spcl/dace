@@ -542,7 +542,7 @@ def test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes():
 def test_preexpanded_legacy_ambient_stream_tasklet_is_wired():
     """A tasklet that baked ``__dace_current_stream`` with no stream connector
     (a libnode expanded before stream scheduling) gets an in-connector of that
-    exact name wired, so the experimental codegen does not see an undeclared
+    exact name wired, so the new GPU codegen does not see an undeclared
     identifier."""
     sdfg = dace.SDFG("legacy_ambient_stream")
     sdfg.add_array("A", [128], dace.uint32, dace.dtypes.StorageType.GPU_Global)

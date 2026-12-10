@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A kernel-local array the experimental codegen lifts out of the kernel is handed on through the kernel exit as
+"""A kernel-local array the new GPU codegen lifts out of the kernel is handed on through the kernel exit as
 the same container; that hand-over moves no data."""
 
 import numpy as np
@@ -41,7 +41,7 @@ def kernel_local_array_sdfg() -> dace.SDFG:
 
 def test_a_kernel_local_array_is_not_copied_onto_itself():
     sdfg = kernel_local_array_sdfg()
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         objects = sdfg.generate_code()
     kernels = [code.clean_code for code in objects if "__global__" in code.clean_code]
     assert len(kernels) == 1, "expected exactly one kernel"
@@ -56,7 +56,7 @@ def test_a_kernel_local_array_keeps_each_threads_values():
     a = rng.random((96, 40))
     b = np.zeros_like(a)
 
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         sdfg(A=a, B=b, N=96, M=40)
 
     np.testing.assert_allclose(b, a * a + 1)

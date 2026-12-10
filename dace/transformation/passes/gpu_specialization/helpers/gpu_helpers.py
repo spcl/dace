@@ -14,7 +14,7 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
 from dace.transformation.helpers import get_parent_maps
 
-#: The stream connector: the legacy codegen's ambient stream name, which expanded code uses under both codegens
+#: The stream connector: the old GPU codegen's ambient stream name, which expanded code uses under both codegens
 STREAM_CONNECTOR = CURRENT_STREAM_NAME
 
 

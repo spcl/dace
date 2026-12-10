@@ -30,8 +30,8 @@ def build_kernel_in_host_map_sdfg() -> dace.SDFG:
     return sdfg
 
 
-def generate_experimental_cuda(sdfg: dace.SDFG):
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+def generate_new_gpu(sdfg: dace.SDFG):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         return sdfg.generate_code()
 
 
@@ -41,7 +41,7 @@ def test_nested_kernel_launches_on_the_real_stream():
     sdfg = build_kernel_in_host_map_sdfg()
     launches = [
         line.strip()
-        for obj in generate_experimental_cuda(sdfg)
+        for obj in generate_new_gpu(sdfg)
         for line in obj.clean_code.splitlines()
         if "__dace_runkernel_" in line and line.strip().endswith(");") and "DACE_EXPORTED" not in line
     ]

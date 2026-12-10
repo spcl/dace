@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Default stream model: every kernel on stream 0 and one synchronization at the end.
 
-Dependent kernels have nothing to overlap, so this is the cheapest correct schedule (the legacy backend uses four
+Dependent kernels have nothing to overlap, so this is the cheapest correct schedule (the old GPU codegen uses four
 streams and eight syncs). The kernels sit in a host ``nblocks`` map, the CLOUDSC shape. Codegen only.
 """
 
@@ -53,7 +53,7 @@ def build_multi_kernel_sdfg() -> dace.SDFG:
 def generated_source() -> str:
     sdfg = build_multi_kernel_sdfg()
     sdfg.validate()
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         objects = sdfg.generate_code()
     assert any(obj.title == "CUDA" for obj in objects), "no CUDA code object was generated"
     return "\n".join(obj.clean_code for obj in objects)

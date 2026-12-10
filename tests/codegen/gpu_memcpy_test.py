@@ -20,7 +20,7 @@ def count_node(sdfg: dace.SDFG, node_type, ignore_gpustream_nodes=True):
     """Count top-level nodes of ``node_type``.
 
     Skips access nodes whose name contains ``stream`` so the same assertion
-    works against both the legacy and the experimental CUDA pipelines (the
+    works against both the old and the new GPU pipelines (the
     latter inserts a ``gpu_streams`` array at the top level).
     """
     nb_nodes = 0
@@ -296,7 +296,7 @@ def test_gpu_shared_to_global_1D():
     assert cp.allclose(ref, B)
 
     code = sdfg.generate_code()[1].clean_code  # Get GPU code (second file)
-    # A Shared->Global copy: ``dace::CopyND<...>::Copy`` (experimental) or ``dace::SharedToGlobal1D<...>::Copy`` (legacy)
+    # A Shared->Global copy: ``dace::CopyND<...>::Copy`` (new GPU codegen) or ``dace::SharedToGlobal1D<...>::Copy`` (legacy)
     assert re.search(r"dace::(CopyND<.+>::.+|SharedToGlobal1D<.+>)::Copy", code) is not None
 
 

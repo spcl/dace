@@ -3,7 +3,7 @@
 
 import dace
 from dace.codegen.targets.cuda import CUDACodeGen
-from dace.codegen.targets.experimental_cuda import ExperimentalCUDACodeGen
+from dace.codegen.targets.new_gpu import NewGPUCodeGen
 
 
 def build_gpu_sdfg():
@@ -25,20 +25,20 @@ def gpu_codegen_classes(sdfg):
     return {
         code_object.target
         for code_object in sdfg.generate_code()
-        if code_object.target.target_name in ("cuda", "experimental_cuda")
+        if code_object.target.target_name in ("cuda", "new_gpu")
     }
 
 
 def test_config_selects_active_gpu_codegen_at_runtime():
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="old"):
         used = gpu_codegen_classes(build_gpu_sdfg())
     assert used == {CUDACodeGen}
 
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         used = gpu_codegen_classes(build_gpu_sdfg())
-    assert used == {ExperimentalCUDACodeGen}
+    assert used == {NewGPUCodeGen}
 
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="old"):
         used = gpu_codegen_classes(build_gpu_sdfg())
     assert used == {CUDACodeGen}
 

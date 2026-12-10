@@ -214,7 +214,7 @@ __state->report.add_completion("{timer_name}", "GPU", __dace_ts_start_{idstr}, _
 def gpu_stream_of(node: nodes.Node, state: SDFGState) -> int:
     """The GPU stream a node runs on, or ``-1`` (recorded on the default stream).
 
-    The experimental codegen schedules ``Node.gpu_stream_id`` and a map exit takes its entry's; the legacy
+    The new GPU codegen schedules ``Node.gpu_stream_id`` and a map exit takes its entry's; the old GPU
     codegen attaches ``_cuda_stream`` to the node dynamically.
     """
     if isinstance(node, nodes.MapExit):

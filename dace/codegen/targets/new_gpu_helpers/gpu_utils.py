@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Helpers of the experimental CUDA codegen."""
+"""Helpers of the new GPU codegen."""
 
 from collections.abc import Iterator
 

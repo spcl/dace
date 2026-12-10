@@ -34,8 +34,8 @@ def _cuda_helper():
     """
 
     cuda_codegen = (
-        targets.experimental_cuda.ExperimentalCUDACodeGen
-        if Config.get("compiler", "cuda", "implementation") == "experimental"
+        targets.new_gpu.NewGPUCodeGen
+        if Config.get("compiler", "cuda", "implementation") == "new"
         else targets.cuda.CUDACodeGen
     )
     program = codeobject.CodeObject("cuda_helper", helper_code, "cpp", targets.cpu.CPUCodeGen, "CudaHelper")

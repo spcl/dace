@@ -139,7 +139,7 @@ def test_the_init_function_still_checks_what_runs_after_the_allocations():
     )
 
 
-@pytest.mark.old_gpu_codegen_only  # the legacy codegen's cross-stream events
+@pytest.mark.old_gpu_codegen_only  # the old GPU codegen's cross-stream events
 def test_cross_stream_event_synchronization_is_checked():
     """A silent EventRecord failure loses the ordering it was supposed to establish."""
     code = generated_code(cross_stream_consumer())

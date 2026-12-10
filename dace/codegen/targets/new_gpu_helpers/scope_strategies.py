@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Scope-emission strategies (RAII bracket managers) for the experimental CUDA codegen."""
+"""Scope-emission strategies (RAII bracket managers) for the new GPU codegen."""
 
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
@@ -23,7 +23,7 @@ from dace.transformation import helpers
 from dace.transformation.dataflow.add_threadblock_map import product
 
 if TYPE_CHECKING:
-    from dace.codegen.targets.experimental_cuda import ExperimentalCUDACodeGen, KernelSpec
+    from dace.codegen.targets.new_gpu import KernelSpec, NewGPUCodeGen
 
 
 def emit_dim_index_definitions(
@@ -67,8 +67,8 @@ class ScopeGenerationStrategy(ABC):
 
     SCHEDULE: dtypes.ScheduleType = None
 
-    def __init__(self, codegen: "ExperimentalCUDACodeGen"):
-        self.codegen: ExperimentalCUDACodeGen = codegen
+    def __init__(self, codegen: "NewGPUCodeGen"):
+        self.codegen: NewGPUCodeGen = codegen
         self._dispatcher: TargetDispatcher = codegen._dispatcher
         self._current_kernel_spec: KernelSpec = codegen._current_kernel_spec
 
