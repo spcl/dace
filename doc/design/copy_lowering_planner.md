@@ -8,7 +8,8 @@ codegen is wired yet; this document defines the contract they must implement.
 ## 1. Why
 
 The ICON-VT smoke (`relayout/docs/smoke_experiments.md`) measures a vertical stencil at
-three precisions on one machine:
+three precisions on one machine (the Ault CPU run is in section 2b there; the
+low-precision warp templates are in [low_precision_warp_copy.md](low_precision_warp_copy.md)):
 
 | dtype | good layout (levels contiguous) | bad layout (cells contiguous) | ratio |
 | --- | ---: | ---: | ---: |

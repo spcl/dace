@@ -88,3 +88,26 @@ def test_reuse_removes_the_overfetch_amplification():
 def test_vector_width_follows_element_size(dtype_bytes: int, expected: int):
     plan = plan_copy(Pattern(extents=(1024,), strides=(dtype_bytes,), dtype_bytes=dtype_bytes))
     assert plan.vector_elements == expected
+
+
+def test_warp_assignment_for_a_long_line():
+    # A 32 KiB line needs 16 lanes of 2-element vectors; two lines fit one warp.
+    plan = plan_copy(Pattern(extents=(4096,), strides=(8,), dtype_bytes=8))
+    assert plan.template_kind == "line"
+    assert plan.warp_axis == 0
+    assert plan.lanes_per_line == 32
+    assert plan.columns_per_warp == 1
+
+
+def test_warp_assignment_for_a_short_line():
+    # A 16 B line needs one lane; the warp takes 32 such lines at once.
+    plan = plan_copy(Pattern(extents=(2,), strides=(8,), dtype_bytes=8))
+    assert plan.lanes_per_line == 1
+    assert plan.columns_per_warp == 32
+
+
+def test_gather_uses_one_warp_per_column():
+    plan = plan_copy(Pattern(extents=(4096, 1), strides=(720, 8), dtype_bytes=8))
+    assert plan.template_kind == "columns"
+    assert plan.warp_axis is None
+    assert plan.columns_per_warp == 1

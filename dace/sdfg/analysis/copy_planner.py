@@ -77,6 +77,14 @@ class CopyPlan:
     amplification: float
     #: Bank-conflict degree of the access pattern (1 is conflict-free).
     bank_conflict: int
+    #: The axis a warp walks for the line plan, or ``None`` for the column gather.
+    warp_axis: int | None
+    #: Lanes of a warp that cooperate on one line (1 means one lane per column).
+    lanes_per_line: int
+    #: Columns of a gather one warp can take in turn (1: one warp per column).
+    columns_per_warp: int
+    #: The template a lowering emits: ``"line"`` or ``"columns"``.
+    template_kind: str
     #: Why the plan chose what it chose.
     reason: str
 
@@ -117,6 +125,10 @@ def plan_copy(
             stage_bytes=tile_bytes if tile_bytes <= shared_bytes else 0,
             amplification=float(max(1, ceil(line_bytes / run))),
             bank_conflict=gcd(max(1, abs(pattern.strides[0]) // pattern.dtype_bytes), banks),
+            warp_axis=None,
+            lanes_per_line=1,
+            columns_per_warp=1,
+            template_kind="columns",
             reason="no unit-stride axis: one warp gathers into a local tile, one element per lane",
         )
     axis = min(candidates, key=lambda a: pattern.strides[a])
@@ -156,5 +168,9 @@ def plan_copy(
         stage_bytes=tile_bytes if staged else 0,
         amplification=amplification,
         bank_conflict=bank_conflict,
+        warp_axis=axis,
+        lanes_per_line=min(warp, ceil(run_bytes / (vector_elements * pattern.dtype_bytes))),
+        columns_per_warp=max(1, warp // min(warp, ceil(run_bytes / (vector_elements * pattern.dtype_bytes)))),
+        template_kind="line",
         reason=reason,
     )
