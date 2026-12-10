@@ -703,7 +703,12 @@ def insert_state_end_syncs(sdfg: SDFG, sync_state: dict[SDFGState, OrderedSet], 
             if not isinstance(node, nodes.AccessNode) or node.data != GPU_STREAM_ARRAY or state.out_degree(node) != 0:
                 continue
             sid = stream_for_access_node(state, node, assignments)
-            if sid is not None and sid not in stream_sinks:
+            if sid is None:
+                raise NotImplementedError(
+                    f"Cannot synchronize the end of state {state.label}: the GPU stream access node {node} is not "
+                    "written by a node with an assigned stream"
+                )
+            if sid not in stream_sinks:
                 stream_sinks[sid] = node
 
         existing_sinks = [
