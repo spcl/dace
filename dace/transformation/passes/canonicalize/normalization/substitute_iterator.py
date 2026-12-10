@@ -1,0 +1,129 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""One iterator substitution shared by the iteration-domain normalizers.
+
+Every member of ticket 18 rewrites a domain (a ``Map`` range or a ``LoopRegion`` header) and then substitutes the old
+iterator by an expression of the new one everywhere the body reads it. Each member used to carry its own copy of that
+substitution; this module holds the single one the ``18-S`` tickets switch them to.
+"""
+
+import sympy
+
+from dace import SDFG, symbolic
+from dace.sdfg import nodes
+from dace.sdfg.replace import replace_in_codeblock, replace_properties_dict
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.symbolic import pystr_to_symbolic, symstr
+
+
+def replace_iterator(
+    scope: LoopRegion | nodes.MapEntry, state: SDFGState | None, old: str, new_value: sympy.Basic
+) -> None:
+    """Replace iterator ``old`` by ``new_value`` everywhere the body of ``scope`` reads it.
+
+    Rewritten: memlets (both subsets), tasklet code, interstate edges (right-hand sides and conditions, never the
+    assigned keys), nested symbol maps, and the map ranges, loop headers and branch conditions nested below ``scope``.
+    Kept: ``scope``'s own range or loop header (the caller owns the domain rewrite) and every data descriptor
+    (scope-local members move those themselves once they proved the descriptors are scope-local).
+
+    :param scope: The loop whose body, or the map entry whose scope, reads ``old``.
+    :param state: The state holding ``scope`` for a map, ``None`` for a loop.
+    :param old: The iterator to replace.
+    :param new_value: What ``old`` reads as now, e.g. ``i + b`` once a rebase moved the begin into the body.
+    """
+    repl = {old: symstr(new_value)}
+    symrepl = {pystr_to_symbolic(old): new_value}
+    if isinstance(scope, LoopRegion):
+        replace_in_region_body(scope, repl, symrepl, old, new_value)
+    elif isinstance(scope, nodes.MapEntry):
+        if state is None:
+            raise ValueError("Replacing a map iterator needs the state that holds the map.")
+        body = list(state.scope_subgraph(scope, include_entry=False, include_exit=False).nodes())
+        for node in body:
+            replace_properties_dict(node, repl, symrepl, sdfg=state.sdfg)
+        # ``all_edges`` reaches the boundary memlets too: each is incident to a body node.
+        for edge in state.all_edges(*body):
+            if edge.data is not None:
+                edge.data.replace({old: new_value})
+        for node in body:
+            if isinstance(node, nodes.NestedSDFG) and node.sdfg is not None:
+                replace_in_region_body(node.sdfg, repl, symrepl, old, new_value)
+    else:
+        raise TypeError(f"Cannot replace an iterator over {type(scope).__name__}: need a LoopRegion or MapEntry.")
+
+
+def replace_in_region_body(
+    cfg: ControlFlowRegion,
+    repl: dict[str, str],
+    symrepl: dict[symbolic.SymbolicType, symbolic.SymbolicType],
+    old: str,
+    new_value: sympy.Basic,
+) -> None:
+    """Substitute ``old`` by ``new_value`` in the body of ``cfg``, never in ``cfg``'s own header or descriptors.
+
+    :param cfg: The region whose body reads ``old``.
+    :param repl: ``old`` to replacement, as source strings (for code and interstate edges).
+    :param symrepl: ``old`` to replacement, as symbolic expressions (for subsets and properties).
+    :param old: The iterator to replace.
+    :param new_value: What ``old`` reads as now.
+    """
+    for edge in cfg.all_interstate_edges(recursive=True):
+        edge.data.replace_dict(repl, replace_keys=False)
+    for region in cfg.all_control_flow_regions(recursive=True):
+        if region is cfg or isinstance(region, SDFG):
+            continue
+        if isinstance(region, LoopRegion):
+            replace_properties_dict(region, repl, symrepl, sdfg=region.sdfg)
+        elif isinstance(region, ConditionalBlock):
+            for branch in region.branches:
+                if branch[0] is not None:
+                    replace_in_codeblock(branch[0], repl)
+    for sdfg in cfg.all_sdfgs_recursive():
+        if sdfg is cfg:
+            continue
+        replace_in_sdfg_states(sdfg, repl, symrepl, old, new_value)
+    for block in cfg.states():
+        replace_in_state_nodes(block, repl, symrepl, old, new_value)
+
+
+def replace_in_sdfg_states(
+    sdfg: SDFG,
+    repl: dict[str, str],
+    symrepl: dict[symbolic.SymbolicType, symbolic.SymbolicType],
+    old: str,
+    new_value: sympy.Basic,
+) -> None:
+    """Substitute ``old`` by ``new_value`` in every state of ``sdfg``, its descriptors untouched.
+
+    :param sdfg: The SDFG whose states read ``old``.
+    :param repl: ``old`` to replacement, as source strings (for code and interstate edges).
+    :param symrepl: ``old`` to replacement, as symbolic expressions (for subsets and properties).
+    :param old: The iterator to replace.
+    :param new_value: What ``old`` reads as now.
+    """
+    for block in sdfg.states():
+        replace_in_state_nodes(block, repl, symrepl, old, new_value)
+
+
+def replace_in_state_nodes(
+    block: SDFGState,
+    repl: dict[str, str],
+    symrepl: dict[symbolic.SymbolicType, symbolic.SymbolicType],
+    old: str,
+    new_value: sympy.Basic,
+) -> None:
+    """Substitute ``old`` by ``new_value`` in the nodes and memlets of one state.
+
+    :param block: The state whose nodes and memlets read ``old``.
+    :param repl: ``old`` to replacement, as source strings (for code and interstate edges).
+    :param symrepl: ``old`` to replacement, as symbolic expressions (for subsets and properties).
+    :param old: The iterator to replace.
+    :param new_value: What ``old`` reads as now.
+    """
+    for node in block.nodes():
+        replace_properties_dict(node, repl, symrepl, sdfg=block.sdfg)
+    for edge in block.edges():
+        if edge.data is not None:
+            edge.data.replace({old: new_value})
+
+
+__all__ = ["replace_iterator"]
