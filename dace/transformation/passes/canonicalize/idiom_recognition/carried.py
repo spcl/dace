@@ -1304,11 +1304,16 @@ class LiftReductions(ppl.Pass):
         masked = [value for _, value, row in planned if row is Row.MASKED_REDUCE]
         if masked and not any(guard_is_opaque(value.guard) for value in masked):
             lifted += MaskGuardedAccumulation().apply_pass(sdfg, pipeline_results) or 0
+        created = 0
         if Row.REDUCE in rows:
             lifted += fuse_chained_increments(sdfg)
+            before = lifted
             lifted += self.lift_plain(sdfg, pipeline_results)
+            created = lifted - before
         if Row.ARG_REDUCE in rows:
+            before = lifted
             lifted += ArgMaxLift().apply_pass(sdfg, pipeline_results) or 0
+            created += lifted - before
         if Row.MASKED_REDUCE in rows:
             lifted += LoopToConditionalReduce().apply_pass(sdfg, pipeline_results) or 0
         if Row.ARRAY_REDUCE in rows:
@@ -1317,8 +1322,11 @@ class LiftReductions(ppl.Pass):
             lifted += ConstantStoreToLogicalReduction().apply_pass(sdfg, pipeline_results) or 0
         if Row.FIND_FIRST in rows:
             lifted += LiftBreakToFindFirst().apply_pass(sdfg, pipeline_results) or 0
-        # The seed and combine folds normalize the Reduce a row rewrite creates, in the same pass.
-        if rows & {Row.REDUCE, Row.ARG_REDUCE}:
+        # The seed and combine folds normalize the Reduce a row rewrite creates, in the same pass, so they
+        # run only when such a rewrite ran. A member's Reduce keeps its seed and combine until the finish
+        # folds: the scatter versioning and accumulator lifts below match the explicit ``X[s] = X[s] + r``
+        # shape, and folding the gromacs scatter's combine early pins its fallback loop.
+        if created:
             lifted += FoldIdentitySeedIntoReduce().apply_pass(sdfg, pipeline_results) or 0
             lifted += FoldCombineIntoReduce().apply_pass(sdfg, pipeline_results) or 0
         return lifted or None
