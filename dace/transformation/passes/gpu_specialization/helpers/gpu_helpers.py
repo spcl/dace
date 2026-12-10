@@ -28,9 +28,7 @@ def is_stream_wiring_applied(sdfg: SDFG) -> bool:
 
 
 def enclosing_map_chain(state: SDFGState, node: nodes.Node, schedule: dtypes.ScheduleType) -> list[nodes.MapEntry]:
-    """Outermost-first chain of the ``schedule`` maps enclosing ``node`` in ``state``. Clears the scope cache
-    first."""
-    state._clear_scopedict_cache()
+    """Outermost-first chain of the ``schedule`` maps enclosing ``node`` in ``state``."""
     return [
         entry
         for entry, entry_state in reversed(get_parent_maps(state, node))

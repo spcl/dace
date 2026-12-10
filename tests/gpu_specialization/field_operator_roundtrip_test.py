@@ -21,13 +21,13 @@ metrics_level = dace.symbol("metrics_level", dace.int64)
 
 
 @dace.program
-def _scan_body(inp_local: dace.float64[M], out_local: dace.float64[M]):
+def scan_body(inp_local: dace.float64[M], out_local: dace.float64[M]):
     for i in dace.map[0:M]:
         out_local[i] = inp_local[i] * 2.0 + 1.0
 
 
 @dace.program
-def _field_operator_core(inp: dace.float64[N], out_0: dace.float64[M], out_1: dace.float64[M]):
+def field_operator_core(inp: dace.float64[N], out_0: dace.float64[M], out_1: dace.float64[M]):
     """Captures the original SDFG's Map -> NSDFG -> Array data path.
 
     Two NSDFG-style scans, each writing a GPU_Global transient Array that's
@@ -39,14 +39,14 @@ def _field_operator_core(inp: dace.float64[N], out_0: dace.float64[M], out_1: da
     tmp_1: dace.float64 = 2.0
     tmp_6 = np.ndarray(M, dtype=np.float64)
     tmp_7 = np.ndarray(M, dtype=np.float64)
-    _scan_body(inp[:M], tmp_6)
-    _scan_body(inp[:M], tmp_7)
+    scan_body(inp[:M], tmp_6)
+    scan_body(inp[:M], tmp_7)
     for i in dace.map[0:M]:
         out_0[i] = tmp_6[i] + tmp_0
         out_1[i] = tmp_7[i] + tmp_1
 
 
-def _attach_metrics_blocks(sdfg: dace.SDFG) -> None:
+def attach_metrics_blocks(sdfg: dace.SDFG) -> None:
     """Add ConditionalBlock metrics_entry / metrics_exit around the body.
 
     Each block contains one state and is guarded by ``metrics_level >= 10``.
@@ -90,15 +90,15 @@ def _attach_metrics_blocks(sdfg: dace.SDFG) -> None:
     sdfg.add_edge(sink_block, exit_region, dace.InterstateEdge())
 
 
-def _build_field_operator_sdfg() -> dace.SDFG:
-    sdfg = _field_operator_core.to_sdfg(simplify=False)
-    _attach_metrics_blocks(sdfg)
+def build_field_operator_sdfg() -> dace.SDFG:
+    sdfg = field_operator_core.to_sdfg(simplify=False)
+    attach_metrics_blocks(sdfg)
     sdfg.apply_gpu_transformations()
     sdfg.validate()
     return sdfg
 
 
-def _run(sdfg: dace.SDFG, n: int, m: int, metrics: int):
+def run_helper(sdfg: dace.SDFG, n: int, m: int, metrics: int):
     """Compile + execute, return ``out_0`` and ``out_1`` for assertion."""
     inp = np.arange(n, dtype=np.float64)
     out_0 = np.zeros(m, dtype=np.float64)
@@ -108,7 +108,7 @@ def _run(sdfg: dace.SDFG, n: int, m: int, metrics: int):
     return out_0, out_1
 
 
-def _expected(n: int, m: int):
+def expected(n: int, m: int):
     base = np.arange(n, dtype=np.float64)[:m] * 2.0 + 1.0
     return base + 1.0, base + 2.0
 
@@ -116,7 +116,7 @@ def _expected(n: int, m: int):
 @pytest.mark.gpu
 def test_field_operator_roundtrip_and_run():
     """Mid-flight save/load: build -> compile (warms pipeline) -> save -> reload -> compile -> run."""
-    sdfg = _build_field_operator_sdfg()
+    sdfg = build_field_operator_sdfg()
 
     # Compiling sets ``gpu_stream_id`` and wires ``gpu_streams``; both survive the round trip
     sdfg.compile()
@@ -130,8 +130,8 @@ def test_field_operator_roundtrip_and_run():
     reloaded.compile()
 
     n, m = 16, 8
-    out_0, out_1 = _run(reloaded, n, m, metrics=0)
-    exp_0, exp_1 = _expected(n, m)
+    out_0, out_1 = run_helper(reloaded, n, m, metrics=0)
+    exp_0, exp_1 = expected(n, m)
     np.testing.assert_allclose(out_0, exp_0)
     np.testing.assert_allclose(out_1, exp_1)
 

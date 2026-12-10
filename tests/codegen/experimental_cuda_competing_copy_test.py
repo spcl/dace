@@ -21,7 +21,7 @@ from dace.codegen.exceptions import CodegenError
 from dace.transformation.passes import insert_explicit_copies
 
 
-def _kernel_and_copy_into_one_array_sdfg() -> dace.SDFG:
+def kernel_and_copy_into_one_array_sdfg() -> dace.SDFG:
     """``C[0:Min(K, N)]`` written by a kernel, ``C[Max(K, 0):N]`` by a device-to-device copy from ``B``."""
     GPU = dtypes.StorageType.GPU_Global
     sdfg = dace.SDFG("kernel_and_copy_into_one_array")
@@ -40,7 +40,7 @@ def _kernel_and_copy_into_one_array_sdfg() -> dace.SDFG:
     return sdfg
 
 
-def _one_source_copied_into_two_arrays_sdfg() -> dace.SDFG:
+def one_source_copied_into_two_arrays_sdfg() -> dace.SDFG:
     """``S[Max(K, 0):N]`` copied to both ``D`` and ``E``, each also written by a kernel over ``0:Min(K, N)``.
 
     Reduced from GT4Py ``concat_where`` over a dynamic domain (``test_lap_like``): the two copies out
@@ -66,14 +66,14 @@ def _one_source_copied_into_two_arrays_sdfg() -> dace.SDFG:
     return sdfg
 
 
-def _generate_code(sdfg: dace.SDFG):
+def generate_code_helper(sdfg: dace.SDFG):
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
         return sdfg.generate_code()
 
 
 def test_a_device_copy_with_an_undecidable_competing_write_is_not_emitted_on_the_host():
-    sdfg = _kernel_and_copy_into_one_array_sdfg()
-    frame = [code for code in _generate_code(sdfg) if code.title == "Frame"]
+    sdfg = kernel_and_copy_into_one_array_sdfg()
+    frame = [code for code in generate_code_helper(sdfg) if code.title == "Frame"]
     assert len(frame) == 1, "expected exactly one frame code object"
     code = frame[0].clean_code
 
@@ -82,8 +82,8 @@ def test_a_device_copy_with_an_undecidable_competing_write_is_not_emitted_on_the
 
 
 def test_copies_out_of_one_source_into_different_arrays_are_all_emitted_on_the_device():
-    sdfg = _one_source_copied_into_two_arrays_sdfg()
-    frame = [code for code in _generate_code(sdfg) if code.title == "Frame"]
+    sdfg = one_source_copied_into_two_arrays_sdfg()
+    frame = [code for code in generate_code_helper(sdfg) if code.title == "Frame"]
     assert len(frame) == 1, "expected exactly one frame code object"
     code = frame[0].clean_code
 
@@ -99,7 +99,7 @@ def test_a_device_copy_left_implicit_is_an_error_rather_than_a_host_copy():
         insert_explicit_copies.InsertExplicitCopies, "_replace_direct_copies", autospec=True, return_value=0
     ):
         with pytest.raises(CodegenError, match="involves GPU memory"):
-            _generate_code(_kernel_and_copy_into_one_array_sdfg())
+            generate_code_helper(kernel_and_copy_into_one_array_sdfg())
 
 
 if __name__ == "__main__":

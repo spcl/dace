@@ -322,7 +322,9 @@ class CPPUnparser:
                         self.locals.define(target.id, t.lineno, self._indent, inferred_type)
                         self.write(dace.dtypes._CTYPES[inferred_type.type] + " ")
                     else:
-                        self.locals.define(target.id, t.lineno, self._indent)
+                        # The type is still recorded where it is known, for expressions that depend on it (e.g., the
+                        # real part of a complex number)
+                        self.locals.define(target.id, t.lineno, self._indent, self._expr_type(t.value))
                         self.write("auto ")
 
             # dispatch target
@@ -899,7 +901,7 @@ class CPPUnparser:
                         self.write(f", {power})")
                     self.write(")")
                     return
-                elif power is not None and float(power) in (0.5, -0.5):  # Square root
+                elif power is not None and float(power) == 0.5 or float(power) == -0.5:  # Square root
                     if float(power) == -0.5:
                         # rsqrt
                         self.write("reciprocal(")
@@ -909,19 +911,6 @@ class CPPUnparser:
                     if float(power) == -0.5:
                         self.write(")")
                     return
-
-            # A ``p/q`` exponent is C++ integer division: ``pow(x, 1/3)`` is ``pow(x, 0)``
-            negated = isinstance(t.right, ast.UnaryOp) and isinstance(t.right.op, ast.USub)
-            quotient = t.right.operand if negated else t.right
-            if isinstance(quotient, ast.BinOp) and isinstance(quotient.op, ast.Div):
-                self.write("dace::math::rational_pow(")
-                self.dispatch(t.left)
-                self.write(", -(" if negated else ", ")
-                self.dispatch(quotient.left)
-                self.write("), " if negated else ", ")
-                self.dispatch(quotient.right)
-                self.write(")")
-                return
 
             # General pow operator
             self.write("dace::math::pow(")
@@ -970,7 +959,21 @@ class CPPUnparser:
         interleave(lambda: self.write(s), self.dispatch, t.values)
         self.write(")")
 
+    def _expr_type(self, expr: ast.expr) -> dace.dtypes.typeclass | None:
+        """The inferred type of an expression of the code, or None if it is unknown."""
+        symbols = {name: dtype for name, dtype in self.locals.get_name_type_associations().items() if dtype is not None}
+        symbols.update(self.defined_symbols)
+        return type_inference.infer_expr_type(expr, symbols)
+
     def _Attribute(self, t):
+        if isinstance(t.ctx, ast.Load) and t.attr in ("real", "imag"):
+            # In C++, the parts of a complex number are member functions
+            dtype = self._expr_type(t.value)
+            if isinstance(dtype, dace.dtypes.typeclass) and dtype.is_complex():
+                self.dispatch(t.value)
+                self.write(f".{t.attr}()")
+                return
+
         self.dispatch(t.value)
         # Special case: 3.__abs__() is a syntax error, so if t.value
         # is an integer literal then we need to either parenthesize
@@ -1011,6 +1014,11 @@ class CPPUnparser:
     renamed_calls = {**modulo_calls, **TYPECAST_CPP}
 
     def _Call(self, t: ast.Call):
+        # ``z.real()`` is already the C++ member call: ``_Attribute`` would add a second pair of parentheses
+        if isinstance(t.func, ast.Attribute) and t.func.attr in ("real", "imag") and not t.args and not t.keywords:
+            self.dispatch(t.func.value)
+            self.write(f".{t.func.attr}()")
+            return
         # Special cases for sympy functions
         if isinstance(t.func, ast.Name):
             if t.func.id in self.callcmps:

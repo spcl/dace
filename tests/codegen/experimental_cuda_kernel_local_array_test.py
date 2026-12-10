@@ -12,7 +12,7 @@ N = dace.symbol("N")
 M = dace.symbol("M")
 
 
-def _kernel_local_array_sdfg() -> dace.SDFG:
+def kernel_local_array_sdfg() -> dace.SDFG:
     """B[i, :] = A[i, :]^2 + 1 per kernel thread, staged through a per-thread array of M elements."""
     sdfg = dace.SDFG("kernel_local_array")
     sdfg.add_array("A", (N, M), dace.float64)
@@ -40,7 +40,7 @@ def _kernel_local_array_sdfg() -> dace.SDFG:
 
 
 def test_a_kernel_local_array_is_not_copied_onto_itself():
-    sdfg = _kernel_local_array_sdfg()
+    sdfg = kernel_local_array_sdfg()
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
         objects = sdfg.generate_code()
     kernels = [code.clean_code for code in objects if "__global__" in code.clean_code]
@@ -51,7 +51,7 @@ def test_a_kernel_local_array_is_not_copied_onto_itself():
 
 @pytest.mark.gpu
 def test_a_kernel_local_array_keeps_each_threads_values():
-    sdfg = _kernel_local_array_sdfg()
+    sdfg = kernel_local_array_sdfg()
     rng = np.random.default_rng(0)
     a = rng.random((96, 40))
     b = np.zeros_like(a)

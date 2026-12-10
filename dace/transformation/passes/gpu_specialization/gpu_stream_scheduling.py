@@ -62,7 +62,7 @@ class GPUStreamSchedulingStrategy(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    def apply_pass(self, sdfg: SDFG, _) -> dict[nodes.Node, int] | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[nodes.Node, int] | None:
         if sdfg.parent_sdfg is not None:
             raise ValueError(
                 f"{type(self).__name__}: stream scheduling must run on the root SDFG. "
@@ -103,6 +103,9 @@ def both_within_gpu_kernel(state: SDFGState, src: nodes.Node, dst: nodes.Node) -
 class PerComponentGPUStreamScheduler(GPUStreamSchedulingStrategy):
     """One stream per weakly connected component of a root state (wrapping at
     ``compiler.cuda.max_concurrent_streams``); nested SDFGs inherit it. Syncs follow :func:`edge_sync_node`."""
+
+    def __init__(self):
+        self._max_concurrent_streams = 0
 
     def assign_streams(self, sdfg: SDFG) -> dict[nodes.Node, int]:
         self._max_concurrent_streams = int(Config.get("compiler", "cuda", "max_concurrent_streams"))
@@ -349,7 +352,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
 
     def __init__(self, synchronize_on_exit: bool | None = None):
         # ``None`` reads ``compiler.cuda.synchronize_on_exit``
-        self._synchronize_on_exit: bool | None = synchronize_on_exit
+        self._synchronize_on_exit = synchronize_on_exit
         self._per_component_fallback: PerComponentGPUStreamScheduler | None = None
         self._state_kinds: dict[SDFGState, NodeKind] = {}
         self._gpu_written: OrderedSet[str] = OrderedSet()

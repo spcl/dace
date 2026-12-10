@@ -3,7 +3,7 @@ import dace.library
 from dace.codegen import common
 
 
-def _cmake_packages() -> list[str]:
+def cmake_packages_for_backend() -> list[str]:
     """HIP builds find their toolchain in the runtime CMake file; ``FindCUDA`` would fail without a CUDA toolkit."""
     return [] if common.get_gpu_backend() == "hip" else ["CUDA"]
 
@@ -11,7 +11,7 @@ def _cmake_packages() -> list[str]:
 @dace.library.environment
 class CUDA:
     cmake_minimum_version = None
-    cmake_packages = _cmake_packages
+    cmake_packages = cmake_packages_for_backend
     cmake_variables = {}
     cmake_includes = []
     cmake_libraries = []

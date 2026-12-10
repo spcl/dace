@@ -1309,8 +1309,14 @@ class OR(sympy.Function):
         :param y: Second operand.
         :return: Return value (literal or symbolic).
         """
-        if x.is_Boolean and y.is_Boolean:
-            return x or y
+        # Only a literal operand folds: Python's ``or`` on symbolic booleans returns ``x`` (``(not p) or (not q)`` was
+        # ``not p``). A literal one short-circuits: ``True or p`` is True, ``False or p`` is ``p``.
+        if x is sympy.true or y is sympy.true:
+            return sympy.true
+        if x is sympy.false:
+            return y
+        if y is sympy.false:
+            return x
 
     def _eval_is_boolean(self):
         return True
@@ -1326,8 +1332,14 @@ class AND(sympy.Function):
         :param y: Second operand.
         :return: Return value (literal or symbolic).
         """
-        if x.is_Boolean and y.is_Boolean:
-            return x and y
+        # Only a literal operand folds: Python's ``and`` on symbolic booleans returns ``y`` (``(not p) and (not q)``
+        # was ``not q``). A literal one short-circuits: ``False and p`` is False, ``True and p`` is ``p``.
+        if x is sympy.false or y is sympy.false:
+            return sympy.false
+        if x is sympy.true:
+            return y
+        if y is sympy.true:
+            return x
 
     def _eval_is_boolean(self):
         return True
@@ -1344,7 +1356,8 @@ class IfExpr(sympy.Function):
         :param z: If false return this.
         :return: Return value (literal or symbolic).
         """
-        if x.is_Boolean:
+        # Only a literal predicate picks an arm: a symbolic one is truthy, so ``(a if not p else b)`` was ``a``
+        if isinstance(x, sympy.logic.boolalg.BooleanAtom):
             return y if x else z
 
     def _eval_is_real(self):
@@ -1642,30 +1655,25 @@ def sympy_divide_fix(expr):
 
     int_floor = sympy.Function("int_floor")
 
-    # Rewrites each occurrence in place: ``subs`` would also rewrite an equal quotient inside an exponent
-    def rewrite(node):
-        if isinstance(node, sympy.Pow) and not node.exp.is_integer:
-            # The printer lowers a non-integer exponent's exact quotient itself
-            base = rewrite(node.base)
-            return node if base == node.base else node.func(base, node.exp)
-        args = tuple(rewrite(arg) for arg in node.args)
-        node = node if args == node.args else node.func(*args)
-        if not isinstance(node, sympy.Mul):
-            return node
-        # ``rest * (1/k)`` is the integer division ``rest / k``
-        ri = next(
-            (
-                i
-                for i, arg in enumerate(node.args)
-                if isinstance(arg, sympy.Number) and abs(arg) < 1 and 1 / arg == int(1 / arg)
-            ),
-            None,
-        )
-        if ri is None:
-            return node
-        return int_floor(sympy.Mul(*node.args[:ri], *node.args[ri + 1 :]), int(1 / node.args[ri]))
+    processed = 1
+    while processed > 0:
+        processed = 0
+        for candidate in nexpr.find(sympy.Mul):
+            for i, arg in enumerate(candidate.args):
+                if isinstance(arg, sympy.Number) and abs(arg) >= 1:
+                    continue
+                if isinstance(arg, sympy.Number) and (1 / arg) == int(1 / arg):
+                    ri = i
+                    break
+            else:
+                continue
+            nexpr = nexpr.subs(
+                candidate,
+                int_floor(sympy.Mul(*(candidate.args[:ri] + candidate.args[ri + 1 :])), int(1 / candidate.args[ri])),
+            )
+            processed += 1
 
-    return rewrite(nexpr)
+    return nexpr
 
 
 @cache
@@ -2829,15 +2837,13 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         base = self._print(expr.args[0])
         exponent = self._print(expr.args[1])
 
+        # Special case for square root
         if self.cpp_mode:
-            # Decided on the exponent, not its text: ``Rational(1, 2)`` prints ``1/2``, which ``float()`` rejects
-            if expr.args[1] == sympy.Rational(1, 2) or (expr.args[1].is_Float and float(expr.args[1]) == 0.5):
-                return f"dace::math::sqrt({base})"
-            # A bare ``p/q`` exponent is C++ integer division: ``pow(x, 1/3)`` is ``pow(x, 0)``, ``pow(x, N/3)`` too
-            if not expr.args[1].is_integer:
-                num, den = sympy.fraction(sympy.together(expr.args[1]))
-                if den != 1:
-                    return f"dace::math::rational_pow({base}, {self._print(num)}, {self._print(den)})"
+            try:
+                if float(exponent) == 0.5:
+                    return f"dace::math::sqrt({base})"
+            except ValueError:
+                pass
 
         # Special case for integer powers
         try:
@@ -2850,16 +2856,13 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
             res = f"({base})"
             for _ in range(1, int_exp):
                 res += f" * ({base})"
-            if int_exp > 1:
-                # One operand: bare, ``x / N**2`` prints ``x/(N) * (N)``, which is ``x``
-                res = f"({res})"
 
             if negative:
                 res = f"reciprocal({res})"
             return res
         except ValueError:
             if self.cpp_mode:
-                return f"dace::math::pow({base}, {exponent})"
+                return f"dace::math::pow({self._print(expr.args[0])}, {self._print(expr.args[1])})"
             else:
                 return f"({self._print(expr.args[0])}) ** ({self._print(expr.args[1])})"
 

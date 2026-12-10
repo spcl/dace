@@ -24,10 +24,10 @@ class GPUStreamWiring(ppl.Pass):
     """Allocate ``gpu_streams``, wire the connectors and insert the strategy's syncs."""
 
     def __init__(self, strategy: GPUStreamSchedulingStrategy):
-        self._strategy = strategy
+        self.strategy = strategy
 
     def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
-        return {type(self._strategy)}
+        return {type(self.strategy)}
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.AccessNodes | ppl.Modifies.Memlets | ppl.Modifies.Tasklets
@@ -35,7 +35,7 @@ class GPUStreamWiring(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         if sdfg.parent_sdfg is not None:
             raise ValueError(
                 f"GPUStreamWiring: must run on the root SDFG. Got nested SDFG "
@@ -48,5 +48,5 @@ class GPUStreamWiring(ppl.Pass):
 
         allocate_stream_array(sdfg, num_streams)
         wire_stream_connectors(sdfg, assignments)
-        self._strategy.insert_syncs(sdfg, assignments)
+        self.strategy.insert_syncs(sdfg, assignments)
         return num_streams

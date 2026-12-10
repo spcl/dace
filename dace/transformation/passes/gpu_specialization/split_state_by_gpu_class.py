@@ -6,6 +6,8 @@ predecessor state; lifting the GPU middle out leaves the CPU suffix in the origi
 (``GPU -> CPU -> GPU``, cycles, ``MIXED`` interior nodes) are refused.
 """
 
+from typing import Any
+
 from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState
@@ -87,7 +89,7 @@ class SplitStateByGPUClass(ppl.Pass):
         # Requires GPU copies as ``CopyLibraryNode``s
         return {InsertExplicitCopies}
 
-    def apply_pass(self, sdfg: SDFG, _: dict) -> dict[str, int] | None:
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, int] | None:
         # Does not split a wired SDFG
         if is_stream_wiring_applied(sdfg):
             return None

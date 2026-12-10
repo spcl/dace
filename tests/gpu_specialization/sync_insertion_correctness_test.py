@@ -9,14 +9,14 @@ from tests.utils import gpu_stream_sdfg, stream_syncs
 
 pytestmark = [pytest.mark.gpu, pytest.mark.new_gpu_codegen_only]
 
-_N = dace.symbol("_N", dtype=dace.int64)
+N_SYM = dace.symbol("N_SYM", dtype=dace.int64)
 
 
 def count_stream_syncs(sdfg: dace.SDFG) -> int:
     return sum(len(stream_syncs(state)) for nsdfg in sdfg.all_sdfgs_recursive() for state in nsdfg.states())
 
 
-def _run_gpu_and_check(
+def run_gpu_and_check(
     program,
     *,
     args: dict,
@@ -38,13 +38,13 @@ def _run_gpu_and_check(
 
 # Case 1: three-state CPU -> GPU -> CPU
 @dace.program
-def _three_state_cpu_gpu_cpu(A: dace.float64[_N], B: dace.float64[_N], C: dace.float64[_N]):
+def three_state_cpu_gpu_cpu(A: dace.float64[N_SYM], B: dace.float64[N_SYM], C: dace.float64[N_SYM]):
     scale = np.float64(0.0)
-    for i in range(_N):
+    for i in range(N_SYM):
         scale = scale + A[i] * 0.5
-    for i in dace.map[0:_N]:
+    for i in dace.map[0:N_SYM]:
         B[i] = A[i] * scale
-    for i in range(_N):
+    for i in range(N_SYM):
         C[i] = B[i] + 1.0
 
 
@@ -60,10 +60,10 @@ def test_three_state_cpu_gpu_cpu_chain_has_one_sync_and_matches_numpy():
     expected_B = A * expected_scale
     expected_C = expected_B + 1.0
 
-    _run_gpu_and_check(
-        _three_state_cpu_gpu_cpu,
+    run_gpu_and_check(
+        three_state_cpu_gpu_cpu,
         args=dict(A=A, B=B, C=C),
-        symbols=dict(_N=N),
+        symbols=dict(N_SYM=N),
         expected=dict(B=expected_B, C=expected_C),
         expected_sync_count=1,
         rtol=1e-12,
@@ -72,11 +72,11 @@ def test_three_state_cpu_gpu_cpu_chain_has_one_sync_and_matches_numpy():
 
 # Case 2: mixed-class single source state
 @dace.program
-def _mixed_class_single_state(A: dace.float64[_N], B: dace.float64[_N]):
-    scratch = np.zeros((_N,), dtype=np.float64)
-    for i in range(_N):
+def mixed_class_single_state(A: dace.float64[N_SYM], B: dace.float64[N_SYM]):
+    scratch = np.zeros((N_SYM,), dtype=np.float64)
+    for i in range(N_SYM):
         scratch[i] = A[i] - 1.0
-    for i in dace.map[0:_N]:
+    for i in dace.map[0:N_SYM]:
         B[i] = scratch[i] * 2.0
 
 
@@ -88,10 +88,10 @@ def test_mixed_class_single_state_has_one_sync_and_matches_numpy():
     A = np.array(np.linspace(2.0, 4.0, N, dtype=np.float64))
     B = np.zeros(N, dtype=np.float64)
     expected_B = (A - 1.0) * 2.0
-    _run_gpu_and_check(
-        _mixed_class_single_state,
+    run_gpu_and_check(
+        mixed_class_single_state,
         args=dict(A=A, B=B),
-        symbols=dict(_N=N),
+        symbols=dict(N_SYM=N),
         expected=dict(B=expected_B),
         expected_sync_count=1,
     )
@@ -99,14 +99,14 @@ def test_mixed_class_single_state_has_one_sync_and_matches_numpy():
 
 # Case 3: two independent parallel components feeding one host reader
 @dace.program
-def _two_parallel_writers_one_host_reader(A: dace.float64[_N], B: dace.float64[_N], C: dace.float64[_N]):
-    X = np.empty((_N,), dtype=np.float64)
-    for i in dace.map[0:_N]:
+def two_parallel_writers_one_host_reader(A: dace.float64[N_SYM], B: dace.float64[N_SYM], C: dace.float64[N_SYM]):
+    X = np.empty((N_SYM,), dtype=np.float64)
+    for i in dace.map[0:N_SYM]:
         X[i] = A[i] * 2.0
-    Y = np.empty((_N,), dtype=np.float64)
-    for i in dace.map[0:_N]:
+    Y = np.empty((N_SYM,), dtype=np.float64)
+    for i in dace.map[0:N_SYM]:
         Y[i] = B[i] * 0.5
-    for i in range(_N):
+    for i in range(N_SYM):
         C[i] = X[i] + Y[i]
 
 
@@ -118,10 +118,10 @@ def test_two_independent_parallel_writers_one_host_reader_has_one_sync_and_match
     B = np.array(np.linspace(0.5, 1.5, N, dtype=np.float64))
     C = np.zeros(N, dtype=np.float64)
     expected_C = A * 2.0 + B * 0.5
-    _run_gpu_and_check(
-        _two_parallel_writers_one_host_reader,
+    run_gpu_and_check(
+        two_parallel_writers_one_host_reader,
         args=dict(A=A, B=B, C=C),
-        symbols=dict(_N=N),
+        symbols=dict(N_SYM=N),
         expected=dict(C=expected_C),
         expected_sync_count=1,
     )
@@ -129,10 +129,10 @@ def test_two_independent_parallel_writers_one_host_reader_has_one_sync_and_match
 
 # Case 4: parallel output consumed by host loop
 @dace.program
-def _parallel_output_consumed_by_host_loop(A: dace.float64[_N], B: dace.float64[_N], C: dace.float64[_N]):
-    for i in dace.map[0:_N]:
+def parallel_output_consumed_by_host_loop(A: dace.float64[N_SYM], B: dace.float64[N_SYM], C: dace.float64[N_SYM]):
+    for i in dace.map[0:N_SYM]:
         B[i] = A[i] + 10.0
-    for i in range(_N):
+    for i in range(N_SYM):
         C[i] = B[i] * 0.25
 
 
@@ -145,10 +145,10 @@ def test_parallel_output_consumed_by_host_loop_has_one_sync_and_matches_numpy():
     C = np.zeros(N, dtype=np.float64)
     expected_B = A + 10.0
     expected_C = expected_B * 0.25
-    _run_gpu_and_check(
-        _parallel_output_consumed_by_host_loop,
+    run_gpu_and_check(
+        parallel_output_consumed_by_host_loop,
         args=dict(A=A, B=B, C=C),
-        symbols=dict(_N=N),
+        symbols=dict(N_SYM=N),
         expected=dict(B=expected_B, C=expected_C),
         expected_sync_count=1,
     )
@@ -156,15 +156,15 @@ def test_parallel_output_consumed_by_host_loop_has_one_sync_and_matches_numpy():
 
 # Case 5: loop body alternating host init and parallel compute per iteration
 @dace.program
-def _per_iter_host_then_parallel_then_host(A: dace.float64[_N], B: dace.float64[_N]):
+def per_iter_host_then_parallel_then_host(A: dace.float64[N_SYM], B: dace.float64[N_SYM]):
     for k in range(4):
-        scratch = np.empty((_N,), dtype=np.float64)
-        for i in range(_N):
+        scratch = np.empty((N_SYM,), dtype=np.float64)
+        for i in range(N_SYM):
             scratch[i] = A[i] + np.float64(k)
-        gscratch = np.empty((_N,), dtype=np.float64)
-        for i in dace.map[0:_N]:
+        gscratch = np.empty((N_SYM,), dtype=np.float64)
+        for i in dace.map[0:N_SYM]:
             gscratch[i] = scratch[i] * np.float64(k + 1)
-        for i in range(_N):
+        for i in range(N_SYM):
             B[i] = B[i] + gscratch[i]
 
 
@@ -176,10 +176,10 @@ def test_loop_body_alternating_host_parallel_has_one_sync_and_matches_numpy():
     A = np.array(np.linspace(0.0, 2.0, N, dtype=np.float64))
     B = np.zeros(N, dtype=np.float64)
     expected_B = sum((A + np.float64(k)) * np.float64(k + 1) for k in range(4))
-    _run_gpu_and_check(
-        _per_iter_host_then_parallel_then_host,
+    run_gpu_and_check(
+        per_iter_host_then_parallel_then_host,
         args=dict(A=A, B=B),
-        symbols=dict(_N=N),
+        symbols=dict(N_SYM=N),
         expected=dict(B=expected_B),
         expected_sync_count=1,
     )

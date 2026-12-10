@@ -14,7 +14,7 @@ N = 32
 W = 4
 
 
-def _kernel_with_consecutive_maps(nested: bool, read: str = "T[i, j]") -> dace.SDFG:
+def kernel_with_consecutive_maps(nested: bool, read: str = "T[i, j]") -> dace.SDFG:
     """A kernel over ``i`` whose two device maps over ``j`` write ``T[i, j]`` and then read ``read``."""
     name = f"grid_barrier_{'nested' if nested else 'flat'}_{'same' if read == 'T[i, j]' else 'other'}"
     sdfg = dace.SDFG(name)
@@ -65,21 +65,21 @@ def _kernel_with_consecutive_maps(nested: bool, read: str = "T[i, j]") -> dace.S
     return sdfg
 
 
-def _cuda_code(sdfg: dace.SDFG) -> str:
+def cuda_code(sdfg: dace.SDFG) -> str:
     with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
         return next(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu")
 
 
 @pytest.mark.parametrize("nested", [False, True])
 def test_maps_sharing_their_iterations_become_one_kernel(nested: bool):
-    code = _cuda_code(_kernel_with_consecutive_maps(nested))
+    code = cuda_code(kernel_with_consecutive_maps(nested))
     assert code.count("__global__") == 1
     assert "this_grid().sync();" not in code
 
 
 @pytest.mark.parametrize("nested", [False, True])
 def test_maps_depending_across_iterations_become_consecutive_kernels(nested: bool):
-    code = _cuda_code(_kernel_with_consecutive_maps(nested, read=f"T[i, {N} - 1 - j]"))
+    code = cuda_code(kernel_with_consecutive_maps(nested, read=f"T[i, {N} - 1 - j]"))
     assert code.count("__global__") == 2
     assert "this_grid().sync();" not in code
 

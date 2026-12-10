@@ -14,7 +14,7 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
 from tests.utils import GPUStreamPipeline, stream_syncs
 
 
-def _build_h2d_d2h_pre_expanded_sdfg():
+def build_h2d_d2h_pre_expanded_sdfg():
     """Build an SDFG with ``CopyLibraryNode`` H2D + D2H, then pre-expand."""
     sdfg = dace.SDFG("preexpanded_h2d_d2h")
     sdfg.add_array("host_in", [16], dace.float64, dace.dtypes.StorageType.CPU_Heap)
@@ -40,7 +40,7 @@ def _build_h2d_d2h_pre_expanded_sdfg():
     return sdfg
 
 
-def _runtime_tasklets(sdfg):
+def runtime_tasklets(sdfg):
     return [
         (n, state)
         for nsdfg in sdfg.all_sdfgs_recursive()
@@ -58,13 +58,13 @@ def stream_sync_nodes(sdfg):
 @pytest.mark.new_gpu_codegen_only
 def test_per_component_strategy_wires_stream_connector_on_pre_expanded_tasklet():
     """The per-component strategy wires a ``stream`` in-connector on each pre-expanded ``cudaMemcpyAsync`` tasklet."""
-    sdfg = _build_h2d_d2h_pre_expanded_sdfg()
-    runtime_calls = _runtime_tasklets(sdfg)
+    sdfg = build_h2d_d2h_pre_expanded_sdfg()
+    runtime_calls = runtime_tasklets(sdfg)
     assert len(runtime_calls) == 2
 
     GPUStreamPipeline().apply_pass(sdfg, {})
 
-    for tasklet, _ in _runtime_tasklets(sdfg):
+    for tasklet, _ in runtime_tasklets(sdfg):
         assert has_stream_connector(tasklet), (
             f"Pre-expanded tasklet '{tasklet.label}' must have a stream in-connector after the pipeline runs."
         )
@@ -75,7 +75,7 @@ def test_per_component_strategy_wires_stream_connector_on_pre_expanded_tasklet()
 @pytest.mark.new_gpu_codegen_only
 def test_per_component_strategy_emits_state_end_sync_for_pre_expanded_tasklets():
     """The per-component strategy emits a ``cudaStreamSynchronize`` after the pre-expanded runtime tasklets."""
-    sdfg = _build_h2d_d2h_pre_expanded_sdfg()
+    sdfg = build_h2d_d2h_pre_expanded_sdfg()
     GPUStreamPipeline().apply_pass(sdfg, {})
 
     syncs = stream_sync_nodes(sdfg)
@@ -84,9 +84,9 @@ def test_per_component_strategy_emits_state_end_sync_for_pre_expanded_tasklets()
 
 def test_pipeline_wires_connector_for_pre_expanded_runtime_tasklet():
     """Pipeline wires a ``gpuStream_t`` in-connector onto every pre-expanded runtime tasklet."""
-    sdfg = _build_h2d_d2h_pre_expanded_sdfg()
+    sdfg = build_h2d_d2h_pre_expanded_sdfg()
     GPUStreamPipeline().apply_pass(sdfg, {})
-    for tasklet, _ in _runtime_tasklets(sdfg):
+    for tasklet, _ in runtime_tasklets(sdfg):
         assert any(t == dace.dtypes.gpuStream_t for t in tasklet.in_connectors.values()), (
             f"Pre-expanded runtime tasklet '{tasklet.label}' must carry a "
             f"gpuStream_t in-connector after the pipeline runs."

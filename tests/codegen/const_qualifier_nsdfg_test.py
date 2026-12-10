@@ -15,7 +15,7 @@ GPU_GLOBAL = dtypes.StorageType.GPU_Global
 GPU_DEVICE = dtypes.ScheduleType.GPU_Device
 
 
-def _device_function_code(inner: dace.SDFG, in_conns, out_conns, wirings, impl="experimental") -> str:
+def device_function_code(inner: dace.SDFG, in_conns, out_conns, wirings, impl="experimental") -> str:
     """The code of ``GPU_Device map -> inner``; ``wirings`` are ``(connector, outer_name, outer_shape, subset, is_input)``."""
     sdfg = dace.SDFG("outer_" + inner.name)
     declared = {}
@@ -40,15 +40,15 @@ def _device_function_code(inner: dace.SDFG, in_conns, out_conns, wirings, impl="
         return "\n".join(o.code for o in sdfg.generate_code())
 
 
-def _device_function_signature(inner: dace.SDFG, in_conns, out_conns, wirings, impl="experimental") -> str:
+def device_function_signature(inner: dace.SDFG, in_conns, out_conns, wirings, impl="experimental") -> str:
     """Build ``GPU_Device map -> inner`` and return the emitted ``DACE_DFI`` parameter list."""
-    code = _device_function_code(inner, in_conns, out_conns, wirings, impl=impl)
+    code = device_function_code(inner, in_conns, out_conns, wirings, impl=impl)
     match = re.search(r"DACE_DFI void %s\w*\(([^)]*)\)" % re.escape(inner.name), code)
     assert match is not None, f"no DACE_DFI device function emitted for {inner.name}\n{code[:2000]}"
     return match.group(1)
 
 
-def _param(signature: str, connector: str) -> str:
+def param(signature: str, connector: str) -> str:
     """The parameter substring for ``connector`` from a comma-separated signature."""
     for part in signature.split(","):
         if re.search(r"\b%s\b" % re.escape(connector), part):
@@ -56,7 +56,7 @@ def _param(signature: str, connector: str) -> str:
     raise AssertionError(f"connector {connector!r} not found in signature: {signature!r}")
 
 
-def _inner_copy(name: str, in_name: str, out_name: str) -> dace.SDFG:
+def inner_copy(name: str, in_name: str, out_name: str) -> dace.SDFG:
     """Inner SDFG: elementwise ``out[i, j] = in[i, j]`` over row ``i`` of a 16x8 array (in read-only, out written)."""
     g = dace.SDFG(name)
     g.add_symbol("i", dace.int64)
@@ -77,12 +77,12 @@ def _inner_copy(name: str, in_name: str, out_name: str) -> dace.SDFG:
 @pytest.mark.parametrize("impl", ["experimental", "legacy"])
 def test_readonly_array_input_is_const(impl):
     """A read-only array input becomes ``const T*``; the written output stays non-const."""
-    inner = _inner_copy("roarr", "a", "b")
-    sig = _device_function_signature(
+    inner = inner_copy("roarr", "a", "b")
+    sig = device_function_signature(
         inner, {"a"}, {"b"}, [("a", "A", (16, 8), "i,0:8", True), ("b", "B", (16, 8), "i,0:8", False)], impl=impl
     )
-    assert _param(sig, "a").startswith("const "), _param(sig, "a")
-    assert not _param(sig, "b").startswith("const "), _param(sig, "b")
+    assert param(sig, "a").startswith("const "), param(sig, "a")
+    assert not param(sig, "b").startswith("const "), param(sig, "b")
 
 
 def test_readonly_scalar_input_is_const():
@@ -101,13 +101,13 @@ def test_readonly_scalar_input_is_const():
         {"y": dace.Memlet("b[i, j]")},
         external_edges=True,
     )
-    sig = _device_function_signature(
+    sig = device_function_signature(
         g,
         {"a", "c"},
         {"b"},
         [("a", "A", (16, 8), "i,0:8", True), ("c", "C", None, "0", True), ("b", "B", (16, 8), "i,0:8", False)],
     )
-    assert "const" in _param(sig, "c"), _param(sig, "c")
+    assert "const" in param(sig, "c"), param(sig, "c")
 
 
 @pytest.mark.parametrize("impl", ["experimental", "legacy"])
@@ -125,10 +125,10 @@ def test_inout_array_is_not_const(impl):
         {"w": dace.Memlet("d[i, j]")},
         external_edges=True,
     )
-    sig = _device_function_signature(
+    sig = device_function_signature(
         g, {"d"}, {"d"}, [("d", "D", (16, 8), "i,0:8", True), ("d", "D", (16, 8), "i,0:8", False)], impl=impl
     )
-    assert not _param(sig, "d").startswith("const "), _param(sig, "d")
+    assert not param(sig, "d").startswith("const "), param(sig, "d")
 
 
 # ---------------------------------------------------------------------------
@@ -143,7 +143,7 @@ def test_inout_array_is_not_const(impl):
 # ---------------------------------------------------------------------------
 
 
-def _inner_with_view(name: str, write_through_view: bool) -> dace.SDFG:
+def inner_with_view(name: str, write_through_view: bool) -> dace.SDFG:
     """Inner SDFG with a ``View`` ``av`` of input ``a``.
 
     * ``write_through_view=False``: ``av`` reads ``a`` (read-direction view), result to ``b``.
@@ -172,12 +172,12 @@ def _inner_with_view(name: str, write_through_view: bool) -> dace.SDFG:
 def test_readonly_viewed_input_is_const_and_view_is_const(impl):
     """A read-only input aliased by a read view: the input stays ``const`` AND the view is emitted
     ``const`` (const propagates parent -> view -- the whole chain is const, the spmv regression)."""
-    inner = _inner_with_view("rov", write_through_view=False)
-    code = _device_function_code(
+    inner = inner_with_view("rov", write_through_view=False)
+    code = device_function_code(
         inner, {"a"}, {"b"}, [("a", "A", (16, 8), "i,0:8", True), ("b", "B", (16, 8), "i,0:8", False)], impl=impl
     )
     sig = re.search(r"DACE_DFI void rov\w*\(([^)]*)\)", code).group(1)
-    assert _param(sig, "a").startswith("const "), _param(sig, "a")
+    assert param(sig, "a").startswith("const "), param(sig, "a")
     # The view declaration must be pointer-to-const, else ``const T* -> T*`` fails to compile.
     assert re.search(r"const\s+double\s*\*\s*av\s*;", code), 'view "av" not declared pointer-to-const'
     assert not re.search(r"(?<!const )(?<!const)\bdouble\s*\*\s*av\s*;", code), 'view "av" declared non-const'
@@ -186,7 +186,7 @@ def test_readonly_viewed_input_is_const_and_view_is_const(impl):
 def test_mutated_descriptors_written_view_taints_parent():
     """``_mutated_descriptors`` must include data written *through* a view (non-const propagates view
     -> parent: a written view exposes its parent through a non-const pointer)."""
-    inner = _inner_with_view("wov", write_through_view=True)
+    inner = inner_with_view("wov", write_through_view=True)
     assert "a" in CPUCodeGen._mutated_descriptors(inner)
 
 

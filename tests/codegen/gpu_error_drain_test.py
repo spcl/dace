@@ -123,16 +123,16 @@ def test_gpu_mempool_setup_is_checked_and_follows_context_creation():
 
 
 #: The runtime library of each GPU backend, as ``find_library`` names and as sonames to try.
-_RUNTIME_LIBRARIES = {
+RUNTIME_LIBRARIES = {
     "cuda": ("cudart", "libcudart.so", "libcudart.so.13", "libcudart.so.12"),
     "hip": ("amdhip64", "libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"),
 }
 
 
-def _load_gpu_runtime():
+def load_gpu_runtime():
     """The configured backend's runtime as a ctypes handle: generated modules link it dynamically, so
     it is the same instance and the same per-thread error slot."""
-    lookup, *sonames = _RUNTIME_LIBRARIES[common.get_gpu_backend()]
+    lookup, *sonames = RUNTIME_LIBRARIES[common.get_gpu_backend()]
     for name in (find_library(lookup), *sonames):
         if not name:
             continue
@@ -159,7 +159,7 @@ def test_foreign_error_is_not_charged_to_the_next_program():
     the pending error back, and reports ``cudaErrorInvalidDevice`` - so ``invalid argument (1)``
     surfaces as ``invalid device ordinal (101)``. Poisoned via ctypes; cupy clears the slot.
     """
-    runtime = _load_gpu_runtime()
+    runtime = load_gpu_runtime()
     if runtime is None:
         pytest.skip("the GPU runtime library is not loadable from this process")
     backend = common.get_gpu_backend()
@@ -231,7 +231,7 @@ def test_the_program_runs_on_device_zero_whatever_the_caller_was_on():
     """``__dace_init_cuda`` SELECTS device 0 rather than inheriting the caller's, so the thread is
     on it when the program returns. Started from a different device, which is the only way to tell
     selecting apart from inheriting."""
-    runtime = _load_gpu_runtime()
+    runtime = load_gpu_runtime()
     if runtime is None:
         pytest.skip("the GPU runtime library is not loadable from this process")
     backend = common.get_gpu_backend()

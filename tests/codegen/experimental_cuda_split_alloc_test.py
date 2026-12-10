@@ -10,7 +10,7 @@ import dace
 from dace.sdfg.state import LoopRegion
 
 
-def _build_split_scope_transient_sdfg():
+def build_split_scope_transient_sdfg():
     L = dace.symbol("L", dace.int64)
     length_sym = dace.symbol("length", dace.int64)
     GPU = dace.dtypes.StorageType.GPU_Global
@@ -60,7 +60,7 @@ def _build_split_scope_transient_sdfg():
 @pytest.mark.gpu
 def test_split_scope_lifetime_transient_across_states():
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
-        sdfg = _build_split_scope_transient_sdfg()
+        sdfg = build_split_scope_transient_sdfg()
         sdfg.validate()
         sdfg.compile()
 
