@@ -49,7 +49,6 @@ from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillC
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.forward_copies import ForwardCopies
-from dace.transformation.passes.canonicalize.forward_store_to_load import ForwardStoreToLoad
 from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
 from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import FuseChainedScalarReductions
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
@@ -611,7 +610,7 @@ def statement_round() -> list[ppl.Pass]:
     units += [EliminateCopyBack()]
     units += [InductionVariableSubstitution()]
     units += [PropagateIndexSubsets(), RemoveUnusedSymbols(), PropagateAndPrune()]
-    units += [ForwardStoreToLoad(), SplitStatements()]
+    units += [ForwardValues(scopes=False), SplitStatements()]
     units += clean_anti_dependency_units()
     units += [LoopInvariantCodeMotion()]
     units += dead_dataflow_units()

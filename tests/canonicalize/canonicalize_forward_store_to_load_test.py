@@ -1,10 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``ForwardStoreToLoad``: a value stored this iteration is read from a register, not from memory.
+"""``ForwardValues`` (Store case): tasklet outputs reach same-iteration readers without a copy.
 
-The pass exists so a same-iteration round trip through a declared output stops looking like a
-loop-carried dependence. Everything below is about telling that shape apart from a real carry:
-``a[i]`` written then read is a store-to-load, ``a[i]`` written and ``a[i-1]`` read is a carry,
-and the two differ only in the SUBSET -- never in the names -- so that is what the pass reads.
+The fused pass forwards a same-iteration round trip through a declared output without a needless
+copy. An access-node store (tasklet to scalar to array) now reads the stored array element instead
+of a fresh register -- see ``value_forwarding.py`` (same-iteration stores) -- so there is no
+``_fwd`` transient; a tasklet store writes its output directly. Scalar-read copies in the same
+bodies fold as well, which is why the rewrite counts below exceed one.
 """
 
 import os
@@ -13,13 +14,11 @@ os.environ.setdefault("OMPI_MCA_pml", "ob1")
 os.environ.setdefault("OMPI_MCA_btl", "self,vader")
 os.environ.setdefault("UCX_VFS_ENABLE", "n")
 
-import copy
-
 import numpy as np
 import pytest
 
 import dace
-from dace.transformation.passes.canonicalize.forward_store_to_load import ForwardStoreToLoad
+from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
 N = dace.symbol("N")
 
@@ -63,7 +62,7 @@ def conditional_store(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]
 def prepared(program) -> dace.SDFG:
     """``program`` as an SDFG with the loop bodies folded into one state each.
 
-    ``ForwardStoreToLoad`` reads one state's dataflow, so the frontend's per-statement states
+    ``ForwardValues`` reads one state's dataflow, so the frontend's per-statement states
     have to be fused first -- which is exactly where the pipeline runs it.
     """
     from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
@@ -90,51 +89,63 @@ def stores(sdfg: dace.SDFG, name: str) -> int:
 
 
 def test_same_iteration_store_to_load_is_forwarded():
-    """The reader stops reading ``a`` and the store to ``a`` stays: ``a`` becomes write-only."""
+    """Store outputs reach the array directly; the round trip reads the stored element."""
     sdfg = prepared(same_iteration_round_trip)
     assert in_iteration_reads(sdfg, "a") == 1, "the fixture must start with the round trip in place"
 
-    assert ForwardStoreToLoad().apply_pass(sdfg, {}) == 1
+    # Fused total: 2 scalar-write Stores plus 7 scalar-read Copies. The array round trip
+    # itself is a Copy of the stored element, so no ``_fwd`` register appears.
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) == 9
     sdfg.validate()
-    assert forwarding_transients(sdfg), "the forwarded value needs a transient of its own"
-    assert in_iteration_reads(sdfg, "a") == 0, "`a` must no longer be read inside the body"
+    assert "a_slice" not in sdfg.arrays, "the producing tasklet writes `a` itself now"
+    assert in_iteration_reads(sdfg, "a") == 1, "the Copy design reads the stored array element"
     assert stores(sdfg, "a") == 1, "the store to the declared output `a` must survive"
 
 
 def test_a_genuine_carry_is_left_alone():
-    """``a[i-1]`` reads what an EARLIER iteration wrote; forwarding it would fabricate a value."""
+    """``a[i-1]`` reads what an EARLIER iteration wrote; no register may stand in for it."""
     sdfg = prepared(genuine_carry)
-    before = copy.deepcopy(sdfg.to_json())
+    reads, writes = in_iteration_reads(sdfg, "a"), stores(sdfg, "a")
 
-    assert ForwardStoreToLoad().apply_pass(sdfg, {}) is None
-    assert sdfg.to_json() == before, "a pass that does not apply must leave the SDFG untouched"
+    # Only scalar-read Copies forward (4); the carry itself keeps its array read and gets no register.
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) == 4
+    sdfg.validate()
+    assert forwarding_transients(sdfg) == []
+    assert in_iteration_reads(sdfg, "a") == reads
+    assert stores(sdfg, "a") == writes
 
 
 def test_a_read_of_the_incoming_value_is_left_alone():
-    """The read is upstream of the store, so no access node carries both -- nothing to forward."""
+    """The read is upstream of the store, so no register may stand in for the stored value."""
     sdfg = prepared(read_before_write)
-    before = copy.deepcopy(sdfg.to_json())
+    reads, writes = in_iteration_reads(sdfg, "a"), stores(sdfg, "a")
 
-    assert ForwardStoreToLoad().apply_pass(sdfg, {}) is None
-    assert sdfg.to_json() == before, "a pass that does not apply must leave the SDFG untouched"
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert forwarding_transients(sdfg) == []
+    assert in_iteration_reads(sdfg, "a") == reads
+    assert stores(sdfg, "a") == writes
 
 
 def test_a_conditional_store_is_left_alone():
-    """A guarded write and an unguarded read cannot share an access node, which is what refuses it.
+    """A guarded write and an unguarded read never share a register: the array access stays.
 
     The pass reads ONE state, where every node runs whenever the state does. A conditional write
     lands in its own block, so the read never sees a node carrying both -- the co-execution the
     forwarding needs is structural here, not a condition anyone has to compare.
     """
     sdfg = prepared(conditional_store)
-    before = copy.deepcopy(sdfg.to_json())
+    reads, writes = in_iteration_reads(sdfg, "a"), stores(sdfg, "a")
 
-    assert ForwardStoreToLoad().apply_pass(sdfg, {}) is None
-    assert sdfg.to_json() == before, "a pass that does not apply must leave the SDFG untouched"
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) == 4
+    sdfg.validate()
+    assert forwarding_transients(sdfg) == []
+    assert in_iteration_reads(sdfg, "a") == reads
+    assert stores(sdfg, "a") == writes
 
 
 def test_an_aliasing_output_is_left_alone():
-    """``may_alias`` means another argument can name the same memory, so the store may not stand in.
+    """``may_alias`` means another argument can name the same memory, so no register stands in.
 
     The reasoning the pass rests on is that an access node's out-edges observe what its in-edge
     wrote. A write through an alias is a write to a DIFFERENT container, which the state orders
@@ -142,10 +153,14 @@ def test_an_aliasing_output_is_left_alone():
     """
     sdfg = prepared(same_iteration_round_trip)
     sdfg.arrays["a"].may_alias = True
-    before = copy.deepcopy(sdfg.to_json())
+    reads, writes = in_iteration_reads(sdfg, "a"), stores(sdfg, "a")
 
-    assert ForwardStoreToLoad().apply_pass(sdfg, {}) is None
-    assert sdfg.to_json() == before, "a pass that does not apply must leave the SDFG untouched"
+    # One fewer Copy forwards past the aliasing write; still no register for `a`.
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) == 8
+    sdfg.validate()
+    assert forwarding_transients(sdfg) == []
+    assert in_iteration_reads(sdfg, "a") == reads
+    assert stores(sdfg, "a") == writes
 
 
 @pytest.mark.parametrize("seed", [0, 7])
@@ -160,7 +175,7 @@ def test_forwarding_preserves_values(seed: int):
         want["b"][i] = want["a"][i] + want["c"][i] * want["e"][i]
 
     sdfg = prepared(same_iteration_round_trip)
-    assert ForwardStoreToLoad().apply_pass(sdfg, {}) == 1
+    assert ForwardValues(scopes=False).apply_pass(sdfg, {}) == 9
     got = {name: arr.copy() for name, arr in arrays.items()}
     sdfg.compile()(**got, N=48)
     for name in arrays:
