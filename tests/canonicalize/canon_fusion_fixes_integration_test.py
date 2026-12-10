@@ -14,7 +14,7 @@ from dace.libraries.standard.nodes import Reduce
 from dace.sdfg import nodes
 from dace.transformation.dataflow import MapFusionVertical
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
-from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
+from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N", dace.int64)
@@ -33,10 +33,7 @@ def canon_only(program) -> dace.SDFG:
 def refuses_both_fusions(program) -> bool:
     """Whether FuseMapsAtSharedAxes and MapFusionVertical both leave the simplified program unchanged."""
     sdfg = program.to_sdfg(simplify=True)
-    return (
-        FuseMapsAtSharedAxes().apply_pass(sdfg, {}) is None
-        and sdfg.apply_transformations_repeated(MapFusionVertical) == 0
-    )
+    return FuseScopes().apply_pass(sdfg, {}) is None and sdfg.apply_transformations_repeated(MapFusionVertical) == 0
 
 
 def transients_of_size(sdfg: dace.SDFG, size) -> list[str]:

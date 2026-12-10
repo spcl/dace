@@ -22,7 +22,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
-from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
+from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
@@ -100,7 +100,7 @@ def test_fuses_two_adjacent_reduction_loops():
     """Two adjacent identical reduction loops fuse into one; value exact."""
     sdfg = _prep(_two_adjacent_sums)
     assert _nloops(sdfg) == 2
-    fused = FuseLoops().apply_pass(sdfg, {})
+    fused = FuseScopes().apply_pass(sdfg, {})
     assert fused == 1, "the two adjacent identical loops must fuse into one"
     assert _nloops(sdfg) == 1
     sdfg.validate()
@@ -135,7 +135,7 @@ def test_different_accumulators_not_fused():
     (their bodies differ) and stay value-correct."""
     sdfg = _prep(_two_diff_accum)
     assert _nloops(sdfg) == 2
-    assert FuseLoops().apply_pass(sdfg, {}) is None, "different bodies must not fuse"
+    assert FuseScopes().apply_pass(sdfg, {}) is None, "different bodies must not fuse"
     assert _nloops(sdfg) == 2
     sdfg.validate()
 
@@ -152,7 +152,7 @@ def test_non_adjacent_ranges_not_fused():
     """Adjacent-in-CFG loops whose index ranges leave a gap are not fused."""
     sdfg = _prep(_non_adjacent_sums)
     assert _nloops(sdfg) == 2
-    assert FuseLoops().apply_pass(sdfg, {}) is None, "non-adjacent ranges must not fuse"
+    assert FuseScopes().apply_pass(sdfg, {}) is None, "non-adjacent ranges must not fuse"
     assert _nloops(sdfg) == 2
     sdfg.validate()
 
@@ -212,7 +212,7 @@ def test_bodies_differing_only_in_a_copy_memlets_destination_are_not_fused():
     oracle = run(copy.deepcopy(sdfg))
     assert np.array_equal(oracle, np.array([6.0, 7.0, 14.0, 15.0]))
 
-    assert FuseLoops().apply_pass(sdfg, {}) is None
+    assert FuseScopes().apply_pass(sdfg, {}) is None
     assert [b.label for b in sdfg.nodes()] == ["loop1", "loop2"]
     assert np.array_equal(run(sdfg), oracle)
 
@@ -228,7 +228,7 @@ def _empty_second_side(a: dace.float64[10], x: dace.float64[10], m: dace.int64, 
 def test_fused_range_keeps_the_iterations_of_an_empty_side():
     """With ``m > n`` the second loop is empty, and the union is ``[0, m)``, not ``[0, n)``."""
     sdfg = _empty_second_side.to_sdfg(simplify=True)
-    assert FuseLoops().apply_pass(sdfg, {}) == 1
+    assert FuseScopes().apply_pass(sdfg, {}) == 1
     a = np.zeros(10)
     sdfg(a=a, x=np.arange(10.0), m=5, n=3)
     assert np.array_equal(a[:6], [100.0, 101.0, 102.0, 103.0, 104.0, 0.0])
@@ -268,7 +268,7 @@ def _iterators_read_after(a: dace.float64[6], x: dace.float64[6], o: dace.int64[
 def test_bodies_that_only_look_alike_are_not_fused(program):
     """Scratches wired differently, library nodes of different kind, and a copy of each iterator on a body edge."""
     sdfg = program.to_sdfg(simplify=True)
-    assert FuseLoops().apply_pass(sdfg, {}) is None
+    assert FuseScopes().apply_pass(sdfg, {}) is None
 
 
 @dace.program
@@ -299,7 +299,10 @@ def test_scratch_of_a_nested_sdfg_is_judged_in_its_own_sdfg():
         other.add_edge(tasklet, "o", other.add_access(name), None, dace.Memlet(f"{name}[0]"))
     sdfg.validate()
 
-    assert FuseLoops().apply_pass(sdfg, {}) is None
+    # The family pass also runs the map rows: the old map driver fuses the same horizontal
+    # pair here, so one fusion is the shared expectation, not a loop fusion (the two loops
+    # still refuse, as above).
+    assert FuseScopes().apply_pass(sdfg, {}) == 1
     a = np.random.default_rng(0).random(8)
     out = np.zeros(8)
     sdfg(A=a, O=out, N=8)
@@ -321,7 +324,7 @@ def damped_split_sum(x: dace.float64[N], out: dace.float64[1]):
 def test_a_damped_accumulator_is_no_split_reduction():
     """``acc = 0.5 * (acc + x[i])`` is not ``acc + x[i]``: redirecting ``tail`` into ``acc`` changes the sum."""
     sdfg = _prep(damped_split_sum)
-    assert FuseLoops().apply_pass(sdfg, {}) is None
+    assert FuseScopes().apply_pass(sdfg, {}) is None
     x = np.random.default_rng(2).standard_normal(7)
     tail = 0.0
     for value in x[1:]:

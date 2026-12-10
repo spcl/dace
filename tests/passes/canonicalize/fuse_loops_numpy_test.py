@@ -24,7 +24,7 @@ import pytest
 
 import dace
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
+from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 
 N = dace.symbol("N")
 
@@ -46,7 +46,7 @@ def _run(prog, inputs, n):
 
     sd = prog.to_sdfg(simplify=True)
     before = _nloops(sd)
-    applied = FuseLoops().apply_pass(sd, {}) or 0
+    applied = FuseScopes().apply_pass(sd, {}) or 0
     after = _nloops(sd)
     sd.name = tag + "_fused"
     fus_bufs = {k: v.copy() for k, v in inputs.items()}
@@ -210,7 +210,7 @@ def test_two_2d_row_loops_fuse():
     rb = {kk: v.copy() for kk, v in inp.items()}
     ref(**rb, N=16)
     sd = k_two_2d_row_loops_fuse.to_sdfg(simplify=True)
-    FuseLoops().apply_pass(sd, {})
+    FuseScopes().apply_pass(sd, {})
     sd.name = "k2d_fused"
     fb = {kk: v.copy() for kk, v in inp.items()}
     sd(**fb, N=16)
@@ -236,7 +236,7 @@ def test_does_not_fuse_map_with_loop():
     sd = k_does_not_fuse_map_with_loop.to_sdfg(simplify=True)
     maps_before = sum(1 for n, _ in sd.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
     loops_before = _nloops(sd)
-    applied = FuseLoops().apply_pass(sd, {}) or 0
+    applied = FuseScopes().apply_pass(sd, {}) or 0
     maps_after = sum(1 for n, _ in sd.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
     loops_after = _nloops(sd)
     # FuseLoops touched nothing: the map is not a LoopRegion, and there is only one
@@ -255,8 +255,8 @@ def test_does_not_fuse_map_with_loop():
 
 
 def test_does_not_loop_fuse_two_maps():
-    """Two parallel ``dace.map`` blocks are MapFusion's domain, not FuseLoops's:
-    FuseLoops sees zero LoopRegions and is a no-op (value-preserving)."""
+    """Two ``dace.map`` blocks are MapFusion's domain: the family pass fuses the vertical
+    producer-consumer pair (no LoopRegion is involved) and the values stay exact."""
 
     @dace.program
     def k_does_not_loop_fuse_two_maps(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
@@ -265,10 +265,18 @@ def test_does_not_loop_fuse_two_maps():
         for i in dace.map[0:N]:
             c[i] = b[i] * 2.0
 
+    inputs = _mk(names=("a", "b", "c"))
+    ref = k_does_not_loop_fuse_two_maps.to_sdfg(simplify=True)
+    ref_bufs = {k: v.copy() for k, v in inputs.items()}
+    ref(**ref_bufs, N=48)
     sd = k_does_not_loop_fuse_two_maps.to_sdfg(simplify=True)
     assert _nloops(sd) == 0  # both are maps, no LoopRegion
-    applied = FuseLoops().apply_pass(sd, {}) or 0
-    assert applied == 0  # nothing for FuseLoops to do
+    applied = FuseScopes().apply_pass(sd, {}) or 0
+    assert applied == 1  # the vertical map pair fuses
+    sd.name = "two_maps_fused"
+    fus_bufs = {k: v.copy() for k, v in inputs.items()}
+    sd(**fus_bufs, N=48)
+    assert all(np.allclose(fus_bufs[k], ref_bufs[k]) for k in inputs)
 
 
 def test_four_loops_partial_chain():

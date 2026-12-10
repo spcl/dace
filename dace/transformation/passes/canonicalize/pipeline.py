@@ -13,7 +13,6 @@ from dace.sdfg.utils import specialize_scalars, specialize_symbols
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.dataflow.distribute_tasklet_into_map import DistributeTaskletIntoMap
 from dace.transformation.dataflow.lift_einsum import LiftEinsum
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
@@ -49,8 +48,7 @@ from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillC
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
 from dace.transformation.passes.canonicalize.forward_copies import ForwardCopies
 from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
-from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
-from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
+from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 from dace.transformation.passes.canonicalize.idiom_recognition.conditional_last_value import ConditionalLastValue
@@ -85,7 +83,6 @@ from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints 
 )
 from dace.transformation.passes.canonicalize.prune_and_inline_nested_sdfgs import PruneAndInlineNestedSDFGs
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import RedundantOrderingEdgeElimination
-from dace.transformation.passes.canonicalize.reorder_state_for_loop_fusion import ReorderStateForLoopFusion
 from dace.transformation.passes.canonicalize.require_structured_control_flow import RequireStructuredControlFlow
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
 from dace.transformation.passes.canonicalize.route_ordering_through_data import RouteOrderingThroughData
@@ -675,7 +672,11 @@ def normalize_statements(
         (label, PruneAndInlineNestedSDFGs(multistate=True)),
     ]
     s += [(label, NormalizeNegativeStride()), (label, EliminateTrivialTasklets()), (label, StructuralCleanup())]
-    s += [(label, RerollUnrolledLoops()), (label, UntileLoops()), (label, FuseLoops(adjacent_only=True))]
+    s += [
+        (label, RerollUnrolledLoops()),
+        (label, UntileLoops()),
+        (label, ppl.Pipeline([FuseScopes(adjacent_only=True)])),
+    ]
     if unroll_limit > 0:
         s += [(label, ShortLoopUnroll(unroll_limit))]
     # A constant lookup table reads as its values: an affine one as its line, any other one by unrolling the few-trip
@@ -876,9 +877,15 @@ def derive_parallelism(
     s += [(label, RevertNonReductionWCR()), *_inline_single_state(label)]
     # The accumulator steps leave the increment's tasklet a plain copy
     s += [(label, EliminateTrivialTasklets())]
-    if target == "gpu":
-        s += [(label, ppl.Pipeline([ReorderStateForLoopFusion()]))]
-    s += [(label, FuseLoops())]
+    # One fusion driver over one dependence analysis: loops only here (no map fusion before
+    # parallelism derivation); the reorder enabler runs on every target now, so the CPU joins
+    # the loops the GPU already fused across a moved state.
+    s += [
+        (
+            label,
+            ppl.Pipeline([FuseScopes(perform_vertical_map_fusion=False, perform_horizontal_map_fusion=False)]),
+        )
+    ]
     s += [(label, Parallelize(target=target, hold_sibling_chains=False, wavefront=wavefront))]
     # The time loop a wavefront skew made keeps the skew's name until here
     s += [(label, UniqueLoopIterators())]
@@ -886,7 +893,7 @@ def derive_parallelism(
 
 
 def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = None) -> PhaseFixpoint:
-    """Maximal fusion: (FuseStates x FuseLoops x MapCollapse x FuseMaps, single-state bodies inlined first) to a
+    """Maximal fusion: (FuseStates x MapCollapse x FuseScopes, single-state bodies inlined first) to a
     fixpoint inside a fixpoint that re-permutes, interchanges and fuses conditions."""
 
     def inner_round() -> list[ppl.Pass]:
@@ -894,20 +901,17 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             # States first: map fusion only sees maps that share a state, and consolidated edges let more states fuse
             ConsolidateEdges(),
             FuseStates(aggressive_merges=True, order_array_seeds=True),
-            # Loops next: two fused loops put their maps in one body
-            FuseLoops(),
             PatternApplyOnceEverywhere([MapCollapse()]),
-            PatternApplyOnceEverywhere([DistributeTaskletIntoMap()]),
             DetachDisjointReads(),
+            # Adjacent scopes fuse over one shared dependence analysis: the reorder and
+            # tasklet-distribution enablers run first, then loops, then maps
             ppl.Pipeline(
                 [
-                    FuseMaps(
+                    FuseScopes(
                         allow_intermediates_with_symbolic_size=True,
                         partial_reduce_fusion=True,
                         relaxed_dataflow=True,
                     ),
-                    # A producer over more axes than its consumer fuses in as an inner map over the rest
-                    FuseMapsAtSharedAxes(),
                 ]
             ),
             # MapWCRFusion takes the expanded-reduce (WCR nest) form, including nests public
@@ -1095,7 +1099,7 @@ def build_stages(
 
 def disable_unit_validation(unit: ppl.Pass) -> None:
     """Turn off a stage unit's own validation, nested pipeline members included."""
-    if isinstance(unit, (PatternMatchAndApply, FuseMaps)):
+    if isinstance(unit, (PatternMatchAndApply, FuseMaps, FuseScopes)):
         unit.validate = False
         unit.validate_all = False
     if isinstance(unit, NormalizeWCR):

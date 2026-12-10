@@ -10,7 +10,7 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
-from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
+from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -213,7 +213,7 @@ def top_level_maps(sdfg: dace.SDFG) -> list[nodes.Map]:
 def test_a_producer_over_more_axes_fuses_as_an_inner_map():
     sdfg = row_then_columns.to_sdfg(simplify=True)
     assert len(top_level_maps(sdfg)) == 2
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) == 1
+    assert FuseScopes().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     (outer,) = top_level_maps(sdfg)
     assert len(outer.params) == 1
@@ -231,21 +231,21 @@ def test_the_fused_map_drops_a_thread_block_sized_for_the_split_axes():
     sdfg = row_then_columns.to_sdfg(simplify=True)
     producer = next(m for m in top_level_maps(sdfg) if len(m.params) == 2)
     producer.gpu_block_size = [32, 8, 1]
-    FuseMapsAtSharedAxes().apply_pass(sdfg, {})
+    FuseScopes().apply_pass(sdfg, {})
     (outer,) = top_level_maps(sdfg)
     assert outer.gpu_block_size is None
 
     sdfg = next_row.to_sdfg(simplify=True)
     producer = next(m for m in top_level_maps(sdfg) if len(m.params) == 2)
     producer.gpu_block_size = [32, 8, 1]
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) is None
+    assert FuseScopes().apply_pass(sdfg, {}) is None
     assert next(m for m in top_level_maps(sdfg) if len(m.params) == 2).gpu_block_size == [32, 8, 1]
 
 
 def test_a_consumer_reading_another_iteration_keeps_the_producer():
     sdfg = next_row.to_sdfg(simplify=True)
     before = [(list(m.params), str(m.range)) for m in top_level_maps(sdfg)]
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) is None
+    assert FuseScopes().apply_pass(sdfg, {}) is None
     sdfg.validate()
     assert [(list(m.params), str(m.range)) for m in top_level_maps(sdfg)] == before
     a = np.random.default_rng(1).random((10, 8))
@@ -258,7 +258,9 @@ def test_each_refused_consumer_sees_the_rebuilt_producer():
     """A refused try merges the producer back as a new map entry; the next consumer of the same producer must be
     matched against that entry, not the one the first try split (cp2k: ``KeyError`` on the stale entry)."""
     sdfg = two_refused_consumers.to_sdfg(simplify=True)
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) is None
+    # The family pass also runs the map rows: the two same-space consumers fuse side by side
+    # (as the old map driver did); both shared-axes splits still refuse.
+    assert FuseScopes().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     a = np.random.default_rng(2).random((10, 8))
     b, c = np.zeros(10), np.zeros(10)
@@ -271,7 +273,7 @@ def test_the_split_axis_is_the_one_the_consumer_indexes_when_two_share_its_range
     is the shared axis."""
     sdfg = column_of_a_square.to_sdfg(simplify=True)
     assert len(top_level_maps(sdfg)) == 2
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) == 1
+    assert FuseScopes().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     (outer,) = top_level_maps(sdfg)
     assert len(outer.params) == 1
@@ -295,12 +297,12 @@ def test_a_consumer_sharing_an_inner_axis_keeps_its_order_and_both_maps_get_a_hi
     """User ruling: canon does not interchange the consumer to fuse; it records the alternative on both maps."""
     sdfg = per_particle_then_taps.to_sdfg(simplify=True)
     before = [(list(m.params), str(m.range)) for m in top_level_maps(sdfg)]
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) is None
+    assert FuseScopes().apply_pass(sdfg, {}) is None
     sdfg.validate()
     assert [(list(m.params), str(m.range)) for m in top_level_maps(sdfg)] == before
     hints = [e.specialization_hint or "" for e in top_level_entries(sdfg)]
     assert len(hints) == 2 and all("fusion: shares (" in h and "at an inner axis" in h and "alt: " in h for h in hints)
-    FuseMapsAtSharedAxes().apply_pass(sdfg, {})
+    FuseScopes().apply_pass(sdfg, {})
     assert [e.specialization_hint for e in top_level_entries(sdfg)] == hints, "a rerun records the hint once"
     x = np.random.default_rng(4).random(10)
     out = np.zeros((4, 10))
@@ -312,7 +314,7 @@ def test_a_consumer_sharing_an_inner_axis_keeps_its_order_and_both_maps_get_a_hi
 def test_both_fusion_notes_name_the_intermediate_and_the_other_loop():
     """nbody, examinimd: the note named neither the intermediate nor the loop on the other side."""
     sdfg = per_particle_then_taps.to_sdfg(simplify=True)
-    FuseMapsAtSharedAxes().apply_pass(sdfg, {})
+    FuseScopes().apply_pass(sdfg, {})
     notes = sorted(e.specialization_hint or "" for e in top_level_entries(sdfg))
     assert notes[0].startswith("fusion: shares (p) with the earlier loop that writes w, at an inner axis"), notes
     assert notes[1].startswith("fusion: shares (p) with the later loop that reads w, at an inner axis of it"), notes
@@ -322,7 +324,7 @@ def test_an_existing_hint_keeps_its_line_and_the_fusion_note_follows():
     sdfg = per_particle_then_taps.to_sdfg(simplify=True)
     consumer = next(e for e in top_level_entries(sdfg) if len(e.map.params) == 2)
     consumer.specialization_hint = "parallel"
-    FuseMapsAtSharedAxes().apply_pass(sdfg, {})
+    FuseScopes().apply_pass(sdfg, {})
     first, second = consumer.specialization_hint.split("\n")
     assert first == "parallel" and second.startswith("fusion: shares (")
 
@@ -330,7 +332,7 @@ def test_an_existing_hint_keeps_its_line_and_the_fusion_note_follows():
 def test_maps_of_equal_rank_sharing_only_an_outer_axis_stay_apart_without_a_hint():
     sdfg = outer_axis_of_equal_rank.to_sdfg(simplify=True)
     before = [(list(m.params), str(m.range)) for m in top_level_maps(sdfg)]
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) is None
+    assert FuseScopes().apply_pass(sdfg, {}) is None
     assert [(list(m.params), str(m.range)) for m in top_level_maps(sdfg)] == before
     assert all(not e.specialization_hint for e in top_level_entries(sdfg))
 
@@ -339,7 +341,7 @@ def test_a_reduction_every_iteration_contributes_to_keeps_the_producer():
     """``T[0]`` collects all ``i``: no fused iteration holds the finished sum."""
     sdfg = total_sum_then_scale.to_sdfg(simplify=True)
     before = sorted((list(m.params), str(m.range)) for m in top_level_maps(sdfg))
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) is None
+    assert FuseScopes().apply_pass(sdfg, {}) is None
     sdfg.validate()
     assert sorted((list(m.params), str(m.range)) for m in top_level_maps(sdfg)) == before
     a = np.random.default_rng(6).random((10, 6))
@@ -353,7 +355,7 @@ def test_a_fusion_hint_names_no_map_and_is_said_once_per_pair():
     """nbody: one producer handing a consumer nine intermediates stacked nine hint lines naming DaCe map labels.
     One line per map, naming every intermediate of the pair (``ReadableNames`` gives them the rendered names)."""
     sdfg = two_per_particle_then_taps.to_sdfg(simplify=True)
-    FuseMapsAtSharedAxes().apply_pass(sdfg, {})
+    FuseScopes().apply_pass(sdfg, {})
     entries = top_level_entries(sdfg)
     labels = [e.map.label for e in entries]
     for entry in entries:
@@ -369,7 +371,7 @@ def test_a_producer_split_fuses_before_a_consumer_split_buries_its_axis():
     second keeps the per-particle ``ix`` out of memory. The data-free ``tx`` takes the particle axis instead of a
     consumer split and becomes a private four-element table per particle."""
     sdfg = taps_then_gather.to_sdfg(simplify=True)
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) == 2
+    assert FuseScopes().apply_pass(sdfg, {}) == 2
     sdfg.validate()
     assert [str(m.range) for m in top_level_maps(sdfg)] == ["0:N"]
     assert "ix" not in sdfg.arrays and sdfg.arrays["__map_fusion_ix"].total_size == 4
@@ -384,7 +386,7 @@ def test_a_consumer_reading_another_particle_still_takes_the_tap_producer():
     """``out[p]`` reads ``ix[0, N - 1 - p]``: no fused iteration holds that row, so ``ix`` stays whole and the tap
     map fuses into it instead."""
     sdfg = taps_then_reversed_gather.to_sdfg(simplify=True)
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) == 1
+    assert FuseScopes().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert "tx" not in sdfg.arrays and sdfg.arrays["ix"].shape == (4, N)
     j = np.random.default_rng(9).random(10)
@@ -399,7 +401,7 @@ def test_a_data_free_tap_map_fuses_into_the_particle_map_recomputed_per_particle
     recomputes its ``K`` taps in a private ``tx``."""
     sdfg = tap_table_then_particles.to_sdfg(simplify=True)
     assert len(top_level_maps(sdfg)) == 2
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) == 1
+    assert FuseScopes().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     (outer,) = top_level_maps(sdfg)
     assert str(outer.range) == "0:N"
@@ -414,7 +416,7 @@ def test_a_data_free_table_the_consumer_reads_one_element_of_stays_apart():
     """Recomputing all ``K`` taps per particle for one read would cost more than the table: no fusion."""
     sdfg = tap_table_then_one_tap.to_sdfg(simplify=True)
     before = sorted((list(m.params), str(m.range)) for m in top_level_maps(sdfg))
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) is None
+    assert FuseScopes().apply_pass(sdfg, {}) is None
     assert sorted((list(m.params), str(m.range)) for m in top_level_maps(sdfg)) == before
 
 
@@ -469,7 +471,7 @@ def test_a_pair_inside_an_enclosing_map_fuses_like_a_top_level_one():
     """Reproducer: the pass only looked at top-level maps, so velocity's gathers inside the level map
     (``__gather10_o`` ...) kept full-extent buffers beside the consumer nest they feed."""
     sdfg = rows_in_an_enclosing_map()
-    assert FuseMapsAtSharedAxes().apply_pass(sdfg, {}) == 1
+    assert FuseScopes().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     (state,) = sdfg.states()
     outer = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry) and n.map.label == "outer")

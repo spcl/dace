@@ -12,7 +12,7 @@ import pytest
 import dace
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import BreakBlock, LoopRegion, SDFGState
-from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
+from dace.transformation.passes.canonicalize.fuse_scopes import FuseScopes
 from dace.transformation.passes.canonicalize.reorder_state_for_loop_fusion import ReorderStateForLoopFusion
 
 N = 8
@@ -116,7 +116,7 @@ def test_legal_reorder_that_unlocks_fusion_is_sunk_and_correct():
     assert np.array_equal(got["U"], oracle["U"]), f"sinking changed U: {got['U']} != {oracle['U']}"
 
     # Adjacency was the only thing blocking fusion.
-    assert FuseLoops().apply_pass(sdfg, {}) == 1
+    assert FuseScopes().apply_pass(sdfg, {}) == 1
     assert _nloops(sdfg) == 1
     fused = _run(sdfg)
     assert np.array_equal(fused["T"], oracle["T"]), "fusing after the sink changed T"
