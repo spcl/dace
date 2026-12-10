@@ -74,12 +74,6 @@ def sized_symbols(sdfg: SDFG) -> list[sympy.Symbol]:
     return found
 
 
-def passed_through(node: nodes.NestedSDFG, name: str) -> bool:
-    """Whether ``node`` maps its symbol ``name`` to the parent's symbol of the same name."""
-    value = node.symbol_mapping.get(name)
-    return value is not None and str(value) == name
-
-
 #: Label of the guard state.
 GUARD_STATE_LABEL = "_assume_nonneg_syms"
 

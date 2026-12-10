@@ -809,43 +809,8 @@ def times(a: Scale, b: Scale) -> Scale | None:
     return Scale(a.value * b.value, a.name or b.name)
 
 
-def blas_coefficients(alpha: Scale, beta: Scale | None) -> dict[str, object]:
-    """The ``alpha``/``beta`` keyword arguments of a BLAS node; ``beta=None`` means the prior ``C`` is dropped."""
-    beta = beta or Scale(sympy.S.Zero)
-    return dict(
-        alpha=python_number(alpha.value),
-        beta=python_number(beta.value),
-        alpha_input=alpha.name is not None,
-        beta_input=beta.name is not None,
-    )
-
-
 def python_number(value: sympy.Number) -> int | float:
     return int(value) if value.is_Integer else float(value)
-
-
-def splice_blas_node(
-    parent: ControlFlowRegion,
-    loop: LoopRegion,
-    node: nodes.LibraryNode,
-    operands: dict[str, str],
-    output: str,
-    alpha: Scale,
-    beta: Scale | None,
-) -> None:
-    """Replace ``loop`` by a state holding ``node``: whole-array ``operands`` (connector to container), the prior
-    ``output`` when the node reads it, the runtime coefficients, and the written ``output``."""
-    sdfg = parent.sdfg
-    state = replace_loop_with_state(parent, loop, node.label)
-    state.add_node(node)
-    for conn, name in operands.items():
-        state.add_edge(state.add_read(name), None, node, conn, full_memlet(sdfg, name))
-    if "_c" in node.in_connectors:
-        state.add_edge(state.add_read(output), None, node, "_c", full_memlet(sdfg, output))
-    for conn, scale in (("_alpha", alpha), ("_beta", beta)):
-        if scale is not None and scale.name is not None:
-            state.add_edge(state.add_read(scale.name), None, node, conn, mm.Memlet(f"{scale.name}[0]"))
-    state.add_edge(node, "_c", state.add_write(output), None, full_memlet(sdfg, output))
 
 
 def splice_blas_update(
