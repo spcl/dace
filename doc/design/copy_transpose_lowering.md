@@ -1,8 +1,7 @@
 Copyright 2026 ETH Zurich and the DaCe authors. SPDX-License-Identifier: BSD-3-Clause
 
-# Local PR: tiled transpose and gather copy lowering
+# Tiled transpose and gather copy lowering
 
-**Branch:** `local-pr/copy-transpose-lowering` (based on `extended`)
 **Status:** proposal; `LowerCopyPlan` currently lowers only full contiguous line copies.
 
 ## Goal

@@ -2,9 +2,8 @@ Copyright 2019-2026 ETH Zurich and the DaCe authors. SPDX-License-Identifier: BS
 
 # Low-precision warp copies: global ↔ shared templates
 
-**Status:** implemented templates and planner fields, local PR branch
-`local-pr/low-precision-warp-copy`. The DaCe pass that emits the templates is the next step
-(`local-pr/copy-transpose-lowering` overlaps).
+**Status:** templates and planner fields implemented. The DaCe pass that emits the templates
+is the next step; [copy_transpose_lowering.md](copy_transpose_lowering.md) plans it.
 
 ## 1. Why
 
