@@ -37,7 +37,6 @@ from dace.transformation.passes.analysis.recurrence import (
 from dace.transformation.passes.canonicalize.forward_to_element import assigned_value
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
-from dace.transformation.passes.canonicalize.idiom_recognition.fold_identity_seed import FoldIdentitySeedIntoReduce
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_loop_carried_reduction import (
     LiftLoopCarriedReduction,
@@ -1425,6 +1424,61 @@ def fold_combines(sdfg: SDFG) -> int:
     return folded
 
 
+def seed_constant(tasklet: nodes.Tasklet) -> float | None:
+    """The number a ``o = <constant>`` Python tasklet stores, or ``None``."""
+    assign = tasklet_assignment(tasklet)
+    if assign is None:
+        return None
+    try:
+        value = ast.literal_eval(assign.value)
+    except ValueError:
+        return None
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def fold_seed(sdfg: SDFG, state: SDFGState, reduce: Reduce) -> bool:
+    """Drop the identity seed of ``reduce`` and give the reduction that identity; whether it did."""
+    outs = state.out_edges(reduce)
+    if len(outs) != 1 or not isinstance(outs[0].dst, nodes.AccessNode) or outs[0].data.wcr is not None:
+        return False
+    target = outs[0].dst
+    identity = dtypes.reduction_identity(sdfg.arrays[target.data].dtype, detect_reduction_type(reduce.wcr))
+    if identity is None:
+        return False
+    written = outs[0].data.get_dst_subset(outs[0], state)
+    scope = state.scope_dict()
+    for seed in state.data_nodes():
+        if seed is target or seed.data != target.data or state.in_degree(seed) != 1:
+            continue
+        edge = state.in_edges(seed)[0]
+        tasklet = edge.src
+        if not isinstance(tasklet, nodes.Tasklet) or state.in_degree(tasklet) != 0 or state.out_degree(tasklet) != 1:
+            continue
+        if scope[tasklet] is not scope[reduce] or str(edge.data.get_dst_subset(edge, state)) != str(written):
+            continue
+        value = seed_constant(tasklet)
+        if value is None or value != float(identity):
+            continue
+        # The seed only orders the reduction: no data edge reads it
+        if any(not e.data.is_empty() for e in state.out_edges(seed)):
+            continue
+        reduce.identity = identity
+        state.remove_node(seed)
+        state.remove_node(tasklet)
+        return True
+    return False
+
+
+def fold_identity_seeds(sdfg: SDFG) -> int:
+    """Fold every identity seed in ``sdfg`` into its reduction; how many folded."""
+    folded = 0
+    for sd in sdfg.all_sdfgs_recursive():
+        for state in sd.states():
+            for reduce in [n for n in state.nodes() if isinstance(n, Reduce) and n.identity is None]:
+                folded += fold_seed(sd, state, reduce)
+    return folded
+
+
 class LiftReductions(ppl.Pass):
     """Lift every loop-carried reduction the analysis finds, one row at a time.
 
@@ -1433,8 +1487,8 @@ class LiftReductions(ppl.Pass):
     member rewrite runs whole-SDFG. Whole-SDFG dispatch re-matches on the current graph, so planning on the
     pre-normalization IR stays safe and no loop handle goes stale across rewrites. The logical rewrite always runs
     whole-SDFG: a nested loop's truth stores belong to its outer counter loop and never enter the carried plan.
-    When the raw plan is empty the pass folds scalar copies once and plans again, then handles existing combines
-    and logical stores. Runs last in recognize: it fuses the chains the members refuse, lifts what they leave,
+    When the raw plan is empty the pass folds scalar copies once and plans again, then handles existing seeds,
+    combines, and logical stores. Runs last in recognize: it fuses the chains the members refuse, lifts what they leave,
     and folds the seeds and combines its lifts create.
     """
 
@@ -1457,7 +1511,8 @@ class LiftReductions(ppl.Pass):
             if folded:
                 planned = self.reduction_plan(sdfg, pipeline_results)
         if not planned:
-            # An already-present Reduce may still hold its combine even with no loop left to lift.
+            # Existing reductions may still hold their seed or combine even with no loop left to lift.
+            folded += fold_identity_seeds(sdfg)
             folded += fold_combines(sdfg)
         rows = {row for _, _, row in planned}
         lifted = folded
@@ -1486,12 +1541,10 @@ class LiftReductions(ppl.Pass):
         lifted += lift_logical(sdfg)
         if Row.FIND_FIRST in rows:
             lifted += LiftBreakToFindFirst().apply_pass(sdfg, pipeline_results) or 0
-        # The seed and combine folds normalize the Reduce a row rewrite creates, in the same pass, so they
-        # run only when such a rewrite ran. A member's Reduce keeps its seed and combine until the finish
-        # folds: the scatter versioning and accumulator lifts below match the explicit ``X[s] = X[s] + r``
-        # shape, and folding the gromacs scatter's combine early pins its fallback loop.
+        # Normalize only reductions this family created: folding a member's scatter combine early pins its
+        # fallback loop before the versioning and accumulator lifts can recognize it.
         if created:
-            lifted += FoldIdentitySeedIntoReduce().apply_pass(sdfg, pipeline_results) or 0
+            lifted += fold_identity_seeds(sdfg)
             lifted += fold_combines(sdfg)
         return lifted or None
 

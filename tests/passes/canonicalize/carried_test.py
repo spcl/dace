@@ -192,7 +192,7 @@ def test_mapped_update_is_carried_before_specialization():
 
 
 def test_identity_seed_is_recorded():
-    """FoldIdentitySeedIntoReduce: the ``s = 0`` store before the loop is the seed."""
+    """``LiftReductions``: the ``s = 0`` store before the loop is the seed."""
     sdfg = scalar_sum.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     carried = by_container(loop)["s"]

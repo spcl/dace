@@ -55,7 +55,6 @@ from dace.transformation.passes.canonicalize.hoist_symbol_assignments import Hoi
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 from dace.transformation.passes.canonicalize.idiom_recognition.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.canonicalize.idiom_recognition.conjugate_symmetric_fft import ConjugateSymmetricFFT
-from dace.transformation.passes.canonicalize.idiom_recognition.fold_identity_seed import FoldIdentitySeedIntoReduce
 from dace.transformation.passes.canonicalize.idiom_recognition.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import LiftCounterScan
@@ -283,8 +282,6 @@ class StructuralCleanup(ppl.Pass):
             SymbolDedup(),
             ForwardValues(scopes=False),
             walk_fuse,
-            # Fused into one state, a reduction seeded with its identity holds the identity itself
-            FoldIdentitySeedIntoReduce(),
             EmptyStateElimination(),
             DeadStateEliminationEverywhere(),
             RedundantOrderingEdgeElimination(),

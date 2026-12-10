@@ -104,7 +104,7 @@ def test_a_canonicalized_sum_keeps_the_initializer_its_reduce_accumulates_into()
     canonicalize(sdfg, validate=True)
     reduces = [node for node, parent in sdfg.all_nodes_recursive() if isinstance(node, Reduce)]
     assert reduces, "the loop was expected to become a Reduce"
-    # The sum starts at zero: its 0 seed folds into ``identity`` (FoldIdentitySeedIntoReduce), else the
+    # The sum starts at zero: ``LiftReductions`` folds its 0 seed into ``identity``, else the
     # initializer stays on the container it accumulates into
     unseeded = [out for node, out in zip(reduces, reduce_outputs(sdfg)) if node.identity != 0]
     assert set(unseeded) <= set(zero_writes(sdfg)), (unseeded, zero_writes(sdfg))

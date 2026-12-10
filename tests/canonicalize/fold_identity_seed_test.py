@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""FoldIdentitySeedIntoReduce: a row sum seeded with 0 is ``Reduce(Sum, identity=0)``, so its map body inlines."""
+"""``LiftReductions``: a row sum seeded with 0 is ``Reduce(Sum, identity=0)``, so its map body inlines."""
 
 import numpy as np
 
