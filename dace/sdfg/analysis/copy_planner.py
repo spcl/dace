@@ -19,9 +19,10 @@ fit ``shared_bytes`` or when the access is already line-granular.
 """
 
 from dataclasses import dataclass
+from enum import Enum
 from math import ceil, gcd
 
-__all__ = ["CopyPlan", "Pattern", "plan_copy"]
+__all__ = ["CopyImplementation", "CopyPlan", "Pattern", "plan_copy"]
 
 #: Bytes one lane can move in one vectorized instruction (16 B on current NVIDIA/AMD GPUs).
 VECTOR_BYTES = 16
@@ -36,6 +37,13 @@ BANK_BYTES = 4
 SHARED_BYTES = 48 * 1024
 #: Amplification below which staging costs more (its extra write and read) than it saves.
 STAGE_AMPLIFICATION = 1.5
+
+
+class CopyImplementation(str, Enum):
+    """The copy lowering a plan selects at compile time; the generated code has no dispatch."""
+
+    LINE = "line"
+    GATHER = "gather"
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,8 +75,8 @@ class CopyPlan:
     lines: int
     #: Vector loads the run needs.
     transactions: int
-    #: What to emit: a vectorized line copy, a warp gather into a local tile, or a refusal.
-    kind: str
+    #: What to emit: a vectorized line copy or a warp gather into a local tile.
+    kind: CopyImplementation
     #: Whether the access should be staged in shared/local memory.
     staged: bool
     #: Bytes of the staged tile (0 when not staged).
@@ -77,8 +85,20 @@ class CopyPlan:
     amplification: float
     #: Bank-conflict degree of the access pattern (1 is conflict-free).
     bank_conflict: int
+    #: Lanes of a warp that cooperate on one line (1 means one lane per column).
+    lanes_per_line: int
+    #: Columns of a gather one warp can take in turn (1: one warp per column).
+    columns_per_warp: int
     #: Why the plan chose what it chose.
     reason: str
+
+    @property
+    def template_name(self) -> str:
+        """The C++ template this implementation maps to; fixed at plan time."""
+        return {
+            CopyImplementation.LINE: "dace::warp_copy::CopyImplementation<dace::warp_copy::CopyKind::Line, T, VEC>",
+            CopyImplementation.GATHER: "dace::warp_copy::CopyImplementation<dace::warp_copy::CopyKind::Gather, T, VEC>",
+        }[self.kind]
 
 
 def plan_copy(
@@ -112,11 +132,13 @@ def plan_copy(
             run_bytes=run,
             lines=warp,
             transactions=warp,
-            kind="gather",
+            kind=CopyImplementation.GATHER,
             staged=tile_bytes <= shared_bytes,
             stage_bytes=tile_bytes if tile_bytes <= shared_bytes else 0,
             amplification=float(max(1, ceil(line_bytes / run))),
             bank_conflict=gcd(max(1, abs(pattern.strides[0]) // pattern.dtype_bytes), banks),
+            lanes_per_line=1,
+            columns_per_warp=1,
             reason="no unit-stride axis: one warp gathers into a local tile, one element per lane",
         )
     axis = min(candidates, key=lambda a: pattern.strides[a])
@@ -151,10 +173,12 @@ def plan_copy(
         run_bytes=run_bytes,
         lines=lines,
         transactions=transactions,
-        kind="line",
+        kind=CopyImplementation.LINE,
         staged=staged,
         stage_bytes=tile_bytes if staged else 0,
         amplification=amplification,
         bank_conflict=bank_conflict,
+        lanes_per_line=min(warp, transactions),
+        columns_per_warp=max(1, warp // min(warp, transactions)),
         reason=reason,
     )
