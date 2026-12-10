@@ -2,6 +2,7 @@
 """Tests for explicit GPU stream assignment and stream sync insertion."""
 
 import pytest
+from ordered_set import OrderedSet
 
 import dace
 from dace.codegen import common
@@ -14,6 +15,8 @@ from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
     AutoGPUStreamScheduler,
     PerComponentGPUStreamScheduler,
+    allocate_stream_array,
+    insert_state_end_syncs,
 )
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
@@ -442,6 +445,20 @@ def test_preexpanded_legacy_ambient_stream_tasklet_is_wired():
     )
 
 
+def test_state_end_sync_refuses_a_stream_sink_without_an_assigned_writer():
+    """A ``gpu_streams`` sink whose writer has no stream cannot be ordered before the state's sync."""
+    sdfg = dace.SDFG("unassigned_stream_sink")
+    allocate_stream_array(sdfg, 1)
+    state = sdfg.add_state("s")
+    writer = state.add_tasklet("unassigned", {}, {"stream_out"}, "")
+    state.add_edge(
+        writer, "stream_out", state.add_access(GPU_STREAM_ARRAY), None, dace.Memlet(f"{GPU_STREAM_ARRAY}[0]")
+    )
+
+    with pytest.raises(NotImplementedError, match="not written by a node with an assigned stream"):
+        insert_state_end_syncs(sdfg, {state: OrderedSet([0])}, {})
+
+
 if __name__ == "__main__":
     test_three_kernels_dependent_and_independent()
     test_empty_state()
@@ -451,3 +468,4 @@ if __name__ == "__main__":
     test_libnode_expansion_propagates_stream_to_child_libnode()
     test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes()
     test_preexpanded_legacy_ambient_stream_tasklet_is_wired()
+    test_state_end_sync_refuses_a_stream_sink_without_an_assigned_writer()
