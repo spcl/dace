@@ -3,10 +3,6 @@
 array mutators, naming schemes, and map predicates."""
 
 from .name_schemes import LaneIdScheme  # noqa: F401
-from .code_rewrite import (  # noqa: F401
-    offset_symbol_in_expression,
-    use_laneid_symbol_in_expression,
-)
 from .subsets import (  # noqa: F401
     repl_subset,
     repl_subset_to_use_laneid_offset,
