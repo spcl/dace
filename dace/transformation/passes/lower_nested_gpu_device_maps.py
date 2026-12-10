@@ -3,7 +3,6 @@
 
 import copy
 import typing
-import warnings
 from collections.abc import Iterator
 
 from ordered_set import OrderedSet
@@ -266,7 +265,10 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
 
     def split(self, state: SDFGState, kernel: nodes.MapEntry) -> int:
         """Splits ``kernel``, which would need a grid barrier between its maps, into one kernel per part; returns
-        ``SPLIT``, or 0 if the maps stay nested."""
+        ``SPLIT``.
+
+        :raises NotImplementedError: MapFission cannot split the kernel.
+        """
         children = [n for n in state.scope_children()[kernel] if n is not state.exit_node(kernel)]
         matched = {"map_entry": kernel}
         if len(children) == 1 and isinstance(children[0], nodes.NestedSDFG):
@@ -275,12 +277,11 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
             separate_device_maps(children[0].sdfg)
         try:
             MapFission.apply_to(state.sdfg, expr_index=len(matched) - 1, verify=True, **matched)
-        except ValueError:
-            warnings.warn(
-                f"The device maps nested in {kernel.map.label} depend on each other across iterations and the "
-                "kernel cannot be split; they stay nested"
-            )
-            return 0
+        except ValueError as err:
+            raise NotImplementedError(
+                f"Cannot lower the GPU_Device maps nested in kernel {kernel.map.label}: they depend on each other "
+                "across iterations and MapFission cannot split the kernel"
+            ) from err
         return SPLIT
 
     def absorb(self, state: SDFGState, kernel: nodes.MapEntry) -> int:

@@ -486,6 +486,35 @@ def test_the_lowered_persistent_kernel_computes_each_element_once(tiled: bool):
     assert np.array_equal(cupy.asnumpy(a), expected)
 
 
+def test_a_kernel_mapfission_cannot_split_is_refused():
+    """Inner maps that read each other's results need a split; one MapFission refuses (dynamic map input) raises."""
+    sdfg = dace.SDFG("unsplittable_kernel")
+    sdfg.add_array("A", [8, 9], dace.float64, storage=GPU_GLOBAL)
+    sdfg.add_array("B", [8, 8], dace.float64, storage=GPU_GLOBAL)
+    sdfg.add_array("L", [1], dace.int32, storage=GPU_GLOBAL)
+    state = sdfg.add_state("s")
+    kernel_entry_node, kernel_exit_node = state.add_map("kernel", dict(k="0:8"), schedule=GPU_DEVICE)
+    kernel_entry_node.add_in_connector("limit")
+    state.add_edge(state.add_read("L"), None, kernel_entry_node, "limit", dace.Memlet("L[0]"))
+
+    write_entry, write_exit = state.add_map("write_a", dict(j="0:9"), schedule=GPU_DEVICE)
+    write = state.add_tasklet("write", {}, {"o"}, "o = 1.0")
+    a = state.add_access("A")
+    state.add_memlet_path(kernel_entry_node, write_entry, write, memlet=dace.Memlet())
+    state.add_memlet_path(write, write_exit, a, src_conn="o", memlet=dace.Memlet("A[k, j]"))
+
+    read_entry, read_exit = state.add_map("read_a", dict(j="0:8"), schedule=GPU_DEVICE)
+    read = state.add_tasklet("read", {"i"}, {"o"}, "o = i")
+    state.add_memlet_path(a, read_entry, read, dst_conn="i", memlet=dace.Memlet("A[k, j + 1]"))
+    state.add_memlet_path(
+        read, read_exit, kernel_exit_node, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[k, j]")
+    )
+    sdfg.validate()
+
+    with pytest.raises(NotImplementedError, match="MapFission cannot split the kernel"):
+        NestedGPUDeviceMapLowering().apply_pass(sdfg, {})
+
+
 if __name__ == "__main__":
     for inner_range, symbol_mapping, expected in [
         ("5:10", None, ("5", "9")),
@@ -511,3 +540,4 @@ if __name__ == "__main__":
     test_a_thread_block_map_with_a_dynamic_range_runs_in_each_thread_of_a_thread_strided_loop()
     for tiled in [False, True]:
         test_the_lowered_persistent_kernel_computes_each_element_once(tiled)
+    test_a_kernel_mapfission_cannot_split_is_refused()

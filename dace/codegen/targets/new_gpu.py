@@ -72,6 +72,14 @@ NEW_GPU_SCHEDULES = [
     dtypes.ScheduleType.GPU_Warp,
 ]
 
+#: Schedules a pass of ``lower_and_generate_code`` must lower before this code generator runs, with that pass
+LOWERED_BEFORE_CODEGEN = {dtypes.ScheduleType.GPU_ThreadBlock_Dynamic: "LowerDynamicThreadBlockMaps"}
+
+#: GPU schedules this code generator refuses
+UNSUPPORTED_GPU_SCHEDULES = [
+    s for s in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN + [dtypes.ScheduleType.GPU_Persistent] if s not in NEW_GPU_SCHEDULES
+]
+
 #: The stream parameter of a kernel wrapper
 KERNEL_STREAM_ARG = "gpu_stream"
 
@@ -120,10 +128,9 @@ class NewGPUCodeGen(TargetCodeGenerator):
         self.extra_nsdfg_args: list[tuple[str, str, str]] = []
 
         self._cpu_codegen = self._dispatcher.get_generic_node_dispatcher()
-        # Placeholder schedules are dispatched here too, so they are refused by name
+        # Unsupported and must-be-lowered schedules are dispatched here too, so they are refused by name
         self._dispatcher.register_map_dispatcher(
-            NEW_GPU_SCHEDULES + [s for s in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN if s not in NEW_GPU_SCHEDULES],
-            self,
+            NEW_GPU_SCHEDULES + UNSUPPORTED_GPU_SCHEDULES + list(LOWERED_BEFORE_CODEGEN), self
         )
         self._dispatcher.register_node_dispatcher(self, self.node_dispatch_predicate)
         self._dispatcher.register_state_dispatcher(self, self.state_dispatch_predicate)
@@ -155,12 +162,18 @@ class NewGPUCodeGen(TargetCodeGenerator):
         self._dispatcher._used_targets.add(self)
 
         for node, _ in sdfg.all_nodes_recursive():
-            if (
-                isinstance(node, nodes.MapEntry)
-                and node.map.schedule in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN
-                and node.map.schedule not in NEW_GPU_SCHEDULES
-            ):
-                raise NotImplementedError(f"GPU code generation does not implement {node.map.schedule} maps yet")
+            if not isinstance(node, nodes.MapEntry):
+                continue
+            schedule = node.map.schedule
+            if schedule in LOWERED_BEFORE_CODEGEN:
+                raise NotImplementedError(
+                    f"Map {node.map.label} still has schedule {schedule.name}: {LOWERED_BEFORE_CODEGEN[schedule]} must "
+                    "lower it before GPU code generation"
+                )
+            if schedule in UNSUPPORTED_GPU_SCHEDULES:
+                raise NotImplementedError(
+                    f"The new GPU code generator does not implement {schedule.name} maps ({node.map.label}) yet"
+                )
         pipeline_results: dict[str, Any] = {}
         GPUCodegenPreprocessPipeline().apply_pass(sdfg, pipeline_results)
         self._globalcode.write(plan_shared_memory(sdfg))
@@ -265,7 +278,14 @@ class NewGPUCodeGen(TargetCodeGenerator):
             if strategy.SCHEDULE == schedule:
                 strategy(codegen=self).generate(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
                 return
-        raise NotImplementedError(f"GPU code generation does not implement {schedule} maps nested in a kernel")
+        if schedule == dtypes.ScheduleType.GPU_Device:
+            raise NotImplementedError(
+                f"GPU_Device map {scope_entry.map.label} is nested in a kernel: NestedGPUDeviceMapLowering must "
+                "lower it before GPU code generation"
+            )
+        raise NotImplementedError(
+            f"GPU code generation does not implement {schedule.name} maps nested in a kernel ({scope_entry.map.label})"
+        )
 
     def define_variables_in_kernel_scope(self, sdfg: SDFG, dispatcher: TargetDispatcher):
         """Register every kernel argument in the dispatcher under its device-side pointer name.
@@ -636,6 +656,11 @@ class NewGPUCodeGen(TargetCodeGenerator):
         elif type(node) is nodes.MapExit and node.schedule in NEW_GPU_SCHEDULES:
             # A GPU MapExit is closed by the kernel's scope manager; suppress the CPU fallback.
             return
+        elif isinstance(node, nodes.LibraryNode) and self._in_device_code:
+            raise NotImplementedError(
+                f"Library node {node.label} ({type(node).__name__}) in a kernel is not expanded: "
+                "GPUCodegenPreprocessPipeline's ExpandLibraryNodes must expand it before GPU code generation"
+            )
         else:
             self._cpu_codegen.generate_node(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
 
