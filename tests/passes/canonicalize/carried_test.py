@@ -10,6 +10,7 @@ import dace
 from dace import symbolic
 from dace.libraries.standard.nodes.find_first import FindFirst
 from dace.libraries.standard.nodes.reduce import Reduce
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
@@ -322,6 +323,17 @@ def test_classify_opaque_guard_is_masked():
     assert classify(by_container(loop)["s"]) is Row.REDUCE
     opaque = dataclasses.replace(by_container(loop)["s"], guard=symbolic.pystr_to_symbolic("guard"))
     assert classify(opaque) is Row.MASKED_REDUCE
+
+
+def test_lift_opaque_guard_refuses_instead_of_crashing():
+    """An unparseable guard is opaque: the masked row reaches a member that refuses it, never a parser that raises."""
+    sdfg = guarded_sum.to_sdfg(simplify=True)
+    block = next(b for b in sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, ConditionalBlock))
+    condition, branch = block.branches[0]
+    assert condition is not None
+    block.branches[0] = (CodeBlock("a @ b"), branch)
+    LiftReductions().apply_pass(sdfg, {})
+    sdfg.validate()
 
 
 def test_classify_array_reduce():

@@ -21,8 +21,13 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.analysis.recurrence import reduction_fold, split_fold, tasklet_symbolic_output
-from dace.transformation.passes.analysis.recurrence import carried_fold, split_linear_in_carry
+from dace.transformation.passes.analysis.recurrence import (
+    carried_fold,
+    reduction_fold,
+    split_fold,
+    split_linear_in_carry,
+    tasklet_symbolic_output,
+)
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import FuseChainedScalarReductions
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
@@ -157,6 +162,20 @@ def guard_condition(carried: Carried) -> sympy.Basic | None:
                 except Exception:
                     return guard
     return guard
+
+
+def guard_is_opaque(guard: sympy.Basic | None) -> bool:
+    """Whether ``guard`` is the opaque fallback for a condition the parser rejected.
+
+    :func:`guard_from_block` spells an unparseable branch condition ``symbol("guard")``, which still guards
+    (a fold under it is masked, never plain) but which no member parsing condition text may see. A conjunction
+    holding it is opaque too.
+    """
+    if guard is None:
+        return False
+    if isinstance(guard, sympy.Symbol):
+        return str(guard) == "guard"
+    return isinstance(guard, sympy.And) and any(guard_is_opaque(part) for part in guard.args)
 
 
 def sibling_containers(carried: Carried) -> set[str]:
@@ -897,8 +916,11 @@ class LiftReductions(ppl.Pass):
             return folded or None
         rows = {row for _, _, row in planned}
         lifted = folded
-        # A guard on a coefficient becomes a masked read before the reductions lift, as in recognize.
-        if Row.MASKED_REDUCE in rows:
+        # A guard on a coefficient becomes a masked read before the reductions lift, as in recognize. An opaque
+        # guard never parses, so the masked member (which parses condition text itself) is skipped when any
+        # planned masked row guards opaquely; the row's other members refuse such shapes on their own.
+        masked = [value for _, value, row in planned if row is Row.MASKED_REDUCE]
+        if masked and not any(guard_is_opaque(value.guard) for value in masked):
             lifted += MaskGuardedAccumulation().apply_pass(sdfg, pipeline_results) or 0
         if Row.REDUCE in rows:
             lifted += FuseChainedScalarReductions().apply_pass(sdfg, pipeline_results) or 0

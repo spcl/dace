@@ -762,8 +762,8 @@ class EliminateDeadStores(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Rewrite every dead, shrinkable or guardable transient write, then drop the dataflow only they fed.
 
-        :returns: how many writes changed plus what DeadDataflowElimination drops, or ``None`` if none did
-        (then ``sdfg`` is left as it was).
+        :returns: how many writes changed plus how many descriptors DeadDataflowElimination drops, or ``None``
+        if none did (then ``sdfg`` is left as it was).
         """
         count = 0
         while True:
@@ -774,7 +774,9 @@ class EliminateDeadStores(ppl.Pass):
             count += made
         # A Pipeline: DeadDataflowElimination's reachability dependency resolves only there.
         result = ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
-        count += (result or {}).get("DeadDataflowElimination") or 0
+        dropped = (result or {}).get("DeadDataflowElimination") or 0
+        # DeadDataflowElimination reports a per-state dict of dropped descriptors: count them, never add the dict.
+        count += sum(len(names) for names in dropped.values()) if isinstance(dropped, dict) else dropped
         return count or None
 
     def apply_one(self, sdfg: SDFG, rows: list[Liveness]) -> int:
