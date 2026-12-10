@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""LiftCounterScan: a loop-carried counter ``c = c + s(i)`` becomes an exclusive scan of its increments.
+"""LiftScans (COUNTER row): a loop-carried counter ``c = c + s(i)`` becomes an exclusive scan of its increments.
 
 The lifts run through the whole canonicalize pipeline and are checked against NumPy; each refusal applies the pass alone
 to the frontend's graph, where it runs in the pipeline, and checks that nothing changed."""
@@ -11,10 +11,10 @@ import dace
 from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import (
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import (
     INCREMENT_PREFIX,
     MIN_PREFIX,
-    LiftCounterScan,
+    LiftScans,
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import MASK_PREFIX
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -96,7 +96,7 @@ def canonical(program) -> dace.SDFG:
 def lifted_alone(program) -> int | None:
     """The pass alone on the frontend's graph; validates what it leaves."""
     sdfg = program.to_sdfg(simplify=True)
-    result = LiftCounterScan().apply_pass(sdfg, {})
+    result = LiftScans().apply_pass(sdfg, {})
     sdfg.validate()
     return result
 
@@ -113,7 +113,7 @@ def test_a_counter_bumped_every_iteration_becomes_a_scan_and_two_parallel_loops(
 
 
 # Reproducer (never remove): the counter scan printed its floor-division step as __int_floor into interstate code, which
-# failed to compile (lift_counter_scan step_of, fix 1fe46d55d4)
+# failed to compile (counter step_of, fix 1fe46d55d4)
 @pytest.mark.parametrize("size", [1, 64, 1000])
 def test_a_guarded_bump_read_before_the_guard_adds_nothing_where_the_guard_fails(size):
     sdfg = canonical(guarded_offsets)

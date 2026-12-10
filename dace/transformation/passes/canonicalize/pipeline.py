@@ -65,7 +65,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.fold_combine_into
 from dace.transformation.passes.canonicalize.idiom_recognition.fold_identity_seed import FoldIdentitySeedIntoReduce
 from dace.transformation.passes.canonicalize.idiom_recognition.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
-from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import LiftCounterScan
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symmetrize import LoopToSymmetrize
 from dace.transformation.passes.canonicalize.idiom_recognition.recognize import IdiomRecognition
 from dace.transformation.passes.canonicalize.induction_variable_substitution import (
@@ -650,7 +650,7 @@ def ingest(target: str) -> Stages:
         # preparation region before it, which the matcher does not see through.
         (INGEST, LiftBreakToFindFirst(chunk=FIND_FIRST_CHUNK[target])),
         # While the counter is still a symbol the frontend bumps on an edge: later it becomes a scalar in the dataflow
-        (INGEST, LiftCounterScan()),
+        (INGEST, LiftScans()),
         # A weight that ends in zeros makes the loop iterations from its first zero on no-ops: the loop stops there
         (INGEST, ZeroTailLoopBound(check=Config.get_bool("optimizer", "canonicalization", "guards"))),
     ]
