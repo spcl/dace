@@ -45,7 +45,7 @@ def copies_between_access_nodes(sdfg: dace.SDFG) -> int:
 
 def test_copies_of_a_fill_become_fills():
     sdfg = fill_then_copies_sdfg()
-    assert ForwardValues().apply_pass(sdfg, {}) == 2
+    assert ForwardValues(fill_only=True).apply_pass(sdfg, {}) == 2
     assert copies_between_access_nodes(sdfg) == 0
     assert sum(isinstance(n, FillLibraryNode) for n in sdfg.start_state.nodes()) == 3
     sdfg.validate()
@@ -56,11 +56,40 @@ def test_copies_of_a_fill_become_fills():
 
 def test_a_converting_copy_stays():
     sdfg = fill_then_copies_sdfg(dst_dtype=dace.int64)
-    assert ForwardValues().apply_pass(sdfg, {}) == 1
+    assert ForwardValues(fill_only=True).apply_pass(sdfg, {}) == 1
     assert copies_between_access_nodes(sdfg) == 1
     sdfg.validate()
+
+
+def test_fill_only_refuses_a_plain_copy():
+    """The recompose contract: ``fill_only`` forwards fills, never a plain copy.
+
+    A heat3d-style copy-out (no fill in the SDFG) must survive ``fill_only`` so maximal
+    fusion still sees the intermediate; the full forwarder removes it early.
+    """
+    from dace.transformation.passes.canonicalize import value_forwarding as vf
+
+    sdfg = fill_then_copies_sdfg()
+    # Sanity: the fill case is a Fill row, so both modes see it.
+    assert len(vf.reaching_writes(sdfg, fill_only=True)) == 2
+    assert ForwardValues(fill_only=True).apply_pass(sdfg, {}) == 2
+
+    plain = dace.SDFG("plain_copy_survives_fill_only")
+    plain.add_array("src", [16], dace.float64)
+    plain.add_array("tmp", [16], dace.float64, transient=True)
+    plain.add_array("dst", [16], dace.float64)
+    state = plain.add_state("main")
+    src, tmp = state.add_read("src"), state.add_access("tmp")
+    state.add_edge(src, None, tmp, None, dace.Memlet("tmp[0:16]"))
+    state.add_edge(tmp, None, state.add_write("dst"), None, dace.Memlet("dst[0:16]"))
+    plain.validate()
+    assert vf.reaching_writes(plain, fill_only=True) == {}
+    assert ForwardValues(fill_only=True).apply_pass(plain, {}) is None
+    assert copies_between_access_nodes(plain) == 2
+    plain.validate()
 
 
 if __name__ == "__main__":
     test_copies_of_a_fill_become_fills()
     test_a_converting_copy_stays()
+    test_fill_only_refuses_a_plain_copy()

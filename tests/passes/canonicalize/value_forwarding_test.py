@@ -245,6 +245,21 @@ def test_forward_values_scopes_threading():
     assert np.allclose(second, first[1])
 
 
+def test_fill_only_forwards_fills_never_copies():
+    """The recompose contract: ``fill_only`` keeps the Fill row and drops every other row."""
+    filled = fill_then_copies_sdfg()
+    assert len(vf.reaching_writes(filled, fill_only=True)) == 2
+    assert all(isinstance(value, Fill) for value in vf.reaching_writes(filled, fill_only=True).values())
+    assert ForwardValues(fill_only=True).apply_pass(filled, {}) == 2
+    filled.validate()
+
+    shifted = shifted_copy_sdfg(write_between=False)
+    assert [value for value in vf.reaching_writes(shifted).values() if isinstance(value, Copy)]
+    assert vf.reaching_writes(shifted, fill_only=True) == {}
+    assert ForwardValues(fill_only=True).apply_pass(shifted, {}) is None
+    shifted.validate()
+
+
 if __name__ == "__main__":
     test_offset_copy_finds_shifted_source()
     test_copy_map_finds_column_source()
@@ -265,3 +280,4 @@ if __name__ == "__main__":
     test_forward_values_scalar_write()
     test_forward_values_copy_back()
     test_forward_values_scopes_threading()
+    test_fill_only_forwards_fills_never_copies()

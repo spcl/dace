@@ -1082,13 +1082,19 @@ def scalar_counts(sdfg: SDFG) -> dict[str, int]:
     return counts
 
 
-def reaching_writes(sdfg: SDFG, scopes: bool = True) -> dict[MultiConnectorEdge[Memlet], Source]:
+def reaching_writes(
+    sdfg: SDFG, scopes: bool = True, fill_only: bool = False
+) -> dict[MultiConnectorEdge[Memlet], Source]:
     """Return every read with ONE reaching write that is a copy, a constant fill or a same-iteration store.
 
     Reads without a unique source are absent. Reads only; never rewrites. ``scopes`` mirrors
     ``FoldScalarReadCopies(scopes)``: when true (the FINISH stage at ``pipeline.py:1050``) a read copy
     a map broadcasts also reads the source element; when false (the early stages at ``:295``, ``:637``)
     only tasklet consumers do. The default covers every member, so the fused pass sees FINISH candidates.
+    ``fill_only`` keeps the Fill row alone: the recompose stage at ``pipeline.py:1005`` replaces
+    FillThroughCopies, so only copies of constant fills forward there; the Copy, Store and scalar rows
+    fire at their own members' call sites (tickets 10-S2..10-S5), never early where fusion expects the
+    intermediate.
     """
     found: dict[MultiConnectorEdge[Memlet], Source] = {}
     for owner in sdfg.all_sdfgs_recursive():
@@ -1102,21 +1108,32 @@ def reaching_writes(sdfg: SDFG, scopes: bool = True) -> dict[MultiConnectorEdge[
         # source_unwritten_until for the readers, and the coarse whole-SDFG source_written_between
         # below stays as a second guard (it over-refuses when another state writes the source on a
         # path no reader takes).
-        for state in owner.states():
-            for edge in list(state.edges()):
-                offset = offset_forwardable(owner, state, edge, accesses, named)
-                if offset is None:
-                    continue
-                if wcr_writer(edge) or view_source(owner, edge.src.data):
-                    continue
-                if source_written_between(owner, edge.src.data, state):
-                    continue
-                uses = accesses.get(edge.dst.data, [])
-                for reader_state, reader_node in uses:
-                    if reader_node is edge.dst:
+        if not fill_only:
+            for state in owner.states():
+                for edge in list(state.edges()):
+                    offset = offset_forwardable(owner, state, edge, accesses, named)
+                    if offset is None:
                         continue
-                    for out in reader_state.out_edges(reader_node):
-                        if out.data.is_empty() or nested_symbol_mapping_differs(reader_state, out):
+                    if wcr_writer(edge) or view_source(owner, edge.src.data):
+                        continue
+                    if source_written_between(owner, edge.src.data, state):
+                        continue
+                    uses = accesses.get(edge.dst.data, [])
+                    for reader_state, reader_node in uses:
+                        if reader_node is edge.dst:
+                            continue
+                        for out in reader_state.out_edges(reader_node):
+                            if out.data.is_empty() or nested_symbol_mapping_differs(reader_state, out):
+                                continue
+                            base = out.data.subset
+                            if not isinstance(base, subsets.Range):
+                                continue
+                            shifted = copy_module.deepcopy(base)
+                            shifted.offset(offset, False)
+                            found[out] = Copy(src=edge.src.data, subset=shifted)
+                    # Readers in the copy's own state hang off the source node after the rewrite.
+                    for out in state.out_edges(edge.dst):
+                        if out.data.is_empty() or nested_symbol_mapping_differs(state, out):
                             continue
                         base = out.data.subset
                         if not isinstance(base, subsets.Range):
@@ -1124,16 +1141,6 @@ def reaching_writes(sdfg: SDFG, scopes: bool = True) -> dict[MultiConnectorEdge[
                         shifted = copy_module.deepcopy(base)
                         shifted.offset(offset, False)
                         found[out] = Copy(src=edge.src.data, subset=shifted)
-                # Readers in the copy's own state hang off the source node after the rewrite.
-                for out in state.out_edges(edge.dst):
-                    if out.data.is_empty() or nested_symbol_mapping_differs(state, out):
-                        continue
-                    base = out.data.subset
-                    if not isinstance(base, subsets.Range):
-                        continue
-                    shifted = copy_module.deepcopy(base)
-                    shifted.offset(offset, False)
-                    found[out] = Copy(src=edge.src.data, subset=shifted)
         # Copy maps: each one-element reader of the transient reads the source at the mapped index.
         held = access_nodes_by_state(owner)
         candidates = [
@@ -1141,6 +1148,8 @@ def reaching_writes(sdfg: SDFG, scopes: bool = True) -> dict[MultiConnectorEdge[
             for name, desc in owner.arrays.items()
             if desc.transient and type(desc) is data.Array and name not in named
         ]
+        if fill_only:
+            candidates = []
         for name in candidates:
             by_state = held.get(name, {})
             if state_local(owner, name, by_state):
@@ -1222,7 +1231,7 @@ def reaching_writes(sdfg: SDFG, scopes: bool = True) -> dict[MultiConnectorEdge[
         # Member ForwardStoreToLoad also accepts an access-node store; that case reads the stored array
         # element, so the analysis records it as a Copy of that element (the two members agree on the value,
         # they disagree on whether the store needs a register: Store keeps one, Copy reads the array).
-        for state, loop_variables in loop_body_states(owner).items():
+        for state, loop_variables in ({} if fill_only else loop_body_states(owner)).items():
             for node in list(state.data_nodes()):
                 match = forwardable_store(state, node, loop_variables)
                 if match is None:
@@ -1243,7 +1252,7 @@ def reaching_writes(sdfg: SDFG, scopes: bool = True) -> dict[MultiConnectorEdge[
         # Copy-backs: the copy into the original array reads the transient the map filled.
         # The rewrite writes the target in place, so the analysis records the copy as reading the target's
         # subset: the value lands there either way. Member EliminateCopyBack refuses what in_place refuses.
-        for state in owner.states():
+        for state in [] if fill_only else owner.states():
             uses = Counter(node.data for inner in owner.states() for node in inner.data_nodes())
             for region in owner.all_control_flow_regions():
                 uses.update(region.used_symbols(all_symbols=True, with_contents=False))
@@ -1270,7 +1279,7 @@ def reaching_writes(sdfg: SDFG, scopes: bool = True) -> dict[MultiConnectorEdge[
         # (:1050): only the latter folds a copy a map broadcasts, via EntryNode consumers.
         counts = scalar_counts(owner)
         resolver = SymbolResolver()
-        for state in owner.states():
+        for state in [] if fill_only else owner.states():
             for copy_edge in [edge for edge in state.edges() if isinstance(edge.dst, nodes.AccessNode)]:
                 if not isinstance(owner.arrays.get(copy_edge.dst.data), data.Scalar):
                     continue
@@ -1753,11 +1762,20 @@ class ForwardValues(ppl.Pass):
     CATEGORY: str = "Canonicalization"
 
     scopes = properties.Property(dtype=bool, default=False, desc="Also fold a read copy into the scopes it feeds")
+    fill_only = properties.Property(
+        dtype=bool, default=False, desc="Forward copies of constant fills only (the recompose stage)"
+    )
 
-    def __init__(self, scopes: bool = False):
-        """Create the forwarder; ``scopes`` mirrors ``FoldScalarReadCopies(scopes)`` (FINISH only)."""
+    def __init__(self, scopes: bool = False, fill_only: bool = False):
+        """Create the forwarder; ``scopes`` mirrors ``FoldScalarReadCopies(scopes)`` (FINISH only).
+
+        ``fill_only`` keeps the Fill row alone: the recompose stage replaces FillThroughCopies, so
+        only constant-fill copies forward there; the Copy, Store and scalar rows fire at their own
+        members' call sites (tickets 10-S2..10-S5), never early where fusion expects the intermediate.
+        """
         super().__init__()
         self.scopes = scopes
+        self.fill_only = fill_only
 
     def modifies(self) -> ppl.Modifies:
         """Nodes, edges, memlets and descriptors change when copies forward and dead transients go."""
@@ -1769,7 +1787,9 @@ class ForwardValues(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: How many reads forwarded, or ``None`` when nothing forwarded."""
-        matches = reaching_writes(sdfg, scopes=self.scopes)
+        matches = reaching_writes(sdfg, scopes=self.scopes, fill_only=self.fill_only)
+        if self.fill_only:
+            matches = {read: source for read, source in matches.items() if isinstance(source, Fill)}
         if not matches:
             return None
         entries = list(matches.items())

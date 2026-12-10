@@ -1001,7 +1001,10 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     # A memset the control flow after it overwrites unread (velocity's zeta_value, swept level by level) goes before
     # fusion, so its state does not stand between the maps; the finish runs it again for the fills lifted after.
     # A copy of a fill is a fill of its own (warpx's i_old = np.copy(i_new) after i_new = np.zeros(n)), dead or not.
-    s += [(label, ForwardValues())]
+    # Fill row only: the Copy, Store and scalar rows fire at their own members' call sites (10-S2..10-S5),
+    # never here where maximal fusion expects the intermediate (heat3d's copy-out buffer, gathered fusion
+    # intermediates, prep-carried loop bounds).
+    s += [(label, ForwardValues(fill_only=True))]
     # Rows nothing reads (``sink[where(ok, x, n)] += v``, ``sink[0:n]`` read back) lose their fills and stores
     s += [(label, DeadRowElimination())]
     # Any write the next writes overwrite whole, unread (``tmp[:] = f(a); tmp[1:] = g(a); tmp[0] = c``), and dead fills
