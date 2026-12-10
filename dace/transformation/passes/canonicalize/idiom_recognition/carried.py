@@ -15,12 +15,14 @@ import sympy
 
 from dace import SDFG, subsets, symbolic
 from dace.frontend.python import astutils
+from dace.libraries.standard.nodes.scan import ScanOp
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock, SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.recurrence import reduction_fold, split_fold, tasklet_symbolic_output
+from dace.transformation.passes.analysis.recurrence import carried_fold, split_linear_in_carry
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import FuseChainedScalarReductions
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
@@ -203,6 +205,132 @@ def exits_under(region: ControlFlowRegion, active: sympy.Basic | None, guard: sy
             if exits_under(block, active, guard):
                 return True
     return False
+
+
+class ScanRow(enum.Enum):
+    """One case of the scan family: the rewrite a carried value's shape selects.
+
+    A value the body never reads is a reduction (task 12 classifies it); every row here needs the
+    previous value observed inside the loop. The counter and compaction cursors live as symbols,
+    so those rows key on the dataflow shape that observes them: the guarded bump with an in-body
+    read (counter) and the guarded fresh scatter at a carried subset (compaction).
+    """
+
+    AFFINE = "affine"
+    LINEAR_RECURRENCE = "linear_recurrence"
+    COUNTER = "counter"
+    COMPACTION = "compaction"
+    FINITE_STATE = "finite_state"
+
+
+def classify_scan(c: Carried) -> ScanRow | None:
+    """The scan row of ``c``'s update shape, or ``None`` when it is no scan.
+
+    A fold is an affine scan when the body reads it, or when the loop variable moves its subset
+    (the array prefix shape, whose only read is its own update). A guarded sum accumulation the
+    body reads is a counter: only the counter lift takes guarded bumps. A guarded fresh store at
+    a carried cursor is a compaction, and a fresh state advanced by a loop-defined symbol is
+    finite-state. An opaque guard (``symbol("guard")``) still guards, so nothing under it is
+    affine or linear.
+    """
+    if not isinstance(c.update, sympy.Basic):
+        return None
+    if update_ignores_carry(c.update):
+        if c.guard is not None:
+            if cursor_of(c) is not None:
+                return ScanRow.COMPACTION
+            return None
+        if is_singleton(c.subset) and not subset_uses_loopvar(c.loop, c.subset):
+            if state_step_of(c) is not None:
+                return ScanRow.FINITE_STATE
+        return None
+    if c.guard is not None:
+        if c.read_in_body and is_sum_fold(c.update) and not subset_uses_loopvar(c.loop, c.subset):
+            return ScanRow.COUNTER
+        return None
+    if folds_acc(c.update):
+        if c.read_in_body or subset_uses_loopvar(c.loop, c.subset):
+            return ScanRow.AFFINE
+        return None
+    if split_linear_in_carry(c.update, ACC_PREV) is not None:
+        if c.read_in_body or subset_uses_loopvar(c.loop, c.subset):
+            return ScanRow.LINEAR_RECURRENCE
+    return None
+
+
+def is_sum_fold(update: sympy.Basic) -> bool:
+    """Whether ``update`` adds a step to the previous value (the counter shape ``c + s``)."""
+    fold = carried_fold(update, ACC_PREV)
+    return fold is not None and fold[0] is ScanOp.SUM
+
+
+def cursor_of(carried: Carried) -> str | None:
+    """The loop-carried symbol ``carried`` is scattered at, or ``None``.
+
+    Compaction writes a fresh value under a guard at a subset naming a symbol the loop carries
+    (its cursor: the ``j`` of ``a[j] = b[i]``). The loop variable is never a cursor.
+    """
+    loopvar = carried.loop.loop_variable
+    names = set(carried.subset.free_symbols)
+    if loopvar is not None:
+        names.discard(loopvar)
+    if not names:
+        return None
+    owned: dict[str, None] = {}
+    for edge in carried.loop.all_interstate_edges():
+        for target in edge.data.assignments or {}:
+            owned[target] = None
+    for name in sorted(names):
+        if name in owned:
+            return name
+    return None
+
+
+def state_step_of(carried: Carried) -> str | None:
+    """The loop-defined symbol advancing ``carried``, or ``None``.
+
+    Finite-state advances by a table read the loop materializes (the ``trans_index`` of
+    ``state = trans[state, symbols[i]]``): the update is that bare symbol, defined on a loop
+    interstate edge from an expression that transitively reads the container.
+    """
+    update = carried.update
+    if not isinstance(update, sympy.Symbol) or str(update) == carried.container:
+        return None
+    step = str(update)
+    if defined_from_container(carried, step):
+        return step
+    return None
+
+
+def defined_from_container(carried: Carried, name: str) -> bool:
+    """Whether ``name`` is assigned in ``carried``'s loop from the carried container.
+
+    Assignments on the loop's interstate edges only; a step the body tasklets define is the
+    13-S tickets' extension. The closure is transitive (``trans_index`` reads ``state_index``,
+    which reads ``state``).
+    """
+    table: dict[str, set[str]] = {}
+    for edge in carried.loop.all_interstate_edges():
+        for target, value in (edge.data.assignments or {}).items():
+            table.setdefault(target, set()).update(assignment_names(str(value)))
+    known = {carried.container}
+    changed = True
+    while changed:
+        changed = False
+        for target, deps in table.items():
+            if target not in known and deps & known:
+                known.add(target)
+                changed = True
+    return name in known
+
+
+def assignment_names(value: str) -> set[str]:
+    """The variable names ``value`` mentions, or empty when it does not parse."""
+    try:
+        tree = ast.parse(value)
+    except SyntaxError:
+        return set()
+    return {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
 
 
 @dataclass(frozen=True)
