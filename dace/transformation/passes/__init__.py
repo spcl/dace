@@ -25,7 +25,6 @@ from .simplify_induction_variables import SimplifyInductionVariables
 from .symbol_propagation import SymbolPropagation
 from .transient_reuse import TransientReuse
 from .offset_loop_and_maps import OffsetLoopsAndMaps
-from .outline_top_level_nests import OutlineTopLevelNests, outline_top_level_nests
 from .outline_to_external_calls import OutlineToExternalCalls, outline_to_external_calls
 from .eliminate_branches import EliminateBranches
 from .util import available_passes

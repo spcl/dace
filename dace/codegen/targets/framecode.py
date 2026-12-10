@@ -287,13 +287,11 @@ class DaCeCodeGenerator:
                                  ``frame`` backend, and only the frame code actually uses the
                                  ``__HASH_<name>`` macro it defines (to name an instrumentation
                                  report). The include is written with a path relative to the frame's
-                                 own directory (``src/<target>/``), so a file emitted one level
-                                 deeper -- a split nested-SDFG translation unit under
-                                 ``src/cpu/nsdfg/`` -- must pass False and would otherwise fail to
-                                 resolve the include.
+                                 own directory (``src/<target>/``), which is where every output file
+                                 of one translation unit lives.
 
         Every TU that needs the state type re-emits an identical ``<sdfg>_state_t`` definition --
-        the frame, each ``.cu``, each split nest. It is never forward-declared: Streams and
+        the frame and each ``.cu``. It is never forward-declared: Streams and
         persistent storage are state fields, so any TU may dereference ``__state``.
         """
         from dace.codegen.targets.cpp import mangle_dace_state_struct_name  # Avoid circular import

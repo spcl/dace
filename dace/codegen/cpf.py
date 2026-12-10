@@ -1456,7 +1456,8 @@ def split_units(objects: list[CodeObject], name: str) -> tuple[CodeObject, CodeO
     extra = ", ".join(f"{obj.name}.{obj.language}" for obj in linkable)
     raise NotImplementedError(
         f"CPF renders the frame and at most one device unit, but {name} generated {len(linkable)}: "
-        f"{extra}. Turn off the split-translation-unit codegen parameters."
+        f"{extra}. Host code generates as one translation unit; a second host unit, or a device "
+        "unit under a host dialect, cannot be rendered."
     )
 
 
