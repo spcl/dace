@@ -3,7 +3,10 @@
 
 import dace
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.split_statements import drop_dataless_access_nodes, suppress_writes
+from dace.transformation.passes.canonicalize.loop_distribution import (
+    drop_dataless_access_nodes,
+    suppress_writes,
+)
 
 
 def two_maps_into_one_node(name: str, transient: bool) -> tuple[dace.SDFG, dace.SDFGState]:

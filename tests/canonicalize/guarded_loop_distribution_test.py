@@ -12,8 +12,10 @@ import dace
 from dace.codegen.cpf import render
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
+from dace.transformation.passes.canonicalize.loop_distribution import (
+    DistributeLoops,
+)
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from tests.codegen.cpf.conftest import assert_matches, build_standalone, call_standalone
 
 NC = dace.symbol("NC")
@@ -38,7 +40,9 @@ def test_a_guarded_body_distributes_one_loop_per_statement():
     sdfg = guarded_column.to_sdfg(simplify=True)
     sdfg.name = "guarded_column"
     assert sum(isinstance(r, LoopRegion) for r in sdfg.all_control_flow_regions(recursive=True)) == 1
-    assert SplitStatements().apply_pass(sdfg, {}) == 1
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {}) == 1
+    )
     assert sum(isinstance(r, LoopRegion) for r in sdfg.all_control_flow_regions(recursive=True)) == 3, sdfg
     rng = np.random.default_rng(3)
     z, dd, clipping = rng.normal(size=64), rng.random(64) + 0.5, rng.random(64) > 0.5

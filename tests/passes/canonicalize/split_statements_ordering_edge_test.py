@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``SplitStatements`` and the two things a clone must not lose: ordering edges and View bindings.
+"""``DistributeLoops`` and the two things a clone must not lose: ordering edges and View bindings.
 
 An empty memlet transfers nothing and constrains only execution order, so it names no connector; a
 connector-name test silently drops it and the happens-before goes with it. A View owns no storage,
@@ -13,7 +13,10 @@ import pytest
 
 import dace
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
-from dace.transformation.passes.canonicalize.split_statements import SplitStatements
+from dace.transformation.passes.canonicalize.loop_distribution import (
+    DistributeLoops,
+    StatementSplitter,
+)
 
 
 def _two_output_body() -> dace.SDFG:
@@ -67,7 +70,9 @@ def test_the_ordering_edge_survives_the_split():
     oracle = _run(copy.deepcopy(sdfg))
     assert (oracle["B"][0], oracle["C"][0]) == (6.0, 4.0)
 
-    assert SplitStatements().apply_pass(sdfg, {}) == 1
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {}) == 1
+    )
     sdfg.validate()
 
     state = next(iter(sdfg.states()))
@@ -110,8 +115,11 @@ def test_a_body_that_goes_through_a_view_is_not_split():
     convert_legacy_nested_sdfgs(sdfg)
     sdfg.validate()
 
-    assert SplitStatements._independent_output_groups(st, nsdfg) is None
-    assert SplitStatements().apply_pass(sdfg, {}) is None
+    assert StatementSplitter.independent_output_groups(st, nsdfg) is None
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {})
+        is None
+    )
     assert len([n for n in st.nodes() if isinstance(n, dace.nodes.NestedSDFG)]) == 1
 
 

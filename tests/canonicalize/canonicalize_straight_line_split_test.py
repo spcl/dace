@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``SplitStatements`` on a STRAIGHT-LINE multi-output loop body.
+"""``DistributeLoops`` on a STRAIGHT-LINE multi-output loop body.
 
 The pass used to require a ``ConditionalBlock`` or an interstate-edge assignment before it would
 replicate a ``NestedSDFG`` per output group. A guard and a ``sym = idx[i]`` assignment are
@@ -25,8 +25,11 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.passes.canonicalize.loop_distribution import (
+    DistributeLoops,
+    StatementSplitter,
+)
 from dace.transformation.passes.canonicalize.pipeline import build_stages, canonicalize
-from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from tests.canonicalize.first_round import first_round_stages
 
@@ -116,10 +119,12 @@ def _run(sdfg, n=32):
 def test_straight_line_body_splits_by_output():
     """Two independent outputs, one of them an in-place carry -> one clone each."""
     sdfg, body, node = carry_plus_independent("split_carry")
-    groups = SplitStatements._independent_output_groups(body, node)
+    groups = StatementSplitter.independent_output_groups(body, node)
     assert groups == [{"a": None}, {"b": None}]
 
-    assert SplitStatements().apply_pass(sdfg, {}) == 1
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {}) == 1
+    )
     clones = _nsdfgs(body)
     assert len(clones) == 2
     by_output = {tuple(sorted(c.out_connectors)): c for c in clones}
@@ -135,7 +140,9 @@ def test_split_preserves_values():
     """The real gate: the split body computes exactly what the unsplit body computes."""
     ref_a, ref_b = _run(carry_plus_independent("split_carry_ref")[0])
     sdfg = carry_plus_independent("split_carry_cand")[0]
-    assert SplitStatements().apply_pass(sdfg, {}) == 1
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {}) == 1
+    )
     got_a, got_b = _run(sdfg)
     assert np.allclose(got_a, ref_a)
     assert np.allclose(got_b, ref_b)
@@ -144,9 +151,14 @@ def test_split_preserves_values():
 def test_split_is_idempotent():
     """Every clone is single-output, so a second run has nothing left to partition."""
     sdfg, body, _node = carry_plus_independent("split_carry_idem")
-    assert SplitStatements().apply_pass(sdfg, {}) == 1
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {}) == 1
+    )
     before = sdfg.hash_sdfg()
-    assert SplitStatements().apply_pass(sdfg, {}) is None
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {})
+        is None
+    )
     assert sdfg.hash_sdfg() == before
     sdfg.validate()
 
@@ -160,8 +172,10 @@ def test_empty_memlet_ordering_edge_does_not_merge_groups():
     as "the pass did not match" rather than as a bug.
     """
     sdfg, body, node = carry_plus_independent("split_carry_order", ordering_edge=True)
-    assert SplitStatements._independent_output_groups(body, node) == [{"a": None}, {"b": None}]
-    assert SplitStatements().apply_pass(sdfg, {}) == 1
+    assert StatementSplitter.independent_output_groups(body, node) == [{"a": None}, {"b": None}]
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {}) == 1
+    )
     assert len(_nsdfgs(body)) == 2
     sdfg.validate()
 
@@ -169,7 +183,9 @@ def test_empty_memlet_ordering_edge_does_not_merge_groups():
 def test_ordering_edge_split_preserves_values():
     ref_a, ref_b = _run(carry_plus_independent("split_order_ref", ordering_edge=True)[0])
     sdfg = carry_plus_independent("split_order_cand", ordering_edge=True)[0]
-    assert SplitStatements().apply_pass(sdfg, {}) == 1
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {}) == 1
+    )
     got_a, got_b = _run(sdfg)
     assert np.allclose(got_a, ref_a)
     assert np.allclose(got_b, ref_b)
@@ -185,8 +201,10 @@ def test_shared_scalar_temp_is_recomputed_per_clone():
     :func:`has_opaque_code` has already barred any producer whose effect is not its out-memlets.
     """
     sdfg, body, node = carry_plus_independent("split_shared_temp", private_temp=False)
-    assert SplitStatements._independent_output_groups(body, node) == [{"a": None}, {"b": None}]
-    assert SplitStatements().apply_pass(sdfg, {}) == 1
+    assert StatementSplitter.independent_output_groups(body, node) == [{"a": None}, {"b": None}]
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {}) == 1
+    )
     b_clone = next(c for c in _nsdfgs(body) if tuple(c.out_connectors) == ("b",))
     # Recomputed, not materialized: the clone still derives the temp from ``x`` itself.
     assert "x" in b_clone.in_connectors
@@ -197,7 +215,9 @@ def test_shared_scalar_temp_is_recomputed_per_clone():
 def test_shared_scalar_temp_preserves_values():
     ref_a, ref_b = _run(carry_plus_independent("split_shared_ref", private_temp=False)[0])
     sdfg = carry_plus_independent("split_shared_cand", private_temp=False)[0]
-    assert SplitStatements().apply_pass(sdfg, {}) == 1
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {}) == 1
+    )
     got_a, got_b = _run(sdfg)
     assert np.allclose(got_a, ref_a)
     assert np.allclose(got_b, ref_b)
@@ -222,9 +242,12 @@ def cross_group_rmw(name):
 def test_rmw_read_by_another_group_is_refused():
     """Cloning would leave ``b``'s read of ``a`` unordered against ``a``'s clone storing to it."""
     sdfg, body, node = cross_group_rmw("split_cross_rmw")
-    assert SplitStatements._independent_output_groups(body, node) is None
+    assert StatementSplitter.independent_output_groups(body, node) is None
     before = sdfg.hash_sdfg()
-    assert SplitStatements().apply_pass(sdfg, {}) is None
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {})
+        is None
+    )
     assert sdfg.hash_sdfg() == before
 
 
@@ -271,9 +294,12 @@ def test_s2710_shaped_guarded_rmw_stays_refused():
     conditional and an in-place output is refused outright.
     """
     sdfg, body, node = guarded_rmw("split_guarded_rmw")
-    assert SplitStatements._independent_output_groups(body, node) is None
+    assert StatementSplitter.independent_output_groups(body, node) is None
     before = sdfg.hash_sdfg()
-    assert SplitStatements().apply_pass(sdfg, {}) is None
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {})
+        is None
+    )
     assert sdfg.hash_sdfg() == before
 
 
@@ -283,7 +309,7 @@ def test_length_one_scalarization_runs_before_the_split():
     to a real ``Scalar`` before anything downstream keys on the descriptor."""
     stages = [(lbl, type(p).__name__) for lbl, p in first_round_stages(build_stages())]
     convert = [i for i, (lbl, nm) in enumerate(stages) if nm == ConvertLengthOneArraysToScalars.__name__]
-    split = [i for i, (lbl, nm) in enumerate(stages) if nm == SplitStatements.__name__]
+    split = [i for i, (lbl, nm) in enumerate(stages) if nm == DistributeLoops.__name__]
     assert convert and split, stages
     assert stages[convert[0]][0] == "normalize_statements"
     assert convert[0] < split[0]

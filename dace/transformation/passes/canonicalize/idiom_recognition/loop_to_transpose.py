@@ -19,8 +19,8 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import sole_access
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
+from dace.transformation.passes.canonicalize.loop_distribution import value_edges
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest
-from dace.transformation.passes.canonicalize.split_statements import value_edges
 from dace.transformation.transformation import explicit_cf_compatible
 
 

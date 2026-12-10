@@ -6,7 +6,7 @@ The hard invariant for EVERY case is that canonicalization preserves the value:
 the canonicalized SDFG must compute exactly what the un-canonicalized (direct
 frontend) SDFG does. Parallelization (maps) is best-effort on top; where the
 current pipeline already achieves it we also assert it, otherwise we only require
-correctness (and note the aspiration for SplitStatements / PerfectLoopNesting).
+correctness (and note the aspiration for DistributeLoops / DistributeLoops).
 
 Scenarios (grouped):
 * Independent / dependent-but-splittable statements (A=B+C; V=2*A, etc.).
@@ -24,8 +24,8 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
+from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -170,7 +170,7 @@ def _sym_forward_antidep(A: dace.float64[N], B: dace.float64[N], D: dace.float64
 def test_symbolic_forward_offset_antidependence():
     """Same shape as s1244 but the read-ahead offset is the runtime symbol ``K``
     (``a[i + K]``). Under the nonnegative-symbol assumption this is a forward-read
-    anti-dependence: SplitStatements snapshots ``A`` (guarding ``K >= 0``) and the
+    anti-dependence: DistributeLoops snapshots ``A`` (guarding ``K >= 0``) and the
     value must be preserved for the concrete positive ``K``."""
     n, k = 50, 3
     ins = {"A": _rand(n, seed=21), "B": _rand(n, seed=22), "D": np.zeros(n)}
@@ -281,7 +281,7 @@ def test_forward_read_anti_dependence_snapshots_and_stays_bit_exact():
 
 
 # The per-edge forward-read break -- one fixture per shape. These live with
-# ``BreakAntiDependence(forward_reads=True)``, which owns the rewrite; ``SplitStatements``
+# ``BreakAntiDependence(forward_reads=True)``, which owns the rewrite; ``DistributeLoops``
 # distributes and breaks nothing. Hand-built single-compute-state loops -- the frontend
 # leaves slice states, which yield no single compute state.
 def _mixed_loop(name):
@@ -294,7 +294,7 @@ def _mixed_loop(name):
 
 
 def _pre_state(sdfg, loop):
-    """The pre-loop snapshot state ``SplitStatements`` inserts before ``loop`` (or None)."""
+    """The pre-loop snapshot state ``DistributeLoops`` inserts before ``loop`` (or None)."""
     for e in loop.parent_graph.in_edges(loop):
         if isinstance(e.src, dace.SDFGState):
             return e.src
@@ -450,7 +450,10 @@ def test_forward_reads_reverse_stride_forward_read_is_not_snapshotted():
     build("rev_stride_ref").compile()(**ref, N=n)
 
     cand_sdfg = build("rev_stride_cand")
-    assert SplitStatements().apply_pass(cand_sdfg, {}) == 1
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(cand_sdfg, {})
+        == 1
+    )
     loops = [r for r in cand_sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
     stored = [sorted({n.data for st in lp.states() for n in st.data_nodes() if st.in_degree(n) > 0}) for lp in loops]
     assert stored == [["A"], ["D"]], f"the writer of A must run first, got {stored}"
@@ -497,7 +500,12 @@ def _two_output_map(name, second_tasklet):
 def test_split_maps_splits_a_transparent_two_output_map():
     """Baseline for the two guards below: an all-Python, effect-free body does split."""
     sdfg = _two_output_map("split_map_plain", lambda st: st.add_tasklet("t2", {"b"}, {"c"}, "c = b * 2.0"))
-    assert SplitStatements(split_maps=True).apply_pass(sdfg, {}) == 1
+    assert (
+        DistributeLoops(
+            split_maps=True, with_statements=True, with_distribution=False, with_last_value=False
+        ).apply_pass(sdfg, {})
+        == 1
+    )
 
 
 def test_split_maps_refuses_a_cpp_tasklet_body():
@@ -506,7 +514,12 @@ def test_split_maps_refuses_a_cpp_tasklet_body():
     sdfg = _two_output_map(
         "split_map_cpp", lambda st: st.add_tasklet("t2", {"b"}, {"c"}, "c = b * 2.0;", dace.Language.CPP)
     )
-    assert SplitStatements(split_maps=True).apply_pass(sdfg, {}) is None
+    assert (
+        DistributeLoops(
+            split_maps=True, with_statements=True, with_distribution=False, with_last_value=False
+        ).apply_pass(sdfg, {})
+        is None
+    )
 
 
 def test_split_maps_refuses_a_side_effecting_body():
@@ -514,7 +527,12 @@ def test_split_maps_refuses_a_side_effecting_body():
     sdfg = _two_output_map(
         "split_map_sideeffect", lambda st: st.add_tasklet("t2", {"b"}, {"c"}, "c = b * 2.0", side_effects=True)
     )
-    assert SplitStatements(split_maps=True).apply_pass(sdfg, {}) is None
+    assert (
+        DistributeLoops(
+            split_maps=True, with_statements=True, with_distribution=False, with_last_value=False
+        ).apply_pass(sdfg, {})
+        is None
+    )
 
 
 if __name__ == "__main__":

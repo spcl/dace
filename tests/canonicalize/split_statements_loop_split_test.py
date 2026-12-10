@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``SplitStatements`` distributing a STRAIGHT-LINE loop, one loop per output.
+"""``DistributeLoops`` distributing a STRAIGHT-LINE loop, one loop per output.
 
 ``canonicalize_straight_line_split_test.py`` pins the route through a ``NestedSDFG`` body. This
 file pins the other one: at the 'prep' stage a plain loop body is a FLAT ``SDFGState`` with no
@@ -11,7 +11,7 @@ file pins the other one: at the 'prep' stage a plain loop body is a FLAT ``SDFGS
         a[i] = a[i - 1] + s1   # sequential carry on a
         b[i] = y[i] * 2.0      # independent, parallel
 
-comes out as TWO loops -- the carry loop and the parallel one -- from ``SplitStatements`` alone,
+comes out as TWO loops -- the carry loop and the parallel one -- from ``DistributeLoops`` alone,
 with no ``LoopFission`` involved.
 
 The refusals are checked on the SDFG HASH, not just on the return value: the outlining is not free
@@ -29,8 +29,8 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.split_statements import (
-    SplitStatements,
+from dace.transformation.passes.canonicalize.loop_distribution import (
+    DistributeLoops,
     local_transient_index,
     loop_local_transients,
 )
@@ -95,7 +95,7 @@ def _written(sdfg, loop):
 
 
 def _split(sdfg):
-    return SplitStatements().apply_pass(sdfg, {})
+    return DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {})
 
 
 def _run(sdfg, n=32):
@@ -372,8 +372,11 @@ _DETERMINISM = """
 import runpy, sys
 mod = runpy.run_path(sys.argv[1])
 sdfg = mod['carry_loop']('det')
-from dace.transformation.passes.canonicalize.split_statements import SplitStatements
-SplitStatements().apply_pass(sdfg, {})
+from dace.transformation.passes.canonicalize.loop_distribution import (
+    DistributeLoops,
+    StatementSplitter,
+)
+DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {})
 print(sdfg.hash_sdfg())
 """
 
@@ -703,7 +706,12 @@ def test_canonicalize_still_parallelizes_the_motivating_kernel():
 def test_split_loops_knob_off_leaves_the_loop_alone():
     sdfg = carry_loop("flat_knob_off")
     before = sdfg.hash_sdfg()
-    assert SplitStatements(split_loops=False).apply_pass(sdfg, {}) is None
+    assert (
+        DistributeLoops(
+            split_loops=False, with_statements=True, with_distribution=False, with_last_value=False
+        ).apply_pass(sdfg, {})
+        is None
+    )
     assert sdfg.hash_sdfg() == before
 
 

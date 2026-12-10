@@ -14,7 +14,7 @@ from dace.sdfg.state import LoopRegion
 from dace.sdfg.tasklet_utils import copy_input_connector, tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
-from dace.transformation.passes.canonicalize.split_statements import value_edges
+from dace.transformation.passes.canonicalize.loop_distribution import value_edges
 from dace.transformation.transformation import explicit_cf_compatible
 
 #: AST binop type -> operator source string. Only associative+commutative ops.

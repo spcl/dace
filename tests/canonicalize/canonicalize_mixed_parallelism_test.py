@@ -102,7 +102,7 @@ def test_target_pipeline_distributes(target, map_params):
 
     ``perfect_loop_nesting`` is ON by default (user ruling 2026-09-01, reversing the 2026-08-18
     ruling that kept it opt-in). The 08-18 ruling existed for a defect, not for a preference:
-    ``PerfectLoopNesting`` then distributed through ``LoopFission``'s node-level grouping, which
+    ``DistributeLoops`` then distributed through ``LoopFission``'s node-level grouping, which
     carries no dependence distance or direction, and a single application reproduced the CloudSC
     read-modify-write miscompile (``tendency_loc_a`` rel=0.13). That path is severed -- the pass
     groups with Allen-Kennedy at block granularity and refuses what it cannot prove disjoint --

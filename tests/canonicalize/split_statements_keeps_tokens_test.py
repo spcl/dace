@@ -10,7 +10,9 @@ import numpy as np
 
 import dace
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.split_statements import split_statements_in_order
+from dace.transformation.passes.canonicalize.loop_distribution import (
+    split_statements_in_order,
+)
 
 
 def loop_of_two_statements() -> tuple[dace.SDFG, LoopRegion, list[list[int]]]:

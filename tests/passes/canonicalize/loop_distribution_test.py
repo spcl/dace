@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``PerfectLoopNesting`` at NEST granularity.
+"""``DistributeLoops`` at NEST granularity.
 
 The corpus half covers the seven TSVC-2 kernels whose outer loop body holds more than one
 top-level child, found by an AST sweep:
@@ -33,7 +33,7 @@ from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
 from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
 from dace.transformation.passes.canonicalize.loop_distribution import (
-    PerfectLoopNesting,
+    DistributeLoops,
     distribute_loops,
     eliminate_trivial_loops,
     forward_flow_groups,
@@ -223,14 +223,25 @@ def test_fused_sibling_nests_have_one_parallel_level_of_three(name):
 
 @pytest.mark.parametrize("name", SIBLING_NESTS)
 def test_sibling_nests_distribute_into_two_nests(name):
-    """``PerfectLoopNesting`` splits the parent into one loop per dependence component, in program
+    """``DistributeLoops`` splits the parent into one loop per dependence component, in program
     order: the two inner loops become two separate nests.
 
     This kernel says little about LEGALITY -- the children share only ``cc``, which both READ, so
     there is no cross-child dependence for any rule to get wrong. The adversarial nests further
     down are what decide the legality question."""
     kernel, sdfg = build(name, f"split_{name}")
-    assert PerfectLoopNesting().apply_pass(sdfg, {}) is not None
+    assert (
+        DistributeLoops(
+            target="cpu",
+            move_if=True,
+            with_expansion=True,
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        is not None
+    )
     sdfg.validate()
     assert top_level_nests(sdfg) == 2
     assert nest_levels(sdfg) == (0, 4), "four sequential levels before any lift"
@@ -242,7 +253,15 @@ def test_distribution_frees_a_second_parallel_level(name):
     ``map i { loop j }``, the other ``loop i { map j }`` -- two parallel levels of four, against
     the one of three the fused nest reaches."""
     kernel, sdfg = build(name, f"levels_{name}")
-    PerfectLoopNesting().apply_pass(sdfg, {})
+    DistributeLoops(
+        target="cpu",
+        move_if=True,
+        with_expansion=True,
+        with_statements=False,
+        with_distribution=True,
+        fixpoint=True,
+        with_last_value=False,
+    ).apply_pass(sdfg, {})
     parallelize(sdfg)
     sdfg.validate()
     assert nest_levels(sdfg) == (2, 4)
@@ -255,7 +274,18 @@ def test_distribution_frees_a_second_parallel_level(name):
 def test_distributed_kernels_preserve_values(name):
     """The split is only worth having if it is also correct."""
     kernel, sdfg = build(name, f"values_{name}")
-    assert PerfectLoopNesting().apply_pass(sdfg, {}) is not None
+    assert (
+        DistributeLoops(
+            target="cpu",
+            move_if=True,
+            with_expansion=True,
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        is not None
+    )
     parallelize(sdfg)
     sdfg.validate()
     assert run_matches_reference(kernel, sdfg)
@@ -276,7 +306,18 @@ def test_separable_imperfect_nests_distribute_though_they_free_no_level(name):
     assert level_parallel(blocks, loop.loop_variable, loop.sdfg.arrays), (
         "the fused parent level is already parallel for the whole body"
     )
-    assert PerfectLoopNesting().apply_pass(sdfg, {}) is not None
+    assert (
+        DistributeLoops(
+            target="cpu",
+            move_if=True,
+            with_expansion=True,
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        is not None
+    )
     sdfg.validate()
     assert top_level_nests(sdfg) == 2
     assert all(is_perfect_nest(r) for r in sdfg.nodes() if isinstance(r, LoopRegion)), (
@@ -309,7 +350,15 @@ def test_whole_kernel_levels_fused_against_distributed(name):
     assert nest_levels(parallelize(fused)) == fused_expected
 
     kernel, split = build(name, f"wksplit_{name}")
-    PerfectLoopNesting().apply_pass(split, {})
+    DistributeLoops(
+        target="cpu",
+        move_if=True,
+        with_expansion=True,
+        with_statements=False,
+        with_distribution=True,
+        fixpoint=True,
+        with_last_value=False,
+    ).apply_pass(split, {})
     parallelize(split)
     split.validate()
     assert nest_levels(split) == split_expected
@@ -319,9 +368,25 @@ def test_whole_kernel_levels_fused_against_distributed(name):
 def test_pass_is_idempotent(name):
     """The finest legal partition is a fixpoint: a second application changes nothing."""
     kernel, sdfg = build(name, f"idem_{name}")
-    PerfectLoopNesting().apply_pass(sdfg, {})
+    DistributeLoops(
+        target="cpu",
+        move_if=True,
+        with_expansion=True,
+        with_statements=False,
+        with_distribution=True,
+        fixpoint=True,
+        with_last_value=False,
+    ).apply_pass(sdfg, {})
     once = sdfg.to_json()
-    PerfectLoopNesting().apply_pass(sdfg, {})
+    DistributeLoops(
+        target="cpu",
+        move_if=True,
+        with_expansion=True,
+        with_statements=False,
+        with_distribution=True,
+        fixpoint=True,
+        with_last_value=False,
+    ).apply_pass(sdfg, {})
     assert sdfg.to_json() == once
 
 
@@ -332,7 +397,18 @@ def test_a_refused_nest_is_byte_identical():
     """A refusal must leave the SDFG exactly as it was: a child reads what the next one writes an iteration later."""
     sdfg = backward_carried.to_sdfg(simplify=True)
     before = sdfg.to_json()
-    assert PerfectLoopNesting().apply_pass(sdfg, {}) is None
+    assert (
+        DistributeLoops(
+            target="cpu",
+            move_if=True,
+            with_expansion=True,
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        is None
+    )
     assert sdfg.to_json() == before, "a refusal mutated the SDFG"
 
 
@@ -389,7 +465,18 @@ def test_a_shared_written_array_splits_when_every_conflict_is_in_one_iteration()
     assert linear_blocks(loop) is not None, "the body IS a plain two-block chain"
     groups = forward_flow_groups(loop)
     assert groups is not None and len(groups) == 2
-    assert PerfectLoopNesting().apply_pass(sdfg, {}) is not None
+    assert (
+        DistributeLoops(
+            target="cpu",
+            move_if=True,
+            with_expansion=True,
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        is not None
+    )
     sdfg.validate()
     assert top_level_nests(sdfg) == 2
     assert run_matches_untransformed(kernel.program, sdfg)
@@ -411,13 +498,32 @@ def test_induction_variable_decides_the_verdict(name):
     kernel, raw = build(name, f"ivraw_{name}")
     assert has_open_induction_variable(raw), "the counter starts on a body edge"
     before = raw.to_json()
-    assert PerfectLoopNesting().apply_pass(raw, {}) is None, "an open counter blocks the split"
+    assert (
+        DistributeLoops(
+            target="cpu",
+            move_if=True,
+            with_expansion=True,
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=True,
+            with_last_value=False,
+        ).apply_pass(raw, {})
+        is None
+    ), "an open counter blocks the split"
     assert raw.to_json() == before
 
     kernel, sdfg = build(name, f"ivclosed_{name}")
     close_induction_variables(sdfg)
     still_open = has_open_induction_variable(sdfg)
-    applied = PerfectLoopNesting().apply_pass(sdfg, {})
+    applied = DistributeLoops(
+        target="cpu",
+        move_if=True,
+        with_expansion=True,
+        with_statements=False,
+        with_distribution=True,
+        fixpoint=True,
+        with_last_value=False,
+    ).apply_pass(sdfg, {})
     sdfg.validate()
     if still_open:
         assert applied is None, "the counter survived, so the body still carries an assignment"
@@ -515,7 +621,18 @@ def test_parent_carried_cross_child_read_is_refused():
     assert forward_flow_groups(loop) is None, "but the cross-child dependence runs backwards"
 
     before = sdfg.to_json()
-    assert PerfectLoopNesting().apply_pass(sdfg, {}) is None
+    assert (
+        DistributeLoops(
+            target="cpu",
+            move_if=True,
+            with_expansion=True,
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        is None
+    )
     assert sdfg.to_json() == before
 
 
@@ -554,7 +671,18 @@ def test_over_approximated_footprint_is_refused():
     assert forward_flow_groups(loop) is None
 
     before = sdfg.to_json()
-    assert PerfectLoopNesting().apply_pass(sdfg, {}) is None
+    assert (
+        DistributeLoops(
+            target="cpu",
+            move_if=True,
+            with_expansion=True,
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        is None
+    )
     assert sdfg.to_json() == before
 
 
@@ -567,7 +695,18 @@ def test_per_iteration_producer_consumer_distributes_and_preserves_values():
     groups = forward_flow_groups(loop)
     assert groups is not None and len(groups) == 2
 
-    assert PerfectLoopNesting().apply_pass(sdfg, {}) is not None
+    assert (
+        DistributeLoops(
+            target="cpu",
+            move_if=True,
+            with_expansion=True,
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        is not None
+    )
     sdfg.validate()
     assert top_level_nests(sdfg) == 2
     assert run_matches_untransformed(per_iteration_producer, sdfg)
@@ -583,7 +722,18 @@ def test_four_children_split_in_program_order():
     assert groups is not None and [len(g) for g in groups] == [1, 1, 1, 1]
     assert [written_arrays(block) for group in groups for block in group] == [["s"], ["p"], ["q"], ["r"]]
 
-    assert PerfectLoopNesting().apply_pass(sdfg, {}) is not None
+    assert (
+        DistributeLoops(
+            target="cpu",
+            move_if=True,
+            with_expansion=True,
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        is not None
+    )
     sdfg.validate()
     assert emitted_write_order(sdfg) == [["s"], ["p"], ["q"], ["r"]]
     assert run_matches_untransformed(chain_plus_independent, sdfg)
@@ -600,7 +750,18 @@ def test_component_straddling_an_independent_sibling():
     assert groups is not None
     assert [[written_arrays(block) for block in group] for group in groups] == [[["t"], ["x"]], [["s"]]]
 
-    assert PerfectLoopNesting().apply_pass(sdfg, {}) is not None
+    assert (
+        DistributeLoops(
+            target="cpu",
+            move_if=True,
+            with_expansion=True,
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        is not None
+    )
     sdfg.validate()
     assert emitted_write_order(sdfg) == [["t", "x"], ["s"]]
     assert run_matches_untransformed(straddled_component, sdfg)
@@ -682,7 +843,18 @@ def test_distribution_keeps_the_cfg_list_of_a_fresh_reset(name, monkeypatch):
     """Each distribution clones the parent loop per group; ``add_node`` lists and re-homes every clone."""
     kernel, sdfg = build(name, f"cfg_{name}")
     resets = spy_on_resets(monkeypatch)
-    assert PerfectLoopNesting().apply_pass(sdfg, {}) is not None
+    assert (
+        DistributeLoops(
+            target="cpu",
+            move_if=True,
+            with_expansion=True,
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        is not None
+    )
     monkeypatch.undo()
     assert resets == []
     assert top_level_nests(sdfg) == 2

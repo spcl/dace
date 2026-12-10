@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``SplitStatements(split_maps=True)``: fission a straight-line map that writes several GLOBAL outputs
+"""``DistributeLoops(split_maps=True, with_statements=True, with_distribution=False, with_last_value=False)``: fission a straight-line map that writes several GLOBAL outputs
 into one FLAT map per output, recomputing a shared local (never materializing it to a buffer).
 
 The hard invariant is value-preservation; on top of it we assert the granularity: one map per global
@@ -12,7 +12,9 @@ import numpy as np
 
 import dace
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize.split_statements import SplitStatements
+from dace.transformation.passes.canonicalize.loop_distribution import (
+    DistributeLoops,
+)
 
 N = dace.symbol("N")
 
@@ -71,7 +73,9 @@ def _value_preserved(prog, arrays, n=16):
     raw.compile()(**ref, N=n)
 
     cand = prog.to_sdfg(simplify=True)
-    SplitStatements(split_maps=True).apply_pass(cand, {})
+    DistributeLoops(split_maps=True, with_statements=True, with_distribution=False, with_last_value=False).apply_pass(
+        cand, {}
+    )
     cand.validate()
     got = {k: v.copy() for k, v in arrays.items()}
     cand.compile()(**got, N=n)
@@ -125,7 +129,9 @@ def test_a_single_output_map_is_left_alone():
 def test_off_by_default_leaves_the_map_unsplit():
     sdfg = _two_out.to_sdfg(simplify=True)
     before = _nmaps(sdfg)
-    SplitStatements().apply_pass(sdfg, {})  # split_maps defaults False -> canon path unchanged
+    DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(
+        sdfg, {}
+    )  # split_maps defaults False -> canon path unchanged
     assert _nmaps(sdfg) == before == 1
 
 

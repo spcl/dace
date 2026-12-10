@@ -56,7 +56,6 @@ from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions impo
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
-from dace.transformation.passes.canonicalize.idiom_recognition.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.canonicalize.idiom_recognition.conjugate_symmetric_fft import ConjugateSymmetricFFT
 from dace.transformation.passes.canonicalize.idiom_recognition.constant_store_to_logical_reduction import (
     ConstantStoreToLogicalReduction,
@@ -74,7 +73,7 @@ from dace.transformation.passes.canonicalize.induction_variable_substitution imp
 )
 from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
 from dace.transformation.passes.canonicalize.level_scheduled_loops import LevelScheduledLoops
-from dace.transformation.passes.canonicalize.loop_distribution import DistributeProducerConsumerLoop, PerfectLoopNesting
+from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
@@ -104,7 +103,6 @@ from dace.transformation.passes.canonicalize.select_same_element_stores import S
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
 from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFlatIterators
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
-from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops, UntileMaps
@@ -130,7 +128,6 @@ from dace.transformation.passes.loop_to_reduce import (
     AccumulatorCopyChainToWCR,
 )
 from dace.transformation.passes.minimize_access_strides import MinimizeAccessStrides
-from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
 from dace.transformation.passes.parallelization.contracts.disjoint_segments import (
     GuardDisjointSegments,
@@ -366,7 +363,13 @@ class IvSubstitutionFissionFixpoint(ppl.Pass):
             promote,
             SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS),
             InductionVariableSubstitution(),
-            SplitStatements(),
+            DistributeLoops(
+                with_statements=True,
+                split_maps=False,
+                split_loops=True,
+                with_distribution=False,
+                with_last_value=False,
+            ),
         )
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
@@ -611,7 +614,16 @@ def statement_round() -> list[ppl.Pass]:
     units += [EliminateCopyBack()]
     units += [InductionVariableSubstitution()]
     units += [PropagateIndexSubsets(), RemoveUnusedSymbols(), PropagateAndPrune()]
-    units += [ForwardStoreToLoad(), SplitStatements()]
+    units += [ForwardStoreToLoad()]
+    units += [
+        DistributeLoops(
+            with_statements=True,
+            split_maps=False,
+            split_loops=True,
+            with_distribution=False,
+            with_last_value=False,
+        )
+    ]
     units += clean_anti_dependency_units()
     units += [LoopInvariantCodeMotion()]
     units += dead_dataflow_units()
@@ -717,9 +729,35 @@ def normalize_statements(
     # copies only once induction-variable substitution has closed the counter.
     s += [(label, RerollUnrolledLoops())]
     if perfect_loop_nesting:
-        s += [(label, PerfectLoopNesting(target=target))]
+        s += [
+            (
+                label,
+                DistributeLoops(
+                    target=target,
+                    move_if=True,
+                    with_expansion=True,
+                    with_statements=False,
+                    with_distribution=True,
+                    fixpoint=True,
+                    with_last_value=False,
+                ),
+            )
+        ]
     else:
-        s += [(label, DistributeProducerConsumerLoop()), (label, MoveIfIntoLoop(payoff=True))]
+        s += [
+            (
+                label,
+                DistributeLoops(
+                    target=target,
+                    move_if=True,
+                    with_expansion=True,
+                    with_statements=False,
+                    with_distribution=True,
+                    fixpoint=False,
+                    with_last_value=False,
+                ),
+            )
+        ]
     s += [(label, UniqueLoopIterators()), (label, PatternApplyOnceEverywhere([TrivialLoopElimination()]))]
     s += [(label, MinimizeAccessStrides())]
     if normalize_loop_and_map_origin:
@@ -772,7 +810,16 @@ def derive_parallelism(
     s += [(label, PromoteConstantIndexAccess(last_write=True))]
     # Before the lift: a scalar a later block reads, stored under a condition, is the value of the last iteration that
     # stored it: the loop splits at the store around a max-scan of the storing iterations
-    s += [(label, ConditionalLastValue())]
+    s += [
+        (
+            label,
+            DistributeLoops(
+                with_statements=False,
+                with_distribution=False,
+                with_last_value=True,
+            ),
+        )
+    ]
     # Before the lift: a guarded store of one truth value into one element is a logical reduction, not a conflict
     s += [(label, ConstantStoreToLogicalReduction())]
     # Before the lift: a wrapping modulo the dependence proof would map as a modular scatter maps as its affine bands.
@@ -1272,7 +1319,7 @@ class CanonicalizationPipeline(ppl.Pass):
     perfect_loop_nesting = properties.Property(
         dtype=bool,
         default=True,
-        desc="Distribute a loop over its data-independent statement groups (PerfectLoopNesting) so "
+        desc="Distribute a loop over its data-independent statement groups (DistributeLoops) so "
         "each statement parallelizes on its own axes. On by default.",
     )
     wavefront = properties.Property(

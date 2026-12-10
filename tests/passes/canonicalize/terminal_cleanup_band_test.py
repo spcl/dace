@@ -7,7 +7,7 @@ from it is now wired explicitly, in two halves.
 
 The reclaimers, as one fixpoint pipeline:
 
-* ``DeadDataflowElimination`` -- ``SplitStatements`` replicates a statement per independent output,
+* ``DeadDataflowElimination`` -- ``DistributeLoops`` replicates a statement per independent output,
   and the fission / parallelize stages downstream of the ``reduce`` simplifies orphan a replica
   whose output nothing consumes. The chain (an uninitialized read feeding a write nobody reads
   back) reaches codegen as a real allocation plus real tasklets.
@@ -281,7 +281,7 @@ LIVE_TRANSIENTS = {"_scan_seed_a", "a_slice"}
 
 
 def test_fission_replica_is_absent_from_the_canonical_form():
-    """No orphaned ``SplitStatements`` replica survives -- and the live half is untouched.
+    """No orphaned ``DistributeLoops`` replica survives -- and the live half is untouched.
 
     This used to assert that the reclaim band REMOVED the replica, with the un-reclaimed reference
     carrying it as the precondition. The split no longer emits it: the reference now holds exactly

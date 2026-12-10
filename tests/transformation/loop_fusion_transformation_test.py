@@ -897,7 +897,9 @@ def test_fuse_survives_first_id_shift_after_second_removed():
     loops; fusing the later clause with the disjoint recurrence after it is the legal shift-risk pair.
     """
     from dace.sdfg.state import LoopRegion
-    from dace.transformation.passes.canonicalize.split_statements import SplitStatements
+    from dace.transformation.passes.canonicalize.loop_distribution import (
+        DistributeLoops,
+    )
     from dace.transformation.passes.loop_fission import LoopFission
 
     @dace.program
@@ -918,7 +920,7 @@ def test_fuse_survives_first_id_shift_after_second_removed():
     ref(**ref_bufs, N=n)
 
     sd = prog_fuse_survives_first_id_shift_after_second_removed.to_sdfg(simplify=True)
-    SplitStatements().apply_pass(sd, {})
+    DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sd, {})
     LoopFission().apply_pass(sd, {})
 
     # the legal pair whose `first` sits at a higher CFG index than `second` (removing `second` shifts it).

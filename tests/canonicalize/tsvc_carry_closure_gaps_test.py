@@ -214,7 +214,7 @@ def test_s323_lifts_to_a_prefix_scan():
 
     ``ForwardStoreToLoad`` is what closes it: it feeds the ``b`` update from the value stored to
     ``a`` rather than from ``a`` itself (the store stays), which leaves ``b`` as the only array
-    crossing between the two statements. ``SplitStatements`` then has one provable order, and the
+    crossing between the two statements. ``DistributeLoops`` then has one provable order, and the
     ``b`` loop it isolates is the scan above -- the shape
     ``test_s323_becomes_a_scan_when_the_carry_skips_the_array_round_trip`` always lifted.
     """

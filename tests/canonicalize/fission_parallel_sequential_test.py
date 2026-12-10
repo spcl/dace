@@ -33,8 +33,8 @@ from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
+from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops
 from dace.transformation.passes.canonicalize.pipeline import build_stages, canonicalize
-from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 from tests.canonicalize.first_round import first_round_stages
 from tests.corpus.tsvc_2_5 import tsvc_2_5, tsvc_2_5_numpy
@@ -113,7 +113,7 @@ def test_fission_splits_recurrence_from_parallel_body(kernel):
 
 
 def _split_only(program):
-    """``program`` run through the recipe up to and including ``SplitStatements``.
+    """``program`` run through the recipe up to and including ``DistributeLoops``.
 
     The full recipe lowers the split's loops to maps and lifts the recurrence to a ``Scan``, so
     how many loops the split itself emitted -- and which array each writes -- is only readable here.
@@ -121,7 +121,7 @@ def _split_only(program):
     sdfg = program.to_sdfg(simplify=True)
     for stage_label, unit in first_round_stages(build_stages()):
         unit.apply_pass(sdfg, {})
-        if isinstance(unit, SplitStatements):
+        if isinstance(unit, DistributeLoops) and unit.with_statements and not unit.with_distribution:
             break
     sdfg.reset_cfg_list()
     return sdfg

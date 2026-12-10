@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Soundness strengthening for ``SplitStatements`` -- the forward-read snapshot.
+"""Soundness strengthening for ``DistributeLoops`` -- the forward-read snapshot.
 
-``SplitStatements.snapshot_forward_reads`` snapshots a global array before a loop
+``DistributeLoops.snapshot_forward_reads`` snapshots a global array before a loop
 and redirects a read-ahead access ``arr[i + off]`` to the pre-loop snapshot so the
 loop can fission. For a symbolic offset it plants a runtime positive-check guard on
 ``off`` and, under the nonnegative-symbol assumption, admits every provably
@@ -39,7 +39,7 @@ K = dace.symbol("K")
 def _split_sym_forward(A: dace.float64[N], B: dace.float64[N], D: dace.float64[N]):
     for i in range(N - K):
         A[i] = B[i] + 1.0
-        D[i] = A[i] + A[i + K]  # A[i+K] is the forward read snapshotted by SplitStatements
+        D[i] = A[i] + A[i + K]  # A[i+K] is the forward read snapshotted by DistributeLoops
 
 
 def _nmaps(sdfg):
@@ -48,7 +48,7 @@ def _nmaps(sdfg):
 
 def test_split_symbolic_forward_offset_valid_k_is_bit_exact_and_parallel():
     """The valid case (strictly positive symbolic offset K=3): the read A[i+3] is
-    genuinely read-ahead, so SplitStatements snapshots A and the cone parallelizes.
+    genuinely read-ahead, so DistributeLoops snapshots A and the cone parallelizes.
     Bit-exact against the raw (un-canonicalized) SDFG -- guards the valid path so the
     strict-guard fix does not over-refuse."""
     n, k = 50, 3
@@ -113,7 +113,7 @@ def test_split_symbolic_forward_offset_zero_never_silently_miscompiles():
     if code < 0:
         return  # trapped by the strict positive-check guard -> sound (loud, not silent)
     assert code != 7, (
-        "SplitStatements silently miscompiled the K=0 same-iteration read: "
+        "DistributeLoops silently miscompiled the K=0 same-iteration read: "
         "A[i+0] was redirected to the stale pre-loop snapshot instead of the "
         "just-written live value"
     )

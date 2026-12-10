@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``SplitStatements`` may separate two statements that share an array, by ORDERING the loops.
+"""``DistributeLoops`` may separate two statements that share an array, by ORDERING the loops.
 
 The sibling split (``rmw_confined`` + ``_split``) puts every clone in one state, so it may only
 separate outputs no other group reads. That refuses the two commonest TSVC shapes outright, and both
@@ -25,8 +25,10 @@ import dace
 from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.canonicalize.loop_distribution import (
+    DistributeLoops,
+)
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 
 N = dace.symbol("N")
 
@@ -131,7 +133,9 @@ def _reference(which: str, arr: dict, n: int) -> None:
 def test_read_ahead_puts_the_reader_first():
     """s212: the loop that READS ``a`` must run before the loop that overwrites it."""
     sdfg = read_ahead.to_sdfg(simplify=True)
-    assert SplitStatements().apply_pass(sdfg, {}) == 1, "the ordered split must fire"
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {}) == 1
+    ), "the ordered split must fire"
     sdfg.validate()
 
     loops = _loops(sdfg)
@@ -144,7 +148,9 @@ def test_read_ahead_puts_the_reader_first():
 def test_same_index_read_puts_the_writer_first():
     """s221: the loop that WRITES ``a`` must run before the loop that reads the same element."""
     sdfg = same_index.to_sdfg(simplify=True)
-    assert SplitStatements().apply_pass(sdfg, {}) == 1, "the ordered split must fire"
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {}) == 1
+    ), "the ordered split must fire"
     sdfg.validate()
 
     loops = _loops(sdfg)
@@ -158,7 +164,10 @@ def test_contradictory_directions_are_refused():
     """No order reproduces the fused loop, so the pass must leave the SDFG bit-identical."""
     sdfg = pulls_both_ways.to_sdfg(simplify=True)
     before = sdfg.hash_sdfg()
-    assert SplitStatements().apply_pass(sdfg, {}) is None, "a contradictory pair must not split"
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {})
+        is None
+    ), "a contradictory pair must not split"
     assert sdfg.hash_sdfg() == before, "a pass that does not apply must not mutate"
 
 
@@ -179,7 +188,10 @@ def test_carried_scalar_is_refused():
     """The running sum is carried in a scalar, so neither order reproduces the fused loop."""
     sdfg = carried_scalar.to_sdfg(simplify=True)
     before = sdfg.hash_sdfg()
-    assert SplitStatements().apply_pass(sdfg, {}) is None, "a carried scalar must not split"
+    assert (
+        DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {})
+        is None
+    ), "a carried scalar must not split"
     assert sdfg.hash_sdfg() == before, "a pass that does not apply must not mutate"
 
 

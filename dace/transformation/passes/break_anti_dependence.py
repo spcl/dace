@@ -20,7 +20,7 @@ the dependence levels); CPU specialization trades the snapshot for per-chunk sea
 
 Two admission policies share the one classifier, selected by the ``forward_reads``
 property. Breaking an anti-dependence is this pass's job in BOTH; nothing else in
-the codebase snapshots, and in particular ``SplitStatements`` does distribution
+the codebase snapshots, and in particular ``DistributeLoops`` statement row does distribution
 only:
 
 * **whole array** (``forward_reads=False``, the default) -- the array's ENTIRE
@@ -33,14 +33,14 @@ only:
   ``A[i]=..; d[i]=A[i]+A[i+1]``). Its symbolic-offset guard is STRICTLY positive
   rather than nonnegative -- see :meth:`BreakAntiDependence.snapshot_forward_reads`.
 
-ORDER: run this AFTER ``SplitStatements``, not before. Distribution is what makes
+ORDER: run this AFTER the statement row, not before. Distribution is what makes
 an anti-dependence go away for free -- once the read-ahead and the write sit in
 different loops there is nothing left to break -- so breaking first pays a
 whole-array copy for arrays the distribution was about to separate anyway. The
 converse does not hold on the shapes that motivate either pass: in the mixed
 ``A[i]=..; d[i]=A[i]+A[i+1]``, the same-index read ``A[i]`` STAYS on the live
 array (redirecting it would read the stale original), so ``A`` is still both read
-and written by ``d``'s group afterwards and ``SplitStatements`` refuses it exactly
+and written by ``d``'s group afterwards and the statement row refuses it exactly
 as it did before -- breaking first exposes no split that distribution-first
 misses. Checked against the motivating carry kernel (no anti-dependence at all,
 order irrelevant), TSVC ``s421`` (single output, distribution never applies) and

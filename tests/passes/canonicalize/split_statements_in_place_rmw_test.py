@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``SplitStatements`` must refuse to replicate a body whose output is an in-place RMW.
+"""``DistributeLoops`` must refuse to replicate a body whose output is an in-place RMW.
 
 Mechanism (1) of the pass (``_replicate_components``) clones a MapFission-blocking
 ``NestedSDFG`` once per independent output group. It never fires on a FIRST canonicalize of
@@ -43,8 +43,11 @@ import pytest
 
 import dace
 from dace.sdfg import nodes
+from dace.transformation.passes.canonicalize.loop_distribution import (
+    DistributeLoops,
+    StatementSplitter,
+)
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 
 N = dace.symbol("N")
 
@@ -153,9 +156,9 @@ def test_split_statements_refuses_the_in_place_body():
     aliased = [(n, p) for n, p in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG) and aliases(p, n)]
     assert aliased, "canonicalization no longer manufactures an input/output-aliased NestedSDFG"
     for node, state in aliased:
-        assert SplitStatements._independent_output_groups(state, node) is None
+        assert StatementSplitter.independent_output_groups(state, node) is None
     before = sdfg.hash_sdfg()
-    SplitStatements().apply_pass(sdfg, {})
+    DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {})
     assert sdfg.hash_sdfg() == before
 
 

@@ -24,7 +24,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.loop_peeling import LoopPeeling
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.split_statements import value_edges
+from dace.transformation.passes.canonicalize.loop_distribution import value_edges
 from dace.transformation.passes.loop_fission import linear_blocks
 from dace.transformation.passes.loop_to_reduce import (
     chase_forward_to_accum,

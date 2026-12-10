@@ -22,8 +22,8 @@ import pytest
 from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops
 from dace.transformation.passes.canonicalize.pipeline import build_stages, canonicalize
-from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from tests.canonicalize.first_round import first_round_stages
 from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
@@ -38,7 +38,7 @@ def canonicalized(name):
 
 
 def distributed(name):
-    """``(kernel, sdfg)`` stopped right after ``SplitStatements``, where the split's own output shows.
+    """``(kernel, sdfg)`` stopped right after ``DistributeLoops``, where the split's own output shows.
 
     The full recipe turns the split's loops into maps and re-fuses what belongs together, so the
     number and ORDER of the loops the split emitted is only readable here.
@@ -47,7 +47,7 @@ def distributed(name):
     sdfg = tsvc.to_sdfg(kernel, "split_" + name, simplify=True)
     for stage_label, unit in first_round_stages(build_stages()):
         unit.apply_pass(sdfg, {})
-        if isinstance(unit, SplitStatements):
+        if isinstance(unit, DistributeLoops) and unit.with_statements and not unit.with_distribution:
             break
     sdfg.reset_cfg_list()
     return kernel, sdfg

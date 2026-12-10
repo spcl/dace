@@ -2,7 +2,7 @@
 """Map fusion across indirect (gather/scatter) accesses.
 
 The canonicalization pipeline fissions an indirect map into independent
-indirect maps (SplitStatements -> MapFission, carrying the
+indirect maps (DistributeLoops -> MapFission, carrying the
 idx[i] indirection symbols into each split) and must then be able to
 recombine them: horizontal fusion of independent gathers/scatters and
 vertical fusion of an indirect producer into its consumer. Every test
@@ -22,7 +22,9 @@ from dace.transformation.dataflow.map_fusion_horizontal import MapFusionHorizont
 from dace.transformation.dataflow.map_fusion_vertical import MapFusionVertical
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
-from dace.transformation.passes.canonicalize.split_statements import SplitStatements
+from dace.transformation.passes.canonicalize.loop_distribution import (
+    DistributeLoops,
+)
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
 N = dace.symbol("N")
@@ -73,7 +75,7 @@ def indirect_producer_consumer(a: dace.float64[N], idx: dace.int32[N], b: dace.f
 def _fission_then_fuse(sdfg):
     """Pipeline fuse-stage recipe: replicate the indirect NestedSDFG,
     MapFission, structural-clean, then vertical+horizontal fusion."""
-    SplitStatements().apply_pass(sdfg, {})
+    DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {})
     sdfg.apply_transformations_repeated(MapFission)
     _structural_clean(sdfg)
     return sdfg.apply_transformations_repeated([MapFusionVertical, MapFusionHorizontal])
@@ -110,7 +112,7 @@ def test_horizontal_fusion_recombines_indirect_maps(prog, kind, interior):
     sdfg = prog.to_sdfg(simplify=True)
     assert _nmaps(sdfg) == 1
     # Fission so there are two independent indirect maps to recombine.
-    SplitStatements().apply_pass(sdfg, {})
+    DistributeLoops(with_statements=True, with_distribution=False, with_last_value=False).apply_pass(sdfg, {})
     sdfg.apply_transformations_repeated(MapFission)
     assert _nmaps(sdfg) == 2, "indirect map must fission into two"
     _structural_clean(sdfg)

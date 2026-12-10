@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit tests for :class:`DistributeProducerConsumerLoop`.
+"""Unit tests for :class:`DistributeLoops`.
 
 The pass distributes a linear-chain loop body across a FORWARD producer->consumer
 dependence (an earlier block writes a per-iteration container a later block reads
@@ -24,7 +24,7 @@ import dace
 from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.loop_distribution import DistributeProducerConsumerLoop, PerfectLoopNesting
+from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops
 from dace.transformation.passes.canonicalize.pipeline import build_stages
 from tests.cfg_tree import assert_tree_matches_a_reset, spy_on_resets
 
@@ -33,15 +33,14 @@ N = dace.symbol("N")
 
 
 def _to_loops(prog):
-    """Run the canonicalize recipe up to (not including) this pass's own stage: ``PerfectLoopNesting``, which opens
-    with this pass, or this pass itself when perfect loop nesting is off.
+    """Run the canonicalize recipe up to (not including) the distribution stage.
 
     Running through it hands the tests an already-distributed SDFG on which a second application
     correctly reports ``None``.
     """
     sdfg = prog.to_sdfg(simplify=True)
     for label, unit in build_stages():
-        if isinstance(unit, (DistributeProducerConsumerLoop, PerfectLoopNesting)):
+        if isinstance(unit, DistributeLoops) and unit.with_distribution:
             break
         unit.apply_pass(sdfg, {})
     return sdfg
@@ -89,7 +88,17 @@ def test_atax_matvecs_distribute_and_lift():
     """
     sdfg = _to_loops(atax_loops)
     before = _nloops(sdfg)
-    assert DistributeProducerConsumerLoop().apply_pass(sdfg, {}) == 1
+    assert (
+        DistributeLoops(
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=False,
+            move_if=False,
+            with_expansion=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        == 1
+    )
     assert _nloops(sdfg) == before + 1, "the coupled for-i loop must split into two"
     sdfg.validate()
 
@@ -120,7 +129,17 @@ def test_forward_aligned_producer_consumer_splits():
 
     sdfg = _to_loops(two_matvec)
     before = _nloops(sdfg)
-    assert DistributeProducerConsumerLoop().apply_pass(sdfg, {}) is not None
+    assert (
+        DistributeLoops(
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=False,
+            move_if=False,
+            with_expansion=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        is not None
+    )
     assert _nloops(sdfg) > before
 
     mm, nn = 12, 9
@@ -157,7 +176,14 @@ def test_scalar_carried_recurrence_refuses():
             b[i] = s
 
     sdfg = _to_loops(cross_i_scalar)
-    result = DistributeProducerConsumerLoop().apply_pass(sdfg, {})
+    result = DistributeLoops(
+        with_statements=False,
+        with_distribution=True,
+        fixpoint=False,
+        move_if=False,
+        with_expansion=True,
+        with_last_value=False,
+    ).apply_pass(sdfg, {})
     # Either the body is a single state (out of block-level scope -> None) or the
     # scalar's non-per-iteration write blocks the split. Both are a no-op here.
     if result is not None:
@@ -184,7 +210,14 @@ def test_backward_dependence_refuses():
                 a[i] = b[i] * 0.5  # later block WRITES a that the earlier read
 
     sdfg = _to_loops(war)
-    groups_split = DistributeProducerConsumerLoop().apply_pass(sdfg, {})
+    groups_split = DistributeLoops(
+        with_statements=False,
+        with_distribution=True,
+        fixpoint=False,
+        move_if=False,
+        with_expansion=True,
+        with_last_value=False,
+    ).apply_pass(sdfg, {})
 
     mm = 6
     a = np.random.default_rng(3).standard_normal((mm,))
@@ -229,7 +262,17 @@ def test_mask_read_through_an_interstate_edge_refuses():
             if isinstance(r, LoopRegion)
         ]
     )
-    assert DistributeProducerConsumerLoop().apply_pass(sdfg, {}) is None, "the mask must keep its readers"
+    assert (
+        DistributeLoops(
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=False,
+            move_if=False,
+            with_expansion=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        is None
+    ), "the mask must keep its readers"
     after = len(
         [
             r
@@ -266,7 +309,17 @@ def test_distribution_keeps_the_cfg_list_of_a_fresh_reset(monkeypatch):
     """The split clones the coupled loop per group; the clones are listed where a reset would list them."""
     sdfg = _to_loops(atax_loops)
     resets = spy_on_resets(monkeypatch)
-    assert DistributeProducerConsumerLoop().apply_pass(sdfg, {}) == 1
+    assert (
+        DistributeLoops(
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=False,
+            move_if=False,
+            with_expansion=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        == 1
+    )
     monkeypatch.undo()
     assert resets == []
     assert_tree_matches_a_reset(sdfg)
@@ -306,7 +359,17 @@ def test_private_accumulator_is_expanded_to_split_a_reduction_from_a_recurrence(
     per row in order. The row-pointer symbols assigned on the body edge stay with the inner loop they bound. The
     ``y`` recurrence the split at ``K`` leaves is lifted to a scan."""
     sdfg = _to_loops(hybrid_csr_recurrence)
-    assert DistributeProducerConsumerLoop().apply_pass(sdfg, {}) == 1
+    assert (
+        DistributeLoops(
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=False,
+            move_if=False,
+            with_expansion=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        == 1
+    )
 
     full = hybrid_csr_recurrence.to_sdfg(simplify=True)
     for label, unit in build_stages():
@@ -352,7 +415,17 @@ def test_only_a_container_two_groups_share_is_expanded():
     that the ``y[i + 1]`` recurrence keeps in one group, so it stays a scalar the remaining loop privatizes."""
     sdfg = _to_loops(csr_recurrence_with_a_coupled_temporary)
     before = {name: tuple(desc.shape) for name, desc in sdfg.arrays.items() if desc.transient}
-    assert DistributeProducerConsumerLoop().apply_pass(sdfg, {}) == 1
+    assert (
+        DistributeLoops(
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=False,
+            move_if=False,
+            with_expansion=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        == 1
+    )
     grown = sorted(
         name
         for name, desc in sdfg.arrays.items()
@@ -392,7 +465,17 @@ def producer_between_coupled_statements(a: dace.float64[M, N], c: dace.float64[M
 # Reproducer: Fix the extended canon/vectorize corpus failures: dominators, distribution order, renamed... (a4cd2cc99f)
 def test_a_producer_split_from_the_middle_of_a_body_runs_before_its_consumer():
     sdfg = _to_loops(producer_between_coupled_statements)
-    assert DistributeProducerConsumerLoop().apply_pass(sdfg, {}) == 1
+    assert (
+        DistributeLoops(
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=False,
+            move_if=False,
+            with_expansion=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        == 1
+    )
 
     rng = np.random.default_rng(5)
     a = rng.random((7, 5))
@@ -468,7 +551,17 @@ def test_ordering_edge_into_a_read_does_not_refuse_the_split():
     a = next(n for n in consumer.data_nodes() if n.data == "A")
     consumer.add_nedge(tmp, a, dace.Memlet())
     before = _nloops(sdfg)
-    assert DistributeProducerConsumerLoop().apply_pass(sdfg, {}) is not None
+    assert (
+        DistributeLoops(
+            with_statements=False,
+            with_distribution=True,
+            fixpoint=False,
+            move_if=False,
+            with_expansion=True,
+            with_last_value=False,
+        ).apply_pass(sdfg, {})
+        is not None
+    )
     assert _nloops(sdfg) > before
     assert any(e.data.is_empty() and e.dst.data == "A" for e in consumer.edges()), "the ordering edge must stay"
 

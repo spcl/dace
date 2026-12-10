@@ -24,7 +24,7 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.transformation.passes.canonicalize.loop_distribution import PerfectLoopNesting
+from dace.transformation.passes.canonicalize.loop_distribution import DistributeLoops
 from dace.transformation.passes.canonicalize.sift_statements_into_perfect_nest import sift_imperfect_nests
 from tests.cfg_tree import assert_tree_matches_a_reset, spy_on_resets
 
@@ -365,7 +365,7 @@ def test_refuses_possibly_empty_inner_loop():
 
 def test_cpu_target_noop():
     """The sink is GPU-only. The matcher itself is target-agnostic, so the policy lives in
-    ``PerfectLoopNesting``: under ``target='cpu'`` no boundary guard is ever introduced."""
+    ``DistributeLoops``: under ``target='cpu'`` no boundary guard is ever introduced."""
     rng = np.random.default_rng(42)
     n = 6
     a = rng.random((n, 5))
@@ -375,7 +375,15 @@ def test_cpu_target_noop():
 
     sdfg = _pre_and_post_shared.to_sdfg(simplify=True)
     conds_before = len(_conds(sdfg))
-    PerfectLoopNesting(target="cpu").apply_pass(sdfg, {})
+    DistributeLoops(
+        target="cpu",
+        move_if=True,
+        with_expansion=True,
+        with_statements=False,
+        with_distribution=True,
+        fixpoint=True,
+        with_last_value=False,
+    ).apply_pass(sdfg, {})
     sdfg.validate()
     assert len(_conds(sdfg)) == conds_before  # no boundary guard was introduced
 
@@ -463,7 +471,15 @@ def test_aligned_pre_shape_is_distributed_not_sunk(target):
 
     sdfg = _pre_only.to_sdfg(simplify=True)
     guards_before = len(_conds(sdfg))
-    assert PerfectLoopNesting(target=target).apply_pass(sdfg, {})
+    assert DistributeLoops(
+        target=target,
+        move_if=True,
+        with_expansion=True,
+        with_statements=False,
+        with_distribution=True,
+        fixpoint=True,
+        with_last_value=False,
+    ).apply_pass(sdfg, {})
     sdfg.validate()
     assert len(_conds(sdfg)) == guards_before, "a distributed nest needs no boundary guard"
     assert len(_loops(sdfg)) == 3, "one bare-statement nest plus the two levels of the inner nest"
