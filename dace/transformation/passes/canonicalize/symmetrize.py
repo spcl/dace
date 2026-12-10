@@ -117,7 +117,7 @@ def _point_indices(subset: Subset | None, outer: str, inner: str) -> list[str] |
 
 
 @explicit_cf_compatible
-class LoopToSymmetrize(ppl.Pass):
+class LiftSymmetrize(ppl.Pass):
     """Lift a triangular in-place symmetrization loop nest to a ``Symmetrize`` node."""
 
     CATEGORY: str = "Canonicalization"
@@ -1128,4 +1128,4 @@ def fold_pair_sums(sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
     return folded or None
 
 
-__all__ = ["LoopToSymmetrize"]
+__all__ = ["LiftSymmetrize"]

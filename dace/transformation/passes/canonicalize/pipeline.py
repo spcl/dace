@@ -62,7 +62,6 @@ from dace.transformation.passes.canonicalize.idiom_recognition.fold_identity_see
 from dace.transformation.passes.canonicalize.idiom_recognition.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import LiftCounterScan
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symmetrize import LoopToSymmetrize
 from dace.transformation.passes.canonicalize.idiom_recognition.recognize import IdiomRecognition
 from dace.transformation.passes.canonicalize.induction_variable_substitution import (
     InductionVariableSubstitution,
@@ -103,6 +102,7 @@ from dace.transformation.passes.canonicalize.split_local_transients import Split
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
+from dace.transformation.passes.canonicalize.symmetrize import LiftSymmetrize
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops, UntileMaps
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
@@ -651,7 +651,7 @@ def ingest(target: str) -> Stages:
     ]
     s += [(INGEST, StructuralCleanup()), (INGEST, ConjugateSymmetricFFT())]
     # While each pair sum is still its source nest: one read through a symmetric table folds onto j >= i
-    return s + [(INGEST, LoopToSymmetrize(pairs=True))]
+    return s + [(INGEST, LiftSymmetrize(pairs=True))]
 
 
 def normalize_statements(

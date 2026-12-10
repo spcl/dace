@@ -33,12 +33,12 @@ from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan impo
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_state_scan import LoopToStateScan
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import LoopToStreamCompaction
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symm import LoopToSymm
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symmetrize import LoopToSymmetrize
 from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import (
     MaskGuardedAccumulation,
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.nest_to_contraction import NestToContraction
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
+from dace.transformation.passes.canonicalize.symmetrize import LiftSymmetrize
 from dace.transformation.passes.loop_to_reduce import LoopToReduce
 
 
@@ -61,7 +61,7 @@ def recognizers(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, t
     # Before LoopToEinsum, which would take the inner product out of the nest
     if lift:
         units += [LiftLinearAlgebra(target=target), LoopToSymm(), LoopToRankKUpdate()]
-    units += [LoopToSymmetrize()]
+    units += [LiftSymmetrize()]
     if lift_copy:
         units += [AssignmentAndCopyKernelToMemsetAndMemcpy()]
     if lift:

@@ -47,7 +47,7 @@ def extract_permutation_copy(state: SDFGState) -> tuple[str, str, subsets.Subset
         return None
     src, sink, read_subset, write_subset = m
     if src.data == sink.data:
-        return None  # in-place -- LoopToSymmetrize's domain
+        return None  # in-place -- LiftSymmetrize's domain
     if read_subset is None or write_subset is None:
         return None
     return src.data, sink.data, read_subset, write_subset

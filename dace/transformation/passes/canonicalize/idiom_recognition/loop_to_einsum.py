@@ -733,7 +733,7 @@ def _direct_transpose(nest: _Nest, sdfg: SDFG, value: _BodyValue) -> TransposeSp
         return None
     src, dst = read.array, value.array
     if src == dst:
-        return None  # in-place symmetrization is LoopToSymmetrize's domain
+        return None  # in-place symmetrization is LiftSymmetrize's domain
     sdesc, ddesc = sdfg.arrays.get(src), sdfg.arrays.get(dst)
     if sdesc is None or ddesc is None or len(sdesc.shape) != 2 or len(ddesc.shape) != 2:
         return None

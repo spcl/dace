@@ -75,8 +75,13 @@ becomes a fusion case: coordinate with task 19), NestToContraction (`:67`), Loop
 Same positional-index warning as task 12.
 
 **14-L**: `idiom_recognition/linear_algebra.py` with LoopToTriangularSolve and LoopToGetrfNoPivot as two rows,
-still BEFORE the einsum lift. **14-Y**: LoopToSymmetrize as the transpose row restricted to a triangle, or move it out
-of this family (report which). LiftEinsum (main-owned) stays.
+still BEFORE the einsum lift. **14-Y**: DONE (b): `LoopToSymmetrize` is not a contraction row; it moved out of this family to
+`canonicalize/symmetrize.py` as `LiftSymmetrize` (same two call sites, same behavior). A triangular in-place
+`X[j,i] = X[i,j]` never yields a `Contraction` (`contraction_of` refuses the triangular bound and the self-feed, the
+single non-accumulating operand is no product), and a whole-array `ij->ji` transpose is a different computation from
+mirroring one triangle (they agree only on already-symmetric input), so the transpose row cannot cover it. The
+`pairs=True` pair-sum fold is a sum reassociation with run-time symmetry checks, likewise no contraction property.
+LiftEinsum (main-owned) stays.
 
 ## Done when
 

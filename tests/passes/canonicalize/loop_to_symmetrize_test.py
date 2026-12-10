@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Unit tests for the ``Symmetrize`` library node and the ``LoopToSymmetrize``
+"""Unit tests for the ``Symmetrize`` library node and the ``LiftSymmetrize``
 canonicalization pass.
 
 The pass lifts a triangular in-place matrix-symmetrization loop nest
