@@ -73,8 +73,8 @@ def recognizers(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, t
     if target == "gpu":
         # One guard per nest, then its gathered products become one batched call the compaction below feeds
         units += [MergeGuards(), LoopToEinsum(gathered=True)]
-    # The family runs last (S4 takes the chained-accumulation site): the members lift, it fuses the chains they
-    # refuse, lifts what they leave, and folds the seeds and combines its lifts create
+    # The family runs last (S2/S4 take the combine and chained-accumulation sites): the members lift, it fuses
+    # the chains they refuse, lifts what they leave, and folds the seeds and combines its lifts create
     units += [LoopToStreamCompaction(), recurrences[5], recurrences[6]]
     return units
 

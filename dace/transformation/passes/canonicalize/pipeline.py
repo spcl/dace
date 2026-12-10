@@ -57,7 +57,6 @@ from dace.transformation.passes.canonicalize.idiom_recognition.conjugate_symmetr
 from dace.transformation.passes.canonicalize.idiom_recognition.constant_store_to_logical_reduction import (
     ConstantStoreToLogicalReduction,
 )
-from dace.transformation.passes.canonicalize.idiom_recognition.fold_combine_into_reduce import FoldCombineIntoReduce
 from dace.transformation.passes.canonicalize.idiom_recognition.fold_identity_seed import FoldIdentitySeedIntoReduce
 from dace.transformation.passes.canonicalize.idiom_recognition.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
@@ -1056,8 +1055,6 @@ def finish() -> Stages:
         (FINISH, MergeDuplicateReads()),
         # A reduction staged in a scalar and copied to one element writes that element (velocity's vcflmax[jb])
         (FINISH, ForwardToElement()),
-        # ``x = max(x, Reduce(max, A))`` is the Reduce folding onto x (velocity's max_vcfl_dyn)
-        (FINISH, FoldCombineIntoReduce()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
     ]
     return s

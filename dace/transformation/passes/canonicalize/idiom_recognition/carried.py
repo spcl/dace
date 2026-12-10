@@ -13,14 +13,17 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, Memlet, subsets, symbolic
+from dace import SDFG, Memlet, dtypes, subsets, symbolic
+from dace.frontend.operations import detect_reduction_type
 from dace.frontend.python import astutils
+from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import ScanOp
 from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock, SDFGState
 from dace.sdfg.tasklet_utils import copy_input_connector, tasklet_assignment
+from dace.sdfg.utils import enclosing_loops
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.passes.analysis import loop_analysis
@@ -31,12 +34,12 @@ from dace.transformation.passes.analysis.recurrence import (
     split_linear_in_carry,
     tasklet_symbolic_output,
 )
+from dace.transformation.passes.canonicalize.forward_to_element import assigned_value
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.constant_store_to_logical_reduction import (
     ConstantStoreToLogicalReduction,
 )
-from dace.transformation.passes.canonicalize.idiom_recognition.fold_combine_into_reduce import FoldCombineIntoReduce
 from dace.transformation.passes.canonicalize.idiom_recognition.fold_identity_seed import FoldIdentitySeedIntoReduce
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_loop_carried_reduction import (
@@ -1264,6 +1267,81 @@ def apply_fusion(sdfg: SDFG, st: SDFGState, op_type: type[ast.operator], chain: 
                 st.remove_node(n)
 
 
+#: The tasklet spelling of each operator a combine may use.
+CALLS = {dtypes.ReductionType.Max: "max", dtypes.ReductionType.Min: "min"}
+OPERATORS = {dtypes.ReductionType.Sum: ast.Add, dtypes.ReductionType.Product: ast.Mult}
+
+
+def combines(tasklet: nodes.Tasklet, operator: dtypes.ReductionType) -> bool:
+    """Whether ``tasklet`` is ``out = op(a, b)`` over its two input connectors."""
+    value = assigned_value(tasklet)
+    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == CALLS.get(operator):
+        operands = value.args
+    elif isinstance(value, ast.BinOp) and OPERATORS.get(operator) is type(value.op):
+        operands = [value.left, value.right]
+    else:
+        return False
+    names = {o.id for o in operands if isinstance(o, ast.Name)}
+    return len(operands) == 2 and len(names) == 2 and names == set(tasklet.in_connectors)
+
+
+def fold_combine(sdfg: SDFG, state: SDFGState, reduce: Reduce) -> bool:
+    """Fold the combine after ``reduce`` into it; whether it did."""
+    outs = state.out_edges(reduce)
+    if len(outs) != 1 or not isinstance(outs[0].dst, nodes.AccessNode) or outs[0].data.wcr is not None:
+        return False
+    result = outs[0].dst
+    desc = sdfg.arrays[result.data]
+    operator = detect_reduction_type(reduce.wcr)
+    if not desc.transient or desc.total_size != 1 or state.in_degree(result) != 1 or state.out_degree(result) != 1:
+        return False
+    identity = dtypes.reduction_identity(desc.dtype, operator)
+    if identity is None or reduce.identity is None or float(reduce.identity) != float(identity):
+        return False
+    combine = state.out_edges(result)[0].dst
+    if not isinstance(combine, nodes.Tasklet) or not combines(combine, operator) or state.out_degree(combine) != 1:
+        return False
+    read = next(e for e in state.in_edges(combine) if e.src is not result)
+    write = state.out_edges(combine)[0]
+    if not isinstance(read.src, nodes.AccessNode) or not isinstance(write.dst, nodes.AccessNode):
+        return False
+    target = write.dst.data
+    element = write.data.get_dst_subset(write, state)
+    if read.src.data != target or sdfg.arrays[target].dtype != desc.dtype or element.num_elements() != 1:
+        return False
+    if str(read.data.get_src_subset(read, state)) != str(element) or state.in_degree(write.dst) != 1:
+        return False
+    if any(n.data == target and n not in (read.src, write.dst) for n in state.data_nodes()):
+        return False
+    if any(s is not state and n.data == result.data for s in sdfg.states() for n in s.data_nodes()):
+        return False
+    # A combine its enclosing loop carries is a row's update, not a post-loop fold (the array row's
+    # ``X[s] = X[s] + r`` inside its loop): the row rewrites own it, folding here would steal their input.
+    for loop in enclosing_loops(state):
+        if any(carried.container == target for carried in carried_values(loop)):
+            return False
+
+    state.add_edge(reduce, outs[0].src_conn, write.dst, None, Memlet(data=target, subset=copy.deepcopy(element)))
+    state.remove_nodes_from([result, combine])
+    if state.degree(read.src) == 0:
+        state.remove_node(read.src)
+    else:  # whatever the state did to the element before, the fold starts from
+        state.add_nedge(read.src, reduce, Memlet())
+    reduce.identity = None
+    sdfg.remove_data(result.data, validate=False)
+    return True
+
+
+def fold_combines(sdfg: SDFG) -> int:
+    """Fold every combine in ``sdfg`` into its reduction; how many folded."""
+    folded = 0
+    for sd in sdfg.all_sdfgs_recursive():
+        for state in sd.states():
+            for reduce in [n for n in state.nodes() if isinstance(n, Reduce)]:
+                folded += fold_combine(sd, state, reduce)
+    return folded
+
+
 class LiftReductions(ppl.Pass):
     """Lift every loop-carried reduction the analysis finds, one row at a time.
 
@@ -1295,6 +1373,9 @@ class LiftReductions(ppl.Pass):
             if folded:
                 planned = self.reduction_plan(sdfg, pipeline_results)
         if not planned:
+            # No loop to lift, but an already-present Reduce may still hold its combine (the pipeline site
+            # this pre-step takes ran in every finish): fold those before giving up.
+            folded += fold_combines(sdfg)
             return folded or None
         rows = {row for _, _, row in planned}
         lifted = folded
@@ -1328,7 +1409,7 @@ class LiftReductions(ppl.Pass):
         # shape, and folding the gromacs scatter's combine early pins its fallback loop.
         if created:
             lifted += FoldIdentitySeedIntoReduce().apply_pass(sdfg, pipeline_results) or 0
-            lifted += FoldCombineIntoReduce().apply_pass(sdfg, pipeline_results) or 0
+            lifted += fold_combines(sdfg)
         return lifted or None
 
     def reduction_plan(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> list[tuple[LoopRegion, Carried, Row]]:

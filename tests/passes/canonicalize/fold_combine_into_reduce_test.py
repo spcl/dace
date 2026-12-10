@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``FoldCombineIntoReduce``: ``x = op(x, Reduce(op, A))`` is a Reduce folding onto ``x``."""
+"""``LiftReductions``: ``x = op(x, Reduce(op, A))`` is a Reduce folding onto ``x``."""
 
 import numpy as np
 
