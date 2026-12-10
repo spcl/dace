@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A one-element copy left after the folds is a copy tasklet in the canonical form."""
+"""A one-element copy inside a map is a copy tasklet in the canonical form."""
 
 import numpy as np
 
