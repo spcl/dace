@@ -659,6 +659,19 @@ def ingest(target: str) -> Stages:
     return s + [(INGEST, LoopToSymmetrize(pairs=True))]
 
 
+def normalize_iteration_domains(normalize_origin: bool) -> list[ppl.Pass]:
+    """One spelling for iteration domains: untile hand tiling, re-roll hand-unrolled lanes, flip negative strides
+    positive, rebase begins to 0 keeping the stride.
+
+    Order is the 18-loop-shape normal form (flat-iterator split and modulo band split join in later 18-M commits).
+    Callers run it where the members ran: right after map lowering and again at the end of ``normalize_statements``,
+    since the statement rounds and nesting make new loops."""
+    units: list[ppl.Pass] = [UntileLoops(), RerollUnrolledLoops(), NormalizeNegativeStride()]
+    if normalize_origin:
+        units.append(NormalizeLoopAndMapOrigin())
+    return units
+
+
 def normalize_statements(
     lift: bool,
     unroll_limit: int,
@@ -666,7 +679,7 @@ def normalize_statements(
     target: str,
     normalize_loop_and_map_origin: bool,
 ) -> Stages:
-    """Lower every map to a loop, reroll, untile, unroll tiny loops, the statement fixpoint, perfect nesting and
+    """Lower every map to a loop, untile, reroll, unroll tiny loops, the statement fixpoint, perfect nesting and
     stride permutation, then ``SimplifyPass``."""
     label = NORMALIZE_STATEMENTS
     s: Stages = []
@@ -685,8 +698,10 @@ def normalize_statements(
         (label, PatternApplyOnceEverywhere([lower_maps], state_local=True)),
         (label, PruneAndInlineNestedSDFGs(multistate=True)),
     ]
-    s += [(label, NormalizeNegativeStride()), (label, EliminateTrivialTasklets()), (label, StructuralCleanup())]
-    s += [(label, RerollUnrolledLoops()), (label, UntileLoops()), (label, FuseLoops(adjacent_only=True))]
+    # Iteration domains in the one spelling before the statement rounds read them; cleanup and fusion stay outside.
+    s += [(label, unit) for unit in normalize_iteration_domains(normalize_loop_and_map_origin)]
+    s += [(label, EliminateTrivialTasklets()), (label, StructuralCleanup())]
+    s += [(label, FuseLoops(adjacent_only=True))]
     if unroll_limit > 0:
         s += [(label, ShortLoopUnroll(unroll_limit))]
     # A constant lookup table reads as its values: an affine one as its line, any other one by unrolling the few-trip
@@ -722,7 +737,8 @@ def normalize_statements(
     s += [(label, UniqueLoopIterators()), (label, PatternApplyOnceEverywhere([TrivialLoopElimination()]))]
     s += [(label, MinimizeAccessStrides())]
     if normalize_loop_and_map_origin:
-        s += [(label, NormalizeLoopAndMapOrigin())]
+        # The rounds and nesting above make new loops; the stage re-applies the one spelling at the end.
+        s += [(label, unit) for unit in normalize_iteration_domains(normalize_loop_and_map_origin)]
     # The special cleanup after normalization.
     s += [(label, SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS))]
     return s
