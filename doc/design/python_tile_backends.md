@@ -21,9 +21,11 @@ generator. One program (tile block) runs per map iteration. Each tile node is on
   `libraries/tileops/ops.py` (`BINARY_OPS`, `UNARY_OPS`), one table for C++ and Python.
 - `codegen/python/dialects/{triton,cutile,tilelang}.py`: per DSL, the imports, decorator, `program_id`, launch, and
   the function names that differ from the base.
-- `codegen/python/dialects/cuda_tile_cpp.py`: CUDA Tile C++ (`__tile_global__`, launch `<<<grid, 1>>>`).
+- `codegen/targets/cuda_tile.py`: CUDA Tile C++ (`__tile_global__`, launch `<<<grid, 1>>>`).
   `CppKernelEmitter` runs the shared walker and turns each statement into C++ through `cppunparse`.
-  `TileKernelScopeGenerator` in `codegen/targets/experimental_cuda_helpers/scope_strategies.py` places the kernel.
+  What the passes need (`is_tile_kernel`, `tile_kernels`, `expand_outside_tile_kernels`, `check_tile_toolchain`)
+  lives in the neutral `codegen/tile_kernels.py`. `TileKernelScopeGenerator` in
+  `codegen/targets/experimental_cuda_helpers/scope_strategies.py` places the kernel.
   The GPU preprocessing passes skip these kernels (`is_tile_kernel`). Library expansion skips their nodes
   (`expand_outside_tile_kernels`).
 - `libraries/python_expansions.py`: the `CuPy` expansion of Gemm, Gemv, Dot, Axpy, Ger, BatchedMatMul, Einsum,
@@ -40,6 +42,15 @@ generator. One program (tile block) runs per map iteration. Each tile node is on
   default (`in_kernel_block_implementation`), unless they sit in thread-level code.
 - CI skips the tile-kernel tests (mark `tile`); run them locally.
 - Toolchain flags (`compiler.cuda.tile_args`) reach only builds that hold tile code (`CudaTileCppFlags`).
+- The two cuTile lowerings take the same tile programs: `dialects/cutile.py` (Python `cuda.tile`) and
+  `targets/cuda_tile.py` (CUDA Tile C++) accept the same tile op kinds, dtypes and shapes, and refuse the same ones
+  (`tests/codegen/python_backend/cuda_tile_dialect_test.py::test_cutile_and_cuda_tile_cpp_accept_the_same_tile_ops`).
+  Both refuse pair tiles (complex data runs as float pairs only where the DSL splits them), non-sum atomics, and
+  WARP tiles. Two cases diverge by DSL or lowering limit, and are pinned `xfail` there:
+  - Tile C++ has no prefix min/max scan (`partial_sum`/`partial_prod` only), so a `TileScan` with `min`/`max`
+    generates in `cutile` (`ct.scan`) and raises in CUDA Tile C++.
+  - CUDA Tile C++ takes no `float16` tiles yet: `__half` needs `cuda_fp16.h` and `__half*` kernel arguments, which
+    the C++/CUDA generator does not wire today; `cutile` spells `ct.float16` throughout.
 
 ## How to use
 
