@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A slice update spelled as an assignment, ``A[S] = A[S] + e``, reaches the SDFG as ``A[S] -> map -> t -> A[S]``;
-``EliminateCopyBack`` has the map write ``A[S]`` in place when each iteration reads only the element it writes."""
+``ForwardValues`` (CopyBack case) has the map write ``A[S]`` in place when each iteration reads only the element it writes."""
 
 import copy
 
@@ -9,7 +9,7 @@ import numpy as np
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.dealias import windowed_connectors
-from dace.transformation.passes.canonicalize.eliminate_copy_back import EliminateCopyBack
+from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
 N, M, K = dace.symbol("N"), dace.symbol("M"), dace.symbol("K")
 
@@ -40,7 +40,7 @@ def transients_copied_back(sdfg: dace.SDFG) -> int:
 def test_a_slice_update_writes_its_target_in_place():
     sdfg = deposit.to_sdfg(simplify=True)
     assert transients_copied_back(sdfg) == 1
-    assert EliminateCopyBack().apply_pass(sdfg, {}) == 1
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
     assert transients_copied_back(sdfg) == 0
     sdfg.validate()
     m = 7
@@ -58,7 +58,7 @@ def test_a_read_of_the_neighbouring_element_keeps_the_copy_back():
     """Iteration ``i`` reads ``A[K + i + 1]``, which iteration ``i + 1`` writes: in place it would read the new value."""
     sdfg = shifted.to_sdfg(simplify=True)
     before = copy.deepcopy(sdfg)
-    assert EliminateCopyBack().apply_pass(sdfg, {}) is None
+    assert ForwardValues().apply_pass(sdfg, {}) is None
     assert transients_copied_back(sdfg) == transients_copied_back(before)
 
 
@@ -76,7 +76,7 @@ def test_a_transient_only_ordered_after_a_map_is_left_alone():
     t = state.add_access("t")
     state.add_nedge(exit_node, t, dace.Memlet())
     state.add_nedge(t, state.add_write("A"), dace.Memlet("t[0:4] -> [0:4]"))
-    assert EliminateCopyBack().apply_pass(sdfg, {}) is None
+    assert ForwardValues().apply_pass(sdfg, {}) is None
 
 
 def row_update(update: str, read: str, transient_shape: list, name: str) -> dace.SDFG:
@@ -105,7 +105,7 @@ def row_update(update: str, read: str, transient_shape: list, name: str) -> dace
 
 def test_a_read_outside_the_updated_slice_writes_in_place():
     sdfg = row_update("0, 0:4", "1, i", [4], "copy_back_other_row")
-    assert EliminateCopyBack().apply_pass(sdfg, {}) == 1
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
     assert "t" not in sdfg.arrays
     A = np.arange(18.0).reshape(3, 6)
     expected = A.copy()
@@ -116,7 +116,7 @@ def test_a_read_outside_the_updated_slice_writes_in_place():
 
 def test_a_transient_used_in_part_folds_at_its_origin():
     sdfg = row_update("0, 1:5", "0, i + 1", [6], "copy_back_part_used")
-    assert EliminateCopyBack().apply_pass(sdfg, {}) == 1
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
     assert "t" not in sdfg.arrays
     A = np.arange(18.0).reshape(3, 6)
     expected = A.copy()
@@ -127,7 +127,7 @@ def test_a_transient_used_in_part_folds_at_its_origin():
 
 def test_a_read_inside_the_slice_at_another_element_keeps_the_copy_back():
     sdfg = row_update("0, 0:4", "0, 3 - i", [4], "copy_back_reversed")
-    assert EliminateCopyBack().apply_pass(sdfg, {}) is None
+    assert ForwardValues().apply_pass(sdfg, {}) is None
 
 
 def test_a_sibling_read_of_the_written_element_keeps_the_copy_back():
@@ -147,7 +147,7 @@ def test_a_sibling_read_of_the_written_element_keeps_the_copy_back():
     state.add_memlet_path(sibling, exit_node, state.add_write("y"), src_conn="o", memlet=dace.Memlet("y[i]"))
     state.add_nedge(t, state.add_write("A"), dace.Memlet("t[0:4] -> [0:4]"))
     sdfg.validate()
-    assert EliminateCopyBack().apply_pass(sdfg, {}) is None
+    assert ForwardValues().apply_pass(sdfg, {}) is None
 
 
 def test_a_stepped_copy_back_stays():
@@ -166,7 +166,7 @@ def test_a_stepped_copy_back_stays():
         output_nodes={"t": t},
     )
     state.add_edge(t, None, state.add_write("A"), None, dace.Memlet(data="A", subset="0:6:2", other_subset="0:3"))
-    assert EliminateCopyBack().apply_pass(sdfg, {}) is None
+    assert ForwardValues().apply_pass(sdfg, {}) is None
 
 
 def test_folding_a_nested_writer_onto_a_wider_array_restates_the_connector():
@@ -189,7 +189,7 @@ def test_folding_a_nested_writer_onto_a_wider_array_restates_the_connector():
     state.add_memlet_path(nested, exit_node, transient, src_conn="t", memlet=dace.Memlet("t[i]"))
     state.add_nedge(transient, state.add_write("A"), dace.Memlet("t[0:4] -> [1, 0:4]"))
     sdfg.validate()
-    assert EliminateCopyBack().apply_pass(sdfg, {}) == 1
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
     leaked = [
         conn
         for node, parent in sdfg.all_nodes_recursive()
@@ -217,7 +217,7 @@ def folded_row(body: dace.SDFG, folds: int | None) -> np.ndarray:
     state.add_memlet_path(nested, exit_node, transient, src_conn="t", memlet=dace.Memlet("t[i]"))
     state.add_nedge(transient, state.add_write("A"), dace.Memlet("t[0:4] -> [1, 0:4]"))
     sdfg.validate()
-    assert EliminateCopyBack().apply_pass(sdfg, {}) == folds
+    assert ForwardValues().apply_pass(sdfg, {}) == folds
     got = np.zeros((3, 4), dtype=np.int64)
     sdfg(A=got)
     return got
@@ -285,7 +285,7 @@ def test_ordering_edges_of_the_transient_move_to_the_map_and_the_target():
     state.add_nedge(tmp, later, dace.Memlet())
     state.add_edge(later, "o", state.add_write("C"), None, dace.Memlet("C[1]"))
 
-    assert EliminateCopyBack().apply_pass(sdfg, {}) == 1
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
     assert "T" not in sdfg.arrays
     assert state.edges_between(d, entry) and state.edges_between(target, later)
 

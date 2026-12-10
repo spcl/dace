@@ -29,7 +29,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.redundant_array import RedundantArray
 from dace.transformation.passes import array_elimination
 from dace.transformation.passes.canonicalize import pipeline as canon_pipeline
-from dace.transformation.passes.canonicalize.eliminate_copy_back import EliminateCopyBack
+from dace.transformation.passes.canonicalize import value_forwarding
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
 N = dace.symbol("N")
@@ -141,10 +141,10 @@ def test_the_stage_is_wired_in_once_after_maximal_fusion():
 
 
 def test_heat3d_loses_the_copy_out_buffer(monkeypatch):
-    """A/B in one test, so it can never go vacuous: without the stage the buffer is there. ``EliminateCopyBack``
-    and array elimination's fold of a copy read before its source's write remove the same buffer earlier, so both are
-    off in both runs: the stage under test is the only difference."""
-    monkeypatch.setattr(EliminateCopyBack, "apply_pass", lambda self, sdfg, results: None)
+    """A/B in one test, so it can never go vacuous: without the stage the buffer is there. ``ForwardValues``'
+    copy-back row and array elimination's fold of a copy read before its source's write remove the same buffer
+    earlier, so both are off in both runs: the stage under test is the only difference."""
+    monkeypatch.setattr(value_forwarding, "copy_back_match", lambda *args: None)
     monkeypatch.setattr(
         array_elimination.ArrayElimination,
         "folding_races",

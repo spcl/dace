@@ -10,7 +10,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import Refusal
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.eliminate_copy_back import EliminateCopyBack
+from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.loop_to_reduce import only_read_modify_written
 from dace.transformation.passes.parallelization.parallelize_loops import rescuing_wcr
 
@@ -109,7 +109,7 @@ def writes_move_with_the_iteration(loop: LoopRegion, name: str) -> bool:
 
 
 class CarriedAccumulationToWCR(ppl.Pass):
-    """WCR for the in-place accumulations that alone keep a loop from mapping (``EliminateCopyBack`` first)."""
+    """WCR for the in-place accumulations that alone keep a loop from mapping (``ForwardValues`` first)."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -121,7 +121,7 @@ class CarriedAccumulationToWCR(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many updates became WCR, or ``None`` if none."""
-        EliminateCopyBack().apply_pass(sdfg, {})
+        ForwardValues().apply_pass(sdfg, {})
         converted = 0
         for owner in sdfg.all_sdfgs_recursive():
             per_state: dict[SDFGState, set[str]] = {}
