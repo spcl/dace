@@ -75,8 +75,8 @@ def view_source(sdfg: SDFG, name: str) -> bool:
     return isinstance(sdfg.arrays.get(name), data.View)
 
 
-def source_written_between(sdfg: SDFG, source: str, writer_state: SDFGState) -> bool:
-    """Whether ``source`` is written in any state of ``sdfg`` besides ``writer_state``.
+def source_written_between(source: str, writer_state: SDFGState) -> bool:
+    """Whether ``source`` is written in any state of the writer's SDFG besides ``writer_state``.
 
     Moved from ForwardCopies' ``source_unwritten_until`` and ``unchanged`` and ForwardStoreToLoad's writer
     checks: a value read later is the copied one only when no other state overwrites the source in between.
@@ -1116,7 +1116,7 @@ def reaching_writes(
                         continue
                     if wcr_writer(edge) or view_source(owner, edge.src.data):
                         continue
-                    if source_written_between(owner, edge.src.data, state):
+                    if source_written_between(edge.src.data, state):
                         continue
                     uses = accesses.get(edge.dst.data, [])
                     for reader_state, reader_node in uses:
@@ -1168,7 +1168,7 @@ def reaching_writes(
                     roots = element_readers(state, node, cmap.source.data)
                     if roots is None or not copy_ordered(state, cmap, roots):
                         continue
-                    if source_written_between(owner, cmap.source.data, state):
+                    if source_written_between(cmap.source.data, state):
                         continue
                     for root in roots:
                         if nested_symbol_mapping_differs(state, root):
@@ -1231,24 +1231,30 @@ def reaching_writes(
         # Member ForwardStoreToLoad also accepts an access-node store; that case reads the stored array
         # element, so the analysis records it as a Copy of that element (the two members agree on the value,
         # they disagree on whether the store needs a register: Store keeps one, Copy reads the array).
+        # A tasklet store keeps the register: the reader must not reload the array, or the array
+        # read-after-write keeps the producer and its consumer in different maps (s319 needs both
+        # a_fwd and b_fwd to fuse to ONE map; a Copy of the stored element leaves TWO). The array
+        # still lands in memory through the register, so writes to it in other states (s319's
+        # b[0] = sum tail) do not stand in for this iteration's value: no cross-state guard here,
+        # matching ForwardStoreToLoad, which never had one.
         for state, loop_variables in ({} if fill_only else loop_body_states(owner)).items():
             for node in list(state.data_nodes()):
                 match = forwardable_store(state, node, loop_variables)
                 if match is None:
                     continue
                 write, reads, write_subset = match
-                if source_written_between(owner, node.data, state):
-                    continue
                 if isinstance(write.src, nodes.Tasklet):
                     for read in reads:
                         if nested_symbol_mapping_differs(state, read):
                             continue
                         found[read] = Store(tasklet=write.src, connector=write.src_conn)
-                else:
-                    for read in reads:
-                        if nested_symbol_mapping_differs(state, read):
-                            continue
-                        found[read] = Copy(src=write.src.data, subset=copy_module.deepcopy(write_subset))
+                    continue
+                if source_written_between(node.data, state):
+                    continue
+                for read in reads:
+                    if nested_symbol_mapping_differs(state, read):
+                        continue
+                    found[read] = Copy(src=write.src.data, subset=copy_module.deepcopy(write_subset))
         # Copy-backs: the copy into the original array reads the transient the map filled.
         # The rewrite writes the target in place, so the analysis records the copy as reading the target's
         # subset: the value lands there either way. Member EliminateCopyBack refuses what in_place refuses.
