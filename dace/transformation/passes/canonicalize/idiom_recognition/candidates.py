@@ -60,7 +60,7 @@ def candidate_loops(sdfg: SDFG, pipeline_results: dict[str, Any]) -> list[LoopEn
 
 def outer_loop_candidates(sdfg: SDFG, pipeline_results: dict[str, Any]) -> list[tuple[ControlFlowRegion, LoopRegion]]:
     """Every ``(parent, loop)`` whose ``loop`` directly contains another loop or a map: the outer loop of a nest,
-    nested SDFGs included. A map counts once a copy loop it read through is forwarded away (``ForwardCopies``)."""
+    nested SDFGs included. A map counts once a copy loop it read through is forwarded away (``ForwardValues``)."""
     return [
         (entry.parent, entry.loop)
         for entry in candidate_loops(sdfg, pipeline_results)

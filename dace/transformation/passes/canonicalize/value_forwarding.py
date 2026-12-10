@@ -565,6 +565,24 @@ def mapped(found: CopyMap, inner: subsets.Range, element: bool) -> subsets.Range
     return subsets.Range(ranges)
 
 
+def restated_read(
+    cmap: CopyMap, inner: subsets.Range, element: bool, state: SDFGState, node: nodes.Node
+) -> subsets.Range:
+    """``inner`` restated in the source's index space; an element read of a gathered dimension drops the
+    clamps the reader's ranges cannot bind (``min(max(i, 0), N - 1)`` is ``i``).
+
+    Moved from ForwardCopies' ``forward_reads``: each halo reader recomputes its clamped index, which costs
+    a few integer operations and saves the transient's store and reload.
+    """
+    restated = mapped(cmap, inner, element)
+    if element and any(not isinstance(item, str) for item in cmap.index):
+        facts = SymbolResolver().facts_at(state, node)
+        restated = subsets.Range(
+            [(symbolic.fold_extrema(begin, facts),) * 2 + (1,) for begin, end, step in restated.ranges]
+        )
+    return restated
+
+
 def copy_unchanged(sdfg: SDFG, found: CopyMap) -> bool:
     """Whether nothing in ``sdfg`` writes the source or rebinds a symbol of its index (single-writer check)."""
     if any(
@@ -1181,7 +1199,8 @@ def reaching_writes(
                         for tree_edge in state.memlet_tree(root):
                             element = isinstance(tree_edge.dst, nodes.Tasklet)
                             found[tree_edge] = Copy(
-                                src=cmap.source.data, subset=mapped(cmap, tree_edge.data.subset, element)
+                                src=cmap.source.data,
+                                subset=restated_read(cmap, tree_edge.data.subset, element, state, tree_edge.dst),
                             )
             else:
                 writers = [
@@ -1214,7 +1233,8 @@ def reaching_writes(
                     for tree_edge in state.memlet_tree(root):
                         element = isinstance(tree_edge.dst, nodes.Tasklet)
                         found[tree_edge] = Copy(
-                            src=cmap.source.data, subset=mapped(cmap, tree_edge.data.subset, element)
+                            src=cmap.source.data,
+                            subset=restated_read(cmap, tree_edge.data.subset, element, state, tree_edge.dst),
                         )
                 for other_state, other_node, other_roots in others:
                     for root in other_roots:
@@ -1223,7 +1243,8 @@ def reaching_writes(
                         for tree_edge in other_state.memlet_tree(root):
                             element = isinstance(tree_edge.dst, nodes.Tasklet)
                             found[tree_edge] = Copy(
-                                src=cmap.source.data, subset=mapped(cmap, tree_edge.data.subset, element)
+                                src=cmap.source.data,
+                                subset=restated_read(cmap, tree_edge.data.subset, element, other_state, tree_edge.dst),
                             )
         # Constant fills: each copy out of the filled array reads the constant.
         for state in owner.states():

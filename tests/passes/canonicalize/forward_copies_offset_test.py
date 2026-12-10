@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``ForwardCopies``: a shifted copy read in later states is read from its source at the shifted index, and
+"""``ForwardValues``: a shifted copy read in later states is read from its source at the shifted index, and
 the copy goes; a write to the source between the copy and a read keeps it."""
 
 import copy as copy_module
@@ -10,7 +10,7 @@ import dace
 from dace.libraries.blas.nodes.gemm import Gemm
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.forward_copies import ForwardCopies
+from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
 N = dace.symbol("N")
 K = dace.symbol("K")
@@ -47,7 +47,7 @@ def shifted_copy_sdfg(write_between: bool) -> dace.SDFG:
 
 def test_a_shifted_copy_read_in_a_later_state_reads_its_source():
     sdfg = shifted_copy_sdfg(write_between=False)
-    assert ForwardCopies().apply_pass(sdfg, {}) == 1
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert "t" not in sdfg.arrays
     reads = [str(e.data) for st in sdfg.states() for e in st.edges() if isinstance(e.dst, nodes.Tasklet)]
@@ -59,7 +59,7 @@ def test_a_shifted_copy_read_in_a_later_state_reads_its_source():
 
 def test_a_write_to_the_source_between_keeps_the_copy():
     sdfg = shifted_copy_sdfg(write_between=True)
-    assert ForwardCopies().apply_pass(sdfg, {}) is None
+    assert ForwardValues().apply_pass(sdfg, {}) is None
     q, out = np.random.default_rng(1).random(9), np.zeros(8)
     expected = 2.0 * q[1:]
     sdfg(q=q, out=out, N=8)
@@ -71,7 +71,7 @@ def test_a_device_to_host_transfer_is_not_forwarded():
     sdfg = shifted_copy_sdfg(write_between=False)
     sdfg.arrays["q"].storage = dace.StorageType.GPU_Global
     sdfg.arrays["t"].storage = dace.StorageType.CPU_Heap
-    assert ForwardCopies().apply_pass(sdfg, {}) is None
+    assert ForwardValues().apply_pass(sdfg, {}) is None
     assert "t" in sdfg.arrays
 
 
@@ -90,7 +90,7 @@ def test_rebound_offset_symbol_keeps_the_copy():
         "read", {"i": "0:N"}, {"x": dace.Memlet("t[i]")}, "o = x", {"o": dace.Memlet("out[i]")}, external_edges=True
     )
     sdfg.validate()
-    assert ForwardCopies().apply_pass(sdfg, {}) is None
+    assert ForwardValues().apply_pass(sdfg, {}) is None
     assert "t" in sdfg.arrays
 
 
@@ -103,7 +103,7 @@ def test_a_reader_naming_its_destination_reads_at_the_offset():
     second = sdfg.add_state_after(first, "read")
     first.add_nedge(first.add_read("A"), first.add_write("B"), dace.Memlet("A[2:5] -> [0:3]"))
     second.add_nedge(second.add_read("B"), second.add_write("C"), dace.Memlet("C[0:3]"))
-    assert ForwardCopies().apply_pass(sdfg, {}) == 1
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
     A, C = np.arange(1.0, 7.0), np.zeros(3)
     sdfg(A=A, C=C)
     assert np.array_equal(C, A[2:5])
@@ -123,7 +123,7 @@ def test_a_flat_view_of_the_copy_keeps_the_copy():
     second.add_nedge(second.add_read("t"), view, dace.Memlet("t[0:3, 0:3]"))
     second.add_nedge(view, second.add_write("out"), dace.Memlet("v[0:9] -> [0:9]"))
     sdfg.validate()
-    ForwardCopies().apply_pass(sdfg, {})
+    ForwardValues().apply_pass(sdfg, {})
     q, out = np.arange(16.0).reshape(4, 4), np.zeros(9)
     sdfg(q=q, out=out)
     assert np.array_equal(out, q[1:, 1:].ravel())
@@ -162,7 +162,7 @@ def copy_then_loop_sdfg(name: str, write_in_loop: bool) -> dace.SDFG:
 
 def test_a_shifted_copy_read_in_a_later_loop_reads_its_source():
     sdfg = copy_then_loop_sdfg("shifted_copy_loop_reader", write_in_loop=False)
-    assert ForwardCopies().apply_pass(sdfg, {}) == 1
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert "t" not in sdfg.arrays
     q, out = np.random.default_rng(2).random(9), np.zeros(8)
@@ -172,7 +172,7 @@ def test_a_shifted_copy_read_in_a_later_loop_reads_its_source():
 
 def test_a_loop_writing_the_source_keeps_the_copy():
     sdfg = copy_then_loop_sdfg("shifted_copy_loop_writer", write_in_loop=True)
-    assert ForwardCopies().apply_pass(sdfg, {}) is None
+    assert ForwardValues().apply_pass(sdfg, {}) is None
     assert "t" in sdfg.arrays
     q, out = np.random.default_rng(3).random(9), np.zeros(8)
     expected = 2.0 * q[1:]
@@ -204,7 +204,7 @@ def test_a_copy_whose_extent_is_spelled_floor_is_forwarded():
     sdfg.validate()
     reference = copy_module.deepcopy(sdfg)
     reference.name = "shifted_copy_floor_extent_reference"
-    assert ForwardCopies().apply_pass(sdfg, {}) == 1
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert "t" not in sdfg.arrays
     size = 21
@@ -240,7 +240,7 @@ def test_an_offset_symbol_rebound_inside_a_branch_keeps_the_copy():
     )
     sdfg.reset_cfg_list()
     sdfg.validate()
-    assert ForwardCopies().apply_pass(sdfg, {}) is None
+    assert ForwardValues().apply_pass(sdfg, {}) is None
     assert "t" in sdfg.arrays
 
 
@@ -284,7 +284,7 @@ def snapshot_shaped_copy_sdfg(name: str, rebind: bool) -> dace.SDFG:
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_a_copy_into_a_buffer_sized_by_a_symbol_copy_feeds_the_gemm_from_its_source():
     sdfg = snapshot_shaped_copy_sdfg("snapshot_shaped_copy", rebind=False)
-    assert ForwardCopies().apply_pass(sdfg, {}) == 1
+    assert ForwardValues().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert "t" not in sdfg.arrays
     (operand,) = [e for st in sdfg.states() for e in st.edges() if e.dst_conn == "_a"]
@@ -298,7 +298,7 @@ def test_a_copy_into_a_buffer_sized_by_a_symbol_copy_feeds_the_gemm_from_its_sou
 # Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
 def test_a_symbol_rebound_after_its_copy_keeps_the_copy():
     sdfg = snapshot_shaped_copy_sdfg("snapshot_shaped_copy_rebound", rebind=True)
-    assert ForwardCopies().apply_pass(sdfg, {}) is None
+    assert ForwardValues().apply_pass(sdfg, {}) is None
     assert "t" in sdfg.arrays
     rng = np.random.default_rng(6)
     a, b, c = rng.random((8, 6)), rng.random((3, 4)), np.zeros((6, 4))

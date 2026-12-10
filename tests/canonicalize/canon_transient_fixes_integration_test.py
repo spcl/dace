@@ -185,7 +185,7 @@ def test_a_snapshot_spelled_two_ways_keeps_its_buffer():
     np.testing.assert_allclose(a, 0.0)
 
 
-# --- ForwardCopies: a shifted copy read in a later loop or branch ---------------------------------------------
+# --- ForwardValues: a shifted copy read in a later loop or branch ---------------------------------------------
 
 
 @dace.program
@@ -216,7 +216,7 @@ def test_a_shifted_copy_read_in_a_later_loop_is_forwarded():
 
 
 def test_a_loop_writing_the_source_computes_the_reference():
-    """ForwardCopies keeps the copy here (``forward_copies_offset_test``); the pipeline may still drop ``t``
+    """ForwardValues keeps the copy here (``forward_copies_offset_test``); the pipeline may still drop ``t``
     once every read of it runs before the loop that writes ``q``, so only the values are checked."""
     sdfg = finalized(canonical(shifted_reads_in_loop_writing_source, "canon_fix_shifted_loop_writer"))
     q, out = np.random.default_rng(5).random(9), np.zeros(8)

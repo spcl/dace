@@ -47,7 +47,6 @@ from dace.transformation.passes.canonicalize.empty_state_elimination import Empt
 from dace.transformation.passes.canonicalize.equality_guarded_axis import EqualityGuardedAxisToIndex
 from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
-from dace.transformation.passes.canonicalize.forward_copies import ForwardCopies
 from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
@@ -293,7 +292,7 @@ class StructuralCleanup(ppl.Pass):
             ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)]),
             # A shifted copy array elimination keeps (read in several states) is read at the shifted source index, a
             # transient a map copies element by element (nbody's x.T) from the array it copies
-            ForwardCopies(),
+            ForwardValues(),
         ]
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
