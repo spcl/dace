@@ -1,12 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """The CUDA Tile C++ dialect spells what the Tile C++ API takes; these need no GPU."""
 
+import ast
+
 import pytest
 
 import dace
 from dace.codegen import cppunparse
 from dace.codegen.exceptions import CodegenError
-from dace.codegen.targets.cuda_tile import CudaTileCpp, cpp
+from dace.codegen.targets.cuda_tile import CudaTileCpp, TileScopeQualifier, cpp
 from dace.codegen.tile_kernels import check_tile_toolchain
 
 
@@ -28,7 +30,9 @@ def test_a_pre_ampere_target_is_refused():
 
 # Reproducer: Fix the code review findings in the Python, tile and Tile C++ backends (226a77aeb6)
 def test_a_full_reduction_of_a_two_dim_tile_folds_both_dims():
-    assert cpp(CudaTileCpp().reduce("+", "x", None, 2)) == "ct::sum<0>(ct::sum<1>(x))"
+    dialect = CudaTileCpp()
+    tree = TileScopeQualifier(dialect).visit(ast.parse(dialect.reduce("+", "x", None, 2), mode="eval"))
+    assert cpp(cppunparse.py2cpp(tree.body, expr_semicolon=False)) == "ct::sum<0>(ct::sum<1>(x))"
 
 
 @pytest.mark.parametrize("op", ["min", "max"])

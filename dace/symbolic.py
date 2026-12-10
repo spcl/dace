@@ -75,6 +75,9 @@ from dace.symbolic_facts import (  # noqa: F401
     with_integers,
 )
 
+if TYPE_CHECKING:
+    from dace.codegen.python.kernel import Dialect as TileDialect
+
 DEFAULT_SYMBOL_TYPE = dtypes.int32
 
 
@@ -4475,6 +4478,42 @@ def nonnegative_integers(dividend, divisor) -> bool:
     )
 
 
+#: The prelude functions SymPy prints, which a tile kernel calls under its dialect's own name.
+TILE_HELPERS = (
+    "int_floor",
+    "int_ceil",
+    "ipow",
+    "Min",
+    "Max",
+    "Abs",
+    "py_mod",
+    "c_mod",
+    "abort",
+    "sqrt",
+    "exp",
+    "log",
+    "sin",
+    "cos",
+    "tan",
+    "floor",
+    "ceil",
+)
+#: The integer helpers: floored and ceiled division, floored and truncating modulo.
+TILE_INTEGER_HELPERS = ("int_floor", "int_ceil", "py_mod", "c_mod")
+#: The other spellings of a helper: the C++ runtime's name of the floored division, which vectorizer bounds carry,
+#: the name DaCe prints for a ``//`` it parsed (a data-dependent index, xsbench's bisection midpoint), SymPy's and
+#: the frontends' names of the floored modulo, and Fortran's truncating MOD.
+TILE_HELPER_ALIASES = {
+    "py_floor": "int_floor",
+    "__int_floor": "int_floor",
+    "Mod": "py_mod",
+    "PyMod": "py_mod",
+    "FtnModulo": "py_mod",
+    "CMod": "c_mod",
+    "FtnMod": "c_mod",
+}
+
+
 class DacePrinter(sympy.printing.str.StrPrinter):
     """Shared SymPy-to-text rules for every DaCe target.
 
@@ -4702,8 +4741,8 @@ class DaceSympyPrinter(DacePrinter):
 
     Keeps the old name working: ``DaceSympyPrinter(arrays, cpp_mode, ...)``
     builds a :class:`CppPrinter` when ``cpp_mode`` is true and a
-    :class:`PythonPrinter` otherwise. New code should instantiate the target
-    class directly or go through :func:`symstr`.
+    :class:`PythonPrinter` otherwise, or a tile printer for a tile DSL dialect.
+    New code should instantiate the target class directly or go through :func:`symstr`.
     """
 
     def __new__(
@@ -4717,7 +4756,7 @@ class DaceSympyPrinter(DacePrinter):
         **kwargs,
     ):
         if cls is DaceSympyPrinter:
-            target = CppPrinter if cpp_mode else PythonPrinter
+            target = _printer_for(cpp_mode, dialect)
             return object.__new__(target)
         return super().__new__(cls)
 
@@ -5291,6 +5330,236 @@ class PythonPrinter(DaceSympyPrinter):
             return f"({base}) ** ({exponent})"
 
 
+class TilePrinter(PythonPrinter):
+    """Python spelling with every helper name read from a tile ``Dialect`` (``dialect[name]``).
+
+    What :class:`PythonPrinter` prints bare (``Max``, ``int_floor``, ``py_mod``, ...) a tile DSL
+    spells its own way (``tl.maximum``, ``tile_int_floor``, ...). The kernel used to repair the
+    bare names with a regular expression over the printed text; this printer emits the dialect
+    spelling directly, so that repair is a no-op for SymPy-derived text. Anything that is not a
+    helper -- operators, casts, ``inf``/``nan``, ``ceiling`` -- prints exactly as the host printer
+    spells it, and the kernel's repair still covers tasklet-body text.
+    """
+
+    cpp_mode: bool = False
+
+    tile_dialect: "TileDialect"
+
+    def __init__(
+        self,
+        arrays=None,
+        cpp_mode=False,
+        dialect=None,
+        fp_ctype=None,
+        reparsed=False,
+        *args,
+        **kwargs,
+    ):
+        # ``dialect`` is the tile DSL dialect (``dace.codegen.python.kernel.Dialect``), not a
+        # ``cpf_lowering`` dialect: it is required, and it travels in the ``symstr`` cache key.
+        if dialect is None or isinstance(dialect, cpf_lowering.Dialect):
+            raise ValueError("TilePrinter prints with a tile dialect, not %r" % (dialect,))
+        self.tile_dialect = dialect
+        DacePrinter.__init__(self, arrays, dialect, fp_ctype, reparsed, *args, **kwargs)
+
+    def _tile_call(self, canonical: str, expr) -> str:
+        """The dialect spelling of the helper ``canonical`` applied to ``expr.args``."""
+        return "%s(%s)" % (self.tile_dialect[canonical], ", ".join(self._print(a) for a in expr.args))
+
+    def _print_minmax(self, name, expr):
+        """``Max``/``Min`` nested into two-operand calls of the dialect's spelling."""
+        folded = self._print(expr.args[0])
+        for argument in expr.args[1:]:
+            folded = "%s(%s, %s)" % (self.tile_dialect[name], folded, self._print(argument))
+        return folded
+
+    def _print_Function(self, expr):
+        if str(expr.func) in self.arrays:
+            indices = ", ".join(self._print(arg) for arg in expr.args)
+            return f"{expr.func}[{indices}]"
+        name = str(expr.func)
+        # ``__int_floor`` floors with ``//``, exactly as the host printer spells it; only the bare
+        # name is a helper call the dialect renames.
+        if name.startswith("__") and name.removeprefix("__") == "int_floor":
+            return super()._print_Function(expr)
+        canonical = TILE_HELPER_ALIASES.get(name, name)
+        if canonical in TILE_HELPERS:
+            return self._tile_call(canonical, expr)
+        return super()._print_Function(expr)
+
+    def _print_Mod(self, expr):
+        # Floored. A dividend proven nonnegative over a positive divisor agrees with C's truncating
+        # modulo there, so print the truncating helper directly, as the host printer does.
+        dividend, divisor = expr.args
+        if dividend.is_integer and divisor.is_integer and dividend.is_nonnegative and divisor.is_positive:
+            return self._tile_call("c_mod", expr)
+        return self._tile_call("py_mod", expr)
+
+    def _print_CMod(self, expr):
+        # C's truncating modulo, spelled by the dialect instead of the host prelude.
+        return self._tile_call("c_mod", expr)
+
+    def _print_floor(self, expr):
+        """The dialect's spelling of ``floor``; ``ceiling`` keeps the host spelling (no dialect renames it)."""
+        return self._tile_call("floor", expr)
+
+
+class TileCppPrinter(CppPrinter):
+    """CUDA Tile C++ spelling: ``ct::`` names and ``dace_tile::`` helpers.
+
+    Reads every helper name from the tile dialect (``dialect[name]``), like :class:`TilePrinter`
+    does for the Python tile DSLs, and qualifies it: a dotted API spelling (``ct.max``) takes
+    ``::``, a bare helper (``py_mod``) takes the ``dace_tile::`` prelude. The CUDA Tile C++
+    emitter's expression transformer shares the tables below, so the text pipeline and this
+    printer agree on every name.
+    """
+
+    cpp_mode: bool = True
+
+    tile_dialect: "TileDialect"
+
+    #: Roots the transformer qualifies with ``::`` instead of mapping through the dialect.
+    scope_roots = frozenset({"ct", "dace_tile", "std"})
+
+    def __init__(
+        self,
+        arrays=None,
+        cpp_mode=True,
+        dialect=None,
+        fp_ctype=None,
+        reparsed=False,
+        *args,
+        **kwargs,
+    ):
+        # ``dialect`` is the CUDA Tile C++ dialect (``dace.codegen.targets.cuda_tile.CudaTileCpp``),
+        # not a ``cpf_lowering`` dialect: it is required, and it travels in the ``symstr`` cache key.
+        if dialect is None or isinstance(dialect, cpf_lowering.Dialect):
+            raise ValueError("TileCppPrinter prints with a tile dialect, not %r" % (dialect,))
+        self.tile_dialect = dialect
+        DacePrinter.__init__(self, arrays, dialect, fp_ctype, reparsed, *args, **kwargs)
+
+    @staticmethod
+    def qualify(spelling: str) -> str:
+        """A tile-dialect spelling as CUDA Tile C++: ``ct.max`` is ``ct::max``, a bare helper takes ``dace_tile::``."""
+        return spelling.replace(".", "::") if "." in spelling else "dace_tile::%s" % spelling
+
+    def _tile_call(self, canonical: str, expr) -> str:
+        """The qualified dialect spelling of the helper ``canonical`` applied to ``expr.args``."""
+        return "%s(%s)" % (self.qualify(self.tile_dialect[canonical]), ", ".join(self._print(a) for a in expr.args))
+
+    def _print_minmax(self, name, expr):
+        """``Max``/``Min`` nested into two-operand calls of the qualified dialect spelling."""
+        folded = self._print(expr.args[0])
+        for argument in expr.args[1:]:
+            folded = "%s(%s, %s)" % (self.qualify(self.tile_dialect[name]), folded, self._print(argument))
+        return folded
+
+    def _print_Function(self, expr):
+        if str(expr.func) in self.arrays:
+            indices = ", ".join(self._print(arg) for arg in expr.args)
+            return f"{expr.func}[{indices}]"
+        name = str(expr.func)
+        base = name.removeprefix("__")
+        # ``int_floor`` floors: with ``/`` where that agrees (the bare name keeps the qualified
+        # helper spelling otherwise), exactly as the host printer decides.
+        if base == "int_floor":
+            if not nonnegative_integers(*expr.args):
+                return self._tile_call("int_floor", expr)
+            return f"(({self._print(expr.args[0])}) / ({self._print(expr.args[1])}))"
+        canonical = TILE_HELPER_ALIASES.get(name, name)
+        if canonical in TILE_HELPERS:
+            return self._tile_call(canonical, expr)
+        return super()._print_Function(expr)
+
+    def _print_Mod(self, expr):
+        # Floored. ``%`` is C's, which agrees only on a nonnegative dividend and a positive divisor.
+        dividend, divisor = expr.args
+        if nonnegative_integers(dividend, divisor):
+            return "((%s) %% (%s))" % (self._print(dividend), self._print(divisor))
+        return self._tile_call("py_mod", expr)
+
+    def _print_CMod(self, expr):
+        # C's truncating modulo: C's ``%`` where that agrees, else the qualified helper.
+        if all(arg.is_integer for arg in expr.args) or nonnegative_integers(*expr.args):
+            return "((%s) %% (%s))" % (self._print(expr.args[0]), self._print(expr.args[1]))
+        return self._tile_call("c_mod", expr)
+
+    def _print_floor(self, expr):
+        # Only a floor with nothing to divide by reaches here; recombine fractions into one integer
+        # division exactly as the host printer does, else the qualified dialect spelling.
+        if exact_integer(expr.args[0]):
+            return self._print(expr.args[0])
+        arg = expr.args[0]
+        try:
+            arg_together = arg.together()
+            num, den = arg_together.as_numer_denom()
+        except Exception:
+            num, den = None, None
+        if num is not None and den is not None:
+            try:
+                den_int = int(den)
+            except (TypeError, ValueError):
+                den_int = None
+            if den_int is not None and den_int != 1 and den_int != 0:
+                return "((%s) / (%s))" % (self._print(num), self._print(den))
+        return self._tile_call("floor", expr)
+
+    def _print_ceiling(self, expr):
+        # Only a ceiling with nothing to divide by reaches here; the qualified dialect spelling.
+        if exact_integer(expr.args[0]):
+            return self._print(expr.args[0])
+        return self._tile_call("ceiling", expr)
+
+    def _print_Pow(self, expr):
+        base = self._print(expr.args[0])
+        exponent = self._print(expr.args[1])
+
+        if expr.args[1] == sympy.Rational(1, 2):
+            return self._tile_call("sqrt", sympy.Function("sqrt")(expr.args[0]))
+        try:
+            if float(exponent) == 0.5:
+                return self._tile_call("sqrt", sympy.Function("sqrt")(expr.args[0]))
+        except ValueError:
+            pass
+        if not expr.args[1].is_integer:
+            num, den = sympy.fraction(sympy.together(expr.args[1]))
+            if den != 1:
+                return "%s(%s, %s, %s)" % (
+                    self.qualify(self.tile_dialect["rational_pow"]),
+                    base,
+                    self._print(num),
+                    self._print(den),
+                )
+
+        try:
+            int_exp = int(exponent)
+            if int_exp == 0:
+                return "1"
+            negative = int_exp < 0
+            if negative:
+                int_exp = -int_exp
+                if self.cintegral_quotient(expr.args[0]):
+                    base = self.double_cast(base)
+            res = f"({base})"
+            for _ in range(1, int_exp):
+                res += f" * ({base})"
+            if int_exp > 1:
+                res = f"({res})"
+
+            if negative:
+                return self._tile_call("reciprocal", sympy.Function("reciprocal")(sympy.sympify(res)))
+            return res
+        except ValueError:
+            return "%s(%s, %s)" % (self.qualify(self.tile_dialect["pow"]), base, exponent)
+
+
+def _printer_for(cpp_mode: bool, dialect) -> type[DaceSympyPrinter]:
+    """The printer class for ``cpp_mode`` and ``dialect``: a tile printer for a tile DSL dialect."""
+    if dialect is not None and not isinstance(dialect, cpf_lowering.Dialect):
+        return TileCppPrinter if cpp_mode else TilePrinter
+    return CppPrinter if cpp_mode else PythonPrinter
+
+
 #: Node types an index expression is built from. A whitelist, not a list of floating functions to
 #: avoid: ``sin(n)`` over an integer symbol is a double, and so is any function added later, so
 #: anything unrecognized has to count as floating.
@@ -5493,7 +5762,7 @@ def _record_symstr(
         record = {
             "srepr": expression_srepr(sym),
             "cpp_mode": bool(cpp_mode),
-            "dialect": dialect.name,
+            "dialect": dialect.name if isinstance(dialect, cpf_lowering.Dialect) else type(dialect).__name__,
             "fp_ctype": fp_ctype,
             "arrayexprs": sorted(arrayexprs) if arrayexprs else None,
             "reparsed": bool(reparsed),
@@ -5515,7 +5784,7 @@ def _symstr(
     sym,
     arrayexprs: frozenset[str] | None = None,
     cpp_mode=False,
-    dialect: cpf_lowering.Dialect | None = None,
+    dialect: "cpf_lowering.Dialect | TileDialect | None" = None,
     fp_ctype: str | None = None,
     reparsed: bool = False,
     context: tuple = (),
@@ -5554,7 +5823,7 @@ def _symstr(
             sympy.logic.boolalg.BooleanAtom,
         ),
     ):
-        printer = CppPrinter if cpp_mode else PythonPrinter
+        printer = _printer_for(cpp_mode, dialect)
         return printer(arrayexprs, cpp_mode, dialect, fp_ctype, reparsed).doprint(sym)
 
     try:
@@ -5562,7 +5831,7 @@ def _symstr(
         sym = sympy_intdiv_fix(sym)
         sym = sympy_divide_fix(sym)
 
-        printer = CppPrinter if cpp_mode else PythonPrinter
+        printer = _printer_for(cpp_mode, dialect)
         sstr = printer(arrayexprs, cpp_mode, dialect, fp_ctype, reparsed).doprint(sym)
 
         if (
@@ -5575,8 +5844,8 @@ def _symstr(
         else:
             return "(" + sstr + ")"
     except (AttributeError, TypeError, ValueError):
-        printer = CppPrinter if cpp_mode else PythonPrinter
-        sstr = printer(arrayexprs, cpp_mode).doprint(sym)
+        printer = _printer_for(cpp_mode, dialect)
+        sstr = printer(arrayexprs, cpp_mode, dialect).doprint(sym)
         return "(" + sstr + ")"
 
 
@@ -5584,7 +5853,7 @@ def symstr(
     sym,
     arrayexprs: frozenset[str] | None = None,
     cpp_mode=False,
-    dialect: cpf_lowering.Dialect | None = None,
+    dialect: "cpf_lowering.Dialect | TileDialect | None" = None,
     fp_ctype: str | None = None,
     reparsed: bool = False,
 ) -> str:
@@ -5596,7 +5865,9 @@ def symstr(
                        user-functions back to array expressions.
     :param cpp_mode: If True, returns a C++-compilable expression. Otherwise,
                      returns a Python expression.
-    :param dialect: Which C++ vocabulary may be emitted. ``None`` takes the ambient dialect
+    :param dialect: Which C++ vocabulary may be emitted, or the tile DSL dialect printing this
+                    expression (a tile printer reads every helper name from ``dialect[name]``).
+                    ``None`` takes the ambient dialect
                     (:func:`~dace.cpf_lowering.active_dialect`) in C++ mode and ``RUNTIME`` in
                     Python mode, whose text DaCe parses again. Resolved HERE, in front of the
                     memoized body, because the cache key is the ARGUMENTS: an omitted dialect
