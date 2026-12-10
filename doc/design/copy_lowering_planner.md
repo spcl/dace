@@ -87,7 +87,11 @@ future work). It runs after `gpu_shared_memory` / `insert_explicit_copies` and b
 3. Call `plan_copy`; attach the plan to the copy node (a `CopyPlan` property on the
    library node, or a side table keyed by node id).
 4. For `kind == "line"` and `staged == False`, lower to a vectorized copy on the
-   contiguous axis (reuse `VectorInference` for the vector length where available).
+   contiguous axis. Implemented by `LowerCopyPlan`
+   (`dace/transformation/passes/lower_copy_plan.py`): a full contiguous copy becomes a
+   map over the outer axes and vector chunks plus a `dtypes.vector` tasklet; a
+   transpose, partial subset, gather, non-divisible extent or dtype mismatch is left as
+   a copy with a reason.
 5. For `kind == "line"` and `staged == True`, emit a tiled copy: the outer map walks
    tiles, the inner map copies one contiguous line per warp (lane `l` loads vector `l`),
    then the consumer reads the tile. Pad the tile's leading dimension to a
@@ -117,8 +121,10 @@ layout.
 
 - The analysis module imports only `dataclasses` and `math`; it works on DaCe main and
   on `extended` without a branch guard.
-- Prototype tests: `tests/passes/copy_planner_test.py` (13 cases) and
-  `tests/passes/copy_lowering_plan_test.py` (2 cases: annotation and symbolic refusal).
+- Prototype tests: `tests/passes/copy_planner_test.py` (13 cases),
+  `tests/passes/copy_lowering_plan_test.py` (2 annotation cases) and
+  `tests/passes/lower_copy_plan_test.py` (5 cases: 1D/2D vectorized copies compile and
+  are correct; non-divisible and transpose copies are refused).
 - Next: a pass test on a small SDFG with a strided memlet, then a codegen test that the
   vectorized line copy reproduces the scalar copy.
 
