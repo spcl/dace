@@ -19,6 +19,17 @@ from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes.analysis.reachability import ReachSet
 
+__all__ = [
+    "DeadDataflowElimination",
+    "block_reads",
+    "bound_names",
+    "keep_scope_order",
+    "known_range",
+    "provably_disjoint",
+    "refresh_enclosing_reads",
+    "views_of",
+]
+
 PROTECTED_NAMES = {"__pystate"}  #: A set of names that are not allowed to be erased
 
 
@@ -99,7 +110,10 @@ def views_of(state: SDFGState, name: str) -> bool:
 def block_reads(block: ControlFlowBlock, name: str, bound: set[str]) -> list[subsets.Range] | None:
     """The subsets of ``name`` that ``block`` reads in its dataflow, a write-conflict-resolved store being none;
     ``None`` where one is not a known range (:func:`known_range`) or its control flow reads ``name``."""
-    from dace.transformation.passes.dead_fill_elimination import blocks_within, control_reads  # Avoid a cycle
+    from dace.transformation.passes.canonicalize.dead_stores import (  # Avoid a cycle: dead_stores runs this pass
+        blocks_within,
+        control_reads,
+    )
 
     within = list(blocks_within(block))
     if any(name in control_reads(inner) for inner in within):

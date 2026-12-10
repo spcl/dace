@@ -38,7 +38,20 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.dead_fill_elimination import Reads, control_reads
+
+__all__ = [
+    "DeadRowElimination",
+    "Rows",
+    "at_least",
+    "guard",
+    "guarded",
+    "live_rows",
+    "outside",
+    "remove_write",
+    "shrink_fill",
+    "shrink_map",
+    "single_row_store_state",
+]
 
 #: Live rows ``(lo, hi)`` along one axis, inclusive.
 Rows = tuple[Any, Any]
@@ -115,6 +128,9 @@ def self_feeds(state: SDFGState, edge: Any, name: str) -> list[subsets.Range] | 
 def read_subsets(sdfg: SDFG, name: str) -> list[tuple[subsets.Range, list[subsets.Range] | None]] | None:
     """Every subset of ``name`` read in ``sdfg``'s dataflow, each with the subsets of ``name`` alone it feeds
     (:func:`self_feeds`), or ``None`` where a read is not a range, control flow reads ``name`` or a view binds it."""
+    # WHY lazy: dead_stores imports this module's row matchers at top level, so importing dead_stores here would cycle.
+    from dace.transformation.passes.canonicalize.dead_stores import control_reads
+
     if any(name in control_reads(region) for region in sdfg.all_control_flow_regions()):
         return None
     found = []
@@ -485,6 +501,10 @@ class DeadRowElimination(ppl.Pass):
 
         :returns: how many writes changed, or ``None`` if none did (then ``sdfg`` is left as it was).
         """
+        # WHY lazy: dead_stores imports this module's row matchers at top level, so importing dead_stores here
+        # would cycle.
+        from dace.transformation.passes.canonicalize.dead_stores import Reads
+
         changed = 0
         for sd in sdfg.all_sdfgs_recursive():
             reads = Reads(sd)

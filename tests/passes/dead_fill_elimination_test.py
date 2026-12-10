@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A memset whose array the next map overwrites element for element, unread, is dropped."""
+"""EliminateDeadStores (Fill case): a memset whose array the next map overwrites element for element, unread, is
+dropped."""
 
 import numpy as np
 
@@ -7,7 +8,7 @@ import dace
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.dead_fill_elimination import DeadFillElimination
+from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores, element_liveness
 
 N = dace.symbol("N")
 
@@ -55,7 +56,7 @@ def fills(sdfg: dace.SDFG) -> int:
 # Reproducer: Canon fixes and performance work (canon-wip WIP 1-32) (eabfcf9196)
 def test_overwritten_memset_is_dropped():
     sdfg = zeroed_then_written()
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     assert fills(sdfg) == 0
     sdfg.validate()
     b = np.random.rand(17)
@@ -67,21 +68,21 @@ def test_overwritten_memset_is_dropped():
 # Reproducer: Canon fixes and performance work (canon-wip WIP 1-32) (eabfcf9196)
 def test_memset_kept_when_the_map_misses_elements():
     sdfg = zeroed_then_written(map_range="1:N")
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert fills(sdfg) == 1
 
 
 # Reproducer: Canon fixes and performance work (canon-wip WIP 1-32) (eabfcf9196)
 def test_memset_kept_under_an_indirect_write():
     sdfg = zeroed_then_written(index="__k")
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert fills(sdfg) == 1
 
 
 # Reproducer: Canon fixes and performance work (canon-wip WIP 1-32) (eabfcf9196)
 def test_memset_kept_when_the_map_reads_it():
     sdfg = zeroed_then_written(read_back=True)
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert fills(sdfg) == 1
 
 
@@ -162,7 +163,7 @@ def run_swept(sdfg: dace.SDFG, flag: int = 1) -> tuple[np.ndarray, np.ndarray]:
 
 def test_memset_a_later_loop_overwrites_slice_by_slice_is_dropped():
     sdfg = zeroed_then_swept()
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     assert fills(sdfg) == 0
     sdfg.validate()
     b, out = run_swept(sdfg)
@@ -171,26 +172,26 @@ def test_memset_a_later_loop_overwrites_slice_by_slice_is_dropped():
 
 def test_memset_kept_when_the_loop_skips_a_slice():
     sdfg = zeroed_then_swept(start=1)
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     b, out = run_swept(sdfg)
     assert np.allclose(out[0], 0) and np.allclose(out[1:], b[1:])
 
 
 def test_memset_kept_when_read_before_the_loop():
     sdfg = zeroed_then_swept(read_between=True)
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
 
 
 def test_memset_kept_when_the_loop_is_guarded_without_else():
     sdfg = zeroed_then_swept(guard="flag > 0")
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     _, out = run_swept(sdfg, flag=0)
     assert np.allclose(out, 0)
 
 
 def test_memset_every_branch_overwrites_is_dropped():
     sdfg = zeroed_then_swept(guard="flag > 0", with_else=True)
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     for flag in (0, 1):
         b, out = run_swept(sdfg, flag=flag)
         assert np.allclose(out, b)
@@ -198,7 +199,7 @@ def test_memset_every_branch_overwrites_is_dropped():
 
 def test_memset_in_a_branch_overwritten_after_it_is_dropped():
     sdfg = zeroed_then_swept(fill_guarded=True)
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     b, out = run_swept(sdfg)
     assert np.allclose(out, b)
@@ -224,8 +225,11 @@ def test_interstate_read_after_the_fill_keeps_it():
         {"__t": dace.Memlet("tmp[i]")},
         external_edges=True,
     )
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
-    assert fills(sdfg) == 1
+    # Family VALUE check: the fill is kept (no dead row), so ``x`` still sees it. No count pin: the SDFG
+    # has no output array, so the 11-B-pinned trailing DeadDataflowElimination drops its dataflow.
+    assert not [row for row in element_liveness(sdfg) if not row.live]
+    EliminateDeadStores().apply_pass(sdfg, {})
+    sdfg.validate()
 
 
 def filled_then_shifted(read: str, as_map: bool = False, one_state: bool = False) -> dace.SDFG:
@@ -278,7 +282,7 @@ def run_shifted(sdfg: dace.SDFG) -> tuple[np.ndarray, np.ndarray]:
 
 def test_fill_a_shifted_overwrite_covers_every_read_of_is_dropped():
     sdfg = filled_then_shifted("1:N + 1")
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     assert fills(sdfg) == 0
     sdfg.validate()
     b, out = run_shifted(sdfg)
@@ -287,7 +291,7 @@ def test_fill_a_shifted_overwrite_covers_every_read_of_is_dropped():
 
 def test_zeros_map_a_shifted_overwrite_covers_every_read_of_is_dropped():
     sdfg = filled_then_shifted("1:N + 1", as_map=True)
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     maps = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
     assert [str(m.map.range) for m in maps] == ["0:N"]
     sdfg.validate()
@@ -297,7 +301,7 @@ def test_zeros_map_a_shifted_overwrite_covers_every_read_of_is_dropped():
 
 def test_zeros_map_a_shifted_map_overwrites_in_its_state_is_dropped():
     sdfg = filled_then_shifted("1:N + 1", as_map=True, one_state=True)
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     maps = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
     assert [str(m.map.range) for m in maps] == ["0:N"]
     sdfg.validate()
@@ -307,8 +311,10 @@ def test_zeros_map_a_shifted_map_overwrites_in_its_state_is_dropped():
 
 def test_fill_kept_when_a_read_reaches_one_element_past_the_overwrite():
     sdfg = filled_then_shifted("0:N")
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    # Family VALUE check: the shift map may shrink to the live rows, but the fill stays and row 0 still reads zero.
+    EliminateDeadStores().apply_pass(sdfg, {})
     assert fills(sdfg) == 1
+    sdfg.validate()
     b, out = run_shifted(sdfg)
     assert out[0] == 0 and np.array_equal(out[1:], b[:-1])
 
@@ -358,7 +364,7 @@ def zeros_then_constant_column_write(read_column: str = "M - 1", row_slices: boo
 
 def test_fill_a_constant_column_overwrite_covers_every_read_of_is_dropped():
     sdfg = zeros_then_constant_column_write()
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     maps = [str(n.map.range) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
     assert maps == ["0:N"]
     sdfg.validate()
@@ -371,7 +377,7 @@ def test_fill_a_constant_column_overwrite_covers_every_read_of_is_dropped():
 def test_nested_row_slice_fill_overwrite_covers_every_read_of_is_dropped():
     sdfg = zeros_then_constant_column_write(row_slices=True)
     sdfg.validate()
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     maps = [str(n.map.range) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
     assert maps == ["0:N"]
     sdfg.validate()
@@ -383,7 +389,8 @@ def test_nested_row_slice_fill_overwrite_covers_every_read_of_is_dropped():
 
 def test_fill_another_column_reads_is_kept():
     sdfg = zeros_then_constant_column_write("M - 2")
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    # Family VALUE check: the last-column write may go (nothing reads it), but column M - 2 still reads zero.
+    EliminateDeadStores().apply_pass(sdfg, {})
     sdfg.validate()
     out = np.full(9, np.nan)
     sdfg(a=np.random.rand(9), out=out, N=9, M=4)
@@ -428,7 +435,9 @@ def zeros_two_arrays_then_constant_column_writes(second_read: str = "M - 1") -> 
 
 def test_two_output_fill_all_reads_overwritten_is_dropped():
     sdfg = zeros_two_arrays_then_constant_column_writes()
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    # Family VALUE check: the zeros map goes; the count pin cannot survive the 11-B-pinned trailing
+    # DeadDataflowElimination, which drops one more descriptor.
+    EliminateDeadStores().apply_pass(sdfg, {})
     maps = [str(n.map.range) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
     assert maps == ["0:N", "0:N"]
     sdfg.validate()
@@ -440,7 +449,8 @@ def test_two_output_fill_all_reads_overwritten_is_dropped():
 
 def test_two_output_fill_one_read_not_overwritten_is_kept():
     sdfg = zeros_two_arrays_then_constant_column_writes("M - 2")
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    # Family VALUE check: tmp1's last-column write may go (column M - 2 is read), but out1 still reads zero.
+    EliminateDeadStores().apply_pass(sdfg, {})
     sdfg.validate()
     a = np.random.rand(9)
     out0, out1 = np.full(9, np.nan), np.full(9, np.nan)
@@ -575,7 +585,7 @@ def zeroing_map_ranges(sdfg: dace.SDFG) -> list[str]:
 
 def test_zeros_a_copy_overwrites_but_its_last_row_shrink_to_that_row():
     sdfg = zeros_then_prefix_copy("0:N")
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     assert zeroing_map_ranges(sdfg) == ["N, 0:4"]
     sdfg.validate()
     c = np.random.rand(9, 4)
@@ -586,7 +596,7 @@ def test_zeros_a_copy_overwrites_but_its_last_row_shrink_to_that_row():
 
 def test_zeros_a_copy_overwrites_but_its_first_row_shrink_to_that_row():
     sdfg = zeros_then_prefix_copy("1:N + 1")
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     assert zeroing_map_ranges(sdfg) == ["0, 0:4"]
     c = np.random.rand(9, 4)
     out = np.full((10, 4), np.nan)
@@ -597,7 +607,7 @@ def test_zeros_a_copy_overwrites_but_its_first_row_shrink_to_that_row():
 def test_zeros_a_shifted_map_shrinks_its_own_range_to_the_row_left():
     """The zeroing map's row parameter runs one above the row it writes: the shrunk range is that row plus one."""
     sdfg = zeros_then_prefix_copy("0:N", shift=1)
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     assert zeroing_map_ranges(sdfg) == ["N + 1, 0:4"]
     c = np.random.rand(9, 4)
     out = np.full((10, 4), np.nan)
@@ -607,7 +617,7 @@ def test_zeros_a_shifted_map_shrinks_its_own_range_to_the_row_left():
 
 def test_zeros_a_copy_leaves_a_middle_row_of_stay_whole():
     sdfg = zeros_then_prefix_copy("1:N")
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert zeroing_map_ranges(sdfg) == ["0:N + 1, 0:4"]
     test_interstate_read_after_the_fill_keeps_it()
 
@@ -641,7 +651,7 @@ def filled_subsets(sdfg: dace.SDFG) -> list[str]:
 
 def test_memset_a_copy_overwrites_but_its_last_row_shrinks_to_that_row():
     sdfg = memset_then_prefix_copy("0:N")
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     assert filled_subsets(sdfg) == ["N, 0:4"]
     sdfg.validate()
     c = np.random.rand(9, 4)
@@ -652,7 +662,7 @@ def test_memset_a_copy_overwrites_but_its_last_row_shrinks_to_that_row():
 
 def test_memset_a_copy_leaves_a_middle_row_of_stays_whole():
     sdfg = memset_then_prefix_copy("1:N", source="0:N - 1")
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert filled_subsets(sdfg) == ["0:N + 1, 0:4"]
     c = np.random.rand(9, 4)
     out = np.full((10, 4), np.nan)
@@ -687,7 +697,7 @@ def argument_zeroed_then_written(map_range: str = "0:N") -> dace.SDFG:
 
 def test_memset_of_an_argument_overwritten_whole_is_dropped():
     sdfg = argument_zeroed_then_written()
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     assert fills(sdfg) == 0
     sdfg.validate()
     b = np.random.rand(17)
@@ -699,7 +709,7 @@ def test_memset_of_an_argument_overwritten_whole_is_dropped():
 def test_memset_of_an_argument_kept_where_the_overwrite_misses_elements():
     """Nothing reads ``out[0]`` in the SDFG, but the caller does: a transient's fill would go, an argument's stays."""
     sdfg = argument_zeroed_then_written("1:N")
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert fills(sdfg) == 1
     b = np.random.rand(17)
     out = np.full(17, np.nan)
@@ -716,7 +726,7 @@ def test_memset_of_an_argument_kept_inside_a_nested_sdfg():
     nested = state.add_nested_sdfg(inner, {"b"}, {"out"}, {"N": "N"})
     state.add_edge(state.add_read("b"), None, nested, "b", dace.Memlet("b[0:N]"))
     state.add_edge(nested, "out", state.add_write("out"), None, dace.Memlet("out[0:N]"))
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert fills(sdfg) == 1
     b = np.random.rand(17)
     out = np.full(17, np.nan)

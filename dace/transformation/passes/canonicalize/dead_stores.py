@@ -1,26 +1,31 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """No write to a transient survives that no read observes: no whole-array fill overwritten before a read, no element
-or row nobody reads, no loop store only the last iteration's value of which is read, no state that does nothing.
+or row nobody reads, no loop store only the last iteration's value of which is read, no state that does nothing. A
+fill of a program argument goes or shrinks by the same fill rules in the outermost SDFG only, where the caller sees
+every element it leaves.
 
-This module holds the dead-store family: :func:`element_liveness` computes, for every write
-to a transient, the part of its subset some later read can observe. The switch tickets (11-S1 .. 11-S4) turn its
-then run DeadDataflowElimination once for the dataflow only the dead writes fed. The members still rewrite until the
-switch tickets (11-S1 .. 11-S4) remove their call sites; until then the new pass runs only where its tests call it.
+This module holds the dead-store family: :func:`element_liveness` computes, for every write to a transient (or an
+argument fill), the part of its subset some later read can observe. The switch tickets (11-S1, 11-S3, 11-S4) turn
+its then run DeadDataflowElimination once for the dataflow only the dead writes fed. The overwritten-write, row and
+carried-store members still rewrite until their switch tickets remove their call sites; until then the new pass runs
+only where its tests call it.
 
-Each entry reuses the member's own matching code (imported, not copied, so the analysis and the members cannot
-diverge before the switch): DeadOverwrittenWrites (``overwriter``, ``overwritten_in_scope``), DeadFillElimination
-(``dead_fill``, ``dead_part_of_fill_map``, ``dead_loop_fills``), DeadRowElimination (``live_rows`` and its row
-predicates) and DeadCarriedStoreElimination (``find_killed_store`` and the last-only scan store search).
+Each entry reuses the member's own matching code: the fill matchers (``dead_fill``, ``dead_part_of_fill_map``,
+``dead_loop_fills``) moved in with 11-S2. DeadOverwrittenWrites (``overwriter``, ``overwritten_in_scope``),
+DeadRowElimination (``live_rows`` and its row predicates) and DeadCarriedStoreElimination (``find_killed_store``
+and the last-only scan store search) are still imported, not copied, so the analysis and the members cannot diverge
+before the switch.
 
-Rules the ticket fixes: only transients are reported (DeadOverwrittenWrites and DeadFillElimination also handle
-program arguments, whose later writes the caller sees; those stay with the members until a switch ticket moves
-them); WCR writes are reported live (a WCR write reads its destination, so it is never dead -- DeadRowElimination
-would drop a WCR write provably outside the live rows, this analysis keeps it, sound); empty memlets are ordering
-edges and get no entry; a difference the analysis cannot represent (a dynamic or non-range subset, an undecidable
-bound) is reported live.
+Rules the ticket fixes: only transients and outermost-SDFG argument fills are reported (DeadOverwrittenWrites also
+handles other program-argument writes, whose later writes the caller sees; those stay with the member until 11-S1
+moves them); WCR writes are reported live (a WCR write reads its destination, so it is never dead --
+DeadRowElimination would drop a WCR write provably outside the live rows, this analysis keeps it, sound); empty
+memlets are ordering edges and get no entry; a difference the analysis cannot represent (a dynamic or non-range
+subset, an undecidable bound) is reported live.
 """
 
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from typing import Any
 
 import sympy
@@ -30,11 +35,24 @@ from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_expr
-from dace.sdfg.state import LoopRegion, SDFGState
+from dace.sdfg.sdfg import interstate_bound_names
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    BreakBlock,
+    ConditionalBlock,
+    ContinueBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    ReturnBlock,
+    SDFGState,
+)
 from dace.sdfg.utils import data_in_edges
+from dace.subsets import Range
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_peeling import LoopPeeling
-from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.interstate.loop_to_map import carried_local_transients, control_flow_reads_outside
+from dace.transformation.passes.analysis import analysis, loop_analysis
 from dace.transformation.passes.canonicalize.dead_carried_store import (
     DeadCarriedStoreElimination,
     assigned_symbols,
@@ -50,15 +68,6 @@ from dace.transformation.passes.canonicalize.dead_carried_store import (
 )
 from dace.transformation.passes.canonicalize.dead_writes import drop_writer, overwriter, overwritten_in_scope
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
-from dace.transformation.passes.dead_fill_elimination import (
-    Reads,
-    dead_fill,
-    dead_loop_fills,
-    dead_part_of_fill_map,
-    drop_fill,
-    fill_map_entry,
-    narrow_fill_map,
-)
 from dace.transformation.passes.dead_row_elimination import (
     Rows,
     at_least,
@@ -72,10 +81,24 @@ from dace.transformation.passes.dead_row_elimination import (
     single_row_store_state,
 )
 
+__all__ = [
+    "EliminateDeadStores",
+    "Fixed",
+    "Liveness",
+    "Reads",
+    "dead_fill",
+    "dead_loop_fills",
+    "dead_part_of_fill_map",
+    "drop_fill",
+    "element_liveness",
+    "fill_map_entry",
+    "narrow_fill_map",
+]
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, slots=True)
 class Liveness:
-    """The part of one write to a transient that some later read can observe.
+    """The part of one write to a transient (or an argument fill) that some later read can observe.
 
     ``live`` holds the observed part as boxes: ``[]`` means no read observes the write (delete it),
     ``[whole]`` means the write stays as it is, anything in between means the rewrite shrinks the write to it.
@@ -88,10 +111,691 @@ class Liveness:
     guard: str | None
 
 
+#: Axes a write must fix to one index instead of covering: ``{axis: index}`` for the loop around it.
+Fixed = dict[int, symbolic.SymbolicType]
+
+
+@dataclass(slots=True)
+class Reads:
+    """Every subset of each array of ``sdfg`` that something reads, gathered in one walk on first use: out edges of its
+    access nodes, WCR writes and writes out of a nested SDFG (which may read first). ``None`` marks an array read where
+    no range says what: in control flow, through a written View, or at an index naming a ``bound`` symbol (one an
+    interstate edge, a loop or a scope rebinds)."""
+
+    sdfg: SDFG
+    boxes: dict[str, list[Range] | None] | None = None
+    bound: set[str] = field(default_factory=set)
+
+    def gather(self) -> dict[str, list[Range] | None]:
+        self.bound = interstate_bound_names(self.sdfg)
+        states = list(self.sdfg.states())
+        for state in states:
+            for entry in (n for n in state.nodes() if isinstance(n, nodes.MapEntry)):
+                self.bound.update(entry.map.params)
+                self.bound.update(c for c in entry.in_connectors if not c.startswith("IN_"))
+        boxes: dict[str, list[Range] | None] = {}
+        for region in self.sdfg.all_control_flow_regions():
+            boxes.update(dict.fromkeys(control_reads(region)))
+        for state in states:
+            for node in state.data_nodes():
+                for edge in state.all_edges(node):
+                    if boxes.get(node.data, []) is None or edge.data.is_empty():
+                        continue
+                    if edge.src is node:
+                        subset = edge.data.get_src_subset(edge, state)
+                    elif isinstance(edge.src, nodes.AccessNode) and isinstance(edge.src.desc(self.sdfg), data.View):
+                        subset = None
+                    elif edge.data.wcr is not None or isinstance(edge.src, nodes.NestedSDFG):
+                        subset = edge.data.get_dst_subset(edge, state)
+                    else:
+                        continue
+                    if isinstance(subset, Range) and not subset.free_symbols & self.bound:
+                        boxes.setdefault(node.data, []).append(subset)
+                    else:
+                        boxes[node.data] = None
+        return boxes
+
+    def covered_by(self, name: str, box: Range) -> bool:
+        """Whether ``box``, over symbols nothing rebinds, holds every subset of ``name`` that is read."""
+        if self.boxes is None:
+            self.boxes = self.gather()
+        reads = self.boxes.get(name, [])
+        if reads is None or box.free_symbols & self.bound:
+            return False
+        facts = self.sdfg.facts(self.bound)
+        return all(box.covers(read, facts) for read in reads)
+
+
+def covers_every_element(
+    state: SDFGState,
+    written: nodes.AccessNode,
+    desc: data.Array,
+    fixed: Fixed | None = None,
+    reads: Reads | None = None,
+    reading_other_rows: bool = False,
+) -> bool:
+    """Whether ``written``'s only writer is a map storing each element of ``desc`` exactly once, unread.
+
+    With ``fixed``, each axis it names holds that one index instead, and the rest is covered once. Without, given
+    ``reads``, every element read suffices. ``reading_other_rows`` lets the map read ``desc`` where the caller has
+    shown it reads other rows than the ``fixed`` one (:func:`recurrence_leaves`).
+    """
+    fixed = fixed or {}
+    reads = None if fixed else reads
+    in_edges = state.in_edges(written)
+    if len(in_edges) == 1 and isinstance(in_edges[0].src, nodes.AccessNode):
+        return copy_covers(state, in_edges[0], desc, fixed, reads)
+    if len(in_edges) != 1 or not isinstance(in_edges[0].src, nodes.MapExit):
+        return False
+    outer = in_edges[0]
+    if outer.data.dynamic or outer.data.wcr is not None or outer.src_conn is None:
+        return False
+    exit_node = outer.src
+    entry = state.entry_node(exit_node)
+    inner = list(state.in_edges_by_connector(exit_node, "IN_" + outer.src_conn[len("OUT_") :]))
+    if len(inner) != 1 or inner[0].data.dynamic or analysis.resolved_at_leaf(inner[0]) or inner[0].data.subset is None:
+        return False
+    ranges = dict(zip(entry.map.params, entry.map.range.ranges))
+    seen = set()
+    independent_axes = 0
+    box = []
+    for axis, (begin, end, step) in enumerate(inner[0].data.subset.ranges):
+        if axis in fixed:
+            if begin != end or symbolic.simplify(begin - fixed[axis]) != 0:
+                return False
+            continue
+        # ``p + c``: one parameter with unit coefficient, the offset free of every parameter.
+        params = [s for s in symbolic.pystr_to_symbolic(begin).free_symbols if str(s) in ranges]
+        end_params = [s for s in symbolic.pystr_to_symbolic(end).free_symbols if str(s) in ranges]
+        if not params and not end_params and (begin == end or step == 1):
+            box.append((begin, end, 1))
+            independent_axes += 1
+            continue
+        if begin != end or len(params) != 1 or str(params[0]) in seen:
+            return False
+        offset = symbolic.simplify(begin - params[0])
+        if any(str(s) in ranges for s in offset.free_symbols):
+            return False
+        seen.add(str(params[0]))
+        low, high, stride = ranges[str(params[0])]
+        if stride != 1:
+            return False
+        box.append((low + offset, high + offset, 1))
+    # One parameter or independent point/range per axis and no other: a parameter left over repeats the stores, so it is
+    # still a map whose iterations outnumber the elements -- kept, not reasoned about.
+    if len(seen) + independent_axes != len(desc.shape) - len(fixed) or len(entry.map.params) != len(seen):
+        return False
+    if not reading_other_rows and any(e.data.data == written.data for e in state.in_edges(entry)):
+        return False
+    extents = [extent for axis, extent in enumerate(desc.shape) if axis not in fixed]
+    if all(symbolic.simplify(b) == 0 and symbolic.simplify(e + 1 - n) == 0 for (b, e, step), n in zip(box, extents)):
+        return True
+    return reads is not None and reads.covered_by(written.data, Range(box))
+
+
+def copy_covers(state: SDFGState, edge, desc: data.Array, fixed: Fixed, reads: Reads | None = None) -> bool:
+    """Whether the copy ``edge`` writes every element of ``desc`` (``fixed`` axes at that one index) or read."""
+    if edge.data.dynamic or edge.data.wcr is not None or edge.src.data == edge.dst.data:
+        return False
+    subset = edge.data.get_dst_subset(edge, state)
+    if subset is None or len(subset.ranges) != len(desc.shape):
+        return False
+    if reads is not None and isinstance(subset, Range) and reads.covered_by(edge.dst.data, subset):
+        return True
+    for axis, ((begin, end, step), extent) in enumerate(zip(subset.ranges, desc.shape)):
+        if axis in fixed:
+            if begin != end or symbolic.simplify(begin - fixed[axis]) != 0:
+                return False
+        elif symbolic.simplify(begin) != 0 or step != 1 or symbolic.simplify(end + 1 - extent) != 0:
+            return False
+    return True
+
+
+def overwritten_in_state(
+    state: SDFGState, name: str, desc: data.Array, fixed: Fixed | None = None, reads: Reads | None = None
+) -> bool:
+    """Whether a map in ``state`` overwrites ``name`` (``fixed`` axes at one index) before the state reads it."""
+    accesses = [n for n in state.data_nodes() if n.data == name]
+    for written in accesses:
+        if not covers_every_element(state, written, desc, fixed, reads):
+            continue
+        downstream = set(state.bfs_nodes(written))
+        if all(n is written or n in downstream for n in accesses):
+            return True
+    return False
+
+
+def dead_fill(
+    state: SDFGState, fill: FillLibraryNode, reads: Reads | None = None
+) -> tuple[nodes.AccessNode, tuple] | None:
+    """The access node ``fill`` writes and what of it is dead: :func:`copy_leaves` of the copy that overwrites all of
+    it but a prefix or suffix of one axis, ``(-1, ())`` when all of it is; ``None`` when none of it is."""
+    if any(not e.data.is_empty() for e in state.in_edges(fill)):
+        return None
+    out_edges = state.out_edges(fill)
+    if len(out_edges) != 1 or not isinstance(out_edges[0].dst, nodes.AccessNode):
+        return None
+    zeroed = out_edges[0].dst
+    sdfg = state.sdfg
+    desc = sdfg.arrays[zeroed.data]
+    if not isinstance(desc, data.Array) or isinstance(desc, data.View):
+        return None
+    if not desc.transient:
+        # The caller sees every element of an argument: only a whole overwrite kills its fill, and only in the SDFG
+        # the caller calls, where nothing outside it reads the argument in between.
+        if sdfg.parent is not None:
+            return None
+        reads = None
+    subset = out_edges[0].data.subset
+    if subset is None or symbolic.simplify(subset.num_elements() - desc.total_size) != 0:
+        return None
+    if any(not e.data.is_empty() for e in state.out_edges(zeroed)) or len(state.in_edges(zeroed)) != 1:
+        return None
+    others = [n for n in state.data_nodes() if n.data == zeroed.data and n is not zeroed]
+    reachable = set(state.bfs_nodes(zeroed))
+    for written in others:
+        if written not in reachable:
+            continue
+        whole = covers_every_element(state, written, desc, reads=reads)
+        left = (-1, ()) if whole else copy_leaves(state, written, desc)
+        if left is None:
+            continue
+        downstream = set(state.bfs_nodes(written))
+        if all(n is written or n in downstream for n in others):
+            return zeroed, left
+    if not others and overwritten_after(state, zeroed.data, desc, reads):
+        return zeroed, (-1, ())
+    return None
+
+
+def copy_leaves(state: SDFGState, written: nodes.AccessNode, desc: data.Array) -> tuple[int, tuple] | None:
+    """What a copy into ``written`` leaves of ``desc``: ``(axis, (begin, end, 1))`` when it writes the whole array but a
+    prefix or suffix of one axis, ``(-1, ())`` when it writes all of it; ``None`` for anything else."""
+    in_edges = state.in_edges(written)
+    if len(in_edges) != 1 or not isinstance(in_edges[0].src, nodes.AccessNode):
+        return None
+    edge = in_edges[0]
+    if edge.data.dynamic or edge.data.wcr is not None or edge.src.data == edge.dst.data:
+        return False
+    subset = edge.data.get_dst_subset(edge, state)
+    if subset is None or len(subset.ranges) != len(desc.shape):
+        return None
+    left: tuple[int, tuple] = (-1, ())
+    for axis, ((begin, end, step), extent) in enumerate(zip(subset.ranges, desc.shape)):
+        low, high = symbolic.simplify(begin) == 0, symbolic.simplify(end + 1 - extent) == 0
+        if low and high and step == 1:
+            continue
+        if left[0] != -1 or step != 1 or low == high:
+            return None
+        left = (axis, (end + 1, extent - 1, 1)) if low else (axis, (0, begin - 1, 1))
+    return left
+
+
+def dead_part_of_fill_map(
+    state: SDFGState, entry: nodes.MapEntry, reads: Reads | None = None
+) -> tuple[nodes.AccessNode, tuple] | None:
+    """The array a top-level map writes element for element, and what of it a copy in the same state overwrites before
+    anything reads it: the :func:`copy_leaves` of that copy, or all of it when a map there or the control flow after
+    overwrites it (:func:`covers_every_element`); ``None`` when nothing of the map's work is dead. A fused map is
+    removed only when all of its outputs are dead in full."""
+    exit_node = state.exit_node(entry)
+    out_edges = state.out_edges(exit_node)
+    if not out_edges or any(not isinstance(edge.dst, nodes.AccessNode) for edge in out_edges):
+        return None
+    result = None
+    for out_edge in out_edges:
+        zeroed = out_edge.dst
+        desc = state.sdfg.arrays[zeroed.data]
+        if not desc.transient or not isinstance(desc, data.Array) or isinstance(desc, data.View):
+            return None
+        if any(not e.data.is_empty() for e in state.out_edges(zeroed)) or len(state.in_edges(zeroed)) != 1:
+            return None
+        if not covers_every_element(state, zeroed, desc):
+            return None
+        scope = state.scope_subgraph(entry).nodes()
+        if any(isinstance(n, nodes.CodeNode) and n.has_side_effects(state.sdfg) for n in scope):
+            return None
+        others = [n for n in state.data_nodes() if n.data == zeroed.data and n is not zeroed]
+        reachable = set(state.bfs_nodes(zeroed))
+        dead = None
+        for written in others:
+            if written not in reachable:
+                continue
+            left = copy_leaves(state, written, desc)
+            if left is None and covers_every_element(state, written, desc, reads=reads):
+                left = (-1, ())
+            if left is None:
+                continue
+            downstream = set(state.bfs_nodes(written))
+            if all(n is written or n in downstream for n in others):
+                dead = (zeroed, left)
+                break
+        if dead is None and not others and overwritten_after(state, zeroed.data, desc, reads):
+            dead = (zeroed, (-1, ()))
+        if dead is None and not others:
+            left = recurrence_leaves(state, zeroed.data, desc)
+            dead = None if left is None else (zeroed, left)
+        if dead is None or (len(out_edges) > 1 and dead[1][0] != -1):
+            return None
+        result = dead
+    return result
+
+
+def narrow_fill_map(state: SDFGState, entry: nodes.MapEntry, zeroed: nodes.AccessNode, left: tuple) -> None:
+    """Restrict the map writing ``zeroed`` to the ``left`` part of one axis, or drop the map when nothing is left."""
+    axis, kept = left
+    if axis == -1:
+        scope = state.scope_subgraph(entry).nodes()
+        sources = {e.src for e in state.in_edges(entry)}
+        outputs = [
+            edge.dst for edge in state.out_edges(state.exit_node(entry)) if isinstance(edge.dst, nodes.AccessNode)
+        ]
+        state.keep_order_through([*scope, *outputs])
+        state.remove_nodes_from([*scope, *outputs])
+        state.remove_nodes_from([n for n in sources if isinstance(n, nodes.AccessNode) and state.degree(n) == 0])
+        return
+    exit_node = state.exit_node(entry)
+    inner = next(iter(state.in_edges(exit_node)))
+    # The write is ``p + c`` (:func:`covers_every_element`): ``kept`` is in array coordinates, ``p`` runs ``c`` lower.
+    index = symbolic.pystr_to_symbolic(inner.data.subset.ranges[axis][0])
+    param = next(s for s in index.free_symbols if str(s) in entry.map.params)
+    offset = symbolic.simplify(index - param)
+    entry.map.range[entry.map.params.index(str(param))] = (kept[0] - offset, kept[1] - offset, 1)
+    outer = state.out_edges(exit_node)[0]
+    outer.data.subset[axis] = kept
+    outer.data.volume = outer.data.subset.num_elements()
+
+
+def drop_fill(state: SDFGState, fill: FillLibraryNode, zeroed: nodes.AccessNode) -> None:
+    """Remove ``fill`` and the access node it writes, keeping any order that ran through them."""
+    state.keep_order_through([fill, zeroed])
+    state.remove_node(fill)
+    state.remove_node(zeroed)
+
+
+def fill_map_entry(state: SDFGState, zeroed: nodes.AccessNode) -> nodes.MapEntry | None:
+    """The entry of the top-level map that alone writes ``zeroed`` and reads nothing (``np.zeros`` lowered as a map),
+    or ``None``."""
+    producers = state.in_edges(zeroed)
+    if len(producers) != 1 or not isinstance(producers[0].src, nodes.MapExit):
+        return None
+    exit_node = producers[0].src
+    entry = state.entry_node(exit_node)
+    if state.entry_node(entry) is not None or len(state.out_edges(exit_node)) != 1:
+        return None
+    if any(not edge.data.is_empty() for edge in state.in_edges(entry)):
+        return None
+    if any(
+        isinstance(n, nodes.CodeNode) and n.has_side_effects(state.sdfg) for n in state.scope_subgraph(entry).nodes()
+    ):
+        return None
+    return entry
+
+
+def blocks_within(block: ControlFlowBlock) -> Iterator[ControlFlowBlock]:
+    """``block`` and every block nested in it, through regions, loops and branches."""
+    yield block
+    if isinstance(block, ConditionalBlock):
+        for cond, branch in block.branches:
+            yield from blocks_within(branch)
+    elif isinstance(block, AbstractControlFlowRegion):
+        for inner in block.nodes():
+            yield from blocks_within(inner)
+
+
+def control_reads(block: ControlFlowBlock) -> set[str]:
+    """The names the control flow of ``block`` itself reads: edge conditions, assignments, branch and loop code."""
+    names: set[str] = set()
+    if isinstance(block, ConditionalBlock):
+        for condition, branch in block.branches:
+            if condition is not None:
+                names |= condition.get_free_symbols()
+    if isinstance(block, LoopRegion):
+        for code in (block.loop_condition, block.init_statement, block.update_statement):
+            if code is not None:
+                names |= code.get_free_symbols()
+    if isinstance(block, AbstractControlFlowRegion) and not isinstance(block, ConditionalBlock):
+        for edge in block.edges():
+            names |= edge.data.read_symbols()
+    return names
+
+
+def touches(block: ControlFlowBlock, name: str, reads_only: bool = False) -> bool:
+    """Whether anything in ``block`` reads ``name`` -- or, unless ``reads_only``, accesses it at all."""
+    for inner in blocks_within(block):
+        if name in control_reads(inner):
+            return True
+        if not isinstance(inner, SDFGState):
+            continue
+        for node in inner.data_nodes():
+            if node.data != name:
+                continue
+            if not reads_only:
+                return True
+            if any(not e.data.is_empty() for e in inner.out_edges(node)):
+                return True
+            if any(e.data.wcr is not None for e in inner.in_edges(node)):
+                return True
+    return False
+
+
+def unconditional_successor(graph: ControlFlowRegion, block: ControlFlowBlock, name: str) -> ControlFlowBlock | None:
+    """The one block ``block`` always passes to in ``graph``, if its only out edge does not read ``name``."""
+    out_edges = graph.out_edges(block)
+    if len(out_edges) != 1 or not out_edges[0].data.is_unconditional() or name in out_edges[0].data.read_symbols():
+        return None
+    return out_edges[0].dst
+
+
+def overwritten_by(
+    block: ControlFlowBlock, name: str, desc: data.Array, fixed: Fixed | None = None, reads: Reads | None = None
+) -> bool:
+    """Whether executing ``block`` overwrites ``name`` whole (``fixed`` axes at one index) before it reads it."""
+    if isinstance(block, SDFGState):
+        return overwritten_in_state(block, name, desc, fixed, reads)
+    if isinstance(block, ConditionalBlock):
+        if name in control_reads(block) or not any(condition is None for condition, branch in block.branches):
+            return False
+        return all(
+            overwritten_from(branch, branch.start_block, name, desc, fixed, reads) is True
+            for cond, branch in block.branches
+        )
+    if isinstance(block, LoopRegion):
+        return not fixed and overwritten_by_loop(block, name, desc)
+    if isinstance(block, ControlFlowRegion) and block.nodes():
+        return overwritten_from(block, block.start_block, name, desc, fixed, reads) is True
+    return False
+
+
+def overwritten_by_loop(loop: LoopRegion, name: str, desc: data.Array) -> bool:
+    """Whether ``loop`` sweeps one axis of ``name`` from 0 to its extent, each iteration overwriting that slice unread."""
+    variable = loop.loop_variable
+    if not variable or loop_analysis.loop_jumps(loop) or touches(loop, name, reads_only=True):
+        return False
+    if any(isinstance(b, ReturnBlock) for b in blocks_within(loop)):
+        return False
+    start, end = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
+    if start is None or end is None or loop_analysis.get_loop_stride(loop) != 1 or symbolic.simplify(start) != 0:
+        return False
+    axes = [axis for axis, extent in enumerate(desc.shape) if symbolic.simplify(end + 1 - extent) == 0]
+    if not axes or not loop.nodes():
+        return False
+    # The body's chain from its start: a block on it runs every iteration, since nothing jumps out.
+    block = loop.start_block
+    index = symbolic.pystr_to_symbolic(variable)
+    while block is not None:
+        if any(overwritten_by(block, name, desc, {axis: index}) for axis in axes):
+            return True
+        block = unconditional_successor(loop, block, name)
+    return False
+
+
+def recurrence_leaves(state: SDFGState, name: str, desc: data.Array) -> tuple[int, tuple] | None:
+    """What of ``name`` a recurrence loop right after ``state`` does not overwrite before reading it.
+
+    ``t = np.zeros((N, N)); for v in range(1, N): t[v, :] = t[v - 1, :] + a[v, :]``: iteration ``v`` writes row
+    ``v + c`` whole and reads ``name`` only at rows ``v + d`` with ``d < c``, so each row from ``b + c`` on is written
+    one iteration or more before anything reads it, and only rows ``0 .. b + c - 1`` show the fill. The loop is the
+    first block after ``state`` touching ``name``, runs ``b .. e`` at unit stride with ``e + c`` the axis' last index,
+    has no jump, and its control flow does not read ``name``. Returns :func:`copy_leaves`' form, or ``None``.
+    """
+    graph = state.parent_graph
+    loop = unconditional_successor(graph, state, name)
+    while loop is not None and not touches(loop, name):
+        loop = unconditional_successor(graph, loop, name)
+    if not isinstance(loop, LoopRegion) or not loop.loop_variable or loop_analysis.loop_jumps(loop):
+        return None
+    if any(isinstance(b, ReturnBlock) or name in control_reads(b) for b in blocks_within(loop)):
+        return None
+    start, end = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
+    if start is None or end is None or loop_analysis.get_loop_stride(loop) != 1:
+        return None
+    index = symbolic.pystr_to_symbolic(loop.loop_variable)
+    states = [b for b in blocks_within(loop) if isinstance(b, SDFGState)]
+    reads: list[Range] = []
+    for inner in states:
+        for node in inner.data_nodes():
+            if node.data != name:
+                continue
+            if any(e.data.wcr is not None for e in inner.in_edges(node)):
+                return None
+            for edge in inner.out_edges(node):
+                if edge.data.is_empty():
+                    continue
+                subset = edge.data.get_src_subset(edge, inner)
+                if not isinstance(subset, Range) or edge.data.dynamic:
+                    return None
+                reads.append(subset)
+    # The body's chain from its start runs every iteration: one of its blocks must write row ``v + c`` whole
+    block = loop.start_block
+    while block is not None:
+        if isinstance(block, SDFGState):
+            for written in [n for n in block.data_nodes() if n.data == name and block.in_degree(n) > 0]:
+                for axis in range(len(desc.shape)):
+                    subset = block.in_edges(written)[0].data.get_dst_subset(block.in_edges(written)[0], block)
+                    if subset is None or len(subset.ranges) != len(desc.shape):
+                        continue
+                    offset = symbolic.simplify(subset.ranges[axis][0] - index)
+                    if not offset.is_Integer or not covers_every_element(
+                        block, written, desc, {axis: index + offset}, reading_other_rows=True
+                    ):
+                        continue
+                    if symbolic.simplify(end + offset + 1 - desc.shape[axis]) != 0:
+                        continue
+                    if all(read_before(subset_read, axis, index, offset) for subset_read in reads):
+                        kept_end = symbolic.simplify(start + offset - 1)
+                        return (-1, ()) if kept_end == -1 else (axis, (0, kept_end, 1))
+        block = unconditional_successor(loop, block, name)
+    return None
+
+
+def read_before(subset: Range, axis: int, index: Any, offset: Any) -> bool:
+    """Whether ``subset`` reads ``axis`` at one row ``index + d`` with ``d`` a number below ``offset``."""
+    begin, end = subset.ranges[axis][0], subset.ranges[axis][1]
+    if begin != end:
+        return False
+    distance = symbolic.simplify(begin - index)
+    return bool(distance.is_Integer and distance < offset)
+
+
+def overwritten_from(
+    graph: ControlFlowRegion,
+    block: ControlFlowBlock | None,
+    name: str,
+    desc: data.Array,
+    fixed: Fixed,
+    reads: Reads | None = None,
+) -> bool | None:
+    """Follow ``graph``'s unconditional chain from ``block`` to the first block touching ``name``.
+
+    :returns: whether that block overwrites ``name`` before reading it; ``None`` if the chain ends or
+              branches before any block touches it.
+    """
+    while block is not None:
+        if touches(block, name):
+            return overwritten_by(block, name, desc, fixed, reads)
+        block = unconditional_successor(graph, block, name)
+    return None
+
+
+def overwritten_after(state: SDFGState, name: str, desc: data.Array, reads: Reads | None = None) -> bool:
+    """Whether the control flow after ``state`` overwrites ``name`` whole before anything reads it."""
+    block: ControlFlowBlock = state
+    while True:
+        graph = block.parent_graph
+        following = unconditional_successor(graph, block, name)
+        while following is not None:
+            if touches(following, name):
+                return overwritten_by(following, name, desc, {}, reads)
+            block, following = following, unconditional_successor(graph, following, name)
+        # The chain ran out untouched: at the end of a plain region or a branch, control passes on after it.
+        if (
+            graph.out_degree(block) != 0
+            or isinstance(graph, (LoopRegion, SDFG))
+            or isinstance(block, (BreakBlock, ContinueBlock, ReturnBlock))
+        ):
+            return False
+        block = graph.parent_graph if isinstance(graph.parent_graph, ConditionalBlock) else graph
+
+
+def same(a: Any, b: Any) -> bool:
+    """Whether two index expressions are provably one value (no sign assumptions: an index may be 0)."""
+    return symbolic.equal(a, b, is_length=False) is True
+
+
+def enclosing_loops(state: SDFGState, loop: LoopRegion) -> list[LoopRegion] | None:
+    """The loops between ``state`` and ``loop`` (innermost first), or ``None`` when a conditional is in between."""
+    loops = []
+    region = state.parent_graph
+    while region is not loop:
+        if isinstance(region, ConditionalBlock) or region is None or isinstance(region, SDFG):
+            return None
+        if isinstance(region, LoopRegion):
+            loops.append(region)
+        region = region.parent_graph
+    return loops
+
+
+def swept_interval(begin, end, loops: list[LoopRegion]) -> tuple[Any, Any] | None:
+    """The interval ``[begin, end]`` of one axis covers over the unit-stride ``loops``: a ``c + v`` index sweeps
+    ``[c + start, c + last]``, a ``c - v`` one ``[c - last, c - start]``; an axis naming no loop variable is itself.
+    Anything else is ``None``."""
+    names = {loop.loop_variable: loop for loop in loops}
+    used = {str(s) for s in symbolic.pystr_to_symbolic(begin).free_symbols} & names.keys()
+    if not used:
+        return begin, end
+    if len(used) != 1 or not same(begin, end):
+        return None
+    loop = names[used.pop()]
+    start, last = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
+    if start is None or last is None or not same(loop_analysis.get_loop_stride(loop), 1):
+        return None
+    index = symbolic.pystr_to_symbolic(begin)
+    var = next(s for s in index.free_symbols if str(s) == loop.loop_variable)
+    for sign in (1, -1):
+        offset = index - sign * var
+        if loop.loop_variable not in {str(s) for s in offset.free_symbols}:
+            return (start + offset, last + offset) if sign == 1 else (offset - last, offset - start)
+    return None
+
+
+def tiles_every_iteration(loop: LoopRegion, name: str, desc: data.Data) -> bool:
+    """Whether the unconditional writes of ``name`` in one iteration of ``loop`` cover all of it: every axis whole but
+    one, along which some of the swept intervals chain from 0 to its extent."""
+    intervals: dict[int, list[tuple[Any, Any]]] = {}
+    for state in [block for block in loop.all_control_flow_blocks() if isinstance(block, SDFGState)]:
+        accesses = [n for n in state.data_nodes() if n.data == name]
+        if not accesses:
+            continue
+        loops = enclosing_loops(state, loop)
+        scopes = state.scope_dict()
+        for node in accesses:
+            for edge in state.in_edges(node):
+                if edge.data.is_empty():
+                    continue
+                if loops is None or scopes[node] is not None or edge.data.wcr is not None:
+                    return False
+                # A dynamic or nested write may store nothing.
+                if any(e.data.dynamic or isinstance(e.src, nodes.NestedSDFG) for e in state.memlet_tree(edge).leaves()):
+                    return False
+                subset = edge.data.get_dst_subset(edge, state)
+                if not isinstance(subset, Range) or len(subset.ranges) != len(desc.shape):
+                    return False
+                partial = [
+                    axis
+                    for axis, ((b, e, step), extent) in enumerate(zip(subset.ranges, desc.shape))
+                    if not (same(b, 0) and same(e, extent - 1) and same(step, 1))
+                ]
+                if len(partial) > 1:
+                    return False
+                # A nested loop may not run: only the tiles, which shrink with its trips, cover anyway.
+                if not partial and not loops:
+                    return True
+                if not partial:
+                    return False
+                (axis,) = partial
+                begin, end, step = subset.ranges[axis]
+                swept = swept_interval(begin, end, loops) if same(step, 1) else None
+                if swept is None:
+                    return False
+                intervals.setdefault(axis, []).append(swept)
+    if len(intervals) != 1:
+        return False
+    ((axis, spans),) = intervals.items()
+    # Chain from 0: a span starting where the covered prefix ends extends it; rewrites of covered elements are spare.
+    reach, pending = 0, list(spans)
+    while not same(reach, desc.shape[axis]):
+        following = next((span for span in pending if same(span[0], reach)), None)
+        if following is None:
+            return False
+        pending.remove(following)
+        reach = following[1] + 1
+    return True
+
+
+def dead_loop_fills(
+    sdfg: SDFG, loop: LoopRegion, candidates: set[str]
+) -> list[tuple[SDFGState, nodes.AccessNode, FillLibraryNode | nodes.MapExit]]:
+    """The fills and fill maps outside ``loop`` of the ``candidates`` (filled transients ``loop`` accesses) whose values no
+    iteration and nothing after the loop observes."""
+    inside = set(loop.all_control_flow_blocks())
+    outside: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = {}
+    for state in sdfg.states():
+        if state in inside:
+            continue
+        for node in state.data_nodes():
+            if node.data in candidates:
+                outside.setdefault(node.data, []).append((state, node))
+    # Every access outside the loop must be a lone constant fill: checked first, before the loop-wide analyses.
+    filled: dict[str, list[tuple[SDFGState, nodes.AccessNode, FillLibraryNode | nodes.MapExit]]] = {}
+    for name in sorted(outside):
+        if isinstance(sdfg.arrays[name], data.View):
+            continue
+        fills = []
+        for state, node in outside[name]:
+            producers = state.in_edges(node)
+            if state.out_degree(node) != 0 or len(producers) != 1:
+                break
+            producer = producers[0].src
+            if isinstance(producer, FillLibraryNode):
+                if state.in_degree(producer) != 0 or state.out_degree(producer) != 1:
+                    break
+            elif fill_map_entry(state, node) is None:
+                break
+            fills.append((state, node, producer))
+        else:
+            if fills:
+                filled[name] = fills
+    if not filled:
+        return []
+    written = loop.read_and_write_sets()[1]
+    flow_reads = control_flow_reads_outside(sdfg, loop)
+    found = []
+    for name, fills in filled.items():
+        if name not in written or name in flow_reads:
+            continue
+        if tiles_every_iteration(loop, name, sdfg.arrays[name]) and not carried_local_transients(loop, {name}):
+            found.extend(fills)
+    return found
+
+
 def is_transient_array(sdfg: SDFG, name: str) -> bool:
     """Whether ``name`` is a plain transient array of ``sdfg`` (never a view, a scalar or an argument)."""
     desc = sdfg.arrays.get(name)
     return type(desc) is data.Array and desc.transient
+
+
+def is_fill_array(sd: SDFG, name: str) -> bool:
+    """Whether ``name`` may lose its fill: a transient, or an argument of the outermost SDFG.
+
+    The caller sees every element of an argument, so only a whole overwrite kills its fill (a copy's prefix or
+    suffix trim shrinks it), and only in the SDFG the caller calls, where nothing outside it reads the argument in
+    between (:func:`dead_fill` refuses the rest).
+    """
+    desc = sd.arrays.get(name)
+    if not isinstance(desc, data.Array) or isinstance(desc, data.View):
+        return False
+    return desc.transient or sd.parent is None
 
 
 def max_peel_distance() -> int:
@@ -402,7 +1106,7 @@ def scan_sink_stores(sdfg: SDFG) -> dict[int, subsets.Range]:
 
 
 def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
-    """Return every write to a transient in ``sdfg`` with the part some later read can observe.
+    """Return every write to a transient (or an argument fill) in ``sdfg`` with the part some later read can observe.
 
     Reads only: decides from the members' matching code, never rewrites. Entries come in SDFG order (each nested
     SDFG after its parent, states and nodes in graph order). Empty memlets get no entry; WCR, dynamic and
@@ -466,7 +1170,7 @@ def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
         for state in sd.states():
             for fill in [node for node in state.nodes() if isinstance(node, FillLibraryNode)]:
                 dead = dead_fill(state, fill, reads)
-                if dead is not None and is_transient_array(sd, dead[0].data):
+                if dead is not None and is_fill_array(sd, dead[0].data):
                     fill_left[id(dead[0])] = dead[1]
             for entry in [
                 node for node, scope in state.scope_dict().items() if isinstance(node, nodes.MapEntry) and scope is None
@@ -501,7 +1205,8 @@ def element_liveness(sdfg: SDFG, peel: bool = True) -> list[Liveness]:
 
         for state in sd.states():
             for node in state.data_nodes():
-                if not is_transient_array(sd, node.data):
+                if not is_transient_array(sd, node.data) and id(node) not in fill_left:
+                    # Only transients are tracked, except an argument fill dead by the fill rules.
                     continue
                 for edge in state.in_edges(node):
                     if edge.data.is_empty() or id(edge) in handled:
@@ -730,7 +1435,8 @@ def peel_and_drop(sd: SDFG, state: SDFGState, edge: Any) -> bool:
 
 @properties.make_properties
 class EliminateDeadStores(ppl.Pass):
-    """Delete, shrink or guard the transient writes no read observes, then drop the dataflow only they fed.
+    """Delete, shrink or guard the writes no read observes (transients, and argument fills in the outermost SDFG),
+    then drop the dataflow only they fed.
 
     One function per analysis outcome: a write nothing observes goes with its producer (a loop-carried store
     first peels the tail iterations keeping it), a partly live one shrinks to the live rows (a scan store read

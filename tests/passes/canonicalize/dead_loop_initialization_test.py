@@ -12,7 +12,7 @@ from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
-from dace.transformation.passes.dead_fill_elimination import DeadFillElimination, fill_map_entry
+from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores, fill_map_entry
 from dace.transformation.passes.simplify import SimplifyPass
 
 NE, NB, BS = dace.symbol("NE"), dace.symbol("NB"), dace.symbol("BS")
@@ -94,7 +94,7 @@ def test_a_workspace_tiled_every_iteration_loses_its_fill_and_the_loop_maps(lift
     reference = dace.SDFG.from_json(sdfg.to_json())
     reference.name = "sweeps_reference"
     assert fills(sdfg) == 1
-    assert DeadFillElimination().apply_pass(sdfg, {}) == 1
+    assert EliminateDeadStores().apply_pass(sdfg, {}) == 1
     assert fills(sdfg) == 0
     outer = next(r for r in sdfg.nodes() if isinstance(r, LoopRegion))
     xform = LoopToMap()
@@ -113,7 +113,7 @@ def test_a_fill_an_unwritten_row_shows_stays(lifted: bool):
     """Row 0 is never written in the loop: its zeros reach ``out``."""
     sdfg = prepared(partial_rows, lifted)
     assert fills(sdfg) == 1
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert fills(sdfg) == 1
 
 
@@ -121,7 +121,7 @@ def test_a_fill_an_unwritten_row_shows_stays(lifted: bool):
 def test_a_fill_the_first_iteration_reads_stays(lifted: bool):
     sdfg = prepared(read_first, lifted)
     assert fills(sdfg) == 1
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert fills(sdfg) == 1
 
 
@@ -130,7 +130,7 @@ def test_a_fill_read_after_the_loop_stays(lifted: bool):
     """A zero-trip loop leaves the fill as the result."""
     sdfg = prepared(read_after, lifted)
     assert fills(sdfg) == 1
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert fills(sdfg) == 1
 
 
@@ -149,7 +149,7 @@ def test_a_fill_read_first_behind_an_ordering_edge_stays(lifted: bool):
     (read,) = [n for n in state.data_nodes() if n.data == "w" and state.in_degree(n) == 0]
     state.add_nedge(state.add_access("a"), read, dace.Memlet())
     assert fills(sdfg) == 1
-    assert DeadFillElimination().apply_pass(sdfg, {}) is None
+    assert EliminateDeadStores().apply_pass(sdfg, {}) is None
     assert fills(sdfg) == 1
 
 

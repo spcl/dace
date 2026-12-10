@@ -2416,7 +2416,8 @@ def test_a_staging_copy_read_after_the_loop_is_kept():
 
 
 # Reproducer: the privatized row sum of a transient filled outside its nest (``y = np.zeros_like(x)``) reads y in, so
-# no pass drops the fill as dead (DeadFillElimination did, the rows then summed onto stale values).
+# no pass drops the fill as dead (DeadFillElimination did before the 11-S2 switch, the rows then summed onto stale
+# values).
 def test_a_row_sum_seeded_by_an_outer_fill_reads_the_fill():
     nnz = dace.symbol("nnz")
 

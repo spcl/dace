@@ -1,17 +1,17 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Drop the writes nothing reads before a later write replaces them.
 
-:class:`DeadWriteElimination` is the one pass: the covered writes of this module (:class:`DeadOverwrittenWrites`), the
-dataflow that only fed them, then the dead fills of
-:class:`~dace.transformation.passes.dead_fill_elimination.DeadFillElimination` (a partial fill, a fill map, a fill
-the control flow after it or every loop iteration overwrites).
+:class:`DeadWriteElimination` is the one pass: the covered writes of this module (:class:`DeadOverwrittenWrites`),
+the dataflow that only fed them, then the dead fills
+:class:`~dace.transformation.passes.canonicalize.dead_stores.EliminateDeadStores` drops (a partial fill, a fill
+map, a fill the control flow after it or every loop iteration overwrites).
 
 **Covered writes.** Drop a write that later writes in its state overwrite whole before anything reads it.
 
 ``tmp[:] = a * 3; tmp[1:] = a[1:] + 1; tmp[0] = 7.0; b[:] = tmp`` keeps the first map once state fusion has put the
 three statements in one state: its access node of ``tmp`` passes nothing on (only ordering edges leave it), and the
 access node after it takes ``tmp[1:N]`` and ``tmp[0]``, which together cover ``tmp[0:N]``.
-:class:`~dace.transformation.passes.dead_fill_elimination.DeadFillElimination` drops such a write only when it is a
+:class:`~dace.transformation.passes.canonicalize.dead_stores.EliminateDeadStores` drops such a write only when it is a
 fill overwritten by one map.
 
 The write into access node ``w`` of array ``X`` (a transient or a program argument, which DaCe takes for unaliased) is
@@ -47,8 +47,19 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import reachable
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
-from dace.transformation.passes.dead_fill_elimination import DeadFillElimination
 from dace.transformation.passes.scalar_fission import subsets_cover
+
+__all__ = [
+    "DeadOverwrittenWrites",
+    "DeadWriteElimination",
+    "computes_only",
+    "dead_overwritten_writes",
+    "dead_scope_writes",
+    "drop_writer",
+    "exact_writes",
+    "overwriter",
+    "overwritten_in_scope",
+]
 
 
 def overwriter(state: SDFGState, written: nodes.AccessNode) -> nodes.AccessNode | None:
@@ -283,8 +294,12 @@ class DeadWriteElimination(ppl.Pass):
         return bool(modified & (ppl.Modifies.Nodes | ppl.Modifies.Memlets | ppl.Modifies.States))
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        # WHY lazy: dead_stores reuses this module's overwritten-write matchers (overwriter,
+        # overwritten_in_scope, drop_writer) until 11-S1 moves them, so a top-level import would cycle.
+        from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
+
         # A Pipeline: DeadDataflowElimination's reachability dependency resolves only there
         covered = ppl.Pipeline([DeadOverwrittenWrites(), DeadDataflowElimination()]).apply_pass(sdfg, {})
-        fills = DeadFillElimination().apply_pass(sdfg, {})
+        fills = EliminateDeadStores().apply_pass(sdfg, {})
         dropped = len(covered or {}) + (fills or 0)
         return dropped or None

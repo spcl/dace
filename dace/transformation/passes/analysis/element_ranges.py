@@ -33,7 +33,9 @@ from dace.transformation.passes.analysis.array_facts import (
     scope_ranges,
     store_bounds,
 )
-from dace.transformation.passes.dead_fill_elimination import Reads
+from dace.transformation.passes.canonicalize.dead_stores import Reads
+
+__all__ = ["scatter_rows", "segment_owned_params", "segment_rows"]
 
 #: ``(lo, hi)``, inclusive.
 Interval = tuple[Any, Any]
