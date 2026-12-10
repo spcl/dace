@@ -25,7 +25,6 @@ from dace.sdfg.state import is_written
 from dace.sdfg.type_inference import infer_expr_type
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as passes
-from dace.transformation.passes.canonicalize import assume_symbols_nonnegative as nonneg
 from dace.transformation.transformation import explicit_cf_compatible
 
 # Every ``aname[subexpr]`` occurrence in C++ tasklet code.
@@ -1060,6 +1059,10 @@ class ScalarToSymbolPromotion(passes.Pass):
         new_local_symbols: set[str] = set()
         for scalar in to_promote:
             desc = sdfg.arrays[scalar]
+            # A scalar argument its caller declared nonnegative carries that fact on as a symbol
+            declared = sdfg.parent_sdfg is None and any(
+                fact.kind is symbolic.PremiseKind.NONNEGATIVE for fact in sdfg.data_assumptions(scalar)
+            )
             sdfg.remove_data(scalar, validate=False)
             # If the scalar is already a symbol (e.g., as part of an array size),
             # do not re-add the symbol
@@ -1067,10 +1070,8 @@ class ScalarToSymbolPromotion(passes.Pass):
                 sdfg.add_symbol(scalar, dtypes.symbol_type_of_scalar(desc.dtype))
                 if desc.transient:
                     new_local_symbols.add(scalar)
-        # A scalar argument its caller declared nonnegative carries that contract on as a symbol
-        if sdfg.parent_sdfg is None and to_promote:
-            if not to_promote.isdisjoint(nonneg.declared_nonnegative_symbols(sdfg)):
-                nonneg.set_symbol_nonnegative_assumptions(sdfg)
+                if declared:
+                    sdfg.set_symbol_assumptions(scalar, frozenset({symbolic.Predicate.NONNEGATIVE}))
 
         # Step 6: Inter-state edge cleanup
         cleanup_re = {s: re.compile(rf"\b{re.escape(s)}\[.*?\]") for s in to_promote}

@@ -765,7 +765,7 @@ def _create_einsum_internal(
             external_edges=True,
         )
         # The letters' order says nothing about the operands' layouts: the smallest-strided index goes innermost
-        from dace.transformation.passes.minimize_stride_permutation import min_stride_order
+        from dace.transformation.passes.minimize_access_strides import min_stride_order
 
         body = state.scope_subgraph(entry, include_entry=True, include_exit=True)
         order = min_stride_order(body.edges(), sdfg, list(entry.map.params))

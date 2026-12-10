@@ -11,7 +11,7 @@ from dace.sdfg.state import ConditionalBlock
 from dace.transformation.dataflow import MapFission
 from dace.transformation.helpers import nest_state_subgraph
 from dace.transformation.interstate import InlineSDFG
-from dace.transformation.passes.normalize_wcr import NormalizeWCR
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 

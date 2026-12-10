@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for
-:class:`~dace.transformation.passes.normalize_wcr.NormalizeWCR`.
+:class:`~dace.transformation.passes.canonicalize.normalization.normalize_wcr.NormalizeWCR`.
 
 The pass rewrites a masked/nested scalar reduction emitted as an in-nsdfg WCR into a
 write-only output connector (the ``azimint_naive`` shape) into the seeded-body-local +
@@ -32,8 +32,8 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.normalize_wcr import NormalizeWCR
 from tests.corpus import corpus_suite as CS
 from tests.npbench.misc.azimint_naive_test import dace_azimint_naive
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent

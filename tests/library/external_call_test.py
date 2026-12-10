@@ -17,6 +17,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation import helpers, passes
 from dace.transformation.interstate import LoopTiling
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.fresh_names import lowest_free_suffix
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops
 from dace.transformation.passes.outline_to_external_calls import replace_with_external_call
@@ -315,6 +316,35 @@ def kernel_in_loop(name: str) -> tuple[dace.SDFG, LoopRegion, external_call.Exte
     entry = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry))
     nsdfg = helpers.nest_state_subgraph(sdfg, state, state.scope_subgraph(entry))
     return sdfg, loop, replace_with_external_call(state, nsdfg, "accumulate_kernel")
+
+
+# Reproducer (never remove): an ExternalCall reported no side effects even with a callback in its reference nest, so a
+# loop around it did not stay in order (camera-ready item 4, cpf-workspace notes/TODO.md sec. 3)
+def test_an_external_call_reports_the_side_effects_of_what_it_calls():
+    sdfg, loop, call = kernel_in_loop("extcall_side_effects")
+    assert not call.has_side_effects(sdfg), "the reference nest is a pure map"
+    assert loop_analysis.ordered_side_effects(loop) == []
+
+    # A callback inside the reference nest
+    body = call.standalone_sdfg
+    state = next(iter(body.states()))
+    state.add_tasklet("log", {}, {}, "pass", side_effects=True)
+    assert call.has_side_effects(sdfg) and call.label in loop_analysis.ordered_side_effects(loop)
+
+
+def test_an_external_call_has_side_effects_only_when_declared():
+    """A linked kernel computes what its nest computes: no side effects by default, linked or reloaded without a nest,
+    unless the call declares them."""
+    sdfg, linked_loop, linked = kernel_in_loop("extcall_linked")
+    linked.implementation = "ExternCall"
+    assert loop_analysis.ordered_side_effects(linked_loop) == []
+    reloaded = external_call.ExternalCall("reloaded")
+    assert not reloaded.has_side_effects(sdfg)
+
+    linked.side_effects = True
+    assert linked.label in loop_analysis.ordered_side_effects(linked_loop)
+    reloaded.side_effects = True
+    assert reloaded.has_side_effects(sdfg) and reloaded.has_ordered_side_effects(sdfg)
 
 
 def test_a_kernel_follows_the_rename_of_its_symbol_argument():

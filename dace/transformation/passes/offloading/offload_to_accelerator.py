@@ -48,12 +48,12 @@ from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.constant_tables import ConstantTables
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
     data_derived,
     sequential_reason,
     short_loop,
 )
-from dace.transformation.passes.fold_constant_tables import FoldConstantTables
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
     ConvertScalarsToLengthOneArrays,
@@ -119,6 +119,21 @@ def in_sequential_specialization_arm(block) -> bool:
             return True
         current = current.parent_graph
     return False
+
+
+def is_own_fallback_arm(conditional: ControlFlowBlock | None, block: ControlFlowBlock | None) -> bool:
+    """Whether ``block`` sits at the top level of a branch of ``conditional`` that holds a pinned fallback loop.
+
+    Narrower than :func:`in_sequential_specialization_arm`, which is also true for every block nested deeper in
+    the arm (the fallback loop's own body and the conditionals inside it): only ``conditional`` itself owns this
+    arm, so only its entry location must not be taken from the arm.
+    """
+    if not isinstance(conditional, ConditionalBlock) or block is None:
+        return False
+    return any(
+        block.parent_graph is branch and any(isinstance(b, LoopRegion) and b.pinned_sequential for b in branch.nodes())
+        for condition, branch in conditional.branches
+    )
 
 
 def runs_on_every_path(block) -> bool:
@@ -2323,6 +2338,12 @@ class OffloadToAccelerator(ppl.Pass):
         children = [child for child in IR.next if child.block not in self._fallthrough_entries]
         if len(children) != 1:
             return
+        # Unless that one real arm is the conditional's own sequential fallback: the arm copies in and out inside
+        # itself (:func:`in_sequential_specialization_arm`), so its host use is no entry location. Taken as one, the
+        # copies sat around the conditional and ran on every execution, the arm taken or not (qe_vexx_k's
+        # ``if okvan and tqr`` scatter: ``rhoc`` to the host and back once per band pair, about 0.9 GB per call).
+        if is_own_fallback_arm(IR.block, children[0].block):
+            return
 
         # Behavior 2:
         # if there is a single direct child, then analyse the section & find first known location of each used array
@@ -2693,8 +2714,16 @@ class OffloadToAccelerator(ppl.Pass):
             # never written already matches on the device, and when it is a nested SDFG's input
             # connector the copy is not merely wasted -- it writes a container the body may only read
             # (npbench scattering_self_energies' ``neigh_idx``).
+            # An argument whose entry value nothing reads needs no copy IN, the host-to-device fill of a host
+            # array's device twin. For an argument whose home is the device, the same direction is the copy BACK
+            # of what its host twin computed, which is the result: a host library node writing a host connector
+            # (ScatterConflictCheck's flag and scratch) left the device argument unwritten without it.
             cpu_set, gpu_set = self.exit_sets(node)
-            gpu_copies = {name for name in cpu_set & next.gpu_set if name not in self._no_copy_in_needed}
+            gpu_copies = {
+                name
+                for name in cpu_set & next.gpu_set
+                if name not in self._no_copy_in_needed or is_array_stored_on_GPU(sdfg, name)
+            }
             if gpu_copies:
                 place_copy(node_block, next_block, gpu_copies, to_gpu=True)
 
@@ -3536,7 +3565,7 @@ def reenters(state: SDFGState, region: AbstractSet[nodes.Node]) -> bool:
 
 
 def fold_constant_tables(sdfg: SDFG, host_maps_spec: HostMapSpec = None) -> None:
-    """Runs ``FoldConstantTables`` on ``sdfg`` and every SDFG nested at one of its host levels (top level or under a
+    """Runs ``ConstantTables(expand=False)`` on ``sdfg`` and every SDFG nested at one of its host levels (top level or under a
     host map), after ``ControlFlowRaising``. Does not descend into taskloops or pinned maps."""
     ControlFlowRaising().apply_pass(sdfg, {})
     host_map_entries = host_maps(sdfg, host_maps_spec)
@@ -3551,7 +3580,7 @@ def fold_constant_tables(sdfg: SDFG, host_maps_spec: HostMapSpec = None) -> None
         return found
 
     def fold(level: SDFG) -> None:
-        FoldConstantTables().apply_pass(level, {})
+        ConstantTables(expand=False).apply_pass(level, {})
         for state in level.states():
             for node in nested_at(state.scope_children(), None):
                 fold(node.sdfg)

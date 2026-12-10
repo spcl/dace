@@ -24,8 +24,6 @@ class ExpandRedistribute(ExpandTransformation):
         out_subset = subsets.Range.from_indices(out_symbols)
         inp_offset = cpp.cpp_offset_expr(inp_buffer, inp_subset)
         out_offset = cpp.cpp_offset_expr(out_buffer, out_subset)
-        print(inp_offset)
-        print(out_offset)
         inp_repl = ""
         for i, s in enumerate(inp_symbols):
             inp_repl += f"int {s} = __state->{node.redistr}_self_src[__idx * {len(inp_buffer.shape)} + {i}];\n"
@@ -39,6 +37,7 @@ class ExpandRedistribute(ExpandTransformation):
             ]
         )
 
+        # The communicator given to the node (``_comm``, else ``_grid``), not always the world
         comm = mpi_communicator(node, parent_state)
 
         code = f"""

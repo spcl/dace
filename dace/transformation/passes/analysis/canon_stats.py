@@ -30,7 +30,6 @@ GUARDED = frozenset(
         "ParallelizeUnderConstraint",
         "SegmentConfinedLoops",
         "GuardDisjointSegments",
-        "GuardDisjointFootprints",
     }
 )
 

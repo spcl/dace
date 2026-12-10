@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """BLAS ``?syr2k``: the symmetric rank-2k update polybench ``syr2k`` writes by hand, which
-:class:`~dace.transformation.passes.canonicalize.loop_to_rank_k_update.LoopToRankKUpdate` lifts to this node."""
+:class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_rank_k_update.LoopToRankKUpdate` lifts to this node."""
 
 import dace
 from dace import SDFG, SDFGState, library, properties

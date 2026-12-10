@@ -668,7 +668,8 @@ def lower_product(state: SDFGState, node: nodes.LibraryNode, names: OrderedSet) 
     desc = sdfg.arrays[out.data.data]
     shape = [size for size in out.data.subset.size()[:-1] if size != 1]
     alpha, beta = complex(node.alpha).real, complex(node.beta).real
-    ordering = [e for e in state.in_edges(node) if e.data.is_empty()]
+    before, after = state.ordering_neighbors(node)
+    products: list[nodes.LibraryNode] = []
     for part, all_terms in ((0, ((0, 0, alpha), (1, 1, -alpha))), (1, ((0, 1, alpha), (1, 0, alpha)))):
         terms = [(a, b, scale) for a, b, scale in all_terms if not ("_a" in real and a or "_b" in real and b)]
         # Two terms stage the first product; one writes the part itself
@@ -701,10 +702,10 @@ def lower_product(state: SDFGState, node: nodes.LibraryNode, names: OrderedSet) 
                 state.add_edge(gemm, "_c", out.dst, out.dst_conn, component_memlet(out.data, part))
             else:
                 state.add_edge(gemm, "_c", staged, None, Memlet.from_array(name, partial))
-            for edge in ordering:
-                state.add_edge(edge.src, edge.src_conn, gemm, None, Memlet())
-    # The products take over every edge
+            products.append(gemm)
+    # The products take over every data edge, and the order (empty edges and tokens) the node carried
     state.detach_node(node)
+    state.carry_order(before, after, products, products)
 
 
 def expand_hosted(node: nodes.LibraryNode, state: SDFGState, names: OrderedSet) -> None:

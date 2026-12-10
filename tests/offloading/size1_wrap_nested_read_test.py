@@ -7,7 +7,7 @@ consolidating the exit's edges asserts on). distribution_search's GPU canon hit 
 
 import dace
 from dace.ordered import OrderedSet
-from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
 
 def reader_sdfg() -> dace.SDFG:

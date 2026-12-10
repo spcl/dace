@@ -27,7 +27,7 @@ def scatter_sum(out: dace.float64[N], a: dace.float64[M, K], perm: dace.int64[K]
 
 
 def program(injective: bool):
-    facts = {"perm": [symbolic.DataFact(symbolic.DataFactKind.INJECTIVE)]} if injective else {}
+    facts = {"perm": [symbolic.Premise(symbolic.PremiseKind.INJECTIVE)]} if injective else {}
     return dace.program(facts=facts)(scatter_sum)
 
 

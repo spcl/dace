@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`~dace.transformation.passes.canonicalize.loop_to_conditional_reduce.LoopToConditionalReduce`.
+"""Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce.LoopToConditionalReduce`.
 
 Covers TSVC ``s3111`` (the conditional ``+=`` accumulator) and the refusal
 contracts (non-accumulator conditional bodies, multi-write true-branches,
@@ -16,7 +16,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
-from dace.transformation.passes.canonicalize.loop_to_conditional_reduce import LoopToConditionalReduce
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce import LoopToConditionalReduce
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 

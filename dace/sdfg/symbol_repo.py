@@ -16,11 +16,12 @@ from dace.sdfg import nodes
 from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.validation import InvalidSDFGError
 from dace.symbolic_facts import (
-    DataFact,
-    DataFactKind,
     Facts,
     InconsistentAssumptionsError,
     Predicate,
+    Premise,
+    PremiseKind,
+    PremiseSource,
     Relation,
     RelationKind,
     Scale,
@@ -216,7 +217,7 @@ def scope_from_json(obj: dict[str, Any], context: dict[str, Any] | None) -> Scop
     )
 
 
-def data_fact_to_json(fact: DataFact) -> dict[str, Any]:
+def data_fact_to_json(fact: Premise) -> dict[str, Any]:
     result: dict[str, Any] = {"kind": fact.kind.name}
     for key, bound in (("lo", fact.lo), ("hi", fact.hi), ("width", fact.width)):
         if bound is not None:
@@ -229,16 +230,31 @@ def data_fact_to_json(fact: DataFact) -> dict[str, Any]:
         result["partners"] = list(fact.partners)
     if fact.grid is not None:
         result["grid"] = [symbolic.serialize_symbolic(extent) for extent in fact.grid]
+    if fact.source is not PremiseSource.DECLARED:
+        result["source"] = fact.source.name
+    if fact.origin:
+        result["origin"] = fact.origin
     return result
 
 
-def data_fact_from_json(obj: dict[str, Any]) -> DataFact:
+def data_fact_from_json(obj: dict[str, Any]) -> Premise:
     lo, hi, width = (
         as_expr(symbolic.deserialize_symbolic(obj[key])) if key in obj else None for key in ("lo", "hi", "width")
     )
     partners = tuple(obj["partners"]) if "partners" in obj else None
     grid = tuple(as_expr(symbolic.deserialize_symbolic(e)) for e in obj["grid"]) if "grid" in obj else None
-    return DataFact(DataFactKind[obj["kind"]], lo, hi, obj.get("sentinel"), obj.get("segments"), width, partners, grid)
+    return Premise(
+        PremiseKind[obj["kind"]],
+        lo,
+        hi,
+        obj.get("sentinel"),
+        obj.get("segments"),
+        width,
+        partners,
+        grid,
+        PremiseSource[obj["source"]] if "source" in obj else PremiseSource.DECLARED,
+        obj.get("origin", ""),
+    )
 
 
 def inconsistent(name: str, declared: SymbolInfo, added: SymbolInfo) -> InconsistentAssumptionsError:
@@ -269,17 +285,17 @@ class SymbolRepo:
     small: OrderedSet[str] = field(default_factory=lambda: OrderedSet[str]([]))
     runtime_assumptions: OrderedSet[Relation] = field(default_factory=lambda: OrderedSet[Relation]([]))
     shape_declared: OrderedSet[str] = field(default_factory=lambda: OrderedSet[str]([]))
-    data: dict[str, OrderedSet[DataFact]] = field(default_factory=dict)
+    data: dict[str, OrderedSet[Premise]] = field(default_factory=dict)
 
-    def add_data_fact(self, name: str, fact: DataFact) -> None:
+    def add_data_fact(self, name: str, fact: Premise) -> None:
         """Assumes ``fact`` of the contents of container ``name`` on entry; adding a known fact again does nothing."""
         self.data.setdefault(name, OrderedSet([])).add(fact)
 
-    def set_data_facts(self, name: str, facts: Iterable[DataFact]) -> None:
+    def set_data_facts(self, name: str, facts: Iterable[Premise]) -> None:
         """Replaces the facts assumed of container ``name`` on entry."""
         self.data[name] = OrderedSet(facts)
 
-    def data_facts(self, name: str) -> tuple[DataFact, ...]:
+    def data_facts(self, name: str) -> tuple[Premise, ...]:
         """The facts assumed of container ``name`` on entry."""
         return tuple(self.data.get(name, ()))
 
@@ -483,20 +499,21 @@ class SymbolRepo:
                 raise InvalidSDFGError(f"Symbol facts name undeclared symbols {sorted(named - visible)}", sdfg, None)
         for name, facts in self.data.items():
             desc = sdfg.arrays.get(name)
-            if desc is None or desc.transient:
+            inferred = all(fact.source is PremiseSource.INFERRED for fact in facts)
+            if desc is None or (desc.transient and not inferred):
                 raise InvalidSDFGError(f'Data facts name "{name}", which is not a container the SDFG takes', sdfg, None)
             for fact in facts:
                 elementwise = (
-                    DataFactKind.NONNEGATIVE,
-                    DataFactKind.BOUNDED,
-                    DataFactKind.POSITIVE,
-                    DataFactKind.ROW_INJECTIVE,
-                    DataFactKind.COLUMN_INJECTIVE,
-                    DataFactKind.SYMMETRIC_ADJACENCY,
-                    DataFactKind.HERMITIAN,
-                    DataFactKind.ZERO_TAIL,
+                    PremiseKind.NONNEGATIVE,
+                    PremiseKind.BOUNDED,
+                    PremiseKind.POSITIVE,
+                    PremiseKind.ROW_INJECTIVE,
+                    PremiseKind.COLUMN_INJECTIVE,
+                    PremiseKind.SYMMETRIC_ADJACENCY,
+                    PremiseKind.HERMITIAN,
+                    PremiseKind.ZERO_TAIL,
                 )
-                if fact.kind is DataFactKind.SYMMETRIC_LAST_TWO_AXES:
+                if fact.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES:
                     if len(desc.shape) < 2:
                         raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs rank two or more', sdfg, None)
                 elif fact.kind not in elementwise and len(desc.shape) != 1:

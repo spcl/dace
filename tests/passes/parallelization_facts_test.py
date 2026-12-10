@@ -9,9 +9,9 @@ import pytest
 import dace
 from dace import symbolic
 from dace.sdfg.state import LoopRegion
-from dace.symbolic_facts import DataFact, DataFactKind
+from dace.symbolic_facts import Premise, PremiseKind
 from dace.transformation.interstate.loop_to_map import LoopToMap
-from dace.transformation.passes.analysis import smt_dependence
+from dace.transformation.passes.analysis import array_facts, smt_dependence
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.parallelization.facts import SolverFacts
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, loop_parallelizes
@@ -106,7 +106,9 @@ def test_a_declared_permutation_makes_loop_to_map_prove_a_store_through_a_bound_
     sdfg.add_data_assumption("perm", symbolic.permutation(0, M - 1))
     probe = loop_to_map_probe(sdfg)
     assert probe.accepted, probe.last_refusal
-    assert [f.describe() for f in probe.solver_facts.used] == ["perm injective with values in [0, M - 1] (declared)"]
+    assert [array_facts.describe(array, fact) for array, fact in probe.solver_facts.used] == [
+        "perm injective with values in [0, M - 1] (declared)"
+    ]
 
     ParallelizeLoops().apply_pass(sdfg, {})
     perm = np.random.default_rng(3).permutation(20).astype(np.int64)
@@ -127,7 +129,7 @@ def test_a_fact_about_an_index_array_the_loop_rewrites_is_not_assumed():
 def test_break_anti_dependence_snapshots_a_read_ahead_only_under_a_nonnegative_index(declared):
     sdfg = read_ahead_through_index.to_sdfg(simplify=True)
     if declared:
-        sdfg.add_data_assumption("idx", DataFact(DataFactKind.NONNEGATIVE))
+        sdfg.add_data_assumption("idx", Premise(PremiseKind.NONNEGATIVE))
     renamed = BreakAntiDependence().apply_pass(sdfg, {})
     assert (renamed == 1) is declared, "a[i + 1 + idx[i]] reads ahead only when idx >= 0"
     if not declared:

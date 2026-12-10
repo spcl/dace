@@ -261,7 +261,8 @@ class InsertExplicitCopies(ppl.Pass):
             dst_node: nodes.AccessNode = edge.dst
             memlet: Memlet = edge.data
 
-            if memlet.is_empty():
+            # An ordering edge, or one to or from a token, moves no data
+            if sdutils.moves_no_data(sdfg, state, edge):
                 continue
 
             if self._only is not None and not self._only(state, edge):
@@ -382,7 +383,7 @@ class InsertExplicitCopies(ppl.Pass):
         """
         sdfg = state.sdfg
         inner_node = edge.dst if stage_in else edge.src
-        if not isinstance(inner_node, nodes.AccessNode) or edge.data.is_empty():
+        if not isinstance(inner_node, nodes.AccessNode) or sdutils.moves_no_data(sdfg, state, edge):
             return False
         # A reference-set edge binds a POINTER rather than moving data; lifting it would drop the
         # ``set`` connector and leave the Reference unbound.
@@ -417,8 +418,6 @@ class InsertExplicitCopies(ppl.Pass):
         ):
             return False
         outer_desc = sdfg.arrays[outer.data]
-        if isinstance(inner_desc, data.NonMaterial) or isinstance(outer_desc, data.NonMaterial):
-            return False
         # A dtype change is fine: the copy node's selector lowers a converting copy to a casting tasklet.
         if outer_desc.storage not in self._STANDARD_STORAGES or inner_desc.storage not in self._STANDARD_STORAGES:
             return False

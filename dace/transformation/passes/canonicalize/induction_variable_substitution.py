@@ -9,7 +9,7 @@ from typing import Any, NamedTuple
 import numpy as np
 import sympy
 
-from dace import SDFG, data, dtypes, nodes, properties, subsets, symbolic
+from dace import SDFG, data, dtypes, graphlib, nodes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.frontend.python import astutils
 from dace.optionals import required
@@ -24,7 +24,6 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.loop_peeling import LoopPeeling
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.dead_carried_store import reaches
 from dace.transformation.passes.canonicalize.split_statements import value_edges
 from dace.transformation.passes.loop_fission import linear_blocks
 from dace.transformation.passes.loop_to_reduce import (
@@ -1369,7 +1368,7 @@ def staged_write(
     ssi, sstate, snode, sedge = staged[0]
     if ssi > reader_si:
         return None  # produced LATER in the body -> the read took a CARRIED value, not this one
-    if ssi == reader_si and snode is not reader_node and not reaches(sstate, snode, reader_node):
+    if ssi == reader_si and snode is not reader_node and not graphlib.has_path(sstate.nx, snode, reader_node):
         return None  # two versions in one state, and no dataflow path proves the producer's write ran
     write_sub = _subset_at(sedge, snode)
     if write_sub is None or constant_element_count(write_sub, sdfg.facts()) != 1 or str(write_sub) != str(reader_sub):

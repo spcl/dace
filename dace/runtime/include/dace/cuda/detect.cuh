@@ -44,6 +44,25 @@ struct MaxOp {
 }  // namespace detect_detail
 
 /**
+ * A tag store of pass 1. Stores to one slot race by design (the last writer wins), so each is atomic: relaxed on HIP,
+ * an exchange on CUDA, which has no relaxed-store intrinsic before 12.8. The kernel boundary orders pass 1 before
+ * pass 2.
+ */
+template <typename TagT>
+__device__ __forceinline__ void detect_tag_store(TagT* slot, TagT value) {
+#if defined(__HIP_PLATFORM_AMD__)
+  __hip_atomic_store(slot, value, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+  static_assert(sizeof(TagT) == 4 || sizeof(TagT) == 8, "a device tag is 4 or 8 bytes wide");
+  if constexpr (sizeof(TagT) == 8) {
+    atomicExch(reinterpret_cast<unsigned long long*>(slot), static_cast<unsigned long long>(value));
+  } else {
+    atomicExch(reinterpret_cast<unsigned int*>(slot), static_cast<unsigned int>(value));
+  }
+#endif
+}
+
+/**
  * Pass 1 of the collision check: tag every in-range slot with the index that wrote it.
  *
  * The last-writer-wins race is benign and load-bearing -- see :cpp:func:`dace::detect_collision`
@@ -54,7 +73,7 @@ __global__ void detect_tag_kernel(const T* idx, long long n, TagT* owner, long l
   const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
   for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
     const long long v = static_cast<long long>(idx[i]);
-    if (v >= 0 && v < capacity) owner[v] = (TagT)i;
+    if (v >= 0 && v < capacity) detect_tag_store(&owner[v], (TagT)i);
   }
 }
 
@@ -162,23 +181,24 @@ inline gpuError_t detect_collision_device(const T* idx, long long n, TagT* owner
 
 /**
  * Open addressing over a power-of-two table of at least ``2n`` slots, keyed by value: a lane that finds its value
- * already in the table sets ``flag``. A slot holding ``~0`` is empty, which no non-negative value can be; negative
- * values are skipped, as the capacity check skips them.
+ * already in the table sets ``flag``. A slot holding ``~0`` is empty, which no non-negative key can be; negative
+ * values are skipped, as the capacity check skips them. With ``cols > 0`` the check is per row of ``cols`` values:
+ * the key is ``row * capacity + value`` for values in ``[0, capacity)``, so a value may repeat across rows.
  */
 template <typename T>
-__global__ void detect_hash_kernel(const T* idx, long long n, unsigned long long* keys, unsigned long long mask,
-                                   unsigned long long* flag) {
+__global__ void detect_hash_kernel(const T* idx, long long n, long long cols, long long capacity,
+                                   unsigned long long* keys, unsigned long long mask, unsigned long long* flag) {
   const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
   for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
     const long long v = static_cast<long long>(idx[i]);
-    if (v < 0) continue;
-    const unsigned long long key = static_cast<unsigned long long>(v);
+    if (v < 0 || (cols > 0 && v >= capacity)) continue;
+    const unsigned long long key = static_cast<unsigned long long>(cols > 0 ? (i / cols) * capacity + v : v);
     unsigned long long slot = (key * 0x9E3779B97F4A7C15ull) & mask;
     while (true) {
       const unsigned long long seen = atomicCAS(&keys[slot], ~0ull, key);
       if (seen == ~0ull) break;
       if (seen == key) {
-        *flag = 1ull;
+        atomicOr(flag, 1ull);
         break;
       }
       slot = (slot + 1) & mask;
@@ -204,14 +224,12 @@ inline gpuError_t detect_collision_device(const T* idx, long long n, long long c
 }
 
 /**
- * :cpp:func:`dace::detect_collision` on the device when the scattered array's extent is unknown.
- *
- * A hash table of the values in one pass: its size follows ``n``, not the values, so an index array of huge or
- * uninitialized values cannot make the check allocate past the device. Prefer the overload taking a capacity wherever
- * the scattered array's domain is known.
+ * The hash-table check of :cpp:func:`detect_hash_kernel`: whole ``idx`` keyed by value when ``cols`` is 0, else per
+ * row of ``cols`` values within ``[0, capacity)``. Its table follows ``n``, not the values.
  */
 template <typename T>
-inline gpuError_t detect_collision_device(const T* idx, long long n, int64_t* out, gpuStream_t stream) {
+inline gpuError_t detect_hash_device(const T* idx, long long n, long long cols, long long capacity, int64_t* out,
+                                     gpuStream_t stream) {
   *out = 0;
   if (n <= 0) return gpuSuccess;
 
@@ -232,8 +250,8 @@ inline gpuError_t detect_collision_device(const T* idx, long long n, int64_t* ou
   if (status != gpuSuccess) return status;
   status = gpuMemsetAsync(flag, 0, sizeof(unsigned long long), stream);
   if (status != gpuSuccess) return status;
-  detect_hash_kernel<<<static_cast<unsigned>(blocks), DETECT_BLOCK_THREADS, 0, stream>>>(idx, n, keys, slots - 1,
-                                                                                         flag);
+  detect_hash_kernel<<<static_cast<unsigned>(blocks), DETECT_BLOCK_THREADS, 0, stream>>>(idx, n, cols, capacity,
+                                                                                         keys, slots - 1, flag);
 
   unsigned long long host_flag = 0;
   status = gpuMemcpyAsync(&host_flag, flag, sizeof(unsigned long long), gpuMemcpyDeviceToHost, stream);
@@ -241,6 +259,33 @@ inline gpuError_t detect_collision_device(const T* idx, long long n, int64_t* ou
   status = gpuStreamSynchronize(stream);
   *out = static_cast<int64_t>(host_flag != 0);
   return status;
+}
+
+/**
+ * :cpp:func:`dace::detect_collision` on the device when the scattered array's extent is unknown.
+ *
+ * A hash table of the values in one pass: an index array of huge or uninitialized values cannot make the check
+ * allocate past the device. Prefer the overload taking a capacity wherever the scattered array's domain is known.
+ */
+template <typename T>
+inline gpuError_t detect_collision_device(const T* idx, long long n, int64_t* out, gpuStream_t stream) {
+  return detect_hash_device(idx, n, 0, 0, out, stream);
+}
+
+/**
+ * The check within each of ``rows`` consecutive rows of ``idx`` on the device (the per-row overload of
+ * :cpp:func:`dace::detect_collision`): a value may repeat across rows, not inside one. One hash table keyed by
+ * ``(row, value)``, so its memory follows ``n``, not ``rows * capacity``.
+ */
+template <typename T>
+inline gpuError_t detect_collision_device(const T* idx, long long n, long long rows, long long capacity, int64_t* out,
+                                          gpuStream_t stream) {
+  const long long cols = rows > 0 ? n / rows : 0;
+  if (cols <= 0 || capacity <= 0) {
+    *out = 0;
+    return gpuSuccess;
+  }
+  return detect_hash_device(idx, rows * cols, cols, capacity, out, stream);
 }
 
 /**

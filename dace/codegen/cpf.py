@@ -81,6 +81,7 @@ from dace.transformation.dataflow.prune_connectors import PruneConnectors
 from dace.transformation.dataflow.tasklet_fusion import TaskletFusion
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
 from dace.transformation.passes.analysis.analysis import has_wcr_in_edge
+from dace.transformation.passes.analysis.float_to_discrete import FloatToDiscreteFlow
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import (
     REDUCTION_SYMBOLS,
     AnnotateLoopKinds,
@@ -2697,6 +2698,8 @@ def render_unit(
     dialect = dialect_for(language)
     if llm_friendly and dialect in cpf_lowering.DEVICE_DIALECTS:
         raise ValueError("llm_friendly respells a host unit; a device dialect's two units are not supported")
+    # Before ``prepare`` expands the lifted Reduce and Scan nodes the analysis starts from
+    float_flows = [str(flow) for flow in FloatToDiscreteFlow().apply_pass(sdfg, {})]
     prepared = copy.deepcopy(sdfg)
     if signature is not None and signature.workspace is not None and signature.workspace_size is not None:
         add_workspace(prepared, signature.workspace, signature.workspace_size)
@@ -2828,6 +2831,7 @@ def render_unit(
                 )
             ),
             (RENDERED_BY,),
+            float_flows,
         )
     # The device unit repeats the frame's state struct, whose vendor handles and plans need their declarations.
     device_environments = (set(device.environments) | set(frame.environments)) if device is not None else set()

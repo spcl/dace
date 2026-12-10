@@ -51,10 +51,11 @@ from dace.transformation.passes.canonicalize.pipeline import DeadStateEliminatio
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import drop_unguarding_edges
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
 from dace.transformation.passes.canonicalize.skew_loop_into_diagonal_map import SkewLoopIntoDiagonalMap
-from dace.transformation.passes.canonicalize.split_map_local_transients import SplitMapLocalTransients
+from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.canonicalize.transpose_into_blas_flag import transposes_as_blas_flags
 from dace.transformation.passes.choose_state_scan_chunks import ChooseStateScanChunks
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
+from dace.transformation.passes.constant_tables import read_constant_table_guards
 from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import GPU_BLOCK, ChunkStreamCompaction
 from dace.transformation.passes.cpu_specialization.demote_level_maps import (
     demote_strided_level_maps,
@@ -73,7 +74,6 @@ from dace.transformation.passes.cpu_specialization.range_privatize_scatter_reduc
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
 from dace.transformation.passes.equalize_symbol_dtypes import equalized
-from dace.transformation.passes.fold_constant_tables import read_constant_table_guards
 from dace.transformation.passes.fuse_maps import FuseMaps
 from dace.transformation.passes.fusion_inline import FuseStates
 from dace.transformation.passes.gpu_block_size_selection import select_gpu_device_block_size
@@ -592,7 +592,9 @@ def force_loop_scoped_registers(sdfg: SDFG, sdfgs: list[SDFG] | None = None) -> 
                 continue
             states = sorted(homes[name], key=lambda st: st.label)
             # The deepest loop enclosing every access: the one whose iterations allocate the array.
-            common = [loop for loop in enclosing_loops(states[0]) if all(loop in enclosing_loops(st) for st in states)]
+            common = [
+                loop for loop in enclosing_loops(states[0]) if all(loop in enclosing_loops(st) for st in states)
+            ]
             if not common:
                 continue
             if any(outermost_map(st, n) is not None for st in states for n in st.data_nodes() if n.data == name):
@@ -881,7 +883,7 @@ def finalize_stages(sdfg: SDFG, device: dtypes.DeviceType, specialize: bool = Tr
     infer_types.infer_connector_types(sdfg)
     # Before storage is decided: one map-local name shared across states is otherwise one SDFG-wide buffer
     # the threads of a parallel map share.
-    SplitMapLocalTransients().apply_pass(sdfg, {})
+    SplitLocalTransients().apply_pass(sdfg, {})
     finalize_transient_storage(sdfg, device)
     if specialize and device == dtypes.DeviceType.CPU:
         # Once storage and lifetimes are final, and before the parallel-region hoist reads dependences by name.

@@ -306,14 +306,19 @@ class ExpandCUDA(ExpandTransformation):
         if not ExpandCUDA.environments:
             ExpandCUDA.environments = [DetectScratch]
         in_desc, _in, _out, owner_desc = _validate(node, state, sdfg)
-        if node.rows != 1:
-            raise NotImplementedError(f"{node.label}: the per-row check has no device expansion")
         n, ct = _length(node, state), in_desc.dtype.ctype
         owner = _owner(node, state, owner_desc)
+        rows = node.rows != 1
+        if rows and owner is None:
+            raise NotImplementedError(f"{node.label}: the per-row check needs the tag array that sizes its rows")
 
         idstr = global_code_id(sdfg, state, node)
+        # The per-row check passes the row count before the capacity (a hash table keyed by row and value)
         cap_param = "" if owner is None else ", long long __sc_capacity"
         cap_arg = "" if owner is None else ", __sc_capacity"
+        if rows:
+            cap_param = ", long long __sc_rows" + cap_param
+            cap_arg = ", __sc_rows" + cap_arg
         prototype = (
             f"DACE_EXPORTED gpuError_t __dace_scatter_conflict_{idstr}(const {ct} *__sc_idx, "
             f"long long __sc_n{cap_param}, int64_t *__sc_out, gpuStream_t __sc_stream);"
@@ -329,6 +334,8 @@ class ExpandCUDA(ExpandTransformation):
         )
 
         cap_call = "" if owner is None else f", ({owner[1]})"
+        if rows:
+            cap_call = f", ({sym2cpp(node.rows)})" + cap_call
         code = (
             "{\n"
             "int64_t __sc_result;\n"

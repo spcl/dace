@@ -363,6 +363,10 @@ Tasklet code does not inherit the semantics of the language it is written in. A 
 wants Python's modulo calls ``PyMod(a, 3)``. The Python frontend rewrites the ``%`` of a ``@dace.program`` into
 ``PyMod`` before it creates tasklets or symbolic expressions, so a program keeps Python's semantics.
 
+Python tasklet code is translated to C++, so it can only use constructs that have a C++ counterpart. Formatted string
+literals (f-strings such as ``f"{a:.2f}"``) are not supported in Python tasklets, including inside ``print``: the
+generated code does not compile.
+
 In the symbolic engine, ``%`` and ``FtnMod`` parse to :class:`~dace.symbolic.CMod`, while ``PyMod`` and ``FtnModulo``
 parse to SymPy's ``Mod``, whose own rules (constant folding, ``Mod(i + N, N) == Mod(i, N)``) are the floored ones. A
 constant folds by its own rounding: ``CMod(-7, 3)`` is ``-1`` and ``Mod(-7, 3)`` is ``2``. When the dividend is

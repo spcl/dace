@@ -2,7 +2,7 @@
 """The 2-D argmax nest of TSVC ``s3110`` / ``s13110``, asserted structurally and numerically.
 
 ``for i: for j: if aa[i, j] > maxv: maxv = aa[i, j]; xindex = i; yindex = j`` scans the whole
-contiguous array, so :class:`~dace.transformation.passes.canonicalize.arg_max_lift.ArgMaxLift`
+contiguous array, so :class:`~dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift.ArgMaxLift`
 folds the nest into ONE flat ``ArgReduce`` and decomposes the flat position back into the two
 indices.
 

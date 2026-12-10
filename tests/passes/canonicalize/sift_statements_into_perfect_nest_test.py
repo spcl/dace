@@ -24,7 +24,7 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.transformation.passes.canonicalize.perfect_loop_nesting import PerfectLoopNesting
+from dace.transformation.passes.canonicalize.loop_distribution import PerfectLoopNesting
 from dace.transformation.passes.canonicalize.sift_statements_into_perfect_nest import sift_imperfect_nests
 from tests.cfg_tree import assert_tree_matches_a_reset, spy_on_resets
 

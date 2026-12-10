@@ -12,21 +12,18 @@ Every test here MUST mint its symbol WITH assumptions: a bare-symbol fixture mak
 identical and the guard cannot fail, which is why the corpus never caught the original defect.
 """
 
-import numpy as np
 import pytest
 
 import dace
 from dace import data, subsets, symbolic
 from dace.codegen.targets.cpu import contiguous_element_count
-from dace.libraries.linalg.nodes.inv import Inv
 from dace.libraries.standard.nodes.symmetrize import ExpandSymmetrizeCUDA, Symmetrize
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.wcr_conversion import WCRToAugAssign
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.analysis.analysis import covers_full_extent
-from dace.transformation.passes.canonicalize.lift_inv import LiftInv
-from dace.transformation.passes.canonicalize.loop_to_transpose import LoopToTranspose
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.untile_loops import diff_is_zero
 from dace.transformation.passes.scatter_conflict_guard import scatter_index_is_provably_injective
 
@@ -95,7 +92,7 @@ def declared_transpose(A: dace.float64[DECLARED_N, DECLARED_M], B: dace.float64[
             B[i, j] = A[j, i]
 
 
-def test_loop_to_transpose_sees_the_whole_array():
+def test_lift_contractions_sees_the_whole_array():
     """A whole-array permutation must lift to plain memlets, not to strided Views.
 
     The loop ranges are rebuilt from the reparsed loop bounds, the shapes carry the declared
@@ -103,25 +100,9 @@ def test_loop_to_transpose_sees_the_whole_array():
     in Views that exist only to describe an offset that is not there.
     """
     sdfg = declared_transpose.to_sdfg(simplify=True)
-    Pipeline([LoopToTranspose()]).apply_pass(sdfg, {})
+    Pipeline([LiftContractions()]).apply_pass(sdfg, {})
     assert any(isinstance(n, nodes.LibraryNode) for n, _ in sdfg.all_nodes_recursive())
     assert not [name for name, desc in sdfg.arrays.items() if isinstance(desc, data.View)]
-
-
-@dace.program
-def declared_solve_eye(A: dace.float64[DECLARED_N, DECLARED_N], out: dace.float64[DECLARED_N, DECLARED_N]):
-    out[:] = np.linalg.solve(A, np.eye(DECLARED_N))
-
-
-def test_lift_inv_recognises_a_declared_size_identity():
-    """``solve(A, eye(N))`` must still lift to ``Inv`` when N is declared with assumptions.
-
-    Three gates compare across mintings here: A's shape against the output's, A's against the eye
-    transient's, and the identity map's reparsed range against A's shape.
-    """
-    sdfg = declared_solve_eye.to_sdfg(simplify=True)
-    Pipeline([LiftInv()]).apply_pass(sdfg, {})
-    assert sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Inv)) == 1
 
 
 def test_wcr_to_aug_assign_accepts_an_independently_minted_volume():

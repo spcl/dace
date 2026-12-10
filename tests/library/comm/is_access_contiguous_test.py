@@ -175,3 +175,11 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(fn):
             fn()
     print("is_access_contiguous tests PASS")
+
+
+def test_empty_fortran_slab_is_contiguous():
+    """An element actual ``buf(1, k)`` of a zero-row buffer (ICON's ``send_buf_sp(0, n)``) sends nothing: count 0,
+    no derived datatype. It was reported non-contiguous, and ``create_vector_ddt`` then divided 0 by the zero row
+    length, emitting ``MPI_Type_vector(NAN, 0, 0, ...)``."""
+    m, desc = _memlet((0, 2), [(0, -1, 1), (1, 1, 1)], _f_strides((0, 2)))
+    assert is_access_contiguous(m, desc)

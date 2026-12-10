@@ -3,12 +3,14 @@
 
 import ast
 import functools
+import operator
 import platform
 import warnings
 from collections.abc import Callable
 from copy import deepcopy as dcpy
 
 import numpy
+import sympy
 
 import dace
 import dace.library
@@ -33,7 +35,7 @@ from dace.sdfg import SDFG, SDFGState, dealias, devicelevel_block_size, graph, p
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import SymbolResolver
 from dace.sdfg.utils import data_in_edges, data_out_edges, get_last_view_node
-from dace.symbolic import issymbolic, simplify, symstr
+from dace.symbolic import SymbolicType, issymbolic, simplify, symstr
 from dace.transformation import transformation as pm
 
 #: Output storage locations a GPU device reduction (a CUB ``DeviceReduce`` launch or a device-map
@@ -116,6 +118,12 @@ class ExpandReducePure(pm.ExpandTransformation):
             return dtypes.ScheduleType.GPU_Device, dtypes.ScheduleType.Sequential
         return default
 
+    @staticmethod
+    def row_major(shape: list[SymbolicType | int], strides: list[SymbolicType | int]) -> bool:
+        """Whether ``strides`` lay ``shape`` out as one row-major block: each axis steps over the whole of the next
+        one, so element ``k`` of the flattened block sits at ``k * strides[-1]``."""
+        return all(simplify(strides[i] - strides[i + 1] * shape[i + 1]) == 0 for i in range(len(shape) - 1))
+
     #: Upper bound on the blocks of a whole-array device reduction: about seven per compute unit of
     #: an MI300X (304) and fifteen per SM of an H100 (132), enough to keep the loads in flight.
     GRID_STRIDE_BLOCKS = 2048
@@ -151,6 +159,78 @@ class ExpandReducePure(pm.ExpandTransformation):
         t = nstate.add_tasklet("identity", {"__inp": None}, {"__out": None}, "__out = __inp")
         nstate.add_memlet_path(nstate.add_read("_in"), gme, tme, ime, t, dst_conn="__inp", memlet=inmm)
         nstate.add_memlet_path(t, imx, tmx, gmx, nstate.add_write("_out"), src_conn="__out", memlet=outm)
+
+    #: Outputs below which one thread per output cannot fill the device: a quarter of a GH200's resident threads.
+    SPLIT_MAX_OUTPUTS = 65536
+    #: Blocks a split partial reduction aims for when it has few outputs, so a handful of outputs still spreads.
+    SPLIT_TARGET_BLOCKS = 8192
+
+    @classmethod
+    def add_split_reduction(
+        cls,
+        nsdfg: SDFG,
+        nstate: SDFGState,
+        outputs: dict[str, str],
+        extent: SymbolicType | int,
+        inmm: dace.Memlet,
+        outm: dace.Memlet,
+        param: str,
+        suffix: str,
+    ) -> None:
+        """A partial reduction over one axis on the device, with each output's values split over whole blocks.
+
+        One thread per output leaves a device nearly idle when there are few outputs (8192 threads for viterbi's step),
+        and when the reduced axis is the contiguous one the threads of a warp also read a whole row apart. Here a block
+        of :data:`~dace.libraries.standard.block_reduce.BLOCK_COLLECTIVE_THREADS` threads folds one output's
+        chunk of values in registers and commits it with one atomic, the code generator's block reduction, since
+        every thread of the block writes the same output. When the sizes are symbolic the choice is made at run time:
+        with many outputs the old map already fills the device and stays. ``nstate`` holds that map."""
+        from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS
+
+        lanes = BLOCK_COLLECTIVE_THREADS
+        count = functools.reduce(operator.mul, [dace.symbolic.pystr_to_symbolic(r) for r in outputs.values()])
+        split = sympy.And(sympy.Le(count, cls.SPLIT_MAX_OUTPUTS), sympy.Ge(extent, lanes))
+        if split is sympy.false:
+            return
+        chunks = dace.symbolic.pystr_to_symbolic(
+            f"Max(1, Min(int_ceil({symstr(extent)}, {lanes}), int_ceil({cls.SPLIT_TARGET_BLOCKS}, {symstr(count)})))"
+        )
+        length = dace.symbolic.pystr_to_symbolic(f"int_ceil({symstr(extent)}, {symstr(chunks)})")
+        chunk, lane = "_rc" + suffix, "_rl" + suffix
+        sstate = nsdfg.add_state("reduce_split")
+        grid = {name: subsets.Range([(0, dace.symbolic.pystr_to_symbolic(r) - 1, 1)]) for name, r in outputs.items()}
+        grid[chunk] = subsets.Range([(0, chunks - 1, 1)])
+        gme, gmx = sstate.add_map("reduce_split_grid", grid, schedule=dtypes.ScheduleType.GPU_Device)
+        tme, tmx = sstate.add_map("reduce_lanes", {lane: f"0:{lanes}"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+        first = dace.symbolic.pystr_to_symbolic(f"{chunk} * {symstr(length)} + {lane}")
+        last = dace.symbolic.pystr_to_symbolic(f"Min(({chunk} + 1) * {symstr(length)}, {symstr(extent)}) - 1")
+        ime, imx = sstate.add_map(
+            "reduce_values", {param: subsets.Range([(first, last, lanes)])}, schedule=dtypes.ScheduleType.Sequential
+        )
+        t = sstate.add_tasklet("identity", {"__inp": None}, {"__out": None}, "__out = __inp")
+        sstate.add_memlet_path(sstate.add_read("_in"), gme, tme, ime, t, dst_conn="__inp", memlet=dcpy(inmm))
+        shared = dcpy(outm)
+        shared.wcr_nonatomic = False  # every lane of a block writes the same output
+        sstate.add_memlet_path(t, imx, tmx, gmx, sstate.add_write("_out"), src_conn="__out", memlet=shared)
+
+        before = list(nsdfg.in_edges(nstate))
+        if split is sympy.true:
+            nsdfg.remove_node(nstate)
+            for edge in before:
+                nsdfg.add_edge(edge.src, sstate, dace.InterstateEdge())
+            if not before:
+                nsdfg.start_block = nsdfg.node_id(sstate)
+            return
+        choose = None
+        if not before:
+            choose = nsdfg.add_state("reduce_choose", is_start_block=True)
+            before = [graph.Edge(choose, nstate, dace.InterstateEdge())]
+        condition = symstr(split)
+        for edge in before:
+            if choose is None:
+                nsdfg.remove_edge(edge)
+            nsdfg.add_edge(edge.src, sstate, dace.InterstateEdge(condition=condition))
+            nsdfg.add_edge(edge.src, nstate, dace.InterstateEdge(condition=f"not ({condition})"))
 
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
@@ -198,13 +278,19 @@ class ExpandReducePure(pm.ExpandTransformation):
 
         # Kept-dim stride = ARRAY stride × input subset STEP → strided input (a[0:2N:2])
         # indexes right elements; subset begin folded into _in ptr by caller. Step-1 unchanged.
-        nsdfg.add_array(
-            "_in",
-            insubset.size(),
-            input_data.dtype,
-            strides=[input_data.strides[orig] * insubset[j][2] for j, orig in enumerate(isqdim)],
-            storage=input_data.storage,
+        in_shape = insubset.size()
+        in_strides = [input_data.strides[orig] * insubset[j][2] for j, orig in enumerate(isqdim)]
+        # A whole reduction over several axes of a row-major block is the one-axis case over its elements: seen
+        # flat, it takes the bounded grid-stride launch below instead of one block (and one atomic) per 128 elements.
+        flat = (
+            len(axes) > 1
+            and len(axes) == len(in_shape)
+            and outer_schedule == dtypes.ScheduleType.GPU_Device
+            and ExpandReducePure.row_major(in_shape, in_strides)
         )
+        if flat:
+            in_shape, in_strides = [functools.reduce(operator.mul, in_shape)], [in_strides[-1]]
+        nsdfg.add_array("_in", in_shape, input_data.dtype, strides=in_strides, storage=input_data.storage)
 
         nsdfg.add_array(
             "_out",
@@ -270,12 +356,22 @@ class ExpandReducePure(pm.ExpandTransformation):
                 schedule=outer_schedule,
             )
             outm = dace.Memlet.simple("_out", ",".join([oname(i) for i in range(output_dims)]), wcr_str=node.wcr)
+            # On the device the outer map gives each output one thread, which folds its rows in a Sequential map: no
+            # other thread writes that element. With symbolic sizes the outer map is later grid-stride tiled, the
+            # conflict check can no longer tie the element to one thread, and every element became a CAS loop
+            # (8.82 ms against 0.45 ms with plain writes for a max over axis 0 of 8192^2, GH200).
+            outm.wcr_nonatomic = outer_schedule == dtypes.ScheduleType.GPU_Device
             inmm = dace.Memlet.simple("_in", ",".join(input_subset))
         else:
             ome, omx = None, None
             outm = dace.Memlet.simple("_out", "0", wcr_str=node.wcr)
             inmm = dace.Memlet.simple("_in", ",".join([iname(i) for i in range(len(axes))]))
 
+        if flat:
+            ExpandReducePure.add_grid_stride_reduction(
+                nstate, iname(0), in_shape[0], dace.Memlet.simple("_in", iname(0)), outm, suffix
+            )
+            return nsdfg
         if ome is None and len(axes) == 1 and outer_schedule == dtypes.ScheduleType.GPU_Device:
             ExpandReducePure.add_grid_stride_reduction(
                 nstate, iname(0), insubset.size()[isqdim.index(axes[0])], inmm, outm, suffix
@@ -312,6 +408,20 @@ class ExpandReducePure(pm.ExpandTransformation):
         # replace is inside a kernel. The graph is validated in context by the caller.
         nsdfg.apply_transformations_repeated(dataflow.MapCollapse, validate=False)
 
+        # Few outputs split whatever the layout. When the outputs are the contiguous axis one thread per output reads
+        # coalesced, but 8192 outputs are 8192 threads, and how fast they go is up to the launch: 0.38 ms in 32-thread
+        # blocks, 1.66 ms in the 64 blocks of 128 threads CPF launches, against 0.51 ms split (viterbi, GH200).
+        if ome is not None and len(axes) == 1 and outer_schedule == dtypes.ScheduleType.GPU_Device:
+            ExpandReducePure.add_split_reduction(
+                nsdfg,
+                nstate,
+                {oname(i): symstr(sz) for i, sz in enumerate(outsubset.size())},
+                insubset.size()[isqdim.index(axes[0])],
+                inmm,
+                outm,
+                iname(0),
+                suffix,
+            )
         return nsdfg
 
 
@@ -1240,7 +1350,7 @@ class ExpandReduceCUDABlock(pm.ExpandTransformation):
 def nan_propagating_type(wcr: str) -> dtypes.ReductionType | None:
     """``Max`` / ``Min`` when ``wcr`` is ArgMaxLift's NaN-propagating fold of that reduction, else ``None``."""
     # Avoid import loop
-    from dace.transformation.passes.canonicalize.arg_max_lift import NAN_PROPAGATING_WCR
+    from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import NAN_PROPAGATING_WCR
 
     spelled = ast.unparse(ast.parse(wcr))
     return next((rt for rt, fold in NAN_PROPAGATING_WCR.items() if ast.unparse(ast.parse(fold)) == spelled), None)
@@ -2270,18 +2380,6 @@ class Reduce(dace.sdfg.nodes.LibraryNode):
         """The one edge carrying the result out; an ordering edge (empty memlet) beside it carries none."""
         (edge,) = data_out_edges(state, self)
         return edge
-
-    def scalar_code(self, state) -> str | None:
-        # Without an identity the reduction accumulates onto the output's prior value: no plain assignment
-        form = {
-            dtypes.ReductionType.Sum: "({0}) + {1}",
-            dtypes.ReductionType.Product: "({0}) * {1}",
-            dtypes.ReductionType.Min: "min({0}, {1})",
-            dtypes.ReductionType.Max: "max({0}, {1})",
-        }.get(detect_reduction_type(self.wcr))
-        if form is None or not isinstance(self.identity, (int, float)) or not numpy.isfinite(self.identity):
-            return None
-        return f"{OUTPUT_CONNECTOR_NAME} = " + form.format(self.identity, INPUT_CONNECTOR_NAME)
 
     def validate(self, sdfg, state):
         if sum(1 for e in state.in_edges(self) if not e.data.is_empty()) != 1:

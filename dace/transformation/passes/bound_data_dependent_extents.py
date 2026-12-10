@@ -33,7 +33,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.sdfg.utils import THREAD_CAPACITY
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.analysis import array_facts
+from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.scope_write_through import copy_map_input
 from dace.utils import prod
 
@@ -190,7 +190,7 @@ def guaranteed_relations(
         if isinstance(block, SDFGState):
             relations += state_relations(block, ranges, nonempty, assigned)
         elif isinstance(block, LoopRegion):
-            bounds = array_facts.loop_range(block)
+            bounds = loop_analysis.loop_range(block)
             size = None if bounds is None else parsed(bounds[1]) - parsed(bounds[0]) + 1
             if size is not None and nonzero_trips(size, nonempty):
                 relations += guaranteed_relations(block, ranges, nonempty, assigned)

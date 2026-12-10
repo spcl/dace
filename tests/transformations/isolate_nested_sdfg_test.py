@@ -894,21 +894,6 @@ def test_an_accumulated_output_stays_out_of_the_pre_state():
     assert isolate_nested_sdfg(state, isolated, test_if_applicable=True) is False
 
 
-if __name__ == "__main__":
-    test_already_isolated_sdfg()
-    test_non_empty_pre_set()
-    test_non_empty_pre_set_2()
-    test_non_empty_post_set()
-    test_non_empty_post_set_2()
-    test_multi_path_islolation()
-    test_isolate_data_name_ordering()
-    test_isolate_data_name_ordering_pre_and_post()
-    test_isolate_stencil_swap_sibling_to_post()
-    test_isolate_stencil_swap_sibling_numerics()
-    test_isolate_keeps_an_overwrite_of_the_input_after_the_nested_sdfg()
-    test_isolate_refuses_to_leave_a_read_unordered_before_an_overwrite()
-
-
 def test_a_node_an_ordering_edge_puts_before_takes_its_outputs_to_the_pre_state():
     """``first`` must run before the isolated node (an empty edge orders it before ``D``), so the pre state holds it;
     its output ``B`` went to the post state without its producer and the split was refused."""
@@ -1114,3 +1099,55 @@ def test_an_ordering_edge_from_a_written_access_node_runs_its_writer_first():
 
     assert fill in pre.nodes() and isolated in middle.nodes()
     sdfg.validate()
+
+
+# Reproducer (never remove): tokens ordering a pre-state tasklet before both a pre and a post reader are replicated
+# into the post state, and the tasklet moving out took the token with it before the replicated edges were trimmed
+# (KeyError on the token's access node, cloudsc and graupel in the 12-08 canonicalize sweep)
+def test_a_token_read_on_both_sides_of_the_isolated_node_leaves_with_its_writer():
+    sdfg = dace.SDFG("token_on_both_sides")
+    for name in "ABC":
+        sdfg.add_array(name, shape=(10,), dtype=dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    first = state.add_tasklet("first", {}, {}, "")
+    fill = state.add_tasklet("fill", {}, {"o"}, "o = 1.0")
+    state.add_edge(fill, "o", state.add_write("A"), None, dace.Memlet("A[0]"))
+    later = state.add_tasklet("later", {}, {"o"}, "o = 2.0")
+    state.add_edge(later, "o", state.add_write("C"), None, dace.Memlet("C[0]"))
+    state.add_dependency(first, fill)
+    state.add_dependency(first, later)
+    isolated = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
+    a = next(n for n in state.data_nodes() if n.data == "A")
+    state.add_edge(a, None, isolated, "A", dace.Memlet("A[0:10]"))
+    state.add_edge(isolated, "B", state.add_write("B"), None, dace.Memlet("B[0:10]"))
+    sdfg.validate()
+
+    pre, middle, post = isolate_nested_sdfg(state, isolated)
+
+    assert first in pre.nodes() and fill in pre.nodes() and isolated in middle.nodes() and later in post.nodes()
+    sdfg.validate()
+
+
+if __name__ == "__main__":
+    test_already_isolated_sdfg()
+    test_non_empty_pre_set()
+    test_non_empty_pre_set_2()
+    test_non_empty_post_set()
+    test_non_empty_post_set_2()
+    test_multi_path_islolation()
+    test_isolate_data_name_ordering()
+    test_isolate_data_name_ordering_pre_and_post()
+    test_isolate_stencil_swap_sibling_to_post()
+    test_isolate_stencil_swap_sibling_numerics()
+    test_isolate_keeps_an_overwrite_of_the_input_after_the_nested_sdfg()
+    test_isolate_refuses_to_leave_a_read_unordered_before_an_overwrite()
+    test_an_accumulated_output_stays_out_of_the_pre_state()
+    test_a_node_an_ordering_edge_puts_before_takes_its_outputs_to_the_pre_state()
+    test_an_output_another_writer_also_fills_stays_out_of_the_pre_state()
+    test_a_write_the_post_state_reads_again_runs_only_before_the_isolated_node()
+    test_a_node_written_before_and_after_the_isolated_node_takes_both_writes_in_order()
+    test_an_empty_edge_into_a_node_written_after_the_isolated_node_is_no_write_before_it()
+    test_an_ordering_edge_into_the_isolated_node_puts_its_source_in_the_pre_state()
+    test_an_ordering_edge_from_an_access_node_leaves_no_isolated_node()
+    test_an_ordering_edge_from_a_written_access_node_runs_its_writer_first()
+    test_a_token_read_on_both_sides_of_the_isolated_node_leaves_with_its_writer()

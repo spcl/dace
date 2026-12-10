@@ -41,7 +41,7 @@ single-element WCR straight into the per-thread private buffer -- an *uncontende
 atomic on a thread-local cache line, not a shared one.
 
 Surfacing the WCR here (before
-:class:`~dace.transformation.passes.normalize_wcr.NormalizeWCR`) also *prevents*
+:class:`~dace.transformation.passes.canonicalize.normalization.normalize_wcr.NormalizeWCR`) also *prevents*
 that pass's drop-WCR shortcut, which is unsound for a scatter: it rewrites
 ``oc[bin] (+)= w`` into a plain ``oc[bin] = w`` on the assumption that a write-only
 ``oc`` starts at the reduction identity and the write covers ``oc`` -- true for a
@@ -70,7 +70,7 @@ sequential scatter -- an inner map (single-threaded per outer iteration) or an
 explicitly ``Sequential`` map -- is left as a plain serial WCR accumulate, which is
 already optimal (no atomic contention single-threaded, and an OpenMP ``reduction(...)``
 clause on a non-parallel loop is a no-op). Independently, the whole-buffer refuse-guard
-in :class:`~dace.transformation.passes.normalize_wcr.NormalizeWCR` protects EVERY
+in :class:`~dace.transformation.passes.canonicalize.normalization.normalize_wcr.NormalizeWCR` protects EVERY
 data-dependent scatter sink (parallel or sequential, any op) from the unsound drop-WCR
 rewrite.
 
@@ -106,7 +106,7 @@ def scatter_wcr_op(wcr: str) -> str | None:
 
 def _is_single_element(desc: data.Data) -> bool:
     """True if ``desc`` holds at most one element (a scalar accumulator -- that is
-    :class:`~dace.transformation.passes.normalize_wcr.NormalizeWCR`'s job, not a
+    :class:`~dace.transformation.passes.canonicalize.normalization.normalize_wcr.NormalizeWCR`'s job, not a
     scatter into a bounded buffer)."""
     if isinstance(desc, data.Scalar):
         return True
@@ -161,7 +161,7 @@ def data_dependent_scatter_wcr_edge(nsdfg: nodes.NestedSDFG, oc: str):
     ``max`` / a custom lambda all match.
 
     It is the fail-safe predicate the WCR normalization
-    (:class:`~dace.transformation.passes.normalize_wcr.NormalizeWCR`) keys its
+    (:class:`~dace.transformation.passes.canonicalize.normalization.normalize_wcr.NormalizeWCR`) keys its
     refusal on: the drop-WCR / whole-buffer ``_nnr_out`` / ``_wcr_priv`` rewrites are
     UNSOUND for such a sink -- only one element of a per-iteration whole-array buffer is
     written, the rest read back uninitialised -- so both refuse it (any op, any device)

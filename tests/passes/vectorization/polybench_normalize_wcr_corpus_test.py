@@ -24,7 +24,7 @@ os.environ.setdefault("UCX_VFS_ENABLE", "n")
 
 import pytest
 
-from dace.transformation.passes.normalize_wcr import NormalizeWCR
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from tests.corpus.polybench import polybench
 from tests.passes.vectorization.helpers.corpus_multidim import base_pipeline
 

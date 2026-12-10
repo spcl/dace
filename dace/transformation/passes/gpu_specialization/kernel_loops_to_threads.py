@@ -40,7 +40,7 @@ from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.helpers import isolate_small_map_axes, permute_map
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.interstate.sdfg_nesting import InlineSDFG
-from dace.transformation.passes.minimize_stride_permutation import min_stride_order
+from dace.transformation.passes.minimize_access_strides import min_stride_order
 
 
 def kernel_loop(state: SDFGState, entry: nodes.MapEntry) -> tuple[nodes.NestedSDFG, LoopRegion] | None:

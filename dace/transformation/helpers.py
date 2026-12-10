@@ -1185,8 +1185,13 @@ def state_fission(
     # This map maps the nodes from the old/original state to the corresponding node in the first/new
     #  state. The pure nodes are the exact same objects, but the we copy the boundary nodes, since
     #  they have also to be present inside the second state.
-    first_nodes_map: dict[nodes.Node, nodes.Node] = {node: node for node in pure_first_nodes}
-    first_nodes_map.update({old_bnode: copy.deepcopy(old_bnode) for old_bnode in boundary_nodes})
+    # NOTE: The map is built in the node order of `state`, not by iterating over the sets above,
+    #   in order to ensure deterministic code generation.
+    first_nodes_map: dict[nodes.Node, nodes.Node] = {
+        node: (node if node in pure_first_nodes else copy.deepcopy(node))
+        for node in state.nodes()
+        if node in first_nodes
+    }
 
     # Save the edges that we have to copy.
     subgraph_to_copy = graph.SubgraphView(second_state, first_nodes)
@@ -1545,9 +1550,18 @@ def isolate_nested_sdfg(
         if node not in kept:
             state.remove_node(node)
     if post_state is state:
-        for node in replicated:
+        # A replicated token went with the code it ordered when that code moved out
+        for node in (n for n in replicated if n in state):
             for edge in list(state.in_edges(node)):
                 state.remove_edge(edge)
+    # A token whose writer and reader now sit in different states is ordered by the states themselves
+    for part in (pre_state, middle_state, post_state):
+        for token in [
+            n
+            for n in part.data_nodes()
+            if isinstance(n.desc(part), data.NonMaterial) and (part.in_degree(n) == 0 or part.out_degree(n) == 0)
+        ]:
+            part.detach_node(token)
 
     return (pre_state, middle_state, post_state)
 
@@ -2243,7 +2257,7 @@ def share_out_past_leading_small_axes(
     state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResolver | None = None
 ) -> nodes.MapEntry | None:
     """Share out the ``SMALL`` axes ``map_entry`` has before its first larger one together with that axis (an
-    OpenMP ``collapse``), keeping every axis in its order (the stride order :class:`MinimizeStridePermutation`
+    OpenMP ``collapse``), keeping every axis in its order (the stride order :class:`MinimizeAccessStrides`
     set) and one parallel region.
 
     A map over ``SMALL`` axes only whose body is a single map with a larger axis is first collapsed with it; when
@@ -2441,6 +2455,15 @@ def contained_in(state: SDFGState, node: nodes.Node, scope: nodes.EntryNode) -> 
         curstate = cursdfg.parent
         curscope = cursdfg.parent_nsdfg_node
         cursdfg = cursdfg.parent_sdfg
+    return False
+
+
+def inside_map(sdfg: SDFG) -> bool:
+    """Whether ``sdfg`` is the body of a map at some level of nesting."""
+    while sdfg.parent_nsdfg_node is not None:
+        if sdfg.parent.entry_node(sdfg.parent_nsdfg_node) is not None:
+            return True
+        sdfg = sdfg.parent_sdfg
     return False
 
 

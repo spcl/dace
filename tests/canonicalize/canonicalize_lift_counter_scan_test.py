@@ -11,8 +11,12 @@ import dace
 from dace.libraries.standard.nodes.scan import Scan
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.lift_counter_scan import INCREMENT_PREFIX, MIN_PREFIX, LiftCounterScan
-from dace.transformation.passes.canonicalize.loop_to_stream_compaction import MASK_PREFIX
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import (
+    INCREMENT_PREFIX,
+    MIN_PREFIX,
+    LiftCounterScan,
+)
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import MASK_PREFIX
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus import corpus_suite as suite
 from tests.corpus.gpu_offload_corpus_test import canon_gpu
@@ -108,6 +112,8 @@ def test_a_counter_bumped_every_iteration_becomes_a_scan_and_two_parallel_loops(
     assert np.array_equal(start, want) and cnt[0] == total
 
 
+# Reproducer (never remove): the counter scan printed its floor-division step as __int_floor into interstate code, which
+# failed to compile (lift_counter_scan step_of, fix 1fe46d55d4)
 @pytest.mark.parametrize("size", [1, 64, 1000])
 def test_a_guarded_bump_read_before_the_guard_adds_nothing_where_the_guard_fails(size):
     sdfg = canonical(guarded_offsets)

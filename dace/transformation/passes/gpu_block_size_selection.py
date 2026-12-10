@@ -52,7 +52,7 @@ from dace.sdfg.state import SDFGState
 from dace.sdfg.utils import has_literal_capacity
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.minimize_stride_permutation import access_begins
+from dace.transformation.passes.minimize_access_strides import access_begins
 
 #: Schedules whose maps derive the block size themselves; a device map wrapping
 #: one of these must not also carry a preset ``gpu_block_size``.
@@ -151,7 +151,7 @@ def domain_matched_block(
 def unit_stride_counts(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) -> list[int]:
     """Per map parameter, in CUDA ``x, y, z`` order, how many accesses in the map's scope it indexes at unit
     stride: alone, with coefficient one, on the array's stride-1 dimension. Accesses inside a nested SDFG in the
-    scope count too (:func:`~dace.transformation.passes.minimize_stride_permutation.access_begins`)."""
+    scope count too (:func:`~dace.transformation.passes.minimize_access_strides.access_begins`)."""
     params = list(map_entry.map.params)[::-1]
     counts = [0] * len(params)
     scope = state.scope_subgraph(map_entry, include_entry=False, include_exit=False)

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`~dace.transformation.passes.loop_to_state_scan.LoopToStateScan` and the finite-state analysis."""
+"""Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_state_scan.LoopToStateScan` and the finite-state analysis."""
 
 import numpy as np
 import pytest
@@ -10,7 +10,7 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis.carried_state import gf2_state
 from dace.transformation.passes.analysis.finite_state import finite_state
 from dace.transformation.passes.canonicalize import pipeline
-from dace.transformation.passes.loop_to_state_scan import LoopToStateScan
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_state_scan import LoopToStateScan
 
 N, NS, NA, NI = (dace.symbol(name, dace.int64) for name in ("N", "NS", "NA", "NI"))
 

@@ -25,7 +25,7 @@ from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState, is_written
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.sink_last_only_scan_store import PINNED_BY as SINK_PINNED_BY
+from dace.transformation.passes.canonicalize.dead_carried_store import PINNED_BY as SINK_PINNED_BY
 
 
 def one_operation(tasklet: nodes.Tasklet) -> bool:

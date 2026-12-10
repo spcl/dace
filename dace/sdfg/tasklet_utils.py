@@ -360,6 +360,16 @@ def tasklet_assignment(tasklet: "dace.nodes.Tasklet") -> ast.Assign | None:
     return single_assignment(tasklet.code.as_string)
 
 
+def copy_input_connector(tasklet: "dace.nodes.Tasklet") -> str | None:
+    """The input connector of the pure copy ``__out = __inp`` the tasklet is, else ``None``."""
+    stmt = tasklet_assignment(tasklet)
+    if stmt is None:
+        return None
+    if isinstance(stmt.value, ast.Name) and stmt.value.id in tasklet.in_connectors:
+        return stmt.value.id
+    return None
+
+
 def replace_code(
     code_str: str,
     code_lang: dace.dtypes.Language,
@@ -403,13 +413,13 @@ def replace_code(
         except Exception as e:
             try:
                 new_rhs_sym_expr = dace.symbolic.SymExpr(code_str).subs(repldict)
-                cleaned_expr = sympy.pycode(new_rhs_sym_expr, allow_unknown_functions=True).strip()
+                cleaned_expr = dace.symbolic.symstr(new_rhs_sym_expr, cpp_mode=False).strip()
                 return f"{cleaned_expr}"
             except Exception as e:
                 return code_str
         try:
             new_rhs_sym_expr = dace.symbolic.SymExpr(rhs).subs(repldict)
-            cleaned_expr = sympy.pycode(new_rhs_sym_expr, allow_unknown_functions=True).strip()
+            cleaned_expr = dace.symbolic.symstr(new_rhs_sym_expr, cpp_mode=False).strip()
             return f"{lhs.strip()} = {cleaned_expr}"
         except Exception as e:
             return _str_replace(lhs, rhs)

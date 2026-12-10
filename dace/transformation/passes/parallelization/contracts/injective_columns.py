@@ -212,8 +212,12 @@ class InjectiveColumnScatters(ppl.Pass):
         when that makes its element loop conflict-free on ``name``; the fallback arm is the nest as it was."""
         inner = outer.nodes()[0]
         for idx in column_tables(sdfg, outer):
-            checked = array_facts.ArrayFact(array_facts.FactKind.COLUMN_INJECTIVE, idx, origin="runtime check")
-            if array_facts.conflict_free_under_facts(sdfg, inner, name, assumed=(checked,)) is None:
+            checked = symbolic.Premise(
+                symbolic.PremiseKind.COLUMN_INJECTIVE,
+                source=symbolic.PremiseSource.INFERRED,
+                origin="runtime check",
+            )
+            if array_facts.conflict_free_under_facts(sdfg, inner, name, assumed=[(idx, checked)]) is None:
                 continue
             vouched = frozenset({name})
             if not self.contract_accepts(inner, vouched):
@@ -235,9 +239,7 @@ class InjectiveColumnScatters(ppl.Pass):
                 for state in par_loop.nodes():
                     for node in state.nodes() if isinstance(state, SDFGState) else ():
                         if isinstance(node, nodes.NestedSDFG) and idx in node.in_connectors:
-                            node.sdfg.add_data_assumption(
-                                idx, symbolic.DataFact(symbolic.DataFactKind.COLUMN_INJECTIVE)
-                            )
+                            node.sdfg.add_data_assumption(idx, symbolic.Premise(symbolic.PremiseKind.COLUMN_INJECTIVE))
 
             labels = (
                 f"parallel -- the runtime check found every column of {idx} increasing ({count} == 0), so within "

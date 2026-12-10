@@ -114,7 +114,7 @@ def test_an_unreadable_mask_declines_the_loop():
 
 def test_the_pair_scatter_parallelizes():
     sdfg = built(pair_scatter)
-    assert sgm.ScatterToGuardedMaps().apply_pass(sdfg, {}) == 1
+    assert sgm.ScatterToGuardedMaps(emit_unparallelized_else_branch=False).apply_pass(sdfg, {}) == 1
     assert loop_labels(sdfg) == []
     assert has_map(sdfg)
     sdfg.validate()
@@ -132,7 +132,7 @@ def test_repeated_coordinates_are_not_a_collision():
         ref[xi[j], yi[j]] = val[j]
 
     sdfg = built(pair_scatter)
-    sgm.ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sgm.ScatterToGuardedMaps(emit_unparallelized_else_branch=False).apply_pass(sdfg, {})
     got = np.zeros((m, n), dtype=np.int64)
     sdfg(out=got, xi=xi, yi=yi, val=val, M=m, N=n, K=m * n)
     assert np.array_equal(got, ref)
@@ -155,7 +155,7 @@ def test_a_masked_scatter_keeps_its_values():
             ref[xi[j], yi[j]] = val[j]
 
     sdfg = built(masked_pair_scatter)
-    sgm.ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sgm.ScatterToGuardedMaps(emit_unparallelized_else_branch=False).apply_pass(sdfg, {})
     assert loop_labels(sdfg) == []
     got = np.zeros((m, n), dtype=np.int64)
     sdfg(out=got, xi=xi, yi=yi, val=val, keep=keep, M=m, N=n, K=2 * m * n)
@@ -199,7 +199,7 @@ def test_an_index_array_is_read_at_its_own_rank():
     val = np.arange(1, m * n + 1, dtype=np.int64)
 
     sdfg = built(row_pair_scatter)
-    assert sgm.ScatterToGuardedMaps().apply_pass(sdfg, {}) == 1
+    assert sgm.ScatterToGuardedMaps(emit_unparallelized_else_branch=False).apply_pass(sdfg, {}) == 1
     assert loop_labels(sdfg) == [] and has_map(sdfg)
     sdfg.validate()
 

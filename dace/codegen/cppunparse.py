@@ -118,6 +118,11 @@ _CTYPE_NAMES = frozenset(typeclass.ctype for typeclass in dtypes.TYPECLASS_TO_ST
 _IMPLICITLY_CONVERTING_TYPES = frozenset(dtypes.FLOAT_TYPES - {dtypes.float32, dtypes.float64})
 
 
+def _is_str_constant(node: ast.AST) -> bool:
+    # ``ast.Str`` was removed in Python 3.14; it matched a string ``ast.Constant``.
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
 def interleave(inter, f, seq, **kwargs):
     """
     Call f on each item in seq, calling inter() in between.
@@ -1154,8 +1159,8 @@ class CPPUnparser:
             # raise NotImplementedError(ast.dump(t, True, True))
         if t.format_spec is not None:
             self.write(":")
-            if isinstance(t.format_spec, ast.Str):
-                self.write(t.format_spec.s)
+            if _is_str_constant(t.format_spec):
+                self.write(t.format_spec.value)
             else:
                 self.dispatch(t.format_spec)
         self.write("}")
@@ -1164,8 +1169,8 @@ class CPPUnparser:
         # JoinedStr(expr* values)
         self.write("f'''")
         for value in t.values:
-            if isinstance(value, ast.Str):
-                self.write(value.s)
+            if _is_str_constant(value):
+                self.write(value.value)
             else:
                 self.dispatch(value)
         self.write("'''")

@@ -3,7 +3,7 @@
 
 A View in front of a library node blocks fusion and widens the memlets around it to the whole array. The nodes find
 the offset, leading dimension and step in the memlet subset, so the frontend wires a sliced operand to the array it
-slices, and ``LoopToTranspose`` writes its window's subsets directly. A View stays where the slice is no subset of
+slices, and ``LiftContractions``' permutation row writes its window's subsets directly. A View stays where the slice is no subset of
 the node's operand: a unit dimension the matrix nodes would squeeze away.
 """
 

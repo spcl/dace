@@ -8,6 +8,7 @@ of the six patterns, and that nothing changes about which ones are refused.
 """
 
 import copy
+import dataclasses
 
 import numpy as np
 import pytest
@@ -15,7 +16,10 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.transformation.dataflow import WCRToAugAssign
-from dace.transformation.passes.canonicalize.revert_nonreduction_wcr import RevertNonReductionWCR, wcr_candidates
+from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import (
+    RevertNonReductionWCR,
+    wcr_candidates,
+)
 from dace.transformation.passes.pattern_matching import PatternApplyOnceEverywhere
 
 N = 8
@@ -376,7 +380,7 @@ def test_an_accumulation_through_a_declared_permutation_is_a_plain_update():
         # Nothing known of ``idx``: two iterations may meet.
         None,
         # Distinct apart from a sentinel, which any number of iterations may hold.
-        dace.symbolic.permutation(0, M - 1)._replace(sentinel=-1),
+        dataclasses.replace(dace.symbolic.permutation(0, M - 1), sentinel=-1),
     ],
 )
 def test_an_accumulation_through_an_index_with_repeats_keeps_its_wcr(fact):

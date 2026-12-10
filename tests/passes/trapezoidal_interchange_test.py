@@ -3,7 +3,7 @@
 
 Two gates kept every LLR nest in whatever order it was written. ``MapInterchange`` refused any nest
 whose inner range mentions the outer parameter -- which is every triangular and trapezoidal nest --
-and ``MinimizeStridePermutation`` refused any nest whose strides are not concrete numbers, which on
+and ``MinimizeAccessStrides`` refused any nest whose strides are not concrete numbers, which on
 symbolic shapes is all of them. TSVC ``s1232`` therefore kept a stride-``LEN_2D`` innermost loop.
 """
 
@@ -15,7 +15,7 @@ from dace.sdfg import nodes
 from dace.transformation.dataflow.map_interchange import MapInterchange
 from dace.transformation.passes.canonicalize import pipeline as canon
 from dace.transformation.passes.canonicalize.tracked_assumptions import tracked_assumptions
-from dace.transformation.passes.minimize_stride_permutation import UndecidableStride, stride_difference_sign
+from dace.transformation.passes.minimize_access_strides import UndecidableStride, stride_difference_sign
 
 N = dace.symbol("N", dtype=dace.int64)
 V = dace.symbol("V", dtype=dace.int64)

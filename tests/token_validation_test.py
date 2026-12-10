@@ -219,6 +219,30 @@ def test_dependency_pairs_stay_inside_their_scope():
         invalid.validate()
 
 
+# Reproducer (never remove): the token check computed scopes on the state without its tokens, where a tasklet a token
+# alone feeds inside a map became a source at the top level: "Leftover nodes in queue", hidden behind
+# StateSubgraphView has no find_cycles (CI Integration Tests, CloudSC single_state_body_17)
+def test_a_tasklet_fed_only_by_a_token_inside_a_map_validates():
+    sdfg = dace.SDFG("token_only_reader_in_map")
+    sdfg.add_array("A", [4], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:4"})
+    first = state.add_tasklet("first", {}, {}, "pass")
+    second = state.add_tasklet("second", {}, {"o": None}, "o = 1.0")
+    state.add_nedge(entry, first, Memlet())
+    state.add_nedge(first, exit_node, Memlet())
+    exit_node.add_in_connector("IN_A")
+    exit_node.add_out_connector("OUT_A")
+    state.add_edge(second, "o", exit_node, "IN_A", Memlet("A[i]"))
+    state.add_edge(exit_node, "OUT_A", state.add_write("A"), None, Memlet("A[0:4]"))
+    # As a pass leaves it: ``second`` reaches the map through its write alone, ordered after ``first`` by the token
+    sdfg.add_datadesc("token", dt.Token())
+    token = state.add_access("token")
+    state.add_nedge(first, token, Memlet("token[0]"))
+    state.add_nedge(token, second, Memlet("token[0]"))
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_unused_token_descriptor_is_valid()
     test_add_dependency_creates_fresh_unnamed_pairs()
@@ -230,3 +254,4 @@ if __name__ == "__main__":
     test_each_token_access_requires_exactly_one_write_and_read()
     test_token_descriptor_cannot_be_reused_across_access_nodes_or_states()
     test_dependency_pairs_stay_inside_their_scope()
+    test_a_tasklet_fed_only_by_a_token_inside_a_map_validates()

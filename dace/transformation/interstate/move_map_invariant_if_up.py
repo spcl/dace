@@ -910,6 +910,8 @@ class MoveMapInvariantIfUp(ppl.Pass):
         outer_cb.add_branch(cond, wrap)
 
         skipped = copy.deepcopy(st)
+        # A copy outside the graph has no SDFG of its own; removing nodes from it looks up their descriptors
+        skipped.sdfg = st.sdfg
         for ns in [skipped.node(node_id) for node_id in conditionals]:
             # What a guard writes through an access node in the body reaches only the exit (``_equal_guards_at``)
             results = {e.dst for e in skipped.out_edges(ns) if isinstance(e.dst, AccessNode)}
@@ -929,6 +931,9 @@ class MoveMapInvariantIfUp(ppl.Pass):
                 if kept is not None:
                     skipped.add_edge(kept, None, out.dst, out.dst_conn, copy.deepcopy(out.data))
                     skipped.remove_edge(out)
+            # The order a token gave the skipped guard goes with it; its edges below are removed one by one
+            for token in skipped.adjacent_tokens(ns):
+                skipped.detach_node(token)
             for e in list(skipped.in_edges(ns)) + list(skipped.out_edges(ns)):
                 if e in skipped.edges():
                     skipped.remove_memlet_path(e)

@@ -13,7 +13,6 @@ from dace.codegen.common import update_persistent_desc
 from dace.codegen.dispatcher import DefinedType, TargetDispatcher
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.prettycode import CodeIOStream
-from dace.codegen.python.dialects.cuda_tile_cpp import expand_outside_tile_kernels
 from dace.codegen.target import TargetCodeGenerator
 from dace.codegen.targets import cpp
 from dace.codegen.targets.cpp import mangle_dace_state_struct_name, ptr, sym2cpp
@@ -53,6 +52,7 @@ from dace.codegen.targets.experimental_cuda_helpers.scope_strategies import (
     WarpScopeGenerator,
     tile_kernel_dimensions,
 )
+from dace.codegen.tile_kernels import expand_outside_tile_kernels
 from dace.config import Config
 from dace.frontend import operations
 from dace.libraries.standard.helper import CURRENT_STREAM_NAME, GPU_RESIDENT_STORAGES

@@ -20,7 +20,7 @@ import dace
 from dace import symbolic
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
 from dace.sdfg.state import ConditionalBlock
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.gpu_specialization.gate_inner_loop_scatter_guards import (
     GateInnerLoopScatterGuards,
 )

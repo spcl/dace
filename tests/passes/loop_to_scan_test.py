@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`~dace.transformation.passes.loop_to_scan.LoopToScan`."""
+"""Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan.LoopToScan`."""
 
 import copy
 import re
@@ -10,9 +10,9 @@ import pytest
 import dace
 from dace.libraries.standard.nodes.scan import Scan, ScanOp, in_connector, init_connector, out_connector
 from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.lift_preprocess import LiftPreprocess
-from dace.transformation.passes.loop_to_scan import LoopToScan
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 
@@ -1762,7 +1762,7 @@ def test_refuses_when_carrier_has_sibling_seed_write_forward():
     codegen built a carry buffer whose seed slot wasn't populated from the sibling write,
     so output diverged from the oracle. Asserts (a) no ``Scan`` libnode, (b) end-to-end
     match vs the sequential oracle."""
-    from dace.transformation.passes.loop_to_scan import LoopToScan
+    from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
 
     n, k = 7, 8
     sdfg = _prefix_scan_with_outside_seed.to_sdfg(simplify=True)
@@ -1793,7 +1793,7 @@ def test_refuses_when_carrier_has_sibling_seed_write_backward():
     ``NormalizeNegativeStride`` rewrites to forward iteration; the matcher sees a coef=-1
     carry-read; the sibling-seed-write check on the original ``x[K-1] = ...`` initialiser
     also covers this."""
-    from dace.transformation.passes.loop_to_scan import LoopToScan
+    from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
 
     n, k = 4, 6
     sdfg = _backward_recurrence_with_outside_seed.to_sdfg(simplify=True)
@@ -1850,7 +1850,7 @@ def test_lifts_forward_flat_1d_scan_with_in_kernel_seed(prog, seed_len):
     untouched seed slot from the live array. Asserts a single Scan libnode (the
     stride-``seed_len`` residue classes are encoded in one Scan's ``stride``) and
     end-to-end numeric match vs the sequential oracle."""
-    from dace.transformation.passes.loop_to_scan import LoopToScan
+    from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
 
     sdfg = prog.to_sdfg(simplify=True)
     LiftPreprocess().apply_pass(sdfg, {})
@@ -1889,7 +1889,7 @@ def test_refuses_multi_step_recurrence_with_multiple_carrier_reads():
     single 1-step carry buffer; a second read of the carrier at a different
     subset stays as a direct array load and sees the wrong value once the
     scan reorders iterations."""
-    from dace.transformation.passes.loop_to_scan import LoopToScan
+    from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
 
     n = 21
     sdfg = _two_step_descending_recurrence.to_sdfg(simplify=True)
@@ -1955,7 +1955,7 @@ def test_fuse_body_states_refuses_carry_through_state_boundary():
 @dace.program
 def nested_scan_parallel_inner(aa: dace.float64[N, N], bb: dace.float64[N, N]):
     # j carries the recurrence (outer), i is the data-parallel inner axis -- the
-    # shape LoopStridePermutation produces by moving the unit-stride axis inner.
+    # shape MinimizeAccessStrides produces by moving the unit-stride axis inner.
     for j in range(1, N):
         for i in range(N):
             aa[j, i] = aa[j - 1, i] + bb[j, i]
@@ -2814,7 +2814,7 @@ def _distance_program():
 def test_a_symbolic_carry_distance_lifts_to_a_strided_affine_scan():
     """The carry may reach back S elements, which is S residue-class scans and one ``stride``."""
     from dace.libraries.standard.nodes.scan import Scan, ScanOp
-    from dace.transformation.passes.lift_preprocess import LiftPreprocess
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 
     sdfg = _distance_program()
     LiftPreprocess().apply_pass(sdfg, {})
@@ -2830,7 +2830,7 @@ def test_the_three_distance_cases_are_split_under_a_runtime_test():
     """K >= 1 is a scan, K == 0 has no carry at all, K < 0 is an anti-dependence. Emitting any one
     of them unconditionally is wrong on the other two, so the pass emits the branch."""
     from dace.sdfg.state import ConditionalBlock
-    from dace.transformation.passes.lift_preprocess import LiftPreprocess
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 
     sdfg = _distance_program()
     LiftPreprocess().apply_pass(sdfg, {})
@@ -2851,7 +2851,7 @@ def test_the_three_distance_cases_are_split_under_a_runtime_test():
 def test_the_strided_affine_scan_matches_the_sequential_recurrence(k):
     """The numbers, at every distance the branch structure has to cover -- including the K == 0
     arm, where the substituted clone must compute ``a[i] = 0.75*a[i] + b[i]*c[i]`` and not a scan."""
-    from dace.transformation.passes.lift_preprocess import LiftPreprocess
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 
     sdfg = _distance_program()
     LiftPreprocess().apply_pass(sdfg, {})
@@ -2880,7 +2880,7 @@ def test_an_affine_operand_that_is_already_a_slice_is_not_copied():
     full pass each way over data the scan then reads anyway.
     """
     from dace.libraries.standard.nodes.scan import Scan
-    from dace.transformation.passes.lift_preprocess import LiftPreprocess
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 
     N = dace.symbol("N")
 
@@ -2910,7 +2910,7 @@ def test_an_affine_operand_that_is_already_a_slice_is_not_copied():
 def test_a_computed_affine_operand_still_gets_its_buffer():
     """The converse: ``b[i]*c[i]`` is not a slice of anything, so the body must still build it --
     that build is what leaves the loop data-parallel."""
-    from dace.transformation.passes.lift_preprocess import LiftPreprocess
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 
     N = dace.symbol("N")
 

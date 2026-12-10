@@ -241,7 +241,7 @@ def declared(loop: LoopRegion, schedule: Schedule) -> bool:
     rowed by ``indptr`` each carry a ``LEVEL_SCHEDULE`` fact, and those are the program's only two, so they belong
     together."""
     resolver = SymbolResolver()
-    kind = symbolic.DataFactKind.LEVEL_SCHEDULE
+    kind = symbolic.PremiseKind.LEVEL_SCHEDULE
     order = [f.segments for f in resolver.data_facts_at(loop, schedule.order) if f.kind is kind]
     indices = [f.segments for f in resolver.data_facts_at(loop, schedule.indices) if f.kind is kind]
     sdfg = loop.sdfg

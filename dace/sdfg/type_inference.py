@@ -45,6 +45,9 @@ KNOWN_FUNCTIONS: dict[str, Callable[[list[dtypes.typeclass]], dtypes.typeclass]]
     "PyMod": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "CMod": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "PyFloor": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
+    # The Python printer's lowercase spellings of the modulo pair (a ``CMod`` prints as ``c_mod(...)``)
+    "py_mod": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
+    "c_mod": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     # ``dace::math::ipow(T a, unsigned b)`` returns T
     "ipow": lambda arg_types: arg_types[0],
 }
@@ -139,7 +142,7 @@ def infer_expr_type(code, symbols=None):
         if has_typed_constant:
             parsed_ast = ast.parse(symstr(code))
         else:
-            parsed_ast = ast.parse(sympy.printing.pycode(code, allow_unknown_functions=True))
+            parsed_ast = ast.parse(symstr(code, cpp_mode=False))
     elif isinstance(code, SymExpr):
         has_typed_constant = any(
             isinstance(node, symbolic.TypedConstant) for node in sympy.preorder_traversal(code.expr)
@@ -147,7 +150,7 @@ def infer_expr_type(code, symbols=None):
         if has_typed_constant:
             parsed_ast = ast.parse(symstr(code.expr))
         else:
-            parsed_ast = ast.parse(sympy.printing.pycode(code.expr, allow_unknown_functions=True))
+            parsed_ast = ast.parse(symstr(code.expr, cpp_mode=False))
     else:
         raise TypeError(f"Cannot convert type {type(code)} to a Python AST.")
 
@@ -330,10 +333,8 @@ def _generic_FunctionDef(t, symbols, inferred_symbols):
         _dispatch(deco, symbols, inferred_symbols)
 
     if getattr(t, "returns", False):
-        if isinstance(t.returns, ast.NameConstant):
-            if t.returns.value is not None:
-                _dispatch(t.returns, symbols, inferred_symbols)
-        else:
+        # A ``-> None`` annotation has no type to infer.
+        if not (isinstance(t.returns, ast.Constant) and t.returns.value is None):
             _dispatch(t.returns, symbols, inferred_symbols)
 
     _dispatch(t.args, symbols, inferred_symbols)
@@ -400,18 +401,23 @@ def _Str(t, symbols, inferred_symbols):
     return dtypes.pointer(dtypes.int8)
 
 
+def _is_str_constant(node: ast.AST) -> bool:
+    # ``ast.Str`` was removed in Python 3.14; it matched a string ``ast.Constant``.
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
 def _FormattedValue(t, symbols, inferred_symbols):
     # FormattedValue(expr value, int? conversion, expr? format_spec)
     _dispatch(t.value, symbols, inferred_symbols)
 
     if t.format_spec is not None:
-        if not isinstance(t.format_spec, ast.Str):
+        if not _is_str_constant(t.format_spec):
             _dispatch(t.format_spec, symbols, inferred_symbols)
 
 
 def _JoinedStr(t, symbols, inferred_symbols):
     for value in t.values:
-        if not isinstance(value, ast.Str):
+        if not _is_str_constant(value):
             _dispatch(value, symbols, inferred_symbols)
     return dtypes.pointer(dtypes.int8)
 

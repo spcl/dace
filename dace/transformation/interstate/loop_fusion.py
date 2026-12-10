@@ -6,7 +6,8 @@
 sibling loops that ``LoopToMap`` refused (recurrences, Thomas sweeps, sequential scans) are never fused.
 This transformation fuses ONE such pair -- same iteration space, straight-line bodies (a linear chain of
 blocks, ``ConditionalBlock``s included) -- into one loop whose body runs the first body then the second per
-iteration. The ``FuseLoops`` PASS is exactly this
+iteration. Two loops over adjacent ranges ``[A, B)`` and ``[B, C)`` with one body, or with a split accumulator between
+them (``acc OP= f(i); tail = id; tail OP= f(i); acc OP tail``), fuse into one loop over ``[A, C)``. The ``FuseLoops`` PASS is exactly this
 transformation applied to every legal pair until a fixpoint; the transformation is the source of truth for
 the legality kernel, so the pass and the transformation can never disagree.
 
@@ -55,7 +56,12 @@ from dace.transformation import helpers, transformation
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
-from dace.transformation.passes.canonicalize.fuse_consecutive_loops import symbolically_equal
+from dace.transformation.passes.canonicalize.guarded_fusion import (
+    adjacent_identical,
+    fold_split_accumulator,
+    merge_adjacent,
+    symbolically_equal,
+)
 from dace.transformation.passes.iteration_domain import loop_trip_count, same_trip_count
 from dace.transformation.passes.loop_fission import linear_blocks, single_compute_state
 
@@ -72,6 +78,9 @@ class LoopFusion(transformation.MultiStateTransformation):
 
     first = transformation.PatternNode(LoopRegion)
     second = transformation.PatternNode(LoopRegion)
+    # Only in the split-accumulator expression: the state setting the remainder's fresh accumulator, and the one folding it
+    init_state = transformation.PatternNode(SDFGState)
+    post_state = transformation.PatternNode(SDFGState)
 
     defer_doall = properties.Property(
         dtype=bool,
@@ -88,7 +97,10 @@ class LoopFusion(transformation.MultiStateTransformation):
 
     @classmethod
     def expressions(cls):
-        return [sdutil.node_path_graph(cls.first, cls.second)]
+        return [
+            sdutil.node_path_graph(cls.first, cls.second),
+            sdutil.node_path_graph(cls.first, cls.init_state, cls.second, cls.post_state),
+        ]
 
     def can_be_applied(
         self,
@@ -98,6 +110,8 @@ class LoopFusion(transformation.MultiStateTransformation):
         permissive: bool = False,
     ) -> bool:
         first, second = self.first, self.second
+        if expr_index == 1:
+            return fold_split_accumulator(first, self.init_state, second, self.post_state, apply=False)
         if second is first:
             return False
         # Both loops must be sole neighbours across the connecting edge: nothing else runs before/after
@@ -115,7 +129,8 @@ class LoopFusion(transformation.MultiStateTransformation):
         if link.data.condition is not None and link.data.condition.as_string not in ("1", "True", "(1)"):
             return False
         if not self._same_iteration_space(first, second):
-            return False
+            # ``[A, B)`` then ``[B, C)`` with one body is the loop over ``[A, C)``: the same iterations in the same order
+            return adjacent_identical(first, second)
         if not loop_analysis.fixed_iteration_space(first) or not loop_analysis.fixed_iteration_space(second):
             return False
         if self._shares_symbols(first, second):
@@ -165,6 +180,12 @@ class LoopFusion(transformation.MultiStateTransformation):
         # NodeNotFoundError. `first` survives the merge (only `second` is spliced out), so the reference
         # stays valid.
         first, second = self.first, self.second
+        if self.expr_index == 1:
+            fold_split_accumulator(first, self.init_state, second, self.post_state, apply=True)
+            return
+        if not self._same_iteration_space(first, second):
+            merge_adjacent(graph, first, second)
+            return
         known1, known2 = loop_analysis.is_known_parallel(first), loop_analysis.is_known_parallel(second)
         # ``can_be_applied`` proved the unmarked one parallel when ``dont_mix_known_parallel`` let a mixed pair through.
         promoted = self.dont_mix_known_parallel and known1 != known2

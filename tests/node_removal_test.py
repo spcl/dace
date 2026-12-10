@@ -1,4 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import copy
+
 import pytest
 
 import dace
@@ -247,6 +249,26 @@ def test_token_pair_splice_and_malformed_token_refusal():
     assert_snapshot(malformed_state, malformed_snapshot)
 
 
+# Reproducer (never remove): LoopToScan prunes a deepcopied loop body, whose state has no SDFG to resolve tokens by
+def test_a_tasklet_leaves_a_detached_state_copy():
+    sdfg = dace.SDFG("detached_removal")
+    sdfg.add_array("A", [4], dace.float64)
+    state = sdfg.add_state("state")
+    first = state.add_tasklet("first", {}, {}, "pass")
+    second = state.add_tasklet("second", {}, {}, "pass")
+    state.add_dependency(first, second)
+    copy_state = copy.deepcopy(state)
+    assert copy_state.sdfg is None
+    copy_first = next(n for n in copy_state.nodes() if isinstance(n, nd.Tasklet) and n.label == "first")
+    copy_state.remove_nodes_from([copy_first])
+    assert copy_first not in copy_state.nodes()
+    assert first in state.nodes()
+    # The access nodes go too (thomas_solve's split carriers): a detached state keeps every descriptor
+    copy_state.add_access("A")
+    copy_state.remove_nodes_from([n for n in copy_state.nodes() if isinstance(n, nd.AccessNode)])
+    assert not any(isinstance(n, nd.AccessNode) for n in copy_state.nodes())
+
+
 if __name__ == "__main__":
     test_splice_preserves_chain()
     test_destructive_removal_discards_dependencies_and_cleans_tokens()
@@ -258,3 +280,4 @@ if __name__ == "__main__":
     test_splice_rejects_real_data_atomically()
     test_splice_rejects_missing_self_loop_and_scope_nodes()
     test_token_pair_splice_and_malformed_token_refusal()
+    test_a_tasklet_leaves_a_detached_state_copy()

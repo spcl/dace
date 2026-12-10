@@ -34,7 +34,7 @@ from dace.transformation.interstate.loop_to_map import (
     unindex_flow_region,
 )
 from dace.transformation.passes.analysis import array_facts, loop_analysis
-from dace.transformation.passes.canonicalize.fuse_consecutive_loops import plan_guarded_fusion
+from dace.transformation.passes.canonicalize.guarded_fusion import plan_guarded_fusion
 
 
 class ProbeSession:
@@ -467,7 +467,7 @@ def lift(
     """
     sd = loop.sdfg
     xform.loop = loop
-    facts: list[array_facts.ArrayFact] = []
+    facts: list[array_facts.Fact] = []
     vouched: list[str] = []
     expanded: list[str] | None = None
     if not proven and not probe(xform, loop, facts, vouched, permissive):
@@ -524,7 +524,7 @@ def lift(
     # An update of a container no two iterations write alike is no reduction: ``accumulates`` reads this
     node.map.conflict_free_writes = sorted((xform.contract_arrays | set(vouched)) - xform.assume_wcr)
     if facts:
-        note = FACTS_NOTE.format(facts="; ".join(f.describe() for f in facts))
+        note = FACTS_NOTE.format(facts="; ".join(array_facts.describe(array, fact) for array, fact in facts))
         node.specialization_hint = "\n".join(h for h in (node.specialization_hint, note) if h)
     # LoopToMap connects the body's nested SDFG through whole arrays; its per-iteration accesses
     # (``T[k]``) are what lets a later fusion see one element per iteration. Only this state, so the
@@ -537,7 +537,7 @@ def lift(
 
 
 def rescuing_buffers(
-    xform: LoopLift, loop: LoopRegion, facts: list[array_facts.ArrayFact], permissive: bool = False
+    xform: LoopLift, loop: LoopRegion, facts: list[array_facts.Fact], permissive: bool = False
 ) -> list[str] | None:
     """After :func:`probe` refused ``loop``: the buffers whose expansion makes the probe accept it, each one a
     refusal named and :func:`~dace.transformation.passes.buffer_expansion.rescues` admits; ``None`` if there are none.
@@ -586,7 +586,7 @@ def rescuing_wcr(loop: LoopRegion, admits: Callable[[LoopRefusal], bool]) -> fro
 def probe(
     xform: LoopLift,
     loop: LoopRegion,
-    facts: list[array_facts.ArrayFact],
+    facts: list[array_facts.Fact],
     vouched: list[str] | None = None,
     permissive: bool = False,
 ) -> bool:
@@ -599,7 +599,7 @@ def probe(
             facts.extend(xform.solver_facts.used)
         return True
     vouched_arrays, vouched_reads = xform.contract_arrays, xform.contract_reads
-    used: list[array_facts.ArrayFact] = []
+    used: list[array_facts.Fact] = []
     try:
         # A conditional write is refused as dynamic when its index is not the iterator's: the same proof settles it
         while xform.last_refusal is not None and xform.last_refusal.kind in (

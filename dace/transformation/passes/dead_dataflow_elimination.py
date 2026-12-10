@@ -341,8 +341,9 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                                 ):
                                     entered.add((path[0].src, path[0].dst))
                                 # Keep track of predecessors of removed nodes for connector pruning
+                                # A token edge has no connector to prune
                                 if isinstance(leaf.src, nodes.NestedSDFG):
-                                    if not leaf.data.is_empty():
+                                    if not leaf.data.is_empty() and leaf.src_conn is not None:
                                         predecessor_nsdfgs[leaf.src].add(leaf.src_conn)
 
                                 # Pruning connectors on tasklets sometimes needs to change their code.

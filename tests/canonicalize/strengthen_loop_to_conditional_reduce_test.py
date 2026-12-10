@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Strengthening test for
-:class:`~dace.transformation.passes.canonicalize.loop_to_conditional_reduce.LoopToConditionalReduce`.
+:class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce.LoopToConditionalReduce`.
 
 Former soundness hole: when the accumulated addend is a COMPUTED expression (not
 a bare array element), ``_addend_gather`` traces the addend to the transient
@@ -25,7 +25,7 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.loop_to_conditional_reduce import LoopToConditionalReduce
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce import LoopToConditionalReduce
 
 N = dace.symbol("N")
 

@@ -25,7 +25,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeLoopsAndMaps
+from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopsAndMaps
 
 N, M, S = dace.symbol("N"), dace.symbol("M"), dace.symbol("S")
 
@@ -105,7 +105,7 @@ def loop_gather_negative_start(w: dace.float64[N, M], cidx: dace.int32[N, 2], b:
 @dace.program
 def loop_gather_symbolic_step(w: dace.float64[N, M], cidx: dace.int32[N, 2], b: dace.float64[N, M]):
     # Sequential ``range`` form with a ``dace.symbol`` stride over the
-    # neighbour-gather body (exercises ``_normalize_loop``).
+    # neighbour-gather body (exercises ``normalize_loop``).
     for i in range(0, N, S):
         for j in range(M):
             b[i, j] = 2.0 * w[cidx[i, 0], j] - 0.5 * w[cidx[i, 1], j]

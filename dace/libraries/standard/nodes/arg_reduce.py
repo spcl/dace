@@ -3,7 +3,7 @@
 
 A dedicated reduction library node (separate from :class:`Reduce`, which is a
 single-output *value* fold) for the argmax / argmin pattern that
-:class:`~dace.transformation.passes.canonicalize.arg_max_lift.ArgMaxLift` lifts.
+:class:`~dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift.ArgMaxLift` lifts.
 It has **two scalar outputs** -- ``_out_val`` (the extreme value; the input's
 dtype) and ``_out_idx`` (its position; ``int64`` by default) -- and reduces over
 the full input slice presented on ``_in``.

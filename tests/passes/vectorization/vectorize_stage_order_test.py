@@ -80,7 +80,6 @@ def test_the_vectorizer_reruns_no_recipe_pass():
         "IvSubstitutionFissionFixpoint",
         "StructuralCleanup",
         "ShortLoopUnroll",
-        "LiftInv",
         "LoopToSymm",
         "AssignmentAndCopyKernelToMemsetAndMemcpy",
     ):
@@ -94,7 +93,7 @@ def test_the_semantic_lifts_do_not_run_inside_the_vectorizer():
     """Whatever canon runs, the vectorizer's own pipeline contains no map -> library-node lift:
     the tile path needs raw maps."""
     names = _pass_names()
-    for lift in ("LiftInv", "LoopToSymm", "AssignmentAndCopyKernelToMemsetAndMemcpy"):
+    for lift in ("LoopToSymm", "AssignmentAndCopyKernelToMemsetAndMemcpy"):
         assert lift not in names
 
 

@@ -11,6 +11,7 @@ second-order and linear-fractional forms. :func:`classify_subset` reads the ``ou
 import ast
 from typing import Any, NamedTuple
 
+import numpy
 import sympy
 
 from dace import SDFG, dtypes, subsets, symbolic
@@ -552,6 +553,37 @@ def split_fold(expr: Any, carry: str, heads: dict[type, Any]) -> tuple[Any, Any]
     return op, rest
 
 
+#: The fold operator of each scalar :class:`ScanOp`, as :func:`fold_identity` spells it.
+SCAN_FOLD_OPERATOR: dict[ScanOp, str] = {ScanOp.SUM: "+", ScanOp.PRODUCT: "*", ScanOp.MIN: "min", ScanOp.MAX: "max"}
+
+
+def fold_identity(op: str | ScanOp, dtype: dtypes.typeclass) -> Any:
+    """The seed of a fold over ``op`` at ``dtype``: the value one more ``acc = acc op seed`` leaves unchanged, or
+    ``None`` when ``dtype`` has none the code generators can spell.
+
+    ``op`` is ``+ - * min max and or`` or a scalar :class:`ScanOp` (``-`` seeds as ``+``: ``acc - x`` folds a sum).
+    Integers seed ``min``/``max`` with their exact ``iinfo`` bounds (a float ``inf`` would be cut when stored), floats
+    with ``inf``/``-inf`` as ``::dace::scan::detail::min_identity``/``max_identity`` do, and a logical fold starts
+    from the truth value it cannot change, a bool when the accumulator is one."""
+    if isinstance(op, ScanOp):
+        op = SCAN_FOLD_OPERATOR.get(op, "")
+    nptype = dtype.as_numpy_dtype()
+    integral = bool(numpy.issubdtype(nptype, numpy.integer))
+    if op in ("+", "-"):
+        return 0 if integral else 0.0
+    if op == "*":
+        return 1 if integral else 1.0
+    if op in ("and", "or"):
+        return (op == "and") if dtype == dtypes.bool_ else int(op == "and")
+    if op in ("min", "max"):
+        if integral:
+            info = numpy.iinfo(nptype)
+            return int(info.max if op == "min" else info.min)
+        if numpy.issubdtype(nptype, numpy.floating):
+            return float("inf") if op == "min" else float("-inf")
+    return None
+
+
 def carried_fold(expr: Any, carry: str) -> tuple[ScanOp, Any] | None:
     """``(op, rest)`` with ``expr == carry OP rest`` and ``rest`` free of ``carry``, ``OP`` associative, or ``None``.
 
@@ -591,3 +623,59 @@ def reduction_fold(expr: Any, carry: str) -> tuple[str, Any] | None:
     if fold is not None and fold[0] == REDUCE_WCR[sympy.Mul] and carried_fold(expr, carry) is None:
         return None  # a division
     return fold
+
+
+# The guarded update ``if value OP carry: carry = value``: a Max (``>``) or Min (``<``) fold of ``value``
+
+#: The fold a guard ``value OP carry`` selects.
+GUARDED_FOLDS: dict[type[ast.cmpop], dtypes.ReductionType] = {
+    ast.Gt: dtypes.ReductionType.Max,
+    ast.GtE: dtypes.ReductionType.Max,
+    ast.Lt: dtypes.ReductionType.Min,
+    ast.LtE: dtypes.ReductionType.Min,
+}
+
+#: The comparison that holds with its operands swapped.
+MIRRORED_CMP: dict[type[ast.cmpop], type[ast.cmpop]] = {
+    ast.Gt: ast.Lt,
+    ast.GtE: ast.LtE,
+    ast.Lt: ast.Gt,
+    ast.LtE: ast.GtE,
+}
+
+
+class GuardedUpdate(NamedTuple):
+    """A guard read as ``value OP carry``, whichever side the carry was written on."""
+
+    compare: type[ast.cmpop]
+    value: ast.expr
+    carry: ast.expr
+
+    @property
+    def op(self) -> dtypes.ReductionType:
+        return GUARDED_FOLDS[self.compare]
+
+    @property
+    def strict(self) -> bool:
+        """A strict guard keeps the carry on a tie: the first extreme wins."""
+        return self.compare in (ast.Gt, ast.Lt)
+
+
+def guarded_update(guard: ast.expr, is_value: Any, is_carry: Any) -> GuardedUpdate | None:
+    """``guard`` as ``value OP carry`` for the one ordering whose operands ``is_value`` and ``is_carry`` accept, or
+    ``None`` when it is no single ordering comparison of the two."""
+    if not (isinstance(guard, ast.Compare) and len(guard.ops) == 1 and len(guard.comparators) == 1):
+        return None
+    compare = type(guard.ops[0])
+    if compare not in GUARDED_FOLDS:
+        return None
+    left, right = guard.left, guard.comparators[0]
+    for value, carry, read in ((left, right, compare), (right, left, MIRRORED_CMP[compare])):
+        if is_value(value) and is_carry(carry):
+            return GuardedUpdate(read, value, carry)
+    return None
+
+
+def extreme_wcr(op: dtypes.ReductionType) -> str:
+    """The WCR of a Max or Min fold."""
+    return f"lambda a, b: {op.name.lower()}(a, b)"

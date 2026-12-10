@@ -19,8 +19,8 @@ R = dace.symbol("R")
 
 TAIL = {
     "occ": [
-        symbolic.DataFact(
-            symbolic.DataFactKind.ZERO_TAIL, symbolic.pystr_to_symbolic(0), symbolic.pystr_to_symbolic("NB - 1")
+        symbolic.Premise(
+            symbolic.PremiseKind.ZERO_TAIL, symbolic.pystr_to_symbolic(0), symbolic.pystr_to_symbolic("NB - 1")
         )
     ]
 }

@@ -7,7 +7,7 @@ import pytest
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
+from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import NormalizeNegativeStride
 
 N = dace.symbol("N")
 

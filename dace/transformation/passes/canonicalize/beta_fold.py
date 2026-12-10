@@ -21,7 +21,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.canonicalize.loop_to_einsum import tasklet_expr
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import tasklet_expr
 from dace.transformation.transformation import explicit_cf_compatible
 
 

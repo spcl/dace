@@ -19,8 +19,8 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
-from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import AssumeSymbolConstraints
-from dace.transformation.passes.canonicalize.normalize_floor_division import NormalizeFloorDivision
+from dace.transformation.passes.canonicalize.normalization.normalize_integer_division import NormalizeIntegerDivision
+from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import AssumeSymbolConstraints
 from dace.transformation.passes.cpu_specialization.chunk_anti_dependence import ChunkAntiDependence
 
 N = dace.symbol("N")
@@ -488,7 +488,7 @@ def test_the_full_pipeline_reaches_the_seam_rewrite(prog, offset):
     # The prologue and seam states need no guard re-anchored, and no index is left a python ``//``: the CPU stage
     # needs no second run of either canonical hygiene pass
     assert AssumeSymbolConstraints().apply_pass(sdfg, {}) is None
-    assert NormalizeFloorDivision().apply_pass(sdfg, {}) is None
+    assert NormalizeIntegerDivision().apply_pass(sdfg, {}) is None
 
     n = 4096
     rng = np.random.default_rng(17)

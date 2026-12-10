@@ -31,9 +31,9 @@ from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.dataflow.wcr_conversion import WCRToAugAssign
-from dace.transformation.passes.canonicalize.loop_to_einsum import LoopToEinsum
-from dace.transformation.passes.canonicalize.loop_to_symmetrize import LoopToSymmetrize
-from dace.transformation.passes.canonicalize.loop_to_transpose import LoopToTranspose
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import LoopToEinsum
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symmetrize import LoopToSymmetrize
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 
 N = dace.symbol("N")
@@ -498,7 +498,7 @@ def transpose4(A: dace.float64[4, 4], B: dace.float64[4, 4]):
 
 
 @pytest.mark.parametrize(
-    "prog, lift", [(symmetrize4, LoopToSymmetrize), (transpose4, LoopToTranspose), (transpose4, LoopToEinsum)]
+    "prog, lift", [(symmetrize4, LoopToSymmetrize), (transpose4, LiftContractions), (transpose4, LoopToEinsum)]
 )
 def test_a_nest_in_a_nested_sdfg_is_lifted_over_the_nested_sdfgs_own_arrays(prog, lift):
     """The lift reads the nested SDFG's descriptors, not same-named ones of its parent. The connectors bind

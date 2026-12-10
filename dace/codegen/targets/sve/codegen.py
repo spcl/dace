@@ -116,8 +116,6 @@ class SVECodeGen(TargetCodeGenerator):
             # Horizontal non-atomic reduction
             raise NotImplementedError
 
-        return super().copy_memory(sdfg, dfg, state_id, src_node, dst_node, edge, function_stream, callsite_stream)
-
     def generate_node(
         self,
         sdfg: SDFG,

@@ -31,7 +31,7 @@ from dace.transformation.passes.canonicalize.move_loop_into_map_gated import (
     interchange_lowers_stride,
 )
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.minimize_stride_permutation import score_indexed_strides, score_to_float
+from dace.transformation.passes.minimize_access_strides import score_indexed_strides, score_to_float
 from tests.corpus.tsvc import tsvc
 from tests.corpus.tsvc.tsvc_numpy import REFERENCES
 
@@ -154,7 +154,7 @@ def test_fully_parallel_nests_keep_their_contiguous_inner_axis(name):
     """The nests where the interchange already fired must not regress.
 
     Neither kernel carries a dependence, so both axes become maps and the loop<->map gate is never
-    consulted; the ordering comes from ``MinimizeStridePermutation``. Asserted here so a change to
+    consulted; the ordering comes from ``MinimizeAccessStrides``. Asserted here so a change to
     the gate that accidentally reaches these shows up as a failure rather than as a slowdown.
     """
     kernel, sdfg = canonicalized(name, "sweep_par_" + name)

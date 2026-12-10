@@ -192,6 +192,8 @@ def in_place(sdfg: SDFG, state: SDFGState, edge, node: nodes.Node) -> bool:
     if isinstance(desc, data.Scalar):
         return True
     subset = edge.data.subset
+    if utils.is_empty(subset):
+        return True
     if not subset.is_contiguous_subset(desc):
         return False
     if sum(1 for size in subset.size() if (size == 1) != True) <= 1:  # noqa: E712 (symbolic comparison)

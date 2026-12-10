@@ -978,10 +978,15 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "    }\n"
     "    if (head == n) return 0;\n"
     "    int64_t c = 0;\n"
+    "    // Tag stores race by design (the last writer wins): relaxed atomics, ordered before pass 2 by the barrier\n"
+    "    // that ends the loop.\n"
     "    #pragma omp parallel for if (parallel : parallel && n >= 16384)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
     "        const int64_t v = idx[i];\n"
-    "        if (v >= 0 && v < capacity) owner[v] = static_cast<TagT>(i);\n"
+    "        if (v >= 0 && v < capacity) {\n"
+    "            #pragma omp atomic write\n"
+    "            owner[v] = static_cast<TagT>(i);\n"
+    "        }\n"
     "    }\n"
     "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(| : c)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
@@ -1014,7 +1019,8 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "}\n"
     "// The check within each of `rows` consecutive rows: threads take blocks of rows, each with a marker of\n"
     "// `capacity` slots filled with -1 once and stamped with the row, so no reset between rows. Thread 0\n"
-    "// uses `owner`; a failed allocation reports a collision.\n"
+    "// uses `owner`; every other thread keeps its marker across calls, grown only with `capacity`. A failed\n"
+    "// allocation reports a collision.\n"
     "template <typename T, typename TagT>\n"
     "static inline int64_t detect_collision(const T *idx, int64_t n, int64_t rows, TagT *owner,\n"
     "                                       int64_t capacity, bool parallel) {\n"
@@ -1029,7 +1035,18 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "    {\n"
     "        TagT *mark = owner;\n"
     "#ifdef _OPENMP\n"
-    "        if (omp_get_thread_num() != 0) mark = static_cast<TagT *>(malloc(sizeof(TagT) * capacity));\n"
+    "        static thread_local TagT *spare = nullptr;\n"
+    "        static thread_local int64_t spare_size = 0;\n"
+    "        if (omp_get_thread_num() != 0) {\n"
+    "            if (spare_size < capacity) {\n"
+    "                TagT *grown = static_cast<TagT *>(realloc(spare, sizeof(TagT) * capacity));\n"
+    "                if (grown != nullptr) {\n"
+    "                    spare = grown;\n"
+    "                    spare_size = capacity;\n"
+    "                }\n"
+    "            }\n"
+    "            mark = spare_size >= capacity ? spare : nullptr;\n"
+    "        }\n"
     "#endif\n"
     "        if (mark == nullptr) c = 1;\n"
     "        else for (int64_t v = 0; v < capacity; ++v) mark[v] = static_cast<TagT>(-1);\n"
@@ -1042,7 +1059,6 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "                mark[v] = static_cast<TagT>(r);\n"
     "            }\n"
     "        }\n"
-    "        if (mark != owner) free(mark);\n"
     "    }\n"
     "    return c;\n"
     "}",
@@ -1824,6 +1840,26 @@ def bfloat16_overloads(vendor: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def cub_functor(name: str, body: str) -> str:
+    """A CUB binary operator ``name`` computing ``body`` (``{a}`` and ``{b}`` the operands) on one type, and on two.
+
+    CUB deduces a scan's accumulator from ``op(init, input)``: an ``int8_t`` scan into ``int64_t`` with an ``int64_t``
+    initial value calls it on two types, which a one-type template cannot deduce (``AccumT=<error-type>``, dbcsr).
+    The mixed overload works in the common type; the one-type template is more specialized and still wins on equal
+    types, so a same-type scan is unchanged.
+    """
+    same = body.format(a="a", b="b")
+    mixed = body.format(a="C(a)", b="C(b)")
+    return (
+        f"struct {name} {{\n"
+        "    template <typename T>\n"
+        f"    __host__ __device__ T operator()(const T& a, const T& b) const {{ return {same}; }}\n"
+        "    template <typename T, typename U, typename C = std::common_type_t<T, U>>\n"
+        f"    __host__ __device__ C operator()(const T& a, const U& b) const {{ return {mixed}; }}\n"
+        "};\n"
+    )
+
+
 #: Device preamble blocks only SOME units need, keyed by the identifier that pulls each one in.
 #:
 #: Same principle as :func:`helpers_used`, and for the same reason: what a unit needs is a property
@@ -1889,22 +1925,10 @@ __host__ __device__ inline T cpf_narrow(const V &value) {
 //: keeps the functor structs CCCL 3 dropped, and a unit built by hipcc is never built against CCCL.
 namespace gpucub = hipcub;
 """,
-    "cpf_cub_multiplies": "struct cpf_cub_multiplies {\n"
-    "    template <typename T>\n"
-    "    __host__ __device__ T operator()(const T& a, const T& b) const { return a * b; }\n"
-    "};\n",
-    "cpf_cub_plus": "struct cpf_cub_plus {\n"
-    "    template <typename T>\n"
-    "    __host__ __device__ T operator()(const T& a, const T& b) const { return a + b; }\n"
-    "};\n",
-    "cpf_cub_minimum": "struct cpf_cub_minimum {\n"
-    "    template <typename T>\n"
-    "    __host__ __device__ T operator()(const T& a, const T& b) const { return a < b ? a : b; }\n"
-    "};\n",
-    "cpf_cub_maximum": "struct cpf_cub_maximum {\n"
-    "    template <typename T>\n"
-    "    __host__ __device__ T operator()(const T& a, const T& b) const { return a > b ? a : b; }\n"
-    "};\n",
+    "cpf_cub_multiplies": cub_functor("cpf_cub_multiplies", "{a} * {b}"),
+    "cpf_cub_plus": cub_functor("cpf_cub_plus", "{a} + {b}"),
+    "cpf_cub_minimum": cub_functor("cpf_cub_minimum", "{a} < {b} ? {a} : {b}"),
+    "cpf_cub_maximum": cub_functor("cpf_cub_maximum", "{a} > {b} ? {a} : {b}"),
     "cpf_gpu_atomic": """\
 //: A conflicting accumulation, applied atomically under any binary operator.
 //:
@@ -2248,7 +2272,9 @@ def device_preamble(code: str, dialect: Dialect) -> str:
     )
 
 
-def device_entry_prologue(state_struct: str, init_code: str = "", exit_code: str = "", has_state: bool = True) -> str:
+def device_entry_prologue(
+    state_struct: str, init_code: str = "", exit_code: str = "", has_state: bool = True, has_context: bool = True
+) -> str:
     """The device setup CPF's single entry function opens with.
 
     An ordinary build does this in ``__dace_init_<name>`` and undoes it in ``__dace_exit_<name>``,
@@ -2270,6 +2296,8 @@ def device_entry_prologue(state_struct: str, init_code: str = "", exit_code: str
     :param exit_code: the state's teardown, the code ``__dace_exit`` would run.
     :param has_state: whether the state struct has any field; without boilerplate (:func:`no_boilerplate`) an empty
                       one is not emitted, so there is no state to declare.
+    :param has_context: whether the state struct has the ``gpu_context`` field the generated body reaches the
+                        stream through; a unit with no device code has none.
     :returns: the prologue lines, indented one level.
     """
     teardown = ""
@@ -2288,12 +2316,15 @@ def device_entry_prologue(state_struct: str, init_code: str = "", exit_code: str
             f"    {state_struct} __cpf_state{{}};\n    {state_struct} *__state = &__cpf_state;\n" if has_state else ""
         )
         return f"{state}{init_code}{teardown}"
+    # By name, not as the first initializer: the context is not always the struct's first field, and a unit with no
+    # device code has no field for it (an empty struct takes no initializer at all).
+    link = "    __cpf_state.gpu_context = &__cpf_context;\n" if has_context else ""
     return f"""\
     // The device handshake, which a single entry point has nowhere else to put.
     cpf_gpu_context __cpf_context{{}};
     __cpf_context.streams[0] = nullptr;
-    {state_struct} __cpf_state{{&__cpf_context}};
-    {state_struct} *__state = &__cpf_state;
+    {state_struct} __cpf_state{{}};
+{link}    {state_struct} *__state = &__cpf_state;
 {init_code}
 {teardown}    struct __cpf_drain {{
         ~__cpf_drain() {{ cpf_gpu_check(gpuDeviceSynchronize()); }}
@@ -3881,10 +3912,15 @@ def c_detect_collision_definition(name: str, index: str, tag: str) -> str:
             *COLLISION_SERIAL_EXIT,
             *collision_prefix_probe(C_SCALAR_SPELLINGS[tag]),
             "    long long c = 0;",
+            "    // Tag stores race by design (the last writer wins): relaxed atomics, ordered before pass 2 by the",
+            "    // barrier that ends the loop.",
             "    #pragma omp parallel for if (parallel : parallel && n >= 16384)",
             "    for (long long i = 0; i < n; ++i) {",
             "        const long long v = (long long)idx[i];",
-            "        if (v >= 0 && v < capacity) owner[v] = (%s)i;" % C_SCALAR_SPELLINGS[tag],
+            "        if (v >= 0 && v < capacity) {",
+            "            #pragma omp atomic write",
+            "            owner[v] = (%s)i;" % C_SCALAR_SPELLINGS[tag],
+            "        }",
             "    }",
             "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(| : c)",
             "    for (long long i = 0; i < n; ++i) {",
@@ -3909,6 +3945,7 @@ def c_detect_collision_rows_definition(name: str, index: str, tag: str) -> str:
     return "\n".join(
         (
             "// Per-row duplicate check: each thread stamps its own marker with the row, filled with -1 once.",
+            "// Threads other than 0 keep their marker across calls, grown only with capacity.",
             *OPENMP_HEADER,
             "static inline long long %s(const %s *idx, long long n, long long rows, %s *owner, long long capacity,"
             " bool parallel) {" % (name, C_SCALAR_SPELLINGS[index], tag_c),
@@ -3919,8 +3956,18 @@ def c_detect_collision_rows_definition(name: str, index: str, tag: str) -> str:
             "    {",
             "        %s *mark = owner;" % tag_c,
             "#ifdef _OPENMP",
-            "        if (omp_get_thread_num() != 0) mark = (%s *)malloc((size_t)capacity * sizeof(%s));"
-            % (tag_c, tag_c),
+            "        static _Thread_local %s *spare = NULL;" % tag_c,
+            "        static _Thread_local long long spare_size = 0;",
+            "        if (omp_get_thread_num() != 0) {",
+            "            if (spare_size < capacity) {",
+            "                %s *grown = (%s *)realloc(spare, (size_t)capacity * sizeof(%s));" % (tag_c, tag_c, tag_c),
+            "                if (grown != NULL) {",
+            "                    spare = grown;",
+            "                    spare_size = capacity;",
+            "                }",
+            "            }",
+            "            mark = spare_size >= capacity ? spare : NULL;",
+            "        }",
             "#endif",
             "        if (mark == NULL) c = 1;",
             "        else for (long long v = 0; v < capacity; ++v) mark[v] = (%s)-1;" % tag_c,
@@ -3933,7 +3980,6 @@ def c_detect_collision_rows_definition(name: str, index: str, tag: str) -> str:
             "                mark[v] = (%s)r;" % tag_c,
             "            }",
             "        }",
-            "        if (mark != owner) free(mark);",
             "    }",
             "    return c;",
             "}",
@@ -4655,12 +4701,21 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "//: index array; only the 0/1 flag crosses back to the host. Values outside [0, capacity) are skipped:\n"
     "//: the guarded scatter never writes those slots. The tag buffer is device scratch (get_scratch) and\n"
     "//: needs no initialization: pass 2 reads only slots pass 1 wrote.\n"
+    "//: Tag stores race by design (the last writer wins), so each is atomic: relaxed on HIP, an exchange on CUDA,\n"
+    "//: which has no relaxed-store intrinsic before 12.8. The kernel boundary orders pass 1 before pass 2.\n"
+    "__device__ __forceinline__ void cpf_tag_store(int64_t *slot, int64_t value) {\n"
+    "#if defined(__HIP_PLATFORM_AMD__)\n"
+    "    __hip_atomic_store(slot, value, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);\n"
+    "#else\n"
+    "    atomicExch(reinterpret_cast<unsigned long long *>(slot), static_cast<unsigned long long>(value));\n"
+    "#endif\n"
+    "}\n"
     "template <typename T>\n"
     "__global__ void detect_tag_kernel(const T *idx, int64_t n, int64_t *owner, int64_t capacity) {\n"
     "    const int64_t stride = gridDim.x * blockDim.x;\n"
     "    for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
     "        const int64_t v = idx[i];\n"
-    "        if (v >= 0 && v < capacity) owner[v] = i;\n"
+    "        if (v >= 0 && v < capacity) cpf_tag_store(&owner[v], i);\n"
     "    }\n"
     "}\n"
     "template <typename T>\n"
@@ -4669,26 +4724,27 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "    const int64_t stride = gridDim.x * blockDim.x;\n"
     "    for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
     "        const int64_t v = idx[i];\n"
-    "        // One write of the same value per tripping lane: no fold is needed for a flag.\n"
-    "        if (v >= 0 && v < capacity && owner[v] != i) { *flag = 1ull; return; }\n"
+    "        // Tripping lanes all set the same bit: an atomic OR, no fold.\n"
+    "        if (v >= 0 && v < capacity && owner[v] != i) { atomicOr(flag, 1ull); return; }\n"
     "    }\n"
     "}\n"
     "//: The check without a capacity: open addressing over 2n slots (at least), keyed by value. A slot holding\n"
-    "//: ~0 is empty; a non-negative value can never be ~0. Memory follows n, not the values, so an index array\n"
-    "//: of huge or uninitialized values cannot make the check allocate past the device.\n"
+    "//: ~0 is empty; a non-negative key can never be ~0. Memory follows n, not the values, so an index array\n"
+    "//: of huge or uninitialized values cannot make the check allocate past the device. With cols > 0 the check\n"
+    "//: is per row of cols values: the key is row * capacity + value for values in [0, capacity).\n"
     "template <typename T>\n"
-    "__global__ void detect_hash_kernel(const T *idx, int64_t n, unsigned long long *keys, unsigned long long mask,\n"
-    "                                   unsigned long long *flag) {\n"
+    "__global__ void detect_hash_kernel(const T *idx, int64_t n, int64_t cols, int64_t capacity,\n"
+    "                                   unsigned long long *keys, unsigned long long mask, unsigned long long *flag) {\n"
     "    const int64_t stride = gridDim.x * blockDim.x;\n"
     "    for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {\n"
     "        const int64_t v = idx[i];\n"
-    "        if (v < 0) continue;\n"
-    "        const unsigned long long key = static_cast<unsigned long long>(v);\n"
+    "        if (v < 0 || (cols > 0 && v >= capacity)) continue;\n"
+    "        const unsigned long long key = static_cast<unsigned long long>(cols > 0 ? (i / cols) * capacity + v : v);\n"
     "        unsigned long long slot = (key * 0x9E3779B97F4A7C15ull) & mask;\n"
     "        while (true) {\n"
     "            const unsigned long long seen = atomicCAS(&keys[slot], ~0ull, key);\n"
     "            if (seen == ~0ull) break;\n"
-    "            if (seen == key) { *flag = 1ull; break; }\n"
+    "            if (seen == key) { atomicOr(flag, 1ull); break; }\n"
     "            slot = (slot + 1) & mask;\n"
     "        }\n"
     "    }\n"
@@ -4723,9 +4779,10 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "    *out = host_flag != 0;\n"
     "    return status;\n"
     "}\n"
-    "//: The same check where the scattered array's extent is unknown: a hash table of the values, one pass.\n"
+    "//: The hash-table check: whole idx keyed by value when cols is 0, else per row of cols values in [0, capacity).\n"
     "template <typename T>\n"
-    "static inline gpuError_t detect_collision_device(const T *idx, int64_t n, int64_t *out, gpuStream_t stream) {\n"
+    "static inline gpuError_t detect_hash_device(const T *idx, int64_t n, int64_t cols, int64_t capacity, int64_t *out,\n"
+    "                                         gpuStream_t stream) {\n"
     "    *out = 0;\n"
     "    if (n <= 0) return gpuSuccess;\n"
     "    unsigned long long slots = 1;\n"
@@ -4741,7 +4798,8 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "    if (status != gpuSuccess) return status;\n"
     "    status = gpuMemsetAsync(flag, 0, sizeof(unsigned long long), stream);\n"
     "    if (status != gpuSuccess) return status;\n"
-    "    detect_hash_kernel<<<static_cast<unsigned>(cpf_detect_blocks(n)), 256, 0, stream>>>(idx, n, keys, slots - 1, flag);\n"
+    "    detect_hash_kernel<<<static_cast<unsigned>(cpf_detect_blocks(n)), 256, 0, stream>>>(idx, n, cols, capacity, keys,\n"
+    "                                                                                     slots - 1, flag);\n"
     "    status = gpuGetLastError();\n"
     "    if (status != gpuSuccess) return status;\n"
     "    unsigned long long host_flag = 0;\n"
@@ -4750,6 +4808,23 @@ HIP_DEVICE_INLINE_DEFINITIONS: dict[str, str] = {
     "    status = gpuStreamSynchronize(stream);\n"
     "    *out = host_flag != 0;\n"
     "    return status;\n"
+    "}\n"
+    "//: The same check where the scattered array's extent is unknown: a hash table of the values, one pass.\n"
+    "template <typename T>\n"
+    "static inline gpuError_t detect_collision_device(const T *idx, int64_t n, int64_t *out, gpuStream_t stream) {\n"
+    "    return detect_hash_device(idx, n, 0, 0, out, stream);\n"
+    "}\n"
+    "//: The check within each of rows consecutive rows of idx: a value may repeat across rows, not inside one. One\n"
+    "//: hash table keyed by (row, value), so its memory follows n, not rows * capacity.\n"
+    "template <typename T>\n"
+    "static inline gpuError_t detect_collision_device(const T *idx, int64_t n, int64_t rows, int64_t capacity,\n"
+    "                                              int64_t *out, gpuStream_t stream) {\n"
+    "    const int64_t cols = rows > 0 ? n / rows : 0;\n"
+    "    if (cols <= 0 || capacity <= 0) {\n"
+    "        *out = 0;\n"
+    "        return gpuSuccess;\n"
+    "    }\n"
+    "    return detect_hash_device(idx, rows * cols, cols, capacity, out, stream);\n"
     "}",
     "inclusive_affine": "//: The linear recurrence out[k] = c[k]*out[k-s] + d[k], class r entered at out[r-s] = seed[r].\n"
     "//: The carry is the affine MAP x -> a*x + b rather than a value, and map composition is\n"

@@ -248,6 +248,12 @@ def test_comparisons_become_relations_with_the_smaller_side_first():
     assert comparison_relation(sympy.And(sympy.Lt(N, K), sympy.Lt(K, M))) is None
 
 
+# Reproducer (never remove): distribution_search's guard compares a truth value, which ask() subtracted and raised on
+def test_a_comparison_of_truth_values_is_no_relation():
+    condition = symbolic.pystr_to_symbolic("(N == K) == M")
+    assert comparison_relation(condition) is None
+
+
 def test_divisibility_fact_proves_divisibility_by_a_factor():
     facts = facts_of(Relation(RelationKind.DIVIDES, sympy.Integer(4), N))
     assert ask(Relation(RelationKind.DIVIDES, sympy.Integer(2), N + 6), facts) is Truth.TRUE
@@ -509,6 +515,7 @@ if __name__ == "__main__":
     test_contradicting_relations_raise()
     test_facts_contradicting_in_one_group_of_symbols_know_their_fallback()
     test_comparisons_become_relations_with_the_smaller_side_first()
+    test_a_comparison_of_truth_values_is_no_relation()
     test_divisibility_fact_proves_divisibility_by_a_factor()
     test_exact_division_folds()
     test_numeric_divisibility_is_decided()

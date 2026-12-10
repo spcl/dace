@@ -77,7 +77,7 @@ from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
 from dace.transformation.passes.loop_specialization import version_block
-from dace.transformation.passes.minimize_stride_permutation import (
+from dace.transformation.passes.minimize_access_strides import (
     UndecidableStride,
     score_indexed_strides,
     stride_difference_sign,
@@ -737,7 +737,7 @@ def share_out_reduced_axes(state: SDFGState, entry: nodes.MapEntry, indexing: se
 
 def contiguous_indexing_axis(state: SDFGState, entry: nodes.MapEntry, indexing: set[str]) -> str | None:
     """The indexing axis of ``entry`` the body reads at a smaller stride than every reduced axis (by the scores of
-    :func:`~dace.transformation.passes.minimize_stride_permutation.min_stride_order`: at most, and not the same
+    :func:`~dace.transformation.passes.minimize_access_strides.min_stride_order`: at most, and not the same
     stride, since an extent may be one), when the top-level SDFG's
     thread count sizes its stripes; else ``None``. Sharing it out whole walks the reduced axes across the
     contiguous one: a column argmax reading ``h[i0, i1]`` down each column ``i1``."""

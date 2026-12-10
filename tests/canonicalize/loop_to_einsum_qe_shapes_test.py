@@ -19,9 +19,9 @@ from dace.libraries.blas.nodes.einsum import Einsum
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.forward_scalar_accumulator import ForwardScalarAccumulator
-from dace.transformation.passes.canonicalize.loop_to_einsum import LoopToEinsum
-from dace.transformation.passes.canonicalize.mask_guarded_accumulation import MaskGuardedAccumulation
+from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import LoopToEinsum
+from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import MaskGuardedAccumulation
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -203,7 +203,7 @@ def test_a_sum_of_part_products_lifts_to_one_einsum_per_product():
 
 def test_an_affine_copy_out_accumulates_into_its_element():
     sdfg = gamma_overlap.to_sdfg(simplify=True)
-    assert ForwardScalarAccumulator().apply_pass(sdfg, {}) == 1
+    assert ForwardToElement().apply_pass(sdfg, {}) == 1
     n, m = 5, 7
     a, b = complex_operands(n, m)
     c = np.zeros((n, n))
@@ -213,7 +213,7 @@ def test_an_affine_copy_out_accumulates_into_its_element():
 
 def test_an_affine_copy_out_reading_what_the_loop_writes_stays():
     sdfg = overlap_corrected_by_its_input.to_sdfg(simplify=True)
-    assert ForwardScalarAccumulator().apply_pass(sdfg, {}) is None
+    assert ForwardToElement().apply_pass(sdfg, {}) is None
 
 
 def test_the_gamma_point_overlap_canonicalizes_to_two_einsums():

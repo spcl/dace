@@ -8,13 +8,9 @@ walk then reports a clean body having inspected nothing, and a body counter repo
 full of nodes.
 
 Every case below plants that sink in an otherwise ordinary map body and pins what each
-canonicalization pass must then do. Two outcomes are correct and the tests distinguish them:
-
-* FAIL-DANGEROUS site -- ``NormalizeLoopAndMapOrigin`` (rebases the map range, then substitutes the
-  shift into the body it walked) -- now reads scope membership, and the sink no longer changes the answer.
-* FAIL-SAFE site -- ``LiftInv`` guards on ``len(body) != 1`` and REFUSES on the emptied walk. The
-  refusal loses a lift and never produces a wrong answer, so the walk stays; the
-  tests here pin the refusal so a later relaxation of the guard cannot turn it dangerous silently.
+canonicalization pass must then do. ``NormalizeLoopAndMapOrigin`` (which rebases the map range,
+then substitutes the shift into the body it walked) now reads scope membership, so the sink no
+longer changes the answer.
 """
 
 import os
@@ -27,18 +23,15 @@ os.environ.setdefault("UCX_VFS_ENABLE", "n")
 
 
 import numpy as np
-import pytest
 
 import dace
 from dace import dtypes
-from dace.libraries.linalg.nodes.inv import Inv
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
 from dace.transformation.passes.analysis import map_scope
-from dace.transformation.passes.canonicalize.lift_inv import LiftInv
-from dace.transformation.passes.canonicalize.normalize_loop_and_map_origin import NormalizeLoopAndMapOrigin
-from dace.transformation.passes.canonicalize.normalize_map_body import NormalizeMapBody
+from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopAndMapOrigin
+from dace.transformation.passes.canonicalize.normalization.normalize_map_body import NormalizeMapBody
 
 SCRATCH = "zanew_0"
 
@@ -55,19 +48,6 @@ def plant_write_only_scratch(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapE
     writer = state.add_tasklet(f"write_{name}", {}, {f"{name}_out"}, f"{name}_out = 0.0")
     state.add_edge(map_entry, None, writer, None, Memlet())
     state.add_edge(writer, f"{name}_out", state.add_access(name), None, Memlet(f"{name}[0]"))
-
-
-def two_param_map_entry(sdfg: SDFG) -> tuple[SDFGState, nodes.MapEntry]:
-    """The single two-parameter map of a freshly parsed kernel, with its state."""
-    found = [
-        (st, n)
-        for sd in sdfg.all_sdfgs_recursive()
-        for st in sd.states()
-        for n in st.nodes()
-        if isinstance(n, nodes.MapEntry) and len(n.map.params) == 2
-    ]
-    assert len(found) == 1, f"expected one two-parameter map, got {len(found)}"
-    return found[0]
 
 
 def scaled_copy_map(begin: int, extent: int, with_scratch: bool) -> tuple[SDFG, SDFGState, nodes.MapEntry]:
@@ -149,28 +129,6 @@ def map_of_sibling_nsdfgs(siblings: int, with_scratch: bool) -> tuple[SDFG, SDFG
     convert_legacy_nested_sdfgs(sdfg)
     sdfg.validate()
     return sdfg, state, entry
-
-
-N = dace.symbol("N")
-
-
-@dace.program
-def solve_eye(A: dace.float64[N, N], out: dace.float64[N, N]):
-    """``solve(A, eye(N))`` -- the inverse spelling ``LiftInv`` is built to recognize."""
-    out[:] = np.linalg.solve(A, np.eye(N))
-
-
-def solve_against_identity(scratch_in_body: bool) -> SDFG:
-    """``solve(A, eye(N))``, optionally with a write-only scratch in the identity-construction map."""
-    sdfg = solve_eye.to_sdfg(simplify=True)
-    state, entry = two_param_map_entry(sdfg)
-    planters = {True: plant_write_only_scratch, False: leave_body_alone}
-    planters[scratch_in_body](sdfg, state, entry)
-    return sdfg
-
-
-def leave_body_alone(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry) -> None:
-    """The no-scratch half of the planter pair."""
 
 
 def body_node_names(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
@@ -261,21 +219,6 @@ def test_a_lone_nested_sdfg_beside_a_write_only_scratch_is_left_alone():
     sdfg.validate()
 
 
-@pytest.mark.parametrize("scratch_in_body, expected_lifts, expected_invs", [(False, 1, 1), (True, None, 0)])
-def test_solve_against_identity_lifts_only_while_the_identity_map_holds_its_tasklet_alone(
-    scratch_in_body: bool, expected_lifts, expected_invs: int
-):
-    """``LiftInv`` guards on an identity map of exactly one tasklet, so the scratch costs the lift.
-    Fail-safe: the Solve and its identity construction survive untouched."""
-    sdfg = solve_against_identity(scratch_in_body)
-
-    lifts = LiftInv().apply_pass(sdfg, {})
-
-    assert lifts == expected_lifts
-    assert sum(1 for n, _ in sdfg.all_nodes_recursive() if isinstance(n, Inv)) == expected_invs
-    sdfg.validate()
-
-
 if __name__ == "__main__":
     test_a_map_scope_holding_nothing_counts_zero_body_nodes()
     test_a_write_only_scratch_scalar_is_a_map_body_node()
@@ -283,5 +226,3 @@ if __name__ == "__main__":
     test_rebasing_is_refused_when_a_scratch_bearing_body_rebinds_the_map_parameter()
     test_sibling_nested_sdfgs_beside_a_write_only_scratch_are_still_merged()
     test_a_lone_nested_sdfg_beside_a_write_only_scratch_is_left_alone()
-    test_solve_against_identity_lifts_only_while_the_identity_map_holds_its_tasklet_alone(False, 1, 1)
-    test_solve_against_identity_lifts_only_while_the_identity_map_holds_its_tasklet_alone(True, None, 0)

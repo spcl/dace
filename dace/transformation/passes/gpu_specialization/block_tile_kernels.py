@@ -47,7 +47,7 @@ from dace.transformation.dataflow.warp_tiling import WarpTiling
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import parallel_hint
 from dace.transformation.passes.length_one_array_scalar_conversion import control_flow_reads
 from dace.transformation.passes.lower_dynamic_thread_block_maps import scope_has_dynamic_map
-from dace.transformation.passes.minimize_stride_permutation import (
+from dace.transformation.passes.minimize_access_strides import (
     UndecidableStride,
     score_indexed_strides,
     stride_score_sign,

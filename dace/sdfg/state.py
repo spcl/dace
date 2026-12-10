@@ -6,6 +6,7 @@ import ast
 import collections
 import collections.abc
 import copy
+import dataclasses
 import functools
 import itertools
 import re
@@ -927,9 +928,9 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
             subgraph_read_set = collections.defaultdict(list)  # read and write set of this subgraph.
             subgraph_write_set = collections.defaultdict(list)
             for n in utils.dfs_topological_sort(subgraph, sources=subgraph.source_nodes()):
-                if not isinstance(n, nd.AccessNode):
-                    # Read and writes can only be done through access nodes,
-                    #  so ignore every other node.
+                if not isinstance(n, nd.AccessNode) or isinstance(n.desc(self.sdfg), dt.NonMaterial):
+                    # Read and writes can only be done through access nodes, so ignore every other node. A
+                    #  non-materialized access node (a token) only orders code nodes and carries no data.
                     continue
 
                 # Get a list of all incoming (writes) and outgoing (reads) edges of the
@@ -1771,7 +1772,8 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
     def adjacent_tokens(self, node: nd.Node) -> list[nd.AccessNode]:
         """Returns the token access nodes ``node`` writes or reads. Empty for a non-code node."""
-        if not isinstance(node, nd.CodeNode):
+        # A detached state (a deepcopy) has no descriptors to tell a token by
+        if not isinstance(node, nd.CodeNode) or self.sdfg is None:
             return []
         neighbors = [e.dst for e in self.out_edges(node)] + [e.src for e in self.in_edges(node)]
         return list(
@@ -1790,6 +1792,73 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
                 self.add_dependency(src, dst)
                 return
         self.add_nedge(src, dst, mm.Memlet())
+
+    def ordering_neighbors(self, node: nd.Node) -> tuple[list[nd.Node], list[nd.Node]]:
+        """The nodes ordered before and after ``node`` by ordering edges alone: empty memlets, and tokens, resolved to
+        the code node on the token's other side. A node that replaces ``node`` takes this order over through
+        :meth:`carry_order`."""
+        before: dict[nd.Node, None] = {}
+        after: dict[nd.Node, None] = {}
+        tokens = self.adjacent_tokens(node)
+        for edge in self.in_edges(node):
+            if edge.src in tokens:
+                before.update((e.src, None) for e in self.in_edges(edge.src))
+            elif edge.data.is_empty():
+                before[edge.src] = None
+        for edge in self.out_edges(node):
+            if edge.dst in tokens:
+                after.update((e.dst, None) for e in self.out_edges(edge.dst))
+            elif edge.data.is_empty():
+                after[edge.dst] = None
+        return list(before), list(after)
+
+    def carry_order(
+        self,
+        before: Sequence[nd.Node],
+        after: Sequence[nd.Node],
+        firsts: Sequence[nd.Node],
+        lasts: Sequence[nd.Node],
+    ) -> None:
+        """Orders every node of ``before`` ahead of each of ``firsts`` and each of ``lasts`` ahead of every node of
+        ``after`` (:meth:`add_order`), where no edge joins the pair yet: what a removed node's
+        :meth:`ordering_neighbors` ordered, its replacements keep."""
+        for src, dst in [*((b, f) for b in before for f in firsts), *((l, a) for l in lasts for a in after)]:
+            if src in self._nodes and dst in self._nodes and src is not dst and not self.edges_between(src, dst):
+                self.add_order(src, dst)
+
+    def release_order(
+        self, node: nd.Node
+    ) -> tuple[list[tuple[nd.Node, nd.Node, mm.Memlet]], list[nd.Node], list[nd.Node]]:
+        """Takes ``node`` out (:meth:`release_node`) and returns the order it carried, for :meth:`restore_order`: its
+        ordering edges (empty memlets and token edges; the tokens stay in the state) and its
+        :meth:`ordering_neighbors`."""
+        before, after = self.ordering_neighbors(node)
+        tokens = self.adjacent_tokens(node)
+        edges = [
+            (e.src, e.dst, e.data)
+            for e in self.all_edges(node)
+            if e.data.is_empty() or e.src in tokens or e.dst in tokens
+        ]
+        self.release_node(node)
+        return edges, before, after
+
+    def restore_order(
+        self,
+        node: nd.Node,
+        order: tuple[list[tuple[nd.Node, nd.Node, mm.Memlet]], list[nd.Node], list[nd.Node]],
+        firsts: Sequence[nd.Node],
+        lasts: Sequence[nd.Node],
+    ) -> None:
+        """Gives the order :meth:`release_order` took from ``node`` to its replacements: its ordering edges, tokens
+        included, move to ``firsts[0]`` and ``lasts[0]``, and the other replacements are ordered against the same
+        neighbors (:meth:`carry_order`)."""
+        edges, before, after = order
+        for src, dst, memlet in edges:
+            src, dst = (src, firsts[0]) if dst is node else (lasts[0], dst)
+            # An empty edge the replacement already took with its data edges stays single
+            if not (memlet.is_empty() and self.edges_between(src, dst)):
+                self.add_edge(src, None, dst, None, memlet)
+        self.carry_order(before, after, firsts[1:], lasts[1:])
 
     def keep_order_through(self, removed: Sequence[nd.Node]) -> None:
         """Before ``removed`` leave the state: order each live node before the live nodes it reached only through
@@ -1859,11 +1928,26 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
 
     def detach_node(self, node):
         """Removes ``node``, its edges and its adjacent tokens, without keeping the order it carried (see
-        :meth:`remove_node`). Removes the descriptor of a removed token."""
+        :meth:`remove_node`). Removes the descriptor of a removed token with its last access: copies of a state (loop
+        fission, unrolling) share token names."""
         if node not in self._nodes:
             return
         for token in self.adjacent_tokens(node):
             self.detach_node(token)
+        self.release_node(node)
+        if (
+            self.sdfg is not None
+            and isinstance(node, nd.AccessNode)
+            and isinstance(self.sdfg.arrays.get(node.data), dt.NonMaterial)
+        ):
+            name = node.data
+            if not any(
+                isinstance(n, nd.AccessNode) and n.data == name for st in self.sdfg.states() for n in st.nodes()
+            ):
+                self.sdfg.remove_data(name, validate=False)
+
+    def release_node(self, node: nd.Node) -> None:
+        """Takes ``node`` and its edges out of the graph and the region tree, and nothing else: its descriptor stays."""
         self._clear_scopedict_cache()
         self.forget_bound_names()
         # A node already added to another state (and so re-parented) moved: nothing leaves the tree.
@@ -1871,8 +1955,18 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
         released = subtree_regions(node) if owned else []
         super().remove_node(node)
         unregister_regions(self, node, released)
-        if isinstance(node, nd.AccessNode) and isinstance(self.sdfg.arrays.get(node.data), dt.NonMaterial):
-            self.sdfg.remove_data(node.data)
+
+    def move_contents_to(self, target: "SDFGState") -> None:
+        """Moves every node and edge of this state into ``target`` of the same SDFG. A move removes nothing: tokens
+        keep their descriptors, and no ordering is added (as :meth:`remove_node` adds for a removed node)."""
+        edges = [(e.src, e.src_conn, e.dst, e.dst_conn, e.data) for e in self.edges()]
+        moved = list(self.nodes())
+        for node in moved:
+            self.release_node(node)
+        for node in moved:
+            target.add_node(node)
+        for edge in edges:
+            target.add_edge(*edge)
 
     def splice_node(self, node: nd.Node) -> None:
         """Bypasses a node with only structural memlets or non-material token reads/writes.
@@ -3424,7 +3518,7 @@ class SymbolResolver:
         self._interned: dict[tuple, symbolic.Facts] = {}
         #: Per loop, what ``derive_facts`` reads of it: the loop, the names it binds and its range, if that holds.
         self._loop_scopes: dict[LoopRegion, tuple[Any, dict[str, Any], list[tuple[str, Any, Any, Any]]]] = {}
-        self._data_facts: dict[tuple[ControlFlowBlock, str], tuple[symbolic.DataFact, ...]] = {}
+        self._data_facts: dict[tuple[ControlFlowBlock, str], tuple[symbolic.Premise, ...]] = {}
         #: Per SDFG, the scope resolved last and the symbols every node directly inside it sees.
         self._per_scope: dict[SDFG, tuple[SDFGState, nd.EntryNode, dict[str, dtypes.typeclass]]] = {}
         self._sdfg_facts: dict[
@@ -3870,28 +3964,50 @@ class SymbolResolver:
         ]
         return relations, {f"outer:{name}" for name in outer.integers}, small, unreadable
 
-    def data_facts_at(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.DataFact, ...]:
+    def data_facts_at(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.Premise, ...]:
         """The facts assumed of container ``name`` on entry to ``block``: those declared on entry to its SDFG, while
-        no block that runs before ``block`` writes ``name``, and, for a connector a nested SDFG reads whole from a
-        caller's container, that container's facts at the nesting state, in the nested SDFG's names."""
+        no block that runs before ``block`` writes ``name`` (an ``INFERRED`` sign premise holds at every point, so it
+        survives the write), and, for a connector a nested SDFG reads from a caller's container, that container's
+        facts at the nesting state, in the nested SDFG's names (a per-entry premise through any read, any other
+        premise only through a whole one)."""
         key = (block, name)
         found = self._data_facts.get(key)
         if found is None:
             found = self._data_facts[key] = self.derive_data_facts(block, name)
         return found
 
-    def derive_data_facts(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.DataFact, ...]:
-        """:meth:`data_facts_at`, uncached."""
+    def derive_data_facts(self, block: "ControlFlowBlock", name: str) -> tuple[symbolic.Premise, ...]:
+        """:meth:`data_facts_at`, uncached. A premise the program itself establishes (``INFERRED``) holds at every
+        point its proof covers, so a write does not kill it; a declared one holds on entry only. A per-entry premise
+        (a sign or bound) translates through any nested SDFG read of its container; any other premise only through a
+        whole one."""
+        from dace.transformation.passes.analysis.infer_premises import ELEMENTWISE_KINDS, SIGN_KINDS
+
         sdfg = block.sdfg
+        inferred = tuple(
+            fact
+            for fact in sdfg.data_assumptions(name)
+            if fact.source is symbolic.PremiseSource.INFERRED and fact.kind in SIGN_KINDS
+        )
         if not reaches_entry_unwritten(block, name):
-            return ()
-        found = list(sdfg.data_assumptions(name))
+            found = list(inferred)
+        else:
+            found = list(sdfg.data_assumptions(name))
         node, state = sdfg.parent_nsdfg_node, sdfg.parent
         if node is None or not isinstance(state, SDFGState):
             return tuple(found)
         outer = whole_binding(state, node, name)
+        elementwise = False
         if outer is None:
-            return tuple(found)
+            outer = partial_binding(state, node, name)
+            if outer is None:
+                return tuple(found)
+            elementwise = True
+        # A declared premise holds the entry value: another write in the same state may already have replaced it. A
+        # premise the program itself establishes holds for every store, so it translates regardless.
+        written = elementwise and any(
+            dn.data == outer and any(e.src is not node for e in state.in_edges(dn)) for dn in state.data_nodes()
+        )
         inverse = {}
         for inner, value in node.symbol_mapping.items():
             expr = numeric_expression(value)
@@ -3901,6 +4017,11 @@ class SymbolResolver:
             # Partner containers are named in the caller's SDFG; the HERMITIAN premise is read there only
             if not fact.names() <= inverse.keys() or fact.partners is not None:
                 continue
+            if elementwise:
+                if fact.kind not in ELEMENTWISE_KINDS or fact.segments is not None:
+                    continue
+                if written and fact.source is not symbolic.PremiseSource.INFERRED:
+                    continue
             segments = None
             if fact.segments is not None:
                 segments = next(
@@ -3913,7 +4034,7 @@ class SymbolResolver:
                 )
                 if segments is None:
                     continue
-            translated = fact.replaced(inverse)._replace(segments=segments)
+            translated = dataclasses.replace(fact.replaced(inverse), segments=segments)
             if translated not in found:
                 found.append(translated)
         return tuple(found)
@@ -4034,6 +4155,19 @@ def whole_binding(state: SDFGState, node: nd.NestedSDFG, conn: str) -> str | Non
     if desc is None or edges[0].data.subset != Range.from_array(desc):
         return None
     if any(dn.data == outer and any(e.src is not node for e in state.in_edges(dn)) for dn in state.data_nodes()):
+        return None
+    return outer
+
+
+def partial_binding(state: SDFGState, node: nd.NestedSDFG, conn: str) -> str | None:
+    """The caller's container ``node`` reads through ``conn`` (not necessarily whole). Only per-entry premises
+    translate through it (:meth:`SymbolResolver.derive_data_facts`), which decide there whether a same-state write
+    allows it."""
+    edges = [e for e in state.in_edges(node) if e.dst_conn == conn]
+    if len(edges) != 1 or edges[0].data.data is None:
+        return None
+    outer = edges[0].data.data
+    if outer not in state.sdfg.arrays:
         return None
     return outer
 

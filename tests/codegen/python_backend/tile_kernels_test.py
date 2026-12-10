@@ -1316,15 +1316,16 @@ def test_a_right_shift_by_a_typed_constant_runs_as_a_triton_tile():
 
 
 def test_symbol_casts_use_each_dialect_type_spelling():
-    from dace.codegen.python.dialects import cuda_tile_cpp, cutile, tilelang, triton
+    from dace.codegen.python.dialects import cutile, tilelang, triton
     from dace.codegen.python.kernel import scalar
+    from dace.codegen.targets.cuda_tile import CudaTileCpp
 
     backends = (
         (triton.Triton(), "tl.cast(2.0, tl.float32)", "tl.cast(1, tl.float64)", "tl.cast(0, tl.int64)"),
         (cutile.CuTile(), "ct.astype(2.0, ct.float32)", "ct.astype(1, ct.float64)", "ct.astype(0, ct.int64)"),
         (tilelang.TileLang(), "T.cast(2.0, 'float32')", "T.cast(1, 'float64')", "T.cast(0, 'int64')"),
         (
-            cuda_tile_cpp.CudaTileCpp(),
+            CudaTileCpp(),
             "dace_tile.cast[float](2.0)",
             "dace_tile.cast[double](1)",
             "dace_tile.cast[std.int64_t](0)",
@@ -1453,6 +1454,30 @@ def test_a_two_dim_expression_gather_reaches_every_dialect_as_tile_iotas(dialect
     indices = np.arange(8) % 3
     np.testing.assert_array_equal(y.get(), x[indices[:, None], indices[None, :]])
     assert "tile_py_mod(" in kernel_source(compiled)
+
+
+@dace.program
+def signed_index_gather(x: dace.float64[8, 8], y: dace.float64[8, 8]):
+    for i, j in dace.map[0:8, 0:8]:
+        y[i, j] = x[(i - 4) % 3, (j - 4) // 3 + 2]
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_floored_index_helpers_round_negative_operands_down(dialect: str):
+    """Reproducer for the integer helpers written once for every dialect: ``(i - 4) % 3`` and ``(j - 4) // 3`` take
+    negative left operands, which a truncating ``%`` or ``//`` gets wrong."""
+    import cupy
+
+    sdfg = two_dim_tile_sdfg(signed_index_gather)
+    x = np.random.default_rng(19).random((8, 8))
+    y = cupy.zeros((8, 8))
+    with tile_backend(dialect):
+        compiled = sdfg.compile()
+        compiled(x=cupy.asarray(x), y=y)
+
+    rows = (np.arange(8) - 4) % 3
+    cols = (np.arange(8) - 4) // 3 + 2
+    np.testing.assert_array_equal(y.get(), x[rows[:, None], cols[None, :]])
 
 
 @pytest.mark.parametrize("dialect", DIALECTS)
@@ -1588,6 +1613,8 @@ def test_a_thread_lowered_kernel_keeps_the_nested_reduction_a_reduce_node():
 
 
 if __name__ == "__main__":
+    for tile_dialect in ("triton", "cutile", "tilelang"):
+        test_floored_index_helpers_round_negative_operands_down(tile_dialect)
     test_a_scalar_kernel_takes_the_minimum_into_global_memory_atomically()
     test_a_row_a_program_holds_is_copied_out_element_by_element()
     test_two_kernels_in_two_loop_bodies_take_two_names()

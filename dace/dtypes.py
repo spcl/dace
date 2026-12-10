@@ -7,6 +7,7 @@ import inspect
 import json
 import re
 import types
+import warnings
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -31,47 +32,52 @@ class DeviceType(ExtensibleAttributeEnum):
     Snitch = auto()  #: Compute Cluster (RISC-V)
 
 
-@undefined_safe_enum
-class StorageType(ExtensibleAttributeEnum):
-    """Available data storage types in the SDFG."""
+# Python 3.12 warns that a class inside an enum stops being a member in 3.13; the metaclass makes every nested
+# dataclass a member on every version, so the warning does not apply
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", "In 3.13 classes created inside an enum", DeprecationWarning)
 
-    Default = auto()  #: Scope-default storage location
+    @undefined_safe_enum
+    class StorageType(ExtensibleAttributeEnum):
+        """Available data storage types in the SDFG."""
 
-    @dataclass(frozen=True)
-    class Register:
-        """
-        Local data on registers, stack, or equivalent memory.
+        Default = auto()  #: Scope-default storage location
 
-        ``StorageType.Register`` is a template that compares equal to every instance, so it can be used as before;
-        instantiate it to force stack allocation, e.g., ``StorageType.Register(force=True)``.
-        """
+        @dataclass(frozen=True)
+        class Register:
+            """
+            Local data on registers, stack, or equivalent memory.
 
-        #: Whether the array is always on the stack (``True``), a symbolically-sized one as a variable-length array.
-        #: Otherwise (``False``, also for the template) only constant sizes up to the stack size limit are.
-        force: bool = False
+            ``StorageType.Register`` is a template that compares equal to every instance, so it can be used as before;
+            instantiate it to force stack allocation, e.g., ``StorageType.Register(force=True)``.
+            """
 
-    CPU_Pinned = auto()  #: Host memory that can be DMA-accessed from accelerators
-    CPU_Heap = auto()  #: Host memory allocated on heap
-    CPU_ThreadLocal = auto()  #: Thread-local host memory
-    GPU_Global = auto()  #: GPU global memory
+            #: Whether the array is always on the stack (``True``), a symbolically-sized one as a variable-length array.
+            #: Otherwise (``False``, also for the template) only constant sizes up to the stack size limit are.
+            force: bool = False
 
-    @dataclass(frozen=True)
-    class GPU_Shared:
-        """
-        On-GPU shared memory.
+        CPU_Pinned = auto()  #: Host memory that can be DMA-accessed from accelerators
+        CPU_Heap = auto()  #: Host memory allocated on heap
+        CPU_ThreadLocal = auto()  #: Thread-local host memory
+        GPU_Global = auto()  #: GPU global memory
 
-        ``StorageType.GPU_Shared`` is a template that compares equal to every instance, so it can be used as before;
-        instantiate it to choose how the memory is allocated, e.g., ``StorageType.GPU_Shared(dynamic=True)``.
-        """
+        @dataclass(frozen=True)
+        class GPU_Shared:
+            """
+            On-GPU shared memory.
 
-        #: Whether the data is placed in dynamic shared memory (``True``), in static shared memory (``False``), or where
-        #: the code generator decides (``None``), based on its size and the static shared memory the kernel uses.
-        dynamic: bool | None = None
+            ``StorageType.GPU_Shared`` is a template that compares equal to every instance, so it can be used as before;
+            instantiate it to choose how the memory is allocated, e.g., ``StorageType.GPU_Shared(dynamic=True)``.
+            """
 
-    SVE_Register = auto()  #: SVE register
-    Snitch_TCDM = auto()  #: Cluster-private memory
-    Snitch_L2 = auto()  #: External memory
-    Snitch_SSR = auto()  #: Memory accessed by SSR streamer
+            #: Whether the data is placed in dynamic shared memory (``True``), in static shared memory (``False``), or where
+            #: the code generator decides (``None``), based on its size and the static shared memory the kernel uses.
+            dynamic: bool | None = None
+
+        SVE_Register = auto()  #: SVE register
+        Snitch_TCDM = auto()  #: Cluster-private memory
+        Snitch_L2 = auto()  #: External memory
+        Snitch_SSR = auto()  #: Memory accessed by SSR streamer
 
 
 class OMPScheduleType(Enum):

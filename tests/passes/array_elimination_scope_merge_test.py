@@ -1,10 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A write that ends inside a map is a sink of that scope: ArrayElimination keeps it apart from the sinks of other
-scopes, and the GPU code generators find the map's exit through its entry rather than the scope's first sink.
+scopes, and a GPU kernel holding such a sink still generates.
 
-Reproducer: npbench vadv. MapFusionVertical left the transient ``dcol`` written inside the ``k`` map with no reader.
-ArrayElimination merged it with the top-level ``dcol`` sink, routing an edge from an inner map exit past two scope exits,
-and the GPU code generator asserted that the scope's first sink is its exit.
+Reproducer: npbench vadv. MapFusionVertical left the transient ``dcol`` written inside the ``k`` map with no
+reader. ArrayElimination merged it with the top-level ``dcol`` sink, routing an edge from an inner map exit past two
+scope exits.
 """
 
 import dace
@@ -16,8 +16,8 @@ N = dace.symbol("N")
 
 
 def kernel_with_an_in_scope_sink(gpu: bool) -> dace.SDFG:
-    """``tmp[i] = a[i]``, written by a nested map, ends inside the outer map and ``b[i] = a[i] + 1`` leaves it; on the host ``tmp[0] = 0`` is also
-    written outside the map, a second sink of ``tmp`` in another scope."""
+    """``tmp[i] = a[i]``, written by a nested map, ends inside the outer map and ``b[i] = a[i] + 1`` leaves it; on
+    the host ``tmp[0] = 0`` is also written outside the map, a second sink of ``tmp`` in another scope."""
     sdfg = dace.SDFG("in_scope_sink_gpu" if gpu else "in_scope_sink")
     storage = dace.StorageType.GPU_Global if gpu else dace.StorageType.Default
     sdfg.add_array("a", [N], dace.float64, storage=storage)

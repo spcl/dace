@@ -1313,6 +1313,52 @@ def get_all_view_edges(state: SDFGState, view: nd.AccessNode) -> list[gr.MultiCo
     return result
 
 
+def is_nonmaterial_memlet(sdfg: SDFG, memlet: mm.Memlet | None) -> bool:
+    """Whether ``memlet`` accesses a descriptor that occupies no memory (a dependency token)."""
+    return memlet is not None and isinstance(sdfg.arrays.get(memlet.data), dt.NonMaterial)
+
+
+def is_ordering_memlet(sdfg: SDFG, memlet: mm.Memlet) -> bool:
+    """Whether ``memlet`` only orders its endpoints: an empty memlet, or one on a token."""
+    return memlet.is_empty() or is_nonmaterial_memlet(sdfg, memlet)
+
+
+def moves_no_data(sdfg: SDFG, state: DataflowGraphView, edge: gr.MultiConnectorEdge[mm.Memlet]) -> bool:
+    """Whether ``edge`` moves no data: an ordering memlet, or a memlet path with a non-material access node at either
+    end. Copy insertion and code generation skip such an edge."""
+    if is_ordering_memlet(sdfg, edge.data):
+        return True
+    path = state.memlet_path(edge)
+    return any(
+        isinstance(end, nd.AccessNode) and isinstance(sdfg.arrays.get(end.data), dt.NonMaterial)
+        for end in (path[0].src, path[-1].dst)
+    )
+
+
+def scopes_its_end(state: DataflowGraphView, edge: gr.MultiConnectorEdge[mm.Memlet], scope: dict | None = None) -> bool:
+    """Whether ``edge`` ties a node to its scope: from a scope entry to a node directly inside it, or from a node
+    directly inside a scope to its exit (an inner map's exit to the outer exit included). The one job an empty memlet
+    has; any other order is a token, a data edge, or none."""
+    scope = state.scope_dict() if scope is None else scope
+
+    def parent(node: nd.Node) -> nd.EntryNode | None:
+        # The scope dictionary maps an exit node to its own entry; the exit sits where that entry sits
+        return scope.get(scope.get(node)) if isinstance(node, nd.ExitNode) else scope.get(node)
+
+    if isinstance(edge.src, nd.EntryNode) and (parent(edge.dst) is edge.src or scope.get(edge.dst) is edge.src):
+        return True
+    return isinstance(edge.dst, nd.ExitNode) and parent(edge.src) is scope.get(edge.dst)
+
+
+def misplaced_empty_edges(state: DataflowGraphView) -> list[gr.MultiConnectorEdge[mm.Memlet]]:
+    """The empty-memlet edges of ``state`` that do not tie a node to its scope (:func:`scopes_its_end`)."""
+    empty = [e for e in state.edges() if e.data.is_empty()]
+    if not empty:
+        return []
+    scope = state.scope_dict()
+    return [e for e in empty if not scopes_its_end(state, e, scope)]
+
+
 def get_view_edge(state: DataflowGraphView, view: nd.AccessNode) -> gr.MultiConnectorEdge[mm.Memlet]:
     """
     Given a view access node, returns the

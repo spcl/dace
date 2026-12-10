@@ -22,7 +22,7 @@ DEG = dace.symbol("DEG", dtype=dace.int64, positive=True)
 NB = dace.symbol("NB", dtype=dace.int64, positive=True)
 NP = dace.symbol("NP", dtype=dace.int64, positive=True)
 
-SYMMETRIC = symbolic.DataFact(symbolic.DataFactKind.SYMMETRIC_ADJACENCY, segments="nbr_blk")
+SYMMETRIC = symbolic.Premise(symbolic.PremiseKind.SYMMETRIC_ADJACENCY, segments="nbr_blk")
 
 
 def neighbour_scatter(
@@ -79,11 +79,9 @@ def test_a_symmetric_adjacency_fact_needs_a_table_shaped_like_its_blocks():
     assert sdfg.data_assumptions("nbr_idx") == (SYMMETRIC,)
     sdfg.add_array("flat", [NB], dace.int64)
     with pytest.raises(symbolic.InconsistentAssumptionsError):
-        sdfg.add_data_assumption("flat", symbolic.DataFact(symbolic.DataFactKind.SYMMETRIC_ADJACENCY))
+        sdfg.add_data_assumption("flat", symbolic.Premise(symbolic.PremiseKind.SYMMETRIC_ADJACENCY))
     with pytest.raises(symbolic.InconsistentAssumptionsError):
-        sdfg.add_data_assumption(
-            "nbr_idx", symbolic.DataFact(symbolic.DataFactKind.SYMMETRIC_ADJACENCY, segments="val")
-        )
+        sdfg.add_data_assumption("nbr_idx", symbolic.Premise(symbolic.PremiseKind.SYMMETRIC_ADJACENCY, segments="val"))
 
 
 def test_a_declared_symmetric_scatter_is_an_owner_gather_without_atomics():

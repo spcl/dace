@@ -8,6 +8,7 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.trivial_tasklet_elimination import TrivialTaskletElimination
 from dace.transformation.passes.canonicalize.induction_variable_substitution import InductionVariableSubstitution
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
+from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
 N = dace.symbol("N")
 
@@ -814,6 +815,155 @@ def test_a_counter_on_an_edge_with_other_assignments_is_substituted():
     assert symbolic.simplify(gather_index(loop, "g") - symbolic.pystr_to_symbolic("k + 3*i + 3 + m")) == 0
 
 
+# Exit values: what an IV holds after its loop, for a reader past the loop
+
+
+def exit_value_loop(name: str, steps: tuple[str, ...], reader: str) -> dace.SDFG:
+    """``k = 0``, then ``for i < N: k = k + <step>`` per body edge, then ``out[0] = <reader>`` past the loop."""
+    sdfg = dace.SDFG(name)
+    for symbol in ("k", "step", "N"):
+        sdfg.add_symbol(symbol, dace.int64)
+    sdfg.add_array("out", [1], dace.int64)
+    init = sdfg.add_state("init", is_start_block=True)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(init, loop, dace.InterstateEdge(assignments={"k": "0"}))
+    previous = loop.add_state("body", is_start_block=True)
+    for position, step in enumerate(steps):
+        following = loop.add_state(f"body{position}")
+        loop.add_edge(previous, following, dace.InterstateEdge(assignments={"k": f"k + {step}"}))
+        previous = following
+    post = sdfg.add_state("post")
+    sdfg.add_edge(loop, post, dace.InterstateEdge())
+    tasklet = post.add_tasklet("read", {}, {"o"}, f"o = {reader}")
+    post.add_edge(tasklet, "o", post.add_write("out"), None, dace.Memlet("out[0]"))
+    return sdfg
+
+
+def test_a_counter_read_after_its_loop_holds_its_closed_form_exit_value():
+    sdfg = exit_value_loop("iv_exit_value", ("step",), "k")
+    InductionVariableSubstitution().apply_pass(sdfg, {})
+    sdfg.validate()
+    out = np.zeros(1, dtype=np.int64)
+    sdfg(out=out, N=5, step=3)
+    assert out[0] == 15, out
+
+
+def test_a_counter_of_a_loop_that_runs_no_iteration_keeps_its_exit_value_at_the_seed():
+    sdfg = exit_value_loop("iv_exit_value_empty", ("step",), "k")
+    InductionVariableSubstitution().apply_pass(sdfg, {})
+    out = np.zeros(1, dtype=np.int64)
+    sdfg(out=out, N=0, step=3)
+    assert out[0] == 0, out
+
+
+def test_a_counter_stepped_by_an_enclosing_iterator_has_its_exit_value_read_per_outer_iteration():
+    sdfg = dace.SDFG("iv_exit_value_enclosing_step")
+    sdfg.add_symbol("k", dace.int64)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("out", [3], dace.int64)
+    outer = LoopRegion("outer", "j < 3", "j", "j = 0", "j = j + 1")
+    sdfg.add_node(outer, is_start_block=True)
+    seed = outer.add_state("seed", is_start_block=True)
+    inner = LoopRegion("inner", "i < N", "i", "i = 0", "i = i + 1")
+    outer.add_node(inner)
+    outer.add_edge(seed, inner, dace.InterstateEdge(assignments={"k": "0"}))
+    body = inner.add_state("body", is_start_block=True)
+    inner.add_edge(body, inner.add_state("body2"), dace.InterstateEdge(assignments={"k": "k + j"}))
+    post = outer.add_state("post")
+    outer.add_edge(inner, post, dace.InterstateEdge())
+    tasklet = post.add_tasklet("write_k", {}, {"o"}, "o = k")
+    post.add_edge(tasklet, "o", post.add_write("out"), None, dace.Memlet("out[j]"))
+
+    InductionVariableSubstitution().apply_pass(sdfg, {})
+    sdfg.validate()
+    out = np.zeros(3, dtype=np.int64)
+    sdfg(out=out, N=4)
+    assert out.tolist() == [0, 4, 8], out
+
+
+def test_an_int32_iterator_read_after_its_loop_holds_its_exit_value():
+    """``for i = M32; i <= N32; i += S32`` then ``out[0] = a[i - S32]``: the last element visited."""
+    sdfg = dace.SDFG("iv_iterator_exit_int32")
+    for name in ("M32", "N32", "S32"):
+        sdfg.add_symbol(name, dace.int32)
+    sdfg.add_array("a", ["N32 + 1"], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    init = sdfg.add_state("init", is_start_block=True)
+    loop = LoopRegion("loop", "i <= N32", "i", "i = M32", "i = i + S32")
+    sdfg.add_node(loop)
+    sdfg.add_edge(init, loop, dace.InterstateEdge())
+    loop.add_state("body", is_start_block=True)
+    post = sdfg.add_state("post")
+    sdfg.add_edge(loop, post, dace.InterstateEdge())
+    tasklet = post.add_tasklet("read_last", {"x"}, {"o"}, "o = x")
+    post.add_edge(post.add_read("a"), None, tasklet, "x", dace.Memlet("a[i - S32]"))
+    post.add_edge(tasklet, "o", post.add_write("out"), None, dace.Memlet("out[0]"))
+
+    UniqueLoopIterators().apply_pass(sdfg, {})
+    sdfg.validate()
+    a = np.arange(11, dtype=np.float64) * 1.5
+    out = np.zeros(1, dtype=np.float64)
+    sdfg(a=a, out=out, M32=1, N32=10, S32=3)
+    assert out[0] == a[10]  # i visits 1, 4, 7, 10 and exits at 13
+
+
+@dace.program
+def count_trips(out: dace.float64[1]):
+    na = 0
+    for trip in range(6):
+        na += 1
+    out[0] = na
+
+
+@dace.program
+def count_trips_until_negative(a: dace.float64[N], out: dace.float64[1]):
+    na = 0
+    for trip in range(6):
+        na += 1
+        if a[na - 1] < 0.0:
+            break
+    out[0] = na
+
+
+def test_a_counter_exit_value_counts_each_trip_once():
+    """The exit value is the PRE-loop seed plus step * trips: counting the trips onto the exit value counted each twice
+    (ls3df_scf)."""
+    sdfg = count_trips.to_sdfg(simplify=True)
+    InductionVariableSubstitution().apply_pass(sdfg, {})
+    out = np.zeros(1)
+    sdfg(out=out)
+    assert out[0] == 6, out
+
+
+def test_a_loop_left_by_break_keeps_its_counted_exit_value():
+    """A break makes the trip count data-dependent: the closed form over the full range is not the exit value."""
+    sdfg = count_trips_until_negative.to_sdfg(simplify=True)
+    InductionVariableSubstitution().apply_pass(sdfg, {})
+    out = np.zeros(1)
+    sdfg(a=np.array([1.0, 2.0, -3.0, 4.0, 5.0, 6.0]), out=out, N=6)
+    assert out[0] == 3, out
+
+
+def test_a_loop_whose_body_moves_its_bound_keeps_its_counted_exit_value():
+    """``for i < M`` with ``M = M - 1`` in the body runs half the trips the header names."""
+    sdfg = dace.SDFG("iv_exit_value_moving_bound")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("k", dace.int64)
+    sdfg.add_array("out", [1], dace.int64)
+    loop = LoopRegion("L", "i < M", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    loop.add_edge(body, loop.add_state("bump"), dace.InterstateEdge(assignments={"M": "M - 1", "k": "k + 2"}))
+    after = sdfg.add_state_after(loop, "after")
+    after.add_edge(after.add_tasklet("t", {}, {"o"}, "o = k"), "o", after.add_write("out"), None, dace.Memlet("out[0]"))
+
+    InductionVariableSubstitution().apply_pass(sdfg, {})
+    out = np.zeros(1, dtype=np.int64)
+    sdfg(out=out, M=10, k=0)
+    assert out[0] == 10, out
+
+
 if __name__ == "__main__":
     test_arithmetic_iv_scalar_slot_collapses_to_closed_form()
     test_geometric_iv_scalar_slot_collapses_to_closed_form()
@@ -833,3 +983,10 @@ if __name__ == "__main__":
     test_a_derived_symbol_of_a_loop_that_does_not_run_keeps_its_entry_value()
     test_a_counter_bumped_twice_per_iteration_is_merged_and_substituted()
     test_a_counter_on_an_edge_with_other_assignments_is_substituted()
+    test_a_counter_read_after_its_loop_holds_its_closed_form_exit_value()
+    test_a_counter_of_a_loop_that_runs_no_iteration_keeps_its_exit_value_at_the_seed()
+    test_a_counter_stepped_by_an_enclosing_iterator_has_its_exit_value_read_per_outer_iteration()
+    test_an_int32_iterator_read_after_its_loop_holds_its_exit_value()
+    test_a_counter_exit_value_counts_each_trip_once()
+    test_a_loop_left_by_break_keeps_its_counted_exit_value()
+    test_a_loop_whose_body_moves_its_bound_keeps_its_counted_exit_value()

@@ -10,10 +10,10 @@ from dace import symbolic
 from dace.libraries.tileops.alignment import linear_base_offset
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
-from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import collect_assumptions
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.lift_preprocess import LiftPreprocess
-from dace.transformation.passes.loop_to_scan import LoopToScan
+from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import collect_assumptions
 
 N = dace.symbol("N", dtype=dace.int64)
 K = dace.symbol("K", dtype=dace.int64)

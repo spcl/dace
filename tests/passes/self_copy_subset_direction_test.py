@@ -114,12 +114,13 @@ def test_an_side_subset_separates_the_two_ends(build_sdfg):
 
 @pytest.mark.parametrize("build_sdfg", ORIENTATIONS)
 def test_canonicalize_node_side_subset_separates_the_two_ends(build_sdfg):
-    """``LoopToSymmetrize`` / ``LoopToTranspose`` share one ``node_side_subset`` helper that resolves
+    """``LoopToSymmetrize`` and ``LiftContractions`` share one ``node_side_subset`` helper (in the shared
+    contraction analysis) that resolves
     an endpoint's region on a copy edge. ``LoopToSymmetrize`` matches in-place transposed self-copies
     by construction, and it derives ``source_upper`` -- which triangle survives -- from which of the
     two regions is the read. Swapping them mirrors the wrong triangle.
     """
-    from dace.transformation.passes.canonicalize.loop_to_transpose import node_side_subset
+    from dace.transformation.passes.canonicalize.idiom_recognition.contraction import node_side_subset
 
     sdfg = build_sdfg(f"node_side_{build_sdfg.__name__}")
     state = next(iter(sdfg.states()))

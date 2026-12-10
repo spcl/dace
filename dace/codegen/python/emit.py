@@ -154,64 +154,9 @@ def c_modulo(code: str) -> str:
     return ast.unparse(Modulos().visit(ast.parse(code)))
 
 
-class BinaryExtrema(ast.NodeTransformer):
-    """``Max(a, b, c)`` is ``Max(Max(a, b), c)``: a tile DSL takes two operands, as C++'s ``max`` does."""
-
-    def visit_Call(self, node: ast.Call) -> ast.expr:
-        self.generic_visit(node)
-        if not (isinstance(node.func, ast.Name) and node.func.id in ("Max", "Min")) or len(node.args) < 3:
-            return node
-        folded = node.args[0]
-        for argument in node.args[1:]:
-            folded = ast.Call(node.func, [folded, argument], [])
-        return folded
-
-
-def binary_extrema(code: str) -> str:
-    """``code`` with every ``Max`` and ``Min`` of more than two operands folded into two-operand calls."""
-    if "Max(" not in code and "Min(" not in code:
-        return code
-    return ast.unparse(BinaryExtrema().visit(ast.parse(code, mode="eval")))
-
-
-class Reciprocals(ast.NodeTransformer):
-    """``reciprocal(x)``, the printer's spelling of a negative power, is ``1.0 / x``: no Python scope defines it."""
-
-    def visit_Call(self, node: ast.Call) -> ast.expr:
-        self.generic_visit(node)
-        if not (isinstance(node.func, ast.Name) and node.func.id == "reciprocal") or len(node.args) != 1:
-            return node
-        return ast.BinOp(ast.Constant(1.0), ast.Div(), node.args[0])
-
-
-def reciprocals(code: str) -> str:
-    """``code`` with every ``reciprocal(x)`` as ``1.0 / x``."""
-    if "reciprocal(" not in code:
-        return code
-    return ast.unparse(ast.fix_missing_locations(Reciprocals().visit(ast.parse(code, mode="eval"))))
-
-
-class PowersOfTwo(ast.NodeTransformer):
-    """``2 ** e`` of integer arithmetic (a doubling loop's extent, which SymPy may print with the base ``2.0``) is
-    ``1 << e``: a tile dialect's power is floating-point and takes no literal base."""
-
-    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
-        self.generic_visit(node)
-        if isinstance(node.op, ast.Pow) and isinstance(node.left, ast.Constant) and node.left.value == 2:
-            return ast.BinOp(ast.Constant(1), ast.LShift(), node.right)
-        return node
-
-
-def integer_code(text: str) -> str:
-    """Integer arithmetic ``text`` (a bound, an index) with its powers of two as shifts."""
-    if "**" not in text:
-        return text
-    return ast.unparse(PowersOfTwo().visit(ast.parse(text, mode="eval")))
-
-
 def expr(value) -> str:
-    """A symbolic expression as Python."""
-    return c_modulo(binary_extrema(reciprocals(symbolic.symstr(value, cpp_mode=False))))
+    """A symbolic expression as Python, printed finally: no repair pass runs over it."""
+    return symbolic.symstr(value, cpp_mode=False)
 
 
 def starts(desc: data.Data, subset: subsets.Subset) -> list[str]:
@@ -506,8 +451,8 @@ class Emitter:
         counted = self.counted_range(loop)
         if counted is not None:
             self.loops.append([])
-            # A bound is code as a condition is: a kernel's ``2 ** b`` is the dialect's power, which tensors take
-            with self.block(f"for {loop.loop_variable} in {self.code(sdfg, integer_code(f'range({counted})'))}:"):
+            # A bound is code: its scalars read by element and its truncating modulo spells ``c_mod``.
+            with self.block(f"for {loop.loop_variable} in {self.code(sdfg, f'range({counted})')}:"):
                 self.region(sdfg, loop)
             self.loops.pop()
             return
@@ -610,7 +555,7 @@ class Emitter:
             for param, (begin, end, step) in zip(entry.map.params, entry.map.range):
                 stop = expr(end + 1)
                 stride = "" if step == 1 else f", {expr(step)}"
-                bounds = self.code(sdfg, integer_code(f"range({expr(begin)}, {stop}{stride})"))
+                bounds = self.code(sdfg, f"range({expr(begin)}, {stop}{stride})")
                 stack.enter_context(self.block(f"for {param} in {bounds}:"))
             self.scope(sdfg, state, scope, order, entry)
 
@@ -792,5 +737,8 @@ def generate(sdfg: SDFG) -> str:
         if f"{module}." in function:
             prelude = prelude.replace("import numpy as np\n", f"import numpy as np\nimport {module}\n")
     if emitter.kernels:
-        prelude += f"\n\n{tile_dialect().imports}"
+        dialect = tile_dialect()
+        prelude += f"\n\n{dialect.imports}"
+        if dialect.integer_ops:
+            prelude += f"\n\n\n{dialect.integer_helpers()}"
     return "\n\n\n".join([prelude, *emitter.kernels, function]) + "\n"

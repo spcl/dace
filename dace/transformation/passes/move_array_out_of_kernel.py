@@ -22,8 +22,8 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, dtypes, properties, subsets, symbolic, utils
 from dace import data as dt
-from dace.codegen.python.dialects.cuda_tile_cpp import is_tile_kernel
 from dace.codegen.python.kernel import KERNEL_STORAGES, holds_tile_ops, indexed_at_run_time
+from dace.codegen.tile_kernels import is_tile_kernel
 from dace.config import Config
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, host_storages
 from dace.libraries.standard.nodes.reduce import Reduce

@@ -22,6 +22,7 @@ from dace.transformation.passes.parallelization.contracts.guarded_scatter import
     detect_scatter_loops_and_idx_arrays,
 )
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
+from tests.corpus.measure_parallelization import guarded_fallback_loop_set
 
 N = dace.symbol("N")
 K = dace.symbol("K")
@@ -152,7 +153,14 @@ def _count_map_entries(sdfg: dace.SDFG) -> int:
 
 
 def _count_loop_regions(sdfg: dace.SDFG) -> int:
-    return sum(1 for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable)
+    """The loops on the parallel path: the original loop a guard keeps as its sequential fallback (the default since
+    ae53fea0b0) does not count, as in the corpus measurement."""
+    fallbacks = guarded_fallback_loop_set(sdfg)
+    return sum(
+        1
+        for r in sdfg.all_control_flow_regions()
+        if isinstance(r, LoopRegion) and r.loop_variable and all(r is not f for f in fallbacks)
+    )
 
 
 def _make_permutation(n: int, seed: int) -> np.ndarray:
@@ -845,6 +853,26 @@ def test_an_index_rebuilt_every_round_is_guarded_before_each_scatter(dispatch: b
     assert np.allclose(a, ref)
 
 
+# Reproducer (never remove): ScatterToGuardedMaps aborted on a colliding index by default instead of running the
+# original loop, though the paper's Guarded class selects the parallel or the original loop (camera-ready item 6)
+def test_by_default_a_colliding_index_runs_the_original_loop():
+    sdfg = tsvc_vas.to_sdfg(simplify=True)
+    sdfg.name = "scatter_collision_runs_the_original_loop"
+    ScatterToGuardedMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert any(isinstance(n, ConditionalBlock) for n in sdfg.all_control_flow_blocks()), "no versioned scatter"
+
+    n = 64
+    ip = _make_permutation(n, seed=4)
+    ip[50] = ip[3]
+    a, b = np.zeros(n), np.random.default_rng(4).random(n)
+    sdfg(a=a, b=b, ip=ip, N=n)
+    ref = np.zeros(n)
+    for i in range(n):
+        ref[ip[i]] = b[i]
+    assert np.array_equal(a, ref)
+
+
 @dace.program
 def scatter_columns_through_local_map(src: dace.float64[K, N], base: dace.int64[N], out: dace.float64[K, N]):
     local = base + 1
@@ -939,6 +967,7 @@ def test_a_span_between_loaded_bounds_is_not_a_scatter():
 
 
 if __name__ == "__main__":
+    test_by_default_a_colliding_index_runs_the_original_loop()
     test_detect_finds_single_scatter()
     test_detect_finds_each_distinct_idx_array()
     test_detect_returns_empty_for_elementwise()

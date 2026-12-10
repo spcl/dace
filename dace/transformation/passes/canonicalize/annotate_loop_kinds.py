@@ -12,6 +12,8 @@ import sympy
 from dace import SDFG, data, dtypes, symbolic, symbolic_facts
 from dace.cpf_lowering import LoopClass, Reason
 from dace.frontend.operations import detect_reduction_type
+from dace.libraries.blas import nodes as blas
+from dace.libraries.linalg.nodes.tensordot import TensorDot
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.ordered import OrderedSet
@@ -34,7 +36,6 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.interstate.loop_to_map import LoopRefusal, LoopToMap, Refusal, loop_varying_symbols
 from dace.transformation.passes.analysis import array_facts, canon_stats, loop_analysis, smt_dependence
-from dace.transformation.passes.canonicalize.nest_to_contraction import contraction_types
 from dace.transformation.passes.parallelization.facts import SolverFacts
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession, loop_parallelizes
 
@@ -1006,6 +1007,11 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
     read = OrderedSet(name for site in sites if site.guard for name in guard_arrays(site.guard))
     tables = {name: tuple(int(v) for v in loop.sdfg.constants[name]) for name in read if name in loop.sdfg.constants}
     computed = frozenset(name for name in read if name not in tables and not is_free_input(loop.sdfg, name))
+    # The guard inputs the witness chooses, with what the program declares of them
+    resolver = SymbolResolver()
+    declared_arrays = {
+        name: tuple(resolver.data_facts_at(loop, name)) for name in read if name not in tables and name not in computed
+    }
     facts = (
         SolverFacts(loop, SymbolResolver().facts_at(loop), loop_varying_symbols(loop)) if computed or fixed else None
     )
@@ -1055,6 +1061,7 @@ def witness_search(loop: LoopRegion, traps: list[tuple[str, set[str]]] | None = 
                     tables=tables,
                     computed=computed,
                     facts=facts,
+                    declared_arrays=declared_arrays,
                 )
             if isinstance(found, smt_dependence.NeedsComputed):
                 blocker = blocker or found.values
@@ -1777,6 +1784,9 @@ def expanded_map_hint(state: SDFGState, entry: nodes.MapEntry, original: str | N
     return first
 
 
+#: The library nodes that are one contraction.
+CONTRACTION_TYPES = (blas.Einsum, blas.MatMul, blas.Gemm, blas.BatchedMatMul, blas.Gemv, blas.Dot, TensorDot)
+
 #: A contraction whose output is read only in part downstream. ``{read}`` and ``{size}`` are element counts.
 PARTIALLY_READ = "contraction: only {read} of its {size} output elements are read later"
 
@@ -1784,7 +1794,7 @@ PARTIALLY_READ = "contraction: only {read} of its {size} output elements are rea
 def partially_read_hint(state: SDFGState, node: nodes.LibraryNode) -> str | None:
     """:data:`PARTIALLY_READ` for a contraction library node whose one output, a transient, is read only in
     ``state`` and by fewer elements than it holds (not provably all of them), else ``None``."""
-    if not isinstance(node, contraction_types()):
+    if not isinstance(node, CONTRACTION_TYPES):
         return None
     written = data_out_edges(state, node)
     if len(written) != 1 or not isinstance(written[0].dst, nodes.AccessNode):

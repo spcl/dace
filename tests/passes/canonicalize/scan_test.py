@@ -1,0 +1,233 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Tests for :func:`classify_scan` and :class:`LiftScans`: one test program per scan row, plus negatives."""
+
+import dataclasses
+
+import dace
+from dace import symbolic
+from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
+    ScanRow,
+    carried_values,
+    classify_scan,
+)
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
+
+N = dace.symbol("N")
+NS = dace.symbol("NS")
+NA = dace.symbol("NA")
+
+
+def loops_of(sdfg: dace.SDFG) -> list[LoopRegion]:
+    """Every loop of ``sdfg``, outer before inner."""
+    return [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+
+
+def by_container(loop: LoopRegion) -> dict[str, object]:
+    """The carried values of ``loop`` keyed by container, first update wins."""
+    table: dict[str, object] = {}
+    for carried in carried_values(loop):
+        table.setdefault(carried.container, carried)
+    return table
+
+
+@dace.program
+def prefix_sum(out: dace.float64[N + 1], delta: dace.float64[N]):
+    for i in range(N):
+        out[i + 1] = out[i] + delta[i]
+
+
+def test_classify_scan_affine_array():
+    """LoopToScan: ``out[i + 1] = out[i] + delta[i]`` is an affine scan over a moving subset."""
+    sdfg = prefix_sum.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify_scan(by_container(loop)["out"]) is ScanRow.AFFINE
+
+
+@dace.program
+def running_prefix(a: dace.float64[N], b: dace.float64[N], out: dace.float64[1]):
+    s = 0.0
+    for i in range(N):
+        a[i] = s
+        s = s + b[i]
+    out[0] = s
+
+
+def test_classify_scan_affine_scalar():
+    """LoopToScan (scalar carry): ``a[i] = s; s = s + b[i]`` is an affine scan the body reads."""
+    sdfg = running_prefix.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify_scan(by_container(loop)["s"]) is ScanRow.AFFINE
+
+
+@dace.program
+def doubling(out: dace.float64[N + 1]):
+    out[0] = 1.0
+    for i in range(N):
+        out[i + 1] = out[i] + out[i]
+
+
+def test_classify_scan_doubled_carry_is_affine():
+    """SymPy reads ``out[i] + out[i]`` as ``2 * out[i]``: scaling is a product fold, an affine scan."""
+    sdfg = doubling.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify_scan(by_container(loop)["out"]) is ScanRow.AFFINE
+
+
+def test_classify_scan_linear_recurrence():
+    """LoopToScan (affine map): ``2 * x + 1`` is linear in the carry but no fold.
+
+    Synthetic: the frontend splits a multi-op update across tasklets, so the analysis never sees
+    ``a * x + b`` with a nonzero ``b`` end to end; the 13-S tickets feed the row from the value
+    walk instead. The shape itself (``split_linear_in_carry`` with no fold head) is the row.
+    """
+    sdfg = doubling.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    linear = dataclasses.replace(by_container(loop)["out"], update=symbolic.pystr_to_symbolic("2 * acc_prev + 1"))
+    assert classify_scan(linear) is ScanRow.LINEAR_RECURRENCE
+
+
+@dace.program
+def guarded_counter(a: dace.float64[N], m: dace.float64[N], start: dace.float64[N]):
+    s = 0.0
+    for i in range(N):
+        start[i] = s
+        if m[i] > 0.0:
+            s = s + a[i]
+
+
+def test_classify_scan_counter():
+    """LiftCounterScan: a guarded ``s = s + a[i]`` bump the body reads is a counter, not an affine scan."""
+    sdfg = guarded_counter.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify_scan(by_container(loop)["s"]) is ScanRow.COUNTER
+
+
+@dace.program
+def compact(a: dace.float64[N], b: dace.float64[N], jout: dace.int64[1]):
+    j = -1
+    for i in range(N):
+        if b[i] > 0.0:
+            j = j + 1
+            a[j] = b[i]
+    jout[0] = j
+
+
+def test_classify_scan_compaction():
+    """LoopToStreamCompaction: a guarded fresh store at the carried cursor ``j`` is a compaction."""
+    sdfg = compact.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify_scan(by_container(loop)["a"]) is ScanRow.COMPACTION
+
+
+@dace.program
+def automaton(trans: dace.int64[NS, NA], symbols: dace.int64[N], state: dace.int64[1], counts: dace.int64[NS]):
+    state[0] = 0
+    for i in range(N):
+        state[0] = trans[state[0], symbols[i]]
+        counts[state[0]] += 1
+
+
+def test_classify_scan_finite_state():
+    """LoopToStateScan: ``state = trans[state, symbols[i]]`` advances by a loop-defined table read."""
+    sdfg = automaton.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify_scan(by_container(loop)["state"]) is ScanRow.FINITE_STATE
+
+
+@dace.program
+def scalar_sum(a: dace.float64[N], out: dace.float64[1]):
+    s = 0.0
+    for i in range(N):
+        s = s + a[i]
+    out[0] = s
+
+
+def test_classify_scan_reduction_is_none():
+    """Task 12 owns values the body never reads: a plain sum is no scan."""
+    sdfg = scalar_sum.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify_scan(by_container(loop)["s"]) is None
+
+
+def test_classify_scan_opaque_guard_is_counter():
+    """An opaque guard still guards: a fold under ``symbol("guard")`` is a counter, never affine."""
+    sdfg = running_prefix.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    opaque = dataclasses.replace(by_container(loop)["s"], guard=symbolic.pystr_to_symbolic("guard"))
+    assert classify_scan(opaque) is ScanRow.COUNTER
+
+
+@dace.program
+def square(out: dace.float64[N + 1]):
+    out[0] = 1.5
+    for i in range(N):
+        out[i + 1] = out[i] * out[i]
+
+
+def test_classify_scan_nonlinear_is_none():
+    """``out[i + 1] = out[i] * out[i]`` is quadratic in the carry: neither a fold nor linear."""
+    sdfg = square.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify_scan(by_container(loop)["out"]) is None
+
+
+@dace.program
+def masked_copy(a: dace.float64[N], b: dace.float64[N], m: dace.float64[N]):
+    for i in range(N):
+        if m[i] > 0.0:
+            a[i] = b[i]
+
+
+def test_classify_scan_masked_copy_is_none():
+    """A guarded fresh store at the loop variable names no cursor: a masked copy, not a compaction."""
+    sdfg = masked_copy.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify_scan(by_container(loop)["a"]) is None
+
+
+@dace.program
+def stale(table: dace.float64[N], t: dace.float64[N], s: dace.float64[1]):
+    s[0] = 0.0
+    for i in range(N):
+        t[i] = s[0]
+        s[0] = table[i]
+
+
+def test_classify_scan_input_store_is_none():
+    """``s = table[i]`` stores an input, not a state derived from ``s``: last-wins, not finite-state."""
+    sdfg = stale.to_sdfg(simplify=True)
+    (loop,) = loops_of(sdfg)
+    assert classify_scan(by_container(loop)["s"]) is None
+
+
+def test_lift_scans_default_params():
+    """The pass carries the ``recurrence_recognizers`` parameters: interchange on, CPU target."""
+    assert LiftScans().interchange_carry_with_map is True
+    assert LiftScans().target == "cpu"
+    assert LiftScans(interchange_carry_with_map=False, target="gpu").target == "gpu"
+
+
+def test_lift_scans_decides_only():
+    """No call site yet: applying decides (walks every loop) and rewrites nothing."""
+    for program in (prefix_sum, automaton):
+        sdfg = program.to_sdfg(simplify=True)
+        assert LiftScans().apply_pass(sdfg, {}) is None
+        sdfg.validate()
+
+
+if __name__ == "__main__":
+    test_classify_scan_affine_array()
+    test_classify_scan_affine_scalar()
+    test_classify_scan_doubled_carry_is_affine()
+    test_classify_scan_linear_recurrence()
+    test_classify_scan_counter()
+    test_classify_scan_compaction()
+    test_classify_scan_finite_state()
+    test_classify_scan_reduction_is_none()
+    test_classify_scan_opaque_guard_is_counter()
+    test_classify_scan_nonlinear_is_none()
+    test_classify_scan_masked_copy_is_none()
+    test_classify_scan_input_store_is_none()
+    test_lift_scans_default_params()
+    test_lift_scans_decides_only()

@@ -23,7 +23,7 @@ import pytest
 
 import dace
 from dace.sdfg.dealias import convert_legacy_nested_sdfgs
-from dace.transformation.passes.normalize_wcr import NormalizeWCR
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.vectorization.lower_reduction_wcr import lower_reduction_wcr_in_body
 
 

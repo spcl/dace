@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`~dace.transformation.passes.canonicalize.loop_to_stream_compaction.LoopToStreamCompaction`.
+"""Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction.LoopToStreamCompaction`.
 
 Covers the TSVC conditional-append kernels ``s341`` / ``s342`` / ``s343``, two synthetic
 compactions (cursor bumped AFTER the writes, and a stride-2 cursor), the whole-nest claim
@@ -24,14 +24,15 @@ from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.symbolic import permutation
 from dace.transformation.passes.analysis import scopes
-from dace.transformation.passes.canonicalize.lift_counter_scan import INCREMENT_PREFIX
-from dace.transformation.passes.canonicalize.loop_to_stream_compaction import (
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import INCREMENT_PREFIX
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import (
     IDX_PREFIX,
     MASK_PREFIX,
     TOTAL_PREFIX,
     LoopToStreamCompaction,
     NestLevel,
 )
+from dace.transformation.passes.canonicalize.idiom_recognition.recognize import IdiomRecognition
 from dace.transformation.passes.canonicalize.pipeline import build_stages, canonicalize
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
@@ -170,10 +171,12 @@ def s343_kernel(aa: dace.float64[M, M], bb: dace.float64[M, M], flat: dace.float
 def up_to_stream_compaction(program) -> dace.SDFG:
     """``program`` through the canonicalize recipe, stopped just before ``LoopToStreamCompaction``."""
     sdfg = program.to_sdfg(simplify=True)
+    # The recognizers run inside IdiomRecognition: expand it so the walk stops at LoopToStreamCompaction itself
     for label, unit in build_stages():
-        if isinstance(unit, LoopToStreamCompaction):
-            break
-        unit.apply_pass(sdfg, {})
+        for member in unit.units if isinstance(unit, IdiomRecognition) else [unit]:
+            if isinstance(member, LoopToStreamCompaction):
+                return sdfg
+            member.apply_pass(sdfg, {})
     return sdfg
 
 

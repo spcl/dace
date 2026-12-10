@@ -11,7 +11,7 @@ import pytest
 import dace
 from dace.libraries.standard.block_reduce import gpu_block_implementation
 from dace.libraries.standard.nodes.reduce import nan_propagating_type
-from dace.transformation.passes.canonicalize.arg_max_lift import NAN_PROPAGATING_WCR
+from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import NAN_PROPAGATING_WCR
 from dace.transformation.passes.offloading.taskloop import is_device_wide_libnode
 
 ROWS, COLS = 6, 300

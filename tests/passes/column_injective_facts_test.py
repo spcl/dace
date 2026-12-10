@@ -9,14 +9,14 @@ import pytest
 
 import dace
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.symbolic import DataFact, DataFactKind
+from dace.symbolic import Premise, PremiseKind
 from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 E = dace.symbol("E")
 N = dace.symbol("N")
-COLUMN = DataFact(DataFactKind.COLUMN_INJECTIVE)
+COLUMN = Premise(PremiseKind.COLUMN_INJECTIVE)
 STAGES = ["ingest", "lift_semantics", "normalize_statements", "cleanup", "derive_parallelism"]
 
 
@@ -116,6 +116,7 @@ def test_the_guard_checks_the_columns_once_and_falls_back_on_a_repeat():
     run(sdfg, repeated, n)
 
 
+# Reproducer: early same-range FuseLoops merged the scatters before the guard planner (4f5bd16b86)
 def test_one_check_versions_consecutive_scatters_together():
     """The ``fx`` and ``fy`` nests of a time step share one conditional, so their corner loops fuse (LULESH: one
     conditional per scatter split ``fx``, ``fy``, ``fz`` into 48 corner maps in place of 16)."""

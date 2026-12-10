@@ -14,6 +14,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SDFGState, Symb
 from dace.sdfg.tasklet_utils import integer_division
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
+from dace.transformation.passes.loop_invariant_code_motion import subset_in_bounds
 
 #: Most tasklets the two merged bodies may hold together.
 MAX_TASKLETS = 64
@@ -134,12 +135,8 @@ def safe_unguarded(block: ConditionalBlock, arms: list[tuple[SDFGState, nodes.Ma
         for e in (*st.in_edges(en), *st.out_edges(st.exit_node(en))):
             if e.data.is_empty() or (e.data.data, str(e.data.subset)) not in only_one:
                 continue
-            shape = st.sdfg.arrays[e.data.data].shape
-            for (begin, end, _step), extent in zip(e.data.subset.ndrange(), shape):
-                if not symbolic.provably_nonnegative(begin, facts):
-                    return False
-                if not symbolic.provably_nonnegative(extent - 1 - end, facts):
-                    return False
+            if not subset_in_bounds(e.data.subset, st.sdfg.arrays[e.data.data], facts):
+                return False
     return True
 
 

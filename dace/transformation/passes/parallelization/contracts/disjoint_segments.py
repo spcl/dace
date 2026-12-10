@@ -9,7 +9,7 @@ dependence test reads directly), the solver proves the loop conflict-free under 
 one parallel ``O(len(T))`` count of the pairs with ``T[x + 1] < T[x] + W``, hoisted out of every enclosing loop that leaves ``T`` and ``W``
 unchanged, then ``if ok: owner-computes map else: original loop`` (which later passes still map with atomic updates).
 
-:class:`GuardDisjointFootprints` versions a nest that reads one part of a container and writes another (mg's
+:class:`GuardDisjointSegments` with ``footprints`` versions a nest that reads one part of a container and writes another (mg's
 prolongation of a packed multigrid hierarchy) on an ``O(1)`` check that the swept read and write hulls are apart.
 """
 
@@ -17,7 +17,7 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, Memlet, dtypes, subsets, symbolic
+from dace import SDFG, Memlet, dtypes, properties, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
@@ -31,14 +31,14 @@ from dace.transformation.transformation import explicit_cf_compatible
 WRITE_REFUSALS = (Refusal.NON_UNIQUE_WRITE, Refusal.DYNAMIC_WRITE, Refusal.OVERLAPPING_WRITES)
 
 
-def check_host(loop: LoopRegion, fact: array_facts.ArrayFact) -> ControlFlowBlock:
-    """The outermost block around ``loop`` (``loop`` itself at the least) before which ``fact`` can be checked once:
-    no enclosing loop on the way writes the table or binds a name the fact reads."""
+def check_host(loop: LoopRegion, table: str, fact: symbolic.Premise) -> ControlFlowBlock:
+    """The outermost block around ``loop`` (``loop`` itself at the least) before which ``fact`` about ``table`` can be
+    checked once: no enclosing loop on the way writes the table or binds a name the fact reads."""
     names = {str(x) for b in (fact.lo, fact.hi, fact.width) for x in b.free_symbols}
     host: ControlFlowBlock = loop
     region = loop.parent_graph
     while isinstance(region, LoopRegion):
-        if array_facts.writes(region, fact.array) or names & (
+        if array_facts.writes(region, table) or names & (
             {region.loop_variable} | array_facts.assigned_in(region).keys()
         ):
             break
@@ -51,10 +51,9 @@ def overlap_step(width: Any) -> str:
     return f"__out = 1 if __hi < __lo + ({width}) else 0"
 
 
-def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, fact: array_facts.ArrayFact) -> str:
-    """Count, in one parallel pass right before ``host``, the adjacent pairs of the table whose segments overlap (as
+def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, table: str, fact: symbolic.Premise) -> str:
+    """Count, in one parallel pass right before ``host``, the adjacent pairs of ``table`` whose segments overlap (as
     ``nondecreasing_check`` counts descents). Returns the condition under which ``fact`` holds."""
-    table = fact.array
     count = sdfg.find_new_symbol(f"{table}_overlaps")
     sdfg.add_symbol(count, dtypes.int64)
     total = sdfg.add_array(f"{count}_total", [1], dtypes.int64, transient=True, find_new_name=True)[0]
@@ -81,20 +80,20 @@ def add_segment_check(sdfg: SDFG, host: ControlFlowBlock, fact: array_facts.Arra
     return f"({count} == 0) and (({fact.width}) >= 0)"
 
 
-def assume_in_arm(region: ControlFlowRegion, fact: array_facts.ArrayFact) -> None:
-    """Declare ``fact`` on every nested SDFG of ``region`` (the guarded arm) that takes the whole table under the same
-    symbol names: those SDFGs run only where the check passed, so the dependence tests and the WCR revert in them read
-    the fact as declared."""
-    declared = symbolic.DataFact(fact.kind, fact.lo, fact.hi, width=fact.width)
+def assume_in_arm(region: ControlFlowRegion, table: str, fact: symbolic.Premise) -> None:
+    """Declare ``fact`` about ``table`` on every nested SDFG of ``region`` (the guarded arm) that takes the whole table
+    under the same symbol names: those SDFGs run only where the check passed, so the dependence tests and the WCR
+    revert in them read the fact as declared."""
+    declared = symbolic.Premise(fact.kind, fact.lo, fact.hi, width=fact.width)
     for state in array_facts.states_of(region):
         for node in state.nodes():
             if not isinstance(node, nodes.NestedSDFG):
                 continue
             inner = node.sdfg
-            edges = [e for e in state.in_edges(node) if e.dst_conn and e.data.data == fact.array]
+            edges = [e for e in state.in_edges(node) if e.dst_conn and e.data.data == table]
             if len(edges) != 1 or edges[0].dst_conn not in inner.arrays or inner.arrays[edges[0].dst_conn].transient:
                 continue
-            outer = state.sdfg.arrays[fact.array]
+            outer = state.sdfg.arrays[table]
             if edges[0].data.subset.num_elements() != outer.total_size:
                 continue
             if any(str(node.symbol_mapping.get(n, "")) != n for n in declared.names()):
@@ -102,10 +101,13 @@ def assume_in_arm(region: ControlFlowRegion, fact: array_facts.ArrayFact) -> Non
             inner.add_data_assumption(edges[0].dst_conn, declared)
 
 
+@properties.make_properties
 @explicit_cf_compatible
 class GuardDisjointSegments(ppl.Pass):
     """Version every loop the solver proves conflict-free under a ``DISJOINT_SEGMENTS`` hypothesis on its run-time
-    check; the parallel arm lifts with the segment-owned container's conflicts waived (owner-computes, no WCR)."""
+    check; the parallel arm lifts with the segment-owned container's conflicts waived (owner-computes, no WCR). With
+    ``footprints``, the disjoint parts are a read and a written part of one container
+    (:func:`version_disjoint_footprints`)."""
 
     CATEGORY: str = "Parallelization"
 
@@ -118,8 +120,18 @@ class GuardDisjointSegments(ppl.Pass):
     def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
         return set()
 
+    footprints = properties.Property(
+        dtype=bool, default=False, desc="Version on disjoint read and write footprints instead of segments."
+    )
+
+    def __init__(self, footprints: bool = False) -> None:
+        super().__init__()
+        self.footprints = footprints
+
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: how many loops were versioned, or ``None`` if none were."""
+        if self.footprints:
+            return version_disjoint_footprints(sdfg) or None
         # avoid an import cycle
         from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
 
@@ -144,21 +156,26 @@ class GuardDisjointSegments(ppl.Pass):
             if not loop_parallelizes(loop, lift):
                 continue
             hypotheses = array_facts.segment_hypotheses(loop.sdfg, loop, name)
-            fact = next(
-                (f for f in hypotheses if array_facts.conflict_free_under_facts(loop.sdfg, loop, name, assumed=[f])),
+            tabled = next(
+                (
+                    (table, fact)
+                    for table, fact in hypotheses
+                    if array_facts.conflict_free_under_facts(loop.sdfg, loop, name, assumed=[(table, fact)])
+                ),
                 None,
             )
-            if fact is None:
+            if tabled is None:
                 continue
+            table, fact = tabled
 
             def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, owner: SDFG) -> None:
                 del owner
                 if parallelize_loop(
                     par_loop.sdfg, par_loop, contract_arrays=contract, contract_reads=contract, propagate=False
                 ):
-                    assume_in_arm(par_region, fact)
+                    assume_in_arm(par_region, table, fact)
 
-            condition = add_segment_check(loop.sdfg, check_host(loop, fact), fact)
+            condition = add_segment_check(loop.sdfg, check_host(loop, table, fact), table, fact)
             # Unpinned: overlapping segments still map, with atomic updates
             specialize_loop_under_condition(loop, condition, parallelize, loop.sdfg, pin=False)
             versioned += 1
@@ -264,75 +281,61 @@ def separation(loop: LoopRegion, name: str) -> str | None:
 
 
 @explicit_cf_compatible
-class GuardDisjointFootprints(ppl.Pass):
+def version_disjoint_footprints(sdfg: SDFG) -> int:
     """Version every loop a read-after-write conflict on one container keeps sequential, on an ``O(1)`` check that
     the container's read and written parts are disjoint over the whole nest (:func:`separation`); the parallel arm
     lifts the nest with those reads waived (the write conflicts are still tested). mg's prolongation reads the
-    coarse level and writes the fine one of one packed array."""
+    coarse level and writes the fine one of one packed array. :returns: how many loops were versioned."""
+    # avoid an import cycle
+    from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
 
-    CATEGORY: str = "Parallelization"
+    versioned = 0
+    loops = [
+        region
+        for sd in sdfg.all_sdfgs_recursive()
+        for region in sd.all_control_flow_regions()
+        if isinstance(region, LoopRegion) and region.loop_variable and not region.pinned_sequential
+    ]
+    # Outermost first: a nest is versioned once, at its top
+    done: list[LoopRegion] = []
+    for loop in loops:
+        if any(loop_to_map.in_region(loop, outer) for outer in done):
+            continue
+        probe = LoopLift()
+        if loop_parallelizes(loop, probe):
+            continue
+        refusal = probe.last_refusal
+        if refusal is None or refusal.container is None or refusal.kind is not Refusal.CARRIED_DEPENDENCE:
+            continue
+        name = refusal.container
+        contract = frozenset({name})
+        lift = LoopLift()
+        lift.contract_reads = contract
+        if not loop_parallelizes(loop, lift):
+            continue
+        condition = separation(loop, name)
+        if condition is None:
+            continue
 
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Everything
+        def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, owner: SDFG) -> None:
+            del owner
+            labels = [r.label for r in par_loop.all_control_flow_regions() if isinstance(r, LoopRegion)]
+            # Outermost first: an inner loop lifts inside the map the outer one became
+            if not parallelize_loop(par_loop.sdfg, par_loop, contract_reads=contract, propagate=False):
+                return
+            for label in labels[1:]:
+                region = next(
+                    (
+                        r
+                        for r in par_region.all_control_flow_regions(recursive=True)
+                        if isinstance(r, LoopRegion) and r.label == label
+                    ),
+                    None,
+                )
+                if region is not None and region.loop_variable:
+                    parallelize_loop(region.sdfg, region, contract_reads=contract, propagate=False)
 
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
-        return set()
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """:returns: how many loops were versioned, or ``None`` if none were."""
-        # avoid an import cycle
-        from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
-
-        versioned = 0
-        loops = [
-            region
-            for sd in sdfg.all_sdfgs_recursive()
-            for region in sd.all_control_flow_regions()
-            if isinstance(region, LoopRegion) and region.loop_variable and not region.pinned_sequential
-        ]
-        # Outermost first: a nest is versioned once, at its top
-        done: list[LoopRegion] = []
-        for loop in loops:
-            if any(loop_to_map.in_region(loop, outer) for outer in done):
-                continue
-            probe = LoopLift()
-            if loop_parallelizes(loop, probe):
-                continue
-            refusal = probe.last_refusal
-            if refusal is None or refusal.container is None or refusal.kind is not Refusal.CARRIED_DEPENDENCE:
-                continue
-            name = refusal.container
-            contract = frozenset({name})
-            lift = LoopLift()
-            lift.contract_reads = contract
-            if not loop_parallelizes(loop, lift):
-                continue
-            condition = separation(loop, name)
-            if condition is None:
-                continue
-
-            def parallelize(par_loop: LoopRegion, par_region: ControlFlowRegion, owner: SDFG) -> None:
-                del owner
-                labels = [r.label for r in par_loop.all_control_flow_regions() if isinstance(r, LoopRegion)]
-                # Outermost first: an inner loop lifts inside the map the outer one became
-                if not parallelize_loop(par_loop.sdfg, par_loop, contract_reads=contract, propagate=False):
-                    return
-                for label in labels[1:]:
-                    region = next(
-                        (
-                            r
-                            for r in par_region.all_control_flow_regions(recursive=True)
-                            if isinstance(r, LoopRegion) and r.label == label
-                        ),
-                        None,
-                    )
-                    if region is not None and region.loop_variable:
-                        parallelize_loop(region.sdfg, region, contract_reads=contract, propagate=False)
-
-            specialize_loop_under_condition(loop, condition, parallelize, loop.sdfg, pin=False)
-            done.append(loop)
-            versioned += 1
-        return versioned or None
+        specialize_loop_under_condition(loop, condition, parallelize, loop.sdfg, pin=False)
+        done.append(loop)
+        versioned += 1
+    return versioned

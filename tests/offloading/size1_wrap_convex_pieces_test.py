@@ -8,7 +8,7 @@ and dropping it afterwards left a piece with a path through the dropped node, an
 
 import dace
 from dace.ordered import OrderedSet
-from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
 
 def build() -> tuple[dace.SDFG, dace.SDFGState]:

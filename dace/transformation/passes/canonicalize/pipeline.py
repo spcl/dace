@@ -8,8 +8,7 @@ from typing import Any
 from dace import SDFG, data, properties, symbolic
 from dace.config import Config, set_temporary
 from dace.ordered import OrderedSet
-from dace.sdfg import nodes
-from dace.sdfg.state import ControlFlowRegion, SDFGState
+from dace.sdfg.state import ControlFlowRegion
 from dace.sdfg.utils import specialize_scalars, specialize_symbols
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
@@ -19,165 +18,125 @@ from dace.transformation.dataflow.lift_einsum import LiftEinsum
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.dataflow.mapreduce import MapReduceFusion, MapWCRFusion
-from dace.transformation.dataflow.perf_loop_nesting import PerfLoopNesting
+from dace.transformation.dataflow.nested_map_fission import NestedMapFission
 from dace.transformation.dataflow.redundant_array import RedundantArray, RedundantMapReadCopy
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
 from dace.transformation.interstate.condition_fusion import ConditionFusion
 from dace.transformation.interstate.move_if_into_map import MoveIfIntoMap
 from dace.transformation.interstate.move_map_invariant_if_up import MoveMapInvariantIfUp
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
-from dace.transformation.passes import scalar_to_symbol
-from dace.transformation.passes.analysis import array_facts, canon_stats
+from dace.transformation.passes.analysis import canon_stats
+from dace.transformation.passes.analysis.infer_premises import InferPremises
 from dace.transformation.passes.array_elimination import ArrayElimination
 from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy import (
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
-from dace.transformation.passes.canonicalize.arg_max_lift import ArgMaxLift
-from dace.transformation.passes.canonicalize.assume_symbols_nonnegative import (
-    AssumeSymbolConstraints,
-    SetSymbolNonnegativeAssumptions,
-    declare_nonnegative_symbols,
-    set_symbol_nonnegative_assumptions,
-)
-from dace.transformation.passes.canonicalize.batch_gathered_products import BatchGatheredProducts
 from dace.transformation.passes.canonicalize.carried_accumulation import CarriedAccumulationToWCR
 from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import (
     CascadeInterstateEdgeAssignmentsUp,
     HoistAssignmentsToLoopBodyHead,
 )
 from dace.transformation.passes.canonicalize.collapse_noop_cast import CollapseNoOpCast
-from dace.transformation.passes.canonicalize.conjugate_symmetric_fft import ConjugateSymmetricFFT
-from dace.transformation.passes.canonicalize.constant_store_to_logical_reduction import ConstantStoreToLogicalReduction
 from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
-from dace.transformation.passes.canonicalize.dead_overwritten_writes import DeadOverwrittenWrites
+from dace.transformation.passes.canonicalize.dead_writes import DeadWriteElimination
 from dace.transformation.passes.canonicalize.distribute_if_into_maps import DistributeIfIntoMaps
-from dace.transformation.passes.canonicalize.distribute_producer_consumer import DistributeProducerConsumerLoop
 from dace.transformation.passes.canonicalize.eliminate_copy_back import EliminateCopyBack
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.canonicalize.equality_guarded_axis import EqualityGuardedAxisToIndex
-from dace.transformation.passes.canonicalize.expand_constant_tables import ExpandConstantTables
 from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
 from dace.transformation.passes.canonicalize.fill_through_copies import FillThroughCopies
-from dace.transformation.passes.canonicalize.fold_combine_into_reduce import FoldCombineIntoReduce
-from dace.transformation.passes.canonicalize.fold_identity_seed import FoldIdentitySeedIntoReduce
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
-from dace.transformation.passes.canonicalize.forward_copy_maps import ForwardCopyMaps
-from dace.transformation.passes.canonicalize.forward_map_sum_to_element import ForwardMapSumToElement
-from dace.transformation.passes.canonicalize.forward_offset_copies import ForwardOffsetCopies
-from dace.transformation.passes.canonicalize.forward_scalar_accumulator import ForwardScalarAccumulator
-from dace.transformation.passes.canonicalize.forward_scalar_to_element import ForwardScalarToElement
+from dace.transformation.passes.canonicalize.forward_copies import ForwardCopies
 from dace.transformation.passes.canonicalize.forward_store_to_load import ForwardStoreToLoad
+from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
 from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import FuseChainedScalarReductions
-from dace.transformation.passes.canonicalize.fuse_consecutive_loops import FuseConsecutiveLoops
-from dace.transformation.passes.canonicalize.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
-from dace.transformation.passes.canonicalize.hoist_element_seed import HoistElementSeed
-from dace.transformation.passes.canonicalize.hoist_iv_updates import HoistInductionVariableUpdates
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
-from dace.transformation.passes.canonicalize.in_bounds_facts import DeclareInBoundsExtents, declare_in_bounds_extents
-from dace.transformation.passes.canonicalize.indicator_product_to_scatter import IndicatorProductToScatter
+from dace.transformation.passes.canonicalize.idiom_recognition.conditional_last_value import ConditionalLastValue
+from dace.transformation.passes.canonicalize.idiom_recognition.conjugate_symmetric_fft import ConjugateSymmetricFFT
+from dace.transformation.passes.canonicalize.idiom_recognition.constant_store_to_logical_reduction import (
+    ConstantStoreToLogicalReduction,
+)
+from dace.transformation.passes.canonicalize.idiom_recognition.fold_combine_into_reduce import FoldCombineIntoReduce
+from dace.transformation.passes.canonicalize.idiom_recognition.fold_identity_seed import FoldIdentitySeedIntoReduce
+from dace.transformation.passes.canonicalize.idiom_recognition.fuse_elementwise_into_gemv import FuseElementwiseIntoGemv
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_find_first import LiftBreakToFindFirst
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import LiftCounterScan
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symmetrize import LoopToSymmetrize
+from dace.transformation.passes.canonicalize.idiom_recognition.recognize import IdiomRecognition
 from dace.transformation.passes.canonicalize.induction_variable_substitution import (
     InductionVariableSubstitution,
     LoopCarriedRotationSubstitution,
 )
 from dace.transformation.passes.canonicalize.inline_scalar_constants import InlineScalarConstants
-from dace.transformation.passes.canonicalize.join_index_sets import JoinIndexSets
 from dace.transformation.passes.canonicalize.level_scheduled_loops import LevelScheduledLoops
-from dace.transformation.passes.canonicalize.lift_break_to_find_first import LiftBreakToFindFirst
-from dace.transformation.passes.canonicalize.lift_counter_scan import LiftCounterScan
-from dace.transformation.passes.canonicalize.lift_inv import LiftInv
-from dace.transformation.passes.canonicalize.lift_loop_carried_reduction import LiftLoopCarriedReduction
-from dace.transformation.passes.canonicalize.loop_to_conditional_reduce import LoopToConditionalReduce
-from dace.transformation.passes.canonicalize.loop_to_einsum import LoopToEinsum
-from dace.transformation.passes.canonicalize.loop_to_getrf_nopivot import LoopToGetrfNoPivot
-from dace.transformation.passes.canonicalize.loop_to_rank_k_update import LoopToRankKUpdate
-from dace.transformation.passes.canonicalize.loop_to_stream_compaction import LoopToStreamCompaction
-from dace.transformation.passes.canonicalize.loop_to_symm import LoopToSymm
-from dace.transformation.passes.canonicalize.loop_to_symmetrize import LoopToSymmetrize
-from dace.transformation.passes.canonicalize.loop_to_transpose import LoopToTranspose
-from dace.transformation.passes.canonicalize.loop_to_triangular_solve import LoopToTriangularSolve
-from dace.transformation.passes.canonicalize.mask_guarded_accumulation import MaskGuardedAccumulation
-from dace.transformation.passes.canonicalize.materialize_loop_exit_symbols import MaterializeLoopExitSymbols
+from dace.transformation.passes.canonicalize.loop_distribution import DistributeProducerConsumerLoop, PerfectLoopNesting
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
-from dace.transformation.passes.canonicalize.narrow_index_arrays import NarrowIndexArrays
-from dace.transformation.passes.canonicalize.nest_to_contraction import NestToContraction
-from dace.transformation.passes.canonicalize.normalize_floor_division import NormalizeFloorDivision
-from dace.transformation.passes.canonicalize.normalize_loop_and_map_origin import NormalizeLoopAndMapOrigin
-from dace.transformation.passes.canonicalize.normalize_map_body import NormalizeMapBody
-from dace.transformation.passes.canonicalize.normalize_negative_stride import NormalizeNegativeStride
-from dace.transformation.passes.canonicalize.normalize_returns import NormalizeReturnedArguments
+from dace.transformation.passes.canonicalize.normalization.normalize_integer_division import NormalizeIntegerDivision
+from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopAndMapOrigin
+from dace.transformation.passes.canonicalize.normalization.normalize_map_body import NormalizeMapBody
+from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import NormalizeNegativeStride
+from dace.transformation.passes.canonicalize.normalization.normalize_returns import NormalizeReturnedArguments
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
+from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import RevertNonReductionWCR
 from dace.transformation.passes.canonicalize.one_element_copies_to_tasklets import OneElementCopiesToTasklets
-from dace.transformation.passes.canonicalize.perfect_loop_nesting import PerfectLoopNesting
+from dace.transformation.passes.canonicalize.premises import PremiseRewrites
+from dace.transformation.passes.canonicalize.premises.assume_symbol_constraints import (
+    AssumeSymbolConstraints,
+    declare_nonnegative_symbols,
+)
 from dace.transformation.passes.canonicalize.prune_and_inline_nested_sdfgs import PruneAndInlineNestedSDFGs
-from dace.transformation.passes.canonicalize.prune_unreferenced_transients import PruneUnreferencedTransients
 from dace.transformation.passes.canonicalize.redundant_ordering_edge_elimination import RedundantOrderingEdgeElimination
 from dace.transformation.passes.canonicalize.reorder_state_for_loop_fusion import ReorderStateForLoopFusion
 from dace.transformation.passes.canonicalize.require_structured_control_flow import RequireStructuredControlFlow
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
-from dace.transformation.passes.canonicalize.reverse_map_traversal import ReverseMapTraversal
-from dace.transformation.passes.canonicalize.revert_nonreduction_wcr import RevertNonReductionWCR
 from dace.transformation.passes.canonicalize.route_ordering_through_data import RouteOrderingThroughData
 from dace.transformation.passes.canonicalize.segment_confined_loops import SegmentConfinedLoops
 from dace.transformation.passes.canonicalize.select_branch_maps import SelectBranchMaps
 from dace.transformation.passes.canonicalize.select_same_element_stores import SelectSameElementStores
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
-from dace.transformation.passes.canonicalize.sign_premises import SignPremises
-from dace.transformation.passes.canonicalize.sink_last_only_scan_store import SinkLastOnlyScanStore
 from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFlatIterators
-from dace.transformation.passes.canonicalize.split_loop_local_transients import SplitLoopLocalTransients
-from dace.transformation.passes.canonicalize.split_read_points import SplitReadPoints
+from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
 from dace.transformation.passes.canonicalize.split_statements import SplitStatements
 from dace.transformation.passes.canonicalize.supply_num_threads import SupplyNumThreads
 from dace.transformation.passes.canonicalize.symbol_dedup import SymbolDedup
-from dace.transformation.passes.canonicalize.symmetric_pair_fold import FoldSymmetricPairs
-from dace.transformation.passes.canonicalize.truncate_interstate_divisions import TruncateInterstateIntegerDivisions
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops, UntileMaps
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
 from dace.transformation.passes.canonicalize.zero_tail_loop_bound import ZeroTailLoopBound
-from dace.transformation.passes.conditional_last_value import ConditionalLastValue
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
 from dace.transformation.passes.constant_propagation import ConstantPropagation
+from dace.transformation.passes.constant_tables import ConstantTables, read_constant_tables
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
-from dace.transformation.passes.dead_fill_elimination import DeadFillElimination
 from dace.transformation.passes.dead_row_elimination import DeadRowElimination
 from dace.transformation.passes.dead_state_elimination import DeadStateElimination
 from dace.transformation.passes.demote_non_structural_symbols import DemoteNonStructuralSymbols
 from dace.transformation.passes.detach_disjoint_reads import DetachDisjointReads
 from dace.transformation.passes.empty_loop_elimination import EmptyLoopElimination
 from dace.transformation.passes.equalize_symbol_dtypes import EqualizeSymbolDtypes, equalize
-from dace.transformation.passes.fold_constant_tables import FoldConstantTables, read_constant_tables
 from dace.transformation.passes.fuse_maps import FuseMaps
 from dace.transformation.passes.fusion_inline import FuseStates, InlineControlFlowRegions
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
-from dace.transformation.passes.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from dace.transformation.passes.loop_invariant_code_motion import LoopInvariantCodeMotion
-from dace.transformation.passes.loop_stride_permutation import LoopStridePermutation
 from dace.transformation.passes.loop_to_reduce import (
     AccumulatorCopyChainToWCR,
-    LoopToReduce,
 )
-from dace.transformation.passes.loop_to_scan import LoopToScan
-from dace.transformation.passes.loop_to_state_scan import LoopToStateScan
-from dace.transformation.passes.minimize_stride_permutation import MinimizeStridePermutation
+from dace.transformation.passes.minimize_access_strides import MinimizeAccessStrides
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
-from dace.transformation.passes.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
 from dace.transformation.passes.parallelization.contracts.disjoint_segments import (
-    GuardDisjointFootprints,
     GuardDisjointSegments,
 )
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.contracts.injective_columns import InjectiveColumnScatters
-from dace.transformation.passes.parallelization.contracts.keyed_scatter import KeyedScatterSchedule
 from dace.transformation.passes.parallelization.contracts.symmetric_gather import SymmetricScatterToGather
 from dace.transformation.passes.parallelization.contracts.under_constraint import ParallelizeUnderConstraint
 from dace.transformation.passes.parallelization.parallelize import Parallelize
@@ -203,7 +162,6 @@ from dace.transformation.passes.simplification.continue_to_condition import Cont
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.passes.simplification.prune_empty_conditional_branches import PruneEmptyConditionalBranches
 from dace.transformation.passes.simplify import SimplifyPass
-from dace.transformation.passes.single_element_library_nodes import SingleElementLibraryNodes
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
 from dace.transformation.passes.symbol_ssa import SymbolSSA
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
@@ -342,15 +300,11 @@ class StructuralCleanup(ppl.Pass):
             SplitFlatIterators(),
             # A View a later pass made (inlining a call, nesting a loop body) reads its array directly again
             RemoveViews(),
-            # A library node over one element per operand is the tasklet it computes
-            SingleElementLibraryNodes(),
             # After the state fusion above, so a copy and its readers share a state: redundant copies fold away
             ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)]),
-            # A shifted copy array elimination keeps (read in several states) is read at the shifted source index
-            ForwardOffsetCopies(),
-            # A transient a map copies element by element (nbody's x.T) is read from the array it copies
-            ForwardCopyMaps(),
-            PruneUnreferencedTransients(),
+            # A shifted copy array elimination keeps (read in several states) is read at the shifted source index, a
+            # transient a map copies element by element (nbody's x.T) from the array it copies
+            ForwardCopies(),
         ]
 
     def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> int | None:
@@ -411,7 +365,6 @@ class IvSubstitutionFissionFixpoint(ppl.Pass):
         return (
             promote,
             SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS),
-            HoistInductionVariableUpdates(),
             InductionVariableSubstitution(),
             SplitStatements(),
         )
@@ -607,27 +560,6 @@ class PhaseFixpoint(ppl.Pass):
         return rounds or None
 
 
-@transformation.explicit_cf_compatible
-class SimplifyAsParsed(ppl.Pass):
-    """The frontend's ``to_sdfg(simplify=True)``: each nested SDFG simplified before its parent."""
-
-    CATEGORY: str = "Canonicalization"
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Everything
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
-        return set()
-
-    def apply_pass(self, sdfg: SDFG, _pipeline_results: dict[str, Any]) -> bool | None:
-        nested = [node.sdfg for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.NestedSDFG)]
-        changed = [SimplifyPass().apply_pass(sd, {}) is not None for sd in [*reversed(nested), sdfg]]
-        return any(changed) or None
-
-
 def matching_condition_fusion() -> ConditionFusion:
     """ConditionFusion of consecutive conditionals on one predicate only, no cartesian product of branches."""
     fusion = ConditionFusion()
@@ -677,7 +609,7 @@ def statement_round() -> list[ppl.Pass]:
     units: list[ppl.Pass] = [promote, PropagateAndPrune()]
     # A slice update ``A[S] += e`` writes ``A[S]`` in place, a read-modify-write ``AccumulatorCopyChainToWCR`` reduces
     units += [EliminateCopyBack()]
-    units += [HoistInductionVariableUpdates(), InductionVariableSubstitution()]
+    units += [InductionVariableSubstitution()]
     units += [PropagateIndexSubsets(), RemoveUnusedSymbols(), PropagateAndPrune()]
     units += [ForwardStoreToLoad(), SplitStatements()]
     units += clean_anti_dependency_units()
@@ -691,15 +623,10 @@ def ingest(target: str) -> Stages:
     s: Stages = [
         # Before any copy becomes a map: ``return b`` of an argument hands back ``b``, with no ``__return`` copy left
         (INGEST, NormalizeReturnedArguments()),
-        # The contract's compile-time half from the start: every proof below reads the sizes as nonnegative (a
-        # symbolic loop step ``n3`` orients its map); ``AssumeSymbolConstraints`` adds the runtime check at the end
-        (INGEST, SetSymbolNonnegativeAssumptions()),
         # Before any pass parses an assignment: a frontend's integer ``/`` is C's, not sympy's
-        (INGEST, TruncateInterstateIntegerDivisions()),
+        (INGEST, NormalizeIntegerDivision()),
         (INGEST, ControlFlowRaising()),
         (INGEST, RequireStructuredControlFlow()),
-        # Once the control flow is structured: simplify does not converge on a graph that is not
-        (INGEST, SimplifyAsParsed()),
         (INGEST, RemoveViews()),
         (INGEST, EliminateTrivialTasklets()),
         (INGEST, FoldScalarReadCopies()),
@@ -714,7 +641,7 @@ def ingest(target: str) -> Stages:
         (INGEST, SimplifyPass(pass_options=CANON_SIMPLIFY_OPTIONS)),
         # A table filled once with literals (CloudSC's ``iphase``) is a constant host code and every kernel read alike,
         # before a fusion moves its fill into a loop
-        (INGEST, FoldConstantTables()),
+        (INGEST, ConstantTables(expand=False)),
         # A scalar constant (a Fortran ``parameter``) reads as its literal, so folding and the index tests see the value
         (INGEST, InlineScalarConstants()),
         # A while loop that counts gets its counter here, so every later pass sees a counted loop.
@@ -729,7 +656,7 @@ def ingest(target: str) -> Stages:
     ]
     s += [(INGEST, StructuralCleanup()), (INGEST, ConjugateSymmetricFFT())]
     # While each pair sum is still its source nest: one read through a symmetric table folds onto j >= i
-    return s + [(INGEST, FoldSymmetricPairs())]
+    return s + [(INGEST, LoopToSymmetrize(pairs=True))]
 
 
 def normalize_statements(
@@ -743,9 +670,6 @@ def normalize_statements(
     stride permutation, then ``SimplifyPass``."""
     label = NORMALIZE_STATEMENTS
     s: Stages = []
-    # Out of phase: this matcher reads the frontend identity-construction map that lowering consumes.
-    if lift:
-        s += [(LIFT_SEMANTICS, LiftInv())]
     s += [
         (label, PatternApplyOnceEverywhere([MoveIfIntoMap()])),
         (label, ConvertLengthOneArraysToScalars()),
@@ -762,21 +686,21 @@ def normalize_statements(
         (label, PruneAndInlineNestedSDFGs(multistate=True)),
     ]
     s += [(label, NormalizeNegativeStride()), (label, EliminateTrivialTasklets()), (label, StructuralCleanup())]
-    s += [(label, RerollUnrolledLoops()), (label, UntileLoops()), (label, FuseConsecutiveLoops())]
+    s += [(label, RerollUnrolledLoops()), (label, UntileLoops()), (label, FuseLoops(adjacent_only=True))]
     if unroll_limit > 0:
         s += [(label, ShortLoopUnroll(unroll_limit))]
     # A constant lookup table reads as its values: an affine one as its line, any other one by unrolling the few-trip
     # loop reading it at its iterator (lulesh's face corners), so no index is read from data that is not data
-    s += [(label, ExpandConstantTables())]
+    s += [(label, ConstantTables())]
     # Whether or not short loops unrolled: the statement round's induction-variable substitution closes a counter
     # bumped several times per iteration (``k = k + 1`` before each unrolled copy) only once it is in SSA form.
     s += [(label, UniqueLoopIterators()), (label, SymbolSSA())]
     # A scratch array two loops overwrite at each iteration's start is two arrays: each loop owns, so privatizes, its own
-    s += [(label, SplitLoopLocalTransients())]
+    s += [(label, SplitLocalTransients())]
     # An if/else-if chain storing one element is one statement for the split below
     s += [(label, SelectSameElementStores())]
     # ``acc = 0; for l: acc += t; C[i] = acc`` accumulates into C[i]: the lifts see one spelling of a reduction
-    s += [(label, ForwardScalarAccumulator())]
+    s += [(label, ForwardToElement())]
     s += [
         (
             label,
@@ -785,21 +709,18 @@ def normalize_statements(
     ]
     # The round splits an if/else storing two elements per arm into one chain per element: each is a select now
     s += [(label, SelectSameElementStores())]
-    s += [(label, MaterializeLoopExitSymbols()), (label, CascadeInterstateEdgeAssignmentsUp())]
     # Out of the loops, then to the start: an if/else that only assigns symbols is one assignment, and every
     # straight-line assignment runs first (VT's block bounds, ``cfl_w_limit``), so no state stands between the maps
     s += [(label, HoistSymbolAssignments())]
     # Again after the round: an unrolled body indexed through a strength-reduced counter shows its ``a[4*i + c]``
     # copies only once induction-variable substitution has closed the counter.
     s += [(label, RerollUnrolledLoops())]
-    s += [
-        (label, DistributeProducerConsumerLoop()),
-        (label, MoveIfIntoLoop(payoff=True)),
-    ]
     if perfect_loop_nesting:
         s += [(label, PerfectLoopNesting(target=target))]
+    else:
+        s += [(label, DistributeProducerConsumerLoop()), (label, MoveIfIntoLoop(payoff=True))]
     s += [(label, UniqueLoopIterators()), (label, PatternApplyOnceEverywhere([TrivialLoopElimination()]))]
-    s += [(label, LoopStridePermutation())]
+    s += [(label, MinimizeAccessStrides())]
     if normalize_loop_and_map_origin:
         s += [(label, NormalizeLoopAndMapOrigin())]
     # The special cleanup after normalization.
@@ -809,91 +730,7 @@ def normalize_statements(
 
 def lift_semantics(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, target: str) -> Stages:
     """Recognize library operators on the normalized loop nests."""
-    label = LIFT_SEMANTICS
-    s: Stages = []
-    # Before LoopToEinsum, which would take the inner product out of the nest.
-    if lift:
-        s += [(label, LoopToGetrfNoPivot(target=target)), (label, LoopToTriangularSolve())]
-        s += [(label, LoopToSymm()), (label, LoopToRankKUpdate())]
-    s += [(label, LoopToSymmetrize())]
-    if lift_copy:
-        s += [(label, AssignmentAndCopyKernelToMemsetAndMemcpy())]
-    if lift:
-        s += [(label, MaskGuardedAccumulation())]
-        s += [(label, LoopToTranspose()), (label, LoopToEinsum()), (label, NestToContraction())]
-    s += [
-        (label, SinkLastOnlyScanStore()),
-        (label, LoopToReduce()),
-        (label, LiftPreprocess()),
-        (label, LoopToScan(interchange_carry_with_map=interchange_carry_with_map, target=target)),
-        (label, LoopToStateScan()),
-        (label, ArgMaxLift()),
-        (label, LoopToConditionalReduce()),
-    ]
-    if target == "gpu":
-        # One guard per nest, then its gathered products become one batched call the compaction below feeds
-        s += [(label, MergeGuards()), (label, BatchGatheredProducts())]
-    s += [(label, LoopToStreamCompaction()), (label, LiftLoopCarriedReduction())]
-    return s
-
-
-def recurrence_lifts(interchange_carry_with_map: bool, target: str, only: list | None = None) -> list[ppl.Pass]:
-    """The lifts of a loop-carried recurrence, in :func:`lift_semantics` order; ``only`` restricts them to those loops."""
-    return [
-        LoopToReduce(only=only),
-        LoopToScan(interchange_carry_with_map=interchange_carry_with_map, target=target, only=only),
-        LoopToStateScan(only=only),
-        ArgMaxLift(only=only),
-        LoopToConditionalReduce(only=only),
-        LiftLoopCarriedReduction(only=only),
-    ]
-
-
-class PromoteNestedScalars(ppl.Pass):
-    """:class:`ScalarToSymbolPromotion` in every SDFG nested in the one given, for the scalars copied from a constant table
-    only (CloudSC's ``iphase_index = iphase[jm]`` that a branch reads): as symbols, the dependence tests read them as the
-    table lookups they are. A scalar that holds data a loop writes (a guard on ``zqxn[jn]``) stays data."""
-
-    CATEGORY: str = "Canonicalization"
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Everything
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    @staticmethod
-    def copied_from_table(nested: SDFG, name: str) -> bool:
-        """Whether every write of the scalar ``name`` of ``nested`` is a copy of an element of a constant table, or the
-        result of a tasklet that reads nothing else."""
-
-        def table_only(state: SDFGState, node: nodes.Node) -> bool:
-            if isinstance(node, nodes.AccessNode):
-                return array_facts.constant_table(nested, node.data) is not None
-            if not isinstance(node, nodes.Tasklet):
-                return False
-            reads = [edge for edge in state.in_edges(node) if not edge.data.is_empty()]
-            return bool(reads) and all(table_only(state, state.memlet_path(edge)[0].src) for edge in reads)
-
-        writers = [
-            (state, edge.src)
-            for state in nested.states()
-            for node in state.data_nodes()
-            if node.data == name
-            for edge in state.in_edges(node)
-        ]
-        return bool(writers) and all(table_only(state, src) for state, src in writers)
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """:return: how many scalars were promoted, or ``None`` when none was."""
-        promoted = 0
-        for nested in [sd for sd in sdfg.all_sdfgs_recursive() if sd is not sdfg]:
-            promote = ScalarToSymbolPromotion()
-            promote.transients_only = False
-            found = scalar_to_symbol.find_promotable_scalars(nested, transients_only=False)
-            promote.ignore = {name for name in found if not self.copied_from_table(nested, name)}
-            promoted += len(promote.apply_pass(nested, {}) or ())
-        return promoted or None
+    return [(LIFT_SEMANTICS, IdiomRecognition(target, lift, lift_copy, interchange_carry_with_map))]
 
 
 def derive_parallelism(
@@ -928,7 +765,7 @@ def derive_parallelism(
     s += [(label, DeadCarriedStoreElimination())]
     # Before the lift: a workspace whose pre-loop fill no iteration observes is then the loop's own, privatized per
     # iteration
-    s += [(label, DeadFillElimination())]
+    s += [(label, DeadWriteElimination())]
     # Before the lift, after the lifts of last-value recurrences: a constant slot every iteration writes is private
     # per iteration, copied out after the loop from the last iteration that wrote it
     s += [(label, PromoteConstantIndexAccess(last_write=True))]
@@ -967,17 +804,19 @@ def derive_parallelism(
     # A split or peel can leave a plain recurrence the lifting segment never saw (``y[i] = s[i] + y[i - 1]`` on the
     # ``[K:N)`` half of an ``if i < K`` body); lift it, on the split's segments only, before the levels below
     # settle it as sequential.
-    s += [(LIFT_SEMANTICS, unit) for unit in recurrence_lifts(interchange_carry_with_map, target, only=segments)]
+    s += [
+        (LIFT_SEMANTICS, IdiomRecognition(target, interchange_carry_with_map=interchange_carry_with_map, only=segments))
+    ]
     # Out of phase: the fill map LoopToScan's stride specialization emits is lifted only before a cleanup fuses a
     # second writer into its state (tsvc_2_5 scan_strided_sym).
     if lift_copy:
         s += [(LIFT_SEMANTICS, AssignmentAndCopyKernelToMemsetAndMemcpy())]
     if target == "gpu":
-        s += [(label, PatternApplyOnceEverywhere([PerfLoopNesting()]))]
+        s += [(label, PatternApplyOnceEverywhere([NestedMapFission()]))]
     # The first lift nested loop bodies, whose scratch scalars (``iphase_index = iphase[jm]`` read by a branch) the
     # statement rounds never saw inside a nest: as symbols, the dependence tests below read them as the table lookups
     # they are
-    s += [(label, PromoteNestedScalars()), (label, PropagateAndPrune())]
+    s += [(label, PropagateAndPrune())]
     # The guard ablation (config ``guards`` off) drops the three passes that version a loop behind an entry guard
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
     # A scatter through per-column injective index tables: the short corner loop goes outside, each corner's element
@@ -987,8 +826,6 @@ def derive_parallelism(
         s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards, lift_reductions=lift))]
         # A loop that updates one segment of a container per iteration, on a check that the segments are disjoint
         s += [(label, GuardDisjointSegments())]
-    # Declared sorted or colored keys schedule an accumulating scatter without atomics, checked when guards are on
-    s += [(label, KeyedScatterSchedule(check=guards and not assume_parallel_guards))]
     # On the CPU before the accumulators become reductions: a scatter update (``A[idx[i]] += v``) is versioned on the
     # check that its slots are distinct (a plain map), its fallback still the loop the reduction passes below lift. On
     # the GPU after them, as before update versioning: an update (an operator chain too) is the reduction, atomics with
@@ -996,13 +833,13 @@ def derive_parallelism(
     guarded_scatters: Stages = []
     if scatter_to_guarded_maps and guards:
         guarded_scatters = [
-            (label, SymbolPropagation()),
+            (label, PropagateSymbols()),
             (
                 label,
                 ScatterToGuardedMaps(
                     emit_unparallelized_else_branch=True,
                     assume_no_conflicts=assume_parallel_guards,
-                    check_key_rows=target == "cpu",
+                    check_key_rows=True,
                     version_updates=target == "cpu",
                 ),
             ),
@@ -1011,7 +848,6 @@ def derive_parallelism(
         s += guarded_scatters
     # Accumulators become reduction loops, then derive again.
     s += [
-        (label, PromoteNestedScalars()),
         (label, FuseChainedScalarReductions()),
         (label, AccumulatorCopyChainToWCR()),
         (label, ParallelizeLoops(propagate=False, hold_sibling_chains=True)),
@@ -1043,7 +879,7 @@ def derive_parallelism(
     # checks the data facts its segment confinement rests on (nfa_frontier's components).
     if guards:
         # A nest that reads one part of a container and writes another, on an O(1) check that the parts are apart
-        s += [(label, GuardDisjointFootprints())]
+        s += [(label, GuardDisjointSegments(footprints=True))]
         s += [(label, _ThenIfChanged([(SegmentConfinedLoops(), True)], symbol_phase()))]
     # A level-scheduled row loop (sparse triangular solve) lifts on a declared level schedule, else behind the entry
     # guard that checks it (the pass reads config ``guards`` itself).
@@ -1069,7 +905,6 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
         return [
             # States first: map fusion only sees maps that share a state, and consolidated edges let more states fuse
             ConsolidateEdges(),
-            HoistAssignmentsToLoopBodyHead(),
             FuseStates(aggressive_merges=True, order_array_seeds=True),
             # Loops next: two fused loops put their maps in one body
             FuseLoops(),
@@ -1094,8 +929,7 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
 
     def outer_round() -> list[ppl.Pass]:
         return [
-            ReverseMapTraversal(),
-            MinimizeStridePermutation(),
+            MinimizeAccessStrides(),
             MoveLoopIntoMapGated(target=target),
             *(unit for stage_label, unit in _inline_single_state(RECOMPOSE)),
             PhaseFixpoint("fusion", inner_round, FUSION_INNER_ROUNDS),
@@ -1115,9 +949,8 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
 def after_fusion_units(lift: bool, lift_copy: bool, target: str) -> list[ppl.Pass]:
     """Fresh units that lift and tidy what fusion exposed: they close every round of maximal fusion, and a caller that
     chose the fusions itself runs them once before the ``finish`` stages."""
-    # A block loop over one tile's points is untiled only once fusion made its nest perfect; the remainder block
-    # computed after it then joins it once its invariant scalars are one
-    units: list[ppl.Pass] = [UntileMaps(), MergeDuplicateScalars(), JoinIndexSets()]
+    # A block loop over one tile's points is untiled only once fusion made its nest perfect
+    units: list[ppl.Pass] = [UntileMaps(), MergeDuplicateScalars()]
     # A reduction fused over one element leaves its init map
     units += [PatternApplyOnceEverywhere([TrivialMapElimination()])]
     # Out of phase: these matchers need the fused map form (contractions split over maps, durbin's unary copy).
@@ -1135,7 +968,7 @@ def after_fusion_units(lift: bool, lift_copy: bool, target: str) -> list[ppl.Pas
         PatternApplyOnceEverywhere([RedundantArray()]),
         RematerializeDerivedTemporaries(),
         # A map sum staged in a zero-seeded scalar and added to one element sums into it: the outer map collapses
-        ForwardMapSumToElement(),
+        ForwardToElement(),
         PatternApplyOnceEverywhere([MapCollapse()]),
     ]
     return units
@@ -1146,17 +979,13 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     conditions; lift what fusion exposed; the final tidy."""
     label = RECOMPOSE
     # The maps' propagated memlets show always-executed accesses the frontend form hides, and fusion proves with them
-    s: Stages = [(label, DeclareInBoundsExtents())]
+    s: Stages = [(label, InferPremises())]
     if target == "cpu":
         # Normalization has exposed the last-only scans; fusion has not yet hidden their isolated producers.
-        s += [(label, SinkLastOnlyScanStore()), (label, RecomputeElementwiseReads())]
+        s += [(label, DeadCarriedStoreElimination(peel=False)), (label, RecomputeElementwiseReads())]
     # Before fusion: the WCR map it leaves fuses with the matrix's producer
     s += [(label, FuseElementwiseIntoGemv())]
-    # Before fusion: the scatter by label replaces the one-hot matrix product, so fusion sees the matrix unread
-    if lift:
-        s += [(label, IndicatorProductToScatter())]
     s += [
-        (label, CascadeInterstateEdgeAssignmentsUp()),
         # A per-iteration assignment between two body states keeps them, and the maps in them, apart
         (label, HoistAssignmentsToLoopBodyHead()),
         (label, EmptyStateElimination()),
@@ -1173,9 +1002,8 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
     s += [(label, FillThroughCopies())]
     # Rows nothing reads (``sink[where(ok, x, n)] += v``, ``sink[0:n]`` read back) lose their fills and stores
     s += [(label, DeadRowElimination())]
-    s += [(label, DeadFillElimination())]
-    # Any write the next writes of its state overwrite whole, unread (``tmp[:] = f(a); tmp[1:] = g(a); tmp[0] = c``)
-    s += [(label, ppl.Pipeline([DeadOverwrittenWrites(), DeadDataflowElimination()]))]
+    # Any write the next writes overwrite whole, unread (``tmp[:] = f(a); tmp[1:] = g(a); tmp[0] = c``), and dead fills
+    s += [(label, DeadWriteElimination())]
     # The fills and copies left are maps from here on, inside parallel maps too, so fusion joins them with their
     # producers and consumers (velocity's per-level accumulators); the cleanup merges the states they leave
     s += [(label, ExpandFillCopy()), (label, StructuralCleanup())]
@@ -1186,7 +1014,7 @@ def recompose(lift: bool, lift_copy: bool, target: str) -> Stages:
 
 def finish() -> Stages:
     """The terminal bookkeeping: late dead stores, symbols, derived annotations, guards, hints, and views."""
-    s: Stages = [(FINISH, StructuralCleanup()), (FINISH, SinkLastOnlyScanStore())]
+    s: Stages = [(FINISH, StructuralCleanup()), (FINISH, DeadCarriedStoreElimination(peel=False))]
     # A guard fusion left alone in a map body that reads no map parameter goes above the map, one clean map per branch
     # (owner ruling 12-02, r4); after fusion, so moving ifs into maps still joins them with their producers first
     s += [(HOIST_GUARDS, MoveMapInvariantIfUp()), *rail(HOIST_GUARDS)]
@@ -1196,13 +1024,12 @@ def finish() -> Stages:
     s += [
         (FINISH, OptionalArrayInference()),
         (FINISH, ConvertLengthOneArraysToScalars(single_element=True)),
-        (FINISH, DeadFillElimination()),
         # Fusion put writes in one map body that the body's later writes overwrite
-        (FINISH, ppl.Pipeline([DeadOverwrittenWrites(), DeadDataflowElimination()])),
-        (FINISH, PruneUnreferencedTransients()),
+        (FINISH, DeadWriteElimination()),
         (FINISH, InlineControlFlowRegions()),
         (FINISH, AssumeSymbolConstraints()),
-        (FINISH, NormalizeFloorDivision()),
+        # Again: passes since ingest apply ``//`` to compound sympy expressions, which leaves a floor
+        (FINISH, NormalizeIntegerDivision()),
         # Spelled for the code generator once nothing analyzes the form any more: the runtime call is opaque to the
         # symbolic and SMT reasoning that sees a floored ``Mod`` through
         (FINISH, RewriteModuloToPyMod()),
@@ -1216,8 +1043,6 @@ def finish() -> Stages:
         # The terminal inlining and the folds above leave nests perfect that fusion saw imperfect (a selecting map
         # merged under its condition's prep)
         (FINISH, PatternApplyOnceEverywhere([MapCollapse()])),
-        # A row read at a few constant points computes each point alone, into its own temporary
-        (FINISH, SplitReadPoints()),
         # Collapsed, a nest writing whole rows nothing reads is one map whose row axis shrinks
         (FINISH, DeadRowElimination()),
         # A row cut to the one element read leaves a one-iteration map whose parameter still indexes the temporary
@@ -1231,9 +1056,7 @@ def finish() -> Stages:
         # Before the last array clean-up: the folds above give every reader of an element its own read
         (FINISH, MergeDuplicateReads()),
         # A reduction staged in a scalar and copied to one element writes that element (velocity's vcflmax[jb])
-        (FINISH, ForwardScalarToElement()),
-        # The constant such an element starts from is one fill over the blocks, not a store between their kernels
-        (FINISH, HoistElementSeed()),
+        (FINISH, ForwardToElement()),
         # ``x = max(x, Reduce(max, A))`` is the Reduce folding onto x (velocity's max_vcfl_dyn)
         (FINISH, FoldCombineIntoReduce()),
         (FINISH, ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)])),
@@ -1291,6 +1114,9 @@ def disable_unit_validation(unit: ppl.Pass) -> None:
             disable_unit_validation(member)
     if isinstance(unit, _ThenIfChanged):
         for member in (*(pair[0] for pair in unit.first), *unit.then):
+            disable_unit_validation(member)
+    if isinstance(unit, IdiomRecognition):
+        for member in unit.units:
             disable_unit_validation(member)
 
 
@@ -1684,8 +1510,7 @@ def canonicalize_recorded(sdfg: SDFG, nonnegative_symbols: Iterable[str] | None,
     """:func:`canonicalize` after its ``stats`` argument."""
     if nonnegative_symbols is not None:
         declare_nonnegative_symbols(sdfg, nonnegative_symbols)
-    set_symbol_nonnegative_assumptions(sdfg)
-    declare_in_bounds_extents(sdfg)
+    InferPremises().apply_pass(sdfg, {})
     # Every stage below recovers loop bounds from STRING-backed properties, which means re-parsing them
     authority = {name: dtype for nested in sdfg.all_sdfgs_recursive() for name, dtype in nested.symbols.items()}
     with symbolic.serialization_symbol_dtypes(authority):
@@ -1735,8 +1560,7 @@ def canonicalize_under_authority(
         ).apply_pass(sdfg, {})
     # Premise rewrites of the final form: sign tests and clips a sign premise decides, and int32 copies of index
     # arrays a range premise bounds; last, as a copy hides the original's facts from the passes before.
-    SignPremises().apply_pass(sdfg, {})
-    NarrowIndexArrays().apply_pass(sdfg, {})
+    PremiseRewrites().apply_pass(sdfg, {})
     # The guard stage runs last, so nothing cleans up after it: on kernels whose old entry was
     # empty it leaves a redundant empty state between guard and body, which a second canonicalize
     # then removes -- a difference that is only in run 1.

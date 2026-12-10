@@ -12,7 +12,7 @@ from dace.sdfg import nodes
 from dace.sdfg.narrowing import as_expr
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.normalize_loops_and_maps import NormalizeLoopsAndMaps
+from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_maps import NormalizeLoopsAndMaps
 
 RangeTriple = tuple[Any, Any, Any]
 
@@ -113,8 +113,8 @@ def align_maps_to_unit_step(state: SDFGState, first: nodes.MapEntry, second: nod
 
     trips = [exact_trip_count(*rng) for rng in first.map.range.ranges]
     normalizer = NormalizeLoopsAndMaps()
-    normalizer._normalize_map(state, first)
-    normalizer._normalize_map(state, second)
+    normalizer.normalize_map(state, first)
+    normalizer.normalize_map(state, second)
     unit = subsets.Range([(0, symbolic.simplify(trip - 1), 1) for trip in trips])
     first.map.range = unit
     second.map.range = copy.deepcopy(unit)

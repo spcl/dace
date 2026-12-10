@@ -3,6 +3,7 @@
 that answers questions under the symbol facts."""
 
 import copy
+import dataclasses
 import enum
 import functools
 from collections.abc import Callable, Iterable
@@ -57,7 +58,7 @@ class Relation(NamedTuple):
         )
 
 
-class DataFactKind(enum.Enum):
+class PremiseKind(enum.Enum):
     """A property of the contents of a one-dimensional container ``A``."""
 
     #: The entries other than ``sentinel`` are pairwise distinct and lie in ``[lo, hi]``; ``permutation(0..N-1)`` is
@@ -112,11 +113,20 @@ class DataFactKind(enum.Enum):
     ZERO_TAIL = enum.auto()
 
 
-class DataFact(NamedTuple):
+class PremiseSource(enum.Enum):
+    """Who establishes a premise; ordered from strongest to weakest."""
+
+    DECLARED = 1
+    INFERRED = 2
+    CHECKED = 3
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Premise:
     """A fact about the contents of one container; ``lo``, ``hi``, ``width`` and ``grid`` are symbolic, ``segments``
     and ``partners`` name containers."""
 
-    kind: DataFactKind
+    kind: PremiseKind
     lo: sympy.Expr | None = None
     hi: sympy.Expr | None = None
     sentinel: int | None = None
@@ -124,8 +134,10 @@ class DataFact(NamedTuple):
     width: sympy.Expr | None = None
     partners: tuple[str, str] | None = None
     grid: tuple[sympy.Expr, ...] | None = None
+    source: PremiseSource = dataclasses.field(default=PremiseSource.DECLARED, compare=False)
+    origin: str = dataclasses.field(default="", compare=False)
 
-    def replaced(self, mapping, renames: dict[str, str] | None = None) -> "DataFact":
+    def replaced(self, mapping, renames: dict[str, str] | None = None) -> "Premise":
         """This fact with its bounds', width's and grid's symbols replaced, as ``symbolic.replace_symbols`` does, and
         the containers it names renamed by ``renames``."""
         bound = [None if b is None else symbolic.replace_symbols(b, mapping) for b in (self.lo, self.hi, self.width)]
@@ -137,7 +149,9 @@ class DataFact(NamedTuple):
             else (names.get(self.partners[0], self.partners[0]), names.get(self.partners[1], self.partners[1]))
         )
         grid = None if self.grid is None else tuple(symbolic.replace_symbols(e, mapping) for e in self.grid)
-        return DataFact(self.kind, bound[0], bound[1], self.sentinel, segments, bound[2], partners, grid)
+        return Premise(
+            self.kind, bound[0], bound[1], self.sentinel, segments, bound[2], partners, grid, self.source, self.origin
+        )
 
     def names(self) -> set[str]:
         """The symbols the bounds, the width and the grid name."""
@@ -149,51 +163,51 @@ class DataFact(NamedTuple):
         return ([self.segments] if self.segments is not None else []) + list(self.partners or ())
 
     def text(self, array: str) -> str:
-        if self.kind is DataFactKind.INJECTIVE:
+        if self.kind is PremiseKind.INJECTIVE:
             values = f" with values in [{self.lo}, {self.hi}]" if self.lo is not None else ""
             off = f" apart from {self.sentinel}" if self.sentinel is not None else ""
             return f"{array} injective{off}{values}"
-        if self.kind is DataFactKind.NONDECREASING:
+        if self.kind is PremiseKind.NONDECREASING:
             return f"{array} nondecreasing on [{self.lo}, {self.hi}]"
-        if self.kind is DataFactKind.SEGMENT_INJECTIVE:
+        if self.kind is PremiseKind.SEGMENT_INJECTIVE:
             return f"{array} injective within each segment of {self.segments}"
-        if self.kind is DataFactKind.COLOR_INJECTIVE:
+        if self.kind is PremiseKind.COLOR_INJECTIVE:
             return f"{array} injective within each color of {self.segments}"
-        if self.kind is DataFactKind.LEVEL_SCHEDULE:
+        if self.kind is PremiseKind.LEVEL_SCHEDULE:
             return f"{array} level-scheduled with {self.segments}"
-        if self.kind is DataFactKind.ROW_INJECTIVE:
+        if self.kind is PremiseKind.ROW_INJECTIVE:
             return f"{array} injective within each row"
-        if self.kind is DataFactKind.DISJOINT_SEGMENTS:
+        if self.kind is PremiseKind.DISJOINT_SEGMENTS:
             return f"{array} starts ascending disjoint segments of width {self.width} on [{self.lo}, {self.hi}]"
-        if self.kind is DataFactKind.SYMMETRIC_ADJACENCY:
+        if self.kind is PremiseKind.SYMMETRIC_ADJACENCY:
             blocks = f" with blocks {self.segments}" if self.segments is not None else ""
             return f"{array} a symmetric adjacency{blocks}"
-        if self.kind is DataFactKind.COLUMN_INJECTIVE:
+        if self.kind is PremiseKind.COLUMN_INJECTIVE:
             return f"{array} injective within each column"
-        if self.kind is DataFactKind.HERMITIAN and self.partners is not None:
+        if self.kind is PremiseKind.HERMITIAN and self.partners is not None:
             plus, minus = self.partners
             return f"{array} conjugate-symmetric through {plus} (G) and {minus} (-G) on the grid {self.grid}"
-        if self.kind is DataFactKind.UNIQUE_PAIRS:
+        if self.kind is PremiseKind.UNIQUE_PAIRS:
             return f"pairs ({array}, {self.segments}) distinct"
-        if self.kind is DataFactKind.SYMMETRIC_LAST_TWO_AXES:
+        if self.kind is PremiseKind.SYMMETRIC_LAST_TWO_AXES:
             return f"{array} symmetric in its last two axes"
-        if self.kind is DataFactKind.BOUNDED:
+        if self.kind is PremiseKind.BOUNDED:
             return f"{array} in [{'-oo' if self.lo is None else self.lo}, {'oo' if self.hi is None else self.hi}]"
-        if self.kind is DataFactKind.POSITIVE:
+        if self.kind is PremiseKind.POSITIVE:
             return f"{array} positive"
-        if self.kind is DataFactKind.ZERO_TAIL:
+        if self.kind is PremiseKind.ZERO_TAIL:
             return f"{array} zero from its first zero on, on [{self.lo}, {self.hi}] of its last axis"
         return f"{array} nonnegative"
 
 
-def permutation(lo: sympy.Expr, hi: sympy.Expr) -> DataFact:
+def permutation(lo: sympy.Expr, hi: sympy.Expr) -> Premise:
     """``permutation(lo..hi)``: every value in ``[lo, hi]`` once (over an array of extent ``hi - lo + 1``)."""
-    return DataFact(DataFactKind.INJECTIVE, sympy.sympify(lo), sympy.sympify(hi))
+    return Premise(PremiseKind.INJECTIVE, sympy.sympify(lo), sympy.sympify(hi))
 
 
-def disjoint_segments(lo: sympy.Expr, hi: sympy.Expr, width: sympy.Expr) -> DataFact:
+def disjoint_segments(lo: sympy.Expr, hi: sympy.Expr, width: sympy.Expr) -> Premise:
     """``A[x] + width <= A[y]`` for ``lo <= x < y <= hi``: the segments ``[A[x], A[x] + width)`` ascend disjoint."""
-    return DataFact(DataFactKind.DISJOINT_SEGMENTS, sympy.sympify(lo), sympy.sympify(hi), width=sympy.sympify(width))
+    return Premise(PremiseKind.DISJOINT_SEGMENTS, sympy.sympify(lo), sympy.sympify(hi), width=sympy.sympify(width))
 
 
 class Truth(enum.Enum):
@@ -225,7 +239,9 @@ def predicate_relation(predicate: Predicate, expr: sympy.Expr) -> Relation:
 
 def comparison_relation(condition: sympy.Basic) -> Relation | None:
     """The relation a comparison (``<``, ``<=``, ``>``, ``>=``, ``==``, ``!=``) states, or None for any other
-    expression."""
+    expression, or a comparison of truth values (``(a == b) == c``), which no order relation states."""
+    if not isinstance(condition, sympy.Rel) or not all(isinstance(side, sympy.Expr) for side in condition.args):
+        return None
     if isinstance(condition, (sympy.StrictLessThan, sympy.LessThan)):
         kind = RelationKind.LT if isinstance(condition, sympy.StrictLessThan) else RelationKind.LE
         return Relation(kind, condition.lhs, condition.rhs)

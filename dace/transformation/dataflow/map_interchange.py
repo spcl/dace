@@ -225,7 +225,7 @@ class MapInterchange(transformation.SingleStateTransformation):
         A symbolic ``slope`` must be ``>= 1`` for the inverted bound to mean anything (it is a
         divisor). Unless the facts at the nest prove it, that is recorded as a tracked assumption rather than assumed
         silently, so
-        :func:`~dace.transformation.passes.canonicalize.assume_symbols_nonnegative.insert_assumption_guards`
+        :func:`~dace.transformation.passes.canonicalize.premises.assume_symbol_constraints.insert_assumption_guards`
         emits the matching runtime trap -- the same discipline the modular-wrap split uses for
         ``K < N``.
         """

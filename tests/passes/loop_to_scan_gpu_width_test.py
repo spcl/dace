@@ -16,7 +16,7 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize import pipeline as canon
-from dace.transformation.passes.loop_to_scan import residue_classes_too_narrow_for_gpu
+from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import residue_classes_too_narrow_for_gpu
 
 LEN_1D = dace.symbol("LEN_1D", dtype=dace.int64)
 

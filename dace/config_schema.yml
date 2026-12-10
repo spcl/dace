@@ -147,8 +147,7 @@ required:
                         title: Emit guarded parallel loops
                         description: >
                             Let canonicalization version a loop behind a runtime entry guard
-                            (ParallelizeUnderConstraint, ScatterToGuardedMaps, SegmentConfinedLoops), and
-                            check the declared sorted or colored keys KeyedScatterSchedule relies on (False trusts them).
+                            (ParallelizeUnderConstraint, ScatterToGuardedMaps, SegmentConfinedLoops).
                             False keeps such loops sequential, for an ablation.
 
                     private_large_fills:

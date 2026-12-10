@@ -129,7 +129,11 @@ def test_loop_of_dots_onto_a_scalar_becomes_one_contraction():
 def test_a_loop_lift_reads_an_operand_used_twice_through_one_access_node():
     """``A[i, :] @ A[i, :]`` names ``A`` twice: the einsum in place of the loop reads both from ONE new access node, and
     leaves no second, unconnected one behind (jfnk_bratu failed validation with "Isolated node")."""
-    from dace.transformation.passes.canonicalize.nest_to_contraction import Contraction, Operand, add_einsum
+    from dace.transformation.passes.canonicalize.idiom_recognition.nest_to_contraction import (
+        Contraction,
+        Operand,
+        add_einsum,
+    )
 
     sdfg = dace.SDFG("n2c_operand_used_twice")
     sdfg.add_array("A", [N, K], dace.float64)
@@ -268,7 +272,7 @@ def test_non_accumulating_loop_whose_variable_is_not_in_the_output_is_not_lifted
 def test_map_lift_stays_ordered_after_the_store_of_the_prior_value():
     """``X[:] = b`` then ``X[i] = X[i] + A[i, :] @ x`` in one state: the einsum (beta=1) reads ``X`` in place, so it
     has to stay ordered after the copy that fed the map's read of ``X``."""
-    from dace.transformation.passes.canonicalize.nest_to_contraction import NestToContraction
+    from dace.transformation.passes.canonicalize.idiom_recognition.nest_to_contraction import NestToContraction
 
     sdfg = dace.SDFG("n2c_map_dot_after_copy")
     sdfg.add_array("A", [N, K], dace.float64)

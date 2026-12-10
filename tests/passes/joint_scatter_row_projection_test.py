@@ -6,7 +6,7 @@ values of ``k`` never meet, but ``k`` also picks the row of ``idx``, so two ``i`
 (``idx[1, :] = [0, 0]``). The key drops dimension 0 and keeps ``k`` as its row axis: ``idx[k, i]``
 is checked for duplicates within each ``k``, with one ``M``-slot marker per thread, not a ``K * M``
 table. Rows that permute the same values pass, a repeat inside a row takes the fallback (``k``
-parallel, ``i`` sequential), and the GPU skips the check and runs that fallback form directly.
+parallel, ``i`` sequential), on the GPU too, where the check is one hash table keyed by row and value.
 """
 
 import numpy as np
@@ -15,9 +15,7 @@ import pytest
 import dace
 from dace import symbolic
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
-from dace.sdfg import nodes
-from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 K, M, N = (dace.symbol(s, dtype=dace.int64) for s in ("K", "M", "N"))
 
@@ -144,19 +142,19 @@ def test_the_row_check_flags_only_a_repeat_within_a_row(implementation: str):
         assert count[0] == expected, f"{implementation} on {idx.tolist()}"
 
 
+# Reproducer (never remove): on the GPU the per-row (projected) injectivity check was missing and the inner loop stayed
+# sequential with no check (70bfb416ee), though the paper describes the check without a target limit (camera-ready
+# item 7, notes/TODO.md sec. 3)
 @pytest.mark.gpu
 @pytest.mark.parametrize("colliding", [True, False])
-def test_row_scatter_on_gpu_runs_rows_parallel_without_a_check(colliding: bool):
+def test_row_scatter_on_gpu_checks_each_row(colliding: bool):
     import cupy as cp  # Optional dependency: GPU tests only
 
     from dace.transformation.passes.canonicalize.finalize import finalize_for_target, offload_to_gpu
 
     sdfg = guarded(row_scatter, "gpu")
-    assert checks(sdfg) == []
-    assert [
-        loop.loop_variable for loop in sdfg.all_control_flow_regions(recursive=True) if isinstance(loop, LoopRegion)
-    ]
-    assert any(isinstance(n, nodes.MapEntry) for n, state in sdfg.all_nodes_recursive())
+    (check,) = checks(sdfg)
+    assert symbolic.simplify(check.rows - K) == 0, "the GPU checks the key row by row"
     offload_to_gpu(sdfg)
     finalize_for_target(sdfg, "gpu")
     idx = COLLIDING if colliding else PERMUTED
@@ -172,5 +170,5 @@ if __name__ == "__main__":
     test_marker_memory_is_one_row_domain_not_the_whole_table()
     test_the_row_check_flags_only_a_repeat_within_a_row("pure")
     test_the_row_check_flags_only_a_repeat_within_a_row("CPU")
-    test_row_scatter_on_gpu_runs_rows_parallel_without_a_check(True)
-    test_row_scatter_on_gpu_runs_rows_parallel_without_a_check(False)
+    test_row_scatter_on_gpu_checks_each_row(True)
+    test_row_scatter_on_gpu_checks_each_row(False)
