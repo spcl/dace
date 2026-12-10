@@ -137,7 +137,7 @@ def persisted_stream_assignments(sdfg: SDFG) -> dict[nodes.Node, int]:
 
 
 class NodeKind(Enum):
-    """Where a node, state or block computes; ``NEUTRAL`` computes nothing."""
+    """Where a node, state or block computes; ``NEUTRAL`` computes nothing (data, scope exits, empty blocks)."""
 
     NEUTRAL = 0
     GPU = 1
@@ -186,7 +186,9 @@ def classify_node(node, sdfg: SDFG, state: SDFGState) -> NodeKind:
         if is_inside_gpu_device_kernel(node.sdfg):
             return NodeKind.GPU
         return classify_sdfg(node.sdfg)
-    return NodeKind.NEUTRAL
+    raise NotImplementedError(
+        f"Cannot schedule GPU kernels and streams: unknown node type {type(node).__name__} ({node})"
+    )
 
 
 def classify_state_top_level(state: SDFGState) -> NodeKind:

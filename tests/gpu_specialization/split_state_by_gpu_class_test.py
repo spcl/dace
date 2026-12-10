@@ -12,7 +12,10 @@ rewrite rules:
 * mixed WCC ``GPU -> CPU -> GPU`` or cycles  -> refuse, state untouched
 """
 
+import pytest
+
 import dace
+from dace.sdfg import nodes
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import NodeKind, classify_state_top_level
 from dace.transformation.passes.gpu_specialization.split_state_by_gpu_class import SplitStateByGPUClass
 
@@ -165,8 +168,21 @@ def test_pure_cpu_state_is_unchanged():
     assert before == after
 
 
+class UnknownNode(nodes.Node):
+    """A node type the classifier does not know."""
+
+
+def test_unknown_node_type_raises():
+    sdfg = dace.SDFG("unknown_node")
+    state = sdfg.add_state("s")
+    state.add_node(UnknownNode())
+    with pytest.raises(NotImplementedError, match="UnknownNode"):
+        classify_state_top_level(state)
+
+
 if __name__ == "__main__":
     test_cpu_suffix_chain_splits_into_two_states()
     test_cpu_prefix_and_suffix_chain_splits_into_three_states()
     test_pure_gpu_state_is_unchanged()
     test_pure_cpu_state_is_unchanged()
+    test_unknown_node_type_raises()
