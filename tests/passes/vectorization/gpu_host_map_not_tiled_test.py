@@ -6,7 +6,7 @@ refused "library node '_nnr_seed_const_bcast' outside a tile kernel was not expa
 
 import dace
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 

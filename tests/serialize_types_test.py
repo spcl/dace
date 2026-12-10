@@ -109,9 +109,23 @@ def test_tasklets_missing_a_code_property_do_not_share_its_default():
     assert first.code_global.language == dace.dtypes.Language.CPP
 
 
+def test_legacy_dependency_serialization_is_fixed_point():
+    sdfg = dace.SDFG("legacy_dependency_roundtrip")
+    state = sdfg.add_state()
+    producer = state.add_tasklet("producer", {}, {}, "pass")
+    consumer = state.add_tasklet("consumer", {}, {}, "pass")
+    state.add_nedge(producer, consumer, dace.Memlet())
+
+    first_save = sdfg.to_json()
+    second_save = dace.SDFG.from_json(first_save).to_json()
+
+    assert json.dumps(first_save, sort_keys=True) == json.dumps(second_save, sort_keys=True)
+
+
 if __name__ == "__main__":
     test_serialize_int_float()
     test_serialize_list_int64()
     test_serialize_infinity()
     test_keys_no_property_consumes_are_reported_unless_ignored_or_metadata()
     test_tasklets_missing_a_code_property_do_not_share_its_default()
+    test_legacy_dependency_serialization_is_fixed_point()

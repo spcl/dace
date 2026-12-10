@@ -33,7 +33,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.sdfg.utils import THREAD_CAPACITY
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.analysis import array_facts
+from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.scope_write_through import copy_map_input
 from dace.utils import prod
 
@@ -180,9 +180,17 @@ def state_relations(
 
 
 def guaranteed_relations(
-    region: ControlFlowRegion, ranges: dict[str, Interval], nonempty: set[str], assigned: set[str]
+    region: ControlFlowRegion,
+    ranges: dict[str, Interval],
+    nonempty: set[str],
+    assigned: set[str],
+    conditional_names: set[str] | None = None,
 ) -> list[symbolic.Relation]:
-    """What holds on every path through ``region``: a conditional gives what all its arms, an ``else`` among them, do."""
+    """What holds on every path through ``region``: a conditional gives what all its arms, an ``else`` among them, do.
+
+    When ``conditional_names`` is given, a possibly empty loop also gives relations about those of its names assigned
+    inside it: no iteration assigns such a name, so no per-iteration extent depending on it needs a bound then.
+    """
     if not array_facts.straight(region):
         return []
     relations = []
@@ -190,12 +198,26 @@ def guaranteed_relations(
         if isinstance(block, SDFGState):
             relations += state_relations(block, ranges, nonempty, assigned)
         elif isinstance(block, LoopRegion):
-            bounds = array_facts.loop_range(block)
+            bounds = loop_analysis.loop_range(block)
             size = None if bounds is None else parsed(bounds[1]) - parsed(bounds[0]) + 1
             if size is not None and nonzero_trips(size, nonempty):
-                relations += guaranteed_relations(block, ranges, nonempty, assigned)
+                relations += guaranteed_relations(block, ranges, nonempty, assigned, conditional_names)
+            elif size is not None and conditional_names:
+                bound_here = {
+                    name
+                    for inner in [block, *block.all_control_flow_regions(recursive=True)]
+                    for edge in inner.edges()
+                    for name in edge.data.assignments
+                }
+                relations += [
+                    relation
+                    for relation in guaranteed_relations(block, ranges, nonempty, assigned, conditional_names)
+                    if (names := symbolic.relation_names(relation) & conditional_names) and names <= bound_here
+                ]
         elif isinstance(block, ConditionalBlock) and block.branches[-1][0] is None:
-            arms = [guaranteed_relations(body, ranges, nonempty, assigned) for _, body in block.branches]
+            arms = [
+                guaranteed_relations(body, ranges, nonempty, assigned, conditional_names) for _, body in block.branches
+            ]
             shared = {str(relation) for relation in arms[0]}
             for arm in arms[1:]:
                 shared &= {str(relation) for relation in arm}
@@ -432,7 +454,8 @@ def access_bounds(sdfg: SDFG, assigned: set[str], desc: dt.Array) -> tuple[dict[
     extents = argument_extents(sdfg)
     upper: dict[str, Any] = {}
     lower: dict[str, Any] = {}
-    for relation in guaranteed_relations(sdfg, ranges, nonempty, assigned):
+    conditional_names = {str(symbol) for symbol in desc.free_symbols} & assigned
+    for relation in guaranteed_relations(sdfg, ranges, nonempty, assigned, conditional_names):
         if relation.kind is not symbolic.RelationKind.LE:
             continue
         difference = sympy.expand(relation.lhs - relation.rhs)

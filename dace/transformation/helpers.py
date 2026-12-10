@@ -1017,7 +1017,9 @@ def nest_state_subgraph(
     # subgraph-local. A code-node bridge transient some other part of the SDFG still names stays
     # put; the nested SDFG was given its own copy of the descriptor above.
     for transient in (t for t in subgraph_transients if t not in other_nodes):
-        del sdfg.arrays[transient]
+        # Removing a token access node above already removes its non-material descriptor.
+        if transient in sdfg.arrays:
+            del sdfg.arrays[transient]
 
     # Remove newly isolated nodes due to memlet consolidation. Deduplicated (one node is the
     # endpoint of several boundary edges) and membership-guarded: ``degree`` raises on a node

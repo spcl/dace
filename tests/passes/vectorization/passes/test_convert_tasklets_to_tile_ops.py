@@ -72,6 +72,33 @@ def test_converter_preserves_memlets_on_rewired_edges():
     assert str(c_edge.data) == "C[ii]"
 
 
+def test_converter_preserves_ordering_tokens_around_tile_binops():
+    """Dependency tokens order the replacement tile ops without being mistaken for their data outputs."""
+    sdfg, inner = _build_inner_body_with_binop(op="min")
+    inner.add_array("ordered_result", (8,), dace.float64, transient=True)
+    body_state = next(s for s in inner.states())
+    first = next(n for n in body_state.nodes() if isinstance(n, dace.nodes.Tasklet))
+    sources = {e.dst_conn: e.src for e in body_state.in_edges(first)}
+    second = body_state.add_tasklet("ordered_tasklet", dict.fromkeys(("_a", "_b")), {"_o": None}, "_o = min(_a, _b)")
+    body_state.add_edge(sources["_a"], None, second, "_a", Memlet("A[ii]"))
+    body_state.add_edge(sources["_b"], None, second, "_b", Memlet("B[ii]"))
+    body_state.add_edge(second, "_o", body_state.add_write("ordered_result"), None, Memlet("ordered_result[ii]"))
+    token = body_state.add_dependency(first, second)
+
+    result = ConvertTaskletsToTileOps(widths=(8,)).apply_pass(sdfg, {})
+
+    assert result == 2
+    assert token in body_state.nodes()
+    assert token.data in inner.arrays
+    producer = body_state.in_edges(token)[0].src
+    consumer = body_state.out_edges(token)[0].dst
+    assert isinstance(producer, TileBinop)
+    assert isinstance(consumer, TileBinop)
+    outputs = {e.dst.data for node in (producer, consumer) for e in body_state.out_edges(node) if e.src_conn == "_c"}
+    assert outputs == {"C", "ordered_result"}
+    sdfg.validate()
+
+
 def test_converter_skips_non_recognised_tasklet():
     """A tasklet with an unsupported op (e.g. ``//``) is left intact."""
     sdfg, inner = _build_inner_body_with_binop(op="+")
@@ -771,6 +798,7 @@ if __name__ == "__main__":
     test_converter_replaces_binary_tasklet_with_tilebinop("min")
     test_converter_replaces_binary_tasklet_with_tilebinop("max")
     test_converter_preserves_memlets_on_rewired_edges()
+    test_converter_preserves_ordering_tokens_around_tile_binops()
     test_converter_skips_non_recognised_tasklet()
     test_converter_empty_sdfg_returns_none()
     test_converter_refuses_invalid_widths()

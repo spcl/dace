@@ -32,7 +32,7 @@ import hashlib, json, os, sys
 os.environ.setdefault('MPI4PY_RC_INITIALIZE', '0')
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.tsvc import tsvc
 
 out = {}
@@ -107,7 +107,7 @@ HEAP_PROBE = r"""
 import json, os, sys
 os.environ.setdefault('MPI4PY_RC_INITIALIZE', '0')
 ballast = [object() for _ in range(int(sys.argv[1]))]
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.polybench import polybench
 
 out = {}

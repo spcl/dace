@@ -246,6 +246,9 @@ def test_comparisons_become_relations_with_the_smaller_side_first():
     assert comparison_relation(sympy.Eq(N, K)) == Relation(RelationKind.EQ, N, K)
     assert comparison_relation(sympy.Ne(N, K)) == Relation(RelationKind.NE, N, K)
     assert comparison_relation(sympy.And(sympy.Lt(N, K), sympy.Lt(K, M))) is None
+    assert comparison_relation(sympy.Eq(sympy.Gt(N, K), sympy.false)) is None
+    assert comparison_relation(sympy.Ne(sympy.false, sympy.Gt(N, K))) is None
+    assert comparison_relation(symbolic.pystr_to_symbolic("((N > K) and (K < M)) == 0")) is None
 
 
 def test_divisibility_fact_proves_divisibility_by_a_factor():

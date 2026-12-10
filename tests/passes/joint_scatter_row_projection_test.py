@@ -17,7 +17,7 @@ from dace import symbolic
 from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 K, M, N = (dace.symbol(s, dtype=dace.int64) for s in ("K", "M", "N"))
 

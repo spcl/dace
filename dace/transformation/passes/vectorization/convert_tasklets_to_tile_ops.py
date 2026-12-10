@@ -261,41 +261,64 @@ def is_same_domain_constant(rhs: str, target_dtype: dtypes.typeclass) -> bool:
 
 
 def data_in_edges(state: SDFGState, node: Node) -> dict[str | None, Any]:
-    """In-edges of ``node`` keyed by destination connector, EXCLUDING empty memlets.
+    """In-edges of ``node`` keyed by destination connector, EXCLUDING empty memlets and dependency tokens.
 
     An empty memlet carries no data -- it is a happens-before ORDERING edge minted by
     ``StateFusionExtended`` for a WAR/WAW hazard. It has no connector, so it lands under the
     ``None`` key and then flows into the bulk ``in_edges.values()`` removal at the end of
     every conversion, silently deleting a dependency the rest of the pipeline still needs.
     """
-    return {e.dst_conn: e for e in state.in_edges(node) if e.data is None or not e.data.is_empty()}
+    return {
+        e.dst_conn: e
+        for e in state.in_edges(node)
+        if e.data is None
+        or (not e.data.is_empty() and not isinstance(state.sdfg.arrays.get(e.data.data), dd.NonMaterial))
+    }
 
 
 def data_out_edges(state: SDFGState, node: Node) -> list[MultiConnectorEdge[Memlet]]:
-    """Out-edges of ``node`` carrying data, in order, EXCLUDING empty ordering memlets.
+    """Out-edges of ``node`` carrying data, in order, EXCLUDING empty ordering memlets and dependency tokens.
 
     Every conversion resolves the produced value as ``out_edges[0]``; an ordering edge
     sorting first would wire the lib node's result connector to a connector-less endpoint
     and drop the real output (``s1251``: ``TileBinop`` validation fails on a ``None``
     output). See :func:`data_in_edges`.
     """
-    return [e for e in state.out_edges(node) if e.data is None or not e.data.is_empty()]
+    return [
+        e
+        for e in state.out_edges(node)
+        if e.data is None
+        or (not e.data.is_empty() and not isinstance(state.sdfg.arrays.get(e.data.data), dd.NonMaterial))
+    ]
 
 
 def reanchor_order_edges(state: SDFGState, tasklet: Tasklet, replacement: Node) -> None:
-    """Move ``tasklet``'s empty happens-before edges onto the node that replaces it.
+    """Move ``tasklet``'s empty happens-before edges and dependency tokens onto its replacement.
 
     Called just before the tasklet is removed. ``replacement`` is the new lib node, or -- for
     a conversion that lowers to a plain AN->AN copy -- the copy's DESTINATION AccessNode:
     anchoring an incoming ordering edge on the node the tasklet wrote preserves
     "predecessor before this write", and an outgoing one preserves "this write before
-    successor", with no new reachability either way.
+    successor", with no new reachability either way. Token pairs stay intact for a code-node
+    replacement; an AccessNode receives equivalent empty ordering edges instead.
     """
-    for e in state.in_edges(tasklet):
-        if e.data is not None and e.data.is_empty():
+    for e in list(state.in_edges(tasklet)):
+        if e.data is not None and isinstance(state.sdfg.arrays.get(e.data.data), dd.NonMaterial):
+            if isinstance(replacement, dace.nodes.CodeNode):
+                state.remove_edge(e)
+                state.add_edge(e.src, e.src_conn, replacement, e.dst_conn, e.data)
+            else:
+                state.add_nedge(e.src, replacement, dace.Memlet())
+        elif e.data is not None and e.data.is_empty():
             state.add_nedge(e.src, replacement, dace.Memlet())
-    for e in state.out_edges(tasklet):
-        if e.data is not None and e.data.is_empty():
+    for e in list(state.out_edges(tasklet)):
+        if e.data is not None and isinstance(state.sdfg.arrays.get(e.data.data), dd.NonMaterial):
+            if isinstance(replacement, dace.nodes.CodeNode):
+                state.remove_edge(e)
+                state.add_edge(replacement, e.src_conn, e.dst, e.dst_conn, e.data)
+            else:
+                state.add_nedge(replacement, e.dst, dace.Memlet())
+        elif e.data is not None and e.data.is_empty():
             state.add_nedge(replacement, e.dst, dace.Memlet())
 
 

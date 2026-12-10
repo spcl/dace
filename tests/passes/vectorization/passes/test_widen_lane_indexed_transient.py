@@ -63,7 +63,27 @@ def test_scalar_transient_is_still_widened():
     assert "buf" in lane_dep
 
 
+def test_ordering_tokens_carry_no_lane_dependent_data():
+    """A lane-dependent tasklet's ordering token neither widens nor makes its ordered consumer lane-dependent."""
+    sdfg = build([1], "0")
+    sdfg.add_transient("after_buf", [1], dace.float64)
+    state = sdfg.start_state
+    producer = next(n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet))
+    consumer = state.add_tasklet("after", {}, {"_out"}, "_out = 1.0")
+    state.add_edge(consumer, "_out", state.add_write("after_buf"), None, dace.Memlet("after_buf[0]"))
+    token = state.add_dependency(producer, consumer)
+
+    lane_dep = WidenAccesses(widths=(8,))._propagate_lane_dep(sdfg, ITER_VARS, set())
+
+    assert lane_dep == {"buf"}
+    assert token.data in sdfg.arrays
+    assert state.in_edges(token)[0].src is producer
+    assert state.out_edges(token)[0].dst is consumer
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_lane_indexed_transient_is_left_alone()
     test_constant_indexed_window_still_refuses()
     test_scalar_transient_is_still_widened()
+    test_ordering_tokens_carry_no_lane_dependent_data()

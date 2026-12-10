@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace import graphlib
 from dace.sdfg.graph import NodeNotFoundError, SubgraphView
 from dace.sdfg.nodes import MapEntry, Tasklet
 from dace.transformation.dataflow import tiling
@@ -253,7 +254,8 @@ def test_nesting_a_map_keeps_the_ordering_edge_that_orders_an_earlier_read_befor
     sdfg.validate()
 
     nested = nest_state_subgraph(sdfg, state, state.scope_subgraph(me))
-    assert any(e.dst is nested for e in state.out_edges(read))
+    # Code-node ordering uses a token pair, so the happens-before path need not be one direct edge.
+    assert graphlib.has_path(state.nx, read, nested)
     sdfg.validate()
 
     A, B, C = np.full(4, 5.0), np.arange(4.0) + 10, np.zeros(1)

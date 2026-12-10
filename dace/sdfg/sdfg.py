@@ -235,6 +235,20 @@ def root_sdfg(anchor: Any) -> "SDFG":
     return sdfg
 
 
+def normalize_dependency_edges(sdfg: "SDFG") -> None:
+    for state in sdfg.states():
+        scope = state.scope_dict()
+        for edge in list(state.edges()):
+            if (
+                edge.data.is_empty()
+                and isinstance(edge.src, nd.CodeNode)
+                and isinstance(edge.dst, nd.CodeNode)
+                and scope[edge.src] == scope[edge.dst]
+            ):
+                state.add_dependency(edge.src, edge.dst)
+                state.remove_edge(edge)
+
+
 @contextlib.contextmanager
 def memoize_facts(anchor: Any, active: bool = True) -> Iterator[None]:
     """Compute ``SDFG.facts()`` once per SDFG of ``anchor``'s SDFG tree inside the block, or, with ``active=False``,
@@ -1069,6 +1083,9 @@ class SDFG(ControlFlowRegion):
 
         :return: A string representing the JSON-serialized SDFG.
         """
+        # Canonicalize legacy ordering edges before the first save too, or loading them changes the next save.
+        normalize_dependency_edges(self)
+
         # Location in the SDFG list (only for root SDFG)
         is_root = self.parent_sdfg is None
         if is_root:
@@ -1169,17 +1186,7 @@ class SDFG(ControlFlowRegion):
         ret._symbol_repo = SymbolRepo.from_json(repo_json, ret, context)
         ret.reset_cfg_list()
 
-        for state in ret.states():
-            scope = state.scope_dict()
-            for edge in list(state.edges()):
-                if (
-                    edge.data.is_empty()
-                    and isinstance(edge.src, nd.CodeNode)
-                    and isinstance(edge.dst, nd.CodeNode)
-                    and scope[edge.src] == scope[edge.dst]
-                ):
-                    state.add_dependency(edge.src, edge.dst)
-                    state.remove_edge(edge)
+        normalize_dependency_edges(ret)
 
         if "source_files" in json_obj:  # This will only happen on the root SDFG, once deserialization is complete
             ret.rematerialize_debuginfo_files(json_obj["source_files"])

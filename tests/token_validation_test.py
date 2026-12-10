@@ -211,12 +211,56 @@ def test_dependency_pairs_stay_inside_their_scope():
     with pytest.raises(ValueError, match="cannot cross scope boundaries"):
         state.add_dependency(inside, outside)
 
-    invalid.add_datadesc("token", dt.Token())
+
+@pytest.mark.parametrize("outside_first", [True, False])
+def test_a_token_cannot_cross_a_map_boundary(outside_first: bool):
+    sdfg = dace.SDFG("token_crossing_map")
+    sdfg.add_datadesc("token", dt.Token())
+    state = sdfg.add_state("state")
+    entry, exit_node = state.add_map("map", {"i": "0:1"})
+    inside = state.add_tasklet("inside", {}, {}, "pass")
+    outside = state.add_tasklet("outside", {}, {}, "pass")
     token = state.add_access("token")
-    state.add_nedge(inside, token, Memlet("token[0]"))
-    state.add_nedge(token, outside, Memlet("token[0]"))
+    state.add_nedge(entry, inside, Memlet())
+    state.add_nedge(inside, exit_node, Memlet())
+    producer, consumer = (outside, inside) if outside_first else (inside, outside)
+    state.add_nedge(producer, token, Memlet("token[0]"))
+    state.add_nedge(token, consumer, Memlet("token[0]"))
     with pytest.raises(InvalidSDFGError, match="cannot cross a scope boundary"):
-        invalid.validate()
+        sdfg.validate()
+
+
+def test_a_token_may_join_structural_components_inside_a_map():
+    sdfg = dace.SDFG("token_joins_map_components")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_datadesc("token", dt.Token())
+    state = sdfg.add_state("state")
+    entry, exit_node = state.add_map("map", {"i": "0:4"})
+    producer = state.add_tasklet("producer", {}, {}, "pass")
+    consumer = state.add_tasklet("consumer", {}, {"out": dace.float64}, "out = 1.0")
+    token = state.add_access("token")
+    state.add_nedge(entry, producer, Memlet())
+    state.add_nedge(producer, token, Memlet("token[0]"))
+    state.add_nedge(token, consumer, Memlet("token[0]"))
+    state.add_memlet_path(consumer, exit_node, state.add_write("A"), src_conn="out", memlet=dace.Memlet("A[i]"))
+    sdfg.validate()
+
+
+def test_a_tasklet_fed_only_by_a_token_inside_a_map_validates():
+    sdfg = dace.SDFG("token_only_reader_in_map")
+    sdfg.add_array("A", [4], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:4"})
+    first = state.add_tasklet("first", {}, {}, "pass")
+    second = state.add_tasklet("second", {}, {"o": None}, "o = 1.0")
+    state.add_nedge(entry, first, Memlet())
+    state.add_nedge(first, exit_node, Memlet())
+    sdfg.add_datadesc("__dep_0", dt.Token())
+    token = state.add_access("__dep_0")
+    state.add_nedge(first, token, Memlet("__dep_0[0]"))
+    state.add_nedge(token, second, Memlet("__dep_0[0]"))
+    state.add_memlet_path(second, exit_node, state.add_write("A"), src_conn="o", memlet=Memlet("A[i]"))
+    sdfg.validate()
 
 
 if __name__ == "__main__":
@@ -230,3 +274,7 @@ if __name__ == "__main__":
     test_each_token_access_requires_exactly_one_write_and_read()
     test_token_descriptor_cannot_be_reused_across_access_nodes_or_states()
     test_dependency_pairs_stay_inside_their_scope()
+    for outside_first in (True, False):
+        test_a_token_cannot_cross_a_map_boundary(outside_first)
+    test_a_token_may_join_structural_components_inside_a_map()
+    test_a_tasklet_fed_only_by_a_token_inside_a_map_validates()

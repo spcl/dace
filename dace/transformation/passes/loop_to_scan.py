@@ -87,6 +87,7 @@ from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges, data_out_edges, scalar_like
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
+from dace.transformation.interstate.loop_to_map import LoopLift
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
 from dace.transformation.passes.analysis import canon_stats, loop_analysis
 from dace.transformation.passes.analysis.recurrence import (
@@ -98,7 +99,12 @@ from dace.transformation.passes.analysis.recurrence import (
     value_walk,
 )
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
-from dace.transformation.passes.parallelization.parallelize_loops import loop_parallelizes, parallelize_loop
+from dace.transformation.passes.parallelization.parallelize_loops import (
+    finish,
+    lift,
+    loop_parallelizes,
+    parallelize_loop,
+)
 
 #: Prefix for the per-iteration transient buffers the rewrite allocates.
 _DELTA_BUF_PREFIX = "_scan_in_"
@@ -614,7 +620,10 @@ class LoopToScan(ppl.Pass):
                     for info in infos:
                         rewrite_scan_loop(region, loop, info, owner, self.target == "cpu")
 
+                previous_data = dict.fromkeys(owner.arrays)
                 _lift_nonempty(parent, loop, owner, rewrite_all)
+                fresh_data = dict.fromkeys(name for name in owner.arrays if name not in previous_data)
+                _parallelize_enclosing_scan_loop(parent, owner, fresh_data)
                 count += len(infos)
                 continue
             # The COMPOSITE-BODY shape (cloudsc ``for_1133``): outer body has
@@ -695,6 +704,23 @@ def _lift_nonempty(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG, rewr
                 _clamp_carrier_reads(block, sdfg, facts)
     canon_stats.settle(loop, "lift:LoopToScan")
     return True
+
+
+def _parallelize_enclosing_scan_loop(parent: ControlFlowRegion, sdfg: SDFG, fresh_data: dict[str, None]) -> None:
+    """Map an enclosing loop whose only symbolic scratch operands are the fresh, iteration-local scan buffers."""
+    private = frozenset(
+        name
+        for name in fresh_data
+        if name.startswith((_DELTA_BUF_PREFIX, _SCAN_BUF_PREFIX))
+        and any(symbolic.issymbolic(size, sdfg.constants) for size in sdfg.arrays[name].shape)
+    )
+    if not isinstance(parent, LoopRegion) or not private:
+        return
+    xform = LoopLift()
+    xform.loop = parent
+    xform.assume_private = private
+    if lift(xform, parent):
+        finish(sdfg, False)
 
 
 def _clamp_carrier_reads(block: ControlFlowBlock, sdfg: SDFG, facts: symbolic.Facts) -> None:
@@ -5033,6 +5059,7 @@ def lift_split_carriers(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG)
     # Each slice, in dependence order: a copy of the loop keeping only that slice's nodes
     for name, part in slices:
         piece = copy.deepcopy(loop)
+        parent.add_node(piece, ensure_unique_name=True)
         kept = {position[n] for n in part}
         body = piece.start_block
         body.remove_nodes_from([n for i, n in enumerate(body.nodes()) if i not in kept])
@@ -5043,7 +5070,6 @@ def lift_split_carriers(parent: ControlFlowRegion, loop: LoopRegion, sdfg: SDFG)
             fresh = sdfg.add_datadesc(container, copy.deepcopy(sdfg.arrays[container]), find_new_name=True)
             private[container] = fresh
             renamed.append(fresh)
-        parent.add_node(piece, ensure_unique_name=True)
         body.replace_dict(private)
         pieces.append(piece)
     matches = [match_affine_scan(piece, sdfg) for piece in pieces]

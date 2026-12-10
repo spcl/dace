@@ -11,7 +11,7 @@ import numpy as np
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.move_loop_into_map import analyze_lanes
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 batch = dace.symbol("batch")
 features = dace.symbol("features")

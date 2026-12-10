@@ -670,12 +670,30 @@ def validate_token_memlets(
     """
     from dace import data as dt
     from dace.sdfg import nodes as nd
-    from dace.sdfg.state import StateSubgraphView  # Avoid import loop
 
     token_names = {name: None for name, desc in sdfg.arrays.items() if isinstance(desc, dt.NonMaterial)}
     token_nodes = [node for node in state.nodes() if isinstance(node, nd.AccessNode) and node.data in token_names]
-    structural_nodes = [node for node in state.nodes() if node not in token_nodes]
-    scope = StateSubgraphView(state, structural_nodes).scope_dict() if token_nodes else {}
+    scopes = {}
+    if token_nodes:
+        # A token may be the only connection between the entry and exit sides of one map. Determine each structural
+        # node's enclosing scopes from the scope boundaries instead of the token-carrying graph's connectivity: going
+        # forward, do not leave through the exit; going backward, do not leave through the entry.
+        scopes = {node: {} for node in state.nodes() if node not in token_nodes}
+        for entry in (node for node in scopes if isinstance(node, nd.EntryNode)):
+            exit_node = state.exit_node(entry)
+            for start, stop, neighbors in (
+                (entry, exit_node, state.successors),
+                (exit_node, entry, state.predecessors),
+            ):
+                visited = {}
+                queue = list(neighbors(start))
+                while queue:
+                    node = queue.pop()
+                    if node is stop or node not in scopes or node in visited:
+                        continue
+                    visited[node] = None
+                    scopes[node][entry] = None
+                    queue.extend(neighbors(node))
     for node in token_nodes:
         incoming = list(state.in_edges(node))
         outgoing = list(state.out_edges(node))
@@ -700,7 +718,7 @@ def validate_token_memlets(
                 state_id,
                 state.node_id(node),
             )
-        if scope[write.src] != scope[read.dst]:
+        if scopes[write.src] != scopes[read.dst]:
             raise InvalidSDFGNodeError(
                 f'Token "{node.data}" cannot cross a scope boundary',
                 state.parent_graph,

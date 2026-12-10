@@ -6,6 +6,8 @@ later rerouted the outer half, leaving ``IN_out_1`` unpaired; ``TrivialMapElimin
 ``memlet_path`` and raised ``StopIteration`` (QE ``vexx_bp_k_gpu``, ``canonicalize(target="gpu")``).
 """
 
+import networkx
+
 import dace
 import dace.transformation.dataflow.perf_loop_nesting as pln
 from dace.sdfg import nodes
@@ -52,7 +54,8 @@ def test_the_wrap_eliminates_and_keeps_the_order():
             state.add_nedge(exit_, u, dace.Memlet())
     assert sdfg.apply_transformations_repeated(TrivialMapElimination) == 1
     sdfg.validate()
-    assert any(e.dst is u for e in state.out_edges(t)) or state.edges_between(t, u), "t must stay ordered before u"
+    # Reconnecting same-scope tasklets uses an ordering token, so the dependence need not remain one direct edge.
+    assert networkx.has_path(state.nx, t, u), "t must stay ordered before u"
 
 
 if __name__ == "__main__":
