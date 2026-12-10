@@ -70,7 +70,7 @@ def run(sdfg: dace.SDFG, pos: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def test_a_transposed_column_copy_is_read_from_the_column():
     sdfg = column_copy_sdfg("column_copy")
     # ForwardValues counts forwarded reads, not maps: one copy map, two reader edges.
-    assert ForwardValues().apply_pass(sdfg, {}) is not None
+    assert ForwardValues().apply_pass(sdfg, {}) == 2
     sdfg.validate()
     assert "t" not in sdfg.arrays
     state = sdfg.start_block
@@ -164,7 +164,7 @@ def run_halo(sdfg: dace.SDFG, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def test_a_clamped_halo_gather_is_read_from_its_source_in_every_state():
     sdfg = halo_sdfg("halo_gather")
     # ForwardValues counts forwarded reads, not maps: one copy map, six reader edges.
-    assert ForwardValues().apply_pass(sdfg, {}) is not None
+    assert ForwardValues().apply_pass(sdfg, {}) == 6
     sdfg.validate()
     assert "padded" not in sdfg.arrays
     assert not any(isinstance(n, nodes.MapEntry) and n.map.label in ("rows", "cols") for n in sdfg.start_block.nodes())
@@ -180,7 +180,7 @@ def test_a_clamped_halo_gather_is_read_from_its_source_in_every_state():
 def test_a_halo_gather_through_an_identity_tasklet_is_forwarded():
     sdfg = halo_sdfg("halo_gather_tasklet", body="o = v")
     # ForwardValues counts forwarded reads, not maps: one copy map, six reader edges.
-    assert ForwardValues().apply_pass(sdfg, {}) is not None
+    assert ForwardValues().apply_pass(sdfg, {}) == 6
     assert "padded" not in sdfg.arrays
     t = np.random.default_rng(6).random((5, 5))
     assert all(np.allclose(a, b) for a, b in zip(run_halo(sdfg, t), halo_reference(t)))
