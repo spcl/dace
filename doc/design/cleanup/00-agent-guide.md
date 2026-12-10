@@ -102,6 +102,11 @@ EOF
 
 - Typed Python (annotate every function), no `getattr`/`hasattr`, no names starting with `_`, no bare `_` variable.
 - `OrderedSet` (`from ordered_set import OrderedSet`) or `dict`, never `set`, when the result is iterated.
+- Imports at module top. An in-function import only for a real import cycle or a heavy optional dependency, with a
+  one-line comment saying which.
+- Code must pass mypy and pyright: follow their suggestions, never silence them with `# type: ignore` or
+  `# pyright: ignore`. No dynamic attributes on nodes or other objects; declare members.
+- Names and wording must say what the code does. Fix a misleading name, docstring or comment when you see one.
 - A pass: subclass `ppl.Pass`, `CATEGORY = "Canonicalization"`, `modifies()`, `should_reapply()`,
   `apply_pass(sdfg, pipeline_results) -> int | None` returning the rewrite count or `None`. Copy the shape of
   `dace/transformation/passes/canonicalize/fill_through_copies.py`.
