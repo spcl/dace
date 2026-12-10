@@ -21,6 +21,7 @@ from dace.symbolic_facts import (
     Predicate,
     Premise,
     PremiseKind,
+    PremiseSource,
     Relation,
     RelationKind,
     Scale,
@@ -229,6 +230,10 @@ def data_fact_to_json(fact: Premise) -> dict[str, Any]:
         result["partners"] = list(fact.partners)
     if fact.grid is not None:
         result["grid"] = [symbolic.serialize_symbolic(extent) for extent in fact.grid]
+    if fact.source is not PremiseSource.DECLARED:
+        result["source"] = fact.source.name
+    if fact.origin:
+        result["origin"] = fact.origin
     return result
 
 
@@ -238,7 +243,18 @@ def data_fact_from_json(obj: dict[str, Any]) -> Premise:
     )
     partners = tuple(obj["partners"]) if "partners" in obj else None
     grid = tuple(as_expr(symbolic.deserialize_symbolic(e)) for e in obj["grid"]) if "grid" in obj else None
-    return Premise(PremiseKind[obj["kind"]], lo, hi, obj.get("sentinel"), obj.get("segments"), width, partners, grid)
+    return Premise(
+        PremiseKind[obj["kind"]],
+        lo,
+        hi,
+        obj.get("sentinel"),
+        obj.get("segments"),
+        width,
+        partners,
+        grid,
+        PremiseSource[obj["source"]] if "source" in obj else PremiseSource.DECLARED,
+        obj.get("origin", ""),
+    )
 
 
 def inconsistent(name: str, declared: SymbolInfo, added: SymbolInfo) -> InconsistentAssumptionsError:
@@ -483,7 +499,8 @@ class SymbolRepo:
                 raise InvalidSDFGError(f"Symbol facts name undeclared symbols {sorted(named - visible)}", sdfg, None)
         for name, facts in self.data.items():
             desc = sdfg.arrays.get(name)
-            if desc is None or desc.transient:
+            inferred = all(fact.source is PremiseSource.INFERRED for fact in facts)
+            if desc is None or (desc.transient and not inferred):
                 raise InvalidSDFGError(f'Data facts name "{name}", which is not a container the SDFG takes', sdfg, None)
             for fact in facts:
                 elementwise = (

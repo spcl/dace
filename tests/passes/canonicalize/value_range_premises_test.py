@@ -42,6 +42,17 @@ def clipped_twice(c: dace.float64[N], b: dace.float64[N]):
         b[i] = abs(t[i]) + np.where(t[i] >= 0.0, np.sqrt(t[i]), -1.0)
 
 
+@dace.program
+def nested_body(a: dace.float64[N], p: dace.float64[N], c: dace.float64[N], b: dace.float64[N]):
+    for i in dace.map[0:N]:
+        b[i] = np.maximum(0.0, a[i]) + abs(a[i]) + np.where(p[i] > 0.0, c[i] / p[i], 0.0) + np.maximum(c[i], 0.0)
+
+
+@dace.program(facts={"a": Premise(PremiseKind.NONNEGATIVE), "p": Premise(PremiseKind.POSITIVE)})
+def nested_clips(a: dace.float64[N], p: dace.float64[N], c: dace.float64[N], b: dace.float64[N]):
+    nested_body(a, p, c, b)
+
+
 #: A CSR pattern: nondecreasing row pointers, and columns distinct within each row
 CSR = {
     "ptr": Premise(PremiseKind.NONDECREASING, sympy.Integer(0), N),
@@ -121,6 +132,22 @@ def test_proven_clip_folds_without_facts() -> None:
     assert np.allclose(b, t + np.sqrt(t))
 
 
+# Reproducer (01-F'): the declared clips inside a nested SDFG fold through the parent premises translated to it.
+def test_nested_sign_premises_fold_through_parent_translation() -> None:
+    sdfg = nested_clips.to_sdfg(simplify=True)
+    assert any(isinstance(n, nodes.NestedSDFG) for n, _ in sdfg.all_nodes_recursive())
+    folds = SignPremises().apply_pass(sdfg, {})
+    assert folds is not None and sum(folds.values()) == 3
+    code = "\n".join(tasklet_code(sdfg))
+    assert "abs(" not in code and "max(0.0" not in code and "max(__in1, 0.0)" in code
+    assert any("declared" in h for h in hints(sdfg))
+    rng = np.random.default_rng(0)
+    a, p, c = rng.random(64), rng.random(64) + 0.5, rng.standard_normal(64)
+    b = np.zeros(64)
+    sdfg(a=a, p=p, c=c, b=b, N=64)
+    assert np.allclose(b, a + a + c / p + np.maximum(c, 0.0))
+
+
 # Reproducer: an index array a premise bounds within int32 and a loop sweeps is read through one int32 copy.
 def test_swept_bounded_index_array_is_read_through_an_int32_copy() -> None:
     sdfg = csr_sweeps.to_sdfg(simplify=True)
@@ -168,6 +195,7 @@ if __name__ == "__main__":
     test_positive_fact_is_elementwise_and_serializes()
     test_declared_sign_premises_fold_abs_clip_and_test()
     test_proven_clip_folds_without_facts()
+    test_nested_sign_premises_fold_through_parent_translation()
     test_swept_bounded_index_array_is_read_through_an_int32_copy()
     test_ordering_edge_into_the_index_array_is_no_write()
     test_copy_is_skipped_below_the_break_even()

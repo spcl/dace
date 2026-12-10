@@ -20,7 +20,7 @@ consumer's conflict query as axioms instantiated over the array reads the query 
 
 import ast
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -96,6 +96,16 @@ def write_edges(block: ControlFlowBlock | SDFG, name: str) -> list[tuple[SDFGSta
 
 def writes(block: ControlFlowBlock, name: str) -> bool:
     return any(dn.data == name and is_written(st, dn) for st in states_of(block) for dn in st.data_nodes())
+
+
+def written_containers(sdfg: SDFG) -> set[str]:
+    """The containers a state of ``sdfg`` writes. An empty memlet into an access node only orders it: no write."""
+    return {
+        dn.data
+        for state in sdfg.states()
+        for dn in state.data_nodes()
+        if any(not edge.data.is_empty() for edge in state.in_edges(dn))
+    }
 
 
 def assigns(block: ControlFlowBlock, name: str) -> bool:
@@ -458,12 +468,67 @@ def accumulator(store: Store) -> str | None:
     return None
 
 
-def adds_nonnegative(expr: ast.AST, own: set[str], names: set[str]) -> bool:
+def real_connectors(state: SDFGState, node: nodes.Tasklet) -> set[str]:
+    """The input connectors of ``node`` reading a container whose dtype is not complex: squaring them is
+    nonnegative."""
+    arrays = state.sdfg.arrays
+    return {
+        e.dst_conn
+        for e in state.in_edges(node)
+        if e.dst_conn and e.data.data in arrays and not arrays[e.data.data].dtype.is_complex()
+    }
+
+
+class _SameElementRenamer(ast.NodeTransformer):
+    """Renames input connectors to the first connector reading the same element (see :func:`same_element_renames`)."""
+
+    def __init__(self, renames: dict[str, str]) -> None:
+        self.renames = renames
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        if node.id in self.renames:
+            return ast.copy_location(ast.Name(id=self.renames[node.id], ctx=node.ctx), node)
+        return node
+
+
+def same_element_renames(state: SDFGState, node: nodes.Tasklet) -> dict[str, str]:
+    """Maps each input connector of ``node`` reading the same element of a real-dtype container as an earlier
+    connector to that earlier connector: ``__in1 * __in2`` over ``X[__i0]`` twice is the value ``__in1 * __in1``."""
+    renames: dict[str, str] = {}
+    seen: dict[tuple[str, str], str] = {}
+    for edge in state.in_edges(node):
+        conn = edge.dst_conn
+        if not conn or edge.data.data is None or edge.data.subset is None:
+            continue
+        desc = state.sdfg.arrays.get(edge.data.data)
+        if desc is None or desc.dtype.is_complex():
+            continue
+        key = (edge.data.data, str(edge.data.subset))
+        if key in seen:
+            renames[conn] = seen[key]
+        else:
+            seen[key] = conn
+    return renames
+
+
+def canonical_squares(value: str, state: SDFGState, node: nodes.Tasklet) -> str:
+    """``value`` with same-element connector reads renamed to one connector (see :func:`same_element_renames`), so a
+    square over two connectors proves like an explicit one. Unparseable text passes through."""
+    renames = same_element_renames(state, node)
+    if not renames:
+        return value
+    try:
+        return ast.unparse(_SameElementRenamer(renames).visit(ast.parse(value, mode="eval").body))
+    except SyntaxError:
+        return value
+
+
+def adds_nonnegative(expr: ast.AST, own: set[str], names: set[str], real: Collection[str] = ()) -> bool:
     """Whether ``expr`` is ``x + d`` (either order) with ``x`` one of ``own`` and ``d`` nonnegative."""
     if not (isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add)):
         return False
     for x, d in ((expr.left, expr.right), (expr.right, expr.left)):
-        if isinstance(x, ast.Name) and x.id in own and nonnegative_expr(d, names):
+        if isinstance(x, ast.Name) and x.id in own and nonnegative_expr(d, names, real):
             return True
     return False
 
@@ -491,7 +556,12 @@ def only_grows(loop: LoopRegion, acc: str, nonneg: set[str]) -> bool:
         own = {c for c, d in sources.items() if d == acc}
         names = {c for c, d in sources.items() if d in nonneg} | (nonneg - set(sources))
         try:
-            if not adds_nonnegative(ast.parse(value, mode="eval").body, own, names):
+            if not adds_nonnegative(
+                ast.parse(canonical_squares(value, state, node), mode="eval").body,
+                own,
+                names,
+                real_connectors(state, node),
+            ):
                 return False
         except SyntaxError:
             return False
@@ -909,28 +979,49 @@ def overlap_count(scan: SDFGState, zero: ControlFlowBlock, name: str, width: str
     return begin, end + 1
 
 
-def nonnegative_expr(expr: ast.AST, names: set[str]) -> bool:
-    """Whether ``expr`` is a nonnegative constant, one of ``names`` or an element of one, or a sum, product,
-    ``min``, ``max`` or conditional choice of those."""
+def real_operand(expr: ast.AST, real: Collection[str]) -> bool:
+    """Whether ``expr`` reads only ``real``: one of those names or an element of one, whose dtype is not complex, so
+    squaring it is nonnegative."""
+    if isinstance(expr, ast.Name):
+        return expr.id in real
+    if isinstance(expr, ast.Subscript):
+        return isinstance(expr.value, ast.Name) and expr.value.id in real
+    return False
+
+
+def nonnegative_expr(expr: ast.AST, names: set[str], real: Collection[str] = ()) -> bool:
+    """Whether ``expr`` is a nonnegative constant, one of ``names`` or an element of one, a sum, product,
+    ``min``, ``max`` or conditional choice of those, or a square (``x * x``, ``x ** 2``) of a ``real`` operand."""
     if isinstance(expr, ast.Constant):
         return isinstance(expr.value, (int, float)) and not isinstance(expr.value, bool) and expr.value >= 0
     if isinstance(expr, ast.Name):
         return expr.id in names
     if isinstance(expr, ast.Subscript):
         return isinstance(expr.value, ast.Name) and expr.value.id in names
-    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mult)):
-        return nonnegative_expr(expr.left, names) and nonnegative_expr(expr.right, names)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+        if ast.dump(expr.left) == ast.dump(expr.right) and real_operand(expr.left, real):
+            return True
+        return nonnegative_expr(expr.left, names, real) and nonnegative_expr(expr.right, names, real)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return nonnegative_expr(expr.left, names, real) and nonnegative_expr(expr.right, names, real)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Pow):
+        return (
+            isinstance(expr.right, ast.Constant)
+            and type(expr.right.value) is int
+            and expr.right.value == 2
+            and real_operand(expr.left, real)
+        )
     if isinstance(expr, ast.IfExp):
-        return nonnegative_expr(expr.body, names) and nonnegative_expr(expr.orelse, names)
+        return nonnegative_expr(expr.body, names, real) and nonnegative_expr(expr.orelse, names, real)
     if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id in ("min", "max") and expr.args:
-        verdicts = [nonnegative_expr(a, names) for a in expr.args]
+        verdicts = [nonnegative_expr(a, names, real) for a in expr.args]
         return all(verdicts) if expr.func.id == "min" else any(verdicts)
     return False
 
 
-def parses_nonnegative(text: str, names: set[str]) -> bool:
+def parses_nonnegative(text: str, names: set[str], real: Collection[str] = ()) -> bool:
     try:
-        return nonnegative_expr(ast.parse(text, mode="eval").body, names)
+        return nonnegative_expr(ast.parse(text, mode="eval").body, names, real)
     except SyntaxError:
         return False
 
@@ -994,7 +1085,7 @@ def nonnegative_containers(
             return False
         conns = {e.dst_conn: e.data.data for e in state.in_edges(node) if e.dst_conn}
         names = {c for c, d in conns.items() if d in known} | (known - set(conns))
-        return parses_nonnegative(value, names)
+        return parses_nonnegative(canonical_squares(value, state, node), names, real_connectors(state, node))
 
     known = candidates | set(assumed)
     changed = True

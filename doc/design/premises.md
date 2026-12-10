@@ -100,6 +100,7 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 * Meaning. Every entry is `>= 0` (`symbolic_facts.py:68-69`). Example: `[0, 3, 7]`. Any rank.
 * Declared by. Premise `nonnegative` (`builtin.py:112-124`, symbol or array). Bench: `NONNEGATIVE` (`hpcagent_bench/array_facts.py:101-103`, the `else` branch).
 * Derived by. `nonnegative_containers`, for transients and symbols whose every store is provably nonnegative, added in `facts_at` (`array_facts.py:928-1002`, `:1210-1212`).
+* Producer: `InferSignFacts` (values the program computes: clips at zero, squares).
 * Consumed by.
   * `fact_axioms` (`array_facts.py:1609`), `element_range` (`smt_dependence.py:878`).
   * `SignPremises.declared` folds `abs`, `max(c, x)`, `min(c, x)` and sign tests in tasklets (`sign_premises.py:167-180`).
@@ -112,6 +113,7 @@ Producers common to every kind: `sdfg.add_data_assumption` (`sdfg.py:1427`), `sd
 * Meaning. Every entry is `> 0` (`symbolic_facts.py:102-103`).
 * Declared by. Premise `positive` (`builtin.py:102-111`). Nothing in the bench or in `dace/` declares it for an array.
 * Derived by. Nothing.
+* Producer: none inferred; `InferSignFacts` records `NONNEGATIVE` for values the program computes, never `POSITIVE`.
 * Consumed by. `element_range` (`smt_dependence.py:880`, bound `>= 1`) and `SignPremises.declared` (`sign_premises.py:175-178`, also a `BOUNDED` with `lo > 0`). `fact_axioms` has no `POSITIVE` branch, so the dependence solver ignores it (`array_facts.py:1609-1627`).
 * Run-time check. None.
 * Declared today. Never declared.
