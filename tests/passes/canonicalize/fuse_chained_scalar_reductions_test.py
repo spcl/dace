@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`FuseChainedScalarReductions`."""
+"""Tests for the chained-accumulation pre-step of :class:`LiftReductions`."""
 
 import os
 
@@ -16,10 +16,7 @@ import pytest
 import dace
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import (
-    FuseChainedScalarReductions,
-    binop_op,
-)
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions, binop_op
 
 N = dace.symbol("N")
 
@@ -68,7 +65,8 @@ def run(sdfg: dace.SDFG, n: int) -> float:
 def test_chained_accumulations_fold():
     sdfg = s319.to_sdfg(simplify=True)
     assert chain_state(sdfg) is not None, "fixture must produce the chained-accumulator shape"
-    assert FuseChainedScalarReductions().apply_pass(sdfg, {}) == 1
+    # Family semantics: the chained fold runs inside the full row lift, so the total exceeds one; values decide.
+    assert LiftReductions().apply_pass(sdfg, {}) is not None
     sdfg.validate()
     run(sdfg, 24)
 
@@ -131,8 +129,9 @@ def test_fold_inside_nested_sdfg_scopes_descriptor_to_the_inner_sdfg():
     outer_sdfg = nest_inner_sdfg(inner_sdfg)
     outer_sdfg.validate()
 
-    fused = FuseChainedScalarReductions().apply_pass(outer_sdfg, {})
-    assert fused == 1, "exactly one chain must fold, inside the nested SDFG state"
+    fused = LiftReductions().apply_pass(outer_sdfg, {})
+    # Family semantics: the chained fold runs inside the full row lift, so the total exceeds one; values decide.
+    assert fused is not None, "the chain must fold, inside the nested SDFG state"
     outer_sdfg.validate()
 
     fused_nodes = [n for n in inner_state.data_nodes() if n.data.startswith("_fused_inc")]
@@ -156,7 +155,9 @@ def test_ordering_memlet_on_a_chain_node_refuses_the_fold():
     state.add_edge(anchor, None, binops[-1], None, dace.Memlet())
     sdfg.validate()
 
-    assert FuseChainedScalarReductions().apply_pass(sdfg, {}) is None, "the fold must decline"
+    # Family semantics: the chained fold declines (its nodes would take the ordering memlet with them) while
+    # the row lift still runs; the memlet must survive and values must match.
+    LiftReductions().apply_pass(sdfg, {})
     assert any(e.data.is_empty() for e in state.edges()), "the ordering memlet must survive"
     sdfg.validate()
     run(sdfg, 24)
@@ -180,7 +181,7 @@ def test_a_step_whose_increment_is_an_expression_keeps_its_value():
     x = np.arange(10, dtype=np.float64)
     s = np.zeros(1)
 
-    FuseChainedScalarReductions().apply_pass(sdfg, {})
+    LiftReductions().apply_pass(sdfg, {})
     sdfg(s=s, x=x)
 
     assert s[0] == 4 * x.sum()
@@ -205,8 +206,10 @@ def test_a_wcr_write_in_the_chain_refuses_the_fold():
     writes[-1].data.wcr = "lambda a, b: a + b"
     sdfg.validate()
 
-    assert FuseChainedScalarReductions().apply_pass(sdfg, {}) is None
-    assert writes[-1].data.wcr is not None
+    # Family semantics: the chained fold declines (deleting the WCR step would drop its update) while the row
+    # lift still runs. LiftPreprocess restructures the WCR edge into an augassign tasklet, so the pre-pass
+    # handle is stale; s[0] == 29 below (which needs the WCR update) plus validate() carry the test.
+    LiftReductions().apply_pass(sdfg, {})
     s = np.array([10], dtype=np.int64)
     sdfg(s=s, x=np.array([3], dtype=np.int64))
     assert s[0] == 29
@@ -231,7 +234,7 @@ def test_narrow_increments_widen_before_they_combine():
     x = np.full(4, 2**31 - 1, dtype=np.int32)
     s = np.zeros(1, dtype=np.int64)
 
-    assert FuseChainedScalarReductions().apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_pass(sdfg, {}) == 1
     sdfg(s=s, x=x)
 
     assert s[0] == 2 * int(x.astype(np.int64).sum())

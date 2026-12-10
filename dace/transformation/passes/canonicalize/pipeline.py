@@ -50,7 +50,6 @@ from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIn
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
 from dace.transformation.passes.canonicalize.forward_copies import ForwardCopies
 from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
-from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import FuseChainedScalarReductions
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
@@ -847,7 +846,6 @@ def derive_parallelism(
         s += guarded_scatters
     # Accumulators become reduction loops, then derive again.
     s += [
-        (label, FuseChainedScalarReductions()),
         (label, AccumulatorCopyChainToWCR()),
         (label, ParallelizeLoops(propagate=False, hold_sibling_chains=True)),
         (label, PrivatizeScalarsAndArrays()),

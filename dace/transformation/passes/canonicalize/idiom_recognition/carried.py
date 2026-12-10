@@ -13,13 +13,16 @@ from typing import Any
 
 import sympy
 
-from dace import SDFG, subsets, symbolic
+from dace import SDFG, Memlet, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.libraries.standard.nodes.scan import ScanOp
+from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock, SDFGState
+from dace.sdfg.tasklet_utils import copy_input_connector, tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.recurrence import (
     carried_fold,
@@ -29,7 +32,6 @@ from dace.transformation.passes.analysis.recurrence import (
     tasklet_symbolic_output,
 )
 from dace.transformation.passes.canonicalize.fold_scalar_read_copies import FoldScalarReadCopies
-from dace.transformation.passes.canonicalize.fuse_chained_scalar_reductions import FuseChainedScalarReductions
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.constant_store_to_logical_reduction import (
@@ -48,7 +50,74 @@ from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_condition
 from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import (
     MaskGuardedAccumulation,
 )
+from dace.transformation.passes.canonicalize.split_statements import value_edges
 from dace.transformation.passes.loop_to_reduce import LoopToReduce, chase_forward_to_accum, only_read_modify_written
+
+__all__ = [
+    "ACC_PREV",
+    "FOLDABLE_OPS",
+    "Carried",
+    "ChainStep",
+    "LiftReductions",
+    "Row",
+    "ScanRow",
+    "accumulation_step",
+    "apply_fusion",
+    "assignment_names",
+    "binop_op",
+    "body_entries",
+    "carried_values",
+    "chain_head",
+    "chain_is_clean",
+    "chain_through",
+    "chase_write_to_accum",
+    "classify",
+    "classify_scan",
+    "collect_chains",
+    "compares_carried",
+    "computed_behind",
+    "copy_wires",
+    "cursor_of",
+    "defined_from_container",
+    "edge_guard",
+    "exits_under",
+    "extra_read_in_body",
+    "find_combine",
+    "find_seed",
+    "folds_acc",
+    "fuse_chained_increments",
+    "fuse_chained_state",
+    "guard_condition",
+    "guard_from_block",
+    "guard_is_opaque",
+    "has_exit_jump",
+    "in_edges_of",
+    "is_forwarded_copy",
+    "is_index_record",
+    "is_scratch",
+    "is_singleton",
+    "is_sum_fold",
+    "is_truth_store",
+    "join_guard",
+    "outer_source",
+    "pick_update",
+    "reaches_only_updates",
+    "resolve_wire",
+    "rough_update",
+    "same_reduction",
+    "sibling_containers",
+    "single_input_edge",
+    "single_range",
+    "source_in_acc",
+    "state_step_of",
+    "step_through_assign_copy",
+    "subset_uses_loopvar",
+    "substitute_inputs",
+    "update_ignores_carry",
+    "update_of",
+    "walk_back_to_tasklet",
+    "walk_region",
+]
 
 ACC_PREV = "acc_prev"
 
@@ -882,6 +951,319 @@ def find_combine(loop: LoopRegion, container: str) -> MultiConnectorEdge | None:
     return None
 
 
+#: AST binop type -> operator source string. Only associative+commutative ops.
+FOLDABLE_OPS: dict[type[ast.operator], str] = {ast.Add: "+", ast.Mult: "*"}
+
+
+def binop_op(tasklet: nodes.Tasklet) -> type[ast.operator] | None:
+    """The AST binop type if ``tasklet`` is a single ``__out = a OP b`` with a foldable ``OP``; else ``None``."""
+    stmt = tasklet_assignment(tasklet)
+    if stmt is None:
+        return None
+    rhs = stmt.value
+    if isinstance(rhs, ast.BinOp) and type(rhs.op) in FOLDABLE_OPS:
+        return type(rhs.op)
+    return None
+
+
+def chase_write_to_accum(
+    state: SDFGState, sdfg: SDFG, out_edge: MultiConnectorEdge[Memlet]
+) -> tuple[nodes.AccessNode, list[nodes.AccessNode], list[nodes.Tasklet]] | None:
+    """From a binop's output edge, follow the staging chain forward to the AccessNode it ultimately writes."""
+    intermediates: list[nodes.AccessNode] = []
+    copies: list[nodes.Tasklet] = []
+    if out_edge.data.wcr is not None:
+        return None
+    node: nodes.Node = out_edge.dst
+    while True:
+        if not isinstance(node, nodes.AccessNode):
+            return None
+        desc = sdfg.arrays.get(node.data)
+        if desc is None:
+            return None
+        # A non-transient (or multiply-connected) AccessNode is the final target.
+        if not desc.transient:
+            return node, intermediates, copies
+        outs = state.out_edges(node)
+        # Terminal transient accumulator (e.g. a transient scalar written back by
+        # the loop): no further consumer inside the state.
+        if len(outs) != 1 or len(state.in_edges(node)) != 1:
+            return node, intermediates, copies
+        nxt = outs[0]
+        if nxt.data.wcr is not None:
+            return None
+        if isinstance(nxt.dst, nodes.AccessNode):
+            # Direct transient->AccessNode memlet copy (post-TrivialTaskletElimination shape).
+            intermediates.append(node)
+            node = nxt.dst
+            continue
+        if not isinstance(nxt.dst, nodes.Tasklet):
+            return node, intermediates, copies
+        copy_conn = copy_input_connector(nxt.dst)
+        if copy_conn is None or nxt.dst_conn != copy_conn:
+            return node, intermediates, copies
+        copy_tasklet = nxt.dst
+        cout = state.out_edges(copy_tasklet)
+        if len(cout) != 1 or cout[0].data.wcr is not None:
+            return None
+        intermediates.append(node)
+        copies.append(copy_tasklet)
+        node = cout[0].dst
+
+
+@dataclass(eq=False, slots=True)
+class ChainStep:
+    """One ``acc[S] = acc[S] OP inc`` accumulation in the chain."""
+
+    binop: nodes.Tasklet
+    acc_read_node: nodes.AccessNode  # AccessNode(acc) feeding the accumulator connector
+    acc_read_edge: MultiConnectorEdge[Memlet]  # acc_read_node -> binop (accumulator operand)
+    inc_edge: MultiConnectorEdge[Memlet]  # <src> -> binop (increment operand)
+    write_final: nodes.AccessNode  # AccessNode(acc) this step ultimately writes
+    write_intermediates: list[nodes.AccessNode]  # transient staging nodes to delete
+    write_copies: list[nodes.Tasklet]  # copy tasklets to delete
+    acc_name: str
+    write_subset: str
+    op_type: type[ast.operator]
+
+
+def same_reduction(step: ChainStep, other: ChainStep) -> bool:
+    """Whether ``step`` updates ``other``'s accumulator slot with the same foldable operator."""
+    return step.acc_name == other.acc_name and step.write_subset == other.write_subset and step.op_type is other.op_type
+
+
+def chain_head(step: ChainStep, steps_by_write: dict[nodes.AccessNode, ChainStep], bound: int) -> ChainStep:
+    """The first step of ``step``'s chain: walk back while another step of the same reduction wrote its read."""
+    head = step
+    for hop in range(bound):
+        prev = steps_by_write.get(head.acc_read_node)
+        if prev is None or not same_reduction(prev, head):
+            break
+        head = prev
+    return head
+
+
+def fuse_chained_increments(sdfg: SDFG) -> int:
+    """Re-associate every chain of same-accumulator ``+``/``*`` updates into one; how many chains folded."""
+    folded = 0
+    for sd in sdfg.all_sdfgs_recursive():
+        # Not recursive: ``all_sdfgs_recursive`` already recurses; nesting here misplaces the new scalars.
+        for loop in [n for n in sd.all_control_flow_regions() if isinstance(n, LoopRegion)]:
+            if loop.pinned_sequential or not loop.loop_variable:
+                continue
+            for st in loop.states():
+                folded += fuse_chained_state(sd, st)
+    return folded
+
+
+def fuse_chained_state(sdfg: SDFG, st: SDFGState) -> int:
+    """Fold the chained same-accumulator updates of ``st``; how many chains folded."""
+    chains = collect_chains(sdfg, st)
+    for op_type, steps in chains:
+        apply_fusion(sdfg, st, op_type, steps)
+    return len(chains)
+
+
+def collect_chains(sdfg: SDFG, st: SDFGState) -> list[tuple[type[ast.operator], list[ChainStep]]]:
+    """Every foldable same-accumulator chain of ``st`` with its operator: a clean linear chain of two steps or more."""
+    steps_by_read: dict[nodes.AccessNode, ChainStep] = {}
+    steps_by_write: dict[nodes.AccessNode, ChainStep] = {}
+    all_steps: list[ChainStep] = []
+    for tasklet in [n for n in st.nodes() if isinstance(n, nodes.Tasklet)]:
+        step = accumulation_step(sdfg, st, tasklet)
+        if step is None:
+            continue
+        all_steps.append(step)
+        steps_by_read.setdefault(step.acc_read_node, step)
+        steps_by_write.setdefault(step.write_final, step)
+
+    # Group steps that share the same accumulator/slot/op and form a linear chain.
+    chains: list[tuple[type[ast.operator], list[ChainStep]]] = []
+    used: dict[ChainStep, None] = {}
+    bound = len(all_steps) + 1
+    for step in all_steps:
+        if step in used:
+            continue
+        chain = chain_through(chain_head(step, steps_by_write, bound), steps_by_read, used, bound)
+        # A clean linear chain: nothing else touches acc[slot] out of chain order.
+        if len(chain) >= 2 and chain_is_clean(st, chain):
+            chains.append((step.op_type, chain))
+    return chains
+
+
+def accumulation_step(sdfg: SDFG, st: SDFGState, tasklet: nodes.Tasklet) -> ChainStep | None:
+    """The ``acc[slot] = acc[slot] OP inc`` record of ``tasklet``, or ``None`` if it is not that shape."""
+    op_type = binop_op(tasklet)
+    if op_type is None:
+        return None
+    in_edges = value_edges(st.in_edges(tasklet))
+    out_edges = value_edges(st.out_edges(tasklet))
+    if len(in_edges) != 2 or len(out_edges) != 1:
+        return None
+    chased = chase_write_to_accum(st, sdfg, out_edges[0])
+    if chased is None:
+        return None
+    write_final, intermediates, copies = chased
+    acc_name = write_final.data
+    # The edge into write_final carries the written slot.
+    wfin = st.in_edges(write_final)
+    if len(wfin) != 1:
+        return None
+    write_subset = str(wfin[0].data.subset)
+    acc_edges = [
+        e
+        for e in in_edges
+        if isinstance(e.src, nodes.AccessNode) and e.src.data == acc_name and str(e.data.subset) == write_subset
+    ]
+    if len(acc_edges) != 1:
+        return None
+    acc_edge = acc_edges[0]
+    inc_edges = [e for e in in_edges if e is not acc_edge]
+    if len(inc_edges) != 1:
+        return None
+    inc_edge = inc_edges[0]
+    # An increment reading the accumulator is a recurrence.
+    if isinstance(inc_edge.src, nodes.AccessNode) and inc_edge.src.data == acc_name:
+        return None
+    # ``acc OP inc`` on the connectors themselves: the fold rewires the raw input, so ``acc + 3.0 * v`` would lose
+    # its ``3.0 *``.
+    update = AugAssignToWCR.name_increment(tasklet, out_edges[0].src_conn, acc_edge.dst_conn)
+    if update is None or update[0] != FOLDABLE_OPS[op_type] or update[1].id != inc_edge.dst_conn:
+        return None
+    if sdfg.arrays.get(acc_name) is None:
+        return None
+    return ChainStep(
+        tasklet, acc_edge.src, acc_edge, inc_edge, write_final, intermediates, copies, acc_name, write_subset, op_type
+    )
+
+
+def chain_through(
+    head: ChainStep, steps_by_read: dict[nodes.AccessNode, ChainStep], used: dict[ChainStep, None], bound: int
+) -> list[ChainStep]:
+    """The steps from ``head`` on, each reading what the previous wrote, on one accumulator slot and op."""
+    chain: list[ChainStep] = []
+    cur: ChainStep | None = head
+    while cur is not None and len(chain) < bound:
+        if not same_reduction(cur, head) or cur in used:
+            break
+        chain.append(cur)
+        used[cur] = None
+        cur = steps_by_read.get(cur.write_final)
+    return chain
+
+
+def chain_is_clean(st: SDFGState, chain: list[ChainStep]) -> bool:
+    """Whether the fold may delete the chain: no ordering edge on a deleted node, single-edged intermediates."""
+    # remove_node would take a deleted chain node's ordering memlets with it.
+    for step in chain[1:]:
+        for node in (step.binop, *step.write_copies, *step.write_intermediates):
+            if any(e.data is not None and e.data.is_empty() for e in (*st.in_edges(node), *st.out_edges(node))):
+                return False
+    # Every intermediate accumulator node (written by step k, read by step k+1) must
+    # have exactly one out edge (into step k+1's binop) and one in edge.
+    for k in range(len(chain) - 1):
+        mid = chain[k].write_final
+        if mid is not chain[k + 1].acc_read_node:
+            return False
+        if len(st.out_edges(mid)) != 1 or len(st.in_edges(mid)) != 1:
+            return False
+    return True
+
+
+def apply_fusion(sdfg: SDFG, st: SDFGState, op_type: type[ast.operator], chain: list[ChainStep]) -> None:
+    """Fold ``chain`` into its first step: one combined increment, one write to the terminal node, the rest deleted."""
+    op_str = FOLDABLE_OPS[op_type]
+    first = chain[0]
+    last = chain[-1]
+    acc_name = first.acc_name
+
+    # 1. Build a combined-increment operator tree over the per-step increment sources.
+    dtype = sdfg.arrays[acc_name].dtype
+    inc_edges = [s.inc_edge for s in chain]
+
+    def fresh_scalar(name_hint: str) -> str:
+        """A new transient scalar of the accumulator dtype, named after ``name_hint``."""
+        return sdfg.add_scalar(name_hint, dtype, transient=True, find_new_name=True)[0]
+
+    # Detach the increment edges from their binops; we re-source them into the fold tree.
+    for e in inc_edges:
+        st.remove_edge(e)
+
+    # Fold: acc_inc = inc_0 OP inc_1 OP ... via (len-1) binop tasklets.
+    cur_scalar_node: nodes.AccessNode | None = None  # AccessNode holding the running fold
+    for idx in range(1, len(inc_edges)):
+        left_edge = inc_edges[idx - 1] if cur_scalar_node is None else None
+        right_edge = inc_edges[idx]
+        # Ordered dicts, not set literals: ``add_tasklet`` turns a set into the connector dict, so the set's hash
+        # order becomes the in_connectors order and codegen emits the connector declarations in that order --
+        # byte-different C for the same input on every run.
+        fold_t = st.add_tasklet(
+            f"_fuse_red_{idx}",
+            dict.fromkeys(["__in1", "__in2"]),
+            dict.fromkeys(["__out"]),
+            # In the accumulator type: narrower increments widen before they combine, as each step did.
+            f"__out = (dace.{dtype.to_string()}(__in1) {op_str} dace.{dtype.to_string()}(__in2))",
+        )
+        if cur_scalar_node is None:
+            st.add_edge(
+                required(left_edge).src,
+                required(left_edge).src_conn,
+                fold_t,
+                "__in1",
+                copy.deepcopy(required(left_edge).data),
+            )
+        else:
+            run = cur_scalar_node.data
+            st.add_edge(cur_scalar_node, None, fold_t, "__in1", Memlet.from_array(run, sdfg.arrays[run]))
+        st.add_edge(right_edge.src, right_edge.src_conn, fold_t, "__in2", copy.deepcopy(right_edge.data))
+        fold_name = fresh_scalar("_fused_inc")
+        fold_node = st.add_access(fold_name)
+        st.add_edge(fold_t, "__out", fold_node, None, Memlet.from_array(fold_name, sdfg.arrays[fold_name]))
+        cur_scalar_node = fold_node
+
+    # 2. Re-plug the first step's binop increment operand to the folded increment.
+    inc_conn = first.inc_edge.dst_conn
+    st.add_edge(
+        cur_scalar_node,
+        None,
+        first.binop,
+        inc_conn,
+        Memlet.from_array(required(cur_scalar_node).data, sdfg.arrays[required(cur_scalar_node).data]),
+    )
+
+    # 3. Redirect the first step's write path to the terminal accumulator node.
+    first_write = first.write_final
+    term = last.write_final
+    if first_write is not term:
+        in_e = st.in_edges(first_write)[0]  # copy_tasklet -> first_write
+        new_data = copy.deepcopy(in_e.data)
+        new_data.data = term.data
+        st.add_edge(in_e.src, in_e.src_conn, term, in_e.dst_conn, new_data)
+        st.remove_edge(in_e)
+
+    # 4. Delete every downstream chain node (steps 1..k-1): their binop, staging copy tasklets + transients, and the
+    # intermediate accumulator nodes each step wrote (which the next step read).
+    to_remove: dict[nodes.Node, None] = {}
+    for s in chain[1:]:
+        to_remove[s.binop] = None
+        to_remove.update(dict.fromkeys(s.write_copies))
+        to_remove.update(dict.fromkeys(s.write_intermediates))
+    # Intermediate accumulator nodes: every step's write target except the terminal.
+    for s in chain[:-1]:
+        to_remove[s.write_final] = None
+    to_remove.pop(term, None)
+    to_remove.pop(chain[0].acc_read_node, None)
+    for n in list(to_remove):
+        if n in st.nodes():
+            st.remove_node(n)
+    # Any transient AccessNode left dangling by the increment detach.
+    for n in list(st.nodes()):
+        if isinstance(n, nodes.AccessNode) and st.degree(n) == 0:
+            desc = sdfg.arrays.get(n.data)
+            if desc is not None and desc.transient:
+                st.remove_node(n)
+
+
 class LiftReductions(ppl.Pass):
     """Lift every loop-carried reduction the analysis finds, one row at a time.
 
@@ -890,8 +1272,8 @@ class LiftReductions(ppl.Pass):
     member rewrite runs whole-SDFG. Whole-SDFG dispatch re-matches on the current graph, so planning on the
     pre-normalization IR stays safe and no loop handle goes stale across rewrites. When the raw plan is empty
     the pass folds scalar copies once and plans again: the array row reads through them. A pass that plans
-    nothing leaves the SDFG unchanged. No call site yet: the S-tickets wire each row in and replace each
-    delegation with the row's native rewrite.
+    nothing leaves the SDFG unchanged. Runs last in recognize, after the members: it fuses the chained
+    accumulations they refuse, lifts what they leave, and folds the seeds and combines its lifts create.
     """
 
     CATEGORY: str = "Canonicalization"
@@ -923,7 +1305,7 @@ class LiftReductions(ppl.Pass):
         if masked and not any(guard_is_opaque(value.guard) for value in masked):
             lifted += MaskGuardedAccumulation().apply_pass(sdfg, pipeline_results) or 0
         if Row.REDUCE in rows:
-            lifted += FuseChainedScalarReductions().apply_pass(sdfg, pipeline_results) or 0
+            lifted += fuse_chained_increments(sdfg)
             lifted += self.lift_plain(sdfg, pipeline_results)
         if Row.ARG_REDUCE in rows:
             lifted += ArgMaxLift().apply_pass(sdfg, pipeline_results) or 0

@@ -19,6 +19,7 @@ from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy 
 from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import IdiomCandidates
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_loop_carried_reduction import (
     LiftLoopCarriedReduction,
@@ -51,6 +52,7 @@ def recurrence_recognizers(interchange_carry_with_map: bool, target: str, only: 
         ArgMaxLift(only=only),
         LoopToConditionalReduce(only=only),
         LiftLoopCarriedReduction(only=only),
+        LiftReductions(),
     ]
 
 
@@ -72,7 +74,9 @@ def recognizers(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, t
     if target == "gpu":
         # One guard per nest, then its gathered products become one batched call the compaction below feeds
         units += [MergeGuards(), LoopToEinsum(gathered=True)]
-    units += [LoopToStreamCompaction(), recurrences[5]]
+    # The family runs last (S4 takes the chained-accumulation site): the members lift, it fuses the chains they
+    # refuse, lifts what they leave, and folds the seeds and combines its lifts create
+    units += [LoopToStreamCompaction(), recurrences[5], recurrences[6]]
     return units
 
 
