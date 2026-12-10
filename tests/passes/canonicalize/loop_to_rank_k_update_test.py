@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``LoopToRankKUpdate`` lifts the hand-written polybench ``syrk`` / ``syr2k`` nests to ``Syrk`` / ``Syr2k``
+"""``LiftContractions``' rank-k row lifts the hand-written polybench ``syrk`` / ``syr2k`` nests to ``Syrk`` / ``Syr2k``
 BLAS nodes and is a strict no-op on every other shape.
 
 The kernels under test are the REAL corpus kernels (``tests.corpus.polybench``), so the test cannot drift from the
@@ -24,7 +24,7 @@ from dace.libraries.blas.nodes.syr2k import Syr2k
 from dace.libraries.blas.nodes.syrk import Syrk
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize import loop_iteration_value as liv
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_rank_k_update import LoopToRankKUpdate
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.idiom_recognition.recognize import IdiomRecognition
 from dace.transformation.passes.canonicalize.pipeline import build_stages, canonicalize
 from tests.corpus.polybench import polybench
@@ -76,7 +76,7 @@ def test_syrk_nest_lifted_to_syrk_node():
     kernel, arrays, psize = corpus_kernel("syrk")
     sdfg = polybench.fresh_sdfg(kernel)
     loops_before = loop_count(sdfg)
-    assert LoopToRankKUpdate().apply_pass(sdfg, {}) == 1
+    assert LiftContractions().apply_pass(sdfg, {}) == 1
 
     found = lifted(sdfg, Syrk)
     assert len(found) == 1 and lifted(sdfg, Syr2k) == []
@@ -96,7 +96,7 @@ def test_syr2k_nest_lifted_to_syr2k_node():
     kernel, arrays, psize = corpus_kernel("syr2k")
     sdfg = polybench.fresh_sdfg(kernel)
     loops_before = loop_count(sdfg)
-    assert LoopToRankKUpdate().apply_pass(sdfg, {}) == 1
+    assert LiftContractions().apply_pass(sdfg, {}) == 1
 
     found = lifted(sdfg, Syr2k)
     assert len(found) == 1 and lifted(sdfg, Syrk) == []
@@ -155,7 +155,7 @@ def test_syr2k_nest_is_not_lifted_to_syrk():
     """syr2k's two cross-paired operands both reach the ``Syr2k`` node; no ``Syrk`` reads just one of them."""
     kernel = corpus_kernel("syr2k")[0]
     sdfg = polybench.fresh_sdfg(kernel)
-    LoopToRankKUpdate().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     assert lifted(sdfg, Syrk) == []
     ((state, node),) = lifted(sdfg, Syr2k)
     assert inputs_of(state, node) == {"_A": "A", "_B": "B", "_Cin": "C"}
@@ -165,7 +165,7 @@ def test_syrk_nest_is_not_lifted_to_syr2k():
     """syrk's single self-paired operand reaches ``Syrk`` once; no ``Syr2k`` invents a second operand."""
     kernel = corpus_kernel("syrk")[0]
     sdfg = polybench.fresh_sdfg(kernel)
-    LoopToRankKUpdate().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     assert lifted(sdfg, Syr2k) == []
     ((state, node),) = lifted(sdfg, Syrk)
     assert inputs_of(state, node) == {"_A": "A", "_Cin": "C"}
@@ -188,7 +188,7 @@ def syrk_then_syr2k(
 def test_rank_k_and_rank_2k_nests_lifted_in_one_run():
     """One run lifts a rank-k nest to ``Syrk`` on C and a rank-2k nest to ``Syr2k`` on D, matching numpy."""
     sdfg = syrk_then_syr2k.to_sdfg(simplify=True)
-    assert LoopToRankKUpdate().apply_pass(sdfg, {}) == 2
+    assert LiftContractions().apply_pass(sdfg, {}) == 2
 
     ((syrk_state, syrk_node),) = lifted(sdfg, Syrk)
     ((syr2k_state, syr2k_node),) = lifted(sdfg, Syr2k)
@@ -224,7 +224,7 @@ def test_full_row_nest_not_matched():
     """A full-row slice is a gemm-shaped contraction without the triangular fingerprint: the SDFG stays as it was."""
     sdfg = full_row_nest.to_sdfg(simplify=True)
     hash_before, loops_before = sdfg.hash_sdfg(), loop_count(sdfg)
-    assert not LoopToRankKUpdate().apply_pass(sdfg, {})
+    assert not LiftContractions().apply_pass(sdfg, {})
     assert lifted(sdfg, Syrk) == [] and lifted(sdfg, Syr2k) == []
     assert loop_count(sdfg) == loops_before and sdfg.hash_sdfg() == hash_before
 
@@ -242,7 +242,7 @@ def test_asymmetric_pairing_not_matched():
     """A one-sided two-operand product is neither a rank-k nor a rank-2k update: the SDFG stays as it was."""
     sdfg = asymmetric_nest.to_sdfg(simplify=True)
     hash_before, loops_before = sdfg.hash_sdfg(), loop_count(sdfg)
-    assert not LoopToRankKUpdate().apply_pass(sdfg, {})
+    assert not LiftContractions().apply_pass(sdfg, {})
     assert lifted(sdfg, Syrk) == [] and lifted(sdfg, Syr2k) == []
     assert loop_count(sdfg) == loops_before and sdfg.hash_sdfg() == hash_before
 
@@ -291,13 +291,13 @@ def syr2k_loops(C: datatype[N, N], A: datatype[N, M], B: datatype[N, M], alpha: 
 
 def normalized(sdfg):
     """``sdfg`` as the phased recipe hands it to ``lift_semantics``: every phase before it, no lift run."""
-    # The recognizers run inside IdiomRecognition: expand it so the walk stops at LoopToRankKUpdate itself
+    # The recognizers run inside IdiomRecognition: expand it so the walk stops at LiftContractions itself
     units = [
         member
         for label, unit in build_stages(target="cpu")
         for member in (unit.units if isinstance(unit, IdiomRecognition) else [unit])
     ]
-    first = next(i for i, unit in enumerate(units) if isinstance(unit, LoopToRankKUpdate))
+    first = next(i for i, unit in enumerate(units) if isinstance(unit, LiftContractions))
     for unit in units[:first]:
         unit.apply_pass(sdfg, {})
     return sdfg
@@ -336,7 +336,7 @@ def test_loop_spelling_lifted_on_the_normalized_nest(loops, cls):
     """On the normalized nest the scalar-loop spelling lifts to the BLAS node, which matches numpy."""
     sdfg = normalized(loops.to_sdfg(simplify=False))
     sdfg.name = f"{sdfg.name}_normalized_lift"
-    assert LoopToRankKUpdate().apply_pass(sdfg, {}) == 1
+    assert LiftContractions().apply_pass(sdfg, {}) == 1
     ((_, node),) = lifted(sdfg, cls)
     assert not node.uplo and not node.transA
     assert runtime_coefficient(node.alpha) and runtime_coefficient(node.beta)

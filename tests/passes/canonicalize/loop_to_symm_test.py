@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``LoopToSymm`` lifts the hand-written polybench ``symm`` nest to a ``Symm`` BLAS node and is a strict no-op on
-every other kernel.
+"""``LiftContractions``' symmetric-operand row lifts the hand-written polybench ``symm`` nest to a ``Symm`` BLAS node
+and is a strict no-op on every other kernel.
 
 The matcher reads the NORMALIZED nest the phased recipe hands ``lift_semantics``: it evaluates what one outer
 iteration stores into ``C`` (the rows above ``i`` and row ``i``) and compares that against ``symm``. The npbench
@@ -25,7 +25,8 @@ from dace.libraries.blas.nodes.symm import Symm
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symm import LoopToSymm
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
+from dace.transformation.passes.canonicalize.idiom_recognition.recognize import IdiomRecognition
 from dace.transformation.passes.canonicalize.pipeline import build_stages, canonicalize
 from dace.transformation.passes.vectorization.config import VectorizeConfig
 from dace.transformation.passes.vectorization.enums import BranchMode, RemainderStrategy
@@ -159,9 +160,14 @@ def canonicalized(program):
 def _normalized(program):
     """``program`` as the phased recipe hands it to ``lift_semantics``: every phase before it, no lift run."""
     sdfg = program.to_sdfg(simplify=False)
-    stages = build_stages(target="cpu")
-    first = next(i for i, (_, unit) in enumerate(stages) if isinstance(unit, LoopToSymm))
-    for _, unit in stages[:first]:
+    # The recognizers run inside IdiomRecognition: expand it so the walk stops at LiftContractions itself
+    units = [
+        member
+        for label, unit in build_stages(target="cpu")
+        for member in (unit.units if isinstance(unit, IdiomRecognition) else [unit])
+    ]
+    first = next(i for i, unit in enumerate(units) if isinstance(unit, LiftContractions))
+    for unit in units[:first]:
         unit.apply_pass(sdfg, {})
     return sdfg
 
@@ -178,7 +184,7 @@ def test_symm_loop_nest_lifted_to_symm_node():
     at run time) that matches a dense reference."""
     sdfg = _normalized(symm_loops)
     sdfg.name = f"{sdfg.name}_normalized_lift"
-    assert LoopToSymm().apply_pass(sdfg, {}) == 1
+    assert LiftContractions().apply_pass(sdfg, {}) == 1
 
     symms = _symm_nodes(sdfg)
     assert len(symms) == 1
@@ -199,7 +205,7 @@ def test_symm_loop_nest_lifted_to_symm_node():
 def test_gemm_nest_not_matched():
     """A plain contraction (no triangular self-scatter) must not be lifted to Symm."""
     sdfg = _normalized(gemm_loops)
-    assert not LoopToSymm().apply_pass(sdfg, {})
+    assert not LiftContractions().apply_pass(sdfg, {})
     assert _symm_nodes(sdfg) == []
 
 

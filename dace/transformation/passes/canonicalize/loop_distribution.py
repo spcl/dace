@@ -439,7 +439,7 @@ def split_after_expansion(loop: LoopRegion) -> list[list[ControlFlowBlock]] | No
     shared = {name for name, count in seen.items() if count > 1}
     # Only an accumulator one block updates and another reads couples the blocks for good (the CSR row sum ``s``);
     # without one, expanding a shared value (a loop-invariant ``alpha[0]`` copy) only splits off a statement and
-    # hides the nest from the library lifts (``LoopToSymm``).
+    # hides the nest from the library lifts (``LiftContractions``).
     transients = {name for name in shared & accumulated if name in sdfg.arrays and sdfg.arrays[name].transient}
     if not transients or BufferExpansion._loop_mappable(sdfg, loop):
         return None
