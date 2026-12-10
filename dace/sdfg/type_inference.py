@@ -45,6 +45,9 @@ KNOWN_FUNCTIONS: dict[str, Callable[[list[dtypes.typeclass]], dtypes.typeclass]]
     "PyMod": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "CMod": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     "PyFloor": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
+    # The Python printer's lowercase spellings of the modulo pair (a ``CMod`` prints as ``c_mod(...)``)
+    "py_mod": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
+    "c_mod": lambda arg_types: dtypes.result_type_of(arg_types[0], *arg_types),
     # ``dace::math::ipow(T a, unsigned b)`` returns T
     "ipow": lambda arg_types: arg_types[0],
 }
@@ -139,7 +142,7 @@ def infer_expr_type(code, symbols=None):
         if has_typed_constant:
             parsed_ast = ast.parse(symstr(code))
         else:
-            parsed_ast = ast.parse(sympy.printing.pycode(code, allow_unknown_functions=True))
+            parsed_ast = ast.parse(symstr(code, cpp_mode=False))
     elif isinstance(code, SymExpr):
         has_typed_constant = any(
             isinstance(node, symbolic.TypedConstant) for node in sympy.preorder_traversal(code.expr)
@@ -147,7 +150,7 @@ def infer_expr_type(code, symbols=None):
         if has_typed_constant:
             parsed_ast = ast.parse(symstr(code.expr))
         else:
-            parsed_ast = ast.parse(sympy.printing.pycode(code.expr, allow_unknown_functions=True))
+            parsed_ast = ast.parse(symstr(code.expr, cpp_mode=False))
     else:
         raise TypeError(f"Cannot convert type {type(code)} to a Python AST.")
 
