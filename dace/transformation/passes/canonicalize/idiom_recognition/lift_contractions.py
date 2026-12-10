@@ -12,6 +12,7 @@ The rewrite is one function over the row; a new kernel adds a row, never a pass.
 | RANK_K_UPDATE | ``rank_k_update``: ``C += A A^T`` (syrk) or ``C += A B^T + B A^T`` (syr2k) into a triangle | ``LoopToRankKUpdate`` | ``Syrk`` / ``Syr2k`` |
 | SYMMETRIC_OPERAND | ``symmetric_operand``: exactly one square operand (the symmetric one) | ``LoopToSymm`` | ``Symm`` |
 | FUSED_GEMV | elementwise producer feeding one operand: a matrix-vector product over a private elementwise matrix | ``FuseElementwiseIntoGemv`` | an init map and a WCR accumulation map, for fusion with the producer |
+| NESTED_LIBNODE | ``library_contraction``: nest around one contraction library node, index maps composed | ``NestToContraction`` | ``Einsum`` |
 """
 
 import dataclasses
@@ -23,6 +24,7 @@ from sympy.core.function import AppliedUndef
 
 import dace
 from dace import data, subsets, symbolic
+from dace.libraries.blas.nodes.einsum import Einsum
 from dace.libraries.blas.nodes.matmul import MatMul
 from dace.libraries.blas.nodes.symm import Symm
 from dace.libraries.blas.nodes.syr2k import Syr2k
@@ -36,8 +38,14 @@ from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
-from dace.transformation.passes.canonicalize.idiom_recognition.contraction import match_copy_chain
+from dace.transformation.passes.canonicalize.annotate_loop_kinds import CONTRACTION_TYPES
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops, index_loops
+from dace.transformation.passes.canonicalize.idiom_recognition.contraction import (
+    Contraction,
+    library_contraction,
+    match_copy_chain,
+    widened,
+)
 from dace.transformation.passes.canonicalize.loop_iteration_value import (
     AxisKind,
     Domain,
@@ -579,6 +587,31 @@ def replace_symm(parent: ControlFlowRegion, loop: LoopRegion, match: SymmMatch) 
     splice_blas_update(parent, loop, node, {"_A": match.a, "_B": match.b}, match.c, match.alpha, match.beta)
 
 
+def add_einsum(
+    sdfg: dace.SDFG, state: SDFGState, label: str, contraction: Contraction, reuse: bool
+) -> nodes.LibraryNode:
+    """Wire ``contraction`` as one ``Einsum`` node: fresh accesses for a loop lift, in-nest roots for a map lift."""
+    axes = contraction.axes
+    node = Einsum(label)
+    node.einsum_str = contraction.einsum_str
+    node.alpha = contraction.alpha
+    node.beta = contraction.beta
+    state.add_node(node)
+    reads: dict[str, nodes.AccessNode] = {}
+    for i, operand in enumerate(contraction.operands):
+        conn = f"_ein{i:02d}"
+        node.add_in_connector(conn)
+        if not reuse and operand.array not in reads:
+            reads[operand.array] = state.add_read(operand.array)
+        src = operand.root if reuse else reads[operand.array]
+        state.add_edge(src, None, node, conn, Memlet(data=operand.array, subset=widened(sdfg, operand, axes)))
+    output = contraction.output
+    node.add_out_connector("_out")
+    dst = output.root if reuse else state.add_write(output.array)
+    state.add_edge(node, "_out", dst, None, Memlet(data=output.array, subset=widened(sdfg, output, axes)))
+    return node
+
+
 @explicit_cf_compatible
 class LiftContractions(ppl.Pass):
     """Lift a contraction nest to its library node.
@@ -591,6 +624,8 @@ class LiftContractions(ppl.Pass):
     ``Symm`` node.
     FUSED_GEMV row (moved from ``FuseElementwiseIntoGemv``): a matrix-vector product over an elementwise map's
     private matrix becomes an init map and a WCR accumulation map, so fusion removes the matrix.
+    NESTED_LIBNODE row (moved from ``NestToContraction``): a perfect loop or map nest around one contraction library
+    node becomes one ``Einsum`` with the index maps composed.
     """
 
     CATEGORY: str = "Canonicalization"
@@ -609,6 +644,18 @@ class LiftContractions(ppl.Pass):
             # A lift of an enclosing nest removed this loop with it
             if entry.loop in entry.parent.nodes() and self.try_lift(entry.parent, entry.loop, entry.owner):
                 count += 1
+        # NESTED_LIBNODE row: a nest around one contraction library node becomes one ``Einsum``. Fresh index
+        # after the permutation lifts above removed loops with them. This precedes the FUSED_GEMV row, matching
+        # NestToContraction's earlier pipeline site.
+        indexed = index_loops(sdfg)
+        for sd in sdfg.all_sdfgs_recursive():
+            if not any(isinstance(n, CONTRACTION_TYPES) for state in sd.states() for n in state.nodes()):
+                continue
+            lifted = self.lift_libnode_loops(sd, [entry.loop for entry in indexed if entry.owner is sd])
+            lifted += self.lift_libnode_maps(sd)
+            if lifted:
+                count += lifted
+                indexed = index_loops(sdfg)
         count += self.lower_fused_gemvs(sdfg)
         return count or None
 
@@ -830,6 +877,55 @@ class LiftContractions(ppl.Pass):
         state.add_nedge(zeroed, entry, Memlet())
         return 1
 
+    def lift_libnode_loops(self, sdfg: dace.SDFG, candidates: list[LoopRegion]) -> int:
+        """Lift loop nests around one contraction library node to one ``Einsum`` each."""
+        gone: dict[LoopRegion, None] = {}
+        count = 0
+        for loop in candidates:
+            if loop in gone:
+                continue
+            contraction = library_contraction(sdfg, loop)
+            if contraction is None:
+                continue
+            for region in loop.all_control_flow_regions():
+                gone[region] = None
+            new_state = replace_loop_with_state(loop.parent_graph, loop, loop.label + "_contraction")
+            add_einsum(sdfg, new_state, loop.label + "_contraction", contraction, reuse=False)
+            if contraction.dead_zeros is not None:
+                contraction.dead_zeros.remove()
+            count += 1
+        return count
+
+    def lift_libnode_maps(self, sdfg: dace.SDFG) -> int:
+        """Lift map nests around one contraction library node to one ``Einsum`` each."""
+        count = 0
+        for state in list(sdfg.states()):
+            if not any(isinstance(n, CONTRACTION_TYPES) for n in state.nodes()):
+                continue
+            for entry in [n for n in state.scope_children()[None] if isinstance(n, nodes.MapEntry)]:
+                contraction = library_contraction(sdfg, entry, state)
+                if contraction is None:
+                    continue
+                roots = [op.root for op in contraction.operands] + [contraction.output.root]
+                sources = dict.fromkeys(e.src for e in state.in_edges(entry))
+                outside = [*sources, *(e.dst for e in state.out_edges(state.exit_node(entry)))]
+                state.remove_nodes_from(state.scope_subgraph(entry, include_entry=True, include_exit=True).nodes())
+                einsum = add_einsum(sdfg, state, entry.map.label + "_contraction", contraction, reuse=True)
+                state.remove_nodes_from(
+                    [
+                        n
+                        for n in dict.fromkeys(outside)
+                        if n not in roots and n in state.nodes() and state.degree(n) == 0
+                    ]
+                )
+                # A source the einsum does not read (the prior value of an accumulated ``X``) still orders the
+                # nest after its producer: beta=1 reads ``X`` in place through the output edge.
+                for n in sources:
+                    if n not in roots and n in state.nodes():
+                        state.add_nedge(n, einsum, Memlet())
+                count += 1
+        return count
+
     def replace_nest(
         self,
         cfg: ControlFlowRegion,
@@ -877,4 +973,4 @@ class LiftContractions(ppl.Pass):
         cfg.remove_node(outer)
 
 
-__all__ = ["LiftContractions"]
+__all__ = ["LiftContractions", "add_einsum"]

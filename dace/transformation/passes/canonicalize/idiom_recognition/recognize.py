@@ -34,7 +34,6 @@ from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_co
 from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import (
     MaskGuardedAccumulation,
 )
-from dace.transformation.passes.canonicalize.idiom_recognition.nest_to_contraction import NestToContraction
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
 from dace.transformation.passes.canonicalize.symmetrize import LiftSymmetrize
 from dace.transformation.passes.loop_to_reduce import LoopToReduce
@@ -63,7 +62,7 @@ def recognizers(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, t
     if lift_copy:
         units += [AssignmentAndCopyKernelToMemsetAndMemcpy()]
     if lift:
-        units += [MaskGuardedAccumulation(), LiftContractions(), LoopToEinsum(), NestToContraction()]
+        units += [MaskGuardedAccumulation(), LiftContractions(), LoopToEinsum()]
     # A last-only store the recurrence matchers would read as a carried value is dead before they run
     recurrences = recurrence_recognizers(interchange_carry_with_map, target, None)
     # LiftPreprocess prepares the scans below; the reductions LoopToReduce lifts do not need it

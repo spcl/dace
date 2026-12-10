@@ -2,8 +2,8 @@
 """The shared contraction analysis: ``contraction_of`` finds what each member lift finds.
 
 Scalar (tasklet) bodies use LoopToEinsum's matcher on ``to_sdfg(simplify=True)`` (that member's test prefix);
-nests around a contraction library node use NestToContraction's matcher on the ``ingest`` + ``normalize_statements``
-prefix of ``canonicalize`` (what that member's matcher reads: normalized, but not yet lifted).
+nests around a contraction library node use the library matcher on the ``ingest`` + ``normalize_statements``
+prefix of ``canonicalize`` (what that matcher reads: normalized, but not yet lifted).
 """
 
 import numpy as np
@@ -14,7 +14,6 @@ from dace.frontend.python.parser import DaceProgram
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SDFGState
 from dace.transformation.passes.canonicalize.idiom_recognition import contraction as analysis
-from dace.transformation.passes.canonicalize.idiom_recognition import nest_to_contraction as member
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -145,7 +144,7 @@ def simplified(program: DaceProgram) -> SDFG:
 
 
 def normalized(program: DaceProgram) -> SDFG:
-    """The SDFG NestToContraction's matcher reads: normalized, but nothing lifted yet."""
+    """The SDFG the library matcher reads: normalized, but nothing lifted yet."""
     return canonicalize(program.to_sdfg(simplify=False), stages=["ingest", "normalize_statements"])
 
 
@@ -167,15 +166,6 @@ def top_maps(sdfg: SDFG) -> list[tuple[SDFGState, nodes.MapEntry]]:
         for node in state.scope_children()[None]
         if isinstance(node, nodes.MapEntry)
     ]
-
-
-def test_moved_names_are_the_member_names() -> None:
-    """``nest_to_contraction`` re-exports the analysis module's dataclasses, not copies."""
-    assert member.Axis is analysis.Axis
-    assert member.Point is analysis.Point
-    assert member.Operand is analysis.Operand
-    assert member.Contraction is analysis.Contraction
-    assert member.BodyMatcher is analysis.BodyMatcher
 
 
 def test_scalar_loop_matmul_is_a_contraction() -> None:
@@ -295,7 +285,6 @@ def test_sum_of_products_is_no_contraction_yet() -> None:
 
 
 if __name__ == "__main__":
-    test_moved_names_are_the_member_names()
     test_scalar_loop_matmul_is_a_contraction()
     test_scalar_loop_alpha_folds_into_alpha()
     test_scalar_map_form_is_a_contraction()
