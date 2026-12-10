@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`LoopToTranspose` -- lifting a pure tensor-permutation loop
+"""Tests for :class:`LiftContractions`' permutation row -- lifting a pure tensor-permutation loop
 nest to a ``Transpose`` (2-D) / ``TensorTranspose`` (N-D) library node.
 
 A match requires a perfectly nested loop whose innermost body is a PURE copy
@@ -21,16 +21,16 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symmetrize import LoopToSymmetrize
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import LoopToTranspose
 
 N = dace.symbol("N")
 M = dace.symbol("M")
 
 
 def _apply(sdfg) -> int:
-    res = Pipeline([LoopToTranspose()]).apply_pass(sdfg, {})
-    return (res or {}).get("LoopToTranspose", 0) or 0
+    res = Pipeline([LiftContractions()]).apply_pass(sdfg, {})
+    return (res or {}).get("LiftContractions", 0) or 0
 
 
 def _views(sdfg):
@@ -303,7 +303,7 @@ def transpose_scratch_read_after(A: dace.float64[N, M], B: dace.float64[M, N], o
 
 def test_a_scratch_read_after_the_nest_keeps_the_nest():
     sdfg = transpose_scratch_read_after.to_sdfg(simplify=True)
-    Pipeline([LoopToTranspose()]).apply_pass(sdfg, {})
+    Pipeline([LiftContractions()]).apply_pass(sdfg, {})
     assert not any(isinstance(n, Transpose) for st in sdfg.states() for n in st.nodes())
     A, B, out = np.arange(12.0).reshape(4, 3).copy(), np.zeros((3, 4)), np.zeros(1)
     sdfg(A=A, B=B, out=out, N=4, M=3)
@@ -328,7 +328,7 @@ def test_a_wcr_copy_accumulates_and_stays_a_nest():
     """``B[i, j] += A[j, i]`` as a WCR edge off a copy tasklet is no copy for either lift of the chain."""
     rng = np.random.default_rng(7)
     A, B = rng.random((5, 5)), rng.random((5, 5))
-    for program, lift in ((transpose_accumulated, LoopToTranspose), (symmetrize_accumulated, LoopToSymmetrize)):
+    for program, lift in ((transpose_accumulated, LiftContractions), (symmetrize_accumulated, LoopToSymmetrize)):
         sdfg = program.to_sdfg(simplify=True)
         sdfg.name = f"{program.name}_wcr"
         assert sdfg.apply_transformations_repeated(AugAssignToWCR, permissive=True, validate=False) == 1
@@ -338,7 +338,7 @@ def test_a_wcr_copy_accumulates_and_stays_a_nest():
     sdfg = transpose_accumulated.to_sdfg(simplify=True)
     sdfg.name = "transpose_accumulated_wcr_run"
     sdfg.apply_transformations_repeated(AugAssignToWCR, permissive=True, validate=False)
-    LoopToTranspose().apply_pass(sdfg, {})
+    LiftContractions().apply_pass(sdfg, {})
     sdfg(A=A.copy(), B=got, N=5)
     assert np.allclose(got, B + A.T)
 

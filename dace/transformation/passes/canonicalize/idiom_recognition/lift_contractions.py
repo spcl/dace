@@ -1,5 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Lift a pure tensor-permutation loop nest to a transpose library node."""
+"""Lift contraction nests to library nodes, one family row at a time.
+
+A loop or map nest computing ``C[out] (+)= prod(A_k[idx_k])`` over summed indices becomes one library node;
+each row below is one property of that contraction (a predicate in
+:mod:`dace.transformation.passes.canonicalize.idiom_recognition.contraction`) with the member pass it replaces.
+The rewrite is one function over the row; a new kernel adds a row, never a pass.
+
+| Row | Property | Replaces | Emits |
+|---|---|---|---|
+| PERMUTATION | ``is_permutation``: one operand, a permuted index, no sum | ``LoopToTranspose`` | ``Transpose`` / ``TensorTranspose`` |
+"""
 
 from collections.abc import Sequence
 from typing import Any
@@ -11,20 +21,17 @@ from dace import subsets, symbolic
 from dace.libraries.linalg.nodes.transpose import Transpose
 from dace.libraries.linalg.nodes.ttranspose import TensorTranspose
 from dace.memlet import Memlet
-from dace.sdfg import nodes
-from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.narrowing import as_basic, as_expr
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.dataflow.wcr_conversion import sole_access
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
+from dace.transformation.passes.canonicalize.idiom_recognition.contraction import match_copy_chain
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest
-from dace.transformation.passes.canonicalize.split_statements import value_edges
 from dace.transformation.transformation import explicit_cf_compatible
 
 
-def _const_pos_int(value: symbolic.SymbolicType) -> int | None:
+def const_pos_int(value: symbolic.SymbolicType) -> int | None:
     """``value`` as a positive Python ``int`` if constant, else ``None``."""
     try:
         s = symbolic.simplify(symbolic.pystr_to_symbolic(str(value)))
@@ -33,71 +40,7 @@ def _const_pos_int(value: symbolic.SymbolicType) -> int | None:
     return int(as_expr(s)) if as_basic(s).is_Integer and int(as_expr(s)) > 0 else None
 
 
-def is_copy_tasklet(node: nodes.Node) -> bool:
-    """Whether ``node`` is a single-input pure-copy tasklet ``__out = __inp``."""
-    if not isinstance(node, nodes.Tasklet):
-        return False
-    code = node.code.as_string.strip()
-    if code.count("=") != 1:
-        return False
-    lhs, rhs = (s.strip() for s in code.split("=", 1))
-    return (
-        len(node.in_connectors) == 1
-        and len(node.out_connectors) == 1
-        and rhs in node.in_connectors
-        and lhs in node.out_connectors
-    )
-
-
-def node_side_subset(state: SDFGState, edge: MultiConnectorEdge[Memlet], node: nodes.Node) -> subsets.Subset | None:
-    """The subset of ``edge`` on ``node``'s side, where ``node`` is an endpoint of ``edge``."""
-    mem = edge.data
-    return mem.get_src_subset(edge, state) if node is edge.src else mem.get_dst_subset(edge, state)
-
-
-def single_source_and_sink(
-    state: SDFGState, access: list[nodes.AccessNode]
-) -> tuple[nodes.AccessNode, nodes.AccessNode] | None:
-    """The unique ``(source, sink)`` pair among ``access`` (in-degree 0 / out-degree 0), else ``None``."""
-    sources = [n for n in access if state.in_degree(n) == 0 and state.out_degree(n) >= 1]
-    sinks = [n for n in access if state.out_degree(n) == 0 and state.in_degree(n) >= 1]
-    if len(sources) != 1 or len(sinks) != 1:
-        return None
-    return sources[0], sinks[0]
-
-
-def match_copy_chain(
-    state: SDFGState,
-) -> tuple[nodes.AccessNode, nodes.AccessNode, subsets.Subset | None, subsets.Subset | None] | None:
-    """Match ``state`` as one pure copy chain: a single source and a single sink AccessNode joined only by transient
-    scratch AccessNodes and ``__out = __inp`` copy tasklets."""
-    sdfg = state.sdfg
-    access = [n for n in state.nodes() if isinstance(n, nodes.AccessNode)]
-    others = [n for n in state.nodes() if not isinstance(n, nodes.AccessNode)]
-    # Every non-access node must be a pure copy tasklet (rejects arithmetic bodies).
-    if any(not is_copy_tasklet(n) for n in others):
-        return None
-    # A WCR edge accumulates into the sink: ``B[i, j] += A[j, i]`` is no copy.
-    if any(e.data.wcr is not None for e in state.edges()):
-        return None
-    ends = single_source_and_sink(state, access)
-    if ends is None:
-        return None
-    src, sink = ends
-    for n in access:
-        if n is src or n is sink:
-            continue
-        desc = sdfg.arrays.get(n.data)
-        if desc is None or not desc.transient or not sole_access(sdfg, n):
-            return None
-    src_oes = value_edges(state.out_edges(src))
-    sink_ies = value_edges(state.in_edges(sink))
-    if len(src_oes) != 1 or len(sink_ies) != 1:
-        return None
-    return src, sink, node_side_subset(state, src_oes[0], src), node_side_subset(state, sink_ies[0], sink)
-
-
-def _extract_permutation_copy(state: SDFGState) -> tuple[str, str, subsets.Subset, subsets.Subset] | None:
+def extract_permutation_copy(state: SDFGState) -> tuple[str, str, subsets.Subset, subsets.Subset] | None:
     """Match a pure copy chain from one ``d``-D array to a DISTINCT one, both at a single point."""
     m = match_copy_chain(state)
     if m is None:
@@ -110,7 +53,7 @@ def _extract_permutation_copy(state: SDFGState) -> tuple[str, str, subsets.Subse
     return src.data, sink.data, read_subset, write_subset
 
 
-def _axis_affine(
+def axis_affine(
     idx: symbolic.SymbolicType, loop_var_syms: Sequence[sympy.Symbol]
 ) -> tuple[sympy.Symbol, int, symbolic.SymbolicType] | None:
     """Classify a single-point index expression ``idx``."""
@@ -133,7 +76,7 @@ def _axis_affine(
     return v, int(as_expr(coeff)), off
 
 
-def _classify_side(
+def classify_side(
     subset: subsets.Subset, loop_var_syms: Sequence[sympy.Symbol], ndims: int
 ) -> tuple[dict[sympy.Symbol, int], dict[sympy.Symbol, int], dict[sympy.Symbol, symbolic.SymbolicType]] | None:
     """Match every axis of ``subset`` (a point subset of ``ndims`` axes) to one loop variable."""
@@ -146,7 +89,7 @@ def _classify_side(
     for axis, (lo, hi, st) in enumerate(ndr):
         if symbolic.simplify(lo - hi) != 0 or symbolic.simplify(st - 1) != 0:
             return None  # not a single point
-        res = _axis_affine(symbolic.pystr_to_symbolic(str(lo)), loop_var_syms)
+        res = axis_affine(symbolic.pystr_to_symbolic(str(lo)), loop_var_syms)
         if res is None:
             return None
         v, coeff, off = res
@@ -160,7 +103,7 @@ def _classify_side(
     return axis_of_var, coeff_of_var, off_of_var
 
 
-class _Plan:
+class Plan:
     """Everything needed to emit the transpose libnode for a matched nest."""
 
     def __init__(
@@ -179,9 +122,12 @@ class _Plan:
 
 
 @explicit_cf_compatible
-class LoopToTranspose(ppl.Pass):
-    """Lift a pure tensor-permutation loop nest to a ``Transpose`` (2-D) or
-    ``TensorTranspose`` (N-D) library node."""
+class LiftContractions(ppl.Pass):
+    """Lift a contraction nest to its library node.
+
+    PERMUTATION row (moved from ``LoopToTranspose``): a pure tensor-permutation loop nest becomes a ``Transpose``
+    (2-D) or ``TensorTranspose`` (N-D) library node. Later tickets add the remaining rows of the family table above.
+    """
 
     CATEGORY: str = "Canonicalization"
 
@@ -195,11 +141,13 @@ class LoopToTranspose(ppl.Pass):
         count = 0
         for entry in candidate_loops(sdfg, pipeline_results):
             # A lift of an enclosing nest removed this loop with it
-            if entry.loop in entry.parent.nodes() and self._try_lift(entry.parent, entry.loop, entry.owner):
+            if entry.loop in entry.parent.nodes() and self.try_lift(entry.parent, entry.loop, entry.owner):
                 count += 1
         return count or None
 
-    def _try_lift(self, cfg: ControlFlowRegion, outer: LoopRegion, sdfg: dace.SDFG) -> bool:
+    def try_lift(self, cfg: ControlFlowRegion, outer: LoopRegion, sdfg: dace.SDFG) -> bool:
+        # PERMUTATION row: the loop-form spelling of ``is_permutation`` -- one copied operand under a permuted
+        # index, no sum, no scaling. The checks below are that predicate, kept as named refusals.
         nest = perfect_nest(outer)
         if nest is None or len(nest[0]) < 2:
             return False
@@ -216,7 +164,7 @@ class LoopToTranspose(ppl.Pass):
             inc = loop_analysis.get_loop_stride(loop)
             if lo is None or last is None or inc is None:
                 return False
-            inc_i = _const_pos_int(inc)
+            inc_i = const_pos_int(inc)
             if inc_i is None:
                 return False
             v = symbolic.pystr_to_symbolic(loop.loop_variable)
@@ -234,7 +182,7 @@ class LoopToTranspose(ppl.Pass):
                 return False
 
         d = len(loops)
-        extracted = _extract_permutation_copy(body)
+        extracted = extract_permutation_copy(body)
         if extracted is None:
             return False
         in_array, out_array, read_subset, write_subset = extracted
@@ -248,8 +196,8 @@ class LoopToTranspose(ppl.Pass):
         if in_desc.dtype != out_desc.dtype or in_desc.storage != out_desc.storage:
             return False
 
-        read_side = _classify_side(read_subset, loop_var_syms, d)
-        write_side = _classify_side(write_subset, loop_var_syms, d)
+        read_side = classify_side(read_subset, loop_var_syms, d)
+        write_side = classify_side(write_subset, loop_var_syms, d)
         if read_side is None or write_side is None:
             return False
         in_axis, in_coeff, in_off = read_side
@@ -267,7 +215,7 @@ class LoopToTranspose(ppl.Pass):
             return False
 
         # Per-axis accessed ranges (the exact lo:hi:inc sub-grid, incl. affine coeff/off).
-        def _side_ranges(
+        def side_ranges(
             axis_of_var: dict[sympy.Symbol, int],
             coeff_of_var: dict[sympy.Symbol, int],
             off_of_var: dict[sympy.Symbol, symbolic.SymbolicType],
@@ -288,25 +236,25 @@ class LoopToTranspose(ppl.Pass):
                 )
             return out
 
-        in_ranges = _side_ranges(in_axis, in_coeff, in_off, d)
-        out_ranges = _side_ranges(out_axis, out_coeff, out_off, d)
+        in_ranges = side_ranges(in_axis, in_coeff, in_off, d)
+        out_ranges = side_ranges(out_axis, out_coeff, out_off, d)
 
-        plan = _Plan(
+        plan = Plan(
             in_array,
             out_array,
             axes,
             subsets.Range(in_ranges),
             subsets.Range(out_ranges),
         )
-        self._replace(cfg, outer, sdfg, plan, in_desc, out_desc, d)
+        self.replace_nest(cfg, outer, sdfg, plan, in_desc, out_desc, d)
         return True
 
-    def _replace(
+    def replace_nest(
         self,
         cfg: ControlFlowRegion,
         outer: LoopRegion,
         sdfg: dace.SDFG,
-        plan: _Plan,
+        plan: Plan,
         in_desc: dace.data.Data,
         out_desc: dace.data.Data,
         d: int,
@@ -348,4 +296,4 @@ class LoopToTranspose(ppl.Pass):
         cfg.remove_node(outer)
 
 
-__all__ = ["LoopToTranspose"]
+__all__ = ["LiftContractions"]

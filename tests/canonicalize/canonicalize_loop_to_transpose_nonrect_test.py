@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``LoopToTranspose`` must refuse a non-rectangular nest.
+"""``LiftContractions``' permutation row must refuse a non-rectangular nest.
 
 The lift reads each loop's ``(init, last, stride)`` and rewrites the nest into a pair of strided subsets. That
 is only valid over a rectangular iteration space: a triangular one (``for j in range(i+1, M)``) is not a

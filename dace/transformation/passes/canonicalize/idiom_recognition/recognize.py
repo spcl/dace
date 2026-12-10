@@ -19,6 +19,7 @@ from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy 
 from dace.transformation.passes.canonicalize.dead_carried_store import DeadCarriedStoreElimination
 from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import ArgMaxLift
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import IdiomCandidates
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_loop_carried_reduction import (
     LiftLoopCarriedReduction,
 )
@@ -32,7 +33,6 @@ from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_state_sca
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import LoopToStreamCompaction
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symm import LoopToSymm
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_symmetrize import LoopToSymmetrize
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_transpose import LoopToTranspose
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_triangular_solve import LoopToTriangularSolve
 from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import (
     MaskGuardedAccumulation,
@@ -64,7 +64,7 @@ def recognizers(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, t
     if lift_copy:
         units += [AssignmentAndCopyKernelToMemsetAndMemcpy()]
     if lift:
-        units += [MaskGuardedAccumulation(), LoopToTranspose(), LoopToEinsum(), NestToContraction()]
+        units += [MaskGuardedAccumulation(), LiftContractions(), LoopToEinsum(), NestToContraction()]
     # A last-only store the recurrence matchers would read as a carried value is dead before they run
     recurrences = recurrence_recognizers(interchange_carry_with_map, target, None)
     # LiftPreprocess prepares the scans below; the reductions LoopToReduce lifts do not need it
