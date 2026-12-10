@@ -120,7 +120,7 @@ def nested_host_level(parent_read: bool):
         reader = inner.add_state_after(second, "child_host")
 
     host = reader.add_tasklet(
-        "host_reader", {"_h": dace.float32}, {"_out": dace.float32}, "_out = _h + 5.0f", language=dace.Language.CPP
+        "host_reader", {"_h": dace.float32}, {"_out": dace.float32}, "_out = _h + 5.0f;", language=dace.Language.CPP
     )
     host_input = "H" if parent_read else "h"
     host_output = "OUT" if parent_read else "r"
