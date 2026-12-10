@@ -95,7 +95,7 @@ follow-up that unifies MPI requests with NCCL tokens; it needs the expansion cha
 and a runtime table but is the long-term portable representation.
 
 The pass is implemented as `dace/transformation/passes/tokenize_comm_order.py`; it adds the
-connectors and one token transient per link, and `tests/passes/copy_lowering_plan_test.py`
+connectors and one token transient per link, and `tests/passes/plan_copies_test.py`
 checks the link count and idempotence.
 
 ## 4. Pass algorithm (A)

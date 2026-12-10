@@ -76,17 +76,15 @@ planner. A magnitude claim needs the measured ledger plus a machine-specific MLP
 
 ## 4. Pass integration
 
-Pass `CopyLoweringPlan` (implemented in
-`dace/transformation/passes/copy_lowering_plan.py`; it annotates the node, codegen is still
-future work). It runs after `gpu_shared_memory` / `insert_explicit_copies` and before codegen:
+Analysis pass `PlanCopies` (`dace/transformation/passes/plan_copies.py`) returns each copy's
+plan and changes nothing; `LowerCopyPlan` plans and rewrites. It runs after `gpu_shared_memory` / `insert_explicit_copies` and before codegen:
 
 1. Walk each state's memlets that cross a global-to-local boundary (global array to a
    transient in `GPU_Shared`/`Snitch_TCDM`, or a staging copy inserted by
    `gpu_shared_memory`).
 2. Build `Pattern` from the memlet's global side (`subset`, `strides`, `dtype`) and the
    map nest's innermost dimension.
-3. Call `plan_copy`; attach the plan to the copy node (a `CopyPlan` property on the
-   library node, or a side table keyed by node id).
+3. Call `plan_copy`; the plan is recomputed where it is used, never stored on the node.
 4. For `kind == "line"` and `staged == False`, lower to a vectorized copy on the
    contiguous axis. Implemented by `LowerCopyPlan`
    (`dace/transformation/passes/lower_copy_plan.py`): a full contiguous copy becomes a
@@ -123,7 +121,7 @@ layout.
 - The analysis module imports only `dataclasses` and `math`; it works on DaCe main and
   on `extended` without a branch guard.
 - Prototype tests: `tests/passes/copy_planner_test.py` (13 cases),
-  `tests/passes/copy_lowering_plan_test.py` (2 annotation cases) and
+  `tests/passes/plan_copies_test.py` (2 planning cases) and
   `tests/passes/lower_copy_plan_test.py` (5 cases: 1D/2D vectorized copies compile and
   are correct; non-divisible and transpose copies are refused).
 - Next: a pass test on a small SDFG with a strided memlet, then a codegen test that the

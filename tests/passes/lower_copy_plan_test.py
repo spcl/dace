@@ -7,11 +7,13 @@ import dace
 from dace import Memlet
 from dace.libraries.standard.nodes import CopyLibraryNode
 from dace.sdfg.analysis.copy_planner import plan_copy
-from dace.transformation.passes.copy_lowering_plan import copy_pattern
 from dace.transformation.passes.lower_copy_plan import LowerCopyPlan
+from dace.transformation.passes.plan_copies import copy_pattern
 
 
-def copy_sdfg(shape_a: tuple[int, ...], shape_b: tuple[int, ...], *, subset_a: str, subset_b: str) -> tuple[dace.SDFG, CopyLibraryNode]:
+def copy_sdfg(
+    shape_a: tuple[int, ...], shape_b: tuple[int, ...], *, subset_a: str, subset_b: str
+) -> tuple[dace.SDFG, CopyLibraryNode]:
     sdfg = dace.SDFG("lower_copy")
     state = sdfg.add_state("s")
     sdfg.add_array("A", shape_a, dace.float64)

@@ -6,7 +6,8 @@ from dace import Memlet
 from dace.libraries.comm.nodes import Alltoall, Bcast
 from dace.libraries.standard.nodes import CopyLibraryNode
 from dace.sdfg.analysis.comm_ordering import has_path
-from dace.transformation.passes.copy_lowering_plan import CopyLoweringPlan
+from dace.sdfg.analysis.copy_planner import plan_copy
+from dace.transformation.passes.plan_copies import PlanCopies, copy_pattern
 from dace.transformation.passes.tokenize_comm_order import TokenizeCommOrder
 
 
@@ -24,16 +25,16 @@ def global_to_shared_sdfg() -> tuple[dace.SDFG, dace.SDFGState, CopyLibraryNode]
     return sdfg, state, copy
 
 
-def test_copy_plan_is_attached_to_the_copy_node():
-    sdfg, _, copy = global_to_shared_sdfg()
-    plans = CopyLoweringPlan().apply_pass(sdfg, {})
+def test_global_to_shared_copy_gets_a_line_plan():
+    sdfg, state, copy = global_to_shared_sdfg()
+    plans = PlanCopies().apply_pass(sdfg, {})
     plan = plans["copy_A_to_S"]
     assert not isinstance(plan, str)
     assert plan.axis == 1
     assert plan.vector_elements == 2
     assert plan.kind == "line"
     assert not plan.staged
-    assert copy.copy_plan == plan
+    assert plan == plan_copy(copy_pattern(sdfg, state, copy))
 
 
 def test_symbolic_subset_is_reported_not_guessed():
@@ -47,7 +48,7 @@ def test_symbolic_subset_is_reported_not_guessed():
     state.add_node(copy)
     state.add_edge(state.add_read("A"), None, copy, "_cpy_in", Memlet(data="A", subset="0:n, 0:4096"))
     state.add_edge(copy, "_cpy_out", state.add_write("S"), None, Memlet(data="S", subset="0:n, 0:4096"))
-    plans = CopyLoweringPlan().apply_pass(sdfg, {})
+    plans = PlanCopies().apply_pass(sdfg, {})
     assert isinstance(plans["copy"], str)
 
 

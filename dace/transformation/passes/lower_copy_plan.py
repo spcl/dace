@@ -16,16 +16,16 @@ from typing import Any
 import dace
 from dace import Memlet, dtypes, nodes, subsets
 from dace.libraries.standard.nodes import CopyLibraryNode
-from dace.sdfg.analysis.copy_planner import CopyKind, CopyPlan
+from dace.sdfg.analysis.copy_planner import CopyKind, CopyPlan, plan_copy
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.copy_lowering_plan import copy_pattern
+from dace.transformation.passes.plan_copies import copy_pattern
 
 __all__ = ["LowerCopyPlan"]
 
 
-def _full_range(desc: dace.data.Data, subset: subsets.Subset) -> bool:
+def full_range(desc: dace.data.Data, subset: subsets.Subset) -> bool:
     """Whether ``subset`` covers the whole array in row-major order with unit steps."""
     if not isinstance(subset, subsets.Range) or len(subset.ranges) != len(desc.shape):
         return False
@@ -35,7 +35,7 @@ def _full_range(desc: dace.data.Data, subset: subsets.Subset) -> bool:
     return True
 
 
-def _subset_for(shape: tuple[Any, ...], axis: int, vector: int) -> str:
+def vector_subset(shape: tuple[Any, ...], axis: int, vector: int) -> str:
     parts = []
     outer = 0
     for dim in range(len(shape)):
@@ -49,7 +49,7 @@ def _subset_for(shape: tuple[Any, ...], axis: int, vector: int) -> str:
 
 @transformation.explicit_cf_compatible
 class LowerCopyPlan(ppl.Pass):
-    """Replace planned contiguous copies with vectorized maps; leave the rest annotated."""
+    """Replace planned contiguous copies with vectorized maps; leave the other copies unchanged."""
 
     CATEGORY: str = "Helper"
 
@@ -73,7 +73,7 @@ class LowerCopyPlan(ppl.Pass):
         sink = sdfg.arrays[outgoing.data.data]
         if source.dtype != sink.dtype:
             return "source and destination dtypes differ"
-        if not _full_range(source, incoming.data.subset) or not _full_range(sink, outgoing.data.subset):
+        if not full_range(source, incoming.data.subset) or not full_range(sink, outgoing.data.subset):
             return "copy is not a full row-major subset"
         try:
             shape = tuple(int(extent) for extent in source.shape)
@@ -96,7 +96,7 @@ class LowerCopyPlan(ppl.Pass):
                 strict=True,
             )
         }
-        memlet_subset = _subset_for(shape, plan.axis, plan.vector_elements)
+        memlet_subset = vector_subset(shape, plan.axis, plan.vector_elements)
         vector_dtype = dtypes.vector(source.dtype, plan.vector_elements)
         entry, exit_node = state.add_map(f"{node.label}_vectorized", map_ranges)
         tasklet = state.add_tasklet(
@@ -109,22 +109,17 @@ class LowerCopyPlan(ppl.Pass):
         state.remove_node(node)
         return None
 
-    def apply_pass(self, sdfg: dace.SDFG, _: dict[str, Any]) -> dict[str, str]:
+    def apply_pass(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> dict[str, str]:
         """``{copy label: 'lowered' or the reason it was skipped}``."""
         results: dict[str, str] = {}
         for state in sdfg.states():
             for node in state.nodes():
                 if not isinstance(node, CopyLibraryNode):
                     continue
-                plan = getattr(node, "copy_plan", None)
-                if plan is None:
-                    pattern = copy_pattern(sdfg, state, node)
-                    if pattern is None:
-                        results[node.label] = "no plan: symbolic subset"
-                        continue
-                    from dace.sdfg.analysis.copy_planner import plan_copy
-
-                    plan = plan_copy(pattern)
-                reason = self.lower(sdfg, state, node, plan)
+                pattern = copy_pattern(sdfg, state, node)
+                if pattern is None:
+                    results[node.label] = "no plan: symbolic subset"
+                    continue
+                reason = self.lower(sdfg, state, node, plan_copy(pattern))
                 results[node.label] = "lowered" if reason is None else reason
         return results
