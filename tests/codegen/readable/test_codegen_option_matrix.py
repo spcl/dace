@@ -1,32 +1,21 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Pins the INVARIANT the whole ``compiler.cpu.codegen_params.*`` matrix (plus
-``compiler.cpu.implementation`` itself) promises: every knob is a SPELLING choice over the identical
-program, never a SEMANTIC one. Where the rest of this directory (``test_codegen_style_flags.py``,
-``test_scalar_decl_fused.py``, ...) each pin ONE knob's own emitted TEXT, this
-module parametrizes over the FULL option matrix -- default plus one deviation per knob -- and requires
-every arm to COMPILE, RUN, and reproduce the exact same numbers as a numpy reference. A knob that
+"""Pins the INVARIANT the two CPU generators promise: the readable default and ``legacy`` are
+SPELLING choices over the identical program, never SEMANTIC ones. Where the rest of this directory
+(``test_codegen_style_flags.py``, ``test_scalar_decl_fused.py``, ...) each pin ONE construct's own
+emitted TEXT, this module runs the FULL kernel -- default plus the legacy generator -- and requires
+every arm to COMPILE, RUN, and reproduce the exact same numbers as a numpy reference. A generator that
 silently changes the answer is a miscompile, and until now only a throwaway shell sweep caught it.
 
 THE KERNEL (:func:`option_matrix_sdfg`) is a single, hand-built SDFG (not a ``@dace.program`` -- an
 arm needs explicit control the frontend does not expose: a ``no_inline`` nested SDFG with a scalar connector)
-that in one pass touches: a symbolic-size heap transient (``heap_ptr_restrict``), a write-once constant
+that in one pass touches: a symbolic-size heap transient (emitted ``__restrict__``), a write-once constant
 scalar and a separate genuinely MUTABLE, twice-reassigned scalar
-(``scalar_decl``) feeding a write-once length-1 array, two SEQUENTIAL strided maps, a direct array-to-array copy
+feeding a write-once length-1 array, two SEQUENTIAL strided maps, a direct array-to-array copy
 (``explicit_copy``), and TWO separate top-level ``no_inline`` nested SDFGs: one with ONLY full-array
-connectors and one with a READ-ONLY SCALAR connector (``const_scalar_abi``).
+connectors and one with a READ-ONLY SCALAR connector.
 
 Every arithmetic step is a small-integer multiply/add/subtract, so every intermediate value stays
 exact in float64 -- every arm is checked with ``np.array_equal``, never a tolerance.
-
-DEGENERATE ARMS. An entry in the requested matrix is NOT a distinct settable value: the
-implementation only special-cases one literal string per key, and this is another term borrowed from
-that key's own schema prose (an unrelated flag) rather than a value the code branches on. Each is confirmed by reading the branch in question and is pinned below as
-its OWN regression test rather than silently "fixed":
-  - ``heap_ptr_restrict = 'may_alias'``   -- only 'restrict' is special-cased; behaves like 'none'
-                                             ('may_alias' is the ARRAY-DESCRIPTOR flag this key reads,
-                                             not a value of the key itself).
-Each requested value is still exercised in the main compile+run matrix below (nothing is dropped), and
-each degenerate one additionally gets a dedicated codegen-only test documenting what it actually does.
 """
 
 import contextlib
@@ -62,7 +51,7 @@ def option_matrix_sdfg(name: str) -> dace.SDFG:
     init_s.add_edge(ts, "o", init_s.add_access("s"), None, dace.Memlet("s[0]"))
 
     # A genuinely MUTABLE, twice-reassigned scalar `acc`, entirely within this ONE state/scope (the
-    # gate scalar_decl requires), feeding a write-once length-1 array `buf`.
+    # gate the late declaration requires), feeding a write-once length-1 array `buf`.
     init_buf = sdfg.add_state_after(init_s, "init_buf")
     ra0 = init_buf.add_read("A")
     acc0 = init_buf.add_access("acc")
@@ -119,7 +108,7 @@ def option_matrix_sdfg(name: str) -> dace.SDFG:
     nest_state.add_edge(nest_state.add_read("B"), None, nn, "io", dace.Memlet("B[0:N]"))
     nest_state.add_edge(nn, "io", nest_state.add_write("B"), None, dace.Memlet("B[0:N]"))
 
-    # Nested SDFG #2: a full-array connector PLUS a READ-ONLY SCALAR connector (const_scalar_abi).
+    # Nested SDFG #2: a full-array connector PLUS a READ-ONLY SCALAR connector.
     inner2 = dace.SDFG(f"{name}_inner2")
     inner2.add_array("io", [N], dace.float64)
     inner2.add_scalar("sc", dace.float64)
@@ -155,15 +144,10 @@ def reference(A: np.ndarray) -> np.ndarray:
 _INPUT_A = np.random.default_rng(0).integers(-10, 10, size=SIZE).astype(np.float64)
 _EXPECTED_B = reference(_INPUT_A)
 
-#: (arm id, config path or None for the default control arm, value). Exactly the requested matrix.
+#: (arm id, config path or None for the default control arm, value).
 ARMS: tuple[tuple[str, tuple[str, ...] | None, object], ...] = (
     ("default", None, None),
     ("impl_legacy", ("compiler", "cpu", "implementation"), "legacy"),
-    ("heap_ptr_restrict_none", ("compiler", "cpu", "codegen_params", "heap_ptr_restrict"), "none"),
-    ("heap_ptr_restrict_may_alias", ("compiler", "cpu", "codegen_params", "heap_ptr_restrict"), "may_alias"),
-    ("scalar_decl_late", ("compiler", "cpu", "codegen_params", "scalar_decl"), "late"),
-    ("scalar_decl_late_fused", ("compiler", "cpu", "codegen_params", "scalar_decl"), "late_fused"),
-    ("const_scalar_abi_by_value", ("compiler", "cpu", "codegen_params", "const_scalar_abi"), "by_value"),
 )
 
 
@@ -183,14 +167,14 @@ def run_arm(arm_id: str, path: tuple[str, ...] | None, value: object) -> np.ndar
 
 @pytest.mark.parametrize("arm_id, path, value", ARMS, ids=[arm[0] for arm in ARMS])
 def test_arm_matches_numpy_reference(arm_id: str, path: tuple[str, ...] | None, value: object) -> None:
-    """A codegen knob changes the spelling, never the answer. Exact equality: every step in the
+    """A generator changes the spelling, never the answer. Exact equality: every step in the
     kernel is a small-integer multiply/add/subtract, so nothing here is float-inexact."""
     B = run_arm(arm_id, path, value)
     assert np.array_equal(B, _EXPECTED_B), f"{arm_id}: numeric result diverges from the numpy reference"
 
 
 # #
-# Non-vacuity: prove the kernel actually reaches the knobs (>= 3 required; these are 8).
+# Non-vacuity: prove the kernel actually reaches the constructs (>= 3 required; these are 4).
 # #
 def cpp_text(sdfg_name: str, path: tuple[str, ...] | None = None, value: object = None) -> str:
     """Codegen-only (no compile) C++ text for a FRESH build under (path, value). Pass the SAME
@@ -202,12 +186,9 @@ def cpp_text(sdfg_name: str, path: tuple[str, ...] | None = None, value: object 
         return "\n".join(o.code for o in sdfg.generate_code() if o.language == "cpp")
 
 
-def test_heap_ptr_restrict_none_drops_restrict() -> None:
-    default = cpp_text("nv_heap_restrict")
-    arm = cpp_text("nv_heap_restrict", ("compiler", "cpu", "codegen_params", "heap_ptr_restrict"), "none")
-    assert default != arm
-    assert "__restrict__ heap" in default
-    assert "__restrict__ heap" not in arm
+def test_heap_transient_declared_restrict() -> None:
+    """The symbolic-size heap transient is declared ``__restrict__``."""
+    assert "__restrict__ heap" in cpp_text("nv_heap_restrict")
 
 
 def test_explicit_copy_always_lifts_in_readable() -> None:
@@ -230,33 +211,15 @@ def test_explicit_copy_always_lifts_in_readable() -> None:
     assert "dace::CopyND" not in default
 
 
-def test_const_scalar_abi_by_value_drops_the_reference() -> None:
-    default = cpp_text("nv_const_scalar_abi")
-    arm = cpp_text("nv_const_scalar_abi", ("compiler", "cpu", "codegen_params", "const_scalar_abi"), "by_value")
-    assert default != arm
-    assert "const double&  sc" in default
-    assert "const double&  sc" not in arm
-
-
-# #
-# Degenerate arms: each requested value below is confirmed (by reading the branch, then verifying
-# here) to be indistinguishable from an existing value rather than a genuine third state. Each is
-# still exercised for the numeric invariant in ARMS above; these pin what it ACTUALLY does.
-# #
-def test_heap_ptr_restrict_may_alias_behaves_like_none() -> None:
-    """Only the literal 'restrict' is special-cased; 'may_alias' is the ARRAY-DESCRIPTOR flag this
-    key reads (``desc.may_alias``), not a value of the key itself -- behaves exactly like 'none'."""
-    none_arm = cpp_text("nv_hpr", ("compiler", "cpu", "codegen_params", "heap_ptr_restrict"), "none")
-    arm = cpp_text("nv_hpr", ("compiler", "cpu", "codegen_params", "heap_ptr_restrict"), "may_alias")
-    assert arm == none_arm
+def test_readonly_scalar_arg_binds_by_reference() -> None:
+    """The nested SDFG's READ-ONLY SCALAR connector binds by const reference."""
+    assert "const double&  sc" in cpp_text("nv_const_scalar_abi")
 
 
 if __name__ == "__main__":
-    # A representative slice, not the full (expensive) ARMS matrix -- see the module docstring.
-    for _arm_id, _path, _value in ARMS[:4]:
-        test_arm_matches_numpy_reference(_arm_id, _path, _value)
-    test_heap_ptr_restrict_none_drops_restrict()
+    for arm_id, path, value in ARMS:
+        test_arm_matches_numpy_reference(arm_id, path, value)
+    test_heap_transient_declared_restrict()
     test_explicit_copy_always_lifts_in_readable()
-    test_const_scalar_abi_by_value_drops_the_reference()
-    test_heap_ptr_restrict_may_alias_behaves_like_none()
+    test_readonly_scalar_arg_binds_by_reference()
     print("ok")

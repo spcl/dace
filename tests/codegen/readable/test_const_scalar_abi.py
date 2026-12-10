@@ -1,28 +1,24 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``compiler.cpu.const_scalar_abi``: how the readable generator binds a READ-ONLY scalar.
+"""How the readable generator binds a READ-ONLY scalar.
 
-``by_ref`` (default) emits ``const T& x`` -- the legacy convention; ``by_value`` emits ``const T x``.
-The two are semantically identical, so both must produce bit-identical results; which one is FASTER
-is a backend artifact, not a general rule (measured: on Neoverse-V2 clang vectorizes the by_ref form
-of a masked reduction to an unpredicated ``fadd`` but the by_value form to a merging-predicated one,
-which issues on fewer FP pipelines). Hence a knob, defaulting to the legacy ABI.
+``by_ref`` emits ``const T& x`` -- the legacy convention; forming the
+reference never copies. The two spellings are semantically identical, so the readable
+result must be bit-identical to legacy's.
 
 The binding is emitted by ``cpp.emit_memlet_reference`` for a nested-SDFG argument, which is the only
 caller that passes an authoritative ``is_write=False`` (``vconn in node.out_connectors``); a plain
 tasklet copy-in is a non-const local. So the fixture below is a nested SDFG with a read-only scalar
-in-connector. The legacy generator ignores the flag entirely (its output stays byte-identical).
+in-connector. The legacy generator binds by const reference as well.
 """
 
 import numpy as np
-import pytest
 
 import dace
-from dace.config import set_temporary
 from tests.codegen.readable.conftest import EXPERIMENTAL, LEGACY, generated_code, run_isolated, use_implementation
 
 N = dace.symbol("N")
 #: The scalar's declaration in the generated nested-SDFG signature.
-BY_REF, BY_VALUE = "const double& ", "const double "
+BY_REF = "const double& "
 
 
 def _nsdfg_scalar_arg_sdfg(name="abi"):
@@ -61,58 +57,37 @@ def _scalar_arg_decl(code):
     return ""
 
 
-def _generate(impl, abi, sdfg=None):
-    """Generated C++ for the fixture under (impl, abi). Pass an existing `sdfg` to generate the SAME
+def generate(impl, sdfg=None):
+    """Generated C++ for the fixture under `impl`. Pass an existing `sdfg` to generate the SAME
     object twice -- the SDFG name is baked into the output, so two differently-named builds are never
     byte-comparable."""
-    sdfg = sdfg if sdfg is not None else _nsdfg_scalar_arg_sdfg(f"abi_{impl}_{abi}")
-    with use_implementation(impl), set_temporary("compiler", "cpu", "codegen_params", "const_scalar_abi", value=abi):
+    sdfg = sdfg if sdfg is not None else _nsdfg_scalar_arg_sdfg(f"abi_{impl}")
+    with use_implementation(impl):
         return generated_code(sdfg)
 
 
 def test_readable_default_is_by_ref():
     """The readable generator's DEFAULT binds by const reference -- the legacy ABI."""
-    assert dace.Config.get("compiler", "cpu", "codegen_params", "const_scalar_abi") == "by_ref", (
-        "default must be by_ref"
-    )
-    decl = _scalar_arg_decl(_generate(EXPERIMENTAL, "by_ref"))
+    decl = _scalar_arg_decl(generate(EXPERIMENTAL))
     assert BY_REF in decl, decl
-
-
-def test_readable_by_value():
-    """``by_value`` binds by const value (a copy) -- no reference."""
-    decl = _scalar_arg_decl(_generate(EXPERIMENTAL, "by_value"))
-    assert BY_VALUE in decl and BY_REF not in decl, decl
-
-
-def test_legacy_ignores_the_flag():
-    """Legacy always binds by const reference; the flag must not change its output at all."""
-    sdfg = _nsdfg_scalar_arg_sdfg("abi_legacy_noop")  # ONE object -> the two outputs are comparable
-    by_ref = _generate(LEGACY, "by_ref", sdfg)
-    by_value = _generate(LEGACY, "by_value", sdfg)
-    assert by_ref == by_value, "the flag must be a no-op for the legacy generator"
-    assert BY_REF in _scalar_arg_decl(by_ref), _scalar_arg_decl(by_ref)
 
 
 def test_readable_matches_legacy_abi_by_default():
     """The readable default reproduces legacy's scalar binding exactly."""
-    assert _scalar_arg_decl(_generate(EXPERIMENTAL, "by_ref")).count(BY_REF) == _scalar_arg_decl(
-        _generate(LEGACY, "by_ref")
+    sdfg = _nsdfg_scalar_arg_sdfg("abi_match")  # ONE object -> the two outputs are comparable
+    assert _scalar_arg_decl(generate(EXPERIMENTAL, sdfg)).count(BY_REF) == _scalar_arg_decl(
+        generate(LEGACY, sdfg)
     ).count(BY_REF)
 
 
-@pytest.mark.parametrize("abi", ["by_ref", "by_value"])
-def test_both_abis_are_bit_exact(abi):
-    """Both bindings are semantically identical -> bit-identical results vs legacy."""
+def test_binding_is_bit_exact():
+    """The binding is semantically a reference -> bit-identical results vs legacy."""
 
-    def run(impl, abi_value):
+    def run(impl):
 
         def build_and_run():
-            with (
-                use_implementation(impl),
-                set_temporary("compiler", "cpu", "codegen_params", "const_scalar_abi", value=abi_value),
-            ):
-                sdfg = _nsdfg_scalar_arg_sdfg(f"abirun_{impl}_{abi_value}")
+            with use_implementation(impl):
+                sdfg = _nsdfg_scalar_arg_sdfg(f"abirun_{impl}")
                 csdfg = sdfg.compile()
             o = np.arange(16, dtype=np.float64)
             csdfg(o=o, N=16)
@@ -120,17 +95,14 @@ def test_both_abis_are_bit_exact(abi):
 
         return run_isolated(build_and_run)
 
-    legacy = run(LEGACY, "by_ref")
-    experimental = run(EXPERIMENTAL, abi)
-    assert np.array_equal(legacy["o"], experimental["o"]), f"{abi} is not bit-exact vs legacy"
+    legacy = run(LEGACY)
+    experimental = run(EXPERIMENTAL)
+    assert np.array_equal(legacy["o"], experimental["o"])
     assert np.array_equal(experimental["o"], np.arange(16, dtype=np.float64) * 3.0)
 
 
 if __name__ == "__main__":
     test_readable_default_is_by_ref()
-    test_readable_by_value()
-    test_legacy_ignores_the_flag()
     test_readable_matches_legacy_abi_by_default()
-    for a in ("by_ref", "by_value"):
-        test_both_abis_are_bit_exact(a)
+    test_binding_is_bit_exact()
     print("ok")
