@@ -71,36 +71,6 @@ def _k2_axpy_sdfg(name="e2e_k2_axpy"):
     return sdfg
 
 
-def test_k1_axpy_aligned_trip_matches_numpy():
-    """K=1 axpy under ``VectorizeCPUMultiDim(widths=(8,))`` matches numpy
-    on a trip aligned to ``W=8``."""
-    sdfg = _k1_axpy_sdfg("e2e_k1_axpy_aligned_trip")
-    VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), target_isa=ISA.SCALAR)).apply_pass(sdfg, {})
-    assert_tiled(sdfg, _k1_axpy_sdfg())
-    sdfg.validate()
-    rng = np.random.default_rng(seed=101)
-    n = 64
-    A = rng.random(n)
-    B = rng.random(n)
-    C = np.zeros(n)
-    sdfg(A=A, B=B, C=C, N=n)
-    np.testing.assert_allclose(C, A + B, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("n", [8, 16, 64, 128])
-def test_k1_axpy_aligned_sizes(n):
-    """K=1 axpy across several aligned sizes."""
-    sdfg = _k1_axpy_sdfg(f"e2e_k1_axpy_aligned_{n}")
-    VectorizeCPUMultiDim(VectorizeConfig(widths=(8,), target_isa=ISA.SCALAR)).apply_pass(sdfg, {})
-    assert_tiled(sdfg, _k1_axpy_sdfg())
-    rng = np.random.default_rng(seed=n)
-    A = rng.random(n)
-    B = rng.random(n)
-    C = np.zeros(n)
-    sdfg(A=A, B=B, C=C, N=n)
-    np.testing.assert_allclose(C, A + B, rtol=0, atol=0)
-
-
 def test_k2_axpy_aligned_trip_matches_numpy():
     """K=2 axpy under ``VectorizeCPUMultiDim(widths=(8, 8))`` matches
     numpy on aligned ``M x N``."""

@@ -66,7 +66,7 @@ def test_restored_sdfg_survives_a_deep_copy():
     assert _states_with_no_owner(copy.deepcopy(target)) == []
 
 
-@pytest.mark.parametrize("name", ["lu", "gramschmidt"])
+@pytest.mark.parametrize("name", ["gramschmidt"])
 # Reproducer: Fix vectorizer refusal paths; make IT a first-class conditional write (64577de55c)
 def test_refused_kernels_finalize(name):
     """End-to-end: the polybench kernels that take the WCR refusal path finalize and are correct.

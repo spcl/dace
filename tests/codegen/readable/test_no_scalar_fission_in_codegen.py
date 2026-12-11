@@ -8,25 +8,15 @@ accumulator chain is already a WCR memlet, and WCR is a read-modify-write -- sta
 version at one drops the running value, which silently miscompiled CloudSC ``full_cpu``.
 
 These tests pin the resulting contract: a scalar reassigned several times stays ONE mutable variable
-in the readable output, and the readable result is bit-identical to legacy.
+in the readable output. The bit-identical compile-and-run check on the same reassigned-scalar shape
+lives in ``test_decl_placement.py``.
 """
 
 import re
 
-import numpy as np
-
 import dace
 from dace import dtypes
-from tests.codegen.readable.conftest import (
-    EXPERIMENTAL,
-    LEGACY,
-    assert_outputs_equivalent,
-    generated_code,
-    run_isolated,
-    use_implementation,
-)
-
-EXPECTED_S = 6.0  # A[0] + 1 + 2 + 3.
+from tests.codegen.readable.conftest import EXPERIMENTAL, generated_code, use_implementation
 
 
 def reassign_scalar_sdfg(name):
@@ -83,28 +73,6 @@ def test_reassigned_scalar_stays_one_variable(require_experimental):
     assert len(re.findall(r"\bdouble s\b", code)) == 1, code
 
 
-def test_readable_matches_legacy_bit_for_bit(require_experimental):
-    """The readable result equals legacy's, bit for bit."""
-    A = np.array([2.0], dtype=np.float64)
-
-    def run(impl):
-
-        def build_and_run():
-            with use_implementation(impl):
-                csdfg = reassign_scalar_sdfg("nofission_run").compile()
-                out = np.zeros(1, dtype=np.float64)
-                csdfg(A=A.copy(), out=out)
-                return {"out": out}
-
-        return run_isolated(build_and_run)
-
-    legacy = run(LEGACY)
-    experimental = run(EXPERIMENTAL)
-    assert np.allclose(legacy["out"], [A[0] + EXPECTED_S])
-    assert_outputs_equivalent(legacy, experimental, "cpu", label="no scalar fission at codegen")
-
-
 if __name__ == "__main__":
     test_reassigned_scalar_stays_one_variable(None)
-    test_readable_matches_legacy_bit_for_bit(None)
     print("OK")

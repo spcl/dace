@@ -20,6 +20,7 @@ def test_contiguous_map():
 
     assert "svld1(" in code
     assert "svst1(" in code
+    assert "__pg_i" in code
 
 
 def test_stride_map():
