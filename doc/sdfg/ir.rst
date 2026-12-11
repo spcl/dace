@@ -94,7 +94,7 @@ use their contents.
 
 Tasklets can be written in any language, as long as the code generator supports it. The recommended language is always
 Python (even if the source language is different), which allows the limited analysis (e.g., operation count). Other
-supported languages are C++, MLIR, SystemVerilog, and others (see :class:`~dace.dtypes.Language`).
+supported languages are C++, SystemVerilog, and others (see :class:`~dace.dtypes.Language`).
 
 **Nested SDFG**: Nodes that contain an entire SDFG in a state. Such nodes are useful when control flow is necessary in
 parallel regions. For example, when there is a loop inside a map, or when two separate components need to each run its

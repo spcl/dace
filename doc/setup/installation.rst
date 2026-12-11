@@ -39,10 +39,6 @@ DaCe natively supports this module, install with ``pip install opt_einsum``.
 **Sparse arrays and scientific operations**: ``scipy`` provides sparse data structures (e.g., CSR matrices) and
 scientific operations (such as convolution). Install with ``pip install scipy``.
 
-**MLIR support**: To use MLIR code directly in SDFGs, the ``pymlir`` module is necessary to parse the code. Install with
-``pip install pymlir``.
-
-
 Installing with ``pip``
 -----------------------
 
