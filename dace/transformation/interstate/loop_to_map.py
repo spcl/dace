@@ -3275,10 +3275,13 @@ class LoopLift:
                 )
             return True
 
-        if (
-            loop_analysis.loop_provably_at_most_one_iteration(self.loop, None if ctx is None else lift_facts(ctx, sdfg))
-            or known_parallel
-        ):  # Independent by construction (a map lowered to this loop, or a piece of one)
+        # Independent by construction (a map lowered to this loop, or a piece of one): the signature covers the
+        # non-transient accesses, the indexing assignments and the conditions, but not a transient the body carries
+        # between iterations (``tmp[0] = tmp[0] + x[i]``) -- that verdict is re-derived here, and a hit falls through
+        # to the full analysis below.
+        if loop_analysis.loop_provably_at_most_one_iteration(
+            self.loop, None if ctx is None else lift_facts(ctx, sdfg)
+        ) or (known_parallel and not closed and not self.known_parallel_carries_transient(sdfg, ctx)):
             return leaves_nothing_live(
                 {k for e in self.loop.all_interstate_edges() for k in e.data.assignments} | {itervar}
             )
@@ -3755,6 +3758,43 @@ class LoopLift:
                         f"read-after-write conflict on {name} within the loop body - src_subset={src_subset}",
                     )
         return None
+
+    def known_parallel_carries_transient(self, sdfg: SDFG, ctx: Optional["LiftContext"]) -> bool:
+        """Whether a loop-local transient is carried between iterations with an observable value
+        (:func:`carried_local_transients`): the one dependence the known-parallel signature cannot see, since it
+        covers non-transient accesses only. Decided for the loop's local set as the probe decides it below."""
+        loop_states = OrderedSet(self.loop.states())
+        if ctx is None:
+            # As :func:`split_loop_containers` decides without an access index: a transient an outside state only
+            # fills (never reads) does not make it shared.
+            local_transients = {
+                n.data for state in loop_states for n in state.data_nodes() if sdfg.arrays[n.data].transient
+            }
+            for name in list(local_transients):
+                outside = [
+                    state
+                    for state in sdfg.states()
+                    if state not in loop_states and any(dn.data == name for dn in state.data_nodes())
+                ]
+                if any(not dead_fill(state, name) for state in outside):
+                    local_transients.discard(name)
+        else:
+            _, local_transients = split_loop_containers(sdfg, loop_states, ctx)
+        if local_transients:
+            local_transients -= flow_read_outside(sdfg, self.loop, local_transients, ctx)
+            local_transients -= self.assume_private
+        if not local_transients:
+            return False
+        if not (
+            any(
+                n.data in local_transients and state.out_degree(n) > 0
+                for state in loop_states
+                for n in state.data_nodes()
+            )
+            or (local_transients & control_flow_reads(self.loop, ctx))
+        ):
+            return False
+        return bool(carried_local_transients(self.loop, local_transients, ctx, self.probe_resolver()))
 
     def carried_witness(self, sdfg: SDFG, name: str, loop_states: OrderedSet, ctx: "LiftContext") -> bool:
         """Whether the probe still analyzes the loop-local transient ``name``: an iteration reads it before

@@ -200,6 +200,62 @@ def test_adjacent_halves_fuse_side_by_side_once_normalized_and_stay_known_parall
     assert np.allclose(A, ref)
 
 
+def index_assignment_loop(assignment: str) -> tuple[dace.SDFG, LoopRegion]:
+    """``for i: k = <assignment>; a[i] = a[k] + x[i]`` over two states, so ``k`` is an interstate assignment."""
+    sdfg = dace.SDFG("index_assignment_loop")
+    sdfg.add_array("a", [8], dace.float64)
+    sdfg.add_array("x", [8], dace.float64)
+    sdfg.add_symbol("k", dace.int64)
+    loop = LoopRegion("loop", "i < 8", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    first = loop.add_state("assign", is_start_block=True)
+    second = loop.add_state("update")
+    loop.add_edge(first, second, dace.InterstateEdge(assignments={"k": assignment}))
+    tasklet = second.add_tasklet("upd", {"__ak": None, "__x": None}, {"__a": None}, "__a = __ak + __x")
+    second.add_edge(second.add_read("a"), None, tasklet, "__ak", dace.Memlet("a[k]"))
+    second.add_edge(second.add_read("x"), None, tasklet, "__x", dace.Memlet("x[i]"))
+    second.add_edge(tasklet, "__a", second.add_write("a"), None, dace.Memlet("a[i]"))
+    return sdfg, loop
+
+
+def test_a_marked_loop_whose_index_assignment_changes_drops_the_mark():
+    """``a[k]`` widens over the body symbol ``k`` in the signature, so the assignment's value must carry the mark:
+    ``k = i`` reads this iteration's element, ``k = i - 1`` the previous iteration's store."""
+    sdfg, loop = index_assignment_loop("i")
+    assert LoopToMap.can_be_applied_to(sdfg, loop=loop)
+    loop_analysis.mark_known_parallel(loop)
+    assert loop_analysis.is_known_parallel(loop)
+    for edge in loop.all_interstate_edges():
+        if "k" in edge.data.assignments:
+            edge.data.assignments["k"] = "i - 1"
+    assert not loop_analysis.is_known_parallel(loop)
+    assert not LoopToMap.can_be_applied_to(sdfg, loop=loop)
+
+
+@dace.program
+def carrying_transient(out: dace.float64[N], x: dace.float64[N]):
+    tmp = dace.define_local([1], dace.float64)
+    tmp[0] = 0.0
+    for i in range(N):
+        tmp[0] = tmp[0] + x[i]
+        out[i] = tmp[0]
+
+
+def test_a_marked_loop_carrying_a_transient_still_refuses_the_lift():
+    """The signature covers non-transient accesses only, so a body rewritten to accumulate through a transient
+    keeps the mark of the loop it came from; the probe re-derives the carry and refuses."""
+    sdfg = carrying_transient.to_sdfg(simplify=True)
+    (loop,) = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
+    assert not LoopToMap.can_be_applied_to(sdfg, loop=loop)
+    loop_analysis.mark_known_parallel(loop)
+    assert loop_analysis.is_known_parallel(loop)
+    assert not LoopToMap.can_be_applied_to(sdfg, loop=loop)
+    x = np.arange(8, dtype=np.float64)
+    out = np.zeros(8)
+    sdfg(out=out, x=x, N=8)
+    assert np.array_equal(out, np.cumsum(x))
+
+
 if __name__ == "__main__":
     test_a_lowered_map_is_known_parallel_and_lifts_without_a_dependence_test()
     test_a_known_parallel_loop_over_a_small_symbol_is_still_mapped()
@@ -210,3 +266,5 @@ if __name__ == "__main__":
     test_a_known_parallel_loop_fuses_with_a_provably_parallel_one_which_becomes_known_parallel()
     test_mixing_is_allowed_when_the_option_is_off()
     test_adjacent_halves_fuse_side_by_side_once_normalized_and_stay_known_parallel()
+    test_a_marked_loop_whose_index_assignment_changes_drops_the_mark()
+    test_a_marked_loop_carrying_a_transient_still_refuses_the_lift()

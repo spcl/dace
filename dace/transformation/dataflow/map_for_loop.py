@@ -397,11 +397,13 @@ class MapToForLoop(transformation.SingleStateTransformation):
                 # (it was reparented, not destroyed).
                 self.nsdfg = None
 
+        if self.inline_freed:
+            inline_freed_nested_sdfgs(sdfg, freed)
         if parallel:
             from dace.transformation.passes.analysis import loop_analysis  # Avoid import loop
 
             written = {n.data for st in loop_region.states() for n in st.data_nodes() if is_written(st, n)}
+            # Marked last: the signature must describe the loop as this lowering leaves it, the freed inlining
+            # above included (it rewrites accesses and assignments of the body).
             loop_analysis.mark_known_parallel(loop_region, written)
-        if self.inline_freed:
-            inline_freed_nested_sdfgs(sdfg, freed)
         return node, nstate

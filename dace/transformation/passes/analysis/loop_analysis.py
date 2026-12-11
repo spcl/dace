@@ -54,9 +54,11 @@ def body_local_symbols(loop: LoopRegion) -> set[str]:
 def loop_signature(loop: LoopRegion) -> str:
     """A digest of ``loop``'s header and of the elements one iteration reads and writes: per non-transient container,
     the subsets of its top-level accesses (map scopes and nested SDFGs through their propagated memlets)
-    and its WCR ops. A dimension that names a symbol the body defines is its full extent, so inlining a nested body,
-    renaming its blocks or moving a read through a body symbol keeps the digest; a rewrite that makes an iteration
-    touch another element does not."""
+    and its WCR ops, the values its edges assign to symbols some subset or condition of the body indexes by, and its
+    nested headers and branch conditions. A dimension that names a symbol the body defines is its full extent, so
+    inlining a nested body, renaming its blocks, moving a read through a body symbol or introducing a scratch scalar
+    keeps the digest; the assignment lines still tell ``k = i`` from ``k = i - 1``, and a rewrite that makes an
+    iteration touch another element or run under another condition does not."""
     sdfg = loop.sdfg
     local = body_local_symbols(loop)
     states = list(loop.states())
@@ -88,12 +90,35 @@ def loop_signature(loop: LoopRegion) -> str:
                 for edge in state.out_edges(node)
                 if not edge.data.is_empty()
             )
-    lines.extend(
-        f"R {memlet.data} {per_iteration(memlet.data, memlet.subset)}"
-        for edge in loop.all_interstate_edges()
-        for memlet in edge.data.get_read_memlets(sdfg.arrays, include_scalars=True)
-        if memlet.data in shared
-    )
+    # The symbols a subset or a condition of the body indexes by: an assignment to one of them decides which element
+    # an iteration touches, so its value belongs in the digest even though the subset widens over it above.
+    indexed = {
+        str(sym)
+        for state in states
+        for edge in state.edges()
+        if edge.data is not None and edge.data.data in shared
+        for subset in (edge.data.subset, edge.data.other_subset)
+        if subset is not None
+        for sym in subset.free_symbols
+    }
+    for block in loop.all_control_flow_regions():
+        if isinstance(block, LoopRegion) and block is not loop:
+            lines.append(f"H {loop_header_signature(block)}")
+        elif isinstance(block, ConditionalBlock):
+            lines.extend(f"C {condition.as_string}" for condition, unused in block.branches if condition is not None)
+            indexed |= {
+                str(sym)
+                for condition, unused in block.branches
+                if condition is not None
+                for sym in condition.get_free_symbols()
+            }
+    for edge in loop.all_interstate_edges():
+        lines.extend(f"A {name} = {value}" for name, value in edge.data.assignments.items() if name in indexed)
+        lines.extend(
+            f"R {memlet.data} {per_iteration(memlet.data, memlet.subset)}"
+            for memlet in edge.data.get_read_memlets(sdfg.arrays, include_scalars=True)
+            if memlet.data in shared
+        )
     return hashlib.sha1("\n".join([loop_header_signature(loop), *sorted(set(lines))]).encode()).hexdigest()
 
 
