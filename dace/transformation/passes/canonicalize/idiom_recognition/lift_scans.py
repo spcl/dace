@@ -42,7 +42,7 @@ from dace.transformation.passes.analysis import loop_analysis, scopes
 from dace.transformation.passes.analysis.loop_analysis import get_init_assignment, get_loop_end, get_loop_stride
 from dace.transformation.passes.analysis.recurrence import carried_fold
 from dace.transformation.passes.buffer_expansion import BufferExpansion
-from dace.transformation.passes.canonicalize.carried_accumulation import all_convertible, convert_updates
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import all_convertible, convert_updates
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import candidate_loops
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     Carried,

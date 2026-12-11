@@ -30,7 +30,6 @@ from dace.transformation.passes.assignment_and_copy_kernel_to_memset_and_memcpy 
     AssignmentAndCopyKernelToMemsetAndMemcpy,
 )
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
-from dace.transformation.passes.canonicalize.carried_accumulation import CarriedAccumulationToWCR
 from dace.transformation.passes.canonicalize.cascade_iedge_assignments_up import (
     CascadeInterstateEdgeAssignmentsUp,
     HoistAssignmentsToLoopBodyHead,
@@ -748,7 +747,7 @@ def derive_parallelism(
                     # Once LoopToMap made the reductions maps': in-body ones surface onto the map boundary, which
                     # the lifts below and fusion read, and every WCR is sourced from an access node.
                     (NormalizeWCR(), False),
-                    (CarriedAccumulationToWCR(), True),
+                    (LiftReductions(carried_probe=True), True),
                 ],
                 [
                     ParallelizeLoops(propagate=False, hold_sibling_chains=True),

@@ -164,7 +164,7 @@ def boxes(offsets: dace.int64[NB], vals: dace.float64[NB, P, Q], out: dace.float
 
 
 def test_in_place_slice_update_is_carried():
-    """CarriedAccumulationToWCR: ``out[s] = out[s] + r`` at a data slice is carried."""
+    """``LiftReductions``' array row: ``out[s] = out[s] + r`` at a data slice is carried."""
     sdfg = boxes.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     carried = by_container(loop)["out"]
@@ -337,7 +337,7 @@ def test_lift_opaque_guard_refuses_instead_of_crashing():
 
 
 def test_classify_array_reduce():
-    """An in-place slice update is an array reduction."""
+    """The array row's probe member: an in-place slice update is an array reduction."""
     sdfg = boxes.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     assert classify(by_container(loop)["out"]) is Row.ARRAY_REDUCE
