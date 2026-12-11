@@ -189,6 +189,9 @@ from dace.transformation.passes.analysis.finite_state import (
     step_sdfg,
     step_slices,
     straight_chain,
+)
+
+
 def is_reduction(loop: LoopRegion, symbol: str) -> bool:
     """Whether ``symbol``'s only assignment in ``loop`` is a sum or product fold ``symbol = symbol + e`` or
     ``symbol * e``, either way round, with ``e`` free of ``symbol`` (:func:`~recurrence.carried_fold`)."""
