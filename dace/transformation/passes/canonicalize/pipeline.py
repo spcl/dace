@@ -91,7 +91,6 @@ from dace.transformation.passes.canonicalize.symmetrize import LiftSymmetrize
 from dace.transformation.passes.canonicalize.untile_loops import UntileMaps
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 from dace.transformation.passes.canonicalize.while_to_for import WhileToFor
-from dace.transformation.passes.canonicalize.zero_tail_loop_bound import ZeroTailLoopBound
 from dace.transformation.passes.consolidate_edges import ConsolidateEdges
 from dace.transformation.passes.constant_propagation import ConstantPropagation
 from dace.transformation.passes.constant_tables import ConstantTables, read_constant_tables
@@ -540,7 +539,12 @@ def ingest(target: str) -> Stages:
         # While the counter is still a symbol the frontend bumps on an edge: later it becomes a scalar in the dataflow
         (INGEST, LiftCounterScan()),
         # A weight that ends in zeros makes the loop iterations from its first zero on no-ops: the loop stops there
-        (INGEST, ZeroTailLoopBound(check=Config.get_bool("optimizer", "canonicalization", "guards"))),
+        (
+            INGEST,
+            VersionUnderPremises(
+                guards=Config.get_bool("optimizer", "canonicalization", "guards"), columns=False, disjoint=False
+            ),
+        ),
     ]
     s += [(INGEST, StructuralCleanup()), (INGEST, ConjugateSymmetricFFT())]
     # While each pair sum is still its source nest: one read through a symmetric table folds onto j >= i
@@ -706,11 +710,11 @@ def derive_parallelism(
     guards = Config.get_bool("optimizer", "canonicalization", "guards")
     # A scatter through per-column injective index tables: the short corner loop goes outside, each corner's element
     # loop maps without atomics (declared ``COLUMN_INJECTIVE``, or behind a check that the columns increase)
-    s += [(label, VersionUnderPremises(guards=guards, disjoint=False, segments=False))]
+    s += [(label, VersionUnderPremises(guards=guards, disjoint=False, segments=False, tails=False))]
     if guards:
         s += [(label, ParallelizeUnderConstraint(assume_constraint=assume_parallel_guards, lift_reductions=lift))]
         # A loop that updates one segment of a container per iteration, on a check that the segments are disjoint
-        s += [(label, VersionUnderPremises(columns=False, segments=False))]
+        s += [(label, VersionUnderPremises(columns=False, segments=False, tails=False))]
     # On the CPU before the accumulators become reductions: a scatter update (``A[idx[i]] += v``) is versioned on the
     # check that its slots are distinct (a plain map), its fallback still the loop the reduction passes below lift. On
     # the GPU after them, as before update versioning: an update (an operator chain too) is the reduction, atomics with
@@ -763,8 +767,10 @@ def derive_parallelism(
     # checks the data facts its segment confinement rests on (nfa_frontier's components).
     if guards:
         # A nest that reads one part of a container and writes another, on an O(1) check that the parts are apart
-        s += [(label, VersionUnderPremises(columns=False, segments=False))]
-        s += [(label, _ThenIfChanged([(VersionUnderPremises(columns=False, disjoint=False), True)], symbol_phase()))]
+        s += [(label, VersionUnderPremises(columns=False, segments=False, tails=False))]
+        s += [
+            (label, _ThenIfChanged([(VersionUnderPremises(columns=False, disjoint=False, tails=False), True)], symbol_phase()))
+        ]
     # A level-scheduled row loop (sparse triangular solve) lifts on a declared level schedule, else behind the entry
     # guard that checks it (the pass reads config ``guards`` itself).
     s += [(label, _ThenIfChanged([(LevelScheduledLoops(), True)], symbol_phase()))]

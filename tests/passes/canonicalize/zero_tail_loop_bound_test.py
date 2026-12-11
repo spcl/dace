@@ -11,7 +11,7 @@ import dace
 from dace import symbolic
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize, ingest
-from dace.transformation.passes.canonicalize.zero_tail_loop_bound import ZeroTailLoopBound
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderPremises
 
 NB = dace.symbol("NB")
 L = dace.symbol("L")
@@ -88,9 +88,9 @@ def stale_branch(occ: dace.float64[NB], x: dace.float64[NB, L], y: dace.float64[
 def ingested(program, check: bool) -> dace.SDFG:
     sdfg = program.to_sdfg(simplify=False)
     for stage, unit in ingest("cpu"):
-        if not isinstance(unit, ZeroTailLoopBound):
+        if not isinstance(unit, VersionUnderPremises):
             unit.apply_pass(sdfg, {})
-    ZeroTailLoopBound(check=check).apply_pass(sdfg, {})
+    VersionUnderPremises(guards=check, columns=False, disjoint=False).apply_pass(sdfg, {})
     return sdfg
 
 
@@ -160,7 +160,7 @@ def test_without_a_declared_tail_the_loop_stays_unwrapped_with_or_without_check(
     for check in (True, False):
         sdfg = ingested(weighted_sum_undeclared, check=True)
         before = sdfg.to_json()
-        assert ZeroTailLoopBound(check=check).apply_pass(sdfg, {}) is None
+        assert VersionUnderPremises(guards=check, columns=False, disjoint=False).apply_pass(sdfg, {}) is None
         assert not cut_loops(sdfg) and sdfg.to_json() == before
     occ, x, y = bands(3, seed=3, poison=False)
     assert np.allclose(run(sdfg, occ, x, y), reference(occ, x, y))
