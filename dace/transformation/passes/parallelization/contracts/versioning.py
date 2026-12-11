@@ -2122,7 +2122,7 @@ class LevelLoop:
         return Schedule(levels, order, indptr, indices, target)
 
 
-def declared(loop: LoopRegion, schedule: Schedule) -> bool:
+def level_declared(loop: LoopRegion, schedule: Schedule) -> bool:
     """Whether the program declares ``schedule`` valid: ``order``/``levels`` and ``indices``/``indptr`` carry the
     program's only two ``LEVEL_SCHEDULE`` facts."""
     resolver = SymbolResolver()
@@ -2363,7 +2363,7 @@ def level_case(loop: LoopRegion) -> tuple[Schedule, bool] | None:
     probe.contract_arrays = probe.contract_reads = frozenset({target})
     if not loop_parallelizes(loop, probe):
         return None
-    validity = not declared(loop, schedule)
+    validity = not level_declared(loop, schedule)
     if validity and not Config.get_bool("optimizer", "canonicalization", "guards"):
         return None
     return schedule, validity
