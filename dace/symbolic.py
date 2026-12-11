@@ -2274,6 +2274,17 @@ class IfExpr(DaceFunction):
             return False
 
 
+def conjunction(*conditions: sympy.Basic) -> sympy.Basic:
+    """The conjunction of ``conditions``: ``sympy.And`` when every one is a SymPy Boolean, else a fold through
+    :class:`AND`, since ``sympy.And`` refuses DaCe's own ``AND``/``OR`` nodes that :func:`pystr_to_symbolic` builds."""
+    if all(isinstance(c, sympy.logic.boolalg.Boolean) for c in conditions):
+        return sympy.And(*conditions)
+    result = conditions[0]
+    for condition in conditions[1:]:
+        result = AND(result, condition)
+    return result
+
+
 def refold_booleans(expr):
     """``expr`` with its ``AND``/``OR`` nodes re-constructed EVALUATING, so literal arms fold
     (``AND(False, x)`` becomes False). :func:`pystr_to_symbolic` deliberately builds these nodes

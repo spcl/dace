@@ -71,22 +71,11 @@ def collect_enclosing_conditions(block: ControlFlowBlock, stop: ControlFlowRegio
                         if negated is not None:
                             negs.append(negated)
                 if negs:
-                    conditions.append(sp.And(*negs) if len(negs) > 1 else negs[0])
+                    conditions.append(symbolic.conjunction(*negs))
         current = parent
     if not conditions:
         return sp.true
-    if len(conditions) == 1:
-        return conditions[0]
-    try:
-        return sp.And(*conditions)
-    except TypeError:
-        # ``sp.And`` rejects DaCe's own ``AND`` / ``OR`` nodes -- ``pystr_to_symbolic`` builds
-        # them with ``evaluate=False`` and sympy does not count a Function as Boolean. Fold with
-        # DaCe's connective instead of dropping the guard; both consumers understand it.
-        out = conditions[0]
-        for cond in conditions[1:]:
-            out = symbolic.AND(out, cond)
-        return out
+    return symbolic.conjunction(*conditions)
 
 
 def parse_condition(cond_str: str) -> sp.Basic | None:
