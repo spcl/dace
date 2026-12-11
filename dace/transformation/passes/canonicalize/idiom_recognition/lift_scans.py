@@ -213,6 +213,7 @@ def scan_node(loop: LoopRegion) -> tuple[StateScan, StepSlice] | None:
     conditions go first: the proofs ask z3."""
     chain = straight_chain(loop)
     if chain is None:
+        return None
     carried = carried_symbols(loop, chain)
     reductions = {name for name in carried if is_reduction(loop, name)}
     steps = [
@@ -221,6 +222,7 @@ def scan_node(loop: LoopRegion) -> tuple[StateScan, StepSlice] | None:
         if set(carried) - reductions <= {step.symbol} and not folds_only(loop, step.symbol)
     ]
     if not steps:
+        return None
     finite = finite_state(loop, steps)
     if finite is not None:
         node = StateScan(f"{loop.label}_state_scan", tuple(sorted(finite.step.tables)))
