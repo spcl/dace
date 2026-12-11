@@ -617,12 +617,15 @@ def guard_from_block(cond: Any) -> sympy.Basic | None:
 
 
 def join_guard(first: sympy.Basic | None, second: sympy.Basic | None) -> sympy.Basic | None:
-    """The conjunction of two guards, either of which may be absent."""
+    """The conjunction of two guards, either of which may be absent. A parsed condition can be DaCe's
+    integer-valued ``AND``/``OR``, which ``sympy.And`` refuses, so those join through ``symbolic.AND``."""
     if first is None:
         return second
     if second is None:
         return first
-    return sympy.And(first, second)
+    if isinstance(first, sympy.logic.boolalg.Boolean) and isinstance(second, sympy.logic.boolalg.Boolean):
+        return sympy.And(first, second)
+    return symbolic.AND(first, second)
 
 
 def update_of(

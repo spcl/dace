@@ -19,6 +19,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.carried import (
     Row,
     carried_values,
     classify,
+    join_guard,
 )
 from dace.transformation.passes.canonicalize.value_forwarding import ForwardValues
 
@@ -631,3 +632,20 @@ if __name__ == "__main__":
     test_lift_find_first()
     test_lift_guarded_slice_is_array()
     test_lift_ignores_scans_and_copies()
+
+
+# Reproducer: dace-fortran CI (run 48865387291) crashed in LiftReductions with "expecting bool or Boolean, not
+# AND(if_cond_670, if_cond_674)": a branch condition parsed to DaCe's AND, and joining it with the enclosing guard
+# through sympy.And raised.
+def test_a_guard_parsed_to_dace_and_joins_with_an_enclosing_guard():
+    inner = symbolic.pystr_to_symbolic("p and q")
+    outer = symbolic.pystr_to_symbolic("c > 0")
+    joined = join_guard(outer, inner)
+    p, q, c = (symbolic.pystr_to_symbolic(name) for name in ("p", "q", "c"))
+    yes, no = sympy.true, sympy.false
+    for values, expected in (
+        ({p: yes, q: yes, c: 1}, True),
+        ({p: yes, q: no, c: 1}, False),
+        ({p: yes, q: yes, c: 0}, False),
+    ):
+        assert bool(symbolic.refold_booleans(joined.subs(values))) is expected
