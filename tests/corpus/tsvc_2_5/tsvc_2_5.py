@@ -638,7 +638,7 @@ def ext_break_capture(a: dace.float64[LEN_1D], out_index: dace.int64[1], out_val
 #
 # ``if cond(i): acc = acc OP expr`` inside a ConditionalBlock: state-level
 # ``AugAssignToWCR`` can't reach it and the ``acc`` carry blocks ``LoopToMap``.
-# ``LoopToConditionalReduce`` masks the addend with the OP identity on the false
+# The masked-reduce row of ``LiftReductions`` masks the addend with the OP identity on the false
 # branch, lifting to a parallel Map with WCR-on-scalar. Base TSVC ``s3111``.
 
 

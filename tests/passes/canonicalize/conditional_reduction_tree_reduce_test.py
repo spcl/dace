@@ -3,8 +3,7 @@
 
 A guarded accumulator ``if cond(i): acc OP= x`` lowers, by default, to a
 per-passing-thread guarded atomic (``reduce_atomic`` on CPU, a per-thread
-``atomicAdd`` on GPU). :class:`~dace.transformation.passes.canonicalize.
-loop_to_conditional_reduce.LoopToConditionalReduce` folds the guard into the
+``atomicAdd`` on GPU). The masked-reduce row of ``LiftReductions`` folds the guard into the
 accumulated value using the reduction identity (``masked = x if cond else
 IDENTITY(OP)``) and splits it into a mask tasklet + a plain accumulate, so the
 ``reduction_to_wcr_map`` canonicalize stage lifts it to the fast tree reduction:

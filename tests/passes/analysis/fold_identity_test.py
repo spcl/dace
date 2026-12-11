@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``fold_identity``: the one seed table NormalizeWCR, LoopToScan and LoopToConditionalReduce share."""
+"""``fold_identity``: the one seed table NormalizeWCR, LoopToScan and LiftReductions' masked row share."""
 
 import numpy as np
 import pytest

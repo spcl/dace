@@ -109,7 +109,7 @@ def guarded_sum(a: dace.float64[N], out: dace.float64[1]):
 
 
 def test_guarded_sum_carries_its_guard():
-    """LoopToConditionalReduce: the update runs only where ``a[i] > 0`` holds."""
+    """The masked row: the update runs only where ``a[i] > 0`` holds."""
     sdfg = guarded_sum.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     carried = by_container(loop)["s"]
@@ -307,7 +307,7 @@ def test_classify_plain_reduce():
 
 
 def test_classify_masked_reduce():
-    """LoopToConditionalReduce and MaskGuardedAccumulation: a guarded fold is masked."""
+    """The masked row and MaskGuardedAccumulation: a guarded fold is masked."""
     sdfg = guarded_sum.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     assert classify(by_container(loop)["s"]) is Row.MASKED_REDUCE

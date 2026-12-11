@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce.LoopToConditionalReduce`.
+"""Tests for :class:`LiftReductions`' masked-reduce row (``if cond: acc = acc OP expr``).
 
-Covers TSVC ``s3111`` (the conditional ``+=`` accumulator) and the refusal
+Covers TSVC ``s3111`` (the conditional ``+=`` accumulator) and the masked row's refusal
 contracts (non-accumulator conditional bodies, multi-write true-branches,
 unsupported ops, etc.).
 """
@@ -16,7 +16,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce import LoopToConditionalReduce
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
 
 
@@ -62,7 +62,7 @@ def test_tsvc_s3111_conditional_sum():
 
     sdfg = s3111.to_sdfg(simplify=True)
     assert _num_loops(sdfg) == 1
-    res = LoopToConditionalReduce().apply_pass(sdfg, {})
+    res = LiftReductions().apply_pass(sdfg, {})
     assert res == 1
     sdfg.validate()
     assert_cfg_list_matches_reset(sdfg)
@@ -98,7 +98,7 @@ def test_no_positives_returns_zero():
         b[0] = sum_val
 
     sdfg = kernel_no_positives_returns_zero.to_sdfg(simplify=True)
-    assert LoopToConditionalReduce().apply_pass(sdfg, {}) == 1, "the rewrite refused; the original loop also sums"
+    assert LiftReductions().apply_pass(sdfg, {}) == 1, "the rewrite refused; the original loop also sums"
     assert not any(
         isinstance(r, ConditionalBlock) for sd in sdfg.all_sdfgs_recursive() for r in sd.all_control_flow_regions()
     )
@@ -124,7 +124,7 @@ def test_all_positives_acts_like_unconditional_sum():
         b[0] = sum_val
 
     sdfg = kernel_all_positives_acts_like_unconditional_sum.to_sdfg(simplify=True)
-    assert LoopToConditionalReduce().apply_pass(sdfg, {}) == 1, "the rewrite refused; the original loop also sums"
+    assert LiftReductions().apply_pass(sdfg, {}) == 1, "the rewrite refused; the original loop also sums"
     assert not any(
         isinstance(r, ConditionalBlock) for sd in sdfg.all_sdfgs_recursive() for r in sd.all_control_flow_regions()
     )
@@ -140,9 +140,9 @@ def test_all_positives_acts_like_unconditional_sum():
 
 
 def test_refuses_unconditional_accumulator():
-    """``sum = sum + a[i]`` (no ConditionalBlock) is NOT in this pass's
-    scope -- it's the plain reduction shape that ``LoopToReduce`` already
-    handles. Refuse."""
+    """``sum = sum + a[i]`` (no ConditionalBlock) is not the masked row's
+    shape: no mask tasklet may be spliced for it. The family's plain REDUCE
+    row lifts it instead."""
 
     @dace.program
     def kernel_refuses_unconditional_accumulator(a: dace.float64[N], b: dace.float64[1]):
@@ -152,8 +152,12 @@ def test_refuses_unconditional_accumulator():
         b[0] = sum_val
 
     sdfg = kernel_refuses_unconditional_accumulator.to_sdfg(simplify=True)
-    res = LoopToConditionalReduce().apply_pass(sdfg, {})
-    assert res is None, "unconditional accumulator must be left for LoopToReduce"
+    # Family semantics: the plain row lifts the unconditional fold, so the masked refusal is pinned
+    # structurally: no ternary mask tasklet is spliced for an unguarded fold.
+    assert LiftReductions().apply_pass(sdfg, {}) is not None
+    bodies = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nd.Tasklet)]
+    assert not any("if " in b and "else" in b for b in bodies), "no mask tasklet for an unguarded fold"
+    sdfg.validate()
 
 
 def test_refuses_true_branch_writes_extra_array():
@@ -172,8 +176,13 @@ def test_refuses_true_branch_writes_extra_array():
         b[0] = sum_val
 
     sdfg = kernel_refuses_true_branch_writes_extra_array.to_sdfg(simplify=True)
-    res = LoopToConditionalReduce().apply_pass(sdfg, {})
-    assert res is None
+    # Family semantics: other normalizations may run (the family count is not the masked row's), but the
+    # masked row refuses, so the guarded branch -- and its ``out[i] = sum`` write -- must survive.
+    LiftReductions().apply_pass(sdfg, {})
+    assert any(isinstance(r, ConditionalBlock) for r in sdfg.all_control_flow_regions(recursive=True)), (
+        "the guarded prefix write must survive"
+    )
+    sdfg.validate()
 
 
 def test_argument_written_before_the_guarded_accumulate_keeps_its_last_taken_value():
@@ -191,7 +200,7 @@ def test_argument_written_before_the_guarded_accumulate_keeps_its_last_taken_val
 
     sdfg = kernel_argument_written_before_the_guarded_accumulate_keeps_its_last_taken_value.to_sdfg(simplify=True)
     a, b, c = np.array([2.0, 1.0, -1.0]), np.zeros(1), np.zeros(1)
-    assert LoopToConditionalReduce().apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_pass(sdfg, {}) is None
     sdfg(a=a, b=b, c=c, N=3)
     assert (b[0], c[0]) == (6.0, 2.0)
 
@@ -212,7 +221,7 @@ def test_refuses_else_branch_with_content():
         b[0] = sum_val + b[0]
 
     sdfg = kernel_refuses_else_branch_with_content.to_sdfg(simplify=True)
-    res = LoopToConditionalReduce().apply_pass(sdfg, {})
+    res = LiftReductions().apply_pass(sdfg, {})
     assert res is None
 
 
@@ -238,7 +247,7 @@ def test_refuses_an_addend_the_guard_keeps_in_bounds():
         out[0] = s
 
     sdfg = kernel_guarded_out_of_range_read.to_sdfg(simplify=True)
-    assert LoopToConditionalReduce().apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_pass(sdfg, {}) is None
     assert _has_conditional_block(sdfg)
 
     a = np.arange(1.0, 9.0)
@@ -259,7 +268,7 @@ def test_refuses_an_integer_modulo_the_guard_keeps_off_zero():
         out[0] = s
 
     sdfg = kernel_guarded_integer_modulo.to_sdfg(simplify=True)
-    assert LoopToConditionalReduce().apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_pass(sdfg, {}) is None
     assert _has_conditional_block(sdfg)
 
     n = np.arange(1, 9, dtype=np.int64)
@@ -285,7 +294,7 @@ def test_a_python_integer_modulo_keeps_the_symbols_its_reads_are_promoted_to():
 
     sdfg = kernel_guarded_python_modulo.to_sdfg(simplify=True)
     free_before = set(sdfg.free_symbols)
-    LoopToConditionalReduce().apply_pass(sdfg, {})
+    LiftReductions().apply_pass(sdfg, {})
     assert set(sdfg.free_symbols) <= free_before
 
     n = np.arange(1, 9, dtype=np.int64)
@@ -308,7 +317,7 @@ def test_lifts_a_floating_point_division_the_guard_keeps_off_zero():
         out[0] = s
 
     sdfg = kernel_guarded_float_division.to_sdfg(simplify=True)
-    assert LoopToConditionalReduce().apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_pass(sdfg, {}) == 1
     assert not _has_conditional_block(sdfg)
 
     # Quotients and partial sums are exact in float64, so the reference holds under any order.
@@ -341,7 +350,7 @@ def test_lifts_a_shifted_read_that_stays_in_bounds(descending: bool):
 
     kernel = kernel_shifted_read_descending if descending else kernel_shifted_read_ascending
     sdfg = kernel.to_sdfg(simplify=True)
-    assert LoopToConditionalReduce().apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_pass(sdfg, {}) == 1
     assert not _has_conditional_block(sdfg)
 
     a = np.array([1.0, -2.0, 3.0, 4.0, -5.0, 6.0, 7.0, 8.0])
@@ -355,8 +364,8 @@ def test_lifts_a_shifted_read_that_stays_in_bounds(descending: bool):
 
 def test_doesnt_lift_an_argmax_loop():
     """Argmax conditional has a different shape (writes the array's value
-    AND optionally an index, not an accumulator OP). LoopToConditionalReduce
-    must refuse so ArgMaxLift handles it."""
+    AND optionally an index, not an accumulator OP). The masked row must
+    refuse it, while the family's ARG_REDUCE row (ArgMaxLift) lifts it."""
 
     @dace.program
     def s314(a: dace.float64[N], result: dace.float64[1]):
@@ -367,13 +376,18 @@ def test_doesnt_lift_an_argmax_loop():
         result[0] = x
 
     sdfg = s314.to_sdfg(simplify=True)
-    res = LoopToConditionalReduce().apply_pass(sdfg, {})
-    assert res is None
+    # Family semantics: the ARG_REDUCE row lifts the argmax loop, so the masked refusal is pinned
+    # structurally: no ternary mask tasklet is spliced and the conditional the arg row lifts is gone.
+    assert LiftReductions().apply_pass(sdfg, {}) is not None
+    assert not any(isinstance(r, ConditionalBlock) for r in sdfg.all_control_flow_regions(recursive=True))
+    bodies = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nd.Tasklet)]
+    assert not any("if " in b and "else" in b for b in bodies), "no mask tasklet for an argmax loop"
+    sdfg.validate()
 
 
 def test_doesnt_lift_a_break_loop():
     """A break-loop has a BreakBlock in the conditional, not an accumulator
-    update; the matcher refuses (the true-branch's terminal AN check
+    update; the masked row refuses (the true-branch's terminal AN check
     eliminates this shape -- a BreakBlock is not an AccessNode)."""
 
     @dace.program
@@ -384,8 +398,11 @@ def test_doesnt_lift_a_break_loop():
             a[i] = a[i] + b[i] * c[i]
 
     sdfg = s481.to_sdfg(simplify=True)
-    res = LoopToConditionalReduce().apply_pass(sdfg, {})
-    assert res is None
+    # Family semantics: other normalizations may run, but the masked row refuses the break shape, so
+    # the guarded break must survive.
+    LiftReductions().apply_pass(sdfg, {})
+    assert _has_conditional_block(sdfg), "the guarded break must survive"
+    sdfg.validate()
 
 
 def test_refuses_a_guard_on_the_running_sum():
@@ -400,7 +417,7 @@ def test_refuses_a_guard_on_the_running_sum():
         out[0] = s
 
     sdfg = kernel_capped_sum.to_sdfg(simplify=True)
-    LoopToConditionalReduce().apply_pass(sdfg, {})
+    LiftReductions().apply_pass(sdfg, {})
     a = np.full(8, 3.0)
     out = np.zeros(1)
     sdfg(a=a, out=out, N=8)
@@ -419,7 +436,7 @@ def test_refuses_a_guard_read_its_short_circuit_keeps_in_bounds():
         out[0] = s
 
     sdfg = kernel_lookahead.to_sdfg(simplify=True)
-    LoopToConditionalReduce().apply_pass(sdfg, {})
+    LiftReductions().apply_pass(sdfg, {})
     assert _has_conditional_block(sdfg)
 
 
@@ -448,14 +465,14 @@ def _guarded_update(acc_type, condition: str, op: str = "+") -> tuple[dace.SDFG,
 def test_a_float_addend_of_an_integer_accumulator_is_refused():
     """``acc = acc * 0.5`` truncates after the product; a mask of the accumulator's type truncates 0.5 to 0."""
     sdfg, _, _ = _guarded_update(dace.int64, "p > 0", "*")
-    assert LoopToConditionalReduce().apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_pass(sdfg, {}) is None
 
 
 def test_a_symbol_assigned_past_the_guard_is_the_value_of_the_iteration_before():
     sdfg, loop, block = _guarded_update(dace.float64, "k > 0.5")
     sdfg.add_array("b", [4], dace.float64)
     loop.add_edge(block, loop.add_state("after"), dace.InterstateEdge(assignments={"k": "b[p]"}))
-    assert LoopToConditionalReduce().apply_pass(sdfg, {}) is None
+    assert LiftReductions().apply_pass(sdfg, {}) is None
 
 
 if __name__ == "__main__":

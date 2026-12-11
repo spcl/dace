@@ -1,9 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Strengthening test for
-:class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce.LoopToConditionalReduce`.
+"""Strengthening tests for ``LiftReductions``' masked-reduce row.
 
 Former soundness hole: when the accumulated addend is a COMPUTED expression (not
-a bare array element), ``_addend_gather`` traces the addend to the transient
+a bare array element), ``addend_gather`` traces the addend to the transient
 holding the product, so the guard's ``a[i]`` could not be remapped to the
 ``__addend`` connector. The folded mask tasklet then read a BARE ``a[i]`` that
 was not wired as an input -- the guard was always false and the reduction
@@ -25,7 +24,7 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce import LoopToConditionalReduce
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 
 N = dace.symbol("N")
 
@@ -63,7 +62,7 @@ def test_guarded_sum_of_squares_lifts_and_is_bit_exact():
         b[0] = s
 
     sdfg = kernel_guarded_sum_of_squares_lifts_and_is_bit_exact.to_sdfg(simplify=True)
-    res = LoopToConditionalReduce().apply_pass(sdfg, {})
+    res = LiftReductions().apply_pass(sdfg, {})
     assert res == 1, "computed-addend guarded reduction must LIFT, not refuse"
     sdfg.validate()
 
@@ -99,7 +98,7 @@ def test_guarded_sum_of_squares_bit_exact_against_sequential_reference():
         b[0] = s
 
     sdfg = kernel_guarded_sum_of_squares_bit_exact_against_sequential_reference.to_sdfg(simplify=True)
-    assert LoopToConditionalReduce().apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_pass(sdfg, {}) == 1
     sdfg.validate()
 
     rng = np.random.default_rng(31110)
@@ -129,7 +128,7 @@ def test_guarded_product_of_computed_addend_lifts():
         b[0] = p
 
     sdfg = kernel_guarded_product_of_computed_addend_lifts.to_sdfg(simplify=True)
-    assert LoopToConditionalReduce().apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert not _has_conditional_block(sdfg)
 
@@ -160,7 +159,7 @@ def test_guard_reads_a_different_element_than_the_addend_lifts():
         out[0] = s
 
     sdfg = kernel_guard_reads_a_different_element_than_the_addend_lifts.to_sdfg(simplify=True)
-    assert LoopToConditionalReduce().apply_pass(sdfg, {}) == 1
+    assert LiftReductions().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert not _has_conditional_block(sdfg)
 
@@ -288,7 +287,7 @@ def test_guard_symbol_bound_by_an_interstate_edge_lifts():
     sdfg = _build_iedge_symbol_guard_sdfg()
     assert "off" not in sdfg.symbols, "premise: the guard's symbol is NOT a global SDFG symbol"
 
-    res = LoopToConditionalReduce().apply_pass(sdfg, {})
+    res = LiftReductions().apply_pass(sdfg, {})
     assert res == 1, "an interstate-edge-bound guard symbol is defined at the guard -- must LIFT, not refuse"
     sdfg.validate()
     assert not _has_conditional_block(sdfg)
@@ -330,7 +329,7 @@ def test_refuses_indirect_guard_read():
         b[0] = s
 
     sdfg = kernel_refuses_indirect_guard_read.to_sdfg(simplify=True)
-    res = LoopToConditionalReduce().apply_pass(sdfg, {})
+    res = LiftReductions().apply_pass(sdfg, {})
     assert res is None, "indirect guard read is not expressible as a memlet subset -- must refuse"
     sdfg.validate()
 
