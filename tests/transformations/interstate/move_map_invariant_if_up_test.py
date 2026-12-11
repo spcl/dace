@@ -3,10 +3,9 @@
 its enclosing map (the inverse of ``MoveIfIntoMap`` / the map analogue of
 ``MoveLoopInvariantIfUp``).
 
-Each test builds the collapsed-map input form by running the canonicalize
-pipeline up to (but excluding) the terminal ``hoist_guards`` stage, applies the
-pass directly, and checks the structural contract plus value-preservation
-against the un-transformed reference.
+Each test builds the frontend's guarded map nest, applies the pass directly, and
+checks the structural contract plus value-preservation against the
+un-transformed reference.
 """
 
 import numpy as np
@@ -15,7 +14,6 @@ import pytest
 import dace
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.interstate.move_map_invariant_if_up import MoveMapInvariantIfUp
-from dace.transformation.passes.canonicalize.pipeline import build_stages
 
 N = dace.symbol("N")
 
@@ -45,15 +43,10 @@ def data_dependent_mask(a: dace.float64[N], b: dace.float64[N], thr: dace.float6
             b[i] = a[i] * 2.0
 
 
-def _collapsed_form(prog):
-    """Run canonicalize stages up to (excluding) ``hoist_guards`` so the
-    fully-parallel nest is a collapsed map still carrying its guard inside."""
-    sdfg = prog.to_sdfg(simplify=True)
-    for label, unit in build_stages(target="gpu"):
-        if label == "hoist_guards":
-            break
-        unit.apply_pass(sdfg, {})
-    return sdfg
+def guarded_form(prog):
+    """The frontend's form: ``map i: map j: NSDFG { if ...: ... }``, the guard inside both maps. Canonicalize already
+    hoists an invariant guard before its ``hoist_guards`` stage, so the pass is tested on what the frontend builds."""
+    return prog.to_sdfg(simplify=True)
 
 
 def _top_conds(sdfg):
@@ -61,17 +54,17 @@ def _top_conds(sdfg):
 
 
 def test_hoists_invariant_if_else():
-    """``if lim < N`` (invariant) is hoisted out of the collapsed ``map[i, j]``
+    """``if lim < N`` (invariant) is hoisted out of the ``map i: map j`` nest
     to a single top-level conditional, one map copy per branch."""
     n = 8
     rng = np.random.default_rng(3)
     a = rng.standard_normal((n, n))
 
     for lim in (5, 99):
-        sdfg = _collapsed_form(invariant_if_else)
+        sdfg = guarded_form(invariant_if_else)
         applied = MoveMapInvariantIfUp().apply_pass(sdfg, {})
         sdfg.validate()
-        assert applied == 1, f"expected one hoist, got {applied}"
+        assert applied == 2, f"expected one hoist out of each of the two maps, got {applied}"
         assert len(_top_conds(sdfg)) == 1, "guard not hoisted to a single top-level conditional"
 
         got = np.zeros((n, n))
@@ -87,10 +80,10 @@ def test_hoists_single_branch_guard():
     a = rng.standard_normal((n, n))
 
     for lim in (5, 99):
-        sdfg = _collapsed_form(invariant_single_branch)
+        sdfg = guarded_form(invariant_single_branch)
         applied = MoveMapInvariantIfUp().apply_pass(sdfg, {})
         sdfg.validate()
-        assert applied == 1, f"expected one hoist, got {applied}"
+        assert applied == 2, f"expected one hoist out of each of the two maps, got {applied}"
         assert len(_top_conds(sdfg)) == 1
 
         got = np.full((n, n), -1.0)
@@ -107,7 +100,7 @@ def test_refuses_data_dependent_guard():
     a = rng.standard_normal(n)
     thr = 0.0
 
-    sdfg = _collapsed_form(data_dependent_mask)
+    sdfg = guarded_form(data_dependent_mask)
     applied = MoveMapInvariantIfUp().apply_pass(sdfg, {})
     sdfg.validate()
     assert applied is None, "a data-dependent per-element mask must not be hoisted"
@@ -116,6 +109,24 @@ def test_refuses_data_dependent_guard():
     sdfg(a=a.copy(), b=got, thr=np.float64(thr), N=n)
     exp = np.where(a > thr, a * 2.0, 0.0)
     assert np.allclose(got, exp)
+
+
+@pytest.mark.parametrize("prog, hoists", [(invariant_if_else, True), (data_dependent_mask, False)])
+def test_may_apply_to_map_agrees_with_apply_to_map(prog, hoists):
+    """On the map whose body holds the guard, ``may_apply_to_map`` is true where ``apply_to_map`` hoists, false where
+    it refuses, and leaves the graph as it was (spcl/tactics#137: callers skip a trial on a copy of the program when it is false)."""
+    sdfg = guarded_form(prog)
+    ((entry, state),) = [
+        (n, s)
+        for n, s in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.MapEntry)
+        and any(isinstance(b, dace.nodes.NestedSDFG) and s.entry_node(b) is n for b in s.nodes())
+    ]
+    before = sdfg.hash_sdfg()
+    may = MoveMapInvariantIfUp.may_apply_to_map(state, entry)
+    assert sdfg.hash_sdfg() == before
+    assert may is hoists
+    assert MoveMapInvariantIfUp().apply_to_map(state, entry) is hoists
 
 
 if __name__ == "__main__":

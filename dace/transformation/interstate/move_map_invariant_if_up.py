@@ -726,6 +726,20 @@ class MoveMapInvariantIfUp(ppl.Pass):
         """
         return self.hoist_guards(state.sdfg, map_entry)[0] > 0
 
+    @staticmethod
+    def may_apply_to_map(state: SDFGState, map_entry: MapEntry) -> bool:
+        """Whether :meth:`apply_to_map` may hoist a guard out of ``map_entry``, read without changing the graph.
+
+        Every path of :meth:`hoist_guards` with a target needs that map's own body to hold a guard it could hoist
+        (:func:`hoistable_at` under the weakest options, or :func:`_equal_guards_at`). ``False`` means
+        :meth:`apply_to_map` hoists nothing there, so a caller that tries it on a copy first can skip the copy.
+
+        :param state: The state holding the map.
+        :param map_entry: The entry of the map.
+        :returns: ``False`` when no hoist out of the map is possible.
+        """
+        return hoistable_at(state, map_entry, True, False) is not None or _equal_guards_at(state, map_entry) is not None
+
     def hoist_guards(self, sdfg: SDFG, target: MapEntry | None) -> tuple[int, int]:
         """Hoist guards out of their maps, only out of ``target`` if given, until none remain.
 
