@@ -9,6 +9,7 @@ import pathlib
 import dace
 
 DACE_ROOT = pathlib.Path(dace.__file__).parent
+THIRD_PARTY = DACE_ROOT / "external"
 
 
 def annotation_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
@@ -35,7 +36,8 @@ def forward_annotations(path: pathlib.Path) -> list[str]:
 
 
 def test_no_module_level_annotation_names_a_class_defined_later():
-    offenders = [hit for path in sorted(DACE_ROOT.rglob("*.py")) for hit in forward_annotations(path)]
+    own_sources = [path for path in sorted(DACE_ROOT.rglob("*.py")) if not path.is_relative_to(THIRD_PARTY)]
+    offenders = [hit for path in own_sources for hit in forward_annotations(path)]
     assert not offenders, "quote these annotations, Python 3.12 evaluates them at def time:\n" + "\n".join(offenders)
 
 
