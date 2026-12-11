@@ -1851,7 +1851,8 @@ class ForwardValues(ppl.Pass):
                 for edge in state.edges():
                     state_of[id(edge)] = (owner, state)
         forwarded = 0
-        touched: OrderedSet[str] = OrderedSet()
+        # Per owning SDFG: two nests can each hold a transient of one name, and cleaning one must not drop the other
+        touched: dict[int, tuple[SDFG, OrderedSet[str]]] = {}
         store_scalars: dict[tuple[int, int, str], str] = {}
         for read, source in entries:
             found_state = state_of.get(id(read))
@@ -1860,23 +1861,19 @@ class ForwardValues(ppl.Pass):
             owner, state = found_state
             if read not in list(state.edges()):
                 continue
-            if isinstance(source, Copy) and isinstance(read.src, nodes.AccessNode):
-                touched.add(read.src.data)
-            if isinstance(source, Fill) and isinstance(read.src, nodes.AccessNode):
-                touched.add(read.src.data)
+            if isinstance(source, (Copy, Fill)) and isinstance(read.src, nodes.AccessNode):
+                touched.setdefault(id(owner), (owner, OrderedSet()))[1].add(read.src.data)
             if forward(state, read, source, matches, store_scalars):
                 forwarded += 1
-        for name in list(touched):
-            for owner in sdfg.all_sdfgs_recursive():
+        for owner, names in touched.values():
+            for name in list(names):
                 if name in owner.arrays:
                     cleanup_copy_transient(owner, name)
-        for owner in sdfg.all_sdfgs_recursive():
             for state in owner.states():
                 for node in list(state.data_nodes()):
-                    if node.data in touched and node in state.nodes() and state.degree(node) == 0:
+                    if node.data in names and node in state.nodes() and state.degree(node) == 0:
                         state.remove_node(node)
-        for owner in sdfg.all_sdfgs_recursive():
-            for name in list(touched):
+            for name in list(names):
                 if name in owner.arrays:
                     still = any(node.data == name for inner in owner.states() for node in inner.data_nodes())
                     if not still:

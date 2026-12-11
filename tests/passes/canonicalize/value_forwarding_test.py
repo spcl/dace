@@ -16,7 +16,9 @@ from forward_copies_offset_test import shifted_copy_sdfg
 import dace
 from dace import subsets
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.passes.canonicalize import value_forwarding as vf
 from dace.transformation.passes.canonicalize.value_forwarding import Copy, Fill, ForwardValues, Store
 
@@ -281,3 +283,57 @@ if __name__ == "__main__":
     test_forward_values_copy_back()
     test_forward_values_scopes_threading()
     test_fill_only_forwards_fills_never_copies()
+
+
+def nest_with_copy(name: str, read_by_condition: bool) -> dace.SDFG:
+    """A nest copying ``x[0]`` into a transient ``t``: a tasklet reads ``t`` into ``y``, or a branch reads it."""
+    nest = dace.SDFG(name)
+    nest.add_array("x", [1], dace.float64)
+    nest.add_array("y", [1], dace.float64)
+    nest.add_scalar("t", dace.float64, transient=True)
+    copy = nest.add_state("copy", is_start_block=True)
+    held = copy.add_access("t")
+    copy.add_edge(copy.add_read("x"), None, held, None, dace.Memlet("x[0]"))
+    if read_by_condition:
+        branch = ConditionalBlock("on_t")
+        nest.add_node(branch)
+        nest.add_edge(copy, branch, dace.InterstateEdge())
+        body = ControlFlowRegion("on_t_body", sdfg=nest)
+        write = body.add_state("write", is_start_block=True)
+        one = write.add_tasklet("one", {}, {"o"}, "o = 1.0")
+        write.add_edge(one, "o", write.add_write("y"), None, dace.Memlet("y[0]"))
+        branch.add_branch(CodeBlock("t > 0.0"), body)
+    else:
+        tasklet = copy.add_tasklet("double", {"i"}, {"o"}, "o = 2.0 * i")
+        copy.add_edge(held, None, tasklet, "i", dace.Memlet("t[0]"))
+        copy.add_edge(tasklet, "o", copy.add_write("y"), None, dace.Memlet("y[0]"))
+    return nest
+
+
+# Reproducer: canonicalizing TSVC s343 failed validation with "Missing symbols on nested SDFG: ['bb_index']":
+# ForwardValues forwarded a copy into bb_index in one nest and then dropped the same-named bb_index of another nest,
+# which only a branch condition read.
+def test_forwarding_in_one_nest_keeps_a_same_named_transient_of_another():
+    sdfg = dace.SDFG("two_nests_one_name")
+    sdfg.add_array("x", [1], dace.float64)
+    sdfg.add_array("y", [1], dace.float64)
+    sdfg.add_array("z", [1], dace.float64)
+    previous = None
+    for label, out, by_condition in (("forwarded", "y", False), ("guarded", "z", True)):
+        state = sdfg.add_state(label, is_start_block=previous is None)
+        if previous is not None:
+            sdfg.add_edge(previous, state, dace.InterstateEdge())
+        nest = state.add_nested_sdfg(nest_with_copy(label, by_condition), {"x"}, {"y"})
+        state.add_edge(state.add_read("x"), None, nest, "x", dace.Memlet("x[0]"))
+        state.add_edge(nest, "y", state.add_write(out), None, dace.Memlet(f"{out}[0]"))
+        previous = state
+    sdfg.validate()
+
+    ForwardValues(scopes=False).apply_pass(sdfg, {})
+
+    sdfg.validate()
+    guarded = next(s for s in sdfg.all_sdfgs_recursive() if s.label == "guarded")
+    assert "t" in guarded.arrays
+    x, y, z = np.full(1, 3.0), np.zeros(1), np.zeros(1)
+    sdfg(x=x, y=y, z=z)
+    assert y[0] == 6.0 and z[0] == 1.0
