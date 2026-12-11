@@ -420,7 +420,15 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
             for name, operand in zip(("_a", "_b", "_c"), _get_matmul_operands(node, state, sdfg)):
                 edge, desc, shape, strides = _matrix_operand(operand)
                 window, window_strides, _ = _operand_window(edge, desc, shape, strides)
-                nsdfg.add_array(name, window, desc.dtype, desc.storage, strides=window_strides, lifetime=lifetime)
+                nsdfg.add_array(
+                    name,
+                    window,
+                    desc.dtype,
+                    desc.storage,
+                    strides=window_strides,
+                    lifetime=lifetime,
+                    alignment=desc.alignment,
+                )
                 nsdfg.add_array(
                     name + "_gpu",
                     window,
@@ -429,6 +437,7 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
                     transient=True,
                     strides=window_strides,
                     lifetime=lifetime,
+                    alignment=desc.alignment,
                 )
             nstate = nsdfg.add_state()
             a = nstate.add_read("_a")
@@ -447,20 +456,22 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
                 tasklet.remove_in_connector("_conn_c")
 
             nstate.add_node(tasklet)
-            nstate.add_nedge(a, ga, dace.Memlet("_a"))
-            nstate.add_nedge(b, gb, dace.Memlet("_b"))
+            nstate.add_nedge(a, ga, dace.Memlet.from_array("_a", nsdfg.arrays["_a"]))
+            nstate.add_nedge(b, gb, dace.Memlet.from_array("_b", nsdfg.arrays["_b"]))
 
-            nstate.add_edge(ga, None, tasklet, "_conn_a", dace.Memlet("_a_gpu"))
-            nstate.add_edge(gb, None, tasklet, "_conn_b", dace.Memlet("_b_gpu"))
-            nstate.add_edge(tasklet, "_conn_c", gc, None, dace.Memlet("_c_gpu"))
-            nstate.add_nedge(gc, c, dace.Memlet("_c"))
+            nstate.add_edge(ga, None, tasklet, "_conn_a", dace.Memlet.from_array("_a_gpu", nsdfg.arrays["_a_gpu"]))
+            nstate.add_edge(gb, None, tasklet, "_conn_b", dace.Memlet.from_array("_b_gpu", nsdfg.arrays["_b_gpu"]))
+            nstate.add_edge(tasklet, "_conn_c", gc, None, dace.Memlet.from_array("_c_gpu", nsdfg.arrays["_c_gpu"]))
+            nstate.add_nedge(gc, c, dace.Memlet.from_array("_c", nsdfg.arrays["_c"]))
 
             if not equal_valued(0, node.beta):
                 rc = nstate.add_read("_c")
                 rgc = nstate.add_access("_c_gpu")
                 tasklet.add_in_connector("_conn_cin")
-                nstate.add_nedge(rc, rgc, dace.Memlet("_c"))
-                nstate.add_edge(rgc, None, tasklet, "_conn_cin", dace.Memlet("_c_gpu"))
+                nstate.add_nedge(rc, rgc, dace.Memlet.from_array("_c", nsdfg.arrays["_c"]))
+                nstate.add_edge(
+                    rgc, None, tasklet, "_conn_cin", dace.Memlet.from_array("_c_gpu", nsdfg.arrays["_c_gpu"])
+                )
 
             return nsdfg
         # End of copy to GPU
@@ -488,7 +499,9 @@ class ExpandGemmCuBLAS(ExpandGemmGPUBLAS):
         return f"{dtype}gemm"
 
 
-ExpandGemmHipBLAS = hip_dialect.hip_expansion(ExpandGemmCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS)
+ExpandGemmHipBLAS = hip_dialect.hip_expansion(
+    "ExpandGemmHipBLAS", ExpandGemmCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
+)
 
 
 @dace.library.expansion

@@ -1,10 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import dace
-from dace import SDFG, SDFGState, library, properties
+from dace import SDFG, SDFGState, library, properties, subsets
 from dace import memlet as mm
 from dace.codegen.common import sym2cpp
 from dace.frontend.common import op_repository as oprepo
-from dace.libraries.blas import blas_helpers, gpu_dialect, vendor
+from dace.libraries.blas import blas_helpers, vendor
 from dace.libraries.blas.blas_helpers import operand
 from dace.libraries.blas.nodes.symv import stored_and_mirrored
 from dace.sdfg import nodes
@@ -49,7 +49,7 @@ class ExpandSyrkPure(ExpandTransformation):
         blas_helpers.add_nested_mapped_tasklet(
             update,
             "update",
-            {"__i": f"0:{n}"},
+            {"__i": subsets.Range([(0, n - 1, 1)])},
             {"__j": stored_and_mirrored(node.uplo, False, "__i", n)[0]},
             {"__p": dace.Memlet("_product[__i, __j]"), **alpha_inputs}
             | ({} if zero else {"__c": dace.Memlet("_Cin[__i, __j]"), **beta_inputs}),
@@ -64,7 +64,7 @@ def syrk_call(node, state, sdfg, environment=None) -> SDFG:
     a, c = operand(node, state, sdfg, "_A"), operand(node, state, sdfg, "_Cout")
     prefix = blas_helpers.blas_prefix(a.desc.dtype)
     if environment is not None and prefix is not None:
-        layout = gpu_dialect.required_layout(node, a, c)
+        layout = blas_helpers.require_layout(node, a, c)
     else:
         layout = blas_helpers.matrix_layout(a, c)
     if layout is None or prefix is None:
@@ -73,15 +73,15 @@ def syrk_call(node, state, sdfg, environment=None) -> SDFG:
     k = a.shape[0 if node.transA else 1]
     if environment is not None:
         # In column-major order a row-major A reads as A^T and C as C^T: the transposition and the triangle flip
-        gpu = gpu_dialect.gpu_call(a.desc.dtype)
+        gpu = blas_helpers.cublas_dtype(a.desc.dtype)
         values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
-        scalars, arg = gpu_dialect.scalar_pointers(gpu, a.desc.dtype, **values)
+        scalars, arg = blas_helpers.cublas_scalar_pointers(gpu, a.desc.dtype, **values)
         upper, trans = node.uplo != layout.row_major, node.transA != layout.row_major
         call = (
-            f"{gpu.routine('syrk')}({gpu_dialect.HANDLE}, {gpu_dialect.fill(upper)}, {gpu_dialect.op(trans)}, {sym2cpp(c.shape[0])}, {sym2cpp(k)}, "
+            f"{gpu.routine('syrk')}({blas_helpers.CUBLAS_HANDLE}, {blas_helpers.cublas_fill(upper)}, {blas_helpers.cublas_op(trans)}, {sym2cpp(c.shape[0])}, {sym2cpp(k)}, "
             f"{arg['alpha']}, {gpu.pointer('__A')}, {sym2cpp(lda)}, {arg['beta']}, {gpu.pointer('__Cout')}, {sym2cpp(ldc)})"
         )
-        code = gpu_dialect.call_code(gpu, environment, node, scalars, call)
+        code = blas_helpers.cublas_call_code(environment, node, scalars, call)
         return blas_helpers.in_place_call(node, state, sdfg, "_Cin", "_Cout", code)
     values = blas_helpers.scales(node, alpha=node.alpha, beta=node.beta)
     scalars, arg = blas_helpers.scalar_arguments(a.desc.dtype, **values)

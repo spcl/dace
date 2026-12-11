@@ -2,81 +2,94 @@
 """HIP as a dialect of the CUDA libraries.
 
 The GPU library expansions are written against the CUDA libraries, which their HIP counterparts mirror name for name,
-so a HIP expansion is the CUDA expansion with its code renamed through a table such as ``FFT``, applied in order.
+so a HIP expansion is the CUDA expansion with its code renamed through a table such as ``BLAS`` or ``FFT``, applied in order.
 """
 
 import ctypes.util
 import functools
 import os
 import pathlib
-import re
 import shutil
 
 from dace import nodes
 from dace.transformation.transformation import ExpandTransformation
 
 #: Runtime and data-type names every library shares.
-RUNTIME = (
-    ("cuDoubleComplex", "hipDoubleComplex"),
-    ("cuComplex", "hipComplex"),
-    ("CUDA_R_", "HIP_R_"),
-    ("CUDA_C_", "HIP_C_"),
-    ("cudaMalloc", "hipMalloc"),
-    ("cudaMemcpy", "hipMemcpy"),
-    ("cudaMemset", "hipMemset"),
-    ("cudaFree", "hipFree"),
-)
+RUNTIME = {
+    "make_cuDoubleComplex": "make_hipDoubleComplex",
+    "make_cuComplex": "make_hipFloatComplex",
+    "cuDoubleComplex": "hipDoubleComplex",
+    "cuComplex": "hipComplex",
+    "CUDA_R_": "HIP_R_",
+    "CUDA_C_": "HIP_C_",
+    "cudaMalloc": "hipMalloc",
+    "cudaMemcpy": "hipMemcpy",
+    "cudaMemset": "hipMemset",
+    "cudaFree": "hipFree",
+}
 
 #: cuBLAS to hipBLAS. hipBLAS has no tensor-op algorithm; its default picks one where the device has it.
-BLAS = (
-    ("CUBLAS_GEMM_DEFAULT_TENSOR_OP", "HIPBLAS_GEMM_DEFAULT"),
-    ("cublas", "hipblas"),
-    ("CUBLAS_", "HIPBLAS_"),
-) + RUNTIME
-
-#: cuSOLVER to hipSOLVER. cuSOLVER takes cuBLAS's fill-mode and operation enums, hipSOLVER its own.
-SOLVER = (
-    ("cusolverDn", "hipsolverDn"),
-    ("CUSOLVER_", "HIPSOLVER_"),
-    ("CUBLAS_", "HIPSOLVER_"),
-) + RUNTIME
-
-
-#: cuTENSOR 2 to hipTensor 2.
-TENSOR = (
-    ("cutensor", "hiptensor"),
-    ("CUTENSOR_", "HIPTENSOR_"),
-) + RUNTIME
+BLAS = {
+    "CUBLAS_GEMM_DEFAULT_TENSOR_OP": "HIPBLAS_GEMM_DEFAULT",
+    "Cublas": "Hipblas",
+    "cublas": "hipblas",
+    "CUBLAS_": "HIPBLAS_",
+    **RUNTIME,
+}
 
 #: cuFFT to hipFFT: a prefix swap, except the inverse direction.
-FFT = (
-    ("CUFFT_INVERSE", "HIPFFT_BACKWARD"),
-    ("cufft", "hipfft"),
-    ("CUFFT_", "HIPFFT_"),
-    ("cuFFT", "hipFFT"),
-)
-
-#: The GPU BLAS each GPU solver implementation pairs with, for the transposes around a solver call.
-GPU_SOLVER_BLAS = {"cuSolverDn": "cuBLAS", "hipSolverDn": "hipBLAS"}
+FFT = {
+    "CUFFT_INVERSE": "HIPFFT_BACKWARD",
+    "cufft": "hipfft",
+    "CUFFT_": "HIPFFT_",
+    "cuFFT": "hipFFT",
+}
 
 
-def to_hip(code: str, names) -> str:
+def rocm_roots() -> list[pathlib.Path]:
+    """The ROCm roots: ``ROCM_PATH``, ``HIP_PATH``, then the root of the ``hipcc`` on ``PATH``.
+
+    :return: The roots, in that order.
+    """
+    roots = [pathlib.Path(os.environ[v]) for v in ("ROCM_PATH", "HIP_PATH") if os.environ.get(v)]
+    hipcc = shutil.which("hipcc")
+    if hipcc is not None:
+        roots.append(pathlib.Path(hipcc).resolve().parent.parent)
+    return roots
+
+
+def find_rocm_library(name: str) -> str | None:
+    """The path of a ROCm library: the loader's search first, then each ROCm root's ``lib``.
+
+    :param name: The library name, e.g. ``hipblas``.
+    :return: The path, or ``None``.
+    """
+    found = ctypes.util.find_library(name)
+    if found is not None:
+        return found
+    for root in rocm_roots():
+        for library in sorted((root / "lib").glob(f"lib{name}.so*")):
+            return str(library)
+    return None
+
+
+def to_hip(code: str, names: dict[str, str]) -> str:
     """``code`` with every CUDA name of ``names`` replaced by its HIP counterpart.
 
     :param code: The CUDA code.
-    :param names: ``(CUDA, HIP)`` pairs, exceptions before prefixes.
+    :param names: CUDA name to HIP name, exceptions before prefixes.
     :return: The HIP code.
     """
-    for cuda, hip in names:
+    for cuda, hip in names.items():
         code = code.replace(cuda, hip)
     return code
 
 
-def rename_code(result, names) -> None:
+def rename_code(result, names: dict[str, str]) -> None:
     """Renames the C++ code of a tasklet or, recursively, an SDFG to HIP.
 
     :param result: The tasklet or SDFG.
-    :param names: ``(CUDA, HIP)`` pairs.
+    :param names: CUDA name to HIP name.
     """
     if isinstance(result, nodes.Tasklet):
         result.code.as_string = to_hip(result.code.as_string, names)
@@ -88,12 +101,15 @@ def rename_code(result, names) -> None:
             node.code.as_string = to_hip(node.code.as_string, names)
 
 
-def hip_expansion(cuda_expansion: type[ExpandTransformation], environment: type, names) -> type[ExpandTransformation]:
+def hip_expansion(
+    name: str, cuda_expansion: type[ExpandTransformation], environment: type, names: dict[str, str]
+) -> type[ExpandTransformation]:
     """The HIP expansion of a CUDA one: the same graph with its code renamed.
 
+    :param name: The name of the HIP expansion class.
     :param cuda_expansion: The CUDA expansion.
     :param environment: The HIP environment to link.
-    :param names: ``(CUDA, HIP)`` pairs.
+    :param names: CUDA name to HIP name.
     :return: The HIP expansion.
     """
 
@@ -103,8 +119,6 @@ def hip_expansion(cuda_expansion: type[ExpandTransformation], environment: type,
         rename_code(result, names)
         return result
 
-    # ExpandGemmCuBLAS -> ExpandGemmHipBLAS, cuFFTFFTExpansion -> hipFFTFFTExpansion
-    name = re.sub(r"([Cc])u(?=[A-Z])", lambda m: "Hip" if m[1] == "C" else "hip", cuda_expansion.__name__)
     attributes = {
         "environments": [environment],
         "expansion": staticmethod(expansion),

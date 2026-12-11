@@ -371,7 +371,9 @@ class ExpandGemvPBLAS(ExpandTransformation):
         return sdfg
 
 
-ExpandGemvHipBLAS = hip_dialect.hip_expansion(ExpandGemvCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS)
+ExpandGemvHipBLAS = hip_dialect.hip_expansion(
+    "ExpandGemvHipBLAS", ExpandGemvCuBLAS, environments.hipblas.hipBLAS, hip_dialect.BLAS
+)
 
 
 @dace.library.node
@@ -402,7 +404,11 @@ class Gemv(dace.sdfg.nodes.LibraryNode):
 
     def __init__(self, name, location=None, transA=False, alpha=1, beta=0):
         super().__init__(
-            name, location=location, inputs={"_A", "_x", "_y"} if beta != 0 else {"_A", "_x"}, outputs={"_y"}
+            name,
+            location=location,
+            # A string beta is an expression: "s - 3" is parsed before it is compared with 0
+            inputs={"_A", "_x"} if symbolic.equal_valued(0, symbolic.pystr_to_symbolic(beta)) else {"_A", "_x", "_y"},
+            outputs={"_y"},
         )
         self.transA = transA
         self.alpha = blas_helpers.real_scale(alpha)
