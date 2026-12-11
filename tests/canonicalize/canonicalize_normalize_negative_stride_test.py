@@ -18,9 +18,9 @@ def _loops(sdfg):
 
 def test_reverse_loop_normalizes_to_positive_stride():
     """``for i in range(N-2, -1, -1): a[i+1] = a[i] + b[i]`` rewrites to a
-    positive-stride loop driving ``_loop_pos_<N>``, with ``i`` rebound on
-    each iteration so the body's memlets stay valid and iteration order
-    (and therefore semantics) is preserved."""
+    positive-stride loop driving ``_loop_pos_<N>``, with ``i`` substituted by
+    its step expression in the body so iteration order (and therefore
+    semantics) is preserved."""
 
     @dace.program
     def reverse_recurrence_reverse_loop_normalizes_to_positive_stride(a: dace.float64[N], b: dace.float64[N]):
@@ -41,7 +41,7 @@ def test_reverse_loop_normalizes_to_positive_stride():
 
 def test_reverse_recurrence_value_preserving():
     """End-to-end: the normalized loop produces the same numeric result as the
-    original Python reference (iteration order preserved by the rebinding)."""
+    original Python reference (iteration order preserved by the substitution)."""
 
     @dace.program
     def reverse_recurrence_reverse_recurrence_value_preserving(a: dace.float64[N], b: dace.float64[N]):
@@ -122,7 +122,7 @@ def test_strided_negative_loop_value_preserving(n):
 
 
 def test_loop_whose_body_reassigns_its_start_symbol_is_left_unchanged():
-    """``for i = K; i >= 0; i -= 1`` with ``K = K - 1`` in the body: the rebinding would read the moved ``K``."""
+    """``for i = K; i >= 0; i -= 1`` with ``K = K - 1`` in the body: the substitution would read the moved ``K``."""
     sdfg = dace.SDFG("negative_stride_start_reassigned")
     sdfg.add_symbol("K", dace.int64)
     sdfg.add_array("a", [16], dace.int64)
@@ -172,9 +172,9 @@ def test_symbolic_stride_of_unknown_sign_is_left_unchanged():
     assert NormalizeNegativeStride().apply_pass(sdfg, {}) is None
 
 
-def test_the_rebound_iterator_keeps_its_range():
-    """After the rewrite ``i`` is an interstate-assigned symbol, ``i = N - 1 - _loop_pos_``; the body still knows
-    ``0 <= i <= N - 1`` from that assignment and the new iterator's range."""
+def test_the_substituted_iterator_keeps_its_range():
+    """After the rewrite the body reads ``i`` as ``N - 1 - _loop_pos_0``; the new iterator's range still proves
+    ``0 <= N - 1 - _loop_pos_0 <= N - 1``, the range ``i`` had."""
     from dace import symbolic
     from dace.sdfg.state import SymbolResolver
 
@@ -187,7 +187,8 @@ def test_the_rebound_iterator_keeps_its_range():
     body.add_edge(body.add_tasklet("t", {}, {"o"}, "o = i"), "o", body.add_write("a"), None, dace.Memlet("a[i]"))
     assert NormalizeNegativeStride().apply_pass(sdfg, {}) == 1
     facts = SymbolResolver().facts_at(body)
-    for lhs, rhs in (("0", "i"), ("i", "N - 1")):
+    substituted = f"N - 1 - {loop.loop_variable}"
+    for lhs, rhs in (("0", substituted), (substituted, "N - 1")):
         relation = symbolic.Relation(
             symbolic.RelationKind.LE, symbolic.pystr_to_symbolic(lhs), symbolic.pystr_to_symbolic(rhs)
         )

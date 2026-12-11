@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Rewrite negative-stride ``LoopRegion`` loops into semantically equivalent positive-stride form."""
+"""Rewrite negative-stride ``LoopRegion`` loops into positive-stride form, substituting the old iterator in the body."""
 
 from typing import Any
 
@@ -11,6 +11,8 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.fresh_names import lowest_free_suffix
+from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_iterator
+from dace.transformation.passes.offset_loop_and_maps import tasklets_assign
 
 #: Prefix for the fresh positive-direction iterator the rewrite introduces.
 POS_ITER_PREFIX = "_loop_pos_"
@@ -45,7 +47,7 @@ def read_after_loop(loop: LoopRegion, name: str) -> bool:
 @properties.make_properties
 @xf.explicit_cf_compatible
 class NormalizeNegativeStride(ppl.Pass):
-    """Rewrite negative-stride loops into positive-stride form with rebinding."""
+    """Rewrite negative-stride loops into positive-stride form, substituting the old iterator in the body."""
 
     CATEGORY: str = "Canonicalization"
 
@@ -79,7 +81,7 @@ class NormalizeNegativeStride(ppl.Pass):
             return False
         start = loop_analysis.get_init_assignment(loop)
         end = loop_analysis.get_loop_end(loop)
-        # The rebinding ``i = start + stride * j`` reads ``start`` in every iteration
+        # The substituted ``start + stride * j`` reads ``start`` in every iteration
         if start is None or end is None or loop_analysis.body_writes(loop, start):
             return False
         # The rewrite leaves the old iterator at its last body value (unset on a zero-trip loop) instead of the first
@@ -93,26 +95,23 @@ class NormalizeNegativeStride(ppl.Pass):
 
         old_var = loop.loop_variable
         new_var = f"{POS_ITER_PREFIX}{lowest_free_suffix(sdfg, (POS_ITER_PREFIX,), with_free_symbols=True)}"
-        # Rebind the original symbol on the *first body block* via the existing loop_variable-to-body assignment edge
-        sub_expr = symbolic.symstr(symbolic.simplify(start + stride * symbolic.pystr_to_symbolic(new_var)))
-        body_start = loop.start_block
-        if body_start is None:
+        # The old iterator reads as ``start + stride * new_var`` in every iteration.
+        sub_expr = symbolic.simplify(start + stride * symbolic.pystr_to_symbolic(new_var))
+        repldict = {old_var: symbolic.symstr(sub_expr)}
+        body_nodes = [node for state in loop.states() for node in state.nodes()]
+        # A tasklet assigning the old iterator does not survive substitution.
+        if tasklets_assign(body_nodes, repldict):
             return False
-        # Add the binding to every interstate edge that enters ``body_start`` from inside the loop (i.e., the implicit
-        # "iteration entry" edges).
-        in_edges_into_start = list(loop.in_edges(body_start))
-        if in_edges_into_start:
-            for e in in_edges_into_start:
-                e.data.assignments[old_var] = sub_expr
-        else:
-            entry = loop.add_state(f"{loop.label}_neg_inv_entry", is_start_block=True)
-            loop.add_edge(entry, body_start, dace.InterstateEdge(assignments={old_var: sub_expr}))
+        if loop.start_block is None:
+            return False
 
-        # Rewrite the LoopRegion's iteration descriptors to drive ``new_var`` forward.
+        # Rewrite the LoopRegion's iteration descriptors to drive ``new_var`` forward, then substitute the old
+        # iterator by its step expression everywhere the body reads it.
         loop.loop_variable = new_var
         loop.init_statement = dace.properties.CodeBlock(f"{new_var} = 0")
         loop.loop_condition = dace.properties.CodeBlock(f"{new_var} < ({symbolic.symstr(trip)})")
         loop.update_statement = dace.properties.CodeBlock(f"{new_var} = {new_var} + 1")
+        replace_iterator(loop, None, old_var, symbolic.pystr_to_symbolic(repldict[old_var]))
         return True
 
 
