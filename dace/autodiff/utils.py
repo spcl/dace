@@ -99,9 +99,12 @@ def connector_symbol(name: str, dtype: dtypes.typeclass | None = None) -> symbol
     Always a ``symbolic.symbol``, never a bare ``sympy.Symbol``: the two compare unequal while
     still substituting for one another, which is what makes ``diff()`` return a silent zero.
     ``integer=None`` where the dtype is unknown, so that ``symbol``'s int32 default does not
-    assert an integer assumption the declaration never made.
+    assert an integer assumption the declaration never made. Floating-point connectors are
+    marked ``real=True`` so SymPy can differentiate real-valued functions such as ``Abs``.
     """
-    if isinstance(dtype, dtypes.typeclass):
+    if isinstance(dtype, dtypes.typeclass) and dtype.type is not None:
+        if dtype in dtypes.FLOAT_TYPES:
+            return symbolic.symbol(name, dtype, real=True)
         return symbolic.symbol(name, dtype)
     return symbolic.symbol(name, integer=None)
 
@@ -415,7 +418,10 @@ def extract_indices(expression: str) -> dict[str, list[str]]:
 
 
 def code_to_exprs(
-    code: str, tasklet: nd.Tasklet, symbols: dict[str, dtypes.typeclass]
+    code: str,
+    tasklet: nd.Tasklet,
+    symbols: dict[str, dtypes.typeclass],
+    connector_dtypes: dict[str, dtypes.typeclass] | None = None,
 ) -> tuple[dict[str, sp.Expr], dict[str, list[str]]]:
     """Convert a python string to a set of (simplified) symbolic sympy expressions. Currently, this
     supports only code consisting of assignment statements.
@@ -423,11 +429,20 @@ def code_to_exprs(
     :param code: the code to convert
     :param tasklet: the tasklet the code belongs to; its connectors are the defined variables
     :param symbols: the SDFG symbols visible to the code, mapped to their dtypes
+    :param connector_dtypes: optional fallback dtypes for input connectors whose declared type is unset (``void``)
     :return: map from outputs to symbolic expressions, and the map of indexed objects to indices
     """
 
     inputs: list[str] = list(tasklet.in_connectors)
     outputs: list[str] = list(tasklet.out_connectors)
+
+    def _connector_dtype(conn: str) -> dtypes.typeclass | None:
+        declared = tasklet.in_connectors.get(conn)
+        if isinstance(declared, dtypes.typeclass) and declared.type is not None:
+            return declared
+        if connector_dtypes is not None:
+            return connector_dtypes.get(conn)
+        return declared
 
     # Symbols reach the generated source through this table instead of being minted inside it from a
     # bare name: minting here is the only place that still knows their dtypes.
@@ -458,9 +473,11 @@ def code_to_exprs(
         ):
             if conn not in indexed_objects_map:
                 raise AutoDiffException(f"Expected connector '{conn}' to be in indexed objects map for pointer type")
-            indexed_objects_code += f"    {conn} = sp.IndexedBase('{conn}')\n"
+            conn_dtype = tasklet.in_connectors[conn] if conn in inputs else tasklet.out_connectors[conn]
+            real_arg = ", real=True" if conn_dtype.base_type in dtypes.FLOAT_TYPES else ""
+            indexed_objects_code += f"    {conn} = sp.IndexedBase('{conn}'{real_arg})\n"
             for idx in indexed_objects_map[conn]:
-                idx_sym = connector_symbol(idx, symbols.get(idx) or tasklet.in_connectors.get(idx))
+                idx_sym = connector_symbol(idx, symbols.get(idx) or _connector_dtype(idx))
                 # An Idx label must be integral, so a non-integer declaration cannot supply one.
                 symbol_table[idx] = sp.Idx(idx_sym if idx_sym.is_integer else symbolic.symbol(idx))
                 indexed_objects_code += f"    {idx} = {SYMBOL_TABLE_GLOBAL}['{idx}']\n"
@@ -503,9 +520,7 @@ def symbolic_execution({}):
         exec(code_fn, temp_globals)
 
         # no idea why, but simply calling symbolic_execution doesn't work
-        results = temp_globals["symbolic_execution"](
-            *[connector_symbol(inp, tasklet.in_connectors[inp]) for inp in inputs]
-        )
+        results = temp_globals["symbolic_execution"](*[connector_symbol(inp, _connector_dtype(inp)) for inp in inputs])
 
         # pystr_to_symbolic rather than sympify: it keeps `//` as int_floor and mints DaCe symbols.
         if len(outputs) > 1:
