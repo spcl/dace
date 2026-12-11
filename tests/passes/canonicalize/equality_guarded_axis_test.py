@@ -48,7 +48,7 @@ def species_update_except(
 
 
 def canonical(program: DaceProgram) -> dace.SDFG:
-    """``program`` through the canonicalization pipeline, where the pass runs at the finish stage."""
+    """``program`` through the canonicalization pipeline, where NormalizeGuards row 6 binds the axis."""
     sdfg = program.to_sdfg(simplify=True)
     canonicalize(sdfg, target="cpu")
     return sdfg

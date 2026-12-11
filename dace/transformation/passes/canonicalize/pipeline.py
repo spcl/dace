@@ -41,7 +41,6 @@ from dace.transformation.passes.canonicalize.dead_writes import DeadWriteElimina
 from dace.transformation.passes.canonicalize.distribute_if_into_maps import DistributeIfIntoMaps
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
-from dace.transformation.passes.canonicalize.equality_guarded_axis import EqualityGuardedAxisToIndex
 from dace.transformation.passes.canonicalize.expand_fill_copy import ExpandFillCopy
 from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIndexRemaps
 from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
@@ -939,8 +938,6 @@ def finish() -> Stages:
         # one element per iteration: a scalar, once shrunk
         (FINISH, ShrinkMapLocalTransients()),
         (FINISH, ConvertLengthOneArraysToScalars(single_element=True)),
-        # A map axis its body only runs where it equals a loaded value is that value (QE's ``ityp[na] == nt``)
-        (FINISH, EqualityGuardedAxisToIndex()),
         # Before the last array clean-up: the folds above give every reader of an element its own read
         (FINISH, MergeDuplicateReads()),
         # A reduction staged in a scalar and copied to one element writes that element (velocity's vcflmax[jb])
