@@ -25,7 +25,6 @@ from dace.transformation.interstate.move_if_into_map import (
 )
 from dace.transformation.interstate.state_fusion import keep_start_block
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
-from dace.transformation.passes.canonicalize.select_branch_maps import beside, merge_match
 
 
 def map_chain(region: ControlFlowRegion) -> list[SDFGState] | None:
@@ -99,7 +98,7 @@ def ancestors(region: ControlFlowRegion, block: ControlFlowBlock) -> OrderedSet[
 
 
 def before_condition(cb: ConditionalBlock) -> OrderedSet[ControlFlowBlock]:
-    """The blocks beside ``cb`` (:func:`beside`) that run before an interstate edge assigns a symbol its condition reads:
+    """The blocks beside ``cb`` (:func:`beside_branch`) that run before an interstate edge assigns a symbol its condition reads:
     the condition has no value there, so its guarded maps cannot move up to fuse with them (a scatter's conflict count,
     read off the fill beside it)."""
     reads = OrderedSet(str(s) for c, branch in cb.branches if c is not None for s in c.get_free_symbols())
@@ -118,12 +117,16 @@ def before_condition(cb: ConditionalBlock) -> OrderedSet[ControlFlowBlock]:
 
 
 def has_neighbour(cb: ConditionalBlock, states: list[SDFGState]) -> bool:
-    """Whether a state beside ``cb`` (:func:`beside`), and not before its condition (:func:`before_condition`), holds a
+    """Whether a state beside ``cb`` (:func:`beside_branch`), and not before its condition (:func:`before_condition`), holds a
     top-level map over the range of a branch map that touches a container the branch map touches: moving the condition
     in pays only when the guarded map can then fuse with it."""
+    # WHY: lazy import for the real cycle guards <-> distribute_if_into_maps
+    # (guards.sink_guards_to_maps needs DistributeIfIntoMaps; this refusal needs guards.beside_branch).
+    from dace.transformation.passes.canonicalize.guards import beside_branch
+
     branch = [(s, me) for s in states for me in sibling_maps(s)]
     excluded = before_condition(cb)
-    for st in beside(cb):
+    for st in beside_branch(cb):
         if st in excluded:
             continue
         for n in st.nodes():
@@ -192,7 +195,11 @@ class DistributeIfIntoMaps(ppl.Pass):
     @staticmethod
     def distribute(cb: ConditionalBlock) -> bool:
         """Replace ``cb`` by the guarded map states of its branches, in order; whether it moved."""
-        # An if/else of two same-range maps SelectBranchMaps merges into one selecting map, which fuses whole
+        # WHY: lazy import for the real cycle guards <-> distribute_if_into_maps
+        # (guards.sink_guards_to_maps needs DistributeIfIntoMaps; this check needs guards.merge_match).
+        from dace.transformation.passes.canonicalize.guards import merge_match
+
+        # An if/else of two same-range maps row 5 merges into one selecting map, which fuses whole
         if merge_match(cb.sdfg, cb, set(cb.sdfg.arrays)) is not None:
             return False
         found = guarded_chains(cb)

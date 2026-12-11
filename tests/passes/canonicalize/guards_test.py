@@ -23,8 +23,6 @@ from dace.transformation.passes.canonicalize.guards import (
     NormalizeGuards,
     guard_facts,
 )
-from dace.transformation.passes.canonicalize.select_branch_maps import SelectBranchMaps
-from dace.transformation.passes.canonicalize.select_same_element_stores import SelectSameElementStores
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 
@@ -230,47 +228,47 @@ def test_nested_guards_found() -> None:
 
 
 def test_branch_maps_are_maps_only() -> None:
-    """SelectBranchMaps shape: an if/else of same-range maps is two maps-only arms at the top."""
+    """Row 5 maps-only shape: an if/else of same-range maps is two maps-only arms at the top."""
     sdfg, facts = facts_for(limiter)
     assert len(facts) == 1
     fact = facts[0]
     assert "M" in fact.reads
     assert isinstance(fact.invariant_up_to, SDFG)
     assert fact.arms == (ArmKind.MAPS_ONLY, ArmKind.MAPS_ONLY)
-    assert SelectBranchMaps().apply_pass(sdfg, {}) == 1
+    assert NormalizeGuards().if_convert(sdfg) == 1
 
 
 def test_unsafe_branch_still_found_but_member_refuses() -> None:
-    """SelectBranchMaps refusal: the guard is found even when the rewrite must keep the branch."""
+    """Row 5 refusal: the guard is found even when the rewrite must keep the branch."""
     sdfg, facts = facts_for(divisor_guarded)
     assert len(facts) == 1
     assert "M" in facts[0].reads
-    assert SelectBranchMaps().apply_pass(sdfg, {}) is None
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
 
 
 def test_branches_without_partner_stay_apart() -> None:
-    """SelectBranchMaps refusal: maps-only arms without a fusion partner stay a branch."""
+    """Row 5 refusal: maps-only arms without a fusion partner stay a branch."""
     sdfg, facts = facts_for(lone_branches)
     assert len(facts) == 1
     assert facts[0].arms == (ArmKind.MAPS_ONLY, ArmKind.MAPS_ONLY)
-    assert SelectBranchMaps().apply_pass(sdfg, {}) is None
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
 
 
 def test_clip_chain_has_one_element_arms() -> None:
-    """SelectSameElementStores shape: the chain stores one element per arm."""
+    """Row 5 one-element shape: the chain stores one element per arm."""
     sdfg, facts = facts_for(clip_chain)
     assert len(facts) >= 1
     kinds: list[ArmKind] = [kind for fact in facts for kind in fact.arms]
     assert ArmKind.ONE_ELEMENT in kinds
-    assert SelectSameElementStores().apply_pass(sdfg, {}) == 1
+    assert NormalizeGuards().if_convert(sdfg) == 1
 
 
 def test_lone_store_found_but_member_refuses() -> None:
-    """SelectSameElementStores refusal: a lone guarded store is found but left to masked lifts."""
+    """Row 5 refusal: a lone guarded store is found but left to masked lifts."""
     sdfg, facts = facts_for(guarded_store)
     assert len(facts) == 1
     assert facts[0].arms == (ArmKind.ONE_ELEMENT,)
-    assert SelectSameElementStores().apply_pass(sdfg, {}) is None
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
 
 
 def test_constant_guard_found_and_lifted() -> None:

@@ -50,6 +50,7 @@ from dace.transformation.passes.canonicalize.expand_index_remaps import ExpandIn
 from dace.transformation.passes.canonicalize.forward_to_element import ForwardToElement
 from dace.transformation.passes.canonicalize.fuse_loops import FuseLoops
 from dace.transformation.passes.canonicalize.fuse_maps_at_shared_axes import FuseMapsAtSharedAxes
+from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.canonicalize.hoist_symbol_assignments import HoistSymbolAssignments
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 from dace.transformation.passes.canonicalize.idiom_recognition.conditional_last_value import ConditionalLastValue
@@ -89,8 +90,6 @@ from dace.transformation.passes.canonicalize.require_structured_control_flow imp
 from dace.transformation.passes.canonicalize.reroll_unrolled_loops import RerollUnrolledLoops
 from dace.transformation.passes.canonicalize.route_ordering_through_data import RouteOrderingThroughData
 from dace.transformation.passes.canonicalize.segment_confined_loops import SegmentConfinedLoops
-from dace.transformation.passes.canonicalize.select_branch_maps import SelectBranchMaps
-from dace.transformation.passes.canonicalize.select_same_element_stores import SelectSameElementStores
 from dace.transformation.passes.canonicalize.shrink_map_local_transients import ShrinkMapLocalTransients
 from dace.transformation.passes.canonicalize.split_flat_iterators import SplitFlatIterators
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
@@ -685,8 +684,8 @@ def normalize_statements(
     s += [(label, UniqueLoopIterators()), (label, SymbolSSA())]
     # A scratch array two loops overwrite at each iteration's start is two arrays: each loop owns, so privatizes, its own
     s += [(label, SplitLocalTransients())]
-    # An if/else-if chain storing one element is one statement for the split below
-    s += [(label, SelectSameElementStores())]
+    # An if/else-if chain storing one element is one statement for the split below (row 5 stores-only if-convert)
+    s += [(label, NormalizeGuards())]
     # ``acc = 0; for l: acc += t; C[i] = acc`` accumulates into C[i]: the lifts see one spelling of a reduction
     s += [(label, ForwardToElement())]
     s += [
@@ -695,8 +694,8 @@ def normalize_statements(
             PhaseFixpoint("statements", statement_round, NORMALIZE_ROUNDS, drivers=NORMALIZE_DRIVERS),
         )
     ]
-    # The round splits an if/else storing two elements per arm into one chain per element: each is a select now
-    s += [(label, SelectSameElementStores())]
+    # The round splits an if/else storing two elements per arm into one chain per element: each is a select now (row 5)
+    s += [(label, NormalizeGuards())]
     # Out of the loops, then to the start: an if/else that only assigns symbols is one assignment, and every
     # straight-line assignment runs first (VT's block bounds, ``cfl_w_limit``), so no state stands between the maps
     s += [(label, HoistSymbolAssignments())]
@@ -923,8 +922,8 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             *(unit for stage_label, unit in _inline_single_state(RECOMPOSE)),
             PhaseFixpoint("fusion", inner_round, FUSION_INNER_ROUNDS),
             MergeGuards(),
-            # An if/else of two same-range maps becomes one selecting map, its guard trivial for the lift below
-            SelectBranchMaps(),
+            # An if/else of two same-range maps becomes one selecting map, its guard trivial for the lift below (row 5)
+            NormalizeGuards(),
             # A conditional whose neighbours fusion only now made maps moves into its maps for the next round
             DistributeIfIntoMaps(),
             LiftTrivialIf(),

@@ -7,7 +7,7 @@ import numpy as np
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
-from dace.transformation.passes.canonicalize.select_same_element_stores import SelectSameElementStores
+from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from tests.codegen.cpf.conftest import assert_matches
 
 NC = dace.symbol("NC")
@@ -26,7 +26,7 @@ def clip_chain(z: dace.float64[NC], dd: dace.float64[NC], dtime: dace.float64):
 def test_an_if_else_if_chain_storing_one_element_is_one_select():
     sdfg = clip_chain.to_sdfg(simplify=True)
     sdfg.name = "guarded_clip_chain"
-    assert SelectSameElementStores().apply_pass(sdfg, {}) == 1
+    assert NormalizeGuards().if_convert(sdfg) == 1
     assert not any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks()), sdfg
     rng = np.random.default_rng(2)
     z, dd = 3.0 * rng.normal(size=64), rng.random(64) + 0.5
@@ -46,7 +46,7 @@ def guarded_store(z: dace.float64[NC], g: dace.bool_[NC]):
 
 def test_a_lone_guarded_store_is_left_to_the_masked_lifts():
     sdfg = guarded_store.to_sdfg(simplify=True)
-    assert SelectSameElementStores().apply_pass(sdfg, {}) is None
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
 
 
 @dace.program
@@ -222,7 +222,7 @@ def test_an_arm_copying_a_scalar_through_a_destination_memlet_is_a_select():
     # None and the pass raised AttributeError reading its size
     sdfg = scalar_copy_chain()
     sdfg.validate()
-    assert SelectSameElementStores().apply_pass(sdfg, {}) == 1
+    assert NormalizeGuards().if_convert(sdfg) == 1
     assert not any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks()), sdfg
     for n, want in ((1, 6.0), (0, -1.0)):
         y = np.zeros(1)

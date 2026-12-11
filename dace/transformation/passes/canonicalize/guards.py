@@ -10,17 +10,21 @@ condition is gone.
 facts to a fixpoint; the member passes keep their call sites until the S-tickets switch them over.
 """
 
+import copy
 import enum
+import re
 from dataclasses import dataclass
 from typing import Any
 
 import sympy
 
-from dace import SDFG, symbolic
+from dace import SDFG, dtypes, subsets, symbolic
+from dace.memlet import Memlet
 from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.tasklet_utils import integer_division
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 from dace.transformation.interstate.condition_fusion import ConditionFusion
@@ -29,9 +33,8 @@ from dace.transformation.interstate.move_map_invariant_if_up import MoveMapInvar
 from dace.transformation.passes.canonicalize.distribute_if_into_maps import DistributeIfIntoMaps
 from dace.transformation.passes.canonicalize.equality_guarded_axis import EqualityGuardedAxisToIndex
 from dace.transformation.passes.canonicalize.merge_guards import MergeGuards
-from dace.transformation.passes.canonicalize.select_branch_maps import SelectBranchMaps
-from dace.transformation.passes.canonicalize.select_same_element_stores import SelectSameElementStores
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
+from dace.transformation.passes.loop_invariant_code_motion import subset_in_bounds
 from dace.transformation.passes.pattern_matching import PatternApplyOnceEverywhere, PatternMatchAndApplyRepeated
 
 
@@ -235,7 +238,9 @@ def single_store(sdfg: SDFG, state: SDFGState) -> tuple[nodes.AccessNode, Any] |
         return None
     if edge.data.wcr is not None:
         return None
-    if edge.data.get_dst_subset(edge, state).num_elements() != 1:
+    dst_subset = edge.data.get_dst_subset(edge, state)
+    # An access-to-access copy carrying only the source side leaves the destination subset empty: not provably single.
+    if dst_subset is None or dst_subset.num_elements() != 1:
         return None
     if isinstance(edge.src, nodes.AccessNode):
         src_subset = edge.data.get_src_subset(edge, state)
@@ -347,6 +352,456 @@ def count_rewrites(result: int | dict[str, Any] | None) -> int:
     return total
 
 
+#: Most tasklets the two merged bodies may hold together (member SelectBranchMaps).
+MAX_TASKLETS: int = 64
+
+#: One arm of a chain: its condition (``None`` for the final ``else``) and its one state.
+ChainArm = tuple[CodeBlock | None, SDFGState]
+
+
+def chain_arms(block: ConditionalBlock) -> list[ChainArm] | None:
+    """The arms of ``block`` in test order, an ``else`` holding one conditional unfolded into its arms."""
+    arms: list[ChainArm] = []
+    for cond, region in block.branches:
+        state = sole_state(region)
+        if state is not None:
+            arms.append((cond, state))
+            continue
+        blocks = region.nodes()
+        if cond is None and all(isinstance(item, SDFGState) and item.number_of_nodes() == 0 for item in blocks):
+            continue
+        inner = nested_chain(region) if cond is None else None
+        if inner is None:
+            return None
+        arms.extend(inner)
+    return arms
+
+
+def nested_chain(region: ControlFlowRegion) -> list[ChainArm] | None:
+    """The arms of the one conditional block an ``else`` region holds beside empty states."""
+    if any(edge.data.assignments or not edge.data.is_unconditional() for edge in region.edges()):
+        return None
+    blocks = [item for item in region.nodes() if not (isinstance(item, SDFGState) and item.number_of_nodes() == 0)]
+    if len(blocks) != 1 or not isinstance(blocks[0], ConditionalBlock):
+        return None
+    return chain_arms(blocks[0])
+
+
+def read_subset(edge: Any, state: SDFGState) -> subsets.Subset:
+    """The subset ``edge`` reads; a copy memlet naming its destination only reads the same subset it writes."""
+    src = edge.data.get_src_subset(edge, state)
+    return src if src is not None else edge.data.get_dst_subset(edge, state)
+
+
+def stores_safe_unguarded(sdfg: SDFG, block: ConditionalBlock, arms: list[ChainArm]) -> bool:
+    """Whether every chain arm may run on every path: no integer division, conditions over symbols only."""
+    tested = {str(symbol) for cond, state in arms if cond is not None for symbol in cond.get_free_symbols()}
+    if tested & set(sdfg.arrays):
+        return False
+    facts: symbolic.Facts | None = None
+    for cond, state in arms:
+        if any(isinstance(node, nodes.Tasklet) and integer_division(state, node) for node in state.nodes()):
+            return False
+        for edge in state.edges():
+            if not isinstance(edge.src, nodes.AccessNode) or edge.data.is_empty():
+                continue
+            subset = read_subset(edge, state)
+            if not {str(symbol) for symbol in subset.free_symbols} & tested:
+                continue
+            if facts is None:
+                facts = SymbolResolver().facts_at(block)
+            if not subset_in_bounds(subset, sdfg.arrays[edge.src.data], facts):
+                return False
+    return True
+
+
+def chain_iteration_invariant(sdfg: SDFG, block: ConditionalBlock, arms: list[ChainArm]) -> bool:
+    """Whether ``block`` sits in a loop or map body and no condition changes per iteration: hoisting beats a select."""
+    tested = {str(symbol) for cond, state in arms if cond is not None for symbol in cond.get_free_symbols()}
+    assigned = {key: None for edge in sdfg.all_interstate_edges() for key in edge.data.assignments}
+    iterating = False
+    region = block.parent_graph
+    while region is not None and region is not sdfg:
+        if isinstance(region, LoopRegion):
+            iterating = True
+            inner = {key for edge in region.all_interstate_edges() for key in edge.data.assignments}
+            if str(region.loop_variable) in tested or tested & inner:
+                return False
+        region = region.parent_graph
+    node = sdfg.parent_nsdfg_node
+    state = sdfg.parent
+    if node is not None and isinstance(state, SDFGState):
+        scope = state.entry_node(node)
+        params: set[str] = set()
+        while scope is not None:
+            iterating = True
+            if isinstance(scope, nodes.MapEntry):
+                params |= {str(param) for param in scope.map.params}
+            scope = state.entry_node(scope)
+        for name in tested:
+            if name in assigned:
+                return False
+            outer = node.symbol_mapping.get(name)
+            if (
+                outer is not None
+                and {str(item) for item in symbolic.pystr_to_symbolic(str(outer)).free_symbols} & params
+            ):
+                return False
+    return iterating
+
+
+def select_code(conds: list[CodeBlock | None], has_else: bool, storing: list[int] | None = None) -> str:
+    """``__o = __v0 if (c0) else (__v1 if (c1) else __old)``; arms not in ``storing`` keep the old value."""
+
+    def value(index: int) -> str:
+        return f"__v{index}" if storing is None or index in storing else "__old"
+
+    tail = value(len(conds) - 1) if has_else else "__old"
+    tested = conds[:-1] if has_else else conds
+    for index in reversed(range(len(tested))):
+        cond = tested[index]
+        assert cond is not None
+        tail = f"({value(index)} if ({cond.as_string}) else {tail})"
+    return f"__o = {tail}"
+
+
+def convert_same_element_chain(sdfg: SDFG, block: ConditionalBlock) -> int:
+    """If-convert a chain storing one element into selects; ``0`` when a refusal keeps the branch."""
+    arms = chain_arms(block)
+    # One guarded store is a masked statement other lifts match: only chains convert.
+    if arms is None or len(arms) < 2:
+        return 0
+    found = [single_store(sdfg, state) for cond, state in arms]
+    if any(item is None for item in found):
+        return 0
+    stores: list[tuple[nodes.AccessNode, Any]] = [item for item in found if item is not None]
+    targets: dict[tuple[str, str], list[int]] = {}
+    for index, ((node, edge), (cond, state)) in enumerate(zip(stores, arms)):
+        targets.setdefault((node.data, str(edge.data.get_dst_subset(edge, state))), []).append(index)
+    names = [name for name, element in targets]
+    targets_by_name = dict(targets.keys())
+    if len(set(names)) != len(names):
+        return 0
+    reads = [{node.data for node in state.data_nodes() if state.out_degree(node) > 0} for cond, state in arms]
+    if len(targets) == 1:
+        if any(names[0] in read for read in reads):
+            return 0
+    elif any(store.data in read for (store, edge), read in zip(stores, reads)):
+        return 0
+    elif any(
+        node.data in targets_by_name and str(read_subset(edge, state)) != targets_by_name[node.data]
+        for cond, state in arms
+        for node in state.data_nodes()
+        for edge in state.out_edges(node)
+        if not edge.data.is_empty()
+    ):
+        return 0
+    if not stores_safe_unguarded(sdfg, block, arms) or chain_iteration_invariant(sdfg, block, arms):
+        return 0
+    has_else = arms[-1][0] is None
+    parent = block.parent_graph
+    merged = parent.add_state(f"{block.label}_select", is_start_block=parent.start_block is block)
+    conds = [cond for cond, state in arms]
+    selects: dict[str, nodes.Tasklet] = {}
+    for (name, element), storing in targets.items():
+        keeps_old = not has_else or len(storing) != len(arms)
+        selects[name] = merged.add_tasklet(
+            f"select_{name}",
+            {f"__v{i}": None for i in storing} | ({"__old": None} if keeps_old else {}),
+            {"__o": None},
+            select_code(conds, has_else, None if len(targets) == 1 else storing),
+        )
+        if keeps_old:
+            merged.add_edge(merged.add_read(name), None, selects[name], "__old", Memlet(f"{name}[{element}]"))
+        merged.add_edge(selects[name], "__o", merged.add_write(name), None, Memlet(data=name, subset=element))
+    for index, (cond, state) in enumerate(arms):
+        store, edge = stores[index]
+        select = selects[store.data]
+        copies: dict[nodes.Node, nodes.Node] = {
+            node: copy.deepcopy(node) for node in state.nodes() if node is not store
+        }
+        for node in copies.values():
+            merged.add_node(node)
+        for edge_item in state.edges():
+            if edge_item.dst is not store:
+                merged.add_edge(
+                    copies[edge_item.src],
+                    edge_item.src_conn,
+                    copies[edge_item.dst],
+                    edge_item.dst_conn,
+                    copy.deepcopy(edge_item.data),
+                )
+        for node in copies.values():
+            if isinstance(node, nodes.AccessNode) and node.data in selects and selects[node.data] is not select:
+                for out_edge in merged.out_edges(node):
+                    merged.add_nedge(out_edge.dst, selects[node.data], Memlet())
+        if isinstance(edge.src, nodes.AccessNode):
+            source = Memlet(data=edge.src.data, subset=copy.deepcopy(read_subset(edge, state)))
+            merged.add_edge(copies[edge.src], None, select, f"__v{index}", source)
+            continue
+        value_name = sdfg.add_scalar(
+            f"__select_{store.data}_{index}",
+            sdfg.arrays[store.data].dtype,
+            transient=True,
+            storage=dtypes.StorageType.Register,
+            find_new_name=True,
+        )[0]
+        access = merged.add_access(value_name)
+        merged.add_edge(copies[edge.src], edge.src_conn, access, None, Memlet(f"{value_name}[0]"))
+        merged.add_edge(access, None, select, f"__v{index}", Memlet(f"{value_name}[0]"))
+    for edge_item in parent.in_edges(block):
+        parent.add_edge(edge_item.src, merged, copy.deepcopy(edge_item.data))
+    for edge_item in parent.out_edges(block):
+        parent.add_edge(merged, edge_item.dst, copy.deepcopy(edge_item.data))
+    parent.remove_node(block)
+    return 1
+
+
+def beside_branch(block: ConditionalBlock) -> list[SDFGState]:
+    """States beside ``block`` and beside every conditional holding it: the innermost of nested conditionals."""
+    states: list[SDFGState] = []
+    current = block
+    while True:
+        states.extend(st for st in current.parent_graph.nodes() if isinstance(st, SDFGState))
+        owner = current.parent_graph.parent_graph
+        if not isinstance(owner, ConditionalBlock):
+            return states
+        current = owner
+
+
+def fusion_partner(block: ConditionalBlock, rng: Any, reads: set[str], writes: set[str]) -> bool:
+    """Whether a state beside ``block`` holds a top-level map over ``rng`` sharing data with the branches."""
+    for state in beside_branch(block):
+        for node in state.nodes():
+            if not isinstance(node, nodes.MapEntry) or state.entry_node(node) is not None or node.map.range != rng:
+                continue
+            ins = {edge.data.data for edge in state.in_edges(node)}
+            outs = {edge.data.data for edge in state.out_edges(state.exit_node(node))}
+            if ins & writes or outs & reads:
+                return True
+    return False
+
+
+def perfects_nest(block: ConditionalBlock, cond_names: set[str]) -> bool:
+    """Whether ``block`` is the only work of a nested SDFG that is a map body, besides condition reads."""
+    sdfg, parent = block.sdfg, block.parent_graph
+    if parent is not sdfg or sdfg is None or sdfg.parent_nsdfg_node is None:
+        return False
+    for other in parent.nodes():
+        if other is block:
+            continue
+        if not isinstance(other, SDFGState):
+            return False
+        if any(other.in_degree(node) > 0 and node.data not in cond_names for node in other.data_nodes()):
+            return False
+    parent_state = sdfg.parent
+    return isinstance(parent_state, SDFGState) and isinstance(
+        parent_state.entry_node(sdfg.parent_nsdfg_node), nodes.MapEntry
+    )
+
+
+def map_accesses(state: SDFGState, entry: nodes.MapEntry) -> set[tuple[str, str]]:
+    """``(container, subset)`` of what the map at ``entry`` reads and writes, over its whole range."""
+    edges = (*state.in_edges(entry), *state.out_edges(state.exit_node(entry)))
+    return {(edge.data.data, str(edge.data.subset)) for edge in edges if not edge.data.is_empty()}
+
+
+def branch_safe_unguarded(block: ConditionalBlock, arms: list[tuple[SDFGState, nodes.MapEntry]]) -> bool:
+    """Whether both maps may run on every path: only-one-side accesses stay in range without the guard."""
+    (state, entry), (other, entry_other) = arms
+    only_one = map_accesses(state, entry) ^ map_accesses(other, entry_other)
+    facts = SymbolResolver().facts_at(block)
+    for map_state, map_entry in arms:
+        scope = map_state.scope_subgraph(map_entry).nodes()
+        if any(isinstance(node, nodes.Tasklet) and integer_division(map_state, node) for node in scope):
+            return False
+        for edge in (*map_state.in_edges(map_entry), *map_state.out_edges(map_state.exit_node(map_entry))):
+            if edge.data.is_empty() or (edge.data.data, str(edge.data.subset)) not in only_one:
+                continue
+            if not subset_in_bounds(edge.data.subset, map_state.sdfg.arrays[edge.data.data], facts):
+                return False
+    return True
+
+
+def map_outputs(state: SDFGState, exit_node: nodes.MapExit, ren: dict[Any, Any]) -> dict[str, tuple[Any, str]] | None:
+    """Per written container, the exit in-edge and its subset under ``ren``; ``None`` when one is written twice."""
+    out: dict[str, tuple[Any, str]] = {}
+    for edge in state.in_edges(exit_node):
+        if edge.data.is_empty():
+            continue
+        inner = copy.deepcopy(edge.data)
+        inner.replace(ren)
+        if edge.data.data in out:
+            return None
+        out[edge.data.data] = (edge, str(inner.subset))
+    return out
+
+
+@dataclass(slots=True)
+class BranchMerge:
+    """Two branch maps the matcher admits."""
+
+    cond: CodeBlock
+    region_t: ControlFlowRegion
+    state: SDFGState
+    entry: nodes.MapEntry
+    other: SDFGState
+    entry_f: nodes.MapEntry
+    rename: dict[Any, Any]
+    cond_data: list[str]
+    body_f: list[nodes.Node]
+    exit_t: nodes.MapExit
+    outs_t: dict[str, tuple[Any, str]]
+    outs_f: dict[str, tuple[Any, str]]
+
+
+def merge_match(sdfg: SDFG, block: ConditionalBlock, arrays: set[str]) -> BranchMerge | None:
+    """The two arms' maps when they cover one range, write the same elements, and may run unguarded."""
+    if len(block.branches) != 2 or block.branches[0][0] is None or block.branches[1][0] is not None:
+        return None
+    cond, region_t = block.branches[0]
+    region_f = block.branches[1][1]
+    found_t = branch_map_of(region_t)
+    found_f = branch_map_of(region_f)
+    if found_t is None or found_f is None:
+        return None
+    (state, entry), (other, entry_f) = found_t, found_f
+    params, params_f = entry.map.params, entry_f.map.params
+    if len(params) != len(params_f):
+        return None
+    rename = {
+        param_f: symbolic.pystr_to_symbolic(param_t) for param_f, param_t in zip(params_f, params) if param_f != param_t
+    }
+    range_f = copy.deepcopy(entry_f.map.range)
+    range_f.replace(rename)
+    if range_f != entry.map.range:
+        return None
+    cond_names = {str(symbol) for symbol in cond.get_free_symbols()}
+    if cond_names & (set(params) | set(params_f)):
+        return None
+    cond_data = sorted(cond_names & arrays)
+    if any(sdfg.arrays[name].total_size != 1 for name in cond_data):
+        return None
+    if any(node.data in cond_data and state.in_degree(node) > 0 for st in (state, other) for node in st.data_nodes()):
+        return None
+    body_t = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
+    body_f = other.scope_subgraph(entry_f, include_entry=False, include_exit=False).nodes()
+    if sum(isinstance(node, nodes.Tasklet) for node in [*body_t, *body_f]) > MAX_TASKLETS:
+        return None
+    exit_t, exit_f = state.exit_node(entry), other.exit_node(entry_f)
+    outs_t, outs_f = map_outputs(state, exit_t, {}), map_outputs(other, exit_f, rename)
+    if outs_t is None or outs_f is None or set(outs_t) != set(outs_f):
+        return None
+    if any(outs_t[key][1] != outs_f[key][1] for key in outs_t):
+        return None
+    reads = {
+        edge.data.data for st, en in ((state, entry), (other, entry_f)) for edge in st.in_edges(en) if edge.data.data
+    }
+    if not perfects_nest(block, cond_names) and not fusion_partner(block, entry.map.range, reads, set(outs_t)):
+        return None
+    if not branch_safe_unguarded(block, [found_t, found_f]):
+        return None
+    return BranchMerge(cond, region_t, state, entry, other, entry_f, rename, cond_data, body_f, exit_t, outs_t, outs_f)
+
+
+def copy_else_body(sdfg: SDFG, merge: BranchMerge) -> dict[nodes.Node, nodes.Node]:
+    """Copy the else body into the if map, renamed and given fresh containers; returns the copy of each else node."""
+    state, entry, other, entry_f, rename = merge.state, merge.entry, merge.other, merge.entry_f, merge.rename
+    mapping: dict[nodes.Node, nodes.Node] = {}
+    renamed: dict[str, str] = {}
+    for node in merge.body_f:
+        new = copy.deepcopy(node)
+        if isinstance(node, nodes.AccessNode):
+            if node.data not in renamed:
+                renamed[node.data] = sdfg.add_datadesc(node.data + "_else", copy.deepcopy(sdfg.arrays[node.data]), True)
+            new.data = renamed[node.data]
+        state.add_node(new)
+        mapping[node] = new
+
+    def moved(memlet: Memlet) -> Memlet:
+        result = copy.deepcopy(memlet)
+        result.replace(rename)
+        if result.data in renamed:
+            result.data = renamed[result.data]
+        return result
+
+    for edge in other.edges():
+        if edge.src in mapping and edge.dst in mapping:
+            state.add_edge(mapping[edge.src], edge.src_conn, mapping[edge.dst], edge.dst_conn, moved(edge.data))
+    reads: dict[str, nodes.AccessNode] = {}
+    for edge in other.out_edges(entry_f):
+        if edge.dst not in mapping:
+            continue
+        if edge.data.is_empty():
+            state.add_nedge(entry, mapping[edge.dst], Memlet())
+            continue
+        (outer,) = [item for item in other.in_edges(entry_f) if item.dst_conn == "IN_" + edge.src_conn[4:]]
+        name = outer.data.data
+        if name not in reads:
+            reads[name] = state.add_read(name)
+        conn = entry.next_connector(name)
+        entry.add_in_connector("IN_" + conn)
+        entry.add_out_connector("OUT_" + conn)
+        state.add_edge(reads[name], None, entry, "IN_" + conn, moved(outer.data))
+        state.add_edge(entry, "OUT_" + conn, mapping[edge.dst], edge.dst_conn, moved(edge.data))
+    return mapping
+
+
+def add_selects(sdfg: SDFG, merge: BranchMerge, mapping: dict[nodes.Node, nodes.Node]) -> None:
+    """Route each output's two values into fresh scalars and a select on the condition, into the if map's exit."""
+    state, entry, cond, cond_data, exit_t = merge.state, merge.entry, merge.cond, merge.cond_data, merge.exit_t
+    code_cond = cond.as_string
+    cond_conns = {name: f"__cond{i}" for i, name in enumerate(cond_data)}
+    for name, conn in cond_conns.items():
+        code_cond = re.sub(rf"\b{re.escape(name)}\b(?:\[[0,\s]*\])?", conn, code_cond)
+    cond_inputs: dict[str, str] = {}
+    for name in cond_data:
+        outer = entry.next_connector(name)
+        entry.add_in_connector("IN_" + outer)
+        entry.add_out_connector("OUT_" + outer)
+        state.add_edge(state.add_read(name), None, entry, "IN_" + outer, Memlet(f"{name}[0]"))
+        cond_inputs[name] = "OUT_" + outer
+    for name, outs in merge.outs_t.items():
+        edge_t = outs[0]
+        edge_f = merge.outs_f[name][0]
+        dtype = sdfg.arrays[name].dtype
+        picks = []
+        for tag, src, conn in (("t", edge_t.src, edge_t.src_conn), ("f", mapping[edge_f.src], edge_f.src_conn)):
+            scalar = sdfg.add_scalar(
+                f"__select_{name}_{tag}",
+                dtype,
+                transient=True,
+                storage=dtypes.StorageType.Register,
+                find_new_name=True,
+            )[0]
+            node = state.add_access(scalar)
+            state.add_edge(src, conn, node, None, Memlet(f"{scalar}[0]"))
+            picks.append(node)
+        select = state.add_tasklet(
+            f"select_{name}",
+            {"__t": None, "__f": None, **dict.fromkeys(cond_conns.values())},
+            {"__o": None},
+            f"__o = __t if ({code_cond}) else __f",
+        )
+        for data_name, conn in cond_conns.items():
+            state.add_edge(entry, cond_inputs[data_name], select, conn, Memlet(f"{data_name}[0]"))
+        state.add_edge(picks[0], None, select, "__t", Memlet(f"{picks[0].data}[0]"))
+        state.add_edge(picks[1], None, select, "__f", Memlet(f"{picks[1].data}[0]"))
+        state.add_edge(select, "__o", exit_t, edge_t.dst_conn, copy.deepcopy(edge_t.data))
+        state.remove_edge(edge_t)
+
+
+def try_merge_branch_maps(sdfg: SDFG, block: ConditionalBlock, arrays: set[str]) -> int:
+    """Merge one if/else pair of same-range maps into one selecting map; ``0`` when a refusal keeps the branch."""
+    merge = merge_match(sdfg, block, arrays)
+    if merge is None:
+        return 0
+    add_selects(sdfg, merge, copy_else_body(sdfg, merge))
+    # The if branch now holds both; the else is unreachable and the fold row removes it.
+    block.branches[0] = (CodeBlock("1"), merge.region_t)
+    return 1
+
+
 @transformation.explicit_cf_compatible
 class NormalizeGuards(ppl.Pass):
     """The six conditionals-family rows applied to a fixpoint, in design order.
@@ -354,8 +809,8 @@ class NormalizeGuards(ppl.Pass):
     Rows: (1) fold constant conditions, (2) hoist each guard to its invariance level, (3) sink a guard whose arms
     are only maps into those maps, (4) merge equal or opposite neighbours and fold a guard nested alone, (5)
     if-convert arms that only store, (6) bind a map axis a guard compares to a loaded value. Each row screens on
-    the facts and delegates to its member passes, which keep their refusals; members keep their call sites until
-    the S-tickets switch them over.
+    the facts and keeps its refusals; rows 1-4 and 6 delegate to their member passes, row 5 runs its inlined
+    stores-only rewrite; members keep their call sites until the S-tickets switch them over.
     """
 
     CATEGORY: str = "Canonicalization"
@@ -412,8 +867,17 @@ class NormalizeGuards(ppl.Pass):
             for fact in guard_facts(sdfg)
         ):
             return 0
-        converted = count_rewrites(SelectSameElementStores().apply_pass(sdfg, {}))
-        return converted + count_rewrites(SelectBranchMaps().apply_pass(sdfg, {}))
+        converted = 0
+        for nested in sdfg.all_sdfgs_recursive():
+            # Outermost first: converting a chain retires the conditional blocks nested in its else arm.
+            for block in [item for item in nested.all_control_flow_blocks() if isinstance(item, ConditionalBlock)]:
+                if block.parent_graph is not None and block in block.parent_graph.nodes():
+                    converted += convert_same_element_chain(nested, block)
+        for nested in sdfg.all_sdfgs_recursive():
+            arrays = set(nested.arrays)
+            for block in [item for item in nested.all_control_flow_blocks() if isinstance(item, ConditionalBlock)]:
+                converted += try_merge_branch_maps(nested, block, arrays)
+        return converted
 
     def bind_equality_guarded_axes(self, sdfg: SDFG) -> int:
         """Row 6: bind a map axis to the value a guard over it compares against, a lookup for a scan."""

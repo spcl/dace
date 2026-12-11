@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``SelectBranchMaps``: an ``if/else`` on a symbol whose branches each map the same range into the same array
+"""Row 5 map if-conversion: an ``if/else`` on a symbol whose branches each map the same range into the same array
 becomes one map selecting per element, which then fuses with its producer."""
 
 import numpy as np
@@ -9,8 +9,8 @@ import dace
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.transformation.passes.canonicalize.guards import NormalizeGuards
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
-from dace.transformation.passes.canonicalize.select_branch_maps import SelectBranchMaps
 
 N, M = dace.symbol("N"), dace.symbol("M")
 
@@ -82,21 +82,23 @@ def test_a_branch_the_guard_protects_stays_a_branch():
     """Merged, every element would compute the guarded arm: a division by zero, a read past the end of ``c``."""
     for program in (divisor_guarded_by_the_branch, read_kept_in_range_by_the_branch):
         sdfg = program.to_sdfg(simplify=True)
-        assert SelectBranchMaps().apply_pass(sdfg, {}) is None
+        # Row 5 must not merge: other rows may still sink the guard into the maps.
+        assert NormalizeGuards().if_convert(sdfg) == 0
 
 
 # Reproducer: Fix the canon-perf regressions extended CI caught (06303cc353)
 def test_branch_maps_without_a_fusion_partner_stay_apart():
     """Merged, each element would compute both arms with nothing to fuse with: the branch stays."""
     sdfg = lone_branches.to_sdfg(simplify=True)
-    assert SelectBranchMaps().apply_pass(sdfg, {}) is None
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
     assert any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks())
 
 
 def test_the_two_branch_maps_become_one_selecting_map():
     sdfg = limiter.to_sdfg(simplify=True)
     assert any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks())
-    assert SelectBranchMaps().apply_pass(sdfg, {}) == 1
+    # Row 5 of the family merges the maps; the trivial guard folds in a later row.
+    assert NormalizeGuards().if_convert(sdfg) == 1
     sdfg.validate()
     rng = np.random.default_rng(0)
     a, b = rng.random(16) - 0.5, rng.random(16) - 0.5
@@ -115,7 +117,7 @@ def test_a_branch_copying_beside_its_map_stays_a_branch():
     state.add_nedge(state.add_read("a"), state.add_write("c"), dace.Memlet("a[0] -> [0]"))
     sdfg.validate()
 
-    assert SelectBranchMaps().apply_pass(sdfg, {}) is None
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
     assert any(isinstance(b, ConditionalBlock) for b in sdfg.all_control_flow_blocks())
 
 
@@ -175,12 +177,12 @@ def guarded_arm_sdfg(name: str, cond: str, flag: bool) -> dace.SDFG:
 
 def test_an_arm_behind_an_interstate_condition_stays_a_branch():
     sdfg = guarded_arm_sdfg("select_guarded_arm", "d > 5", True)
-    assert not SelectBranchMaps().apply_pass(sdfg, {})
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
 
 
 def test_a_one_element_array_condition_keeps_a_valid_select():
     sdfg = guarded_arm_sdfg("select_subscripted_cond", "c[0] > 0", False)
-    assert SelectBranchMaps().apply_pass(sdfg, {})
+    assert NormalizeGuards().apply_pass(sdfg, {}) is not None
     sdfg.validate()
     y, z = np.zeros(4), np.zeros(4)
     sdfg(a=np.arange(4.0), y=y, z=z, c=np.ones(1), d=0)
@@ -223,7 +225,7 @@ def test_a_gather_the_guard_protects_stays_a_branch():
         {"o": dace.Memlet("B[i]")},
         external_edges=True,
     )
-    assert SelectBranchMaps().apply_pass(sdfg, {}) is None
+    assert NormalizeGuards().apply_pass(sdfg, {}) is None
     A, out, B = np.arange(1.0, 9.0), np.zeros(8), np.zeros(8)
     sdfg(A=A, idx=np.full(8, 2**40, dtype=np.int64), out=out, B=B, flag=0, N=8)
     assert np.array_equal(out, 2.0 * A)
