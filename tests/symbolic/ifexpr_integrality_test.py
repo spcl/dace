@@ -2,14 +2,14 @@
 """A conditional expression of integer arms is integer arithmetic: its predicate is no value of it.
 
 HoistSymbolAssignments folds ICON's ``get_indices`` into ``e = (e_in if jb == endblk else nproma)``; a buffer sized
-``e - s + 1`` (LoopToStreamCompaction's mask) was rejected as a non-integral extent.
+``e - s + 1`` (LiftScans' mask) was rejected as a non-integral extent.
 """
 
 import dace
 from dace import symbolic
 
 
-# Reproducer: VT canonicalize failed in LoopToStreamCompaction after HoistSymbolAssignments
+# Reproducer: VT canonicalize failed in LiftScans after HoistSymbolAssignments
 def test_an_extent_of_conditional_bounds_is_integral():
     sdfg = dace.SDFG("ifexpr_extent")
     for name in ("jb", "endblk", "e_in", "nproma", "s"):

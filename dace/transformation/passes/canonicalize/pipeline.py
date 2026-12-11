@@ -535,7 +535,7 @@ def ingest(target: str) -> Stages:
         # preparation region before it, which the matcher does not see through.
         (INGEST, LiftBreakToFindFirst(chunk=FIND_FIRST_CHUNK[target])),
         # While the counter is still a symbol the frontend bumps on an edge: later it becomes a scalar in the dataflow
-        (INGEST, LiftScans()),
+        (INGEST, LiftScans(lift_compaction=False)),
         # A weight that ends in zeros makes the loop iterations from its first zero on no-ops: the loop stops there
         (
             INGEST,

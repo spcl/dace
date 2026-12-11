@@ -13,10 +13,10 @@ from dace.sdfg import nodes as nd
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import (
     INCREMENT_PREFIX,
+    MASK_PREFIX,
     MIN_PREFIX,
     LiftScans,
 )
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import MASK_PREFIX
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus import corpus_suite as suite
 from tests.corpus.gpu_offload_corpus_test import canon_gpu
@@ -96,7 +96,7 @@ def canonical(program) -> dace.SDFG:
 def lifted_alone(program) -> int | None:
     """The pass alone on the frontend's graph; validates what it leaves."""
     sdfg = program.to_sdfg(simplify=True)
-    result = LiftScans().apply_pass(sdfg, {})
+    result = LiftScans(lift_compaction=False).apply_pass(sdfg, {})
     sdfg.validate()
     return result
 

@@ -22,12 +22,12 @@ from dace.transformation.passes.canonicalize.idiom_recognition.candidates import
 from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.canonicalize.idiom_recognition.linear_algebra import LiftLinearAlgebra
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_conditional_reduce import LoopToConditionalReduce
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_einsum import LoopToEinsum
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_scan import LoopToScan
 from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_state_scan import LoopToStateScan
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import LoopToStreamCompaction
 from dace.transformation.passes.canonicalize.idiom_recognition.mask_guarded_accumulation import (
     MaskGuardedAccumulation,
 )
@@ -66,7 +66,10 @@ def recognizers(lift: bool, lift_copy: bool, interchange_carry_with_map: bool, t
         # Its gathered products become one batched call the compaction below feeds
         units += [LoopToEinsum(gathered=True)]
     # S1/S2/S4 take the seed, combine, and chained-accumulation sites; the family normalizes only its own lifts.
-    units += [LoopToStreamCompaction(), recurrences[5]]
+    units += [
+        LiftScans(interchange_carry_with_map=interchange_carry_with_map, target=target, lift_counter=False),
+        recurrences[5],
+    ]
     return units
 
 

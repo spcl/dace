@@ -9,7 +9,7 @@ import dace
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import Scan
 from dace.transformation.passes.canonicalize.finalize import finalize_for_target
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import IDX_PREFIX, MASK_PREFIX
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import IDX_PREFIX, MASK_PREFIX
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import BLOCK
 
@@ -53,10 +53,6 @@ def test_the_chunked_form_packs_in_order_and_counts(n: int):
     want = src[kept] * weight[kept]
     assert int(count[0]) == want.size
     np.testing.assert_array_equal(packed[: want.size], want)
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-q"])
 
 
 M = dace.symbol("M", dtype=dace.int64)
@@ -124,3 +120,11 @@ def test_a_compaction_under_a_sequential_outer_loop_reads_the_outer_iterator_in_
         assert int(count[r]) == want.size
         np.testing.assert_array_equal(packed[r, : want.size], want)
         scale = 0.5 * scale + src[r, 0]
+
+
+if __name__ == "__main__":
+    test_the_chunked_form_has_no_mask_rank_scan_or_reduce()
+    for n in (1, 7, BLOCK - 1, BLOCK, 3 * BLOCK + 11):
+        test_the_chunked_form_packs_in_order_and_counts(n)
+    test_a_compaction_in_each_row_of_a_parallel_row_loop_is_not_chunked()
+    test_a_compaction_under_a_sequential_outer_loop_reads_the_outer_iterator_in_its_blocks()
