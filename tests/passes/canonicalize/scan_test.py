@@ -114,7 +114,7 @@ def compact(a: dace.float64[N], b: dace.float64[N], jout: dace.int64[1]):
 
 
 def test_classify_scan_compaction():
-    """LoopToStreamCompaction: a guarded fresh store at the carried cursor ``j`` is a compaction."""
+    """LiftScans: a guarded fresh store at the carried cursor ``j`` is a compaction."""
     sdfg = compact.to_sdfg(simplify=True)
     (loop,) = loops_of(sdfg)
     assert classify_scan(by_container(loop)["a"]) is ScanRow.COMPACTION
@@ -208,12 +208,16 @@ def test_lift_scans_default_params():
     assert LiftScans(interchange_carry_with_map=False, target="gpu").target == "gpu"
 
 
-def test_lift_scans_decides_only():
-    """No call site yet: applying decides (walks every loop) and rewrites nothing."""
+def test_lift_scans_applies_only_the_compaction_row():
+    """Other rows only decide; the compaction program lifts natively and validates."""
     for program in (prefix_sum, automaton):
         sdfg = program.to_sdfg(simplify=True)
         assert LiftScans().apply_pass(sdfg, {}) is None
         sdfg.validate()
+    sdfg = compact.to_sdfg(simplify=True)
+    assert LiftScans().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert not [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
 
 
 if __name__ == "__main__":
@@ -230,4 +234,4 @@ if __name__ == "__main__":
     test_classify_scan_masked_copy_is_none()
     test_classify_scan_input_store_is_none()
     test_lift_scans_default_params()
-    test_lift_scans_decides_only()
+    test_lift_scans_applies_only_the_compaction_row()

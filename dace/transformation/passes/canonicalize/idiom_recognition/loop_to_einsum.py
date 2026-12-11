@@ -1036,12 +1036,12 @@ def control_reads(nest: LoopRegion) -> dict[str, None]:
 def guarded_work_state(nest: LoopRegion) -> tuple[ControlFlowRegion, SDFGState] | None:
     """The one-branch guard of a compaction-shaped ``nest`` and the first state of that branch doing work, when
     everything else around it only binds symbols."""
-    # Avoid import loop: loop_to_stream_compaction reaches this module through the codegen targets
-    from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import (
-        LoopToStreamCompaction,
+    # Avoid import loop: lift_scans reaches this module through the codegen targets
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import (
+        LiftScans,
     )
 
-    found = LoopToStreamCompaction().match_nest(nest)
+    found = LiftScans().match_nest(nest)
     if found is None:
         return None
     levels, guard = found
@@ -1050,7 +1050,7 @@ def guarded_work_state(nest: LoopRegion) -> tuple[ControlFlowRegion, SDFGState] 
     if len(guard.branches) != 1 or guard.branches[0][0] is None:
         return None
     branch = guard.branches[0][1]
-    chain = LoopToStreamCompaction().body_chain(branch)
+    chain = LiftScans().body_chain(branch)
     if chain is None:
         return None
     at = next((i for i, b in enumerate(chain) if isinstance(b, SDFGState) and b.number_of_nodes()), None)
@@ -1135,8 +1135,8 @@ def clone(product: Product, parent: ControlFlowRegion) -> tuple[LoopRegion, Cont
 
 
 def rewrite(product: Product) -> None:
-    # Avoid import loop: loop_to_stream_compaction reaches this module through the codegen targets
-    from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import COUNT_DTYPE
+    # Avoid import loop: lift_scans reaches this module through the codegen targets
+    from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import COUNT_DTYPE
 
     sdfg = product.state.sdfg
     parent = product.nest.parent_graph

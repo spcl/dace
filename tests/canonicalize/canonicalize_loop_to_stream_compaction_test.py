@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction.LoopToStreamCompaction`.
+"""Tests for :class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans`.
 
 Covers the TSVC conditional-append kernels ``s341`` / ``s342`` / ``s343``, two synthetic
 compactions (cursor bumped AFTER the writes, and a stride-2 cursor), the whole-nest claim
@@ -25,11 +25,11 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.symbolic import permutation
 from dace.transformation.passes.analysis import scopes
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan import INCREMENT_PREFIX
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import (
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import (
     IDX_PREFIX,
     MASK_PREFIX,
     TOTAL_PREFIX,
-    LoopToStreamCompaction,
+    LiftScans,
     NestLevel,
 )
 from dace.transformation.passes.canonicalize.idiom_recognition.recognize import IdiomRecognition
@@ -169,12 +169,12 @@ def s343_kernel(aa: dace.float64[M, M], bb: dace.float64[M, M], flat: dace.float
 
 
 def up_to_stream_compaction(program) -> dace.SDFG:
-    """``program`` through the canonicalize recipe, stopped just before ``LoopToStreamCompaction``."""
+    """``program`` through the canonicalize recipe, stopped just before ``LiftScans``."""
     sdfg = program.to_sdfg(simplify=True)
-    # The recognizers run inside IdiomRecognition: expand it so the walk stops at LoopToStreamCompaction itself
+    # The recognizers run inside IdiomRecognition: expand it so the walk stops at LiftScans itself
     for label, unit in build_stages():
         for member in unit.units if isinstance(unit, IdiomRecognition) else [unit]:
-            if isinstance(member, LoopToStreamCompaction):
+            if isinstance(member, LiftScans):
                 return sdfg
             member.apply_pass(sdfg, {})
     return sdfg
@@ -481,7 +481,7 @@ def test_guard_as_body_start_block():
     loop = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable][0]
     assert isinstance(loop.start_block, dace.sdfg.state.ConditionalBlock)  # no preamble to bind on
 
-    assert LoopToStreamCompaction().apply_pass(sdfg, {}) == 1
+    assert LiftScans().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert_cfg_list_matches_reset(sdfg)
     assert num_loops(sdfg) == 0
@@ -605,7 +605,7 @@ def inplace_via_noop_cast(Z: dace.float64[N], I: dace.int64[N]):
             c = c + 1
 
 
-# Reproducer: LoopToStreamCompaction's in-place alias check reads a copy between two access nodes on bot... (53601cf943)
+# Reproducer: LiftScans' in-place alias check reads a copy between two access nodes on bot... (53601cf943)
 def test_refuse_in_place_compaction_through_an_array_to_array_copy():
     """The no-op cast leaves ``Z[i] -> Z[c]``, one copy edge whose memlet names only the read side."""
     assert not lifted(build(inplace_via_noop_cast))
@@ -754,7 +754,7 @@ def test_refuse_non_unit_stride():
     sdfg = strided.to_sdfg(simplify=True)
     loops = [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable]
     assert loops
-    assert LoopToStreamCompaction().loop_extent(loops[0]) == (None, None)
+    assert LiftScans().loop_extent(loops[0]) == (None, None)
     # The extent helper declining is the mechanism; the refusal itself is the contract.
     assert not lifted(build(strided))
 
@@ -767,7 +767,7 @@ def test_refuse_side_effecting_body():
     SDFG, same pipeline prefix, ``side_effects`` the only difference.
     """
     clean = up_to_stream_compaction(bump_after_writes)
-    assert LoopToStreamCompaction().apply_pass(clean, {}) == 1
+    assert LiftScans().apply_pass(clean, {}) == 1
 
     marked = up_to_stream_compaction(bump_after_writes)
     loop = [r for r in marked.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable][0]
@@ -775,7 +775,7 @@ def test_refuse_side_effecting_body():
     assert tasklets
     for tasklet in tasklets:
         tasklet.side_effects = True
-    assert LoopToStreamCompaction().apply_pass(marked, {}) is None
+    assert LiftScans().apply_pass(marked, {}) is None
 
 
 def guarded_count() -> dace.SDFG:
@@ -814,7 +814,7 @@ def guarded_count() -> dace.SDFG:
 def test_refuse_a_count_the_cursor_indexes_nothing_with():
     """Nothing is appended: the count is a guarded sum, which the reduction lifts take without a mask."""
     sdfg = guarded_count()
-    assert LoopToStreamCompaction().apply_pass(sdfg, {}) is None
+    assert LiftScans().apply_pass(sdfg, {}) is None
     canonicalize(sdfg, validate=True)
     assert not lifted(sdfg)
     b, cout = np.random.default_rng(5).random(97), np.zeros(1, np.int64)
@@ -832,14 +832,14 @@ def test_refuse_pinned_sequential_loop():
     for region in pinned.all_control_flow_regions():
         if isinstance(region, LoopRegion) and region.loop_variable:
             region.pinned_sequential = True
-    assert LoopToStreamCompaction().apply_pass(pinned, {}) is None
+    assert LiftScans().apply_pass(pinned, {}) is None
 
 
 def test_pass_is_a_no_op_when_it_refuses():
     """A pass that does not apply must not mutate: refusal leaves the SDFG byte-identical."""
     sdfg = build(inplace_compaction)
     before = sdfg.to_json()
-    assert LoopToStreamCompaction().apply_pass(sdfg, {}) is None
+    assert LiftScans().apply_pass(sdfg, {}) is None
     assert sdfg.to_json() == before
 
 
@@ -881,7 +881,7 @@ def iterator_width(sdfg: dace.SDFG, name: str) -> dace.typeclass:
 
 def test_a_symbolic_stride_axis_is_renamed_at_its_own_32_bit_width():
     sdfg, loop = stride_loop_sdfg("S32")
-    sut = LoopToStreamCompaction()
+    sut = LiftScans()
 
     dtype = sut.iterator_dtype(loop, sdfg, scopes.ScopedSymbolResolver())
     new_name = sut.rename_iterator(loop, sdfg, "probe", dtype)
@@ -902,7 +902,7 @@ def test_a_unit_stride_axis_is_renamed_at_the_64_bit_width_its_step_infers():
     """The only shape this pass can match: the literal 1 in the update makes the axis int64 even
     between two int32 bounds, so the phase copies are int64 by inference, not by assumption."""
     sdfg, loop = stride_loop_sdfg("1")
-    sut = LoopToStreamCompaction()
+    sut = LiftScans()
 
     dtype = sut.iterator_dtype(loop, sdfg, scopes.ScopedSymbolResolver())
     new_name = sut.rename_iterator(loop, sdfg, "probe", dtype)
@@ -926,7 +926,7 @@ def test_a_unit_stride_axis_is_renamed_at_the_64_bit_width_its_step_infers():
 def probe_point_subset(stride: str) -> tuple[dace.SDFG, str, subsets.Range]:
     """Rename one unit-level axis and hand back the point subset the mask store would carry."""
     sdfg, loop = stride_loop_sdfg(stride)
-    sut = LoopToStreamCompaction()
+    sut = LiftScans()
     start, trip = sut.loop_extent(loop)
     levels = (NestLevel(loop=loop, start=start, trip=trip, preamble=[], child=loop),)
     dtype = sut.iterator_dtype(loop, sdfg, scopes.ScopedSymbolResolver())
@@ -1019,7 +1019,7 @@ def test_a_source_named_copy_mixing_cursor_and_iterator_is_not_lifted():
     """The cursor check read only memlets named after the written array, so this copy's ``b[2*j - i + N_MIX]``
     passed as a plain cursor write and the scatter raced on ``b[7]`` (iterations 3 and 5)."""
     sdfg = source_named_cursor_copy()
-    assert LoopToStreamCompaction().apply_pass(sdfg, {}) is None
+    assert LiftScans().apply_pass(sdfg, {}) is None
     x = np.array([1.0, -1.0, 2.0, 3.0, -1.0, 4.0])
     want = np.zeros(12)
     j = -1
@@ -1031,11 +1031,6 @@ def test_a_source_named_copy_mixing_cursor_and_iterator_is_not_lifted():
     sdfg(x=x.copy(), b=got, N_MIX=6)
     assert np.array_equal(got, want)
 
-
-if __name__ == "__main__":
-    test_rank_is_int32_when_the_nest_provably_fits_it()
-    test_rank_is_int64_in_one_nest_when_the_extent_is_symbolic()
-    pytest.main([__file__, "-v"])
 
 N_GUARD = dace.symbol("N_GUARD", dtype=dace.int64)
 
@@ -1103,7 +1098,7 @@ def test_a_guard_on_the_compacted_iterator_names_the_renamed_iterator_in_its_mas
         assert np.array_equal(got[: want.size], want)
 
 
-# Reproducer: LoopToStreamCompaction: a range past its end does not size the mask negative (48a8da8cb6)
+# Reproducer: LiftScans: a range past its end does not size the mask negative (48a8da8cb6)
 def test_a_range_past_its_end_compacts_nothing():
     """``range(LO, HI)`` with ``LO > HI``: the mask and rank arrays are not sized by the negative count."""
     LO, HI = dace.symbol("LO"), dace.symbol("HI")
@@ -1459,3 +1454,59 @@ def test_the_scatter_phase_waives_only_the_compaction_target():
         got = np.zeros(m * m)
         sdfg(aa=aa.copy(), bb=bb.copy(), flat=got, M=m)
         assert np.array_equal(got, want)
+
+
+if __name__ == "__main__":
+    test_s341_lifts_and_parallelizes()
+    test_s341_numerics_and_live_out()
+    test_s341_zero_trip_leaves_cursor_untouched()
+    test_s342_cursor_on_the_read_side()
+    test_s343_lifts_the_whole_nest()
+    test_s343_static_extents_lift_the_whole_nest()
+    test_rank_is_int32_when_the_nest_provably_fits_it()
+    test_rank_is_int64_in_one_nest_when_the_extent_is_symbolic()
+    test_guard_reading_two_elements_of_an_array_the_body_never_writes()
+    test_triangular_nest_is_not_claimed_whole()
+    test_bump_after_writes()
+    test_loop_invariant_step_of_two()
+    test_guard_as_body_start_block()
+    for pattern in ("all-taken", "none-taken", "alternating"):
+        test_degenerate_masks(pattern)
+    test_refuse_bump_outside_guard()
+    test_refuse_data_dependent_step()
+    test_refuse_cond_depends_on_cursor()
+    test_refuse_in_place_compaction()
+    test_refuse_in_place_compaction_through_a_scalar()
+    test_refuse_in_place_compaction_through_an_array_to_array_copy()
+    test_refuse_multiple_cursors()
+    test_refuse_cond_depends_on_earlier_writes_to_target()
+    test_refuse_guard_read_against_offset_body_write()
+    test_refuse_body_carried_dependence()
+    test_refuse_else_arm()
+    test_refuse_guard_read_array_written_anywhere_by_the_body()
+    test_refuse_continue_in_guard()
+    test_refuse_break()
+    test_refuse_non_unit_stride()
+    test_refuse_side_effecting_body()
+    test_refuse_a_count_the_cursor_indexes_nothing_with()
+    test_refuse_pinned_sequential_loop()
+    test_pass_is_a_no_op_when_it_refuses()
+    test_a_symbolic_stride_axis_is_renamed_at_its_own_32_bit_width()
+    test_a_unit_stride_axis_is_renamed_at_the_64_bit_width_its_step_infers()
+    test_the_mask_point_subset_names_the_axis_at_its_declared_width()
+    test_a_difference_over_the_mask_point_subset_axis_cancels()
+    test_a_write_mixing_cursor_and_iterator_is_not_lifted()
+    test_a_source_named_copy_mixing_cursor_and_iterator_is_not_lifted()
+    test_a_cursor_bump_under_a_nested_guard_is_not_lifted()
+    test_a_guard_on_the_compacted_iterator_names_the_renamed_iterator_in_its_mask()
+    test_a_range_past_its_end_compacts_nothing()
+    test_a_per_row_bound_is_no_rectangular_mask()
+    test_filter_into_an_offset_worklist()
+    test_append_with_a_reduction_side_effect()
+    test_append_with_a_wcr_scatter_and_a_tail_write()
+    test_refuse_a_tail_write_through_an_unproven_index()
+    test_a_tail_write_through_a_permutation_lifts()
+    test_refuse_cursor_read_in_the_tail()
+    test_csr_children_append_scans_the_rows_and_compacts_each_row()
+    test_refuse_test_and_set_dedup_append()
+    test_the_scatter_phase_waives_only_the_compaction_target()

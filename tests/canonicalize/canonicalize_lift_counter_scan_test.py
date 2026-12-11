@@ -16,7 +16,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.lift_counter_scan
     MIN_PREFIX,
     LiftCounterScan,
 )
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import MASK_PREFIX
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import MASK_PREFIX
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus import corpus_suite as suite
 from tests.corpus.gpu_offload_corpus_test import canon_gpu

@@ -16,7 +16,7 @@ The lift proves that segment bound for every access through the counter, so the 
 disjoint whenever every ``s >= 0``; when the sign of ``s`` is not provable, phase 2 also takes ``min(inc)`` and phase 3
 runs in parallel under ``min(inc) >= 0``, in order otherwise. A constant step is not the lift's: the induction-variable
 substitution closes an unconditional one, and the compaction lift
-(:class:`~dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction.LoopToStreamCompaction`) takes a guarded one.
+(:class:`~dace.transformation.passes.canonicalize.idiom_recognition.lift_scans.LiftScans`) takes a guarded one.
 A counter read only after the loop is left to the reduction lifts.
 
 A counter bumped at several sites (TSVC s123: ``j = j + 1`` always, again under a guard) sums the steps of the bumps
@@ -57,7 +57,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.lift_break_to_fin
     names_in,
     written_data,
 )
-from dace.transformation.passes.canonicalize.idiom_recognition.loop_to_stream_compaction import LoopToStreamCompaction
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
 from dace.transformation.passes.parallelization.parallelize_loops import (
     loop_parallelizes,
@@ -723,7 +723,7 @@ class LiftCounterScan(ppl.Pass):
 
         increments_loop = self.increments_loop(sdfg, match, increments, step, position)
         scan = parent.add_state(f"{loop.label}_counter_scan")
-        LoopToStreamCompaction().emit_scan_and_count(scan, increments, rank, total, shape)
+        LiftScans().emit_scan_and_count(scan, increments, rank, total, shape)
         parent.add_edge(entry, increments_loop, InterstateEdge(assignments={base: counter}))
         parent.add_edge(increments_loop, scan, InterstateEdge())
         parent.add_edge(scan, loop, InterstateEdge())
