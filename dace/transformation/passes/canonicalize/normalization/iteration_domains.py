@@ -14,7 +14,7 @@ from dace.ordered import OrderedSet
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.replace import replace_dict, replace_properties_dict
+from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion
 from dace.symbolic import integral_index_expression, pystr_to_symbolic, symstr
@@ -436,16 +436,19 @@ def control_flow_names(sdfg: SDFG) -> OrderedSet[str]:
 
 def split_iterator(sdfg: SDFG, owner: Any, it: str, shape: tuple, names: list[str]) -> None:
     """Rebind ``it`` of ``owner`` (a map entry or loop) to ``sum(i_d * stride_d)``: one map dimension, or one loop of
-    a nest, per name."""
+    a nest, per name. Nested SDFGs are substituted only through their symbol maps (shallow), as the subgraph replace
+    they replace did; their interiors keep the bound name the new names are mapped onto in ``split_flat_view``."""
     value = sum(symbolic.symbol(n) * st for n, st in zip(names, c_strides(shape)))
-    repl, symrepl = {it: symbolic.symstr(value)}, {symbolic.symbol(it): value}
     if isinstance(owner, nodes.MapEntry):
         k = owner.map.params.index(it)
         ranges = list(owner.map.range.ranges)
         owner.map.params = owner.map.params[:k] + names + owner.map.params[k + 1 :]
         owner.map.range = subsets.Range(ranges[:k] + [(0, n - 1, 1) for n in shape] + ranges[k + 1 :])
         state = next(s for s in sdfg.states() if owner in s.nodes())
-        replace_dict(state.scope_subgraph(owner), repl, symrepl)
+        # ``replace_iterator`` keeps the entry, so a remaining parameter range that reads ``it`` is substituted
+        # here, as the old subgraph replace reached the entry too.
+        owner.map.range.replace({symbolic.symbol(it): value})
+        replace_iterator(owner, state, it, value, descend_into_nested_sdfgs=False)
         return
     parent = owner.parent_graph
     container = parent
@@ -475,7 +478,7 @@ def split_iterator(sdfg: SDFG, owner: Any, it: str, shape: tuple, names: list[st
     owner.loop_condition = properties.CodeBlock(f"{last} < {symbolic.symstr(size)}")
     owner.update_statement = properties.CodeBlock(f"{last} = {last} + 1")
     container.add_node(owner, is_start_block=True)
-    owner.replace_dict(repl, symrepl=symrepl, replace_keys=False)
+    replace_iterator(owner, None, it, value, descend_into_nested_sdfgs=False)
 
 
 @properties.make_properties
