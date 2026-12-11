@@ -3486,6 +3486,12 @@ class LiftScans(ppl.Pass):
         desc="Lift the COUNTER row (a carried counter as an exclusive scan of its increments).",
     )
 
+    lift_finite = properties.Property(
+        dtype=bool,
+        default=True,
+        desc="Lift the FINITE_STATE row (a proven-finite or GF(2)-affine carried state as a StateScan).",
+    )
+
     lift_compaction = properties.Property(
         dtype=bool,
         default=True,
@@ -3524,6 +3530,7 @@ class LiftScans(ppl.Pass):
         target: str = "cpu",
         lift_counter: bool = True,
         lift_compaction: bool = True,
+        lift_finite: bool = True,
         lift_scan: bool = True,
         lift_nested_scan: bool = False,
         only: list[LoopRegion] | None = None,
@@ -3533,6 +3540,7 @@ class LiftScans(ppl.Pass):
         self.target = target
         self.lift_counter = lift_counter
         self.lift_compaction = lift_compaction
+        self.lift_finite = lift_finite
         self.lift_scan = lift_scan
         self.lift_nested_scan = lift_nested_scan
         # When given, only these loops are candidates (the segments a split left behind).
@@ -3668,19 +3676,22 @@ class LiftScans(ppl.Pass):
         """:returns: how many loops the FINITE_STATE, COUNTER or COMPACTION rows lifted, or ``None``."""
         if self._only is not None and not self._only:
             return None
-        # The FINITE_STATE row: the carried analysis only sees dataflow carries, while finite/GF(2) states are
-        # interstate symbols (branchy steps, inner-loop steps): the proof in ``scan_node`` is the row's matcher.
-        loops = [entry.loop for entry in candidate_loops(sdfg, pipeline_results)]
-        if self._only is not None:
-            only = {id(loop) for loop in self._only}
-            loops = [loop for loop in loops if id(loop) in only]
-        lifted = 0
-        for loop in loops:
-            made = scan_node(loop)
-            if made is None:
-                continue
-            lift_state_scan(loop, made[0], made[1])
-            lifted += 1
+        # The FINITE_STATE row runs at the recognizer sites only (the ingest site passes lift_finite=False: the raw
+        # frontend loop has not yet been normalized and its proof there lifts early, before ``before_lifting``).
+        if self.lift_finite:
+            # The carried analysis only sees dataflow carries, while finite/GF(2) states are interstate symbols
+            # (branchy steps, inner-loop steps): the proof in ``scan_node`` is the row's matcher.
+            loops = [entry.loop for entry in candidate_loops(sdfg, pipeline_results)]
+            if self._only is not None:
+                only = {id(loop) for loop in self._only}
+                loops = [loop for loop in loops if id(loop) in only]
+            lifted = 0
+            for loop in loops:
+                made = scan_node(loop)
+                if made is None:
+                    continue
+                lift_state_scan(loop, made[0], made[1])
+                lifted += 1
         planned = self.scan_plan(sdfg, pipeline_results)
         rows = {row for _, _, row in planned}
         # The COUNTER row: an exclusive scan of the increments. The plan only sees dataflow carries, while pipeline
@@ -3730,7 +3741,7 @@ class LiftScans(ppl.Pass):
                 lifted += 1
         # The general SCAN row (13-S4a): former LoopToScan main/affine shapes, matcher-decided.
         if self.lift_scan:
-            count = 0
+            lifted = 0
             if self._only is not None:
                 if not self._only:
                     return None
@@ -3806,14 +3817,15 @@ class LiftScans(ppl.Pass):
                             rewrite_scan_loop(region, loop, info, owner, self.target == "cpu")
 
                     _lift_nonempty(parent, loop, owner, rewrite_all)
-                    count += len(infos)
+                    lifted += len(infos)
+                    lifted += 1
                     continue
                 # The AFFINE shape, the first-order LINEAR recurrence the matcher above
                 # refuses on purpose. Tried only after it declines, so a loop the scalar ops
                 # can lift keeps its existing lowering unchanged.
                 aff = match_affine_scan(loop, owner)
                 # Several carried arrays: the affine match needs exactly one, so at most one of the two applies
-                count += lift_split_carriers(parent, loop, owner)
+                lifted += lift_split_carriers(parent, loop, owner)
                 if aff is not None:
                     if carry_distance_kind(aff.stride, SymbolResolver().facts_at(loop)) == "guard":
                         rewrite = lambda region: self.specialize_affine_by_distance(region, loop, aff, owner)
@@ -3821,7 +3833,7 @@ class LiftScans(ppl.Pass):
                         rewrite = lambda region: rewrite_affine_scan(region, loop, aff, owner)
                     _lift_nonempty(parent, loop, owner, rewrite)
                     lifted += 1
-            if count > 0:
+            if lifted > 0:
                 # Narrow the freshly-emitted state-level memlets on the new
                 # ``Scan`` + seed-add states. The rewrite uses array-extent memlets
                 # for the buffer wires; running whole-SDFG propagation collapses

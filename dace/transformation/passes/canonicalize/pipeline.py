@@ -532,7 +532,7 @@ def ingest(target: str) -> Stages:
         # preparation region before it, which the matcher does not see through.
         (INGEST, LiftBreakToFindFirst(chunk=FIND_FIRST_CHUNK[target])),
         # While the counter is still a symbol the frontend bumps on an edge: later it becomes a scalar in the dataflow
-        (INGEST, LiftScans(lift_compaction=False)),
+        (INGEST, LiftScans(lift_compaction=False, lift_finite=False)),
         # A weight that ends in zeros makes the loop iterations from its first zero on no-ops: the loop stops there
         (
             INGEST,
@@ -657,6 +657,8 @@ def derive_parallelism(
     # The anti-dependence proof reads a guard's symbols (``A[P]`` under ``P > i`` reads ahead), which
     # a demoted guard turns into opaque scalar reads.
     s += [(label, BreakAntiDependence(forward_reads=True)), (label, BreakAntiDependence())]
+    # Statement-round promotion can resurrect a demoted counter as a symbol: demote again before the lifts
+    s += [(label, DemoteNonStructuralSymbols())]
     s += [(label, PrivatizeScalars())]
     s += [(label, EliminateDeadStores())]
     # Before the lift: a workspace whose pre-loop fill no iteration observes is then the loop's own, privatized per
