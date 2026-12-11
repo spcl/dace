@@ -19,24 +19,25 @@ from dace.transformation.interstate.state_fusion import StateFusion
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.guarded_fusion import ValueIds, value_keys
 from dace.transformation.passes.canonicalize.loop_distribution import value_edges
+from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_iterator
 from dace.transformation.transformation import explicit_cf_compatible
 
 
 class IteratorScaling:
-    """Undo record of :func:`unscale_iterator`: the loop's header and every subset it rewrote."""
+    """Undo record of :func:`unscale_iterator`: the loop's header and its scaling variable and factor."""
 
-    __slots__ = ("loop", "factor", "header", "subsets")
+    __slots__ = ("loop", "var", "factor", "header")
 
-    def __init__(self, loop: LoopRegion, factor: int, header: tuple, subsets: list[tuple[Memlet, Subset]]):
+    def __init__(self, loop: LoopRegion, var: str, factor: int, header: tuple):
         self.loop = loop
+        self.var = var
         self.factor = factor
         self.header = header
-        self.subsets = subsets
 
     def restore(self) -> None:
         self.loop.init_statement, self.loop.loop_condition, self.loop.update_statement = self.header
-        for memlet, subset in self.subsets:
-            memlet.subset = subset
+        sym = symbolic.pystr_to_symbolic(self.var)
+        replace_iterator(self.loop, None, self.var, sym * self.factor)
 
 
 def fuse_body_states(loop: LoopRegion) -> None:
@@ -80,11 +81,10 @@ def iterator_outside_subsets(loop: LoopRegion, var: str) -> bool:
     return False
 
 
-def scaled_subsets(loop: LoopRegion, var: str) -> tuple[int, list[Memlet]] | None:
-    """The one coefficient ``m >= 2`` of ``var`` across the body's subsets, and the memlets that carry it."""
+def scaled_factor(loop: LoopRegion, var: str) -> int | None:
+    """The one coefficient ``m >= 2`` of ``var`` across the body's subsets, else ``None``."""
     sym = symbolic.pystr_to_symbolic(var)
     factors: set = set()
-    memlets: list[Memlet] = []
     for state in loop.states():
         for edge in state.edges():
             memlet = edge.data
@@ -96,10 +96,9 @@ def scaled_subsets(loop: LoopRegion, var: str) -> tuple[int, list[Memlet]] | Non
             if any((expr - expr.coeff(sym) * sym).has(sym) for expr in exprs):
                 return None
             factors.update(expr.coeff(sym) for expr in exprs)
-            memlets.append(memlet)
     factors.discard(0)
     factor = _const_int(factors.pop()) if len(factors) == 1 else None
-    return (factor, memlets) if factor is not None and factor >= 2 else None
+    return factor if factor is not None and factor >= 2 else None
 
 
 def unscale_iterator(loop: LoopRegion) -> IteratorScaling | None:
@@ -110,21 +109,17 @@ def unscale_iterator(loop: LoopRegion) -> IteratorScaling | None:
     end = loop_analysis.get_loop_end(loop)
     if start is None or end is None or iterator_outside_subsets(loop, var):
         return None
-    scaled = scaled_subsets(loop, var)
-    if scaled is None:
+    factor = scaled_factor(loop, var)
+    if factor is None:
         return None
-    factor, memlets = scaled
-    sym = symbolic.pystr_to_symbolic(var)
     header = (loop.init_statement, loop.loop_condition, loop.update_statement)
-    saved = [(memlet, copy.deepcopy(memlet.subset)) for memlet in memlets]
-    for memlet in memlets:
-        memlet.subset.replace({sym: sym / factor})
+    replace_iterator(loop, None, var, symbolic.pystr_to_symbolic(var) / factor)
     lo = symbolic.symstr(symbolic.simplify(start * factor))
     hi = symbolic.symstr(symbolic.simplify((end + 1) * factor))
     loop.init_statement = dace.properties.CodeBlock(f"{var} = {lo}")
     loop.loop_condition = dace.properties.CodeBlock(f"{var} < {hi}")
     loop.update_statement = dace.properties.CodeBlock(f"{var} = {var} + {factor}")
-    return IteratorScaling(loop, factor, header, saved)
+    return IteratorScaling(loop, var, factor, header)
 
 
 def unrolled_step(loop: LoopRegion) -> tuple[int | None, IteratorScaling | None]:
