@@ -9,6 +9,8 @@ what the program computes or how parallel it is.
 * :mod:`.normalize_returns` -- a return slot that only copies an argument whole returns that argument.
 * :mod:`.normalize_wcr` -- non-canonical WCR shapes inside map-body nested SDFGs.
 * :mod:`.revert_nonreduction_wcr` -- a conflict-free WCR back to an explicit augmented assignment.
+* :mod:`.demote_non_structural_symbols` -- a loop-carried symbol shaping no iteration domain or data access, demoted
+  to a scalar.
 
 Modules are imported where used, not here, so importing the package pulls in nothing.
 """

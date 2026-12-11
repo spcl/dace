@@ -9,7 +9,7 @@ import dace
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.dataflow import AugAssignToWCR
 from dace.transformation.interstate import LoopToMap
-from dace.transformation.passes.demote_non_structural_symbols import (
+from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import (
     DemoteNonStructuralSymbols,
     assigned_symbols,
     demote_symbols,

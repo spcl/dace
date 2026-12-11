@@ -58,6 +58,9 @@ from dace.transformation.passes.canonicalize.loop_distribution import Distribute
 from dace.transformation.passes.canonicalize.merge_duplicate_reads import MergeDuplicateReads
 from dace.transformation.passes.canonicalize.merge_duplicate_scalars import MergeDuplicateScalars
 from dace.transformation.passes.canonicalize.move_loop_into_map_gated import MoveLoopIntoMapGated
+from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import (
+    DemoteNonStructuralSymbols,
+)
 from dace.transformation.passes.canonicalize.normalization.iteration_domains import NormalizeIterationDomains
 from dace.transformation.passes.canonicalize.normalization.normalize_integer_division import NormalizeIntegerDivision
 from dace.transformation.passes.canonicalize.normalization.normalize_map_body import NormalizeMapBody
@@ -91,7 +94,6 @@ from dace.transformation.passes.constant_tables import ConstantTables, read_cons
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 from dace.transformation.passes.dead_state_elimination import DeadStateElimination
-from dace.transformation.passes.demote_non_structural_symbols import DemoteNonStructuralSymbols
 from dace.transformation.passes.detach_disjoint_reads import DetachDisjointReads
 from dace.transformation.passes.empty_loop_elimination import EmptyLoopElimination
 from dace.transformation.passes.equalize_symbol_dtypes import EqualizeSymbolDtypes, equalize

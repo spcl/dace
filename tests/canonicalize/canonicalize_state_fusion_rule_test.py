@@ -11,7 +11,7 @@ import pytest
 
 import dace
 from dace.transformation.interstate.state_fusion import StateFusion
-from dace.transformation.passes.demote_non_structural_symbols import fuse_with_neighbour
+from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import fuse_with_neighbour
 
 
 @pytest.fixture

@@ -23,7 +23,7 @@ from dace import SDFG, properties, symbolic
 from dace.ordered import OrderedSet
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes.demote_non_structural_symbols import demote_symbols
+from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import demote_symbols
 
 
 def data_reading_assigned_symbols(sd: SDFG) -> OrderedSet[str]:
