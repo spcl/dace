@@ -287,17 +287,31 @@ def _make_mapped_tasklet_expansion(
         inputs = {inner_in: _side_access(ctx.inp_name, in_shape)}
         outputs = {inner_out: _side_access(ctx.out_name, out_shape)}
 
-    _, map_entry, _ = ctx.state.add_mapped_tasklet(
+    ctx.state.add_mapped_tasklet(
         f"{node.label}_tasklet",
         map_rng,
         inputs,
-        f"{inner_out} = {inner_in}",
+        copy_assignment_code(inp, out, inner_in, inner_out),
         outputs,
         schedule=schedule,
         external_edges=True,
     )
 
     return ctx.sdfg
+
+
+def copy_assignment_code(inp: data.Data, out: data.Data, in_conn: str, out_conn: str) -> str:
+    """The tasklet body for one element of a copy: an assignment, or a CAST when the copy changes
+    dtype.
+
+    Written out as ``dace.<dtype>(...)`` rather than left to C++'s implicit conversion so the
+    narrowing is visible in the graph and in the emitted code.
+    """
+    if inp.dtype == out.dtype:
+        return f"{out_conn} = {in_conn}"
+    name = out.dtype.to_string()
+    cast = name if out.dtype in (dtypes.bool, dtypes.bool_) else f"dace.{name}"
+    return f"{out_conn} = {cast}({in_conn})"
 
 
 def _memcpy_kind(inp: data.Data, out: data.Data) -> str:
