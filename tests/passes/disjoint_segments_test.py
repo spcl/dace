@@ -8,9 +8,11 @@ import pytest
 
 import dace
 from dace import symbolic
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver
 from dace.transformation.passes.analysis import array_facts
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
+from dace.transformation.passes.parallelization.contracts.versioning import VersionUnderPremises
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
 N = dace.symbol("N", positive=True)
@@ -118,8 +120,63 @@ def test_an_in_program_cumulative_table_proves_its_segments():
     assert np.allclose(out, reference(np.arange(4) * 3, x, out.size))
 
 
+# Reproducer (22-D): a CHECKED claim lives inside its fast arm only, so a nest versioned twice on the same
+# claim tests it once (one ConditionalBlock): nested lookups inside the arm find the claim established.
+def test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once():
+    sdfg = dace.program(segment_update).to_sdfg(simplify=True)
+    assert VersionUnderPremises().apply_pass(sdfg, {}) == 1
+    (conditional,) = conditionals(sdfg)
+    fast, fallback = (branch for unused, branch in conditional.branches)
+    fast_facts = SymbolResolver().data_facts_at(next(iter(fast.all_control_flow_blocks())), "offs")
+    assert len(fast_facts) == 1 and fast_facts[0].kind is symbolic.PremiseKind.DISJOINT_SEGMENTS
+    assert fast_facts[0].source is symbolic.PremiseSource.CHECKED
+    assert not SymbolResolver().data_facts_at(next(iter(fallback.all_control_flow_blocks())), "offs")
+    # The scoped CHECKED claim survives a JSON round trip (the region owner serializes).
+    loaded = dace.SDFG.from_json(sdfg.to_json())
+    (loaded_conditional,) = conditionals(loaded)
+    loaded_fast = loaded_conditional.branches[0][1]
+    loaded_facts = SymbolResolver().data_facts_at(next(iter(loaded_fast.all_control_flow_blocks())), "offs")
+    assert len(loaded_facts) == 1 and loaded_facts[0].kind is symbolic.PremiseKind.DISJOINT_SEGMENTS
+    assert loaded_facts[0].source is symbolic.PremiseSource.CHECKED
+    assert loaded_facts[0] == fast_facts[0]
+
+    @dace.program
+    def nest(A: dace.float64[10], B: dace.float64[10]):
+        for i in range(10):
+            for j in range(10):
+                A[i] += B[j]
+
+    nested = nest.to_sdfg(simplify=True)
+    outer = next(r for r in nested.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable == "i")
+    fact = symbolic.disjoint_segments(0, 9, 1)
+    specialize_loop_under_condition(outer, "1 == 1", lambda *unused: None, nested, premise=("A", fact))
+    (only,) = conditionals(nested)
+    fast_arm = only.branches[0][1]
+    for block in fast_arm.all_control_flow_blocks():
+        seen = SymbolResolver().data_facts_at(block, "A")
+        assert any(f.kind is symbolic.PremiseKind.DISJOINT_SEGMENTS for f in seen)
+        assert all(
+            f.source is symbolic.PremiseSource.CHECKED for f in seen if f.kind is symbolic.PremiseKind.DISJOINT_SEGMENTS
+        )
+    slow_arm = only.branches[1][1]
+    for block in slow_arm.all_control_flow_blocks():
+        assert not SymbolResolver().data_facts_at(block, "A")
+    # No second test was needed: the single conditional above is the only one.
+    assert len(conditionals(nested)) == 1
+    loaded_nested = dace.SDFG.from_json(nested.to_json())
+    (loaded_only,) = conditionals(loaded_nested)
+    loaded_fast_arm = loaded_only.branches[0][1]
+    for block in loaded_fast_arm.all_control_flow_blocks():
+        seen = SymbolResolver().data_facts_at(block, "A")
+        assert any(
+            f.kind is symbolic.PremiseKind.DISJOINT_SEGMENTS and f.source is symbolic.PremiseSource.CHECKED
+            for f in seen
+        )
+
+
 if __name__ == "__main__":
     test_disjoint_segments_needs_a_vector_and_serializes_its_width()
     test_an_undeclared_segment_update_is_versioned_on_one_entry_check()
     test_declared_disjoint_segments_make_the_block_loop_owner_computes()
     test_an_in_program_cumulative_table_proves_its_segments()
+    test_a_loop_nest_versioned_twice_on_the_same_claim_tests_it_once()

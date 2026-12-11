@@ -765,7 +765,12 @@ class VersionUnderPremises(ppl.Pass):
                         if condition is None:
                             continue
                     conditional = specialize_loop_under_condition(
-                        loop, condition, rewrite_callback(contract.rewrite), loop.sdfg, pin=False
+                        loop,
+                        condition,
+                        rewrite_callback(contract.rewrite),
+                        loop.sdfg,
+                        pin=False,
+                        premise=assumed[0] if assumed else None,
                     )
                     # Nests sharing one check stay adjacent, and fusable, on both arms.
                     if conditional is not None:
